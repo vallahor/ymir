@@ -490,7 +490,11 @@ pub const App = struct {
         if (app.panel_maxed and !app.panels.shown(.right)) app.panel_maxed = false;
         var cards = frame_layout.widths(sizes, &app.panels, frame_metrics.size.width);
         if (app.panel_maxed) {
-            cards = .{ .sidebar = 0, .center = 0, .right = frame_metrics.size.width - 2 * sizes.gap };
+            cards = .{
+                .sidebar = 0,
+                .center = 0,
+                .right = frame_metrics.size.width - 2 * sizes.gap,
+            };
         }
         const cards_height = frame_metrics.size.height - sizes.title - 2 * sizes.gap;
         const lines_total = frame_metrics.lines_in(cards_height);

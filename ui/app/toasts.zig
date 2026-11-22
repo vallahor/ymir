@@ -106,7 +106,8 @@ pub const Toasts = struct {
         var size_buffer: [SIZE_BYTES_MAX]u8 = undefined;
         var text_buffer: [SIZE_BYTES_MAX + 32]u8 = undefined;
         const size = size_text(&size_buffer, free_bytes);
-        const text = std.mem.print(&text_buffer, "Only {s} left on the disk", .{size}) catch unreachable;
+        const text = std.mem.print(&text_buffer, "Only {s} left on the disk", .{size}) catch
+            unreachable;
         toasts.push(.disk, text, FOREVER_MS);
     }
 };
@@ -124,18 +125,13 @@ pub fn size_text(buffer: *[SIZE_BYTES_MAX]u8, bytes: u64) []const u8 {
 fn print_tenths(buffer: *[SIZE_BYTES_MAX]u8, bytes: u64, unit: u64, name: []const u8) []const u8 {
     const value = @as(f64, @floatFromInt(bytes)) / @as(f64, @floatFromInt(unit));
     const tenths: u64 = @intFromFloat(@round(value * 10));
-    return std.mem.print(buffer, "{d}.{d} {s}", .{ tenths / 10, tenths % 10, name }) catch unreachable;
+    return std.mem.print(buffer, "{d}.{d} {s}", .{ tenths / 10, tenths % 10, name }) catch
+        unreachable;
 }
 
-/// The stack in the toast layer. Toasts whose time passed go first; the pointer over the stack
-/// holds them.
+/// The pointer over the stack holds its toasts, even on the frame when their time runs out.
 pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
     const now = ctx.now_ms;
-    var index = toasts.count;
-    while (index > 0) {
-        index -= 1;
-        if (now >= toasts.list[index].until_ms) toasts.remove(index);
-    }
     if (toasts.count == 0) return .none;
     const scale: f32 = switch (ctx.metrics.unit) {
         .cell => 0,
@@ -157,14 +153,27 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
         ctx.hovered(.{ .id = stack_id, .box = box, .layer = .toast })
     else
         false;
+    var index = toasts.count;
+    while (index > 0) {
+        index -= 1;
+        const toast = &toasts.list[index];
+        if (held) toast.until_ms = @max(toast.until_ms, now + HOLD_MS);
+        if (now >= toast.until_ms) toasts.remove(index);
+    }
+    if (toasts.count == 0) ctx.refresh(@src());
     var action: Action = .none;
     var removed: ?u32 = null;
     for (toasts.list[0..toasts.count], 0..) |*toast, index_usize| {
         const at: u32 = @intCast(index_usize);
-        if (held) toast.until_ms = @max(toast.until_ms, now + HOLD_MS);
         if (toast.until_ms < FOREVER_MS) ctx.wake_at(toast.until_ms, @src());
-        const width: ymui.element.Sizing = if (scale > 0) .{ .fixed = TOAST_WIDTH * scale } else .{ .fixed = 40 };
-        const height: ymui.element.Sizing = if (scale > 0) .{ .fixed = TOAST_HEIGHT * scale } else .fit;
+        const width: ymui.element.Sizing = if (scale > 0)
+            .{ .fixed = TOAST_WIDTH * scale }
+        else
+            .{ .fixed = 40 };
+        const height: ymui.element.Sizing = if (scale > 0)
+            .{ .fixed = TOAST_HEIGHT * scale }
+        else
+            .fit;
         _ = try ymui.box_begin(ctx, @src(), .{
             .key = .{ .number = at },
             .tag = "toast",
@@ -181,14 +190,22 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
             .radius = .round,
             .align_y = .center,
         });
-        _ = try ymui.box_begin(ctx, @src(), .{ .key = .{ .number = at }, .width = .grow, .clip_x = true });
+        _ = try ymui.box_begin(ctx, @src(), .{
+            .key = .{ .number = at },
+            .width = .grow,
+            .clip_x = true,
+        });
         _ = try ymui.label(ctx, @src(), toast.text(), .{ .key = .{ .number = at }, .wrap = .none });
         ymui.box_end(ctx);
         const button_text = switch (toast.kind) {
             .failure => if (toast.copied) "Copied" else "Copy",
             .disk => "See what takes it",
         };
-        if (try ymui.button(ctx, @src(), button_text, .{ .key = .{ .number = at }, .tag = "toast_button", .style = .subtle })) {
+        if (try ymui.button(ctx, @src(), button_text, .{
+            .key = .{ .number = at },
+            .tag = "toast_button",
+            .style = .subtle,
+        })) {
             switch (toast.kind) {
                 .failure => {
                     try ctx.copy(toast.text());
@@ -197,7 +214,10 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
                 .disk => action = .open_storage,
             }
         }
-        if (try ymui.icon_button(ctx, @src(), .close, .{ .key = .{ .number = at }, .tag = "toast_x" })) {
+        if (try ymui.icon_button(ctx, @src(), .close, .{
+            .key = .{ .number = at },
+            .tag = "toast_x",
+        })) {
             removed = at;
         }
         ymui.box_end(ctx);

@@ -15,24 +15,33 @@ rectangle 1373,7 20x20 color=selection radius=round tag=toggle_diff
 text 1379,9 8x16 role=ui color=strong "◨" icon=panel_right
 scissor_start 2,32 256x866
 rectangle 2,32 256x866 color=surface radius=round tag=sidebar_card
-text 14,34 64x16 role=bold color=text "Sessions"
-text 218,34 40x16 role=ui color=muted "n new"
-scissor_start 2,52 256x840
-scissor_start 14,54 184x16
-text 14,54 112x16 role=ui color=text "Fix the parser"
+text 28,48 8x16 role=ui color=muted "⌕" icon=search
+text 44,48 48x16 role=ui color=muted "Search"
+text 162,48 8x16 role=ui color=muted "◉"
+text 196,48 8x16 role=ui color=muted "⊞"
+text 230,48 8x16 role=ui color=muted "✎"
+scissor_start 10,72 240x774
+rectangle 10,72 240x126 color=hover radius=round
+text 28,80 8x16 role=ui color=muted "▱"
+scissor_start 44,80 174x16
+text 44,80 32x16 role=bold color=strong "ymir"
 scissor_end 0,0 0x0
-text 202,54 56x16 role=ui color=accent "running"
-rectangle 2,72 256x20 color=selection radius=none tag=session_1
-text 2,74 8x16 role=ui color=accent "●"
-scissor_start 14,74 208x16
-text 14,74 48x16 role=ui color=strong "s_beta"
+text 226,80 8x16 role=ui color=faint "▾" icon=chevron_down
+text 36,111 8x16 role=ui color=accent "△"
+scissor_start 52,111 150x16
+text 52,111 112x16 role=ui color=text "Fix the parser"
 scissor_end 0,0 0x0
-text 226,74 32x16 role=ui color=muted "idle"
-scissor_start 14,94 152x16
-text 14,94 112x16 role=ui color=text "Write the docs"
+rectangle 10,134 240x30 color=selection radius=round tag=session_1
+text 36,141 8x16 role=ui color=focus "△"
+scissor_start 52,141 150x16
+text 52,141 48x16 role=ui color=strong "s_beta"
 scissor_end 0,0 0x0
-text 170,94 88x16 role=ui color=warning "interrupted"
+text 36,171 8x16 role=ui color=warning "△"
+scissor_start 52,171 150x16
+text 52,171 112x16 role=ui color=text "Write the docs"
 scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+text 22,860 8x16 role=ui color=muted "⚙"
 scissor_end 0,0 0x0
 scissor_start 260,32 596x866
 rectangle 260,32 596x866 color=surface radius=round tag=center_card
@@ -58,13 +67,13 @@ text 949,40 8x16 role=ui color=muted "+" icon=plus
 text 1380,40 8x16 role=ui color=muted "⤢" icon=expand
 scissor_start 858,64 540x34
 text 866,73 56x16 role=ui color=text "Changes"
-text 924,74 7x14 role=small color=faint "▾" icon=chevron_down
-scissor_start 937,74 28x14
-text 937,74 28x14 role=small color=muted "main"
+text 924,73 8x16 role=small color=faint "▾" icon=chevron_down
+scissor_start 938,74 28x14
+text 938,74 28x14 role=small color=muted "main"
 scissor_end 0,0 0x0
-text 967,74 7x14 role=small color=faint "→" icon=arrow_right
-text 980,74 28x14 role=small color=text "main"
-text 1010,74 7x14 role=small color=faint "▾" icon=chevron_down
+text 968,74 7x14 role=small color=faint "→" icon=arrow_right
+text 981,74 28x14 role=small color=text "main"
+text 1011,73 8x16 role=small color=faint "▾" icon=chevron_down
 text 1184,73 32x16 role=mono color=diff_add "+238"
 text 1226,73 8x16 role=ui color=muted "↻" icon=refresh
 text 1252,73 8x16 role=ui color=muted "⊟" icon=collapse_all
@@ -81,7 +90,7 @@ scissor_end 0,0 0x0
 scissor_start 858,98 540x800
 scissor_start 858,98 540x32
 rectangle 858,98 540x32 color=raised radius=none tag=file_0
-text 866.5,107 7x14 role=ui color=muted "▾" icon=chevron_down
+text 866,106 8x16 role=ui color=muted "▾" icon=chevron_down
 text 882,106 8x16 role=ui color=muted "▯" icon=file
 scissor_start 894,106 160x16
 text 894,106 56x16 role=ui color=muted "ui/app/"
@@ -93,7 +102,7 @@ text 1362,106 32x16 role=mono color=diff_add "+142"
 scissor_end 0,0 0x0
 scissor_start 858,130 540x32
 rectangle 858,130 540x32 color=raised radius=none tag=file_1
-text 866.5,139 7x14 role=ui color=muted "▾" icon=chevron_down
+text 866,138 8x16 role=ui color=muted "▾" icon=chevron_down
 text 882,138 8x16 role=ui color=muted "▯" icon=file
 scissor_start 894,138 136x16
 text 894,138 56x16 role=ui color=muted "ui/app/"
@@ -105,7 +114,7 @@ text 1370,138 24x16 role=mono color=diff_add "+61"
 scissor_end 0,0 0x0
 scissor_start 858,162 540x32
 rectangle 858,162 540x32 color=raised radius=none tag=file_2
-text 866.5,171 7x14 role=ui color=muted "▾" icon=chevron_down
+text 866,170 8x16 role=ui color=muted "▾" icon=chevron_down
 text 882,170 8x16 role=ui color=muted "▯" icon=file
 scissor_start 894,170 144x16
 text 894,170 40x16 role=ui color=muted "docs/"
@@ -117,7 +126,7 @@ text 1370,170 24x16 role=mono color=diff_add "+23"
 scissor_end 0,0 0x0
 scissor_start 858,194 540x32
 rectangle 858,194 540x32 color=raised radius=none tag=file_3
-text 866.5,203 7x14 role=ui color=muted "▾" icon=chevron_down
+text 866,202 8x16 role=ui color=muted "▾" icon=chevron_down
 text 882,202 8x16 role=ui color=muted "▯" icon=file
 scissor_start 894,202 72x16
 text 894,202 72x16 role=ui color=strong "build.zig"

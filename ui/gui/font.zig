@@ -620,7 +620,13 @@ const IconBox = struct {
     }
 
     fn frame(box: IconBox, width: f32) Part {
-        return .{ .frame = .{ .x0 = box.x0, .y0 = box.y0, .x1 = box.x1, .y1 = box.y1, .width = width } };
+        return .{ .frame = .{
+            .x0 = box.x0,
+            .y0 = box.y0,
+            .x1 = box.x1,
+            .y1 = box.y1,
+            .width = width,
+        } };
     }
 
     fn line(_: IconBox, x0: f32, y0: f32, x1: f32, y1: f32, width: f32) Part {
