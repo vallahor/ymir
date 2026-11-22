@@ -57,6 +57,7 @@ const Spill = @import("../harness/spill.zig").Spill;
 const harness_files = @import("../harness/files.zig");
 const backends = @import("../search/backends.zig");
 const search_rank = @import("../search/rank.zig");
+const confine = @import("../search/confine.zig");
 const finds_module = @import("finds.zig");
 const symbols_module = @import("symbols.zig");
 const grammar_jobs = @import("grammar_jobs.zig");
@@ -2675,7 +2676,7 @@ pub const Runner = struct {
         const query = params.query orelse "";
         if (query.len > symbols_module.QUERY_BYTES_MAX) return runner.reply_path(message.id, "query", "query: at most 256 bytes");
         const path = params.path orelse "";
-        if (!symbols_module.path_inside(path)) return runner.reply_path(message.id, "path", "path: relative to the project root, without .., at most 1024 bytes");
+        confine.check_text(path) catch return runner.reply_path(message.id, "path", "path: relative to the project root, without .., at most 1024 bytes");
         const finds = try runner.finds_of();
         finds.start(.{ .id = message.id.json, .kind = .symbols, .query = query, .limit = symbols_module.ROWS_MAX, .path = path }, runner.find_wake) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,

@@ -51,11 +51,44 @@ pub const PredicateStep = extern struct {
 
 pub const QueryError = enum(c_int) { none = 0, syntax, node_type, field, capture, structure, language, _ };
 
+pub const InputEncoding = enum(c_int) { utf8 = 0, utf16le, utf16be, custom };
+
+pub const Input = extern struct {
+    payload: ?*anyopaque,
+    read: *const fn (payload: ?*anyopaque, byte_index: u32, position: Point, bytes_read: *u32) callconv(.c) [*]const u8,
+    encoding: InputEncoding,
+    decode: ?*const fn (string: [*]const u8, length: u32, code_point: *i32) callconv(.c) u32,
+};
+
+pub const ParseState = extern struct {
+    payload: ?*anyopaque,
+    current_byte_offset: u32,
+    has_error: bool,
+};
+
+/// `progress_callback` returns true to end the parse: the parse gives null.
+pub const ParseOptions = extern struct {
+    payload: ?*anyopaque,
+    progress_callback: ?*const fn (state: *ParseState) callconv(.c) bool,
+};
+
+pub const QueryCursorState = extern struct {
+    payload: ?*anyopaque,
+    current_byte_offset: u32,
+};
+
+/// `progress_callback` returns true to end the query: the cursor gives no more matches.
+pub const QueryCursorOptions = extern struct {
+    payload: ?*anyopaque,
+    progress_callback: ?*const fn (state: *QueryCursorState) callconv(.c) bool,
+};
+
 pub extern fn ts_parser_new() ?*Parser;
 pub extern fn ts_parser_delete(self: *Parser) void;
 pub extern fn ts_parser_set_language(self: *Parser, language: *const Language) bool;
 pub extern fn ts_parser_reset(self: *Parser) void;
 pub extern fn ts_parser_parse_string(self: *Parser, old_tree: ?*const Tree, string: [*]const u8, length: u32) ?*Tree;
+pub extern fn ts_parser_parse_with_options(self: *Parser, old_tree: ?*const Tree, input: Input, parse_options: ParseOptions) ?*Tree;
 pub extern fn ts_tree_delete(self: *Tree) void;
 pub extern fn ts_tree_root_node(self: *const Tree) Node;
 
@@ -92,6 +125,7 @@ pub extern fn ts_query_predicates_for_pattern(self: *const Query, pattern_index:
 pub extern fn ts_query_cursor_new() ?*QueryCursor;
 pub extern fn ts_query_cursor_delete(self: *QueryCursor) void;
 pub extern fn ts_query_cursor_exec(self: *QueryCursor, query: *const Query, node: Node) void;
+pub extern fn ts_query_cursor_exec_with_options(self: *QueryCursor, query: *const Query, node: Node, query_options: ?*const QueryCursorOptions) void;
 pub extern fn ts_query_cursor_next_match(self: *QueryCursor, match: *QueryMatch) bool;
 
 pub extern fn ts_language_abi_version(self: *const Language) u32;

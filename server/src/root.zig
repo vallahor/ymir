@@ -21,6 +21,8 @@ pub const search = struct {
     pub const ignore = @import("search/ignore.zig");
     /// The file finder's ranking when fff does not rank.
     pub const rank = @import("search/rank.zig");
+    /// A client's path held inside the project folder: no link followed.
+    pub const confine = @import("search/confine.zig");
 };
 /// The lesson store behind lessons{} and lesson{}.
 pub const lessons = struct {

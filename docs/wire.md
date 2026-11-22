@@ -243,19 +243,23 @@ Notes on the served methods:
   `server/src/runner/runner_test.zig` "runner: the backlog methods add, answer, set, list and clear; each change sends backlog.changed".
 - `x-ymir/files/find` gives a client's file finder the files of the session's project root, best first for `query`
   (at most 256 bytes; empty: the files nearest the root first). `limit` is 50 by default, at most 500. `paths` are
-  relative to the root, with `/` separators. `backend` says who found them: `fff`, `rg` or `builtin` (the server's
+  relative to the root, with `/` separators; a path with a symbolic link at any part is left out, so `paths` can be
+  fewer than `limit`. `backend` says who found them: `fff`, `rg` or `builtin` (the server's
   own walk), in the order of the `search` setting. fff ranks its paths; the server ranks the others. A search that
   does not end in 2 s (the first fff scan of a large project) gets `overloaded` with `retry_after_ms` 500; the scan
   goes on. A bad `query` or `limit` gets `invalid_params` with `path`. Test:
   `server/src/runner/runner_test.zig` "runner: x-ymir/files/find ranks the project's files for a query and checks its params".
 - `x-ymir/symbols/find` gives a client's `@path:symbol` mention the definitions it can name, best first: an exact
-  name, then the better match of `query` (at most 256 bytes). `path` is relative to the project root, without `..`
-  (else `invalid_params` with `path`): a file, whose tree-sitter outline is read; a folder, whose files that hold the
+  name, then the better match of `query` (at most 256 bytes). `path` is relative to the project root, without `..`,
+  a leading separator or (on Windows) a `:` (else `invalid_params` with `path`). Each file opens part by part from the
+  root with no symbolic link followed, at the last part or at a folder on the way: a path through a link is not read
+  and makes the answer `partial`. `path` is: a file, whose tree-sitter outline is read; a folder, whose files that hold the
   query (all its files for an empty query) are read, and `bind_path` is true; empty, the project's files that hold
   the query's last dotted part. Each of the at most 8 `symbols` has `path`, `name` (dotted with its enclosing
   definitions, `Parser.next`), `kind`, `signature` (the first line, at most 160 bytes) and `line` (from 1). Only an
   installed or built-in grammar is used: nothing downloads. The search reads at most 48 candidate files of at most
-  256 KiB, 4 MiB in all, finds the candidates in 100 ms and ends in 300 ms. `state` is `ready` when every candidate
+  256 KiB, 4 MiB in all (the bytes read count, not a size from an earlier stat), finds the candidates in 100 ms and
+  ends in 300 ms: the deadline and a cancel are checked inside each parse, outline query and ranking too. `state` is `ready` when every candidate
   was read, `partial` when a limit cut it, `unavailable` when no grammar reads the file, `hint` with no path and no
   query. It shares the find threads of `x-ymir/files/find`, so a busy server gets the same `overloaded`. Test:
   `server/src/runner/runner_test.zig` "runner: x-ymir/symbols/find gives the definitions of a mention's file and checks its params".

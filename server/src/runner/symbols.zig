@@ -11,6 +11,7 @@ const Io = std.Io;
 const backends = @import("../search/backends.zig");
 const search_rank = @import("../search/rank.zig");
 const Stop = @import("../search/stop.zig").Stop;
+const confine = @import("../search/confine.zig");
 const grammars = @import("../syntax/grammars.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig").TreeFinder;
 const finder_module = @import("../scout/finder.zig");
@@ -32,7 +33,8 @@ pub const DISCOVERY_MS_MAX: u64 = 100;
 pub const SEARCH_MS_MAX: u64 = 300;
 /// The longest query and the longest path.
 pub const QUERY_BYTES_MAX = search_rank.QUERY_BYTES_MAX;
-pub const PATH_BYTES_MAX = 1024;
+/// The definitions ranked between two stop checks.
+const RANK_CHECK_DEFS = 64;
 /// The bytes of a definition's first line that the answer shows.
 pub const SIGNATURE_BYTES_MAX = 160;
 /// The enclosing definitions that a qualified name holds at most.
@@ -72,7 +74,8 @@ pub const Request = struct {
 pub const Error = error{ OutOfMemory, Canceled };
 
 /// The definitions for `request`, best first. `cancel` ends the search with error.Canceled; a
-/// deadline makes the answer partial.
+/// deadline makes the answer partial. Every file opens from the root's handle with no link
+/// followed (search/confine.zig): a link never takes a read out of the project.
 pub fn search(
     arena: Allocator,
     io: Io,
@@ -90,21 +93,32 @@ pub fn search(
     }
     const stop: Stop = .after_ms(io, cancel, SEARCH_MS_MAX);
     // A path outside the root is never read.
-    if (!path_inside(request.path)) {
+    confine.check_text(request.path) catch {
         found.state = .partial;
         return found;
-    }
+    };
+    var root = Io.Dir.cwd().openDir(io, request.root, .{}) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => {
+            found.state = .partial;
+            return found;
+        },
+    };
+    defer root.close(io);
     var candidates: []const []const u8 = &.{};
     var complete = true;
     if (request.path.len > 0) {
-        const scope = try std.fs.path.join(arena, &.{ request.root, request.path });
-        const stat = Io.Dir.cwd().statFile(io, scope, .{}) catch {
-            found.state = .partial;
-            return found;
+        const kind = confine.kind_of(io, root, request.path) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => {
+                found.state = .partial;
+                return found;
+            },
         };
-        if (stat.kind == .directory) {
+        if (kind == .directory) {
             found.bind_path = true;
             complete = false;
+            const scope = try std.fs.path.join(arena, &.{ request.root, request.path });
             candidates = try discover(arena, io, searcher, scope, request.path, request.query, cancel);
         } else {
             candidates = try arena.dupe([]const u8, &.{request.path});
@@ -116,7 +130,8 @@ pub fn search(
     if (!complete) found.state = .partial;
 
     var rows: Rows = .{};
-    var bytes: u64 = 0;
+    var budget: Budget = .{};
+    const buffer = try arena.alloc(u8, FILE_BYTES_MAX + 1);
     for (candidates) |path| {
         stop.check() catch |err| switch (err) {
             error.Canceled => return error.Canceled,
@@ -126,36 +141,68 @@ pub fn search(
             },
         };
         const no_grammar: State = if (request.path.len > 0 and !found.bind_path) .unavailable else .partial;
-        const full = try std.fs.path.join(arena, &.{ request.root, path });
-        const stat = Io.Dir.cwd().statFile(io, full, .{}) catch {
-            found.state = .partial;
-            continue;
-        };
-        if (stat.kind != .file or stat.size > FILE_BYTES_MAX or bytes + stat.size > TOTAL_BYTES_MAX) {
-            found.state = .partial;
-            continue;
-        }
         const grammar = present_grammar(trees, path) orelse {
             found.state = no_grammar;
             continue;
         };
-        bytes += stat.size;
-        const data = Io.Dir.cwd().readFileAlloc(io, full, arena, .limited(FILE_BYTES_MAX + 1)) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
+        const file = confine.open_file(io, root, path) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
             else => {
                 found.state = .partial;
                 continue;
             },
         };
-        const defs = try trees.grammar_defs(arena, grammar, data) orelse {
+        defer file.close(io);
+        const data = try budget.read(arena, io, file, buffer) orelse {
+            found.state = .partial;
+            continue;
+        };
+        const defs = trees.grammar_defs_until(arena, grammar, data, stop) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
+            error.Timeout => {
+                found.state = .partial;
+                break;
+            },
+        } orelse {
             found.state = no_grammar;
             continue;
         };
-        if (!try rows.add_file(arena, path, data, defs, request.query)) found.state = .partial;
+        const whole = rows.add_file(arena, path, data, defs, request.query, stop) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
+            error.Timeout => {
+                found.state = .partial;
+                break;
+            },
+        };
+        if (!whole) found.state = .partial;
     }
     found.entries = try arena.dupe(Entry, rows.entries[0..rows.count]);
     return found;
 }
+
+/// The bytes that one search read, against TOTAL_BYTES_MAX: the bytes read, not a size from an
+/// earlier stat, so a file that grows counts what came.
+const Budget = struct {
+    used: u64 = 0,
+
+    /// The bytes of `file`, kept in `arena`; null when it is over FILE_BYTES_MAX, over what is
+    /// left of the budget, or does not read. `buffer` holds FILE_BYTES_MAX + 1 bytes.
+    fn read(budget: *Budget, arena: Allocator, io: Io, file: Io.File, buffer: []u8) Error!?[]const u8 {
+        assert(buffer.len == FILE_BYTES_MAX + 1);
+        assert(budget.used <= TOTAL_BYTES_MAX);
+        const cap: usize = @intCast(@min(FILE_BYTES_MAX, TOTAL_BYTES_MAX - budget.used));
+        // One byte past the cap tells a file that is over it.
+        const length = file.readPositionalAll(io, buffer[0 .. cap + 1], 0) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return null,
+        };
+        budget.used = @min(TOTAL_BYTES_MAX, budget.used + length);
+        if (length > cap) return null;
+        return try arena.dupe(u8, buffer[0..length]);
+    }
+};
 
 /// The best rows so far: an exact name first, then the higher score, then the earlier one.
 const Rows = struct {
@@ -164,13 +211,14 @@ const Rows = struct {
     exacts: [ROWS_MAX]bool = undefined,
     count: u32 = 0,
 
-    /// Ranks the definitions of one file; false: a row was dropped or a name cannot be a
-    /// selector.
-    fn add_file(rows: *Rows, arena: Allocator, path: []const u8, data: []const u8, defs: []const Def, query: []const u8) Allocator.Error!bool {
+    /// Ranks the definitions of one file, with a stop check every RANK_CHECK_DEFS of them;
+    /// false: a row was dropped or a name cannot be a selector.
+    fn add_file(rows: *Rows, arena: Allocator, path: []const u8, data: []const u8, defs: []const Def, query: []const u8, stop: Stop) (Allocator.Error || Stop.Error)!bool {
         var complete = true;
         var stack_buffer: [DEPTH_MAX]Open = undefined;
         var stack: std.ArrayList(Open) = .initBuffer(&stack_buffer);
-        for (defs) |def| {
+        for (defs, 0..) |def, index_def| {
+            if (index_def % RANK_CHECK_DEFS == 0) try stop.check();
             while (stack.items.len > 0 and stack.items[stack.items.len - 1].last < def.first) _ = stack.pop();
             const parent: []const u8 = if (stack.items.len > 0) stack.items[stack.items.len - 1].name else "";
             const name = if (parent.len > 0) try std.mem.concat(arena, u8, &.{ parent, ".", def.name }) else def.name;
@@ -249,18 +297,6 @@ fn present_grammar(trees: *TreeFinder, path: []const u8) ?grammars.Grammar {
     };
 }
 
-/// A relative path with no `..` part, at most PATH_BYTES_MAX bytes; empty is the root.
-pub fn path_inside(path: []const u8) bool {
-    if (path.len > PATH_BYTES_MAX) return false;
-    if (path.len > 0 and (path[0] == '/' or path[0] == '\\' or path[0] == '~')) return false;
-    if (std.mem.findScalar(u8, path, ':') != null and std.mem.findScalar(u8, path, '\\') != null) return false;
-    var parts = std.mem.splitAny(u8, path, "/\\");
-    while (parts.next()) |part| {
-        if (std.mem.eql(u8, part, "..")) return false;
-    }
-    return true;
-}
-
 /// A name that a mention selector can hold: dotted parts of letters, `_` and `$`, with digits
 /// after the first byte, not `$` first (that is a kind). A byte past ASCII counts as a letter; the
 /// client checks the code points again.
@@ -298,18 +334,13 @@ fn signature_of(data: []const u8, line: u32) []const u8 {
 
 const testing = std.testing;
 
-test "symbols: a selector name, a path inside the root, a signature line" {
+test "symbols: a selector name and a signature line" {
     try testing.expect(selector_representable("Parser.next"));
     try testing.expect(selector_representable("_a1.$b"));
     try testing.expect(!selector_representable("$functions"));
     try testing.expect(!selector_representable("impl A for B"));
     try testing.expect(!selector_representable("a..b"));
     try testing.expect(!selector_representable("1a"));
-    try testing.expect(path_inside("src/a.zig"));
-    try testing.expect(path_inside(""));
-    try testing.expect(!path_inside("/etc/passwd"));
-    try testing.expect(!path_inside("~/x"));
-    try testing.expect(!path_inside("src/../../x"));
     try testing.expectEqualStrings("fn b() void {", signature_of("a\n  fn b() void {  \nc", 2));
     try testing.expectEqualStrings("", signature_of("a", 3));
 }
@@ -355,6 +386,86 @@ test "symbols: the outline of one file, best first; a dotted name; hint and unav
     // No search backend: the project-wide search finds no candidate and says partial.
     const project = try search(arena, testing.io, &trees, null, .{ .root = root, .path = "", .query = "next" }, null);
     try testing.expectEqual(State.partial, project.state);
+}
+
+test "symbols: a link to a file outside the project is never read" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "project");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "secret.zig", .data = "fn secret() void {}\n" });
+    try tmp.dir.symLink(testing.io, "../secret.zig", "project/link.zig", .{});
+    const root = try tmp.dir.realPathFileAlloc(testing.io, "project", gpa);
+    defer gpa.free(root);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var trees: TreeFinder = .{ .io = testing.io };
+    defer trees.deinit();
+    const found = try search(arena_state.allocator(), testing.io, &trees, null, .{ .root = root, .path = "link.zig", .query = "secret" }, null);
+    try testing.expectEqual(State.partial, found.state);
+    try testing.expectEqual(0, found.entries.len);
+}
+
+test "symbols: a file under a linked folder is never read, nor the folder searched" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "project");
+    try tmp.dir.createDirPath(testing.io, "outside/deep");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "outside/deep/secret.zig", .data = "fn secret() void {}\n" });
+    try tmp.dir.symLink(testing.io, "../outside", "project/linked", .{ .is_directory = true });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, "project", gpa);
+    defer gpa.free(root);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var trees: TreeFinder = .{ .io = testing.io };
+    defer trees.deinit();
+    // The link is an intermediate folder: the last part is a plain file behind it.
+    const file = try search(arena, testing.io, &trees, null, .{ .root = root, .path = "linked/deep/secret.zig", .query = "secret" }, null);
+    try testing.expectEqual(State.partial, file.state);
+    try testing.expectEqual(0, file.entries.len);
+    const folder = try search(arena, testing.io, &trees, null, .{ .root = root, .path = "linked/deep", .query = "" }, null);
+    try testing.expectEqual(State.partial, folder.state);
+    try testing.expect(!folder.bind_path);
+    try testing.expectEqual(0, folder.entries.len);
+}
+
+test "symbols: the budget counts the bytes read, not the size of an earlier stat" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "fn a() void {}\n" });
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const buffer = try arena.alloc(u8, FILE_BYTES_MAX + 1);
+    const file = try confine.open_file(io, tmp.dir, "a.zig");
+    defer file.close(io);
+    const stat = try file.stat(io);
+    // The file grows after the stat, on the open handle's file.
+    const grown = try arena.alloc(u8, 1000);
+    @memset(grown, '\n');
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = grown });
+    var budget: Budget = .{};
+    const data = (try budget.read(arena, io, file, buffer)) orelse return error.TestUnexpectedResult;
+    try testing.expect(stat.size < 1000);
+    try testing.expectEqual(1000, data.len);
+    try testing.expectEqual(1000, budget.used);
+    // Grown past the file limit: the read stops one byte past it, and that byte counts too.
+    const huge = try arena.alloc(u8, FILE_BYTES_MAX + 100);
+    @memset(huge, '\n');
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = huge });
+    try testing.expectEqual(null, try budget.read(arena, io, file, buffer));
+    try testing.expectEqual(1000 + FILE_BYTES_MAX + 1, budget.used);
+    // Near the shared limit: what is left caps the read, and the total never passes it.
+    budget.used = TOTAL_BYTES_MAX - 10;
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = grown });
+    try testing.expectEqual(null, try budget.read(arena, io, file, buffer));
+    try testing.expectEqual(TOTAL_BYTES_MAX, budget.used);
 }
 
 test "symbols: more definitions than the rows keep make the answer partial" {
