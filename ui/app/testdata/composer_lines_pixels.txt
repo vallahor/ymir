@@ -10,16 +10,24 @@ text 857,9 8x16 role=ui color=strong "◧" icon=panel_left
 text 879,9 8x16 role=ui color=muted "◨" icon=panel_right
 scissor_start 2,32 256x266
 rectangle 2,32 256x266 color=surface radius=round tag=sidebar_card
-text 14,34 64x16 role=bold color=text "Sessions"
-text 218,34 40x16 role=ui color=muted "n new"
-scissor_start 2,52 256x240
-rectangle 2,52 256x20 color=raised radius=none tag=session_0
-text 2,54 8x16 role=ui color=accent "●"
-scissor_start 14,54 208x16
-text 14,54 112x16 role=ui color=strong "Fix the parser"
+text 28,48 8x16 role=ui color=muted "⌕" icon=search
+text 44,48 48x16 role=ui color=muted "Search"
+text 162,48 8x16 role=ui color=muted "◉"
+text 196,48 8x16 role=ui color=muted "⊞"
+text 230,48 8x16 role=ui color=muted "✎"
+scissor_start 10,72 240x174
+rectangle 10,72 240x66 color=hover radius=round
+text 28,80 8x16 role=ui color=muted "▱"
+scissor_start 44,88 174x0
 scissor_end 0,0 0x0
-text 226,54 32x16 role=ui color=muted "idle"
+text 226,80 8x16 role=ui color=faint "▾" icon=chevron_down
+rectangle 10,104 240x30 color=selection radius=round tag=session_0
+text 36,111 8x16 role=ui color=focus "△"
+scissor_start 52,111 150x16
+text 52,111 112x16 role=ui color=strong "Fix the parser"
 scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+text 22,260 8x16 role=ui color=muted "⚙"
 scissor_end 0,0 0x0
 scissor_start 260,32 638x266
 rectangle 260,32 638x266 color=surface radius=round tag=center_card
