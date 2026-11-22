@@ -542,6 +542,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     checks_with_parsers.io = io;
     checks_with_parsers.files = loads.checks_files;
     session_tools.harness.checks = checks_with_parsers;
+    session_tools.harness.context.grep_column = std.meta.stringToEnum(EnvSwitch, init.environ_map.get("YMIR_GREP_COL") orelse "") == .@"1";
     // The backends of grep and find: fff from YMIR_FFF_LIB, the installed version or the one
     // beside the binary, then rg from PATH.
     var program_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;

@@ -98,15 +98,20 @@ pub const Hit = struct {
     role: ?Role = null,
     /// The name of the innermost definition that holds the line; "": none or unknown.
     enclosing: []const u8 = "",
+    /// The match's column (1-based); null: not shown. Only the bench's control arm sets it
+    /// (`YMIR_GREP_COL=1`).
+    col: ?u32 = null,
 };
 
 /// grep: summary, shown, then the hits grouped per file with `{line,role,enclosing,text:raw}`;
-/// a column unknown in every row is left out. The rows carry no byte column: the structured
-/// items keep it. `shown`: the matches within the limit.
+/// a column unknown in every row is left out. The rows carry no byte column by default: the
+/// structured items keep it. `shown`: the matches within the limit.
 pub fn grep(w: *Writer, pattern: []const u8, total: u64, files: u64, hits: []const Hit, shown: usize) Writer.Error!void {
+    var has_col = false;
     var has_role = false;
     var has_enclosing = false;
     for (hits) |hit| {
+        has_col = has_col or hit.col != null;
         has_role = has_role or hit.role != null;
         has_enclosing = has_enclosing or hit.enclosing.len > 0;
     }
@@ -124,6 +129,7 @@ pub fn grep(w: *Writer, pattern: []const u8, total: u64, files: u64, hits: []con
             try w.print("[{d}]", .{count});
             if (index == 0) {
                 try w.writeAll("{line");
+                if (has_col) try w.writeAll(",col");
                 if (has_role) try w.writeAll(",role");
                 if (has_enclosing) try w.writeAll(",enclosing");
                 try w.writeAll(",text:raw}");
@@ -131,6 +137,10 @@ pub fn grep(w: *Writer, pattern: []const u8, total: u64, files: u64, hits: []con
             try w.writeAll(":\n");
         }
         try w.print("  {d},", .{hit.line});
+        if (has_col) {
+            if (hit.col) |col| try w.print("{d}", .{col});
+            try w.writeByte(',');
+        }
         if (has_role) {
             if (hit.role) |role| try w.writeAll(@tagName(role));
             try w.writeByte(',');
@@ -341,6 +351,21 @@ test "harness model text: grep rows have no column" {
         \\  9,comment,"",// main
         \\
     , both);
+    // The bench's control arm: the column comes back after the line.
+    const columns = [_]Hit{
+        .{ .path = "a.zig", .line = 3, .text = "fn main() void {", .role = .def, .enclosing = "main", .col = 4 },
+        .{ .path = "a.zig", .line = 9, .text = "// main", .role = .comment, .col = 4 },
+    };
+    const with_col = try render(grep, .{ "main", @as(u64, 2), @as(u64, 1), &columns, columns.len });
+    defer testing.allocator.free(with_col);
+    try testing.expectEqualStrings(
+        \\summary: 2 occurrences of main in 1 file
+        \\shown: all
+        \\"a.zig"[2]{line,col,role,enclosing,text:raw}:
+        \\  3,4,def,main,fn main() void {
+        \\  9,4,comment,"",// main
+        \\
+    , with_col);
     const text = try render(grep, .{ "main", @as(u64, 4), @as(u64, 2), &hits, hits.len });
     defer testing.allocator.free(text);
     try testing.expectEqualStrings(
