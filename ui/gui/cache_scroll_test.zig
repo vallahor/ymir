@@ -11,7 +11,9 @@ const Command = ymui.command.Command;
 const Rect = ymui.metrics.Rect;
 const Mode = @FieldType(gui.window.Options, "paint_mode");
 const Case = enum { upward, downward, changed_row, popup, jump, wrong_hint };
-const VIEW: Rect = .{ .x = 32, .y = 32, .width = 448, .height = 320 };
+// The old viewport contains only four pixels of each end row. On a 13-pixel
+// scroll the entering row cannot be reused, but the other clipped row can.
+const VIEW: Rect = .{ .x = 31, .y = 60, .width = 445, .height = 264 };
 const ROWS = 28;
 
 fn draw(renderer: *Renderer, case: Case, moved: bool) !void {
@@ -20,8 +22,11 @@ fn draw(renderer: *Renderer, case: Case, moved: bool) !void {
         .jump => -VIEW.height,
         else => -13,
     };
-    var storage: [ROWS + 3]Command = undefined;
+    var storage: [ROWS + 4]Command = undefined;
     var scene: std.ArrayList(Command) = .initBuffer(&storage);
+    scene.appendAssumeCapacity(.{ .box = VIEW, .kind = .{ .rectangle = .{
+        .color = .{ .r = 62, .a = 255 },
+    } } });
     scene.appendAssumeCapacity(.{ .box = VIEW, .kind = .{ .scissor_start = .{
         .horizontal = true,
         .vertical = true,
@@ -92,6 +97,10 @@ fn pass(case: Case, mode: Mode, reference: *[2]?Image) !void {
             try testing.expect(work.repaint_pixels > 0);
             try testing.expectEqual(1, work.composites);
             switch (case) {
+                // Only four previously visible rows belong to a cell that now needs
+                // new content. Every other overlap pixel, even in the right column,
+                // must be copied. Full-frame byte equality above also checks both edges.
+                .upward, .downward => try testing.expectEqual(445 * (264 - 13 - 4), work.scroll_pixels),
                 .wrong_hint, .jump => try testing.expectEqual(0, work.scroll_pixels),
                 else => {
                     try testing.expect(work.scroll_pixels > 0);

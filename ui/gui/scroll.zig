@@ -1,4 +1,4 @@
-//! Compare resolved paint in complete cells. Submit every layer in paint order; invalidate
+//! Compare resolved paint within visible cells. Submit every layer in paint order; invalidate
 //! when the source frame is unavailable, a frame is skipped, or atlas pixels change in place.
 const std = @import("std");
 const Rect = @import("paint.zig").PixelRect;
@@ -7,10 +7,10 @@ const Rgba = @import("ymui").command.Rgba;
 
 pub const CELL = 64;
 const SIDE_MAX = 8192;
-const CELLS_MAX = (SIDE_MAX / CELL) * (SIDE_MAX / CELL);
+const CELLS_MAX = (SIDE_MAX / CELL) * (SIDE_MAX / CELL + 1);
 const COORDINATE_MAX = 1 << 24;
 
-// Half-open bounds in cell indices: x in screen space, y in content space.
+// Half-open bounds in cell indices: x relative to the viewport, y in content space.
 const Grid = struct {
     left: i32 = 0,
     top: i32 = 0,
@@ -42,21 +42,46 @@ const Crop = packed struct(u64) {
 };
 
 const Bank = struct {
+    blocked: [CELLS_MAX]bool,
+    underlay: [CELLS_MAX]u32,
     heads: [CELLS_MAX]u16,
     links: [RECORDS_MAX]u16,
     crops: [RECORDS_MAX]u64,
     colors: [RECORDS_MAX]u32,
     count: u16,
 
-    fn equal(a: *const Bank, dst: usize, b: *const Bank, src: usize) bool {
+    // Consume the next operation that paints [lo, hi) within this column. A prior
+    // operation entirely outside the retained rows has no effect there. OVERFLOW is
+    // never an empty stream, even when every available record projects to nothing.
+    fn next(b: *const Bank, cursor: *u16, lo: i32, hi: i32) ?Crop {
+        while (cursor.* < END) {
+            const i = cursor.*;
+            var crop: Crop = @bitCast(b.crops[i]);
+            const top = @max(lo, crop.y);
+            const bottom = @min(hi, @as(i32, crop.y) + crop.height_minus_one + 1);
+            if (top < bottom) {
+                if (crop.image) crop.source_y += @intCast(top - crop.y);
+                crop.y = @intCast(top);
+                crop.height_minus_one = @intCast(bottom - top - 1);
+                return crop;
+            }
+            cursor.* = b.links[i];
+        }
+        return null;
+    }
+
+    fn equal(a: *const Bank, dst: usize, b: *const Bank, src: usize, lo: i32, hi: i32) bool {
+        if (a.blocked[dst] or b.blocked[src] or a.underlay[dst] != b.underlay[src]) return false;
         var i = a.heads[dst];
         var j = b.heads[src];
-        while (i < END and j < END) {
-            if (a.crops[i] != b.crops[j] or a.colors[i] != b.colors[j]) return false;
+        while (true) {
+            const x = a.next(&i, lo, hi);
+            const y = b.next(&j, lo, hi);
+            if (x == null or y == null) return i == END and j == END;
+            if (@as(u64, @bitCast(x.?)) != @as(u64, @bitCast(y.?)) or a.colors[i] != b.colors[j]) return false;
             i = a.links[i];
             j = b.links[j];
         }
-        return i == END and j == END;
     }
 };
 
@@ -66,6 +91,7 @@ pub const Cache = struct {
     storage: *Storage,
     viewport: Rect = undefined,
     background: Rgba = undefined,
+    visits: usize = 0,
     slot: u1 = 0,
     current: Grid = .{},
     previous: Grid = .{},
@@ -101,10 +127,10 @@ pub const Cache = struct {
         }
         const top = viewport.y + offset_y;
         const g: Grid = .{
-            .left = @divCeil(viewport.x, CELL),
-            .right = @divFloor(viewport.x + viewport.width, CELL),
-            .top = @divCeil(top, CELL),
-            .bottom = @divFloor(top + viewport.height, CELL),
+            .left = 0,
+            .right = @divCeil(viewport.width, CELL),
+            .top = @divFloor(top, CELL),
+            .bottom = @divCeil(top + viewport.height, CELL),
             .offset = offset_y,
         };
         if (g.right <= g.left or g.bottom <= g.top) {
@@ -122,14 +148,17 @@ pub const Cache = struct {
         c.phase = .recording;
         const count: usize = @intCast((g.right - g.left) * (g.bottom - g.top));
         const bank = &c.storage.banks[c.slot];
+        c.visits = 0;
         bank.count = 0;
+        @memset(bank.blocked[0..count], false);
+        @memset(bank.underlay[0..count], @bitCast([4]u8{ background.r, background.g, background.b, background.a }));
         @memset(bank.heads[0..count], END);
         @memset(c.storage.reusable[0..count], false);
         return true;
     }
 
     pub fn add_fill(c: *Cache, ink: Rect, rgba: Rgba) void {
-        c.add(ink, null, rgba);
+        c.add(ink, null, rgba, .content);
     }
 
     /// Source starts at the atlas pixel for the top-left pixel of the already clipped ink.
@@ -138,16 +167,20 @@ pub const Cache = struct {
             c.invalidate();
             return;
         }
-        c.add(ink, source, rgba);
+        c.add(ink, source, rgba, .content);
     }
 
-    fn add(c: *Cache, ink: Rect, source: ?Area, rgba: Rgba) void {
+    pub fn add_static(c: *Cache, ink: Rect, rgba: Rgba, opaque_underlay: bool) void {
+        c.add(ink, null, rgba, if (opaque_underlay) .underlay else .mask);
+    }
+
+    fn add(c: *Cache, ink: Rect, source: ?Area, rgba: Rgba, layer: enum { content, underlay, mask }) void {
         if (c.phase != .recording or ink.is_empty()) return;
         const g = c.current;
-        const left = @max(ink.x, g.left * CELL);
-        const right = @min(ink.x +| ink.width, g.right * CELL);
-        const top = @max(ink.y, g.top * CELL - g.offset);
-        const bottom = @min(ink.y +| ink.height, g.bottom * CELL - g.offset);
+        const left = @max(ink.x, c.viewport.x);
+        const right = @min(ink.x +| ink.width, c.viewport.x + c.viewport.width);
+        const top = @max(ink.y, c.viewport.y);
+        const bottom = @min(ink.y +| ink.height, c.viewport.y + c.viewport.height);
         if (left >= right or top >= bottom) return;
 
         const bank = &c.storage.banks[c.slot];
@@ -156,11 +189,25 @@ pub const Cache = struct {
         while (row * CELL - g.offset < bottom) : (row += 1) {
             const y = row * CELL - g.offset;
             const y0 = @max(y, top);
-            var col = @divFloor(left, CELL);
-            while (col * CELL < right) : (col += 1) {
-                const x = col * CELL;
+            var col = @divFloor(left - c.viewport.x, CELL);
+            while (c.viewport.x + col * CELL < right) : (col += 1) {
+                const x = c.viewport.x + col * CELL;
                 const x0 = @max(x, left);
-                const head = &bank.heads[g.index(col, row).?];
+                // Bound repeated full-viewport ink even after the record pool fills.
+                if (c.visits == 4 * RECORDS_MAX) return c.invalidate();
+                c.visits += 1;
+                const cell = g.index(col, row).?;
+                if (layer != .content) {
+                    const visible = c.visible_cell(col, row);
+                    if (layer == .underlay and rgba.a == 255 and
+                        std.meta.eql(visible, visible.intersect(ink)))
+                    {
+                        bank.underlay[cell] = color;
+                        bank.blocked[cell] = false;
+                    } else bank.blocked[cell] = true;
+                    continue;
+                }
+                const head = &bank.heads[cell];
                 if (bank.count == RECORDS_MAX) {
                     head.* = OVERFLOW;
                     continue;
@@ -192,11 +239,17 @@ pub const Cache = struct {
         const right = @min(c.current.right, c.previous.right);
         var row = @max(c.current.top, c.previous.top);
         while (row < @min(c.current.bottom, c.previous.bottom)) : (row += 1) {
+            const base = row * CELL;
+            const top = c.viewport.y + c.current.offset;
+            const lo = @max(0, top - base);
+            const hi = @min(CELL, top + c.viewport.height - base);
+            const prior_top = c.viewport.y + c.previous.offset;
+            if (base + lo < prior_top or base + hi > prior_top + c.viewport.height) continue;
             var col = left;
             while (col < right) : (col += 1) {
                 const dst = c.current.index(col, row).?;
                 const src = c.previous.index(col, row).?;
-                if (c.storage.banks[c.slot].equal(dst, &c.storage.banks[c.slot ^ 1], src)) {
+                if (c.storage.banks[c.slot].equal(dst, &c.storage.banks[c.slot ^ 1], src, lo, hi)) {
                     c.storage.reusable[dst] = true;
                     any = true;
                 }
@@ -205,26 +258,45 @@ pub const Cache = struct {
         return any and c.dy != 0;
     }
 
+    fn visible_cell(c: *const Cache, col: i32, row: i32) Rect {
+        const full: Rect = .{ .x = c.viewport.x + col * CELL, .y = row * CELL - c.current.offset, .width = CELL, .height = CELL };
+        return full.intersect(c.viewport);
+    }
+
+    // End the span at a viewport edge or the next cell boundary, never past limit.
+    pub fn row_end(c: *const Cache, y: i32, limit: i32) i32 {
+        const v = c.viewport;
+        if (y < v.y) return @min(limit, v.y);
+        if (y >= v.y + v.height) return limit;
+        return @min(limit, v.y + v.height, y + CELL - @mod(y + c.current.offset, CELL));
+    }
+
+    pub fn column_end(c: *const Cache, x: i32, limit: i32) i32 {
+        const v = c.viewport;
+        if (x < v.x) return @min(limit, v.x);
+        if (x >= v.x + v.width) return limit;
+        return @min(limit, v.x + v.width, x + CELL - @mod(x - v.x, CELL));
+    }
+
     /// A hit covers the entire returned cell. Its destination origin is (source.x, source.y - dy).
     pub fn source_at(c: *const Cache, x: i32, y: i32) ?Rect {
         if (c.phase != .ready) return null;
-        const col = @divFloor(x, CELL);
+        const v = c.viewport;
+        if (x < v.x or x >= v.x + v.width or y < v.y or y >= v.y + v.height) return null;
+        const col = @divFloor(x - v.x, CELL);
         const row = @divFloor(y +| c.current.offset, CELL);
         const dst = c.current.index(col, row) orelse return null;
         if (!c.storage.reusable[dst]) return null;
-        return .{
-            .x = col * CELL,
-            .y = row * CELL - c.previous.offset,
-            .width = CELL,
-            .height = CELL,
-        };
+        var source = c.visible_cell(col, row);
+        source.y += c.dy;
+        return source;
     }
 };
 
 const VIEW: Rect = .{ .x = 1, .y = 0, .width = 191, .height = 256 };
 const WHITE: Rgba = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
 
-test "scroll maps interior pixels both ways and excludes partial or nonoverlapping cells" {
+test "scroll maps interior pixels both ways and excludes changed or unavailable cells" {
     var c = try Cache.init(std.testing.allocator);
     defer c.deinit(std.testing.allocator);
     for ([_]i32{ -9, 17, -9, 512, -512 }, 0..) |offset, frame| {
@@ -241,7 +313,7 @@ test "scroll maps interior pixels both ways and excludes partial or nonoverlappi
                 const src_y: i32 = if (frame == 1) 73 else 47;
                 try std.testing.expectEqual(
                     Rect{
-                        .x = 64,
+                        .x = 65,
                         .y = src_y,
                         .width = CELL,
                         .height = CELL,
@@ -249,7 +321,7 @@ test "scroll maps interior pixels both ways and excludes partial or nonoverlappi
                     hit.?,
                 );
                 try std.testing.expectEqual(src_y - (64 - offset), c.dy);
-                try std.testing.expect(c.source_at(63, 127 - offset) == null);
+                try std.testing.expectEqual(frame == 2, c.source_at(63, 127 - offset) != null);
                 try std.testing.expect(c.source_at(192, 127 - offset) == null);
                 try std.testing.expect(c.source_at(127, 255 - offset) == null);
             },
@@ -280,6 +352,40 @@ test "scroll compares stationary overlays, atlas pixels, underlay and paint orde
     try std.testing.expect(c.source_at(66, 115) == null);
     try std.testing.expect(c.source_at(130, 115) == null);
     try std.testing.expect(c.source_at(66, 180) != null);
+}
+
+test "retained interval projects atlas crops and rejects missing ink on either side" {
+    var c = try Cache.init(std.testing.allocator);
+    defer c.deinit(std.testing.allocator);
+    for ([_]i32{ 0, 12 }) |off| {
+        try std.testing.expect(c.begin(VIEW, off, .{}));
+        const image: Rect = .{ .x = VIEW.x, .y = 0, .width = VIEW.width, .height = 64 - off };
+        c.add_image(image, .{ .y = @intCast(20 + off), .width = 191, .height = @intCast(image.height) }, WHITE);
+        // Above the new visible interval, the old frame had one more operation.
+        if (off == 0) c.add_fill(.{ .x = 1, .y = 2, .width = 191, .height = 1 }, WHITE);
+        // Inside the retained interval, a missing operation is not a match.
+        c.add_fill(.{ .x = if (off == 0) 65 else 129, .y = 20 - off, .width = 1, .height = 1 }, WHITE);
+        try std.testing.expectEqual(off != 0, c.finish());
+    }
+    try std.testing.expectEqual(Rect{ .x = 1, .y = 12, .width = 64, .height = 52 }, c.source_at(1, 0).?);
+    try std.testing.expect(c.source_at(65, 0) == null);
+    try std.testing.expect(c.source_at(129, 0) == null);
+}
+
+test "static ink blocks either endpoint and uniform underlays must match" {
+    var c = try Cache.init(std.testing.allocator);
+    defer c.deinit(std.testing.allocator);
+    for ([_]i32{ 0, 12 }) |off| {
+        try std.testing.expect(c.begin(VIEW, off, .{}));
+        c.add_static(VIEW, WHITE, true);
+        c.add_static(.{ .x = if (off == 0) 1 else 65, .y = 80, .width = 1, .height = 1 }, WHITE, false);
+        c.add_static(.{ .x = 129, .y = 64 - off, .width = 63, .height = 64 }, .{ .r = @intCast(off), .a = 255 }, true);
+        try std.testing.expectEqual(off != 0, c.finish());
+    }
+    try std.testing.expect(c.source_at(1, 80) == null);
+    try std.testing.expect(c.source_at(65, 80) == null);
+    try std.testing.expect(c.source_at(129, 80) == null);
+    try std.testing.expect(c.source_at(129, 130) != null);
 }
 
 test "changed viewport rejects translation even with the same complete columns" {
