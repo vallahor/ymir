@@ -32,18 +32,36 @@ border 0,1 28x19 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar_ca
 scissor_end 0,0 0x0
 scissor_start 28,1 72x19
 text 30,1 22x1 role=ui color=muted "Send a prompt to start"
-scissor_start 28,15 72x1
-text 28,15 42x1 role=ui color=danger "!! shell line: no policy check, no sandbox" tag=shell_tag
+scissor_start 29,14 70x1
+text 29,14 42x1 role=ui color=danger "!! shell line: no policy check, no sandbox" tag=shell_tag
 scissor_end 0,0 0x0
-scissor_start 28,16 72x3
-rectangle 28,16 72x3 color=surface radius=none tag=prompt
-text 29,17 8x1 role=ui color=text "!!ls -la"
-border 28,16 72x3 color=focus kind=focus radius=none width=1,1,1,1 tag=prompt
+scissor_start 29,15 70x4
+rectangle 29,15 70x4 color=background radius=pill tag=prompt_card
+scissor_start 30,16 68x1
+text 30,16 8x1 role=ui color=text "!!ls -la"
+scissor_end 0,0 0x0
+scissor_start 30,17 68x1
+scissor_start 30,17 1x1
+text 30,17 1x1 role=ui color=muted "⌕" icon=paperclip
+scissor_end 0,0 0x0
+scissor_start 32,17 12x1
+text 33,17 10x1 role=small color=muted "no model ▾"
+scissor_end 0,0 0x0
+scissor_start 84,17 10x1
+text 85,17 8x1 role=small color=muted "Access ▾"
+scissor_end 0,0 0x0
+scissor_start 95,17 1x1
+text 95,17 1x1 role=ui color=muted "♩" icon=mic
+scissor_end 0,0 0x0
+scissor_start 97,17 1x1
+rectangle 97,17 1x1 color=text radius=pill tag=send
+text 97,17 1x1 role=ui color=surface "↑" icon=arrow_up
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+border 29,15 70x4 color=focus kind=focus radius=pill width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_start 28,19 72x1
-text 75,19 8x1 role=ui color=muted "no model" tag=status_model
-text 84,19 10x1 role=ui color=muted "-/- tokens" tag=status_tokens
-text 95,19 5x1 role=ui color=muted "$0.00" tag=status_cost
+text 28,19 1x1 role=small color=muted "…"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-caret 37,17 1x1 shape=bar
+caret 38,16 1x1 shape=bar

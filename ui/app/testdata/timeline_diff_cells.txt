@@ -8,7 +8,7 @@ rectangle 77,0 2x1 color=surface radius=round tag=panel_pair
 text 77,0 1x1 role=ui color=muted "◧" icon=panel_left
 text 78,0 1x1 role=ui color=muted "◨" icon=panel_right
 scissor_start 0,1 80x23
-scissor_start 0,1 80x19
+scissor_start 0,1 80x18
 text 0,1 1x1 role=ui color=accent "›"
 text 2,1 11x1 role=ui color=strong "Rename them"
 text 0,2 1x1 role=ui color=muted "›" icon=chevron_right
@@ -48,13 +48,31 @@ text 3,17 4x1 role=mono color=text "-old"
 rectangle 0,18 80x1 color=diff_add radius=none
 text 3,18 4x1 role=mono color=text "+new"
 scissor_end 0,0 0x0
-scissor_start 0,20 80x3
-rectangle 0,20 80x3 color=surface radius=none tag=prompt
-border 0,20 80x3 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
+scissor_start 1,19 78x4
+rectangle 1,19 78x4 color=background radius=pill tag=prompt_card
+scissor_start 2,20 76x1
+scissor_end 0,0 0x0
+scissor_start 2,21 76x1
+scissor_start 2,21 1x1
+text 2,21 1x1 role=ui color=muted "⌕" icon=paperclip
+scissor_end 0,0 0x0
+scissor_start 4,21 12x1
+text 5,21 10x1 role=small color=muted "no model ▾"
+scissor_end 0,0 0x0
+scissor_start 64,21 10x1
+text 65,21 8x1 role=small color=muted "Access ▾"
+scissor_end 0,0 0x0
+scissor_start 75,21 1x1
+text 75,21 1x1 role=ui color=muted "♩" icon=mic
+scissor_end 0,0 0x0
+scissor_start 77,21 1x1
+rectangle 77,21 1x1 color=border radius=pill tag=send
+text 77,21 1x1 role=ui color=surface "↑" icon=arrow_up
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+border 1,19 78x4 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_start 0,23 80x1
-text 55,23 8x1 role=ui color=muted "no model" tag=status_model
-text 64,23 10x1 role=ui color=muted "-/- tokens" tag=status_tokens
-text 75,23 5x1 role=ui color=muted "$0.00" tag=status_cost
+text 0,23 1x1 role=small color=muted "…"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
