@@ -45,8 +45,11 @@ package and its licence, and its table `NOT_LINKED` gives the reason for each pa
 | Solarized palette (the dark and light colors in `ui/ymui/themes.zig`) | https://github.com/altercation/solarized/blob/62f656a02f93c5190a8753159e34b385588d5ff3/README.md | ymir-tui, ymir (the GUI) | MIT | `licenses/solarized-LICENSE` |
 | GitHub palette (the Dark Default and Light Default colors in `ui/ymui/themes.zig`) | https://github.com/projekt0n/github-nvim-theme/blob/c106c9472154d6b2c74b74565616b877ae8ed31d/lua/github-theme/palette/github_dark_default.lua and `github_light_default.lua` | ymir-tui, ymir (the GUI) | MIT | `licenses/github-nvim-theme-LICENSE` |
 
-A release has ymir-server and ymir-tui (ymir-server only on Windows). The GUI is not in a release yet: `zig build
-gui -Dgui` installs its licence files beside it.
+A release has ymir-server and ymir-tui (ymir-server only on Windows). `tools/release.lua --gui` also ships ymir,
+the GUI, and puts the licences of clay, SDL, stb_truetype, Source Sans 3 and Source Code Pro into the release's
+`licenses/` folder (`clay-LICENSE.md`, `SDL-LICENSE.txt`, `stb_truetype-LICENSE`, `SourceSans3-LICENSE.md`,
+`SourceCodePro-LICENSE.md`); clay's licence ships also on Windows, where no ymir-tui ships. `zig build gui -Dgui`
+installs the same files in `share/licenses/ymir/`.
 
 ## Used by the build only
 
@@ -76,8 +79,8 @@ Each of these is not MIT, BSD, Apache, zlib or ISC, or misses a file. Read the i
 - **wuffs** has two licences (MIT and Apache-2.0, the user chooses). The release ships the MIT text.
 - **SIL OFL 1.1** of Source Sans 3 and Source Code Pro: the fonts may be bundled with software; the licence text
   must ship with them, and the fonts must not be sold alone. `zig build gui` installs both licence files.
-- **SDL** keeps the licences of code in its source tree in its `LICENSES/` folder. Before the GUI goes into a
-  release, check which of that code the GUI build links.
+- **SDL** keeps the licences of code in its source tree in its `LICENSES/` folder. A `--gui` release ships only
+  SDL's `LICENSE.txt`: before a `--gui` release is published, check which of that code the GUI build links.
 - **SQLite** is public domain. It asks for nothing; no file ships.
 - **tree-sitter-zig** has no licence file in its crate. `licenses/tree-sitter-zig-LICENSE` is the `LICENSE` of the
   grammar repository (github.com/tree-sitter-grammars/tree-sitter-zig).

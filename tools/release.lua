@@ -6,7 +6,8 @@
 -- Run it from the repository root. It builds ymir-server and ymir-tui for the host target with ReleaseFast
 -- (`zig build --prefix OUT/stage`), then makes OUT/ymir-VERSION-OS-ARCH with:
 --   ymir-server, ymir-tui          the binaries (no ymir-tui on Windows yet)
---   ymir, share/licenses/ymir/     with --gui: the GUI and the licences of SDL, stb_truetype and the fonts
+--   ymir                           with --gui: the GUI; licenses/ then also holds the licences of SDL,
+--                                  stb_truetype and the two fonts
 --   libfff_c.*, libfff_c-LICENSE   fff 0.11.0, the file search library the server loads beside its binary, and
 --                                  its MIT licence
 --   LICENSE, THIRD_PARTY.md        ymir's licence and the third-party notices
@@ -22,7 +23,7 @@
 --              licence entry or a reason for each dependency); builds and writes nothing.
 --              `zig build release_dry` runs it.
 --   --debug    builds Debug instead of ReleaseFast: a check of this script, never a release.
---   --gui      also builds ymir, the GUI (-Dgui), and ships it with its licences.
+--   --gui      also builds ymir, the GUI (-Dgui), and ships it with its licences in licenses/.
 --   --zig      the zig binary (default: zig on PATH).
 --   --version  the version (default from git: the tag vX.Y.Z at HEAD, else 0.0.0-dev+COMMIT; +dirty or .dirty
 --              when the tree has changes).
@@ -41,7 +42,7 @@ local USAGE = "usage: ymir-server script tools/release.lua [--dry] [--debug] [--
 -- dependency of build.zig.zon (a path "ghostty/uucode" is a dependency of that package's build.zig.zon).
 -- The licence is `file` of the package, or `repo`, a file of this repository for a package that has
 -- no licence file, or none for a `public_domain` package. `into`: the binaries that link the package
--- (ymir is the GUI, which a release does not ship yet); `posix`: not linked on Windows. `name` is the
+-- (ymir is the GUI, which a release ships with --gui); `posix`: not linked on Windows. `name` is the
 -- name THIRD_PARTY.md uses and the release file licenses/NAME-LICENSE.
 local SERVER, TUI, GUI = "ymir-server", "ymir-tui", "ymir"
 local LICENSES = {
@@ -60,6 +61,7 @@ local LICENSES = {
   { name = "tree-sitter-zig", package = "grammar_zig", repo = "licenses/tree-sitter-zig-LICENSE", into = { SERVER } },
   -- macOS links the system library instead; the amalgamation goes into the other targets.
   { name = "SQLite", package = "sqlite", public_domain = true, into = { SERVER } },
+  -- Both clients link clay: a --gui release ships its licence also on Windows, where no ymir-tui ships.
   { name = "clay", package = "clay", file = "LICENSE.md", into = { TUI, GUI } },
   -- ghostty-vt: the TUI's terminal and the script library's pty.spawn in the server.
   -- `covers`: Ghostty's own package folders, under the same licence.
@@ -275,22 +277,6 @@ local folder = path.join(out, name)
 
 local archive = path.join(out, name .. ".zip")
 local release_sums = path.join(out, "SHA256SUMS")
--- The licences that the GUI build installs (build.zig, add_gui).
-local GUI_LICENSES = {
-  "SDL-LICENSE.txt",
-  "stb-LICENSE.txt",
-  "SourceSans3-LICENSE.md",
-  "SourceCodePro-LICENSE.md",
-  "catppuccin-palette-LICENSE",
-  "rose-pine-neovim-LICENSE",
-  "nord-LICENSE",
-  "dracula-visual-studio-code-LICENSE",
-  "kanagawa-nvim-LICENSE",
-  "everforest-LICENSE",
-  "onedark-vim-LICENSE",
-  "solarized-LICENSE",
-  "github-nvim-theme-LICENSE",
-}
 
 local build = { zig, "build", "-Doptimize=" .. optimize, "-Dbuild_id=" .. version, "--prefix", stage }
 if opts.gui then
@@ -308,10 +294,6 @@ add("ymir-server" .. exe, path.join(stage, "bin", "ymir-server" .. exe), "built"
 if not windows then add("ymir-tui", path.join(stage, "bin", "ymir-tui"), "built") end
 if opts.gui then
   add("ymir" .. exe, path.join(stage, "bin", "ymir" .. exe), "built")
-  for _, licence in ipairs(GUI_LICENSES) do
-    local rel = path.join("share", "licenses", "ymir", licence)
-    add(rel, path.join(stage, rel), "built")
-  end
 end
 if not opts["no-fff"] then
   add(fff_name, opts.fff or env.get("YMIR_FFF_LIB"), "needs")
@@ -319,8 +301,8 @@ if not opts["no-fff"] then
 end
 add("LICENSE", "LICENSE", "repo")
 add("THIRD_PARTY.md", "THIRD_PARTY.md", "repo")
--- The binaries of this release; the GUI is not in a release yet.
-local ships = { [SERVER] = true, [TUI] = not windows, [GUI] = false }
+-- The binaries of this release: the GUI with --gui. Its licences go into licenses/ with the others.
+local ships = { [SERVER] = true, [TUI] = not windows, [GUI] = opts.gui == true }
 local function shipped(licence)
   if licence.posix and windows then return false end
   for _, binary in ipairs(licence.into) do

@@ -27,6 +27,8 @@
 //! stops when the longest of them in view ends at the edge. Another row under the cursor starts
 //! at the left again. A width change wraps every message again. `c` copies the text of the
 //! cursor's row, without the breaks of the wrap.
+//! The sideways wheel over the list (a horizontal wheel, a trackpad swipe, Shift with the
+//! wheel) moves these lines too: a wheel unit is one Left or Right.
 //!
 //! The pointer: a press on a line puts the cursor on its row; a double press, or a press on a
 //! tool row's chevron, opens or closes the row's output. The wheel scrolls the list.
@@ -171,6 +173,8 @@ pub const View = struct {
     open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     /// The width of the cached lines.
     wrap_width: f32 = 0,
+    /// The user mark's width of the cached lines: a user line wraps to the width less it.
+    user_mark: f32 = 0,
     /// The measure generation of the cached lines.
     measure_generation: u32 = 0,
     /// Per row: its cached lines in `cached`.
@@ -198,6 +202,8 @@ pub const View = struct {
     /// The columns the cursor row's code, output, diff and script lines start to the right of
     /// their start. The frame clamps it to the longest of those lines in view.
     shift: u32 = 0,
+    /// The part of a column that the sideways wheel moved but that made no whole column yet.
+    shift_remainder: f32 = 0,
 
     pub fn deinit(view: *View, gpa: Allocator) void {
         view.rows.deinit(gpa);
@@ -263,6 +269,17 @@ pub const View = struct {
         if (!std.meta.eql(view.cursor, before)) view.shift = 0;
     }
 
+    /// Moves `shift` by a sideways wheel of `delta` units, positive to the right; a unit is
+    /// `SHIFT_STEP_COLUMNS`, and a trackpad's fractions of a column add up.
+    fn wheel_sideways(view: *View, delta: f32) void {
+        const columns = ymui.scroll.wheel_rows(
+            &view.shift_remainder,
+            delta * @as(f32, @floatFromInt(SHIFT_STEP_COLUMNS)),
+        );
+        const moved = std.math.clamp(@as(i64, view.shift) + columns, 0, LINE_BYTES_MAX);
+        view.shift = @intCast(moved);
+    }
+
     /// Puts the cursor on `row` (a press); another row starts at the left again.
     fn point(view: *View, row: u32) void {
         if (view.cursor != row) view.shift = 0;
@@ -316,8 +333,8 @@ pub const View = struct {
 
     /// Brings the cached lines up to `timeline`, the messages wrapped by `layout`. Only the
     /// rows the timeline changed since the last build (its change log), new rows and the rows
-    /// from `check_from` lay out again; a width change, a new measure generation or a
-    /// timeline the log does not cover lays out every row.
+    /// from `check_from` lay out again; a change of the width or the user mark's width, a new
+    /// measure generation or a timeline the log does not cover lays out every row.
     pub fn build(
         view: *View,
         gpa: Allocator,
@@ -328,10 +345,12 @@ pub const View = struct {
         // A half-built cache is not right: the next frame lays out every row.
         errdefer view.forget();
         const count = timeline.row_count();
-        const measure_changed = layout.measure.generation != view.measure_generation;
+        const measure_changed = layout.measure.generation != view.measure_generation or
+            layout.user_mark != view.user_mark;
         if (layout.width != view.wrap_width or measure_changed or view.rows.items.len > count) {
             view.forget();
             view.wrap_width = layout.width;
+            view.user_mark = layout.user_mark;
             view.measure_generation = layout.measure.generation;
         }
         const changes = if (view.revision) |since| timeline.changes_since(since) else null;
@@ -893,6 +912,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     var row_index = if (window.first < window.end) view.row_of_line(window.first) else 0;
     var offset = window.first -| view.line_starts.items[row_index];
     if (window.first < window.end) view.stats.rows_drawn = 1;
+    if (window.sideways != 0) view.wheel_sideways(window.sideways);
     view.clamp_shift(ctx, timeline, window.first, window.end, options.width);
     const shift_width = @as(f32, @floatFromInt(view.shift)) * ctx.text_size(.mono, " ").width;
     for (window.first..window.end) |index| {

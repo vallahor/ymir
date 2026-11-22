@@ -11,7 +11,9 @@
 //! A codepoint no face has never draws as another letter: a few UI symbols (the search icon,
 //! the half disc of a running state, the braille spinner) draw as shapes, and any other
 //! codepoint draws as an empty box (tofu), two cells of the code face wide for a wide codepoint
-//! (CJK, emoji) and one cell for the rest. No CJK or emoji font is bundled: their size.
+//! (CJK, emoji) and one cell for the rest. No CJK or emoji font is bundled: their size. An emoji
+//! sequence (joined by U+200D, with a skin tone, a flag, a keycap) is one grapheme by the rule of
+//! `ymui.text_wrap.EmojiJoin` and draws as one tofu of two cells, the width a terminal gives it.
 
 const std = @import("std");
 const ymui = @import("ymui");
@@ -305,6 +307,7 @@ const WIDE_RANGES = [_][2]u21{
     .{ 0x1f0cf, 0x1f0cf },
     .{ 0x1f18e, 0x1f18e },
     .{ 0x1f191, 0x1f19a },
+    .{ 0x1f1e6, 0x1f1ff }, // regional indicators: half of a flag
     .{ 0x1f200, 0x1f2ff }, // enclosed ideographic supplement
     .{ 0x1f300, 0x1f64f }, // pictographs and emoticons
     .{ 0x1f680, 0x1f6ff }, // transport and map symbols
@@ -379,7 +382,7 @@ pub const Run = struct {
             run.index += len;
             run.count += 1;
             if (is_invisible(codepoint)) continue;
-            const item = run.fonts.glyph(run.sized.face, codepoint);
+            const item = run.join_emoji(codepoint, run.fonts.glyph(run.sized.face, codepoint));
             if (run.previous) |previous| {
                 run.pen += run.fonts.kern(previous, item, run.sized.pixels);
             }
@@ -389,6 +392,24 @@ pub const Run = struct {
             return .{ .glyph = item, .x = x };
         }
         return null;
+    }
+
+    /// Takes the codepoints that join `first` into one emoji grapheme. A sequence (a joined
+    /// emoji, a skin tone, a flag, a keycap) draws as one tofu of two cells, and so does a
+    /// pictograph with the emoji presentation selector, as a terminal draws it. Else `item`
+    /// draws alone.
+    fn join_emoji(run: *Run, first: u21, item: Glyph) Glyph {
+        var join: ymui.text_wrap.EmojiJoin = .init(first);
+        // `take` stops at the grapheme limit.
+        while (run.index < run.bytes.len and run.count < RUN_CODEPOINTS_MAX) {
+            const codepoint, const len = decode(run.bytes[run.index..]);
+            if (!join.take(codepoint)) break;
+            run.index += len;
+            run.count += 1;
+        }
+        if (join.sequence) return .{ .tofu = .two };
+        if (join.presentation and ymui.text_wrap.is_pictographic(first)) return .{ .tofu = .two };
+        return item;
     }
 };
 

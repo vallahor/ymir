@@ -21,7 +21,7 @@ archive. `tools/release.lua` makes them. The archive holds one folder, `ymir-VER
 |---|---|
 | `ymir-server` | the server: the host, the runners and the command line tools |
 | `ymir-tui` | the terminal client (not on Windows yet) |
-| `ymir`, `share/licenses/ymir/` | the GUI and the licences of SDL, stb_truetype and the fonts, in a release built with `--gui` |
+| `ymir` | the GUI, in a release built with `--gui`; `licenses/` then also holds the licences of SDL, stb_truetype and the fonts ([gui.md](gui.md)) |
 | `libfff_c.dylib`, `libfff_c.so` | the file search library; the server loads it from the folder of its binary |
 | `libfff_c-LICENSE` | the licence of the file search library |
 | `LICENSE`, `THIRD_PARTY.md`, `licenses/` | ymir's licence and the licences of the packages in the binaries |

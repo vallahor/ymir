@@ -227,6 +227,42 @@ test "timeline_view: a new measure generation at the same width lays out every r
     try testing.expectEqual(0, view.stats.rows_laid_out);
 }
 
+test "timeline_view: a new user mark width at the same width and measure wraps the rows again" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var timeline: Timeline = .init(gpa);
+    defer timeline.deinit();
+    const json =
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":1},"items":[
+        \\ {"id":"i_1","kind":"user_message","status":"completed","data":{"text":"one two three"}}]}
+    ;
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    try timeline.load(arena, try std.json.parseFromSliceLeaky(wire.Snapshot, arena, json, options));
+    var view: timeline_view.View = .{};
+    defer view.deinit(gpa);
+    var measure: ScaledMeasure = .{};
+    // 13 cells of text in 15 less the mark: one line with a mark of 2, two with a mark of 4.
+    const narrow_mark: timeline_view.Layout = .{
+        .measure = .of(&measure),
+        .width = 15,
+        .user_mark = 2,
+    };
+    try view.build(gpa, &timeline, narrow_mark);
+    try testing.expectEqual(1, view.row_lines(0).len);
+    const wide_mark: timeline_view.Layout = .{
+        .measure = .of(&measure),
+        .width = 15,
+        .user_mark = 4,
+    };
+    try view.build(gpa, &timeline, wide_mark);
+    try testing.expectEqual(1, view.stats.rows_laid_out);
+    try testing.expectEqual(2, view.row_lines(0).len);
+    try expect_fresh_equal(&view, &timeline, wide_mark);
+    try view.build(gpa, &timeline, wide_mark);
+    try testing.expectEqual(0, view.stats.rows_laid_out);
+}
+
 test "timeline_view: the cache after deltas, new rows, Enter and a parent's patch equals a fresh layout" {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
