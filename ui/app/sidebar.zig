@@ -459,7 +459,7 @@ fn draw_search(app: *App, ctx: *Context, sizes: Sizes, width: f32) Error!void {
         .align_y = .center,
     });
     const key = view_key.hash(.{ .width = width, .active_only = app.side.active_only });
-    if (try ymui.view.begin(ctx, key)) {
+    if (try ymui.view.begin(ctx, @src(), key)) {
         defer ymui.view.end(ctx);
         const id = try ctx.make_id(@src(), .none);
         const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });

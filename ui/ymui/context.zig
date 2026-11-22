@@ -16,6 +16,7 @@ const id_file = @import("id.zig");
 const state_file = @import("state.zig");
 const focus_file = @import("focus.zig");
 const Layer = @import("layer.zig").Layer;
+const view = @import("view.zig");
 
 const assert = std.debug.assert;
 const log = std.log.scoped(.ymui);
@@ -57,6 +58,7 @@ pub const Options = struct {
     /// Log the source of each refresh (scope `.ymui_refresh`): the answer to "why did this
     /// frame draw". The app sets it from its settings or environment.
     log_refresh: bool = false,
+    view_compare: bool = false,
 };
 
 /// The renderer's text measure in the frame's unit. It is the Clay measure callback, so the
@@ -99,6 +101,7 @@ pub const Error = error{
     CommandsFull,
     TooDeep,
     LayersFull,
+    ViewsFull,
 } || state_file.Error;
 
 /// Why an event does not go to an element (G2). `yes` is a match.
@@ -163,6 +166,7 @@ pub const composition_bytes_max = 512;
 
 pub const Context = struct {
     options: Options,
+    views: view.Store,
     clay_memory: []align(64) u8,
     clay_context: *clay.Context,
     clay_error: ?clay.ErrorType = null,
@@ -254,6 +258,9 @@ pub const Context = struct {
         var occluders: std.ArrayList(Occluder) = try .initCapacity(gpa, options.layers_max);
         errdefer occluders.deinit(gpa);
 
+        var views = try view.Store.init(gpa);
+        errdefer views.deinit(gpa);
+
         // Clay can call the error handler from `Clay_Initialize`.
         ctx.clay_error = null;
         ctx.clay_error_count = 0;
@@ -267,6 +274,7 @@ pub const Context = struct {
         if (previous != null) clay.Clay_SetCurrentContext(previous);
         ctx.* = .{
             .options = options,
+            .views = views,
             .clay_memory = clay_memory,
             .clay_context = clay_context,
             .events = events,
@@ -290,6 +298,7 @@ pub const Context = struct {
     pub fn destroy(ctx: *Context, gpa: std.mem.Allocator) void {
         assert(!ctx.in_frame);
         if (clay.Clay_GetCurrentContext() == ctx.clay_context) clay.Clay_SetCurrentContext(null);
+        ctx.views.deinit(gpa);
         ctx.occluders.deinit(gpa);
         ctx.layer_ids.deinit(gpa);
         ctx.layer_stack.deinit(gpa);
@@ -354,8 +363,9 @@ pub const Context = struct {
     pub fn close(ctx: *Context) void {
         assert(ctx.in_frame);
         assert(ctx.scope.items.len > 0);
-        _ = ctx.scope.pop();
+        const id = ctx.scope.pop().?;
         clay.Clay__CloseElement();
+        view.closed(ctx, id);
     }
 
     /// A text in the open element. The bytes are copied into the frame's text.
@@ -438,6 +448,10 @@ pub const Context = struct {
     /// The box of an element in the last layout, or null when it was not in it.
     pub fn box_of(ctx: *const Context, id: Id) ?Rect {
         assert(clay.Clay_GetCurrentContext() == ctx.clay_context);
+        return ctx.views.boxes.get(id) orelse clay_box(id);
+    }
+
+    pub fn clay_box(id: Id) ?Rect {
         const data = clay.Clay_GetElementData(id.clay_id());
         if (!data.found) return null;
         const box = data.bounding_box;
@@ -615,6 +629,7 @@ pub const Context = struct {
     /// layers' priority, and a trap keeps Tab in it.
     pub fn layer_push(ctx: *Context, layer: Layer, id: Id, closes: u8, trap: bool) Error!void {
         assert(closes > 0);
+        ctx.views.mark_live();
         if (ctx.layer_stack.items.len >= layer_depth_max) return error.TooDeep;
         if (ctx.layer_ids.items.len >= ctx.layer_ids.capacity) return error.LayersFull;
         ctx.layer_ids.appendAssumeCapacity(.{ .id = id, .layer = layer });
@@ -656,12 +671,14 @@ pub const Context = struct {
 
     /// Asks for one more frame after this one (G5).
     pub fn refresh(ctx: *Context, src: SourceLocation) void {
+        ctx.views.mark_live();
         if (ctx.options.log_refresh) refresh_log.info("refresh from {s}:{d}", .{ src.file, src.line });
         if (ctx.refresh_source == null) ctx.refresh_source = src;
     }
 
     /// Asks for a frame at `time_ms` on the renderer's clock (G5).
     pub fn wake_at(ctx: *Context, time_ms: u64, src: SourceLocation) void {
+        ctx.views.wake_at(time_ms, src);
         if (ctx.options.log_refresh) {
             refresh_log.info("wake at {d} ms from {s}:{d}", .{ time_ms, src.file, src.line });
         }
@@ -673,6 +690,7 @@ pub const Context = struct {
 
     /// The retained value of `T` for an element (G8).
     pub fn state(ctx: *Context, comptime T: type, id: Id, slot: u32, initial: T) Error!*T {
+        ctx.views.mark_live();
         return ctx.store.get(T, .{ .id = id, .slot = slot }, initial);
     }
 
@@ -801,6 +819,7 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
         }
     }
 
+    ctx.views.begin_frame(ctx, &input);
     ctx.metrics = input.metrics;
     ctx.measure = input.measure;
     ctx.now_ms = input.now_ms;
@@ -836,8 +855,10 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
     ctx.measure = null;
     ctx.store.sweep();
     ctx.frame_index += 1;
+    errdefer ctx.views.cancel();
     if (ctx.clay_error_count > 0) return error.LayoutFailed;
 
+    ctx.views.boxes.clearRetainingCapacity();
     ctx.occluders.clearRetainingCapacity();
     for (ctx.layer_ids.items) |entry| {
         const box = ctx.box_of(entry.id) orelse continue;
@@ -849,8 +870,13 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
     if (length > ctx.options.commands_max) return error.CommandsFull;
     for (0..length) |index| {
         const source = &clay_commands.internal_array.?[index];
-        if (convert(ctx, source)) |converted| ctx.commands.appendAssumeCapacity(converted);
+        if (try view.draw_marker(ctx, source)) continue;
+        if (convert(ctx, source)) |converted| {
+            if (ctx.commands.items.len == ctx.options.commands_max) return error.CommandsFull;
+            ctx.commands.appendAssumeCapacity(converted);
+        }
     }
+    try view.finish_frame(ctx);
     return .{
         .metrics = ctx.metrics,
         .commands = ctx.commands.items,
@@ -919,6 +945,7 @@ fn end_focus(ctx: *Context) void {
 /// the layout.
 pub fn cancel(ctx: *Context) void {
     assert(ctx.in_frame);
+    ctx.views.cancel();
     ctx.layer_stack.clearRetainingCapacity();
     ctx.layer = .page;
     while (ctx.scope.items.len > 0) ctx.close();

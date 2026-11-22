@@ -587,7 +587,7 @@ fn draw_toolbar(view: *DiffView, ctx: *Context, sizes: Sizes, pane_width: f32, w
         .deleted = totals.del,
         .controls = before,
     });
-    if (try ymui.view.begin(ctx, key)) {
+    if (try ymui.view.begin(ctx, @src(), key)) {
         defer ymui.view.end(ctx);
         // The source picker's menu (Uncommitted, All recorded edits, Last run) comes with the
         // sources: the data gives the branch changes only.

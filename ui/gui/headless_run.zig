@@ -1748,6 +1748,7 @@ pub fn run(
         runner.exec(command) catch |err| switch (err) {
             error.Failed => {
                 try out.flush();
+                if (context_options.view_compare) try report_views(out, ctx.views.total);
                 const message = runner.message[0..runner.message_len];
                 try err_out.print("FAIL {s}:{d}: {s}\n", .{ options.script, line, message });
                 try err_out.flush();
@@ -1759,12 +1760,15 @@ pub fn run(
         if (runner.quit) break;
     }
     if (context_options.view_compare) {
-        const totals = ctx.views.total;
-        try out.print("views: {d} builds, {d} replays, {d} compares, {d} mismatches\n", .{
-            totals.builds, totals.replays, totals.compares, totals.mismatches,
-        });
-        try out.flush();
-        if (totals.mismatches != 0) return 1;
+        try report_views(out, ctx.views.total);
+        if (ctx.views.total.mismatches != 0) return 1;
     }
     return 0;
+}
+
+fn report_views(out: *Writer, counts: ymui.view.Counts) Writer.Error!void {
+    try out.print("views: {d} builds, {d} replays, {d} compares, {d} mismatches\n", .{
+        counts.builds, counts.replays, counts.compares, counts.mismatches,
+    });
+    try out.flush();
 }

@@ -207,7 +207,7 @@ pub const Gallery = struct {
                 .width = .grow,
                 .height = .{ .fixed = height },
             });
-            if (try view.begin(ctx, model.key(@intCast(index)).generation)) {
+            if (try view.begin(ctx, @src(), model.key(@intCast(index)).generation)) {
                 defer view.end(ctx);
                 var bytes: [32]u8 = undefined;
                 const title = std.mem.print(&bytes, "Retained row {d}", .{index + 1}) catch unreachable;

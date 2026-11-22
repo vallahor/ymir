@@ -47,7 +47,7 @@ pub fn draw(ctx: *Context, sizes: Sizes, crumbs: Crumbs, panels: *const Panels) 
         .left = panels.shown(.left),
         .right = panels.shown(.right),
     });
-    if (try ymui.view.begin(ctx, key)) {
+    if (try ymui.view.begin(ctx, @src(), key)) {
         defer ymui.view.end(ctx);
         try space(ctx, @src(), sizes.title_pad_left);
         try ymui.spacer(ctx, @src(), .none);
