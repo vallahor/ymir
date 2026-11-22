@@ -24,6 +24,16 @@
 
 -- B5 removes parallel. No other result on this script has that exemption.
 local function expected_difference(id, ref, zig, vm_text, guide)
+  if id == "vm/57" and ref.is_error and zig.is_error then
+    -- B4 deletes the internal runner lookup, not the failed step or its later statements.
+    local old = "summary: call 2 failed (line 14): bash; 1 ok; 9 not run\n" ..
+      "calls[1]{n,status,tool,arg:raw}:\n  1,ok,test_run,runners\n"
+    local new = "summary: call 1 failed (line 14): bash; 0 ok; 9 not run\n"
+    local i, j = ref.text:find(old, 1, true)
+    if i and ref.text:sub(1, i - 1) .. new .. ref.text:sub(j + 1) == zig.text then
+      return "B4: only the internal runner lookup and its call number differ"
+    end
+  end
   if id ~= "vm/17" or ref.is_error or not zig.is_error then return nil end
   local ref_text = "function\n[]\n" .. ("parallel requires a dense callback list\n"):rep(6) ..
     "parallel callback must return a distinct live tool handle\n" ..
@@ -187,7 +197,9 @@ local function normal(text, roots)
 end
 
 local function git(home, repo, ...)
-  local argv = { "env", "-i", ENV_PATH, "HOME=" .. home, "git", "-C", repo, "-c", "user.name=ymir", "-c",
+  local date = "2000-01-01T00:00:00Z"
+  local argv = { "env", "-i", ENV_PATH, "HOME=" .. home, "GIT_AUTHOR_DATE=" .. date,
+    "GIT_COMMITTER_DATE=" .. date, "git", "-C", repo, "-c", "user.name=ymir", "-c",
     "user.email=ymir@example.com", "-c", "commit.gpgsign=false" }
   for _, a in ipairs({ ... }) do argv[#argv + 1] = a end
   local r = proc.run(argv, { timeout = 60 })
