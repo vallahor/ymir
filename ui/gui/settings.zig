@@ -11,11 +11,12 @@ pub const FONT_SCALE_PERCENT_MAX = 300;
 
 pub const Display = struct {
     reduce_motion: bool = false,
+    log_drag: bool = false,
     font_scale_percent: u16 = 100,
 
     /// The options of the ymui context: reduced motion.
     pub fn context_options(display: Display) ymui.context.Options {
-        return .{ .reduce_motion = display.reduce_motion };
+        return .{ .reduce_motion = display.reduce_motion, .log_drag = display.log_drag };
     }
 
     /// `scale` with the font scale on its UI scale; the window size and density stay.

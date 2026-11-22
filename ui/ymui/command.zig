@@ -285,6 +285,7 @@ pub const UserData = struct {
     border: metrics.BorderKind = .none,
     radius: metrics.Radius = .none,
     join: BottomJoin = .none,
+    popup_shadow: bool = false,
     /// A run keeps its full hit box and line height while its surface sits inside the line.
     paint_inset_y: f32 = 0,
     fill_alpha_max: u8 = 255,
@@ -305,6 +306,9 @@ pub const Sides = struct {
     top: u16 = 0,
     bottom: u16 = 0,
 };
+
+/// The renderer composites this effect before the card fill.
+pub const PopupShadow = struct { color: Rgba, radius: f32, blur: f32, offset_y: f32 };
 
 pub const Command = struct {
     /// In the unit of the frame's metrics, as Clay computed it (not rounded).
@@ -328,7 +332,7 @@ pub const Command = struct {
         scissor_end,
         overlay_start: struct { color: Rgba },
         overlay_end,
-        custom: struct { color: Rgba },
+        custom: union(enum) { color: Rgba, popup_shadow: PopupShadow },
     };
 };
 

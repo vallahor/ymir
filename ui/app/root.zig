@@ -24,6 +24,7 @@ test {
     _ = @import("timeline_view_test.zig");
     _ = @import("composer_test.zig");
     _ = @import("pointer_test.zig");
+    _ = @import("drag_test.zig");
     _ = @import("host_test.zig");
     _ = @import("link_test.zig");
     _ = @import("popup_test.zig");

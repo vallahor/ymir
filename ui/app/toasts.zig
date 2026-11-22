@@ -140,6 +140,7 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
     // The stack's padding is its space from the frame's edges.
     const stack_id = try ymui.layer_begin(ctx, @src(), .{
         .layer = .toast,
+        .occlusion = .except_scroll,
         .placement = .bottom_right,
         .card = .{
             .tag = "toasts",
