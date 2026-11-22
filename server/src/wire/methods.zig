@@ -135,6 +135,8 @@ pub const table = [_]Method{
     entry("x-ymir/backlog/clear", .drive, .client, experimental, .runner),
     // The file finder of clients (`@`): the project's files ranked for a query.
     entry("x-ymir/files/find", .view, .client, experimental, .runner),
+    // The symbol finder of clients (`@path:symbol`): the definitions of a mention's files.
+    entry("x-ymir/symbols/find", .view, .client, experimental, .runner),
     // The project's languages and their grammars; the user's install of pinned grammars.
     entry("x-ymir/grammars/status", .view, .client, experimental, .runner),
     entry("x-ymir/grammars/install", .drive, .client, experimental, .runner),
@@ -192,7 +194,7 @@ comptime {
 
 test "methods: table lookups and the advertised list" {
     const testing = std.testing;
-    try testing.expectEqual(@as(usize, 80), table.len);
+    try testing.expectEqual(@as(usize, 81), table.len);
     const start = get(find("turn/start").?);
     try testing.expectEqual(Served.runner, start.served);
     try testing.expect(start.flags.mutating);
@@ -205,7 +207,7 @@ test "methods: table lookups and the advertised list" {
     try testing.expectEqual(Served.runner, get(find("x-ymir/settings/reload").?).served);
     try testing.expectEqual(Served.host, get(find("workers/start").?).served);
     try testing.expectEqual(Served.host, get(find("workers/cancel").?).served);
-    try testing.expectEqual(@as(usize, 49), advertised.len);
+    try testing.expectEqual(@as(usize, 50), advertised.len);
     try testing.expectEqual(Served.runner, get(find("settings/schema").?).served);
     const finder = get(find("x-ymir/files/find").?);
     try testing.expectEqual(Level.view, finder.level);

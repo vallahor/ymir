@@ -139,6 +139,7 @@ later `initialize` replies.
 | `x-ymir/backlog/set` | drive | runner | `session`, `op`, `id`, `kind`, `text`, `ref`, `need` | `{item}` |
 | `x-ymir/backlog/clear` | drive | runner | `session`, `state`, `id`, `confirm` | `{removed}` |
 | `x-ymir/files/find` | view | runner | `session`, `query`, `limit` | `{paths, backend}` |
+| `x-ymir/symbols/find` | view | runner | `session`, `path`, `query` | `{symbols, state, bind_path}` |
 | `x-ymir/grammars/status` | view | runner | `session` | `{languages, files, truncated}` |
 | `x-ymir/grammars/install` | drive | runner | `session`, `ids` | `{ids}` |
 | `session/policy_log` | view | runner | `session`, `limit` | `{events}` |
@@ -247,6 +248,17 @@ Notes on the served methods:
   does not end in 2 s (the first fff scan of a large project) gets `overloaded` with `retry_after_ms` 500; the scan
   goes on. A bad `query` or `limit` gets `invalid_params` with `path`. Test:
   `server/src/runner/runner_test.zig` "runner: x-ymir/files/find ranks the project's files for a query and checks its params".
+- `x-ymir/symbols/find` gives a client's `@path:symbol` mention the definitions it can name, best first: an exact
+  name, then the better match of `query` (at most 256 bytes). `path` is relative to the project root, without `..`
+  (else `invalid_params` with `path`): a file, whose tree-sitter outline is read; a folder, whose files that hold the
+  query (all its files for an empty query) are read, and `bind_path` is true; empty, the project's files that hold
+  the query's last dotted part. Each of the at most 8 `symbols` has `path`, `name` (dotted with its enclosing
+  definitions, `Parser.next`), `kind`, `signature` (the first line, at most 160 bytes) and `line` (from 1). Only an
+  installed or built-in grammar is used: nothing downloads. The search reads at most 48 candidate files of at most
+  256 KiB, 4 MiB in all, finds the candidates in 100 ms and ends in 300 ms. `state` is `ready` when every candidate
+  was read, `partial` when a limit cut it, `unavailable` when no grammar reads the file, `hint` with no path and no
+  query. It shares the find threads of `x-ymir/files/find`, so a busy server gets the same `overloaded`. Test:
+  `server/src/runner/runner_test.zig` "runner: x-ymir/symbols/find gives the definitions of a mention's file and checks its params".
 - `x-ymir/grammars/status` gives the census of the project's languages: the runner counts the files of the
   project root by extension when the session opens (at most 20000 files, 5 s, 32 languages; `truncated` says a
   limit stopped it). Each language has `name` (the grammar id; for an unknown extension, the extension),

@@ -1,4 +1,4 @@
-//! `x-ymir/files/find` off the runner's thread. Each find runs on its own thread with the
+//! `x-ymir/files/find` and `x-ymir/symbols/find` off the runner's thread. Each find runs on its own thread with the
 //! FIND_MS_MAX deadline and the cancel flag of the close; the runner's loop takes the ended finds
 //! and replies. So a slow backend (fff's first scan of a large project, a slow rg, a long walk)
 //! holds only its own thread: the loop never waits on a search.
@@ -9,6 +9,9 @@ const harness_files = @import("../harness/files.zig");
 const backends = @import("../search/backends.zig");
 const Stop = @import("../search/stop.zig").Stop;
 const Wake = @import("agent.zig").Wake;
+const symbols = @import("symbols.zig");
+const installer = @import("../syntax/installer.zig");
+const TreeFinder = @import("../syntax/tree_finder.zig").TreeFinder;
 
 /// The most finds that run at once; one more is refused as overloaded.
 pub const SLOTS_MAX = 4;
@@ -17,16 +20,23 @@ pub const FIND_MS_MAX: u64 = 2_000;
 
 pub const Outcome = union(enum) {
     found: harness_files.Ranked,
+    symbols: symbols.Found,
     /// The deadline (or the close) ended the search.
     stopped: Stop.Error,
     out_of_memory,
 };
 
+/// What a find looks for: the project's files, or the definitions of a mention.
+pub const Kind = enum { files, symbols };
+
 pub const Request = struct {
     /// The JSON-RPC id as it came.
     id: []const u8,
+    kind: Kind = .files,
     query: []const u8,
     limit: u32,
+    /// `symbols`: the mention's path, relative to the root; empty: the whole project.
+    path: []const u8 = "",
 };
 
 pub const StartError = error{ OutOfMemory, Busy };
@@ -50,16 +60,26 @@ pub const Finds = struct {
     searcher: ?*backends.Searcher,
     /// The project folder; owned.
     root: []const u8,
+    /// The outlines of the symbol finds; shared by their threads.
+    trees: TreeFinder,
     /// Set at `destroy`: every running find ends at its next stop check.
     cancel: std.atomic.Value(bool) = .init(false),
     slots: [SLOTS_MAX]Slot,
 
-    /// The finds of `root` with `searcher` (null: the walk alone). The searcher outlives them.
-    pub fn create(gpa: std.mem.Allocator, io: std.Io, searcher: ?*backends.Searcher, root: []const u8) error{OutOfMemory}!*Finds {
+    /// The finds of `root` with `searcher` (null: the walk alone) and the grammars of `store`
+    /// (null: the built-ins). The searcher and the store outlive them.
+    pub fn create(gpa: std.mem.Allocator, io: std.Io, searcher: ?*backends.Searcher, store: ?*installer.Store, root: []const u8) error{OutOfMemory}!*Finds {
         assert(root.len > 0);
         const finds = try gpa.create(Finds);
         errdefer gpa.destroy(finds);
-        finds.* = .{ .gpa = gpa, .io = io, .searcher = searcher, .root = try gpa.dupe(u8, root), .slots = undefined };
+        finds.* = .{
+            .gpa = gpa,
+            .io = io,
+            .searcher = searcher,
+            .root = try gpa.dupe(u8, root),
+            .trees = .{ .io = io, .store = store },
+            .slots = undefined,
+        };
         for (&finds.slots) |*slot| slot.* = .{ .arena = .init(gpa), .stop = .{ .io = io } };
         return finds;
     }
@@ -71,6 +91,7 @@ pub const Finds = struct {
             if (slot.thread) |thread| thread.join();
             slot.arena.deinit();
         }
+        finds.trees.deinit();
         finds.gpa.free(finds.root);
         finds.gpa.destroy(finds);
     }
@@ -86,7 +107,13 @@ pub const Finds = struct {
         assert(slot.thread == null);
         const arena = slot.arena.allocator();
         errdefer _ = slot.arena.reset(.retain_capacity);
-        slot.request = .{ .id = try arena.dupe(u8, request.id), .query = try arena.dupe(u8, request.query), .limit = request.limit };
+        slot.request = .{
+            .id = try arena.dupe(u8, request.id),
+            .kind = request.kind,
+            .query = try arena.dupe(u8, request.query),
+            .limit = request.limit,
+            .path = try arena.dupe(u8, request.path),
+        };
         // The deadline counts from the request, not from the thread's start.
         slot.stop = .after_ms(finds.io, &finds.cancel, FIND_MS_MAX);
         slot.wake = wake;
@@ -132,13 +159,28 @@ pub const Finds = struct {
     fn run(finds: *Finds, index: u32) void {
         const slot = &finds.slots[index];
         assert(slot.state.load(.acquire) == .running);
-        const search: harness_files.Search = .{ .searcher = finds.searcher, .stop = slot.stop };
         const request = slot.request;
-        slot.outcome = if (harness_files.ranked_files(slot.arena.allocator(), finds.io, search, finds.root, request.query, request.limit)) |found|
-            .{ .found = found }
-        else |err| switch (err) {
-            error.OutOfMemory => .out_of_memory,
-            error.Canceled, error.Timeout => |stop| .{ .stopped = stop },
+        const arena = slot.arena.allocator();
+        slot.outcome = switch (request.kind) {
+            .files => files: {
+                const search: harness_files.Search = .{ .searcher = finds.searcher, .stop = slot.stop };
+                break :files if (harness_files.ranked_files(arena, finds.io, search, finds.root, request.query, request.limit)) |found|
+                    .{ .found = found }
+                else |err| switch (err) {
+                    error.OutOfMemory => .out_of_memory,
+                    error.Canceled, error.Timeout => |stop| .{ .stopped = stop },
+                };
+            },
+            .symbols => if (symbols.search(arena, finds.io, &finds.trees, finds.searcher, .{
+                .root = finds.root,
+                .path = request.path,
+                .query = request.query,
+            }, &finds.cancel)) |found|
+                .{ .symbols = found }
+            else |err| switch (err) {
+                error.OutOfMemory => .out_of_memory,
+                error.Canceled => .{ .stopped = error.Canceled },
+            },
         };
         // The slot may be released as soon as it is marked ended: read the wake first.
         const wake = slot.wake;

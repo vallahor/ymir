@@ -162,6 +162,7 @@ fn perform_intent(
         .palette_load => try load_palette(app, client, arena),
         .write_setting => |chosen| try write_setting(app, client, arena, chosen),
         .find_files => try find_files(app, client, arena),
+        .find_symbols => try find_symbols(app, client, arena),
         .grammars_status => |reason| try grammars_status(app, client, arena, reason),
         .grammars_install => try grammars_install(app, client, arena),
         .grammars_never => try grammars_never(app, client, arena),
@@ -350,6 +351,26 @@ fn find_files(app: *App, client: *Client, arena: Allocator) Error!void {
         else => |other| return other,
     };
     try app.mention.set_paths(app.gpa, query, found.paths);
+}
+
+/// `x-ymir/symbols/find` for the selector of the composer's `@` mention. A refusal shows its
+/// reason; the popup asks again when the selector or the path changes.
+fn find_symbols(app: *App, client: *Client, arena: Allocator) Error!void {
+    const session = try arena.dupe(u8, app.current() orelse return);
+    if (!app.mention.active or !app.mention.in_selector) return;
+    app.mention.asked = true;
+    const query = try arena.dupe(u8, app.mention.query());
+    const path = try arena.dupe(u8, app.mention.mention_path());
+    const params: wire.Params(.@"x-ymir/symbols/find") = .{
+        .session = session,
+        .path = path,
+        .query = query,
+    };
+    const found = client.call(arena, .@"x-ymir/symbols/find", params) catch |err| switch (err) {
+        error.Remote => return app.composer.refused(&client.last_error),
+        else => |other| return other,
+    };
+    try app.mention.set_symbols(app.gpa, path, query, found);
 }
 
 /// `x-ymir/grammars/status` for the grammar card. On the first open the card shows only when a

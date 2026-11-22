@@ -1062,6 +1062,42 @@ pub const XFilesFindResult = struct {
     backend: SearchBackend,
 };
 
+pub const XSymbolsFindParams = struct {
+    session: []const u8,
+    /// The mention's path relative to the project root: a file, or a folder whose files are
+    /// searched; null or empty: the files of the project whose text holds the query.
+    path: ?[]const u8 = null,
+    /// The text typed for a definition name; at most 256 bytes.
+    query: ?[]const u8 = null,
+};
+
+/// What a definition is.
+pub const XSymbolKind = enum { function, method, procedure, type, class, constant, @"test", module, macro, heading, @"struct", @"enum", @"union", interface, variable, section };
+
+/// `ready`: every candidate file was read. `partial`: a limit cut the answer or a file was not
+/// read. `unavailable`: no installed grammar reads the file. `hint`: no path and no query.
+pub const XSymbolsState = enum { ready, partial, unavailable, hint };
+
+pub const XSymbol = struct {
+    /// Relative to the project root, with `/` separators.
+    path: []const u8,
+    /// The dotted name with its enclosing definitions.
+    name: []const u8,
+    kind: XSymbolKind,
+    /// The first line of the definition, trimmed, at most 160 bytes.
+    signature: []const u8,
+    /// From 1.
+    line: i64,
+};
+
+pub const XSymbolsFindResult = struct {
+    /// Best first: an exact name, then the better match; at most 8.
+    symbols: []const XSymbol,
+    state: XSymbolsState,
+    /// The path is a folder: a chosen symbol puts its own file in the mention.
+    bind_path: bool,
+};
+
 /// The grammar of a language of the project: built into the binary, installed in the store
 /// (pinned, or the user's own), pinned but not installed, or none known.
 pub const XGrammarStatus = enum { builtin, installed, missing, unknown };
@@ -1687,6 +1723,7 @@ pub const method_types = [_]MethodTypes{
     types("x-ymir/backlog/set", XBacklogSetParams, XBacklogItemResult),
     types("x-ymir/backlog/clear", XBacklogClearParams, XBacklogClearResult),
     types("x-ymir/files/find", XFilesFindParams, XFilesFindResult),
+    types("x-ymir/symbols/find", XSymbolsFindParams, XSymbolsFindResult),
     types("x-ymir/grammars/status", SessionParams, XGrammarsStatusResult),
     types("x-ymir/grammars/install", XGrammarsInstallParams, XGrammarsInstallResult),
 };
