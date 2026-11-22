@@ -1,6 +1,6 @@
 # First-screen region checks
 
-Step 2 extends the [composer and slash record](../README.md). It uses the same session, real Git patch, reference PNG, logical coordinates and approved differences. The four pins are fixed at the start of this pass; no result describes a later moving branch tip.
+Step 2 extends the [composer and slash record](../README.md). It uses the same session, real Git patch, reference PNG, logical coordinates and approved differences. The first four pins are fixed at the start of this pass. A fifth pin adds the timeline owner's final spacing changes; it does not replace the initial timeline measurement. No result describes a moving branch tip.
 
 | Role | Production SHA |
 |---|---|
@@ -8,6 +8,7 @@ Step 2 extends the [composer and slash record](../README.md). It uses the same s
 | Timeline | `817ede208180961cadba5a44cfd9dd51ffa5e33a` |
 | Diff | `975bd5fa261e37188ea1874c744cc95e3c1634ec` |
 | Foundation | `07cebf8c2f47b2635cb24670e8715a0d4ca4f2b8` |
+| Timeline, final (tabs, bubble, work, rich reply only) | `9ccb58b35d15acfb938d7a280ce755082ac0c7b8` |
 
 `region_test.zig` in the parent directory runs one Zig test per region. Each test loads a fresh production app, expands the work header if drawn, clicks the editor, types `/`, and checks the focused open menu. Each region then measures this frame and runs its own input cases. Results are independent; a collapse, resize or focus change in one test cannot affect another. A reported `missing` box is not a zero-sized shape. Tagged draw commands and actual input outcomes serve different purposes. Neither establishes pixel-level approval of a complete region.
 

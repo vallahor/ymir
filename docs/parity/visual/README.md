@@ -47,4 +47,4 @@ Gap routing for main: `ymir/yw_396fbf4489b7b561` owns the composer card, four ed
 
 ## Review scope
 
-Use the candidate paths above to see which inputs were observable. `work_press=null` is not expanded work. An opened diff header is not a rendered patch. Geometry at density 1 in `matched/SHA/1x/` is a separate observation, not a scaled screenshot or a pass of the density-2 assertions. Narrow and accessibility-scale predictions in the oracle have not been accepted. No tabs, bubble, work, rich-reply, sidebar or expanded-Diff region is under review in this step.
+Use the candidate paths above to see which inputs were observable. `work_press=null` is not expanded work. An opened diff header is not a rendered patch. Geometry at density 1 in `matched/SHA/1x/` is a separate observation, not a scaled screenshot or a pass of the density-2 assertions. Narrow and accessibility-scale predictions in the oracle have not been accepted. The composer and slash results do not cover other regions. For the next pass, see the [six region oracles and pinned replay matrix](regions/README.md) and the [aligned region comparisons](comparisons/regions/README.md).
