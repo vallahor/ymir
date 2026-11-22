@@ -26,6 +26,7 @@ const ask_card = @import("ask_card.zig");
 const backlog = @import("../workers/backlog.zig");
 const fold = @import("../agent/fold.zig");
 const risk_review = @import("../workers/risk_review.zig");
+const git_facts = @import("../workers/git_facts.zig");
 const agent_module = @import("agent.zig");
 
 /// The longest a request waits for the host's reply row.
@@ -638,7 +639,8 @@ pub const Coordination = struct {
 
     /// done{status, summary, checks?, issues?, not_checked?}: a worker run's result. The
     /// status goes to the host (the run's report); the result table comes back with its line.
-    /// A pass needs checks, each with exit 0. The git facts of the result are not built.
+    /// A pass needs checks, each with exit 0, unless the checkout has no commit since the
+    /// base and no uncommitted file. The git facts of the checkout go with the result.
     fn done(coordination: *Coordination, arena: Allocator, args_json: []const u8) Allocator.Error!catalog_module.Result {
         switch (coordination.coordinator.caller.role) {
             .main, .oracle => return .{ .text = "report{}: only a worker run reports a result; this session is not one.", .failed = true },
@@ -667,14 +669,16 @@ pub const Coordination = struct {
                 .why => |why| return refused(arena, "{s} Form: {s}", .{ why, REPORT_FORM }),
             }
         }
+        const git = try coordination.git_read(arena);
+        const no_changes = if (git) |facts| facts.no_changes() else false;
         if (status == .pass) {
-            if (checks.items.len == 0) return .{ .text = "report{}: this run changed files, so a pass needs its checks: checks={{cmd=\"./test.sh\", exit=0}, ...}, one per command you ran, with the exit you read (\"./test.sh exit 0\" works too). Without checks, report status=\"issues\" and list what you did not check in not_checked.", .failed = true };
+            if (checks.items.len == 0 and !no_changes) return .{ .text = "report{}: this run changed files, so a pass needs its checks: checks={{cmd=\"./test.sh\", exit=0}, ...}, one per command you ran, with the exit you read (\"./test.sh exit 0\" works too). Without checks, report status=\"issues\" and list what you did not check in not_checked.", .failed = true };
             for (checks.items) |check| if (check.exit != 0)
                 return refused(arena, "report{{}}: check {f} exited {d}, so this is not a pass: fix it and run it again, or report status=\"issues\" with the failure in issues.", .{ std.json.fmt(check.cmd, .{}), check.exit });
         }
-        const line = try result_line(arena, status, summary, checks.items, lists[0].len);
-        const risk = try coordination.risk_classify(arena, line, summary);
-        const reply = request(coordination, arena, .{ .kind = .report, .status = status, .review = risk }) catch |err| switch (err) {
+        const line = try result_line(arena, status, summary, checks.items, lists[0].len, git);
+        const risk = if (no_changes) "" else try coordination.risk_classify(arena, line, summary);
+        const reply = request(coordination, arena, .{ .kind = .report, .status = status, .review = risk, .git = git }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return refused(arena, "report{{}}: the host did not take the result ({t}); call done{{}} again.", .{err}),
         };
@@ -685,6 +689,7 @@ pub const Coordination = struct {
             .checks = checks.items,
             .issues = lists[0],
             .not_checked = lists[1],
+            .git = git,
             .line = line,
             .text = line,
         }, .{}) };
@@ -709,6 +714,18 @@ pub const Coordination = struct {
             found.same_model = choice.same;
         };
         return found.encode(arena);
+    }
+
+    /// The git facts of a worker's checkout: its worktree, else its cwd. Null: not a worker,
+    /// or not a git checkout.
+    fn git_read(coordination: *Coordination, arena: Allocator) Allocator.Error!?git_facts.GitFacts {
+        if (coordination.coordinator.caller.role != .worker) return null;
+        var checkout = coordination.worktree_of(arena) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => "",
+        };
+        if (checkout.len == 0) checkout = coordination.coordinator.caller.cwd;
+        return git_facts.read(arena, coordination.io, checkout);
     }
 
     /// The worktree path of the caller's run; empty: none.
@@ -875,19 +892,25 @@ pub const Coordination = struct {
         return .{ .items = out.items };
     }
 
-    /// The one line of a result: "pass · 1 check ok", "issues · 2 checks, 1 failed · 1 issue",
-    /// "blocked · the reason".
-    fn result_line(arena: Allocator, status: run_module.Report, summary: []const u8, checks: []const ResultCheck, issues: usize) Allocator.Error![]const u8 {
+    /// The one line of a result: "pass · 3f2a1b0c · 1 check ok", "issues · 3f2a1b0c · 2
+    /// checks, 1 failed · 1 issue · uncommitted", "blocked · the reason". The commit and
+    /// "uncommitted" come from the git facts of the checkout.
+    fn result_line(arena: Allocator, status: run_module.Report, summary: []const u8, checks: []const ResultCheck, issues: usize, git: ?git_facts.GitFacts) Allocator.Error![]const u8 {
         var out: std.Io.Writer.Allocating = .init(arena);
         const w = &out.writer;
         var failed_count: usize = 0;
         for (checks) |check| failed_count += @intFromBool(check.exit != 0);
         const plural = if (checks.len == 1) "" else "s";
         w.writeAll(@tagName(status)) catch return error.OutOfMemory;
+        if (git) |facts| if (facts.head.len > 0) w.print(" · {s}", .{git_facts.short(facts.head)}) catch return error.OutOfMemory;
+        const no_changes = if (git) |facts| facts.no_changes() else false;
         if (checks.len > 0) {
             if (failed_count == 0) w.print(" · {d} check{s} ok", .{ checks.len, plural }) catch return error.OutOfMemory else w.print(" · {d} check{s}, {d} failed", .{ checks.len, plural, failed_count }) catch return error.OutOfMemory;
-        } else if (status != .blocked) w.writeAll(" · no checks") catch return error.OutOfMemory;
+        } else if (status != .blocked) {
+            w.writeAll(if (no_changes) " · no changes; no checks needed" else " · no checks") catch return error.OutOfMemory;
+        }
         if (issues > 0) w.print(" · {d} issue{s}", .{ issues, if (issues == 1) "" else "s" }) catch return error.OutOfMemory;
+        if (git) |facts| if ((facts.dirty orelse 0) > 0) w.writeAll(" · uncommitted") catch return error.OutOfMemory;
         if (status == .blocked and summary.len > 0) {
             var first = summary[0 .. std.mem.findScalar(u8, summary, '\n') orelse summary.len];
             if (first.len > 120) {
@@ -1430,6 +1453,98 @@ test "runner coordination: start{} writes a request row and gets the host's repl
     try testing.expectEqualStrings("sup:s_1", run.parent);
     try testing.expect(std.mem.find(u8, run.policy, "exec rm *") != null);
     try testing.expect(std.mem.find(u8, run.policy, "exec git push *") != null);
+}
+
+test "runner coordination: done{} of a worker with 2 commits and one dirty file gives its git facts to the line, the run row and the end notice" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tree = try git_facts.test_repo(arena, io, &tmp);
+    var project_buffer: [256]u8 = undefined;
+    const project_db = try std.fmt.bufPrintSentinel(&project_buffer, ".zig-cache/tmp/{s}/project.db", .{&tmp.sub_path}, 0);
+    var planner_buffer: [256]u8 = undefined;
+    const planner_db = try std.fmt.bufPrintSentinel(&planner_buffer, ".zig-cache/tmp/{s}/planner.db", .{&tmp.sub_path}, 0);
+    var system_clock: clock_module.SystemClock = .init(io);
+
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{ .db = try store.open(.project, project_db, .read_write, &refusal), .bell = try bell_module.Bell.open(io) };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, system_clock.clock(), .{
+        .runners = .{ .context = &host.context, .vtable = &.{ .spawn = TestHost.spawn, .kill = TestHost.kill } },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+    const draft: run_module.Run = draft: {
+        var run: run_module.Run = .{};
+        errdefer run.deinit(gpa);
+        try run.set(gpa, "id", "yw_c");
+        try run.set(gpa, "parent", "sup:s_1");
+        try run.set(gpa, "task", "work");
+        try run.set(gpa, "wt_path", tree);
+        break :draft run;
+    };
+    const c = try host.scheduler.start(draft);
+
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, system_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "yw_c", .session = "s_c", .cwd = "/p", .policy = "", .role = .worker },
+        .reply_timeout_ms = 10_000,
+    });
+    defer coordination.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    const thread = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    var joined = false;
+    defer if (!joined) {
+        host.stop.store(true, .release);
+        thread.join();
+    };
+    const result = try Coordination.helper_call(&coordination, arena, .done, "{\"status\":\"pass\",\"checks\":[\"make exit 0\"]}", &stop);
+    host.stop.store(true, .release);
+    thread.join();
+    joined = true;
+    errdefer std.debug.print("done: {s}\n", .{result.text});
+    try testing.expect(!result.failed);
+    const facts = (try git_facts.read(arena, io, tree)) orelse return error.NoFacts;
+    const short = git_facts.short(facts.head);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "pass · {s} · 1 check ok · uncommitted", .{short}), result.text);
+    const Details = struct { git: git_facts.GitFacts };
+    const details = try std.json.parseFromSliceLeaky(Details, arena, result.details_json, .{ .ignore_unknown_fields = true });
+    try testing.expectEqualStrings(facts.head, details.git.head);
+    try testing.expectEqualStrings("ymir/w", details.git.branch);
+    try testing.expectEqualStrings("main", details.git.base);
+    try testing.expectEqual(2, details.git.ahead.?);
+    try testing.expectEqual(0, details.git.behind.?);
+    try testing.expectEqual(1, details.git.dirty.?);
+
+    // The run row keeps the facts.
+    const run = host.scheduler.actor.get(c);
+    try testing.expectEqual(.pass, run.report);
+    const kept = try std.json.parseFromSliceLeaky(git_facts.GitFacts, arena, run.report_git, .{});
+    try testing.expectEqual(2, kept.ahead.?);
+    try testing.expectEqual(1, kept.dirty.?);
+    var statement = try host.db.prepare("SELECT json_extract(data, '$.report_git') FROM run WHERE id = 'yw_c'");
+    defer statement.finalize();
+    try testing.expect(try statement.step());
+    try testing.expectEqualStrings(run.report_git, statement.column_text(0));
+
+    // The end notice to the parent names them.
+    try host.scheduler.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "all done" } } });
+    const mails = try db_module.mail_take(host.db, gpa, "sup:s_1", 10);
+    defer db_module.Mail.free_all(gpa, mails);
+    try testing.expectEqual(1, mails.len);
+    const want = try std.fmt.allocPrint(arena, "\nGit: branch ymir/w · head {s} · 2 ahead, 0 behind main · 1 uncommitted file", .{short});
+    try testing.expect(std.mem.find(u8, mails[0].text, want) != null);
 }
 
 test "runner coordination: msg details with an unknown member still read" {

@@ -161,7 +161,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .transcript = .{ .fields = &.{ "id", "role", "tool", "grep", "from", "last", "limit" }, .usage = "transcript{id}", .returns = "{messages, text}" },
     .claim = .{ .fields = &.{ "paths", "priority" }, .usage = CLAIM_USAGE, .returns = "true; a busy path raises" },
     .worker = .{ .fields = &.{ "id", "cancel", "model", "effort", "brief" }, .usage = "worker{id, cancel?|model?|brief?}", .returns = "{id, state, text}" },
-    .done = .{ .fields = &.{ "status", "summary", "text", "checks", "issues", "not_checked" }, .usage = "done{status=\"pass\"|\"issues\"|\"blocked\", summary, checks?, issues?, not_checked?}", .returns = "{status, summary, checks, issues, not_checked, line, text}" },
+    .done = .{ .fields = &.{ "status", "summary", "text", "checks", "issues", "not_checked" }, .usage = "done{status=\"pass\"|\"issues\"|\"blocked\", summary, checks?, issues?, not_checked?}", .returns = "{status, summary, checks, issues, not_checked, git, line, text}" },
     .decide = .{ .fields = &.{ "what", "why", "evidence", "result", "step", "plan", "id" }, .usage = "decide{what, why, evidence, result?, step?} or decide{id, result}", .returns = "{plan, decision, text}" },
     .decisions = .{ .fields = &.{ "query", "limit", "id", "offset" }, .usage = "decisions{query?, limit?}", .returns = "the user's earlier answers as text" },
     .ask_user = .{ .fields = &.{"questions"}, .usage = "ask_user{questions={{question, options or kind}}}", .returns = "the user's answers as text" },

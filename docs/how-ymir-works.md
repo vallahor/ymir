@@ -586,7 +586,9 @@ the end (`server/src/workers/risk_review.zig`).
   of the worker clears the review: its next `done{}` classifies again. A cancel of the worker while its notice is
   held stops the reviewer, and the notice goes at once with `review failed: cancelled`.
 - The held notice survives a host restart: the run row keeps the review and `told`. At `recover()`, a done run
-  whose review notice was not told is held again, and the review goes on.
+  whose review notice was not told is held again, and the review goes on. The notice's mail rows and the `told`
+  mark of the run row go in one transaction (`server/src/workers/scheduler.zig:Scheduler.tell`): a crash between
+  them leaves neither, so the restart sends the notice exactly once.
 
 A reviewer never stops the end: every outcome releases the notice. Tests:
 `server/src/workers/risk_review.zig` "risk review: a safe diff gives no reasons; each risky path gives its kind",
@@ -595,6 +597,7 @@ A reviewer never stops the end: every outcome releases the notice. Tests:
 `server/src/workers/risk_review.zig` "risk review: a reviewer that dies or times out gives review failed, and the end still goes",
 `server/src/workers/risk_review.zig` "risk review: a cancel of a held worker stops its reviewer and sends the notice at once",
 `server/src/workers/risk_review.zig` "risk review: a held notice survives a host restart; the review goes on and releases it",
+`server/src/workers/risk_review.zig` "risk review: a crash between the held notice and its told mark sends the notice once after a restart",
 `server/src/workers/risk_review.zig` "risk review: the reviewer's model is the next listed model of the worker's provider, else the worker's own",
 `server/src/workers/risk_review.zig` "risk review: a head that moves during a round starts the next one; after the last the notice says review again",
 `server/src/workers/risk_review.zig` "risk review: a slow head read holds only its review; the step does not wait, and at most 4 reads run",
@@ -744,6 +747,18 @@ answer, which the scheduler keeps on the run row (`server/src/workers/scheduler.
 workers report to `sup:<session>`. A run that monitors it gets `[ymir down] <id> (<agent>) ended: <state> — <error>`.
 The scheduler has one hold point for this notice (`NoticeHook`): a hook can hold it, and the parent hears nothing
 until the scheduler releases it.
+
+**Git facts.** At `done{}`, a worker's runner reads the git facts of its checkout (its worktree, else its cwd):
+the HEAD commit, the branch, the base (the branch of the main checkout), the commits ahead of and behind the
+base, and the count of uncommitted files (`server/src/workers/git_facts.zig:read`). Each fact is one git command
+with a 10 s timeout and a 1 MiB output limit; a fact that git does not give stays unknown, and `done{}` goes on.
+The result line gets the short commit and `uncommitted` (`pass · 3f2a1b0c · 1 check ok · uncommitted`), the
+`done{}` details get `git`, the run row keeps them (`report_git`), and the end notice gets a line
+`Git: branch ymir/w · head 3f2a1b0c · 2 ahead, 0 behind main · 1 uncommitted file`. A checkout with no commit
+since the base and no uncommitted file has no changes: a pass needs no checks, the line says
+`no changes; no checks needed`, and no risk review runs. Tests:
+`server/src/workers/git_facts.zig` "git facts: a worktree with 2 commits and one uncommitted file; the main checkout; no repository",
+`server/src/runner/coordination.zig` "runner coordination: done{} of a worker with 2 commits and one dirty file gives its git facts to the line, the run row and the end notice".
 
 **Worktrees.** A run that asks for a worktree gets `<root>/.ymir/local/worktrees/<id>` on the branch `ymir/<id>`.
 `git worktree add` runs on a pool thread (`server/src/workers/prep.zig:Prep`): the run stays queued and holds no

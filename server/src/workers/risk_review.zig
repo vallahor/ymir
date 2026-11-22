@@ -498,7 +498,7 @@ fn trimmed(text: ?[]const u8) ?[]const u8 {
 }
 
 /// The output of one git command in `cwd`; null when it fails, does not start or takes too long.
-fn git(arena: Allocator, io: Io, cwd: []const u8, args: []const []const u8) error{OutOfMemory}!?[]const u8 {
+pub fn git(arena: Allocator, io: Io, cwd: []const u8, args: []const []const u8) error{OutOfMemory}!?[]const u8 {
     var argv: [GIT_ARGS_MAX + 3][]const u8 = undefined;
     assert(args.len <= GIT_ARGS_MAX);
     argv[0..3].* = .{ "git", "-C", cwd };
@@ -1316,6 +1316,61 @@ test "risk review: a held notice survives a host restart; the review goes on and
     defer again.deinit();
     _ = try again.recover();
     try testing.expectEqual(0, again.held.items.len);
+}
+
+test "risk review: a crash between the held notice and its told mark sends the notice once after a restart" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake_clock: clock_module.FakeClock = .{ .wall = 1_000 };
+    var context: u8 = 0;
+    {
+        var s = test_scheduler(&t, fake_clock.clock(), &context);
+        defer s.deinit();
+        var hold: HoldExecutor = .{};
+        var reads = hold.reads();
+        const p = try s.start(try test_run("yw_p", "sup:s1"));
+        const c = try s.start(try test_run("yw_c", "yw_p"));
+        try s.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .worker, .arg = "yw_c" } } } });
+        try report_risky(&s, arena, "yw_c");
+        try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "worker answer" } } });
+        step(&s, &reads);
+        const r = try reviewer_of(&s, arena, c);
+        try s.send(.{ .turn_ended = .{ .run = r, .end = .{ .done = "Verdict: approve" } } });
+        // The host stops after the notice's mail row and before its told mark.
+        scheduler_module.fail_points.armed = .notice_before_told;
+        step(&s, &reads);
+        try testing.expectEqual(null, scheduler_module.fail_points.armed);
+        try testing.expect(!s.actor.get(c).told);
+        try testing.expectEqual(0, try db_module.mail_unread(t.db, "yw_p"));
+    }
+    // The restart holds the notice again and sends it once.
+    {
+        var s = test_scheduler(&t, fake_clock.clock(), &context);
+        defer s.deinit();
+        var hold: HoldExecutor = .{};
+        var reads = hold.reads();
+        _ = try s.recover();
+        const c = s.actor.find("yw_c") orelse return error.NotRecovered;
+        try testing.expectEqualSlices(u32, &.{c}, s.held.items);
+        step(&s, &reads);
+        try testing.expect(s.actor.get(c).told);
+        try testing.expectEqual(0, s.held.items.len);
+    }
+    // A later restart sends nothing more.
+    var again = test_scheduler(&t, fake_clock.clock(), &context);
+    defer again.deinit();
+    var hold: HoldExecutor = .{};
+    var reads = hold.reads();
+    _ = try again.recover();
+    step(&again, &reads);
+    try testing.expectEqual(0, again.held.items.len);
+    const mails = try db_module.mail_take(t.db, testing.allocator, "yw_p", 10);
+    defer db_module.Mail.free_all(testing.allocator, mails);
+    try testing.expectEqual(1, mails.len);
+    try testing.expect(std.mem.find(u8, mails[0].text, "Verdict: approve") != null);
 }
 
 test "risk review: the reviewer's model is the next listed model of the worker's provider, else the worker's own" {

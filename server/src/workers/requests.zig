@@ -14,6 +14,7 @@ const bell_module = @import("bell.zig");
 const scheduler_module = @import("scheduler.zig");
 const cleanup = @import("cleanup.zig");
 const risk_review = @import("risk_review.zig");
+const git_facts = @import("git_facts.zig");
 
 const Run = run_module.Run;
 const Db = db_module.Db;
@@ -52,6 +53,8 @@ pub const Request = struct {
     status: ?run_module.Report = null,
     /// report: the pending risk review (`risk_review.Review` as JSON); empty: none.
     review: []const u8 = "",
+    /// report: the git facts of the sender's checkout; null: none were read.
+    git: ?git_facts.GitFacts = null,
 };
 
 pub const Reply = struct {
@@ -154,7 +157,8 @@ fn handle(scheduler: *scheduler_module.Scheduler, arena: std.mem.Allocator, send
         .report => {
             const status = request.status orelse return .{ .ok = false, .@"error" = "report needs a status: pass, issues or blocked" };
             const index = scheduler.actor.find(sender) orelse return .{ .ok = false, .@"error" = "no such run" };
-            try scheduler.send(.{ .report = .{ .run = index, .status = status, .review = request.review } });
+            const git = if (request.git) |facts| try std.json.Stringify.valueAlloc(arena, facts, .{}) else "";
+            try scheduler.send(.{ .report = .{ .run = index, .status = status, .review = request.review, .git = git } });
             return .{ .ok = true, .id = sender };
         },
     }

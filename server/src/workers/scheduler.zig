@@ -19,6 +19,7 @@ const cleanup_module = @import("cleanup.zig");
 const protocol = @import("../wire/protocol.zig");
 const sources = @import("../search/sources.zig");
 const risk_review = @import("risk_review.zig");
+const git_facts = @import("git_facts.zig");
 
 const Actor = actor_module.Actor;
 const Msg = actor_module.Msg;
@@ -134,13 +135,20 @@ pub fn end_text(gpa: std.mem.Allocator, run: *const Run, subtree: run_module.Usa
     var review_arena: std.heap.ArenaAllocator = .init(gpa);
     defer review_arena.deinit();
     const review = try risk_review.notice_of(review_arena.allocator(), run);
+    const git = git_of(review_arena.allocator(), run);
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
-    end_text_write(&out.writer, run, subtree, answer, review, config) catch return error.OutOfMemory;
+    end_text_write(&out.writer, run, subtree, answer, review, git, config) catch return error.OutOfMemory;
     return out.toOwnedSlice();
 }
 
-fn end_text_write(w: *std.Io.Writer, run: *const Run, subtree: run_module.Usage, answer: []const u8, review: []const u8, config: actor_module.Config) std.Io.Writer.Error!void {
+/// The git facts of a done run's report; null: none, or the row's JSON does not read.
+fn git_of(arena: std.mem.Allocator, run: *const Run) ?git_facts.GitFacts {
+    if (run.state != .done or run.report_git.len == 0) return null;
+    return std.json.parseFromSliceLeaky(git_facts.GitFacts, arena, run.report_git, .{ .ignore_unknown_fields = true }) catch null;
+}
+
+fn end_text_write(w: *std.Io.Writer, run: *const Run, subtree: run_module.Usage, answer: []const u8, review: []const u8, git: ?git_facts.GitFacts, config: actor_module.Config) std.Io.Writer.Error!void {
     const head = switch (run.state) {
         .done => "completed",
         .cancelled => "cancelled",
@@ -167,6 +175,10 @@ fn end_text_write(w: *std.Io.Writer, run: *const Run, subtree: run_module.Usage,
     try w.writeAll("; subtree: ");
     try cost_text(w, subtree.cost);
     try w.writeAll(" (excludes summaries and keepwarm)");
+    if (git) |facts| {
+        try w.writeByte('\n');
+        try git_facts.write_line(w, &facts);
+    }
     if (review.len != 0) try w.print("\n\n{s}", .{review});
     if (answer.len != 0) try w.print("\n\n{s}", .{answer});
 }
@@ -197,6 +209,22 @@ pub const LOST = "no scheduler held it (its record was lost); its agent is gone"
 
 /// How often the live rows are compared with the run table in memory: the tree check interval.
 pub const ADOPT_CHECK_MS: i64 = cleanup_module.CHECK_MS;
+
+/// The named points between two writes where a test injects a failure (a crash).
+pub const FailPoint = enum { notice_before_told };
+
+/// The fail points: a no-op outside tests.
+pub const fail_points = struct {
+    pub var armed: ?FailPoint = null;
+
+    fn check(comptime point: FailPoint) error{Injected}!void {
+        if (!@import("builtin").is_test) return;
+        if (armed == point) {
+            armed = null;
+            return error.Injected;
+        }
+    }
+};
 
 /// The head of the mail that asks a parent to approve a cleanup.
 pub const CLEANUP_ASK_PREFIX = "[ymir cleanup] ";
@@ -264,7 +292,7 @@ pub const Scheduler = struct {
         scheduler.* = undefined;
     }
 
-    pub const Error = actor_module.Error || db_module.Error || error{LimitRefused};
+    pub const Error = actor_module.Error || db_module.Error || error{ LimitRefused, Injected };
 
     /// The reasons of the last start that a limit refused.
     pub fn refused(scheduler: *const Scheduler) []const u8 {
@@ -584,20 +612,34 @@ pub const Scheduler = struct {
         // the ring still ends the caller's wait. A risk reviewer's answer is its parent's
         // verdict, which goes in the parent's own end notice.
         const read = run.agent == .consultant or risk_review.is_reviewer(run);
-        _ = try db_module.mail_send(scheduler.db, .{ .sender = db_module.SENDER_YMIR, .recipient = recipient, .text = text, .read = read }, now);
-        if (scheduler.options.ring) |r| r.ring(run.parent);
         const watchers = try db_module.monitors_of(scheduler.db, gpa, run.id);
         defer {
             for (watchers) |watcher| gpa.free(watcher);
             gpa.free(watchers);
         }
-        if (watchers.len != 0) {
-            const down = try down_text(gpa, run);
-            defer gpa.free(down);
+        const down = if (watchers.len != 0) try down_text(gpa, run) else "";
+        defer if (watchers.len != 0) gpa.free(down);
+        // The notices and the told mark go in one transaction: a crash between the mail and
+        // the mark rolls the mail back, and the restart sends the notice once. A mark that
+        // does not write (a failed row write, not a crash) does not stop the notice: the run
+        // row with `told` is written again with the run's other unsaved changes.
+        try scheduler.db.begin_immediate();
+        {
+            errdefer scheduler.db.rollback();
+            _ = try db_module.mail_send(scheduler.db, .{ .sender = db_module.SENDER_YMIR, .recipient = recipient, .text = text, .read = read }, now);
             for (watchers) |watcher| {
                 _ = try db_module.mail_send(scheduler.db, .{ .sender = db_module.SENDER_YMIR, .recipient = watcher, .text = down }, now);
-                if (scheduler.options.ring) |r| r.ring(watcher);
             }
+            try fail_points.check(.notice_before_told);
+            db_module.run_told_mark(scheduler.db, run.id) catch |err| {
+                std.log.warn("workers: the told mark of run {s} did not reach project.db: {t}", .{ run.id, err });
+            };
+        }
+        try scheduler.db.commit();
+        // The rings follow the commit: a ring before the rows is a lost wake.
+        if (scheduler.options.ring) |r| {
+            r.ring(run.parent);
+            for (watchers) |watcher| r.ring(watcher);
         }
         scheduler.send_end(.{ .told = .{ .run = index } });
     }
