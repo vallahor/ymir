@@ -374,6 +374,10 @@ const Fixture = struct {
     current: ?[]const u8 = null,
     snapshot: ?wire.Snapshot = null,
     focus: ?ymir_app.app.Pane = null,
+    draft: []const u8 = "",
+    commands: ?wire.CommandsListResult = null,
+    settings: []const wire.SettingValue = &.{},
+    stats: ?wire.SessionStats = null,
     /// The project folder's name in the breadcrumb.
     project: []const u8 = "",
     /// What the sidebar shows that the host does not serve yet.
@@ -399,6 +403,10 @@ fn load_fixture(app: *App, io: std.Io, arena: std.mem.Allocator, path: []const u
     try ymir_app.sidebar.load_fixture(app, fixture.sidebar);
     if (fixture.snapshot) |snapshot| try app.timeline.load(arena, snapshot);
     if (fixture.focus) |pane| app.focus = pane;
+    app.composer.set_text(fixture.draft);
+    if (fixture.commands) |commands| try app.palette.fill(app.gpa, commands, .{}, &.{});
+    for (fixture.settings) |setting| app.take_setting(setting.key, setting.value);
+    if (fixture.stats) |stats| app.status.set_stats(stats);
     if (fixture.diff) |diff| try app.diff.load(diff.files, diff.head, diff.base);
     for (fixture.errors) |text| app.toasts.push_error(text, 0);
     if (fixture.disk_free) |free| app.toasts.observe_disk(free);

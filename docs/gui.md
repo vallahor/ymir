@@ -18,6 +18,14 @@ and `zig build test -Dgui` also cover the GUI. `zig build run_gui -Dgui -- ARGS`
 A release made with `tools/release.lua --gui` ships `ymir` beside `ymir-server` and puts the GUI licences in its
 `licenses/` folder ([install.md](install.md#the-release-folder)).
 
+## Text faces
+
+On macOS, the window and offscreen renderer use the system UI face, its semibold weight, and the
+system monospace face. CoreText selects a fallback for a missing character and draws into the
+coverage atlas. System font files never go through stb_truetype. If the system has no glyph,
+`ymir` tries its bundled faces and then draws a missing-glyph box. On Linux and Windows it uses
+the bundled faces directly.
+
 ## Start the GUI
 
 ```
