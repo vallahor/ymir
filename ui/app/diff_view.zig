@@ -679,7 +679,8 @@ fn draw_toolbar(view: *DiffView, ctx: *Context, sizes: Sizes, pane_width: f32) E
 /// `head → base`: the head branch (dim, cut at `head_max`), an arrow ("vs" in a narrow pane)
 /// and the base branch's picker.
 fn draw_branches(view: *const DiffView, ctx: *Context, sizes: Sizes, pane_width: f32) Error!void {
-    const head = ctx.label_size(.{ .role = .small, .style = .caption }, view.head()).width;
+    const label = ctx.label_size(.{ .role = .small, .style = .caption }, view.head());
+    const head = ctx.metrics.text_width(label.width);
     const head_width = @min(head + ctx.metrics.gap(.label_overhang), sizes.head_max);
     _ = try ymui.box_begin(ctx, @src(), .{
         .tag = "head",
