@@ -688,6 +688,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         },
         .secrets = &secrets.known,
         .secrets_refresh = secrets.refresher(),
+        .default_model = init.environ_map.get("YMIR_MODEL") orelse "",
     });
     defer claude_agent.deinit();
     claude_agent.gate = gate.agent_gate();
