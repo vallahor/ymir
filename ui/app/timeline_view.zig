@@ -1898,6 +1898,180 @@ fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, diff: ?*DiffV
                         .align_y = .center,
                         .padding_x = if (ctx.metrics.unit == .pixel) .sm else .none,
                         .gap = if (file) .file_icon_gap else .none,
+                        .fill = if (file) .raised else .none,
+                        .radius = .round,
+                    });
+                    if (file) try file_badge(ctx, @src(), subject);
+                    _ = try ymui.label(ctx, @src(), clip(subject), .{
+                        .role = if (file or verb == .list) .ui else .mono,
+                        .wrap = .none,
+                    });
+                    ymui.row_end(ctx);
+                }
+            } else {
+                _ = try ymui.label(ctx, @src(), clip(row.title), .{ .role = .bold, .wrap = .none });
+                if (row.detail == .command) if (row.detail.command.exit) |exit| {
+                    if (exit != 0) {
+                        var buffer: [40]u8 = undefined;
+                        const code = std.mem.print(&buffer, "exit {d}", .{exit}) catch unreachable;
+                        _ = try ymui.label(ctx, @src(), code, .{ .color = .danger, .wrap = .none });
+                    }
+                };
+            }
+        },
+        .output => {
+            try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
+            const spans = code_of(line, row);
+            if (spans.len == 0) {
+                const options: ymui.element.LabelOptions = .{
+                    .role = .mono,
+                    .color = .muted,
+                    .wrap = .none,
+                };
+                _ = try ymui.label(ctx, @src(), visible, options);
+            } else {
+                const text = clip(part);
+                try draw_code(
+                    ctx,
+                    text,
+                    @intCast(text.len - visible.len),
+                    line.start,
+                    spans,
+                    .muted,
+                );
+            }
+        },
+        .diff_add, .diff_remove, .diff_context => {
+            try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
+            const spans = code_of(line, row);
+            if (spans.len == 0) {
+                _ = try ymui.label(ctx, @src(), visible, .{ .role = .mono, .wrap = .none });
+            } else {
+                const text = clip(part);
+                const skipped: u32 = @intCast(text.len - visible.len);
+                try draw_code(ctx, text, skipped, line.start, spans, .text);
+            }
+        },
+        .diff_meta => {
+            try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
+            const options: ymui.element.LabelOptions = .{
+                .role = .mono,
+                .color = .faint,
+                .wrap = .none,
+            };
+            _ = try ymui.label(ctx, @src(), visible, options);
+        },
+        .patch_path => {
+            try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
+            const options: ymui.element.LabelOptions = .{
+                .role = .bold,
+                .color = .strong,
+                .wrap = .none,
+            };
+            _ = try ymui.label(ctx, @src(), visible, options);
+        },
+        .script => {
+            // The gap the other block lines have after their indent, as a space.
+            try app_file.blank(ctx, @src(), indent_and_space(depth_of(row) + 1));
+            const text = clip(part);
+            try draw_code(
+                ctx,
+                text,
+                @intCast(text.len - visible.len),
+                line.start,
+                code_of(line, row),
+                .text,
+            );
+        },
+        .more => {
+            try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
+            var buffer: [64]u8 = undefined;
+            const noun = if (line.len == 1) "line" else "lines";
+            const shown = std.mem.print(&buffer, "… {d} more {s}", .{ line.len, noun }) catch
+                unreachable;
+            const options: ymui.element.LabelOptions = .{
+                .role = .mono,
+                .color = .faint,
+                .wrap = .none,
+            };
+            _ = try ymui.label(ctx, @src(), shown, options);
+        },
+    }
+}
+
+/// The 16-point glyph is centered in a 24-point lane; the normal row gap supplies four more.
+fn work_icon(
+    ctx: *Context,
+    src: std.lang.SourceLocation,
+    icon: ymui.command.Icon,
+    color: ColorToken,
+) Error!ymui.Id {
+    const side = icon.side(&ctx.metrics);
+    const width = if (ctx.metrics.unit == .pixel) side * 1.5 else side;
+    const id = try ymui.row_begin(ctx, src, .{
+        .width = .{ .fixed = width },
+        .height = .grow,
+        .align_x = .center,
+        .align_y = .center,
+    });
+    _ = try ymui.label(ctx, @src(), icon.glyph(), .{ .icon = icon, .color = color, .wrap = .none });
+    ymui.row_end(ctx);
+    return id;
+}
+
+fn file_badge(ctx: *Context, src: std.lang.SourceLocation, path: []const u8) Error!void {
+    const icon: ymui.command.Icon = .file;
+    _ = try ymui.label(ctx, src, icon.glyph(), .{
+        .icon = icon,
+        .file_icon = ymui.command.FileIcon.from_path(path),
+        .color = .muted,
+        .wrap = .none,
+    });
+}
+
+fn icon_label(ctx: *Context, src: std.lang.SourceLocation, icon: ymui.command.Icon) Error!void {
+    _ = try ymui.label(ctx, src, icon.glyph(), .{ .icon = icon, .color = .muted, .wrap = .none });
+}
+
+/// The inline parts of a markdown line in `[from, to)` (a piece of its wrap) as labels side by
+/// side: code in mono, bold text in bold, a link underlined with its target.
+fn draw_inline(ctx: *Context, diff: ?*DiffView, bytes: []const u8, from: u32, to: u32) Error!void {
+    var parts: markdown.Inline = .init(bytes);
+    var count: u32 = 0;
+    var start: u32 = 0;
+    while (parts.next()) |span| : (start = parts.position) {
+        count += 1;
+        var options: ymui.element.LabelOptions = .{ .key = .{ .number = count }, .wrap = .none, .text_width = .advance };
+        // The rest of the line is one plain part at the limit.
+        const last = count == INLINE_SPANS_MAX;
+        const span_start = if (last) start else span.start;
+        const span_end: u32 = if (last) @intCast(bytes.len) else span.start + span.len;
+        if (span_start >= to) return;
+        const shown_start = @max(span_start, from);
+        const shown_end = @min(span_end, to);
+        if (shown_start >= shown_end) {
+            if (last) return;
+            continue;
+        }
+        const shown = bytes[shown_start..shown_end];
+        if (last) {
+            _ = try ymui.label(ctx, @src(), shown, options);
+            return;
+        }
+        switch (span.kind) {
+            .text => if (std.mem.trimStart(u8, shown, " ").len == 0) {
+                // A label of only spaces has no height: the spaces are a blank box.
+                _ = try ymui.box_begin(ctx, @src(), .{
+                    .key = .{ .number = count },
+                    .width = .{ .fixed = ctx.text_advance(.ui, shown) },
+                    .height = .{ .fixed = ctx.metrics.line },
+                });
+                ymui.box_end(ctx);
+                continue;
+            },
+            .code, .path => {
+                const pitch = if (ctx.metrics.unit == .pixel) ctx.metrics.chat.body_line else ctx.metrics.line;
+                const chip = try ymui.row_begin(ctx, @src(), .{
                     .key = .{ .number = count },
                     .fill = .raised,
                     .radius = .round,
