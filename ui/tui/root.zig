@@ -17,4 +17,5 @@ test {
     _ = @import("paint_test.zig");
     _ = @import("app_screen_test.zig");
     _ = @import("oneshot_test.zig");
+    _ = @import("depth_test.zig");
 }

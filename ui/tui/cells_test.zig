@@ -207,12 +207,31 @@ test "tui diff: color depth from the environment and the downsample" {
     try expectEqual(Depth.truecolor, diff.depth_from_environment("", null, "xterm", "ghostty"));
     try expectEqual(Depth.palette_256, diff.depth_from_environment(null, null, "xterm-256color", null));
     try expectEqual(Depth.palette_16, diff.depth_from_environment(null, null, "xterm", null));
+    // The setting forces a depth; an unknown value is null, and the caller refuses it.
+    try expectEqual(@as(?Depth, .truecolor), diff.depth_from_setting("truecolor"));
+    try expectEqual(@as(?Depth, .palette_256), diff.depth_from_setting("256"));
+    try expectEqual(@as(?Depth, .palette_16), diff.depth_from_setting("16"));
+    try expectEqual(@as(?Depth, .none), diff.depth_from_setting("none"));
+    try expectEqual(@as(?Depth, null), diff.depth_from_setting("24bit"));
     const red: Color = .rgb(255, 0, 0);
     try expectEqual(Color.palette(196), diff.resolve_color(red, .palette_256));
     try expectEqual(Color.palette(9), diff.resolve_color(red, .palette_16));
     try expectEqual(Color.default, diff.resolve_color(red, .none));
     try expectEqual(Color.palette(244), diff.resolve_color(.rgb(128, 128, 128), .palette_256));
     try expectEqual(Color.palette(8), diff.resolve_color(.palette(244), .palette_16));
+    // A dark hue keeps its hue: the diff fills are red and green, not gray.
+    const diff_remove: Color = .rgb(0x4a, 0x22, 0x26);
+    const diff_add: Color = .rgb(0x1f, 0x3d, 0x2a);
+    try expectEqual(Color.palette(52), diff.resolve_color(diff_remove, .palette_256));
+    try expectEqual(Color.palette(22), diff.resolve_color(diff_add, .palette_256));
+    try expectEqual(Color.palette(1), diff.resolve_color(diff_remove, .palette_16));
+    try expectEqual(Color.palette(2), diff.resolve_color(diff_add, .palette_16));
+    // A bright hue gets the bright base color; a near gray gets a gray.
+    try expectEqual(Color.palette(12), diff.resolve_color(.rgb(0x5f, 0x9e, 0xf5), .palette_16));
+    try expectEqual(Color.palette(11), diff.resolve_color(.rgb(0xe5, 0xb8, 0x5c), .palette_16));
+    try expectEqual(Color.palette(10), diff.resolve_color(.rgb(0x7c, 0xc4, 0x7f), .palette_16));
+    try expectEqual(Color.palette(0), diff.resolve_color(.rgb(0x16, 0x18, 0x1d), .palette_16));
+    try expectEqual(Color.palette(7), diff.resolve_color(.rgb(0xd8, 0xdc, 0xe3), .palette_16));
     // The underline color counts only while underlined.
     const plain = diff.resolve(.{ .underline_color = red }, .truecolor);
     try expectEqual(Color.default, plain.underline_color);

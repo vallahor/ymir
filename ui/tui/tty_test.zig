@@ -260,3 +260,90 @@ test "restore on SIGHUP, then the signal ends the process" {
     try testing.expectEqualStrings(RUN, outcome.output);
     try expect_old_termios(outcome);
 }
+
+test "stop: SIGTSTP restores, SIGCONT enters again; a dropped stop enters again at once" {
+    if (test_options.restore_fixture.len == 0) return error.SkipZigTest;
+    var pty: Pty = undefined;
+    try pty.open(80, 24);
+    defer pty.close();
+    const before = try posix.tcgetattr(pty.slave);
+    const child = try std.process.spawn(testing.io, .{
+        .argv = &.{ test_options.restore_fixture, pty.path(), "stop" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    const pid = child.id.?;
+    var output: [OUTPUT_BYTES_MAX]u8 = undefined;
+    var len: usize = 0;
+    var status: c_int = 0;
+    var stopped = false;
+    for (0..POLLS_MAX) |_| {
+        len = read_available(pty.master, &output, len);
+        if (c.waitpid(pid, &status, c.W.NOHANG | c.W.UNTRACED) == pid) {
+            stopped = c.W.IFSTOPPED(@bitCast(status));
+            break;
+        }
+        try testing.io.sleep(.fromMilliseconds(5), .awake);
+    } else {
+        _ = c.kill(pid, .KILL);
+        _ = c.waitpid(pid, &status, 0);
+        return error.FixtureTimeout;
+    }
+    // In an orphaned process group the system drops SIGTSTP: the fixture enters again at once
+    // and goes on, with the same output.
+    var ended = !stopped;
+    if (stopped) {
+        len = read_available(pty.master, &output, len);
+        try testing.expectEqualStrings(RUN, output[0..len]);
+        const during = try posix.tcgetattr(pty.slave);
+        try testing.expectEqual(before.lflag, during.lflag);
+        try testing.expectEqual(before.oflag, during.oflag);
+        try testing.expectEqual(0, c.kill(pid, .CONT));
+    }
+    for (0..POLLS_MAX) |_| {
+        if (ended) break;
+        len = read_available(pty.master, &output, len);
+        if (c.waitpid(pid, &status, c.W.NOHANG) == pid) {
+            ended = true;
+            break;
+        }
+        try testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    if (!ended) {
+        _ = c.kill(pid, .KILL);
+        _ = c.waitpid(pid, &status, 0);
+        return error.FixtureTimeout;
+    }
+    len = read_available(pty.master, &output, len);
+    try testing.expect(c.W.IFEXITED(@bitCast(status)));
+    try testing.expectEqual(0, c.W.EXITSTATUS(@bitCast(status)));
+    try testing.expectEqualStrings(RUN ++ ENTER ++ "back\n" ++ LEAVE, output[0..len]);
+    const after = try posix.tcgetattr(pty.slave);
+    try testing.expectEqual(before.lflag, after.lflag);
+}
+
+test "tui clipboard: a copy goes to the terminal as OSC 52; a copy over the limit does not" {
+    const gpa = testing.allocator;
+    var pty: Pty = undefined;
+    try pty.open(80, 24);
+    defer pty.close();
+    var r: renderer.Renderer = undefined;
+    try r.init(gpa, testing.io, 1, 1, .{});
+    defer r.deinit();
+    try r.open_terminal(.{ .path = pty.path() });
+    // The restore drains the output first: with the master side open and unread it waits.
+    defer pty.close_master();
+    var output: [OUTPUT_BYTES_MAX]u8 = undefined;
+    const entered = read_available(pty.master, &output, 0);
+    try testing.expectEqualStrings(ENTER, output[0..entered]);
+    r.clipboard_set("hello");
+    var len = read_available(pty.master, &output, 0);
+    try testing.expectEqualStrings("\x1b]52;c;aGVsbG8=\x1b\\", output[0..len]);
+    const large = try gpa.alloc(u8, renderer.CLIPBOARD_BYTES_MAX + 1);
+    defer gpa.free(large);
+    @memset(large, 'a');
+    r.clipboard_set(large);
+    len = read_available(pty.master, &output, 0);
+    try testing.expectEqual(0, len);
+}

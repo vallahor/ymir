@@ -1,11 +1,16 @@
-//! The markdown subset of the timeline: plain text lines and fenced code blocks. A fence is a
-//! line of three or more backticks after at most three spaces; the lines between two fences
-//! are code. A block with no closing fence runs to the end of the text. Other markdown shows
-//! as plain text.
+//! The markdown subset of the timeline: headings, list items, fenced code blocks, and in a line
+//! inline code, bold text and links. A fence is a line of three or more backticks after at most
+//! three spaces; the lines between two fences are code. A block with no closing fence runs to
+//! the end of the text. A heading is one to six `#` and a space after at most three spaces. A
+//! list item is `-`, `*` or `+`, or a number with `.` or `)`, then a space, after any indent.
+//! Inline: `` `code` ``, `**bold**` and `[text](url)`; an open one with no end is plain text.
+//! Other markdown (emphasis, tables, quotes, nesting inside bold or links) shows as plain text.
 
 const std = @import("std");
 
-pub const Kind = enum(u8) { text, code, fence };
+const assert = std.debug.assert;
+
+pub const Kind = enum(u8) { text, code, fence, heading, list };
 
 /// A line of the text, without its line end.
 pub const Line = struct {
@@ -42,6 +47,10 @@ pub const Lines = struct {
                 lines.in_code = !lines.in_code;
             } else if (lines.in_code) {
                 kind = .code;
+            } else if (heading_of(line_bytes) != null) {
+                kind = .heading;
+            } else if (list_item_of(line_bytes) != null) {
+                kind = .list;
             }
         }
         return .{ .kind = kind, .start = start, .len = @intCast(len) };
@@ -59,6 +68,155 @@ pub fn is_fence(line: []const u8) bool {
     const ticks = line[index..];
     return ticks.len >= 3 and std.mem.startsWith(u8, ticks, "```");
 }
+
+pub const Heading = struct {
+    /// 1 to 6: the count of `#`.
+    level: u8,
+    /// The text after the marks and the space.
+    content: []const u8,
+};
+
+/// A heading line: at most three spaces, one to six `#`, then a space or the line end.
+pub fn heading_of(line: []const u8) ?Heading {
+    var index: usize = 0;
+    while (index < line.len and index < 3 and line[index] == ' ') index += 1;
+    const marks_start = index;
+    while (index < line.len and line[index] == '#' and index - marks_start < 7) index += 1;
+    const level = index - marks_start;
+    if (level == 0 or level > 6) return null;
+    if (index == line.len) return .{ .level = @intCast(level), .content = "" };
+    if (line[index] != ' ') return null;
+    return .{ .level = @intCast(level), .content = std.mem.trim(u8, line[index + 1 ..], " #") };
+}
+
+pub const ListItem = struct {
+    /// The spaces before the marker.
+    indent: []const u8,
+    /// `-`, `*`, `+`, or a number with `.` or `)`.
+    marker: []const u8,
+    content: []const u8,
+
+    pub fn ordered(item: ListItem) bool {
+        return std.ascii.isDigit(item.marker[0]);
+    }
+};
+
+/// The digits of an ordered marker; more is a number, not a list.
+const LIST_NUMBER_DIGITS_MAX = 9;
+
+/// A list item line: spaces, a marker, then a space.
+pub fn list_item_of(line: []const u8) ?ListItem {
+    var index: usize = 0;
+    while (index < line.len and line[index] == ' ') index += 1;
+    const indent = line[0..index];
+    if (index >= line.len) return null;
+    const marker_start = index;
+    switch (line[index]) {
+        '-', '*', '+' => index += 1,
+        '0'...'9' => {
+            while (index < line.len and std.ascii.isDigit(line[index])) : (index += 1) {
+                if (index - marker_start == LIST_NUMBER_DIGITS_MAX) return null;
+            }
+            if (index >= line.len) return null;
+            if (line[index] != '.' and line[index] != ')') return null;
+            index += 1;
+        },
+        else => return null,
+    }
+    if (index >= line.len or line[index] != ' ') return null;
+    return .{
+        .indent = indent,
+        .marker = line[marker_start..index],
+        .content = line[index + 1 ..],
+    };
+}
+
+pub const SpanKind = enum(u8) { text, code, bold, link };
+
+/// A part of a line's text: its shown bytes and, for a link, its target.
+pub const Span = struct {
+    kind: SpanKind,
+    start: u32,
+    len: u32,
+    url_start: u32 = 0,
+    url_len: u32 = 0,
+};
+
+/// The inline parts of one line, one per `next` call. Adjacent plain parts come as one part.
+/// Each call moves on at least one byte.
+pub const Inline = struct {
+    text: []const u8,
+    position: u32 = 0,
+
+    pub fn init(text: []const u8) Inline {
+        assert(text.len <= std.math.maxInt(u32));
+        return .{ .text = text };
+    }
+
+    pub fn next(parts: *Inline) ?Span {
+        var span = parts.raw() orelse return null;
+        if (span.kind != .text) return span;
+        while (parts.position < parts.text.len) {
+            const saved = parts.position;
+            const following = parts.raw() orelse break;
+            if (following.kind != .text) {
+                parts.position = saved;
+                break;
+            }
+            span.len += following.len;
+        }
+        return span;
+    }
+
+    pub fn bytes(parts: *const Inline, span: Span) []const u8 {
+        return parts.text[span.start..][0..span.len];
+    }
+
+    pub fn url(parts: *const Inline, span: Span) []const u8 {
+        return parts.text[span.url_start..][0..span.url_len];
+    }
+
+    fn raw(parts: *Inline) ?Span {
+        const text = parts.text;
+        const start: u32 = parts.position;
+        if (start >= text.len) return null;
+        switch (text[start]) {
+            '`' => if (std.mem.findScalarPos(u8, text, start + 1, '`')) |end| {
+                if (end > start + 1) {
+                    parts.position = @intCast(end + 1);
+                    return .{ .kind = .code, .start = start + 1, .len = @intCast(end - start - 1) };
+                }
+            },
+            '*' => if (std.mem.startsWith(u8, text[start..], "**")) {
+                if (std.mem.findPos(u8, text, start + 2, "**")) |end| {
+                    if (end > start + 2) {
+                        parts.position = @intCast(end + 2);
+                        const len: u32 = @intCast(end - start - 2);
+                        return .{ .kind = .bold, .start = start + 2, .len = len };
+                    }
+                }
+            },
+            '[' => if (std.mem.findScalarPos(u8, text, start + 1, ']')) |close| {
+                const has_url = close + 1 < text.len and text[close + 1] == '(';
+                if (has_url and close > start + 1) {
+                    if (std.mem.findScalarPos(u8, text, close + 2, ')')) |end| {
+                        parts.position = @intCast(end + 1);
+                        return .{
+                            .kind = .link,
+                            .start = start + 1,
+                            .len = @intCast(close - start - 1),
+                            .url_start = @intCast(close + 2),
+                            .url_len = @intCast(end - close - 2),
+                        };
+                    }
+                }
+            },
+            else => {},
+        }
+        parts.position = start + 1;
+        return .{ .kind = .text, .start = start, .len = 1 };
+    }
+};
 
 /// The longest start of `text` that has at most `bytes_max` bytes and ends on a whole UTF-8
 /// sequence.
@@ -116,4 +274,65 @@ test "markdown: a clip ends on a whole UTF-8 sequence" {
     try testing.expectEqualStrings("a", clip_utf8("aé", 2));
     try testing.expectEqualStrings("aé", clip_utf8("aéb", 3));
     try testing.expectEqualStrings("", clip_utf8("✓", 2));
+}
+
+test "markdown: headings and list items; a mark with no space is text" {
+    try expect_lines("# A\n### B ##\n####### C\n#D\n- a\n  * b\n12. c\n3) d\n-e\n1.5", true, &.{
+        .{ .heading, "# A" },
+        .{ .heading, "### B ##" },
+        .{ .text, "####### C" },
+        .{ .text, "#D" },
+        .{ .list, "- a" },
+        .{ .list, "  * b" },
+        .{ .list, "12. c" },
+        .{ .list, "3) d" },
+        .{ .text, "-e" },
+        .{ .text, "1.5" },
+    });
+    try testing.expectEqual(@as(u8, 3), heading_of("### B ##").?.level);
+    try testing.expectEqualStrings("B", heading_of("### B ##").?.content);
+    const item = list_item_of("  12. c d").?;
+    try testing.expectEqualStrings("  ", item.indent);
+    try testing.expectEqualStrings("12.", item.marker);
+    try testing.expectEqualStrings("c d", item.content);
+    try testing.expect(item.ordered());
+    try testing.expect(!list_item_of("+ x").?.ordered());
+    // A heading or a list inside a code block is code.
+    try expect_lines("```\n# a\n- b\n```", true, &.{
+        .{ .fence, "```" },
+        .{ .code, "# a" },
+        .{ .code, "- b" },
+        .{ .fence, "```" },
+    });
+    // A number of more than 9 digits is not a list marker.
+    try testing.expectEqual(@as(?ListItem, null), list_item_of("1234567890. x"));
+    try testing.expect(list_item_of("123456789. x") != null);
+}
+
+const ExpectedSpan = struct { SpanKind, []const u8, []const u8 };
+
+fn expect_spans(text: []const u8, expected: []const ExpectedSpan) !void {
+    var parts: Inline = .init(text);
+    for (expected) |item| {
+        const span = parts.next() orelse return error.TestExpectedSpan;
+        try testing.expectEqual(item[0], span.kind);
+        try testing.expectEqualStrings(item[1], parts.bytes(span));
+        try testing.expectEqualStrings(item[2], parts.url(span));
+    }
+    try testing.expectEqual(@as(?Span, null), parts.next());
+}
+
+test "markdown: inline code, bold and links; an open one is text" {
+    try expect_spans("Run `zig build` **now**, see [the docs](https://x.y/z).", &.{
+        .{ .text, "Run ", "" },
+        .{ .code, "zig build", "" },
+        .{ .text, " ", "" },
+        .{ .bold, "now", "" },
+        .{ .text, ", see ", "" },
+        .{ .link, "the docs", "https://x.y/z" },
+        .{ .text, ".", "" },
+    });
+    const open = "a `b and **c and [d] (e) and [f](g";
+    try expect_spans(open, &.{.{ .text, open, "" }});
+    try expect_spans("``, ****, []()", &.{.{ .text, "``, ****, []()", "" }});
 }

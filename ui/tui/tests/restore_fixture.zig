@@ -1,5 +1,6 @@
 //! The restore tests run this program in a pseudo terminal. It opens the terminal, checks raw
-//! mode, writes a frame, then ends the way its argument names. The test then checks that the
+//! mode, writes a frame, then ends the way its argument names (`stop`: it stops, and after
+//! SIGCONT writes a second frame and exits). The test then checks that the
 //! terminal is in its old state.
 
 const std = @import("std");
@@ -8,7 +9,7 @@ const c = std.c;
 
 pub const panic = std.debug.FullPanic(tui.tty.panic);
 
-const Mode = enum { exit, fail, panic, interrupt, terminate, hangup };
+const Mode = enum { exit, fail, panic, interrupt, terminate, hangup, stop };
 
 pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -34,6 +35,14 @@ pub fn main(init: std.process.Init) !u8 {
         .interrupt => _ = c.raise(.INT),
         .terminate => _ = c.raise(.TERM),
         .hangup => _ = c.raise(.HUP),
+        // Ctrl+Z: the test sees the stop, then sends SIGCONT.
+        .stop => {
+            tui.tty.stop_process();
+            if (!tui.tty.active()) return 5;
+            try terminal.write("back\n");
+            try terminal.flush();
+            return 0;
+        },
     }
     // The signal did not end the process.
     return 4;

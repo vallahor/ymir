@@ -15,6 +15,10 @@ pub const TEXT_BYTES_MAX: u32 = 256 * 1024 * 1024;
 pub const DEPTH_MAX: u8 = 8;
 /// The store compacts when its dead bytes pass both its live bytes and this.
 pub const COMPACT_BYTES_MIN: u32 = 1024 * 1024;
+/// The bytes of a tool row's block; a longer block keeps its first whole lines.
+pub const BLOCK_BYTES_MAX: u32 = 64 * 1024;
+/// The changes of one edit call that its block shows.
+pub const BLOCK_EDITS_MAX: u32 = 64;
 
 const DECODE: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
 
@@ -64,9 +68,23 @@ pub const Answer = union(enum) {
     cancelled,
 };
 
+/// What a tool row shows under its line, from the call's arguments.
+pub const BlockKind = enum(u8) {
+    none,
+    /// An edit's changes: `-` before each removed line, `+` before each added line.
+    diff,
+    /// The Lua script of a codemode call.
+    script,
+};
+
+/// The tools whose arguments a tool row shows as a block.
+const BlockTool = enum { edit, codemode };
+
 pub const Tool = struct {
     /// The agent's id of the call; a script's call is `<parent call id>/<n>`.
     call_id: Span = .{},
+    block: Span = .{},
+    block_kind: BlockKind = .none,
     /// The row of the call that runs this one.
     parent: RowIndex = .none,
     /// 0: a call of the model; 1: a call of a script that a call of the model runs.
@@ -126,6 +144,8 @@ pub const RowView = struct {
     title: []const u8,
     body: []const u8,
     extra: []const u8,
+    /// A tool row's block (`Tool.block`); empty for other rows.
+    block: []const u8,
     detail: Detail,
 };
 
@@ -195,6 +215,7 @@ pub const Timeline = struct {
             .title = timeline.text(data.title),
             .body = timeline.text(data.body),
             .extra = timeline.text(data.extra),
+            .block = if (data.detail == .tool) timeline.text(data.detail.tool.block) else "",
             .detail = data.detail,
         };
     }
@@ -316,6 +337,9 @@ pub const Timeline = struct {
                 if (fields.@"x-ymir/pending" and item.status == .running) data.state = .pending;
                 var tool: Tool = if (detail_old == .tool) detail_old.tool else .{};
                 try timeline.set(&tool.call_id, fields.@"x-ymir/call_id");
+                const block = try tool_block(scratch, fields.tool, fields.args);
+                try timeline.set(&tool.block, block.text);
+                tool.block_kind = block.kind;
                 tool.parent = .none;
                 tool.depth = 0;
                 if (fields.parent) |parent_id| {
@@ -518,7 +542,10 @@ pub const Timeline = struct {
             for (column) |*span| move(old, &fresh, span);
         }
         for (timeline.rows.items(.detail)) |*detail| switch (detail.*) {
-            .tool => |*tool| move(old, &fresh, &tool.call_id),
+            .tool => |*tool| {
+                move(old, &fresh, &tool.call_id);
+                move(old, &fresh, &tool.block);
+            },
             .request => |*request_row| move(old, &fresh, &request_row.answer_text),
             .text, .command, .file_change, .notice => {},
         };
@@ -541,6 +568,89 @@ fn state_of(status: wire.ItemStatus) State {
         .completed => .completed,
         .failed => .failed,
     };
+}
+
+const Block = struct {
+    kind: BlockKind = .none,
+    text: []const u8 = "",
+};
+
+/// The block of a tool row from the call's arguments: an edit's `oldText` and `newText` (one
+/// pair, or each pair of `edits`) as diff lines, or a codemode call's `code`. The wire has no
+/// diff for an edit call, so the block shows the text the call replaces and puts, not lines of
+/// the file. Other tools have no block.
+fn tool_block(scratch: Allocator, tool_name: []const u8, args: wire.Value) Allocator.Error!Block {
+    const block_tool = std.meta.stringToEnum(BlockTool, tool_name) orelse return .{};
+    const object = switch (args) {
+        .object => |object| object,
+        else => return .{},
+    };
+    switch (block_tool) {
+        .codemode => {
+            const code = string_field(object, "code") orelse return .{};
+            return .{ .kind = .script, .text = whole_lines_prefix(code, BLOCK_BYTES_MAX) };
+        },
+        .edit => {
+            var out: std.ArrayList(u8) = .empty;
+            if (object.get("edits")) |edits| {
+                if (edits == .array) {
+                    const items = edits.array.items;
+                    for (items[0..@min(items.len, BLOCK_EDITS_MAX)]) |item| {
+                        if (item != .object) continue;
+                        const old = string_field(item.object, "oldText") orelse continue;
+                        const new = string_field(item.object, "newText") orelse "";
+                        try append_change(scratch, &out, old, new);
+                    }
+                }
+            }
+            if (string_field(object, "oldText")) |old| {
+                try append_change(scratch, &out, old, string_field(object, "newText") orelse "");
+            }
+            if (out.items.len == 0) return .{};
+            return .{ .kind = .diff, .text = out.items };
+        },
+    }
+}
+
+fn string_field(object: std.json.ObjectMap, name: []const u8) ?[]const u8 {
+    const value = object.get(name) orelse return null;
+    return switch (value) {
+        .string => |string| string,
+        else => null,
+    };
+}
+
+/// The lines of `old` after `-` and the lines of `new` after `+`, each with its line end, up to
+/// `BLOCK_BYTES_MAX` in whole lines.
+fn append_change(
+    scratch: Allocator,
+    out: *std.ArrayList(u8),
+    old: []const u8,
+    new: []const u8,
+) Allocator.Error!void {
+    const parts = [_]struct { u8, []const u8 }{ .{ '-', old }, .{ '+', new } };
+    for (parts) |part| {
+        const sign, const text_bytes = part;
+        if (text_bytes.len == 0) continue;
+        const ends_line = text_bytes[text_bytes.len - 1] == '\n';
+        const body = if (ends_line) text_bytes[0 .. text_bytes.len - 1] else text_bytes;
+        var lines = std.mem.splitScalar(u8, body, '\n');
+        while (lines.next()) |line| {
+            if (out.items.len + line.len + 2 > BLOCK_BYTES_MAX) return;
+            try out.ensureUnusedCapacity(scratch, line.len + 2);
+            out.appendAssumeCapacity(sign);
+            out.appendSliceAssumeCapacity(line);
+            out.appendAssumeCapacity('\n');
+        }
+    }
+}
+
+/// The longest start of `text` within `bytes_max` bytes that ends after a line end, or all of
+/// `text` when it fits.
+fn whole_lines_prefix(text: []const u8, bytes_max: u32) []const u8 {
+    if (text.len <= bytes_max) return text;
+    const end = std.mem.findScalarLast(u8, text[0..bytes_max], '\n') orelse return "";
+    return text[0 .. end + 1];
 }
 
 fn decode(comptime T: type, scratch: Allocator, value: wire.Value) Error!T {
@@ -837,4 +947,53 @@ test "timeline: the store drops dead text and keeps every row's text" {
     try testing.expectEqualStrings("c1", timeline.text(timeline.row(0).detail.tool.call_id));
     try testing.expectEqualStrings("bash", timeline.row(0).title);
     try testing.expectEqualStrings("i_1", timeline.row(1).id);
+}
+
+test "timeline: an edit call's block is its changes as diff lines; a codemode call's is its script" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var timeline: Timeline = .init(testing.allocator);
+    defer timeline.deinit();
+
+    _ = try apply_text(&timeline, arena,
+        \\{"seq":1,"session":"s","type":"item.started","data":{"id":"i_1","kind":"tool_call","status":"running","data":{"tool":"edit",
+        \\ "args":{"path":"a","edits":[{"oldText":"a\nb\n","newText":"c"},{"oldText":"d","newText":""}],"oldText":"e","newText":"f\ng"}}}}
+    );
+    try testing.expectEqual(BlockKind.diff, timeline.row(0).detail.tool.block_kind);
+    try testing.expectEqualStrings("-a\n-b\n+c\n-d\n-e\n+f\n+g\n", timeline.row(0).block);
+
+    _ = try apply_text(&timeline, arena,
+        \\{"seq":2,"session":"s","type":"item.started","data":{"id":"i_2","kind":"tool_call","status":"running","data":{"tool":"codemode",
+        \\ "args":{"code":"local x = 1\nreturn x"}}}}
+    );
+    try testing.expectEqual(BlockKind.script, timeline.row(1).detail.tool.block_kind);
+    try testing.expectEqualStrings("local x = 1\nreturn x", timeline.row(1).block);
+
+    // Another tool, an edit with no text, and a script that is not a string have no block.
+    _ = try apply_text(&timeline, arena,
+        \\{"seq":3,"session":"s","type":"item.started","data":{"id":"i_3","kind":"tool_call","status":"running","data":{"tool":"bash","args":{"code":"x"}}}}
+    );
+    _ = try apply_text(&timeline, arena,
+        \\{"seq":4,"session":"s","type":"item.started","data":{"id":"i_4","kind":"tool_call","status":"running","data":{"tool":"edit","args":{"path":"a"}}}}
+    );
+    _ = try apply_text(&timeline, arena,
+        \\{"seq":5,"session":"s","type":"item.started","data":{"id":"i_5","kind":"tool_call","status":"running","data":{"tool":"codemode","args":{"code":7}}}}
+    );
+    for (2..5) |index| {
+        const view = timeline.row(@intCast(index));
+        try testing.expectEqual(BlockKind.none, view.detail.tool.block_kind);
+        try testing.expectEqualStrings("", view.block);
+    }
+}
+
+test "timeline: a block keeps whole lines within its byte limit" {
+    try testing.expectEqualStrings("ab\n", whole_lines_prefix("ab\ncd", 4));
+    try testing.expectEqualStrings("", whole_lines_prefix("abcd", 3));
+    try testing.expectEqualStrings("abcd", whole_lines_prefix("abcd", 4));
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    const long: [BLOCK_BYTES_MAX]u8 = @splat('x');
+    try append_change(testing.allocator, &out, "a", &long);
+    try testing.expectEqualStrings("-a\n", out.items);
 }
