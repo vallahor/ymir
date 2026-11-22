@@ -262,3 +262,43 @@ test "app timeline: an edit's diff block shows 8 lines and Enter shows all, in p
     const frame_metrics: Metrics = .pixels(.{ .width = 800, .height = 480 }, 1);
     try diff_frames("timeline_diff_pixels.txt", "timeline_diff_open_pixels.txt", frame_metrics);
 }
+
+/// A codemode call with a 9-line script and the edit call it ran.
+const script_snapshot_json =
+    \\{"snapshot_seq":3,"session":{"id":"s_beta","status":"idle","last_seq":3},
+    \\ "items":[
+    \\  {"id":"i_1","kind":"tool_call","status":"completed","data":{"tool":"codemode","args":{"code":
+    \\   "-- rename in two files\nlocal paths = {\"a.zig\", 'b.zig'}\nfor i = 1, #paths do\n  tools.edit{path = paths[i], oldText = \"x\", newText = [[y\nz]]}\nend\n--[==[ a long\ncomment ]==] return 0x1F + 2.5e3\ntext(\"done\")\n"},
+    \\   "output":"done","x-ymir/call_id":"c_1"}},
+    \\  {"id":"i_2","kind":"tool_call","status":"completed","data":{"tool":"edit","args":{"path":"a.zig","oldText":"x","newText":"y\nz"},
+    \\   "parent":"i_1","x-ymir/call_id":"c_1/1"}}
+    \\ ]}
+;
+
+fn script_frame(comptime name: []const u8, frame_metrics: Metrics) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: App = undefined;
+    try fixed_app(&app);
+    defer app.deinit();
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const json = script_snapshot_json;
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena, json, options);
+    try app.timeline.load(arena, snapshot);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, frame_metrics);
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try expect_golden(name, t.recorded());
+}
+
+test "app timeline: a codemode call shows its script in Lua colors and its edit's diff, in cells" {
+    try script_frame("timeline_script_cells.txt", .cells(80, 20));
+}
+
+test "app timeline: a codemode call shows its script in Lua colors and its edit's diff, in pixels" {
+    const frame_metrics: Metrics = .pixels(.{ .width = 800, .height = 400 }, 1);
+    try script_frame("timeline_script_pixels.txt", frame_metrics);
+}

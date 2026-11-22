@@ -3,14 +3,16 @@
 //! code blocks); a tool call, a command or a file change is one line with its status, a nested
 //! call indented under its parent, and Enter opens its output below it. An edit call and a file
 //! change show their diff under their line: removed lines on red, added lines on green, the
-//! first `BLOCK_LINES_COLLAPSED` lines until Enter. The lines come again from the model each
-//! frame, so a streamed delta shows in the next frame.
+//! first `BLOCK_LINES_COLLAPSED` lines until Enter. A codemode call shows its Lua script the
+//! same way, with its keywords, strings, comments and numbers in color. The lines come again
+//! from the model each frame, so a streamed delta shows in the next frame.
 
 const std = @import("std");
 const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
 const markdown = @import("markdown.zig");
+const lua_highlight = @import("lua_highlight.zig");
 
 const wire = ymir_client.wire;
 const timeline_file = ymir_client.timeline;
@@ -29,6 +31,8 @@ pub const LINE_BYTES_MAX: u32 = 1024;
 /// The block lines a closed tool row shows (an edit's diff, a codemode script); Enter shows
 /// the rest.
 pub const BLOCK_LINES_COLLAPSED: u32 = 8;
+/// The colored parts of one script line; the rest of the line is one plain part.
+pub const SCRIPT_TOKENS_MAX: u32 = 64;
 
 pub const LineKind = enum(u8) {
     /// The space before a message.
@@ -48,6 +52,8 @@ pub const LineKind = enum(u8) {
     diff_add,
     diff_remove,
     diff_context,
+    /// A line of a codemode script, in the colors of its Lua tokens.
+    script,
     /// How many block lines a closed row hides, in `len`.
     more,
 };
@@ -61,6 +67,8 @@ pub const Line = struct {
     len: u32 = 0,
     /// The first line of its row.
     first: bool = false,
+    /// A script line: the long string or comment it starts in.
+    script_state: lua_highlight.State = .{},
 };
 
 pub const View = struct {
@@ -172,13 +180,27 @@ pub const View = struct {
         var lines: markdown.Lines = .init(block_of(row), false);
         var shown: u32 = 0;
         var hidden: u32 = 0;
+        var script_state: lua_highlight.State = .{};
         while (lines.next()) |line| {
             if (!open and shown >= BLOCK_LINES_COLLAPSED) {
                 hidden += 1;
                 continue;
             }
-            const line_kind = diff_line_kind(lines.bytes(line), row.kind == .file_change);
-            const block_line: Line = .{ .row = row.index, .kind = line_kind, .start = line.start, .len = line.len };
+            const bytes = lines.bytes(line);
+            var block_line: Line = .{
+                .row = row.index,
+                .kind = .script,
+                .start = line.start,
+                .len = line.len,
+            };
+            switch (kind) {
+                .none => unreachable,
+                .diff => block_line.kind = diff_line_kind(bytes, row.kind == .file_change),
+                .script => {
+                    block_line.script_state = script_state;
+                    script_state = lua_highlight.end_state(bytes, script_state);
+                },
+            }
             if (!try view.add(gpa, block_line)) return false;
             shown += 1;
         }
@@ -287,7 +309,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             // the longest line.
             .width = .{ .percent = 1 },
             .height = .{ .fixed = ctx.metrics.line },
-            .gap = .sm,
+            // A script line is its tokens side by side.
+            .gap = if (line.kind == .script) .none else .sm,
             .fill = if (selected and !keeps_fill(line.kind)) .selection else fill_of(line.kind),
         });
         try draw_line(view, ctx, line, row);
@@ -315,7 +338,7 @@ fn keeps_fill(kind: LineKind) bool {
 
 fn draw_line(view: *const View, ctx: *Context, line: Line, row: RowView) Error!void {
     const part = switch (line.kind) {
-        .diff_add, .diff_remove, .diff_context => block_of(row)[line.start..][0..line.len],
+        .diff_add, .diff_remove, .diff_context, .script => block_of(row)[line.start..][0..line.len],
         .failure => row.extra[0..line.len],
         // A count, not a part of a text.
         .more => "",
@@ -355,6 +378,11 @@ fn draw_line(view: *const View, ctx: *Context, line: Line, row: RowView) Error!v
             try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
             _ = try ymui.label(ctx, @src(), clip(part), .{ .role = .mono, .wrap = .none });
         },
+        .script => {
+            // The gap the other block lines have after their indent, as a space.
+            try app_file.blank(ctx, @src(), indent_and_space(depth_of(row) + 1));
+            try draw_script(ctx, clip(part), line.script_state);
+        },
         .more => {
             try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
             var buffer: [64]u8 = undefined;
@@ -365,6 +393,43 @@ fn draw_line(view: *const View, ctx: *Context, line: Line, row: RowView) Error!v
             _ = try ymui.label(ctx, @src(), shown, options);
         },
     }
+}
+
+/// The tokens of a script line as labels side by side, in the colors of their kinds.
+fn draw_script(ctx: *Context, bytes: []const u8, state: lua_highlight.State) Error!void {
+    var lexer: lua_highlight.Lexer = .init(bytes, state);
+    var count: u32 = 0;
+    // Spaces between two tokens go with the next token: a label of only spaces has no height.
+    var start: u32 = 0;
+    while (lexer.next()) |token| {
+        const end = token.start + token.len;
+        const spaces = std.mem.trimStart(u8, bytes[token.start..end], " ").len == 0;
+        if (token.kind == .plain and spaces and end < bytes.len) continue;
+        var options: ymui.element.LabelOptions = .{
+            .key = .{ .number = count },
+            .role = .mono,
+            .color = token_color(token.kind),
+            .wrap = .none,
+        };
+        count += 1;
+        if (count == SCRIPT_TOKENS_MAX) {
+            options.color = .text;
+            _ = try ymui.label(ctx, @src(), bytes[start..], options);
+            return;
+        }
+        _ = try ymui.label(ctx, @src(), bytes[start..end], options);
+        start = end;
+    }
+}
+
+fn token_color(kind: lua_highlight.TokenKind) ColorToken {
+    return switch (kind) {
+        .plain => .text,
+        .keyword => .accent,
+        .string => .success,
+        .comment => .faint,
+        .number => .warning,
+    };
 }
 
 fn clip(text: []const u8) []const u8 {
@@ -384,10 +449,17 @@ fn indent(depth: u8) []const u8 {
     return spaces[0 .. 2 * @as(usize, @min(depth, timeline_file.DEPTH_MAX + 1))];
 }
 
-/// The arguments of a tool call; the kind of a file change.
+/// Two spaces per level of nesting and one more.
+fn indent_and_space(depth: u8) []const u8 {
+    const spaces: [2 * (timeline_file.DEPTH_MAX + 1) + 1]u8 = @splat(' ');
+    return spaces[0 .. 2 * @as(usize, @min(depth, timeline_file.DEPTH_MAX + 1)) + 1];
+}
+
+/// The arguments of a tool call (none for a codemode call: its script shows under it); the
+/// kind of a file change.
 fn summary_of(row: RowView) []const u8 {
     return switch (row.detail) {
-        .tool => first_line(row.extra),
+        .tool => |tool| if (tool.block_kind == .script) "" else first_line(row.extra),
         .file_change => |kind| @tagName(kind),
         else => "",
     };
