@@ -511,6 +511,7 @@ pub const Key = union(enum) {
     glyph: struct { glyph: Glyph, pixels: u16 },
     /// A filled disc: the four corners of a rounded fill.
     disc: struct { radius: u16 },
+    outside_disc: struct { radius: u16 },
     /// A ring: the four corners of a rounded border.
     ring: struct { radius: u16, width: u16 },
 };
@@ -833,6 +834,11 @@ pub const Atlas = struct {
         return atlas.mask(.{ .disc = .{ .radius = radius } }, radius, null);
     }
 
+    /// The outside of a disc. Its lower quarters join a box to a wider surface.
+    pub fn outside_disc(atlas: *Atlas, radius: u16) Entry {
+        return atlas.mask(.{ .outside_disc = .{ .radius = radius } }, radius, null);
+    }
+
     /// A ring of `radius` with the line `width` (at most the radius) in a 2 × radius square.
     pub fn ring(atlas: *Atlas, radius: u16, width: u16) Entry {
         assert(width <= radius);
@@ -853,7 +859,8 @@ pub const Atlas = struct {
             const dy = @as(f32, @floatFromInt(row)) + 0.5 - center;
             for (atlas.pixels[start..][0..side], 0..) |*pixel, column| {
                 const dx = @as(f32, @floatFromInt(column)) + 0.5 - center;
-                pixel.* = ring_coverage(center, line, @sqrt(dx * dx + dy * dy));
+                const alpha = ring_coverage(center, line, @sqrt(dx * dx + dy * dy));
+                pixel.* = if (key == .outside_disc) 255 - alpha else alpha;
             }
         }
         atlas.mark_dirty(entry.area);

@@ -68,6 +68,7 @@ pub const BoxOptions = struct {
     border_sides: Sides = .all,
     radius: metrics.Radius = .none,
     square_bottom: bool = false,
+    join: command.BottomJoin = .none,
     align_x: Align = .start,
     align_y: Align = .start,
     clip_x: bool = false,
@@ -174,6 +175,7 @@ pub fn box_open(ctx: *Context, id: Id, options: BoxOptions) Error!void {
         .border_color = options.border_color,
         .border = options.border,
         .radius = options.radius,
+        .join = options.join,
         .tag = tag,
     });
 }

@@ -80,6 +80,8 @@ pub const Sizes = struct {
     tab_close: f32,
     strip_button: f32,
     tab_label_lane: f32,
+    hover_top: f32,
+    hover_height: f32,
     launcher_width: f32,
     /// The toolbar's row, its labelled buttons and its square icon buttons.
     toolbar: f32,
@@ -105,6 +107,8 @@ pub const Sizes = struct {
         .tab_close = 14,
         .strip_button = 24,
         .tab_label_lane = 28,
+        .hover_top = 2,
+        .hover_height = 25,
         .launcher_width = 236,
         .toolbar = 34,
         .label_button = 26,
@@ -126,6 +130,8 @@ pub const Sizes = struct {
         .tab_close = 1,
         .strip_button = 2,
         .tab_label_lane = 1,
+        .hover_top = 0,
+        .hover_height = 1,
         .launcher_width = 28,
         .toolbar = 1,
         .label_button = 1,
@@ -294,6 +300,7 @@ fn tab_begin(ctx: *Context, sizes: Sizes, tag: []const u8, alignment: ymui.eleme
         .tag = tag,
         .height = .{ .fixed = sizes.tab_height },
         .square_bottom = ctx.metrics.unit == .pixel,
+        .join = if (ctx.metrics.unit == .pixel) .flush_left else .none,
         .fill = if (ctx.metrics.unit == .pixel) .surface else .raised,
         .radius = .round,
         .align_y = alignment,
@@ -301,14 +308,52 @@ fn tab_begin(ctx: *Context, sizes: Sizes, tag: []const u8, alignment: ymui.eleme
     try space(ctx, @src(), sizes.tab_pad);
 }
 
+const TabAction = enum { none, select, close };
+
+/// The hit box stays the full height, even when its background is the shorter hover pill.
+fn center_tab(ctx: *Context, sizes: Sizes, key: Key, tag: []const u8, title: []const u8, active: bool, first: bool, closable: bool) Error!TabAction {
+    const id = try ctx.make_id(@src(), key);
+    const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null, .click = false });
+    try ymui.element.box_open(ctx, id, .{
+        .tag = tag,
+        .height = .{ .fixed = sizes.tab_height },
+        .direction = .column,
+        .fill = if (active) .surface else .none,
+        .radius = .round,
+        .square_bottom = true,
+        .join = if (!active) .none else if (first) .flush_left else .curved,
+    });
+    _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = sizes.hover_top } });
+    ymui.box_end(ctx);
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .height = .{ .fixed = sizes.hover_height },
+        .fill = if (!active and hit.hovered) .hover else .none,
+        .radius = .inner,
+        .align_y = .center,
+    });
+    try space(ctx, @src(), sizes.tab_pad);
+    if (closable) {
+        _ = try ymui.label(ctx, @src(), Icon.square.glyph(), .{ .icon = .square, .color = .muted });
+        try space(ctx, @src(), sizes.tab_gap);
+    }
+    _ = try ymui.label(ctx, @src(), title, .{ .role = .small, .color = if (active) .text else .muted, .wrap = .none });
+    var closed = false;
+    if (closable) {
+        try space(ctx, @src(), sizes.tab_gap);
+        closed = try square(ctx, @src(), .close, sizes.tab_close, false, false, "worker_close");
+    }
+    try space(ctx, @src(), if (closable) sizes.tab_pad / 2 else sizes.tab_pad);
+    ymui.row_end(ctx);
+    ymui.box_end(ctx);
+    // Dispatch the close first so its events do not also select the tab.
+    if (closed) return .close;
+    if (hit.target) |target| if (ymui.element.clicked(ctx, @src(), target)) return .select;
+    return .none;
+}
+
 pub fn main_strip(view: *DiffView, ctx: *Context, sizes: Sizes) Error!bool {
     try strip_begin(ctx, sizes, "center_tabs");
-    try tab_begin(ctx, sizes, "main_tab", .start);
-    _ = try ymui.row_begin(ctx, @src(), .{ .height = .{ .fixed = sizes.tab_label_lane }, .align_y = .center });
-    _ = try ymui.label(ctx, @src(), "Main", .{ .role = .small, .color = .strong, .wrap = .none });
-    ymui.row_end(ctx);
-    try space(ctx, @src(), sizes.tab_pad);
-    ymui.row_end(ctx);
+    _ = try center_tab(ctx, sizes, .none, "main_tab", "Main", true, true, false);
     const picked = try view_launcher(view, ctx, sizes, .center);
     strip_end(ctx);
     return picked;

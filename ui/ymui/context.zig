@@ -938,6 +938,8 @@ fn convert(ctx: *const Context, source: *const clay.RenderCommand) ?Command {
             .radius = render.rectangle.corner_radius.top_left,
             .square_bottom = render.rectangle.corner_radius.top_left >
                 render.rectangle.corner_radius.bottom_left,
+            .join_radius = if (data.join == .none) 0 else ctx.metrics.radius(.inner),
+            .flush_left = if (data.join == .flush_left) ctx.metrics.radius(.card) else 0,
         } },
         .border => .{ .border = .{
             .color = theme.rgba(data.border_color),
