@@ -150,11 +150,20 @@ pub const Searcher = struct {
     /// The files under `start` (an absolute folder) that `query` reads, at most `files_max`;
     /// null: the walk answers.
     pub fn files(searcher: *Searcher, arena: Allocator, start: []const u8, query: Query, files_max: u32, stop: Stop) Error!?Found {
+        return searcher.files_from(arena, start, query, files_max, stop, true);
+    }
+
+    /// `files` from the backends after fff: fff's answer did not cover the search.
+    pub fn files_after_fff(searcher: *Searcher, arena: Allocator, start: []const u8, query: Query, files_max: u32, stop: Stop) Error!?Found {
+        return searcher.files_from(arena, start, query, files_max, stop, false);
+    }
+
+    fn files_from(searcher: *Searcher, arena: Allocator, start: []const u8, query: Query, files_max: u32, stop: Stop, with_fff: bool) Error!?Found {
         assert(files_max >= 1 and files_max <= fff.RESULTS_MAX);
         try stop.check();
         for (searcher.order.load(.acquire).backends()) |backend| {
             const found = switch (backend) {
-                .fff => try searcher.by_fff(arena, start, query, files_max, stop),
+                .fff => if (with_fff) try searcher.by_fff(arena, start, query, files_max, stop) else null,
                 .rg => try searcher.by_rg(arena, start, query, files_max, stop),
                 .builtin => return null,
             };
@@ -193,6 +202,32 @@ pub const Searcher = struct {
     }
 
     // fff --------------------------------------------------------------------------------------
+
+    /// fff's indexed files under `start`, relative to it with `/` separators; null: fff is
+    /// absent or fails, `start` is outside the root, or it holds more than `files_max`.
+    pub fn fff_indexed(searcher: *Searcher, arena: Allocator, start: []const u8, files_max: u32, stop: Stop) Error!?[]const fff.IndexedFile {
+        assert(files_max >= 1 and files_max <= fff.RESULTS_MAX);
+        const scope = scope_of(searcher.root, start) orelse return null;
+        if (!fff_scope(scope)) return null;
+        const open = try searcher.fff_open(arena, stop) orelse return null;
+        const prefix = if (scope.len > 0) try std.mem.concat(arena, u8, &.{ scope, "/" }) else "";
+        const pattern = try std.mem.concat(arena, u8, &.{ prefix, "**" });
+        const result = blk: {
+            try searcher.mutex.lock(searcher.io);
+            defer searcher.mutex.unlock(searcher.io);
+            break :blk open.index.glob(&open.library.api, arena, pattern, files_max) catch |err| switch (err) {
+                error.Failed => return null,
+                else => |rest| return rest,
+            };
+        };
+        if (result.total > result.files.len) return null;
+        const indexed = try arena.alloc(fff.IndexedFile, result.files.len);
+        for (result.files, indexed) |file, *out| {
+            if (!std.mem.startsWith(u8, file.path, prefix)) return null;
+            out.* = .{ .path = file.path[prefix.len..], .binary = file.binary };
+        }
+        return indexed;
+    }
 
     fn by_fff(searcher: *Searcher, arena: Allocator, start: []const u8, query: Query, files_max: u32, stop: Stop) Error!?Found {
         const scope = scope_of(searcher.root, start) orelse return null;

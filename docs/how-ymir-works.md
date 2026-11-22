@@ -339,7 +339,10 @@ the walk alone (`server/src/search/backends.zig:Order`).
   is looked for only at `YMIR_FFF_LIB` when it is set; else at the installed version (`<state>/fff/<version>/`,
   named by `<state>/fff/current`), then beside the server binary. A library that does not load, or whose index does
   not open, is skipped for the session. fff takes a grep of a plain word with case, under a folder with a plain
-  name; another grep goes to the next backend. After write, edit or bash, the index rescans before its next search.
+  name; another grep goes to the next backend. A grep answer from fff counts only when every file the walk keeps
+  under the folder is in fff's index, and each one fff calls binary is one grep skips too; else the grep goes to the
+  next backend (`server/src/harness/files.zig:fff_covers`). After write, edit or bash, the index rescans before its
+  next search.
 - rg runs from PATH as `rg --files` or `rg --files-with-matches`, with hidden files but no hidden folders, and with
   `.gitignore` and `.git/info/exclude` also outside a git repository (no `.ignore`, `.rgignore` or global file). For a
   folder under the root, the root's exclude and `.gitignore` go in as `--ignore-file`; a `.gitignore` between the root
