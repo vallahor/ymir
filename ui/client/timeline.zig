@@ -126,7 +126,7 @@ const PatchTool = enum { edit, write };
 /// The status of a record of `x-ymir/nested`.
 const NestedStatus = enum { ok, @"error" };
 
-pub const ToolVerb = enum { read, edit, write, bash, list, codemode, other };
+pub const ToolVerb = enum { read, edit, write, bash, list, shell_list, codemode, other };
 
 pub const Tool = struct {
     verb: ToolVerb = .other,
@@ -530,14 +530,14 @@ pub const Timeline = struct {
                     const object = fields.args.object;
                     subject = switch (tool.verb) {
                         .read, .edit, .write, .list => string_field(object, "path") orelse "",
-                        .bash => string_field(object, "command") orelse "",
+                        .bash, .shell_list => string_field(object, "command") orelse "",
                         .codemode => string_field(object, "code") orelse "",
                         .other => "",
                     };
                     if (tool.verb == .bash) {
                         const end = std.mem.findAny(u8, subject, " \t") orelse subject.len;
                         const shell_verb = std.meta.stringToEnum(enum { ls }, subject[0..end]);
-                        if (shell_verb != null) tool.verb = .list;
+                        if (shell_verb != null) tool.verb = .shell_list;
                     }
                 }
                 try timeline.set(&tool.subject, subject);

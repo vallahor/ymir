@@ -22,9 +22,9 @@ text 78,3 1x1 role=ui color=muted "▾" icon=chevron_down
 rectangle 1,4 78x1 color=selection radius=none
 text 1,4 1x1 role=ui color=muted "◉" icon=eye
 text 3,4 4x1 role=ui color=muted "Read"
-rectangle 8,4 9x1 color=raised radius=round
+rectangle 8,4 13x1 color=raised radius=round
 text 8,4 1x1 role=ui color=muted "▯" icon=file
-text 9,4 8x1 role=ui color=text "main.zig"
+text 9,4 12x1 role=ui color=text "src/main.zig"
 text 1,5 1x1 role=ui color=muted ">" icon=terminal
 text 3,5 6x1 role=ui color=muted "Listed"
 text 10,5 6x1 role=mono color=text "ls -la"
