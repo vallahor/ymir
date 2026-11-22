@@ -19,3 +19,20 @@ Step 2 extends the [composer and slash record](../README.md). It uses the same s
 ```
 
 `REG` records the region, assertion, expected value, tolerance, measured value and result. `TOTAL` ends each region and reports checked and failed counts. An expected red decision requires actual output, not just a failed process. Pass/fail applies to the named check, not the whole window. Read the region documents for the independent expectations and any limits on what the captured scene exercises.
+
+## Measured candidate results
+
+Each cell is **pass / fail** for exercised assertions. A dash means that the region was not requested on that pin. Click the region for its per-candidate table, including blocked interactions and checks outside the frozen scene. Only main can accept a region.
+
+| Region | Main `92cb75c` | Timeline `817ede2` | Diff `975bd5f` | Foundation `07cebf8` | Timeline `9ccb58b` |
+|---|---:|---:|---:|---:|---:|
+| [Main tabs](tabs.md#step-2-results) | 0 / 10 | 5 / 5 | 5 / 5 | 5 / 5 | 5 / 5 |
+| [User bubble](bubble.md#step-2-results) | 5 / 12 | 5 / 12 | 5 / 12 | 5 / 12 | 6 / 11 |
+| [Work rows](work.md#step-2-results) | 1 / 21 | 20 / 10 | 1 / 21 | 1 / 21 | 23 / 7 |
+| [Rich reply](rich.md#step-2-results) | 19 / 34 | 24 / 29 | 19 / 34 | 19 / 34 | 24 / 29 |
+| [Sidebar](sidebar.md#step-2-results) | 14 / 32 | 31 / 15 | 31 / 15 | 31 / 15 | — |
+| [Expanded Diff](diff.md#step-2-results) | 20 / 84 | 20 / 84 | 20 / 84 | 20 / 84 | — |
+
+384 pass, 742 fail across 28 candidate-region runs. The [ledger](../../visual_ledger.tsv) also records 61 blocked dependent interactions and 23 unexercised scene cases. These are not passes or failures. All red processes reached their final count. See the [assertion and binary receipts](../observations/regions/README.md) for the three superseded Diff-only portions of the first run.
+
+The [server receipt](../highlight-generator/README.md) verifies the unknown case first and identifies the known payload used here. The [four-pin crop index](../comparisons/regions/README.md) and [final timeline crop index](../comparisons/timeline-9ccb58b/README.md) separate original frames, matched frames and geometry plots. The first four sets were preserved; only the final timeline matched capture used the corrected setting and the known sidecar. Route timeline gaps to `yw_a6f9070d882319d1`, Diff gaps to `yw_9767ae69f7a95b70`, and sidebar/frame gaps to main for reassignment from foundation `07cebf8`.
