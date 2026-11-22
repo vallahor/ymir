@@ -465,7 +465,14 @@ pub const Run = struct {
                     previous == .font and item == .font and previous.font.index > 0xffff and
                     item.font.index > 0xffff and single and run.previous_scalar != null)
                 {
-                    run.pen += system.ym_fonts_pair(run.fonts.native.?, previous.font.index, item.font.index, run.previous_scalar.?, codepoint, run.sized.pixels);
+                    run.pen += system.ym_fonts_pair(
+                        run.fonts.native.?,
+                        previous.font.index,
+                        item.font.index,
+                        run.previous_scalar.?,
+                        codepoint,
+                        run.sized.pixels,
+                    );
                 } else {
                     run.pen += run.fonts.kern(previous, item, run.sized.pixels);
                 }

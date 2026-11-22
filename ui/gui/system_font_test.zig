@@ -37,7 +37,11 @@ test "gui font: native pairs move the painted origin and measured pen together" 
         _ = run.next().?;
         const nominal = run.pen;
         const second = run.next().?;
-        if (mono) try std.testing.expectEqual(nominal, second.x) else try std.testing.expect(second.x < nominal);
+        if (mono) {
+            try std.testing.expectEqual(nominal, second.x);
+        } else {
+            try std.testing.expect(second.x < nominal);
+        }
         try std.testing.expectEqual(second.x + fonts.advance(second.glyph, sized.pixels), run.pen);
     }
 }
