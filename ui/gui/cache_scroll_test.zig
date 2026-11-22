@@ -1,0 +1,119 @@
+//! Compare two frames of a clipped row list on the full and cached SDL software painters.
+const std = @import("std");
+const gui = @import("gui");
+const ymui = @import("ymui");
+
+const testing = std.testing;
+const gpa = testing.allocator;
+const Renderer = gui.window.Renderer;
+const Image = gui.png.Image;
+const Command = ymui.command.Command;
+const Rect = ymui.metrics.Rect;
+const Mode = @FieldType(gui.window.Options, "paint_mode");
+const Case = enum { upward, downward, changed_row, popup, jump, wrong_hint };
+const VIEW: Rect = .{ .x = 32, .y = 32, .width = 448, .height = 320 };
+const ROWS = 28;
+
+fn draw(renderer: *Renderer, case: Case, moved: bool) !void {
+    const offset: f32 = if (!moved) 0 else switch (case) {
+        .downward => 13,
+        .jump => -VIEW.height,
+        else => -13,
+    };
+    var storage: [ROWS + 3]Command = undefined;
+    var scene: std.ArrayList(Command) = .initBuffer(&storage);
+    scene.appendAssumeCapacity(.{ .box = VIEW, .kind = .{ .scissor_start = .{
+        .horizontal = true,
+        .vertical = true,
+    } } });
+    for (0..ROWS) |i| {
+        // Keep rows beyond both clip edges so a jump exposes different content, not a blank.
+        const y = VIEW.y - 32 + @as(f32, @floatFromInt(i * 32)) + offset;
+        scene.appendAssumeCapacity(.{
+            .box = .{ .x = VIEW.x, .y = y, .width = VIEW.width, .height = 32 },
+            .kind = .{ .rectangle = .{ .color = .{
+                .r = @intCast(i * 9),
+                .g = if (case == .changed_row and moved and i == 5) 255 else 45,
+                .b = @intCast(255 - i * 7),
+                .a = 255,
+            } } },
+        });
+    }
+    scene.appendAssumeCapacity(.{ .box = .{}, .kind = .scissor_end });
+    if (case == .popup) scene.appendAssumeCapacity(.{
+        .box = .{ .x = 165, .y = 140, .width = 90, .height = 42 },
+        .kind = .{ .rectangle = .{ .color = .{ .g = 230, .a = 155 } } },
+    });
+    var hint_box = VIEW;
+    if (case == .wrong_hint) hint_box.x += 8;
+    try renderer.begin_frame();
+    try renderer.end_frame(&.{
+        .metrics = renderer.metrics(),
+        .commands = scene.items,
+        .data = &.{},
+        .text = "",
+        .scroll_hint = .{ .box = hint_box, .offset_y = offset },
+    });
+}
+
+fn pass(case: Case, mode: Mode, reference: *[2]?Image) !void {
+    var renderer: Renderer = undefined;
+    try renderer.init(gpa, testing.io, .{
+        .width = 512,
+        .height = 384,
+        .target = .offscreen,
+        .paint_mode = mode,
+    });
+    defer renderer.deinit();
+    for (reference, 0..) |*slot, step| {
+        try draw(&renderer, case, step == 1);
+        var image = try renderer.capture(gpa);
+        if (mode == .full) {
+            slot.* = image;
+            continue;
+        }
+        defer image.deinit(gpa);
+        const expected = slot.*.?;
+        try testing.expectEqual(expected.width, image.width);
+        try testing.expectEqual(expected.height, image.height);
+        try testing.expectEqualSlices(u8, expected.pixels, image.pixels);
+        if (step == 1) switch (case) {
+            .wrong_hint, .jump => try testing.expectEqual(0, renderer.last_paint.scroll_pixels),
+            else => try testing.expect(renderer.last_paint.scroll_pixels > 0),
+        };
+    }
+}
+
+fn run(case: Case) !void {
+    var reference: [2]?Image = @splat(null);
+    defer for (&reference) |*slot| {
+        if (slot.*) |*image| image.deinit(gpa);
+    };
+    try pass(case, .full, &reference);
+    try testing.expect(!std.mem.eql(u8, reference[0].?.pixels, reference[1].?.pixels));
+    try pass(case, .cached, &reference);
+}
+
+test "cached SDL scroll: reuse pixels when rows move upward by 13 pixels" {
+    try run(.upward);
+}
+
+test "cached SDL scroll: reuse pixels when rows move downward by 13 pixels" {
+    try run(.downward);
+}
+
+test "cached SDL scroll: repaint a changed row and reuse unchanged rows" {
+    try run(.changed_row);
+}
+
+test "cached SDL scroll: keep a popup stationary and reuse pixels elsewhere" {
+    try run(.popup);
+}
+
+test "cached SDL scroll: reuse no pixels on a viewport-height jump" {
+    try run(.jump);
+}
+
+test "cached SDL scroll: reuse no pixels for a hint without a matching scissor" {
+    try run(.wrong_hint);
+}
