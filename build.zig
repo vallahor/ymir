@@ -365,7 +365,10 @@ fn add_ui(
     const uucode = ghostty.builder.dependency("uucode", .{});
     b.getInstallStep().dependOn(&b.addInstallFile(uucode.path("LICENSE.md"), "share/licenses/ymir-tui/uucode-LICENSE.md").step);
     // The colors of the theme presets (ui/ymui/themes.zig).
-    b.getInstallStep().dependOn(&b.addInstallFile(b.path("licenses/catppuccin-palette-LICENSE"), "share/licenses/ymir-tui/catppuccin-palette-LICENSE").step);
+    for (THEME_LICENSES) |name| {
+        const installed = b.fmt("share/licenses/ymir-tui/{s}", .{name});
+        b.getInstallStep().dependOn(&b.addInstallFile(b.path(b.fmt("licenses/{s}", .{name})), installed).step);
+    }
 
     const run_tui = b.addRunArtifact(exe);
     run_tui.addPassthruArgs();
@@ -495,12 +498,15 @@ fn add_gui(
         .{ stb.path("LICENSE"), "stb-LICENSE.txt" },
         .{ b.path("ui/gui/fonts/SourceSans3-LICENSE.md"), "SourceSans3-LICENSE.md" },
         .{ b.path("ui/gui/fonts/SourceCodePro-LICENSE.md"), "SourceCodePro-LICENSE.md" },
-        .{ b.path("licenses/catppuccin-palette-LICENSE"), "catppuccin-palette-LICENSE" },
     };
     for (licences) |licence| {
         const path, const name = licence;
         const installed = b.fmt("share/licenses/ymir/{s}", .{name});
         gui_step.dependOn(&b.addInstallFile(path, installed).step);
+    }
+    for (THEME_LICENSES) |name| {
+        const installed = b.fmt("share/licenses/ymir/{s}", .{name});
+        gui_step.dependOn(&b.addInstallFile(b.path(b.fmt("licenses/{s}", .{name})), installed).step);
     }
     const run = b.addRunArtifact(exe);
     run.addPassthruArgs();
@@ -544,6 +550,15 @@ fn link_clay(b: *std.Build, module: *std.Build.Module, target: std.Build.Resolve
 }
 
 /// The fixture paths of `test_options`: binaries and libraries the tests start or load.
+/// The licences of the theme palettes (ui/ymui/themes.zig), in licenses/: both front ends
+/// install them. tools/release.lua lists them too.
+const THEME_LICENSES = [_][]const u8{
+    "catppuccin-palette-LICENSE",
+    "rose-pine-neovim-LICENSE",
+    "nord-LICENSE",
+    "dracula-visual-studio-code-LICENSE",
+};
+
 const FIXTURE_NAMES = [_][]const u8{ "fake_lsp", "fake_mcp", "fake_claude", "custom_wire_native", "hello_c", "fake_fff", "fake_rg" };
 
 /// `ymir-server script FILE BIN`: FILE gets the binary's path as arg[1].

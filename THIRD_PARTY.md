@@ -30,6 +30,9 @@ that goes into a binary into the `licenses/` folder of the release.
 | Source Sans 3 (Regular, Semibold) | 3.052R | ymir (the GUI), embedded | SIL OFL 1.1 | `ui/gui/fonts/SourceSans3-LICENSE.md` |
 | Source Code Pro (Regular) | 2.042R | ymir (the GUI), embedded | SIL OFL 1.1 | `ui/gui/fonts/SourceCodePro-LICENSE.md` |
 | Catppuccin palette (the colors of the four flavors in `ui/ymui/themes.zig`) | v1.8.0, https://github.com/catppuccin/palette/blob/07d02aa110ef9eb7e7427afca5c73ba9cf7f8ebd/palette.json | ymir-tui, ymir (the GUI) | MIT | `licenses/catppuccin-palette-LICENSE` |
+| Rosé Pine palette (the main, Moon and Dawn colors in `ui/ymui/themes.zig`) | https://github.com/rose-pine/neovim/blob/ff483051a47e27d84bdef47703538df1ed9f4a47/lua/rose-pine/palette.lua | ymir-tui, ymir (the GUI) | MIT | `licenses/rose-pine-neovim-LICENSE` |
+| Nord palette (the colors in `ui/ymui/themes.zig`) | https://github.com/nordtheme/nord/blob/1cef71605416a222e57225b544540ce0fcec18d4/src/nord.css | ymir-tui, ymir (the GUI) | MIT | `licenses/nord-LICENSE` |
+| Dracula palette (the colors in `ui/ymui/themes.zig`) | https://github.com/dracula/visual-studio-code/blob/b50e62e320906d5f57a8bf05fd6ddf23b890d6dd/src/dracula.yml | ymir-tui, ymir (the GUI) | MIT | `licenses/dracula-visual-studio-code-LICENSE` |
 
 ## Used by the build only
 

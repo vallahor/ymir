@@ -56,6 +56,9 @@ local LICENSES = {
   { name = "clay", package = "clay", file = "LICENSE.md" },
   -- The colors of the theme presets (ui/ymui/themes.zig).
   { name = "catppuccin-palette", repo = "licenses/catppuccin-palette-LICENSE" },
+  { name = "rose-pine-neovim", repo = "licenses/rose-pine-neovim-LICENSE" },
+  { name = "nord", repo = "licenses/nord-LICENSE" },
+  { name = "dracula-visual-studio-code", repo = "licenses/dracula-visual-studio-code-LICENSE" },
   { name = "ghostty", package = "ghostty", file = "LICENSE", tui = true },
   { name = "uucode", package = "ghostty/uucode", file = "LICENSE.md", tui = true },
 }
@@ -165,6 +168,9 @@ local GUI_LICENSES = {
   "SourceSans3-LICENSE.md",
   "SourceCodePro-LICENSE.md",
   "catppuccin-palette-LICENSE",
+  "rose-pine-neovim-LICENSE",
+  "nord-LICENSE",
+  "dracula-visual-studio-code-LICENSE",
 }
 
 local build = { zig, "build", "-Doptimize=" .. optimize, "-Dbuild_id=" .. version, "--prefix", stage }

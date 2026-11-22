@@ -139,6 +139,11 @@ pub const THEME_VALUES = [_][]const u8{
     "catppuccin_macchiato",
     "catppuccin_frappe",
     "catppuccin_latte",
+    "rose_pine",
+    "rose_pine_moon",
+    "rose_pine_dawn",
+    "nord",
+    "dracula",
 };
 
 /// Keys that no layer may set any more: they are not merged and a write of them is refused.
