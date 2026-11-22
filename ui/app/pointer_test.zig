@@ -376,3 +376,43 @@ test "app pointer: a press on an open popup stays in the popup, not in the pane 
     try testing.expectEqual(.composer, screen.app.focus);
     try testing.expectEqual(cursor, screen.app.view.cursor);
 }
+
+test "app pointer: a press after the key that opens a popup, in one frame, stays in the popup" {
+    var screen: Screen = undefined;
+    try screen.init(wide);
+    defer screen.deinit();
+    screen.app.focus = .composer;
+    // The palette's box over the timeline pane, from an earlier opening.
+    try screen.t.type_char('/');
+    try screen.settle();
+    const palette = try screen.box("palette");
+    const position: Point = .{ .x = palette.x + palette.width / 2, .y = palette.y + 0.5 };
+    try testing.expect((try screen.box("timeline")).contains(position));
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expect(!screen.app.palette.shown);
+    try testing.expect(!screen.app.modal_shown);
+    const cursor = screen.app.view.cursor;
+
+    // `/` and a press in one frame: the palette opens and takes the press.
+    try screen.t.type_char('/');
+    try screen.press(position, 1);
+    try screen.settle();
+    try testing.expect(screen.app.palette.shown);
+    try testing.expectEqual(.composer, screen.app.focus);
+    try testing.expectEqual(cursor, screen.app.view.cursor);
+}
+
+test "app pointer: a press before a key in one frame gives the pane the key" {
+    var screen: Screen = undefined;
+    try screen.init(wide);
+    defer screen.deinit();
+    screen.app.focus = .timeline;
+    try screen.settle();
+    // The press gives the composer the keys; its `/` opens the palette.
+    try screen.t.click(try Testing.center_of(screen.ctx, "prompt"));
+    try screen.t.type_char('/');
+    try screen.settle();
+    try testing.expectEqual(.composer, screen.app.focus);
+    try testing.expect(screen.app.palette.shown);
+}

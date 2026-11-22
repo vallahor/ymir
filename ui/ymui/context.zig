@@ -624,6 +624,22 @@ pub const Context = struct {
         log.debug("{s}:{d}: handled {t}", .{ src.file, src.line, event.data });
     }
 
+    /// Takes every pointer press of this frame and its focus event, for a layer that opens in
+    /// this frame: it has no box in the last layout, so no occluder keeps the presses from the
+    /// elements under it, and no element there takes the focus.
+    pub fn drop_presses(ctx: *Context, src: SourceLocation) void {
+        assert(ctx.in_frame);
+        for (ctx.events.items) |*event| {
+            if (event.handled) continue;
+            const mouse = switch (event.data) {
+                .mouse => |mouse| mouse,
+                else => continue,
+            };
+            if (mouse.action == .press) ctx.handle(event, src);
+        }
+        for (ctx.pointer_focus.items) |*item| item.handled = true;
+    }
+
     /// Asks for one more frame after this one (G5).
     pub fn refresh(ctx: *Context, src: SourceLocation) void {
         if (ctx.options.log_refresh) refresh_log.info("refresh from {s}:{d}", .{ src.file, src.line });

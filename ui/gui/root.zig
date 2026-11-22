@@ -11,6 +11,8 @@ pub const input = @import("input.zig");
 pub const window = @import("window.zig");
 pub const png = @import("png.zig");
 pub const frame_diff = @import("frame_diff.zig");
+pub const frame_stats = @import("frame_stats.zig");
+pub const settings = @import("settings.zig");
 
 test {
     // Not `window`: it calls SDL, and the tests link no SDL.
@@ -19,6 +21,8 @@ test {
     _ = input;
     _ = png;
     _ = frame_diff;
+    _ = frame_stats;
+    _ = settings;
     _ = @import("paint_test.zig");
     _ = @import("input_test.zig");
     _ = @import("font_test.zig");

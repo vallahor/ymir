@@ -127,6 +127,9 @@ pub const App = struct {
     /// The box of each pane in the last frame (`.none`: not drawn): a left press on a pane
     /// gives it the keys.
     pane_ids: std.EnumArray(Pane, ymui.Id) = .initFill(.none),
+    /// The last frame showed a modal popup (the card or the palette in a layer): its box is
+    /// in the last layout and keeps the presses from the panes under it.
+    modal_shown: bool = false,
 
     pub fn init(gpa: Allocator) App {
         return .{ .gpa = gpa, .timeline = .init(gpa) };
@@ -293,8 +296,15 @@ pub const App = struct {
         const frame_metrics = &ctx.metrics;
         try ctx.set_title(app.window_title());
         app.track_focus(ctx);
-        app.pointer_focus(ctx);
         const card_row: ?u32 = if (app.current() != null) app.card.sync(&app.timeline) else null;
+        // A modal popup that opens in this frame has no box in the last layout, so no occluder
+        // keeps the frame's presses from the panes under it. The presses before the first key
+        // go first (a press gives a pane the keys); the later ones wait for the keys, because a
+        // key can open the palette.
+        const events_count: u32 = @intCast(ctx.frame_events().len);
+        const keys_at = first_key(ctx);
+        const card_opens = card_row != null and app.popup_style == .modal and !app.modal_shown;
+        if (!card_opens) app.pointer_focus(ctx, 0, keys_at);
         if (card_row) |row| {
             const view = app.timeline.row(row);
             if (app.card.take_keys(ctx, view)) |answer| app.ask(.{ .respond = answer });
@@ -316,6 +326,13 @@ pub const App = struct {
             .finder
         else
             .none;
+        const modal = app.popup_style == .modal and (popup == .card or popup == .palette);
+        if (modal and !app.modal_shown) {
+            ctx.drop_presses(@src());
+        } else {
+            app.pointer_focus(ctx, keys_at, events_count);
+        }
+        app.modal_shown = modal;
         const show_sidebar = app.sidebar_visible(frame_metrics);
         const lines_total = frame_metrics.lines_in(frame_metrics.size.height);
         const status_lines: u16 = @min(1, lines_total);
@@ -420,11 +437,14 @@ pub const App = struct {
         }
     }
 
-    /// A left press on a pane of the last frame gives it the keys. The press stays in the list:
-    /// the pane's elements take it too (a sidebar row, a timeline row, the composer's caret).
-    /// A layer over the pane (a popup) keeps it.
-    fn pointer_focus(app: *App, ctx: *Context) void {
-        for (ctx.frame_events()) |event| {
+    /// A left press on a pane of the last frame, among the events from `start` to `end`, gives
+    /// the pane the keys. The press stays in the list: the pane's elements take it too (a
+    /// sidebar row, a timeline row, the composer's caret). A layer over the pane (a popup)
+    /// keeps it.
+    fn pointer_focus(app: *App, ctx: *Context, start: u32, end: u32) void {
+        assert(start <= end);
+        assert(end <= ctx.frame_events().len);
+        for (ctx.frame_events()[start..end]) |event| {
             if (event.handled) continue;
             const mouse = switch (event.data) {
                 .mouse => |mouse| mouse,
@@ -440,6 +460,18 @@ pub const App = struct {
                 break;
             }
         }
+    }
+
+    /// The index of the frame's first key or paste that no element took, or the event count.
+    fn first_key(ctx: *Context) u32 {
+        for (ctx.frame_events(), 0..) |event, index| {
+            if (event.handled) continue;
+            switch (event.data) {
+                .key, .paste => return @intCast(index),
+                else => {},
+            }
+        }
+        return @intCast(ctx.frame_events().len);
     }
 
     /// The `@` list's keys; a chosen path takes the place of the word.

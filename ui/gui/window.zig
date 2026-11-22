@@ -18,6 +18,8 @@ const paint = @import("paint.zig");
 const input = @import("input.zig");
 const font = @import("font.zig");
 const png = @import("png.zig");
+const frame_stats = @import("frame_stats.zig");
+const settings = @import("settings.zig");
 
 const assert = std.debug.assert;
 const log = std.log.scoped(.gui);
@@ -40,6 +42,8 @@ pub const Options = struct {
     target: Target = .window,
     /// Physical pixels per logical pixel of an offscreen target; a window takes its display's.
     density: u8 = 1,
+    /// The font scale.
+    display: settings.Display = .{},
 };
 
 /// Where the frames go: a window on the display, or a surface in memory (a capture).
@@ -77,6 +81,7 @@ pub const Renderer = struct {
     /// text.
     measure_state: paint.MeasureState,
     theme: ymui.command.Theme = .default,
+    display: settings.Display = .{},
     event_list: ymui.EventList = .empty,
     /// The window closed or the app quit: the loop ends.
     quit_requested: bool = false,
@@ -162,13 +167,14 @@ pub const Renderer = struct {
             .atlas = atlas,
             .atlas_texture = atlas_texture,
             .upload_buffer = upload_buffer,
-            .scale = .{
+            .scale = options.display.scaled(.{
                 .logical = .{
                     .width = @floatFromInt(options.width),
                     .height = @floatFromInt(options.height),
                 },
                 .density = @floatFromInt(options.density),
-            },
+            }),
+            .display = options.display,
             .measure_state = undefined,
             .wake_type = wake_type,
             .surface = surface,
@@ -218,7 +224,12 @@ pub const Renderer = struct {
             .width = @floatFromInt(width),
             .height = @floatFromInt(height),
         };
-        r.scale = .of(logical, @floatFromInt(pixel_width), c.SDL_GetWindowDisplayScale(r.window));
+        const display_scale = c.SDL_GetWindowDisplayScale(r.window);
+        r.scale = r.display.scaled(.of(logical, @floatFromInt(pixel_width), display_scale));
+    }
+
+    pub fn atlas_use(r: *const Renderer) frame_stats.AtlasUse {
+        return frame_stats.atlas_use(&r.atlas);
     }
 
     pub fn now_ms(r: *const Renderer) u64 {
@@ -630,14 +641,23 @@ const HostWatch = struct {
 };
 
 /// The frame loop of a screen: draw, wait, and draw again only when an event came or a timer
-/// is due. It runs until the window closes, or for `frames_max` frames (a smoke run).
-pub fn run(r: *Renderer, ctx: *ymui.Context, screen: anytype, frames_max: ?u32) !void {
+/// is due. It runs until the window closes, or for `frames_max` frames (a smoke run). A
+/// `report` gets the time, the draws and the atlas use of each frame (`--metrics`).
+pub fn run(
+    r: *Renderer,
+    ctx: *ymui.Context,
+    screen: anytype,
+    frames_max: ?u32,
+    report: ?*frame_stats.Report,
+) !void {
     var schedule: ymui.renderer.Schedule = .{ .input = true };
     var frames: u32 = 0;
     // The program's loop: it ends when the window closes, after `frames_max` or on an error.
     while (!r.quit_requested) {
         if (schedule.due(r.now_ms())) {
+            const start = std.Io.Timestamp.now(r.io, .awake);
             const frame = try ymui.renderer.run_frame(ctx, r, screen);
+            if (report) |item| try item.add(&frame, frame_stats.elapsed_us(r.io, start), r.atlas_use());
             schedule = .after_frame(&frame, r.now_ms());
             frames += 1;
             if (frames_max) |limit| {
