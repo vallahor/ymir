@@ -649,6 +649,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     models.hooks = undo.hooks();
     models.registry = &plugins.registry;
     models.tools = session_catalog.tools();
+    models.catalog = &session_catalog;
     models.set_gate(gate.agent_gate());
     // The project's own hints join the results (`.ymir/notes.json` of the launch folder), the
     // lesson a failure matches (the project's lessons, when its project.db is open) and, with
@@ -1272,6 +1273,8 @@ const Models = struct {
     registry: ?*const plugin.registry.Registry = null,
     /// The registry generation of `selected`; a new one selects again.
     generation: u32 = 0,
+    /// The session's tools: the codemode description follows the tools mode.
+    catalog: ?*SessionCatalog = null,
     /// The `tools_mode` and `tools_mode_models` members of each layer (in `tools_arena`):
     /// each select gives the new model its tools mode.
     tools_stack: settings_layers.Stack,
@@ -1306,7 +1309,13 @@ const Models = struct {
         models.tools_arena.deinit();
         models.tools_arena = settings.arena;
         models.tools_stack = settings.stack;
-        if (models.native_ready) models.native.set_tools_mode(settings.mode);
+        if (models.native_ready) models.put_tools_mode(settings.mode);
+    }
+
+    /// The tools mode of the model in force: the agent's tool set and the codemode description.
+    fn put_tools_mode(models: *Models, mode: tools_module.Mode) void {
+        models.native.set_tools_mode(mode);
+        if (models.catalog) |catalog| catalog.set_tools_only(mode == .codemode);
     }
 
     fn tools_mode_for(models: *const Models, stack: *const settings_layers.Stack, model: []const u8) error{OutOfMemory}!tools_module.Mode {
@@ -1451,7 +1460,7 @@ const Models = struct {
             if (models.tooling_source) |source| models.native.set_tooling_source(source);
             models.native_ready = true;
         }
-        models.native.set_tools_mode(tools_mode);
+        models.put_tools_mode(tools_mode);
         models.slot = slot;
         models.model_arena.deinit();
         models.model_arena = next_arena;

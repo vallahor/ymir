@@ -7,6 +7,7 @@
 -- builds this server (`zig build -j2 -Dbuild_id=ID`, Debug) with ID, the first field of build/ymir.server-build, so
 -- the app takes it as its own server. It makes DIR (it must not exist):
 --   DIR/.git                     a shared clone of APP_TREE with HEAD at its commit (no files checked out)
+--   DIR/.bench-arm               the marker: --clean removes only a dir that has it
 --   DIR/build/ymir               the app
 --   DIR/build/ymir.server-build  the app's server build record
 --   DIR/build/ymir-server        this server, built with ID
@@ -17,6 +18,9 @@
 
 local BUILD_SECONDS_MAX = 3600
 local GIT_SECONDS_MAX = 300
+-- The file that marks a dir this script made, and its text.
+local MARKER = ".bench-arm"
+local MARKER_TEXT = "made by tools/bench_arm.lua\n"
 local COPY_SECONDS_MAX = 300
 
 local function fail(code, text)
@@ -49,8 +53,8 @@ if arg[1] == "--clean" then
     os.exit(0)
   end
   -- Only a dir this script made: never an arbitrary folder.
-  if not fs.exists(path.join(dir, "build", "ymir-server")) or not fs.exists(path.join(dir, "build", "ymir.server-build")) then
-    fail(1, dir .. " is not a bench arm dir (no build/ymir-server and build/ymir.server-build)")
+  if fs.read(path.join(dir, MARKER)) ~= MARKER_TEXT then
+    fail(1, dir .. " is not a bench arm dir (no " .. MARKER .. " that this script wrote)")
   end
   local ok, why = fs.remove_tree(dir)
   if not ok then fail(1, why) end
@@ -81,10 +85,13 @@ local version = run({ server, "--version" }, { timeout = 30 })
 if not version:find(id, 1, true) then fail(1, "the server reports another build id: " .. version) end
 
 run({ "git", "clone", "-q", "--shared", "--no-checkout", app, dir }, { timeout = GIT_SECONDS_MAX })
+-- The marker first: --clean can remove a dir that a later step left half made.
+local ok, why = fs.write(path.join(dir, MARKER), MARKER_TEXT)
+if not ok then fail(1, why) end
 -- HEAD at the commit with no checkout: the runner checks HEAD only, and the files are not needed.
 run({ "git", "-C", dir, "update-ref", "--no-deref", "HEAD", commit }, { timeout = GIT_SECONDS_MAX })
 local build = path.join(dir, "build")
-local ok, why = fs.mkdir(build)
+ok, why = fs.mkdir(build)
 if not ok then fail(1, why) end
 local files = { path.join(app, "build", "ymir"), path.join(app, "build", "ymir.server-build"), server }
 local fff = path.join(app, "build", "libfff_c.dylib")

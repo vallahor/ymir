@@ -277,6 +277,12 @@ pub const SessionCatalog = struct {
         session.agent_tools.set_preferred(preferred);
     }
 
+    /// Codemode is the only tool the agent sends (the tools mode `codemode`): the next request
+    /// sends the codemode description without the direct-call clause. Any thread.
+    pub fn set_tools_only(session: *SessionCatalog, tools_only: bool) void {
+        session.agent_tools.set_tools_only(tools_only);
+    }
+
     /// The tooling recheck of the agent: the listed file types against the probe now.
     pub fn tooling_source(session: *SessionCatalog) tooling.Source {
         return .{ .context = session, .block = tooling_again };
@@ -387,6 +393,8 @@ const AgentTools = struct {
     /// The preference a settings change asks for (`set_preferred`): 0 none, 1 off, 2 on. The
     /// next schema read on the agent's thread builds the descriptions with it.
     preferred_next: std.atomic.Value(u8) = .init(0),
+    /// The tools-only form a tools mode change asks for (`set_tools_only`): 0 none, 1 off, 2 on.
+    tools_only_next: std.atomic.Value(u8) = .init(0),
     /// Holds `codemode_text`.
     texts: std.heap.ArenaAllocator,
 
@@ -435,6 +443,11 @@ const AgentTools = struct {
         agent_tools.preferred_next.store(if (preferred) 2 else 1, .release);
     }
 
+    /// The tools-only form in force from the next request: any thread.
+    fn set_tools_only(agent_tools: *AgentTools, tools_only: bool) void {
+        agent_tools.tools_only_next.store(if (tools_only) 2 else 1, .release);
+    }
+
     /// The descriptions with the LSP and tree-sitter lines of the tooling now; the same
     /// descriptions when it did not change. The agent's thread only.
     fn retool(agent_tools: *AgentTools, lsp: bool, tree_sitter: bool) Allocator.Error!void {
@@ -445,18 +458,24 @@ const AgentTools = struct {
         try agent_tools.describe(next);
     }
 
-    /// The descriptions with the preference a settings change asked for. Out of memory keeps
-    /// the old descriptions: the next request tries again.
-    fn follow_preference(agent_tools: *AgentTools) void {
-        var next = agent_tools.options orelse return;
-        const wanted = switch (agent_tools.preferred_next.load(.acquire)) {
-            0 => return,
+    /// The descriptions with the preference and the tools-only form a change asked for. Out of
+    /// memory keeps the old descriptions: the next request tries again.
+    fn follow_settings(agent_tools: *AgentTools) void {
+        const now = agent_tools.options orelse return;
+        var next = now;
+        next.preferred = asked(agent_tools.preferred_next.load(.acquire)) orelse now.preferred;
+        next.tools_only = asked(agent_tools.tools_only_next.load(.acquire)) orelse now.tools_only;
+        if (next.preferred == now.preferred and next.tools_only == now.tools_only) return;
+        agent_tools.describe(next) catch {};
+    }
+
+    /// The value a `*_next` field asks for; null: no change asked.
+    fn asked(next: u8) ?bool {
+        return switch (next) {
+            0 => null,
             1 => false,
             else => true,
         };
-        if (next.preferred == wanted) return;
-        next.preferred = wanted;
-        agent_tools.describe(next) catch {};
     }
 
     /// The harness schemas, the plugin tools of `entries`, the MCP schemas, then codemode's.
@@ -503,7 +522,7 @@ const AgentTools = struct {
 
     fn schemas_of(context: *anyopaque) []const types.ToolSchema {
         const agent_tools: *AgentTools = @ptrCast(@alignCast(context));
-        agent_tools.follow_preference();
+        agent_tools.follow_settings();
         const host = agent_tools.host orelse return agent_tools.schemas;
         host.mutex.lockUncancelable(host.io);
         defer host.mutex.unlock(host.io);
@@ -1234,6 +1253,14 @@ test "session catalog: a settings change of the preference and a tooling change 
     sent = agent_tools.tools().schemas();
     try testing.expect(std.mem.find(u8, sent[1].description, description.TS_LINE) == null);
     try testing.expect(std.mem.find(u8, sent[1].description, description.LSP_LINE) != null);
+    // The tools mode codemode: the head leaves out the direct-call clause; all brings it back.
+    agent_tools.set_tools_only(true);
+    sent = agent_tools.tools().schemas();
+    try testing.expect(std.mem.startsWith(u8, sent[1].description, description.PREFERENCE_HEAD ++ description.PREFERENCE_TAIL ++ "\n"));
+    try testing.expect(std.mem.find(u8, sent[1].description, description.DIRECT_CLAUSE) == null);
+    agent_tools.set_tools_only(false);
+    sent = agent_tools.tools().schemas();
+    try testing.expect(std.mem.startsWith(u8, sent[1].description, description.PREFERENCE_HEAD ++ description.DIRECT_CLAUSE));
 }
 
 test "session catalog: every native tool is a fields tool; another tool is not" {
