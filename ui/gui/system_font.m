@@ -211,11 +211,11 @@ const uint8_t *ym_fonts_draw(Faces *set, uint32_t key, unsigned px, unsigned lim
                    int16_t box[4]) {
     uint8_t *scratch = set->scratch;
     if (limit > bitmap_side_max) return NULL;
-    CTFontRef f = set->face[key >> 16];
-    double scale = (double)px / CTFontGetSize(f);
+    // Keep advances in logical units, but rasterize the atlas mask at its device size.
+    CTFontRef f = CTFontCreateCopyWithAttributes(set->face[key >> 16], px, NULL, NULL);
+    if (!f) return NULL;
     CGGlyph g = key;
     CGRect r = CTFontGetBoundingRectsForGlyphs(f, kCTFontOrientationHorizontal, &g, NULL, 1);
-    r = CGRectApplyAffineTransform(r, CGAffineTransformMakeScale(scale, scale));
     bool drawn = false;
     if (!CGRectIsEmpty(r)) {
         double x = floor(CGRectGetMinX(r)) - 1, y = floor(CGRectGetMinY(r)) - 1;
@@ -225,9 +225,7 @@ const uint8_t *ym_fonts_draw(Faces *set, uint32_t key, unsigned px, unsigned lim
             CGContextRef ctx = CGBitmapContextCreate(scratch, w, h, 8, w, NULL, (CGBitmapInfo)kCGImageAlphaOnly);
             if (ctx) {
                 CGContextSetShouldSmoothFonts(ctx, false);
-                CGContextTranslateCTM(ctx, -x, -y);
-                CGContextScaleCTM(ctx, scale, scale);
-                CGPoint pos = CGPointZero;
+                CGPoint pos = {-x, -y};
                 CTFontDrawGlyphs(f, &g, &pos, 1, ctx);
                 CGContextRelease(ctx);
                 box[0] = x; box[1] = -(y+h); box[2] = w; box[3] = h;
@@ -235,5 +233,6 @@ const uint8_t *ym_fonts_draw(Faces *set, uint32_t key, unsigned px, unsigned lim
             }
         }
     }
+    CFRelease(f);
     return drawn ? scratch : NULL;
 }
