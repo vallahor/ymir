@@ -117,6 +117,11 @@ test "app sidebar: Up and Down select in range, Enter opens, n makes a session" 
     try t.type_char('n');
     _ = try t.settle(ctx, &app);
     try testing.expectEqual(app_file.Intent.create, app.take_intent());
+    // The new session's prompt goes to the composer; Tab gives the keys back to the sidebar.
+    try testing.expectEqual(app_file.Pane.composer, app.focus);
+    try t.press_key(.tab, .{});
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(app_file.Pane.sidebar, app.focus);
 
     try t.press_key(.enter, .{});
     _ = try t.settle(ctx, &app);

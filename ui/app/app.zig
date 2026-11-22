@@ -497,7 +497,11 @@ pub const App = struct {
                     app.focus = .composer;
                 }
             },
-            .new_session => app.intent = .create,
+            .new_session => {
+                // The new session's first prompt goes to the composer.
+                app.intent = .create;
+                app.focus = .composer;
+            },
             .toggle_sidebar, .switch_pane, .follow => {},
         }
     }

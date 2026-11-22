@@ -391,7 +391,10 @@ fn draw_line(view: *const View, ctx: *Context, line: Line, row: RowView) Error!v
             try draw_inline(ctx, clip(item.content));
         },
         .code => _ = try ymui.label(ctx, @src(), clip(part), .{ .role = .mono, .wrap = .none }),
-        .failure => _ = try ymui.label(ctx, @src(), clip(part), .{ .color = .danger, .wrap = .none }),
+        .failure => {
+            const options: ymui.element.LabelOptions = .{ .color = .danger, .wrap = .none };
+            _ = try ymui.label(ctx, @src(), clip(part), options);
+        },
         .note => {
             _ = try ymui.label(ctx, @src(), @tagName(row.kind), .{ .color = .faint, .wrap = .none });
             _ = try ymui.label(ctx, @src(), clip(if (part.len > 0) part else row.title), .{ .color = .muted, .wrap = .none });

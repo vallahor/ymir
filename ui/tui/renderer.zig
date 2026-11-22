@@ -514,7 +514,9 @@ test "tui stop: Ctrl+Z leaves the events, the other keys stay" {
     defer r.deinit();
     const ctrl: ymui.event.Modifiers = .{ .ctrl = true };
     const ctrl_alt: ymui.event.Modifiers = .{ .ctrl = true, .alt = true };
-    const ctrl_z: ymui.event.Data = .{ .key = .{ .code = .codepoint, .codepoint = 'z', .mods = ctrl } };
+    const ctrl_z: ymui.event.Data = .{
+        .key = .{ .code = .codepoint, .codepoint = 'z', .mods = ctrl },
+    };
     const z: ymui.event.Data = .{ .key = .{ .code = .codepoint, .codepoint = 'z' } };
     try std.testing.expect(!r.take_stop());
     try r.event_list.append(gpa, z);
@@ -525,6 +527,9 @@ test "tui stop: Ctrl+Z leaves the events, the other keys stay" {
     try std.testing.expect(!is_stop(r.event_list.events.items[0].data));
     try std.testing.expect(!is_stop(r.event_list.events.items[1].data));
     // Ctrl+Alt+Z is not a stop. Off screen, stop does nothing.
-    try std.testing.expect(!is_stop(.{ .key = .{ .code = .codepoint, .codepoint = 'z', .mods = ctrl_alt } }));
+    const ctrl_alt_z: ymui.event.Data = .{
+        .key = .{ .code = .codepoint, .codepoint = 'z', .mods = ctrl_alt },
+    };
+    try std.testing.expect(!is_stop(ctrl_alt_z));
     r.stop();
 }
