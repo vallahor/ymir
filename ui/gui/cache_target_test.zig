@@ -192,8 +192,10 @@ test "resize the software window and paint the new target including its exposed 
         return error.ReadPixels;
     defer sdl.SDL_DestroySurface(snapshot);
     try testing.expect(sdl.SDL_SetRenderTarget(renderer.sdl_renderer, null));
-    const rgba = sdl.SDL_ConvertSurface(snapshot, sdl.SDL_PIXELFORMAT_RGBA32) orelse
-        return error.ConvertPixels;
+    const rgba: *sdl.SDL_Surface = sdl.SDL_ConvertSurface(
+        snapshot,
+        sdl.SDL_PIXELFORMAT_RGBA32,
+    ) orelse return error.ConvertPixels;
     defer sdl.SDL_DestroySurface(rgba);
     try testing.expectEqual(@as(i32, @intCast(expected.width)), rgba.w);
     try testing.expectEqual(@as(i32, @intCast(expected.height)), rgba.h);
