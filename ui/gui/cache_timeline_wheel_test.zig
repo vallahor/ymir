@@ -63,6 +63,8 @@ fn pass(mode: Mode, reference: *Captures) !void {
     defer ctx.destroy(gpa);
 
     const Stage = enum { initial, settle, select_top, ready, wheel };
+    var previous_y: f32 = 0;
+    var previous_offset: f32 = 0;
     for (std.enums.values(Stage)) |stage| {
         if (stage == .select_top) app.view.cursor = 0;
         if (stage == .wheel) {
@@ -88,10 +90,17 @@ fn pass(mode: Mode, reference: *Captures) !void {
             else => continue,
         };
         const hint = frame.scroll_hint orelse return error.MissingTimelineHint;
-        try testing.expectEqual(
-            @as(f32, if (stage == .ready) 0 else 59),
-            hint.offset_y * frame.metrics.density,
-        );
+        const label_y = for (frame.commands) |cmd| {
+            if (cmd.kind == .text and std.mem.eql(u8, frame.bytes(cmd.kind.text.text), "I run them:"))
+                break cmd.box.y;
+        } else return error.MissingAnchor;
+        if (stage == .ready) {
+            previous_y = label_y;
+            previous_offset = hint.offset_y;
+        } else {
+            try testing.expect(label_y < previous_y);
+            try testing.expectEqual(previous_y - label_y, hint.offset_y - previous_offset);
+        }
         var image = try renderer.capture(gpa);
         if (mode == .full) {
             slot.* = image;
