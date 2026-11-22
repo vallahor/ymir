@@ -96,15 +96,15 @@ pub fn utf8_prefix(text: []const u8, bytes_max: usize) []const u8 {
     return text[0..end];
 }
 
-/// The text measure in logical pixels: one line of the role's font at the physical size, and
-/// the role's leading. Round in device pixels before returning to layout units.
+/// Keep fractional advances between words. Round the font height once in device pixels,
+/// then add the role's leading in logical pixels.
 pub fn measure(fonts: *const font.Fonts, role: TextRole, text: []const u8, scale: Scale) Size {
     const sized = fonts.sized(role, scale.ui * scale.density);
     var run: font.Run = .{ .fonts = fonts, .sized = sized, .bytes = text };
     // The run ends at the text's end or at RUN_CODEPOINTS_MAX.
     while (run.next()) |_| {}
     const leading: f32 = switch (role) {
-        .ui, .bold, .h3 => 5,
+        .ui, .medium, .bold, .h3 => 5,
         .mono, .small => 4,
         .h1, .h2 => 6,
     };

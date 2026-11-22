@@ -21,6 +21,8 @@ pub const Space = enum(u8) {
     row_gap,
     picker_lead,
     picker_tail,
+    /// Separation of a name and its secondary label, including room for the glyph bearing.
+    label_gap,
 };
 
 /// A border: none, a thin line, or the focus ring.
@@ -30,7 +32,7 @@ pub const BorderKind = enum(u8) { none, thin, focus };
 pub const Radius = enum(u8) { none, round, card, group, inner, pill };
 
 /// The text role picks a font in pixels and SGR attributes in cells.
-pub const TextRole = enum(u8) { ui, mono, small, bold, h1, h2, h3 };
+pub const TextRole = enum(u8) { ui, mono, small, bold, h1, h2, h3, medium };
 
 pub const Modifiers = packed struct(u8) {
     bold: bool = false,
@@ -110,6 +112,8 @@ pub const ChatSpacing = struct {
 pub const Metrics = struct {
     chat: ChatSpacing = .{},
     unit: Unit,
+    /// Physical pixels per layout unit. Cells use their own integral measure.
+    density: f32 = 1,
     /// The layout area of the frame, in the unit.
     size: Size,
     spacing: std.EnumArray(Space, u16),
@@ -140,6 +144,7 @@ pub const Metrics = struct {
                 .row_gap = 1,
                 .picker_lead = 1,
                 .picker_tail = 1,
+                .label_gap = 1,
             }),
             .borders = .init(.{ .none = 0, .thin = 1, .focus = 1 }),
             .radii = .init(.{
@@ -159,7 +164,7 @@ pub const Metrics = struct {
     /// A window of `size` logical pixels at the UI `scale`.
     pub fn pixels(size: Size, scale: f32) Metrics {
         std.debug.assert(scale > 0);
-        const base = [_]f32{ 0, 2, 4, 8, 12, 16, 3, 6, 10, 7, 5 };
+        const base = [_]f32{ 0, 2, 4, 8, 12, 16, 3, 6, 10, 7, 5, 9 };
         var spacing: std.EnumArray(Space, u16) = .initFill(0);
         for (std.enums.values(Space), base) |token, value| {
             spacing.set(token, @intFromFloat(@round(value * scale)));
@@ -218,8 +223,8 @@ test "ymui metrics: the cell and pixel scales" {
     const cells = Metrics.cells(80, 24);
     try std.testing.expectEqual(Unit.cell, cells.unit);
     try std.testing.expectEqual(80, cells.size.width);
-    const cell_steps = [_]u16{ 0, 0, 1, 1, 2, 3, 0, 1, 1, 1, 1 };
-    const pixel_steps = [_]u16{ 0, 2, 4, 8, 12, 16, 3, 6, 10, 7, 5 };
+    const cell_steps = [_]u16{ 0, 0, 1, 1, 2, 3, 0, 1, 1, 1, 1, 1 };
+    const pixel_steps = [_]u16{ 0, 2, 4, 8, 12, 16, 3, 6, 10, 7, 5, 9 };
     const pixels = Metrics.pixels(.{ .width = 800, .height = 600 }, 1);
     const doubled = Metrics.pixels(.{ .width = 800, .height = 600 }, 2);
     for (std.enums.values(Space), cell_steps, pixel_steps) |token, cell_step, pixel_step| {
