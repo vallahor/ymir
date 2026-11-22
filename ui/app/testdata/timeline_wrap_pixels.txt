@@ -1,0 +1,28 @@
+frame pixel 760x800
+rectangle 0,0 760x800 color=background radius=none tag=app
+scissor_start 0,0 760x760
+text 0,0 8x16 role=ui color=accent "›"
+text 12,0 568x16 role=ui color=strong "Please explain why the timeline cuts long lines at the edge of the pane"
+text 0,40 312x16 role=ui color=text "The view gives each line one row, so a "
+text 312,40 32x16 role=bold color=strong "long"
+text 344,40 88x16 role=ui color=text " line with "
+text 432,40 88x16 role=mono color=warning "inline code"
+text 520,40 232x16 role=ui color=text " ends at the edge of the pane"
+text 0,60 208x16 role=ui color=text "and the last word is lost."
+text 0,80 16x16 role=ui color=accent "• "
+text 16,80 608x16 role=ui color=text "A list item that is long enough to wrap keeps its later lines under its text"
+text 0,100 560x16 role=ui color=text "supercalifragilisticexpialidocious_and_more_letters_than_a_narrow_pane"
+rectangle 0,120 760x20 color=surface radius=none
+text 0,120 672x16 role=mono color=text "const a_very_long_code_line = call(with, many, arguments, that, do, not, fit, here);"
+text 0,140 616x16 role=ui color=danger "The model stopped: the provider closed the stream before the end of the reply"
+scissor_end 0,0 0x0
+scissor_start 0,760 760x20
+rectangle 0,760 760x20 color=surface radius=none tag=prompt
+border 0,760 760x20 color=focus kind=focus radius=none width=2,2,2,2 tag=prompt
+scissor_end 0,0 0x0
+scissor_start 0,780 760x20
+text 568,782 64x16 role=ui color=muted "no model" tag=status_model
+text 636,782 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
+text 720,782 40x16 role=ui color=muted "$0.00" tag=status_cost
+scissor_end 0,0 0x0
+caret 2,762 1x16 shape=bar
