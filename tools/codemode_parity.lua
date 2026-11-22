@@ -245,7 +245,7 @@ local function run_arm(bin, case, dir)
     assert(fs.mkdir(path.dir(file)))
     assert(fs.write(file, text))
   end
-  git(home, repo, "init", "-q")
+  git(home, repo, "init", "-q", "-b", "main")
   git(home, repo, "add", "-A")
   git(home, repo, "commit", "-q", "-m", "init")
 
@@ -357,6 +357,111 @@ local function keep(case, arm, text)
   assert(fs.write(path.join(out_dir, ("%s_%s.%s.txt"):format(case.set, case.name, arm)), text))
 end
 
+-- The reference line ranges identify the assertions in docs/parity/provider-assertions.md.
+-- Without an explicit replacement, require the complete live reference row, including errors.
+local function case_43_rows()
+  local rows = {}
+  local function row(name, first, last, expected, source)
+    rows[#rows + 1] = {name=name, first=first, last=last, expected=expected,
+      source=source or ("live reference R%d-%d"):format(first, last)}
+  end
+  row("o1",1,2); row("o2",3,4); row("o3",5,5); row("o4",6,6)
+  row("r1",7,8); row("r2",9,10); row("r3",11,11); row("r4",12,12)
+  for i = 1, 7 do row("s" .. i, 12 + i, 12 + i) end
+  row("g1",20,25); row("g2",26,26); row("g3",27,27); row("g4",28,32)
+  row("g5",33,33); row("g6",34,34); row("g7",35,40)
+  row("d1",41,41); row("d2",42,42); row("q1",43,44); row("q2",45,46)
+  -- B9 supplies the validation rule. The helper field lists and their order are witnessed
+  -- independently by R47 and R61 and by the argument diagnostic at R66, respectively.
+  row("q3",47,49,"q3 false string search: unknown field zz; fields: query, q, text, in, limit, k, n",
+    "B9:375-379; search fields R47")
+  row("q4",50,50); row("q5",51,53); row("q6",54,54)
+  for i = 1, 5 do row("l" .. i, 54 + i, 54 + i) end
+  row("l6",60,60,"l6 false string lessons: unknown field zzz; fields: about, query, q, text, file, path, symbol, since, topic, limit, id, full, items",
+    "B9:360-361,375-379; lessons fields R61")
+  row("l7",61,62,"l7 true string (took abuot as about)\nno lesson about x", "B9:367-374; B6:341-343")
+  row("w1",63,63); row("w2",64,64)
+  row("w3",65,65,"w3 false string lesson: unknown field zz; fields: id, topic, title, symptom, problem, cause, fix, rule, cites, files, paths, body, verified",
+    "B9:360-361,375-379; lesson fields R66")
+  row("w4",66,66); row("w5",67,67)
+  for i = 1, 7 do row("c" .. i, 67 + i, 67 + i) end
+  row("separator",75,75)
+  row("trace header",76,76,"trace[21]{line,call,outcome,effect:raw}:", "B6:331-336; 12 retained + 9 public calls")
+  -- Four process reads, four repository reads and one commit lookup through public bash.
+  -- The bad directory and unknown commit fail inside pcall. None changes a file.
+  for _, line in ipairs({15,16,17,21,22,23,25,28,29}) do
+    local outcome = (line == 23 or line == 29) and "expected fail" or "ok"
+    row("public call " .. line,77,76,("  %d,bash,%s,-"):format(line, outcome),
+      "B6:331-336; case 43 script line " .. line)
+  end
+  for i = 77, 88 do row("retained call R" .. i, i, i) end
+  row("balance",89,89); row("verification",90,90); row("guide",91,91)
+  return rows
+end
+
+-- Recognize the starts printed by the case scripts, not a prefix of an expected value.
+-- Preserve continuations, blank lines and the final byte. A missing or extra row fails.
+local function provider_rows(s)
+  local physical, rows, first = {}, {}, 1
+  for line in (s .. "\n"):gmatch("([^\n]*)\n") do
+    assert(#physical < LINES_MAX, "too many provider lines")
+    physical[#physical + 1] = line
+  end
+  local function finish(last)
+    rows[#rows + 1] = {first=first, last=last, text=table.concat(physical, "\n", first, last)}
+    first = last + 1
+  end
+  local trace = false
+  for i = 2, #physical do
+    local line = physical[i]
+    if line:match("^trace%[") then trace = true end
+    if trace or line:match("^%S+ true ") or line:match("^%S+ false ") or
+        line:match("^%[ymir guide%]") or (line == "" and (physical[i+1] or ""):match("^trace%[")) then
+      finish(i-1)
+    end
+  end
+  finish(#physical)
+  return rows
+end
+
+local function compare_rows(id, ref, zig)
+  local spec
+  if id == "vm/42" then spec = json.decode(assert(fs.read("tools/parity_vm42.json")))
+  else spec = case_43_rows() end
+  local reference, candidate = provider_rows(ref.text), provider_rows(zig.text)
+  local ok = not ref.is_error and not zig.is_error
+  print(("%s %s is_error: reference=%s candidate=%s expected=false"):format(
+    ok and "pass" or "FAIL", id, tostring(ref.is_error), tostring(zig.is_error)))
+  local r = 1
+  for i, test in ipairs(spec) do
+    local expected = test.expected
+    local aligned = true
+    if test.last >= test.first then
+      local from = reference[r]
+      aligned = from and from.first == test.first and from.last == test.last
+      if not expected and aligned then expected = from.text end
+      r = r + 1
+    end
+    local actual = candidate[i] and candidate[i].text
+    local pass = aligned and expected ~= nil and actual == expected
+    print(("%s %s %s: %s"):format(pass and "pass" or "FAIL", id, test.name, test.source))
+    if not pass then
+      ok = false
+      if not aligned then print(("  reference row does not cover R%d-%d"):format(test.first, test.last)) end
+      if expected and actual then
+        local at = first_difference(expected, actual)
+        if at then print(("  byte %d: expected %q, got %q"):format(at, window(expected, at), window(actual, at))) end
+      end
+    end
+  end
+  if r ~= #reference + 1 or #candidate ~= #spec then
+    print(("FAIL %s coverage: reference %d/%d rows; candidate %d/%d rows"):format(
+      id, r - 1, #reference, #candidate, #spec))
+    ok = false
+  end
+  return ok
+end
+
 local counts = {}
 local sets = {}
 local bad = 0
@@ -383,7 +488,17 @@ for index, case in ipairs(cases) do
   else
     local at = first_difference(got.ref.text, got.zig.text)
     local reason = expected_difference(id, got.ref, got.zig, vm_text, guide)
-    if not at and got.ref.is_error == got.zig.is_error then
+    if id == "vm/42" or id == "vm/43" then
+      if compare_rows(id, got.ref, got.zig) then
+        count.expected = count.expected + 1
+        print("passed   " .. id .. ": every provider assertion")
+      else
+        count.differs = count.differs + 1
+        bad = bad + 1
+      end
+      keep(case, "ref", got.ref.text)
+      keep(case, "zig", got.zig.text)
+    elseif not at and got.ref.is_error == got.zig.is_error then
       count.same = count.same + 1
       print("same     " .. id)
     elseif reason then
