@@ -108,6 +108,17 @@ pub fn build(b: *std.Build) void {
     hello_c.root_module.addIncludePath(b.path("sdk/plugin"));
     hello_c.root_module.addCSourceFile(.{ .file = b.path("examples/plugins/hello_c/plugin.c"), .flags = &.{"-std=c11"} });
     fixture_options.addOptionPath("hello_c", hello_c.getEmittedBin());
+    // A library with fff's functions whose index never opens (server/src/search/fff.zig).
+    const fake_fff = b.addLibrary(.{
+        .name = "fake_fff",
+        .linkage = .dynamic,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("server/tests/fff/fake_fff.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    fixture_options.addOptionPath("fake_fff", fake_fff.getEmittedBin());
 
     const exe = b.addExecutable(.{
         .name = "ymir-server",
@@ -167,7 +178,7 @@ pub fn build(b: *std.Build) void {
 }
 
 /// The fixture paths of `test_options`: binaries and libraries the tests start or load.
-const FIXTURE_NAMES = [_][]const u8{ "fake_lsp", "fake_mcp", "fake_claude", "custom_wire_native", "hello_c" };
+const FIXTURE_NAMES = [_][]const u8{ "fake_lsp", "fake_mcp", "fake_claude", "custom_wire_native", "hello_c", "fake_fff" };
 
 /// `ymir-server script FILE BIN`: FILE gets the binary's path as arg[1].
 fn script_step(b: *std.Build, exe: *std.Build.Step.Compile, file: []const u8) *std.Build.Step.Run {

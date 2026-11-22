@@ -1,0 +1,719 @@
+//! fff (github.com/dmtrKovalenko/fff, MIT licence): a file index with a fuzzy path search and a
+//! content grep, in a C library that the server loads at run time. Nothing links it: a machine
+//! without the library, or with one that does not load, searches with rg or the server's own
+//! search. The C layouts are the ones of fff's C header (crates/fff-c/include/fff.h) at the
+//! pinned VERSION; the comptime blocks lock their sizes and offsets.
+//!
+//! An `Index` scans one folder on fff's own threads. Its calls are not safe from two threads at
+//! once: the owner serializes them.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const assert = std.debug.assert;
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const DynamicLibrary = @import("../plugin/native_plugin.zig").Library;
+const Stop = @import("stop.zig").Stop;
+const test_options = @import("test_options");
+
+/// The fff version the release ships beside the server.
+pub const VERSION = "0.11.0";
+
+/// The file name of the library: the release puts it beside the server's binary.
+pub const LIBRARY_NAME = switch (builtin.os.tag) {
+    .macos => "libfff_c.dylib",
+    .windows => "libfff_c.dll",
+    else => "libfff_c.so",
+};
+
+/// The most hits, files and entries one call gives (the C API counts in u32).
+pub const RESULTS_MAX: u32 = 1_000_000;
+/// One grep page searches at most this long (fff checks it between files); the stop is
+/// checked between pages, so a search ends within about this time after a stop.
+pub const GREP_PAGE_MS: u64 = 100;
+/// The most pages of one grep: the deadline normally ends a long grep first.
+const GREP_PAGES_MAX: u32 = 100_000;
+/// The first scan is waited for in slices of this length; the stop is checked between them.
+const SCAN_SLICE_MS: u64 = 50;
+/// The bytes of the `current` file of the installed versions.
+const CURRENT_BYTES_MAX: usize = 256;
+
+// The C layouts --------------------------------------------------------------------------------
+
+/// FffResult: every call but the frees answers with one; `free_result` frees it.
+pub const FfiResult = extern struct {
+    success: bool,
+    error_text: ?[*:0]const u8,
+    handle: ?*anyopaque,
+    int_value: i64,
+};
+
+/// FffCreateOptions, version 1.
+pub const CreateOptions = extern struct {
+    version: u32 = 1,
+    base_path: [*:0]const u8,
+    frecency_db_path: ?[*:0]const u8 = null,
+    history_db_path: ?[*:0]const u8 = null,
+    enable_mmap_cache: bool = false,
+    enable_content_indexing: bool = false,
+    watch: bool = false,
+    ai_mode: bool = false,
+    log_file_path: ?[*:0]const u8 = null,
+    log_level: ?[*:0]const u8 = null,
+    cache_budget_max_files: u64 = 0,
+    cache_budget_max_bytes: u64 = 0,
+    cache_budget_max_file_size: u64 = 0,
+    enable_fs_root_scanning: bool = false,
+    enable_home_dir_scanning: bool = false,
+};
+
+/// FffMixedSearchResult: the head that the server reads.
+pub const MixedResult = extern struct {
+    items: ?*anyopaque,
+    scores: ?*anyopaque,
+    count: u32,
+    total_matched: u32,
+    total_files: u32,
+    total_dirs: u32,
+};
+
+/// FffMixedItem: the head that the server reads.
+pub const MixedItem = extern struct {
+    /// 0 a file, 1 a folder.
+    kind: u8,
+    relative_path: ?[*:0]const u8,
+    display: ?[*:0]const u8,
+};
+
+pub const GrepMatch = extern struct {
+    relative_path: ?[*:0]const u8,
+    file_name: ?[*:0]const u8,
+    git_status: ?[*:0]const u8,
+    line_content: ?[*:0]const u8,
+    match_ranges: ?*anyopaque,
+    context_before: ?*anyopaque,
+    context_after: ?*anyopaque,
+    size: u64,
+    modified: u64,
+    total_frecency: i64,
+    access_frecency: i64,
+    modification_frecency: i64,
+    line_number: u64,
+    byte_offset: u64,
+    column: u32,
+    match_ranges_count: u32,
+    before_count: u32,
+    after_count: u32,
+    fuzzy_score: u16,
+    has_fuzzy: bool,
+    is_binary: bool,
+    is_definition: bool,
+};
+
+pub const GrepResult = extern struct {
+    items: ?[*]const GrepMatch,
+    count: u32,
+    total_matched: u32,
+    files_searched: u32,
+    total_files: u32,
+    filtered_files: u32,
+    /// The file offset where the next page starts; 0: every file was searched.
+    next_offset: u32,
+    regex_fallback_error: ?[*:0]const u8,
+};
+
+pub const FileItem = extern struct {
+    relative_path: ?[*:0]const u8,
+    file_name: ?[*:0]const u8,
+    git_status: ?[*:0]const u8,
+    size: u64,
+    modified: u64,
+    access_frecency: i64,
+    modification_frecency: i64,
+    total_frecency: i64,
+    is_binary: bool,
+};
+
+pub const SearchResult = extern struct {
+    items: ?[*]const FileItem,
+    scores: ?*anyopaque,
+    count: u32,
+    total_matched: u32,
+    total_files: u32,
+    location: extern struct { tag: u8, line: i32, column: i32, end_line: i32, end_column: i32 },
+};
+
+comptime {
+    assert(@sizeOf(CreateOptions) == 88);
+    assert(@offsetOf(MixedResult, "count") == 16);
+    assert(@offsetOf(MixedResult, "total_dirs") == 28);
+    assert(@offsetOf(MixedItem, "relative_path") == 8);
+    assert(@offsetOf(MixedItem, "display") == 16);
+    assert(@sizeOf(GrepMatch) == 136);
+    assert(@offsetOf(GrepMatch, "line_number") == 96);
+    assert(@offsetOf(GrepMatch, "column") == 112);
+    assert(@sizeOf(GrepResult) == 40);
+    assert(@sizeOf(FileItem) == 72);
+    assert(@sizeOf(SearchResult) == 48);
+}
+
+/// The library's functions that the server calls. Each field is the C symbol without its
+/// `fff_` prefix.
+pub const Api = struct {
+    create_instance_with: *const fn (options: *const CreateOptions) callconv(.c) ?*FfiResult,
+    destroy: *const fn (handle: *anyopaque) callconv(.c) void,
+    wait_for_scan: *const fn (handle: *anyopaque, timeout_ms: u64) callconv(.c) ?*FfiResult,
+    scan_files: *const fn (handle: *anyopaque) callconv(.c) ?*FfiResult,
+    search_mixed: *const fn (handle: *anyopaque, query: [*:0]const u8, current: [*:0]const u8, max_threads: u32, page_index: u32, page_size: u32, combo_boost: i32, min_combo: u32) callconv(.c) ?*FfiResult,
+    mixed_search_result_get_item: *const fn (result: *anyopaque, index: u32) callconv(.c) ?*const MixedItem,
+    free_mixed_search_result: *const fn (result: *anyopaque) callconv(.c) void,
+    free_result: *const fn (result: *FfiResult) callconv(.c) void,
+    live_grep_ex: *const fn (handle: *anyopaque, query: [*:0]const u8, mode: u8, max_file_size: u64, max_per_file: u32, smart_case: bool, file_offset: u32, page_limit: u32, budget_ms: u64, enforce_budget: bool, before: u32, after: u32, classify: u8) callconv(.c) ?*FfiResult,
+    free_grep_result: *const fn (result: *GrepResult) callconv(.c) void,
+    glob: *const fn (handle: *anyopaque, pattern: [*:0]const u8, current: ?[*:0]const u8, max_threads: u32, page_index: u32, page_size: u32) callconv(.c) ?*FfiResult,
+    free_search_result: *const fn (result: *SearchResult) callconv(.c) void,
+};
+
+// The library ----------------------------------------------------------------------------------
+
+pub const LoadError = error{
+    /// The file is missing or is not a library for this machine.
+    LibraryOpen,
+    /// The library lacks a function the server calls: another program, or an older fff.
+    SymbolMissing,
+    OutOfMemory,
+};
+
+pub const Library = struct {
+    /// Null: functions the caller gave (a fake in tests).
+    library: ?DynamicLibrary,
+    api: Api,
+
+    /// Opens the library at `path` and finds every function of `Api`. On an error nothing
+    /// stays open.
+    pub fn open(scratch: Allocator, path: []const u8) LoadError!Library {
+        assert(path.len > 0);
+        var library = DynamicLibrary.open(scratch, path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |open_error| {
+                std.log.debug("fff: {s} did not open: {t}", .{ path, open_error });
+                return error.LibraryOpen;
+            },
+        };
+        errdefer library.close();
+        var api: Api = undefined;
+        const field_names = @typeInfo(Api).@"struct".field_names;
+        inline for (field_names) |name| {
+            @field(api, name) = library.lookup(@FieldType(Api, name), "fff_" ++ name) orelse {
+                std.log.debug("fff: {s} has no fff_{s}", .{ path, name });
+                return error.SymbolMissing;
+            };
+        }
+        return .{ .library = library, .api = api };
+    }
+
+    /// Every index opened on it must be closed first: fff's threads run the library's code.
+    pub fn close(library: *Library) void {
+        if (library.library) |*open_library| open_library.close();
+        library.* = undefined;
+    }
+};
+
+/// Where the library is looked for.
+pub const Places = struct {
+    /// A path the user named (a setting or YMIR_FFF_LIB): when set, the only candidate.
+    override: ?[]const u8 = null,
+    /// The folder of installed versions (`<state>/fff`): its `current` file names the version
+    /// in use on its first line, and `<version>/LIBRARY_NAME` is that library.
+    installed: ?[]const u8 = null,
+    /// The folder of the server's binary: the release puts the bundled library there.
+    program: ?[]const u8 = null,
+};
+
+/// The paths to try, in order: the override alone; else the installed version, then the one
+/// beside the program. A broken installed version falls back to the bundled one.
+pub fn candidates(arena: Allocator, io: Io, places: Places) error{OutOfMemory}![]const []const u8 {
+    var out: std.ArrayList([]const u8) = try .initCapacity(arena, 2);
+    if (places.override) |path| {
+        if (path.len > 0) {
+            out.appendAssumeCapacity(path);
+            return out.items;
+        }
+    }
+    if (places.installed) |folder| {
+        if (try installed_path(arena, io, folder)) |path| out.appendAssumeCapacity(path);
+    }
+    if (places.program) |folder| out.appendAssumeCapacity(try std.fs.path.join(arena, &.{ folder, LIBRARY_NAME }));
+    assert(out.items.len <= 2);
+    return out.items;
+}
+
+/// The library of the installed version that `<folder>/current` names; null: none, or a
+/// version name that is not one path part.
+fn installed_path(arena: Allocator, io: Io, folder: []const u8) error{OutOfMemory}!?[]const u8 {
+    const current_path = try std.fs.path.join(arena, &.{ folder, "current" });
+    const data = Io.Dir.cwd().readFileAlloc(io, current_path, arena, .limited(CURRENT_BYTES_MAX)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    const first = std.mem.trim(u8, std.mem.sliceTo(data, '\n'), " \t\r");
+    if (!version_name(first)) return null;
+    return try std.fs.path.join(arena, &.{ folder, first, LIBRARY_NAME });
+}
+
+/// A version folder name: not empty, no separator, not a dot name.
+fn version_name(text: []const u8) bool {
+    if (text.len == 0 or text.len > 64) return false;
+    if (text[0] == '.') return false;
+    return std.mem.findAny(u8, text, "/\\:") == null;
+}
+
+pub const Loaded = struct { library: Library, path: []const u8 };
+
+/// The first candidate that loads; null when none does (the search falls back).
+pub fn load_first(arena: Allocator, io: Io, places: Places) error{OutOfMemory}!?Loaded {
+    const paths = try candidates(arena, io, places);
+    for (paths) |path| {
+        const library = Library.open(arena, path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.LibraryOpen, error.SymbolMissing => continue,
+        };
+        return .{ .library = library, .path = path };
+    }
+    return null;
+}
+
+// The index ------------------------------------------------------------------------------------
+
+pub const IndexOptions = struct {
+    /// fff follows the folder's changes itself (an index kept for long).
+    watch: bool = false,
+    /// fff's index of file contents and its mmap cache: a grep skips the files that cannot
+    /// match, for more memory.
+    content: bool = false,
+};
+
+pub const CallError = error{
+    /// The library answered with a failure or nothing.
+    Failed,
+    OutOfMemory,
+};
+
+pub const GrepMode = enum(u8) { plain = 0, regex = 1 };
+
+/// One matched line. `path` is relative to the index's folder, with `/` separators.
+pub const Hit = struct { path: []const u8, line: u32, column: u32, text: []const u8 };
+
+pub const Grep = struct {
+    hits: []const Hit,
+    /// The matches fff counted over the pages searched.
+    total: u64,
+    /// Every file was searched and every match is in `hits`.
+    complete: bool,
+    /// fff searched the regex as plain text because it did not parse: why.
+    regex_error: ?[]const u8,
+};
+
+pub const IndexedFile = struct { path: []const u8, binary: bool };
+
+pub const Glob = struct { files: []const IndexedFile, total: u64 };
+
+/// One file or folder of a path search; a folder's path ends with `/`.
+pub const Entry = struct { path: []const u8, folder: bool };
+
+pub const Index = struct {
+    api: *const Api,
+    handle: *anyopaque,
+
+    /// An index of the folder `root` (absolute). Its first scan starts at once on fff's threads.
+    pub fn open(api: *const Api, scratch: Allocator, root: []const u8, options: IndexOptions) CallError!Index {
+        assert(root.len > 0);
+        const base = try scratch.dupeSentinel(u8, root, 0);
+        const create: CreateOptions = .{
+            .base_path = base.ptr,
+            .watch = options.watch,
+            .enable_content_indexing = options.content,
+            .enable_mmap_cache = options.content,
+        };
+        const result = api.create_instance_with(&create) orelse return error.Failed;
+        defer api.free_result(result);
+        if (!result.success) return error.Failed;
+        return .{ .api = api, .handle = result.handle orelse return error.Failed };
+    }
+
+    pub fn close(index: *Index) void {
+        index.api.destroy(index.handle);
+        index.* = undefined;
+    }
+
+    /// True when the scan ended within `timeout_ms`.
+    pub fn scanned(index: Index, timeout_ms: u64) bool {
+        const result = index.api.wait_for_scan(index.handle, timeout_ms) orelse return false;
+        defer index.api.free_result(result);
+        return result.success and result.int_value != 0;
+    }
+
+    /// Waits for the scan in slices, the stop checked between them.
+    pub fn wait_scan(index: Index, stop: Stop) Stop.Error!void {
+        var slices: u64 = 0;
+        // The deadline ends the wait; the slice count bounds it without one (one hour).
+        while (slices < 3_600_000 / SCAN_SLICE_MS) : (slices += 1) {
+            try stop.check();
+            if (index.scanned(stop.left_ms(SCAN_SLICE_MS))) return;
+        }
+        return error.Timeout;
+    }
+
+    /// Scans the folder again (an index that does not watch).
+    pub fn rescan(index: Index) void {
+        const result = index.api.scan_files(index.handle) orelse return;
+        index.api.free_result(result);
+    }
+
+    /// The lines that `query` matches, at most `limit`, in fff's order. `query` uses fff's
+    /// grammar: a word with `/` or a glob is a path filter. Case sensitive. The stop is
+    /// checked between pages of at most GREP_PAGE_MS.
+    pub fn grep(index: Index, arena: Allocator, query: []const u8, mode: GrepMode, limit: u32, stop: Stop) (CallError || Stop.Error)!Grep {
+        assert(limit >= 1 and limit <= RESULTS_MAX);
+        const api = index.api;
+        const text = try arena.dupeSentinel(u8, query, 0);
+        var hits: std.ArrayList(Hit) = .empty;
+        var total: u64 = 0;
+        var complete = false;
+        var regex_error: ?[]const u8 = null;
+        var offset: u32 = 0;
+        var pages: u32 = 0;
+        while (pages < GREP_PAGES_MAX) : (pages += 1) {
+            try stop.check();
+            const wanted: u32 = limit - @as(u32, @intCast(hits.items.len));
+            const result = api.live_grep_ex(index.handle, text.ptr, @backingInt(mode), 0, 0, false, offset, wanted, stop.left_ms(GREP_PAGE_MS), true, 0, 0, 0) orelse return error.Failed;
+            defer api.free_result(result);
+            if (!result.success) return error.Failed;
+            const page: *GrepResult = @ptrCast(@alignCast(result.handle orelse return error.Failed));
+            defer api.free_grep_result(page);
+            // A page stops between files, so one file can give more matches than asked.
+            const taken = @min(page.count, wanted);
+            if (taken > 0) {
+                const items = page.items orelse return error.Failed;
+                try hits.ensureUnusedCapacity(arena, taken);
+                for (items[0..taken]) |match| hits.appendAssumeCapacity(try hit_of(arena, match));
+            }
+            total += page.total_matched;
+            if (page.regex_fallback_error) |why| {
+                if (regex_error == null) regex_error = try arena.dupe(u8, std.mem.span(why));
+            }
+            offset = page.next_offset;
+            if (page.count > taken) break;
+            if (offset == 0) {
+                complete = true;
+                break;
+            }
+            if (hits.items.len >= limit) break;
+        }
+        return .{ .hits = hits.items, .total = @max(total, hits.items.len), .complete = complete, .regex_error = regex_error };
+    }
+
+    /// The indexed files that `pattern` matches (`*` also crosses `/`), at most `limit`.
+    pub fn glob(index: Index, arena: Allocator, pattern: []const u8, limit: u32) CallError!Glob {
+        assert(limit >= 1 and limit <= RESULTS_MAX);
+        const api = index.api;
+        const text = try arena.dupeSentinel(u8, pattern, 0);
+        const result = api.glob(index.handle, text.ptr, null, 0, 0, limit) orelse return error.Failed;
+        defer api.free_result(result);
+        if (!result.success) return error.Failed;
+        const found: *SearchResult = @ptrCast(@alignCast(result.handle orelse return error.Failed));
+        defer api.free_search_result(found);
+        const count = @min(found.count, limit);
+        const files = try arena.alloc(IndexedFile, count);
+        if (count > 0) {
+            const items = found.items orelse return error.Failed;
+            for (items[0..count], files) |item, *file| {
+                file.* = .{ .path = try owned(arena, item.relative_path), .binary = item.is_binary };
+            }
+        }
+        return .{ .files = files, .total = @max(found.total_matched, count) };
+    }
+
+    /// The best `limit` files and folders for `query`, best first.
+    pub fn search(index: Index, arena: Allocator, query: []const u8, limit: u32) CallError![]const Entry {
+        assert(limit >= 1 and limit <= RESULTS_MAX);
+        const api = index.api;
+        const text = try arena.dupeSentinel(u8, query, 0);
+        const result = api.search_mixed(index.handle, text.ptr, "", 0, 0, limit, 0, 0) orelse return error.Failed;
+        defer api.free_result(result);
+        if (!result.success) return error.Failed;
+        const handle = result.handle orelse return error.Failed;
+        defer api.free_mixed_search_result(handle);
+        const head: *const MixedResult = @ptrCast(@alignCast(handle));
+        const count = @min(head.count, limit);
+        var entries: std.ArrayList(Entry) = try .initCapacity(arena, count);
+        for (0..count) |position| {
+            const item = api.mixed_search_result_get_item(handle, @intCast(position)) orelse continue;
+            const path = std.mem.span(item.relative_path orelse continue);
+            const folder = item.kind == 1;
+            const shown = if (folder and !std.mem.endsWith(u8, path, "/"))
+                try std.mem.concat(arena, u8, &.{ path, "/" })
+            else
+                try arena.dupe(u8, path);
+            entries.appendAssumeCapacity(.{ .path = shown, .folder = folder });
+        }
+        return entries.items;
+    }
+};
+
+fn owned(arena: Allocator, text: ?[*:0]const u8) error{OutOfMemory}![]const u8 {
+    return arena.dupe(u8, std.mem.span(text orelse return ""));
+}
+
+fn hit_of(arena: Allocator, match: GrepMatch) error{OutOfMemory}!Hit {
+    return .{
+        .path = try owned(arena, match.relative_path),
+        .line = @intCast(@min(match.line_number, std.math.maxInt(u32))),
+        .column = match.column,
+        .text = try owned(arena, match.line_content),
+    };
+}
+
+// Tests ----------------------------------------------------------------------------------------
+
+const testing = std.testing;
+
+test "fff: a missing file, a file that is not a library and a library without fff's functions do not load" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(testing.io, &root_buffer)];
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const missing = try std.fs.path.join(arena, &.{ root, LIBRARY_NAME });
+    try testing.expectError(error.LibraryOpen, Library.open(arena, missing));
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = LIBRARY_NAME, .data = "not a library" });
+    try testing.expectError(error.LibraryOpen, Library.open(arena, missing));
+    try testing.expectEqual(null, try load_first(arena, testing.io, .{ .override = missing }));
+    // A real library of the system that is not fff.
+    const system: ?[]const u8 = switch (builtin.os.tag) {
+        .macos => "/usr/lib/libSystem.B.dylib",
+        .linux => "libc.so.6",
+        .windows => "kernel32.dll",
+        else => null,
+    };
+    if (system) |path| try testing.expectError(error.SymbolMissing, Library.open(arena, path));
+}
+
+test "fff: a library whose index does not open fails cleanly and the next candidate is tried" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var library = try Library.open(arena, test_options.fake_fff);
+    defer library.close();
+    try testing.expectError(error.Failed, Index.open(&library.api, arena, "/", .{}));
+    // A broken installed version: the bundled library beside the program is the next one.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(testing.io, &root_buffer)];
+    try tmp.dir.createDirPath(testing.io, "fff/9.9.9");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "fff/current", .data = "9.9.9\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "fff/9.9.9/" ++ LIBRARY_NAME, .data = "broken" });
+    const installed = try std.fs.path.join(arena, &.{ root, "fff" });
+    // The fixture is not named LIBRARY_NAME: copy it there.
+    try tmp.dir.createDirPath(testing.io, "bin");
+    try Io.Dir.copyFile(Io.Dir.cwd(), test_options.fake_fff, tmp.dir, "bin/" ++ LIBRARY_NAME, testing.io, .{});
+    var loaded = (try load_first(arena, testing.io, .{
+        .installed = installed,
+        .program = try std.fs.path.join(arena, &.{ root, "bin" }),
+    })) orelse return error.TestExpectedLoad;
+    defer loaded.library.close();
+    try testing.expect(std.mem.endsWith(u8, loaded.path, "bin" ++ std.fs.path.sep_str ++ LIBRARY_NAME));
+}
+
+test "fff: candidates: an override alone, else the installed version, then the bundled one" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(testing.io, &root_buffer)];
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const installed = try std.fs.path.join(arena, &.{ root, "fff" });
+    const program = try std.fs.path.join(arena, &.{ root, "bin" });
+    const only = try candidates(arena, testing.io, .{ .override = "/x/lib", .installed = installed, .program = program });
+    try testing.expectEqual(1, only.len);
+    try testing.expectEqualStrings("/x/lib", only[0]);
+    // No current file: only the bundled library.
+    const bundled = try candidates(arena, testing.io, .{ .installed = installed, .program = program });
+    try testing.expectEqual(1, bundled.len);
+    try testing.expectEqualStrings(try std.fs.path.join(arena, &.{ program, LIBRARY_NAME }), bundled[0]);
+    try tmp.dir.createDirPath(testing.io, "fff");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "fff/current", .data = "0.12.0\n0.11.0\n" });
+    const both = try candidates(arena, testing.io, .{ .installed = installed, .program = program });
+    try testing.expectEqual(2, both.len);
+    try testing.expectEqualStrings(try std.fs.path.join(arena, &.{ installed, "0.12.0", LIBRARY_NAME }), both[0]);
+    // A version name that is not one path part is ignored.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "fff/current", .data = "../evil\n" });
+    try testing.expectEqual(1, (try candidates(arena, testing.io, .{ .installed = installed, .program = program })).len);
+    // Neither loads here: the search falls back.
+    try testing.expectEqual(null, try load_first(arena, testing.io, .{ .installed = installed, .program = program }));
+}
+
+/// A fake library: each grep page gives `per_page` matches of one file and costs `page_ms`.
+const Fake = struct {
+    pages: u32,
+    per_page: u32,
+    page_ms: u64 = 0,
+    calls: u32 = 0,
+    budget_ms: u64 = 0,
+    fail: bool = false,
+    stop_flag: ?*std.atomic.Value(bool) = null,
+    result: FfiResult = undefined,
+    page: GrepResult = undefined,
+    matches: [8]GrepMatch = undefined,
+
+    const API: Api = .{
+        .create_instance_with = create_instance_with,
+        .destroy = destroy,
+        .wait_for_scan = wait_for_scan,
+        .scan_files = scan_files,
+        .search_mixed = search_mixed,
+        .mixed_search_result_get_item = mixed_item,
+        .free_mixed_search_result = free_mixed,
+        .free_result = free_result,
+        .live_grep_ex = live_grep_ex,
+        .free_grep_result = free_grep,
+        .glob = glob_files,
+        .free_search_result = free_search,
+    };
+
+    fn create_instance_with(_: *const CreateOptions) callconv(.c) ?*FfiResult {
+        return null;
+    }
+    fn destroy(_: *anyopaque) callconv(.c) void {}
+    fn wait_for_scan(_: *anyopaque, _: u64) callconv(.c) ?*FfiResult {
+        return null;
+    }
+    fn scan_files(_: *anyopaque) callconv(.c) ?*FfiResult {
+        return null;
+    }
+    fn search_mixed(_: *anyopaque, _: [*:0]const u8, _: [*:0]const u8, _: u32, _: u32, _: u32, _: i32, _: u32) callconv(.c) ?*FfiResult {
+        return null;
+    }
+    fn mixed_item(_: *anyopaque, _: u32) callconv(.c) ?*const MixedItem {
+        return null;
+    }
+    fn free_mixed(_: *anyopaque) callconv(.c) void {}
+    fn free_result(_: *FfiResult) callconv(.c) void {}
+    fn free_grep(_: *GrepResult) callconv(.c) void {}
+    fn glob_files(_: *anyopaque, _: [*:0]const u8, _: ?[*:0]const u8, _: u32, _: u32, _: u32) callconv(.c) ?*FfiResult {
+        return null;
+    }
+    fn free_search(_: *SearchResult) callconv(.c) void {}
+
+    fn live_grep_ex(handle: *anyopaque, _: [*:0]const u8, _: u8, _: u64, _: u32, _: bool, offset: u32, page_limit: u32, budget_ms: u64, _: bool, _: u32, _: u32, _: u8) callconv(.c) ?*FfiResult {
+        const fake: *Fake = @ptrCast(@alignCast(handle));
+        fake.calls += 1;
+        fake.budget_ms = budget_ms;
+        if (fake.page_ms > 0) testing.io.sleep(.fromMilliseconds(@intCast(fake.page_ms)), .awake) catch return null;
+        if (fake.stop_flag) |flag| flag.store(true, .release);
+        const count = @min(fake.per_page, fake.matches.len);
+        for (fake.matches[0..count], 0..) |*match, position| {
+            match.* = std.mem.zeroes(GrepMatch);
+            match.relative_path = "src/a.txt";
+            match.line_content = "word";
+            match.line_number = offset * 100 + position + 1;
+        }
+        _ = page_limit;
+        const next = offset + 1;
+        fake.page = .{ .items = &fake.matches, .count = count, .total_matched = count, .files_searched = 1, .total_files = fake.pages, .filtered_files = 0, .next_offset = if (next >= fake.pages) 0 else next, .regex_fallback_error = null };
+        fake.result = .{ .success = !fake.fail, .error_text = null, .handle = &fake.page, .int_value = 0 };
+        return &fake.result;
+    }
+};
+
+test "fff: grep reads every page; the limit, a failure, a cancel and the deadline end it" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const open: Stop = .{ .io = testing.io };
+    var fake: Fake = .{ .pages = 3, .per_page = 2 };
+    const index: Index = .{ .api = &Fake.API, .handle = &fake };
+    const all = try index.grep(arena, "word", .plain, 100, open);
+    try testing.expect(all.complete);
+    try testing.expectEqual(6, all.hits.len);
+    try testing.expectEqual(3, fake.calls);
+    try testing.expectEqualStrings("src/a.txt", all.hits[5].path);
+    try testing.expectEqual(202, all.hits[5].line);
+    try testing.expectEqual(GREP_PAGE_MS, fake.budget_ms);
+    // The limit inside a page: cut, not complete.
+    fake.calls = 0;
+    const cut = try index.grep(arena, "word", .plain, 3, open);
+    try testing.expect(!cut.complete);
+    try testing.expectEqual(3, cut.hits.len);
+    try testing.expectEqual(2, fake.calls);
+    fake.fail = true;
+    try testing.expectError(error.Failed, index.grep(arena, "word", .plain, 100, open));
+    fake.fail = false;
+    // A cancel set while a page runs ends the grep before the next page.
+    var flag: std.atomic.Value(bool) = .init(false);
+    fake.stop_flag = &flag;
+    fake.calls = 0;
+    try testing.expectError(error.Canceled, index.grep(arena, "word", .plain, 100, .{ .io = testing.io, .flag = &flag }));
+    try testing.expectEqual(1, fake.calls);
+    fake.stop_flag = null;
+    // The deadline: each page gets at most the time left, and the grep ends after it.
+    var slow: Fake = .{ .pages = 1000, .per_page = 0, .page_ms = 20 };
+    const slow_index: Index = .{ .api = &Fake.API, .handle = &slow };
+    const start = Io.Clock.Timestamp.now(testing.io, .awake);
+    try testing.expectError(error.Timeout, slow_index.grep(arena, "word", .plain, 100, Stop.after_ms(testing.io, null, 60)));
+    const took = start.untilNow(testing.io).raw.toMilliseconds();
+    try testing.expect(took < 500);
+    try testing.expect(slow.calls < 10);
+    try testing.expect(slow.budget_ms <= 60);
+}
+
+/// The real library from YMIR_FFF_LIB; null (the test skips) when it is not set.
+fn real_library(arena: Allocator) !?Library {
+    const path = testing.environ.getAlloc(arena, "YMIR_FFF_LIB") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => return null,
+        else => return err,
+    };
+    return try Library.open(arena, path);
+}
+
+test "fff: the real library indexes a folder, greps a word, globs and ranks paths (YMIR_FFF_LIB)" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var library = try real_library(arena) orelse return error.SkipZigTest;
+    defer library.close();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(testing.io, &root_buffer)];
+    try tmp.dir.createDirPath(testing.io, "src");
+    try tmp.dir.createDirPath(testing.io, "docs");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/trigger.zig", .data = "const a = 1;\nymir probe word here\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "docs/other.md", .data = "nothing\n" });
+    var index = try Index.open(&library.api, arena, root, .{ .content = true });
+    defer index.close();
+    try index.wait_scan(Stop.after_ms(testing.io, null, 20_000));
+    const found = try index.grep(arena, "probe word", .plain, 10, .{ .io = testing.io });
+    try testing.expect(found.complete);
+    try testing.expectEqual(1, found.hits.len);
+    try testing.expectEqualStrings("src/trigger.zig", found.hits[0].path);
+    try testing.expectEqual(2, found.hits[0].line);
+    try testing.expectEqual(5, found.hits[0].column);
+    try testing.expectEqualStrings("ymir probe word here", found.hits[0].text);
+    const none = try index.grep(arena, "absentword", .plain, 10, .{ .io = testing.io });
+    try testing.expect(none.complete);
+    try testing.expectEqual(0, none.hits.len);
+    const zig_files = try index.glob(arena, "**/*.zig", 10);
+    try testing.expectEqual(1, zig_files.files.len);
+    try testing.expectEqualStrings("src/trigger.zig", zig_files.files[0].path);
+    const ranked = try index.search(arena, "trigger", 8);
+    var seen = false;
+    for (ranked) |entry| {
+        if (std.mem.eql(u8, entry.path, "src/trigger.zig") and !entry.folder) seen = true;
+    }
+    try testing.expect(seen);
+}
