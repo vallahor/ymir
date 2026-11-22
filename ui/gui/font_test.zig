@@ -100,68 +100,24 @@ test "gui font: a codepoint no face has is a tofu box, two cells wide for a wide
     try std.testing.expect(wide.area.width > entry.area.width + 8);
 }
 
-test "gui font: the UI symbols no face has draw as shapes, never another letter" {
-    const fonts: Fonts = try .init();
-    // ⌕, the search icon, is not a slash.
-    const search = fonts.glyph(.sans, 0x2315);
-    try std.testing.expectEqual(font.Glyph{ .symbol = .search }, search);
-    try std.testing.expect(!std.meta.eql(fonts.glyph(.sans, '/'), search));
-    try std.testing.expectEqual(font.Glyph{ .symbol = .half_disc }, fonts.glyph(.sans, 0x25d0));
-    // ⠋, a frame of the spinner: dots 1, 2, 4.
-    try std.testing.expectEqual(font.Glyph{ .braille = 0x0b }, fonts.glyph(.sans, 0x280b));
-    var atlas: Atlas = try .init(gpa);
-    defer atlas.deinit(gpa);
-    const search_entry = atlas.glyph(&fonts, search, 28);
-    try std.testing.expect(!search_entry.area.is_empty());
-    try std.testing.expect(inside(search_entry.area));
-    const half = atlas.glyph(&fonts, .{ .symbol = .half_disc }, 28);
-    // The left half is full, the right half is clear inside the ring.
-    const center_y = half.area.height / 2;
-    const middle_x = half.area.width / 2;
-    try std.testing.expectEqual(255, coverage_at(&atlas, half.area, middle_x - 3, center_y));
-    try std.testing.expectEqual(0, coverage_at(&atlas, half.area, middle_x + 3, center_y));
-    // The blank pattern has no dots: no pixels, one cell of advance.
-    try std.testing.expect(atlas.glyph(&fonts, .{ .braille = 0 }, 28).area.is_empty());
-    try std.testing.expectApproxEqAbs(fonts.cell(28), fonts.advance(.{ .braille = 0 }, 28), 0.001);
-    // All eight dots: two columns of four.
-    const full = atlas.glyph(&fonts, .{ .braille = 0xff }, 28);
-    try std.testing.expect(full.area.height > full.area.width);
-}
-
-test "gui font: the toolbar icons no face has draw as shapes inside their cell" {
+test "gui font: every action icon has ink and every file layer has an atlas entry" {
     const fonts: Fonts = try .init();
     var atlas: Atlas = try .init(gpa);
     defer atlas.deinit(gpa);
-    const icons = [_]struct { []const u8, font.Symbol }{
-        .{ "⤢", .expand },
-        .{ "↻", .refresh },
-        .{ "⊟", .collapse_all },
-        .{ "⊞", .expand_all },
-        .{ "☰", .stacked },
-        .{ "◫", .split },
-        .{ "↩", .wrap },
-        .{ "⊢", .tree },
-        .{ "⧉", .copy },
-        .{ "▯", .file },
-    };
-    for (icons) |icon| {
-        const codepoint, _ = font.decode(icon[0]);
-        const glyph = fonts.glyph(.sans, codepoint);
-        try std.testing.expectEqual(font.Glyph{ .symbol = icon[1] }, glyph);
-        const entry = atlas.glyph(&fonts, glyph, 28);
+    const map = @import("icon.zig");
+    for (std.enums.values(@import("ymui").command.Icon)) |icon| {
+        if (icon == .none) continue;
+        const entry = atlas.icon(&fonts, .lucide, map.codepoint(icon), 16);
         try std.testing.expect(!entry.area.is_empty());
         try std.testing.expect(inside(entry.area));
-        // The cell, plus the stroke and one pixel of edge on each side.
-        const cell_max: u16 = @intFromFloat(@ceil(fonts.cell(28)));
-        try std.testing.expect(entry.area.width <= cell_max + 6);
     }
-    // The refresh ring is closed on its left side.
-    const ring = atlas.glyph(&fonts, .{ .symbol = .refresh }, 28);
-    var left: u32 = 0;
-    for (0..ring.area.width / 3) |column| {
-        left = @max(left, coverage_at(&atlas, ring.area, @intCast(column), ring.area.height / 2));
+    const layers = @import("file_layers.zig");
+    for (0..layers.COLORS.len) |i| {
+        const rune = layers.FIRST + @as(u21, @intCast(i));
+        const entry = atlas.icon(&fonts, .files, rune, 16);
+        try std.testing.expect(inside(entry.area));
     }
-    try std.testing.expect(left > 128);
+    try std.testing.expectEqual(font.Glyph{ .tofu = .one }, fonts.glyph(.sans, map.codepoint(.search)));
 }
 
 test "gui font: format characters and variation selectors have no glyph and no width" {

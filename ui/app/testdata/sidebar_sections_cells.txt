@@ -11,73 +11,73 @@ rectangle 148,0 1x1 color=selection radius=round tag=toggle_diff
 text 148,0 1x1 role=ui color=strong "◨" icon=panel_right
 scissor_start 0,1 28x23
 rectangle 0,1 28x23 color=surface radius=none tag=sidebar_card
-text 0,1 1x1 role=ui color=muted "⌕" icon=search
+text 0,1 1x1 role=ui color=muted "⌕" icon=oct_search
 text 2,1 6x1 role=ui color=muted "Search"
-text 24,1 1x1 role=ui color=muted "◉"
-text 25,1 1x1 role=ui color=muted "⊞"
-text 26,1 1x1 role=ui color=muted "✎"
+text 24,1 1x1 role=ui color=muted "◉" icon=eye
+text 25,1 1x1 role=ui color=muted "⊞" icon=folder_plus
+text 26,1 1x1 role=ui color=muted "✎" icon=square_pen
 scissor_start 0,2 27x21
-text 0,2 1x1 role=ui color=faint "⌖"
+text 0,2 1x1 role=ui color=faint "⌖" icon=oct_pin
 text 2,2 6x1 role=small color=muted "Pinned"
-text 0,3 1x1 role=ui color=faint "△"
+text 0,3 1x1 role=ui color=faint "△" icon=pyramid
 scissor_start 2,3 16x1
 text 2,3 16x1 role=ui color=text "Release checkli…"
 scissor_end 0,0 0x0
 text 19,3 4x1 role=small color=faint "ymir"
 text 25,3 2x1 role=small color=faint "1d"
 rectangle 0,5 27x7 color=hover radius=round
-text 0,5 1x1 role=ui color=muted "▱"
+text 0,5 1x1 role=ui color=muted "▱" icon=oct_folder
 scissor_start 2,5 23x1
 text 2,5 4x1 role=bold color=strong "ymir"
 text 7,5 4x1 role=small color=faint "main"
 scissor_end 0,0 0x0
-text 26,5 1x1 role=ui color=faint "▾" icon=chevron_down
+text 26,5 1x1 role=ui color=faint "▾" icon=oct_chevron_down
 rectangle 0,6 27x1 color=selection radius=round tag=session_1
-text 2,6 1x1 role=ui color=focus "△"
+text 2,6 1x1 role=ui color=focus "△" icon=pyramid
 scissor_start 4,6 19x1
 text 4,6 19x1 role=ui color=strong "Add a frame captur…"
 scissor_end 0,0 0x0
 text 25,6 2x1 role=small color=faint "3m"
-text 2,7 1x1 role=ui color=success "△"
+text 2,7 1x1 role=ui color=success "△" icon=pyramid
 scissor_start 4,7 19x1
 text 4,7 19x1 role=ui color=strong "Fix the parser tes…"
 scissor_end 0,0 0x0
 text 24,7 3x1 role=small color=faint "20m"
-text 2,8 1x1 role=ui color=warning "△"
+text 2,8 1x1 role=ui color=warning "△" icon=pyramid
 scissor_start 4,8 19x1
 text 4,8 19x1 role=ui color=text "Review the release…"
 scissor_end 0,0 0x0
 text 25,8 2x1 role=small color=faint "3h"
-text 2,9 1x1 role=ui color=faint "△"
+text 2,9 1x1 role=ui color=faint "△" icon=pyramid
 scissor_start 4,9 19x1
 text 4,9 14x1 role=ui color=text "Write the docs"
 scissor_end 0,0 0x0
 text 25,9 2x1 role=small color=faint "1d"
-text 2,10 1x1 role=ui color=faint "△"
+text 2,10 1x1 role=ui color=faint "△" icon=pyramid
 scissor_start 4,10 19x1
 text 4,10 16x1 role=ui color=text "Bench the parser"
 scissor_end 0,0 0x0
 text 25,10 2x1 role=small color=faint "3d"
 text 3,11 11x1 role=small color=muted "Show 2 more"
 rectangle 0,13 27x2 color=hover radius=round
-text 0,13 1x1 role=ui color=muted "▱"
+text 0,13 1x1 role=ui color=muted "▱" icon=oct_folder
 scissor_start 2,13 23x1
 text 2,13 4x1 role=bold color=strong "draw"
 text 7,13 3x1 role=small color=faint "dev"
 scissor_end 0,0 0x0
-text 26,13 1x1 role=ui color=faint "▾" icon=chevron_down
-text 2,14 1x1 role=ui color=success "△"
+text 26,13 1x1 role=ui color=faint "▾" icon=oct_chevron_down
+text 2,14 1x1 role=ui color=success "△" icon=pyramid
 scissor_start 4,14 19x1
 text 4,14 17x1 role=ui color=strong "Draw the renderer"
 scissor_end 0,0 0x0
 text 25,14 2x1 role=small color=faint "2h"
-text 0,16 1x1 role=ui color=muted "▱"
+text 0,16 1x1 role=ui color=muted "▱" icon=oct_folder
 scissor_start 2,16 23x1
 text 2,16 5x1 role=bold color=text "notes"
 scissor_end 0,0 0x0
-text 26,16 1x1 role=ui color=faint "›" icon=chevron_right
+text 26,16 1x1 role=ui color=faint "›" icon=oct_chevron_right
 scissor_end 0,0 0x0
-text 0,23 1x1 role=ui color=muted "⚙"
+text 0,23 1x1 role=ui color=muted "⚙" icon=oct_gear
 border 0,1 28x23 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar_card
 scissor_end 0,0 0x0
 scissor_start 28,1 77x23
@@ -105,17 +105,17 @@ text 114,1 1x1 role=ui color=muted "×" icon=close
 text 116,1 1x1 role=ui color=muted "+" icon=plus
 text 148,1 1x1 role=ui color=muted "⤢" icon=expand
 scissor_start 106,2 44x1
-text 108,2 7x1 role=ui color=text "Changes"
-text 115,2 1x1 role=small color=faint "▾" icon=chevron_down
-text 137,2 1x1 role=ui color=muted "↻" icon=refresh
-rectangle 139,2 4x1 color=background radius=round tag=views
-rectangle 139,2 2x1 color=selection radius=round tag=stacked
-text 139,2 1x1 role=ui color=strong "☰" icon=stacked
-text 141,2 1x1 role=ui color=muted "◫" icon=split
-rectangle 143,2 2x1 color=selection radius=round tag=wrap
-text 143,2 1x1 role=ui color=strong "↩" icon=wrap
-text 145,2 1x1 role=ui color=muted "¶" icon=whitespace
-text 147,2 1x1 role=ui color=muted "⊢" icon=tree
+text 108,1.5 7x1 role=ui color=text "Changes"
+text 115,1.5 1x1 role=small color=faint "▾" icon=chevron_down
+text 137,1.5 1x1 role=ui color=muted "↻" icon=refresh
+rectangle 139,1.5 4x1 color=background radius=round tag=views
+rectangle 139,1.5 2x1 color=selection radius=round tag=stacked
+text 139,1.5 1x1 role=ui color=strong "☰" icon=stacked
+text 141,1.5 1x1 role=ui color=muted "◫" icon=split
+rectangle 143,1.5 2x1 color=selection radius=round tag=wrap
+text 143,1.5 1x1 role=ui color=strong "↩" icon=wrap
+text 145,1.5 1x1 role=ui color=muted "¶" icon=whitespace
+text 147,1.5 1x1 role=ui color=muted "⊢" icon=tree
 border 106,2 44x1 color=border kind=thin radius=none width=0,0,0,1 tag=diff_toolbar
 scissor_end 0,0 0x0
 scissor_start 106,3 44x21

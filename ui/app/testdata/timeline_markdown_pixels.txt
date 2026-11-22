@@ -3,39 +3,39 @@ rectangle 0,0 800x400 color=background radius=none tag=app
 scissor_start 340.5,5 98x24
 text 344.5,9 88x16 role=ui color=strong "New session"
 scissor_end 0,0 0x0
-text 448.5,9 8x16 role=ui color=muted "⋯" icon=more
-rectangle 749,5 46x24 color=surface radius=round tag=panel_pair
-rectangle 751,7 20x20 color=selection radius=round tag=toggle_side
-text 757,9 8x16 role=ui color=strong "◧" icon=panel_left
-text 779,9 8x16 role=ui color=muted "◨" icon=panel_right
+text 444.5,9 16x16 role=ui color=muted "⋯" icon=more
+rectangle 749,5 46x24 color=surface radius=group tag=panel_pair
+rectangle 751,7 20x20 color=selection radius=inner tag=toggle_side
+text 753,9 16x16 role=ui color=strong "◧" icon=panel_left
+text 775,9 16x16 role=ui color=muted "◨" icon=panel_right
 scissor_start 2,32 160x366
-rectangle 2,32 160x366 color=surface radius=round tag=sidebar_card
-text 28,48 8x16 role=ui color=muted "⌕" icon=search
-text 44,48 48x16 role=ui color=muted "Search"
-text 106,48 8x16 role=ui color=muted "◉"
-text 140,48 8x16 role=ui color=muted "⊞"
-text 174,48 8x16 role=ui color=muted "✎"
-scissor_start 10,72 184x274
-rectangle 10,72 184x126 color=hover radius=round
-text 28,80 8x16 role=ui color=muted "▱"
-scissor_start 44,88 118x0
+rectangle 2,34 204x364 color=surface radius=card
+text 18,43 14x14 role=ui color=muted "⌕" icon=oct_search
+text 40,42 48x16 role=ui color=muted "Search"
+text 106,42 16x16 role=ui color=muted "◉" icon=eye
+text 140,42 16x16 role=ui color=muted "⊞" icon=folder_plus
+text 174,42 16x16 role=ui color=muted "✎" icon=square_pen
+scissor_start 10,72 188x282
+rectangle 10,72 188x126 color=surface radius=card
+text 32,81 14x14 role=ui color=muted "▱" icon=oct_folder
+scissor_start 54,88 102x0
 scissor_end 0,0 0x0
-text 170,80 8x16 role=ui color=faint "▾" icon=chevron_down
-text 36,111 8x16 role=ui color=accent "△"
-scissor_start 52,111 94x16
-text 52,111 48x16 role=ui color=text "Fix t…"
+text 164,81 14x14 role=ui color=faint "▾" icon=oct_chevron_down
+text 32,112 14x14 role=ui color=accent "△" icon=pyramid
+scissor_start 56,111 96x16
+text 56,111 48x16 role=ui color=text "Fix t…"
 scissor_end 0,0 0x0
-rectangle 10,134 184x30 color=selection radius=round tag=session_1
-text 36,141 8x16 role=ui color=focus "△"
-scissor_start 52,141 94x16
-text 52,141 48x16 role=ui color=strong "s_beta"
+rectangle 14,134 180x30 color=selection radius=round tag=session_1
+text 32,142 14x14 role=ui color=focus "△" icon=pyramid
+scissor_start 56,141 96x16
+text 56,141 48x16 role=ui color=strong "s_beta"
 scissor_end 0,0 0x0
-text 36,171 8x16 role=ui color=warning "△"
-scissor_start 52,171 94x16
-text 52,171 48x16 role=ui color=text "Write…"
+text 32,172 14x14 role=ui color=warning "△" icon=pyramid
+scissor_start 56,171 96x16
+text 56,171 48x16 role=ui color=text "Write…"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-text 22,360 8x16 role=ui color=muted "⚙"
+text 18,368 16x16 role=ui color=muted "⚙" icon=oct_gear
 scissor_end 0,0 0x0
 scissor_start 164,32 634x366
 rectangle 164,32 634x366 color=surface radius=round tag=center_card

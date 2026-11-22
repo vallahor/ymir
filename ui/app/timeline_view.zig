@@ -1625,3 +1625,21 @@ fn indent_and_space(depth: u8) []const u8 {
 fn first_line(text: []const u8) []const u8 {
     return text[0..first_line_len(text)];
 }
+
+fn state_icon(state: timeline_file.State) ymui.command.Icon {
+    return switch (state) {
+        .pending => .circle,
+        .running => .loader_circle,
+        .completed => .check,
+        .failed => .circle_x,
+    };
+}
+
+fn state_color(state: timeline_file.State) ColorToken {
+    return switch (state) {
+        .pending => .muted,
+        .running => .accent,
+        .completed => .success,
+        .failed => .danger,
+    };
+}

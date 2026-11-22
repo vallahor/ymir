@@ -373,6 +373,8 @@ pub const Context = struct {
         const index = try ctx.add_data(with_data);
         var text_config = config;
         text_config.user_data = encode(index);
+        // Keep differently sized labels apart in Clay's measurement cache.
+        text_config.font_id = (@as(u16, @backingInt(data.icon)) << 4) | @backingInt(data.role);
         clay.Clay__OpenTextElement(.{
             .length = @intCast(span.len),
             .chars = ctx.text.items.ptr + span.start,
@@ -700,6 +702,13 @@ fn measure_text(
     const ctx: *Context = @ptrCast(@alignCast(user_data.?));
     const index = decode(config.user_data);
     const role: TextRole = if (index == .none) .ui else ctx.data.items[@backingInt(index)].role;
+    if (index != .none and ctx.metrics.unit == .pixel) {
+        const icon = ctx.data.items[@backingInt(index)].icon;
+        if (icon != .none) {
+            const side = icon.side(&ctx.metrics);
+            return .{ .width = side, .height = side };
+        }
+    }
     const bytes = if (slice.chars) |chars| chars[0..@intCast(slice.length)] else "";
     const measure = ctx.measure.?;
     const size = measure.function(measure.renderer, role, bytes);
@@ -905,6 +914,7 @@ fn convert(ctx: *const Context, source: *const clay.RenderCommand) ?Command {
         .rectangle => .{ .rectangle = .{
             .color = theme.rgba(data.color),
             .radius = render.rectangle.corner_radius.top_left,
+            .square_bottom = render.rectangle.corner_radius.top_left > render.rectangle.corner_radius.bottom_left,
         } },
         .border => .{ .border = .{
             .color = theme.rgba(data.border_color),
