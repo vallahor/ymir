@@ -252,6 +252,29 @@ const TestTools = struct {
     }
 };
 
+test "agent core: two sessions on one fake provider both finish a turn" {
+    const replies = [_]fake.Reply{ .{ .script = .{ .text = "ok" } }, .{ .script = .{ .text = "ok" } } };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var other: Native = .init(testing.allocator, testing.io, h.clock.clock(), h.native.config);
+    var other_open = true;
+    defer if (other_open) other.deinit();
+    // Both turns run at once; each client keeps its own connection open.
+    try h.native.agent().prompt("first");
+    try other.agent().prompt("second");
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try pull(&h.native, &out, null);
+    try pull(&other, &out, null);
+    try testing.expectEqualStrings("start\ndelta ok\nend ok\ndone\nstart\ndelta ok\nend ok\ndone\n", out.written());
+    other_open = false;
+    other.deinit();
+    try h.finish();
+    try testing.expectEqual(@as(usize, 2), h.server.bodies.items.len);
+    try testing.expectEqual(@as(u32, 2), h.server.accepted);
+}
+
 /// A recorded chat stream whose answer makes two calls: `bash` first, then `read`.
 const TWO_CALLS =
     "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n" ++
