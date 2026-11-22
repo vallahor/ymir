@@ -77,6 +77,7 @@ pub const BoxOptions = struct {
     border_sides: Sides = .all,
     radius: metrics.Radius = .none,
     square_bottom: bool = false,
+    join: command.BottomJoin = .none,
     align_x: Align = .start,
     align_y: Align = .start,
     clip_x: bool = false,
@@ -95,6 +96,7 @@ pub const LabelOptions = struct {
     code: command.CodeRole = .none,
     mods: metrics.Modifiers = .{},
     wrap: Wrap = .words,
+    text_width: command.TextWidth = .label,
     icon: command.Icon = .none,
     icon_size: command.IconSize = .normal,
     file_icon: ?command.FileIcon = null,
@@ -198,6 +200,7 @@ pub fn box_open(ctx: *Context, id: Id, options: BoxOptions) Error!void {
         .border_color = options.border_color,
         .border = options.border,
         .radius = options.radius,
+        .join = options.join,
         .tag = tag,
     });
 }
@@ -231,6 +234,7 @@ pub fn label(ctx: *Context, src: SourceLocation, text: []const u8, options: Labe
         .role = options.role,
         .type_style = options.type_style,
         .mods = options.mods,
+        .text_width = options.text_width,
         .color = options.color,
         .code = options.code,
         .icon = options.icon,

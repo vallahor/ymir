@@ -110,10 +110,9 @@ pub const Glyph = union(enum) {
 
 /// A face at an em size in physical pixels, with its line in the same pixels.
 pub const Sized = struct {
+    slot: u32 = 0,
     face: Face,
     pixels: u16,
-    /// Compact type fits glyph advances to its logical point grid.
-    advance_grid: f32 = 0,
     /// The baseline below the top of the line.
     ascent: f32,
     /// The height of one line.
@@ -176,30 +175,25 @@ pub const Fonts = struct {
 
     /// The font of `role` at `pixels_per_logical` (the ui scale times the density).
     pub fn sized(fonts: *const Fonts, role: TextRole, pixels_per_logical: f32) Sized {
-        return fonts.label_font(.{ .role = role }, pixels_per_logical);
-    }
-
-    pub fn label_font(fonts: *const Fonts, kind: ymui.metrics.LabelType, pixels_per_logical: f32) Sized {
-        const role_font = fonts.roles.get(kind.role);
-        const points = kind.style.points();
-        const em = if (points) |p| p.em else role_font.size;
-        const wanted = @round(em * pixels_per_logical);
+        const role_font = fonts.roles.get(role);
+        const wanted = @round(role_font.size * pixels_per_logical);
         const pixels: u16 = @intFromFloat(std.math.clamp(wanted, PIXELS_MIN, PIXELS_MAX));
-        // Caption and stat use whole-point advances at their design em. Scale the grid
-        // with the rasterized em, including when the physical font size hits its limit.
-        const grid: f32 = switch (kind.style) {
-            .normal, .body => 0,
-            .caption, .stat => @as(f32, @floatFromInt(pixels)) / em,
-        };
         if (system.available) if (fonts.native) |set| {
+            const slot = system.ym_fonts_slot(set, native_slot(role_font.face), role_font.size);
             var result: Sized = .{
+                .slot = slot,
                 .face = role_font.face,
                 .pixels = pixels,
-                .advance_grid = grid,
                 .ascent = 0,
                 .line = 0,
             };
-            if (system.ym_fonts_metrics(set, native_slot(role_font.face), pixels, &result.ascent, &result.line))
+            if (system.ym_fonts_metrics(
+                set,
+                slot,
+                pixels,
+                &result.ascent,
+                &result.line,
+            ))
                 return result;
         };
         const face_info = fonts.info(role_font.face);
@@ -211,7 +205,6 @@ pub const Fonts = struct {
         return .{
             .face = role_font.face,
             .pixels = pixels,
-            .advance_grid = grid,
             .ascent = @as(f32, @floatFromInt(ascent)) * scale,
             .line = @as(f32, @floatFromInt(ascent - descent + gap)) * scale,
         };
@@ -431,6 +424,7 @@ pub const Run = struct {
     pen: f32 = 0,
     /// The last glyph, for the kerning of the next one.
     previous: ?Glyph = null,
+    previous_scalar: u21 = 0,
 
     pub fn next(run: *Run) ?Placed {
         while (run.index < run.bytes.len and run.count < RUN_CODEPOINTS_MAX) {
@@ -438,15 +432,34 @@ pub const Run = struct {
             run.index += len;
             run.count += 1;
             if (is_invisible(codepoint)) continue;
-            const item = run.join_emoji(run.index - len, codepoint, run.fonts.glyph(run.sized.face, codepoint));
+            const key = if (system.available and run.sized.slot != 0)
+                system.ym_fonts_lookup(run.fonts.native.?, run.sized.slot, codepoint)
+            else
+                0;
+            const single: Glyph = if (key != 0)
+                .{ .font = .{ .face = run.sized.face, .index = key } }
+            else
+                run.fonts.glyph(run.sized.face, codepoint);
+            const item = run.join_emoji(run.index - len, codepoint, single);
             if (run.previous) |previous| {
-                run.pen += run.fonts.kern(previous, item, run.sized.pixels);
+                if (system.available and run.sized.slot != 0 and run.sized.face.kerns() and
+                    previous == .font and item == .font and
+                    previous.font.index >> 16 == run.sized.slot and
+                    item.font.index >> 16 == run.sized.slot)
+                {
+                    run.pen += system.ym_fonts_pair(
+                        run.fonts.native.?,
+                        run.sized.slot,
+                        run.sized.pixels,
+                        run.previous_scalar,
+                        codepoint,
+                    );
+                } else run.pen += run.fonts.kern(previous, item, run.sized.pixels);
             }
             const x = run.pen;
-            const advance = run.fonts.advance(item, run.sized.pixels);
-            const grid = run.sized.advance_grid;
-            run.pen += if (grid > 0) @floor(advance / grid) * grid else advance;
+            run.pen += run.fonts.advance(item, run.sized.pixels);
             run.previous = item;
+            run.previous_scalar = codepoint;
             return .{ .glyph = item, .x = x };
         }
         return null;
@@ -469,7 +482,12 @@ pub const Run = struct {
             if (system.available) if (run.fonts.native) |set| {
                 const face = run.sized.face;
                 const bytes = run.bytes[start..run.index];
-                const key = system.ym_fonts_sequence(set, native_slot(face), bytes.ptr, @intCast(bytes.len));
+                const key = system.ym_fonts_sequence(
+                    set,
+                    native_slot(face),
+                    bytes.ptr,
+                    @intCast(bytes.len),
+                );
                 if (key != 0) return .{ .font = .{ .face = face, .index = key } };
             };
             return .{ .tofu = .two };
@@ -504,6 +522,7 @@ pub const Key = union(enum) {
     glyph: struct { glyph: Glyph, pixels: u16 },
     /// A filled disc: the four corners of a rounded fill.
     disc: struct { radius: u16 },
+    outside_disc: struct { radius: u16 },
     /// A ring: the four corners of a rounded border.
     ring: struct { radius: u16, width: u16 },
 };
@@ -695,11 +714,20 @@ pub const Atlas = struct {
     fn draw_face_glyph(atlas: *Atlas, fonts: *const Fonts, item: FaceGlyph, pixels: u16) Entry {
         if (system.available and item.index > 0xffff) {
             var box: [4]i16 = undefined;
-            const bitmap = system.ym_fonts_draw(fonts.native.?, item.index, pixels, GLYPH_SIDE_MAX, &box) orelse return .{};
+            const bitmap = system.ym_fonts_draw(
+                fonts.native.?,
+                item.index,
+                pixels,
+                GLYPH_SIDE_MAX,
+                &box,
+            ) orelse return .{};
             const area = atlas.reserve(@intCast(box[2]), @intCast(box[3]));
             for (0..area.height) |row| {
                 const start = (@as(usize, area.y) + row) * ATLAS_SIDE + area.x;
-                @memcpy(atlas.pixels[start..][0..area.width], bitmap[row * area.width ..][0..area.width]);
+                @memcpy(
+                    atlas.pixels[start..][0..area.width],
+                    bitmap[row * area.width ..][0..area.width],
+                );
             }
             atlas.mark_dirty(area);
             return .{ .area = area, .offset_x = box[0], .offset_y = box[1] };
@@ -708,7 +736,13 @@ pub const Atlas = struct {
     }
 
     /// Each badge layer uses the same em square. Its offset is relative to the top left.
-    pub fn icon(atlas: *Atlas, fonts: *const Fonts, face: IconFace, codepoint: u21, pixels: u16) Entry {
+    pub fn icon(
+        atlas: *Atlas,
+        fonts: *const Fonts,
+        face: IconFace,
+        codepoint: u21,
+        pixels: u16,
+    ) Entry {
         const key: Key = .{ .icon = .{ .face = face, .codepoint = codepoint, .pixels = pixels } };
         if (atlas.entries.get(key)) |entry| return entry;
         atlas.room_for_one();
@@ -721,13 +755,19 @@ pub const Atlas = struct {
         var gap: c_int = 0;
         stb.stbtt_GetFontVMetrics(face_info, &ascent, &descent, &gap);
         const scale = scale_of(face_info, pixels);
-        const baseline = (@as(f32, @floatFromInt(pixels)) + @as(f32, @floatFromInt(ascent + descent)) * scale) / 2;
+        const height: f32 = @floatFromInt(ascent + descent);
+        const baseline = (@as(f32, @floatFromInt(pixels)) + height * scale) / 2;
         entry.offset_y += @intFromFloat(@round(baseline));
         atlas.entries.putAssumeCapacity(key, entry);
         return entry;
     }
 
-    fn draw_bitmap(atlas: *Atlas, face_info: *const stb.stbtt_fontinfo, index: c_int, pixels: u16) Entry {
+    fn draw_bitmap(
+        atlas: *Atlas,
+        face_info: *const stb.stbtt_fontinfo,
+        index: c_int,
+        pixels: u16,
+    ) Entry {
         const scale = scale_of(face_info, pixels);
         var x0: c_int = 0;
         var y0: c_int = 0;
@@ -805,6 +845,11 @@ pub const Atlas = struct {
         return atlas.mask(.{ .disc = .{ .radius = radius } }, radius, null);
     }
 
+    /// The outside of a disc. Its lower quarters join a box to a wider surface.
+    pub fn outside_disc(atlas: *Atlas, radius: u16) Entry {
+        return atlas.mask(.{ .outside_disc = .{ .radius = radius } }, radius, null);
+    }
+
     /// A ring of `radius` with the line `width` (at most the radius) in a 2 × radius square.
     pub fn ring(atlas: *Atlas, radius: u16, width: u16) Entry {
         assert(width <= radius);
@@ -825,7 +870,8 @@ pub const Atlas = struct {
             const dy = @as(f32, @floatFromInt(row)) + 0.5 - center;
             for (atlas.pixels[start..][0..side], 0..) |*pixel, column| {
                 const dx = @as(f32, @floatFromInt(column)) + 0.5 - center;
-                pixel.* = ring_coverage(center, line, @sqrt(dx * dx + dy * dy));
+                const alpha = ring_coverage(center, line, @sqrt(dx * dx + dy * dy));
+                pixel.* = if (key == .outside_disc) 255 - alpha else alpha;
             }
         }
         atlas.mark_dirty(entry.area);

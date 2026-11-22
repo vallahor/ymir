@@ -8,26 +8,49 @@ rectangle 77,0 2x1 color=surface radius=round tag=panel_pair
 text 77,0 1x1 role=ui color=muted "◧" icon=panel_left
 text 78,0 1x1 role=ui color=muted "◨" icon=panel_right
 scissor_start 0,1 80x15
-scissor_start 0,1 80x11
-text 0,1 1x1 role=ui color=accent "›"
-text 2,1 5x1 role=ui color=strong "hello"
-text 0,2 1x1 role=ui color=muted "›" icon=chevron_right
-text 2,2 1x1 role=ui color=success "✓" icon=check
-text 4,2 4x1 role=bold color=text "bash"
-text 9,2 21x1 role=ui color=muted "{\"command\":\"echo hi\"}"
-text 0,4 5x1 role=ui color=text "Done:"
-rectangle 0,5 80x1 color=surface radius=none
-text 0,5 2x1 role=mono color=text "hi"
+rectangle 0,1 80x1 color=background radius=none tag=center_tabs
+rectangle 0,1 6x1 color=surface radius=round tag=main_tab
+text 1,1 4x1 role=small color=text "Main"
+text 7,1 1x1 role=ui color=muted "+" icon=plus
+scissor_start 1,2 78x9
+rectangle 73,2 6x1 color=raised radius=round tag=user_bubble
+text 73.5,2 5x1 role=ui color=text "hello"
+text 1,3 1x1 role=ui color=muted "‹" icon=chevron_left
+text 3,3 56x1 role=ui color=muted "Show Work · 1 tools · 0 retained calls · 0 running shown"
+text 1,5 5x1 role=ui color=text "Done:"
+rectangle 1,6 78x1 color=raised radius=none
+text 1,6 1x1 role=ui color=muted "▯" icon=file
+text 3,6 4x1 role=small color=muted "text"
+rectangle 1,7 78x1 color=raised radius=none
+text 1,7 2x1 role=mono color=text "hi"
 scissor_end 0,0 0x0
-scissor_start 0,12 80x3
-rectangle 0,12 80x3 color=surface radius=none tag=prompt
-border 0,12 80x3 color=focus kind=focus radius=none width=1,1,1,1 tag=prompt
+scissor_start 1,11 78x4
+rectangle 1,11 78x4 color=background radius=pill tag=prompt_card
+scissor_start 2,12 76x1
+scissor_end 0,0 0x0
+scissor_start 2,13 76x1
+scissor_start 2,13 1x1
+text 2,13 1x1 role=ui color=muted "&" icon=paperclip
+scissor_end 0,0 0x0
+scissor_start 4,13 21x1
+text 5,13 19x1 role=small color=muted "fake/m · adaptive ▾"
+scissor_end 0,0 0x0
+scissor_start 56,13 18x1
+text 57,13 16x1 role=small color=muted "Auto · sandbox ▾"
+scissor_end 0,0 0x0
+scissor_start 75,13 1x1
+text 75,13 1x1 role=ui color=muted "♪" icon=mic
+scissor_end 0,0 0x0
+scissor_start 77,13 1x1
+rectangle 77,13 1x1 color=border radius=pill tag=send
+text 77,13 1x1 role=ui color=surface "↑" icon=arrow_up
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+border 1,11 78x4 color=focus kind=focus radius=pill width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_start 0,15 80x1
-text 47,15 6x1 role=ui color=text "fake/m" tag=status_model
-text 54,15 4x1 role=ui color=accent "auto" tag=status_mode
-text 59,15 15x1 role=ui color=muted "-/200.0k tokens" tag=status_tokens
-text 75,15 5x1 role=ui color=muted "$0.00" tag=status_cost
+text 0,15 6x1 role=small color=muted "-/200k"
+text 7,15 1x1 role=small color=muted "…"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-caret 1,13 1x1 shape=bar
+caret 2,12 1x1 shape=bar

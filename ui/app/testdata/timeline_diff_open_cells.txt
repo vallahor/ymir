@@ -8,57 +8,82 @@ rectangle 77,0 2x1 color=surface radius=round tag=panel_pair
 text 77,0 1x1 role=ui color=muted "◧" icon=panel_left
 text 78,0 1x1 role=ui color=muted "◨" icon=panel_right
 scissor_start 0,1 80x23
-scissor_start 0,1 80x19
-text 0,1 1x1 role=ui color=accent "›"
-text 2,1 11x1 role=ui color=strong "Rename them"
-rectangle 0,2 80x1 color=selection radius=none
-text 0,2 1x1 role=ui color=muted "▾" icon=chevron_down
-text 2,2 1x1 role=ui color=success "✓" icon=check
-text 4,2 4x1 role=bold color=text "edit"
-text 9,2 234x1 role=ui color=muted "{\"path\":\"a.zig\",\"edits\":[{\"oldText\":\"const a = 1;\\nconst b = 2;\",\"newText\":\"const alpha = 1;\\nconst beta = 2;\"},{\"oldText\":\"fn f() void {}\\nfn g() void {}\\n\",\"newText\":\"fn first() void {}\\nfn second() void {}\\nfn third() void {}\\n\"}]}"
-rectangle 0,3 80x1 color=diff_remove radius=none
-text 3,3 13x1 role=mono color=text "-const a = 1;"
-rectangle 0,4 80x1 color=diff_remove radius=none
-text 3,4 13x1 role=mono color=text "-const b = 2;"
-rectangle 0,5 80x1 color=diff_add radius=none
-text 3,5 17x1 role=mono color=text "+const alpha = 1;"
-rectangle 0,6 80x1 color=diff_add radius=none
-text 3,6 16x1 role=mono color=text "+const beta = 2;"
-rectangle 0,7 80x1 color=diff_remove radius=none
-text 3,7 15x1 role=mono color=text "-fn f() void {}"
-rectangle 0,8 80x1 color=diff_remove radius=none
-text 3,8 15x1 role=mono color=text "-fn g() void {}"
-rectangle 0,9 80x1 color=diff_add radius=none
-text 3,9 19x1 role=mono color=text "+fn first() void {}"
-rectangle 0,10 80x1 color=diff_add radius=none
-text 3,10 20x1 role=mono color=text "+fn second() void {}"
-rectangle 0,11 80x1 color=diff_add radius=none
-text 3,11 19x1 role=mono color=text "+fn third() void {}"
-rectangle 0,12 80x1 color=selection radius=none
-text 3,12 24x1 role=mono color=muted "Edited a.zig (2 changes)"
-text 0,13 1x1 role=ui color=muted "›" icon=chevron_right
-text 2,13 1x1 role=ui color=danger "✗" icon=circle_x
-text 4,13 4x1 role=bold color=text "edit"
-text 9,13 44x1 role=ui color=muted "{\"path\":\"b.zig\",\"oldText\":\"x\",\"newText\":\"y\"}"
-text 0,14 1x1 role=ui color=muted "›" icon=chevron_right
-text 2,14 1x1 role=ui color=success "✓" icon=check
-text 4,14 5x1 role=bold color=text "c.zig"
-text 10,14 6x1 role=ui color=muted "modify"
-text 3,15 11x1 role=mono color=text "--- a/c.zig"
-text 3,16 11x1 role=mono color=text "+++ b/c.zig"
-text 3,17 11x1 role=mono color=text "@@ -1 +1 @@"
-rectangle 0,18 80x1 color=diff_remove radius=none
-text 3,18 4x1 role=mono color=text "-old"
-rectangle 0,19 80x1 color=diff_add radius=none
-text 3,19 4x1 role=mono color=text "+new"
+rectangle 0,1 80x1 color=background radius=none tag=center_tabs
+rectangle 0,1 6x1 color=surface radius=round tag=main_tab
+text 1,1 4x1 role=small color=text "Main"
+text 7,1 1x1 role=ui color=muted "+" icon=plus
+scissor_start 1,2 78x17
+rectangle 67,2 12x1 color=raised radius=round tag=user_bubble
+text 67.5,2 11x1 role=ui color=text "Rename them"
+rectangle 1,3 78x1 color=selection radius=none
+text 1,3 1x1 role=ui color=muted "‹" icon=chevron_left
+text 3,3 56x1 role=ui color=muted "Hide Work · 1 tools · 0 retained calls · 0 running shown"
+text 78,3 1x1 role=ui color=muted "▾" icon=chevron_down
+rectangle 1,4 78x1 color=selection radius=none
+text 1,4 1x1 role=ui color=muted "✎" icon=square_pen
+text 3,4 6x1 role=ui color=muted "Edited"
+rectangle 10,4 6x1 color=raised radius=round
+text 10,4 1x1 role=ui color=muted "▯" icon=file
+text 11,4 5x1 role=ui color=text "a.zig"
+rectangle 1,5 78x1 color=diff_remove radius=none
+text 4,5 13x1 role=mono color=text "-const a = 1;"
+rectangle 1,6 78x1 color=diff_remove radius=none
+text 4,6 13x1 role=mono color=text "-const b = 2;"
+rectangle 1,7 78x1 color=diff_add radius=none
+text 4,7 17x1 role=mono color=text "+const alpha = 1;"
+rectangle 1,8 78x1 color=diff_add radius=none
+text 4,8 16x1 role=mono color=text "+const beta = 2;"
+rectangle 1,9 78x1 color=diff_remove radius=none
+text 4,9 15x1 role=mono color=text "-fn f() void {}"
+rectangle 1,10 78x1 color=diff_remove radius=none
+text 4,10 15x1 role=mono color=text "-fn g() void {}"
+rectangle 1,11 78x1 color=diff_add radius=none
+text 4,11 19x1 role=mono color=text "+fn first() void {}"
+rectangle 1,12 78x1 color=diff_add radius=none
+text 4,12 20x1 role=mono color=text "+fn second() void {}"
+rectangle 1,13 78x1 color=diff_add radius=none
+text 4,13 19x1 role=mono color=text "+fn third() void {}"
+rectangle 1,14 78x1 color=selection radius=none
+text 4,14 24x1 role=mono color=muted "Edited a.zig (2 changes)"
+text 1,15 1x1 role=ui color=danger "✗" icon=circle_x
+text 3,15 6x1 role=ui color=muted "Edited"
+rectangle 10,15 6x1 color=raised radius=round
+text 10,15 1x1 role=ui color=muted "▯" icon=file
+text 11,15 5x1 role=ui color=text "b.zig"
+text 1,16 1x1 role=ui color=muted "±" icon=file_diff
+text 3,16 5x1 role=bold color=text "c.zig"
+text 4,17 11x1 role=mono color=text "--- a/c.zig"
+text 4,18 11x1 role=mono color=text "+++ b/c.zig"
 scissor_end 0,0 0x0
-scissor_start 0,20 80x3
-rectangle 0,20 80x3 color=surface radius=none tag=prompt
-border 0,20 80x3 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
+scissor_start 1,19 78x4
+rectangle 1,19 78x4 color=background radius=pill tag=prompt_card
+scissor_start 2,20 76x1
+scissor_end 0,0 0x0
+scissor_start 2,21 76x1
+scissor_start 2,21 1x1
+text 2,21 1x1 role=ui color=muted "&" icon=paperclip
+scissor_end 0,0 0x0
+scissor_start 4,21 12x1
+text 5,21 10x1 role=small color=muted "no model ▾"
+scissor_end 0,0 0x0
+scissor_start 64,21 10x1
+text 65,21 8x1 role=small color=muted "Access ▾"
+scissor_end 0,0 0x0
+scissor_start 75,21 1x1
+text 75,21 1x1 role=ui color=muted "♪" icon=mic
+scissor_end 0,0 0x0
+scissor_start 77,21 1x1
+rectangle 77,21 1x1 color=border radius=pill tag=send
+text 77,21 1x1 role=ui color=surface "↑" icon=arrow_up
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+border 1,19 78x4 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_start 0,23 80x1
-text 55,23 8x1 role=ui color=muted "no model" tag=status_model
-text 64,23 10x1 role=ui color=muted "-/- tokens" tag=status_tokens
-text 75,23 5x1 role=ui color=muted "$0.00" tag=status_cost
+text 0,23 1x1 role=small color=muted "…"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
+rectangle 32.5,16 15x3 z=10 color=raised radius=round
+rectangle 32.5,16 15x3 z=10 color=raised radius=round
+text 33.5,17 13x1 z=10 role=ui color=text "Scroll to end"
+border 32.5,16 15x3 color=border kind=thin radius=round width=1,1,1,1
