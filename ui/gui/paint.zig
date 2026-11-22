@@ -72,6 +72,17 @@ fn to_pixel(value: f32, density: f32) i32 {
     return @intFromFloat(@round(std.math.clamp(value * density, -COORDINATE_MAX, COORDINATE_MAX)));
 }
 
+/// Round the baseline, not the slot edges. An odd spare pixel goes below the capitals.
+fn label_baseline(box: Rect, density: f32, sized: font.Sized) i32 {
+    const y = box.y * density;
+    const height = box.height * density;
+    const baseline = if (sized.cap > 0)
+        @floor(y + (height + sized.cap) / 2 + 0.01)
+    else
+        @round(y + @max(0, @round((height - sized.line) / 2)) + sized.ascent);
+    return @intFromFloat(std.math.clamp(baseline, -COORDINATE_MAX, COORDINATE_MAX));
+}
+
 /// The physical pixels of a logical box: each edge rounds on its own, so boxes that touch in
 /// logical pixels touch in physical pixels.
 pub fn pixel_rect(box: Rect, density: f32) PixelRect {
@@ -440,55 +451,64 @@ pub fn Painter(comptime Backend: type) type {
             const twice = bold_mark and fonts.roles.get(role).face != .sans_bold;
             const bytes = frame.bytes(payload.text);
             if (bytes.len == 0 or payload.color.a == 0) return;
-            const box = pixel_rect(command.box, p.scale.density);
             if (data) |item| if (item.icon != .none) {
-                const px: u16 = @intFromFloat(std.math.clamp(@round(item.icon_size.pixels(item.icon) *
-                    p.scale.ui * p.scale.density), font.PIXELS_MIN, font.PIXELS_MAX));
+                const scale = p.scale.ui * p.scale.density;
+                const em = item.icon_size.pixels(item.icon);
+                const pixels = std.math.clamp(@round(em * scale), font.PIXELS_MIN, font.PIXELS_MAX);
+                const px: u16 = @intFromFloat(pixels);
                 if (item.file_icon) |file_icon| {
                     const layers = @import("file_layers.zig");
                     const span = layers.LAYERS.get(file_icon);
                     for (span.first..@as(usize, span.first) + span.count) |k| {
                         const rgba = layers.COLORS[k];
-                        try p.icon_layer(box, .files, layers.FIRST + @as(u21, @intCast(k)), px, .{
+                        const cp = layers.FIRST + @as(u21, @intCast(k));
+                        try p.icon_layer(command.box, .files, cp, px, 0, .{
                             .r = @truncate(rgba >> 24),
                             .g = @truncate(rgba >> 16),
                             .b = @truncate(rgba >> 8),
                             .a = @truncate(rgba),
                         });
                     }
-                } else try p.icon_layer(
-                    box,
-                    .lucide,
-                    @import("icon.zig").codepoint(item.icon),
-                    px,
-                    payload.color,
-                );
+                } else {
+                    const bias = if (item.icon_size == .small) bias: {
+                        const small = fonts.sized(.small, scale);
+                        break :bias @max(0, small.cap - small.x_height) / 4;
+                    } else 0;
+                    const cp = @import("icon.zig").codepoint(item.icon);
+                    try p.icon_layer(command.box, .lucide, cp, px, bias, payload.color);
+                }
                 return;
             };
             const sized = fonts.label_font(.{
                 .role = role,
                 .style = if (data) |item| item.type_style else .normal,
             }, p.scale.ui * p.scale.density);
-            const box_height: f32 = @floatFromInt(box.height);
-            const top = @as(f32, @floatFromInt(box.y)) + (box_height - sized.line) / 2;
-            const baseline: i32 = @intFromFloat(@round(top + sized.ascent));
+            const baseline = label_baseline(command.box, p.scale.density, sized);
             // Glyphs past the clip's right edge do not show: the run stops there.
             const clip_right: i32 = if (p.depth > 0)
                 p.clips[p.depth - 1].x + p.clips[p.depth - 1].width
             else
                 std.math.maxInt(i32);
             var run: font.Run = .{ .fonts = fonts, .sized = sized, .bytes = bytes };
+            const x = command.box.x * p.scale.density;
+            const left = std.math.clamp(x, -COORDINATE_MAX, COORDINATE_MAX);
             while (run.next()) |placed| {
-                const origin = box.x + @as(i32, @intFromFloat(@round(placed.x)));
-                if (origin > clip_right) break;
+                const pen = font.GlyphPen.at(left + placed.x);
+                if (pen.x > clip_right) break;
                 if (placed.glyph == .tofu) {
                     if (p.resources.notdef_drawn) |count| count.* +|= 1;
                 }
-                const entry = p.resources.atlas.glyph(fonts, placed.glyph, sized.pixels);
+                const glyph_image = p.resources.atlas.glyph_at(
+                    fonts,
+                    placed.glyph,
+                    sized.pixels,
+                    pen,
+                );
+                const entry = glyph_image.entry;
                 if (entry.area.is_empty()) continue;
                 try p.upload();
                 const target: PixelRect = .{
-                    .x = origin + entry.offset_x,
+                    .x = glyph_image.x + entry.offset_x,
                     .y = baseline + entry.offset_y,
                     .width = entry.area.width,
                     .height = entry.area.height,
@@ -505,18 +525,30 @@ pub fn Painter(comptime Backend: type) type {
 
         fn icon_layer(
             p: *P,
-            box: PixelRect,
+            slot: Rect,
             face: font.IconFace,
             codepoint: u21,
             px: u16,
+            bias: f32,
             color: Rgba,
         ) Error!void {
-            const entry = p.resources.atlas.icon(p.resources.fonts, face, codepoint, px);
+            const density = p.scale.density;
+            const em: f32 = @floatFromInt(px);
+            const x = (slot.x + slot.width / 2) * density - em / 2;
+            const pen = font.GlyphPen.at(std.math.clamp(x, -COORDINATE_MAX, COORDINATE_MAX));
+            const fonts = p.resources.fonts;
+            const entry = p.resources.atlas.icon_at(fonts, face, codepoint, px, pen.phase);
             if (entry.area.is_empty()) return;
+            const middle = (slot.y + slot.height / 2) * density;
+            const y = switch (face) {
+                .lucide => @floor(middle + entry.ink_center + bias + 0.01),
+                .files => @round(middle - em / 2),
+            };
+            const origin: i32 = @intFromFloat(std.math.clamp(y, -COORDINATE_MAX, COORDINATE_MAX));
             try p.upload();
             try p.backend.image(entry.area, .{
-                .x = box.x + @divFloor(box.width - px, 2) + entry.offset_x,
-                .y = box.y + @divFloor(box.height - px, 2) + entry.offset_y,
+                .x = pen.x + entry.offset_x,
+                .y = origin + entry.offset_y,
                 .width = entry.area.width,
                 .height = entry.area.height,
             }, color);
