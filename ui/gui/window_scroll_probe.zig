@@ -122,7 +122,7 @@ fn capture_marker(r: *Renderer, buf: []u8) ![]const u8 {
     const native = c.SDL_GetPointerProperty(props, key, null) orelse return "no Cocoa window\n";
     const id = objc_msgSend(native, sel_registerName("windowNumber"));
     if (id <= 0) return "no window number\n";
-    return std.fmt.print(buf, "{d}\n", .{id});
+    return std.mem.print(buf, "{d}\n", .{id});
 }
 
 fn pause(r: *Renderer, comptime phase: []const u8) !void {
