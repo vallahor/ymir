@@ -4,6 +4,9 @@
 //! as `prepared` on the scheduler's own thread (`finish`).
 //!
 //! The tree of run `<id>` is `<root>/.ymir/local/worktrees/<id>` on the branch `ymir/<id>`.
+//! A stop can end an add part way. When git then refuses the next add of the run, the
+//! leftovers at the run's own path and branch are repaired (`leftover_repair`); anything
+//! else there is refused and stays.
 //!
 //! Files git does not track come into a new tree from two lists, no start field: the
 //! repository list `<root>/.ymir/worktree-include`, then the private list
@@ -28,6 +31,11 @@ pub const ID_MAX = 64;
 pub const JOB_MEMORY = 256 * 1024;
 /// The captured stderr of git; the first line is the error.
 pub const OUTPUT_MAX = 4096;
+/// The captured `git worktree list --porcelain` and the lines read of it.
+pub const LIST_OUTPUT_MAX = 64 * 1024;
+pub const LIST_LINES_MAX = 4096;
+/// The arguments of one git command after `git -C <dir>`.
+const GIT_ARGS_MAX = 8;
 pub const ERROR_MAX = 300;
 /// The time one `git` child may take, for the whole run; a hung git then frees its pool thread.
 pub const GIT_TIMEOUT_MS = 10 * std.time.ms_per_min;
@@ -232,29 +240,205 @@ fn run_job(context: *anyopaque) void {
         },
     };
     job.branch = std.fmt.bufPrint(&job.branch_buffer, BRANCH_PREFIX ++ "{s}", .{job.id()}) catch unreachable;
-    var fixed: std.heap.FixedBufferAllocator = .init(job.memory);
-    const result = std.process.run(fixed.allocator(), job.io, .{
-        .argv = &.{ "git", "-C", job.root, "worktree", "add", "-b", job.branch, job.path, "HEAD" },
-        .stdout_limit = .limited(OUTPUT_MAX),
-        .stderr_limit = .limited(OUTPUT_MAX),
-        .timeout = git_deadline(job.io),
-    }) catch |err| switch (err) {
-        error.Canceled => {
-            job.canceled = true;
-            return;
-        },
-        else => {
-            job.outcome = .{ .failed = std.fmt.bufPrint(&job.error_buffer, "git did not run: {t}", .{err}) catch "git did not run" };
-            return;
-        },
-    };
-    if (result.term.success()) {
-        include_copy(job);
-        job.outcome = .{ .ready = .{ .path = job.path, .branch = job.branch, .notice = job.notice } };
-        return;
+    const added = worktree_add(job) catch |err| return job_stopped(job, err);
+    if (added) return job_ready(job);
+    // git refused: a leftover of an earlier add of this run can be the cause.
+    const repair = leftover_repair(job) catch |err| return job_stopped(job, err);
+    switch (repair) {
+        // The outcome says why: the add's failure or the refusal.
+        .none, .refused => return,
+        .reused => return job_ready(job),
+        .removed => {},
     }
-    const first = std.mem.sliceTo(std.mem.trim(u8, result.stderr, " \r\n"), '\n');
-    job.outcome = .{ .failed = std.fmt.bufPrint(&job.error_buffer, "git worktree add failed: {s}", .{first[0..@min(first.len, ERROR_MAX - 40)]}) catch "git worktree add failed" };
+    const again = worktree_add(job) catch |err| return job_stopped(job, err);
+    if (again) job_ready(job);
+}
+
+/// `git worktree add` of the run's tree on its new branch. False: git refused, and the
+/// outcome has its first line.
+fn worktree_add(job: *Job) std.process.RunError!bool {
+    var fixed: std.heap.FixedBufferAllocator = .init(job.memory);
+    const args = [_][]const u8{ "worktree", "add", "-b", job.branch, job.path, "HEAD" };
+    switch (try git_run(job.io, fixed.allocator(), job.root, &args, OUTPUT_MAX)) {
+        .succeeded => return true,
+        .failed => |stderr| {
+            const first = first_line(stderr);
+            job.outcome = .{ .failed = std.fmt.bufPrint(&job.error_buffer, "git worktree add failed: {s}", .{first[0..@min(first.len, ERROR_MAX - 40)]}) catch "git worktree add failed" };
+            return false;
+        },
+    }
+}
+
+fn job_ready(job: *Job) void {
+    include_copy(job);
+    job.outcome = .{ .ready = .{ .path = job.path, .branch = job.branch, .notice = job.notice } };
+}
+
+/// git did not run to its end. A stop's cancelation is not the run's failure.
+fn job_stopped(job: *Job, err: std.process.RunError) void {
+    switch (err) {
+        error.Canceled => job.canceled = true,
+        else => job.outcome = .{ .failed = std.fmt.bufPrint(&job.error_buffer, "git did not run: {t}", .{err}) catch "git did not run" },
+    }
+}
+
+/// What one git command did: its stdout on exit 0, else its stderr.
+const Git = union(enum) {
+    succeeded: []const u8,
+    failed: []const u8,
+};
+
+/// Runs `git -C <cwd> <args>`; the output lives in `scratch`.
+fn git_run(io: Io, scratch: std.mem.Allocator, cwd: []const u8, args: []const []const u8, stdout_max: usize) std.process.RunError!Git {
+    std.debug.assert(args.len <= GIT_ARGS_MAX);
+    var argv: [GIT_ARGS_MAX + 3][]const u8 = undefined;
+    argv[0..3].* = .{ "git", "-C", cwd };
+    @memcpy(argv[3..][0..args.len], args);
+    const result = try std.process.run(scratch, io, .{
+        .argv = argv[0 .. 3 + args.len],
+        .stdout_limit = .limited(stdout_max),
+        .stderr_limit = .limited(OUTPUT_MAX),
+        .timeout = git_deadline(io),
+    });
+    return if (result.term.success()) .{ .succeeded = result.stdout } else .{ .failed = result.stderr };
+}
+
+fn first_line(text: []const u8) []const u8 {
+    const line = std.mem.sliceTo(std.mem.trim(u8, text, " \r\n"), '\n');
+    return line[0..@min(line.len, ERROR_MAX / 2)];
+}
+
+const Repair = enum {
+    /// No leftover of the run: the add's failure stands.
+    none,
+    /// The run's leftovers are gone: the add can run again.
+    removed,
+    /// The run's tree is whole: the run uses it.
+    reused,
+    /// Something that is not the run's own is in the way; it stays, and the outcome says why.
+    refused,
+};
+
+/// After a refused add of the run. A stop that ended an earlier add of the run can leave its
+/// worktree (still locked by git, part checked out), a whole worktree that no run recorded,
+/// or its branch. They are the run's own: at its path, on its branch, with no commit that
+/// HEAD does not have. A locked worktree and such a branch are removed; a whole, clean
+/// worktree on the branch is used again. A folder that git does not list at the path, a
+/// worktree of another branch, a branch with commits of its own or one checked out
+/// elsewhere is refused, and stays as it is.
+fn leftover_repair(job: *Job) std.process.RunError!Repair {
+    var fixed: std.heap.FixedBufferAllocator = .init(job.memory);
+    const scratch = fixed.allocator();
+    var ref_buffer: ["refs/heads/".len + BRANCH_PREFIX.len + ID_MAX]u8 = undefined;
+    const ref = std.fmt.bufPrint(&ref_buffer, "refs/heads/{s}", .{job.branch}) catch unreachable;
+    // A worktree whose folder is gone leaves only git's entry; prune drops it.
+    _ = try git_run(job.io, scratch, job.root, &.{ "worktree", "prune" }, OUTPUT_MAX);
+    fixed.reset();
+    const listed = switch (try git_run(job.io, scratch, job.root, &.{ "worktree", "list", "--porcelain" }, LIST_OUTPUT_MAX)) {
+        .succeeded => |stdout| worktree_find(stdout, job.path, ref),
+        .failed => return .none,
+    };
+    if (listed.branch_elsewhere) return refuse(job, "the branch {s} is checked out in another worktree", .{job.branch});
+    if (listed.found) {
+        if (listed.branch != .run and listed.branch != .none) return refuse(job, "the worktree path {s} holds a worktree of another branch", .{job.path});
+        if (!listed.locked) {
+            if (listed.branch != .run) return refuse(job, "the worktree path {s} holds a detached worktree", .{job.path});
+            // An add that ended but that no run recorded: a clean tree is the run's to use.
+            fixed.reset();
+            switch (try git_run(job.io, scratch, job.path, &.{ "status", "--porcelain" }, OUTPUT_MAX)) {
+                .succeeded => |stdout| if (std.mem.trim(u8, stdout, " \r\n").len == 0) return .reused,
+                .failed => {},
+            }
+            return refuse(job, "the worktree {s} of the run's branch has changes", .{job.path});
+        }
+        fixed.reset();
+        switch (try git_run(job.io, scratch, job.root, &.{ "worktree", "remove", "--force", "--force", job.path }, OUTPUT_MAX)) {
+            .succeeded => {},
+            .failed => |stderr| return refuse(job, "the leftover worktree was not removed: {s}", .{first_line(stderr)}),
+        }
+    } else if (folder_used(job.io, job.path)) {
+        return refuse(job, "the worktree path {s} exists and is not a worktree of this run", .{job.path});
+    }
+    fixed.reset();
+    switch (try git_run(job.io, scratch, job.root, &.{ "rev-parse", "--verify", "-q", ref }, OUTPUT_MAX)) {
+        .succeeded => {},
+        .failed => return if (listed.found) .removed else .none,
+    }
+    fixed.reset();
+    switch (try git_run(job.io, scratch, job.root, &.{ "merge-base", "--is-ancestor", ref, "HEAD" }, OUTPUT_MAX)) {
+        .succeeded => {},
+        .failed => return refuse(job, "the branch {s} has commits that HEAD does not have", .{job.branch}),
+    }
+    fixed.reset();
+    return switch (try git_run(job.io, scratch, job.root, &.{ "branch", "-D", job.branch }, OUTPUT_MAX)) {
+        .succeeded => .removed,
+        .failed => |stderr| refuse(job, "the leftover branch was not removed: {s}", .{first_line(stderr)}),
+    };
+}
+
+fn refuse(job: *Job, comptime format: []const u8, args: anytype) Repair {
+    job.outcome = .{ .failed = std.fmt.bufPrint(&job.error_buffer, format, args) catch "the worktree path or branch is not the run's own" };
+    return .refused;
+}
+
+/// The entry at the run's path in `git worktree list --porcelain`.
+const Listed = struct {
+    found: bool = false,
+    branch: enum { none, run, other } = .none,
+    /// git locks a tree while its add runs: a lock that stays means the add did not end.
+    locked: bool = false,
+    /// A worktree at another path has the run's branch checked out.
+    branch_elsewhere: bool = false,
+};
+
+fn worktree_find(list: []const u8, path: []const u8, ref: []const u8) Listed {
+    var listed: Listed = .{};
+    var at_path = false;
+    var lines = std.mem.splitScalar(u8, list, '\n');
+    var count: u32 = 0;
+    while (lines.next()) |raw| : (count += 1) {
+        if (count >= LIST_LINES_MAX) break;
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (std.mem.startsWith(u8, line, "worktree ")) {
+            at_path = same_path(line["worktree ".len..], path);
+            if (at_path) listed.found = true;
+        } else if (std.mem.startsWith(u8, line, "branch ")) {
+            const ours = std.mem.eql(u8, line["branch ".len..], ref);
+            if (at_path) {
+                listed.branch = if (ours) .run else .other;
+            } else if (ours) {
+                listed.branch_elsewhere = true;
+            }
+        } else if (at_path and (std.mem.eql(u8, line, "locked") or std.mem.startsWith(u8, line, "locked "))) {
+            listed.locked = true;
+        }
+    }
+    return listed;
+}
+
+/// Paths equal byte for byte, where `/` and `\` are one separator: git lists Windows paths
+/// with `/`.
+fn same_path(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        if (x == y) continue;
+        const both_separators = (x == '/' or x == '\\') and (y == '/' or y == '\\');
+        if (!both_separators) return false;
+    }
+    return true;
+}
+
+/// The path holds a file, or a folder with an entry. An empty folder does not stop git.
+fn folder_used(io: Io, path: []const u8) bool {
+    var dir = Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        // A file, or a folder that cannot be read: not the run's to touch.
+        else => return true,
+    };
+    defer dir.close(io);
+    var entries = dir.iterate();
+    const first = entries.next(io) catch return true;
+    return first != null;
 }
 
 /// Copies the paths of both lists from the project into the new tree. The repository list is
@@ -617,8 +801,9 @@ test "workers prep: git worktree add runs off the request path, then the run tak
     try testing.expect(std.mem.endsWith(u8, run.wt_path, ".ymir/local/worktrees/yw_a"));
     _ = try Io.Dir.cwd().statFile(io, run.wt_path, .{});
 
-    // The same branch again: git refuses and the run fails with the cause `start`.
-    const b = try scheduler.start(try owned("yw_a"));
+    // A branch name that git does not take: git refuses, no leftover explains it, and the
+    // run fails with the cause `start`.
+    const b = try scheduler.start(try owned("yw..b"));
     try prep.finish(&scheduler, inline_executor.tokens[1]);
     try testing.expectEqual(run_module.State.failed, scheduler.actor.get(b).state);
     try testing.expectEqual(run_module.EndCause.start, scheduler.actor.get(b).cause);
@@ -706,4 +891,106 @@ test "workers prep: a stop that cancels git worktree add keeps the run queued wi
     try testing.expectEqualStrings("", run.@"error");
     try testing.expectEqualStrings("", run.wt_path);
     try testing.expectEqual(@as(usize, 1), prep.waiting.items.len);
+}
+/// A repository with one commit of `tracked.txt` ("old") at `root`.
+fn test_repository(io: Io, root: []const u8, dir: Io.Dir) !void {
+    try git(io, root, &.{ "init", "-q" });
+    try dir.writeFile(io, .{ .sub_path = "tracked.txt", .data = "old" });
+    try git(io, root, &.{ "add", "tracked.txt" });
+    try git(io, root, &.{ "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "init" });
+}
+
+test "workers prep: the leftovers of an add that a stop ended are the run's own: the next prepare repairs them" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try test_repository(io, root, tmp.dir);
+    // yw_a: the ended add left its worktree, still locked by git and half checked out, and
+    // its branch.
+    const tree_a = try std.fs.path.join(gpa, &.{ root, TREES_DIR, "yw_a" });
+    defer gpa.free(tree_a);
+    try git(io, root, &.{ "worktree", "add", "-q", "--lock", "-b", "ymir/yw_a", tree_a, "HEAD" });
+    try tmp.dir.deleteFile(io, TREES_DIR ++ "/yw_a/tracked.txt");
+    // yw_b: the ended add left only its branch.
+    try git(io, root, &.{ "branch", "ymir/yw_b" });
+    // yw_e: the add ended, but the stop came before the run recorded the tree.
+    const tree_e = try std.fs.path.join(gpa, &.{ root, TREES_DIR, "yw_e" });
+    defer gpa.free(tree_e);
+    try git(io, root, &.{ "worktree", "add", "-q", "-b", "ymir/yw_e", tree_e, "HEAD" });
+
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake_clock: clock_module.FakeClock = .{ .wall = 1_000 };
+    var inline_executor: InlineExecutor = .{};
+    var prep: Prep = try .init(gpa, io, inline_executor.executor(), root, "", 500);
+    defer prep.deinit();
+    var context: u8 = 0;
+    var scheduler: Scheduler = .init(gpa, t.db, fake_clock.clock(), .{
+        .runners = .{ .context = &context, .vtable = &.{ .spawn = NoRunners.spawn, .kill = NoRunners.kill } },
+        .preparer = prep.preparer(),
+    });
+    defer scheduler.deinit();
+
+    const ids = [_][]const u8{ "yw_a", "yw_b", "yw_e" };
+    for (ids, 0..) |id, i| {
+        const index = try scheduler.start(try owned(id));
+        try prep.finish(&scheduler, inline_executor.tokens[i]);
+        const run = scheduler.actor.get(index);
+        try testing.expectEqualStrings("", run.@"error");
+        try testing.expectEqual(run_module.State.running, run.state);
+        var branch_buffer: [16]u8 = undefined;
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&branch_buffer, "ymir/{s}", .{id}), run.wt_branch);
+        // A whole checkout: the file the ended add did not write is there.
+        const file = try std.fs.path.join(gpa, &.{ run.wt_path, "tracked.txt" });
+        defer gpa.free(file);
+        var buffer: [16]u8 = undefined;
+        try testing.expectEqualStrings("old", try Io.Dir.cwd().readFile(io, file, &buffer));
+    }
+}
+
+test "workers prep: a folder or a branch that is not the run's own is refused and stays" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try test_repository(io, root, tmp.dir);
+    // yw_c: a folder at the run's path that no git worktree made.
+    try tmp.dir.createDirPath(io, TREES_DIR ++ "/yw_c");
+    try tmp.dir.writeFile(io, .{ .sub_path = TREES_DIR ++ "/yw_c/mine.txt", .data = "mine" });
+    // yw_d: a branch with a commit that HEAD does not have.
+    try git(io, root, &.{ "checkout", "-q", "-b", "ymir/yw_d" });
+    try git(io, root, &.{ "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "work" });
+    try git(io, root, &.{ "checkout", "-q", "-" });
+
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake_clock: clock_module.FakeClock = .{ .wall = 1_000 };
+    var inline_executor: InlineExecutor = .{};
+    var prep: Prep = try .init(gpa, io, inline_executor.executor(), root, "", 500);
+    defer prep.deinit();
+    var context: u8 = 0;
+    var scheduler: Scheduler = .init(gpa, t.db, fake_clock.clock(), .{
+        .runners = .{ .context = &context, .vtable = &.{ .spawn = NoRunners.spawn, .kill = NoRunners.kill } },
+        .preparer = prep.preparer(),
+    });
+    defer scheduler.deinit();
+
+    const c = try scheduler.start(try owned("yw_c"));
+    try prep.finish(&scheduler, inline_executor.tokens[0]);
+    try testing.expectEqual(run_module.State.failed, scheduler.actor.get(c).state);
+    try testing.expectEqual(run_module.EndCause.start, scheduler.actor.get(c).cause);
+    try testing.expect(std.mem.endsWith(u8, scheduler.actor.get(c).@"error", "exists and is not a worktree of this run"));
+    var buffer: [16]u8 = undefined;
+    try testing.expectEqualStrings("mine", try tmp.dir.readFile(io, TREES_DIR ++ "/yw_c/mine.txt", &buffer));
+
+    const d = try scheduler.start(try owned("yw_d"));
+    try prep.finish(&scheduler, inline_executor.tokens[1]);
+    try testing.expectEqual(run_module.State.failed, scheduler.actor.get(d).state);
+    try testing.expectEqualStrings("the branch ymir/yw_d has commits that HEAD does not have", scheduler.actor.get(d).@"error");
+    try git(io, root, &.{ "rev-parse", "--verify", "-q", "ymir/yw_d" });
 }
