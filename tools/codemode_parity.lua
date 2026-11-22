@@ -369,7 +369,9 @@ local function case_43_rows()
   row("o1",1,2); row("o2",3,4); row("o3",5,5); row("o4",6,6)
   row("r1",7,8); row("r2",9,10); row("r3",11,11); row("r4",12,12)
   for i = 1, 7 do row("s" .. i, 12 + i, 12 + i) end
-  row("g1",20,25); row("g2",26,26); row("g3",27,27); row("g4",28,32)
+  row("g1",20,25); row("g2",26,26); row("g3",27,27)
+  row("g4",28,32,nil,"live reference R28-32, with the B9:373 rename note before the value")
+  rows[#rows].note = "(took bse as base)"
   row("g5",33,33); row("g6",34,34); row("g7",35,40)
   row("d1",41,41); row("d2",42,42); row("q1",43,44); row("q2",45,46)
   -- B9 supplies the validation rule. The helper field lists and their order are witnessed
@@ -440,7 +442,14 @@ local function compare_rows(id, ref, zig)
     if test.last >= test.first then
       local from = reference[r]
       aligned = from and from.first == test.first and from.last == test.last
-      if not expected and aligned then expected = from.text end
+      if not expected and aligned then
+        expected = from.text
+        if test.note then
+          local prefix = test.name .. " true string "
+          aligned = expected:sub(1, #prefix) == prefix
+          expected = prefix .. test.note .. "\n" .. expected:sub(#prefix + 1)
+        end
+      end
       r = r + 1
     end
     local actual = candidate[i] and candidate[i].text
