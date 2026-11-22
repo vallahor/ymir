@@ -244,10 +244,11 @@ pub const RowFixture = struct {
     unread: bool = false,
 };
 
-pub const FixtureError = error{ TooManyProjects, UnknownSession, UnknownProject, BadTime };
+pub const FixtureError = error{ TooManyProjects, TooManyRows, UnknownSession, UnknownProject, BadTime };
 
 /// Takes a fixture's projects and rows; the sessions are in the app already.
 pub fn load_fixture(app: *App, fixture: Fixture) FixtureError!void {
+    if (fixture.rows.len > app_file.SESSIONS_MAX) return error.TooManyRows;
     if (fixture.projects.len > PROJECTS_MAX) return error.TooManyProjects;
     const side = &app.side;
     if (fixture.now.len > 0) side.now_s = epoch_seconds(fixture.now) orelse return error.BadTime;
@@ -318,7 +319,6 @@ pub fn plan(app: *App) void {
     for (0..count) |index_usize| {
         const index: u32 = @intCast(index_usize);
         if (!app.sessions.items[index].pinned) continue;
-        if (side.active_only and !kept(app, index, current)) continue;
         if (pins == 0) side.add(.{ .line = .pinned_head });
         side.add(.{ .line = .{ .session = .{ .index = index, .show_project = true } } });
         pins += 1;
@@ -922,13 +922,14 @@ fn fit_text(
     var best: ?usize = null;
     for (0..64) |_| {
         if (low > high) break;
-        var middle = low + (high - low) / 2;
+        const probe = low + (high - low) / 2;
+        var middle = probe;
         while (middle > 0 and middle < text.len and text[middle] & 0xC0 == 0x80) middle -= 1;
         @memcpy(buffer[0..middle], text[0..middle]);
         @memcpy(buffer[middle..][0..ellipsis.len], ellipsis);
         if (ctx.text_size(role, buffer[0 .. middle + ellipsis.len]).width <= width) {
             best = middle;
-            low = middle + 1;
+            low = probe + 1;
         } else {
             if (middle == 0) break;
             high = middle - 1;

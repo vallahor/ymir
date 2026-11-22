@@ -220,7 +220,7 @@ const sections_sessions = [_]wire.SessionSummary{
         .last_active = "2026-10-01T10:00:00.000Z",
     },
     .{
-        .id = "s_odin",
+        .id = "s_draw",
         .title = "Draw the renderer",
         .status = .idle,
         .last_active = "2026-11-22T08:00:00.000Z",
@@ -231,13 +231,13 @@ const sections_fixture: sidebar.Fixture = .{
     .now = "2026-11-22T10:00:00.000Z",
     .projects = &.{
         .{ .name = "ymir", .branch = "main" },
-        .{ .name = "odin", .branch = "dev" },
+        .{ .name = "draw", .branch = "dev" },
         .{ .name = "notes" },
     },
     .rows = &.{
         .{ .id = "s_pin", .pinned = true },
         .{ .id = "s_alpha", .unread = true },
-        .{ .id = "s_odin", .project = 1, .unread = true },
+        .{ .id = "s_draw", .project = 1, .unread = true },
     },
 };
 
@@ -314,11 +314,12 @@ test "sidebar: sections, rows and worker tree" {
     _ = try t.settle(ctx, &app);
     try testing.expectEqual(6, try count_tags(ctx, "session_"));
 
-    // The eye keeps the open and the running sessions.
+    // Pinned rows stay visible; the eye filters the project rows.
     try t.click_tag(ctx, "side_active_only");
     _ = try t.settle(ctx, &app);
     try testing.expect(app.side.active_only);
-    try testing.expectEqual(1, try count_tags(ctx, "session_"));
+    try testing.expectEqual(2, try count_tags(ctx, "session_"));
+    try testing.expect(ctx.find_tag("session_0") != null);
 }
 
 test "sidebar: Up and Down follow the drawn rows" {
@@ -351,6 +352,8 @@ test "sidebar: a fixture with an unknown session or project is refused" {
         error.UnknownProject,
         sidebar.load_fixture(&app, .{ .rows = &.{.{ .id = "s_pin", .project = 1 }} }),
     );
+    const many: [app_file.SESSIONS_MAX + 1]sidebar.RowFixture = @splat(.{ .id = "s_pin" });
+    try testing.expectError(error.TooManyRows, sidebar.load_fixture(&app, .{ .rows = &many }));
     try testing.expectError(error.BadTime, sidebar.load_fixture(&app, .{ .now = "yesterday" }));
 }
 
