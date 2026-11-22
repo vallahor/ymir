@@ -385,6 +385,42 @@ test "tui renderer: rule 2, a box with a label keeps its border off the text" {
     try expectEqual(rgb(theme.rgba(.border)), run.r.front.cell(0, 0).style.fg);
 }
 
+const FocusedField = struct {
+    buffer: *ymui.text_input.TextBuffer,
+
+    pub fn run(screen: FocusedField, ctx: *ymui.Context) ymui.context.Error!void {
+        _ = try ymui.text_input.text_input(ctx, @src(), screen.buffer, .{ .focus = true });
+    }
+};
+
+test "tui renderer: the selected range of a focused input has its own fill" {
+    var run: ModelRun = undefined;
+    try run.init(12, 3);
+    defer run.deinit();
+    var bytes: [16]u8 = undefined;
+    var buffer: ymui.text_input.TextBuffer = .init(&bytes);
+    try buffer.set("hello");
+    const screen: FocusedField = .{ .buffer = &buffer };
+    try run.frame(screen);
+    try run.frame(screen);
+    // Shift+Left twice selects "lo".
+    const shift_left: ymui.event.Data = .{ .key = .{ .code = .left, .mods = .{ .shift = true } } };
+    try run.r.event_list.append(gpa, shift_left);
+    try run.r.event_list.append(gpa, shift_left);
+    try run.frame(screen);
+    try expect_row(&run.r.front, 1, "┃hello     ┃");
+    const theme = ymui.command.Theme.default;
+    const selected = rgb(theme.rgba(.text_selection));
+    const surface = rgb(theme.rgba(.surface));
+    for (1..4) |x| try expectEqual(surface, run.r.front.cell(@intCast(x), 1).style.bg);
+    for (4..6) |x| try expectEqual(selected, run.r.front.cell(@intCast(x), 1).style.bg);
+    try expectEqual(rgb(theme.rgba(.text)), run.r.front.cell(4, 1).style.fg);
+    // The fill differs from the fills of a chosen, focused or hovered row around the input.
+    for ([_]ymui.command.ColorToken{ .surface, .selection, .hover, .raised }) |token| {
+        try std.testing.expect(!std.meta.eql(selected, rgb(theme.rgba(token))));
+    }
+}
+
 test "tui renderer: the gallery through the terminal model, then a change" {
     var run: ModelRun = undefined;
     try run.init(80, 24);

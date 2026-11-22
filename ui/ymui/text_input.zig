@@ -331,7 +331,7 @@ fn follow_caret(
     return .{ at, width };
 }
 
-/// The lines in view; the selection on each line is a box with the selection fill.
+/// The lines in view; the selection on each line is a box with the text selection fill.
 fn draw_lines(
     ctx: *Context,
     src: SourceLocation,
@@ -361,7 +361,10 @@ fn draw_lines(
                 if (part.len == 0) continue;
                 const chosen = index == 1 and show_selection;
                 if (chosen) {
-                    _ = try element.box_begin(ctx, src, .{ .key = .{ .text = "selection" }, .fill = .selection });
+                    _ = try element.box_begin(ctx, src, .{
+                        .key = .{ .text = "selection" },
+                        .fill = .text_selection,
+                    });
                 }
                 _ = try element.label(ctx, src, part, .{
                     .key = .{ .number = index },
