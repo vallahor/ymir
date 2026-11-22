@@ -1,0 +1,253 @@
+//! The output of a frame: Clay's render commands with our user data, and the dispatch that
+//! sends each command to a renderer. The user data holds what Clay does not know: the element
+//! id, the text role, the modifiers and the color tokens. A command names its user data by an
+//! index into the frame's data list.
+
+const std = @import("std");
+const metrics = @import("metrics.zig");
+const event = @import("event.zig");
+const Id = @import("id.zig").Id;
+
+const Rect = metrics.Rect;
+const Span = event.Span;
+
+pub const Rgba = struct {
+    r: u8 = 0,
+    g: u8 = 0,
+    b: u8 = 0,
+    a: u8 = 0,
+};
+
+/// The colors of the screens. A theme gives each one its RGBA.
+pub const ColorToken = enum(u8) {
+    none,
+    background,
+    surface,
+    raised,
+    border,
+    text,
+    muted,
+    accent,
+    focus,
+    danger,
+    success,
+    warning,
+    selection,
+    diff_add,
+    diff_remove,
+};
+
+pub const Theme = struct {
+    colors: std.EnumArray(ColorToken, Rgba),
+
+    /// The one theme for now: a dark theme.
+    pub const default: Theme = .{ .colors = .init(.{
+        .none = .{},
+        .background = .{ .r = 0x16, .g = 0x18, .b = 0x1d, .a = 0xff },
+        .surface = .{ .r = 0x1e, .g = 0x21, .b = 0x27, .a = 0xff },
+        .raised = .{ .r = 0x27, .g = 0x2b, .b = 0x33, .a = 0xff },
+        .border = .{ .r = 0x3b, .g = 0x41, .b = 0x4d, .a = 0xff },
+        .text = .{ .r = 0xd8, .g = 0xdc, .b = 0xe3, .a = 0xff },
+        .muted = .{ .r = 0x8a, .g = 0x92, .b = 0xa0, .a = 0xff },
+        .accent = .{ .r = 0x5f, .g = 0x9e, .b = 0xf5, .a = 0xff },
+        .focus = .{ .r = 0x7a, .g = 0xb4, .b = 0xff, .a = 0xff },
+        .danger = .{ .r = 0xe8, .g = 0x6b, .b = 0x6b, .a = 0xff },
+        .success = .{ .r = 0x7c, .g = 0xc4, .b = 0x7f, .a = 0xff },
+        .warning = .{ .r = 0xe5, .g = 0xb8, .b = 0x5c, .a = 0xff },
+        .selection = .{ .r = 0x2c, .g = 0x40, .b = 0x5e, .a = 0xff },
+        .diff_add = .{ .r = 0x1f, .g = 0x3d, .b = 0x2a, .a = 0xff },
+        .diff_remove = .{ .r = 0x4a, .g = 0x22, .b = 0x26, .a = 0xff },
+    }) };
+
+    pub fn rgba(theme: *const Theme, token: ColorToken) Rgba {
+        return theme.colors.get(token);
+    }
+};
+
+pub const IconId = enum(u16) { none, _ };
+
+/// What a command carries beyond Clay's data. A box and its texts each have one.
+pub const UserData = struct {
+    id: Id = .none,
+    role: metrics.TextRole = .ui,
+    mods: metrics.Modifiers = .{},
+    /// The text color of a text; the fill of a box.
+    color: ColorToken = .none,
+    border_color: ColorToken = .none,
+    border: metrics.BorderKind = .none,
+    radius: metrics.Radius = .none,
+    link: Span = .empty,
+    icon: IconId = .none,
+};
+
+pub const DataIndex = enum(u32) { none = std.math.maxInt(u32), _ };
+
+pub const Sides = struct {
+    left: u16 = 0,
+    right: u16 = 0,
+    top: u16 = 0,
+    bottom: u16 = 0,
+};
+
+pub const Command = struct {
+    /// In the unit of the frame's metrics, as Clay computed it (not rounded).
+    box: Rect,
+    z: i16 = 0,
+    data: DataIndex = .none,
+    kind: Kind,
+
+    pub const Kind = union(enum) {
+        rectangle: struct { color: Rgba, radius: f32 = 0 },
+        border: struct { color: Rgba, width: Sides, radius: f32 = 0 },
+        text: struct { text: Span, color: Rgba },
+        image: struct { color: Rgba },
+        scissor_start: struct { horizontal: bool, vertical: bool },
+        scissor_end,
+        overlay_start: struct { color: Rgba },
+        overlay_end,
+        custom: struct { color: Rgba },
+    };
+};
+
+pub const CaretShape = enum(u8) { bar, block, underline };
+pub const PointerShape = enum(u8) { default, text, hand, grab, resize_horizontal, resize_vertical };
+
+pub const Caret = struct {
+    box: Rect,
+    shape: CaretShape = .bar,
+};
+
+/// What goes next to the commands: the caret of the focused text field, the pointer shape and
+/// the title.
+pub const Extras = struct {
+    caret: ?Caret = null,
+    pointer: PointerShape = .default,
+    title: ?Span = null,
+};
+
+/// One frame: valid until the next `begin` of its context.
+pub const Frame = struct {
+    metrics: metrics.Metrics,
+    commands: []const Command,
+    data: []const UserData,
+    /// The bytes that the spans index: the events' text, the labels, the title.
+    text: []const u8,
+    extras: Extras = .{},
+    /// The call that asked for the next frame, if one did.
+    refresh: ?std.lang.SourceLocation = null,
+    /// The time (ms, the clock of the input) when a frame is due, if one is.
+    wake_at_ms: ?u64 = null,
+
+    pub fn bytes(frame: *const Frame, span: Span) []const u8 {
+        std.debug.assert(span.start + span.len <= frame.text.len);
+        return frame.text[span.start..][0..span.len];
+    }
+
+    pub fn user_data(frame: *const Frame, command: *const Command) ?*const UserData {
+        if (command.data == .none) return null;
+        return &frame.data[@backingInt(command.data)];
+    }
+};
+
+/// The first command kind that `Target` has no handler for, or null.
+pub fn missing_handler(comptime Target: type) ?[]const u8 {
+    if (!@hasDecl(Target, "Error")) return "Error";
+    for (@typeInfo(Command.Kind).@"union".field_names) |name| {
+        if (!@hasDecl(Target, name)) return name;
+    }
+    return null;
+}
+
+/// Sends each command of `frame` to the handler of its kind on `target`, in order:
+/// `fn KIND(target, frame: *const Frame, command: *const Command, payload) Error!void`.
+pub fn dispatch(frame: *const Frame, target: anytype) @TypeOf(target.*).Error!void {
+    const Target = @TypeOf(target.*);
+    comptime if (missing_handler(Target)) |name| {
+        @compileError("dispatch target " ++ @typeName(Target) ++ " has no `" ++ name ++ "`");
+    };
+    for (frame.commands) |*command| {
+        switch (command.kind) {
+            inline else => |payload, tag| try @field(Target, @tagName(tag))(target, frame, command, payload),
+        }
+    }
+}
+
+const Counter = struct {
+    counts: std.EnumArray(std.meta.Tag(Command.Kind), u32) = .initFill(0),
+    texts: [4][]const u8 = undefined,
+    text_count: u32 = 0,
+
+    pub const Error = error{};
+
+    fn count(counter: *Counter, command: *const Command) void {
+        const tag = std.meta.activeTag(command.kind);
+        counter.counts.set(tag, counter.counts.get(tag) + 1);
+    }
+
+    pub fn rectangle(counter: *Counter, _: *const Frame, command: *const Command, _: anytype) Error!void {
+        counter.count(command);
+    }
+    pub fn border(counter: *Counter, _: *const Frame, command: *const Command, _: anytype) Error!void {
+        counter.count(command);
+    }
+    pub fn text(counter: *Counter, frame: *const Frame, command: *const Command, payload: anytype) Error!void {
+        counter.count(command);
+        counter.texts[counter.text_count] = frame.bytes(payload.text);
+        counter.text_count += 1;
+    }
+    pub fn image(counter: *Counter, _: *const Frame, command: *const Command, _: anytype) Error!void {
+        counter.count(command);
+    }
+    pub fn scissor_start(counter: *Counter, _: *const Frame, command: *const Command, _: anytype) Error!void {
+        counter.count(command);
+    }
+    pub fn scissor_end(counter: *Counter, _: *const Frame, command: *const Command, _: anytype) Error!void {
+        counter.count(command);
+    }
+    pub fn overlay_start(counter: *Counter, _: *const Frame, command: *const Command, _: anytype) Error!void {
+        counter.count(command);
+    }
+    pub fn overlay_end(counter: *Counter, _: *const Frame, command: *const Command, _: anytype) Error!void {
+        counter.count(command);
+    }
+    pub fn custom(counter: *Counter, _: *const Frame, command: *const Command, _: anytype) Error!void {
+        counter.count(command);
+    }
+};
+
+test "ymui command: the dispatch calls the handler of each kind in order" {
+    const color: Rgba = .{ .a = 0xff };
+    const commands = [_]Command{
+        .{ .box = .{}, .kind = .{ .scissor_start = .{ .horizontal = false, .vertical = true } } },
+        .{ .box = .{}, .kind = .{ .rectangle = .{ .color = color } } },
+        .{ .box = .{}, .kind = .{ .text = .{ .text = .{ .start = 0, .len = 2 }, .color = color } } },
+        .{ .box = .{}, .kind = .{ .text = .{ .text = .{ .start = 2, .len = 3 }, .color = color } } },
+        .{ .box = .{}, .kind = .scissor_end },
+        .{ .box = .{}, .kind = .overlay_end },
+    };
+    const frame: Frame = .{
+        .metrics = .cells(10, 2),
+        .commands = &commands,
+        .data = &.{},
+        .text = "hiyou",
+    };
+    var counter: Counter = .{};
+    try dispatch(&frame, &counter);
+    try std.testing.expectEqual(1, counter.counts.get(.rectangle));
+    try std.testing.expectEqual(2, counter.counts.get(.text));
+    try std.testing.expectEqual(1, counter.counts.get(.scissor_start));
+    try std.testing.expectEqual(1, counter.counts.get(.scissor_end));
+    try std.testing.expectEqual(0, counter.counts.get(.border));
+    try std.testing.expectEqualStrings("hi", counter.texts[0]);
+    try std.testing.expectEqualStrings("you", counter.texts[1]);
+}
+
+test "ymui command: a dispatch target without a handler is named" {
+    const NoBorder = struct {
+        pub const Error = error{};
+        pub fn rectangle() void {}
+    };
+    try std.testing.expectEqualStrings("border", comptime missing_handler(NoBorder).?);
+    try std.testing.expectEqualStrings("Error", comptime missing_handler(struct {}).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), comptime missing_handler(Counter));
+}
