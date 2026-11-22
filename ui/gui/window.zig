@@ -20,6 +20,8 @@ const font = @import("font.zig");
 const png = @import("png.zig");
 const frame_stats = @import("frame_stats.zig");
 const damage = @import("damage.zig");
+const scroll = @import("scroll.zig");
+const scroll_hint = @import("scroll_hint.zig");
 const replay = @import("replay.zig");
 const settings = @import("settings.zig");
 
@@ -60,6 +62,10 @@ pub const PaintStats = struct {
     replay_images: u32 = 0,
     replay_bounds: ?PixelRect = null,
     composites: u32 = 0,
+    /// Pixels copied into dirty destinations instead of cleared and painted.
+    scroll_pixels: u64 = 0,
+    scroll_copies: u32 = 0,
+    repaint_pixels: u64 = 0,
     fallback: bool = false,
 };
 
@@ -95,6 +101,10 @@ pub const Renderer = struct {
     target_width: i32 = 0,
     target_height: i32 = 0,
     grid: damage.Grid,
+    cells: scroll.Cache,
+    scroll_scratch: ?*c.SDL_Texture = null,
+    scratch_width: i32 = 0,
+    scratch_height: i32 = 0,
     primitives: replay.List,
     cached_generation: u32 = 0,
     cached_coverage_generation: u64 = 0,
@@ -190,14 +200,18 @@ pub const Renderer = struct {
         atlas.request_full_upload();
         var grid: damage.Grid = undefined;
         var primitives: replay.List = undefined;
+        var cells: scroll.Cache = undefined;
         if (options.paint_mode == .cached) {
             grid = try .init(gpa);
             errdefer grid.deinit(gpa);
+            cells = try .init(gpa);
+            errdefer cells.deinit(gpa);
             primitives = try .init(gpa);
         }
         r.* = .{
             .paint_mode = options.paint_mode,
             .grid = grid,
+            .cells = cells,
             .primitives = primitives,
             .gpa = gpa,
             .io = io,
@@ -236,6 +250,7 @@ pub const Renderer = struct {
             r.invalidate_target();
             r.primitives.deinit();
             r.grid.deinit(r.gpa);
+            r.cells.deinit(r.gpa);
         }
         c.SDL_DestroyTexture(r.atlas_texture);
         r.atlas.deinit(r.gpa);
@@ -424,7 +439,10 @@ pub const Renderer = struct {
         if (r.paint_mode == .full) return;
         if (r.target_texture) |texture| c.SDL_DestroyTexture(texture);
         r.target_texture = null;
+        if (r.scroll_scratch) |texture| c.SDL_DestroyTexture(texture);
+        r.scroll_scratch = null;
         r.grid.invalidate();
+        r.cells.invalidate();
     }
 
     /// SDL may accept a window but reject a texture of that size (limit or memory pressure).
@@ -433,23 +451,27 @@ pub const Renderer = struct {
             return true;
         if (r.target_texture) |old| c.SDL_DestroyTexture(old);
         r.target_texture = null;
+        r.target_texture = r.new_target(width, height) orelse return false;
+        r.target_width = width;
+        r.target_height = height;
+        return true;
+    }
+
+    fn new_target(r: *Renderer, width: i32, height: i32) ?*c.SDL_Texture {
         const texture = c.SDL_CreateTexture(
             r.sdl_renderer,
             c.SDL_PIXELFORMAT_RGBA32,
             c.SDL_TEXTUREACCESS_TARGET,
             width,
             height,
-        ) orelse return false;
+        ) orelse return null;
         if (!c.SDL_SetTextureBlendMode(texture, c.SDL_BLENDMODE_NONE) or
             !c.SDL_SetTextureScaleMode(texture, c.SDL_SCALEMODE_NEAREST))
         {
             c.SDL_DestroyTexture(texture);
-            return false;
+            return null;
         }
-        r.target_texture = texture;
-        r.target_width = width;
-        r.target_height = height;
-        return true;
+        return texture;
     }
 
     /// Capture resolved primitives once. Their bounds include the actual ink of fallback fonts,
@@ -494,37 +516,28 @@ pub const Renderer = struct {
             r.notdef_drawn = missing_before;
             return false;
         }
+        const hint = scroll_hint.resolve(frame, r.scale.density, view);
+        if (r.grid.all_dirty) r.cells.invalidate();
+        var move: ?scroll_hint.Pixels = null;
+        if (hint) |h| {
+            if (r.cells.begin(h.box, h.offset_y, background)) {
+                r.primitives.scroll_cells(&r.cells);
+                if (r.cells.finish()) move = h;
+            }
+        } else r.cells.invalidate();
         r.primitives.fingerprint(&r.grid);
         const result = r.grid.finish();
         r.last_paint.total_tiles = result.total_count;
         r.last_paint.dirty_tiles = result.dirty_count;
         if (result.dirty_count != 0) {
-            if (!c.SDL_SetRenderTarget(r.sdl_renderer, r.target_texture.?))
-                return sdl_error("set cached target");
+            const copied = if (move) |h| try r.snapshot_overlap(b, h) else null;
+            if (!c.SDL_SetRenderTarget(r.sdl_renderer, texture)) return sdl_error("set cached target");
             try b.clip(null);
-            if (result.dirty_count == result.total_count) {
+            if (result.dirty_count == result.total_count and copied == null) {
+                r.last_paint.repaint_pixels = pixel_count(view);
                 try b.clear(background);
                 try replay.replay(&r.primitives, b, view, &r.last_paint);
-            } else {
-                // Merge consecutive dirty tiles in a row. Each destination pixel is cleared
-                // and blended exactly once, even for a partially transparent background.
-                for (0..r.grid.rows) |row| {
-                    const y: u32 = @intCast(row);
-                    var x: u32 = 0;
-                    while (x < r.grid.columns) {
-                        if (!r.grid.is_dirty(x, y)) {
-                            x += 1;
-                            continue;
-                        }
-                        var region = r.grid.tile_rect(x, y);
-                        x += 1;
-                        while (x < r.grid.columns and r.grid.is_dirty(x, y)) : (x += 1)
-                            region.width += r.grid.tile_rect(x, y).width;
-                        try b.clear_part(region, background);
-                        try replay.replay(&r.primitives, b, region, &r.last_paint);
-                    }
-                }
-            }
+            } else try r.update_dirty(b, background, copied);
         }
         try r.grid.submit(result, b);
         r.cached_generation = r.measure_state.generation;
@@ -536,6 +549,83 @@ pub const Renderer = struct {
         if (!c.SDL_RenderTexture(r.sdl_renderer, texture, null, null))
             return sdl_error("composite cached target");
         r.last_paint.composites += 1;
+    }
+
+    // SDL cannot sample the active render target. Save the overlap before any dirty
+    // destination is cleared. The backup need not contain the exposed strip.
+    fn snapshot_overlap(r: *Renderer, b: *Backend, hint: scroll_hint.Pixels) Error!?Copy {
+        var source = hint.box;
+        source.y += @max(0, r.cells.dy);
+        source.height -= @intCast(@abs(r.cells.dy));
+        assert(source.height > 0);
+        if (r.scroll_scratch == null or r.scratch_width != hint.box.width or
+            r.scratch_height != hint.box.height)
+        {
+            const texture = r.new_target(hint.box.width, hint.box.height) orelse return null;
+            if (r.scroll_scratch) |old| c.SDL_DestroyTexture(old);
+            r.scroll_scratch = texture;
+            r.scratch_width = hint.box.width;
+            r.scratch_height = hint.box.height;
+        }
+        if (!c.SDL_SetRenderTarget(r.sdl_renderer, r.scroll_scratch))
+            return sdl_error("set scroll scratch target");
+        try b.clip(null);
+        var dst = source;
+        dst.x = 0;
+        dst.y = 0;
+        if (!c.SDL_RenderTexture(r.sdl_renderer, r.target_texture, &frect(source), &frect(dst)))
+            return sdl_error("save scroll overlap");
+        r.last_paint.scroll_copies += 1;
+        return .{ .source = source, .offset = hint.offset_y };
+    }
+
+    fn update_dirty(r: *Renderer, b: *Backend, background: Rgba, copied: ?Copy) Error!void {
+        const side: i32 = damage.TILE_SIZE;
+        for (0..r.grid.rows) |row| {
+            const tile_y: u32 = @intCast(row);
+            const first = r.grid.tile_rect(0, tile_y);
+            const bottom = first.y + first.height;
+            var top = first.y;
+            while (top < bottom) {
+                // A screen tile intersects at most two rows of content-aligned cells.
+                const end = if (copied) |copy|
+                    @min(bottom, top + side - @mod(top + copy.offset, side))
+                else
+                    bottom;
+                var x: u32 = 0;
+                while (x < r.grid.columns) {
+                    if (!r.grid.is_dirty(x, tile_y)) {
+                        x += 1;
+                        continue;
+                    }
+                    var dst = r.grid.tile_rect(x, tile_y);
+                    dst.y = top;
+                    dst.height = end - top;
+                    const reuse = copied != null and r.cells.source_at(dst.x, top) != null;
+                    x += 1;
+                    while (x < r.grid.columns and r.grid.is_dirty(x, tile_y)) : (x += 1) {
+                        const next = r.grid.tile_rect(x, tile_y);
+                        if (copied != null and (r.cells.source_at(next.x, top) != null) != reuse) break;
+                        dst.width += next.width;
+                    }
+                    if (reuse) {
+                        const origin = copied.?.source;
+                        var src = dst;
+                        src.x -= origin.x;
+                        src.y += r.cells.dy - origin.y;
+                        if (!c.SDL_RenderTexture(r.sdl_renderer, r.scroll_scratch, &frect(src), &frect(dst)))
+                            return sdl_error("restore scroll pixels");
+                        r.last_paint.scroll_pixels += pixel_count(dst);
+                        r.last_paint.scroll_copies += 1;
+                    } else {
+                        try b.clear_part(dst, background);
+                        try replay.replay(&r.primitives, b, dst, &r.last_paint);
+                        r.last_paint.repaint_pixels += pixel_count(dst);
+                    }
+                }
+                top = end;
+            }
+        }
     }
 
     /// The pixels of the last frame of an offscreen target, as RGBA rows in physical pixels.
@@ -918,6 +1008,13 @@ const Backend = struct {
         if (b.calls) |calls| calls.texture += 1;
     }
 };
+
+const Copy = struct { source: PixelRect, offset: i32 };
+
+fn pixel_count(rect: PixelRect) u64 {
+    assert(!rect.is_empty());
+    return @as(u64, @intCast(rect.width)) * @as(u64, @intCast(rect.height));
+}
 
 fn frect(rect: PixelRect) c.SDL_FRect {
     return .{

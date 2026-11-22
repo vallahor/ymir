@@ -52,7 +52,7 @@ fn draw(renderer: *Renderer, case: Case, moved: bool) !void {
         .commands = scene.items,
         .data = &.{},
         .text = "",
-        .scroll_hint = .{ .box = hint_box, .offset_y = offset },
+        .scroll_hint = .{ .box = hint_box, .offset_y = -offset },
     });
 }
 
