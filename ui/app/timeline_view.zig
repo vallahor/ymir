@@ -9,15 +9,20 @@
 //! shows no diff of its own. An edit call with no patch (an older server) and a file change
 //! show their diff the same way, the first `BLOCK_LINES_COLLAPSED` lines until Enter. A codemode
 //! call shows its Lua script the same way, with its keywords, strings, comments and numbers in
-//! color. The lines come again from the model each frame, so a streamed delta shows in the next
-//! frame.
+//! color.
+//!
+//! The lines of each row are cached, keyed by the row's revision in the timeline, its open state,
+//! whether its parent shows the patch, and the width. The timeline's change log names the rows
+//! that changed, so a frame lays out only those rows (a streamed delta shows in the next frame),
+//! and a sum of the line counts of the rows before each row maps the scroll offset to its row:
+//! a frame with no change draws only the rows in view, whatever the length of the timeline.
 //!
 //! Message text, markdown paragraphs, headings and list items, and an agent's error wrap at
 //! spaces to the timeline's width (`ymui.text_wrap`); a list item's later lines hang under its
 //! text. Code blocks, diffs, scripts and tool output do not wrap: a line wider than the
-//! timeline is cut at its edge, so columns stay in place and a line stays one line. The wrapped
-//! lines of a message are cached per row and width; a change of its text or of the width wraps
-//! it again. `c` copies the text of the cursor's row, without the breaks of the wrap.
+//! timeline is cut at its edge, so columns stay in place and a line stays one line. A width
+//! change wraps every message again. `c` copies the text of the cursor's row, without the breaks
+//! of the wrap.
 //!
 //! The pointer: a press on a line puts the cursor on its row; a double press, or a press on a
 //! tool row's chevron, opens or closes the row's output. The wheel scrolls the list.
@@ -40,8 +45,9 @@ const Timeline = timeline_file.Timeline;
 const RowView = timeline_file.RowView;
 const Error = app_file.Error;
 const KeyCommand = app_file.KeyCommand;
+const assert = std.debug.assert;
 
-/// The lines of one timeline; more do not show.
+/// The lines of one timeline, and of one row; more do not show.
 pub const LINES_MAX: u32 = 1 << 20;
 /// The bytes of one drawn line; a longer line shows its start.
 pub const LINE_BYTES_MAX: u32 = 1024;
@@ -121,35 +127,70 @@ pub const Layout = struct {
     user_mark: f32,
 };
 
-/// The cached lines of a message row: `count` lines from `start` of `View.cached`; 0: none.
-const RowWrap = struct {
-    hash: u64 = 0,
+/// The cached lines of a row: `count` lines from `start` of `View.cached`, and what they come
+/// from. A row lays out again when one of these changes.
+const RowLines = struct {
+    /// The row's revision in the timeline.
+    revision: u32 = 0,
     start: u32 = 0,
     count: u32 = 0,
+    /// The row's output shows.
+    open: bool = false,
+    /// The parent row shows the patch: the row shows no diff.
+    covered: bool = false,
+    /// The row has a patch: its nested rows show no diff.
+    patch: bool = false,
+    /// The lines are set.
+    laid: bool = false,
 };
+
+/// What the last frame did, in rows: the cost of a frame depends on these, not on the length
+/// of the timeline.
+pub const FrameStats = struct {
+    /// The rows whose cache the frame checked against the row.
+    rows_checked: u32 = 0,
+    /// The rows the frame laid out again (wrapped a message, read a tool row's lines).
+    rows_laid_out: u32 = 0,
+    /// The rows the frame drew a line of.
+    rows_drawn: u32 = 0,
+};
+
+/// No row checks its cache in the next frame.
+const CHECK_NONE: u32 = std.math.maxInt(u32);
 
 pub const View = struct {
     /// The row under the cursor; null: the view follows the end.
     cursor: ?u32 = null,
-    /// The rows whose output shows.
+    /// The rows whose output shows; `set_open` changes it.
     open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
-    lines: std.ArrayList(Line) = .empty,
     /// The width of the cached lines.
     wrap_width: f32 = 0,
     /// Per row: its cached lines in `cached`.
-    wraps: std.ArrayList(RowWrap) = .empty,
-    /// The wrapped lines of the message rows.
+    rows: std.ArrayList(RowLines) = .empty,
+    /// Per row and one more: the lines of the rows before it (saturated at maxInt).
+    line_starts: std.ArrayList(u32) = .empty,
+    /// `line_starts` is right up to this index.
+    starts_valid: u32 = 0,
+    /// The lines of the rows, each row's lines in one block.
     cached: std.ArrayList(Line) = .empty,
     /// The lines of `cached` no row names.
     stale: u32 = 0,
+    /// The timeline revision the cache matches; null: lay out every row.
+    revision: ?u32 = null,
+    /// The rows from this one check their cache in the next frame: an open row toggled, or a
+    /// row's patch came or went (its nested rows show their diff or not).
+    check_from: u32 = CHECK_NONE,
+    /// The row `add` appends lines to: its first line in `cached`.
+    row_start: u32 = 0,
     /// The pieces of one wrap.
     pieces: std.ArrayList(text_wrap.Piece) = .empty,
     /// `c` came: the next frame copies the cursor's row.
     copy_pending: bool = false,
+    stats: FrameStats = .{},
 
     pub fn deinit(view: *View, gpa: Allocator) void {
-        view.lines.deinit(gpa);
-        view.wraps.deinit(gpa);
+        view.rows.deinit(gpa);
+        view.line_starts.deinit(gpa);
         view.cached.deinit(gpa);
         view.pieces.deinit(gpa);
         view.* = undefined;
@@ -159,15 +200,25 @@ pub const View = struct {
         view.cursor = null;
         view.open = .empty;
         view.copy_pending = false;
-        view.lines.clearRetainingCapacity();
-        view.forget_wraps();
+        view.forget();
     }
 
-    /// Drops the cached lines: each message wraps again.
-    fn forget_wraps(view: *View) void {
-        @memset(view.wraps.items, .{});
+    /// Drops the cached lines: each row lays out again.
+    fn forget(view: *View) void {
+        view.rows.clearRetainingCapacity();
+        view.line_starts.clearRetainingCapacity();
+        view.starts_valid = 0;
         view.cached.clearRetainingCapacity();
         view.stale = 0;
+        view.revision = null;
+        view.check_from = CHECK_NONE;
+    }
+
+    /// Shows or hides the output of `row` from the next frame.
+    pub fn set_open(view: *View, row: u32, value: bool) void {
+        assert(row < timeline_file.ROWS_MAX);
+        view.open.setValue(row, value);
+        view.check_from = @min(view.check_from, row);
     }
 
     pub fn key(view: *View, timeline: *const Timeline, key_command: KeyCommand) void {
@@ -182,7 +233,9 @@ pub const View = struct {
                 view.cursor = if (row + 1 < count) row + 1 else null;
             },
             .enter => if (view.cursor) |row| {
-                if (row < count and openable(timeline.row(row).kind)) view.open.toggle(row);
+                if (row < count and openable(timeline.row(row).kind)) {
+                    view.set_open(row, !view.open.isSet(row));
+                }
             },
             .follow => view.cursor = null,
             .copy => view.copy_pending = view.cursor != null,
@@ -193,75 +246,101 @@ pub const View = struct {
         }
     }
 
-    /// The lines of `timeline` now, the messages wrapped by `layout`.
+    /// Brings the cached lines up to `timeline`, the messages wrapped by `layout`. Only the
+    /// rows the timeline changed since the last build (its change log), new rows and the rows
+    /// from `check_from` lay out again; a width change or a timeline the log does not cover
+    /// lays out every row.
     pub fn build(
         view: *View,
         gpa: Allocator,
         timeline: *const Timeline,
         layout: Layout,
     ) Allocator.Error!void {
-        view.lines.clearRetainingCapacity();
-        if (layout.width != view.wrap_width) {
-            view.forget_wraps();
+        view.stats = .{};
+        // A half-built cache is not right: the next frame lays out every row.
+        errdefer view.forget();
+        const count = timeline.row_count();
+        if (layout.width != view.wrap_width or view.rows.items.len > count) {
+            view.forget();
             view.wrap_width = layout.width;
         }
-        const count = timeline.row_count();
-        for (0..count) |index_usize| {
-            const index: u32 = @intCast(index_usize);
-            const row = timeline.row(index);
-            const full = switch (row.kind) {
-                .user_message, .agent_message => try view.add_message(gpa, row, layout),
-                .tool_call, .command, .file_change => full: {
-                    if (!try view.add(gpa, .{ .row = index, .kind = .tool, .first = true })) break :full false;
-                    const open = view.open.isSet(index);
-                    const covered = parent_shows_patch(timeline, row);
-                    if (!covered) {
-                        if (!try view.add_patch(gpa, row, open)) break :full false;
-                    }
-                    if (!try view.add_block(gpa, row, open, covered)) break :full false;
-                    // A file change's body is its diff: the block shows it.
-                    if (!open or row.kind == .file_change) break :full true;
-                    break :full try view.add_lines(gpa, row, .output, false);
-                },
-                .reasoning, .request, .notice, .mail, .compaction, .reference, .worker, .@"x-ymir/custom" => try view.add(gpa, .{
-                    .row = index,
-                    .kind = .note,
-                    .len = first_line_len(row.body),
-                    .first = true,
-                }),
-            };
-            if (!full) return;
+        const changes = if (view.revision) |since| timeline.changes_since(since) else null;
+        if (changes == null and view.rows.items.len > 0) view.check_from = 0;
+        const old_count: u32 = @intCast(view.rows.items.len);
+        try view.rows.appendNTimes(gpa, .{}, count - old_count);
+        try view.line_starts.resize(gpa, @as(usize, count) + 1);
+        view.line_starts.items[0] = 0;
+        view.starts_valid = @min(view.starts_valid, old_count);
+        if (changes) |found| {
+            var rows = found;
+            while (rows.next()) |row| {
+                if (row < old_count) try view.lay_out(gpa, timeline, row, layout);
+            }
         }
+        // The rows new since the last build; then the rows to check. A row the check lays out
+        // again can move `check_from` only past itself.
+        for (old_count..count) |row| try view.lay_out(gpa, timeline, @intCast(row), layout);
+        if (view.check_from < old_count) {
+            for (view.check_from..old_count) |row| {
+                try view.lay_out(gpa, timeline, @intCast(row), layout);
+            }
+        }
+        view.check_from = CHECK_NONE;
+        view.revision = timeline.revision;
+        view.sum_starts();
+        try view.compact_if_needed(gpa);
     }
 
-    /// A message: a blank line before it (not before the first line), then its wrapped
-    /// lines; false at `LINES_MAX`.
-    fn add_message(view: *View, gpa: Allocator, row: RowView, layout: Layout) Allocator.Error!bool {
-        if (view.lines.items.len > 0) {
-            if (!try view.add(gpa, .{ .row = row.index, .kind = .blank })) return false;
-        }
-        const entry = try view.message_lines(gpa, row, layout);
-        for (entry.start..entry.start + entry.count) |index| {
-            if (!try view.add(gpa, view.cached.items[index])) return false;
-        }
-        return true;
+    /// The lines of `row` after the last `build`.
+    pub fn row_lines(view: *const View, row: u32) []const Line {
+        const entry = view.rows.items[row];
+        return view.cached.items[entry.start..][0..entry.count];
     }
 
-    /// The cached lines of a message row; a row whose text changed wraps again.
-    fn message_lines(
+    /// The lines that show: all the rows' lines, at most `LINES_MAX`.
+    pub fn line_count(view: *const View) u32 {
+        return @min(view.line_starts.items[view.rows.items.len], LINES_MAX);
+    }
+
+    /// The row of a line that shows, by a binary search of `line_starts`.
+    fn row_of_line(view: *const View, line: u32) u32 {
+        const starts = view.line_starts.items;
+        assert(line < starts[view.rows.items.len]);
+        // starts[low] <= line < starts[high].
+        var low: u32 = 0;
+        var high: u32 = @intCast(view.rows.items.len);
+        while (high - low > 1) {
+            const middle = low + (high - low) / 2;
+            if (starts[middle] <= line) low = middle else high = middle;
+        }
+        return low;
+    }
+
+
+    /// Lays `row` out again when its cache does not match it: its revision, its open state
+    /// and whether its parent shows the patch.
+    fn lay_out(
         view: *View,
         gpa: Allocator,
-        row: RowView,
+        timeline: *const Timeline,
+        index: u32,
         layout: Layout,
-    ) Allocator.Error!RowWrap {
-        const hash = message_hash(row);
-        if (view.wraps.items.len <= row.index) {
-            try view.wraps.appendNTimes(gpa, .{}, row.index + 1 - view.wraps.items.len);
-        }
-        const old = view.wraps.items[row.index];
-        if (old.count > 0 and old.hash == hash) return old;
-        view.wraps.items[row.index] = .{};
-        if (old.count > 0) {
+    ) Allocator.Error!void {
+        view.stats.rows_checked += 1;
+        const row = timeline.row(index);
+        const old = view.rows.items[index];
+        const fresh_key: RowLines = .{
+            .revision = timeline.row_revision(index),
+            .open = openable(row.kind) and view.open.isSet(index),
+            .covered = parent_shows_patch(timeline, row),
+            .patch = row.patch.len > 0,
+            .laid = true,
+        };
+        if (old.laid and old.revision == fresh_key.revision and old.open == fresh_key.open and
+            old.covered == fresh_key.covered) return;
+        view.stats.rows_laid_out += 1;
+        view.rows.items[index] = .{};
+        if (old.laid) {
             if (old.start + old.count == view.cached.items.len) {
                 // The last row (a streamed message): its lines go in the same place.
                 view.cached.shrinkRetainingCapacity(old.start);
@@ -269,20 +348,82 @@ pub const View = struct {
                 view.stale += old.count;
             }
         }
-        if (view.stale > WRAP_STALE_MIN and view.stale * 2 > view.cached.items.len) {
-            view.forget_wraps();
-        }
         const start: u32 = @intCast(view.cached.items.len);
         errdefer view.cached.shrinkRetainingCapacity(start);
-        try view.wrap_message(gpa, row, layout);
-        const entry: RowWrap = .{
-            .hash = hash,
-            .start = start,
-            .count = @intCast(view.cached.items.len - start),
-        };
-        std.debug.assert(entry.count > 0);
-        view.wraps.items[row.index] = entry;
-        return entry;
+        view.row_start = start;
+        try view.add_row(gpa, row, layout, fresh_key);
+        if (view.cached.items.len - start > LINES_MAX) {
+            view.cached.shrinkRetainingCapacity(start + LINES_MAX);
+        }
+        var entry = fresh_key;
+        entry.start = start;
+        entry.count = @intCast(view.cached.items.len - start);
+        assert(entry.count > 0);
+        view.rows.items[index] = entry;
+        if (old.count != entry.count) view.starts_valid = @min(view.starts_valid, index);
+        if (old.laid and old.patch != entry.patch) {
+            view.check_from = @min(view.check_from, index + 1);
+        }
+    }
+
+    /// The lines of one row: a message's wrapped lines after a blank line (not before the
+    /// first row), a tool row's line, patch, block and open output, or a note's line.
+    fn add_row(
+        view: *View,
+        gpa: Allocator,
+        row: RowView,
+        layout: Layout,
+        entry: RowLines,
+    ) Allocator.Error!void {
+        switch (row.kind) {
+            .user_message, .agent_message => {
+                if (row.index > 0) _ = try view.add(gpa, .{ .row = row.index, .kind = .blank });
+                try view.wrap_message(gpa, row, layout);
+            },
+            .tool_call, .command, .file_change => {
+                if (!try view.add(gpa, .{ .row = row.index, .kind = .tool, .first = true })) return;
+                if (!entry.covered) {
+                    if (!try view.add_patch(gpa, row, entry.open)) return;
+                }
+                if (!try view.add_block(gpa, row, entry.open, entry.covered)) return;
+                // A file change's body is its diff: the block shows it.
+                if (!entry.open or row.kind == .file_change) return;
+                _ = try view.add_lines(gpa, row, .output, false);
+            },
+            .reasoning, .request, .notice, .mail, .compaction, .reference, .worker, .@"x-ymir/custom" => _ = try view.add(gpa, .{
+                .row = row.index,
+                .kind = .note,
+                .len = first_line_len(row.body),
+                .first = true,
+            }),
+        }
+    }
+
+    /// Sums the line counts from the first row whose count changed.
+    fn sum_starts(view: *View) void {
+        const starts = view.line_starts.items;
+        const count: u32 = @intCast(view.rows.items.len);
+        assert(starts.len == @as(usize, count) + 1);
+        for (view.starts_valid..count) |index| {
+            starts[index + 1] = starts[index] +| view.rows.items[index].count;
+        }
+        view.starts_valid = count;
+    }
+
+    /// Moves the live lines to a fresh list when half of `cached` is stale.
+    fn compact_if_needed(view: *View, gpa: Allocator) Allocator.Error!void {
+        if (view.stale <= WRAP_STALE_MIN or view.stale * 2 <= view.cached.items.len) return;
+        const live = view.cached.items.len - view.stale;
+        var fresh: std.ArrayList(Line) = try .initCapacity(gpa, live);
+        for (view.rows.items) |*entry| {
+            const start: u32 = @intCast(fresh.items.len);
+            fresh.appendSliceAssumeCapacity(view.cached.items[entry.start..][0..entry.count]);
+            entry.start = start;
+        }
+        assert(fresh.items.len == live);
+        view.cached.deinit(gpa);
+        view.cached = fresh;
+        view.stale = 0;
     }
 
     /// Appends the wrapped lines of a message row to `cached`: at least one line, at most
@@ -473,20 +614,22 @@ pub const View = struct {
         return view.add(gpa, .{ .row = row.index, .kind = .more, .len = hidden });
     }
 
+    /// Appends a line of the row from `row_start`; false at `LINES_MAX` lines of the row.
     fn add(view: *View, gpa: Allocator, line: Line) Allocator.Error!bool {
-        if (view.lines.items.len >= LINES_MAX) return false;
-        try view.lines.append(gpa, line);
+        if (view.cached.items.len - view.row_start >= LINES_MAX) return false;
+        try view.cached.append(gpa, line);
         return true;
     }
 
     /// The first line of the cursor's row, or the last line when the view follows the end.
-    fn reveal(view: *const View) ?u32 {
-        if (view.lines.items.len == 0) return null;
-        const row = view.cursor orelse return @intCast(view.lines.items.len - 1);
-        for (view.lines.items, 0..) |line, index| {
-            if (line.row == row and line.kind != .blank) return @intCast(index);
-        }
-        return null;
+    fn reveal(view: *const View, total: u32) ?u32 {
+        if (total == 0) return null;
+        const row = view.cursor orelse return total - 1;
+        if (row >= view.rows.items.len) return null;
+        var line = view.line_starts.items[row];
+        if (view.row_lines(row)[0].kind == .blank) line += 1;
+        if (line >= total) return null;
+        return line;
     }
 };
 
@@ -553,17 +696,6 @@ fn parent_shows_patch(timeline: *const Timeline, row: RowView) bool {
     const parent = tool.parent.get() orelse return false;
     if (parent >= timeline.row_count()) return false;
     return timeline.row(parent).patch.len > 0;
-}
-
-/// The text and the error of a message: a change of either wraps it again.
-fn message_hash(row: RowView) u64 {
-    var hasher: std.hash.Wyhash = .init(0);
-    hasher.update(@tagName(row.kind));
-    const body_len: u64 = row.body.len;
-    hasher.update(std.mem.asBytes(&body_len));
-    hasher.update(row.body);
-    hasher.update(row.extra);
-    return hasher.final();
 }
 
 fn measure_width(measure: MeasureText, bytes: []const u8) f32 {
@@ -644,7 +776,7 @@ pub const DrawOptions = struct {
 };
 
 pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Context, options: DrawOptions) Error!void {
-    std.debug.assert(options.lines > 0);
+    assert(options.lines > 0);
     const user_gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
     try view.build(gpa, timeline, .{
         .measure = ctx.measure.?,
@@ -657,7 +789,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             if (row < timeline.row_count()) try ctx.copy(copy_text(timeline.row(row)));
         }
     }
-    const count: u32 = @intCast(view.lines.items.len);
+    const count = view.line_count();
     if (count == 0) {
         _ = try ymui.box_begin(ctx, @src(), .{
             .tag = "timeline",
@@ -672,10 +804,22 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     const window = try ymui.scroll.scroll_list_begin(ctx, @src(), count, .{
         .tag = "timeline",
         .rows = options.lines,
-        .reveal = view.reveal(),
+        .reveal = view.reveal(count),
     });
+    // The rows of the window, from the row of its first line: no row before or after it.
+    var row_index = if (window.first < window.end) view.row_of_line(window.first) else 0;
+    var offset = window.first -| view.line_starts.items[row_index];
+    if (window.first < window.end) view.stats.rows_drawn = 1;
     for (window.first..window.end) |index| {
-        const line = view.lines.items[index];
+        if (offset == view.rows.items[row_index].count) {
+            row_index += 1;
+            offset = 0;
+            view.stats.rows_drawn += 1;
+        }
+        const entry = view.rows.items[row_index];
+        assert(offset < entry.count);
+        const line = view.cached.items[entry.start + offset];
+        offset += 1;
         const row = timeline.row(line.row);
         const selected = options.focused and view.cursor == line.row and line.kind != .blank;
         _ = try ymui.row_begin(ctx, @src(), .{
