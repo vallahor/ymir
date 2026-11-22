@@ -83,7 +83,7 @@ pub fn icon_button(ctx: *Context, src: SourceLocation, icon: command.Icon, optio
     std.debug.assert(icon != .none);
     const id = try ctx.make_id(src, options.key);
     const hit = try element.interact(ctx, src, id, .{ .disabled = options.disabled, .tab_index = options.tab_index });
-    const resolved = element.resolve(ctx, .icon, .xs, hit.states(options.on, options.disabled));
+    const resolved = try element.resolve_hover(ctx, src, id, .icon, hit.states(options.on, options.disabled));
     try element.styled_open(ctx, id, resolved, .{
         .padding = .xs,
         .tag = options.tag,
@@ -108,7 +108,7 @@ pub const ListItemOptions = struct {
 pub fn list_item(ctx: *Context, src: SourceLocation, text: []const u8, options: ListItemOptions) Error!bool {
     const id = try ctx.make_id(src, options.key);
     const hit = try element.interact(ctx, src, id, .{ .disabled = options.disabled, .tab_index = options.tab_index });
-    const resolved = element.resolve(ctx, .list, .xs, hit.states(options.selected, options.disabled));
+    const resolved = try element.resolve_hover(ctx, src, id, .list, hit.states(options.selected, options.disabled));
     try element.styled_open(ctx, id, resolved, .{
         .padding = .xs,
         .gap = .sm,

@@ -339,6 +339,65 @@ test "ymui frame: G5 and G8, a refresh names its source and settle runs until no
     try std.testing.expectEqual(0, ctx.store.count());
 }
 
+const Decoration = struct {
+    sample: ?u64 = null,
+    angle: f32 = 0,
+
+    pub fn run(screen: *Decoration, ctx: *Context) Error!void {
+        const animation = @import("animation.zig");
+        screen.sample = animation.anim_step(ctx, @src());
+        screen.angle = animation.spin_angle(ctx, @src(), 1000);
+        try (BoxWithLabel{}).run(ctx);
+    }
+};
+
+test "ymui animation: quantized steps share a deadline and slow down without focus" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(20, 5));
+    defer t.deinit();
+    var screen: Decoration = .{};
+    for ([_]u64{ 33, 47, 65 }) |now| {
+        t.clock_ms = now;
+        const frame = try renderer.run_frame(ctx, &t, &screen);
+        try std.testing.expectEqual(33, screen.sample.?);
+        try std.testing.expectEqual(66, frame.wake_at_ms.?);
+        try std.testing.expectEqual(null, frame.refresh);
+    }
+    try t.push(.focus_lost);
+    t.clock_ms = 109;
+    const background = try renderer.run_frame(ctx, &t, &screen);
+    try std.testing.expectEqual(99, screen.sample.?);
+    try std.testing.expectEqual(198, background.wake_at_ms.?);
+    try t.push(.focus_gained);
+    const focused = try renderer.run_frame(ctx, &t, &screen);
+    try std.testing.expectEqual(132, focused.wake_at_ms.?);
+}
+
+test "ymui animation: spin wraps, reduced motion and idle do not request frames" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(20, 5));
+    defer t.deinit();
+    var screen: Decoration = .{};
+    for ([_]u64{ 990, 1023 }, [_]f32{ 0.990, 0.023 }) |now, turns| {
+        t.clock_ms = now;
+        _ = try renderer.run_frame(ctx, &t, &screen);
+        try std.testing.expectApproxEqAbs(turns * (2 * std.math.pi), screen.angle, 0.00001);
+    }
+    ctx.reduce_motion = true;
+    const still = try renderer.run_frame(ctx, &t, &screen);
+    try std.testing.expectEqual(null, screen.sample);
+    try std.testing.expectEqual(0, screen.angle);
+    try std.testing.expectEqual(null, still.wake_at_ms);
+    try std.testing.expectEqual(null, still.refresh);
+    ctx.reduce_motion = false;
+    const idle = try renderer.run_frame(ctx, &t, BoxWithLabel{});
+    const schedule: renderer.Schedule = .after_frame(&idle, t.clock_ms);
+    try std.testing.expectEqual(null, schedule.timeout_ms(t.clock_ms));
+    try std.testing.expect(!schedule.due(t.clock_ms + 5000));
+}
+
 const Forever = struct {
     pub fn run(_: Forever, ctx: *Context) Error!void {
         ctx.refresh(@src());

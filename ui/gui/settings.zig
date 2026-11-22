@@ -12,11 +12,17 @@ pub const FONT_SCALE_PERCENT_MAX = 300;
 pub const Display = struct {
     reduce_motion: bool = false,
     log_drag: bool = false,
+    hover_fades: bool = false,
     font_scale_percent: u16 = 100,
 
     /// The options of the ymui context: reduced motion.
     pub fn context_options(display: Display) ymui.context.Options {
-        return .{ .reduce_motion = display.reduce_motion, .log_drag = display.log_drag };
+        var options: ymui.context.Options = .{
+            .reduce_motion = display.reduce_motion,
+            .log_drag = display.log_drag,
+        };
+        for (&options.theme.styles.values) |*style| style.hover_fade = display.hover_fades;
+        return options;
     }
 
     /// `scale` with the font scale on its UI scale; the window size and density stay.
@@ -69,6 +75,9 @@ test "gui settings: the font scale grows the UI scale, the line and the spacing,
 test "gui settings: the flags reach the context options" {
     const plain = (Display{}).context_options();
     try std.testing.expect(!plain.reduce_motion);
+    try std.testing.expect(!plain.theme.style_of(.list).hover_fade);
+    const fades = (Display{ .hover_fades = true }).context_options();
+    try std.testing.expect(fades.theme.style_of(.icon).hover_fade);
     const display: Display = .{ .reduce_motion = true };
     try std.testing.expect(display.context_options().reduce_motion);
 }

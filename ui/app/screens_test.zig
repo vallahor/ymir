@@ -519,6 +519,7 @@ test "center: tabs, bubble and working line" {
     defer ctx.destroy(gpa);
     var t: Testing = .init(gpa, .cells(80, 30));
     defer t.deinit();
+    t.frame_ms = 0; // Compare the first sample, independent of layout passes.
     _ = try t.settle(ctx, &app);
     const tab = try box_of(ctx, "main_tab");
     const bubble = try box_of(ctx, "user_bubble");
@@ -591,6 +592,53 @@ test "timeline: pixel rhythm between messages, work rows and headings" {
     try testing.expectEqual(37.5, try text_y(t.recorded(), "\"Details\"") - prose); // body + 10 + 6
     try testing.expectApproxEqAbs(@as(f32, 196), open - leading, 0.5);
     try testing.expectApproxEqAbs(@as(f32, 274), heading, 0.5);
+}
+
+test "timeline: only a visible running tool verb shimmers" {
+    const json =
+        \\{"snapshot_seq":2,"session":{"id":"s_beta","status":"idle","last_seq":2},"items":[
+        \\{"id":"a","kind":"tool_call","status":"running","data":{"tool":"read","args":{"path":"a"}}},
+        \\{"id":"b","kind":"tool_call","status":"completed","data":{"tool":"bash","args":{"command":"b"}}}]}
+    ;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = undefined;
+    try fixed_app(&app);
+    defer app.deinit();
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena.allocator(), json, .{});
+    try app.timeline.load(arena.allocator(), snapshot);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1200, .height = 800 }, 1));
+    defer t.deinit();
+    t.clock_ms = 1000;
+    t.frame_ms = 0;
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "1 running shown") != null);
+    const folded = try ymui.renderer.run_frame(ctx, &t, &app);
+    for (folded.commands) |item| {
+        if (item.kind == .custom) try testing.expect(item.kind.custom != .shimmer);
+    }
+    app.view.toggle_group(0);
+    _ = try t.settle(ctx, &app);
+    const active = try ymui.renderer.run_frame(ctx, &t, &app);
+    var overlays: u32 = 0;
+    for (active.commands) |item| {
+        if (item.kind != .custom or item.kind.custom != .shimmer) continue;
+        try testing.expectEqualStrings("Reading", active.bytes(item.kind.custom.shimmer.text));
+        overlays += 1;
+    }
+    try testing.expectEqual(1, overlays);
+    try testing.expectEqual(1023, active.wake_at_ms.?);
+    try testing.expect(std.mem.find(u8, t.recorded(), "color=muted \"Ran\"") != null);
+    ctx.reduce_motion = true;
+    _ = try t.settle(ctx, &app);
+    const still = try ymui.renderer.run_frame(ctx, &t, &app);
+    for (still.commands) |item| {
+        if (item.kind == .custom) try testing.expect(item.kind.custom != .shimmer);
+    }
+    try testing.expectEqual(null, still.wake_at_ms);
+    try testing.expect(std.mem.find(u8, t.recorded(), "color=muted \"Reading\"") != null);
 }
 
 test "timeline: show work fold and script rows" {

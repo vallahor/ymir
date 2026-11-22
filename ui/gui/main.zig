@@ -51,7 +51,7 @@ const USAGE =
     \\       ymir --conformance [--size WxH] [--scale N]
     \\       ymir --diff A B [--out FILE] [--tolerance N] [--changed-max N]
     \\       ymir --headless SCRIPT [--new | --session ID] [--fixture FILE] [DISPLAY] [FOLDER]
-    \\DISPLAY: [--reduce-motion] [--font-scale PERCENT]
+    \\DISPLAY: [--reduce-motion] [--hover-fades] [--font-scale PERCENT]
     \\
 ;
 /// The project folder and the server binary's path.
@@ -252,6 +252,8 @@ fn options_of(args: []const []const u8) error{Usage}!Arguments {
             options.metrics = true;
         } else if (std.mem.eql(u8, arg, "--full-paint")) {
             options.paint_mode = .full;
+        } else if (std.mem.eql(u8, arg, "--hover-fades")) {
+            options.display.hover_fades = true;
         } else if (std.mem.eql(u8, arg, "--reduce-motion")) {
             options.display.reduce_motion = true;
         } else if (!folder_given and !std.mem.startsWith(u8, arg, "-")) {

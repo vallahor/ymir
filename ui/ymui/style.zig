@@ -43,6 +43,8 @@ pub const Look = struct {
 
 pub const Style = struct {
     looks: std.EnumArray(State, Look),
+    /// Animate the hover fill of buttons and list rows that use this style.
+    hover_fade: bool = false,
     /// The frame of the normal state: `.none` or `.thin`. The focus ring replaces it with
     /// `.focus`; a style without a frame shows the ring as a border only where the padding
     /// holds it (`ring_border`), else as its focus colors.
