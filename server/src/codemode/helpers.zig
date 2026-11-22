@@ -19,7 +19,6 @@ const tool_fields = @import("tool_fields.zig");
 const checks_config = @import("checks_config.zig");
 const test_report = @import("test_report.zig");
 const lua_parsers = @import("lua_parsers.zig");
-const DefKind = @import("../scout/finder.zig").DefKind;
 const regex_call = @import("../regex/call.zig");
 
 const Eval = eval.Eval;
@@ -119,7 +118,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .lines = .{ .fields = null, .usage = "lines(path or text): for line, n in lines(p) do ... end", .returns = "an iterator of (line, n)" },
     .read_lines = .{ .fields = &.{ "path", "lines" }, .usage = "read_lines{path=\"src/a.c\", lines={12, \"40-45\"}}", .returns = "{path, items={{line, text}}, total, missing, text}" },
     .around = .{ .fields = &.{ "path", "pattern", "before", "after", "max" }, .usage = "around{path=\"src/a.odin\", pattern=[=[name]=], before=3, after=12, max=20}", .returns = "the lines around each match as text" },
-    .region = .{ .fields = &.{ "path", "line" }, .usage = "region{path=\"src/a.odin\", line=120}", .returns = "the definition around the line" },
+    .region = .{ .fields = &.{ "path", "line", "region" }, .usage = "region{path=\"src/a.odin\", line=120}", .returns = "the definition around the line" },
     .outline = .{ .fields = &.{ "path", "kinds" }, .usage = "outline{path=\"src/a.odin\"}", .returns = "the definitions of the file" },
     .refs = .{ .fields = &.{ "name", "path" }, .usage = "refs{name=\"old_name\", path=\"src\"}", .returns = "{items, text, source, by_file, summary}" },
     .where = .{ .fields = &.{ "text", "path", "glob", "max" }, .usage = "where{text=\"no such file\", path=\"src\"}", .returns = "{items, outside, text}" },
@@ -557,22 +556,15 @@ fn check_named_noted(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFai
     return .{ .table = copy, .note = try std.fmt.allocPrint(ev.arena, "(took {s})", .{try std.mem.join(ev.arena, ", ", took.items)}) };
 }
 
-/// A coordination helper's result with the note of the typos its field check took. A text
-/// gets the note as its last line, as a tool call's text does; a text result gets it in its
-/// `text` and its `note` field, as a structured tool result does. Other values stay as they are.
+/// A wrapper note comes before the host text. Keep all other host details unchanged.
 fn with_note(ev: *Eval, v: Value, note: []const u8) LuaFailure!Value {
     if (note.len == 0) return v;
-    switch (v.kind) {
-        .string => return value.str_copy(&ev.o, ev.arena, try std.fmt.allocPrint(ev.arena, "{s}\n{s}", .{ value.as_str(&ev.o, v), note })),
-        .table => {
-            if (ev.o.tables.items(.meta)[@backingInt(v.u.t)] != .text) return v;
-            const text = get(ev, v.u.t, "text");
-            if (text.kind == .string) try put_text(ev, v.u.t, "text", try std.fmt.allocPrint(ev.arena, "{s}\n{s}", .{ value.as_str(&ev.o, text), note }));
-            try put_text(ev, v.u.t, "note", note);
-            return v;
-        },
-        else => return v,
-    }
+    const field = if (v.kind == .table) get(ev, v.u.t, "text") else v;
+    if (field.kind != .string) return v;
+    const joined = try ev.arena.print("{s}\n{s}", .{ note, value.as_str(&ev.o, field) });
+    if (v.kind != .table) return value.str_copy(&ev.o, ev.arena, joined);
+    try put_text(ev, v.u.t, "text", joined);
+    return v;
 }
 
 /// A helper's error names the line of its Lua call, as error(msg, 2) does. A coordination
@@ -1327,78 +1319,86 @@ fn no_range(c: Call, item: Value) LuaFailure {
     return c.failf("read_lines: {s} is no line or range; lines={{12, \"40-45\"}}", .{try shown(c.ev, item)});
 }
 
-/// A count field of around: its value, or the default when it is nil.
-fn count_field(c: Call, t: TableId, field: []const u8, default: i64) LuaFailure!i64 {
-    const v = get(c.ev, t, field);
-    if (v.kind == .nil) return default;
-    if (v.kind == .int) return v.u.i;
-    if (v.kind == .float) {
-        if (value.float_int(v.u.f)) |n| return n;
-    }
-    return c.failf("around: {s} is a count of lines ({d})", .{ field, default });
+const Window = struct { first: Value, last: Value };
+const WindowOp = enum { add, subtract };
+
+fn window_op(a: Value, b: Value, op: WindowOp) Value {
+    if (a.kind == .int and b.kind == .int) return value.int_value(switch (op) {
+        .add => a.u.i +% b.u.i,
+        .subtract => a.u.i -% b.u.i,
+    });
+    const x = value.to_float(a);
+    const y = value.to_float(b);
+    return value.float_value(switch (op) {
+        .add => x + y,
+        .subtract => x - y,
+    });
 }
 
-const Window = struct { path: []const u8, first: i64, last: i64 };
+fn window_count(ev: *Eval, v: Value, comptime before: bool) LuaFailure!Value {
+    if (value.to_number(&ev.o, v)) |n| return n;
+    const op = if (before) "sub" else "add";
+    const name = if (before) "before" else "after";
+    const msg = if (v.kind == .string)
+        "attempt to " ++ op ++ " a 'number' with a 'string'"
+    else
+        try ev.arena.print("attempt to perform arithmetic on a {s} value (local '" ++ name ++
+            "')", .{value.type_name(v)});
+    return eval.throw_at_caller(ev, msg);
+}
 
-/// around{path, pattern, before, after, max}: the lines around each grep match, a window per
-/// group of near matches.
+/// Grep one file in list mode. Only a numeric prefix before the first colon names a hit.
 fn lua_around(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
-    const usage = SPECS.get(.around).usage;
     const given = lib.arg(args, 0);
-    if (!is_table(ev, given) or get(ev, given.u.t, "path").kind != .string or get(ev, given.u.t, "pattern").kind != .string) return c.fail(usage);
+    const usage = SPECS.get(.around).usage;
+    if (!is_table(ev, given)) return c.fail(usage);
+    const path = get(ev, given.u.t, "path");
+    const pattern = get(ev, given.u.t, "pattern");
+    if (path.kind != .string or pattern.kind != .string) return c.fail(usage);
     const t = try c.named(given);
-    const before = try count_field(c, t, "before", 3);
-    const after = try count_field(c, t, "after", 12);
-    const max = try count_field(c, t, "max", 20);
+    const one = value.int_value(1);
+    const before = either(get(ev, t, "before"), value.int_value(3));
+    const after = either(get(ev, t, "after"), value.int_value(12));
     const grep_args = try new_table(ev);
-    try put(ev, grep_args, "pattern", get(ev, t, "pattern"));
-    try put(ev, grep_args, "path", get(ev, t, "path"));
-    try put(ev, grep_args, "limit", value.int_value(max));
-    const found = try c.call_tool("grep", value.table_value(grep_args), true);
-    if (!value.truthy(try get_field(ev, found, "ok"))) {
-        const why = try tostring(ev, try get_field(ev, found, "text"));
-        return c.context.tool_error(ev, "grep", why);
-    }
-    const hits = try get_field(ev, found, "items");
-    const count: i64 = if (hits.kind == .table) value.raw_len(&ev.o, hits.u.t) else 0;
-    if (count == 0) return lib.ret1(ev, try get_field(ev, found, "text"));
+    try put_text(ev, grep_args, "expand", "none");
+    try put(ev, grep_args, "limit", either(get(ev, t, "max"), value.int_value(20)));
+    try put(ev, grep_args, "list", value.TRUE);
+    try put(ev, grep_args, "path", path);
+    try put(ev, grep_args, "pattern", pattern);
+    const found = try c.call_tool("grep", value.table_value(grep_args), false);
+    var lines = std.mem.splitScalar(u8, try tostring(ev, found), '\n');
     var windows: std.ArrayList(Window) = .empty;
-    var i: i64 = 1;
-    while (i <= count) : (i += 1) {
-        const hit = at(ev, hits.u.t, i);
-        const line = if (is_table(ev, hit)) get(ev, hit.u.t, "line") else NIL;
-        const hit_path = if (is_table(ev, hit)) get(ev, hit.u.t, "path") else NIL;
-        if (line.kind != .int or hit_path.kind != .string) return c.failf("around: grep match {d} has no path and line", .{i});
-        const first = @max(line.u.i - before, 1);
-        const last = line.u.i + after;
-        const p = value.as_str(&ev.o, hit_path);
+    while (lines.next()) |line| {
+        const prefix, _ = std.mem.cutScalar(u8, line, ':') orelse continue;
+        const n = value.str_to_number(prefix) orelse continue;
+        const start = window_op(n, try window_count(ev, before, true), .subtract);
+        const first = if (value.lt_num(one, start)) start else one;
+        const last = window_op(n, try window_count(ev, after, false), .add);
         if (windows.items.len > 0) {
             const w = &windows.items[windows.items.len - 1];
-            if (std.mem.eql(u8, w.path, p) and first <= w.last + 1) {
-                w.last = @max(w.last, last);
+            if (!value.lt_num(window_op(w.last, one, .add), first)) {
+                if (value.lt_num(w.last, last)) w.last = last;
                 continue;
             }
         }
-        try windows.append(ev.arena, .{ .path = try ev.arena.dupe(u8, p), .first = first, .last = last });
+        try windows.append(ev.arena, .{ .first = first, .last = last });
     }
+    if (windows.items.len == 0) return lib.ret1(ev, found);
     var out: std.ArrayList(u8) = .empty;
-    for (windows.items, 0..) |w, x| {
+    for (windows.items, 0..) |w, i| {
         const read_args = try new_table(ev);
-        try put_text(ev, read_args, "path", w.path);
-        try put(ev, read_args, "offset", value.int_value(w.first));
-        try put(ev, read_args, "limit", value.int_value(w.last - w.first + 1));
+        try put(ev, read_args, "limit", window_op(window_op(w.last, w.first, .subtract), one, .add));
+        try put(ev, read_args, "offset", w.first);
+        try put(ev, read_args, "path", path);
         const part = try tostring(ev, try c.call_tool("read", value.table_value(read_args), false));
-        if (x > 0) try out.appendSlice(ev.arena, "\n…\n");
+        if (i > 0) try out.appendSlice(ev.arena, "\n…\n");
         try out.appendSlice(ev.arena, part);
     }
     return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, out.items));
 }
 
 // ---- code structure: region, outline, refs and where call the read and grep definition forms.
-
-/// The kinds outline{kinds} takes at most.
-const KINDS_MAX = @typeInfo(DefKind).@"enum".field_names.len;
 
 /// The named arguments of a code structure helper; a value that is no table raises its usage.
 fn structure_args(c: Call, given: Value) LuaFailure!TableId {
@@ -1413,114 +1413,36 @@ fn text_field(c: Call, t: TableId, field: []const u8) LuaFailure!Value {
     return v;
 }
 
-/// A tool's structured answer as the helper's result {text, items}; a failed call raises its text.
-fn structure_answer(c: Call, found: Value) LuaFailure![]const Value {
-    const ev = c.ev;
-    if (!value.truthy(try get_field(ev, found, "ok"))) return c.failf("{s}: {s}", .{ c.name(), try tostring(ev, try get_field(ev, found, "text")) });
-    const items = try get_field(ev, found, "items");
-    return answer_of(c, try get_field(ev, found, "text"), if (items.kind == .table) items else value.table_value(try new_list(ev)));
+/// The read tool owns the text, including its rendering of a filtered outline.
+fn lua_outline(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const c: Call = .of(ev, f);
+    const given = try wrapped(ev, lib.arg(args, 0), "path", null);
+    const t = try structure_args(c, given);
+    const path = get(ev, t, "path");
+    if (path.kind != .string) return c.fail(SPECS.get(.outline).usage);
+    const request = try new_table(ev);
+    try put(ev, request, "kinds", get(ev, t, "kinds"));
+    try put(ev, request, "outline", value.TRUE);
+    try put(ev, request, "path", path);
+    const r = try c.call_tool("read", value.table_value(request), false);
+    return lib.ret1(ev, try meta.tostring_meta(ev, r));
 }
 
-fn answer_of(c: Call, text: Value, items: Value) LuaFailure![]const Value {
-    const out = try new_table(c.ev);
-    try put(c.ev, out, "text", text);
-    try put(c.ev, out, "items", items);
-    return lib.ret1(c.ev, text_result(c.ev, out));
-}
-
-/// region{path, line}: the definition that holds the line (read region=line).
 fn lua_region(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
     const t = try structure_args(c, lib.arg(args, 0));
-    const path = try text_field(c, t, "path");
-    const line = try c.required(t, "line");
-    if (line.kind != .int or line.u.i < 1) return c.failf("region: line is a line number from 1; {s}", .{SPECS.get(.region).usage});
-    const read_args = try new_table(ev);
-    try put(ev, read_args, "path", path);
-    try put(ev, read_args, "region", line);
-    return structure_answer(c, try c.call_tool("read", value.table_value(read_args), true));
-}
-
-/// outline{path, kinds}: the definitions of a file or folder (read outline=true); kinds keeps
-/// the definitions of those kinds.
-fn lua_outline(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    const c: Call = .of(ev, f);
-    const t = try structure_args(c, lib.arg(args, 0));
-    const path = try text_field(c, t, "path");
-    var kinds: std.EnumSet(DefKind) = .empty;
-    const kinds_value = get(ev, t, "kinds");
-    switch (kinds_value.kind) {
-        .nil => {},
-        .string => kinds.insert(try kind_of(c, kinds_value)),
-        .table => {
-            var i: i64 = 1;
-            while (i <= KINDS_MAX + 1) : (i += 1) {
-                const kind = at(ev, kinds_value.u.t, i);
-                if (kind.kind == .nil) break;
-                if (i > KINDS_MAX) return c.failf("outline: more than {d} kinds", .{KINDS_MAX});
-                kinds.insert(try kind_of(c, kind));
-            }
-        },
-        else => return c.fail("outline: kinds is a kind or a list of kinds, as in kinds={\"function\",\"method\"}"),
+    const path = get(ev, t, "path");
+    const line = get(ev, t, "line");
+    const n = if (line.kind == .nil) get(ev, t, "region") else line;
+    if (path.kind != .string or (n.kind != .int and n.kind != .float)) {
+        return c.fail(SPECS.get(.region).usage);
     }
-    const read_args = try new_table(ev);
-    try put(ev, read_args, "path", path);
-    try put(ev, read_args, "outline", value.TRUE);
-    const found = try c.call_tool("read", value.table_value(read_args), true);
-    if (kinds.count() == 0) return structure_answer(c, found);
-    if (!value.truthy(try get_field(ev, found, "ok"))) return c.failf("outline: {s}", .{try tostring(ev, try get_field(ev, found, "text"))});
-    // The rows of the kinds asked for, grouped by file as a folder outline shows them.
-    const items = try get_field(ev, found, "items");
-    const kept = try new_list(ev);
-    var text: std.ArrayList(u8) = .empty;
-    var group: std.ArrayList(u8) = .empty;
-    var group_path: []const u8 = "";
-    var group_count: u32 = 0;
-    var groups: u32 = 0;
-    var kept_count: i64 = 0;
-    const count: i64 = if (items.kind == .table) value.raw_len(&ev.o, items.u.t) else 0;
-    var i: i64 = 1;
-    while (i <= count) : (i += 1) {
-        const item = at(ev, items.u.t, i);
-        if (!is_table(ev, item)) continue;
-        const kind_text = try text_of(ev, get(ev, item.u.t, "kind"));
-        const kind = std.meta.stringToEnum(DefKind, kind_text) orelse continue;
-        if (!kinds.contains(kind)) continue;
-        const item_path = try text_of(ev, get(ev, item.u.t, "path"));
-        if (group_count > 0 and !std.mem.eql(u8, item_path, group_path)) {
-            try write_group(ev.arena, &text, group_path, group_count, groups == 0, group.items);
-            groups += 1;
-            group.clearRetainingCapacity();
-            group_count = 0;
-        }
-        group_path = item_path;
-        group_count += 1;
-        try group.print(ev.arena, "  {s}-{s},{s},{s}\n", .{
-            try tostring(ev, get(ev, item.u.t, "first")), try tostring(ev, get(ev, item.u.t, "last")), kind_text, try text_of(ev, get(ev, item.u.t, "name")),
-        });
-        kept_count += 1;
-        try set_at(ev, kept, kept_count, item);
-    }
-    if (group_count > 0) try write_group(ev.arena, &text, group_path, group_count, groups == 0, group.items);
-    if (kept_count == 0) try text.print(ev.arena, "{s}: no definition of those kinds\n", .{try text_of(ev, path)});
-    return answer_of(c, try value.str_copy(&ev.o, ev.arena, text.items), value.table_value(kept));
+    const request = try new_table(ev);
+    try put(ev, request, "path", path);
+    try put(ev, request, "region", n);
+    const r = try c.call_tool("read", value.table_value(request), false);
+    return lib.ret1(ev, try meta.tostring_meta(ev, r));
 }
-
-/// One file's rows as a folder outline shows them: only the first group has the field header.
-fn write_group(arena: Allocator, text: *std.ArrayList(u8), path: []const u8, count: u32, first: bool, rows: []const u8) Allocator.Error!void {
-    try text.print(arena, "\"{s}\"[{d}]{s}:\n{s}", .{ path, count, if (first) "{lines,kind,name}" else "", rows });
-}
-
-fn kind_of(c: Call, v: Value) LuaFailure!DefKind {
-    const text = try text_of(c.ev, v);
-    return std.meta.stringToEnum(DefKind, text) orelse c.failf("outline: unknown kind {s}; kinds: {s}", .{ try c.ev.arena.dupe(u8, text), KIND_TEXT });
-}
-
-const KIND_TEXT = blk: {
-    var text: []const u8 = "";
-    for (@typeInfo(DefKind).@"enum".field_names, 0..) |name, index| text = text ++ (if (index > 0) ", " else "") ++ name;
-    break :blk text;
-};
 
 /// The prelude's grep limits of refs and where.
 const REFS_GREP_LIMIT: i64 = 5000;

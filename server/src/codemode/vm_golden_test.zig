@@ -136,6 +136,21 @@ const Desk = struct {
 
 const DB_ROWS = "{\"columns\":[\"n\",\"role\",\"tool\",\"text\",\"at\"],\"rows\":[{\"n\":1,\"role\":\"user\",\"tool\":\"\",\"text\":\"hi\\nthere\",\"at\":null},{\"n\":2,\"role\":\"assistant\",\"tool\":\"read,bash\",\"text\":\"ok\",\"at\":5}],\"count\":2,\"more\":false,\"text\":\"n role\\n1 user\"}";
 
+fn no_hits(comptime query: []const u8) Result {
+    return .{
+        .text = "No hit for \"" ++ query ++ "\".\n",
+        .details_json = "{\"items\":[],\"fts\":true,\"text\":\"No hit for \\\"" ++ query ++
+            "\\\".\\n\"}",
+    };
+}
+
+fn missing_lesson(comptime id: []const u8) Result {
+    return .{
+        .text = "lessons: no lesson " ++ id ++ " in this tree (lessons{} lists them)",
+        .failed = true,
+    };
+}
+
 fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
     return switch (helper) {
         .wait => if (has(args, "\"seconds\":7"))
@@ -175,9 +190,28 @@ fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
         .decisions => .{ .text = "No earlier answers match." },
         .consult => .{ .text = "Use the bell." },
         .ask_user => .{ .text = "ask_user: the user's question card is not built in this server yet; ask in your final answer.", .failed = true },
-        .search => .{ .text = "2 hits", .details_json = "{\"items\":[1,2],\"text\":\"search hits\"}" },
-        .lessons => .{ .text = "lesson 7 [t] x", .details_json = "{\"items\":[1,2],\"text\":\"lesson 7 [t] x\"}" },
-        .lesson => .{ .text = "lesson 3 saved: docs/lessons/t/x.md", .details_json = "{\"id\":3,\"text\":\"lesson 3 saved: docs/lessons/t/x.md\"}" },
+        .search => if (has(args, "\"query\":\"q\"")) no_hits("q") else no_hits("x"),
+        .lessons => if (has(args, "\"id\":7"))
+            missing_lesson("7")
+        else if (has(args, "\"id\":2"))
+            missing_lesson("2")
+        else if (has(args, "\"about\":\"about\""))
+            .{ .text = "no lesson about about" }
+        else if (has(args, "\"about\":\"w\""))
+            .{ .text = "no lesson about w" }
+        else
+            .{
+                .text = "lesson 7 [t] x",
+                .details_json = "{\"items\":[1,2],\"text\":\"lesson 7 [t] x\"}",
+            },
+        .lesson => if (std.mem.eql(u8, args, "{}")) .{
+            .text = "lesson: topic, title, symptom, cause, fix and cites are the fields " ++
+                "(id=N updates one)",
+            .failed = true,
+        } else .{
+            .text = "lesson 3 saved: docs/lessons/t/x.md",
+            .details_json = "{\"id\":3,\"text\":\"lesson 3 saved: docs/lessons/t/x.md\"}",
+        },
         .transcript => .{ .text = "#1 user: hi there\n#2 assistant [read,bash]: ok", .details_json = "{\"items\":[{\"n\":1,\"role\":\"user\",\"text\":\"hi\\nthere\"},{\"n\":2,\"role\":\"assistant\",\"tool\":\"read,bash\",\"text\":\"ok\",\"at\":5}],\"more\":false}" },
         else => .{ .text = "not a coordination helper", .failed = true },
     };
@@ -528,6 +562,16 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
             row.code,
             golden_options(&stop, &desk),
         );
+        if (number == 43) {
+            // The wrapper checks also pin the result type. The public git helpers use bash.
+            for ([_][]const u8{
+                "o2 true string read result",
+                "g2 true string bash result",
+                "d1 true table bash result",
+                "l5 true table table | [1,2]",
+                "c7 false string busy: a.odin held by w1\nbusy: b.odin held by w2",
+            }) |want| try testing.expect(has(result.text, want));
+        }
         const same_text = std.mem.eql(u8, row.text, result.text);
         if (case_passes(row, result.text, fake.calls.items)) {
             passed += 1;

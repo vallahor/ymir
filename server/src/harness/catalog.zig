@@ -92,10 +92,10 @@ pub const TOOLS = [KIND_COUNT]Tool{
         .name = "read",
         .description = "Read a text file; every line is numbered. offset: first line (1-based); limit: lines (at most 2000). raw=true: the exact bytes; with offset, a page of whole lines (details next and next_byte; byte: where line offset starts). symbol or symbols: definitions by name (a folder path searches it); outline=true: the definitions; region=N: the one holding line N; callers=true: who calls symbol.",
         .schema_json =
-        \\{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"raw":{"type":"boolean"},"byte":{"type":"integer"},"symbol":{"type":"string"},"symbols":{"type":"array","items":{"type":"string"}},"outline":{"type":"boolean"},"region":{"type":"integer"},"callers":{"type":"boolean"}},"required":["path"]}
+        \\{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"raw":{"type":"boolean"},"byte":{"type":"integer"},"symbol":{"type":"string"},"symbols":{"type":"array","items":{"type":"string"}},"outline":{"type":"boolean"},"kinds":{"type":["array","string"],"items":{"type":"string"}},"region":{"type":"integer"},"callers":{"type":"boolean"}},"required":["path"]}
         ,
         .effect = .read,
-        .fields = &.{ "path", "offset", "limit", "raw", "byte", "symbol", "symbols", "outline", "region", "callers" },
+        .fields = &.{ "path", "offset", "limit", "raw", "byte", "symbol", "symbols", "outline", "kinds", "region", "callers" },
         .path_scoped = true,
     },
     .{
@@ -129,10 +129,10 @@ pub const TOOLS = [KIND_COUNT]Tool{
         .name = "grep",
         .description = "Search file contents with a regex (RE2-like) or a literal. path: a file or folder; glob: file filter; limit: matches shown; context: lines around each match; expand=\"definition\": each match's enclosing definition.",
         .schema_json =
-        \\{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"literal":{"type":"boolean"},"ignore_case":{"type":"boolean"},"limit":{"type":"integer"},"context":{"type":"integer"},"expand":{"type":"string","enum":["definition","none"]}},"required":["pattern"]}
+        \\{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"literal":{"type":"boolean"},"ignore_case":{"type":"boolean"},"limit":{"type":"integer"},"context":{"type":"integer"},"list":{"type":"boolean"},"expand":{"type":"string","enum":["definition","none"]}},"required":["pattern"]}
         ,
         .effect = .read,
-        .fields = &.{ "pattern", "path", "glob", "literal", "ignore_case", "limit", "context", "expand" },
+        .fields = &.{ "pattern", "path", "glob", "literal", "ignore_case", "limit", "context", "list", "expand" },
         .path_scoped = true,
     },
     .{

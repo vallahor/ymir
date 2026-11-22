@@ -54,7 +54,7 @@ const RULES = [_]Rule{
         .text = "gone: no such file or folder",
         .failed = true,
     },
-    .{ .name = "grep", .has = "near", .text = "2 hits", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":5,\"text\":\"x\"},{\"path\":\"a.zig\",\"line\":30,\"text\":\"y\"}]}" },
+    .{ .name = "grep", .has = "near", .text = "5:x\n30:y" },
     .{ .name = "grep", .has = "none", .text = "No matches", .details = "{\"items\":[]}" },
     .{ .name = "read", .has = "\"region\":6", .text = "function alpha · a.zig:5-7 · 3 lines", .details = "{\"path\":\"a.zig\",\"items\":[{\"path\":\"a.zig\",\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"depth\":0}]}" },
     .{ .name = "read", .has = "\"region\":90", .text = "a.zig:90 is outside every definition", .failed = true },
@@ -203,6 +203,10 @@ const Desk = struct {
             if (std.mem.find(u8, args_json, "closed") != null) return .{ .text = try arena.dupe(u8, "the claim store is closed"), .details_json = "" };
             return .{ .text = try arena.dupe(u8, "granted"), .details_json = try arena.dupe(u8, "{\"outcome\":\"granted\",\"count\":0}") };
         }
+        if (helper == .search) return .{
+            .text = "sent",
+            .details_json = "{\"id\":3,\"state\":\"queued\",\"text\":\"sent\"}",
+        };
         return .{ .text = try arena.dupe(u8, "sent"), .details_json = try arena.dupe(u8, "{\"id\":3,\"state\":\"queued\"}") };
     }
 };
@@ -373,7 +377,9 @@ test "codemode helpers: around reads a window around each match" {
         .{
             .source = "return around{path='a.zig', pattern='near', before=1, after=2}",
             .text = "read {\"limit\":4,\"offset\":4,\"path\":\"a.zig\"}\n…\nread {\"limit\":4,\"offset\":29,\"path\":\"a.zig\"}",
-            .calls = "grep {\"limit\":20,\"path\":\"a.zig\",\"pattern\":\"near\"}\nread {\"limit\":4,\"offset\":4,\"path\":\"a.zig\"}\nread {\"limit\":4,\"offset\":29,\"path\":\"a.zig\"}\n",
+            .calls = "grep {\"expand\":\"none\",\"limit\":20,\"list\":true,\"path\":\"a.zig\"," ++
+                "\"pattern\":\"near\"}\nread {\"limit\":4,\"offset\":4,\"path\":\"a.zig\"}\n" ++
+                "read {\"limit\":4,\"offset\":29,\"path\":\"a.zig\"}\n",
         },
         .{ .source = "return around{path='a.zig', pattern='none'}", .text = "No matches" },
         // a failed grep is the grep's own error, as read_lines gives a failed read
@@ -387,29 +393,53 @@ test "codemode helpers: around reads a window around each match" {
                 "(line 1): grep gone; 0 ok; 0 not run",
         },
         .{ .source = "return select(2, pcall(around, 5))", .text = "around{path=\"src/a.odin\", pattern=[=[name]=], before=3, after=12, max=20}" },
-        .{ .source = "return select(2, pcall(around, {path='a.zig', pattern='near', before={}}))", .text = "around: before is a count of lines (3)" },
-        // called from Lua code, a helper's error names the line of the call
-        .{ .source = "local ok, e = pcall(function()\n  return around{path='a.zig', pattern='near', max='x'}\nend) return e", .text = "[string \"codemode\"]:2: around: max is a count of lines (20)" },
+        .{
+            .source = "return select(2, pcall(around, {path='a.zig', pattern='near', before={}}))",
+            .text = "[string \"codemode\"]:1: attempt to perform arithmetic on a table value " ++
+                "(local 'before')",
+        },
+        .{
+            .source = "local ok, e = pcall(function()\n" ++
+                "  return around{path='a.zig', pattern='near', after='x'}\nend) return e",
+            .text = "[string \"codemode\"]:2: attempt to add a 'number' with a 'string'",
+        },
+        .{
+            .source = "return around{path='a.zig', pattern='none', after={}}",
+            .text = "No matches",
+        },
     });
 }
 
-test "codemode helpers: region reads the definition that holds the line" {
+test "codemode helpers: region forwards the line and returns read text" {
     try expect_cases(&.{
-        .{ .source = "local r = region{path='a.zig', line=6} return tostring(r)..' | '..r.items[1].name", .text = "function alpha · a.zig:5-7 · 3 lines | alpha", .calls = "read {\"path\":\"a.zig\",\"region\":6}\n" },
-        .{ .source = "return select(2, pcall(region, {path='a.zig', line=90}))", .text = "region: a.zig:90 is outside every definition" },
-        .{ .source = "return select(2, pcall(region, {path='a.zig', line=0}))", .text = "region: line is a line number from 1; region{path=\"src/a.odin\", line=120}" },
-        .{ .source = "return select(2, pcall(region, 'a.zig'))", .text = "region{path=\"src/a.odin\", line=120}" },
+        .{
+            .source = "return region{path='a.zig', line=6}",
+            .text = "function alpha · a.zig:5-7 · 3 lines",
+            .calls = "read {\"path\":\"a.zig\",\"region\":6}\n",
+        },
+        .{
+            .source = "return select(2, pcall(region, {path='a.zig', line=90}))",
+            .text = "a.zig:90 is outside every definition",
+        },
+        .{
+            .source = "return select(2, pcall(region, 'a.zig'))",
+            .text = "region{path=\"src/a.odin\", line=120}",
+        },
     });
 }
 
-test "codemode helpers: outline lists the definitions and keeps the kinds asked for" {
+test "codemode helpers: outline accepts a path and sends kinds to read" {
     try expect_cases(&.{
-        .{ .source = "local r = outline{path='a.zig'} return tostring(r)..' | '..#r.items", .text = "summary: 3 definitions in a.zig (7 lines, zig) | 3", .calls = "read {\"outline\":true,\"path\":\"a.zig\"}\n" },
-        .{ .source = "local r = outline{path='a.zig', kinds={'function','method'}} return tostring(r)..'|'..#r.items", .text = "\"a.zig\"[2]{lines,kind,name}:\n  2-2,method,go\n  5-7,function,alpha\n|2" },
-        .{ .source = "return tostring(outline{path='a.zig', kinds='test'})", .text = "a.zig: no definition of those kinds\n" },
-        // Only the first group has the field header.
-        .{ .source = "return tostring(outline{path='src', kinds='function'})", .text = "\"src/a.zig\"[1]{lines,kind,name}:\n  5-7,function,alpha\n\"src/b.zig\"[1]:\n  1-3,function,beta\n" },
-        .{ .source = "return select(2, pcall(outline, {path='a.zig', kinds='fn'}))", .text = "outline: unknown kind fn; kinds: function, method, procedure, type, class, constant, test, module, macro, heading, struct, enum, union, interface, variable, section" },
+        .{
+            .source = "return outline('a.zig')",
+            .text = "summary: 3 definitions in a.zig (7 lines, zig)",
+            .calls = "read {\"outline\":true,\"path\":\"a.zig\"}\n",
+        },
+        .{
+            .source = "return outline{path='src', kinds={'proc'}}",
+            .text = "summary: 2 definitions in 2 files under src",
+            .calls = "read {\"kinds\":[\"proc\"],\"outline\":true,\"path\":\"src\"}\n",
+        },
     });
 }
 
@@ -963,10 +993,10 @@ test "codemode helpers: search, lessons and lesson send their shaped arguments t
         .{ .source = "return lessons('w')", .text = "sent", .seen = "lessons {\"about\":\"w\"}" },
         .{ .source = "return lessons{path='a', since=3, q='w'}", .text = "sent", .seen = "lessons {\"about\":\"w\",\"file\":\"a\",\"since\":\"3d\"}" },
         .{ .source = "return lessons{id=2, full=true, about='x'}", .text = "sent", .seen = "lessons {\"full\":true,\"id\":2}" },
-        // a typo taken as a field: its note follows the text, as a tool call's does
-        .{ .source = "return lessons{abuot='x'}", .text = "sent\n(took abuot as about)", .seen = "lessons {\"about\":\"x\"}" },
-        .{ .source = "return search{qeury='x'}.note", .text = "(took qeury as query)", .seen = "search {\"query\":\"x\"}" },
-        .{ .source = "return lesson{topic='t', symtpom='s'}", .text = "sent\n(took symtpom as symptom)", .seen = "lesson {\"symptom\":\"s\",\"topic\":\"t\"}" },
+        // A helper puts its correction before the result.
+        .{ .source = "return lessons{abuot='x'}", .text = "(took abuot as about)\nsent", .seen = "lessons {\"about\":\"x\"}" },
+        .{ .source = "return search{qeury='x'}.text", .text = "(took qeury as query)\nsent", .seen = "search {\"query\":\"x\"}" },
+        .{ .source = "return lesson{topic='t', symtpom='s'}", .text = "(took symtpom as symptom)\nsent", .seen = "lesson {\"symptom\":\"s\",\"topic\":\"t\"}" },
         // lessons{items=true}: the items of the details
         .{ .source = "return tostring(lessons{about='x', items=true})", .text = "nil", .seen = "lessons {\"about\":\"x\"}" },
         // lesson: problem= is symptom, a rule= list its lines, files= a string is a list of one
@@ -993,7 +1023,7 @@ test "codemode helpers: claim sends its paths through the coordination interface
         .{ .source = "return tostring(claim{'a', 'b'})", .text = "true", .seen = "claim {\"paths\":[\"a\",\"b\"]}" },
         .{ .source = "return tostring(claim{paths='a', priority=1})", .text = "true", .seen = "claim {\"paths\":[\"a\"],\"priority\":1}" },
         // busy: only the busy lines raise
-        .{ .source = "return select(2, pcall(claim, {paths={'busy'}}))", .text = "[string \"codemode\"]:1: busy: a held by w1\nbusy: b held by w2", .seen = "claim {\"paths\":[\"busy\"]}" },
+        .{ .source = "return select(2, pcall(claim, {paths={'busy'}}))", .text = "busy: a held by w1\nbusy: b held by w2", .seen = "claim {\"paths\":[\"busy\"]}" },
         // not granted and no busy line: the text raises
         .{ .source = "return select(2, pcall(claim, {paths={'closed'}}))", .text = "[string \"codemode\"]:1: the claim store is closed", .seen = "claim {\"paths\":[\"closed\"]}" },
         // no paths: the usage, and no call

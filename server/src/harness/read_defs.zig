@@ -289,11 +289,12 @@ pub fn read(arena: Allocator, context: *const files.Context, args: Args, structu
     const shown = files.display(context, full);
     const kind = files.kind_of_path(context.io, full) orelse return files.fail(arena, "{s}: no such file or folder", .{shown});
     const region = args.int("region");
+    const kinds = outline_kinds(args) orelse return files.fail(arena, "read: kinds must name definition kinds, as in kinds=[\"function\",\"method\"]", .{});
     const callers = args.boolean("callers");
     if (kind == .directory) {
         if (names.len > 0) return name_search(arena, context, finder, full, names, callers, structured);
         if (region != null) return files.fail(arena, "{s} is a folder: region needs a file; outline=true lists its files' definitions, symbol= searches it", .{shown});
-        return folder_outline(arena, context, finder, full, structured);
+        return folder_outline(arena, context, finder, full, kinds, structured);
     }
     const data = files.load(arena, context, full, files.FILE_BYTES_MAX) catch |err| return files.file_error(arena, shown, err);
     if (data.len > files.FILE_BYTES_MAX) return files.file_error(arena, shown, error.FileTooBig);
@@ -305,10 +306,42 @@ pub fn read(arena: Allocator, context: *const files.Context, args: Args, structu
         return answer(arena, context, finder, names, sources, source.entries, shown, callers, structured);
     }
     if (region) |line| return region_answer(arena, source, line, structured);
-    return outline_file(arena, source, structured);
+    var outline = source;
+    outline.entries = try keep_kinds(arena, source.entries, kinds);
+    return outline_file(arena, outline, structured);
 }
 
 // outline -------------------------------------------------------------------------------------
+
+const KindSet = std.EnumSet(DefKind);
+
+fn outline_kind(s: []const u8) ?DefKind {
+    if (std.mem.eql(u8, s, "proc")) return .procedure;
+    return std.meta.stringToEnum(DefKind, s);
+}
+
+fn outline_kinds(args: Args) ?KindSet {
+    const v = args.get("kinds") orelse return .empty;
+    var kinds: KindSet = .empty;
+    switch (v) {
+        .string => |name| kinds.insert(outline_kind(name) orelse return null),
+        .array => |list| for (list.items) |item| {
+            if (item != .string) return null;
+            kinds.insert(outline_kind(item.string) orelse return null);
+        },
+        else => return null,
+    }
+    return kinds;
+}
+
+fn keep_kinds(arena: Allocator, entries: []const Entry, kinds: KindSet) Allocator.Error![]const Entry {
+    if (kinds.count() == 0) return entries;
+    var kept: std.ArrayList(Entry) = .empty;
+    for (entries) |entry| {
+        if (kinds.contains(entry.kind)) try kept.append(arena, entry);
+    }
+    return kept.items;
+}
 
 fn write_rows(w: *Writer, entries: []const Entry) Writer.Error!void {
     for (entries) |entry| {
@@ -332,7 +365,14 @@ fn outline_file(arena: Allocator, source: Source, structured: bool) Allocator.Er
     return .{ .text = out.written(), .details_json = details };
 }
 
-fn folder_outline(arena: Allocator, context: *const files.Context, finder: Finder, full: []const u8, structured: bool) Allocator.Error!Result {
+fn folder_outline(
+    arena: Allocator,
+    context: *const files.Context,
+    finder: Finder,
+    full: []const u8,
+    kinds: KindSet,
+    structured: bool,
+) Allocator.Error!Result {
     const walked = try files.walk(arena, context.io, full);
     const prefix = try files.walk_prefix(arena, context, full);
     var shown_files: std.ArrayList([]const Entry) = .empty;
@@ -359,7 +399,8 @@ fn folder_outline(arena: Allocator, context: *const files.Context, finder: Finde
         read_count += 1;
         if (defs.len == 0) continue;
         const shown = try std.mem.concat(arena, u8, &.{ prefix, relative });
-        const entries = try entries_of(scratch, shown, defs, 0);
+        const entries = try keep_kinds(scratch, try entries_of(scratch, shown, defs, 0), kinds);
+        if (entries.len == 0) continue;
         // The names live in `scratch`: keep copies.
         const kept = try arena.alloc(Entry, entries.len);
         for (entries, kept) |entry, *copy| {
@@ -932,6 +973,20 @@ test "read defs: outline=true lists a file's definitions, nested by depth" {
         \\    8-10,method,go
         \\
     , result.text);
+}
+
+test "read defs: kinds filters file and folder outlines" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    for ([_][]const u8{ "src/a.zig", "src" }) |path| {
+        const args = try testing.allocator.print("{{\"path\":\"{s}\",\"outline\":true,\"kinds\":[\"method\"]}}", .{path});
+        defer testing.allocator.free(args);
+        const result = try fixture.call(files.read, args, true);
+        try testing.expect(std.mem.find(u8, result.text, "method,go") != null);
+        try testing.expect(std.mem.find(u8, result.text, "function,run") == null);
+        try testing.expect(std.mem.find(u8, result.details_json, "\"name\":\"run\"") == null);
+    }
 }
 
 test "read defs: outline=true on a folder groups the definitions per file" {

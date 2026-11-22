@@ -1882,7 +1882,8 @@ fn claim_result(ev: *Eval, result: catalog_module.Result) LuaFailure![]const Val
         if (busy.items.len > 0) try busy.append(ev.arena, '\n');
         try busy.appendSlice(ev.arena, line);
     }
-    return eval.throw_at_caller(ev, if (busy.items.len > 0) busy.items else result.text);
+    if (busy.items.len > 0) return eval.throw(ev, busy.items);
+    return eval.throw_at_caller(ev, result.text);
 }
 
 /// expect="ok"|"fail"|"any" of a table.

@@ -1148,7 +1148,7 @@ pub fn grep(arena: std.mem.Allocator, context: *const Context, args: Args, struc
     const context_lines: u32 = @intCast(@min(context_given, CONTEXT_MAX));
     // A context shows the plain lines; without expand they name their definitions.
     const nav = form == .model and context_lines > 0;
-    if (nav) form = .plain;
+    if (nav or (form == .model and args.boolean("list"))) form = .plain;
     var lines_state: line_finder.LineFinder = .{};
     const finder = context.finder orelse lines_state.finder();
     var matcher: Matcher = .{ .literal = null, .ignore_case = args.boolean("ignore_case") };
