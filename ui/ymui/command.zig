@@ -264,6 +264,20 @@ pub const FileIcon = @import("file_icon.zig").FileIcon;
 /// the labels in its box; a box with no semantic is a part of the layout only.
 pub const Semantic = enum(u8) { none, button, toggle, list_item, segmented, text_field };
 
+/// The icon face size is independent of the button's hit target.
+pub const IconSize = enum(u2) {
+    normal,
+    medium,
+    small,
+
+    pub fn pixels(size: IconSize, icon: Icon) f32 {
+        return switch (size) {
+            .normal => icon.pixels(),
+            .medium => 14,
+            .small => 12,
+        };
+    }
+};
 /// A complete label reserves whole device pixels. Adjacent spans use fractional
 /// advances so a color or emphasis change does not move the rest of the line.
 pub const TextWidth = enum { label, advance };
@@ -276,6 +290,7 @@ pub const UserData = struct {
     id: Id = .none,
     semantic: Semantic = .none,
     role: metrics.TextRole = .ui,
+    type_style: metrics.TypeStyle = .normal,
     mods: metrics.Modifiers = .{},
     /// The text color of a text; the fill of a box.
     color: ColorToken = .none,
@@ -292,6 +307,7 @@ pub const UserData = struct {
     text_width: TextWidth = .label,
     link: Span = .empty,
     icon: Icon = .none,
+    icon_size: IconSize = .normal,
     file_icon: ?FileIcon = null,
     /// The test tag of the element (G9), in the frame's text.
     tag: Span = .empty,

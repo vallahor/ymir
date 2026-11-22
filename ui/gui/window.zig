@@ -361,13 +361,21 @@ pub const Renderer = struct {
         role: ymui.metrics.TextRole,
         text: []const u8,
     ) ymui.metrics.Size {
+        return r.measure_label(.{ .role = role }, text);
+    }
+
+    pub fn measure_label(
+        r: *Renderer,
+        kind: ymui.metrics.LabelType,
+        text: []const u8,
+    ) ymui.metrics.Size {
         const start = r.zone_start();
         if (start != null) {
             r.sample.measure_calls += 1;
             r.sample.measure_bytes += text.len;
         }
         defer r.zone_end(.measure, start);
-        return paint.measure(&r.fonts, role, text, r.scale);
+        return paint.measure_label(&r.fonts, kind, text, r.scale);
     }
 
     /// A change of the density, the ui scale or the fonts since the last frame starts a new
