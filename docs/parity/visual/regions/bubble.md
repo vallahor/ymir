@@ -10,3 +10,15 @@ Oracle: `d064efb:docs/parity/visual/reference/{draw.txt,scene.png,scene.txt,READ
 | `hover-time`, `hover-copy`, `hover-keeps-next`, `copy-result` | `src/gui/app_layout.odin:649–658`, `src/gui/app_msg_actions.odin:44–96,114–118`. Leave slash menu with Esc, move pointer onto actual user text, find small HH:MM and Copy between it and next reply, click revealed control, read private driver clipboard. The next reply must keep its pre-hover rect exactly. A stable next row without a revealed control cannot establish hover parity. |
 
 Frozen input has no long user message. Long wrap/80% cap under load, focus-within/Tab reveal, resolved face and raster comparison are separate obligations; no pass for them here. A missing `user_bubble` bounds export prevents the box-dependent checks, not the independent text/hover checks. No candidate results asserted by this document.
+
+## Step 2 results
+
+| Production pin / receipt | Pass | Fail | Blocked interaction | Outside this scene |
+|---|---:|---:|---:|---:|
+| [`92cb75c`](../observations/regions/92cb75c.txt) | 5 | 12 | 0 | 1 |
+| [`817ede2`](../observations/regions/817ede2.txt) | 5 | 12 | 0 | 1 |
+| [`975bd5f`](../observations/regions/975bd5f.txt) | 5 | 12 | 0 | 1 |
+| [`07cebf8`](../observations/regions/07cebf8.txt) | 5 | 12 | 0 | 1 |
+| [`9ccb58b`](../observations/regions/9ccb58b.txt) | 6 | 11 | 0 | 1 |
+
+At `9ccb58b` the bubble is 37.5 pt high, but its radius is 6 pt rather than 10 pt. Its outline is missing. Hover did not reveal a copy control or a time. Keeping the next row in place does not establish hover parity.
