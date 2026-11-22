@@ -454,25 +454,29 @@ pub const Renderer = struct {
     }
 };
 
-/// The title that OSC 2 gets: no control bytes (C0 and DEL), at most TITLE_BYTES_MAX bytes,
-/// and a cut never splits a codepoint.
+/// The title that OSC 2 gets: valid UTF-8 with no control (C0, DEL and C1, also as a raw byte),
+/// at most TITLE_BYTES_MAX bytes, and a cut never splits a codepoint. A byte that is not
+/// valid UTF-8 goes.
 pub fn title_text(buffer: *[TITLE_BYTES_MAX]u8, text: []const u8) []const u8 {
     var len: usize = 0;
-    for (text) |byte| {
-        if (byte < 0x20 or byte == 0x7f) continue;
-        if (len == buffer.len) {
-            // The cut byte continues the last codepoint: that codepoint goes too. A codepoint
-            // has at most 4 bytes.
-            if (byte & 0xc0 != 0x80) break;
-            for (0..4) |_| {
-                if (len == 0) break;
-                len -= 1;
-                if (buffer[len] & 0xc0 != 0x80) break;
-            }
-            break;
-        }
-        buffer[len] = byte;
-        len += 1;
+    var at: usize = 0;
+    // Each round moves on at least one byte.
+    while (at < text.len) {
+        const size = std.unicode.utf8ByteSequenceLength(text[at]) catch {
+            at += 1;
+            continue;
+        };
+        if (at + size > text.len) break;
+        const sequence = text[at..][0..size];
+        const codepoint = std.unicode.utf8Decode(sequence) catch {
+            at += 1;
+            continue;
+        };
+        at += size;
+        if (codepoint < 0x20 or (codepoint >= 0x7f and codepoint <= 0x9f)) continue;
+        if (len + size > buffer.len) break;
+        @memcpy(buffer[len..][0..size], sequence);
+        len += size;
     }
     return buffer[0..len];
 }
@@ -487,6 +491,10 @@ test "tui title: the title drops control bytes and cuts at a codepoint boundary"
     try std.testing.expectEqualStrings(a ++ "b", title_text(&buffer, a ++ "bc"));
     const b: [TITLE_BYTES_MAX - 2]u8 = @splat('a');
     try std.testing.expectEqualStrings(b ++ "é", title_text(&buffer, b ++ "éz"));
+    // C1 controls go, as a codepoint and as a raw byte (8-bit ST is 0x9c); so does a byte that
+    // is not UTF-8. A no-break space (U+00A0) stays.
+    const dirty = "a\u{9c}b\x9c\xff\u{a0}c\xc3";
+    try std.testing.expectEqualStrings("ab\u{a0}c", title_text(&buffer, dirty));
 }
 
 /// The frame loop: draw, wait, and draw again only when an event came or a timer is due. It
