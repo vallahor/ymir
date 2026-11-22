@@ -53,6 +53,33 @@ fn check_work(renderer: *const Renderer, ctx: *const ymui.Context, stage: Stage)
                 const left = try tag_box(ctx, "sidebar_card");
                 const right = try tag_box(ctx, "right_card");
                 _ = try tag_box(ctx, "diff_view");
+                var sidebar_tiles: u32 = 0;
+                var diff_tiles: u32 = 0;
+                std.debug.print("composer edit: dirty={d}/{d} tiles=", .{
+                    work.dirty_tiles, work.total_tiles,
+                });
+                for (0..renderer.grid.rows) |row| {
+                    for (0..renderer.grid.columns) |column| {
+                        const x: u32 = @intCast(column);
+                        const y: u32 = @intCast(row);
+                        if (!renderer.grid.is_dirty(x, y)) continue;
+                        std.debug.print("({d},{d})", .{ x, y });
+                        const tile = renderer.grid.tile_rect(x, y);
+                        for ([_]Rect{ left, right }, [_]*u32{ &sidebar_tiles, &diff_tiles }) |pane, n| {
+                            const x0: f32 = @floatFromInt(tile.x);
+                            const y0: f32 = @floatFromInt(tile.y);
+                            const x1: f32 = @floatFromInt(tile.x + tile.width);
+                            const y1: f32 = @floatFromInt(tile.y + tile.height);
+                            if (x1 > pane.x and x0 < pane.x + pane.width and
+                                y1 > pane.y and y0 < pane.y + pane.height) n.* += 1;
+                        }
+                    }
+                }
+                std.debug.print(" sidebar_tiles={d} diff_card_tiles={d} replay_fills={d} replay_images={d} composites={d}\n", .{
+                    sidebar_tiles, diff_tiles, work.replay_fills, work.replay_images, work.composites,
+                });
+                try testing.expectEqual(0, sidebar_tiles);
+                try testing.expectEqual(0, diff_tiles);
                 // Density is one: card edges and effective replay destinations share units.
                 try testing.expect(@as(f32, @floatFromInt(painted.x)) >= left.x + left.width);
                 try testing.expect(@as(f32, @floatFromInt(painted.x + painted.width)) <= right.x);
@@ -100,6 +127,7 @@ fn sequence(mode: Mode, reference: *Captures) !void {
         if (stage == .edit) try renderer.event_list.append(gpa, .{ .key = .{
             .code = .codepoint,
             .codepoint = 's',
+            .text = try renderer.event_list.append_text(gpa, "s"),
         } });
         if (stage == .invalidate) renderer.invalidate_target();
         try renderer.begin_frame();

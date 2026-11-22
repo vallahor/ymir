@@ -43,6 +43,7 @@ pub const Options = struct {
     /// `--fixture FILE`: the host's sessions the script starts with (`gui.headless_fixture`).
     fixture: ?[]const u8 = null,
     display: gui.settings.Display = .{},
+    paint_mode: gui.window.PaintMode = .cached,
     /// `YMIR_HEADLESS_REAL=1`: the app talks to the real host (started for the folder when
     /// none listens), whose agents run on the model the environment names.
     real: bool = false,
@@ -1137,6 +1138,7 @@ const Runner = struct {
             .target = .offscreen,
             .density = @intFromFloat(density),
             .display = runner.options.display,
+            .paint_mode = runner.options.paint_mode,
         });
         runner.width = width;
         runner.height = height;
@@ -1653,6 +1655,7 @@ pub fn run(
         .height = headless.SIZE_HEIGHT,
         .target = .offscreen,
         .density = headless.DENSITY,
+        .paint_mode = options.paint_mode,
         .display = options.display,
     });
     defer screen.deinit();
