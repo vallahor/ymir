@@ -73,6 +73,8 @@ pub const Op = struct {
     /// It may change files without an edit (a shell command, a script): the place of a change
     /// the tree print finds.
     shell: bool = false,
+    /// A failed edit or write: it changed nothing, and it counts as a structured failure.
+    edit_failed: bool = false,
     /// The verification as Lua (check{...}, tests{...}); empty when it is not one.
     call: []const u8 = "",
     /// A tests{} run's report (JSON).
@@ -340,7 +342,7 @@ pub fn op_of(arena: Allocator, cwd: []const u8, name: []const u8, args_json: []c
     const tool = std.meta.stringToEnum(Tool, name) orelse return .{};
     switch (tool) {
         .edit, .write => {
-            if (failed) return .{};
+            if (failed) return .{ .edit_failed = true };
             const full = text_field(arena, args_json, "path");
             var path = try without_cwd(arena, cwd, full);
             // A file outside the checkout: no check of this checkout covers it.

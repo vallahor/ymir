@@ -36,6 +36,9 @@ const prices = @import("../spend/prices.zig");
 const tooling = @import("../codemode/tooling.zig");
 const notes = @import("notes.zig");
 const secret_mask = @import("secret_mask.zig");
+const rewind = @import("rewind.zig");
+const file_undo = @import("file_undo.zig");
+const paths = @import("../platform/paths.zig");
 
 const Native = native_module.Native;
 const ServeFuture = std.Io.Future(@typeInfo(@TypeOf(fake.Server.serve)).@"fn".return_type.?);
@@ -150,6 +153,8 @@ const TestTools = struct {
     details: []const u8 = "",
     /// The text of each result; "": "ran ARGS".
     text: []const u8 = "",
+    /// Each call fails.
+    failed: bool = false,
 
     const NESTED = [_]tools_module.Nested{
         .{ .name = "read", .args_json = "{}", .text = "", .failed = false },
@@ -199,8 +204,8 @@ const TestTools = struct {
         t.runs.append(testing.allocator, ' ') catch {};
         // A script with 3 nested calls.
         const nested: []const tools_module.Nested = if (std.mem.eql(u8, call.name, "codemode")) &NESTED else &.{};
-        if (t.text.len > 0) return .{ .text = t.text, .details = t.details, .nested = nested };
-        return .{ .text = std.fmt.allocPrint(arena, "ran {s}", .{call.args_json}) catch "ran", .details = t.details, .nested = nested };
+        if (t.text.len > 0) return .{ .text = t.text, .details = t.details, .nested = nested, .is_error = t.failed };
+        return .{ .text = std.fmt.allocPrint(arena, "ran {s}", .{call.args_json}) catch "ran", .details = t.details, .nested = nested, .is_error = t.failed };
     }
 
     fn before_writes(context: *anyopaque, _: []const tools_module.Call) void {
@@ -736,6 +741,225 @@ fn cached_of(body: []const u8) []const u8 {
     const head = head_of(body);
     const at = std.mem.find(u8, head, "\"tools\":") orelse std.mem.find(u8, head, "\"messages\":") orelse return head;
     return head[at..];
+}
+
+/// A recorded chat stream whose answer makes one `edit` call.
+const EDIT_CALL =
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"a.zig\\\"}\"}}]},\"finish_reason\":null}]}\n\n" ++
+    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+    "data: [DONE]\n\n";
+
+test "agent core: effort escalation: a failed edit sends the next request one level up; the cached prefix stays" {
+    const replies = [_]fake.Reply{ .{ .recorded = EDIT_CALL }, .{ .script = .{ .text = "fixed" } } };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    // An effort change keeps this provider's cache: `on` escalates.
+    h.descriptor.flags.effort_cache_safe = .yes;
+    h.native.set_effort_escalate(.on);
+    var t: TestTools = .{ .text = "oldText not found", .failed = true };
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt("fix it");
+    try pull(&h.native, &out, null);
+    try testing.expectEqualStrings("edit ", t.runs.items);
+    try testing.expect(h.native.pin_why == null);
+    try h.finish();
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(@as(usize, 2), bodies.len);
+    try testing.expect(std.mem.find(u8, bodies[0], "reasoning_effort") == null);
+    try testing.expect(std.mem.find(u8, bodies[1], "\"reasoning_effort\":\"high\"") != null);
+    try testing.expectEqualStrings(cached_of(bodies[0]), cached_of(bodies[1]));
+}
+
+/// A recorded chat stream whose answer makes one call; `args` is escaped for a JSON string.
+fn one_call(comptime id: []const u8, comptime name: []const u8, comptime args: []const u8) []const u8 {
+    return "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"" ++ id ++
+        "\",\"type\":\"function\",\"function\":{\"name\":\"" ++ name ++ "\",\"arguments\":\"" ++ args ++ "\"}}]},\"finish_reason\":null}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+        "data: [DONE]\n\n";
+}
+
+/// Checkpoint, one exploring bash call, rewind with a report, then the text answer.
+const REWIND_REPLIES = [_]fake.Reply{
+    .{ .recorded = one_call("k1", "checkpoint", "{\\\"goal\\\":\\\"find the bug\\\"}") },
+    .{ .recorded = one_call("c2", "bash", "{\\\"command\\\":\\\"explore-cmd\\\"}") },
+    .{ .recorded = one_call("r3", "rewind", "{\\\"report\\\":\\\"the bug is at a.zig:7\\\"}") },
+    .{ .script = .{ .text = "done" } },
+};
+
+test "agent core: rewind: the messages since the checkpoint leave the context and the report takes their place" {
+    var h: Harness = undefined;
+    try h.start(&REWIND_REPLIES, false);
+    defer h.close();
+    var t: TestTools = .{};
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt("fix it");
+    try pull(&h.native, &out, null);
+    // The agent runs checkpoint and rewind itself.
+    try testing.expectEqualStrings("bash ", t.runs.items);
+    try testing.expect(std.mem.find(u8, out.written(), "Rewound 4 messages (~0K tokens) into a report") != null);
+    try testing.expect(h.native.rewind.mark == .none);
+    try testing.expect(h.native.rewind.rewound);
+    try testing.expectEqual(@as(usize, 4), h.native.history.items().len);
+    // A fresh prefix follows the rewritten history.
+    try testing.expectEqual(prompt.Why.rewrite, h.native.pin_why.?);
+    try h.finish();
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(@as(usize, 4), bodies.len);
+    try testing.expect(std.mem.find(u8, bodies[0], "\"name\":\"checkpoint\"") != null);
+    try testing.expect(std.mem.find(u8, bodies[0], "\"name\":\"rewind\"") != null);
+    try testing.expect(std.mem.find(u8, bodies[2], "explore-cmd") != null);
+    try testing.expect(std.mem.find(u8, bodies[3], "explore-cmd") == null);
+    try testing.expect(std.mem.find(u8, bodies[3], "Checkpoint set (find the bug).") != null);
+    try testing.expect(std.mem.find(u8, bodies[3], "[ymir rewind] Exploration report (the 4 messages since the checkpoint left the context):\\nthe bug is at a.zig:7\\n(Rewind done: do not call rewind again.)") != null);
+}
+
+test "agent core: rewind: the log keeps the exploration; a reopened session has it and the report" {
+    var log: MemoryLog = .{};
+    defer log.deinit();
+    testing.allocator.free(try run_session(&log, &REWIND_REPLIES, &.{.{ .prompt = "fix it" }}));
+    const after = [_]fake.Reply{.{ .script = .{ .text = "second answer" } }};
+    const body = try run_session(&log, &after, &.{.{ .prompt = "second question" }});
+    defer testing.allocator.free(body);
+    const explored = std.mem.find(u8, body, "explore-cmd") orelse return error.TestUnexpectedResult;
+    const report = std.mem.find(u8, body, "the bug is at a.zig:7") orelse return error.TestUnexpectedResult;
+    try testing.expect(explored < report and report < std.mem.find(u8, body, "second question").?);
+}
+
+test "agent core: rewind with files and no file snapshots says so; a rewind with no checkpoint fails" {
+    const replies = [_]fake.Reply{
+        .{ .recorded = one_call("r1", "rewind", "{\\\"report\\\":\\\"early\\\"}") },
+        .{ .recorded = one_call("k2", "checkpoint", "{\\\"goal\\\":\\\"try\\\"}") },
+        .{ .recorded = one_call("r3", "rewind", "{\\\"report\\\":\\\"it failed\\\",\\\"files\\\":true}") },
+        .{ .script = .{ .text = "done" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt("go");
+    try pull(&h.native, &out, null);
+    try h.finish();
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(@as(usize, 4), bodies.len);
+    try testing.expect(std.mem.find(u8, bodies[1], "rewind: no checkpoint (call checkpoint first)") != null);
+    try testing.expect(std.mem.find(u8, bodies[3], "the 2 messages since the checkpoint left the context):\\nit failed\\n" ++ rewind.FILES_OFF) != null);
+}
+
+/// Tools whose `bash` call changes the files of `dir` as the shell command
+/// `printf two > f.txt; printf new > made.txt; rm gone.txt` does.
+const WritingTools = struct {
+    dir: std.Io.Dir,
+
+    fn tools(w: *WritingTools) tools_module.Tools {
+        return .{ .context = w, .vtable = &.{ .schemas = TestTools.schemas, .lane = TestTools.lane, .run = run } };
+    }
+
+    fn run(context: *anyopaque, _: std.mem.Allocator, call: tools_module.Call, _: *const std.atomic.Value(bool)) tools_module.Result {
+        const w: *WritingTools = @ptrCast(@alignCast(context));
+        if (!std.mem.eql(u8, call.name, "bash")) return .{ .text = "no such tool", .is_error = true };
+        w.dir.writeFile(testing.io, .{ .sub_path = "f.txt", .data = "two" }) catch return .{ .text = "write failed", .is_error = true };
+        w.dir.writeFile(testing.io, .{ .sub_path = "made.txt", .data = "new" }) catch return .{ .text = "write failed", .is_error = true };
+        w.dir.deleteFile(testing.io, "gone.txt") catch return .{ .text = "rm failed", .is_error = true };
+        return .{ .text = "" };
+    }
+};
+
+const WRITING_BASH = one_call("c1", "bash", "{\\\"command\\\":\\\"printf two > f.txt; printf new > made.txt; rm gone.txt\\\"}");
+
+/// A work tree with f.txt and gone.txt, and its file undo. No git: the test skips.
+fn start_undo(tmp: *testing.TmpDir, arena: std.mem.Allocator, env: *const std.process.Environ.Map) !file_undo.Undo {
+    const version = std.process.run(testing.allocator, testing.io, .{ .argv = &.{ "git", "--version" } }) catch return error.SkipZigTest;
+    testing.allocator.free(version.stdout);
+    testing.allocator.free(version.stderr);
+    // A `.git` entry makes the temporary folder the store's root.
+    try tmp.dir.createDir(testing.io, ".git", .default_dir);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "f.txt", .data = "fruit\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "gone.txt", .data = "gone\n" });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var file_system: paths.FileSystemProbe = .{ .io = testing.io };
+    return file_undo.Undo.init(testing.allocator, testing.io, .{ .worker = false, .oracle = false, .cwd = root, .home = null, .snapshots = null }, file_system.probe(), "s_test", env);
+}
+
+fn read_or_none(dir: std.Io.Dir, arena: std.mem.Allocator, name: []const u8) []const u8 {
+    return dir.readFileAlloc(testing.io, name, arena, .limited(1 << 16)) catch "<none>";
+}
+
+test "agent core: rewind with files puts back the files the exploration changed and says so in the note" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = try testing.environ.createMap(testing.allocator);
+    defer env.deinit();
+    var undo = try start_undo(&tmp, arena, &env);
+    defer undo.deinit();
+    const replies = [_]fake.Reply{
+        .{ .recorded = one_call("k1", "checkpoint", "{\\\"goal\\\":\\\"try a change\\\"}") },
+        .{ .recorded = WRITING_BASH },
+        .{ .recorded = one_call("r3", "rewind", "{\\\"report\\\":\\\"it did not work\\\",\\\"files\\\":true}") },
+        .{ .script = .{ .text = "done" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var w: WritingTools = .{ .dir = tmp.dir };
+    h.native.tools = w.tools();
+    h.native.hooks = undo.hooks();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt("try it");
+    try pull(&h.native, &out, null);
+    try h.finish();
+    try testing.expectEqualStrings("fruit\n", read_or_none(tmp.dir, arena, "f.txt"));
+    try testing.expectEqualStrings("gone\n", read_or_none(tmp.dir, arena, "gone.txt"));
+    try testing.expectEqualStrings("<none>", read_or_none(tmp.dir, arena, "made.txt"));
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(@as(usize, 4), bodies.len);
+    try testing.expect(std.mem.find(u8, bodies[3], "it did not work\\nFiles restored (3): f.txt, gone.txt, made.txt\\n") != null);
+}
+
+test "agent core: file undo: a turn whose bash call writes is undone: the edit, the removal and the new file" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = try testing.environ.createMap(testing.allocator);
+    defer env.deinit();
+    var undo = try start_undo(&tmp, arena, &env);
+    defer undo.deinit();
+    const replies = [_]fake.Reply{ .{ .recorded = WRITING_BASH }, .{ .script = .{ .text = "done" } } };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var w: WritingTools = .{ .dir = tmp.dir };
+    h.native.tools = w.tools();
+    h.native.hooks = undo.hooks();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt("change the files");
+    try pull(&h.native, &out, null);
+    try h.finish();
+    try testing.expectEqualStrings("two", read_or_none(tmp.dir, arena, "f.txt"));
+    try testing.expectEqualStrings("<none>", read_or_none(tmp.dir, arena, "gone.txt"));
+    // The turn's before, after and files; the turn ended.
+    try testing.expectEqual(@as(usize, 3), (try undo.store.?.list(arena, .own)).len);
+    try testing.expect(undo.group_ns == null);
+    const done = (try undo.undo_files(arena, .{})).done;
+    try testing.expectEqualStrings("Files restored (3): f.txt, gone.txt, made.txt", done.text);
+    try testing.expectEqualStrings("fruit\n", read_or_none(tmp.dir, arena, "f.txt"));
+    try testing.expectEqualStrings("gone\n", read_or_none(tmp.dir, arena, "gone.txt"));
+    try testing.expectEqualStrings("<none>", read_or_none(tmp.dir, arena, "made.txt"));
+    try testing.expect(try undo.undo_files(arena, .{}) == .no_turn);
 }
 
 test "agent core: N turns keep the cached prefix byte-equal; the policy goes after the pin" {

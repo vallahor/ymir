@@ -139,6 +139,22 @@ When a layer has a deny or ask rule, the model gets the rules in its system text
 the rest is counted. A rule that a more local user layer covers is left out. A change during a session reaches the
 model as one notice. `YMIR_POLICY_SECTION=0` turns the block off; it exists only for benchmark control runs.
 
+## File undo and rewind
+
+The main session keeps snapshots of its work tree in a git store of its own, under
+`<root>/.ymir/local/snapshots`, where the root is the git root above the working folder (the working folder itself without one). Workers, oracles, a working
+folder that is `/` or `$HOME`, and `YMIR_SNAPSHOTS=0` take none. The store never touches the user's HEAD, index,
+refs or stash. Each snapshot is a ref `refs/ymir/<session>/<time ns>/<kind>`: a turn keeps `before`, `after` and
+`files`, an undo keeps its own states, and a `checkpoint` call keeps `cp`.
+
+A `rewind` with `files: true` puts back each path that differs from the checkpoint's state to ymir's last known
+state (after its last writing batch, checkpoint or rewind), and removes the files made since. Ignored files and
+files left out by size are in no snapshot, so they stay. When one of these paths changed outside ymir since its last
+known state, nothing is restored and the note names the paths; `force: true` restores them anyway. The model can set
+`force`: the policy classes `checkpoint` and `rewind` as free, so it asks no one. The files that a rewind can write
+are only files of the work tree, and only back to a state ymir saved. The note of the rewind lists what it restored
+or why it restored nothing; with snapshots off it says so.
+
 ## OS sandbox
 
 Every agent process starts through one API: `server/src/sandbox/guard.zig:spawn` (on the caller's loop) or

@@ -56,8 +56,9 @@ const REF_PARTS = 5;
 /// (`before`), the state after its last such batch (`after`) and the blob of its files
 /// (`files`). An undo's group: the state before the undo and after it (`undo_before`,
 /// `undo_after`) and the refs of the turn it undid (`turn_before`, `turn_after`,
-/// `turn_files`), which a redo makes a turn again.
-pub const Kind = enum { before, after, files, undo_before, undo_after, turn_before, turn_after, turn_files };
+/// `turn_files`), which a redo makes a turn again. A checkpoint's group: the state a rewind
+/// with files goes back to (`cp`, the ref name the store's format uses).
+pub const Kind = enum { before, after, files, undo_before, undo_after, turn_before, turn_after, turn_files, cp };
 
 pub const Error = error{
     OutOfMemory,
