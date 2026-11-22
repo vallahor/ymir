@@ -563,7 +563,8 @@ the end (`server/src/workers/risk_review.zig`).
   only."
 - While the review runs, the parent's `wait{}` on the worker says "Its work is done; its risk review is running."
   A `wait{}` with ids ends only when the held notice goes, and returns the verdict with the end notice. A resume
-  of the worker clears the review: its next `done{}` classifies again.
+  of the worker clears the review: its next `done{}` classifies again. A cancel of the worker while its notice is
+  held stops the reviewer, and the notice goes at once with `review failed: cancelled`.
 - The held notice survives a host restart: the run row keeps the review and `told`. At `recover()`, a done run
   whose review notice was not told is held again, and the review goes on.
 
@@ -572,6 +573,7 @@ A reviewer never stops the end: every outcome releases the notice. Tests:
 `server/src/workers/risk_review.zig` "risk review: classify reads a worktree's diff since the main checkout's HEAD; off or safe gives none",
 `server/src/workers/risk_review.zig` "risk review: the host holds the end notice, runs a read-only reviewer and sends the verdict with it",
 `server/src/workers/risk_review.zig` "risk review: a reviewer that dies or times out gives review failed, and the end still goes",
+`server/src/workers/risk_review.zig` "risk review: a cancel of a held worker stops its reviewer and sends the notice at once",
 `server/src/workers/risk_review.zig` "risk review: a held notice survives a host restart; the review goes on and releases it",
 `server/src/workers/risk_review.zig` "risk review: the reviewer's model is the next listed model of the worker's provider, else the worker's own",
 `server/src/workers/risk_review.zig` "risk review: a head that moves during a round starts the next one; after the last the notice says review again",

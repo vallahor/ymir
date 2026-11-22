@@ -579,6 +579,28 @@ fn start_reviewer(scheduler: *Scheduler, arena: Allocator, index: u32, review: *
 }
 
 /// The reviewer's answer, its end without one, or the timeout (the reviewer is cancelled).
+/// A cancel of a done run whose end notice a review holds: its reviewer stops, and the notice
+/// goes at once with "review failed: cancelled". False: the run's notice is not held.
+pub fn cancel(scheduler: *Scheduler, arena: Allocator, index: u32) Scheduler.Error!bool {
+    const run = scheduler.actor.get(index);
+    if (run.state != .done) return false;
+    switch (run.risk_review_state) {
+        .pending, .running => {},
+        .none, .done, .failed => return false,
+    }
+    if (std.mem.findScalar(u32, scheduler.held.items, index) == null) return false;
+    var review = Review.decode(arena, run.risk_review) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.BadReview => Review{},
+    };
+    if (review.run.len != 0) {
+        if (scheduler.actor.find(review.run)) |reviewer| try scheduler.send(.{ .cancel = .{ .run = reviewer } });
+    }
+    review.verdict = "review failed: cancelled";
+    try save(scheduler, arena, index, &review, .failed);
+    return scheduler.release(index);
+}
+
 fn check_reviewer(scheduler: *Scheduler, arena: Allocator, review: *const Review, now: i64) Scheduler.Error!Outcome {
     const reviewer = scheduler.actor.find(review.run) orelse return .{ .failed = "its run is gone" };
     const run = scheduler.actor.get(reviewer);
@@ -891,6 +913,47 @@ test "risk review: a reviewer that dies or times out gives review failed, and th
             try testing.expect(std.mem.find(u8, mail.text, "review failed: timed out after 1 min") != null);
         }
     }
+}
+
+test "risk review: a cancel of a held worker stops its reviewer and sends the notice at once" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake_clock: clock_module.FakeClock = .{ .wall = 1_000 };
+    var context: u8 = 0;
+    var s = test_scheduler(&t, fake_clock.clock(), &context);
+    defer s.deinit();
+    const p = try s.start(try test_run("yw_p", "sup:s1"));
+    const c = try s.start(try test_run("yw_c", "yw_p"));
+    try s.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .worker, .arg = "yw_c" } } } });
+    try report_risky(&s, arena, "yw_c");
+    try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "worker answer" } } });
+    step(&s, testing.io);
+    const r = try reviewer_of(&s, arena, c);
+    try testing.expectEqual(0, try db_module.mail_unread(t.db, "yw_p"));
+    _ = try requests.send(s.db, testing.allocator, "yw_p", .{ .kind = .cancel, .id = "yw_c" }, 2);
+    _ = try requests.serve(&s);
+    try testing.expectEqual(run_module.State.cancelled, s.actor.get(r).state);
+    try testing.expectEqual(run_module.State.done, s.actor.get(c).state);
+    try testing.expectEqual(run_module.RiskReview.failed, s.actor.get(c).risk_review_state);
+    try testing.expectEqual(0, s.held.items.len);
+    try testing.expect(s.actor.get(c).told);
+    const mails = try db_module.mail_take(t.db, testing.allocator, "yw_p", 10);
+    defer db_module.Mail.free_all(testing.allocator, mails);
+    var notices: u32 = 0;
+    for (mails) |mail| {
+        if (std.mem.find(u8, mail.text, "worker answer") == null) continue;
+        notices += 1;
+        try testing.expect(std.mem.find(u8, mail.text, "review failed: cancelled") != null);
+    }
+    try testing.expectEqual(1, notices);
+    // A later step sends no second notice.
+    step(&s, testing.io);
+    const later = try db_module.mail_take(t.db, testing.allocator, "yw_p", 10);
+    defer db_module.Mail.free_all(testing.allocator, later);
+    try testing.expectEqual(0, later.len);
 }
 
 test "risk review: a held notice survives a host restart; the review goes on and releases it" {

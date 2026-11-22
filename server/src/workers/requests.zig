@@ -13,6 +13,7 @@ const db_module = @import("db.zig");
 const bell_module = @import("bell.zig");
 const scheduler_module = @import("scheduler.zig");
 const cleanup = @import("cleanup.zig");
+const risk_review = @import("risk_review.zig");
 
 const Run = run_module.Run;
 const Db = db_module.Db;
@@ -135,10 +136,11 @@ fn handle(scheduler: *scheduler_module.Scheduler, arena: std.mem.Allocator, send
         .cancel, .@"resume" => {
             // A live row that no entry holds is adopted first, not refused.
             const index = (try scheduler.find_or_adopt(request.id)) orelse return .{ .ok = false, .@"error" = "no such run" };
-            if (request.kind == .cancel)
-                try scheduler.send(.{ .cancel = .{ .run = index } })
-            else
-                try scheduler.send(.{ .@"resume" = .{ .run = index, .text = request.text } });
+            // A done run's held end notice goes at once: its waiters are released.
+            if (request.kind == .cancel) {
+                _ = try risk_review.cancel(scheduler, arena, index);
+                try scheduler.send(.{ .cancel = .{ .run = index } });
+            } else try scheduler.send(.{ .@"resume" = .{ .run = index, .text = request.text } });
             return .{ .ok = true, .id = request.id };
         },
         .cleanup => {
