@@ -275,6 +275,7 @@ pub extern fn Clay_SetLayoutDimensions(dimensions: Dimensions) void;
 pub extern fn Clay_BeginLayout() void;
 pub extern fn Clay_EndLayout(delta_time: f32) RenderCommandArray;
 pub extern fn Clay_GetElementData(id: ElementId) ElementData;
+pub extern fn Clay_ResetMeasureTextCache() void;
 pub extern fn Clay_SetMeasureTextFunction(function: MeasureTextFunction, user_data: ?*anyopaque) void;
 pub extern fn Clay__OpenElementWithId(id: ElementId) void;
 pub extern fn Clay__ConfigureOpenElementPtr(declaration: *const ElementDeclaration) void;
