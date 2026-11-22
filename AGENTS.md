@@ -54,4 +54,13 @@
   `ZIG_GLOBAL_CACHE_DIR=/tmp/zc-g zig build --cache-dir /tmp/zc-l -Doptimize=ReleaseFast`.
 - An empty `ZIG_GLOBAL_CACHE_DIR` or `ZIG_LOCAL_CACHE_DIR` puts the cache (`b/ h/ o/ z/ tmp/`) in the current
   folder. Set them only to a path you checked is not empty; `zig env` prints ZON, not JSON.
+- Never run `zig fetch <url>` with the shared global cache (Zig 0.17.1). It stores `p/<hash>.tar.gz` with the
+  archive's top folder kept, so each later worktree with an empty `zig-pkg/` unpacks it to a different hash and
+  stops with "hash mismatch". To fill `zig-pkg/`, run `zig build --fetch` in the worktree. To compute a new
+  package hash, use a private cache: `ZIG_GLOBAL_CACHE_DIR=<empty folder> zig fetch <url>`. If the mismatch comes,
+  delete `~/.cache/zig/p/<hash>.tar.gz` (the declared hash) and fetch again.
+- `zig-pkg/` is fetched again in each worktree (Ghostty with its dependencies: about 260 MB). Delete it with
+  `.zig-cache/` and `zig-out/` before the cleanup.
+- The clean-fetch build, as a new user builds: an export of the branch, an empty `zig-pkg/` and an empty private
+  global cache, `zig build check`; then a second run with an empty `zig-pkg/` and the same cache.
 - Zig never prunes its caches; deleting them is safe (the next build recompiles).
