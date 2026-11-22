@@ -157,6 +157,8 @@ const RowLines = struct {
     /// The lines are set.
     laid: bool = false,
     foldable: bool = false,
+    /// An assistant item with no prose between tool batches in the same turn.
+    empty_message: bool = false,
     group: timeline_file.RowIndex = .none,
     tools: u32 = 0,
     retained: u32 = 0,
@@ -490,12 +492,13 @@ pub const View = struct {
         }
         var entry = fresh_key;
         entry.foldable = row.kind == .tool_call and row.state != .failed and row.patch.len == 0;
+        entry.empty_message = row.kind == .agent_message and row.body.len == 0 and row.extra.len == 0;
         entry.group = old.group;
         entry.start = start;
         entry.count = @intCast(view.cached.items.len - start);
         assert(entry.count > 0);
         view.rows.items[index] = entry;
-        if (old.count != entry.count or old.foldable or entry.foldable) view.starts_valid = @min(view.starts_valid, index);
+        if (old.count != entry.count or old.foldable or entry.foldable or old.empty_message != entry.empty_message) view.starts_valid = @min(view.starts_valid, index);
         if (old.laid and old.patch != entry.patch) {
             view.check_from = @min(view.check_from, index + 1);
         }
@@ -563,8 +566,14 @@ pub const View = struct {
             entry.retained = 0;
             entry.running = 0;
             entry.tools = 0;
-            while (i < count and view.rows.items[i].foldable) : (i += 1) {
+            while (i < count) : (i += 1) {
                 const member = &view.rows.items[i];
+                if (member.empty_message) {
+                    member.group = .of(first);
+                    starts[i + 1] = starts[i];
+                    continue;
+                }
+                if (!member.foldable) break;
                 member.group = .of(first);
                 const row = timeline.row(i);
                 if (row.detail.tool.depth == 0) entry.tools += 1;
