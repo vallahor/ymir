@@ -642,6 +642,8 @@ pub const Atlas = struct {
     dirty: ?Area = null,
     /// How many times the atlas started empty again.
     resets: u32 = 0,
+    /// Changes to coverage at previously issued coordinates (including resets).
+    coverage_generation: u64 = 0,
     misses: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator) error{OutOfMemory}!Atlas {
@@ -659,8 +661,14 @@ pub const Atlas = struct {
         atlas.* = undefined;
     }
 
-    /// The whole bitmap goes to the texture again: a new texture, or a reset.
+    /// Call after changing existing coverage in place. New entries only use mark_dirty.
     pub fn mark_all_dirty(atlas: *Atlas) void {
+        atlas.coverage_generation += 1;
+        atlas.request_full_upload();
+    }
+
+    /// A new texture needs all bytes, even when their coverage has not changed.
+    pub fn request_full_upload(atlas: *Atlas) void {
         atlas.dirty = .{ .width = ATLAS_SIDE, .height = ATLAS_SIDE };
     }
 

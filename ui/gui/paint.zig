@@ -162,7 +162,7 @@ pub fn paint(
         .backend = backend,
         .resources = resources,
         .scale = scale,
-        .resets_uploaded = resources.atlas.resets,
+        .coverage_generation = resources.atlas.coverage_generation,
     };
     try ymui.dispatch(frame, &painter);
     if (painter.depth != 0) try backend.clip(null);
@@ -211,7 +211,7 @@ pub fn Painter(comptime Backend: type) type {
         clips: [CLIP_DEPTH_MAX]PixelRect = undefined,
         depth: u8 = 0,
         /// The atlas resets that the backend has the pixels of.
-        resets_uploaded: u32,
+        coverage_generation: u64,
 
         pub const Error = Backend.Error || error{ ClipTooDeep, ClipUnbalanced };
 
@@ -371,14 +371,14 @@ pub fn Painter(comptime Backend: type) type {
             }
         }
 
-        /// The atlas changes go to the backend before the next image. After a reset the
-        /// images sent so far draw first: the upload clears the pixels they read.
+        /// Upload before the next image. If existing slots changed, draw pending images
+        /// first while their old coverage is still on the texture.
         fn upload(p: *P) Error!void {
             const atlas = p.resources.atlas;
             const area = atlas.take_dirty() orelse return;
-            if (atlas.resets != p.resets_uploaded) {
+            if (atlas.coverage_generation != p.coverage_generation) {
                 try p.backend.flush();
-                p.resets_uploaded = atlas.resets;
+                p.coverage_generation = atlas.coverage_generation;
             }
             try p.backend.upload(atlas, area);
         }
