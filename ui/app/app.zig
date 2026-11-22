@@ -173,6 +173,7 @@ pub const App = struct {
     popup_style: PopupStyle = .modal,
     card: card_file.Card = .{},
     palette: palette_file.Palette = .{},
+    settings_window: @import("settings_window.zig").Window = .{},
     menu: slash_menu_file.SlashMenu = .{},
     mention: mention_file.Menu = .{},
     skills: skills_menu_file.SkillsMenu = .{},
@@ -485,6 +486,7 @@ pub const App = struct {
         if (app.find_session(id)) |index| app.selected = index;
         app.view.reset();
         app.status.clear();
+        app.settings_window = .{};
         app.palette.forget();
         app.skills.close();
         app.shell_item_len = 0;
@@ -670,6 +672,18 @@ pub const App = struct {
             app.card.sync(ctx, &app.timeline, typing or app.modal_shown)
         else
             null;
+        if (app.settings_window.shown) {
+            if (card_row != null or worker_view or app.current() == null) {
+                app.settings_window = .{};
+                app.palette.close();
+                ctx.focus = .none;
+            } else {
+                app.show_theme(ctx);
+                if (try app.settings_window.draw(ctx, &app.palette, &app.status)) |action|
+                    app.palette_action(action);
+                return;
+            }
+        }
         // The grammar card waits while a request's card shows. Its notice takes no key: the
         // prompt keeps them.
         const grammars_shown = card_row == null and app.grammars.visible() and
@@ -1318,6 +1332,18 @@ pub const App = struct {
             .submit => app.ask(.submit),
             .edit => |edit| try app.composer.apply(app.gpa, edit, ctx.now_ms),
         }
+    }
+
+    pub fn open_settings_window(app: *App, ctx: *Context) void {
+        if (app.current() == null or app.active_worker_tab() != null) {
+            app.composer.set_notice(.info, "Open a main session to change its settings", .{});
+        } else {
+            app.palette.close();
+            app.settings_window.open();
+            if (!app.palette.loaded) app.ask(.palette_load);
+            ctx.focus = .none;
+        }
+        ctx.refresh(@src());
     }
 
     /// What the navigation's Enter chose: a model or a value goes to the server.
