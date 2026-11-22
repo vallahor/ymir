@@ -121,7 +121,10 @@ fn make_id(gpa: std.mem.Allocator, io: std.Io, root: []const u8, out: *[ID_LEN]u
     defer gpa.free(dir_path);
     const cwd = std.Io.Dir.cwd();
     cwd.createDirPath(io, dir_path) catch |err| switch (err) {
-        error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem => return error.ReadOnly,
+        error.AccessDenied,
+        error.PermissionDenied,
+        error.ReadOnlyFileSystem,
+        => return error.ReadOnly,
         else => return error.Io,
     };
     var dir = cwd.openDir(io, dir_path, .{}) catch return error.Io;

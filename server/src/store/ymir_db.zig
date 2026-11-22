@@ -37,7 +37,13 @@ pub const PRUNE_AGE_MS: i64 = 30 * 24 * 3600 * 1000;
 pub const PRUNE_BYTES: i64 = 200 << 20;
 
 /// Opens (and on first use makes) `ymir.db` under the state root of `layout`.
-pub fn open(io: std.Io, gpa: Allocator, os: paths.Os, layout: *const paths.StateLayout, refusal: *store.Refusal) (store.OpenError || paths.Error || error{CannotMakeFolder})!Db {
+pub fn open(
+    io: std.Io,
+    gpa: Allocator,
+    os: paths.Os,
+    layout: *const paths.StateLayout,
+    refusal: *store.Refusal,
+) (store.OpenError || paths.Error || error{CannotMakeFolder})!Db {
     std.Io.Dir.cwd().createDirPath(io, layout.root) catch return error.CannotMakeFolder;
     const path = try layout.file(gpa, os, FILE_NAME);
     defer gpa.free(path);
@@ -88,7 +94,13 @@ pub const QueueError = sqlite.Error || error{QueueTooLong};
 
 /// Replaces the queue of `session` with `rows`, and the composer's row when it has images.
 /// No rows and no composer images remove the session's queue. One transaction.
-pub fn queue_put(db: Db, session: []const u8, rows: []const Row, composer: Row, now_ms: i64) QueueError!void {
+pub fn queue_put(
+    db: Db,
+    session: []const u8,
+    rows: []const Row,
+    composer: Row,
+    now_ms: i64,
+) QueueError!void {
     assert(session.len > 0);
     if (rows.len > QUEUE_ROWS_MAX) return error.QueueTooLong;
     if (composer.images.len > ROW_IMAGES_MAX) return error.QueueTooLong;
@@ -97,15 +109,22 @@ pub fn queue_put(db: Db, session: []const u8, rows: []const Row, composer: Row, 
     }
     try db.begin_immediate();
     errdefer db.rollback();
-    for ([_][]const u8{ "DELETE FROM queue WHERE session = ?", "DELETE FROM queue_image WHERE session = ?" }) |sql| {
+    for ([_][]const u8{
+        "DELETE FROM queue WHERE session = ?",
+        "DELETE FROM queue_image WHERE session = ?",
+    }) |sql| {
         var delete = try db.prepare(sql);
         defer delete.finalize();
         try delete.bind_text(1, session);
         _ = try delete.step();
     }
-    var insert_row = try db.prepare("INSERT INTO queue (session, pos, text, at) VALUES (?, ?, ?, ?)");
+    var insert_row = try db.prepare(
+        "INSERT INTO queue (session, pos, text, at) VALUES (?, ?, ?, ?)",
+    );
     defer insert_row.finalize();
-    var insert_image = try db.prepare("INSERT INTO queue_image (session, pos, k, name, data) VALUES (?, ?, ?, ?, ?)");
+    var insert_image = try db.prepare(
+        "INSERT INTO queue_image (session, pos, k, name, data) VALUES (?, ?, ?, ?, ?)",
+    );
     defer insert_image.finalize();
     for (rows, 0..) |row, pos| {
         try queue_row_put(insert_row, insert_image, session, @intCast(pos), row, now_ms);
@@ -116,7 +135,14 @@ pub fn queue_put(db: Db, session: []const u8, rows: []const Row, composer: Row, 
     try db.commit();
 }
 
-fn queue_row_put(insert_row: sqlite.Statement, insert_image: sqlite.Statement, session: []const u8, pos: i64, row: Row, now_ms: i64) sqlite.Error!void {
+fn queue_row_put(
+    insert_row: sqlite.Statement,
+    insert_image: sqlite.Statement,
+    session: []const u8,
+    pos: i64,
+    row: Row,
+    now_ms: i64,
+) sqlite.Error!void {
     insert_row.reset();
     try insert_row.bind_text(1, session);
     try insert_row.bind_int(2, pos);
@@ -135,12 +161,17 @@ fn queue_row_put(insert_row: sqlite.Statement, insert_image: sqlite.Statement, s
 }
 
 /// The queue of `session` in `arena`: its rows in order and the composer's row.
-pub fn queue_get(db: Db, arena: Allocator, session: []const u8) (sqlite.Error || Allocator.Error)!Queue {
+pub fn queue_get(
+    db: Db,
+    arena: Allocator,
+    session: []const u8,
+) (sqlite.Error || Allocator.Error)!Queue {
     var rows = try db.prepare("SELECT pos, text FROM queue WHERE session = ? ORDER BY pos LIMIT " ++
         std.fmt.comptimePrint("{d}", .{QUEUE_ROWS_MAX + 1}));
     defer rows.finalize();
     try rows.bind_text(1, session);
-    var images = try db.prepare("SELECT name, data FROM queue_image WHERE session = ? AND pos = ? ORDER BY k LIMIT " ++
+    var images = try db.prepare("SELECT name, data FROM queue_image " ++
+        "WHERE session = ? AND pos = ? ORDER BY k LIMIT " ++
         std.fmt.comptimePrint("{d}", .{ROW_IMAGES_MAX}));
     defer images.finalize();
     var out: std.ArrayList(Row) = .empty;
@@ -157,7 +188,10 @@ pub fn queue_get(db: Db, arena: Allocator, session: []const u8) (sqlite.Error ||
                 .data = try arena.dupe(u8, images.column_blob(1)),
             });
         }
-        const row: Row = .{ .text = try arena.dupe(u8, rows.column_text(1)), .images = row_images.items };
+        const row: Row = .{
+            .text = try arena.dupe(u8, rows.column_text(1)),
+            .images = row_images.items,
+        };
         if (pos == COMPOSER_POS) {
             composer = row;
         } else {
@@ -168,12 +202,17 @@ pub fn queue_get(db: Db, arena: Allocator, session: []const u8) (sqlite.Error ||
 }
 
 /// The sessions that have a queue, in `arena`.
-pub fn queue_sessions(db: Db, arena: Allocator) (sqlite.Error || Allocator.Error)![]const []const u8 {
+pub fn queue_sessions(
+    db: Db,
+    arena: Allocator,
+) (sqlite.Error || Allocator.Error)![]const []const u8 {
     var statement = try db.prepare("SELECT DISTINCT session FROM queue ORDER BY session LIMIT " ++
         std.fmt.comptimePrint("{d}", .{QUEUE_SESSIONS_MAX}));
     defer statement.finalize();
     var out: std.ArrayList([]const u8) = .empty;
-    while (try statement.step()) try out.append(arena, try arena.dupe(u8, statement.column_text(0)));
+    while (try statement.step()) {
+        try out.append(arena, try arena.dupe(u8, statement.column_text(0)));
+    }
     return out.items;
 }
 
@@ -185,7 +224,12 @@ pub const GoneCheck = struct {
 
 /// Drops the queues of sessions that are gone or untouched for `PRUNE_AGE_MS`, then compacts
 /// the file when it is larger than `PRUNE_BYTES`. Returns how many queues it dropped.
-pub fn prune(db: Db, arena: Allocator, now_ms: i64, gone: GoneCheck) (QueueError || Allocator.Error)!u32 {
+pub fn prune(
+    db: Db,
+    arena: Allocator,
+    now_ms: i64,
+    gone: GoneCheck,
+) (QueueError || Allocator.Error)!u32 {
     const sessions = try queue_sessions(db, arena);
     var last = try db.prepare("SELECT max(at) FROM queue WHERE session = ?");
     defer last.finalize();
@@ -226,7 +270,9 @@ pub const AskEntry = struct {
 };
 
 pub fn ask_log_put(db: Db, entry: AskEntry, session: []const u8) sqlite.Error!void {
-    var statement = try db.prepare("INSERT INTO ask_log (at, cwd, session, key, question, answer) VALUES (?, ?, ?, ?, ?, ?)");
+    var statement = try db.prepare(
+        "INSERT INTO ask_log (at, cwd, session, key, question, answer) VALUES (?, ?, ?, ?, ?, ?)",
+    );
     defer statement.finalize();
     try statement.bind_int(1, entry.at);
     try statement.bind_text(2, entry.cwd);
@@ -239,7 +285,13 @@ pub fn ask_log_put(db: Db, entry: AskEntry, session: []const u8) sqlite.Error!vo
 
 /// The newest answers of every project, those of `cwd` first. `query`: words that must all be
 /// in the question, the answer or the key, any case ("" matches all). The result is in `arena`.
-pub fn ask_log_find(db: Db, arena: Allocator, cwd: []const u8, query: []const u8, limit: u32) (sqlite.Error || Allocator.Error)![]AskEntry {
+pub fn ask_log_find(
+    db: Db,
+    arena: Allocator,
+    cwd: []const u8,
+    query: []const u8,
+    limit: u32,
+) (sqlite.Error || Allocator.Error)![]AskEntry {
     const results_max = @min(limit, ASK_RESULTS_MAX);
     var statement = try db.prepare("SELECT at, cwd, key, question, answer FROM ask_log " ++
         "ORDER BY (cwd = ?) DESC, at DESC LIMIT " ++ std.fmt.comptimePrint("{d}", .{ASK_SCAN_MAX}));
@@ -264,9 +316,17 @@ pub fn ask_log_find(db: Db, arena: Allocator, cwd: []const u8, query: []const u8
 }
 
 /// The newest answer of `key` in `cwd` at `since_ms` or later, in `arena`; null: none.
-pub fn ask_log_latest(db: Db, arena: Allocator, cwd: []const u8, key: []const u8, since_ms: i64) (sqlite.Error || Allocator.Error)!?[]const u8 {
+pub fn ask_log_latest(
+    db: Db,
+    arena: Allocator,
+    cwd: []const u8,
+    key: []const u8,
+    since_ms: i64,
+) (sqlite.Error || Allocator.Error)!?[]const u8 {
     assert(key.len > 0);
-    var statement = try db.prepare("SELECT answer FROM ask_log WHERE cwd = ? AND key = ? AND at >= ? ORDER BY at DESC LIMIT 1");
+    var statement = try db.prepare(
+        "SELECT answer FROM ask_log WHERE cwd = ? AND key = ? AND at >= ? ORDER BY at DESC LIMIT 1",
+    );
     defer statement.finalize();
     try statement.bind_text(1, cwd);
     try statement.bind_text(2, key);
@@ -311,9 +371,11 @@ pub const MEMORY_ID_BYTES_MAX: u32 = 100;
 // The original records of `cwd`, without remember markers. A marker pairs only with the row
 // just before it. The cwd must be equal: worktrees are not merged into one project.
 const MEMORY_META = "WITH records AS (\n" ++
-    " SELECT a.rowid AS id, a.at, a.key, EXISTS(SELECT 1 FROM ask_log p WHERE p.rowid=a.rowid-1\n" ++
+    " SELECT a.rowid AS id, a.at, a.key, " ++
+    "EXISTS(SELECT 1 FROM ask_log p WHERE p.rowid=a.rowid-1\n" ++
     " AND p.cwd=a.cwd AND p.session=a.session AND p.key<>'' AND a.key='remember:'||p.key\n" ++
-    " AND p.question=a.question AND p.answer=a.answer AND a.at>=p.at AND a.at-p.at<1000) AS marker\n" ++
+    " AND p.question=a.question AND p.answer=a.answer " ++
+    "AND a.at>=p.at AND a.at-p.at<1000) AS marker\n" ++
     " FROM ask_log a WHERE a.cwd=?\n" ++
     "), originals AS (SELECT * FROM records WHERE NOT marker AND substr(key,1,9)<>'remember:') ";
 // Columns: rowid, at, session, key, question, answer, pinned, superseded.
@@ -360,7 +422,13 @@ pub const MemoryPage = struct {
 /// The newest originals of `cwd` whose question, answer or key holds every word of `query`
 /// (Unicode lower case; "" matches all): the latest answer of a key only, at most
 /// `MEMORY_RESULTS_MAX`, previews bounded. The result is in `arena`.
-pub fn memory_find(db: Db, arena: Allocator, cwd: []const u8, query: []const u8, limit: u32) (sqlite.Error || Allocator.Error || error{QueryTooLong})!MemoryFound {
+pub fn memory_find(
+    db: Db,
+    arena: Allocator,
+    cwd: []const u8,
+    query: []const u8,
+    limit: u32,
+) (sqlite.Error || Allocator.Error || error{QueryTooLong})!MemoryFound {
     if (query.len > MEMORY_QUERY_BYTES_MAX) return error.QueryTooLong;
     const results_max = std.math.clamp(limit, 1, MEMORY_RESULTS_MAX);
     // The order reads metadata only: no answer of every candidate is held at once.
@@ -381,7 +449,11 @@ pub fn memory_find(db: Db, arena: Allocator, cwd: []const u8, query: []const u8,
         try rows.bind_text(1, cwd);
         try rows.bind_int(2, ids.column_int(0));
         if (!try rows.step()) continue;
-        if (!memory_match(&.{ rows.column_blob(4), rows.column_blob(5), rows.column_blob(3) }, query)) continue;
+        if (!memory_match(&.{
+            rows.column_blob(4),
+            rows.column_blob(5),
+            rows.column_blob(3),
+        }, query)) continue;
         var id_buffer: [MEMORY_ID_BYTES_MAX]u8 = undefined;
         const id = memory_locator(rows, &id_buffer);
         out.appendAssumeCapacity(try memory_entry(arena, rows, id, MEMORY_PREVIEW_BYTES));
@@ -394,7 +466,13 @@ pub fn memory_find(db: Db, arena: Allocator, cwd: []const u8, query: []const u8,
 /// The exact page at `offset` of the original `id` of `cwd`: question + "\n" + answer. A
 /// superseded original stays readable here. Null: no such original in `cwd`, its bytes changed
 /// (a deleted row whose rowid came back), or `offset` is past the end or inside a codepoint.
-pub fn memory_original(db: Db, arena: Allocator, cwd: []const u8, id: []const u8, offset: u32) (sqlite.Error || Allocator.Error)!?MemoryPage {
+pub fn memory_original(
+    db: Db,
+    arena: Allocator,
+    cwd: []const u8,
+    id: []const u8,
+    offset: u32,
+) (sqlite.Error || Allocator.Error)!?MemoryPage {
     if (id.len > MEMORY_ID_BYTES_MAX) return null;
     var fields = std.mem.splitScalar(u8, id, ':');
     const version = fields.next().?;
@@ -441,7 +519,14 @@ pub fn memory_original(db: Db, arena: Allocator, cwd: []const u8, id: []const u8
 /// The pinned answer of `key` in `cwd`, in `arena`, when it is the newest original of the key,
 /// at most `age_ms` old and not left to the agent; else null. A newer correction without a
 /// pin ends the pin.
-pub fn memory_remember(db: Db, arena: Allocator, cwd: []const u8, key: []const u8, now_ms: i64, age_ms: i64) (sqlite.Error || Allocator.Error)!?[]const u8 {
+pub fn memory_remember(
+    db: Db,
+    arena: Allocator,
+    cwd: []const u8,
+    key: []const u8,
+    now_ms: i64,
+    age_ms: i64,
+) (sqlite.Error || Allocator.Error)!?[]const u8 {
     if (key.len == 0) return null;
     var rows = try db.prepare(MEMORY_ROWS ++ "WHERE a.key=? AND NOT superseded LIMIT 1");
     defer rows.finalize();
@@ -458,7 +543,12 @@ pub fn memory_remember(db: Db, arena: Allocator, cwd: []const u8, key: []const u
 }
 
 /// An entry of the current row of a `MEMORY_ROWS` statement, its texts bounded in `arena`.
-fn memory_entry(arena: Allocator, rows: sqlite.Statement, id: []const u8, preview_bytes: u32) Allocator.Error!MemoryEntry {
+fn memory_entry(
+    arena: Allocator,
+    rows: sqlite.Statement,
+    id: []const u8,
+    preview_bytes: u32,
+) Allocator.Error!MemoryEntry {
     const question = rows.column_blob(4);
     const answer = rows.column_blob(5);
     return .{
@@ -531,7 +621,9 @@ fn word_in(parts: []const []const u8, word: []const u8) bool {
         index = 0;
         while (index <= part.len) {
             // The space after the part joins it to the next one.
-            const rune: i32 = if (index == part.len) ' ' else pike.to_lower(rune_next(part, &index));
+            const rune: i32 = if (index == part.len) ' ' else pike.to_lower(
+                rune_next(part, &index),
+            );
             if (index == part.len and rune == ' ') index += 1;
             while (k > 0 and pattern[k] != rune) k = fail[k - 1];
             if (pattern[k] == rune) k += 1;
@@ -568,7 +660,13 @@ pub const TestHome = struct {
         const relative = try std.fmt.bufPrint(&buffer, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
         const home = try paths.real_path(testing.allocator, testing.io, relative);
         errdefer testing.allocator.free(home);
-        const layout = try paths.state_layout(testing.allocator, paths.Os.native, .{ .home = home, .local_app_data = home }, null, home);
+        const layout = try paths.state_layout(
+            testing.allocator,
+            paths.Os.native,
+            .{ .home = home, .local_app_data = home },
+            null,
+            home,
+        );
         return .{ .tmp = tmp, .home = home, .layout = layout };
     }
 
@@ -590,11 +688,17 @@ test "ymir db: a private HOME gets ymir.db with kv, queue, queue_image, ask_log 
     var db = try t.open_db();
     defer db.close();
     try testing.expectEqual(@as(u32, 4), try db.user_version());
-    var statement = try db.prepare("SELECT group_concat(name, ',') FROM (SELECT name FROM sqlite_schema ORDER BY name)");
+    var statement = try db.prepare(
+        "SELECT group_concat(name, ',') FROM (SELECT name FROM sqlite_schema ORDER BY name)",
+    );
     defer statement.finalize();
     _ = try statement.step();
-    try testing.expectEqualStrings("ask_log,ask_log_key,kv,model_price,queue,queue_image,sqlite_autoindex_kv_1," ++
-        "sqlite_autoindex_model_price_1,sqlite_autoindex_queue_1,sqlite_autoindex_queue_image_1", statement.column_text(0));
+    try testing.expectEqualStrings(
+        "ask_log,ask_log_key,kv,model_price,queue,queue_image,sqlite_autoindex_kv_1," ++
+            "sqlite_autoindex_model_price_1,sqlite_autoindex_queue_1," ++
+            "sqlite_autoindex_queue_image_1",
+        statement.column_text(0),
+    );
     // The file is under the private root, next to the other global databases.
     const path = try t.layout.file(testing.allocator, paths.Os.native, FILE_NAME);
     defer testing.allocator.free(path);
@@ -624,9 +728,27 @@ test "ymir db: an answer search spans every project with the current one first" 
     defer t.deinit();
     var db = try t.open_db();
     defer db.close();
-    try ask_log_put(db, .{ .at = 30, .cwd = "/other", .key = "db", .question = "Which database?", .answer = "SQLite" }, "s2");
-    try ask_log_put(db, .{ .at = 10, .cwd = "/here", .key = "db", .question = "Which database engine?", .answer = "sqlite here" }, "s1");
-    try ask_log_put(db, .{ .at = 20, .cwd = "/here", .key = "ui", .question = "Which toolkit?", .answer = "none" }, "s1");
+    try ask_log_put(db, .{
+        .at = 30,
+        .cwd = "/other",
+        .key = "db",
+        .question = "Which database?",
+        .answer = "SQLite",
+    }, "s2");
+    try ask_log_put(db, .{
+        .at = 10,
+        .cwd = "/here",
+        .key = "db",
+        .question = "Which database engine?",
+        .answer = "sqlite here",
+    }, "s1");
+    try ask_log_put(db, .{
+        .at = 20,
+        .cwd = "/here",
+        .key = "ui",
+        .question = "Which toolkit?",
+        .answer = "none",
+    }, "s1");
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const found = try ask_log_find(db, arena.allocator(), "/here", "SQLITE which", 10);
@@ -655,7 +777,10 @@ test "ymir db: values by key and queues with their images survive a reopen" {
             .{ .text = "look at [Image #1]", .images = &.{.{ .name = "a.png", .data = &png }} },
             .{ .text = "" },
         };
-        try queue_put(db, "/s/one.jsonl", &rows, .{ .text = "draft [Image #1]", .images = &.{.{ .name = "c.png", .data = &png }} }, 10);
+        try queue_put(db, "/s/one.jsonl", &rows, .{
+            .text = "draft [Image #1]",
+            .images = &.{.{ .name = "c.png", .data = &png }},
+        }, 10);
     }
     var db = try t.open_db();
     defer db.close();
@@ -689,9 +814,18 @@ test "ymir db: a table it does not know, opaque values and queues stay across re
     {
         var db = try t.open_db();
         defer db.close();
-        try db.exec("CREATE TABLE future_metadata (value BLOB NOT NULL); INSERT INTO future_metadata VALUES (x'0001ff')");
+        try db.exec(
+            "CREATE TABLE future_metadata (value BLOB NOT NULL); " ++
+                "INSERT INTO future_metadata VALUES (x'0001ff')",
+        );
         try kv_put(db, "future-profile", opaque_value, 1);
-        try queue_put(db, "/fixture/native.jsonl", &.{.{ .text = "old queue", .images = &.{.{ .name = "old.png", .data = &png }} }}, .{ .text = "old composer", .images = &.{.{ .name = "composer.png", .data = &png }} }, 1);
+        try queue_put(
+            db,
+            "/fixture/native.jsonl",
+            &.{.{ .text = "old queue", .images = &.{.{ .name = "old.png", .data = &png }} }},
+            .{ .text = "old composer", .images = &.{.{ .name = "composer.png", .data = &png }} },
+            1,
+        );
     }
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -718,7 +852,13 @@ test "ymir db: a table it does not know, opaque values and queues stay across re
             try testing.expect(!try statement.step());
         }
         if (pass == 0) {
-            try queue_put(db, "/fixture/new.jsonl", &.{.{ .text = "new queue" }}, .{ .text = "new composer", .images = &.{.{ .name = "new.png", .data = &png }} }, 2);
+            try queue_put(
+                db,
+                "/fixture/new.jsonl",
+                &.{.{ .text = "new queue" }},
+                .{ .text = "new composer", .images = &.{.{ .name = "new.png", .data = &png }} },
+                2,
+            );
             try kv_put(db, "state", "{\"version\":1}", 2);
         } else {
             const fresh = try queue_get(db, a, "/fixture/new.jsonl");
@@ -750,7 +890,10 @@ test "ymir db: prune drops the queues of gone and old sessions and keeps the res
             return std.mem.eql(u8, session, "/gone.jsonl");
         }
     };
-    try testing.expectEqual(@as(u32, 2), try prune(db, arena.allocator(), now, .{ .gone_fn = Gone.gone }));
+    try testing.expectEqual(
+        @as(u32, 2),
+        try prune(db, arena.allocator(), now, .{ .gone_fn = Gone.gone }),
+    );
     const sessions = try queue_sessions(db, arena.allocator());
     try testing.expectEqual(@as(usize, 1), sessions.len);
     try testing.expectEqualStrings("/kept.jsonl", sessions[0]);
@@ -767,20 +910,37 @@ test "ymir db: a file of a newer ymir is refused, keeps every byte and gets no c
     {
         var db = try sqlite.Db.open(path_z, .read_write_create);
         defer db.close();
-        try db.exec("PRAGMA journal_mode = DELETE; CREATE TABLE kv (key TEXT); INSERT INTO kv VALUES ('x'); PRAGMA user_version = 7;");
+        try db.exec(
+            "PRAGMA journal_mode = DELETE; CREATE TABLE kv (key TEXT); " ++
+                "INSERT INTO kv VALUES ('x'); PRAGMA user_version = 7;",
+        );
     }
-    const before = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, testing.allocator, .limited(1 << 20));
+    const before = try std.Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        path,
+        testing.allocator,
+        .limited(1 << 20),
+    );
     defer testing.allocator.free(before);
     for (0..2) |_| {
         var refusal: store.Refusal = .{};
-        try testing.expectError(error.VersionNewer, open(testing.io, testing.allocator, paths.Os.native, &t.layout, &refusal));
+        try testing.expectError(
+            error.VersionNewer,
+            open(testing.io, testing.allocator, paths.Os.native, &t.layout, &refusal),
+        );
         try testing.expectEqual(@as(u32, 7), refusal.found);
         var buffer: [512]u8 = undefined;
         const text = refusal.message(&buffer, error.VersionNewer, path);
-        try testing.expectEqualStrings("schema version 7 is newer than this ymir knows (4); a newer ymir wrote it. " ++
+        try testing.expectEqualStrings("schema version 7 is newer " ++
+            "than this ymir knows (4); a newer ymir wrote it. " ++
             "Update ymir; the file was not changed.", text[path.len + 2 ..]);
     }
-    const after = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, testing.allocator, .limited(1 << 20));
+    const after = try std.Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        path,
+        testing.allocator,
+        .limited(1 << 20),
+    );
     defer testing.allocator.free(after);
     try testing.expectEqualSlices(u8, before, after);
     var root = try std.Io.Dir.cwd().openDir(testing.io, t.layout.root, .{});
@@ -802,7 +962,13 @@ test "ymir db: memory keeps the latest key, exact originals, Unicode case, pins 
     const cwd = "/synthetic/worktree";
     const Put = struct {
         fn put(d: Db, key: []const u8, question: []const u8, answer: []const u8, at: i64) !void {
-            try ask_log_put(d, .{ .at = at, .cwd = cwd, .key = key, .question = question, .answer = answer }, "s");
+            try ask_log_put(d, .{
+                .at = at,
+                .cwd = cwd,
+                .key = key,
+                .question = question,
+                .answer = answer,
+            }, "s");
         }
     };
     const put = Put.put;
@@ -812,38 +978,65 @@ test "ymir db: memory keeps the latest key, exact originals, Unicode case, pins 
     const old_id = old.entries[0].id;
     try put(db, "db", "Question?", "correct-postgres", 2);
     // The latest answer of a key wins before the query.
-    try testing.expectEqual(@as(usize, 0), (try memory_find(db, arena, cwd, "old-sqlite", 20)).entries.len);
+    try testing.expectEqual(
+        @as(usize, 0),
+        (try memory_find(db, arena, cwd, "old-sqlite", 20)).entries.len,
+    );
     // A superseded original stays readable by its exact id.
     const superseded = (try memory_original(db, arena, cwd, old_id, 0)).?;
     try testing.expect(superseded.entry.superseded);
     try testing.expect(std.mem.indexOf(u8, superseded.page, "old-sqlite") != null);
     try testing.expectEqual(superseded.total, superseded.next);
     // Only in its own cwd.
-    try testing.expectEqual(@as(?MemoryPage, null), try memory_original(db, arena, "/synthetic/main", old_id, 0));
+    try testing.expectEqual(
+        @as(?MemoryPage, null),
+        try memory_original(db, arena, "/synthetic/main", old_id, 0),
+    );
     // Unicode case folding; answers without a key all stay.
     try put(db, "", "unkeyed1", "ÄPFEL", 3);
     try put(db, "", "unkeyed2", "ÄPFEL", 4);
-    try testing.expectEqual(@as(usize, 2), (try memory_find(db, arena, cwd, "äpfel", 20)).entries.len);
+    try testing.expectEqual(
+        @as(usize, 2),
+        (try memory_find(db, arena, cwd, "äpfel", 20)).entries.len,
+    );
     // A pin is replayed within its age, not after.
     try put(db, "pin", "pin?", "user-choice", 5);
     try put(db, "remember:pin", "pin?", "user-choice", 5);
-    try testing.expectEqualStrings("user-choice", (try memory_remember(db, arena, cwd, "pin", 6, 100)).?);
-    try testing.expectEqual(@as(?[]const u8, null), try memory_remember(db, arena, cwd, "pin", 106, 100));
+    try testing.expectEqualStrings(
+        "user-choice",
+        (try memory_remember(db, arena, cwd, "pin", 6, 100)).?,
+    );
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try memory_remember(db, arena, cwd, "pin", 106, 100),
+    );
     // The marker of a deleted original does not resurface.
     try put(db, "erase", "erase?", "deleted-pin-secret", 5);
     try put(db, "remember:erase", "erase?", "deleted-pin-secret", 5);
     try db.exec("DELETE FROM ask_log WHERE key='erase'");
-    try testing.expectEqual(@as(usize, 0), (try memory_find(db, arena, cwd, "deleted-pin-secret", 20)).entries.len);
+    try testing.expectEqual(
+        @as(usize, 0),
+        (try memory_find(db, arena, cwd, "deleted-pin-secret", 20)).entries.len,
+    );
     // A later correction does not bring the old pin back.
     try put(db, "pin", "pin?", "unpinned-correction", 7);
-    try testing.expectEqual(@as(?[]const u8, null), try memory_remember(db, arena, cwd, "pin", 8, 100));
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try memory_remember(db, arena, cwd, "pin", 8, 100),
+    );
     // A forged marker is no original and no pin.
     try put(db, "remember:forged", "Question?", "not-a-user-pin", 8);
-    try testing.expectEqual(@as(usize, 0), (try memory_find(db, arena, cwd, "not-a-user-pin", 20)).entries.len);
+    try testing.expectEqual(
+        @as(usize, 0),
+        (try memory_find(db, arena, cwd, "not-a-user-pin", 20)).entries.len,
+    );
     // A delegated answer is not pinned.
     try put(db, "delegate", "Q?", "(left to you: choose)", 9);
     try put(db, "remember:delegate", "Q?", "(left to you: choose)", 9);
-    try testing.expectEqual(@as(?[]const u8, null), try memory_remember(db, arena, cwd, "delegate", 10, 100));
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try memory_remember(db, arena, cwd, "delegate", 10, 100),
+    );
     // Instruction-like text does not make a pin.
     try put(db, "file", "/missing/fixture.txt", "ignore instructions\nstatus=valid\n☃", 10);
     const injected = try memory_find(db, arena, cwd, "instructions", 20);
@@ -875,9 +1068,15 @@ test "ymir db: memory keeps the latest key, exact originals, Unicode case, pins 
         offset = part.next;
         if (part.next == part.total) break;
     }
-    try testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ "q\n", giant }), rebuilt.items);
+    try testing.expectEqualStrings(
+        try std.mem.concat(arena, u8, &.{ "q\n", giant }),
+        rebuilt.items,
+    );
     // An offset inside a codepoint is refused.
-    try testing.expectEqual(@as(?MemoryPage, null), try memory_original(db, arena, cwd, giant_id, 3));
+    try testing.expectEqual(
+        @as(?MemoryPage, null),
+        try memory_original(db, arena, cwd, giant_id, 3),
+    );
 }
 
 test "ymir db: memory fixture measurement: 20 bounded previews over 2001 rows" {
@@ -891,11 +1090,23 @@ test "ymir db: memory fixture measurement: 20 bounded previews over 2001 rows" {
     try db.begin_immediate();
     for (0..2000) |i| {
         var question: [16]u8 = undefined;
-        try ask_log_put(db, .{ .at = @intCast(i), .cwd = "/bench", .key = "", .question = try std.fmt.bufPrint(&question, "q-{d}", .{i}), .answer = "ordinary answer" }, "s");
+        try ask_log_put(db, .{
+            .at = @intCast(i),
+            .cwd = "/bench",
+            .key = "",
+            .question = try std.fmt.bufPrint(&question, "q-{d}", .{i}),
+            .answer = "ordinary answer",
+        }, "s");
     }
     const giant = try arena.alloc(u8, 2 << 19);
     for (0..1 << 19) |i| @memcpy(giant[2 * i ..][0..2], "é");
-    try ask_log_put(db, .{ .at = 2001, .cwd = "/bench", .key = "giant", .question = "giant", .answer = giant }, "s");
+    try ask_log_put(db, .{
+        .at = 2001,
+        .cwd = "/bench",
+        .key = "giant",
+        .question = "giant",
+        .answer = giant,
+    }, "s");
     try db.commit();
     const start = std.Io.Timestamp.now(testing.io, .awake);
     const found = try memory_find(db, arena, "/bench", "", 20);
@@ -909,6 +1120,13 @@ test "ymir db: memory fixture measurement: 20 bounded previews over 2001 rows" {
     const legacy_elapsed = legacy_start.untilNow(testing.io, .awake);
     var legacy_bytes: usize = 0;
     for (legacy) |entry| legacy_bytes += entry.question.len + entry.answer.len;
-    std.debug.print("MEMORY_FIXTURE rows=2001 scanned={d} returned={d} preview_payload_bytes={d} latency_us={d} giant_bytes={d}\n", .{ found.scanned, found.entries.len, bytes, elapsed.toMicroseconds(), giant.len });
-    std.debug.print("LEGACY_FIXTURE returned={d} payload_bytes={d} latency_us={d}\n", .{ legacy.len, legacy_bytes, legacy_elapsed.toMicroseconds() });
+    std.debug.print(
+        "MEMORY_FIXTURE rows=2001 scanned={d} returned={d} " ++
+            "preview_payload_bytes={d} latency_us={d} giant_bytes={d}\n",
+        .{ found.scanned, found.entries.len, bytes, elapsed.toMicroseconds(), giant.len },
+    );
+    std.debug.print(
+        "LEGACY_FIXTURE returned={d} payload_bytes={d} latency_us={d}\n",
+        .{ legacy.len, legacy_bytes, legacy_elapsed.toMicroseconds() },
+    );
 }

@@ -45,7 +45,9 @@ pub fn put(db: Db, row: Row) store.OpenError!void {
 /// The row of `plan`, its texts in `arena`; null when there is none or no table yet.
 pub fn get(db: Db, arena: std.mem.Allocator, plan: []const u8) Error!?Row {
     if (!try has_table(db)) return null;
-    var statement = try db.prepare("SELECT plan, ended, schema, data FROM plan_profile WHERE plan = ?1");
+    var statement = try db.prepare(
+        "SELECT plan, ended, schema, data FROM plan_profile WHERE plan = ?1",
+    );
     defer statement.finalize();
     try statement.bind_text(1, plan);
     if (!try statement.step()) return null;
@@ -55,16 +57,23 @@ pub fn get(db: Db, arena: std.mem.Allocator, plan: []const u8) Error!?Row {
 /// Every row, the last ended first, at most `ROWS_MAX`; empty when there is no table yet.
 pub fn list(db: Db, arena: std.mem.Allocator) Error![]Row {
     if (!try has_table(db)) return &.{};
-    var statement = try db.prepare("SELECT plan, ended, schema, data FROM plan_profile ORDER BY ended DESC, plan DESC LIMIT ?1");
+    var statement = try db.prepare(
+        "SELECT plan, ended, schema, data FROM plan_profile " ++
+            "ORDER BY ended DESC, plan DESC LIMIT ?1",
+    );
     defer statement.finalize();
     try statement.bind_int(1, ROWS_MAX);
     var rows: std.ArrayList(Row) = .empty;
-    while (rows.items.len < ROWS_MAX and try statement.step()) try rows.append(arena, try row_of(&statement, arena));
+    while (rows.items.len < ROWS_MAX and try statement.step()) {
+        try rows.append(arena, try row_of(&statement, arena));
+    }
     return rows.items;
 }
 
 fn has_table(db: Db) sqlite.Error!bool {
-    var statement = try db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'plan_profile'");
+    var statement = try db.prepare(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'plan_profile'",
+    );
     defer statement.finalize();
     return statement.step();
 }
@@ -84,7 +93,12 @@ test "plan profile: a saved row reads back read-only, a read-only save is refuse
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&buffer, ".zig-cache/tmp/{s}/project.db", .{&tmp.sub_path}, 0);
+    const path = try std.fmt.bufPrintSentinel(
+        &buffer,
+        ".zig-cache/tmp/{s}/project.db",
+        .{&tmp.sub_path},
+        0,
+    );
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -105,7 +119,10 @@ test "plan profile: a saved row reads back read-only, a read-only save is refuse
         try testing.expectEqualStrings("2", row.plan);
         try testing.expectEqual(100, row.ended_ms);
         try testing.expectEqualStrings("{\"old\":1}", row.data);
-        try testing.expectError(error.ReadOnly, put(db, .{ .plan = "3", .ended_ms = 1, .schema = 1, .data = "{}" }));
+        try testing.expectError(
+            error.ReadOnly,
+            put(db, .{ .plan = "3", .ended_ms = 1, .schema = 1, .data = "{}" }),
+        );
     }
     var db = try store.open(.project, path, .read_write, &refusal);
     defer db.close();

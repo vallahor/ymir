@@ -91,7 +91,8 @@ pub const Side = enum {
 
 /// Why a fork was not written: a refusal before any file, or a failed step.
 pub const ForkError = store.OpenError || oracle_seed.WriteError || std.Io.Writer.Error ||
-    std.Io.Dir.CreateDirPathError || std.Io.Dir.CreateDirError || error{ NoSource, TargetExists, FolderExists, BadPathName };
+    std.Io.Dir.CreateDirPathError || std.Io.Dir.CreateDirError ||
+    error{ NoSource, TargetExists, FolderExists, BadPathName };
 
 /// The end of a fork job on the pool.
 pub const ForkOutcome = union(enum) { written, failed: ForkError };
@@ -748,8 +749,10 @@ test "fork worker: a fork copies the parent's history under its own meta without
     {
         var db = try store.open(.session, parent_path, .read_write, &refusal);
         defer db.close();
-        try db.exec("INSERT INTO meta (k, id, created, title) VALUES (0, 's_parent', 1, 'the title');" ++
-            "INSERT INTO event (type, at, data) VALUES ('turn.started', 1, '{}'), ('turn.completed', 2, '{}');" ++
+        try db.exec("INSERT INTO meta (k, id, created, title) " ++
+            "VALUES (0, 's_parent', 1, 'the title');" ++
+            "INSERT INTO event (type, at, data) VALUES ('turn.started', 1, '{}'), " ++
+            "('turn.completed', 2, '{}');" ++
             "INSERT INTO item (id, seq, kind, data) VALUES ('i1', 1, 'user_message', '{}');" ++
             "INSERT INTO queue (pos, text, at) VALUES (0, 'queued', 1);" ++
             "INSERT INTO inbox (at, sender, text) VALUES (1, 'x', 'mail');");
@@ -784,7 +787,10 @@ test "fork worker: a fork copies the parent's history under its own meta without
         try testing.expectEqual(@as(i64, 1), try test_count(db, "SELECT count(*) FROM item"));
         try testing.expectEqual(@as(i64, 0), try test_count(db, "SELECT count(*) FROM queue"));
         try testing.expectEqual(@as(i64, 0), try test_count(db, "SELECT count(*) FROM inbox"));
-        try testing.expectEqual(@as(i64, 2), try test_count(db, "SELECT fork_seq FROM meta WHERE id = 'b_side' " ++
+        try testing.expectEqual(@as(
+            i64,
+            2,
+        ), try test_count(db, "SELECT fork_seq FROM meta WHERE id = 'b_side' " ++
             "AND parent = 's_parent' AND title = 'the title' AND created = 5"));
     }
 
@@ -794,7 +800,14 @@ test "fork worker: a fork copies the parent's history under its own meta without
     const sessions = std.fs.path.dirname(job.dir).?;
     const longest = "b_" ++ @as([index.ID_BYTES_MAX - 2]u8, @splat('x'));
     const multibyte = "b_" ++ std.mem.asBytes(&@as([64][2]u8, @splat("é".*))).*;
-    const candidates = [_][]const u8{ longest, "b_equal", "b_old", multibyte, "b_bad.id", "b_wrong" };
+    const candidates = [_][]const u8{
+        longest,
+        "b_equal",
+        "b_old",
+        multibyte,
+        "b_bad.id",
+        "b_wrong",
+    };
     for (candidates, [_]i64{ 10, 10, 3, 20, 21, 22 }) |id, at| {
         const to = try gpa.printSentinel("{s}/{s}/session.db", .{ sessions, id }, 0);
         defer gpa.free(to);
@@ -806,10 +819,19 @@ test "fork worker: a fork copies the parent's history under its own meta without
         fork_run(&other);
         try testing.expect(other.outcome.? == .written);
     }
-    try testing.expectEqualStrings(longest, (try index.side_last(gpa, io, root, &id_buffer, "s_parent", .btw)).?);
+    try testing.expectEqualStrings(
+        longest,
+        (try index.side_last(gpa, io, root, &id_buffer, "s_parent", .btw)).?,
+    );
     try testing.expectEqual(null, try index.side_last(gpa, io, root, &id_buffer, "s_other", .btw));
-    try testing.expectEqual(null, try index.side_last(gpa, io, root, &id_buffer, "s_parent", .oracle));
-    try testing.expectEqual(null, try index.side_last(gpa, io, root, &id_buffer, "s_parent", .fork));
+    try testing.expectEqual(
+        null,
+        try index.side_last(gpa, io, root, &id_buffer, "s_parent", .oracle),
+    );
+    try testing.expectEqual(
+        null,
+        try index.side_last(gpa, io, root, &id_buffer, "s_parent", .fork),
+    );
 
     // A missing parent: refused, and no folder for the new session.
     const none_path = try session_module.db_path(gpa, root, "s_none");
@@ -825,12 +847,21 @@ test "fork worker: a fork copies the parent's history under its own meta without
         .to = lost_path,
     };
     try testing.expectError(error.NoSource, fork_write(&lost));
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, ".ymir/local/sessions/s_x", .{}));
+    try testing.expectError(
+        error.FileNotFound,
+        tmp.dir.statFile(io, ".ymir/local/sessions/s_x", .{}),
+    );
 
     // The parent stays as it was.
     var parent = try store.open(.session, parent_path, .read_only, &refusal);
     defer parent.close();
     try testing.expectEqual(@as(i64, 1), try test_count(parent, "SELECT count(*) FROM queue"));
     try testing.expectEqual(@as(i64, 1), try test_count(parent, "SELECT count(*) FROM inbox"));
-    try testing.expectEqual(@as(i64, 1), try test_count(parent, "SELECT count(*) FROM meta WHERE id = 's_parent' AND parent = '' AND fork_seq = 0"));
+    try testing.expectEqual(
+        @as(i64, 1),
+        try test_count(
+            parent,
+            "SELECT count(*) FROM meta WHERE id = 's_parent' AND parent = '' AND fork_seq = 0",
+        ),
+    );
 }

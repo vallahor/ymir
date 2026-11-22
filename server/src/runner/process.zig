@@ -613,7 +613,13 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     // ymir.db's model_price prices a call whose provider reports no cost; with no file the
     // cost of such a call stays unknown.
     var price_refusal: store.Refusal = .{};
-    var price_db: ?store.Db = ymir_db.open(io, gpa, os, &layout, &price_refusal) catch |err| no_prices: {
+    var price_db: ?store.Db = ymir_db.open(
+        io,
+        gpa,
+        os,
+        &layout,
+        &price_refusal,
+    ) catch |err| no_prices: {
         std.log.warn("prices: ymir.db did not open: {t}", .{err});
         break :no_prices null;
     };
@@ -3613,18 +3619,28 @@ test "runner process: the runner reads and writes the client ymir.db at version 
     var refusal: store.Refusal = .{};
     {
         // A hosted project has project.db before the runner starts.
-        var project = try store.open(.project, try arena.printSentinel("{s}/.ymir/local/project.db", .{root}, 0), .read_write, &refusal);
+        var project = try store.open(
+            .project,
+            try arena.printSentinel("{s}/.ymir/local/project.db", .{root}, 0),
+            .read_write,
+            &refusal,
+        );
         defer project.close();
         var client = try store.open(.ymir, path, .read_write, &refusal);
         defer client.close();
-        try client.exec("INSERT INTO ask_log VALUES (1, '', 's_seed', 'colour', 'Colour?', 'cobalt')");
+        try client.exec(
+            "INSERT INTO ask_log VALUES (1, '', 's_seed', 'colour', 'Colour?', 'cobalt')",
+        );
     }
     const fake = @import("../providers/fake.zig");
     const script =
         \\local row = decisions{query='colour'}
         \\return ask_user{questions={{question=row:match('A: "([^"]+)"'), key='colour', kind='text'}}}
     ;
-    const replies = [_]fake.Reply{ .{ .script = .{ .tool = script, .tool_name = "codemode", .tool_arg = "code" } }, .{ .script = .{ .text = "done" } } };
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .tool = script, .tool_name = "codemode", .tool_arg = "code" } },
+        .{ .script = .{ .text = "done" } },
+    };
     var provider = try fake.Server.init(io, 0, &replies);
     defer provider.deinit(io, gpa);
     var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
@@ -3642,7 +3658,14 @@ test "runner process: the runner reads and writes the client ymir.db at version 
     try env.put("YMIR_PROVIDER_FAKE_URL", provider.url(&url));
     try env.put("YMIR_TRUST_ROOTS", root);
     var child = try std.process.spawn(io, .{
-        .argv = &.{ try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena), "--run", "--root", root, "--session", "s_colour" },
+        .argv = &.{
+            try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena),
+            "--run",
+            "--root",
+            root,
+            "--session",
+            "s_colour",
+        },
         .environ_map = &env,
         .cwd = .{ .path = root },
         .stdin = .pipe,
@@ -3650,8 +3673,14 @@ test "runner process: the runner reads and writes the client ymir.db at version 
         .stderr = .inherit,
     });
     defer child.kill(io);
-    try child.stdin.?.writeStreamingAll(io, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_colour\",\"input\":{\"text\":\"ask\"}}}\n");
-    const deadline: std.Io.Timeout = .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(30), .clock = .awake }) };
+    try child.stdin.?.writeStreamingAll(
+        io,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\"," ++
+            "\"params\":{\"session\":\"s_colour\",\"input\":{\"text\":\"ask\"}}}\n",
+    );
+    const deadline: std.Io.Timeout = .{
+        .deadline = .fromNow(io, .{ .raw = .fromSeconds(30), .clock = .awake }),
+    };
     var buffer: [128 * 1024]u8 = undefined;
     var used: usize = 0;
     var answered = false;
@@ -3659,7 +3688,9 @@ test "runner process: the runner reads and writes the client ymir.db at version 
     for (0..buffer.len) |_| {
         if (used == buffer.len) return error.LineTooLong;
         var vectors = [_][]u8{buffer[used..]};
-        const op = try io.operateTimeout(.{ .file_read_streaming = .{ .file = child.stdout.?, .data = &vectors } }, deadline);
+        const op = try io.operateTimeout(.{
+            .file_read_streaming = .{ .file = child.stdout.?, .data = &vectors },
+        }, deadline);
         const n = op.file_read_streaming catch |err| switch (err) {
             error.EndOfStream => break,
             else => |other| return other,
@@ -3672,8 +3703,20 @@ test "runner process: the runner reads and writes the client ymir.db at version 
             start = end + 1;
             if (std.mem.find(u8, line, "\"method\":\"request/dialog\"") != null) {
                 try testing.expect(std.mem.find(u8, line, "cobalt") != null);
-                const rpc = try std.json.parseFromSliceLeaky(struct { id: u64 }, arena, line, .{ .ignore_unknown_fields = true });
-                try child.stdin.?.writeStreamingAll(io, try arena.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"value\":{{\"answers\":[{{\"text\":\"ochre\"}}]}}}}}}\n", .{rpc.id}));
+                const rpc = try std.json.parseFromSliceLeaky(
+                    struct { id: u64 },
+                    arena,
+                    line,
+                    .{ .ignore_unknown_fields = true },
+                );
+                try child.stdin.?.writeStreamingAll(
+                    io,
+                    try arena.print(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"value\":{{" ++
+                            "\"answers\":[{{\"text\":\"ochre\"}}]}}}}}}\n",
+                        .{rpc.id},
+                    ),
+                );
                 answered = true;
             }
             if (std.mem.find(u8, line, "\"type\":\"turn.completed\"") != null and !completed) {
@@ -3691,7 +3734,9 @@ test "runner process: the runner reads and writes the client ymir.db at version 
     var client = try sqlite.Db.open(path, .read_only);
     defer client.close();
     try testing.expectEqual(4, try client.user_version());
-    var row = try client.prepare("SELECT answer FROM ask_log WHERE key = 'colour' ORDER BY at DESC LIMIT 1");
+    var row = try client.prepare(
+        "SELECT answer FROM ask_log WHERE key = 'colour' ORDER BY at DESC LIMIT 1",
+    );
     defer row.finalize();
     try testing.expect(try row.step());
     try testing.expectEqualStrings("ochre", row.column_text(0));
@@ -3709,9 +3754,27 @@ test "runner process: decide{}, decisions{} and ask_user{} in a worker's codemod
     const today = now - 1000;
     const two_days = now - 2 * std.time.ms_per_day - 1000;
     const answers = rig.coordination.ymir_db.?;
-    try ymir_db.ask_log_put(answers, .{ .at = today, .cwd = rig.root, .key = "db", .question = "Which database?", .answer = "SQLite" }, "s_0");
-    try ymir_db.ask_log_put(answers, .{ .at = two_days, .cwd = "/other", .key = "db", .question = "Which database engine?", .answer = "Postgres" }, "s_0");
-    try ymir_db.ask_log_put(answers, .{ .at = today, .cwd = rig.root, .key = "ui", .question = "Which toolkit?", .answer = "none" }, "s_0");
+    try ymir_db.ask_log_put(answers, .{
+        .at = today,
+        .cwd = rig.root,
+        .key = "db",
+        .question = "Which database?",
+        .answer = "SQLite",
+    }, "s_0");
+    try ymir_db.ask_log_put(answers, .{
+        .at = two_days,
+        .cwd = "/other",
+        .key = "db",
+        .question = "Which database engine?",
+        .answer = "Postgres",
+    }, "s_0");
+    try ymir_db.ask_log_put(answers, .{
+        .at = today,
+        .cwd = rig.root,
+        .key = "ui",
+        .question = "Which toolkit?",
+        .answer = "none",
+    }, "s_0");
 
     const SCRIPT =
         \\local _, none = pcall(decide, {what='use sqlite', why='one file', evidence='docs/a.md:3'})

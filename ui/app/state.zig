@@ -281,11 +281,21 @@ pub fn project_mode(state: *const State, cwd: []const u8) ?SecurityMode {
     return state.project_modes.get(cwd);
 }
 
-pub fn set_project_mode(gpa: Allocator, state: *State, cwd: []const u8, mode: SecurityMode) Allocator.Error!void {
+pub fn set_project_mode(
+    gpa: Allocator,
+    state: *State,
+    cwd: []const u8,
+    mode: SecurityMode,
+) Allocator.Error!void {
     try put_owned_key(gpa, &state.project_modes, cwd, mode);
 }
 
-fn put_owned_key(gpa: Allocator, map: anytype, key: []const u8, value: anytype) Allocator.Error!void {
+fn put_owned_key(
+    gpa: Allocator,
+    map: anytype,
+    key: []const u8,
+    value: anytype,
+) Allocator.Error!void {
     if (map.getPtr(key)) |slot| {
         slot.* = value;
         return;
@@ -295,7 +305,7 @@ fn put_owned_key(gpa: Allocator, map: anytype, key: []const u8, value: anytype) 
     try map.put(gpa, owned, value);
 }
 
-/// A family name: short, valid UTF-8, no control characters (it is shown and compared, never a path).
+/// A family name is short UTF-8 without controls. It is shown and compared, never used as a path.
 pub fn font_name_ok(text: []const u8) bool {
     return text.len <= FONT_NAME_MAX and plain_text(text, .no_c0);
 }
@@ -376,7 +386,11 @@ pub fn set_font_name(gpa: Allocator, dst: *[]const u8, name: []const u8) Allocat
 /// trigger table with a bad or repeated symbol is the default one.
 pub fn settings_clamp(settings: *Settings) void {
     const s = settings;
-    s.full_access_highlight_s = std.math.clamp(s.full_access_highlight_s, 1, FULL_ACCESS_HIGHLIGHT_MAX);
+    s.full_access_highlight_s = std.math.clamp(
+        s.full_access_highlight_s,
+        1,
+        FULL_ACCESS_HIGHLIGHT_MAX,
+    );
     s.workers_cleanup_s = std.math.clamp(s.workers_cleanup_s, -1, WORKERS_CLEANUP_MAX);
     s.workers_max = std.math.clamp(s.workers_max, 1, WORKERS_MAX);
     s.workers_max_session = std.math.clamp(s.workers_max_session, 1, WORKERS_MAX);
@@ -399,7 +413,8 @@ pub fn settings_clamp(settings: *Settings) void {
 /// A trigger symbol is one printable character that is not a letter, a digit or a space. Outside
 /// ASCII only the controls and the spaces are known: a letter there passes.
 pub fn trigger_symbol_ok(code: u21) bool {
-    if (code <= ' ' or code == DEL or code > 0x10FFFF or code == std.unicode.replacement_character) return false;
+    if (code <= ' ' or code == DEL) return false;
+    if (code > 0x10FFFF or code == std.unicode.replacement_character) return false;
     if (code < 0x80) return !std.ascii.isAlphanumeric(@intCast(code));
     if (code <= C1_LAST) return false;
     return switch (code) {
@@ -483,7 +498,12 @@ pub fn add_project(gpa: Allocator, state: *State, cwd: []const u8) Allocator.Err
 
 /// Moves project cwd just before project before ("" or not listed: the end); one not listed yet
 /// joins. False when nothing moved.
-pub fn move_project(gpa: Allocator, state: *State, cwd: []const u8, before: []const u8) Allocator.Error!bool {
+pub fn move_project(
+    gpa: Allocator,
+    state: *State,
+    cwd: []const u8,
+    before: []const u8,
+) Allocator.Error!bool {
     if (cwd.len == 0 or std.mem.eql(u8, cwd, before)) return false;
     const list = &state.projects;
     const from = index_of(list.items, cwd);
@@ -503,7 +523,11 @@ fn index_of(list: []const []const u8, key: []const u8) ?usize {
 
 /// The sidebar's order of keys (project cwds): the pinned ones, then the rest, each group by its
 /// place in projects; keys not listed after those, in keys' order. The caller frees the result.
-pub fn project_order(gpa: Allocator, state: *const State, keys: []const []const u8) Allocator.Error![]u32 {
+pub fn project_order(
+    gpa: Allocator,
+    state: *const State,
+    keys: []const []const u8,
+) Allocator.Error![]u32 {
     const out = try gpa.alloc(u32, keys.len);
     var count: usize = 0;
     for ([_]bool{ true, false }) |pinned| {
@@ -530,14 +554,21 @@ pub fn project_order(gpa: Allocator, state: *const State, keys: []const []const 
     return out;
 }
 
-pub fn mark_visited(gpa: Allocator, state: *State, path: []const u8, now_s: i64) Allocator.Error!void {
+pub fn mark_visited(
+    gpa: Allocator,
+    state: *State,
+    path: []const u8,
+    now_s: i64,
+) Allocator.Error!void {
     try put_owned_key(gpa, &state.last_visited, path, now_s);
     const count = state.last_visited.count();
     if (count <= LAST_VISITED_KEEP) return;
     const Visit = struct { at: i64, index: u32 };
     const visits = try gpa.alloc(Visit, count);
     defer gpa.free(visits);
-    for (state.last_visited.values(), 0..) |at, index| visits[index] = .{ .at = at, .index = @intCast(index) };
+    for (state.last_visited.values(), 0..) |at, index| {
+        visits[index] = .{ .at = at, .index = @intCast(index) };
+    }
     const Order = struct {
         fn less(_: void, a: Visit, b: Visit) bool {
             return a.at < b.at;
@@ -559,7 +590,12 @@ pub fn mark_visited(gpa: Allocator, state: *State, path: []const u8, now_s: i64)
 }
 
 /// The user folded (or unfolded) a sidebar folder: kept across restarts.
-pub fn set_folded(gpa: Allocator, state: *State, key: []const u8, folded: bool) Allocator.Error!void {
+pub fn set_folded(
+    gpa: Allocator,
+    state: *State,
+    key: []const u8,
+    folded: bool,
+) Allocator.Error!void {
     try put_owned_key(gpa, &state.folded, key, folded);
 }
 
@@ -600,7 +636,13 @@ pub fn auto_skills(state: *const State, cwd: []const u8) []const []const u8 {
 
 /// Turns skill name on or off in the global list (cwd "") or in project cwd's own list (made as
 /// a copy of the global one on its first change).
-pub fn auto_skill_set(gpa: Allocator, state: *State, cwd: []const u8, name: []const u8, on: bool) Allocator.Error!void {
+pub fn auto_skill_set(
+    gpa: Allocator,
+    state: *State,
+    cwd: []const u8,
+    name: []const u8,
+    on: bool,
+) Allocator.Error!void {
     const list = if (cwd.len == 0) &state.auto_skills else list: {
         try auto_skills_own(gpa, state, cwd, true);
         break :list state.auto_skills_project.getPtr(cwd).?;
@@ -613,7 +655,12 @@ pub fn auto_skill_set(gpa: Allocator, state: *State, cwd: []const u8, name: []co
 }
 
 /// Gives project cwd its own list (a copy of the global one) or drops it.
-pub fn auto_skills_own(gpa: Allocator, state: *State, cwd: []const u8, own: bool) Allocator.Error!void {
+pub fn auto_skills_own(
+    gpa: Allocator,
+    state: *State,
+    cwd: []const u8,
+    own: bool,
+) Allocator.Error!void {
     const map = &state.auto_skills_project;
     if (own == map.contains(cwd)) return;
     if (!own) {
@@ -639,7 +686,12 @@ pub fn parse(gpa: Allocator, data: []const u8, env: Env) ParseError!State {
     if (data.len > MAX_BYTES) return error.NotState;
     var scratch: std.heap.ArenaAllocator = .init(gpa);
     defer scratch.deinit();
-    const root_value = std.json.parseFromSliceLeaky(Value, scratch.allocator(), data, .{}) catch |err| switch (err) {
+    const root_value = std.json.parseFromSliceLeaky(
+        Value,
+        scratch.allocator(),
+        data,
+        .{},
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.NotState,
     };
@@ -653,9 +705,12 @@ pub fn parse(gpa: Allocator, data: []const u8, env: Env) ParseError!State {
     try strict_strings(gpa, root.get("pinned_projects"), &state.pinned_projects);
     try strict_strings(gpa, root.get("pinned_sessions"), &state.pinned_sessions);
     inline for (.{
-        .{ "hidden_projects", &state.hidden_projects }, .{ "hidden_sessions", &state.hidden_sessions },
-        .{ "ended_sessions", &state.ended_sessions },   .{ "projects", &state.projects },
-        .{ "hidden_status", &state.hidden_status },     .{ "open_sessions", &state.open_sessions },
+        .{ "hidden_projects", &state.hidden_projects },
+        .{ "hidden_sessions", &state.hidden_sessions },
+        .{ "ended_sessions", &state.ended_sessions },
+        .{ "projects", &state.projects },
+        .{ "hidden_status", &state.hidden_status },
+        .{ "open_sessions", &state.open_sessions },
         .{ "auto_skills", &state.auto_skills },
     }) |field| try lenient_strings(gpa, root.get(field[0]), field[1]);
 
@@ -667,16 +722,22 @@ pub fn parse(gpa: Allocator, data: []const u8, env: Env) ParseError!State {
     }
     if (try strict_object(root.get("project_modes"))) |object| {
         for (object.keys(), object.values()) |key, value| {
-            if (enum_of(SecurityMode, value)) |mode| try put_owned_key(gpa, &state.project_modes, key, mode);
+            if (enum_of(SecurityMode, value)) |mode| {
+                try put_owned_key(gpa, &state.project_modes, key, mode);
+            }
         }
     }
     if (try strict_object(root.get("project_vcs"))) |object| {
         for (object.keys(), object.values()) |key, value| {
-            if (enum_of(VcsMode, value)) |mode| try put_owned_key(gpa, &state.project_vcs, key, mode);
+            if (enum_of(VcsMode, value)) |mode| {
+                try put_owned_key(gpa, &state.project_vcs, key, mode);
+            }
         }
     }
     if (try strict_object(root.get("layout"))) |object| read_layout(object, &state.layout);
-    if (try strict_object(root.get("settings"))) |object| try read_settings(gpa, object, &state.settings);
+    if (try strict_object(root.get("settings"))) |object| {
+        try read_settings(gpa, object, &state.settings);
+    }
     settings_clamp(&state.settings);
 
     const draft_list = object_list(root.get("drafts"));
@@ -705,7 +766,10 @@ pub fn parse(gpa: Allocator, data: []const u8, env: Env) ParseError!State {
             if (value == .bool) try set_folded(gpa, &state, key, value.bool);
         }
     }
-    inline for (.{ "auto_skills_project", "tab_orders" }) |name| if (object_of(root.get(name))) |object| {
+    inline for (.{
+        "auto_skills_project",
+        "tab_orders",
+    }) |name| if (object_of(root.get(name))) |object| {
         for (object.keys(), object.values()) |key, value| {
             if (value != .array) continue;
             var list: StringList = .empty;
@@ -720,7 +784,10 @@ pub fn parse(gpa: Allocator, data: []const u8, env: Env) ParseError!State {
 fn whole(value: Value) ?i64 {
     return switch (value) {
         .integer => |number| number,
-        .float => |number| if (number == @trunc(number) and @abs(number) < 9.0e18) @intFromFloat(number) else null,
+        .float => |number| if (number == @trunc(number) and @abs(number) < 9.0e18)
+            @intFromFloat(number)
+        else
+            null,
         else => null,
     };
 }
@@ -802,7 +869,11 @@ fn read_layout(object: ObjectMap, layout: *Layout) void {
     if (object.get("chat_width")) |value| if (enum_of(ChatWidth, value)) |width| {
         layout.chat_width = width;
     };
-    inline for (.{ "sidebar_hidden", "right_hidden", "rail_hidden" }) |name| if (object.get(name)) |value| {
+    inline for (.{
+        "sidebar_hidden",
+        "right_hidden",
+        "rail_hidden",
+    }) |name| if (object.get(name)) |value| {
         if (value == .bool) @field(layout, name) = value.bool;
     };
 }
@@ -877,7 +948,11 @@ pub fn marshal(gpa: Allocator, state: *const State) Allocator.Error![]u8 {
     return out.toOwnedSlice();
 }
 
-fn write_state(gpa: Allocator, writer: *std.Io.Writer, state: *const State) (std.Io.Writer.Error || Allocator.Error)!void {
+fn write_state(
+    gpa: Allocator,
+    writer: *std.Io.Writer,
+    state: *const State,
+) (std.Io.Writer.Error || Allocator.Error)!void {
     var w: std.json.Stringify = .{ .writer = writer, .options = .{ .whitespace = .indent_tab } };
     try w.beginObject();
     try w.objectField("version");
@@ -920,7 +995,11 @@ fn write_state(gpa: Allocator, writer: *std.Io.Writer, state: *const State) (std
 }
 
 /// An object with the keys sorted, so a save of the same state gives the same bytes.
-fn write_map(gpa: Allocator, w: *std.json.Stringify, map: anytype) (std.Io.Writer.Error || Allocator.Error)!void {
+fn write_map(
+    gpa: Allocator,
+    w: *std.json.Stringify,
+    map: anytype,
+) (std.Io.Writer.Error || Allocator.Error)!void {
     const keys = map.keys();
     const order = try gpa.alloc(u32, keys.len);
     defer gpa.free(order);
@@ -944,12 +1023,27 @@ pub const SaveError = error{ OutOfMemory, CannotSave, CannotReplace };
 
 /// Reads `<dir_path>/state.json` under parent. Missing or unreadable: the defaults; a file that
 /// is not a state file (or over MAX_BYTES) is moved to `state.json.bad` for the user.
-pub fn load(gpa: Allocator, io: std.Io, parent: Dir, dir_path: []const u8, env: Env) Allocator.Error!State {
+pub fn load(
+    gpa: Allocator,
+    io: std.Io,
+    parent: Dir,
+    dir_path: []const u8,
+    env: Env,
+) Allocator.Error!State {
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const path = std.mem.print(&path_buffer, "{s}/" ++ FILE, .{dir_path}) catch return defaults(env);
+    const path = std.mem.print(
+        &path_buffer,
+        "{s}/" ++ FILE,
+        .{dir_path},
+    ) catch return defaults(env);
     const stat = parent.statFile(io, path, .{}) catch return defaults(env);
     if (stat.size <= MAX_BYTES) {
-        const data = parent.readFileAlloc(io, path, gpa, .limited(MAX_BYTES + 1)) catch |err| switch (err) {
+        const data = parent.readFileAlloc(
+            io,
+            path,
+            gpa,
+            .limited(MAX_BYTES + 1),
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return defaults(env),
         };
@@ -968,12 +1062,22 @@ pub fn load(gpa: Allocator, io: std.Io, parent: Dir, dir_path: []const u8, env: 
 }
 
 /// Each save writes its own exclusive file next to the target before it replaces the state.
-pub fn save(gpa: Allocator, io: std.Io, parent: Dir, dir_path: []const u8, state: *const State) SaveError!void {
+pub fn save(
+    gpa: Allocator,
+    io: std.Io,
+    parent: Dir,
+    dir_path: []const u8,
+    state: *const State,
+) SaveError!void {
     const data = try marshal(gpa, state);
     defer gpa.free(data);
     var dir = parent.createDirPathOpen(io, dir_path, .{}) catch return error.CannotSave;
     defer dir.close(io);
-    var pending = dir.createFileAtomic(io, FILE, .{ .replace = true }) catch return error.CannotSave;
+    var pending = dir.createFileAtomic(
+        io,
+        FILE,
+        .{ .replace = true },
+    ) catch return error.CannotSave;
     defer pending.deinit(io);
     pending.file.writeStreamingAll(io, data) catch return error.CannotSave;
     // Best effort: some network mounts refuse fsync, and the save must still land.

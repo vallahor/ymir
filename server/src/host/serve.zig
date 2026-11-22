@@ -152,7 +152,10 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     var projects: std.ArrayList(host.ProjectRoot) = .empty;
     for (roots.items) |root| {
         const resolved = project.resolve(arena, io, root, true) catch |err| {
-            const why = if (err == error.ReadOnly) "the project folder is read-only" else "not a project folder";
+            const why = if (err == error.ReadOnly)
+                "the project folder is read-only"
+            else
+                "not a project folder";
             try err_out.print("ymir-server --host: {s}: {s}\n", .{ root, why });
             return 1;
         };

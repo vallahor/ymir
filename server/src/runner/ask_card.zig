@@ -477,7 +477,13 @@ fn remembered(arena: Allocator, place: Place, key: []const u8, now: i64) Allocat
     if (key.len == 0) return null;
     const db = place.answers orelse return null;
     const stored_key = try std.mem.concat(arena, u8, &.{ REMEMBER_PREFIX, key });
-    return ymir_db.ask_log_latest(db, arena, place.cwd, stored_key, now - REMEMBER_MS) catch |err| switch (err) {
+    return ymir_db.ask_log_latest(
+        db,
+        arena,
+        place.cwd,
+        stored_key,
+        now - REMEMBER_MS,
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             std.log.warn("ask_user: the remembered answers were not read: {t}", .{err});
@@ -493,13 +499,25 @@ fn log_answers(arena: Allocator, place: Place, questions: []const Question, give
     const db = place.answers orelse return;
     for (questions, given) |question, answer| {
         if (answer.answer.len == 0) continue;
-        ymir_db.ask_log_put(db, .{ .at = now, .cwd = place.cwd, .key = question.key, .question = question.text, .answer = answer.answer }, place.session) catch |err| {
+        ymir_db.ask_log_put(db, .{
+            .at = now,
+            .cwd = place.cwd,
+            .key = question.key,
+            .question = question.text,
+            .answer = answer.answer,
+        }, place.session) catch |err| {
             std.log.warn("ask_user: the answer was not logged: {t}", .{err});
             continue;
         };
         if (!answer.remember or question.key.len == 0) continue;
         const stored_key = std.mem.concat(arena, u8, &.{ REMEMBER_PREFIX, question.key }) catch continue;
-        ymir_db.ask_log_put(db, .{ .at = now, .cwd = place.cwd, .key = stored_key, .question = question.text, .answer = answer.answer }, place.session) catch |err| {
+        ymir_db.ask_log_put(db, .{
+            .at = now,
+            .cwd = place.cwd,
+            .key = stored_key,
+            .question = question.text,
+            .answer = answer.answer,
+        }, place.session) catch |err| {
             std.log.warn("ask_user: the kept answer was not logged: {t}", .{err});
         };
     }
@@ -663,7 +681,10 @@ test "ask card: the call waits for the answer, logs it, and a kept answer answer
     // The answer and its kept copy are in the log.
     const logged = try ymir_db.ask_log_find(db, arena, "/here", "", 10);
     try testing.expectEqual(@as(usize, 2), logged.len);
-    try testing.expectEqualStrings("SQLite (your recommendation)", (try ymir_db.ask_log_latest(db, arena, "/here", "remember:db", 0)).?);
+    try testing.expectEqualStrings(
+        "SQLite (your recommendation)",
+        (try ymir_db.ask_log_latest(db, arena, "/here", "remember:db", 0)).?,
+    );
 
     // The same key again: answered from the log, and no card opens.
     fake_clock.wall += 1000;

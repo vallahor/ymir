@@ -42,7 +42,11 @@ pub const ReadError = error{NoSession} || sqlite.Error || Allocator.Error;
 /// The session whose conversation is the session.db at `db_path`, with its workers from the
 /// project.db of each folder of `workers_dirs`, in `arena`. `error.NoSession`: the file does
 /// not open or has no `agent_message` table.
-pub fn read(arena: Allocator, db_path: []const u8, workers_dirs: []const []const u8) ReadError!Export {
+pub fn read(
+    arena: Allocator,
+    db_path: []const u8,
+    workers_dirs: []const []const u8,
+) ReadError!Export {
     var db = (try open_read_only(arena, .session, db_path)) orelse return error.NoSession;
     defer db.close();
     if (!try has_table(db, "agent_message")) return error.NoSession;
@@ -83,7 +87,12 @@ fn has_table(db: sqlite.Db, name: []const u8) sqlite.Error!bool {
 
 /// The runs started by the session (its id or its session.db path), each followed by its own
 /// runs, depth first.
-fn workers_of(arena: Allocator, id: []const u8, db_path: []const u8, dirs: []const []const u8) ReadError![]const Worker {
+fn workers_of(
+    arena: Allocator,
+    id: []const u8,
+    db_path: []const u8,
+    dirs: []const []const u8,
+) ReadError![]const Worker {
     var out: std.ArrayList(Worker) = .empty;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     try seen.put(arena, id, {});
@@ -92,7 +101,8 @@ fn workers_of(arena: Allocator, id: []const u8, db_path: []const u8, dirs: []con
         var db = (try open_read_only(arena, .project, path)) orelse continue;
         defer db.close();
         if (!try has_table(db, "run")) continue;
-        var children = try db.prepare("SELECT id, name, coalesce(json_extract(data, '$.agent'), ''), state FROM run " ++
+        var children = try db.prepare("SELECT id, name, " ++
+            "coalesce(json_extract(data, '$.agent'), ''), state FROM run " ++
             "WHERE parent IN (?, ?) ORDER BY created, id");
         defer children.finalize();
         // Depth first without recursion: the workers still to list, the next one on top.
@@ -102,7 +112,15 @@ fn workers_of(arena: Allocator, id: []const u8, db_path: []const u8, dirs: []con
             if (out.items.len >= WORKERS_MAX) break;
             try out.append(arena, worker);
             if (worker.depth + 1 < WORKER_DEPTH_MAX) {
-                try push_children(arena, children, worker.id, worker.id, worker.depth + 1, &seen, &stack);
+                try push_children(
+                    arena,
+                    children,
+                    worker.id,
+                    worker.id,
+                    worker.depth + 1,
+                    &seen,
+                    &stack,
+                );
             }
         }
     }
@@ -110,7 +128,15 @@ fn workers_of(arena: Allocator, id: []const u8, db_path: []const u8, dirs: []con
 }
 
 /// Pushes the runs of `parent` (or of `parent_path`) not seen yet, the first one on top.
-fn push_children(arena: Allocator, children: sqlite.Statement, parent: []const u8, parent_path: []const u8, depth: u32, seen: *std.StringHashMapUnmanaged(void), stack: *std.ArrayList(Worker)) ReadError!void {
+fn push_children(
+    arena: Allocator,
+    children: sqlite.Statement,
+    parent: []const u8,
+    parent_path: []const u8,
+    depth: u32,
+    seen: *std.StringHashMapUnmanaged(void),
+    stack: *std.ArrayList(Worker),
+) ReadError!void {
     children.reset();
     try children.bind_text(1, parent);
     try children.bind_text(2, parent_path);
@@ -178,7 +204,12 @@ const Message = struct {
 
 /// The message of one row; null: the row is not a message.
 fn decode(arena: Allocator, text: []const u8) Allocator.Error!?Message {
-    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
+    const value = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        text,
+        .{},
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -258,7 +289,10 @@ fn write_markdown(w: *Writer, arena: Allocator, e: Export) (Writer.Error || Allo
     } else {
         try w.print("# Session {s}\n\n", .{e.id});
     }
-    try w.print("Session `{s}` · {d} messages · exported from ymir\n\n", .{ e.id, e.messages.len });
+    try w.print(
+        "Session `{s}` · {d} messages · exported from ymir\n\n",
+        .{ e.id, e.messages.len },
+    );
     var messages: std.ArrayList(Message) = try .initCapacity(arena, e.messages.len);
     // A call's id: the index of its result in `messages`.
     var results: std.StringHashMapUnmanaged(u32) = .empty;
@@ -298,7 +332,9 @@ fn write_markdown(w: *Writer, arena: Allocator, e: Export) (Writer.Error || Allo
     };
     // A result without its call.
     for (messages.items, used) |message, was_used| {
-        if (message.role == .tool_result and !was_used) try write_tool_call(w, arena, message.tool_name, "", message);
+        if (message.role == .tool_result and !was_used) {
+            try write_tool_call(w, arena, message.tool_name, "", message);
+        }
     }
     if (e.workers.len > 0) {
         try w.writeAll("## Workers\n\n");
@@ -328,7 +364,13 @@ fn write_blocks(w: *Writer, blocks: []const Block) Writer.Error!void {
 
 /// One tool call folded: a summary line with the name and the start of the arguments, then the
 /// arguments and the result.
-fn write_tool_call(w: *Writer, arena: Allocator, name: []const u8, args_raw: []const u8, result: ?Message) (Writer.Error || Allocator.Error)!void {
+fn write_tool_call(
+    w: *Writer,
+    arena: Allocator,
+    name: []const u8,
+    args_raw: []const u8,
+    result: ?Message,
+) (Writer.Error || Allocator.Error)!void {
     const args = std.mem.trim(u8, args_raw, " \t\r\n");
     var line = try std.mem.replaceOwned(u8, arena, args, "\n", " ");
     if (std.mem.eql(u8, line, "{}")) line = "";
@@ -348,7 +390,11 @@ fn write_tool_call(w: *Writer, arena: Allocator, name: []const u8, args_raw: []c
         if (out.len > RESULT_BYTES_MAX) {
             var cut: usize = RESULT_BYTES_MAX;
             while (cut > 0 and out[cut] & 0xc0 == 0x80) cut -= 1;
-            out = try std.fmt.allocPrint(arena, "{s}\n… ({d} bytes more)", .{ out[0..cut], out.len - cut });
+            out = try std.fmt.allocPrint(
+                arena,
+                "{s}\n… ({d} bytes more)",
+                .{ out[0..cut], out.len - cut },
+            );
         }
         if (std.mem.trim(u8, out, " \t\r\n").len > 0) try write_fenced(w, out, "");
     }
@@ -408,10 +454,17 @@ const paths = @import("../platform/paths.zig");
 /// with workers of the session, of a worker and of another session.
 fn write_fixture(arena: Allocator, db_path: []const u8, workers_dir: []const u8) !void {
     var refusal: store.Refusal = .{};
-    var db = try store.open(.session, try arena.dupeSentinel(u8, db_path, 0), .read_write, &refusal);
+    var db = try store.open(
+        .session,
+        try arena.dupeSentinel(u8, db_path, 0),
+        .read_write,
+        &refusal,
+    );
     defer db.close();
     try store.ensure(db, schema.in_place.agent_message, &refusal);
-    try db.exec("INSERT INTO meta (k, id, created, title) VALUES (0, 's_one', 1, 'Fix the <parser>')");
+    try db.exec(
+        "INSERT INTO meta (k, id, created, title) VALUES (0, 's_one', 1, 'Fix the <parser>')",
+    );
     const rows = [_][]const u8{
         \\{"role":"user","content":[{"type":"text","text":"Please fix the parser."}],"timestamp":1}
         ,
@@ -434,10 +487,16 @@ fn write_fixture(arena: Allocator, db_path: []const u8, workers_dir: []const u8)
         _ = try insert.step();
     }
     const project_path = try std.fs.path.join(arena, &.{ workers_dir, "project.db" });
-    var project = try store.open(.project, try arena.dupeSentinel(u8, project_path, 0), .read_write, &refusal);
+    var project = try store.open(
+        .project,
+        try arena.dupeSentinel(u8, project_path, 0),
+        .read_write,
+        &refusal,
+    );
     defer project.close();
     try project.exec("INSERT INTO run (id, parent, name, state, created, data) VALUES " ++
-        "('yw_a', 's_one', 'builder', 'done', 1, '{\"agent\":\"worker\"}'), ('yw_b', 'yw_a', 'reviewer', 'failed', 2, '{}'), " ++
+        "('yw_a', 's_one', 'builder', 'done', 1, '{\"agent\":\"worker\"}'), " ++
+        "('yw_b', 'yw_a', 'reviewer', 'failed', 2, '{}'), " ++
         "('yw_x', 's_other', 'other', 'done', 3, '{}')");
 }
 
@@ -467,7 +526,10 @@ test "session export: a fixture session becomes Markdown with its texts, folded 
     const arena = arena_state.allocator();
     const root = try tmp_root(arena, &tmp);
     try tmp.dir.createDirPath(testing.io, ".ymir/local/sessions/s_one");
-    const db_path = try std.fs.path.join(arena, &.{ root, ".ymir/local/sessions/s_one/session.db" });
+    const db_path = try std.fs.path.join(arena, &.{
+        root,
+        ".ymir/local/sessions/s_one/session.db",
+    });
     const workers = try std.fs.path.join(arena, &.{ root, ".ymir/local" });
     try write_fixture(arena, db_path, workers);
     const e = try read(arena, db_path, &.{workers});
@@ -490,7 +552,10 @@ test "session export: a fixture session becomes Markdown with its texts, folded 
     try expect_not(md, "SECRET THOUGHT");
     try expect_not(md, "HIDDEN SKILL TEXT");
     // The session's workers, then theirs; another session's are not.
-    try expect_has(md, "## Workers\n\n- `yw_a` · builder · worker · done\n  - `yw_b` · reviewer · failed\n");
+    try expect_has(
+        md,
+        "## Workers\n\n- `yw_a` · builder · worker · done\n  - `yw_b` · reviewer · failed\n",
+    );
     try expect_not(md, "yw_x");
     const please = std.mem.indexOf(u8, md, "Please fix").?;
     const reading = std.mem.indexOf(u8, md, "Reading it.").?;

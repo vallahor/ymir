@@ -593,7 +593,14 @@ test "agent core: a call with no reported cost is priced from model_price in ymi
     defer home.deinit();
     var db = try home.open_db();
     defer db.close();
-    try prices.put_manual(db, testing.allocator, .{ .provider = "fake", .model = "m", .kind = .manual, .source_url = "", .fetched_at = 0, .snapshot = "{\"rates\":{\"input\":3,\"output\":15}}" });
+    try prices.put_manual(db, testing.allocator, .{
+        .provider = "fake",
+        .model = "m",
+        .kind = .manual,
+        .source_url = "",
+        .fetched_at = 0,
+        .snapshot = "{\"rates\":{\"input\":3,\"output\":15}}",
+    });
     var db_pricer: prices.DbPricer = .{ .db = db, .gpa = testing.allocator };
     // The tool call reports no cost; the answer reports its own, which wins over the price.
     const replies = [_]fake.Reply{ .{ .script = .{ .tool = "ls" } }, .{ .script = .{ .text = "done", .cost = 0.25 } } };

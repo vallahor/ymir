@@ -312,7 +312,12 @@ test "policy log: a new session file has the table; reads are newest first with 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&buffer, ".zig-cache/tmp/{s}/session.db", .{&tmp.sub_path}, 0);
+    const path = try std.fmt.bufPrintSentinel(
+        &buffer,
+        ".zig-cache/tmp/{s}/session.db",
+        .{&tmp.sub_path},
+        0,
+    );
     var refusal: store.Refusal = .{};
     var db = try store.open(.session, path, .read_write, &refusal);
     defer db.close();
@@ -323,10 +328,17 @@ test "policy log: a new session file has the table; reads are newest first with 
     try testing.expectEqual(0, (try read_log(arena, db, READ_LIMIT_DEFAULT)).len);
 
     for ([_][]const u8{ "c1", "c2", "c3" }) |id| {
-        _ = try write(db, .{ .at_ms = 1, .call_id = id, .tool = "bash", .action = "exec x", .decision = .deny });
+        _ = try write(db, .{
+            .at_ms = 1,
+            .call_id = id,
+            .tool = "bash",
+            .action = "exec x",
+            .decision = .deny,
+        });
     }
     // `Decision` has no allow; the table refuses one written by hand too.
-    try testing.expectError(error.Constraint, db.exec("INSERT INTO policy_event (at, call_id, tool, action, decision) " ++
+    try testing.expectError(error.Constraint, db.exec("INSERT INTO policy_event " ++
+        "(at, call_id, tool, action, decision) " ++
         "VALUES (1, 'c4', 'bash', 'exec x', 'allow')"));
     const newest = try read_log(arena, db, 2);
     try testing.expectEqual(2, newest.len);

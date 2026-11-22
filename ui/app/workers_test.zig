@@ -46,13 +46,20 @@ test "state workers: profiles, scopes and fallbacks" {
 
     // Near a limit: the workers on that provider take their fallback; main never changes.
     const profile = &w.profiles.items[0];
-    profile.routes.set(.main, .{ .model = "anthropic/claude-opus-5-5", .fallback = "openai-codex/gpt-6.1-sol" });
+    profile.routes.set(.main, .{
+        .model = "anthropic/claude-opus-5-5",
+        .fallback = "openai-codex/gpt-6.1-sol",
+    });
     const resolved = workers_file.resolve(profile, &.{"openai-codex"});
     try testing.expectEqualStrings("anthropic/claude-haiku-5-5", resolved.get(.scout).model);
     try testing.expect(resolved.get(.scout).fell);
     try testing.expectEqualStrings("anthropic/claude-sonnet-5-5", resolved.get(.worker).model);
     try testing.expectEqualStrings("anthropic/claude-opus-5-5", resolved.get(.main).model);
-    const json = try workers_file.to_json(gpa, workers_file.resolve(&w.profiles.items[2], &.{}), "");
+    const json = try workers_file.to_json(
+        gpa,
+        workers_file.resolve(&w.profiles.items[2], &.{}),
+        "",
+    );
     defer gpa.free(json);
     try testing.expectEqualStrings(
         \\{"worker":{"model":"anthropic/claude-opus-5-5"},"scout":{"model":"openai-codex/gpt-6-luna"},"researcher":{"model":"anthropic/claude-sonnet-5-5"},"reviewer":{"model":"openai-codex/gpt-6-astra"},"planner":{"model":"anthropic/claude-fable-5-1"},"oracle":{"model":"anthropic/claude-fable-5-1"}}
@@ -67,7 +74,10 @@ test "state workers: profiles, scopes and fallbacks" {
     try testing.expectEqual(4, w2.profiles.items.len);
     try testing.expectEqualStrings("Max quality", w2.profiles.items[2].name);
     try testing.expectEqualStrings("Fast 2", w2.profiles.items[3].name);
-    try testing.expectEqualStrings("openai-codex/gpt-6.1-sol", w2.profiles.items[0].routes.get(.main).fallback);
+    try testing.expectEqualStrings(
+        "openai-codex/gpt-6.1-sol",
+        w2.profiles.items[0].routes.get(.main).fallback,
+    );
     try testing.expectEqualStrings("Max quality", w2.session.get("/p/s.jsonl").?);
     try testing.expect(w2.manual);
 }
@@ -119,7 +129,9 @@ test "state workers: the thinking value goes into each worker role" {
     resolution.set(.worker, .{ .model = "a/b" });
     const with = try workers_file.to_json(gpa, resolution, "high");
     defer gpa.free(with);
-    try testing.expect(std.mem.find(u8, with, "\"worker\":{\"model\":\"a/b\",\"thinking\":\"high\"}") != null);
+    try testing.expect(
+        std.mem.find(u8, with, "\"worker\":{\"model\":\"a/b\",\"thinking\":\"high\"}") != null,
+    );
     try testing.expect(std.mem.find(u8, with, "\"scout\":{\"thinking\":\"high\"}") != null);
     try testing.expect(std.mem.find(u8, with, "\"main\"") == null);
     const without = try workers_file.to_json(gpa, resolution, "");

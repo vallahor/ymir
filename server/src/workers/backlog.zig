@@ -395,7 +395,9 @@ test "backlog: backlog_project indexes project, state and id in order" {
     );
     defer object.finalize();
     try testing.expect(try object.step());
-    var columns = try t.db.prepare("SELECT name FROM pragma_index_info('backlog_project') ORDER BY seqno");
+    var columns = try t.db.prepare(
+        "SELECT name FROM pragma_index_info('backlog_project') ORDER BY seqno",
+    );
     defer columns.finalize();
     for ([_][]const u8{ "project", "state", "id" }) |name| {
         try testing.expect(try columns.step());

@@ -2393,13 +2393,18 @@ test "runner: the local bypass audit row is committed before shell submission" {
         \\{"jsonrpc":"2.0","id":1,"method":"command/exec","params":{"session":"s_1","command":"touch made.txt","x-ymir/bypass":true,"author":{"id":"u_a","name":"A","via":"local"}}}
     ));
     try testing.expect(!runner.command_runs());
-    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "made.txt", .{}));
+    try testing.expectError(
+        error.FileNotFound,
+        fixture.tmp.dir.access(testing.io, "made.txt", .{}),
+    );
 
     const path = try fixture.db_path();
     defer testing.allocator.free(path);
     var db = try @import("../store/sqlite.zig").Db.open(path, .read_only);
     defer db.close();
-    var row = try db.prepare("SELECT command, exit, ended_at FROM user_bypass WHERE client='local'");
+    var row = try db.prepare(
+        "SELECT command, exit, ended_at FROM user_bypass WHERE client='local'",
+    );
     defer row.finalize();
     try testing.expect(try row.step());
     try testing.expectEqualStrings("touch made.txt", row.column_text(0));

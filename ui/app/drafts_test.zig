@@ -163,7 +163,10 @@ test "state drafts: a parse keeps the caps" {
     try text.writer.writeAll("{\"version\":1,\"drafts\":[");
     for (0..drafts.DRAFTS_MAX + 10) |i| {
         if (i > 0) try text.writer.writeByte(',');
-        try text.writer.print("{{\"key\":\"k{d}\",\"text\":\"x\",\"caret\":99,\"at\":{d}}}", .{ i, i + 1 });
+        try text.writer.print(
+            "{{\"key\":\"k{d}\",\"text\":\"x\",\"caret\":99,\"at\":{d}}}",
+            .{ i, i + 1 },
+        );
     }
     try text.writer.writeAll("]}");
     var s = try state_file.parse(gpa, text.written(), .{});
@@ -207,7 +210,11 @@ test "state drafts: the total cap keeps the file under its size limit" {
         // Past the total cap for every text (not all DRAFTS_MAX).
         for (0..drafts.DRAFTS_TOTAL_MAX / drafts.DRAFT_MAX_BYTES + 2) |i| {
             var buffer: [128]u8 = undefined;
-            const key = key_name(&buffer, "/Users/someone/.pi/agent/sessions/--proj--/2026-10-21T10-00-00_{d:0>2}.jsonl", .{i});
+            const key = key_name(
+                &buffer,
+                "/Users/someone/.pi/agent/sessions/--proj--/2026-10-21T10-00-00_{d:0>2}.jsonl",
+                .{i},
+            );
             _ = try drafts.put(gpa, &s, key, text, @intCast(text.len), @intCast(i + 1));
         }
         errdefer std.debug.print("text {d}\n", .{n});
@@ -230,7 +237,9 @@ test "state drafts: the total cap evicts the oldest, a shrink evicts nothing" {
     const big = try repeat(gpa, "a", drafts.DRAFT_MAX_BYTES);
     defer gpa.free(big);
     var buffer: [16]u8 = undefined;
-    for (0..12) |i| _ = try drafts.put(gpa, &s, key_name(&buffer, "k{d}", .{i}), big, 0, @intCast(i + 1));
+    for (0..12) |i| {
+        _ = try drafts.put(gpa, &s, key_name(&buffer, "k{d}", .{i}), big, 0, @intCast(i + 1));
+    }
     // 8 drafts.
     try testing.expectEqual(drafts.DRAFTS_TOTAL_MAX / drafts.DRAFT_MAX_BYTES, s.drafts.items.len);
     // The oldest went.
@@ -246,7 +255,9 @@ test "state drafts: a put keeps the new draft" {
     var s = new_state();
     defer s.deinit(gpa);
     var buffer: [16]u8 = undefined;
-    for (0..drafts.DRAFTS_MAX) |i| _ = try drafts.put(gpa, &s, key_name(&buffer, "k{d}", .{i}), "x", 0, @intCast(1000 + i));
+    for (0..drafts.DRAFTS_MAX) |i| {
+        _ = try drafts.put(gpa, &s, key_name(&buffer, "k{d}", .{i}), "x", 0, @intCast(1000 + i));
+    }
     _ = try drafts.put(gpa, &s, "fresh", "y", 0, 1);
     try testing.expect(drafts.get(&s, "fresh") != null);
     try testing.expectEqual(drafts.DRAFTS_MAX, s.drafts.items.len);

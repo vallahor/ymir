@@ -474,26 +474,37 @@ test "store: a new project file has the decision table, its index and every obje
     defer db.close();
     try testing.expectEqual(@as(u32, 6), try db.user_version());
 
-    var names = try db.prepare("SELECT group_concat(name, ' ') FROM (SELECT name FROM sqlite_schema " ++
+    var names = try db.prepare("SELECT group_concat(name, ' ') " ++
+        "FROM (SELECT name FROM sqlite_schema " ++
         "WHERE name NOT LIKE 'sqlite_%' ORDER BY rowid)");
     defer names.finalize();
     try testing.expect(try names.step());
-    try testing.expectEqualStrings("session session_active setting share share_session request reply " ++
-        "link claim plan plan_state step plan_link criterion entry entry_step entry_source plan_delete " ++
-        "decision decision_key summary run_summary run run_parent run_supervisor mail mail_to mail_reply " ++
-        "kv event bell bell_who search_doc search_doc_unit search_unit task_context_task " ++
-        "task_context_bundle task_context_record task_context_expiry mail_sender", names.column_text(0));
+    try testing.expectEqualStrings(
+        "session session_active setting share share_session request reply " ++
+            "link claim plan plan_state step plan_link criterion entry " ++
+            "entry_step entry_source plan_delete " ++
+            "decision decision_key summary run_summary run run_parent run_supervisor " ++
+            "mail mail_to mail_reply " ++
+            "kv event bell bell_who search_doc search_doc_unit search_unit task_context_task " ++
+            "task_context_bundle task_context_record task_context_expiry mail_sender",
+        names.column_text(0),
+    );
 
     // name|type|notnull|default|pk for each column, in column order.
-    var columns = try db.prepare("SELECT group_concat(name || '|' || type || '|' || \"notnull\" || '|' || " ++
-        "ifnull(dflt_value, '') || '|' || pk, ' ') FROM (SELECT * FROM pragma_table_info('decision') ORDER BY cid)");
+    var columns = try db.prepare("SELECT group_concat(name || '|' || " ++
+        "type || '|' || \"notnull\" || '|' || " ++
+        "ifnull(dflt_value, '') || '|' || pk, ' ') " ++
+        "FROM (SELECT * FROM pragma_table_info('decision') ORDER BY cid)");
     defer columns.finalize();
     try testing.expect(try columns.step());
-    try testing.expectEqualStrings("id|INTEGER|0||1 at|INTEGER|1||0 session|TEXT|1||0 key|TEXT|1||0 " ++
+    try testing.expectEqualStrings("id|INTEGER|0||1 at|INTEGER|1||0 " ++
+        "session|TEXT|1||0 key|TEXT|1||0 " ++
         "question|TEXT|1||0 answer|TEXT|1||0", columns.column_text(0));
 
-    var index = try db.prepare("SELECT il.\"unique\", il.partial, (SELECT group_concat(name) FROM " ++
-        "pragma_index_info('decision_key')) FROM pragma_index_list('decision') il WHERE il.name = 'decision_key'");
+    var index = try db.prepare("SELECT il.\"unique\", il.partial, " ++
+        "(SELECT group_concat(name) FROM " ++
+        "pragma_index_info('decision_key')) " ++
+        "FROM pragma_index_list('decision') il WHERE il.name = 'decision_key'");
     defer index.finalize();
     try testing.expect(try index.step());
     try testing.expectEqual(@as(i64, 0), index.column_int(0));
@@ -502,8 +513,10 @@ test "store: a new project file has the decision table, its index and every obje
     try testing.expect(!try index.step());
 
     // AUTOINCREMENT: an id is never given again after a delete.
-    try db.exec("INSERT INTO decision (at, session, key, question, answer) VALUES (1, 's', 'k', 'q', 'a'); " ++
-        "DELETE FROM decision; INSERT INTO decision (at, session, key, question, answer) VALUES (2, 's', 'k', 'q', 'a')");
+    try db.exec("INSERT INTO decision (at, session, key, question, answer) " ++
+        "VALUES (1, 's', 'k', 'q', 'a'); " ++
+        "DELETE FROM decision; INSERT INTO decision (at, session, key, question, answer) " ++
+        "VALUES (2, 's', 'k', 'q', 'a')");
     var ids = try db.prepare("SELECT id FROM decision");
     defer ids.finalize();
     try testing.expect(try ids.step());
@@ -623,7 +636,9 @@ test "store: opens of one new file at once all succeed" {
         const path = dir.path(try std.fmt.bufPrint(&name_buffer, "db{d}.db", .{round}));
         var barrier: Barrier = .{ .parties = threads_count };
         var threads: [threads_count]std.Thread = undefined;
-        for (&threads) |*thread| thread.* = try std.Thread.spawn(.{}, Opener.run, .{ path, &barrier, &fails });
+        for (&threads) |*thread| {
+            thread.* = try std.Thread.spawn(.{}, Opener.run, .{ path, &barrier, &fails });
+        }
         for (threads) |thread| thread.join();
     }
     try testing.expectEqual(@as(u32, 0), fails.load(.monotonic));
@@ -632,7 +647,11 @@ test "store: opens of one new file at once all succeed" {
 test "store: two threads write and read one connection without a lock and without a failure" {
     var dir: TestDir = .init();
     defer dir.deinit();
-    var db = try test_db(&dir, "shared.db", "CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+    var db = try test_db(
+        &dir,
+        "shared.db",
+        "CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    );
     defer db.close();
     const User = struct {
         fn run(conn: Db, barrier: *Barrier, fails: *std.atomic.Value(u32)) void {
@@ -651,10 +670,15 @@ test "store: two threads write and read one connection without a lock and withou
             const key = try std.fmt.bufPrint(&key_buffer, "k{d}", .{i % 20});
             var value_buffer: [48]u8 = undefined;
             {
-                var insert = try conn.prepare("INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)");
+                var insert = try conn.prepare(
+                    "INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)",
+                );
                 defer insert.finalize();
                 try insert.bind_text(1, key);
-                try insert.bind_text(2, try std.fmt.bufPrint(&value_buffer, "setting {d} of a session", .{i}));
+                try insert.bind_text(
+                    2,
+                    try std.fmt.bufPrint(&value_buffer, "setting {d} of a session", .{i}),
+                );
                 _ = try insert.step();
             }
             var scan = try conn.prepare("SELECT key, value FROM kv WHERE key >= ? ORDER BY key");
@@ -744,7 +768,11 @@ test "store: a rolled-back transaction on one thread undoes no single write of a
 test "store: a read held under the connection lock sees one generation while another thread rewrites the rows" {
     var dir: TestDir = .init();
     defer dir.deinit();
-    var db = try test_db(&dir, "rd.db", "CREATE TABLE kv (key TEXT PRIMARY KEY, gen INTEGER NOT NULL)");
+    var db = try test_db(
+        &dir,
+        "rd.db",
+        "CREATE TABLE kv (key TEXT PRIMARY KEY, gen INTEGER NOT NULL)",
+    );
     defer db.close();
     const keys = 20;
     {

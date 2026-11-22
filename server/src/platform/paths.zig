@@ -330,7 +330,9 @@ pub const RunFile = enum {
 
 pub fn run_file(gpa: std.mem.Allocator, os: Os, root: []const u8, which: RunFile, id: []const u8) Error![]u8 {
     switch (which) {
-        .session, .session_settings => if (!@import("../wire/ids.zig").valid_session_id(id)) return error.BadName,
+        .session, .session_settings => if (!@import(
+            "../wire/ids.zig",
+        ).valid_session_id(id)) return error.BadName,
         .run, .scratch, .worktree => {},
     }
     if (id.len == 0 or std.mem.eql(u8, id, ".") or std.mem.eql(u8, id, "..")) return error.BadName;

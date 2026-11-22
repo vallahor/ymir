@@ -10,8 +10,14 @@ const SettledRef = sidebar_plan.SettledRef;
 /// A project whose sessions are "/s/<cwd>/<name>", listed newest first.
 fn project(arena: std.mem.Allocator, cwd: []const u8, names: []const []const u8) !Project {
     const sessions = try arena.alloc(sidebar_plan.SessionRef, names.len);
-    for (sessions, names) |*session, name| session.* = .{ .path = try std.mem.concat(arena, u8, &.{ "/s/", cwd, "/", name }) };
-    return .{ .cwd = cwd, .dir = try std.mem.concat(arena, u8, &.{ "/s/", cwd }), .sessions = sessions };
+    for (sessions, names) |*session, name| {
+        session.* = .{ .path = try std.mem.concat(arena, u8, &.{ "/s/", cwd, "/", name }) };
+    }
+    return .{
+        .cwd = cwd,
+        .dir = try std.mem.concat(arena, u8, &.{ "/s/", cwd }),
+        .sessions = sessions,
+    };
 }
 
 fn path(projects: []const Project, ref: SettledRef) []const u8 {
@@ -69,7 +75,11 @@ test "state sidebar: rows, more and folds" {
 
     // A folded project still lists the open session; opening another project's session folds
     // nothing.
-    p = try sidebar_plan.plan(arena, &s, &projects, .{ .current = "/s/b/y1", .launch_dir = "a", .toggled = &.{"b"} });
+    p = try sidebar_plan.plan(arena, &s, &projects, .{
+        .current = "/s/b/y1",
+        .launch_dir = "a",
+        .toggled = &.{"b"},
+    });
     try expect_rows(&.{1}, p.projects[1].rows);
     try testing.expectEqual(0, p.projects[1].more);
     p = try sidebar_plan.plan(arena, &s, &projects, .{ .current = "/s/c/z0", .launch_dir = "a" });
@@ -145,7 +155,11 @@ test "state sidebar: a prune forgets the files that are gone" {
     const arena = arena_state.allocator();
     const projects = [_]Project{
         try project(arena, "a", &.{"x0"}), // read, one session
-        .{ .cwd = "e", .dir = "/s/e", .sessions = &.{} }, // read but empty (unreadable?): judges nothing
+        .{
+            .cwd = "e",
+            .dir = "/s/e",
+            .sessions = &.{},
+        }, // read but empty (unreadable?): judges nothing
     };
     var s = state_file.defaults(.{});
     defer s.deinit(gpa);
@@ -161,7 +175,9 @@ test "state sidebar: a prune forgets the files that are gone" {
     try testing.expectEqual(4, s.last_visited.count());
     try testing.expect(!s.last_visited.contains("/s/a/old"));
     try testing.expectEqual(1, s.pinned_projects.items.len);
-    try testing.expect(!sidebar_plan.prune(gpa, &s, &projects, "/s/a/new")); // nothing more to forget
+    try testing.expect(
+        !sidebar_plan.prune(gpa, &s, &projects, "/s/a/new"),
+    ); // nothing more to forget
 }
 
 test "state sidebar: hidden projects leave the sidebar" {
@@ -210,7 +226,11 @@ test "state sidebar: No Project" {
     };
     var s = state_file.defaults(.{});
     defer s.deinit(gpa);
-    try state_file.add_pin(gpa, &s.projects, "a"); // the project list hides the others: not No Project's
+    try state_file.add_pin(
+        gpa,
+        &s.projects,
+        "a",
+    ); // the project list hides the others: not No Project's
     try state_file.add_pin(gpa, &s.hidden_projects, "gone");
     const loose = [_]bool{ false, true, true, true };
     var p = try sidebar_plan.plan(arena, &s, &projects, .{ .launch_dir = "a", .loose = &loose });
@@ -232,7 +252,11 @@ test "state sidebar: No Project" {
     defer jump.deinit(gpa);
     const listed = try jump_of(p, &jump);
     try testing.expectEqual(4, listed.len);
-    p = try sidebar_plan.plan(arena, &s, &projects, .{ .current = "/s/tmp/t0", .launch_dir = "a", .loose = &loose });
+    p = try sidebar_plan.plan(arena, &s, &projects, .{
+        .current = "/s/tmp/t0",
+        .launch_dir = "a",
+        .loose = &loose,
+    });
     // The fold never follows the open session (it is listed anyway).
     try testing.expect(p.loose.folded);
     try testing.expectEqual(1, p.loose.rows.len);
@@ -256,7 +280,10 @@ test "state sidebar: the jump step" {
         .{ .project = 1, .session = 0 },
     };
     try testing.expectEqual(2, sidebar_plan.jump_step(&jump, &projects, "/s/a/x1", .next).?);
-    try testing.expectEqual(0, sidebar_plan.jump_step(&jump, &projects, "/s/b/y0", .next).?); // it wraps
+    try testing.expectEqual(
+        0,
+        sidebar_plan.jump_step(&jump, &projects, "/s/b/y0", .next).?,
+    ); // it wraps
     try testing.expectEqual(2, sidebar_plan.jump_step(&jump, &projects, "/s/a/x0", .previous).?);
     // A new session: the first row, or the last going back.
     try testing.expectEqual(0, sidebar_plan.jump_step(&jump, &projects, "", .next).?);

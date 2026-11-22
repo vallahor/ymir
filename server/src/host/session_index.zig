@@ -71,14 +71,28 @@ pub fn add(db: Db, row: New) Error!void {
     _ = try statement.step();
 }
 
+const SideLastError = paths.Error || std.Io.Dir.OpenError ||
+    std.Io.Dir.Iterator.Error || error{TooManySessions};
+
 /// Read the session files, not the list index: a fork can exist without an index row.
-pub fn side_last(gpa: std.mem.Allocator, io: std.Io, root: []const u8, buffer: *[ID_BYTES_MAX]u8, parent: []const u8, side: Side) (paths.Error || std.Io.Dir.OpenError || std.Io.Dir.Iterator.Error || error{TooManySessions})!?[]const u8 {
+pub fn side_last(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+    buffer: *[ID_BYTES_MAX]u8,
+    parent: []const u8,
+    side: Side,
+) SideLastError!?[]const u8 {
     assert(parent.len > 0);
     const state = try paths.project_file(gpa, .native, root, .state);
     defer gpa.free(state);
     const folder_path = try paths.join(gpa, .native, &.{ state, "sessions" });
     defer gpa.free(folder_path);
-    var folder = std.Io.Dir.cwd().openDir(io, folder_path, .{ .iterate = true }) catch |err| switch (err) {
+    var folder = std.Io.Dir.cwd().openDir(
+        io,
+        folder_path,
+        .{ .iterate = true },
+    ) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => |other| return other,
     };

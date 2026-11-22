@@ -383,7 +383,9 @@ test "session: a bad session id is refused; a good one gets session.db at its pa
     const gpa = testing.allocator;
     var dir = try TestDir.init();
     defer dir.deinit();
-    for ([_][]const u8{ "", "../x", "a/b", "a.b" }) |bad| try testing.expect(!ids.valid_session_id(bad));
+    for ([_][]const u8{ "", "../x", "a/b", "a.b" }) |bad| {
+        try testing.expect(!ids.valid_session_id(bad));
+    }
     // The path of a session never leaves its project's sessions folder.
     for ([_][]const u8{ "", "../x", "a/b", "..", ".", "a.b" }) |bad| {
         try testing.expectError(error.BadName, session.db_path(gpa, dir.folder, bad));
@@ -397,14 +399,26 @@ test "session: a bad session id is refused; a good one gets session.db at its pa
     {
         var writer = try session.Writer.open(gpa, testing.io, path, id, T0);
         defer writer.close();
-        try testing.expectEqual(@as(i64, 1), try writer.append(T0, raw_event(.@"turn.started", "t_1", "{}"), null));
+        try testing.expectEqual(
+            @as(i64, 1),
+            try writer.append(T0, raw_event(.@"turn.started", "t_1", "{}"), null),
+        );
         try testing.expectEqual(store.schema.of(.session).version, try writer.db.user_version());
     }
-    _ = try dir.tmp.dir.statFile(testing.io, ".ymir/local/sessions/2026-11-11_abc-123/session.db", .{});
+    _ = try dir.tmp.dir.statFile(
+        testing.io,
+        ".ymir/local/sessions/2026-11-11_abc-123/session.db",
+        .{},
+    );
 
     try dir.tmp.dir.createDirPath(testing.io, "home/.ymir");
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const host_path = try std.fmt.bufPrintSentinel(&buffer, "{s}/home/.ymir/host.db", .{dir.folder}, 0);
+    const host_path = try std.fmt.bufPrintSentinel(
+        &buffer,
+        "{s}/home/.ymir/host.db",
+        .{dir.folder},
+        0,
+    );
     var refusal: store.Refusal = .{};
     {
         var db = try store.open(.host, host_path, .read_write, &refusal);
@@ -466,15 +480,25 @@ test "session: a project opens read-only only after a read-write open made it; r
     defer read_only.close();
     try testing.expect(!refusal.newer());
     try testing.expectEqual(@as(i64, 1), try count_of(read_only, "SELECT count(*) FROM session"));
-    try testing.expectError(error.ReadOnly, read_only.exec("INSERT INTO session (id, kind, created) VALUES ('s2', 'user', 1)"));
+    try testing.expectError(
+        error.ReadOnly,
+        read_only.exec("INSERT INTO session (id, kind, created) VALUES ('s2', 'user', 1)"),
+    );
 
     // A read of a session that does not exist never makes it.
     const session_path = try dir.db("s2");
     defer gpa.free(session_path);
-    var result = try session.read_subscribe(gpa, .{ .db_path = session_path, .session = "s2", .project_id = &made.id });
+    var result = try session.read_subscribe(gpa, .{
+        .db_path = session_path,
+        .session = "s2",
+        .project_id = &made.id,
+    });
     defer result.deinit(gpa);
     try testing.expectEqual(session.Failure.read, result.failure);
-    try testing.expectError(error.FileNotFound, dir.tmp.dir.statFile(testing.io, ".ymir/local/sessions/s2", .{}));
+    try testing.expectError(
+        error.FileNotFound,
+        dir.tmp.dir.statFile(testing.io, ".ymir/local/sessions/s2", .{}),
+    );
 }
 
 test "session: a read-only project folder gets no id and no .ymir folder" {
@@ -488,7 +512,10 @@ test "session: a read-only project folder gets no id and no .ymir folder" {
     try dir.tmp.dir.setFilePermissions(testing.io, "locked", .fromMode(0o555), .{});
     defer dir.tmp.dir.setFilePermissions(testing.io, "locked", .fromMode(0o755), .{}) catch {};
     try testing.expectError(error.ReadOnly, project.resolve(gpa, testing.io, locked, true));
-    try testing.expectError(error.FileNotFound, dir.tmp.dir.statFile(testing.io, "locked/.ymir", .{}));
+    try testing.expectError(
+        error.FileNotFound,
+        dir.tmp.dir.statFile(testing.io, "locked/.ymir", .{}),
+    );
 }
 
 test "session: settings go to the project's local file and the session's file, never to a setting row; bad values and scopes are refused" {
@@ -501,7 +528,11 @@ test "session: settings go to the project's local file and the session's file, n
     const io = testing.io;
     const cwd = std.Io.Dir.cwd();
     try dir.tmp.dir.createDirPath(io, ".ymir/local");
-    const db_path = try gpa.dupeSentinel(u8, try paths.project_file(arena, .native, dir.folder, .project_db), 0);
+    const db_path = try gpa.dupeSentinel(
+        u8,
+        try paths.project_file(arena, .native, dir.folder, .project_db),
+        0,
+    );
     defer gpa.free(db_path);
     var refusal: store.Refusal = .{};
     var project_db = try store.open(.project, db_path, .read_write, &refusal);
@@ -514,41 +545,153 @@ test "session: settings go to the project's local file and the session's file, n
     // The layers are the files: the project's local file and the one next to session.db.
     const local = try paths.project_file(arena, .native, dir.folder, .local_settings);
     const own = try paths.run_file(arena, .native, dir.folder, .session_settings, "alice");
-    try testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ dir.folder, "/.ymir/local/settings.json" }), local);
-    try testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ dir.folder, "/.ymir/local/sessions/alice/settings.json" }), own);
+    try testing.expectEqualStrings(
+        try std.mem.concat(arena, u8, &.{ dir.folder, "/.ymir/local/settings.json" }),
+        local,
+    );
+    try testing.expectEqualStrings(
+        try std.mem.concat(arena, u8, &.{
+            dir.folder,
+            "/.ymir/local/sessions/alice/settings.json",
+        }),
+        own,
+    );
 
-    try testing.expect(try files.write(arena, io, cwd, local, .project, &.{.{ .key = "model", .value = "\"a/b\"" }}) == null);
-    try testing.expect(try files.write(arena, io, cwd, own, .session, &.{.{ .key = "model", .value = "\"a/c\"" }}) == null);
-    try testing.expect(try files.write(arena, io, cwd, local, .project, &.{.{ .key = "env", .value = "{\"X\": \"3\"}" }}) == null);
+    try testing.expect(
+        try files.write(
+            arena,
+            io,
+            cwd,
+            local,
+            .project,
+            &.{.{ .key = "model", .value = "\"a/b\"" }},
+        ) == null,
+    );
+    try testing.expect(
+        try files.write(
+            arena,
+            io,
+            cwd,
+            own,
+            .session,
+            &.{.{ .key = "model", .value = "\"a/c\"" }},
+        ) == null,
+    );
+    try testing.expect(
+        try files.write(
+            arena,
+            io,
+            cwd,
+            local,
+            .project,
+            &.{.{ .key = "env", .value = "{\"X\": \"3\"}" }},
+        ) == null,
+    );
     const local_bytes = try cwd.readFileAlloc(io, local, arena, .limited(files.FILE_BYTES_MAX));
     const own_bytes = try cwd.readFileAlloc(io, own, arena, .limited(files.FILE_BYTES_MAX));
 
-    const Refused = struct { path: []const u8, layer: settings_table.Layer, key: []const u8, value: ?[]const u8, text: []const u8 };
+    const Refused = struct {
+        path: []const u8,
+        layer: settings_table.Layer,
+        key: []const u8,
+        value: ?[]const u8,
+        text: []const u8,
+    };
     const refused = [_]Refused{
-        .{ .path = own, .layer = .session, .key = "env", .value = "{\"X\": \"2\"}", .text = "the session layer may not set \"env\"" },
-        .{ .path = local, .layer = .project, .key = "bad", .value = "not json", .text = "\"bad\": the value is not JSON" },
-        .{ .path = own, .layer = .session, .key = "x-ymir/start", .value = "{}", .text = "the session layer may not set \"x-ymir/start\"" },
-        .{ .path = local, .layer = .project, .key = "workers_budget", .value = "{}", .text = "\"workers_budget\": this setting was removed and is not read" },
-        .{ .path = own, .layer = .session, .key = "workers_budget", .value = "{}", .text = "\"workers_budget\": this setting was removed and is not read" },
-        .{ .path = local, .layer = .project, .key = "workers_budget", .value = null, .text = "\"workers_budget\": this setting was removed and is not read" },
-        .{ .path = own, .layer = .session, .key = "workers_budget", .value = null, .text = "\"workers_budget\": this setting was removed and is not read" },
+        .{
+            .path = own,
+            .layer = .session,
+            .key = "env",
+            .value = "{\"X\": \"2\"}",
+            .text = "the session layer may not set \"env\"",
+        },
+        .{
+            .path = local,
+            .layer = .project,
+            .key = "bad",
+            .value = "not json",
+            .text = "\"bad\": the value is not JSON",
+        },
+        .{
+            .path = own,
+            .layer = .session,
+            .key = "x-ymir/start",
+            .value = "{}",
+            .text = "the session layer may not set \"x-ymir/start\"",
+        },
+        .{
+            .path = local,
+            .layer = .project,
+            .key = "workers_budget",
+            .value = "{}",
+            .text = "\"workers_budget\": this setting was removed and is not read",
+        },
+        .{
+            .path = own,
+            .layer = .session,
+            .key = "workers_budget",
+            .value = "{}",
+            .text = "\"workers_budget\": this setting was removed and is not read",
+        },
+        .{
+            .path = local,
+            .layer = .project,
+            .key = "workers_budget",
+            .value = null,
+            .text = "\"workers_budget\": this setting was removed and is not read",
+        },
+        .{
+            .path = own,
+            .layer = .session,
+            .key = "workers_budget",
+            .value = null,
+            .text = "\"workers_budget\": this setting was removed and is not read",
+        },
     };
     for (refused) |case| {
-        const text = (try files.write(arena, io, cwd, case.path, case.layer, &.{.{ .key = case.key, .value = case.value }})).?;
-        try testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ case.path, ": ", case.text }), text);
+        const text = (try files.write(
+            arena,
+            io,
+            cwd,
+            case.path,
+            case.layer,
+            &.{.{ .key = case.key, .value = case.value }},
+        )).?;
+        try testing.expectEqualStrings(
+            try std.mem.concat(arena, u8, &.{ case.path, ": ", case.text }),
+            text,
+        );
     }
     // A refusal writes no byte.
-    try testing.expectEqualStrings(local_bytes, try cwd.readFileAlloc(io, local, arena, .limited(files.FILE_BYTES_MAX)));
-    try testing.expectEqualStrings(own_bytes, try cwd.readFileAlloc(io, own, arena, .limited(files.FILE_BYTES_MAX)));
+    try testing.expectEqualStrings(
+        local_bytes,
+        try cwd.readFileAlloc(io, local, arena, .limited(files.FILE_BYTES_MAX)),
+    );
+    try testing.expectEqualStrings(
+        own_bytes,
+        try cwd.readFileAlloc(io, own, arena, .limited(files.FILE_BYTES_MAX)),
+    );
 
     const project_layer = try files.read_layer(arena, io, cwd, local);
     try testing.expectEqualStrings("\"a/b\"", project_layer.values.get("model").?);
     try testing.expectEqualStrings("{\"X\":\"3\"}", project_layer.values.get("env").?);
-    try testing.expectEqualStrings("\"a/c\"", (try files.read_layer(arena, io, cwd, own)).values.get("model").?);
+    try testing.expectEqualStrings(
+        "\"a/c\"",
+        (try files.read_layer(arena, io, cwd, own)).values.get("model").?,
+    );
     try testing.expectEqual(@as(i64, 0), try count_of(project_db, "SELECT count(*) FROM setting"));
     try testing.expectEqual(@as(i64, 0), try count_of(writer.db, "SELECT count(*) FROM setting"));
 
-    try testing.expect(try files.write(arena, io, cwd, own, .session, &.{.{ .key = "model", .value = null }}) == null);
+    try testing.expect(
+        try files.write(
+            arena,
+            io,
+            cwd,
+            own,
+            .session,
+            &.{.{ .key = "model", .value = null }},
+        ) == null,
+    );
     try testing.expect((try files.read_layer(arena, io, cwd, own)).values.get("model") == null);
 }
 

@@ -289,10 +289,18 @@ const run_session = [_]Object{ in_place.agent_message, setting_table, policy_eve
 // The statements keep their tab indents: the text is what SQLite keeps for them.
 const ymir = [_]Object{
     .{ .name = "kv", .sql = "CREATE TABLE kv (key TEXT PRIMARY KEY, value BLOB NOT NULL, at INTEGER NOT NULL)" },
-    .{ .name = "queue", .sql = "CREATE TABLE queue (session TEXT NOT NULL, pos INTEGER NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL,\n" ++
-        "\tPRIMARY KEY (session, pos))" },
-    .{ .name = "queue_image", .sql = "CREATE TABLE queue_image (session TEXT NOT NULL, pos INTEGER NOT NULL, k INTEGER NOT NULL, name TEXT NOT NULL,\n" ++
-        "\tdata BLOB NOT NULL, PRIMARY KEY (session, pos, k))" },
+    .{
+        .name = "queue",
+        .sql = "CREATE TABLE queue (session TEXT NOT NULL, " ++
+            "pos INTEGER NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL,\n" ++
+            "\tPRIMARY KEY (session, pos))",
+    },
+    .{
+        .name = "queue_image",
+        .sql = "CREATE TABLE queue_image (session TEXT NOT NULL, " ++
+            "pos INTEGER NOT NULL, k INTEGER NOT NULL, name TEXT NOT NULL,\n" ++
+            "\tdata BLOB NOT NULL, PRIMARY KEY (session, pos, k))",
+    },
     .{ .name = "ask_log", .sql = "CREATE TABLE ask_log (at INTEGER NOT NULL, cwd TEXT NOT NULL, session TEXT NOT NULL, key TEXT NOT NULL,\n" ++
         "\tquestion TEXT NOT NULL, answer TEXT NOT NULL)" },
     .{ .name = "ask_log_key", .sql = "CREATE INDEX ask_log_key ON ask_log (cwd, key)" },

@@ -88,7 +88,12 @@ pub const Coordination = struct {
         errdefer bell.close(io);
         try db_module.bell_put(db, bell.port(), options.caller.id, own_pid());
         // Last: nothing after it fails, so it needs no errdefer.
-        const ymir_db: ?db_module.Db = if (options.ymir_db) |path| (store.open(.ymir, path, .read_write, &refusal) catch |err| no_ymir_db: {
+        const ymir_db: ?db_module.Db = if (options.ymir_db) |path| (store.open(
+            .ymir,
+            path,
+            .read_write,
+            &refusal,
+        ) catch |err| no_ymir_db: {
             std.log.warn("coordination: ymir.db did not open: {t}", .{err});
             break :no_ymir_db null;
         }) else null;

@@ -141,18 +141,32 @@ fn find(projects: []const Project, path: []const u8) ?SettledRef {
 /// the file name.
 fn created_after(a: SessionRef, b: SessionRef) bool {
     if (a.created != 0 and b.created != 0 and a.created != b.created) return a.created > b.created;
-    return std.mem.lessThan(u8, std.fs.path.basenamePosix(b.path), std.fs.path.basenamePosix(a.path));
+    return std.mem.lessThan(
+        u8,
+        std.fs.path.basenamePosix(b.path),
+        std.fs.path.basenamePosix(a.path),
+    );
 }
 
 /// Every slice of the plan is allocated with arena.
-pub fn plan(arena: Allocator, state: *const State, projects: []const Project, input: Input) Allocator.Error!Plan {
+pub fn plan(
+    arena: Allocator,
+    state: *const State,
+    projects: []const Project,
+    input: Input,
+) Allocator.Error!Plan {
     var result: Plan = .{};
 
     var pins: std.ArrayList(SettledRef) = .empty;
     for (state.pinned_sessions.items) |path| {
         const ref = find(projects, path) orelse continue;
         const cwd = projects[ref.project].cwd;
-        if (is_loose(state, input, ref.project, cwd) or !state_file.is_hidden(state, cwd, input.launch_dir)) {
+        if (is_loose(
+            state,
+            input,
+            ref.project,
+            cwd,
+        ) or !state_file.is_hidden(state, cwd, input.launch_dir)) {
             try pins.append(arena, ref);
         }
     }
@@ -186,7 +200,9 @@ pub fn plan(arena: Allocator, state: *const State, projects: []const Project, in
             if (listed) try rows.append(arena, @intCast(session_index));
         }
         // Nothing active in it.
-        if (input.active_only and count == 0 and !std.mem.eql(u8, project.cwd, input.launch_dir)) continue;
+        if (input.active_only and count == 0 and !std.mem.eql(u8, project.cwd, input.launch_dir)) {
+            continue;
+        }
         const listed_count: u32 = @intCast(rows.items.len);
         assert(listed_count <= count);
         try out.append(arena, .{
@@ -205,13 +221,19 @@ pub fn plan(arena: Allocator, state: *const State, projects: []const Project, in
         for (project.sessions, 0..) |session, session_index| {
             if (is_pinned(state.pinned_sessions.items, session.path)) continue;
             if (left_out(state, input, session.path)) continue;
-            try loose.append(arena, .{ .project = @intCast(project_index), .session = @intCast(session_index) });
+            try loose.append(arena, .{
+                .project = @intCast(project_index),
+                .session = @intCast(session_index),
+            });
         }
     }
     // Newest created first, as in a project; writes do not reorder them. The sort is stable.
     const Newest = struct {
         fn first(context: []const Project, a: SettledRef, b: SettledRef) bool {
-            return created_after(context[a.project].sessions[a.session], context[b.project].sessions[b.session]);
+            return created_after(
+                context[a.project].sessions[a.session],
+                context[b.project].sessions[b.session],
+            );
         }
     };
     std.mem.sort(SettledRef, loose.items, projects, Newest.first);
@@ -237,11 +259,17 @@ pub fn plan(arena: Allocator, state: *const State, projects: []const Project, in
 
 /// The session rows in the order they are drawn (Cmd+N: the Nth): Pinned, then each project's
 /// rows, then No Project's. Replaces what out holds.
-pub fn jump_list(gpa: Allocator, out: *std.ArrayList(SettledRef), the_plan: Plan) Allocator.Error!void {
+pub fn jump_list(
+    gpa: Allocator,
+    out: *std.ArrayList(SettledRef),
+    the_plan: Plan,
+) Allocator.Error!void {
     out.clearRetainingCapacity();
     try out.appendSlice(gpa, the_plan.pins);
     for (the_plan.projects) |rows| {
-        for (rows.rows) |session| try out.append(gpa, .{ .project = rows.project, .session = session });
+        for (rows.rows) |session| {
+            try out.append(gpa, .{ .project = rows.project, .session = session });
+        }
     }
     try out.appendSlice(gpa, the_plan.loose.rows);
 }
@@ -249,7 +277,12 @@ pub fn jump_list(gpa: Allocator, out: *std.ArrayList(SettledRef), the_plan: Plan
 /// Cmd+Shift+[ and Cmd+Shift+]: the index in jump (the drawn order) of the row before or after
 /// the open session, wrapping like tabs. The open session not listed (a new one): the first or
 /// the last row. Null when jump is empty.
-pub fn jump_step(jump: []const SettledRef, projects: []const Project, current: []const u8, direction: Direction) ?u32 {
+pub fn jump_step(
+    jump: []const SettledRef,
+    projects: []const Project,
+    current: []const u8,
+    direction: Direction,
+) ?u32 {
     const count: u32 = @intCast(jump.len);
     if (count == 0) return null;
     if (current.len > 0) {

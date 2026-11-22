@@ -270,7 +270,12 @@ const TierMember = enum { above_tokens, rates };
 fn snapshot_valid(scratch: Allocator, snapshot: []const u8) Allocator.Error!bool {
     var arena: std.heap.ArenaAllocator = .init(scratch);
     defer arena.deinit();
-    const root = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), snapshot, .{}) catch |err| switch (err) {
+    const root = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena.allocator(),
+        snapshot,
+        .{},
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     };
@@ -315,7 +320,13 @@ fn rates_valid(rates: std.json.Value) bool {
 /// Replaces the fetched rows of `source_url` with `rows` in one transaction. Rows are checked
 /// before the transaction: an empty, invalid or repeated set changes nothing (BadValue). A set
 /// `cancel` before the commit rolls back (Cancelled). `scratch` is used for the checks only.
-pub fn replace_fetched(db: Db, scratch: Allocator, source_url: []const u8, rows: []const Price, cancel: ?*const std.atomic.Value(bool)) Error!void {
+pub fn replace_fetched(
+    db: Db,
+    scratch: Allocator,
+    source_url: []const u8,
+    rows: []const Price,
+    cancel: ?*const std.atomic.Value(bool),
+) Error!void {
     if (cancelled(cancel)) return error.Cancelled;
     if (!source_valid(source_url) or rows.len == 0 or rows.len > ROWS_MAX) return error.BadValue;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
@@ -324,9 +335,14 @@ pub fn replace_fetched(db: Db, scratch: Allocator, source_url: []const u8, rows:
     var key_bytes: std.ArrayList(u8) = .empty;
     defer key_bytes.deinit(scratch);
     for (rows) |row| {
-        if (row.kind != .fetched or !std.mem.eql(u8, row.source_url, source_url)) return error.BadValue;
+        if (row.kind != .fetched or !std.mem.eql(u8, row.source_url, source_url)) {
+            return error.BadValue;
+        }
         if (!try price_valid(scratch, row)) return error.BadValue;
-        try key_bytes.ensureTotalCapacity(scratch, key_bytes.items.len + row.provider.len + row.model.len + 1);
+        try key_bytes.ensureTotalCapacity(
+            scratch,
+            key_bytes.items.len + row.provider.len + row.model.len + 1,
+        );
     }
     // The keys live in one buffer that no longer grows; an identity has no NUL byte, so
     // `provider NUL model` is unique per pair.
@@ -335,7 +351,9 @@ pub fn replace_fetched(db: Db, scratch: Allocator, source_url: []const u8, rows:
         key_bytes.appendSliceAssumeCapacity(row.provider);
         key_bytes.appendAssumeCapacity(0);
         key_bytes.appendSliceAssumeCapacity(row.model);
-        if (seen.getOrPutAssumeCapacity(key_bytes.items[start..]).found_existing) return error.BadValue;
+        if (seen.getOrPutAssumeCapacity(key_bytes.items[start..]).found_existing) {
+            return error.BadValue;
+        }
     }
     try db.begin_immediate();
     errdefer db.rollback();
@@ -403,7 +421,8 @@ pub fn get(db: Db, arena: Allocator, provider: []const u8, model: []const u8) Er
 /// Every row in `arena`, the fetched rows that a manual or newer row hides too, by provider,
 /// model, kind and source. A stored row that is not valid is BadValue.
 pub fn list(db: Db, arena: Allocator) Error![]Price {
-    var statement = try db.prepare(SELECT_SQL ++ " ORDER BY provider, model, kind, source_url LIMIT " ++
+    var statement = try db.prepare(SELECT_SQL ++
+        " ORDER BY provider, model, kind, source_url LIMIT " ++
         std.fmt.comptimePrint("{d}", .{LIST_ROWS_MAX}));
     defer statement.finalize();
     var rows: std.ArrayList(Price) = .empty;
@@ -414,7 +433,8 @@ pub fn list(db: Db, arena: Allocator) Error![]Price {
 /// Fetched rows of a few sources and the manual rows.
 const LIST_ROWS_MAX: u32 = 4 * ROWS_MAX;
 
-const SELECT_SQL = "SELECT provider, model, kind, source_url, fetched_at, state, snapshot FROM model_price";
+const SELECT_SQL = "SELECT provider, model, kind, " ++
+    "source_url, fetched_at, state, snapshot FROM model_price";
 
 fn row_read(statement: sqlite.Statement, arena: Allocator) Error!Price {
     const price: Price = .{
@@ -423,7 +443,10 @@ fn row_read(statement: sqlite.Statement, arena: Allocator) Error!Price {
         .kind = std.meta.stringToEnum(Kind, statement.column_text(2)) orelse return error.BadValue,
         .source_url = try arena.dupe(u8, statement.column_text(3)),
         .fetched_at = statement.column_int(4),
-        .state = std.meta.stringToEnum(State, statement.column_text(5)) orelse return error.BadValue,
+        .state = std.meta.stringToEnum(
+            State,
+            statement.column_text(5),
+        ) orelse return error.BadValue,
         .snapshot = try arena.dupe(u8, statement.column_text(6)),
     };
     if (!try price_valid(arena, price)) return error.BadValue;
@@ -593,7 +616,14 @@ test "spend prices: a manual price wins over the fetched one" {
     defer arena.deinit();
     var fake: FakeSource = .{ .text = LIST };
     _ = try refresh(db, arena.allocator(), fake.source(), 1_000);
-    try put_manual(db, testing.allocator, .{ .provider = "anthropic", .model = "claude-x", .kind = .manual, .source_url = "", .fetched_at = 0, .snapshot = "{\"rates\":{\"input\":1,\"output\":2}}" });
+    try put_manual(db, testing.allocator, .{
+        .provider = "anthropic",
+        .model = "claude-x",
+        .kind = .manual,
+        .source_url = "",
+        .fetched_at = 0,
+        .snapshot = "{\"rates\":{\"input\":1,\"output\":2}}",
+    });
     const price = (try get(db, arena.allocator(), "anthropic", "claude-x")).?;
     try testing.expectEqual(Kind.manual, price.kind);
     // A refresh keeps the manual row.
@@ -617,14 +647,22 @@ test "spend prices: a price has at most 8 tiers" {
     const a = arena.allocator();
     try testing.expectEqual(@as(u32, 8), TIERS_MAX);
     var catalog: std.Io.Writer.Allocating = .init(a);
-    try catalog.writer.writeAll("{\"p\":{\"models\":{\"m\":{\"cost\":{\"input\":1,\"output\":2,\"tiers\":[");
+    try catalog.writer.writeAll(
+        "{\"p\":{\"models\":{\"m\":{\"cost\":{\"input\":1,\"output\":2,\"tiers\":[",
+    );
     for (0..TIERS_MAX + 1) |i| {
         if (i > 0) try catalog.writer.writeByte(',');
-        try catalog.writer.print("{{\"tier\":{{\"type\":\"context\",\"size\":{d}}},\"input\":2,\"output\":4}}", .{(i + 1) * 1000});
+        try catalog.writer.print(
+            "{{\"tier\":{{\"type\":\"context\",\"size\":{d}}},\"input\":2,\"output\":4}}",
+            .{(i + 1) * 1000},
+        );
     }
     try catalog.writer.writeAll("]}}}}}");
     // A list price with 9 tiers fails the whole list.
-    try testing.expectEqualStrings("a price of the list has invalid rates or tiers", (try parse(a, catalog.written(), 1_000)).failure);
+    try testing.expectEqualStrings(
+        "a price of the list has invalid rates or tiers",
+        (try parse(a, catalog.written(), 1_000)).failure,
+    );
     // A snapshot with 9 tiers prices nothing.
     var snapshot: std.Io.Writer.Allocating = .init(a);
     try snapshot.writer.writeAll("{\"rates\":{\"input\":1,\"output\":2},\"tiers\":[");
@@ -654,8 +692,22 @@ test "spend prices: a call is priced with its own provider first, then the fallb
     defer t.deinit();
     var db = try t.open_db();
     defer db.close();
-    try put_manual(db, testing.allocator, .{ .provider = "anthropic", .model = "claude-x", .kind = .manual, .source_url = "", .fetched_at = 0, .snapshot = "{\"rates\":{\"input\":3,\"output\":15}}" });
-    try put_manual(db, testing.allocator, .{ .provider = "openai", .model = "gpt-y", .kind = .manual, .source_url = "", .fetched_at = 0, .snapshot = "{\"rates\":{\"input\":1,\"output\":10}}" });
+    try put_manual(db, testing.allocator, .{
+        .provider = "anthropic",
+        .model = "claude-x",
+        .kind = .manual,
+        .source_url = "",
+        .fetched_at = 0,
+        .snapshot = "{\"rates\":{\"input\":3,\"output\":15}}",
+    });
+    try put_manual(db, testing.allocator, .{
+        .provider = "openai",
+        .model = "gpt-y",
+        .kind = .manual,
+        .source_url = "",
+        .fetched_at = 0,
+        .snapshot = "{\"rates\":{\"input\":1,\"output\":10}}",
+    });
     var db_pricer: DbPricer = .{ .db = db, .gpa = testing.allocator };
     const pricer = db_pricer.pricer();
     const tokens: Tokens = .{ .input = 1_000_000 };
@@ -667,7 +719,14 @@ test "spend prices: a call is priced with its own provider first, then the fallb
     try testing.expectEqualStrings("moonshotai", fallback_provider("kimi-coding").?);
     try testing.expectApproxEqAbs(@as(f64, 1), pricer.cost("openai-chatgpt", "gpt-y", tokens).?, 1e-12);
     // The provider's own row wins over the fallback.
-    try put_manual(db, testing.allocator, .{ .provider = "claude-code", .model = "claude-x", .kind = .manual, .source_url = "", .fetched_at = 0, .snapshot = "{\"rates\":{\"input\":1,\"output\":1}}" });
+    try put_manual(db, testing.allocator, .{
+        .provider = "claude-code",
+        .model = "claude-x",
+        .kind = .manual,
+        .source_url = "",
+        .fetched_at = 0,
+        .snapshot = "{\"rates\":{\"input\":1,\"output\":1}}",
+    });
     try testing.expectApproxEqAbs(@as(f64, 1), pricer.cost("claude-code", "claude-x", tokens).?, 1e-12);
     // A provider with no fallback and no row stays unknown.
     try testing.expectEqual(@as(?[]const u8, null), fallback_provider("glm"));
@@ -681,7 +740,15 @@ test "spend prices: the ymir.db pricer prices each token class from model_price"
     defer t.deinit();
     var db = try t.open_db();
     defer db.close();
-    try put_manual(db, testing.allocator, .{ .provider = "anthropic", .model = "claude-x", .kind = .manual, .source_url = "", .fetched_at = 0, .snapshot = "{\"rates\":{\"input\":3,\"output\":15,\"cache_read\":0.3,\"cache_write\":3.75}}" });
+    try put_manual(db, testing.allocator, .{
+        .provider = "anthropic",
+        .model = "claude-x",
+        .kind = .manual,
+        .source_url = "",
+        .fetched_at = 0,
+        .snapshot = "{\"rates\":{\"input\":3,\"output\":15," ++
+            "\"cache_read\":0.3,\"cache_write\":3.75}}",
+    });
     var db_pricer: DbPricer = .{ .db = db, .gpa = testing.allocator };
     const pricer = db_pricer.pricer();
     // 1000 tokens of each class: 3 + 15 + 0.3 + 3.75 US$ per million.
@@ -695,8 +762,21 @@ test "spend prices: the ymir.db pricer prices each token class from model_price"
 
 const CATALOG = "https://prices.example/catalog";
 
-fn fixture(model: []const u8, kind: Kind, source_url: []const u8, fetched_at: i64, snapshot: []const u8) Price {
-    return .{ .provider = "provider", .model = model, .kind = kind, .source_url = source_url, .fetched_at = fetched_at, .snapshot = snapshot };
+fn fixture(
+    model: []const u8,
+    kind: Kind,
+    source_url: []const u8,
+    fetched_at: i64,
+    snapshot: []const u8,
+) Price {
+    return .{
+        .provider = "provider",
+        .model = model,
+        .kind = kind,
+        .source_url = source_url,
+        .fetched_at = fetched_at,
+        .snapshot = snapshot,
+    };
 }
 
 fn fetched(model: []const u8) Price {
@@ -727,7 +807,14 @@ test "spend prices: a manual price with tiers reads back whole after a reopen" {
     defer t.deinit();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const manual = fixture("m", .manual, "", 0, "{\"rates\":{\"input\":0,\"output\":0},\"tiers\":[{\"above_tokens\":200000,\"rates\":{\"input\":1,\"output\":2}}]}");
+    const manual = fixture(
+        "m",
+        .manual,
+        "",
+        0,
+        "{\"rates\":{\"input\":0,\"output\":0}," ++
+            "\"tiers\":[{\"above_tokens\":200000,\"rates\":{\"input\":1,\"output\":2}}]}",
+    );
     {
         var db = try t.open_db();
         defer db.close();
@@ -750,7 +837,10 @@ test "spend prices: a read-only open of a missing file makes nothing; a read-onl
     const missing_file = try std.fs.path.joinZ(a, &.{ missing, ymir_db.FILE_NAME });
     var refusal: store.Refusal = .{};
     try testing.expectError(error.CantOpen, store.open(.ymir, missing_file, .read_only, &refusal));
-    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, missing, .{}));
+    try testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().statFile(testing.io, missing, .{}),
+    );
     {
         var db = try t.open_db();
         defer db.close();
@@ -760,8 +850,18 @@ test "spend prices: a read-only open of a missing file makes nothing; a read-onl
     var read_only = try store.open(.ymir, try a.dupeSentinel(u8, path, 0), .read_only, &refusal);
     defer read_only.close();
     try testing.expect((try get(read_only, a, "provider", "m")) != null);
-    try testing.expectError(error.ReadOnly, put_manual(read_only, testing.allocator, fixture("m", .manual, "", 1, "{\"rates\":{\"input\":3,\"output\":15}}")));
-    try testing.expectError(error.ReadOnly, replace_fetched(read_only, testing.allocator, CATALOG, &.{fetched("n")}, null));
+    try testing.expectError(
+        error.ReadOnly,
+        put_manual(
+            read_only,
+            testing.allocator,
+            fixture("m", .manual, "", 1, "{\"rates\":{\"input\":3,\"output\":15}}"),
+        ),
+    );
+    try testing.expectError(
+        error.ReadOnly,
+        replace_fetched(read_only, testing.allocator, CATALOG, &.{fetched("n")}, null),
+    );
     try testing.expectEqual(@as(usize, 1), (try list(read_only, a)).len);
 }
 
@@ -776,17 +876,41 @@ test "spend prices: a fetched set replaces only its own source, a manual row win
     const other = "https://other.example/catalog";
     const snapshot = "{\"rates\":{\"input\":3,\"output\":15}}";
     try replace_fetched(db, testing.allocator, CATALOG, &.{ fetched("m"), fetched("old") }, null);
-    try replace_fetched(db, testing.allocator, other, &.{fixture("m", .fetched, other, 9, snapshot)}, null);
+    try replace_fetched(
+        db,
+        testing.allocator,
+        other,
+        &.{fixture("m", .fetched, other, 9, snapshot)},
+        null,
+    );
     const manual = fixture("m", .manual, "", 0, "{\"rates\":{\"input\":1,\"output\":2}}");
     try put_manual(db, testing.allocator, manual);
-    try replace_fetched(db, testing.allocator, CATALOG, &.{ fixture("m", .fetched, CATALOG, 10, snapshot), fetched("new") }, null);
+    try replace_fetched(
+        db,
+        testing.allocator,
+        CATALOG,
+        &.{ fixture("m", .fetched, CATALOG, 10, snapshot), fetched("new") },
+        null,
+    );
     try expect_denominations(db);
     try expect_price(manual, (try get(db, a, "provider", "m")).?);
     try testing.expectEqual(@as(?Price, null), try get(db, a, "provider", "old"));
     try testing.expectEqual(@as(usize, 4), (try list(db, a)).len);
     // An SQL failure after the delete and after the first insert keeps every old row.
-    try db.exec("CREATE TRIGGER fail_price BEFORE INSERT ON model_price WHEN NEW.model='fail' BEGIN SELECT RAISE(ABORT,'fixture failure'); END;");
-    try testing.expectError(error.Constraint, replace_fetched(db, testing.allocator, CATALOG, &.{ fetched("partial"), fetched("fail") }, null));
+    try db.exec(
+        "CREATE TRIGGER fail_price BEFORE INSERT ON model_price WHEN NEW.model='fail' " ++
+            "BEGIN SELECT RAISE(ABORT,'fixture failure'); END;",
+    );
+    try testing.expectError(
+        error.Constraint,
+        replace_fetched(
+            db,
+            testing.allocator,
+            CATALOG,
+            &.{ fetched("partial"), fetched("fail") },
+            null,
+        ),
+    );
     try testing.expectEqual(@as(usize, 4), (try list(db, a)).len);
     try testing.expectEqual(@as(?Price, null), try get(db, a, "provider", "partial"));
     try testing.expect((try get(db, a, "provider", "new")) != null);
@@ -807,21 +931,43 @@ test "spend prices: an invalid, repeated or cancelled set keeps the last rows" {
     defer arena.deinit();
     const initial = fetched("m");
     try replace_fetched(db, testing.allocator, CATALOG, &.{initial}, null);
-    try testing.expectError(error.BadValue, replace_fetched(db, testing.allocator, CATALOG, &.{}, null));
+    try testing.expectError(
+        error.BadValue,
+        replace_fetched(db, testing.allocator, CATALOG, &.{}, null),
+    );
     var cancel: std.atomic.Value(bool) = .init(true);
-    try testing.expectError(error.Cancelled, replace_fetched(db, testing.allocator, CATALOG, &.{fetched("cancelled")}, &cancel));
-    try testing.expectError(error.BadValue, replace_fetched(db, testing.allocator, CATALOG, &.{ initial, initial }, null));
+    try testing.expectError(
+        error.Cancelled,
+        replace_fetched(db, testing.allocator, CATALOG, &.{fetched("cancelled")}, &cancel),
+    );
+    try testing.expectError(
+        error.BadValue,
+        replace_fetched(db, testing.allocator, CATALOG, &.{ initial, initial }, null),
+    );
     const bad_snapshots = [_][]const u8{
-        "not JSON",                                                                                                     "{}",
-        "{\"rates\":{\"input\":1}}",                                                                                    "{\"rates\":{\"input\":-1,\"output\":2}}",
-        "{\"rates\":{\"input\":\"1\",\"output\":2}}",                                                                   "{\"rates\":{\"input\":true,\"output\":2}}",
-        "{\"rates\":{\"input\":1e999,\"output\":2}}",                                                                   "{\"rates\":{\"input\":1,\"output\":2,\"cache_read\":null}}",
-        "{\"rates\":{\"input\":1,\"output\":2,\"unknown\":0}}",                                                         "{\"rates\":{\"input\":1,\"output\":2},\"tiers\":{}}",
-        "{\"rates\":{\"input\":1,\"output\":2},\"tiers\":[{\"above_tokens\":0,\"rates\":{\"input\":1,\"output\":2}}]}", "{\"rates\":{\"input\":1,\"output\":2},\"tiers\":[{\"above_tokens\":5,\"rates\":{\"input\":1,\"output\":2}},{\"above_tokens\":4,\"rates\":{\"input\":1,\"output\":2}}]}",
+        "not JSON",
+        "{}",
+        "{\"rates\":{\"input\":1}}",
+        "{\"rates\":{\"input\":-1,\"output\":2}}",
+        "{\"rates\":{\"input\":\"1\",\"output\":2}}",
+        "{\"rates\":{\"input\":true,\"output\":2}}",
+        "{\"rates\":{\"input\":1e999,\"output\":2}}",
+        "{\"rates\":{\"input\":1,\"output\":2,\"cache_read\":null}}",
+        "{\"rates\":{\"input\":1,\"output\":2,\"unknown\":0}}",
+        "{\"rates\":{\"input\":1,\"output\":2}," ++
+            "\"tiers\":{}}",
+        "{\"rates\":{\"input\":1,\"output\":2}," ++
+            "\"tiers\":[{\"above_tokens\":0,\"rates\":{\"input\":1,\"output\":2}}]}",
+        "{\"rates\":{\"input\":1,\"output\":2}," ++
+            "\"tiers\":[{\"above_tokens\":5,\"rates\":{\"input\":1,\"output\":2}}," ++
+            "{\"above_tokens\":4,\"rates\":{\"input\":1,\"output\":2}}]}",
     };
     for (bad_snapshots) |snapshot| {
         const bad = fixture("new", .fetched, CATALOG, 1, snapshot);
-        try testing.expectError(error.BadValue, replace_fetched(db, testing.allocator, CATALOG, &.{ initial, bad }, null));
+        try testing.expectError(
+            error.BadValue,
+            replace_fetched(db, testing.allocator, CATALOG, &.{ initial, bad }, null),
+        );
     }
     var bad_rows: [6]Price = @splat(initial);
     bad_rows[0].provider = "";
@@ -831,13 +977,18 @@ test "spend prices: an invalid, repeated or cancelled set keeps the last rows" {
     bad_rows[4].kind = .manual;
     bad_rows[5].source_url = "http://prices.example/catalog";
     for (bad_rows) |bad| {
-        try testing.expectError(error.BadValue, replace_fetched(db, testing.allocator, CATALOG, &.{bad}, null));
+        try testing.expectError(
+            error.BadValue,
+            replace_fetched(db, testing.allocator, CATALOG, &.{bad}, null),
+        );
     }
     // A Price has no currency or unit: only USD per million tokens can be written, and the
     // table refuses any other.
     for ([_][:0]const u8{
-        "INSERT INTO model_price VALUES ('provider','eur','fetched','" ++ CATALOG ++ "','EUR','per_million_tokens',1,'valid','{}')",
-        "INSERT INTO model_price VALUES ('provider','unit','fetched','" ++ CATALOG ++ "','USD','per_token',1,'valid','{}')",
+        "INSERT INTO model_price VALUES ('provider','eur','fetched','" ++ CATALOG ++
+            "','EUR','per_million_tokens',1,'valid','{}')",
+        "INSERT INTO model_price VALUES ('provider','unit','fetched','" ++ CATALOG ++
+            "','USD','per_token',1,'valid','{}')",
     }) |sql| try testing.expectError(error.Constraint, db.exec(sql));
     const rows = try list(db, arena.allocator());
     try testing.expectEqual(@as(usize, 1), rows.len);
