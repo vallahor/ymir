@@ -51,6 +51,42 @@ A change to an atlas entry during reset can invalidate recorded coordinates: tha
 direct full paint. `--full-paint` selects the direct reference independently of the cache.
 These pixels and CPU submissions do **not** establish a GPU execution time or hardware draw count.
 
+### Recovery and idle checks
+
+The early idle measurements above used a wake row without a present count. They cannot rule
+out an expose-only present. At `ef77e73`, both the frame **and wake** records report the
+cumulative successful SDL presents. The revised tool checks builds and presents independently.
+The [5-second trace](wake-five.log) and [minute trace](wake-minute.log) stayed at 2 builds and
+2 presents for 5.075 s and 60.070 s, respectively. A resize of each test PID alone produced
+build 3 / present 3 with reason `input` and changed the drawable from 960 × 540 to 961 × 508.
+Neither observation measures monitor scanout or GPU time.
+
+The cache submits the SDL queue while its target is still active, before publishing new damage
+history. The atlas keeps its dirty area until a checked flush and upload succeed. See
+`cache_target_test.zig`, `damage.zig`, and the `retry atlas transfer` tests in `paint_test.zig`.
+
+### Scroll reuse at `3999b4e`
+
+Run `zig build gui_cache_test -Dgui -j1 --summary all` (Debug). The [raw counters](scroll-cases.txt)
+accompany 27 passing tests. The two 512 × 384 frames in each case below had different pixels;
+cache-on and forced-full output matched at every byte in each frame. `copies` includes the save
+to a separate scratch target and the copies back to the retained target. Copied pixels count
+only the destinations reused, not the scratch traffic or the final whole-target composite.
+
+| Case | Pixels copied | Pixels repainted | SDL copy submissions |
+|---|---:|---:|---:|
+| 13 px upward | 98,304 | 98,304 | 9 |
+| 13 px downward | 98,304 | 98,304 | 9 |
+| One changed row | 73,728 | 122,880 | 7 |
+| Stationary popup | 81,920 | 114,688 | 13 |
+| Jump, or no matching scissor | 0 | 196,608 | 0 |
+
+A separate 31-frame, 300 × 400 sequence crosses clips, overlays and reversals: 25 frames reused
+pixels, and all 31 matched full paint. The actual app wheel fixture (not a synthetic hint)
+moved the list by 29.5 logical points at 2×. Of 212,992 dirty physical pixels, it copied
+14,528 and repainted 198,464, with four SDL copy submissions. The remaining window pixels were
+already clean. These are software-renderer counters; they do not establish a GPU speedup.
+
 ### Region checks on the same production head
 
 The frozen composer/slash, tabs and Diff oracles from `ce8b674` ran on `c6ce173`, once cached and

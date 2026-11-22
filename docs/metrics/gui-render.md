@@ -5,7 +5,24 @@ layout of unchanged rows. **Once a frame is due, the GUI clears the target and p
 whole command list.** Neither a text cache hit nor a small PNG diff means the renderer
 submitted only the changed pixels. This is a source baseline, not a timing result.
 
-## Scene inventory and baseline
+## Answer on the retained-target branch
+
+For the `Cache` → `Caches` edit, **four of 120 tiles need fresh paint**. The app still runs,
+Clay still solves the layout, and the painter still resolves the command stream. Neither the
+sidebar card nor the Diff card intersects a dirty tile. The following are work counts, not FPS.
+
+| Stage | Work avoided | Work that remains |
+|---|---|---|
+| App layout | The existing timeline cache keeps wrapped lines of unchanged rows. A settled idle app need not build a frame. | A due edit runs the app and Clay. Screen damage does not skip the sidebar's layout. |
+| Text measurement | Clay can satisfy a previous measurement without a new renderer callback. | App measurements and Clay misses still walk font runs. A clean tile does not suppress them. |
+| Paint | The edit replays 12 fills and 23 atlas images in the four dirty tiles. Unchanged tiles retain their pixels. | Resolve and compare the ordered, clipped primitives; clear and replay changed regions. Atlas hits save rasterization, not this traversal. |
+| Submission | The SDL backend receives no tile repaint calls for the unchanged sidebar or Diff. A valid whole-pixel timeline scroll can copy previously painted pixels instead of painting them again. | Dirty regions still submit SDL calls. Copies are submissions too. These counts do not measure hardware draws, GPU time or bandwidth. |
+| Presentation | During the corrected 60-second idle probe there was no new build or SDL present. | A due cached window frame copies the entire retained texture to the backbuffer and calls `SDL_RenderPresent`. An expose can copy and present without building. There is no partial-present claim. |
+
+The full and cached SDL software outputs match at every compared byte. Their agreement establishes
+paint correctness for those cases, not hardware execution. See the [work receipts](gui-window/README.md).
+
+## Scene inventory at the baseline revision
 
 | Tree | Evidence | Use |
 |---|---|---|
@@ -29,7 +46,7 @@ compare the resulting frame with a full repaint of **that same state**. Count wo
 on the cold frame, unchanged warm frame, edit, scroll and resize. No paired incremental
 renderer or stage-by-stage measurements are supplied on main.
 
-## Work by stage on main
+## Work by stage at the baseline revision (`999edd1`)
 
 | Stage | Work on a due frame | What to count separately |
 |---|---|---|
@@ -76,8 +93,8 @@ below refer to that separate repository revision.
   a sticky item, popup, nested clip and content edit; it also requires actual blits
   and rejects bad hints. A scroll-position assertion alone proves none of this.
 
-Main has neither this retained screen target nor a scroll-blit equivalence check on its
-GUI paint path. For G-R2, keep shape correctness, pixels reused, work submitted and final
+Baseline `999edd1` has neither the retained target nor a scroll-blit equivalence check.
+On the retained-target branch, the oracle checks both complete RGBA equality and nonzero work reuse. For G-R2, keep shape correctness, pixels reused, work submitted and final
 present as separate claims; a static gallery comparison can establish only the first.
 
 For measured baseline window counters and the cached composer edit, see the
