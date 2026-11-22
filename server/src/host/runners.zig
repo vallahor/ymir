@@ -62,6 +62,10 @@ pub const Runner = struct {
     ready: bool = false,
     /// The greatest durable seq received; fences deltas a snapshot covered.
     observed: i64 = 0,
+    /// The last seq written to the session's index row.
+    indexed_seq: i64 = 0,
+    /// A turn.started came and its turn.completed not yet: the listed status is `running`.
+    turn_open: bool = false,
     started_ns: u64 = 0,
     /// The last request or answer sent to it.
     active_ns: u64 = 0,
@@ -277,6 +281,7 @@ fn runner_line(h: *Host, slot: u32, line: []const u8) void {
         const seq = event_seq(line[host.EVENT_PREFIX.len..]);
         if (seq) |durable| entry.observed = @max(entry.observed, durable);
         host.fan_out(h, entry.session, line, seq);
+        if (kind) |known| host.session_index.on_event(h, slot, known, line);
         return;
     }
     _ = h.arena.reset(.retain_capacity);
@@ -318,6 +323,7 @@ fn runner_line(h: *Host, slot: u32, line: []const u8) void {
         if (kind == .@"x-ymir/oracle") oracle_event(h, slot, line);
         if (seq) |durable| entry.observed = @max(entry.observed, durable);
         host.fan_out(h, entry.session, line, seq);
+        if (kind) |known| host.session_index.on_event(h, slot, known, line);
         return;
     }
     const id_member = members_module.find(list, "id") orelse return;
@@ -760,6 +766,7 @@ pub fn busy(h: *Host, closer: ?Ref, slot: u32) ?Busy {
 pub fn gone(h: *Host, slot: u32, why_default: []const u8, exited: bool) void {
     const entry = &h.runners[slot];
     if (entry.state != .live) return;
+    host.session_index.on_end(h, slot);
     const report = !h.stopping;
     const why_text = if (entry.failed.len > 0) entry.failed else why_default;
     const why = h.gpa.dupe(u8, why_text) catch why_default;

@@ -566,6 +566,7 @@ fn fork_done(h: *Host, job: *ForkJob) void {
         if (live) host.reply_error(h, job.client, job.id, .internal, "the session runner did not start");
         return;
     }
+    host.session_index.created(h, job.project, .{ .id = job.session, .parent = job.parent, .at_ms = h.now_ms() });
     if (job.side == .oracle) runners.oracle_started(h, job.parent, job.session, job.generation);
     host.reply_session(h, job.client, job.id, job.session);
 }

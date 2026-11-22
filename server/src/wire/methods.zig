@@ -65,7 +65,7 @@ pub const table = [_]Method{
     entry("session/stats", .view, .client, .{}, .runner),
     entry("session/policy_log", .view, .client, .{}, .runner),
     entry("session/end", .admin, .client, .{}, .none),
-    entry("project/sessions", .view, .client, .{}, .none),
+    entry("project/sessions", .view, .client, .{}, .host),
     entry("session/create", .admin, .client, mutating, .host),
     entry("session/close", .drive, .client, .{}, .host),
     entry("turn/start", .drive, .client, mutating, .runner),
@@ -201,7 +201,7 @@ test "methods: table lookups and the advertised list" {
     try testing.expectEqual(Served.none, get(find("session/items").?).served);
     try testing.expectEqual(Served.runner, get(find("x-ymir/settings/reload").?).served);
     try testing.expectEqual(Served.host, get(find("workers/start").?).served);
-    try testing.expectEqual(@as(usize, 40), advertised.len);
+    try testing.expectEqual(@as(usize, 41), advertised.len);
     const finder = get(find("x-ymir/files/find").?);
     try testing.expectEqual(Level.view, finder.level);
     try testing.expect(finder.flags.experimental);

@@ -314,6 +314,180 @@ test "host: handshake, forwarding, an ask and raw fan-out through the socket" {
     try testing.expectEqual(@as(u8, 0), code);
 }
 
+/// Sends a request line and returns the reply with id `id`.
+fn send_request(client: *LineIn, buffer: []u8, id: u32, method: []const u8, params: []const u8) ![]const u8 {
+    try client.send(try std.mem.print(buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"{s}\",\"params\":{s}}}\n", .{ id, method, params }));
+    var needle: [32]u8 = undefined;
+    return client.expect(try std.mem.print(&needle, "\"id\":{d},", .{id}));
+}
+
+/// The `result` of a reply, as its JSON text.
+fn result_of(reply: []const u8) ![]const u8 {
+    const key = "\"result\":";
+    const start = (std.mem.find(u8, reply, key) orelse return error.NoResult) + key.len;
+    return reply[start .. reply.len - 1];
+}
+
+test "host: project/sessions lists the rows of session/create and the runner's activity, newest first, in pages" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var random: [4]u8 = undefined;
+    io.random(&random);
+    var base_buffer: [64]u8 = undefined;
+    const base = try std.fmt.bufPrint(&base_buffer, "/tmp/yp_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
+    try std.Io.Dir.cwd().createDirPath(io, base);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    const root = try paths.real_path(gpa, io, base);
+    defer gpa.free(root);
+    const listen_dir = try paths.join(gpa, .native, &.{ root, "l" });
+    defer gpa.free(listen_dir);
+    var resolved = try project.resolve(gpa, io, root, true);
+    defer resolved.deinit(gpa);
+
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var system_clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .projects = &.{.{ .id = &resolved.id, .root = root }},
+        .starter = stub.starter(),
+        .clock = system_clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    var joined = false;
+    defer if (!joined) {
+        host.request_stop();
+        thread.join();
+    };
+    for (0..500) |_| {
+        if (ready.done.load(.acquire)) break;
+        sleep_ms(10);
+    }
+    try testing.expect(ready.done.load(.acquire));
+
+    const socket_path = try paths.join(gpa, .native, &.{ listen_dir, host.SOCKET_FILE });
+    defer gpa.free(socket_path);
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(client.fd);
+    var line: [1024]u8 = undefined;
+    var params: [512]u8 = undefined;
+    _ = try send_request(&client, &line, 1, "initialize", "{\"protocol_version\":1}");
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+    const list_params = try std.mem.print(&params, "{{\"project\":\"{s}\"}}", .{&resolved.id});
+    const all_params = try gpa.dupe(u8, list_params);
+    defer gpa.free(all_params);
+
+    // No project.db yet: an empty list. An unknown project: not_found.
+    try testing.expectEqualStrings("{}", try result_of(try send_request(&client, &line, 2, "project/sessions", all_params)));
+    const unknown = try send_request(&client, &line, 3, "project/sessions", "{\"project\":\"nope\"}");
+    try testing.expect(std.mem.find(u8, unknown, "\"kind\":\"not_found\"") != null);
+
+    // session/create writes the row; the runner is live and no turn runs: idle.
+    const created = try send_request(&client, &line, 4, "session/create", all_params);
+    const id_key = "\"session\":\"";
+    const id_start = (std.mem.find(u8, created, id_key) orelse return error.NoSession) + id_key.len;
+    var session_buffer: [18]u8 = undefined;
+    @memcpy(&session_buffer, created[id_start..][0..18]);
+    const session: []const u8 = &session_buffer;
+    for (0..500) |_| {
+        if (stub.runner_fd.load(.acquire) >= 0) break;
+        sleep_ms(10);
+    }
+    var runner: LineIn = .{ .fd = stub.runner_fd.load(.acquire) };
+    try testing.expect(runner.fd >= 0);
+    defer host.fd_module.close(runner.fd);
+    {
+        const listed = try result_of(try send_request(&client, &line, 5, "project/sessions", all_params));
+        const prefix = try std.mem.print(&params, "{{\"sessions\":[{{\"id\":\"{s}\",\"title\":\"\",\"last_active\":\"", .{session});
+        try testing.expect(std.mem.startsWith(u8, listed, prefix));
+        try testing.expect(std.mem.endsWith(u8, listed, "Z\",\"status\":\"idle\"}]}"));
+    }
+
+    // A turn starts: the list says running until it completes; a title event names it.
+    var event: [512]u8 = undefined;
+    try runner.send(try std.mem.print(&event, "{s}{{\"seq\":1,\"session\":\"{s}\",\"type\":\"turn.started\",\"data\":{{}}}}}}\n", .{ host.EVENT_PREFIX, session }));
+    try expect_listed(&client, &line, 10, all_params, "\"status\":\"running\"");
+    try runner.send(try std.mem.print(&event, "{s}{{\"seq\":2,\"session\":\"{s}\",\"type\":\"session.updated\",\"data\":{{\"title\":\"hello\"}}}}}}\n", .{ host.EVENT_PREFIX, session }));
+    try runner.send(try std.mem.print(&event, "{s}{{\"seq\":3,\"session\":\"{s}\",\"type\":\"turn.completed\",\"data\":{{}}}}}}\n", .{ host.EVENT_PREFIX, session }));
+    try runner.send(try std.mem.print(&event, "{s}{{\"seq\":4,\"session\":\"{s}\",\"type\":\"item.completed\",\"data\":{{}}}}}}\n", .{ host.EVENT_PREFIX, session }));
+    try expect_listed(&client, &line, 100, all_params, "\"title\":\"hello\"");
+    try expect_listed(&client, &line, 200, all_params, "\"status\":\"idle\"");
+
+    // The runner's end writes its last seq; the end is no activity.
+    const closing = try std.mem.print(&params, "{{\"session\":\"{s}\",\"force\":true}}", .{session});
+    try testing.expect(std.mem.find(u8, try send_request(&client, &line, 300, "session/close", closing), "\"closed\":true") != null);
+    const store = @import("../store/store.zig");
+    const db_path = try paths.project_file(gpa, .native, root, .project_db);
+    defer gpa.free(db_path);
+    const db_path_z = try gpa.dupeSentinel(u8, db_path, 0);
+    defer gpa.free(db_path_z);
+    var refusal: store.Refusal = undefined;
+    var db = try store.open(.project, db_path_z, .read_write, &refusal);
+    defer db.close();
+    {
+        var statement = try db.prepare("SELECT kind, title, parent, backend, created, last_seq, last_active FROM session WHERE id = ?1");
+        defer statement.finalize();
+        try statement.bind_text(1, session);
+        try testing.expect(try statement.step());
+        try testing.expectEqualStrings("user", statement.column_text(0));
+        try testing.expectEqualStrings("hello", statement.column_text(1));
+        try testing.expectEqualStrings("", statement.column_text(2));
+        try testing.expectEqualStrings("ymir", statement.column_text(3));
+        try testing.expect(statement.column_int(4) > 0);
+        try testing.expectEqual(4, statement.column_int(5));
+        try testing.expect(statement.column_int(6) >= statement.column_int(4));
+    }
+
+    // Older rows, a side row and a run row; pages of one row go back in time.
+    try db.exec(
+        \\INSERT INTO session (id, kind, title, parent, created, last_active) VALUES
+        \\ ('s_x1', 'user', '', '', 1000, 1000), ('s_x2', 'user', 't2', 's_x1', 2000, 2000),
+        \\ ('b_x3', 'user', '', 's_x1', 3000, 3000), ('r_x4', 'run', '', '', 4000, 4000)
+    );
+    const first = try send_request(&client, &line, 400, "project/sessions", try std.mem.print(&params, "{{\"project\":\"{s}\",\"limit\":1}}", .{&resolved.id}));
+    const next_key = "\"next\":\"";
+    const next_start = (std.mem.find(u8, first, next_key) orelse return error.NoNext) + next_key.len;
+    const next_end = std.mem.findScalarPos(u8, first, next_start, '"') orelse return error.NoNext;
+    var next_buffer: [64]u8 = undefined;
+    const next = try std.mem.print(&next_buffer, "{s}", .{first[next_start..next_end]});
+    try testing.expect(std.mem.endsWith(u8, next, session));
+    try testing.expectEqualStrings(
+        "{\"sessions\":[{\"id\":\"s_x2\",\"title\":\"t2\",\"parent\":{\"session\":\"s_x1\",\"item\":\"\"},\"last_active\":\"1970-01-01T00:00:02.000Z\",\"status\":\"idle\"}],\"next\":\"2000:s_x2\"}",
+        try result_of(try send_request(&client, &line, 401, "project/sessions", try std.mem.print(&params, "{{\"project\":\"{s}\",\"limit\":1,\"before\":\"{s}\"}}", .{ &resolved.id, next }))),
+    );
+    try testing.expectEqualStrings(
+        "{\"sessions\":[{\"id\":\"s_x1\",\"title\":\"\",\"last_active\":\"1970-01-01T00:00:01.000Z\",\"status\":\"idle\"}]}",
+        try result_of(try send_request(&client, &line, 402, "project/sessions", try std.mem.print(&params, "{{\"project\":\"{s}\",\"before\":\"2000:s_x2\",\"limit\":500}}", .{&resolved.id}))),
+    );
+
+    // A limit under 1 and a cursor that `next` never gives: invalid_params.
+    for ([_][]const u8{ "\"limit\":0", "\"limit\":\"2\"", "\"before\":\"s_x2\"", "\"before\":\"2000:s/x2\"" }, 0..) |bad, n| {
+        const reply = try send_request(&client, &line, @intCast(500 + n), "project/sessions", try std.mem.print(&params, "{{\"project\":\"{s}\",{s}}}", .{ &resolved.id, bad }));
+        try testing.expect(std.mem.find(u8, reply, "\"kind\":\"invalid_params\"") != null);
+    }
+
+    host.request_stop();
+    thread.join();
+    joined = true;
+    try testing.expectEqual(@as(u8, 0), code);
+}
+
+/// Lists until the reply has `needle`: the runner's events reach the host on their own.
+fn expect_listed(client: *LineIn, line: []u8, first_id: u32, params: []const u8, needle: []const u8) !void {
+    for (0..100) |round| {
+        const reply = try send_request(client, line, first_id + @as(u32, @intCast(round)), "project/sessions", params);
+        if (std.mem.find(u8, reply, needle) != null) return;
+        sleep_ms(20);
+    }
+    return error.NotListed;
+}
+
 test "host: a socket path over the limit fails before listen with the path and its length" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;

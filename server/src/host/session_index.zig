@@ -1,0 +1,434 @@
+//! The session index of a project: the `session` rows of project.db. The host writes them and
+//! serves `project/sessions` from them, newest activity first, so a session list opens no
+//! session.db.
+//!
+//! When the host writes a row:
+//! - created: one row when session/create or session/fork made the session (`created` and
+//!   `last_active` are the same time; a fork takes its parent's title and backend);
+//! - activity: `last_active` and `last_seq` at each turn.started and turn.completed event
+//!   of the session's runner, two writes a turn at most, never per event;
+//! - title: at each session.updated event that carries a title;
+//! - end: `last_seq` when the runner ends, when it moved since the last write; the end is no
+//!   activity, so `last_active` stays.
+//! Times are Unix milliseconds. Both columns only move forward.
+//!
+//! The list holds `user` rows only, and no side session (/btw `b_`, oracle `o_`). Its pages
+//! go back in time: `next` is the cursor of the last row of a page, `<last_active>:<id>`, and
+//! `before` takes it back.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const sqlite = @import("../store/sqlite.zig");
+const Backend = @import("../runner/claude.zig").Backend;
+
+pub const Db = sqlite.Db;
+pub const Error = sqlite.Error || error{OutOfMemory};
+
+/// The `kind` values of the table's CHECK.
+pub const Kind = enum { user, run };
+
+/// The rows of a page when the request names no limit.
+pub const LIMIT_DEFAULT: u32 = 50;
+/// The most rows of one page; a larger limit gets this many.
+pub const LIMIT_MAX: u32 = 200;
+/// The longest cursor: 20 digits, the colon and an id.
+pub const CURSOR_BYTES_MAX: u32 = 20 + 1 + ID_BYTES_MAX;
+/// The longest session id a cursor holds and a list returns: the host's longest id.
+pub const ID_BYTES_MAX: u32 = 128;
+
+/// A new row. `parent` empty: no parent. `backend` null: the parent's, else `ymir`.
+pub const New = struct {
+    id: []const u8,
+    kind: Kind = .user,
+    parent: []const u8 = "",
+    backend: ?Backend = null,
+    at_ms: i64,
+};
+
+/// Adds the row of a new session; a row with its id stays as it is.
+pub fn add(db: Db, row: New) Error!void {
+    assert(row.id.len > 0);
+    var statement = try db.prepare(
+        \\INSERT OR IGNORE INTO session (id, kind, title, parent, backend, created, last_active)
+        \\ VALUES (?1, ?2, COALESCE((SELECT title FROM session WHERE id = ?3), ''), ?3,
+        \\ COALESCE(?4, (SELECT backend FROM session WHERE id = ?3), 'ymir'), ?5, ?5)
+    );
+    defer statement.finalize();
+    try statement.bind_text(1, row.id);
+    try statement.bind_text(2, @tagName(row.kind));
+    try statement.bind_text(3, row.parent);
+    if (row.backend) |backend| try statement.bind_text(4, @tagName(backend)) else try statement.bind_null(4);
+    try statement.bind_int(5, row.at_ms);
+    _ = try statement.step();
+}
+
+/// Moves `last_seq` and, with `at_ms`, `last_active` forward; an older value changes nothing.
+pub fn touch(db: Db, id: []const u8, last_seq: i64, at_ms: ?i64) Error!void {
+    var statement = try db.prepare(
+        \\UPDATE session SET last_seq = MAX(last_seq, ?2), last_active = MAX(last_active, COALESCE(?3, 0))
+        \\ WHERE id = ?1
+    );
+    defer statement.finalize();
+    try statement.bind_text(1, id);
+    try statement.bind_int(2, last_seq);
+    if (at_ms) |at| try statement.bind_int(3, at) else try statement.bind_null(3);
+    _ = try statement.step();
+}
+
+pub fn set_title(db: Db, id: []const u8, title: []const u8) Error!void {
+    var statement = try db.prepare("UPDATE session SET title = ?2 WHERE id = ?1");
+    defer statement.finalize();
+    try statement.bind_text(1, id);
+    try statement.bind_text(2, title);
+    _ = try statement.step();
+}
+
+/// Where a page starts: the rows older than this one.
+pub const Cursor = struct {
+    last_active: i64,
+    id: []const u8,
+
+    /// `<last_active>:<id>`; null: not a cursor of `format`.
+    pub fn parse(text: []const u8) ?Cursor {
+        if (text.len > CURSOR_BYTES_MAX) return null;
+        const time_text, const id = std.mem.cutScalar(u8, text, ':') orelse return null;
+        if (time_text.len == 0 or id.len == 0) return null;
+        for (time_text) |byte| {
+            if (byte < '0' or byte > '9') return null;
+        }
+        const last_active = std.fmt.parseInt(i64, time_text, 10) catch |err| switch (err) {
+            error.Overflow => return null,
+            error.InvalidCharacter => unreachable,
+        };
+        if (id.len > ID_BYTES_MAX) return null;
+        return .{ .last_active = last_active, .id = id };
+    }
+
+    pub fn format(cursor: Cursor, buffer: *[CURSOR_BYTES_MAX]u8) []const u8 {
+        assert(cursor.id.len <= ID_BYTES_MAX);
+        assert(cursor.last_active >= 0);
+        return std.mem.print(buffer, "{d}:{s}", .{ cursor.last_active, cursor.id }) catch unreachable;
+    }
+};
+
+/// One listed row; the strings live in the caller's arena.
+pub const Listed = struct {
+    id: []const u8,
+    title: []const u8,
+    parent: []const u8,
+    last_active: i64,
+};
+
+pub const Page = struct {
+    rows: []const Listed,
+    /// Older rows follow the last one.
+    more: bool,
+};
+
+/// The listed rows before `before` (all when null), newest first, at most `limit`.
+pub fn list(db: Db, arena: std.mem.Allocator, before: ?Cursor, limit: u32) Error!Page {
+    assert(limit >= 1);
+    assert(limit <= LIMIT_MAX);
+    // A row that no cursor can name (a negative time, a longer id) is not listed.
+    var statement = try db.prepare(std.fmt.comptimePrint(
+        \\SELECT id, title, parent, last_active FROM session
+        \\ WHERE kind = 'user' AND substr(id, 1, 2) NOT IN ('b_', 'o_') AND length(id) <= {d} AND last_active >= 0
+        \\ AND (?1 IS NULL OR last_active < ?1 OR (last_active = ?1 AND id < ?2))
+        \\ ORDER BY last_active DESC, id DESC LIMIT ?3
+    , .{ID_BYTES_MAX}));
+    defer statement.finalize();
+    if (before) |cursor| {
+        try statement.bind_int(1, cursor.last_active);
+        try statement.bind_text(2, cursor.id);
+    } else {
+        try statement.bind_null(1);
+        try statement.bind_text(2, "");
+    }
+    // One row past the page says whether another page follows.
+    try statement.bind_int(3, limit + 1);
+    var rows: std.ArrayList(Listed) = try .initCapacity(arena, limit);
+    var more = false;
+    var count: u32 = 0;
+    while (count <= limit) : (count += 1) {
+        if (!try statement.step()) break;
+        if (count == limit) {
+            more = true;
+            break;
+        }
+        rows.appendAssumeCapacity(.{
+            .id = try arena.dupe(u8, statement.column_text(0)),
+            .title = try arena.dupe(u8, statement.column_text(1)),
+            .parent = try arena.dupe(u8, statement.column_text(2)),
+            .last_active = statement.column_int(3),
+        });
+    }
+    return .{ .rows = rows.items, .more = more };
+}
+
+// ---- the host side ---------------------------------------------------------------------
+// The host's loop thread writes and reads the rows on the project's open project.db, the
+// workers' connection. A failed write leaves the row as it was and logs: the list then shows
+// older facts, nothing breaks.
+
+const host = @import("host.zig");
+const Host = host.Host;
+const Ref = host.Ref;
+const Member = host.Member;
+const members_module = host.members_module;
+const runners = @import("runners.zig");
+const protocol = @import("../wire/protocol.zig");
+const codec = @import("../wire/codec.zig");
+const session_module = @import("../session/session.zig");
+
+comptime {
+    assert(ID_BYTES_MAX == host.SESSION_ID_MAX);
+}
+
+/// The project.db of project `index` while its workers are open; null: missing or closed.
+fn project_db(h: *Host, index: u32) ?Db {
+    if (index >= h.workers.len) return null;
+    const project = &h.workers[index];
+    if (!project.open) return null;
+    return project.db;
+}
+
+/// The row of a session that the host made in project `index`.
+pub fn created(h: *Host, index: u32, row: New) void {
+    const db = project_db(h, index) orelse return;
+    add(db, row) catch |err| std.log.warn("host: the session row of {s} was not written: {t}", .{ row.id, err });
+}
+
+/// An event of runner `slot`, after its seq counted: activity at a turn's start and end, the
+/// title at session.updated. Other events write nothing.
+pub fn on_event(h: *Host, slot: u32, kind: protocol.EventType, line: []const u8) void {
+    const entry = &h.runners[slot];
+    switch (kind) {
+        .@"turn.started", .@"turn.completed" => {
+            entry.turn_open = kind == .@"turn.started";
+            const db = project_db(h, entry.project) orelse return;
+            touch(db, entry.session, entry.observed, h.now_ms()) catch |err| {
+                std.log.warn("host: the activity of {s} was not written: {t}", .{ entry.session, err });
+                return;
+            };
+            entry.indexed_seq = entry.observed;
+        },
+        .@"session.updated" => {
+            const title = event_title(h, line) orelse return;
+            const db = project_db(h, entry.project) orelse return;
+            set_title(db, entry.session, title) catch |err|
+                std.log.warn("host: the title of {s} was not written: {t}", .{ entry.session, err });
+        },
+        else => {},
+    }
+}
+
+/// The end of runner `slot`: its last seq, when it moved since the last write.
+pub fn on_end(h: *Host, slot: u32) void {
+    const entry = &h.runners[slot];
+    if (entry.observed <= entry.indexed_seq) return;
+    const db = project_db(h, entry.project) orelse return;
+    touch(db, entry.session, entry.observed, null) catch |err| {
+        std.log.warn("host: the last seq of {s} was not written: {t}", .{ entry.session, err });
+        return;
+    };
+    entry.indexed_seq = entry.observed;
+}
+
+/// data.title of an event line; null when the event has none.
+fn event_title(h: *Host, line: []const u8) ?[]const u8 {
+    var list_buffer: [host.MEMBERS_MAX]Member = undefined;
+    const message = members_module.members(line, &list_buffer) catch return null;
+    var params_buffer: [host.MEMBERS_MAX]Member = undefined;
+    const params = host.object_members(message, "params", &params_buffer);
+    var data_buffer: [host.MEMBERS_MAX]Member = undefined;
+    const data = host.object_members(params, "data", &data_buffer);
+    return host.string_member(h, data, "title");
+}
+
+/// `running` while a turn of the session's live runner is open, else `idle`.
+fn status_of(h: *Host, session: []const u8) protocol.SessionStatus {
+    const slot = runners.runner_of(h, session) orelse return .idle;
+    return if (h.runners[slot].turn_open) .running else .idle;
+}
+
+/// project/sessions {project, limit?, before?}: a page of the project's sessions, newest
+/// activity first. `known`: the project the client named with `root`.
+pub fn serve(h: *Host, ref: Ref, id: []const u8, params: []const Member, known: ?u32) void {
+    const want = host.string_member(h, params, "project") orelse "";
+    const index: u32 = known orelse for (h.projects.items, 0..) |entry, position| {
+        if (std.mem.eql(u8, entry.id, want)) break @intCast(position);
+    } else {
+        host.reply_error(h, ref, id, .not_found, "no such project");
+        return;
+    };
+    var limit = LIMIT_DEFAULT;
+    if (members_module.find(params, "limit")) |member| {
+        if (member.kind != .null) {
+            const wanted = host.int_member(params, "limit") orelse 0;
+            if (wanted < 1) {
+                host.reply_error(h, ref, id, .invalid_params, "limit: an integer of at least 1");
+                return;
+            }
+            limit = @intCast(@min(wanted, LIMIT_MAX));
+        }
+    }
+    var before: ?Cursor = null;
+    if (members_module.find(params, "before")) |member| {
+        if (member.kind != .null) {
+            const text = host.string_member(h, params, "before") orelse "";
+            before = Cursor.parse(text);
+            const valid = if (before) |cursor| host.valid_session_id(cursor.id) else false;
+            if (!valid) {
+                host.reply_error(h, ref, id, .invalid_params, "before: the next cursor of a page");
+                return;
+            }
+        }
+    }
+    const arena = h.arena.allocator();
+    // No project.db yet: the project has no session yet.
+    const value = if (project_db(h, index)) |db|
+        page_json(h, arena, db, before, limit)
+    else
+        page_json_of(arena, .{});
+    const json = value catch |err| {
+        std.log.warn("host: the session index was not read: {t}", .{err});
+        host.reply_error(h, ref, id, .internal, "the session index was not read");
+        return;
+    };
+    host.reply_raw(h, ref, id, .result, json);
+}
+
+fn page_json(h: *Host, arena: std.mem.Allocator, db: Db, before: ?Cursor, limit: u32) (Error || codec.EncodeError)![]const u8 {
+    const page = try list(db, arena, before, limit);
+    const summaries = try arena.alloc(protocol.SessionSummary, page.rows.len);
+    for (page.rows, summaries) |row, *summary| {
+        const time = try arena.create([24]u8);
+        summary.* = .{
+            .id = row.id,
+            .title = row.title,
+            .parent = if (row.parent.len > 0) .{ .session = row.parent, .item = "" } else null,
+            .last_active = session_module.rfc3339_ms(time, row.last_active),
+            .status = status_of(h, row.id),
+        };
+    }
+    var next: ?[]const u8 = null;
+    if (page.more) {
+        const last = page.rows[page.rows.len - 1];
+        const buffer = try arena.create([CURSOR_BYTES_MAX]u8);
+        next = (Cursor{ .last_active = last.last_active, .id = last.id }).format(buffer);
+    }
+    return page_json_of(arena, .{ .sessions = summaries, .next = next });
+}
+
+fn page_json_of(arena: std.mem.Allocator, result: protocol.ProjectSessionsResult) (Error || codec.EncodeError)![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    codec.encode(&out.writer, result) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        else => |other| return other,
+    };
+    return out.written();
+}
+
+const testing = std.testing;
+const store = @import("../store/store.zig");
+
+fn open_test_db(tmp: *testing.TmpDir, buffer: *[std.fs.max_path_bytes]u8) !Db {
+    const io = testing.io;
+    const length = try tmp.dir.realPathFile(io, ".", buffer);
+    const path = try std.mem.printSentinel(buffer[length..], "{s}/project.db", .{buffer[0..length]}, 0);
+    var refusal: store.Refusal = undefined;
+    return store.open(.project, path, .read_write, &refusal);
+}
+
+test "session index: rows newest first in pages; side and run rows are not listed" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var db = try open_test_db(&tmp, &path_buffer);
+    defer db.close();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try add(db, .{ .id = "s_a", .at_ms = 100 });
+    try add(db, .{ .id = "s_b", .at_ms = 300 });
+    try add(db, .{ .id = "s_c", .at_ms = 300 });
+    try add(db, .{ .id = "s_d", .at_ms = 200 });
+    try add(db, .{ .id = "b_x", .parent = "s_a", .at_ms = 400 });
+    try add(db, .{ .id = "o_x", .parent = "s_a", .at_ms = 400 });
+    try add(db, .{ .id = "r_x", .kind = .run, .at_ms = 400 });
+
+    // Newest first; the same time goes by id, greatest first.
+    const first = try list(db, arena, null, 2);
+    try testing.expectEqual(2, first.rows.len);
+    try testing.expectEqualStrings("s_c", first.rows[0].id);
+    try testing.expectEqualStrings("s_b", first.rows[1].id);
+    try testing.expect(first.more);
+
+    var cursor_buffer: [CURSOR_BYTES_MAX]u8 = undefined;
+    const next = (Cursor{ .last_active = first.rows[1].last_active, .id = first.rows[1].id }).format(&cursor_buffer);
+    try testing.expectEqualStrings("300:s_b", next);
+    const second = try list(db, arena, Cursor.parse(next).?, 2);
+    try testing.expectEqual(2, second.rows.len);
+    try testing.expectEqualStrings("s_d", second.rows[0].id);
+    try testing.expectEqualStrings("s_a", second.rows[1].id);
+    // The last page: no row follows.
+    try testing.expect(!second.more);
+    const empty = try list(db, arena, Cursor.parse("100:s_a").?, 2);
+    try testing.expectEqual(0, empty.rows.len);
+    try testing.expect(!empty.more);
+}
+
+test "session index: activity moves forward only; a fork takes its parent's title and backend" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var db = try open_test_db(&tmp, &path_buffer);
+    defer db.close();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try add(db, .{ .id = "s_p", .backend = .@"claude-code", .at_ms = 100 });
+    try set_title(db, "s_p", "plan");
+    try add(db, .{ .id = "s_f", .parent = "s_p", .at_ms = 150 });
+    // A second add keeps the row.
+    try add(db, .{ .id = "s_p", .at_ms = 999 });
+    try touch(db, "s_p", 7, 500);
+    try touch(db, "s_p", 3, 200);
+    // The end: last_seq only.
+    try touch(db, "s_p", 9, null);
+
+    var statement = try db.prepare("SELECT id, kind, title, parent, backend, created, last_seq, last_active FROM session ORDER BY id");
+    defer statement.finalize();
+    try testing.expect(try statement.step());
+    try testing.expectEqualStrings("s_f", statement.column_text(0));
+    try testing.expectEqualStrings("user", statement.column_text(1));
+    try testing.expectEqualStrings("plan", statement.column_text(2));
+    try testing.expectEqualStrings("s_p", statement.column_text(3));
+    try testing.expectEqualStrings("claude-code", statement.column_text(4));
+    try testing.expectEqual(150, statement.column_int(5));
+    try testing.expectEqual(0, statement.column_int(6));
+    try testing.expectEqual(150, statement.column_int(7));
+    try testing.expect(try statement.step());
+    try testing.expectEqualStrings("s_p", statement.column_text(0));
+    try testing.expectEqualStrings("", statement.column_text(3));
+    try testing.expectEqualStrings("claude-code", statement.column_text(4));
+    try testing.expectEqual(100, statement.column_int(5));
+    try testing.expectEqual(9, statement.column_int(6));
+    try testing.expectEqual(500, statement.column_int(7));
+    try testing.expect(!try statement.step());
+
+    const page = try list(db, arena, null, LIMIT_MAX);
+    try testing.expectEqualStrings("s_p", page.rows[0].id);
+    try testing.expectEqualStrings("plan", page.rows[0].title);
+}
+
+test "session index: a cursor is digits, a colon and an id" {
+    const cursor = Cursor.parse("1700000000000:s_0123456789abcdef").?;
+    try testing.expectEqual(1700000000000, cursor.last_active);
+    try testing.expectEqualStrings("s_0123456789abcdef", cursor.id);
+    for ([_][]const u8{ "", ":", "12", "12:", ":s_a", "-1:s_a", "1x:s_a", "99999999999999999999:s_a" }) |text| {
+        try testing.expect(Cursor.parse(text) == null);
+    }
+}

@@ -134,6 +134,7 @@ pub const host = struct {
     pub const work = @import("host/work.zig");
     pub const records = @import("host/records.zig");
     pub const serve = @import("host/serve.zig");
+    pub const session_index = @import("host/session_index.zig");
 };
 
 test {
@@ -155,6 +156,7 @@ test {
     _ = wire.scan;
     _ = @import("host/host_test.zig");
     _ = host.host;
+    _ = host.session_index;
     _ = wire.codec;
     _ = wire.document;
     _ = wire.members;

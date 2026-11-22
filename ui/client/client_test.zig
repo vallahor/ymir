@@ -191,9 +191,13 @@ test "client: a real host: initialize, create a session, start a turn and read i
     const stats = try client.call(arena, .@"session/stats", .{ .session = session });
     try testing.expect(stats.context_window > 0);
 
-    // The host serves no session list yet: the reply is the typed kind `unsupported`.
-    try testing.expectError(error.Remote, client.call(arena, .@"project/sessions", .{ .project = hello.host.?.projects[0].id }));
-    try testing.expectEqual(@as(?wire.ErrorKind, .unsupported), client.last_error.kind);
+    // The host lists the session it made; its turn is done, so it is idle. One page holds it.
+    const listed = try client.call(arena, .@"project/sessions", .{ .project = hello.host.?.projects[0].id });
+    try testing.expectEqual(1, listed.sessions.len);
+    try testing.expectEqualStrings(session, listed.sessions[0].id);
+    try testing.expectEqual(wire.SessionStatus.idle, listed.sessions[0].status);
+    try testing.expect(listed.sessions[0].parent == null);
+    try testing.expect(listed.next == null);
 }
 
 test "client: a real host: after a link loss the client subscribes after its last seq and reads the turn on with no gap" {
