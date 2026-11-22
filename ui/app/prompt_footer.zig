@@ -49,7 +49,7 @@ pub fn draw(
         .running = running,
         .has_text = has_text,
     });
-    if (try ymui.view.begin(ctx, key)) {
+    if (try ymui.view.begin(ctx, @src(), key)) {
         defer ymui.view.end(ctx);
         _ = try control(ctx, .attach, .paperclip, "", d, false);
         const mode = status.access_label();

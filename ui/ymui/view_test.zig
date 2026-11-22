@@ -27,7 +27,7 @@ const Row = struct {
             .fill = .surface,
             .clip_x = true,
         });
-        if (!row.retained or try view.begin(ctx, row.generation)) {
+        if (!row.retained or try view.begin(ctx, @src(), row.generation)) {
             defer if (row.retained) view.end(ctx);
             row.builds += 1;
             _ = try element.label(ctx, @src(), row.title, .{ .tag = "caption" });
@@ -133,6 +133,29 @@ test "ymui view: compare detects a missed input generation" {
     try std.testing.expectEqual(1, p.ctx.views.total.mismatches);
 }
 
+test "ymui view: replay keeps the wake deadline until a build is due" {
+    const Scene = struct {
+        pub fn run(_: @This(), ctx: *Context) context.Error!void {
+            _ = try component.row_begin(ctx, @src(), .{});
+            if (try view.begin(ctx, @src(), 0)) {
+                defer view.end(ctx);
+                if (ctx.now_ms < 32) ctx.wake_at(32, @src());
+                _ = try element.label(ctx, @src(), "Later", .{});
+            }
+            component.row_end(ctx);
+        }
+    };
+    var p = try Probe.init(.{});
+    defer p.deinit();
+    try p.frame(Scene{});
+    try p.frame(Scene{});
+    try std.testing.expectEqual(1, p.ctx.views.total.replays);
+    try std.testing.expectEqual(32, p.ctx.wake_at_ms.?);
+    try p.frame(Scene{});
+    try std.testing.expectEqual(2, p.ctx.views.total.builds);
+    try std.testing.expectEqual(null, p.ctx.wake_at_ms);
+}
+
 const ManyRows = struct {
     count: u32,
 
@@ -143,7 +166,7 @@ const ManyRows = struct {
                 .width = .{ .fixed = 3 },
                 .height = .{ .fixed = 1 },
             });
-            if (try view.begin(ctx, 0)) {
+            if (try view.begin(ctx, @src(), 0)) {
                 defer view.end(ctx);
                 _ = try element.label(ctx, @src(), "x", .{});
             }
@@ -169,7 +192,7 @@ const Budget = struct {
             .width = .{ .fixed = 40 },
             .height = .{ .fixed = 1 },
         });
-        if (try view.begin(ctx, 0)) {
+        if (try view.begin(ctx, @src(), 0)) {
             defer view.end(ctx);
             scene.builds += 1;
             for (0..8) |i| {
