@@ -46,6 +46,13 @@ compare the resulting frame with a full repaint of **that same state**. Count wo
 on the cold frame, unchanged warm frame, edit, scroll and resize. No paired incremental
 renderer or stage-by-stage measurements are supplied on main.
 
+At integrated main `8d37ebd`, `visual_test` (composer/slash) and `visual_regions`
+(tabs, bubble, work, rich reply, sidebar, Diff) are present. The [region inventory](../parity/visual/regions/README.md)
+lists the fixture, replay, checks and historical failures. Presence is not acceptance. The
+retained-target differential ran composer/slash, tabs and Diff at the pinned scene; it did not
+re-grade all seven regions against the reference. The same-scene hardware timeline and GPU
+execution counters were not present in that oracle.
+
 ## Work by stage at the baseline revision (`999edd1`)
 
 | Stage | Work on a due frame | What to count separately |
@@ -94,8 +101,21 @@ below refer to that separate repository revision.
   and rejects bad hints. A scroll-position assertion alone proves none of this.
 
 Baseline `999edd1` has neither the retained target nor a scroll-blit equivalence check.
-On the retained-target branch, the oracle checks both complete RGBA equality and nonzero work reuse. For G-R2, keep shape correctness, pixels reused, work submitted and final
-present as separate claims; a static gallery comparison can establish only the first.
+On the retained-target branch, the oracle checks both complete RGBA equality and nonzero work
+reuse. A static gallery comparison can establish shape correctness, not the execution path.
+
+### What the shape path implements
+
+| Operation | Reference path | Zig path on this branch |
+|---|---|---|
+| Backgrounds, panels, separators | `src/gui/app_layout.odin:113–115` omits the title band when transparent. `src/ui/clay.odin:183–204` omits empty boxes and absent border edges. | Clay still lays out visible content. A square rectangle or border becomes fills; dirty tiles determine which fills reach SDL. Suppressing paint is not suppressing layout. |
+| Caret and selection | `src/ui/text_area.odin:431–481` skips invisible selection bands; the caret paints after the text. | Selection and caret ink participate in damage. The old location must also be repaired. A focus change does not imply a free frame. |
+| Rounded panel or stroke | `src/ui/clay.odin:174–204` can merge matching rectangle/border commands. `src/paint/painter.odin:720–783` has a rounded geometry path. | Straight bands plus quarter-disc or quarter-ring atlas masks. Reusing a mask saves rasterization and upload; replay can still submit each quarter. Not a single SDF command. |
+| Shape effects and group opacity | The shape shader handles per-corner radii, gradients, shadows and groups; group opacity can require a separate target and composite (`src/paint/painter.odin:607–633`). | No corresponding general GPU shape pipeline. Ordinary alpha-blended fills and popup contents work, but the overlay markers do not implement reference group opacity. No equivalent shader result measured. |
+| Text and icons | Warm shaped text/glyphs feed quads to a geometry submission per text command (`src/paint/text.odin:769–816`). | A warm atlas avoids rasterization, but visible glyph images can still require separate SDL calls. Geometry batching would change submission, not shape support. |
+
+There is no GPU timing or identical-scene hardware draw measurement in this comparison. A
+reference command count is not a count of physical draws on either implementation.
 
 For measured baseline window counters and the cached composer edit, see the
 [raw records and reproduction commands](gui-window/README.md).
