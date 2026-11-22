@@ -14,9 +14,8 @@
 //!   than `--tolerance N` (0). It writes the diff image to `--out FILE` and exits 1 when more
 //!   than `--changed-max N` (0) pixels changed.
 //!
-//! `--metrics` writes, for the frames in a window, one line per 120 frames and one at the end
-//! on the standard error: the frame time, the draw commands of each kind and the glyph atlas
-//! use. Nothing leaves the machine.
+//! `--metrics` logs waits, wakes, builds and presents. A bounded window of timing samples
+//! gives percentiles. See docs/metrics/gui-render.md for zone and counter boundaries.
 //!
 //! Display flags for the window and the capture: `--reduce-motion` (every animation ends at
 //! once) and `--font-scale PERCENT` (50 to 300).
@@ -42,8 +41,8 @@ const headless_run = @import("headless_run.zig");
 pub const std_options: std.Options = .{ .log_level = .warn };
 
 const USAGE =
-    \\usage: ymir [--frames N] [--metrics] [DISPLAY] [FOLDER]
-    \\       ymir (--gallery | --fixture FILE) [--frames N] [--metrics] [DISPLAY]
+    \\usage: ymir [--frames N] [--metrics] [--size WxH] [DISPLAY] [FOLDER]
+    \\       ymir (--gallery | --fixture FILE) [--frames N] [--metrics] [--size WxH] [DISPLAY]
     \\       ymir (--gallery | --fixture FILE) --capture FILE [--size WxH] [--scale N] [--frames N]
     \\            [DISPLAY]
     \\       ymir --conformance [--size WxH] [--scale N]
@@ -71,23 +70,25 @@ pub fn main(init: std.process.Init) !u8 {
     const out = &stdout.interface;
     defer out.flush() catch {};
     const options = options_of(args[1..]) catch return fail(err_out, USAGE, .{});
+    var memory = gui.frame_stats.CountingAllocator.init(init.io, init.gpa);
+    const gpa = if (options.metrics) memory.allocator() else init.gpa;
     switch (options.mode) {
-        .app => return app_screen(init, err_out, options),
+        .app => return app_screen(init, gpa, err_out, options, &memory),
         .gallery => {
             var screen: ymui.gallery.Gallery = .{};
-            return show(init.gpa, init.io, err_out, out, &screen, options);
+            return show(gpa, init.io, err_out, out, &screen, options, &memory);
         },
         .fixture => {
-            var arena_state: std.heap.ArenaAllocator = .init(init.gpa);
+            var arena_state: std.heap.ArenaAllocator = .init(gpa);
             defer arena_state.deinit();
-            var app: App = .init(init.gpa);
+            var app: App = .init(gpa);
             defer app.deinit();
             // The window starts with the keys in the prompt; its skills have their own menu.
             app.focus = .composer;
             app.palette.skill_rows = false;
             load_fixture(&app, init.io, arena_state.allocator(), options.fixture) catch |err|
                 return fail(err_out, "ymir: {s}: {t}\n", .{ options.fixture, err });
-            return show(init.gpa, init.io, err_out, out, &app, options);
+            return show(gpa, init.io, err_out, out, &app, options, &memory);
         },
         .conformance => return conformance(init.gpa, init.io, out, options),
         .diff => return diff_files(init.gpa, init.io, err_out, out, options),
@@ -98,6 +99,7 @@ pub fn main(init: std.process.Init) !u8 {
             .session = options.session,
             .fixture = if (options.fixture.len > 0) options.fixture else null,
             .display = options.display,
+            .paint_mode = options.paint_mode,
             .real = real_of(init.environ_map),
             .environ_map = init.environ_map,
         }),
@@ -121,6 +123,8 @@ const Arguments = struct {
     capture: ?[]const u8 = null,
     /// The offscreen size in logical pixels and the physical pixels per logical pixel.
     width: u16 = 1280,
+    size_given: bool = false,
+    paint_mode: gui.window.PaintMode = .cached,
     height: u16 = 800,
     scale: u8 = 1,
     /// The two captures of `--diff`.
@@ -191,7 +195,7 @@ fn options_of(args: []const []const u8) error{Usage}!Arguments {
                         return error.Usage;
                     options.width = std.fmt.parseInt(u16, width, 10) catch return error.Usage;
                     options.height = std.fmt.parseInt(u16, height, 10) catch return error.Usage;
-                    offscreen_given = true;
+                    options.size_given = true;
                 },
                 .scale => {
                     options.scale = std.fmt.parseInt(u8, value, 10) catch return error.Usage;
@@ -242,6 +246,8 @@ fn options_of(args: []const []const u8) error{Usage}!Arguments {
             options.new = true;
         } else if (std.mem.eql(u8, arg, "--metrics")) {
             options.metrics = true;
+        } else if (std.mem.eql(u8, arg, "--full-paint")) {
+            options.paint_mode = .full;
         } else if (std.mem.eql(u8, arg, "--reduce-motion")) {
             options.display.reduce_motion = true;
         } else if (!folder_given and !std.mem.startsWith(u8, arg, "-")) {
@@ -270,6 +276,8 @@ fn check_options(
     if (options.capture != null and !screen) return error.Usage;
     const drawn_offscreen = options.capture != null or options.mode == .conformance;
     if (offscreen_given and !drawn_offscreen) return error.Usage;
+    if (options.size_given and !drawn_offscreen and options.mode != .app and !screen)
+        return error.Usage;
     // The stats are of the frames in a window.
     if (options.metrics and (drawn_offscreen or options.mode == .diff)) return error.Usage;
     // The conformance trace is of the default display.
@@ -292,15 +300,16 @@ fn show(
     out: *std.Io.Writer,
     screen: anytype,
     options: Arguments,
+    memory: *gui.frame_stats.CountingAllocator,
 ) !u8 {
     const title = if (options.mode == .gallery) "ymir gallery" else "ymir";
     const path = options.capture orelse {
         var renderer: Renderer = undefined;
-        try renderer.init(gpa, io, .{ .title = title, .display = options.display });
+        try renderer.init(gpa, io, window_options(title, options));
         defer renderer.deinit();
         const ctx = try ymui.Context.create(gpa, options.display.context_options());
         defer ctx.destroy(gpa);
-        var report: gui.frame_stats.Report = .{ .out = err_out };
+        var report: gui.frame_stats.Report = .{ .out = err_out, .memory = memory };
         const report_or_null: ?*gui.frame_stats.Report = if (options.metrics) &report else null;
         try gui.window.run(&renderer, ctx, screen, options.frames_max, report_or_null);
         try report.finish();
@@ -342,6 +351,7 @@ fn offscreen(gpa: std.mem.Allocator, io: std.Io, title: [:0]const u8, options: A
         .height = options.height,
         .target = .offscreen,
         .density = options.scale,
+        .paint_mode = options.paint_mode,
         .display = options.display,
     });
     return driver;
@@ -507,11 +517,24 @@ fn fail(
     return 2;
 }
 
-/// The app screen until the window closes. It connects to the host of the state folder, or
-/// starts one that serves `folder`.
-fn app_screen(init: std.process.Init, err_out: *std.Io.Writer, options: Arguments) !u8 {
+fn window_options(title: [:0]const u8, options: Arguments) gui.window.Options {
+    var window: gui.window.Options = .{ .title = title, .display = options.display, .paint_mode = options.paint_mode };
+    if (options.size_given) {
+        window.width = options.width;
+        window.height = options.height;
+    }
+    return window;
+}
+
+/// Runs the app until the window closes. Connects to the private or default host.
+fn app_screen(
+    init: std.process.Init,
+    gpa: std.mem.Allocator,
+    err_out: *std.Io.Writer,
+    options: Arguments,
+    memory: *gui.frame_stats.CountingAllocator,
+) !u8 {
     const folder = options.folder;
-    const gpa = init.gpa;
     const io = init.io;
     var socket_buffer: [ymir_client.client.SOCKET_PATH_BYTES_MAX]u8 = undefined;
     const socket_path = discover.default_socket_path(
@@ -566,11 +589,11 @@ fn app_screen(init: std.process.Init, err_out: *std.Io.Writer, options: Argument
     _ = arena_state.reset(.retain_capacity);
 
     var renderer: Renderer = undefined;
-    try renderer.init(gpa, io, .{ .display = options.display });
+    try renderer.init(gpa, io, window_options("ymir", options));
     defer renderer.deinit();
     const ctx = try ymui.Context.create(gpa, options.display.context_options());
     defer ctx.destroy(gpa);
-    var report: gui.frame_stats.Report = .{ .out = err_out };
+    var report: gui.frame_stats.Report = .{ .out = err_out, .memory = memory };
     const report_or_null: ?*gui.frame_stats.Report = if (options.metrics) &report else null;
     try app_loop(&renderer, ctx, &app, &client, &arena_state, project, .{
         .frames_max = options.frames_max,
@@ -601,21 +624,18 @@ fn app_loop(
     const frames_max = loop.frames_max;
     var schedule: ymui.renderer.Schedule = .{ .input = true };
     // A frame is due at once: the host or the last intent changed the app.
-    var dirty = true;
+    var pending: ?gui.frame_stats.Reason = .initial;
     var frames: u32 = 0;
     // The program's loop: it ends when the window closes, after `frames_max` or on an error.
     while (!renderer.quit_requested) {
         defer _ = arena_state.reset(.retain_capacity);
         const arena = arena_state.allocator();
-        if (dirty or schedule.due(renderer.now_ms())) {
-            const start = std.Io.Timestamp.now(renderer.io, .awake);
-            const frame = try ymui.renderer.run_frame(ctx, renderer, app);
-            if (loop.report) |report| {
-                const time_us = gui.frame_stats.elapsed_us(renderer.io, start);
-                try report.add(&frame, time_us, renderer.atlas_use());
-            }
+        if (pending != null or schedule.due(renderer.now_ms())) {
+            const reason: gui.frame_stats.Reason = pending orelse
+                if (schedule.input) .input else .deadline;
+            const frame = try renderer.draw(ctx, app, loop.report, reason);
             schedule = .after_frame(&frame, renderer.now_ms());
-            dirty = app.intent != .none or frames_max != null;
+            pending = if (app.intent != .none) .intent else if (frames_max != null) .forced else null;
             frames += 1;
             link.perform(app, client, arena, project) catch |err| switch (err) {
                 error.Closed, error.NotConnected => try link.relink(app, client, arena, project),
@@ -624,7 +644,7 @@ fn app_loop(
                 if (frames >= limit) return;
             }
         }
-        if (try link.read_host(app, client, arena, project)) dirty = true;
+        if (try link.read_host(app, client, arena, project)) pending = .host;
         var handles: [1]u32 = undefined;
         var handle_count: usize = 0;
         if (comptime WATCH_HOST) {
@@ -633,8 +653,10 @@ fn app_loop(
                 handle_count = 1;
             }
         }
-        const timeout_ms: ?u32 = if (dirty) 0 else schedule.timeout_ms(renderer.now_ms());
+        const timeout_ms: ?u32 = if (pending != null) 0 else schedule.timeout_ms(renderer.now_ms());
+        if (loop.report) |report| try report.wait(timeout_ms);
         const wake = try renderer.wait(timeout_ms, handles[0..handle_count]);
+        if (loop.report) |report| try report.wake(wake, renderer.wait_events, renderer.presents);
         if (wake == .input) schedule.input = true;
     }
 }

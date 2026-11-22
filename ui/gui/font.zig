@@ -175,8 +175,16 @@ pub const Fonts = struct {
 
     /// The font of `role` at `pixels_per_logical` (the ui scale times the density).
     pub fn sized(fonts: *const Fonts, role: TextRole, pixels_per_logical: f32) Sized {
-        const role_font = fonts.roles.get(role);
-        const wanted = @round(role_font.size * pixels_per_logical);
+        return fonts.label_font(.{ .role = role }, pixels_per_logical);
+    }
+
+    pub fn label_font(fonts: *const Fonts, kind: ymui.metrics.LabelType, density_ui: f32) Sized {
+        var role_font = fonts.roles.get(kind.role);
+        if (kind.style == .stat) {
+            role_font = fonts.roles.get(.mono);
+            role_font.size = @max(1, role_font.size - 2);
+        }
+        const wanted = @round(role_font.size * density_ui);
         const pixels: u16 = @intFromFloat(std.math.clamp(wanted, PIXELS_MIN, PIXELS_MAX));
         if (system.available) if (fonts.native) |set| {
             const slot = system.ym_fonts_slot(set, native_slot(role_font.face), role_font.size);
@@ -667,6 +675,11 @@ pub const Atlas = struct {
     dirty: ?Area = null,
     /// How many times the atlas started empty again.
     resets: u32 = 0,
+    /// Changes to coverage at previously issued coordinates (including resets).
+    coverage_generation: u64 = 0,
+    /// Generation on the backend texture after the last successful upload.
+    uploaded_generation: u64 = 0,
+    misses: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator) error{OutOfMemory}!Atlas {
         const pixels = try gpa.alloc(u8, ATLAS_SIDE * ATLAS_SIDE);
@@ -683,8 +696,14 @@ pub const Atlas = struct {
         atlas.* = undefined;
     }
 
-    /// The whole bitmap goes to the texture again: a new texture, or a reset.
+    /// Call after changing existing coverage in place. New entries only use mark_dirty.
     pub fn mark_all_dirty(atlas: *Atlas) void {
+        atlas.coverage_generation += 1;
+        atlas.request_full_upload();
+    }
+
+    /// A new texture needs all bytes, even when their coverage has not changed.
+    pub fn request_full_upload(atlas: *Atlas) void {
         atlas.dirty = .{ .width = ATLAS_SIDE, .height = ATLAS_SIDE };
     }
 
@@ -881,6 +900,7 @@ pub const Atlas = struct {
 
     /// Room in the entry table for one more entry: a full table starts the atlas empty.
     fn room_for_one(atlas: *Atlas) void {
+        atlas.misses += 1;
         if (atlas.entries.count() >= ENTRIES_MAX) atlas.reset();
     }
 

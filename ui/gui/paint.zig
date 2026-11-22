@@ -99,11 +99,20 @@ pub fn utf8_prefix(text: []const u8, bytes_max: usize) []const u8 {
 /// The text measure in logical pixels: one line of the role's font at the physical size, and
 /// the role's leading. Keep the fractional pen for adjacent styled spans.
 pub fn measure(fonts: *const font.Fonts, role: TextRole, text: []const u8, scale: Scale) Size {
-    const sized = fonts.sized(role, scale.ui * scale.density);
+    return measure_label(fonts, .{ .role = role }, text, scale);
+}
+
+pub fn measure_label(
+    fonts: *const font.Fonts,
+    kind: ymui.metrics.LabelType,
+    text: []const u8,
+    scale: Scale,
+) Size {
+    const sized = fonts.label_font(kind, scale.ui * scale.density);
     var run: font.Run = .{ .fonts = fonts, .sized = sized, .bytes = text };
     // The run ends at the text's end or at RUN_CODEPOINTS_MAX.
     while (run.next()) |_| {}
-    const leading: f32 = switch (role) {
+    const leading: f32 = switch (kind.role) {
         .ui, .bold, .h3 => 5,
         .mono, .small => 4,
         .h1, .h2 => 6,
@@ -111,7 +120,10 @@ pub fn measure(fonts: *const font.Fonts, role: TextRole, text: []const u8, scale
     return .{
         .width = run.pen / scale.density,
         // Reserve the complete font box: rounding down can cut its last device row.
-        .height = @ceil(sized.line) / scale.density + leading * scale.ui,
+        .height = if (kind.style == .stat)
+            ymui.metrics.TypeStyle.stat.points().?.line * scale.ui
+        else
+            @ceil(sized.line) / scale.density + leading * scale.ui,
     };
 }
 
@@ -167,7 +179,6 @@ pub fn paint(
         .backend = backend,
         .resources = resources,
         .scale = scale,
-        .resets_uploaded = resources.atlas.resets,
     };
     try ymui.dispatch(frame, &painter);
     if (painter.depth != 0) try backend.clip(null);
@@ -215,8 +226,6 @@ pub fn Painter(comptime Backend: type) type {
         scale: Scale,
         clips: [CLIP_DEPTH_MAX]PixelRect = undefined,
         depth: u8 = 0,
-        /// The atlas resets that the backend has the pixels of.
-        resets_uploaded: u32,
 
         pub const Error = Backend.Error || error{ ClipTooDeep, ClipUnbalanced };
 
@@ -404,16 +413,15 @@ pub fn Painter(comptime Backend: type) type {
             }
         }
 
-        /// The atlas changes go to the backend before the next image. After a reset the
-        /// images sent so far draw first: the upload clears the pixels they read.
+        /// Upload before the next image. If existing slots changed, draw pending images
+        /// first while their old coverage is still on the texture.
         fn upload(p: *P) Error!void {
             const atlas = p.resources.atlas;
-            const area = atlas.take_dirty() orelse return;
-            if (atlas.resets != p.resets_uploaded) {
-                try p.backend.flush();
-                p.resets_uploaded = atlas.resets;
-            }
+            const area = atlas.dirty orelse return;
+            if (atlas.coverage_generation != atlas.uploaded_generation) try p.backend.flush();
             try p.backend.upload(atlas, area);
+            atlas.uploaded_generation = atlas.coverage_generation;
+            atlas.dirty = null;
         }
 
         /// The text starts at the box's left edge and its line sits in the middle of the box.
@@ -434,7 +442,7 @@ pub fn Painter(comptime Backend: type) type {
             if (bytes.len == 0 or payload.color.a == 0) return;
             const box = pixel_rect(command.box, p.scale.density);
             if (data) |item| if (item.icon != .none) {
-                const px: u16 = @intFromFloat(std.math.clamp(@round(item.icon.pixels() *
+                const px: u16 = @intFromFloat(std.math.clamp(@round(item.icon_size.pixels(item.icon) *
                     p.scale.ui * p.scale.density), font.PIXELS_MIN, font.PIXELS_MAX));
                 if (item.file_icon) |file_icon| {
                     const layers = @import("file_layers.zig");
@@ -457,7 +465,10 @@ pub fn Painter(comptime Backend: type) type {
                 );
                 return;
             };
-            const sized = fonts.sized(role, p.scale.ui * p.scale.density);
+            const sized = fonts.label_font(.{
+                .role = role,
+                .style = if (data) |item| item.type_style else .normal,
+            }, p.scale.ui * p.scale.density);
             const box_height: f32 = @floatFromInt(box.height);
             const top = @as(f32, @floatFromInt(box.y)) + (box_height - sized.line) / 2;
             const baseline: i32 = @intFromFloat(@round(top + sized.ascent));

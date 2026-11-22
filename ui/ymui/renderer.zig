@@ -96,11 +96,14 @@ pub fn run_frame(ctx: *context.Context, renderer: anytype, build: anytype) !comm
         .measure = .of(renderer),
         .now_ms = if (@hasDecl(@TypeOf(renderer.*), "now_ms")) renderer.now_ms() else 0,
     });
+    const observed = @hasDecl(@TypeOf(renderer.*), "zone_start");
+    const start = if (observed) renderer.zone_start() else {};
     build.run(ctx) catch |err| {
         context.cancel(ctx);
         return err;
     };
-    const frame = try context.end(ctx);
+    if (observed) renderer.zone_end(.app, start);
+    const frame = try context.end_observed(ctx, if (observed) renderer else {});
     if (frame.extras.clipboard) |span| renderer.clipboard_set(frame.bytes(span));
     if (frame.extras.title) |span| renderer.title_set(frame.bytes(span));
     try renderer.end_frame(&frame);
