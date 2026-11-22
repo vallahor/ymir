@@ -29,6 +29,24 @@ fn icon(r: *a.Report, ctx: *const a.Context, comptime name: []const u8, x: f32, 
     r.string(name ++ ".ink", ink, if (m) |v| v.ink else "missing");
 }
 
+// The interaction needs the disclosure direction, not the artwork family checked above.
+fn project_folded(ctx: *const a.Context) ?bool {
+    const header = a.bounds(ctx, "project_0") orelse return null;
+    for (ctx.commands.items) |c| {
+        if (c.kind != .text or c.data == .none or !header.contains(c.box.center())) continue;
+        const name = @tagName(ctx.data.items[@backingInt(c.data)].icon);
+        if (std.mem.eql(u8, name, "oct_chevron_right") or std.mem.eql(u8, name, "chevron_right")) return true;
+        if (std.mem.eql(u8, name, "oct_chevron_down") or std.mem.eql(u8, name, "chevron_down")) return false;
+    }
+    return null;
+}
+
+fn current_visible(ctx: *const a.Context) bool {
+    const row = a.bounds(ctx, "session_0") orelse return false;
+    const label = mark(ctx, title, false) orelse return false;
+    return row.contains(label.rect.center());
+}
+
 fn click(d: *a.Driver, app: *a.App, ctx: *a.Context, x: f32, y: f32) !void {
     try d.script.click(.{ .x = x, .y = y });
     _ = try d.settle(ctx, app);
@@ -69,14 +87,15 @@ pub fn run(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context) !void {
 
     try d.script.press_key(.escape, .{});
     _ = try d.settle(ctx, app);
-    const before = mark(ctx, title, false);
+    const open = project_folded(ctx) == false;
+    const visible = current_visible(ctx);
     try click(d, app, ctx, 55, 88);
-    const collapsed = before != null and mark(ctx, title, false) == null;
-    r.flag("project.click-hides-session", collapsed);
-    if (collapsed) {
+    const folded = open and project_folded(ctx) == true;
+    r.flag("project.click-folds", folded);
+    if (folded) {
+        r.flag("project.fold-keeps-current", visible and current_visible(ctx));
         try click(d, app, ctx, 55, 88);
-        const after = mark(ctx, title, false);
-        r.rect("project.click-restores-session", before.?.rect, if (after) |m| m.rect else null, 0);
+        r.flag("project.click-unfolds", project_folded(ctx) == false);
     }
     const all = !app.side.active_only;
     try click(d, app, ctx, 166, 50);
