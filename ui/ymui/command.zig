@@ -174,6 +174,8 @@ pub const Extras = struct {
     caret: ?Caret = null,
     pointer: PointerShape = .default,
     title: ?Span = null,
+    /// Text to put on the clipboard (a copy in a text input).
+    clipboard: ?Span = null,
 };
 
 /// One frame: valid until the next `begin` of its context.

@@ -196,6 +196,8 @@ pub const InteractOptions = struct {
     /// The place of the stop in its group (the declaration order breaks ties).
     tab_index: u16 = 0,
     disabled: bool = false,
+    /// Take the left presses and releases as clicks; false for an element that reads them itself.
+    click: bool = true,
 };
 
 /// What an element answers in this frame: its events are taken before it draws, so the frame
@@ -248,7 +250,7 @@ pub fn interact(ctx: *Context, src: SourceLocation, id: Id, options: InteractOpt
         result.focused = true;
         result.ring = false;
     }
-    result.clicked = clicked(ctx, src, target);
+    if (options.click) result.clicked = clicked(ctx, src, target);
     result.hovered = ctx.hovered(target);
     result.pressed = ctx.capture == id and ctx.pointer_down;
     return result;

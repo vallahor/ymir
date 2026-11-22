@@ -374,6 +374,18 @@ pub const Context = struct {
         };
     }
 
+    /// The size of a text with the renderer's measure; in a frame only.
+    pub fn text_size(ctx: *const Context, role: TextRole, bytes: []const u8) Size {
+        assert(ctx.in_frame);
+        const measure = ctx.measure.?;
+        return measure.function(measure.renderer, role, bytes);
+    }
+
+    /// Puts `bytes` on the clipboard at the end of the frame (`Extras.clipboard`).
+    pub fn copy(ctx: *Context, bytes: []const u8) Error!void {
+        ctx.extras.clipboard = try ctx.add_text(bytes);
+    }
+
     /// The box of an element in the last layout, or null when it was not in it.
     pub fn box_of(ctx: *const Context, id: Id) ?Rect {
         assert(clay.Clay_GetCurrentContext() == ctx.clay_context);
