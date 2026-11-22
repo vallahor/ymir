@@ -99,8 +99,8 @@ logical and drawable sizes and VSync interval; at 2× density request `960x540` 
   `refresh` (if present) and `wake_at_ms` are requests made by the newly built frame.
 * Durations are monotonic wall-clock nanoseconds on the GUI thread, **not GPU timings**.
   `frame` contains `app` (`screen.run`), `clay` (`Clay_EndLayout`), `paint` (clear and encode,
-  including uploads/explicit flushes) and `present` (time inside `SDL_RenderPresent`, including
-  any wait). These four subzones do not overlap; setup, command conversion and frame extras
+  including uploads/explicit flushes), `composite` (the full-target copy on a cached frame),
+  and `present` (time inside `SDL_RenderPresent`, including any wait). These subzones do not overlap; setup, command conversion and frame extras
   also take time. **Do not add `measure` to these**: the renderer's measure callbacks run
   inside their callers. Measurement counters exclude Clay cache hits. GPU work can run
   concurrently with all CPU zones. Present duration is not isolated VSync wait or scanout.

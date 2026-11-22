@@ -44,7 +44,9 @@ composited once. The offscreen target had no window present.
 
 The cache does not skip the app frame, Clay solve, measurement callbacks or traversal of paint
 commands. It compares the ordered, clipped, physical fill and atlas-image inputs on each tile;
-a hash collision can hide damage. It retains a texture independent of the window backbuffer.
+at the measured revision, a hash collision could hide damage. The review fix confirms exact
+ordered primitive inputs before reusing pixels; an inconclusive comparison repaints the tile.
+The renderer retains a texture independent of the window backbuffer.
 A change to an atlas entry during reset can invalidate recorded coordinates: that frame uses
 direct full paint. `--full-paint` selects the direct reference independently of the cache.
 These pixels and CPU submissions do **not** establish a GPU execution time or hardware draw count.
