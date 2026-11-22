@@ -78,47 +78,6 @@ pub const Theme = struct {
         .scrim = .{ .r = 0x0b, .g = 0x0c, .b = 0x0f, .a = 0xa0 },
     }) };
 
-    /// A dark theme for low vision: each text has a contrast of at least 7:1 with the fill
-    /// under it (WCAG level AAA), a disabled text at least 4.5:1, and the borders and the focus
-    /// ring at least 3:1 with the background. The test below checks every style and state.
-    pub const high_contrast: Theme = .{
-        .colors = .init(.{
-            .none = .{},
-            .background = .{ .r = 0x00, .g = 0x00, .b = 0x00, .a = 0xff },
-            .surface = .{ .r = 0x0d, .g = 0x0d, .b = 0x0d, .a = 0xff },
-            .raised = .{ .r = 0x1a, .g = 0x1a, .b = 0x1a, .a = 0xff },
-            .border = .{ .r = 0xc0, .g = 0xc0, .b = 0xc0, .a = 0xff },
-            .text = .{ .r = 0xff, .g = 0xff, .b = 0xff, .a = 0xff },
-            .muted = .{ .r = 0xe0, .g = 0xe0, .b = 0xe0, .a = 0xff },
-            .accent = .{ .r = 0x66, .g = 0xd9, .b = 0xff, .a = 0xff },
-            .focus = .{ .r = 0xff, .g = 0xd4, .b = 0x00, .a = 0xff },
-            .danger = .{ .r = 0xff, .g = 0x80, .b = 0x80, .a = 0xff },
-            .success = .{ .r = 0x80, .g = 0xff, .b = 0x80, .a = 0xff },
-            .warning = .{ .r = 0xff, .g = 0xd4, .b = 0x00, .a = 0xff },
-            .selection = .{ .r = 0x00, .g = 0x3a, .b = 0x80, .a = 0xff },
-            .text_selection = .{ .r = 0x00, .g = 0x48, .b = 0xb0, .a = 0xff },
-            .diff_add = .{ .r = 0x00, .g = 0x3a, .b = 0x00, .a = 0xff },
-            .diff_remove = .{ .r = 0x5a, .g = 0x00, .b = 0x00, .a = 0xff },
-            .hover = .{ .r = 0x26, .g = 0x26, .b = 0x26, .a = 0xff },
-            .strong = .{ .r = 0xff, .g = 0xff, .b = 0xff, .a = 0xff },
-            .faint = .{ .r = 0xb0, .g = 0xb0, .b = 0xb0, .a = 0xff },
-            .scrim = .{ .r = 0x00, .g = 0x00, .b = 0x00, .a = 0xc0 },
-        }),
-        .styles = high_contrast_styles,
-    };
-
-    /// The track of a switch (the border color, or the accent when on) is light in the
-    /// high-contrast theme: its knob shows in the background color, not in a light text color.
-    const high_contrast_styles = styles: {
-        var styles = style.defaults;
-        var toggle = styles.get(.toggle);
-        toggle.looks.set(.normal, .{ .fill = .border, .text = .background });
-        toggle.looks.set(.hover, .{ .text = .background });
-        toggle.looks.set(.on, .{ .fill = .accent, .text = .background });
-        styles.set(.toggle, toggle);
-        break :styles styles;
-    };
-
     pub fn rgba(theme: *const Theme, token: ColorToken) Rgba {
         return theme.colors.get(token);
     }
@@ -318,52 +277,6 @@ const Counter = struct {
         counter.count(command);
     }
 };
-
-/// The relative luminance of an sRGB color (WCAG 2).
-fn luminance(color: Rgba) f32 {
-    var linear: [3]f32 = undefined;
-    for (&linear, [_]u8{ color.r, color.g, color.b }) |*out, channel| {
-        const value = @as(f32, @floatFromInt(channel)) / 255;
-        out.* = if (value <= 0.04045) value / 12.92 else std.math.pow(f32, (value + 0.055) / 1.055, 2.4);
-    }
-    return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
-}
-
-/// The contrast ratio of two colors (WCAG 2), from 1 to 21.
-fn contrast(theme: *const Theme, a: ColorToken, b: ColorToken) f32 {
-    const first = luminance(theme.rgba(a));
-    const second = luminance(theme.rgba(b));
-    return (@max(first, second) + 0.05) / (@min(first, second) + 0.05);
-}
-
-test "ymui command: the high-contrast theme keeps 7:1 for text, 4.5:1 disabled, 3:1 for edges" {
-    const theme = &Theme.high_contrast;
-    const grounds = [_]ColorToken{ .background, .surface, .raised };
-    const texts = [_]ColorToken{ .text, .strong, .muted, .accent, .danger, .success, .warning, .focus };
-    for (grounds) |ground| {
-        for (texts) |text| try std.testing.expect(contrast(theme, text, ground) >= 7);
-        try std.testing.expect(contrast(theme, .faint, ground) >= 4.5);
-    }
-    for ([_]ColorToken{ .text_selection, .selection, .diff_add, .diff_remove, .hover }) |fill| {
-        try std.testing.expect(contrast(theme, .text, fill) >= 7);
-    }
-    // Every style in every mix of states: its text on its fill, its border on the page.
-    for (std.enums.values(style.StyleId)) |style_id| {
-        const item = theme.style_of(style_id);
-        for (0..32) |bits| {
-            const states: style.States = @bitCast(@as(u8, @intCast(bits)));
-            const look = item.resolve(states);
-            const fill: ColorToken = if (look.fill == .none) .background else look.fill;
-            const text: ColorToken = if (look.text == .none) .text else look.text;
-            const least: f32 = if (states.disabled) 4.5 else 7;
-            try std.testing.expect(contrast(theme, text, fill) >= least);
-            if (look.border != .none) try std.testing.expect(contrast(theme, look.border, .background) >= 3);
-        }
-    }
-    try std.testing.expect(contrast(theme, .border, .background) >= 3);
-    // The default theme is not held to these numbers: its muted text is under 7:1.
-    try std.testing.expect(contrast(&Theme.default, .muted, .background) < 7);
-}
 
 test "ymui command: the dispatch calls the handler of each kind in order" {
     const color: Rgba = .{ .a = 0xff };

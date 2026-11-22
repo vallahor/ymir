@@ -18,8 +18,8 @@
 //! on the standard error: the frame time, the draw commands of each kind and the glyph atlas
 //! use. Nothing leaves the machine.
 //!
-//! Display flags for the window and the capture: `--high-contrast` (the high-contrast theme),
-//! `--reduce-motion` (every animation ends at once) and `--font-scale PERCENT` (50 to 300).
+//! Display flags for the window and the capture: `--reduce-motion` (every animation ends at
+//! once) and `--font-scale PERCENT` (50 to 300).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -47,7 +47,7 @@ const USAGE =
     \\            [DISPLAY]
     \\       ymir --conformance [--size WxH] [--scale N]
     \\       ymir --diff A B [--out FILE] [--tolerance N] [--changed-max N]
-    \\DISPLAY: [--high-contrast] [--reduce-motion] [--font-scale PERCENT]
+    \\DISPLAY: [--reduce-motion] [--font-scale PERCENT]
     \\
 ;
 /// The project folder and the server binary's path.
@@ -187,8 +187,6 @@ fn options_of(args: []const []const u8) error{Usage}!Arguments {
             index += values;
         } else if (std.mem.eql(u8, arg, "--metrics")) {
             options.metrics = true;
-        } else if (std.mem.eql(u8, arg, "--high-contrast")) {
-            options.display.high_contrast = true;
         } else if (std.mem.eql(u8, arg, "--reduce-motion")) {
             options.display.reduce_motion = true;
         } else if (!folder_given and !std.mem.startsWith(u8, arg, "-")) {
