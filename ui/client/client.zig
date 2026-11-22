@@ -27,6 +27,12 @@ pub const SESSION_ID_BYTES_MAX: u32 = 64;
 /// A Unix socket path is at most about 100 bytes on every system.
 pub const SOCKET_PATH_BYTES_MAX: u32 = 108;
 pub const ERROR_MESSAGE_BYTES_MAX: u32 = 256;
+/// The `server_info.build` of the host built with this client.
+pub const BUILD_ID: []const u8 = @import("build_options").build_id;
+/// The message of the error that a call of a method the host does not list gets.
+pub const NOT_SERVED_MESSAGE = "the host does not serve this method";
+/// The JSON-RPC code of method_not_found.
+const METHOD_NOT_FOUND_CODE: i64 = -32601;
 
 pub const Config = struct {
     /// `client_info` of `initialize`; the slices outlive the client.
@@ -126,6 +132,18 @@ const Notification = struct {
     params: wire.Value = .null,
 };
 
+/// The methods of `capabilities.methods` this client knows; `initialize` always. An empty
+/// list (a host that does not list them) is every method. Names this client does not call
+/// are skipped.
+fn served_of(names: []const []const u8) std.EnumSet(wire.Method) {
+    if (names.len == 0) return .full;
+    var served: std.EnumSet(wire.Method) = .initOne(.initialize);
+    for (names) |name| {
+        if (std.meta.stringToEnum(wire.Method, name)) |method| served.insert(method);
+    }
+    return served;
+}
+
 const DECODE: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
 const ENCODE: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
 
@@ -155,6 +173,9 @@ pub const Client = struct {
     subscriptions: [SUBSCRIPTIONS_MAX]Subscription = undefined,
     subscription_count: u32 = 0,
     last_error: RemoteError = .{},
+    /// The methods of `capabilities.methods` of the last `initialize`. A host that lists no
+    /// method serves all of them.
+    served: std.EnumSet(wire.Method) = .full,
 
     pub fn init(gpa: Allocator, io: Io, config: Config) error{OutOfMemory}!Client {
         const read_buffer = try gpa.alloc(u8, READ_BYTES_MAX);
@@ -222,7 +243,13 @@ pub const Client = struct {
             .capabilities = .{ .requests = &.{ "approval", "dialog" } },
         });
         try client.send_line("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}\n");
+        client.served = served_of(result.capabilities.methods);
         return result;
+    }
+
+    /// The host lists `method` in its capabilities.
+    pub fn serves(client: *const Client, method: wire.Method) bool {
+        return client.served.contains(method);
     }
 
     /// After a link loss: connects again to the same socket, initializes, and subscribes each
@@ -290,6 +317,15 @@ pub const Client = struct {
         comptime method: wire.Method,
         params: wire.Params(method),
     ) Error!wire.Result(method) {
+        // The host would answer method_not_found: the same error, with no round trip.
+        if (!client.served.contains(method)) {
+            client.set_last_error(method, .{
+                .code = METHOD_NOT_FOUND_CODE,
+                .message = NOT_SERVED_MESSAGE,
+                .data = .{ .kind = @tagName(wire.ErrorKind.method_not_found) },
+            });
+            return error.Remote;
+        }
         const id = client.next_id;
         client.next_id += 1;
         try client.send_request(@tagName(method), id, params);

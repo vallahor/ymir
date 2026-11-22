@@ -114,6 +114,7 @@ fn app_screen(init: std.process.Init, folder: []const u8) !u8 {
     var app: App = .init(gpa);
     defer app.deinit();
     app.status.host = .terminal;
+    link.host_notice(&app, hello.server_info);
     try link.start_sessions(&app, &client, arena_state.allocator(), project);
     _ = arena_state.reset(.retain_capacity);
 

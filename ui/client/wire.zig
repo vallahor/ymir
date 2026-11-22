@@ -264,10 +264,16 @@ pub const HostInfo = struct {
     projects: []const ProjectRef = &.{},
 };
 
+pub const ServerCapabilities = struct {
+    /// The methods the host answers. A client does not call another one.
+    methods: []const []const u8 = &.{},
+};
+
 pub const InitializeResult = struct {
     protocol_version: i64,
     server_info: ServerInfo,
     client: ClientIdent,
+    capabilities: ServerCapabilities = .{},
     host: ?HostInfo = null,
 };
 
