@@ -189,6 +189,8 @@ pub const Icon = enum(u8) {
             .oct_chevron_right,
             .oct_chevron_down,
             .pyramid,
+            .plus,
+            .expand,
             => 14,
             else => 16,
         };

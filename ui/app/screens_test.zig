@@ -1184,7 +1184,7 @@ test "app right pane: the tab strip, the toolbar and the file rows, in pixels" {
     defer t.deinit();
     _ = try t.settle(ctx, &app);
     const card = try box_of(ctx, "right_card");
-    // The strip: the Diff tab, `+` beside it, the expand button at the right end.
+    // Diff stays at the left. The two strip buttons stay together at the right.
     const strip = try box_of(ctx, "panel_tabs");
     try testing.expectEqual(32, strip.height);
     try testing.expectEqual(card.x, strip.x);
@@ -1195,7 +1195,7 @@ test "app right pane: the tab strip, the toolbar and the file rows, in pixels" {
     try testing.expectEqual(30, tab.height);
     try testing.expectEqual(strip.x, tab.x);
     try testing.expectEqual(strip.y + 2, tab.y);
-    try testing.expectEqual(tab.x + tab.width + 3, plus.x);
+    try testing.expectEqual(max.x, plus.x + plus.width + 3);
     try testing.expectEqual(tab.y, plus.y);
     try testing.expect(close.x > tab.x and close.x + close.width < tab.x + tab.width);
     try testing.expect(plus.x > tab.x + tab.width);
@@ -1342,7 +1342,35 @@ test "app right pane: the toolbar toggles, the file tree and the tab's buttons" 
     try testing.expect(app.panels.hidden.get(.right));
 }
 
-test "app right pane: design gaps: refresh, `+`, the source button and the disk toast's button change nothing" {
+test "app right pane: open both view menus and show Diff from the center" {
+    var app: App = undefined;
+    try diff_app(&app);
+    defer app.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try t.click_tag(ctx, "surf_plus");
+    _ = try t.settle(ctx, &app);
+    const button = try box_of(ctx, "surf_plus");
+    const menu = try box_of(ctx, "view_menu");
+    try testing.expectEqual(button.x + button.width, menu.x + menu.width);
+    try t.press_key(.escape, .{});
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("view_menu") == null);
+    try t.click_tag(ctx, "tab_close");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("right_card") == null);
+    try t.click_tag(ctx, "center_plus");
+    _ = try t.settle(ctx, &app);
+    try t.click_tag(ctx, "view_diff");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("view_menu") == null);
+    try testing.expect(ctx.find_tag("right_card") != null);
+}
+
+test "app right pane: design gaps: refresh, the source button and the disk toast's button change nothing" {
     var app: App = undefined;
     try diff_app(&app);
     defer app.deinit();
@@ -1352,9 +1380,9 @@ test "app right pane: design gaps: refresh, `+`, the source button and the disk 
     var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
     defer t.deinit();
     _ = try t.settle(ctx, &app);
-    // Design gap: refresh needs a wire diff, `+` needs the other surfaces, the source menu
+    // Design gap: refresh needs a wire diff, the source menu
     // needs the other sources, "See what takes it" needs the storage view.
-    for ([_][]const u8{ "refresh", "surf_plus", "source", "toast_button" }) |tag| {
+    for ([_][]const u8{ "refresh", "source", "toast_button" }) |tag| {
         try t.click_tag(ctx, tag);
         _ = try t.settle(ctx, &app);
     }
