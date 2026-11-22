@@ -59,7 +59,10 @@ test "gui font: a missing glyph comes from another face or is the fallback box" 
     // No bundled face has U+E000 (private use) or 日: the fallback glyph of the asked face.
     const missing = fonts.glyph(.mono, 0xe000);
     try std.testing.expectEqual(font.Glyph{ .face = .mono, .index = 0 }, missing);
-    try std.testing.expectEqual(font.Glyph{ .face = .sans, .index = 0 }, fonts.glyph(.sans, 0x65e5));
+    try std.testing.expectEqual(
+        font.Glyph{ .face = .sans, .index = 0 },
+        fonts.glyph(.sans, 0x65e5),
+    );
     try std.testing.expect(fonts.advance(missing, 20) > 0);
     var atlas: Atlas = try .init(gpa);
     defer atlas.deinit(gpa);
@@ -112,7 +115,10 @@ test "gui font: a full bitmap starts the atlas empty, and every entry stays insi
     }
     try std.testing.expectEqual(1, atlas.resets);
     // After the reset the whole bitmap goes up again, and the table holds the new glyph only.
-    try std.testing.expectEqual(font.Area{ .width = font.ATLAS_SIDE, .height = font.ATLAS_SIDE }, atlas.take_dirty().?);
+    try std.testing.expectEqual(
+        font.Area{ .width = font.ATLAS_SIDE, .height = font.ATLAS_SIDE },
+        atlas.take_dirty().?,
+    );
     try std.testing.expectEqual(1, atlas.entries.count());
 }
 

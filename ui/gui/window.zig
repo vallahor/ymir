@@ -119,8 +119,7 @@ pub const Renderer = struct {
             options.width,
             options.height,
             flags,
-        ) orelse
-            return sdl_error("SDL_CreateWindow");
+        ) orelse return sdl_error("SDL_CreateWindow");
         errdefer c.SDL_DestroyWindow(window);
         const surface: ?*c.SDL_Surface = switch (options.target) {
             .window => null,
@@ -221,14 +220,25 @@ pub const Renderer = struct {
         return .pixels(r.scale.logical, r.scale.ui);
     }
 
-    pub fn measure_text(r: *const Renderer, role: ymui.metrics.TextRole, text: []const u8) ymui.metrics.Size {
+    pub fn measure_text(
+        r: *const Renderer,
+        role: ymui.metrics.TextRole,
+        text: []const u8,
+    ) ymui.metrics.Size {
         return paint.measure(&r.fonts, role, text, r.scale);
     }
 
     pub fn begin_frame(_: *Renderer) error{}!void {}
 
-    pub fn end_frame(r: *Renderer, frame: *const Frame) (Error || paint.Painter(Backend).Error)!void {
-        var backend: Backend = .{ .renderer = r.sdl_renderer, .atlas = r.atlas_texture, .upload_buffer = r.upload_buffer };
+    pub fn end_frame(
+        r: *Renderer,
+        frame: *const Frame,
+    ) (Error || paint.Painter(Backend).Error)!void {
+        var backend: Backend = .{
+            .renderer = r.sdl_renderer,
+            .atlas = r.atlas_texture,
+            .upload_buffer = r.upload_buffer,
+        };
         try backend.color(r.theme.rgba(.background));
         if (!c.SDL_RenderClear(r.sdl_renderer)) return sdl_error("SDL_RenderClear");
         const resources: paint.Resources = .{ .fonts = &r.fonts, .atlas = &r.atlas };
@@ -439,8 +449,10 @@ fn create_atlas_texture(renderer: *c.SDL_Renderer) Error!*c.SDL_Texture {
         font.ATLAS_SIDE,
     ) orelse return sdl_error("SDL_CreateTexture");
     errdefer c.SDL_DestroyTexture(texture);
-    if (!c.SDL_SetTextureBlendMode(texture, c.SDL_BLENDMODE_BLEND)) return sdl_error("SDL_SetTextureBlendMode");
-    if (!c.SDL_SetTextureScaleMode(texture, c.SDL_SCALEMODE_NEAREST)) return sdl_error("SDL_SetTextureScaleMode");
+    if (!c.SDL_SetTextureBlendMode(texture, c.SDL_BLENDMODE_BLEND))
+        return sdl_error("SDL_SetTextureBlendMode");
+    if (!c.SDL_SetTextureScaleMode(texture, c.SDL_SCALEMODE_NEAREST))
+        return sdl_error("SDL_SetTextureScaleMode");
     return texture;
 }
 
@@ -507,8 +519,14 @@ const Backend = struct {
                     out[column * 4 ..][0..4].* = .{ 0xff, 0xff, 0xff, coverage };
                 }
             }
-            const rect: c.SDL_Rect = .{ .x = area.x, .y = area.y + row, .w = area.width, .h = rows };
-            if (!c.SDL_UpdateTexture(b.atlas, &rect, b.upload_buffer.ptr, @intCast(pitch))) return sdl_error("SDL_UpdateTexture");
+            const rect: c.SDL_Rect = .{
+                .x = area.x,
+                .y = area.y + row,
+                .w = area.width,
+                .h = rows,
+            };
+            if (!c.SDL_UpdateTexture(b.atlas, &rect, b.upload_buffer.ptr, @intCast(pitch)))
+                return sdl_error("SDL_UpdateTexture");
             row += rows;
         }
     }
@@ -516,8 +534,10 @@ const Backend = struct {
     /// One textured quad from the atlas, one atlas pixel per physical pixel, in the color.
     pub fn image(b: *Backend, source: font.Area, target: PixelRect, rgba: Rgba) Backend.Error!void {
         if (!std.meta.eql(b.tint, rgba)) {
-            if (!c.SDL_SetTextureColorMod(b.atlas, rgba.r, rgba.g, rgba.b)) return sdl_error("SDL_SetTextureColorMod");
-            if (!c.SDL_SetTextureAlphaMod(b.atlas, rgba.a)) return sdl_error("SDL_SetTextureAlphaMod");
+            if (!c.SDL_SetTextureColorMod(b.atlas, rgba.r, rgba.g, rgba.b))
+                return sdl_error("SDL_SetTextureColorMod");
+            if (!c.SDL_SetTextureAlphaMod(b.atlas, rgba.a))
+                return sdl_error("SDL_SetTextureAlphaMod");
             b.tint = rgba;
         }
         const from: c.SDL_FRect = .{
@@ -526,7 +546,8 @@ const Backend = struct {
             .w = @floatFromInt(source.width),
             .h = @floatFromInt(source.height),
         };
-        if (!c.SDL_RenderTexture(b.renderer, b.atlas, &from, &frect(target))) return sdl_error("SDL_RenderTexture");
+        if (!c.SDL_RenderTexture(b.renderer, b.atlas, &from, &frect(target)))
+            return sdl_error("SDL_RenderTexture");
     }
 };
 

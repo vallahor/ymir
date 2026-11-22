@@ -88,7 +88,8 @@ pub const Fonts = struct {
             const data = face_data(face);
             const offset = stb.stbtt_GetFontOffsetForIndex(data.ptr, 0);
             if (offset < 0) return error.BadFont;
-            if (stb.stbtt_InitFont(fonts.faces.getPtr(face), data.ptr, offset) == 0) return error.BadFont;
+            if (stb.stbtt_InitFont(fonts.faces.getPtr(face), data.ptr, offset) == 0)
+                return error.BadFont;
         }
         return fonts;
     }
@@ -300,7 +301,9 @@ pub const Atlas = struct {
     /// The entry of `item` at the em size `pixels`; drawn on the first ask. A glyph with no
     /// pixels (a space) has an empty area.
     pub fn glyph(atlas: *Atlas, fonts: *const Fonts, item: Glyph, pixels: u16) Entry {
-        const key: Key = .{ .glyph = .{ .face = item.face, .pixels = pixels, .index = item.index } };
+        const key: Key = .{
+            .glyph = .{ .face = item.face, .pixels = pixels, .index = item.index },
+        };
         if (atlas.entries.get(key)) |entry| return entry;
         atlas.room_for_one();
         const face_info = fonts.info(item.face);
@@ -314,7 +317,8 @@ pub const Atlas = struct {
         var entry: Entry = .{};
         const width = x1 - x0;
         const height = y1 - y0;
-        const fits = width > 0 and height > 0 and width <= GLYPH_SIDE_MAX and height <= GLYPH_SIDE_MAX;
+        const fits = width > 0 and height > 0 and
+            width <= GLYPH_SIDE_MAX and height <= GLYPH_SIDE_MAX;
         if (fits) {
             entry = .{
                 .area = atlas.reserve(@intCast(width), @intCast(height)),
@@ -322,7 +326,16 @@ pub const Atlas = struct {
                 .offset_y = std.math.cast(i16, y0) orelse 0,
             };
             const start = @as(usize, entry.area.y) * ATLAS_SIDE + entry.area.x;
-            stb.stbtt_MakeGlyphBitmap(face_info, atlas.pixels[start..].ptr, width, height, ATLAS_SIDE, scale, scale, index);
+            stb.stbtt_MakeGlyphBitmap(
+                face_info,
+                atlas.pixels[start..].ptr,
+                width,
+                height,
+                ATLAS_SIDE,
+                scale,
+                scale,
+                index,
+            );
             atlas.mark_dirty(entry.area);
         }
         atlas.entries.putAssumeCapacity(key, entry);
@@ -378,7 +391,12 @@ pub const Atlas = struct {
             atlas.shelf_height = 0;
         }
         if (atlas.shelf_y + height + PADDING > ATLAS_SIDE) atlas.reset();
-        const area: Area = .{ .x = atlas.shelf_x, .y = atlas.shelf_y, .width = width, .height = height };
+        const area: Area = .{
+            .x = atlas.shelf_x,
+            .y = atlas.shelf_y,
+            .width = width,
+            .height = height,
+        };
         atlas.shelf_x += width + PADDING;
         atlas.shelf_height = @max(atlas.shelf_height, height + PADDING);
         assert(area.x + area.width <= ATLAS_SIDE and area.y + area.height <= ATLAS_SIDE);

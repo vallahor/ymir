@@ -41,8 +41,8 @@ pub const Scale = struct {
     /// From the window size in logical and in physical pixels, and the display scale (the
     /// density times the content scale). A zero or unknown value counts as 1.
     pub fn of(logical: Size, physical_width: f32, display_scale: f32) Scale {
-        const sized = logical.width > 0 and physical_width > 0;
-        const density = if (sized) physical_width / logical.width else 1;
+        const known = logical.width > 0 and physical_width > 0;
+        const density = if (known) physical_width / logical.width else 1;
         const ui = if (display_scale > 0) display_scale / density else 1;
         return .{ .logical = logical, .density = density, .ui = @max(ui, 0.25) };
     }
@@ -128,7 +128,11 @@ pub fn paint(
     scale: Scale,
     caret_color: Rgba,
 ) Painter(@TypeOf(backend.*)).Error!void {
-    var painter: Painter(@TypeOf(backend.*)) = .{ .backend = backend, .resources = resources, .scale = scale };
+    var painter: Painter(@TypeOf(backend.*)) = .{
+        .backend = backend,
+        .resources = resources,
+        .scale = scale,
+    };
     try ymui.dispatch(frame, &painter);
     if (painter.depth != 0) try backend.clip(null);
     if (frame.extras.caret) |caret| try paint_caret(backend, caret, scale, caret_color);
@@ -155,7 +159,12 @@ fn paint_caret(backend: anytype, caret: Caret, scale: Scale, color: Rgba) !void 
 pub fn corner_pixels(radius: f32, rect: PixelRect, density: f32) u16 {
     if (radius <= 0) return 0;
     const wanted = @max(0, to_pixel(radius, density));
-    const fit = @min(wanted, @divFloor(rect.width, 2), @divFloor(rect.height, 2), font.RADIUS_PIXELS_MAX);
+    const fit = @min(
+        wanted,
+        @divFloor(rect.width, 2),
+        @divFloor(rect.height, 2),
+        font.RADIUS_PIXELS_MAX,
+    );
     return @intCast(@max(0, fit));
 }
 
@@ -175,7 +184,12 @@ pub fn Painter(comptime Backend: type) type {
 
         /// A fill, with round corners when the command has a radius: the selection and
         /// focus fills take the same path.
-        pub fn rectangle(p: *P, _: *const Frame, command: *const Command, payload: anytype) Error!void {
+        pub fn rectangle(
+            p: *P,
+            _: *const Frame,
+            command: *const Command,
+            payload: anytype,
+        ) Error!void {
             const rect = pixel_rect(command.box, p.scale.density);
             if (rect.is_empty() or payload.color.a == 0) return;
             const radius = corner_pixels(payload.radius, rect, p.scale.density);
@@ -186,8 +200,18 @@ pub fn Painter(comptime Backend: type) type {
             const r: i32 = radius;
             const parts = [_]PixelRect{
                 .{ .x = rect.x + r, .y = rect.y, .width = rect.width - 2 * r, .height = r },
-                .{ .x = rect.x, .y = rect.y + r, .width = rect.width, .height = rect.height - 2 * r },
-                .{ .x = rect.x + r, .y = rect.y + rect.height - r, .width = rect.width - 2 * r, .height = r },
+                .{
+                    .x = rect.x,
+                    .y = rect.y + r,
+                    .width = rect.width,
+                    .height = rect.height - 2 * r,
+                },
+                .{
+                    .x = rect.x + r,
+                    .y = rect.y + rect.height - r,
+                    .width = rect.width - 2 * r,
+                    .height = r,
+                },
             };
             for (parts) |part| {
                 if (!part.is_empty()) try p.backend.fill(part, payload.color);
@@ -196,7 +220,12 @@ pub fn Painter(comptime Backend: type) type {
 
         /// Four bands inside the box; the top and bottom bands take the corners. A border with a
         /// radius and one width on all sides takes its corners from a ring mask.
-        pub fn border(p: *P, _: *const Frame, command: *const Command, payload: anytype) Error!void {
+        pub fn border(
+            p: *P,
+            _: *const Frame,
+            command: *const Command,
+            payload: anytype,
+        ) Error!void {
             if (payload.color.a == 0) return;
             const box = pixel_rect(command.box, p.scale.density);
             const width = payload.width;
@@ -229,7 +258,13 @@ pub fn Painter(comptime Backend: type) type {
             }
         }
 
-        fn round_border(p: *P, box: PixelRect, radius: u16, thickness: i32, color: Rgba) Error!void {
+        fn round_border(
+            p: *P,
+            box: PixelRect,
+            radius: u16,
+            thickness: i32,
+            color: Rgba,
+        ) Error!void {
             assert(radius > 0 and thickness > 0);
             const line: u16 = @intCast(@min(thickness, radius));
             const mask = p.resources.atlas.ring(radius, line);
@@ -238,9 +273,19 @@ pub fn Painter(comptime Backend: type) type {
             const r: i32 = radius;
             const sides = [_]PixelRect{
                 .{ .x = box.x + r, .y = box.y, .width = box.width - 2 * r, .height = thickness },
-                .{ .x = box.x + r, .y = box.y + box.height - thickness, .width = box.width - 2 * r, .height = thickness },
+                .{
+                    .x = box.x + r,
+                    .y = box.y + box.height - thickness,
+                    .width = box.width - 2 * r,
+                    .height = thickness,
+                },
                 .{ .x = box.x, .y = box.y + r, .width = thickness, .height = box.height - 2 * r },
-                .{ .x = box.x + box.width - thickness, .y = box.y + r, .width = thickness, .height = box.height - 2 * r },
+                .{
+                    .x = box.x + box.width - thickness,
+                    .y = box.y + r,
+                    .width = thickness,
+                    .height = box.height - 2 * r,
+                },
             };
             for (sides) |side| {
                 if (!side.is_empty()) try p.backend.fill(side, color);
@@ -254,10 +299,27 @@ pub fn Painter(comptime Backend: type) type {
             const right = box.x + box.width - r;
             const bottom = box.y + box.height - r;
             const quarters = [_]struct { Area, PixelRect }{
-                .{ .{ .x = mask.x, .y = mask.y, .width = radius, .height = radius }, .{ .x = box.x, .y = box.y, .width = r, .height = r } },
-                .{ .{ .x = mask.x + radius, .y = mask.y, .width = radius, .height = radius }, .{ .x = right, .y = box.y, .width = r, .height = r } },
-                .{ .{ .x = mask.x, .y = mask.y + radius, .width = radius, .height = radius }, .{ .x = box.x, .y = bottom, .width = r, .height = r } },
-                .{ .{ .x = mask.x + radius, .y = mask.y + radius, .width = radius, .height = radius }, .{ .x = right, .y = bottom, .width = r, .height = r } },
+                .{
+                    .{ .x = mask.x, .y = mask.y, .width = radius, .height = radius },
+                    .{ .x = box.x, .y = box.y, .width = r, .height = r },
+                },
+                .{
+                    .{ .x = mask.x + radius, .y = mask.y, .width = radius, .height = radius },
+                    .{ .x = right, .y = box.y, .width = r, .height = r },
+                },
+                .{
+                    .{ .x = mask.x, .y = mask.y + radius, .width = radius, .height = radius },
+                    .{ .x = box.x, .y = bottom, .width = r, .height = r },
+                },
+                .{
+                    .{
+                        .x = mask.x + radius,
+                        .y = mask.y + radius,
+                        .width = radius,
+                        .height = radius,
+                    },
+                    .{ .x = right, .y = bottom, .width = r, .height = r },
+                },
             };
             for (quarters) |quarter| {
                 const source, const target = quarter;
@@ -267,13 +329,19 @@ pub fn Painter(comptime Backend: type) type {
 
         /// The atlas changes go to the backend before the next image.
         fn upload(p: *P) Error!void {
-            if (p.resources.atlas.take_dirty()) |area| try p.backend.upload(p.resources.atlas, area);
+            const area = p.resources.atlas.take_dirty() orelse return;
+            try p.backend.upload(p.resources.atlas, area);
         }
 
         /// The text starts at the box's left edge and its line sits in the middle of the box.
         /// A bold mark on a role whose face is not bold draws twice, one physical pixel apart,
         /// so the measure (by the role) stays right.
-        pub fn text(p: *P, frame: *const Frame, command: *const Command, payload: anytype) Error!void {
+        pub fn text(
+            p: *P,
+            frame: *const Frame,
+            command: *const Command,
+            payload: anytype,
+        ) Error!void {
             const data = frame.user_data(command);
             const role: TextRole = if (data) |item| item.role else .ui;
             const fonts = p.resources.fonts;
@@ -283,10 +351,14 @@ pub fn Painter(comptime Backend: type) type {
             if (bytes.len == 0 or payload.color.a == 0) return;
             const box = pixel_rect(command.box, p.scale.density);
             const sized = fonts.sized(role, p.scale.ui * p.scale.density);
-            const top = @as(f32, @floatFromInt(box.y)) + (@as(f32, @floatFromInt(box.height)) - sized.line) / 2;
+            const box_height: f32 = @floatFromInt(box.height);
+            const top = @as(f32, @floatFromInt(box.y)) + (box_height - sized.line) / 2;
             const baseline: i32 = @intFromFloat(@round(top + sized.ascent));
             // Glyphs past the clip's right edge do not show: the run stops there.
-            const clip_right: i32 = if (p.depth > 0) p.clips[p.depth - 1].x + p.clips[p.depth - 1].width else std.math.maxInt(i32);
+            const clip_right: i32 = if (p.depth > 0)
+                p.clips[p.depth - 1].x + p.clips[p.depth - 1].width
+            else
+                std.math.maxInt(i32);
             var run: font.Run = .{ .fonts = fonts, .sized = sized, .bytes = bytes };
             while (run.next()) |placed| {
                 const origin = box.x + @as(i32, @intFromFloat(@round(placed.x)));

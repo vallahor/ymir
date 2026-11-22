@@ -52,15 +52,21 @@ const Recorder = struct {
 
     pub fn upload(r: *Recorder, _: *const font.Atlas, area: font.Area) Error!void {
         if (!r.images) return;
-        try r.output.writer.print("upload {d},{d} {d}x{d}\n", .{ area.x, area.y, area.width, area.height });
+        try r.output.writer.print(
+            "upload {d},{d} {d}x{d}\n",
+            .{ area.x, area.y, area.width, area.height },
+        );
     }
 
     pub fn image(r: *Recorder, source: font.Area, target: PixelRect, color: Rgba) Error!void {
         r.image_count += 1;
         try r.targets.append(gpa, target);
         if (!r.images) return;
-        try r.output.writer.print("image {d},{d} {d}x{d} <- {d},{d} #{x:0>2}{x:0>2}{x:0>2}{x:0>2}\n", .{
-            target.x, target.y, target.width, target.height, source.x, source.y, color.r, color.g, color.b, color.a,
+        try r.output.writer.print("image {d},{d} {d}x{d} <- {d},{d} ", .{
+            target.x, target.y, target.width, target.height, source.x, source.y,
+        });
+        try r.output.writer.print("#{x:0>2}{x:0>2}{x:0>2}{x:0>2}\n", .{
+            color.r, color.g, color.b, color.a,
         });
     }
 };
@@ -184,16 +190,32 @@ test "gui paint: a scissor end with no start and a clip past the depth limit are
     defer recorder.deinit();
     const box: ymui.metrics.Rect = .{ .x = 0, .y = 0, .width = 10, .height = 10 };
     const unbalanced = [_]Command{.{ .box = box, .kind = .scissor_end }};
-    const frame: Frame = .{ .metrics = .pixels(.{ .width = 10, .height = 10 }, 1), .commands = &unbalanced, .data = &.{}, .text = "" };
-    try std.testing.expectError(error.ClipUnbalanced, paint.paint(&frame, &recorder, fixture.resources(), scale_of(1), RED));
+    const frame: Frame = .{
+        .metrics = .pixels(.{ .width = 10, .height = 10 }, 1),
+        .commands = &unbalanced,
+        .data = &.{},
+        .text = "",
+    };
+    try std.testing.expectError(
+        error.ClipUnbalanced,
+        paint.paint(&frame, &recorder, fixture.resources(), scale_of(1), RED),
+    );
 
     const start: Command = .{
         .box = box,
         .kind = .{ .scissor_start = .{ .horizontal = true, .vertical = true } },
     };
     const deep: [paint.CLIP_DEPTH_MAX + 1]Command = @splat(start);
-    const deep_frame: Frame = .{ .metrics = frame.metrics, .commands = &deep, .data = &.{}, .text = "" };
-    try std.testing.expectError(error.ClipTooDeep, paint.paint(&deep_frame, &recorder, fixture.resources(), scale_of(1), RED));
+    const deep_frame: Frame = .{
+        .metrics = frame.metrics,
+        .commands = &deep,
+        .data = &.{},
+        .text = "",
+    };
+    try std.testing.expectError(
+        error.ClipTooDeep,
+        paint.paint(&deep_frame, &recorder, fixture.resources(), scale_of(1), RED),
+    );
 }
 
 test "gui paint: an open clip is closed at the end of the frame" {
@@ -201,8 +223,18 @@ test "gui paint: an open clip is closed at the end of the frame" {
     defer fixture.deinit();
     var recorder: Recorder = .init();
     defer recorder.deinit();
-    const commands = [_]Command{.{ .box = .{ .x = 1, .y = 1, .width = 4, .height = 4 }, .kind = .{ .scissor_start = .{ .horizontal = true, .vertical = true } } }};
-    const frame: Frame = .{ .metrics = .pixels(.{ .width = 10, .height = 10 }, 1), .commands = &commands, .data = &.{}, .text = "" };
+    const commands = [_]Command{
+        .{
+            .box = .{ .x = 1, .y = 1, .width = 4, .height = 4 },
+            .kind = .{ .scissor_start = .{ .horizontal = true, .vertical = true } },
+        },
+    };
+    const frame: Frame = .{
+        .metrics = .pixels(.{ .width = 10, .height = 10 }, 1),
+        .commands = &commands,
+        .data = &.{},
+        .text = "",
+    };
     try paint.paint(&frame, &recorder, fixture.resources(), scale_of(1), RED);
     try std.testing.expectEqualStrings("clip 1,1 4x4\nclip none\n", recorder.written());
 }
@@ -238,14 +270,25 @@ test "gui paint: the measure follows the role's font at the physical size" {
     try std.testing.expect(hello.width > 0);
     // The line of the metrics is the least height.
     try std.testing.expect(hello.height >= 20);
-    try std.testing.expect(paint.measure(&fonts, .h1, "a", scale).width > paint.measure(&fonts, .small, "a", scale).width);
+    try std.testing.expect(
+        paint.measure(&fonts, .h1, "a", scale).width > paint.measure(
+            &fonts,
+            .small,
+            "a",
+            scale,
+        ).width,
+    );
     try std.testing.expectEqual(0, paint.measure(&fonts, .ui, "", scale).width);
     // A control character has no width; a byte that is not UTF-8 is the fallback glyph.
     try std.testing.expectEqual(0, paint.measure(&fonts, .ui, "\x07", scale).width);
     try std.testing.expect(paint.measure(&fonts, .ui, "\xff", scale).width > 0);
     // Code is monospaced: each glyph has the same advance.
     const one = paint.measure(&fonts, .mono, "i", scale).width;
-    try std.testing.expectApproxEqAbs(4 * one, paint.measure(&fonts, .mono, "iWm.", scale).width, 0.01);
+    try std.testing.expectApproxEqAbs(
+        4 * one,
+        paint.measure(&fonts, .mono, "iWm.", scale).width,
+        0.01,
+    );
     // At density 1 the text is half as wide in physical pixels, the same in logical ones up
     // to the rounding of the em size.
     const low = paint.measure(&fonts, .ui, "hello", scale_of(1));
@@ -258,9 +301,22 @@ fn expect_parity(density: f32, role: ymui.metrics.TextRole, text: []const u8) !v
     var fixture: Fixture = try .init();
     defer fixture.deinit();
     const box: ymui.metrics.Rect = .{ .x = 3, .y = 5, .width = 300, .height = 24 };
-    const commands = [_]Command{.{ .box = box, .data = @fromBackingInt(0), .kind = .{ .text = .{ .text = .{ .start = 0, .len = @intCast(text.len) }, .color = WHITE } } }};
+    const commands = [_]Command{
+        .{
+            .box = box,
+            .data = @fromBackingInt(0),
+            .kind = .{
+                .text = .{ .text = .{ .start = 0, .len = @intCast(text.len) }, .color = WHITE },
+            },
+        },
+    };
     const data = [_]ymui.command.UserData{.{ .role = role }};
-    const frame: Frame = .{ .metrics = .pixels(.{ .width = 400, .height = 300 }, 1), .commands = &commands, .data = &data, .text = text };
+    const frame: Frame = .{
+        .metrics = .pixels(.{ .width = 400, .height = 300 }, 1),
+        .commands = &commands,
+        .data = &data,
+        .text = text,
+    };
     var recorder: Recorder = .init();
     defer recorder.deinit();
     const scale = scale_of(density);
@@ -280,7 +336,10 @@ fn expect_parity(density: f32, role: ymui.metrics.TextRole, text: []const u8) !v
         if (entry.area.is_empty()) continue;
         const target = recorder.targets.items[image_index];
         image_index += 1;
-        try std.testing.expectEqual(left + @as(i32, @intFromFloat(@round(before))), target.x - entry.offset_x);
+        try std.testing.expectEqual(
+            left + @as(i32, @intFromFloat(@round(before))),
+            target.x - entry.offset_x,
+        );
         try std.testing.expectEqual(@as(i32, entry.area.width), target.width);
     }
     try std.testing.expectEqual(recorder.targets.items.len, image_index);
@@ -297,11 +356,22 @@ test "gui paint: a fill with a radius takes its corners from a disc mask" {
     var fixture: Fixture = try .init();
     defer fixture.deinit();
     const commands = [_]Command{
-        .{ .box = .{ .x = 0, .y = 0, .width = 40, .height = 20 }, .kind = .{ .rectangle = .{ .color = RED, .radius = 6 } } },
+        .{
+            .box = .{ .x = 0, .y = 0, .width = 40, .height = 20 },
+            .kind = .{ .rectangle = .{ .color = RED, .radius = 6 } },
+        },
         // The radius is cut to half of the shorter side: 2 pixels.
-        .{ .box = .{ .x = 0, .y = 30, .width = 10, .height = 2 }, .kind = .{ .rectangle = .{ .color = RED, .radius = 6 } } },
+        .{
+            .box = .{ .x = 0, .y = 30, .width = 10, .height = 2 },
+            .kind = .{ .rectangle = .{ .color = RED, .radius = 6 } },
+        },
     };
-    const frame: Frame = .{ .metrics = .pixels(.{ .width = 400, .height = 300 }, 1), .commands = &commands, .data = &.{}, .text = "" };
+    const frame: Frame = .{
+        .metrics = .pixels(.{ .width = 400, .height = 300 }, 1),
+        .commands = &commands,
+        .data = &.{},
+        .text = "",
+    };
     var recorder: Recorder = .init();
     defer recorder.deinit();
     try paint.paint(&frame, &recorder, fixture.resources(), scale_of(2), RED);
@@ -337,11 +407,24 @@ test "gui paint: a border with a radius takes its corners from a ring mask" {
     defer fixture.deinit();
     const even: ymui.command.Sides = .{ .left = 1, .right = 1, .top = 1, .bottom = 1 };
     const commands = [_]Command{
-        .{ .box = .{ .x = 0, .y = 0, .width = 40, .height = 20 }, .kind = .{ .border = .{ .color = WHITE, .width = even, .radius = 6 } } },
+        .{
+            .box = .{ .x = 0, .y = 0, .width = 40, .height = 20 },
+            .kind = .{ .border = .{ .color = WHITE, .width = even, .radius = 6 } },
+        },
         // Sides of more than one width keep square corners.
-        .{ .box = .{ .x = 0, .y = 0, .width = 10, .height = 10 }, .kind = .{ .border = .{ .color = WHITE, .width = .{ .top = 2, .left = 1 }, .radius = 6 } } },
+        .{
+            .box = .{ .x = 0, .y = 0, .width = 10, .height = 10 },
+            .kind = .{
+                .border = .{ .color = WHITE, .width = .{ .top = 2, .left = 1 }, .radius = 6 },
+            },
+        },
     };
-    const frame: Frame = .{ .metrics = .pixels(.{ .width = 400, .height = 300 }, 1), .commands = &commands, .data = &.{}, .text = "" };
+    const frame: Frame = .{
+        .metrics = .pixels(.{ .width = 400, .height = 300 }, 1),
+        .commands = &commands,
+        .data = &.{},
+        .text = "",
+    };
     var recorder: Recorder = .init();
     defer recorder.deinit();
     try paint.paint(&frame, &recorder, fixture.resources(), scale_of(2), RED);
@@ -389,7 +472,9 @@ test "gui paint: the gallery frame paints with balanced clips" {
     try std.testing.expect(std.mem.count(u8, written, "\nimage ") > 10);
     try std.testing.expect(std.mem.count(u8, written, "upload ") > 0);
     // Each image comes after an upload of its atlas area.
-    try std.testing.expect(std.mem.find(u8, written, "upload ").? < std.mem.find(u8, written, "image ").?);
+    try std.testing.expect(
+        std.mem.find(u8, written, "upload ").? < std.mem.find(u8, written, "image ").?,
+    );
     try std.testing.expect(std.mem.count(u8, written, "fill ") > 10);
     try std.testing.expect(std.mem.count(u8, written, "clip none\n") > 0);
 }
