@@ -1,8 +1,9 @@
 //! The grammar card through the ymui testing renderer: it shows when a grammar is missing. On the
 //! first open it is a notice that leaves the keys to the prompt, and its buttons answer; the card
 //! that the user asked for takes the keys. Its answers ask for the install (all or the chosen
-//! ones), hide it (not now) or write `never` for the project; `never` keeps it hidden on open, the palette's `grammars` row asks for it, and the
-//! install's events show each grammar's step and its failure.
+//! ones), hide it (not now) or write `never` for the project; `never` keeps it hidden on open,
+//! the `/grammars` command asks for it, and the install's events show each grammar's step and
+//! its failure.
 
 const std = @import("std");
 const ymui = @import("ymui");
