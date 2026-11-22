@@ -15,7 +15,10 @@
 //! Message text, markdown paragraphs, headings and list items, and an agent's error wrap at
 //! spaces to the timeline's width (`ymui.text_wrap`); a list item's later lines hang under its
 //! text. Code blocks, diffs, scripts and tool output do not wrap: a line wider than the
-//! timeline is cut at its edge, so columns stay in place and a line stays one line. The wrapped
+//! timeline is cut at its edge, so columns stay in place and a line stays one line. Left and
+//! Right move these lines of the cursor's row sideways by `SHIFT_STEP_COLUMNS`; a view starts
+//! at a grapheme, and the offset stops when the longest of them in view ends at the edge. Another
+//! row under the cursor starts at the left again. The wrapped
 //! lines of a message are cached per row and width; a change of its text or of the width wraps
 //! it again. `c` copies the text of the cursor's row, without the breaks of the wrap.
 
@@ -55,6 +58,8 @@ pub const INLINE_SPANS_MAX: u32 = 64;
 pub const WRAP_STALE_MIN: u32 = 4096;
 /// The bytes `c` copies of a row; a longer text copies its start.
 pub const COPY_BYTES_MAX: u32 = 1 << 18;
+/// The columns one Left or Right moves the cursor row's blocks sideways.
+pub const SHIFT_STEP_COLUMNS: u32 = 8;
 
 pub const LineKind = enum(u8) {
     /// The space before a message.
@@ -143,6 +148,9 @@ pub const View = struct {
     pieces: std.ArrayList(text_wrap.Piece) = .empty,
     /// `c` came: the next frame copies the cursor's row.
     copy_pending: bool = false,
+    /// The columns the cursor row's code, output, diff and script lines start to the right of
+    /// their start. The frame clamps it to the longest of those lines in view.
+    shift: u32 = 0,
 
     pub fn deinit(view: *View, gpa: Allocator) void {
         view.lines.deinit(gpa);
@@ -156,6 +164,7 @@ pub const View = struct {
         view.cursor = null;
         view.open = .empty;
         view.copy_pending = false;
+        view.shift = 0;
         view.lines.clearRetainingCapacity();
         view.forget_wraps();
     }
@@ -171,8 +180,10 @@ pub const View = struct {
         const count = timeline.row_count();
         if (count == 0) {
             view.cursor = null;
+            view.shift = 0;
             return;
         }
+        const before = view.cursor;
         switch (key_command) {
             .up => view.cursor = if (view.cursor) |row| row -| 1 else count - 1,
             .down => if (view.cursor) |row| {
@@ -183,11 +194,42 @@ pub const View = struct {
             },
             .follow => view.cursor = null,
             .copy => view.copy_pending = view.cursor != null,
+            .left => view.shift -|= SHIFT_STEP_COLUMNS,
+            .right => view.shift = @min(view.shift + SHIFT_STEP_COLUMNS, LINE_BYTES_MAX),
             .toggle_sidebar, .switch_pane, .new_session => {},
         }
         if (view.cursor) |row| {
             if (row >= count) view.cursor = null;
         }
+        if (!std.meta.eql(view.cursor, before)) view.shift = 0;
+    }
+
+    /// A line that moves sideways with `shift`: a code, output, diff or script line of the
+    /// cursor's row.
+    fn shifted(view: *const View, line: Line) bool {
+        if (view.cursor != line.row) return false;
+        return switch (line.kind) {
+            .code, .output, .diff_add, .diff_remove, .diff_context, .diff_meta, .patch_path, .script => true,
+            .blank, .user, .text, .heading, .list, .tool, .note, .failure, .more => false,
+        };
+    }
+
+    /// Clamps `shift` so that the longest shifted line of `lines` ends at the edge of `width`.
+    fn clamp_shift(view: *View, ctx: *Context, timeline: *const Timeline, lines: []const Line, width: f32) void {
+        const column = ctx.text_size(.mono, " ").width;
+        var overflow: f32 = 0;
+        for (lines) |line| {
+            if (!view.shifted(line)) continue;
+            const row = timeline.row(line.row);
+            const text_width = ctx.text_size(block_role(line.kind), clip(part_of(line, row))).width;
+            overflow = @max(overflow, lead_width(ctx, line, row) + text_width - width);
+        }
+        if (column <= 0) {
+            view.shift = 0;
+            return;
+        }
+        const columns_max: u32 = @intFromFloat(@min(@ceil(overflow / column), LINE_BYTES_MAX));
+        view.shift = @min(view.shift, columns_max);
     }
 
     /// The lines of `timeline` now, the messages wrapped by `layout`.
@@ -671,6 +713,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         .rows = options.lines,
         .reveal = view.reveal(),
     });
+    view.clamp_shift(ctx, timeline, view.lines.items[window.first..window.end], options.width);
+    const shift_width = @as(f32, @floatFromInt(view.shift)) * ctx.text_size(.mono, " ").width;
     for (window.first..window.end) |index| {
         const line = view.lines.items[index];
         const row = timeline.row(line.row);
@@ -688,7 +732,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             },
             .fill = if (selected and !keeps_fill(line.kind)) .selection else fill_of(line.kind),
         });
-        try draw_line(view, ctx, line, row);
+        try draw_line(view, ctx, line, row, if (view.shifted(line)) shift_width else 0);
         ymui.row_end(ctx);
     }
     ymui.scroll.scroll_list_end(ctx);
@@ -711,8 +755,9 @@ fn keeps_fill(kind: LineKind) bool {
     };
 }
 
-fn draw_line(view: *const View, ctx: *Context, line: Line, row: RowView) Error!void {
-    const part = if (line.patch) row.patch[line.start..][0..line.len] else switch (line.kind) {
+/// The part of the row's text that a line shows.
+fn part_of(line: Line, row: RowView) []const u8 {
+    return if (line.patch) row.patch[line.start..][0..line.len] else switch (line.kind) {
         .diff_add,
         .diff_remove,
         .diff_context,
@@ -725,6 +770,33 @@ fn draw_line(view: *const View, ctx: *Context, line: Line, row: RowView) Error!v
         .more => "",
         else => row.body[line.start..][0..line.len],
     };
+}
+
+/// The text role of a line that moves sideways.
+fn block_role(kind: LineKind) ymui.metrics.TextRole {
+    return if (kind == .patch_path) .bold else .mono;
+}
+
+/// The width before the text of a line that moves sideways: its indent and the gap after it.
+fn lead_width(ctx: *Context, line: Line, row: RowView) f32 {
+    const gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
+    return switch (line.kind) {
+        .script => ctx.text_size(.ui, indent_and_space(depth_of(row) + 1)).width,
+        .output, .diff_add, .diff_remove, .diff_context, .diff_meta, .patch_path => ctx.text_size(.ui, indent(depth_of(row) + 1)).width + gap,
+        else => 0,
+    };
+}
+
+/// The text of a line `offset` to the right of its start, from a grapheme start.
+fn cut(ctx: *Context, role: ymui.metrics.TextRole, text: []const u8, offset: f32) []const u8 {
+    if (offset <= 0) return text;
+    return text[text_wrap.cut_start(ctx.measure.?, role, text, offset)..];
+}
+
+/// `offset`: the width the line moves sideways (a shifted line only).
+fn draw_line(view: *const View, ctx: *Context, line: Line, row: RowView, offset: f32) Error!void {
+    const part = part_of(line, row);
+    const visible = cut(ctx, block_role(line.kind), clip(part), offset);
     switch (line.kind) {
         .blank => {},
         .user => {
@@ -759,7 +831,7 @@ fn draw_line(view: *const View, ctx: *Context, line: Line, row: RowView) Error!v
             }
             try draw_inline(ctx, item.content, line.piece_start, line.piece_end);
         },
-        .code => _ = try ymui.label(ctx, @src(), clip(part), .{ .role = .mono, .wrap = .none }),
+        .code => _ = try ymui.label(ctx, @src(), visible, .{ .role = .mono, .wrap = .none }),
         .failure => {
             const options: ymui.element.LabelOptions = .{ .color = .danger, .wrap = .none };
             _ = try ymui.label(ctx, @src(), piece_of(part, line), options);
@@ -779,11 +851,11 @@ fn draw_line(view: *const View, ctx: *Context, line: Line, row: RowView) Error!v
         },
         .output => {
             try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
-            _ = try ymui.label(ctx, @src(), clip(part), .{ .role = .mono, .color = .muted, .wrap = .none });
+            _ = try ymui.label(ctx, @src(), visible, .{ .role = .mono, .color = .muted, .wrap = .none });
         },
         .diff_add, .diff_remove, .diff_context => {
             try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
-            _ = try ymui.label(ctx, @src(), clip(part), .{ .role = .mono, .wrap = .none });
+            _ = try ymui.label(ctx, @src(), visible, .{ .role = .mono, .wrap = .none });
         },
         .diff_meta => {
             try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
@@ -792,7 +864,7 @@ fn draw_line(view: *const View, ctx: *Context, line: Line, row: RowView) Error!v
                 .color = .faint,
                 .wrap = .none,
             };
-            _ = try ymui.label(ctx, @src(), clip(part), options);
+            _ = try ymui.label(ctx, @src(), visible, options);
         },
         .patch_path => {
             try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
@@ -801,12 +873,13 @@ fn draw_line(view: *const View, ctx: *Context, line: Line, row: RowView) Error!v
                 .color = .strong,
                 .wrap = .none,
             };
-            _ = try ymui.label(ctx, @src(), clip(part), options);
+            _ = try ymui.label(ctx, @src(), visible, options);
         },
         .script => {
             // The gap the other block lines have after their indent, as a space.
             try app_file.blank(ctx, @src(), indent_and_space(depth_of(row) + 1));
-            try draw_script(ctx, clip(part), line.script_state);
+            const text = clip(part);
+            try draw_script(ctx, text, @intCast(text.len - visible.len), line.script_state);
         },
         .more => {
             try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
@@ -878,8 +951,10 @@ fn draw_inline(ctx: *Context, bytes: []const u8, from: u32, to: u32) Error!void 
     }
 }
 
-/// The tokens of a script line as labels side by side, in the colors of their kinds.
-fn draw_script(ctx: *Context, bytes: []const u8, state: lua_highlight.State) Error!void {
+/// The tokens of a script line from byte `from` as labels side by side, in the colors of their
+/// kinds. The tokens come from the line's start, so a line moved sideways keeps its colors.
+fn draw_script(ctx: *Context, bytes: []const u8, from: u32, state: lua_highlight.State) Error!void {
+    std.debug.assert(from <= bytes.len);
     var lexer: lua_highlight.Lexer = .init(bytes, state);
     var count: u32 = 0;
     // Spaces between two tokens go with the next token: a label of only spaces has no height.
@@ -897,10 +972,10 @@ fn draw_script(ctx: *Context, bytes: []const u8, state: lua_highlight.State) Err
         count += 1;
         if (count == SCRIPT_TOKENS_MAX) {
             options.color = .text;
-            _ = try ymui.label(ctx, @src(), bytes[start..], options);
+            _ = try ymui.label(ctx, @src(), bytes[@max(start, from)..], options);
             return;
         }
-        _ = try ymui.label(ctx, @src(), bytes[start..end], options);
+        if (end > from) _ = try ymui.label(ctx, @src(), bytes[@max(start, from)..end], options);
         start = end;
     }
 }

@@ -7,6 +7,10 @@
 //!
 //! The text that shows is a list of runs, each in its text role. Bytes between two runs (the
 //! marks of markdown) do not show and do not break a word.
+//!
+//! `cut_start` gives the first byte of a line moved sideways: the same grapheme rule, so a
+//! view never starts on a combining mark, a joined emoji's tail or the half of a wide
+//! character.
 
 const std = @import("std");
 const metrics = @import("metrics.zig");
@@ -80,6 +84,49 @@ pub fn wrap_plain(
     try wrap(gpa, measure, text, if (text.len == 0) &.{} else &runs, width, out);
 }
 
+/// The first byte of `text` in a view that starts `offset` to the right of its start: the
+/// start of the first grapheme that starts at `offset` or after it. A grapheme across the
+/// offset does not show. An offset past the text gives its length.
+pub fn cut_start(measure: MeasureText, role: TextRole, text: []const u8, offset: f32) u32 {
+    assert(text.len <= std.math.maxInt(u32));
+    if (offset <= 0) return 0;
+    const stop: u32 = @intCast(text.len);
+    var position: u32 = 0;
+    var x: f32 = 0;
+    // Each round moves on at least one byte.
+    for (0..text.len) |_| {
+        if (position == stop or x >= offset) break;
+        const unit_end = grapheme_end(measure, role, text, position, stop);
+        x += measure_width(measure, role, text[position..unit_end]);
+        position = unit_end;
+    }
+    assert(position <= stop);
+    return position;
+}
+
+fn measure_width(measure: MeasureText, role: TextRole, bytes: []const u8) f32 {
+    if (bytes.len == 0) return 0;
+    return measure.function(measure.renderer, role, bytes).width;
+}
+
+/// The end of the grapheme at `position`: the next codepoints that add no width.
+fn grapheme_end(measure: MeasureText, role: TextRole, text: []const u8, position: u32, stop: u32) u32 {
+    assert(position < stop);
+    var end = codepoint_end(text, position, stop);
+    // An ASCII byte before an ASCII byte (or the end): nothing joins it.
+    if (text[position] < 0x80 and (end == stop or text[end] < 0x80)) return end;
+    var unit_width = measure_width(measure, role, text[position..end]);
+    for (1..GRAPHEME_CODEPOINTS_MAX) |_| {
+        if (end == stop) break;
+        const next = codepoint_end(text, end, stop);
+        const joined = measure_width(measure, role, text[position..next]);
+        if (joined > unit_width) break;
+        unit_width = joined;
+        end = next;
+    }
+    return end;
+}
+
 const Wrapper = struct {
     gpa: Allocator,
     measure: MeasureText,
@@ -99,8 +146,7 @@ const Wrapper = struct {
     started: bool = false,
 
     fn width_of(wrapper: *const Wrapper, role: TextRole, bytes: []const u8) f32 {
-        if (bytes.len == 0) return 0;
-        return wrapper.measure.function(wrapper.measure.renderer, role, bytes).width;
+        return measure_width(wrapper.measure, role, bytes);
     }
 
     /// Reads the runs as words and spaces; a word or a space goes on across two runs.
@@ -187,7 +233,7 @@ const Wrapper = struct {
             const stop = @min(end, run.end());
             // Each round moves on at least one byte.
             while (position < stop) {
-                const unit_end = wrapper.grapheme_end(run.role, position, stop);
+                const unit_end = grapheme_end(wrapper.measure, run.role, wrapper.text, position, stop);
                 const unit_width = wrapper.width_of(run.role, wrapper.text[position..unit_end]);
                 if (wrapper.filled and wrapper.x + wrapper.pending + unit_width > wrapper.width) {
                     try wrapper.emit(position);
@@ -199,25 +245,6 @@ const Wrapper = struct {
                 position = unit_end;
             }
         }
-    }
-
-    /// The end of the grapheme at `position`: the next codepoints that add no width.
-    fn grapheme_end(wrapper: *const Wrapper, role: TextRole, position: u32, stop: u32) u32 {
-        assert(position < stop);
-        const text = wrapper.text;
-        var end = codepoint_end(text, position, stop);
-        // An ASCII byte before an ASCII byte (or the end): nothing joins it.
-        if (text[position] < 0x80 and (end == stop or text[end] < 0x80)) return end;
-        var unit_width = wrapper.width_of(role, text[position..end]);
-        for (1..GRAPHEME_CODEPOINTS_MAX) |_| {
-            if (end == stop) break;
-            const next = codepoint_end(text, end, stop);
-            const joined = wrapper.width_of(role, text[position..next]);
-            if (joined > unit_width) break;
-            unit_width = joined;
-            end = next;
-        }
-        return end;
     }
 };
 
@@ -310,6 +337,42 @@ test "ymui text_wrap: a combining mark and a joined emoji stay with their graphe
     // A thumb with a skin tone, then a family joined by U+200D: two cells each.
     const emoji = "\u{1f44d}\u{1f3fd}\u{1f468}\u{200d}\u{1f469}";
     try expect_wrap("\u{1f44d}\u{1f3fd}|\u{1f468}\u{200d}\u{1f469}", emoji, 3);
+}
+
+/// The text of `text` in a view that starts `offset` cells to the right.
+fn expect_cut(expected: []const u8, text: []const u8, offset: f32) !void {
+    var measure_state: TestMeasure = .{};
+    const start = cut_start(.of(&measure_state), .mono, text, offset);
+    try std.testing.expectEqualStrings(expected, text[start..]);
+}
+
+test "ymui text_wrap: a cut starts at a cell; an offset past the text shows nothing" {
+    try expect_cut("abcd", "abcd", 0);
+    try expect_cut("cd", "abcd", 2);
+    try expect_cut("", "abcd", 4);
+    try expect_cut("", "abcd", 9);
+}
+
+test "ymui text_wrap: a cut never starts on a combining mark" {
+    // e and U+0301 make one cell: an offset of one cell starts at the second e, not at its
+    // mark.
+    try expect_cut("e\u{301}x", "e\u{301}e\u{301}x", 1);
+    try expect_cut("x", "e\u{301}e\u{301}x", 2);
+}
+
+test "ymui text_wrap: a cut never starts in a joined emoji" {
+    // A family joined by U+200D is one grapheme of two cells: a cut inside it starts after it.
+    const family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+    try expect_cut("ab", "a" ++ family ++ "ab", 2);
+    try expect_cut("ab", "a" ++ family ++ "ab", 3);
+    try expect_cut(family ++ "ab", "a" ++ family ++ "ab", 1);
+}
+
+test "ymui text_wrap: a cut never starts on the second half of a wide character" {
+    // 中 takes cells 1 and 2: a cut at cell 2 starts at 文, not at the half of 中.
+    try expect_cut("文b", "a中文b", 2);
+    try expect_cut("中文b", "a中文b", 1);
+    try expect_cut("文b", "a中文b", 3);
 }
 
 test "ymui text_wrap: a word goes on across two runs; bytes between runs do not show" {
