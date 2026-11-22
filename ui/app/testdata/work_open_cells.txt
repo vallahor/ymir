@@ -12,7 +12,7 @@ rectangle 0,1 80x1 color=background radius=none tag=center_tabs
 rectangle 0,1 6x1 color=surface radius=round tag=main_tab
 text 1,1 4x1 role=small color=text "Main"
 text 7,1 1x1 role=ui color=muted "+" icon=plus
-scissor_start 1,2 78x18
+scissor_start 1,2 78x17
 rectangle 63,2 16x1 color=raised radius=round tag=user_bubble
 text 63.5,2 15x1 role=ui color=text "check the files"
 rectangle 1,3 78x1 color=selection radius=none
@@ -34,13 +34,31 @@ text 10,6 11x1 role=mono color=text "local a = 1"
 text 4,7 11x1 role=mono color=text "local a = 1"
 text 4,8 7x1 role=mono color=text "text(a)"
 scissor_end 0,0 0x0
-scissor_start 0,20 80x3
-rectangle 0,20 80x3 color=surface radius=none tag=prompt
-border 0,20 80x3 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
+scissor_start 1,19 78x4
+rectangle 1,19 78x4 color=background radius=pill tag=prompt_card
+scissor_start 2,20 76x1
+scissor_end 0,0 0x0
+scissor_start 2,21 76x1
+scissor_start 2,21 1x1
+text 2,21 1x1 role=ui color=muted "&" icon=paperclip
+scissor_end 0,0 0x0
+scissor_start 4,21 12x1
+text 5,21 10x1 role=small color=muted "no model ▾"
+scissor_end 0,0 0x0
+scissor_start 64,21 10x1
+text 65,21 8x1 role=small color=muted "Access ▾"
+scissor_end 0,0 0x0
+scissor_start 75,21 1x1
+text 75,21 1x1 role=ui color=muted "♪" icon=mic
+scissor_end 0,0 0x0
+scissor_start 77,21 1x1
+rectangle 77,21 1x1 color=border radius=pill tag=send
+text 77,21 1x1 role=ui color=surface "↑" icon=arrow_up
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+border 1,19 78x4 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_start 0,23 80x1
-text 55,23 8x1 role=ui color=muted "no model" tag=status_model
-text 64,23 10x1 role=ui color=muted "-/- tokens" tag=status_tokens
-text 75,23 5x1 role=ui color=muted "$0.00" tag=status_cost
+text 0,23 1x1 role=small color=muted "…"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0

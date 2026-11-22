@@ -43,24 +43,21 @@ rectangle 164,34 52x30 color=surface radius=round tag=main_tab
 text 174,41 32x16 role=ui color=strong "Main"
 text 223,38 16x16 role=ui color=muted "+" icon=plus
 rectangle 164,64 634x334 color=surface radius=card
-scissor_start 164,64 634x200
-text 164,64 48x24 role=h1 color=strong "Plan"
-text 164,84 50x20 role=h2 color=strong "Steps"
-text 164,104 45x18 role=h3 color=strong "Notes"
-text 164,124 16x16 role=ui color=accent "• "
-text 180,124 32x16 role=ui color=text "Run "
-text 212,124 72x16 role=mono color=warning "zig build"
-text 292,124 24x16 role=bold color=strong "now"
-text 180,144 16x16 role=ui color=accent "• "
-text 196,144 32x16 role=ui color=text "see "
-text 228,144 64x16 role=ui color=accent "the docs" underline link="https://ziglang.org"
-text 164,164 24x16 role=ui color=accent "2. "
-text 188,164 32x16 role=ui color=text "done"
-text 164,184 16x16 role=ui color=text "A "
-text 180,184 96x16 role=mono color=warning "**not bold**"
-text 276,184 144x16 role=ui color=text " and an open `tick"
-rectangle 164,204 634x20 color=surface radius=none
-text 164,204 120x16 role=mono color=text "# not a heading"
+scissor_start 188,80 586x180
+text 204,84 16x16 role=ui color=accent "• "
+text 220,84 32x16 role=ui color=text "see "
+text 252,84 64x16 role=ui color=accent "the docs" underline link="https://ziglang.org"
+text 188,109.5 24x16 role=ui color=accent "2. "
+text 212,109.5 32x16 role=ui color=text "done"
+text 188,141 16x16 role=ui color=text "A "
+rectangle 204,141 96x20 color=raised radius=round
+text 204,143 96x16 role=mono color=text "**not bold**"
+text 300,141 144x16 role=ui color=text " and an open `tick"
+rectangle 188,172.5 586x21.5 color=raised radius=none
+text 188,172.5 16x16 role=ui color=muted "▯" icon=file
+text 208,172.5 28x14 role=small color=muted "text"
+rectangle 188,194 586x21.5 color=raised radius=none
+text 188,194 120x16 role=mono color=text "# not a heading"
 scissor_end 0,0 0x0
 scissor_start 172,264 618x100
 rectangle 172,264 618x100 color=background radius=pill tag=prompt_card

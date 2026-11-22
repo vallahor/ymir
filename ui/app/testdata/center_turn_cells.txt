@@ -12,7 +12,7 @@ rectangle 0,1 80x1 color=background radius=none tag=center_tabs
 rectangle 0,1 6x1 color=surface radius=round tag=main_tab
 text 1,1 4x1 role=small color=text "Main"
 text 7,1 1x1 role=ui color=muted "+" icon=plus
-scissor_start 1,2 78x24
+scissor_start 1,2 78x23
 rectangle 65,2 14x2 color=raised radius=round tag=user_bubble
 text 65.5,2 13x1 role=ui color=text "Run the tests"
 text 65.5,3 12x1 role=ui color=text "and fix them"
@@ -32,16 +32,33 @@ text 1,11 6x1 role=ui color=faint "notice"
 text 8,11 14x1 role=ui color=muted "Context folded"
 text 1,12 14x1 role=ui color=muted "Working for 0s"
 scissor_end 0,0 0x0
-scissor_start 0,26 80x3
-rectangle 0,26 80x3 color=surface radius=none tag=prompt
-border 0,26 80x3 color=focus kind=focus radius=none width=1,1,1,1 tag=prompt
+scissor_start 1,25 78x4
+rectangle 1,25 78x4 color=background radius=pill tag=prompt_card
+scissor_start 2,26 76x1
+scissor_end 0,0 0x0
+scissor_start 2,27 76x1
+scissor_start 2,27 1x1
+text 2,27 1x1 role=ui color=muted "&" icon=paperclip
+scissor_end 0,0 0x0
+scissor_start 4,27 12x1
+text 5,27 10x1 role=small color=muted "no model ▾"
+scissor_end 0,0 0x0
+scissor_start 64,27 10x1
+text 65,27 8x1 role=small color=muted "Access ▾"
+scissor_end 0,0 0x0
+scissor_start 75,27 1x1
+text 75,27 1x1 role=ui color=muted "♪" icon=mic
+scissor_end 0,0 0x0
+scissor_start 77,27 1x1
+rectangle 77,27 1x1 color=text radius=pill tag=stop
+text 77,27 1x1 role=ui color=danger "■" icon=square
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+border 1,25 78x4 color=focus kind=focus radius=pill width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_start 0,29 80x1
 text 0,29 1x1 role=ui color=accent "⠋" tag=spinner
-text 2,29 7x1 role=ui color=muted "running"
-text 55,29 8x1 role=ui color=muted "no model" tag=status_model
-text 64,29 10x1 role=ui color=muted "-/- tokens" tag=status_tokens
-text 75,29 5x1 role=ui color=muted "$0.00" tag=status_cost
+text 2,29 1x1 role=small color=muted "…"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-caret 1,27 1x1 shape=bar
+caret 2,26 1x1 shape=bar

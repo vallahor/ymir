@@ -39,24 +39,33 @@ text 0,15 1x1 role=ui color=muted "⚙" icon=oct_gear
 border 0,1 28x15 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar_card
 scissor_end 0,0 0x0
 scissor_start 28,1 92x15
-scissor_start 28,1 92x10
-text 28,1 4x1 role=h1 color=strong "Plan"
-text 28,2 5x1 role=h2 color=strong "Steps"
-text 28,3 5x1 role=h3 color=strong "Notes"
-text 28,4 2x1 role=ui color=accent "• "
-text 30,4 4x1 role=ui color=text "Run "
-text 34,4 9x1 role=mono color=warning "zig build"
-text 44,4 3x1 role=bold color=strong "now"
-text 30,5 2x1 role=ui color=accent "• "
-text 32,5 4x1 role=ui color=text "see "
-text 36,5 8x1 role=ui color=accent "the docs" underline link="https://ziglang.org"
-text 28,6 3x1 role=ui color=accent "2. "
-text 31,6 4x1 role=ui color=text "done"
-text 28,7 2x1 role=ui color=text "A "
-text 30,7 12x1 role=mono color=warning "**not bold**"
-text 42,7 18x1 role=ui color=text " and an open `tick"
-rectangle 28,8 92x1 color=surface radius=none
-text 28,8 15x1 role=mono color=text "# not a heading"
+rectangle 28,1 92x1 color=background radius=none tag=center_tabs
+rectangle 28,1 6x1 color=surface radius=round tag=main_tab
+text 29,1 4x1 role=small color=text "Main"
+text 35,1 1x1 role=ui color=muted "+" icon=plus
+scissor_start 29,2 90x9
+text 29,2 4x1 role=h1 color=strong "Plan"
+text 29,3 5x1 role=h2 color=strong "Steps"
+text 29,4 5x1 role=h3 color=strong "Notes"
+text 29,5 2x1 role=ui color=accent "• "
+text 31,5 4x1 role=ui color=text "Run "
+rectangle 35,5 9x1 color=raised radius=round
+text 35,5 9x1 role=mono color=text "zig build"
+text 45,5 3x1 role=bold color=strong "now"
+text 31,6 2x1 role=ui color=accent "• "
+text 33,6 4x1 role=ui color=text "see "
+text 37,6 8x1 role=ui color=accent "the docs" underline link="https://ziglang.org"
+text 29,7 3x1 role=ui color=accent "2. "
+text 32,7 4x1 role=ui color=text "done"
+text 29,8 2x1 role=ui color=text "A "
+rectangle 31,8 12x1 color=raised radius=round
+text 31,8 12x1 role=mono color=text "**not bold**"
+text 43,8 18x1 role=ui color=text " and an open `tick"
+rectangle 29,9 90x1 color=raised radius=none
+text 29,9 1x1 role=ui color=muted "▯" icon=file
+text 31,9 4x1 role=small color=muted "text"
+rectangle 29,10 90x1 color=raised radius=none
+text 29,10 15x1 role=mono color=text "# not a heading"
 scissor_end 0,0 0x0
 scissor_start 29,11 90x4
 rectangle 29,11 90x4 color=background radius=pill tag=prompt_card

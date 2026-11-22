@@ -35,9 +35,9 @@ rectangle 260,34 52x30 color=surface radius=round tag=main_tab
 text 270,41 32x16 role=ui color=strong "Main"
 text 319,38 16x16 role=ui color=muted "+" icon=plus
 rectangle 260,64 638x434 color=surface radius=card
-scissor_start 260,64 638x300
-text 260,64 56x16 role=ui color=faint "request"
-text 320,64 144x16 role=ui color=muted "bash: rm -rf build"
+scissor_start 284,80 590x280
+text 284,80 56x16 role=ui color=faint "request"
+text 344,80 144x16 role=ui color=muted "bash: rm -rf build"
 scissor_end 0,0 0x0
 scissor_start 268,364 622x100
 rectangle 268,364 622x100 color=background radius=pill tag=prompt_card
