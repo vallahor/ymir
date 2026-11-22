@@ -10,24 +10,24 @@ text 853,9 16x16 role=ui color=strong "◧" icon=panel_left
 text 875,9 16x16 role=ui color=muted "◨" icon=panel_right
 scissor_start 2,32 256x266
 rectangle 2,34 256x264 color=surface radius=card
-text 18,43 14x14 role=ui color=muted "⌕" icon=oct_search
-text 40,42 48x16 role=ui color=muted "Search"
-text 158,42 16x16 role=ui color=muted "◉" icon=eye
-text 192,42 16x16 role=ui color=muted "⊞" icon=folder_plus
-text 226,42 16x16 role=ui color=muted "✎" icon=square_pen
+text 19,43 14x14 role=ui color=muted "⌕" icon=oct_search
+text 42,42 48x16 role=ui color=muted "Search"
+text 159,43 14x14 role=ui color=muted "◉" icon=eye
+text 193,43 14x14 role=ui color=muted "⊞" icon=folder_plus
+text 227,43 14x14 role=ui color=muted "✎" icon=square_pen
 scissor_start 10,72 240x182
 rectangle 10,72 240x66 color=surface radius=card
-text 32,81 14x14 role=ui color=muted "▱" icon=oct_folder
-scissor_start 54,88 154x0
+text 25,81 14x14 role=ui color=muted "▱" icon=oct_folder
+scissor_start 50,88 162x0
 scissor_end 0,0 0x0
-text 216,81 14x14 role=ui color=faint "▾" icon=oct_chevron_down
+text 223,81 14x14 role=ui color=faint "▾" icon=oct_chevron_down
 rectangle 14,104 232x30 color=selection radius=round tag=session_0
-text 32,112 14x14 role=ui color=focus "△" icon=pyramid
-scissor_start 56,111 148x16
-text 56,111 112x16 role=ui color=strong "Fix the parser"
+text 33,112 14x14 role=ui color=focus "△" icon=pyramid
+scissor_start 58,111 146x16
+text 58,111 112x16 role=medium color=strong "Fix the parser"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-text 18,268 16x16 role=ui color=muted "⚙" icon=oct_gear
+text 19,269 14x14 role=ui color=muted "⚙" icon=oct_gear
 scissor_end 0,0 0x0
 scissor_start 260,32 638x266
 rectangle 260,32 638x32 color=background radius=none tag=center_tabs
