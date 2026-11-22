@@ -244,6 +244,10 @@ pub const Renderer = struct {
         return .pixels(r.scale.logical, r.scale.ui);
     }
 
+    pub fn measure_label(r: *const Renderer, kind: ymui.metrics.LabelType, text: []const u8) ymui.metrics.Size {
+        return paint.measure_label(&r.fonts, kind, text, r.scale);
+    }
+
     pub fn measure_text(
         r: *const Renderer,
         role: ymui.metrics.TextRole,

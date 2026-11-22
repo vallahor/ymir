@@ -112,6 +112,8 @@ pub const Glyph = union(enum) {
 pub const Sized = struct {
     face: Face,
     pixels: u16,
+    /// Compact type fits glyph advances to its logical point grid.
+    advance_grid: f32 = 0,
     /// The baseline below the top of the line.
     ascent: f32,
     /// The height of one line.
@@ -174,11 +176,29 @@ pub const Fonts = struct {
 
     /// The font of `role` at `pixels_per_logical` (the ui scale times the density).
     pub fn sized(fonts: *const Fonts, role: TextRole, pixels_per_logical: f32) Sized {
-        const role_font = fonts.roles.get(role);
-        const wanted = @round(role_font.size * pixels_per_logical);
+        return fonts.label_font(.{ .role = role }, pixels_per_logical);
+    }
+
+    pub fn label_font(fonts: *const Fonts, kind: ymui.metrics.LabelType, pixels_per_logical: f32) Sized {
+        const role_font = fonts.roles.get(kind.role);
+        const points = kind.style.points();
+        const em = if (points) |p| p.em else role_font.size;
+        const wanted = @round(em * pixels_per_logical);
         const pixels: u16 = @intFromFloat(std.math.clamp(wanted, PIXELS_MIN, PIXELS_MAX));
+        // Caption and stat use whole-point advances at their design em. Scale the grid
+        // with the rasterized em, including when the physical font size hits its limit.
+        const grid: f32 = switch (kind.style) {
+            .normal, .body => 0,
+            .caption, .stat => @as(f32, @floatFromInt(pixels)) / em,
+        };
         if (system.available) if (fonts.native) |set| {
-            var result: Sized = .{ .face = role_font.face, .pixels = pixels, .ascent = 0, .line = 0 };
+            var result: Sized = .{
+                .face = role_font.face,
+                .pixels = pixels,
+                .advance_grid = grid,
+                .ascent = 0,
+                .line = 0,
+            };
             if (system.ym_fonts_metrics(set, native_slot(role_font.face), pixels, &result.ascent, &result.line))
                 return result;
         };
@@ -191,6 +211,7 @@ pub const Fonts = struct {
         return .{
             .face = role_font.face,
             .pixels = pixels,
+            .advance_grid = grid,
             .ascent = @as(f32, @floatFromInt(ascent)) * scale,
             .line = @as(f32, @floatFromInt(ascent - descent + gap)) * scale,
         };
@@ -422,7 +443,9 @@ pub const Run = struct {
                 run.pen += run.fonts.kern(previous, item, run.sized.pixels);
             }
             const x = run.pen;
-            run.pen += run.fonts.advance(item, run.sized.pixels);
+            const advance = run.fonts.advance(item, run.sized.pixels);
+            const grid = run.sized.advance_grid;
+            run.pen += if (grid > 0) @floor(advance / grid) * grid else advance;
             run.previous = item;
             return .{ .glyph = item, .x = x };
         }
