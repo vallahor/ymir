@@ -18,6 +18,8 @@ const paint = @import("paint.zig");
 const input = @import("input.zig");
 const font = @import("font.zig");
 const png = @import("png.zig");
+const frame_stats = @import("frame_stats.zig");
+const settings = @import("settings.zig");
 
 const assert = std.debug.assert;
 const log = std.log.scoped(.gui);
@@ -40,6 +42,8 @@ pub const Options = struct {
     target: Target = .window,
     /// Physical pixels per logical pixel of an offscreen target; a window takes its display's.
     density: u8 = 1,
+    /// The font scale.
+    display: settings.Display = .{},
 };
 
 /// Where the frames go: a window on the display, or a surface in memory (a capture).
@@ -73,7 +77,11 @@ pub const Renderer = struct {
     /// The RGBA rows of an upload to the atlas texture.
     upload_buffer: []u8,
     scale: paint.Scale,
+    /// The fonts and scales of the last measure: its generation keys the caches of measured
+    /// text.
+    measure_state: paint.MeasureState,
     theme: ymui.command.Theme = .default,
+    display: settings.Display = .{},
     event_list: ymui.EventList = .empty,
     /// The window closed or the app quit: the loop ends.
     quit_requested: bool = false,
@@ -159,17 +167,20 @@ pub const Renderer = struct {
             .atlas = atlas,
             .atlas_texture = atlas_texture,
             .upload_buffer = upload_buffer,
-            .scale = .{
+            .scale = options.display.scaled(.{
                 .logical = .{
                     .width = @floatFromInt(options.width),
                     .height = @floatFromInt(options.height),
                 },
                 .density = @floatFromInt(options.density),
-            },
+            }),
+            .display = options.display,
+            .measure_state = undefined,
             .wake_type = wake_type,
             .surface = surface,
         };
         r.take_scale();
+        r.measure_state = .of(&r.fonts, r.scale);
     }
 
     pub fn deinit(r: *Renderer) void {
@@ -213,7 +224,12 @@ pub const Renderer = struct {
             .width = @floatFromInt(width),
             .height = @floatFromInt(height),
         };
-        r.scale = .of(logical, @floatFromInt(pixel_width), c.SDL_GetWindowDisplayScale(r.window));
+        const display_scale = c.SDL_GetWindowDisplayScale(r.window);
+        r.scale = r.display.scaled(.of(logical, @floatFromInt(pixel_width), display_scale));
+    }
+
+    pub fn atlas_use(r: *const Renderer) frame_stats.AtlasUse {
+        return frame_stats.atlas_use(&r.atlas);
     }
 
     pub fn now_ms(r: *const Renderer) u64 {
@@ -232,7 +248,15 @@ pub const Renderer = struct {
         return paint.measure(&r.fonts, role, text, r.scale);
     }
 
-    pub fn begin_frame(_: *Renderer) error{}!void {}
+    /// A change of the density, the ui scale or the fonts since the last frame starts a new
+    /// measure generation.
+    pub fn measure_generation(r: *const Renderer) u32 {
+        return r.measure_state.generation;
+    }
+
+    pub fn begin_frame(r: *Renderer) error{}!void {
+        r.measure_state.update(&r.fonts, r.scale);
+    }
 
     pub fn end_frame(
         r: *Renderer,
@@ -496,6 +520,11 @@ const Backend = struct {
         if (!c.SDL_RenderFillRect(b.renderer, &frect(rect))) return sdl_error("SDL_RenderFillRect");
     }
 
+    /// The queued draws go to the target before the atlas texture changes under them.
+    pub fn flush(b: *Backend) Backend.Error!void {
+        if (!c.SDL_FlushRenderer(b.renderer)) return sdl_error("SDL_FlushRenderer");
+    }
+
     pub fn clip(b: *Backend, rect: ?PixelRect) Backend.Error!void {
         const ok = if (rect) |item|
             c.SDL_SetRenderClipRect(
@@ -612,14 +641,26 @@ const HostWatch = struct {
 };
 
 /// The frame loop of a screen: draw, wait, and draw again only when an event came or a timer
-/// is due. It runs until the window closes, or for `frames_max` frames (a smoke run).
-pub fn run(r: *Renderer, ctx: *ymui.Context, screen: anytype, frames_max: ?u32) !void {
+/// is due. It runs until the window closes, or for `frames_max` frames (a smoke run). A
+/// `report` gets the time, the draws and the atlas use of each frame (`--metrics`).
+pub fn run(
+    r: *Renderer,
+    ctx: *ymui.Context,
+    screen: anytype,
+    frames_max: ?u32,
+    report: ?*frame_stats.Report,
+) !void {
     var schedule: ymui.renderer.Schedule = .{ .input = true };
     var frames: u32 = 0;
     // The program's loop: it ends when the window closes, after `frames_max` or on an error.
     while (!r.quit_requested) {
         if (schedule.due(r.now_ms())) {
+            const start = std.Io.Timestamp.now(r.io, .awake);
             const frame = try ymui.renderer.run_frame(ctx, r, screen);
+            if (report) |item| {
+                const time_us = frame_stats.elapsed_us(r.io, start);
+                try item.add(&frame, time_us, r.atlas_use());
+            }
             schedule = .after_frame(&frame, r.now_ms());
             frames += 1;
             if (frames_max) |limit| {

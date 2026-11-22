@@ -54,25 +54,124 @@ test "gui font: a run skips control characters and stops at its limit" {
     try std.testing.expectEqual(font.RUN_CODEPOINTS_MAX, long_count);
 }
 
-test "gui font: a missing glyph comes from another face or is the fallback box" {
+/// The coverage of the atlas pixel at (x, y) of an entry's area.
+fn coverage_at(atlas: *const Atlas, area: font.Area, x: u16, y: u16) u8 {
+    return atlas.pixels[(@as(usize, area.y) + y) * font.ATLAS_SIDE + area.x + x];
+}
+
+test "gui font: a glyph missing from the face comes from another face" {
     const fonts: Fonts = try .init();
-    // No bundled face has U+E000 (private use) or 日: the fallback glyph of the asked face.
-    const missing = fonts.glyph(.mono, 0xe000);
-    try std.testing.expectEqual(font.Glyph{ .face = .mono, .index = 0 }, missing);
-    try std.testing.expectEqual(
-        font.Glyph{ .face = .sans, .index = 0 },
-        fonts.glyph(.sans, 0x65e5),
-    );
-    try std.testing.expect(fonts.advance(missing, 20) > 0);
+    // The sans faces have no box drawing; the code face has it.
+    const line = fonts.glyph(.sans, 0x2502);
+    try std.testing.expectEqual(font.Face.mono, line.font.face);
+    try std.testing.expect(fonts.glyph(.sans, 0x2713) == .font);
+}
+
+test "gui font: a codepoint no face has is a tofu box, two cells wide for a wide one" {
+    const fonts: Fonts = try .init();
+    // Private use: one cell. 日 and an emoji: two cells. No face has them.
+    const narrow = fonts.glyph(.sans, 0xe000);
+    try std.testing.expectEqual(font.Glyph{ .tofu = .one }, narrow);
+    try std.testing.expectEqual(font.Glyph{ .tofu = .two }, fonts.glyph(.mono, 0x65e5));
+    try std.testing.expectEqual(font.Glyph{ .tofu = .two }, fonts.glyph(.sans, 0x1f600));
+    // A cell is the advance of a code glyph.
+    const cell = fonts.cell(20);
+    const code_a = fonts.glyph(.mono, 'a');
+    try std.testing.expectApproxEqAbs(fonts.advance(code_a, 20), cell, 0.001);
+    try std.testing.expectApproxEqAbs(cell, fonts.advance(narrow, 20), 0.001);
+    try std.testing.expectApproxEqAbs(2 * cell, fonts.advance(.{ .tofu = .two }, 20), 0.001);
+    // The box is an outline: its edge has coverage, its middle has none.
     var atlas: Atlas = try .init(gpa);
     defer atlas.deinit(gpa);
-    // The fallback glyph is a box: it has pixels.
-    const entry = atlas.glyph(&fonts, missing, 20);
+    const entry = atlas.glyph(&fonts, narrow, 20);
     try std.testing.expect(!entry.area.is_empty());
-    // The search icon has no glyph in any face: it draws as a slash.
-    try std.testing.expectEqual(fonts.glyph(.sans, '/'), fonts.glyph(.sans, 0x2315));
-    const check = fonts.glyph(.sans, 0x2713);
-    try std.testing.expect(check.index != 0);
+    try std.testing.expect(inside(entry.area));
+    const middle_x = entry.area.width / 2;
+    const middle_y = entry.area.height / 2;
+    try std.testing.expectEqual(0, coverage_at(&atlas, entry.area, middle_x, middle_y));
+    var edge: u32 = 0;
+    for (0..entry.area.height) |row| {
+        edge = @max(edge, coverage_at(&atlas, entry.area, middle_x, @intCast(row)));
+    }
+    try std.testing.expectEqual(255, edge);
+    // It sits on the baseline, above it: its top is above the pen.
+    try std.testing.expect(entry.offset_y < 0);
+    const wide = atlas.glyph(&fonts, .{ .tofu = .two }, 20);
+    try std.testing.expect(wide.area.width > entry.area.width + 8);
+}
+
+test "gui font: the UI symbols no face has draw as shapes, never another letter" {
+    const fonts: Fonts = try .init();
+    // ⌕, the search icon, is not a slash.
+    const search = fonts.glyph(.sans, 0x2315);
+    try std.testing.expectEqual(font.Glyph{ .symbol = .search }, search);
+    try std.testing.expect(!std.meta.eql(fonts.glyph(.sans, '/'), search));
+    try std.testing.expectEqual(font.Glyph{ .symbol = .half_disc }, fonts.glyph(.sans, 0x25d0));
+    // ⠋, a frame of the spinner: dots 1, 2, 4.
+    try std.testing.expectEqual(font.Glyph{ .braille = 0x0b }, fonts.glyph(.sans, 0x280b));
+    var atlas: Atlas = try .init(gpa);
+    defer atlas.deinit(gpa);
+    const search_entry = atlas.glyph(&fonts, search, 28);
+    try std.testing.expect(!search_entry.area.is_empty());
+    try std.testing.expect(inside(search_entry.area));
+    const half = atlas.glyph(&fonts, .{ .symbol = .half_disc }, 28);
+    // The left half is full, the right half is clear inside the ring.
+    const center_y = half.area.height / 2;
+    const middle_x = half.area.width / 2;
+    try std.testing.expectEqual(255, coverage_at(&atlas, half.area, middle_x - 3, center_y));
+    try std.testing.expectEqual(0, coverage_at(&atlas, half.area, middle_x + 3, center_y));
+    // The blank pattern has no dots: no pixels, one cell of advance.
+    try std.testing.expect(atlas.glyph(&fonts, .{ .braille = 0 }, 28).area.is_empty());
+    try std.testing.expectApproxEqAbs(fonts.cell(28), fonts.advance(.{ .braille = 0 }, 28), 0.001);
+    // All eight dots: two columns of four.
+    const full = atlas.glyph(&fonts, .{ .braille = 0xff }, 28);
+    try std.testing.expect(full.area.height > full.area.width);
+}
+
+test "gui font: format characters and variation selectors have no glyph and no width" {
+    const fonts: Fonts = try .init();
+    const sized = fonts.sized(.ui, 1);
+    var run: font.Run = .{ .fonts = &fonts, .sized = sized, .bytes = "a\u{200d}b\u{fe0f}\u{200b}" };
+    var count: u32 = 0;
+    while (run.next()) |_| count += 1;
+    try std.testing.expectEqual(2, count);
+    try std.testing.expect(font.is_invisible(0x85));
+    try std.testing.expect(!font.is_invisible(0xa0));
+    try std.testing.expectEqual(font.Cells.one, font.cells_of('a'));
+    try std.testing.expectEqual(font.Cells.two, font.cells_of(0xac00));
+    try std.testing.expectEqual(font.Cells.two, font.cells_of(0x20000));
+    try std.testing.expectEqual(font.Cells.one, font.cells_of(0x10ffff));
+}
+
+/// The width of `text` in physical pixels: the pen after its run.
+fn run_width(fonts: *const Fonts, sized: font.Sized, text: []const u8) f32 {
+    var run: font.Run = .{ .fonts = fonts, .sized = sized, .bytes = text };
+    while (run.next()) |_| {}
+    return run.pen;
+}
+
+test "gui font: the sans faces kern a pair; the code face does not" {
+    const fonts: Fonts = try .init();
+    for ([_]font.Sized{ fonts.sized(.ui, 1), fonts.sized(.bold, 2), fonts.sized(.h1, 2) }) |sized| {
+        const a = fonts.advance(fonts.glyph(sized.face, 'A'), sized.pixels);
+        const v = fonts.advance(fonts.glyph(sized.face, 'V'), sized.pixels);
+        // "AV" is narrower than the advances of A and V; "To" by more.
+        try std.testing.expect(run_width(&fonts, sized, "AV") < a + v);
+        const t = fonts.advance(fonts.glyph(sized.face, 'T'), sized.pixels);
+        const o = fonts.advance(fonts.glyph(sized.face, 'o'), sized.pixels);
+        try std.testing.expect(run_width(&fonts, sized, "To") < t + o - 0.5);
+        // A pair with no kerning is the sum of its advances.
+        const n = fonts.advance(fonts.glyph(sized.face, 'n'), sized.pixels);
+        try std.testing.expectApproxEqAbs(2 * n, run_width(&fonts, sized, "nn"), 0.001);
+    }
+    const code = fonts.sized(.mono, 2);
+    const a = fonts.advance(fonts.glyph(.mono, 'A'), code.pixels);
+    const v = fonts.advance(fonts.glyph(.mono, 'V'), code.pixels);
+    try std.testing.expectApproxEqAbs(a + v, run_width(&fonts, code, "AV"), 0.001);
+    // No kerning across faces or with a shape.
+    const sans_a = fonts.glyph(.sans, 'A');
+    try std.testing.expectEqual(0, fonts.kern(sans_a, fonts.glyph(.mono, 'V'), 20));
+    try std.testing.expectEqual(0, fonts.kern(sans_a, .{ .tofu = .one }, 20));
 }
 
 test "gui font: the atlas fills when a glyph is first asked for" {
@@ -108,7 +207,8 @@ test "gui font: a full bitmap starts the atlas empty, and every entry stays insi
     // Large glyphs fill the bitmap after a few hundred.
     var index: u32 = 1;
     for (0..2000) |_| {
-        const entry = atlas.glyph(&fonts, .{ .face = .sans, .index = index }, font.PIXELS_MAX);
+        const item: font.Glyph = .{ .font = .{ .face = .sans, .index = index } };
+        const entry = atlas.glyph(&fonts, item, font.PIXELS_MAX);
         try std.testing.expect(inside(entry.area));
         index += 1;
         if (atlas.resets > 0) break;
@@ -131,7 +231,8 @@ test "gui font: a full entry table starts the atlas empty" {
     for ([_]u16{ 6, 7, 8 }) |pixels| {
         for (1..1500) |index| {
             if (added > font.ENTRIES_MAX) break;
-            _ = atlas.glyph(&fonts, .{ .face = .sans, .index = @intCast(index) }, pixels);
+            const item: font.Glyph = .{ .font = .{ .face = .sans, .index = @intCast(index) } };
+            _ = atlas.glyph(&fonts, item, pixels);
             added += 1;
             try std.testing.expect(atlas.entries.count() <= font.ENTRIES_MAX);
         }

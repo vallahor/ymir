@@ -87,6 +87,58 @@ const Probe = struct {
     }
 };
 
+const Semantics = struct {
+    on: *bool,
+    selected: *u32,
+    buffer: *text_input.TextBuffer,
+
+    pub fn run(screen: Semantics, ctx: *Context) Error!void {
+        _ = try component.column_begin(ctx, @src(), .{ .tag = "column" });
+        _ = try element.button(ctx, @src(), "go", .{ .tag = "go" });
+        _ = try component.icon_button(ctx, @src(), .close, .{ .tag = "close" });
+        _ = try component.list_item(ctx, @src(), "inbox", .{ .tag = "inbox" });
+        _ = try component.toggle(ctx, @src(), "wrap", screen.on, .{ .tag = "wrap" });
+        const choices: []const []const u8 = &.{ "a", "b" };
+        _ = try component.segmented(ctx, @src(), choices, screen.selected, .{ .tag = "choice" });
+        _ = try text_input.text_input(ctx, @src(), screen.buffer, .{ .tag = "field" });
+        _ = try element.label(ctx, @src(), "note", .{ .tag = "note" });
+        component.column_end(ctx);
+    }
+};
+
+fn semantic_of(ctx: *const Context, id: Id) ?@import("command.zig").Semantic {
+    for (ctx.data.items) |data| {
+        if (data.id == id) return data.semantic;
+    }
+    return null;
+}
+
+test "ymui component: each interactive element keeps its semantic; layout and text have none" {
+    var probe: Probe = try .init(.cells(30, 12), .{});
+    defer probe.deinit();
+    var on = false;
+    var selected: u32 = 0;
+    var bytes: [16]u8 = undefined;
+    var buffer: text_input.TextBuffer = .init(&bytes);
+    const screen: Semantics = .{ .on = &on, .selected = &selected, .buffer = &buffer };
+    _ = try probe.settle(screen);
+    const Semantic = @import("command.zig").Semantic;
+    const expected = [_]struct { []const u8, Semantic }{
+        .{ "go", .button },
+        .{ "close", .button },
+        .{ "inbox", .list_item },
+        .{ "wrap", .toggle },
+        .{ "choice", .segmented },
+        .{ "field", .text_field },
+        .{ "column", .none },
+        .{ "note", .none },
+    };
+    for (expected) |item| {
+        const tag, const semantic = item;
+        try std.testing.expectEqual(semantic, semantic_of(probe.ctx, try probe.id_of(tag)).?);
+    }
+}
+
 test "ymui component: a click flips the toggle and shows no ring; Space after Tab flips it" {
     var probe: Probe = try .init(.cells(20, 5), .{});
     defer probe.deinit();
