@@ -1,0 +1,251 @@
+//! The timeline view's cache: a frame at `ROWS_BIG` rows costs the rows in view (counted in
+//! rows, not in time), and the cache after a run of changes equals a fresh layout.
+
+const std = @import("std");
+const ymui = @import("ymui");
+const ymir_client = @import("ymir_client");
+const timeline_view = @import("timeline_view.zig");
+
+const wire = ymir_client.wire;
+const testing = std.testing;
+const Testing = ymui.testing.Testing;
+const Context = ymui.Context;
+const Timeline = ymir_client.timeline.Timeline;
+const gpa = testing.allocator;
+
+/// The rows of the big timeline.
+const ROWS_BIG: u32 = 20_000;
+
+/// Loads `rows` items: a user message, an agent message with markdown, a tool call with output
+/// and a command, in turn.
+fn load_big(timeline: *Timeline, arena: std.mem.Allocator, rows: u32) !void {
+    var json: std.Io.Writer.Allocating = .init(arena);
+    const out = &json.writer;
+    try out.writeAll(
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":1},"items":[
+    );
+    for (0..rows) |index| {
+        if (index > 0) try out.writeByte(',');
+        switch (index % 4) {
+            0 => try out.print(
+                \\{{"id":"i_{d}","kind":"user_message","status":"completed","data":{{"text":"Question {d}: why does the long line wrap at the edge of the pane?"}}}}
+            , .{ index, index }),
+            1 => try out.print(
+                \\{{"id":"i_{d}","kind":"agent_message","status":"completed","data":{{"text":"# Answer {d}\nThe view gives each line one row, so a **long** line wraps.\n- one item\n- `code` item"}}}}
+            , .{ index, index }),
+            2 => try out.print(
+                \\{{"id":"i_{d}","kind":"tool_call","status":"completed","data":{{"tool":"read","args":{{"path":"f{d}.zig"}},"output":"line one\nline two"}}}}
+            , .{ index, index }),
+            else => try out.print(
+                \\{{"id":"i_{d}","kind":"command","status":"completed","data":{{"command":"ls {d}","output":"a\nb","exit":0}}}}
+            , .{ index, index }),
+        }
+    }
+    try out.writeAll("]}");
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena, json.written(), options);
+    try timeline.load(arena, snapshot);
+}
+
+const Probe = struct {
+    view: *timeline_view.View,
+    timeline: *const Timeline,
+    lines: u16,
+
+    pub fn run(probe: Probe, ctx: *Context) !void {
+        try timeline_view.draw(probe.view, gpa, probe.timeline, ctx, .{
+            .lines = probe.lines,
+            .focused = true,
+            .open = true,
+            .width = 80,
+        });
+    }
+};
+
+fn apply(timeline: *Timeline, arena: std.mem.Allocator, json: []const u8) !void {
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const event = try std.json.parseFromSliceLeaky(wire.Event, arena, json, options);
+    try testing.expectEqual(.applied, try timeline.apply(arena, event));
+}
+
+/// One frame of `probe`.
+fn frame(t: *Testing, ctx: *Context, probe: Probe) !void {
+    _ = try ymui.renderer.run_frame(ctx, t, probe);
+}
+
+test "timeline_view: a frame at ROWS_BIG rows lays out the changed rows and draws the rows in view" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var timeline: Timeline = .init(gpa);
+    defer timeline.deinit();
+    try load_big(&timeline, arena, ROWS_BIG);
+    var view: timeline_view.View = .{};
+    defer view.deinit(gpa);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(80, 40));
+    defer t.deinit();
+    const visible: u16 = 38;
+    // A row shows at least one line: the rows in view are at most the lines in view.
+    const drawn_max: u32 = visible;
+    const probe: Probe = .{ .view = &view, .timeline = &timeline, .lines = visible };
+
+    // The first frame lays out every row once.
+    try frame(&t, ctx, probe);
+    try testing.expectEqual(ROWS_BIG, view.stats.rows_laid_out);
+    try testing.expect(view.stats.rows_drawn <= drawn_max);
+    // The view follows the end: the last row's line is the last line in view.
+    try testing.expect(std.mem.find(u8, t.recorded(), "ls 19999") != null);
+
+    // A frame with no change checks no row and draws only the rows in view.
+    try frame(&t, ctx, probe);
+    try testing.expectEqual(0, view.stats.rows_checked);
+    try testing.expectEqual(0, view.stats.rows_laid_out);
+    try testing.expect(view.stats.rows_drawn > 0);
+    try testing.expect(view.stats.rows_drawn <= drawn_max);
+
+    // The cursor at the first row: the view scrolls to the top, and draws its rows only.
+    view.cursor = 0;
+    try frame(&t, ctx, probe);
+    try testing.expectEqual(0, view.stats.rows_checked);
+    try testing.expect(view.stats.rows_drawn <= drawn_max);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Question 0:") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "ls 19999") == null);
+
+    // A streamed delta of a reply in the middle lays out that row only.
+    try apply(&timeline, arena,
+        \\{"session":"s","type":"item.delta","data":{"item":"i_9997","field":"text","offset":0,"text":"Streamed"}}
+    );
+    try frame(&t, ctx, probe);
+    try testing.expectEqual(1, view.stats.rows_checked);
+    try testing.expectEqual(1, view.stats.rows_laid_out);
+    const streamed = view.row_lines(9997)[1];
+    const body = timeline.row(9997).body[streamed.start..][0..streamed.len];
+    try testing.expectEqualStrings("Streamed", body[streamed.piece_start..streamed.piece_end]);
+
+    // A new row at the end lays out that row only; the view follows the end again.
+    try apply(&timeline, arena,
+        \\{"seq":2,"session":"s","type":"item.started","data":{"id":"i_new","kind":"agent_message","status":"running","data":{"text":"The newest reply"}}}
+    );
+    view.cursor = null;
+    try frame(&t, ctx, probe);
+    try testing.expectEqual(1, view.stats.rows_laid_out);
+    try testing.expect(view.stats.rows_drawn <= drawn_max);
+    try testing.expect(std.mem.find(u8, t.recorded(), "The newest reply") != null);
+
+    // Enter on a tool row opens it: the check runs from that row, and only it lays out again.
+    view.cursor = 2;
+    view.key(&timeline, .enter);
+    try frame(&t, ctx, probe);
+    try testing.expectEqual(1, view.stats.rows_laid_out);
+    try testing.expectEqual(3, view.row_lines(2).len);
+    try testing.expect(std.mem.find(u8, t.recorded(), "line two") != null);
+}
+
+/// The lines of every row of `incremental` equal the lines of a fresh view of the timeline.
+fn expect_fresh_equal(
+    incremental: *const timeline_view.View,
+    timeline: *const Timeline,
+    layout: timeline_view.Layout,
+) !void {
+    var fresh: timeline_view.View = .{ .open = incremental.open };
+    defer fresh.deinit(gpa);
+    try fresh.build(gpa, timeline, layout);
+    try testing.expectEqual(fresh.line_count(), incremental.line_count());
+    for (0..timeline.row_count()) |row_usize| {
+        const row: u32 = @intCast(row_usize);
+        const want = fresh.row_lines(row);
+        const have = incremental.row_lines(row);
+        try testing.expectEqual(want.len, have.len);
+        for (want, have) |want_line, have_line| {
+            try testing.expect(std.meta.eql(want_line, have_line));
+        }
+    }
+}
+
+fn count_kind(view: *const timeline_view.View, row: u32, kind: timeline_view.LineKind) u32 {
+    var count: u32 = 0;
+    for (view.row_lines(row)) |line| count += @intFromBool(line.kind == kind);
+    return count;
+}
+
+test "timeline_view: the cache after deltas, new rows, Enter and a parent's patch equals a fresh layout" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var timeline: Timeline = .init(gpa);
+    defer timeline.deinit();
+    const json =
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"running","last_seq":1},"items":[
+        \\ {"id":"i_1","kind":"user_message","status":"completed","data":{"text":"Change a.zig"}},
+        \\ {"id":"i_2","kind":"tool_call","status":"running","data":{"tool":"codemode","args":{"code":"edit(a)"},"x-ymir/call_id":"c_1"}},
+        \\ {"id":"i_3","kind":"tool_call","status":"completed","data":{"tool":"edit","args":{"path":"a.zig","oldText":"one","newText":"two"},
+        \\  "output":"Edited a.zig","parent":"i_2","x-ymir/call_id":"c_1/1"}},
+        \\ {"id":"i_4","kind":"agent_message","status":"running","data":{"text":"one two three"}}]}
+    ;
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    try timeline.load(arena, try std.json.parseFromSliceLeaky(wire.Snapshot, arena, json, options));
+    var view: timeline_view.View = .{};
+    defer view.deinit(gpa);
+    var t: Testing = .init(gpa, .cells(80, 24));
+    defer t.deinit();
+    const layout: timeline_view.Layout = .{ .measure = .of(&t), .width = 9, .user_mark = 2 };
+    try view.build(gpa, &timeline, layout);
+    try expect_fresh_equal(&view, &timeline, layout);
+    // The nested edit shows its own diff: its parent has no patch yet.
+    try testing.expect(count_kind(&view, 2, .diff_add) > 0);
+
+    // A streamed delta of the last row: it wraps again in its own place.
+    try apply(&timeline, arena,
+        \\{"session":"s","type":"item.delta","data":{"item":"i_4","field":"text","offset":13,"text":" four five"}}
+    );
+    try view.build(gpa, &timeline, layout);
+    try testing.expectEqual(1, view.stats.rows_laid_out);
+    try testing.expectEqual(0, view.stale);
+    try expect_fresh_equal(&view, &timeline, layout);
+
+    // Enter opens the nested edit: its output shows.
+    view.set_open(2, true);
+    try view.build(gpa, &timeline, layout);
+    try testing.expectEqual(1, view.stats.rows_laid_out);
+    try testing.expectEqual(1, count_kind(&view, 2, .output));
+    try expect_fresh_equal(&view, &timeline, layout);
+
+    // The script ends with a patch: the nested edit shows no diff of its own now, though it
+    // did not change.
+    try apply(&timeline, arena,
+        \\{"seq":2,"session":"s","type":"item.completed","data":{"id":"i_2","kind":"tool_call","status":"completed","data":{"tool":"codemode","args":{"code":"edit(a)"},
+        \\ "output":"done","x-ymir/call_id":"c_1","x-ymir/nested":{"calls":[
+        \\  {"id":"c_1/1","name":"edit","status":"ok","arguments":{"path":"a.zig"},
+        \\   "details":{"patch":"@@ -1 +1 @@\n-one\n+two\n"}}],"complete":true,"omitted":0}}}}
+    );
+    try view.build(gpa, &timeline, layout);
+    try testing.expectEqual(2, view.stats.rows_laid_out);
+    try testing.expectEqual(0, count_kind(&view, 2, .diff_add));
+    try expect_fresh_equal(&view, &timeline, layout);
+
+    // A new row, and a change of an early row.
+    try apply(&timeline, arena,
+        \\{"seq":3,"session":"s","type":"item.started","data":{"id":"i_5","kind":"agent_message","status":"running","data":{"text":"next"}}}
+    );
+    try apply(&timeline, arena,
+        \\{"seq":4,"session":"s","type":"item.completed","data":{"id":"i_1","kind":"user_message","status":"completed","data":{"text":"Change a.zig and b.zig now"}}}
+    );
+    try view.build(gpa, &timeline, layout);
+    try testing.expectEqual(2, view.stats.rows_laid_out);
+    try expect_fresh_equal(&view, &timeline, layout);
+
+    // More changes than the change log keeps: every row checks its cache.
+    for (0..ymir_client.timeline.CHANGES_MAX + 1) |index| {
+        var buffer: [256]u8 = undefined;
+        const event = try std.mem.print(&buffer,
+            \\{{"session":"s","type":"item.delta","data":{{"item":"i_{d}","field":"text","offset":0,"text":"x"}}}}
+        , .{4 + index % 2});
+        try apply(&timeline, arena, event);
+    }
+    try view.build(gpa, &timeline, layout);
+    try testing.expectEqual(timeline.row_count(), view.stats.rows_checked);
+    try testing.expectEqual(2, view.stats.rows_laid_out);
+    try expect_fresh_equal(&view, &timeline, layout);
+}
