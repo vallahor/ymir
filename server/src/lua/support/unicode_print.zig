@@ -1,5 +1,6 @@
-//! The runes the JSON encoder writes as \u escapes, as sorted inclusive ranges: the surrogates
-//! and the runes that are not printable. The set is the one of the Odin language's core:unicode `is_print`
+//! The code points the JSON encoder writes as \u escapes, as sorted inclusive ranges: the
+//! surrogates and the code points that are not printable. The set is the one of the Odin
+//! language's core:unicode `is_print`
 //! (Unicode categories L, M, N, P, S and the ASCII space), because the codemode surface's JSON
 //! texts are defined by it. Generated data: do not edit by hand.
 
@@ -809,7 +810,7 @@ pub const NOT_PRINT = [_][2]u21{
     .{ 0x3347A, 0x10FFFF },
 };
 
-/// Whether the JSON encoder writes rune r as it is.
+/// Whether the JSON encoder writes code point r as it is.
 pub fn is_print(r: u21) bool {
     var lo: usize = 0;
     var hi: usize = NOT_PRINT.len;

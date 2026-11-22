@@ -81,7 +81,7 @@ pub fn exec(gpa: Allocator, s: []const u8, pattern_in: []const u8, flag_text_in:
     const arena = compile_state.allocator();
     var compiled = pattern;
     if (!flags.unicode) {
-        // byte mode compiles literal runes to one byte: each pattern byte as its rune
+        // byte mode compiles literal code points to one byte: each pattern byte as its code point
         var b: std.ArrayList(u8) = .empty;
         for (pattern) |c| {
             var buf: [4]u8 = undefined;

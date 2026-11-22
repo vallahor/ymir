@@ -257,7 +257,7 @@ fn comma_slip(slip: *Slip) Allocator.Error!?[]const u8 {
     if (std.mem.findScalarLast(u8, left, '\n')) |nl| left = try std.fmt.allocPrint(arena, "…{s}", .{left[nl + 1 ..]});
     if (left.len > SHOW_MAX) {
         var k = left.len - SHOW_MAX;
-        while (k < left.len and !rune_start(left[k])) k += 1;
+        while (k < left.len and !code_point_start(left[k])) k += 1;
         left = try std.fmt.allocPrint(arena, "…{s}", .{left[k..]});
     }
     const right = if (at.kind == ch('{')) "{...}" else try show(arena, src[at.start..item_end(src, at.end)]);
@@ -321,7 +321,7 @@ fn byte_of(kind: Tk) u8 {
     return @intCast(value);
 }
 
-fn rune_start(byte: u8) bool {
+fn code_point_start(byte: u8) bool {
     return byte & 0xC0 != 0x80;
 }
 
@@ -386,7 +386,7 @@ fn operand_after(arena: Allocator, src: []const u8, from: usize) Allocator.Error
 /// A token's text as a hint shows it: whole UTF-8 characters, its ends when long.
 fn token_show(arena: Allocator, src: []const u8, t: Token) Allocator.Error![]const u8 {
     var end: usize = t.end;
-    while (end < src.len and !rune_start(src[end])) end += 1;
+    while (end < src.len and !code_point_start(src[end])) end += 1;
     return show(arena, src[t.start..end]);
 }
 
@@ -395,7 +395,7 @@ fn token_show(arena: Allocator, src: []const u8, t: Token) Allocator.Error![]con
 fn fix_view(arena: Allocator, src: []const u8, from: usize, with: []const u8) Allocator.Error![]const u8 {
     var start = from;
     while (start > 0 and from - start < VIEW_BEFORE and src[start - 1] != '\n') start -= 1;
-    while (start < from and !rune_start(src[start])) start += 1;
+    while (start < from and !code_point_start(src[start])) start += 1;
     const lead = if (start > 0 and src[start - 1] != '\n') "…" else "";
     return std.fmt.allocPrint(arena, "write {s}{s}{s}", .{ lead, src[start..from], with });
 }
@@ -404,9 +404,9 @@ fn fix_view(arena: Allocator, src: []const u8, from: usize, with: []const u8) Al
 fn show(arena: Allocator, s: []const u8) Allocator.Error![]const u8 {
     if (s.len <= SHOW_MAX) return s;
     var head: usize = SHOW_MAX * 2 / 3;
-    while (head > 0 and !rune_start(s[head])) head -= 1;
+    while (head > 0 and !code_point_start(s[head])) head -= 1;
     var tail = s.len - (SHOW_MAX - head);
-    while (tail < s.len and !rune_start(s[tail])) tail += 1;
+    while (tail < s.len and !code_point_start(s[tail])) tail += 1;
     return std.fmt.allocPrint(arena, "{s}…{s}", .{ s[0..head], s[tail..] });
 }
 

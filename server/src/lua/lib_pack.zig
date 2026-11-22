@@ -113,7 +113,7 @@ fn pack_option(ev: *Eval, h: *Header, f: *Format) Error!Option {
             h.maxalign = try pack_num_limit(ev, f, PACK_NATIVE_ALIGN);
             return .{ .kind = .nop, .size = 0 };
         },
-        // the option as a rune: a byte over 0x7F is its UTF-8 sequence
+        // the option as a code point: a byte over 0x7F is its UTF-8 sequence
         else => eval.rt_errorf(ev, eval.current_line(ev), "invalid format option '{u}'", .{@as(u21, c)}),
     };
 }

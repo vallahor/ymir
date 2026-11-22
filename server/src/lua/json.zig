@@ -629,7 +629,7 @@ test "json.decode keeps the codec policy and its error texts" {
         \\d("\"\xff\"")
         \\d("\"\xc0\xaf\"")
         \\d("\"\xed\xa0\x80\"")
-        \\-- \u escapes: a pair is one rune, a lone surrogate is rejected
+        \\-- \u escapes: a pair is one code_point, a lone surrogate is rejected
         \\d("\"\\ud83d\\ude00\\u00e9\\n\\/\"")
         \\d("\"\\ud800\"")
         \\d("\"\\udc00\"")
