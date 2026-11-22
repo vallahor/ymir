@@ -109,7 +109,8 @@ test "app: a real host keeps the grammar card's never for the project" {
     const created = try client.call(arena, .@"session/create", .{ .project = project });
     const session = created.session.id;
     const keys = [_][]const u8{link.GRAMMAR_OFFER_KEY};
-    const before = try client.call(arena, .@"settings/read", .{ .session = session, .keys = &keys });
+    const before =
+        try client.call(arena, .@"settings/read", .{ .session = session, .keys = &keys });
     try testing.expect(!link.offer_never(before.settings));
 
     _ = client.call(arena, .@"settings/write", link.never_params(session)) catch |err| {

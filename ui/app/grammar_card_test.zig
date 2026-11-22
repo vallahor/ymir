@@ -82,7 +82,8 @@ const Screen = struct {
 
     fn install_ids(screen: *Screen) ![]const []const u8 {
         var buffer: [grammar_card_file.LANGUAGES_MAX][]const u8 = undefined;
-        const params = link.install_params(&screen.app, "s_alpha", &buffer) orelse return error.TestUnexpectedResult;
+        const params = link.install_params(&screen.app, "s_alpha", &buffer) orelse
+            return error.TestUnexpectedResult;
         try testing.expectEqualStrings("s_alpha", params.session);
         return screen.arena.allocator().dupe([]const u8, params.ids);
     }
@@ -206,13 +207,19 @@ test "grammar card: never keeps it hidden on open; nothing missing shows nothing
     try screen.init();
     defer screen.deinit();
     const card = &screen.app.grammars;
-    try testing.expect(link.offer_never(&.{.{ .key = "grammar_offer", .value = .{ .string = "never" } }}));
-    try testing.expect(!link.offer_never(&.{.{ .key = "grammar_offer", .value = .{ .string = "ask" } }}));
+    try testing.expect(link.offer_never(&.{
+        .{ .key = "grammar_offer", .value = .{ .string = "never" } },
+    }));
+    try testing.expect(!link.offer_never(&.{
+        .{ .key = "grammar_offer", .value = .{ .string = "ask" } },
+    }));
     try testing.expect(!link.offer_never(&.{}));
     try screen.offer(true);
     try testing.expect(!card.visible());
     try testing.expect(screen.ctx.find_tag("grammar_card") == null);
-    const installed: wire.GrammarsStatusResult = .{ .languages = &.{.{ .name = "zig", .status = .builtin, .files = 3 }} };
+    const installed: wire.GrammarsStatusResult = .{
+        .languages = &.{.{ .name = "zig", .status = .builtin, .files = 3 }},
+    };
     card.fill(installed, .open, false);
     try testing.expect(!card.visible());
     card.fill(CENSUS, .asked, true);

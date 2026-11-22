@@ -1,6 +1,7 @@
 //! The app state and its frame: the session sidebar, the timeline of the open session, the
 //! composer and the status row at the bottom, and one popup over them: the card of an open
-//! request, the grammar card, the `/` palette or the `@` file list. The frame reads its keys from the ymui context
+//! request, the grammar card, the `/` palette or the `@` file list. The frame reads its keys
+//! from the ymui context
 //! and draws with ymui elements and the frame's Metrics only; it does no I/O. What needs the
 //! server (open a session, make one, send a prompt or a shell line, interrupt, answer a
 //! request, load the palette, write a setting, find files, the project's grammars) waits in
@@ -358,7 +359,8 @@ pub const App = struct {
         // key can open the palette.
         const events_count: u32 = @intCast(ctx.frame_events().len);
         const keys_at = first_key(ctx);
-        const card_opens = (card_row != null or grammars_shown) and app.popup_style == .modal and !app.modal_shown;
+        const card_opens = (card_row != null or grammars_shown) and
+            app.popup_style == .modal and !app.modal_shown;
         if (!card_opens) app.pointer_focus(ctx, 0, keys_at);
         if (card_row) |row| {
             const view = app.timeline.row(row);
@@ -386,7 +388,8 @@ pub const App = struct {
             .finder
         else
             .none;
-        const modal = app.popup_style == .modal and (popup == .card or popup == .grammars or popup == .palette);
+        const modal = app.popup_style == .modal and
+            (popup == .card or popup == .grammars or popup == .palette);
         if (modal and !app.modal_shown) {
             ctx.drop_presses(@src());
         } else {
@@ -419,7 +422,9 @@ pub const App = struct {
                 .width = frame_metrics.size.width - sidebar_width,
             });
         }
-        if (popup == .card or popup == .grammars or popup == .palette) try app.draw_popup(ctx, popup, card_row);
+        if (popup == .card or popup == .grammars or popup == .palette) {
+            try app.draw_popup(ctx, popup, card_row);
+        }
         // The file list floats above the composer: its box is the list's parent.
         _ = try ymui.column_begin(ctx, @src(), .{ .tag = "composer_area", .width = .grow });
         if (popup == .finder) try app.draw_popup(ctx, popup, card_row);
