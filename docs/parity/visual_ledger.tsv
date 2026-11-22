@@ -805,3 +805,195 @@ repo-feat@9ccb58b	rich	interaction after dismissing slash	visual/regions/rich.md
 repo-feat@9ccb58b	rich	interaction after dismissing slash	visual/regions/rich.md	"true"	0	visual/regions/rich.zig::rich.wrap-changes-state	"false"	fail	Timeline: yw_a6f9070d882319d1.
 repo-feat@9ccb58b	rich	interaction after dismissing slash	visual/regions/rich.md	"true"	0	visual/regions/rich.zig::rich.link-opens-changed-file	"false"	fail	Timeline: yw_a6f9070d882319d1.
 repo-feat@9ccb58b	rich	outside frozen scene	visual/regions/rich.md	Separate fixture required.	n/a	visual/regions/rich.zig::long-code-wrap	Both lines fit without wrapping.	unexercised	No measurement or acceptance credit.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"2.000,34.000,256.000,864.000"	0	visual/regions/sidebar.zig::sidebar	"2.000,32.000,256.000,866.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"10.000,34.000,138.000,32.000"	0	visual/regions/sidebar.zig::search.hit	"10.000,40.000,138.000,32.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"150.000,34.000,32.000,32.000"	0	visual/regions/sidebar.zig::eye.hit	"150.000,40.000,32.000,32.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"184.000,34.000,32.000,32.000"	0	visual/regions/sidebar.zig::folder.hit	"184.000,40.000,32.000,32.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"218.000,34.000,32.000,32.000"	0	visual/regions/sidebar.zig::compose.hit	"218.000,40.000,32.000,32.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"10.000,860.000,32.000,32.000"	0	visual/regions/sidebar.zig::gear.hit	"10.000,852.000,32.000,32.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"42.000,39.000,45.000,22.000"	0.5	visual/regions/sidebar.zig::search.run	"44.400,46.000,39.998,20.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"ui"	0	visual/regions/sidebar.zig::search.face	"ui"	pass	Measured; not acceptance.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"muted"	0	visual/regions/sidebar.zig::search.ink	"muted"	pass	Measured; not acceptance.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"19.000,43.000,14.000,14.000"	0.5	visual/regions/sidebar.zig::oct_search.icon	"missing"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"muted"	0	visual/regions/sidebar.zig::oct_search.ink	"missing"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"159.000,43.000,14.000,14.000"	0.5	visual/regions/sidebar.zig::eye.icon	"missing"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"muted"	0	visual/regions/sidebar.zig::eye.ink	"missing"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"193.000,43.000,14.000,14.000"	0.5	visual/regions/sidebar.zig::folder_plus.icon	"missing"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"muted"	0	visual/regions/sidebar.zig::folder_plus.ink	"missing"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"227.000,43.000,14.000,14.000"	0.5	visual/regions/sidebar.zig::square_pen.icon	"missing"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"muted"	0	visual/regions/sidebar.zig::square_pen.ink	"missing"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"50.000,77.000,31.000,22.000"	0.5	visual/regions/sidebar.zig::project.run	"44.400,78.000,27.020,20.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"bold"	0	visual/regions/sidebar.zig::project.face	"bold"	pass	Measured; not acceptance.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"strong"	0	visual/regions/sidebar.zig::project.ink	"strong"	pass	Measured; not acceptance.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"90.000,79.000,22.000,18.000"	0.5	visual/regions/sidebar.zig::branch.run	"79.420,78.000,19.104,20.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"small"	0	visual/regions/sidebar.zig::branch.face	"small"	pass	Measured; not acceptance.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"faint"	0	visual/regions/sidebar.zig::branch.ink	"faint"	pass	Measured; not acceptance.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"25.000,81.000,14.000,14.000"	0.5	visual/regions/sidebar.zig::oct_folder.icon	"missing"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"muted"	0	visual/regions/sidebar.zig::oct_folder.ink	"missing"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"223.000,81.000,14.000,14.000"	0.5	visual/regions/sidebar.zig::oct_chevron_down.icon	"missing"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"faint"	0	visual/regions/sidebar.zig::oct_chevron_down.ink	"missing"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"58.000,108.000,132.000,22.000"	0.5	visual/regions/sidebar.zig::session.run	"52.400,109.000,118.090,20.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"medium"	0	visual/regions/sidebar.zig::session.face	"ui"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"strong"	0	visual/regions/sidebar.zig::session.ink	"strong"	pass	Measured; not acceptance.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"214.000,110.000,24.000,18.000"	0.5	visual/regions/sidebar.zig::age.run	"212.352,109.000,21.648,20.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"small"	0	visual/regions/sidebar.zig::age.face	"small"	pass	Measured; not acceptance.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"faint"	0	visual/regions/sidebar.zig::age.ink	"faint"	pass	Measured; not acceptance.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"33.000,112.000,14.000,14.000"	0.5	visual/regions/sidebar.zig::pyramid.icon	"missing"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"focus"	0	visual/regions/sidebar.zig::pyramid.ink	"missing"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"19.000,869.000,14.000,14.000"	0.5	visual/regions/sidebar.zig::oct_gear.icon	"missing"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"muted"	0	visual/regions/sidebar.zig::oct_gear.ink	"missing"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"14.000,72.000,232.000,32.000"	0	visual/regions/sidebar.zig::project.row	"10.000,72.000,240.000,32.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"14.000,104.000,232.000,30.000"	0	visual/regions/sidebar.zig::session.row	"10.000,104.000,240.000,30.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"selection"	0	visual/regions/sidebar.zig::session.fill	"selection"	pass	Measured; not acceptance.
+repo-feat@92cb75c	sidebar	first screen; focused /	visual/regions/sidebar.md	"6.000"	0	visual/regions/sidebar.zig::session.radius	"6.000"	pass	Measured; not acceptance.
+repo-feat@92cb75c	sidebar	interaction after dismissing slash	visual/regions/sidebar.md	"true"	0	visual/regions/sidebar.zig::project.click-hides-session	"false"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@92cb75c	sidebar	interaction after dismissing slash	visual/regions/sidebar.md	"true"	0	visual/regions/sidebar.zig::eye.click-filters	"true"	pass	Measured; not acceptance.
+repo-feat@92cb75c	sidebar	interaction after dismissing slash	visual/regions/sidebar.md	"true"	0	visual/regions/sidebar.zig::eye.filtered-icon	"false"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@92cb75c	sidebar	interaction after dismissing slash	visual/regions/sidebar.md	"true"	0	visual/regions/sidebar.zig::eye.click-restores	"true"	pass	Measured; not acceptance.
+repo-feat@92cb75c	sidebar	interaction after dismissing slash	visual/regions/sidebar.md	"true"	0	visual/regions/sidebar.zig::gear.click-settings	"true"	pass	Measured; not acceptance.
+repo-feat@92cb75c	sidebar	interaction after dismissing slash	visual/regions/sidebar.md	Dependent observation; see reference.	n/a	visual/regions/sidebar.zig::project.click-restores-session	The click must first hide the session.	blocked	No measurement or acceptance credit.
+repo-feat@92cb75c	sidebar	outside frozen scene	visual/regions/sidebar.md	Separate fixture required.	n/a	visual/regions/sidebar.zig::host-folder-picker	The headless driver has no host folder picker.	unexercised	No measurement or acceptance credit.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"2.000,34.000,256.000,864.000"	0	visual/regions/sidebar.zig::sidebar	"2.000,34.000,256.000,864.000"	pass	Measured; not acceptance.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"10.000,34.000,138.000,32.000"	0	visual/regions/sidebar.zig::search.hit	"10.000,34.000,138.000,32.000"	pass	Measured; not acceptance.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"150.000,34.000,32.000,32.000"	0	visual/regions/sidebar.zig::eye.hit	"150.000,34.000,32.000,32.000"	pass	Measured; not acceptance.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"184.000,34.000,32.000,32.000"	0	visual/regions/sidebar.zig::folder.hit	"184.000,34.000,32.000,32.000"	pass	Measured; not acceptance.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"218.000,34.000,32.000,32.000"	0	visual/regions/sidebar.zig::compose.hit	"218.000,34.000,32.000,32.000"	pass	Measured; not acceptance.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"10.000,860.000,32.000,32.000"	0	visual/regions/sidebar.zig::gear.hit	"10.000,860.000,32.000,32.000"	pass	Measured; not acceptance.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"42.000,39.000,45.000,22.000"	0.5	visual/regions/sidebar.zig::search.run	"40.000,40.000,45.145,20.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"ui"	0	visual/regions/sidebar.zig::search.face	"ui"	pass	Measured; not acceptance.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"muted"	0	visual/regions/sidebar.zig::search.ink	"muted"	pass	Measured; not acceptance.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"19.000,43.000,14.000,14.000"	0.5	visual/regions/sidebar.zig::oct_search.icon	"18.000,43.000,14.000,14.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"muted"	0	visual/regions/sidebar.zig::oct_search.ink	"muted"	pass	Measured; not acceptance.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"159.000,43.000,14.000,14.000"	0.5	visual/regions/sidebar.zig::eye.icon	"158.000,42.000,16.000,16.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"muted"	0	visual/regions/sidebar.zig::eye.ink	"muted"	pass	Measured; not acceptance.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"193.000,43.000,14.000,14.000"	0.5	visual/regions/sidebar.zig::folder_plus.icon	"192.000,42.000,16.000,16.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"muted"	0	visual/regions/sidebar.zig::folder_plus.ink	"muted"	pass	Measured; not acceptance.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"227.000,43.000,14.000,14.000"	0.5	visual/regions/sidebar.zig::square_pen.icon	"226.000,42.000,16.000,16.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"muted"	0	visual/regions/sidebar.zig::square_pen.ink	"muted"	pass	Measured; not acceptance.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"50.000,77.000,31.000,22.000"	0.5	visual/regions/sidebar.zig::project.run	"54.000,78.000,30.867,20.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"bold"	0	visual/regions/sidebar.zig::project.face	"bold"	pass	Measured; not acceptance.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"strong"	0	visual/regions/sidebar.zig::project.ink	"strong"	pass	Measured; not acceptance.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"90.000,79.000,22.000,18.000"	0.5	visual/regions/sidebar.zig::branch.run	"92.867,78.000,21.662,20.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"small"	0	visual/regions/sidebar.zig::branch.face	"small"	pass	Measured; not acceptance.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"faint"	0	visual/regions/sidebar.zig::branch.ink	"faint"	pass	Measured; not acceptance.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"25.000,81.000,14.000,14.000"	0.5	visual/regions/sidebar.zig::oct_folder.icon	"32.000,81.000,14.000,14.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"muted"	0	visual/regions/sidebar.zig::oct_folder.ink	"muted"	pass	Measured; not acceptance.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"223.000,81.000,14.000,14.000"	0.5	visual/regions/sidebar.zig::oct_chevron_down.icon	"216.000,81.000,14.000,14.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"faint"	0	visual/regions/sidebar.zig::oct_chevron_down.ink	"faint"	pass	Measured; not acceptance.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"58.000,108.000,132.000,22.000"	0.5	visual/regions/sidebar.zig::session.run	"56.000,109.000,128.352,20.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"medium"	0	visual/regions/sidebar.zig::session.face	"ui"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"strong"	0	visual/regions/sidebar.zig::session.ink	"strong"	pass	Measured; not acceptance.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"214.000,110.000,24.000,18.000"	0.5	visual/regions/sidebar.zig::age.run	"215.002,109.000,22.998,20.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"small"	0	visual/regions/sidebar.zig::age.face	"small"	pass	Measured; not acceptance.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"faint"	0	visual/regions/sidebar.zig::age.ink	"faint"	pass	Measured; not acceptance.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"33.000,112.000,14.000,14.000"	0.5	visual/regions/sidebar.zig::pyramid.icon	"32.000,112.000,14.000,14.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"focus"	0	visual/regions/sidebar.zig::pyramid.ink	"focus"	pass	Measured; not acceptance.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"19.000,869.000,14.000,14.000"	0.5	visual/regions/sidebar.zig::oct_gear.icon	"18.000,868.000,16.000,16.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"muted"	0	visual/regions/sidebar.zig::oct_gear.ink	"muted"	pass	Measured; not acceptance.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"14.000,72.000,232.000,32.000"	0	visual/regions/sidebar.zig::project.row	"14.000,72.000,232.000,32.000"	pass	Measured; not acceptance.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"14.000,104.000,232.000,30.000"	0	visual/regions/sidebar.zig::session.row	"14.000,104.000,232.000,30.000"	pass	Measured; not acceptance.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"selection"	0	visual/regions/sidebar.zig::session.fill	"selection"	pass	Measured; not acceptance.
+repo-feat@817ede2	sidebar	first screen; focused /	visual/regions/sidebar.md	"6.000"	0	visual/regions/sidebar.zig::session.radius	"6.000"	pass	Measured; not acceptance.
+repo-feat@817ede2	sidebar	interaction after dismissing slash	visual/regions/sidebar.md	"true"	0	visual/regions/sidebar.zig::project.click-hides-session	"false"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@817ede2	sidebar	interaction after dismissing slash	visual/regions/sidebar.md	"true"	0	visual/regions/sidebar.zig::eye.click-filters	"true"	pass	Measured; not acceptance.
+repo-feat@817ede2	sidebar	interaction after dismissing slash	visual/regions/sidebar.md	"true"	0	visual/regions/sidebar.zig::eye.filtered-icon	"true"	pass	Measured; not acceptance.
+repo-feat@817ede2	sidebar	interaction after dismissing slash	visual/regions/sidebar.md	"true"	0	visual/regions/sidebar.zig::eye.click-restores	"true"	pass	Measured; not acceptance.
+repo-feat@817ede2	sidebar	interaction after dismissing slash	visual/regions/sidebar.md	"true"	0	visual/regions/sidebar.zig::gear.click-settings	"true"	pass	Measured; not acceptance.
+repo-feat@817ede2	sidebar	interaction after dismissing slash	visual/regions/sidebar.md	Dependent observation; see reference.	n/a	visual/regions/sidebar.zig::project.click-restores-session	The click must first hide the session.	blocked	No measurement or acceptance credit.
+repo-feat@817ede2	sidebar	outside frozen scene	visual/regions/sidebar.md	Separate fixture required.	n/a	visual/regions/sidebar.zig::host-folder-picker	The headless driver has no host folder picker.	unexercised	No measurement or acceptance credit.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"2.000,34.000,256.000,864.000"	0	visual/regions/sidebar.zig::sidebar	"2.000,34.000,256.000,864.000"	pass	Measured; not acceptance.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"10.000,34.000,138.000,32.000"	0	visual/regions/sidebar.zig::search.hit	"10.000,34.000,138.000,32.000"	pass	Measured; not acceptance.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"150.000,34.000,32.000,32.000"	0	visual/regions/sidebar.zig::eye.hit	"150.000,34.000,32.000,32.000"	pass	Measured; not acceptance.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"184.000,34.000,32.000,32.000"	0	visual/regions/sidebar.zig::folder.hit	"184.000,34.000,32.000,32.000"	pass	Measured; not acceptance.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"218.000,34.000,32.000,32.000"	0	visual/regions/sidebar.zig::compose.hit	"218.000,34.000,32.000,32.000"	pass	Measured; not acceptance.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"10.000,860.000,32.000,32.000"	0	visual/regions/sidebar.zig::gear.hit	"10.000,860.000,32.000,32.000"	pass	Measured; not acceptance.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"42.000,39.000,45.000,22.000"	0.5	visual/regions/sidebar.zig::search.run	"40.000,40.000,45.145,20.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"ui"	0	visual/regions/sidebar.zig::search.face	"ui"	pass	Measured; not acceptance.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"muted"	0	visual/regions/sidebar.zig::search.ink	"muted"	pass	Measured; not acceptance.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"19.000,43.000,14.000,14.000"	0.5	visual/regions/sidebar.zig::oct_search.icon	"18.000,43.000,14.000,14.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"muted"	0	visual/regions/sidebar.zig::oct_search.ink	"muted"	pass	Measured; not acceptance.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"159.000,43.000,14.000,14.000"	0.5	visual/regions/sidebar.zig::eye.icon	"158.000,42.000,16.000,16.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"muted"	0	visual/regions/sidebar.zig::eye.ink	"muted"	pass	Measured; not acceptance.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"193.000,43.000,14.000,14.000"	0.5	visual/regions/sidebar.zig::folder_plus.icon	"192.000,42.000,16.000,16.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"muted"	0	visual/regions/sidebar.zig::folder_plus.ink	"muted"	pass	Measured; not acceptance.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"227.000,43.000,14.000,14.000"	0.5	visual/regions/sidebar.zig::square_pen.icon	"226.000,42.000,16.000,16.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"muted"	0	visual/regions/sidebar.zig::square_pen.ink	"muted"	pass	Measured; not acceptance.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"50.000,77.000,31.000,22.000"	0.5	visual/regions/sidebar.zig::project.run	"54.000,78.000,30.867,20.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"bold"	0	visual/regions/sidebar.zig::project.face	"bold"	pass	Measured; not acceptance.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"strong"	0	visual/regions/sidebar.zig::project.ink	"strong"	pass	Measured; not acceptance.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"90.000,79.000,22.000,18.000"	0.5	visual/regions/sidebar.zig::branch.run	"92.867,78.000,21.662,20.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"small"	0	visual/regions/sidebar.zig::branch.face	"small"	pass	Measured; not acceptance.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"faint"	0	visual/regions/sidebar.zig::branch.ink	"faint"	pass	Measured; not acceptance.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"25.000,81.000,14.000,14.000"	0.5	visual/regions/sidebar.zig::oct_folder.icon	"32.000,81.000,14.000,14.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"muted"	0	visual/regions/sidebar.zig::oct_folder.ink	"muted"	pass	Measured; not acceptance.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"223.000,81.000,14.000,14.000"	0.5	visual/regions/sidebar.zig::oct_chevron_down.icon	"216.000,81.000,14.000,14.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"faint"	0	visual/regions/sidebar.zig::oct_chevron_down.ink	"faint"	pass	Measured; not acceptance.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"58.000,108.000,132.000,22.000"	0.5	visual/regions/sidebar.zig::session.run	"56.000,109.000,128.352,20.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"medium"	0	visual/regions/sidebar.zig::session.face	"ui"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"strong"	0	visual/regions/sidebar.zig::session.ink	"strong"	pass	Measured; not acceptance.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"214.000,110.000,24.000,18.000"	0.5	visual/regions/sidebar.zig::age.run	"215.002,109.000,22.998,20.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"small"	0	visual/regions/sidebar.zig::age.face	"small"	pass	Measured; not acceptance.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"faint"	0	visual/regions/sidebar.zig::age.ink	"faint"	pass	Measured; not acceptance.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"33.000,112.000,14.000,14.000"	0.5	visual/regions/sidebar.zig::pyramid.icon	"32.000,112.000,14.000,14.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"focus"	0	visual/regions/sidebar.zig::pyramid.ink	"focus"	pass	Measured; not acceptance.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"19.000,869.000,14.000,14.000"	0.5	visual/regions/sidebar.zig::oct_gear.icon	"18.000,868.000,16.000,16.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"muted"	0	visual/regions/sidebar.zig::oct_gear.ink	"muted"	pass	Measured; not acceptance.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"14.000,72.000,232.000,32.000"	0	visual/regions/sidebar.zig::project.row	"14.000,72.000,232.000,32.000"	pass	Measured; not acceptance.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"14.000,104.000,232.000,30.000"	0	visual/regions/sidebar.zig::session.row	"14.000,104.000,232.000,30.000"	pass	Measured; not acceptance.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"selection"	0	visual/regions/sidebar.zig::session.fill	"selection"	pass	Measured; not acceptance.
+repo-feat@975bd5f	sidebar	first screen; focused /	visual/regions/sidebar.md	"6.000"	0	visual/regions/sidebar.zig::session.radius	"6.000"	pass	Measured; not acceptance.
+repo-feat@975bd5f	sidebar	interaction after dismissing slash	visual/regions/sidebar.md	"true"	0	visual/regions/sidebar.zig::project.click-hides-session	"false"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@975bd5f	sidebar	interaction after dismissing slash	visual/regions/sidebar.md	"true"	0	visual/regions/sidebar.zig::eye.click-filters	"true"	pass	Measured; not acceptance.
+repo-feat@975bd5f	sidebar	interaction after dismissing slash	visual/regions/sidebar.md	"true"	0	visual/regions/sidebar.zig::eye.filtered-icon	"true"	pass	Measured; not acceptance.
+repo-feat@975bd5f	sidebar	interaction after dismissing slash	visual/regions/sidebar.md	"true"	0	visual/regions/sidebar.zig::eye.click-restores	"true"	pass	Measured; not acceptance.
+repo-feat@975bd5f	sidebar	interaction after dismissing slash	visual/regions/sidebar.md	"true"	0	visual/regions/sidebar.zig::gear.click-settings	"true"	pass	Measured; not acceptance.
+repo-feat@975bd5f	sidebar	interaction after dismissing slash	visual/regions/sidebar.md	Dependent observation; see reference.	n/a	visual/regions/sidebar.zig::project.click-restores-session	The click must first hide the session.	blocked	No measurement or acceptance credit.
+repo-feat@975bd5f	sidebar	outside frozen scene	visual/regions/sidebar.md	Separate fixture required.	n/a	visual/regions/sidebar.zig::host-folder-picker	The headless driver has no host folder picker.	unexercised	No measurement or acceptance credit.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"2.000,34.000,256.000,864.000"	0	visual/regions/sidebar.zig::sidebar	"2.000,34.000,256.000,864.000"	pass	Measured; not acceptance.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"10.000,34.000,138.000,32.000"	0	visual/regions/sidebar.zig::search.hit	"10.000,34.000,138.000,32.000"	pass	Measured; not acceptance.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"150.000,34.000,32.000,32.000"	0	visual/regions/sidebar.zig::eye.hit	"150.000,34.000,32.000,32.000"	pass	Measured; not acceptance.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"184.000,34.000,32.000,32.000"	0	visual/regions/sidebar.zig::folder.hit	"184.000,34.000,32.000,32.000"	pass	Measured; not acceptance.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"218.000,34.000,32.000,32.000"	0	visual/regions/sidebar.zig::compose.hit	"218.000,34.000,32.000,32.000"	pass	Measured; not acceptance.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"10.000,860.000,32.000,32.000"	0	visual/regions/sidebar.zig::gear.hit	"10.000,860.000,32.000,32.000"	pass	Measured; not acceptance.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"42.000,39.000,45.000,22.000"	0.5	visual/regions/sidebar.zig::search.run	"40.000,40.000,45.145,20.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"ui"	0	visual/regions/sidebar.zig::search.face	"ui"	pass	Measured; not acceptance.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"muted"	0	visual/regions/sidebar.zig::search.ink	"muted"	pass	Measured; not acceptance.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"19.000,43.000,14.000,14.000"	0.5	visual/regions/sidebar.zig::oct_search.icon	"18.000,43.000,14.000,14.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"muted"	0	visual/regions/sidebar.zig::oct_search.ink	"muted"	pass	Measured; not acceptance.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"159.000,43.000,14.000,14.000"	0.5	visual/regions/sidebar.zig::eye.icon	"158.000,42.000,16.000,16.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"muted"	0	visual/regions/sidebar.zig::eye.ink	"muted"	pass	Measured; not acceptance.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"193.000,43.000,14.000,14.000"	0.5	visual/regions/sidebar.zig::folder_plus.icon	"192.000,42.000,16.000,16.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"muted"	0	visual/regions/sidebar.zig::folder_plus.ink	"muted"	pass	Measured; not acceptance.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"227.000,43.000,14.000,14.000"	0.5	visual/regions/sidebar.zig::square_pen.icon	"226.000,42.000,16.000,16.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"muted"	0	visual/regions/sidebar.zig::square_pen.ink	"muted"	pass	Measured; not acceptance.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"50.000,77.000,31.000,22.000"	0.5	visual/regions/sidebar.zig::project.run	"54.000,78.000,30.867,20.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"bold"	0	visual/regions/sidebar.zig::project.face	"bold"	pass	Measured; not acceptance.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"strong"	0	visual/regions/sidebar.zig::project.ink	"strong"	pass	Measured; not acceptance.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"90.000,79.000,22.000,18.000"	0.5	visual/regions/sidebar.zig::branch.run	"92.867,78.000,21.662,20.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"small"	0	visual/regions/sidebar.zig::branch.face	"small"	pass	Measured; not acceptance.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"faint"	0	visual/regions/sidebar.zig::branch.ink	"faint"	pass	Measured; not acceptance.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"25.000,81.000,14.000,14.000"	0.5	visual/regions/sidebar.zig::oct_folder.icon	"32.000,81.000,14.000,14.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"muted"	0	visual/regions/sidebar.zig::oct_folder.ink	"muted"	pass	Measured; not acceptance.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"223.000,81.000,14.000,14.000"	0.5	visual/regions/sidebar.zig::oct_chevron_down.icon	"216.000,81.000,14.000,14.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"faint"	0	visual/regions/sidebar.zig::oct_chevron_down.ink	"faint"	pass	Measured; not acceptance.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"58.000,108.000,132.000,22.000"	0.5	visual/regions/sidebar.zig::session.run	"56.000,109.000,128.352,20.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"medium"	0	visual/regions/sidebar.zig::session.face	"ui"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"strong"	0	visual/regions/sidebar.zig::session.ink	"strong"	pass	Measured; not acceptance.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"214.000,110.000,24.000,18.000"	0.5	visual/regions/sidebar.zig::age.run	"215.002,109.000,22.998,20.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"small"	0	visual/regions/sidebar.zig::age.face	"small"	pass	Measured; not acceptance.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"faint"	0	visual/regions/sidebar.zig::age.ink	"faint"	pass	Measured; not acceptance.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"33.000,112.000,14.000,14.000"	0.5	visual/regions/sidebar.zig::pyramid.icon	"32.000,112.000,14.000,14.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"focus"	0	visual/regions/sidebar.zig::pyramid.ink	"focus"	pass	Measured; not acceptance.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"19.000,869.000,14.000,14.000"	0.5	visual/regions/sidebar.zig::oct_gear.icon	"18.000,868.000,16.000,16.000"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"muted"	0	visual/regions/sidebar.zig::oct_gear.ink	"muted"	pass	Measured; not acceptance.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"14.000,72.000,232.000,32.000"	0	visual/regions/sidebar.zig::project.row	"14.000,72.000,232.000,32.000"	pass	Measured; not acceptance.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"14.000,104.000,232.000,30.000"	0	visual/regions/sidebar.zig::session.row	"14.000,104.000,232.000,30.000"	pass	Measured; not acceptance.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"selection"	0	visual/regions/sidebar.zig::session.fill	"selection"	pass	Measured; not acceptance.
+repo-feat@07cebf8	sidebar	first screen; focused /	visual/regions/sidebar.md	"6.000"	0	visual/regions/sidebar.zig::session.radius	"6.000"	pass	Measured; not acceptance.
+repo-feat@07cebf8	sidebar	interaction after dismissing slash	visual/regions/sidebar.md	"true"	0	visual/regions/sidebar.zig::project.click-hides-session	"false"	fail	Sidebar/frame: 07cebf8; main assigns repair.
+repo-feat@07cebf8	sidebar	interaction after dismissing slash	visual/regions/sidebar.md	"true"	0	visual/regions/sidebar.zig::eye.click-filters	"true"	pass	Measured; not acceptance.
+repo-feat@07cebf8	sidebar	interaction after dismissing slash	visual/regions/sidebar.md	"true"	0	visual/regions/sidebar.zig::eye.filtered-icon	"true"	pass	Measured; not acceptance.
+repo-feat@07cebf8	sidebar	interaction after dismissing slash	visual/regions/sidebar.md	"true"	0	visual/regions/sidebar.zig::eye.click-restores	"true"	pass	Measured; not acceptance.
+repo-feat@07cebf8	sidebar	interaction after dismissing slash	visual/regions/sidebar.md	"true"	0	visual/regions/sidebar.zig::gear.click-settings	"true"	pass	Measured; not acceptance.
+repo-feat@07cebf8	sidebar	interaction after dismissing slash	visual/regions/sidebar.md	Dependent observation; see reference.	n/a	visual/regions/sidebar.zig::project.click-restores-session	The click must first hide the session.	blocked	No measurement or acceptance credit.
+repo-feat@07cebf8	sidebar	outside frozen scene	visual/regions/sidebar.md	Separate fixture required.	n/a	visual/regions/sidebar.zig::host-folder-picker	The headless driver has no host folder picker.	unexercised	No measurement or acceptance credit.

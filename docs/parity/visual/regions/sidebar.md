@@ -16,3 +16,14 @@ Reference `a0301b53d:docs/design/zig-port/15a-visual-parity.md` §2 lines 24, 29
 | `gear.click-settings` | `side:1124–1130`: click reference gear center with navigation closed; require newly shown Settings navigation. Checks routing, not equivalence of Settings screen layout. |
 
 All `.run` and `.icon` comparisons allow 0.5 logical pt per independently rounded edge at density 2. `.run` requires the exact caption; `.icon` requires the named production icon, not a square/Unicode stand-in. Semantic ink and face, selected radius, state and repeat-frame comparisons are exact. Roles map color hierarchy, not Odin RGB. The frozen short title does not exercise ellipsis, pinned rows or workers. Folder picking needs a host; no picker completion is claimed. The glyph metadata does not certify the resolved font or raster contour: inspect `../candidates/<pin>/frame.png` against the reference. The checks do not regenerate captures or establish visual acceptance.
+
+## Step 2 results
+
+| Production pin / receipt | Pass | Fail | Blocked interaction | Outside this scene |
+|---|---:|---:|---:|---:|
+| [`92cb75c`](../observations/regions/92cb75c.txt) | 14 | 32 | 1 | 1 |
+| [`817ede2`](../observations/regions/817ede2.txt) | 31 | 15 | 1 | 1 |
+| [`975bd5f`](../observations/regions/975bd5f.txt) | 31 | 15 | 1 | 1 |
+| [`07cebf8`](../observations/regions/07cebf8.txt) | 31 | 15 | 1 | 1 |
+
+At `07cebf8` the eye target filtered and restored the list, and the gear opened Settings. Clicking the project did not hide the session, so restoration was not exercised. The gear drawn at 16 × 16 pt did not match the 14 × 14 pt reference.
