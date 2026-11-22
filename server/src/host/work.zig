@@ -574,6 +574,9 @@ fn fork_done(h: *Host, job: *ForkJob) void {
     switch (job.outcome.?) {
         .written => {},
         .failed => |err| {
+            // Removed here, on the loop thread: a pool task that the stop interrupted keeps
+            // its cancelation armed, so its own delete fails.
+            drop_dir(h.io, job.dir);
             std.log.debug("host: the fork {s} was not written: {t}", .{ job.session, err });
             if (live) host.reply_error(h, job.client, job.id, .internal, "the fork was not written");
             return;
@@ -602,6 +605,7 @@ fn fork_done(h: *Host, job: *ForkJob) void {
 fn fork_run(context: *anyopaque) void {
     const job: *ForkJob = @ptrCast(@alignCast(context));
     fork_write(job) catch |err| {
+        // `fork_done` removes the folder.
         job.outcome = .{ .failed = err };
         return;
     };
@@ -1338,6 +1342,30 @@ test "host work: stopping cancels a running and a queued snapshot before their s
     try testing.expect(gate.held_until_stop);
     for (t.h.jobs) |job| try testing.expectEqual(State.free, job.state);
     try testing.expectEqual(0, t.pool.in_flight);
+}
+
+test "host work: a fork that the stop interrupted mid-statement leaves no session folder" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const t = try TestHost.create();
+    defer t.destroy();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // The folder and the part of session.db that the interrupted copy wrote.
+    try tmp.dir.createDirPath(io, "f1");
+    try tmp.dir.writeFile(io, .{ .sub_path = "f1/session.db", .data = "partial" });
+    const real = try tmp.dir.realPathFileAlloc(io, "f1", gpa);
+    defer gpa.free(real);
+    // `fork_done` frees `buffer` as a plain slice.
+    const dir = try gpa.dupe(u8, real);
+    const job = &t.h.forks[0];
+    job.* = .{ .state = .running, .gpa = gpa, .io = io, .buffer = dir, .dir = dir, .session = "f1" };
+    job.outcome = .{ .failed = error.Interrupted };
+    t.h.stopping = true;
+    fork_done(&t.h, job);
+    try testing.expectEqual(State.free, job.state);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "f1", .{}));
 }
 
 test "host work: a new subscribe replaces the pending one; it waits for runner/ready and takes the runner's cursor; the runner's end fails it" {
