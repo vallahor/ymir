@@ -75,6 +75,8 @@ pub const BoxOptions = struct {
     border: metrics.BorderKind = .none,
     border_color: ColorToken = .border,
     border_sides: Sides = .all,
+    /// False for a separator painted over an otherwise centered pixel row.
+    reserve_border: bool = true,
     radius: metrics.Radius = .none,
     square_bottom: bool = false,
     join: command.BottomJoin = .none,
@@ -124,7 +126,7 @@ pub fn box_declaration(ctx: *const Context, options: BoxOptions) clay.ElementDec
     const frame_metrics = &ctx.metrics;
     const horizontal = options.padding_x orelse options.padding;
     const insets = options.insets;
-    const b = options.border;
+    const b: metrics.BorderKind = if (options.reserve_border) options.border else .none;
     const border_width = frame_metrics.border(options.border);
     const sides = options.border_sides;
     const radius = frame_metrics.radius(options.radius);
