@@ -550,7 +550,25 @@ test "codemode helpers: signature and contract name an unknown tool with the exa
         // tools.NAME and async.NAME name the catalog tool; the error shows NAME without the prefix.
         .{ .source = "return signature('async.read')", .text = "tools.read{offset?:integer, path:string}: Read a file." },
         .{ .source = "return select(2, pcall(signature, 'tools.nope'))", .text = "unknown tool: nope; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas. This is a runtime discovery miss; do not replay earlier effects." },
-        .{ .source = "return select(2, pcall(signature, 'tools.pick'))", .text = "unknown tool: pick; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas. This is a runtime discovery miss; do not replay earlier effects." },
+        .{ .source = "return signature('tools.pick') == signature('pick')", .text = "true" },
+        .{ .source = "return contract('tools.pick').name", .text = "pick" },
+        .{ .source = "return contract('tools.check').kind", .text = "tool" },
+        .{
+            .source = "return type(wait_mail)..' '..select(2, pcall(contract, 'wait_mail'))",
+            .text = "nil contract: unknown tool or helper wait_mail; " ++
+                "ALL_TOOLS lists the tools, signature(NAME) the helpers",
+        },
+        .{
+            .source = "return type(wait_workers)..' '..select(2, pcall(contract, 'wait_workers'))",
+            .text = "nil contract: unknown tool or helper wait_workers; " ++
+                "ALL_TOOLS lists the tools, signature(NAME) the helpers",
+        },
+        .{
+            .source = "return type(step_done)..' '..select(2, pcall(contract, 'step_done'))",
+            .text = "nil contract: unknown tool or helper step_done; " ++
+                "ALL_TOOLS lists the tools, signature(NAME) the helpers",
+        },
+        .{ .source = "return select(2, pcall(signature, 'async.pick'))", .text = "unknown tool: pick; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas. This is a runtime discovery miss; do not replay earlier effects." },
         // A value that is no string shows as tostring gives it.
         .{ .source = "return select(2, pcall(signature))", .text = "unknown tool: nil; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas. This is a runtime discovery miss; do not replay earlier effects." },
         // A name with "model" in it, in any case, adds the models sentence.

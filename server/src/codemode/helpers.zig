@@ -152,7 +152,11 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .wait = .{ .fields = &.{ "ids", "mail", "seconds", "call", "timeout" }, .usage = "wait{ids?, mail?, seconds?}", .returns = "the runs or mail that ended the wait" },
     // A start without a step needs a name (04 §2): the tool refuses it, so the helper takes it.
     .start = .{ .fields = &.{ "task", "step", "of", "scout", "scout_skip", "plan", "name", "model", "effort", "worktree", "policy", "lessons" }, .usage = "start{task, step?, of?, scout or scout_skip, name (required without step), model?, worktree?, policy?, lessons?}", .returns = "{run, text}" },
-    .plan = .{ .fields = &.{ "title", "summary", "steps", "plan", "step", "state", "brief" }, .usage = "plan{title, steps} or plan{step=N, state?, brief?}", .returns = "{plan, text}" },
+    .plan = .{
+        .fields = &.{ "title", "summary", "steps", "plan", "step", "state", "brief" },
+        .usage = "plan{title, steps} or plan{step=N, state?, brief?} or plan{}",
+        .returns = "{plan, text} on create; {text} on change or show",
+    },
     .close = .{ .fields = &.{ "step", "checks", "brief", "plan" }, .usage = "close{step, checks}", .returns = "{text}" },
     .review = .{ .fields = &.{ "verdict", "text", "step", "plan" }, .usage = "review{verdict, text, step?}", .returns = "{text}" },
     .msg = .{ .fields = &.{ "to", "text", "call", "reply", "urgent" }, .usage = "msg{to?, text, call?, reply?, urgent?}", .returns = "{id, state}" },
@@ -1937,15 +1941,19 @@ fn tool_part(name: []const u8) []const u8 {
     return name;
 }
 
-/// tools.NAME and async.NAME name a catalog tool; a bare name a helper, else a catalog tool.
+/// Bare names prefer helpers. tools.NAME follows the tools table; async.NAME names a tool.
 fn lookup(c: Call, name: []const u8) Named {
     const tool_name = tool_part(name);
     if (tool_name.len == name.len) {
         if (helper_of(name)) |helper| return .{ .helper = helper };
     }
+    // The plain tools.wait entry is always the helper, even with a wait tool in the catalog.
+    const alias = if (std.mem.startsWith(u8, name, "tools.")) helper_of(tool_name) else null;
+    if (alias == .wait) return .{ .helper = .wait };
     for (c.context.catalog) |t| {
         if (std.mem.eql(u8, t.name, tool_name)) return .{ .tool = t };
     }
+    if (alias) |helper| return .{ .helper = helper };
     return .none;
 }
 

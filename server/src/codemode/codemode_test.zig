@@ -360,6 +360,26 @@ test "codemode: the script library's fs.zip is not there" {
     try testing.expectEqualStrings("true", r.result.text);
 }
 
+test "codemode: discovery follows the helper binding in the tools table" {
+    var r: Run = .init();
+    defer r.deinit();
+    // No check tool: tools.check is the helper. A catalog wait does not hide tools.wait.
+    const catalog = Fake.TOOLS ++ [_]Tool{
+        .{ .name = "wait", .description = "", .schema_json = "{}", .effect = .agents },
+    };
+    r.fake.tools = &catalog;
+    try r.go("return tostring(tools.check == check and tools.wait == wait)", r.opts());
+    try testing.expectEqualStrings("true", r.result.text);
+    try r.go("return signature('tools.check')", r.opts());
+    try testing.expectEqualStrings(
+        "check{paths={\"src/a.zig\"}} -> ok:boolean, text:string, items",
+        r.result.text,
+    );
+    try r.go("return contract('tools.check').name..' '..contract('tools.wait').name", r.opts());
+    try testing.expectEqualStrings("check wait", r.result.text);
+    try testing.expectEqual(0, r.fake.calls.items.len);
+}
+
 test "codemode: tools.mcp__ymir__NAME and tools.ymir__NAME give the tool NAME" {
     var r: Run = .init();
     defer r.deinit();
