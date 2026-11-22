@@ -2896,3 +2896,130 @@ test "runner: a /ymir-undo turn/start text is a files/undo with item \"\" and no
     defer testing.allocator.free(none);
     try testing.expectEqual(@as(usize, 1), count(none, "\"message\":\"redo: no undo to undo\",\"data\":{\"kind\":\"not_found\"}"));
 }
+
+test "runner: ask_user's card is a request/dialog select; its answer goes to the waiting call, a stop closes it" {
+    const ask_card = @import("ask_card.zig");
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try fixture.open();
+    defer runner.close();
+    var card: ask_card.Card = .init(testing.allocator, testing.io);
+    defer card.deinit();
+    runner.ask_card = &card;
+    const AskCall = struct {
+        place: ask_card.Place,
+        stop: std.atomic.Value(bool) = .init(false),
+        arena: std.heap.ArenaAllocator,
+        text: []const u8 = "",
+        fn run(call: *@This()) void {
+            const args = "{\"questions\":[{\"question\":\"Which database?\",\"options\":[{\"label\":\"SQLite\",\"recommended\":true},{\"label\":\"Postgres\"}]}]}";
+            const result = ask_card.ask_user(call.arena.allocator(), call.place, args, &call.stop) catch return;
+            call.text = result.text;
+        }
+        fn wait_open(r: *Runner) !bool {
+            for (0..2000) |_| {
+                try r.ask_poll();
+                if (r.ask_request.items.len > 0) return true;
+                try testing.io.sleep(.fromMilliseconds(1), .awake);
+            }
+            return false;
+        }
+    };
+    const place: ask_card.Place = .{ .card = &card, .answers = null, .cwd = fixture.root, .session = "s_1", .clock = fixture.clock.clock() };
+
+    var call: AskCall = .{ .place = place, .arena = .init(testing.allocator) };
+    defer call.arena.deinit();
+    const thread = try std.Thread.spawn(.{}, AskCall.run, .{&call});
+    const opened_ok = AskCall.wait_open(&runner) catch false;
+    if (!opened_ok) call.stop.store(true, .release);
+    const opened = try fixture.take();
+    defer testing.allocator.free(opened);
+    var request_buffer: [64]u8 = undefined;
+    const request = try std.fmt.bufPrint(&request_buffer, "{s}", .{runner.ask_request.items});
+    var line_buffer: [512]u8 = undefined;
+    try runner.handle_line(try std.fmt.bufPrint(&line_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":{{\"value\":\"{{\\\"answers\\\":[{{\\\"picked\\\":[0],\\\"text\\\":\\\"\\\"}}]}}\"}}}}}}", .{request}));
+    thread.join();
+    try testing.expect(opened_ok);
+    // The card: one select whose title is the prefix and the questions as JSON, in
+    // request.opened and in the call to the host.
+    try testing.expectEqual(@as(usize, 1), count(opened, "\"method\":\"request/dialog\""));
+    try testing.expectEqual(@as(usize, 2), count(opened, "\"kind\":\"select\",\"title\":\"ymir.ask_user {\\\"questions\\\":[{\\\"question\\\":\\\"Which database?\\\",\\\"options\\\":[{\\\"label\\\":\\\"SQLite\\\",\\\"recommended\\\":true},{\\\"label\\\":\\\"Postgres\\\"}]}]}\"}"));
+    try testing.expectEqualStrings("The user answered:\nQ: Which database?\nA: SQLite (your recommendation)\n", call.text);
+    const resolved = try fixture.take();
+    defer testing.allocator.free(resolved);
+    try testing.expectEqual(@as(usize, 1), count(resolved, "\"type\":\"request.resolved\""));
+    try testing.expectEqual(@as(usize, 1), count(resolved, "\"decision\":{\"value\":\"{\\\"answers\\\":[{\\\"picked\\\":[0],\\\"text\\\":\\\"\\\"}]}\"}"));
+    try testing.expectEqual(@as(usize, 1), count(resolved, "\"id\":7,\"result\":{\"seq\":"));
+    try testing.expectEqualStrings("", runner.ask_request.items);
+
+    // A stop while the card is open: the runner resolves it cancelled; a late answer gets
+    // conflict.
+    var stopped: AskCall = .{ .place = place, .arena = .init(testing.allocator) };
+    defer stopped.arena.deinit();
+    const second = try std.Thread.spawn(.{}, AskCall.run, .{&stopped});
+    const second_open = AskCall.wait_open(&runner) catch false;
+    const second_request = try std.fmt.bufPrint(&request_buffer, "{s}", .{runner.ask_request.items});
+    stopped.stop.store(true, .release);
+    second.join();
+    try testing.expect(second_open);
+    try runner.ask_poll();
+    try testing.expectEqualStrings(ask_card.STOPPED, stopped.text);
+    try testing.expectEqualStrings("", runner.ask_request.items);
+    try runner.handle_line(try std.fmt.bufPrint(&line_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":{{\"cancelled\":true}}}}}}", .{second_request}));
+    const closed = try fixture.take();
+    defer testing.allocator.free(closed);
+    try testing.expectEqual(@as(usize, 1), count(closed, "\"decision\":{\"cancelled\":true}"));
+    try testing.expectEqual(@as(usize, 1), count(closed, "\"id\":8,\"error\":"));
+    try testing.expectEqual(@as(usize, 1), count(closed, "conflict"));
+}
+
+test "runner: the backlog methods add, answer, set, list and clear; each change sends backlog.changed" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var options = fixture.options(fixture.root, null);
+    options.state_root = fixture.root;
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    const Case = struct { line: []const u8, has: []const []const u8 };
+    const cases = [_]Case{
+        // add ? TEXT: a question; the reply is the item, the event names it, and has no seq.
+        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x-ymir/backlog/set\",\"params\":{\"session\":\"s_1\",\"op\":\"add\",\"kind\":\"question\",\"text\":\"Use SQLite?\"}}", .has = &.{ "\"type\":\"x-ymir/backlog.changed\"", "\"data\":{\"change\":\"added\",\"id\":1}", "\"id\":1,\"result\":{\"item\":{\"id\":1,\"kind\":\"question\",\"text\":\"Use SQLite?\",\"state\":\"open\",\"source\":\"s_1\"" } },
+        // add TEXT: a task.
+        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"x-ymir/backlog/set\",\"params\":{\"session\":\"s_1\",\"op\":\"add\",\"text\":\"Write the docs\"}}", .has = &.{"\"item\":{\"id\":2,\"kind\":\"task\""} },
+        // ID RESPONSE: approved with the answer, by the user.
+        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"x-ymir/backlog/answer\",\"params\":{\"session\":\"s_1\",\"id\":1,\"state\":\"approved\",\"answer\":\"yes, do it\"}}", .has = &.{ "\"data\":{\"change\":\"answered\",\"id\":1}", "\"state\":\"approved\",\"answer\":\"yes, do it\",\"answer_by\":\"user\"" } },
+        // edit, done and blocked.
+        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"x-ymir/backlog/set\",\"params\":{\"session\":\"s_1\",\"op\":\"edit\",\"id\":2,\"text\":\"Write the guide\"}}", .has = &.{"\"text\":\"Write the guide\""} },
+        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"x-ymir/backlog/set\",\"params\":{\"session\":\"s_1\",\"op\":\"blocked\",\"id\":2,\"need\":\"a key\"}}", .has = &.{"\"state\":\"blocked\",\"need\":\"a key\""} },
+        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"x-ymir/backlog/set\",\"params\":{\"session\":\"s_1\",\"op\":\"done\",\"id\":2,\"ref\":\"abc123\"}}", .has = &.{ "\"data\":{\"change\":\"set\",\"id\":2}", "\"state\":\"done\",\"done_ref\":\"abc123\"" } },
+        // list: open and approved; list ID: one item in full.
+        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"x-ymir/backlog/list\",\"params\":{\"session\":\"s_1\"}}", .has = &.{"\"id\":7,\"result\":{\"items\":[{\"id\":1,"} },
+        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"x-ymir/backlog/list\",\"params\":{\"session\":\"s_1\",\"state\":\"all\"}}", .has = &.{"\"id\":8,\"result\":{\"items\":[{\"id\":2,"} },
+        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"x-ymir/backlog/list\",\"params\":{\"session\":\"s_1\",\"id\":2}}", .has = &.{"\"id\":9,\"result\":{\"items\":[{\"id\":2,"} },
+        // An unknown id or state: an error that names the forms.
+        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"x-ymir/backlog/set\",\"params\":{\"session\":\"s_1\",\"op\":\"done\",\"id\":99}}", .has = &.{ "\"id\":10,\"error\":", "no backlog item #99" } },
+        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"x-ymir/backlog/list\",\"params\":{\"session\":\"s_1\",\"state\":\"later\"}}", .has = &.{"\"id\":11,\"error\":"} },
+        // clear all without confirm removes nothing.
+        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"x-ymir/backlog/clear\",\"params\":{\"session\":\"s_1\",\"state\":\"all\"}}", .has = &.{ "\"id\":12,\"error\":", "send confirm true" } },
+        // clear: the done and rejected items.
+        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"x-ymir/backlog/clear\",\"params\":{\"session\":\"s_1\"}}", .has = &.{ "\"data\":{\"change\":\"cleared\",\"removed\":1}", "\"id\":13,\"result\":{\"removed\":1}" } },
+        // A new item after the clear gets a new id: 3, never 2 again.
+        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"x-ymir/backlog/set\",\"params\":{\"session\":\"s_1\",\"op\":\"add\",\"text\":\"Again\"}}", .has = &.{"\"item\":{\"id\":3,"} },
+        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"x-ymir/backlog/clear\",\"params\":{\"session\":\"s_1\",\"state\":\"all\",\"confirm\":true}}", .has = &.{"\"id\":15,\"result\":{\"removed\":2}"} },
+        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"x-ymir/backlog/clear\",\"params\":{\"session\":\"s_1\",\"id\":1}}", .has = &.{ "\"id\":16,\"error\":", "no backlog item #1" } },
+    };
+    for (cases) |case| {
+        try runner.handle_line(case.line);
+        const lines = try fixture.take();
+        defer testing.allocator.free(lines);
+        for (case.has) |part| {
+            if (count(lines, part) == 0) {
+                std.debug.print("missing {s}\nin {s}\n", .{ part, lines });
+                return error.TestUnexpectedResult;
+            }
+        }
+        // No backlog event is stored: no line has a seq.
+        try testing.expectEqual(@as(usize, 0), count(lines, "\"seq\":"));
+    }
+    try testing.expectEqualStrings(runner.root, runner.backlog_project());
+}

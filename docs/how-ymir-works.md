@@ -300,8 +300,8 @@ its methods are the string functions (`r:match(p)`).
   `db`, `transcript`, `claim`, `worker`, `done`, `decide`, `decisions`, `ask_user`. They bind through an interface
   passed in (`server/src/codemode/helpers.zig:Coordination`). Without it each raises "NAME: not available in this
   server yet". A runner binds it for main, a worker and an oracle (`server/src/runner/coordination.zig`), and each
-  helper refuses what the caller's role may not do. `db` and `transcript` are not built there yet. `ask_user` reads its
-  questions and then raises: the user's question card from a codemode call is not built yet.
+  helper refuses what the caller's role may not do. `db` and `transcript` are not built there yet. `ask_user` opens the
+  user's question card (section 6) and waits for the answer; a worker has no card, so its call fails and names msg{}.
 
 A list of a helper result encodes as `[]` also when it is empty; `json.encode({})` gives `{}`. In the arguments of a
 tool call an empty table is an empty list (`accept={}` is sent as `"accept":[]`).
@@ -469,6 +469,74 @@ limits are in [security.md](security.md#file-undo-and-rewind). Tests: `server/sr
 rewind: the messages since the checkpoint leave the context and the report takes their place" and
 `server/src/agent/agent_test.zig` "agent core: rewind with files puts back the files the exploration changed and says
 so in the note".
+
+### The question card
+
+`ask_user{questions}` asks the user without ending the turn (`server/src/runner/ask_card.zig:ask_user`). The
+questions go on one card: the runner writes `request.opened` and sends `request/dialog` of kind `select` to the
+drive clients; the title is `ymir.ask_user ` and the questions as JSON, the form the app reads. The call waits for
+the answer `{"answers":[{"picked":[...],"text":"...","remember":bool}]}` and returns it as text ("Q: ... A: ...").
+One card is open at a time; a second call gets "another question card is open". A dismissal, the 24 h limit or a
+stop ends the wait, and a stop resolves the card `cancelled`. Each answer goes to the `ask_log` of server.db; an
+answer the user asked to keep answers the same question key in the same folder for 90 days, with no card. A worker
+has no card: its ask_user{} is refused and it asks its parent with `msg{call=true}`. The answer is data for the
+model, not a grant: the policy check never reads it. Tests:
+`server/src/runner/runner_test.zig` "runner: ask_user's card is a request/dialog select; its answer goes to the waiting call, a stop closes it" and
+`server/src/runner/ask_card.zig` "ask card: the call waits for the answer, logs it, and a kept answer answers the next call without a card".
+
+### The backlog
+
+The backlog keeps the user's questions and answers alive across folds and sessions
+(`server/src/workers/backlog.zig`). It is one `backlog` table in planner.db, keyed by the project id, so every
+session of a project sees the same items. An item is a `question` or a `task`; its state is `open`, `approved`,
+`rejected`, `done` or `blocked`. An id is never given again.
+
+- Only the user answers, approves, rejects, opens or removes an item: the `x-ymir/backlog/*` wire methods
+  ([wire.md](wire.md#methods)). Each change sends `x-ymir/backlog.changed` and one `[ymir backlog]` notice line to
+  the running agent.
+- The agent has `backlog{add=TEXT, kind?}`, `backlog{id=N, done=REF}` and `backlog{id=N, blocked=NEED}`. A call
+  with `state` or `answer` is refused (`server/src/runner/coordination.zig:backlog_call`).
+- A fold note ends with a `[ymir backlog]` block when the project has open or approved items: each approved item
+  with its answer, then each open question, at most 20 lines or 2 KiB, then "N more: query{from="backlog"}". With
+  no items the block is absent. The block comes from the rows at each fold, never from a summary: a block that the
+  summary wrote is cut (`server/src/agent/fold.zig:backlog_cut`).
+- ask_user{} on a question that names an approved or rejected item (`#N`) returns the user's answer with
+  "already answered (#N)" and opens no card.
+
+The backlog grants nothing: the policy check never reads it. Tests:
+`server/src/workers/backlog.zig` "backlog: the fold block is absent with no items, lists approved items and open questions, and caps at 20",
+`server/src/agent/agent_test.zig` "agent core: a fold note gets the backlog block from its source; a block the summary wrote goes",
+`server/src/runner/ask_card.zig` "ask card: a question that names an answered backlog item gets its answer and no card" and
+`server/src/runner/coordination.zig` "runner coordination: backlog{} adds, marks done or blocked; an answer or a state is the user's and is refused".
+
+### The risk review
+
+With the setting `review_risky` on, a worker's risky change gets an independent review before its parent hears of
+the end (`server/src/workers/risk_review.zig`).
+
+- At `done{}`, the worker's runner reads the diff of its checkout since the fork point: the merge base of its HEAD
+  and the HEAD of the main checkout, plus the uncommitted changes of tracked files. A path that names security
+  (lock, policy, sandbox, secret, auth, credential, permission and the like), a schema or migration, the settings,
+  a deleted test, a gate or CI file, or a diff over 400 lines or 20 files is a reason. With no reason there is no
+  review. The reasons, the `--stat`, the fork and the head go with the report request, and the run's review is
+  pending.
+- The scheduler's `NoticeHook` holds the end notice of a done run whose review is pending or running. The host's
+  loop then starts the reviewer: a read-only, temporary `reviewer` child of the worker in its checkout, on
+  `review_model` (unset: the host's default model). Its brief names the reasons and the reviewed range
+  `git diff FORK HEAD`. Its usage counts in the worker's subtree; its own end mail is marked read.
+- The reviewer's answer, trimmed and cut at 6000 bytes on a character, is the verdict. A reviewer that ends with no
+  answer gives `review failed: the reviewer ended (...)`; one that runs past `review_timeout` minutes (default 15)
+  is cancelled and gives `review failed: timed out after N min`. In each case the held notice goes, with
+  "Risk review (reasons) by model:" and the verdict before the answer.
+- While the review runs, the parent's `wait{}` on the worker says "Its work is done; its risk review is running."
+  A resume of the worker clears the review: its next `done{}` classifies again.
+
+A reviewer never stops the end: every outcome releases the notice. Tests:
+`server/src/workers/risk_review.zig` "risk review: a safe diff gives no reasons; each risky path gives its kind",
+`server/src/workers/risk_review.zig` "risk review: classify reads a worktree's diff since the main checkout's HEAD; off or safe gives none",
+`server/src/workers/risk_review.zig` "risk review: the host holds the end notice, runs a read-only reviewer and sends the verdict with it",
+`server/src/workers/risk_review.zig` "risk review: a reviewer that dies or times out gives review failed, and the end still goes" and
+`server/src/runner/coordination.zig` "risk review: wait{} on a done worker says its review runs; a finished review follows its answer".
 
 ### Process hardening
 

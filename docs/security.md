@@ -93,6 +93,22 @@ that the user allowed for the session or the project (the `policy_grants` list) 
 texts; a grant never turns a deny into allow. The audit row names the action that the deciding rule covers, for
 example `exec git commit -m y` of `git add x && git commit -m y` under `ask exec git commit *`.
 
+## The question card
+
+ask_user{} shows the user a question card in the main session only; a worker has none and asks its parent. The
+answer is data for the model: it never allows a tool call, and the policy check does not read it. Each answer is
+logged in server.db (`ask_log`: the time, the folder, the question key, the question and the answer). A kept answer
+("remember") answers the same key in the same folder for 90 days, and only when the user chose to keep it; it is
+marked "remembered" in the text the model gets.
+
+## The backlog
+
+The project's backlog (planner.db) holds the user's answers so that a fold does not lose them. Only a client of the
+user writes an answer, an approval, a rejection, a reopen or a removal (the `x-ymir/backlog/*` methods); the agent's
+`backlog{}` only adds items and marks them done or blocked, and a call that tries to set a state or an answer is
+refused. An approved item never grants a tool permission: the policy check does not read the backlog. `clear` with
+`state: "all"` removes every item of the project and needs `confirm: true`.
+
 ## Worker asks and escalation
 
 A worker shows no card. Its ask goes to its parent, the holder, which answers in code by its own policy and grants:
@@ -128,6 +144,15 @@ A holder can send an action that its policy allows on to someone else, with the 
   tool `approval{id, answer="allow"|"deny", note?}`. Only the holder's model can answer, and only that row.
 - When both kinds match the actions of one call, `user` wins. `escalate` never turns a deny into an allow.
 - An entry without `match`, or with another `to`, closes its layer like a policy that does not parse.
+
+## The risk review
+
+A worker's change that touches security code, a schema or migration, the settings, the tests (a deleted test), a
+gate or CI file, or more than 400 lines or 20 files gets a second look when `review_risky` is on. The reviewer is a
+read-only, temporary run in the worker's checkout: it cannot edit, write, commit or start workers. Its verdict goes
+to the parent with the worker's end notice, so a parent hears of a risky change and its review together. The review
+never blocks the end: a failed or timed-out review still sends the notice, with `review failed: <why>` as its
+verdict. The review only informs the parent: it grants and refuses nothing, and a merge stays the parent's choice.
 
 ## Scripts
 

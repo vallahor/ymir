@@ -567,6 +567,25 @@ pub fn auto_download(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Alloca
     return std.meta.stringToEnum(OnOff, plain_string(merged.value.?).?).? == .on;
 }
 
+/// The risk review settings: `review_risky` on, `review_model` (empty: unset) and
+/// `review_timeout` in minutes.
+pub const RiskReview = struct { on: bool, model: []const u8, timeout_minutes: u32 };
+
+/// The `review_risky`, `review_model` and `review_timeout` settings. The strings are views
+/// into `stack`.
+pub fn risk_review(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocator.Error!RiskReview {
+    const risky = try merge(gpa, stack, "review_risky");
+    const model = try merge(gpa, stack, "review_model");
+    const timeout = try merge(gpa, stack, "review_timeout");
+    return .{
+        // merge gives only one of the table's choices, and they are the tags.
+        .on = std.meta.stringToEnum(OnOff, plain_string(risky.value.?).?).? == .on,
+        .model = if (model.value) |json| plain_string(json) orelse "" else "",
+        // merge gives a positive integer; one over u32 keeps the default.
+        .timeout_minutes = std.fmt.parseInt(u32, std.mem.trim(u8, timeout.value.?, &std.ascii.whitespace), 10) catch 15,
+    };
+}
+
 /// The values of the on/off choices (`auto_download`, `sandbox`).
 const OnOff = enum { on, off };
 

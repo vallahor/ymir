@@ -74,6 +74,7 @@ pub const EventType = enum {
     /// Not in the schema file: the wire id stays the app's until the extensions join the schema.
     @"x-ymir/usage",
     @"x-ymir/grammar.notice",
+    @"x-ymir/backlog.changed",
 
     /// A durable event has a seq and is stored in the session log.
     pub fn durable(event_type: EventType) bool {
@@ -100,6 +101,7 @@ pub const EventType = enum {
             .@"x-ymir/oracle",
             .@"x-ymir/usage",
             .@"x-ymir/grammar.notice",
+            .@"x-ymir/backlog.changed",
             => false,
         };
     }
@@ -616,6 +618,7 @@ pub fn EventData(comptime event_type: EventType) type {
         .@"x-ymir/oracle" => XOracleData,
         .@"x-ymir/usage" => UsageData,
         .@"x-ymir/grammar.notice" => XGrammarNoticeData,
+        .@"x-ymir/backlog.changed" => XBacklogChangedData,
     };
 }
 
@@ -911,6 +914,109 @@ pub const FilesUndoResult = struct {
     left: []const []const u8,
     text: []const u8,
     seq: i64,
+};
+
+/// `question`: it needs the user's answer; `task`: work to do.
+pub const BacklogKind = enum { question, task };
+
+pub const BacklogState = enum { open, approved, rejected, done, blocked };
+
+/// Who set the answer: the user (a card, the list, a command) or a fold.
+pub const BacklogAnswerBy = enum { user, fold };
+
+/// One backlog item of the project.
+pub const BacklogItem = struct {
+    /// The number the user and the agent cite (`#12`); never reused.
+    id: i64,
+    kind: BacklogKind,
+    text: []const u8,
+    state: BacklogState,
+    /// The user's answer, verbatim.
+    answer: []const u8 = "",
+    /// The message that holds the answer.
+    answer_ref: []const u8 = "",
+    /// Null: no answer.
+    answer_by: ?BacklogAnswerBy = null,
+    /// For `blocked`: the outside input that is missing.
+    need: []const u8 = "",
+    /// For `done`: a commit, a step or a run id.
+    done_ref: []const u8 = "",
+    /// The session or run that added the item.
+    source: []const u8 = "",
+    /// ms.
+    created: i64,
+    updated: i64,
+    pub const omit_empty = .{ "answer", "answer_ref", "need", "done_ref", "source" };
+};
+
+/// One state, or every item.
+pub const BacklogFilter = enum { open, approved, rejected, done, blocked, all };
+
+pub const XBacklogListParams = struct {
+    session: []const u8,
+    /// Null: the `open` and `approved` items.
+    state: ?BacklogFilter = null,
+    /// One item in full; the state is not read.
+    id: ?i64 = null,
+    /// Default and most: 500.
+    limit: ?i64 = null,
+};
+
+pub const XBacklogListResult = struct {
+    /// Newest first.
+    items: []const BacklogItem,
+};
+
+pub const BacklogVerdict = enum { approved, rejected };
+
+/// The user's answer: the item gets the verdict and the answer text.
+pub const XBacklogAnswerParams = struct {
+    session: []const u8,
+    id: i64,
+    state: BacklogVerdict,
+    answer: []const u8 = "",
+    answer_ref: []const u8 = "",
+};
+
+pub const BacklogOp = enum { add, edit, done, blocked, open };
+
+/// add: `text` and `kind` (default task); edit: `id` and `text`; done: `id` and `ref`;
+/// blocked: `id` and `need`; open: `id` (the answer goes).
+pub const XBacklogSetParams = struct {
+    session: []const u8,
+    op: BacklogOp,
+    id: ?i64 = null,
+    kind: ?BacklogKind = null,
+    text: []const u8 = "",
+    ref: []const u8 = "",
+    need: []const u8 = "",
+};
+
+pub const XBacklogItemResult = struct {
+    item: BacklogItem,
+};
+
+/// No state and no id: the `done` and `rejected` items. `all` needs `confirm`.
+pub const XBacklogClearParams = struct {
+    session: []const u8,
+    state: ?BacklogFilter = null,
+    id: ?i64 = null,
+    confirm: bool = false,
+};
+
+pub const XBacklogClearResult = struct {
+    removed: i64,
+};
+
+pub const BacklogChange = enum { added, answered, set, cleared };
+
+/// A backlog item changed (not stored): clients read the list again.
+pub const XBacklogChangedData = struct {
+    change: BacklogChange,
+    /// The item; null for a clear.
+    id: ?i64 = null,
+    /// The items a clear removed.
+    removed: ?i64 = null,
 };
 
 pub const ItemsParams = struct {
@@ -1440,6 +1546,10 @@ pub const method_types = [_]MethodTypes{
     types("x-ymir/oracle", XParams, XResult),
     types("x-ymir/continue_at", XParams, XResult),
     types("x-ymir/usage", XParams, XResult),
+    types("x-ymir/backlog/list", XBacklogListParams, XBacklogListResult),
+    types("x-ymir/backlog/answer", XBacklogAnswerParams, XBacklogItemResult),
+    types("x-ymir/backlog/set", XBacklogSetParams, XBacklogItemResult),
+    types("x-ymir/backlog/clear", XBacklogClearParams, XBacklogClearResult),
 };
 
 comptime {
@@ -1583,6 +1693,13 @@ fn expect_json(expected: []const u8, value: anytype) !void {
 test "protocol: the grammar Install notice is an x-ymir event that is not stored" {
     try testing.expect(!EventType.@"x-ymir/grammar.notice".durable());
     try expect_json("{\"id\":\"json\",\"version\":\"v1\",\"extensions\":[\"json\"]}", XGrammarNoticeData{ .id = "json", .version = "v1", .extensions = &.{"json"} });
+}
+
+test "protocol: backlog changes are an x-ymir event that is not stored; an item leaves out empty texts" {
+    try testing.expect(!EventType.@"x-ymir/backlog.changed".durable());
+    try expect_json("\"x-ymir/backlog.changed\"", EventType.@"x-ymir/backlog.changed");
+    try expect_json("{\"change\":\"answered\",\"id\":12}", XBacklogChangedData{ .change = .answered, .id = 12 });
+    try expect_json("{\"id\":3,\"kind\":\"question\",\"text\":\"Use SQLite?\",\"state\":\"open\",\"created\":1,\"updated\":2}", BacklogItem{ .id = 3, .kind = .question, .text = "Use SQLite?", .state = .open, .created = 1, .updated = 2 });
 }
 
 test "protocol: omit rules and non-finite floats" {

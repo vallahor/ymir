@@ -59,6 +59,8 @@ const guard_module = @import("../sandbox/guard.zig");
 
 pub const Agent = agent_module.Agent;
 const claude_module = @import("claude.zig");
+const ask_card_module = @import("ask_card.zig");
+const backlog_module = @import("../workers/backlog.zig");
 pub const Backend = claude_module.Backend;
 pub const Queue = queue_module.Queue;
 pub const QUEUE_MAX = queue_module.QUEUE_MAX;
@@ -395,6 +397,11 @@ pub const Runner = struct {
     approval_checked_ms: i64 = 0,
     /// The last resolved request: a later answer to it gets conflict.
     resolved_request: std.ArrayList(u8) = .empty,
+    /// The user's question card of ask_user{} (ask_card.zig); null: this runner has none.
+    ask_card: ?*ask_card_module.Card = null,
+    /// The open question card: its request id (empty: none) and its `request/dialog` call id.
+    ask_request: std.ArrayList(u8) = .empty,
+    ask_rpc: u64 = 0,
     /// The ids of the runner's calls to the host.
     rpc_count: u64 = 0,
     /// The agent said `pending`: no step until its wake (or the loop's fallback timeout).
@@ -445,6 +452,8 @@ pub const Runner = struct {
     oracle_source: []u8 = &.{},
     /// An oracle session: its `oracleImport` as JSON. Owned by `gpa`.
     oracle_import: []u8 = &.{},
+    /// planner.db for the backlog methods, opened at the first call; null: not yet.
+    backlog_db: ?store.Db = null,
 
     /// A tool item that runs: its item id and what its events repeat. Owned by `gpa`.
     const OpenTool = struct {
@@ -794,6 +803,7 @@ pub const Runner = struct {
         runner.approval_call.deinit(runner.gpa);
         runner.approval_asked.deinit(runner.gpa);
         runner.resolved_request.deinit(runner.gpa);
+        runner.ask_request.deinit(runner.gpa);
         // A closing oracle gives main's calls back; it cannot end a later oracle.
         if (runner.oracle_source.len > 0 and valid_session_id(runner.oracle_source)) {
             var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
@@ -806,6 +816,7 @@ pub const Runner = struct {
         runner.gpa.free(runner.oracle_import);
         runner.writer.close();
         runner.project_db.close();
+        if (runner.backlog_db) |*db| db.close();
         runner.queue.deinit(runner.gpa);
         runner.command_context.deinit(runner.gpa);
         runner.turn.deinit(runner.gpa);
@@ -1759,6 +1770,210 @@ pub const Runner = struct {
         _ = try runner.resolve_approval(decision, answer.author orelse LOCAL_AUTHOR, true);
     }
 
+    // The question card
+
+    /// ask_user{}'s card: a posted card opens as a `request/dialog` select whose title is
+    /// ASK_TITLE and the questions; a card whose call stopped waiting resolves as cancelled.
+    pub fn ask_poll(runner: *Runner) !void {
+        const card = runner.ask_card orelse return;
+        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        if (card.take_withdrawn()) {
+            if (runner.ask_request.items.len > 0) _ = try runner.resolve_ask(arena, .{ .value = null }, LOCAL_AUTHOR);
+            return;
+        }
+        if (runner.ask_request.items.len > 0) return;
+        const questions = try card.take_posted(arena) orelse return;
+        var id_buffer: [ID_BYTES]u8 = undefined;
+        try runner.ask_request.appendSlice(runner.gpa, runner.new_id(&id_buffer, "rq"));
+        runner.rpc_count += 1;
+        runner.ask_rpc = runner.rpc_count;
+        const request: protocol.Request = .{
+            .request = runner.ask_request.items,
+            .session = runner.session_id,
+            .kind = .select,
+            .title = try std.mem.concat(arena, u8, &.{ ask_card_module.ASK_TITLE, questions }),
+        };
+        _ = try runner.publish(.@"request.opened", runner.turn_or_null(), null, null, request, null);
+        try event.write_request(runner.out, runner.ask_rpc, "request/dialog", request);
+        try runner.out.writeByte('\n');
+    }
+
+    /// A select's answer to the card: the answers (the value as sent, or the text of a string
+    /// value); null value: cancelled.
+    const AskAnswer = struct { value: ?[]const u8, author: ?protocol.Author = null };
+
+    /// The answer of a `DialogResult`; null: not one.
+    fn ask_answer_of(arena: std.mem.Allocator, json: []const u8) ?AskAnswer {
+        const Result = struct { value: codec.Raw = .{}, cancelled: bool = false, author: ?protocol.Author = null };
+        const result = codec.decode(Result, arena, json, null) catch return null;
+        const value = result.value.json;
+        if (result.cancelled or value.len == 0 or std.mem.eql(u8, value, "null")) return .{ .value = null, .author = result.author };
+        if (value[0] != '"') return .{ .value = value, .author = result.author };
+        const text = codec.decode([]const u8, arena, value, null) catch return null;
+        return .{ .value = text, .author = result.author };
+    }
+
+    fn is_ask_reply(runner: *const Runner, message: envelope.Message) bool {
+        if (runner.ask_request.items.len == 0) return false;
+        const id = std.fmt.parseInt(u64, message.id.json, 10) catch return false;
+        return id == runner.ask_rpc;
+    }
+
+    /// The host's reply to the card's `request/dialog`; an error reply cancels it.
+    fn ask_reply(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        const failed = message.@"error" != null or message.result.json.len == 0;
+        const answer = if (failed) AskAnswer{ .value = null } else ask_answer_of(arena, message.result.json) orelse AskAnswer{ .value = null };
+        _ = try runner.resolve_ask(arena, answer, answer.author orelse LOCAL_AUTHOR);
+    }
+
+    /// Resolves the open card: `request.resolved`, then the waiting call gets the answer.
+    /// Returns the event's seq.
+    fn resolve_ask(runner: *Runner, arena: std.mem.Allocator, answer: AskAnswer, author: protocol.Author) !i64 {
+        assert(runner.ask_request.items.len > 0);
+        var decision: std.Io.Writer.Allocating = .init(arena);
+        if (answer.value) |value| {
+            try decision.writer.writeAll("{\"value\":");
+            try codec.write_string(&decision.writer, value);
+            try decision.writer.writeByte('}');
+        } else try decision.writer.writeAll("{\"cancelled\":true}");
+        const seq = try runner.publish(.@"request.resolved", runner.turn_or_null(), null, author, protocol.RequestResolvedData{
+            .request = runner.ask_request.items,
+            .decision = .{ .json = decision.written() },
+            .author = author,
+        }, null);
+        runner.resolved_request.clearRetainingCapacity();
+        try runner.resolved_request.appendSlice(runner.gpa, runner.ask_request.items);
+        runner.ask_request.clearRetainingCapacity();
+        const card = runner.ask_card orelse return seq;
+        const value = answer.value orelse {
+            try card.resolve(null);
+            return seq;
+        };
+        try card.resolve(if (value.len <= ask_card_module.ANSWER_BYTES_MAX) value else null);
+        return seq;
+    }
+
+    // The backlog
+
+    /// The backlog's project key: the project id, or the root when the project has none.
+    pub fn backlog_project(runner: *const Runner) []const u8 {
+        return if (runner.project_id.len > 0) runner.project_id else runner.root;
+    }
+
+    /// planner.db of the state folder, opened at the first backlog call; null after an error
+    /// reply.
+    fn backlog_open(runner: *Runner, arena: std.mem.Allocator, id: codec.Raw) !?store.Db {
+        if (runner.backlog_db) |db| return db;
+        if (runner.state_root.len == 0) {
+            try runner.reply_unsupported(id, "x-ymir/backlog", "this runner has no state folder");
+            return null;
+        }
+        const path = try arena.dupeSentinel(u8, try std.fs.path.join(arena, &.{ runner.state_root, "planner.db" }), 0);
+        var refusal: store.Refusal = .{};
+        runner.backlog_db = store.open(.planner, path, .read_write, &refusal) catch |err| {
+            try runner.reply_kind(id, .internal, try std.fmt.allocPrint(arena, "backlog: planner.db did not open: {t}", .{err}));
+            return null;
+        };
+        return runner.backlog_db;
+    }
+
+    fn backlog_failed(runner: *Runner, arena: std.mem.Allocator, id: codec.Raw, err: backlog_module.Error) !void {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return runner.reply_kind(id, .internal, try std.fmt.allocPrint(arena, "backlog: {t}", .{err}));
+    }
+
+    fn backlog_refused(runner: *Runner, arena: std.mem.Allocator, id: codec.Raw, refusal: backlog_module.Refusal, item: i64) !void {
+        return switch (refusal) {
+            .no_item => runner.reply_kind(id, .not_found, try std.fmt.allocPrint(arena, "no backlog item #{d}; x-ymir/backlog/list gives the items (state open, approved, rejected, done, blocked or all)", .{item})),
+            .empty_text, .too_long => runner.reply_kind(id, .invalid_params, refusal.text()),
+        };
+    }
+
+    /// `x-ymir/backlog/list`: one item by id, or the items of a state (default: open and
+    /// approved), newest first.
+    fn backlog_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        const params = try runner.params_of(protocol.XBacklogListParams, arena, message) orelse return;
+        const db = try runner.backlog_open(arena, message.id) orelse return;
+        const project = runner.backlog_project();
+        if (params.id) |item_id| {
+            const found = backlog_module.get(db, arena, project, item_id) catch |err| return runner.backlog_failed(arena, message.id, err);
+            const item = found orelse return runner.backlog_refused(arena, message.id, .no_item, item_id);
+            return runner.reply(message.id, protocol.XBacklogListResult{ .items = &.{item} });
+        }
+        const asked = params.limit orelse backlog_module.LIST_MAX;
+        if (asked < 1) return runner.reply_path(message.id, "limit", "limit: at least 1");
+        const limit: u32 = @intCast(@min(asked, backlog_module.LIST_MAX));
+        const items = backlog_module.list(db, arena, project, params.state, limit) catch |err| return runner.backlog_failed(arena, message.id, err);
+        try runner.reply(message.id, protocol.XBacklogListResult{ .items = items });
+    }
+
+    /// `x-ymir/backlog/answer`: the user's verdict and answer. Only a client sends it; no agent
+    /// tool sets an answer.
+    fn backlog_answer(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        const params = try runner.params_of(protocol.XBacklogAnswerParams, arena, message) orelse return;
+        const db = try runner.backlog_open(arena, message.id) orelse return;
+        const given: backlog_module.Answer = .{ .verdict = params.state, .text = params.answer, .ref = params.answer_ref };
+        const result = backlog_module.answer(db, runner.backlog_project(), params.id, given, runner.clock.wall_ms()) catch |err| return runner.backlog_failed(arena, message.id, err);
+        if (result == .refused) return runner.backlog_refused(arena, message.id, result.refused, params.id);
+        return runner.backlog_changed(arena, message.id, .answered, params.id);
+    }
+
+    /// `x-ymir/backlog/set`: add, edit, done, blocked or open.
+    fn backlog_set(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        const params = try runner.params_of(protocol.XBacklogSetParams, arena, message) orelse return;
+        const db = try runner.backlog_open(arena, message.id) orelse return;
+        const project = runner.backlog_project();
+        const now = runner.clock.wall_ms();
+        const change: backlog_module.Change = switch (params.op) {
+            .add => {
+                const new: backlog_module.New = .{ .kind = params.kind orelse .task, .text = params.text, .source = runner.session_id };
+                const added = backlog_module.add(db, project, new, now) catch |err| return runner.backlog_failed(arena, message.id, err);
+                return switch (added) {
+                    .ok => |item_id| runner.backlog_changed(arena, message.id, .added, item_id),
+                    .refused => |refusal| runner.backlog_refused(arena, message.id, refusal, 0),
+                };
+            },
+            .edit => .{ .edit = params.text },
+            .done => .{ .done = params.ref },
+            .blocked => .{ .blocked = params.need },
+            .open => .open,
+        };
+        const item_id = params.id orelse return runner.reply_path(message.id, "id", "id: required for edit, done, blocked and open");
+        const result = backlog_module.set(db, project, item_id, change, now) catch |err| return runner.backlog_failed(arena, message.id, err);
+        if (result == .refused) return runner.backlog_refused(arena, message.id, result.refused, item_id);
+        return runner.backlog_changed(arena, message.id, .set, item_id);
+    }
+
+    /// `x-ymir/backlog/clear`: by default the done and rejected items; one state, one id, or
+    /// every item with `confirm`. Only a client sends it.
+    fn backlog_clear(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        const params = try runner.params_of(protocol.XBacklogClearParams, arena, message) orelse return;
+        if (params.id != null and params.state != null) return runner.reply_path(message.id, "id", "give id or state, not both");
+        const what: backlog_module.Clear = if (params.id) |item_id| .{ .id = item_id } else if (params.state) |state| switch (state) {
+            .all => if (params.confirm) .all else return runner.reply_path(message.id, "confirm", "clear all removes every item of the project: send confirm true"),
+            inline else => |tag| .{ .state = @field(backlog_module.State, @tagName(tag)) },
+        } else .finished;
+        const db = try runner.backlog_open(arena, message.id) orelse return;
+        const removed = backlog_module.clear(db, runner.backlog_project(), what) catch |err| return runner.backlog_failed(arena, message.id, err);
+        if (what == .id and removed == 0) return runner.backlog_refused(arena, message.id, .no_item, what.id);
+        _ = try runner.publish(.@"x-ymir/backlog.changed", null, null, null, protocol.XBacklogChangedData{ .change = .cleared, .removed = removed }, null);
+        if (removed > 0) try runner.agent.notice(try std.fmt.allocPrint(arena, "[ymir backlog] The user removed {d} backlog item{s}.", .{ removed, if (removed == 1) "" else "s" }));
+        try runner.reply(message.id, protocol.XBacklogClearResult{ .removed = removed });
+    }
+
+    /// After a change of one item: `x-ymir/backlog.changed`, one notice line for the agent, and
+    /// the item as the reply.
+    fn backlog_changed(runner: *Runner, arena: std.mem.Allocator, id: codec.Raw, change: protocol.BacklogChange, item_id: i64) !void {
+        const db = runner.backlog_db.?;
+        const found = backlog_module.get(db, arena, runner.backlog_project(), item_id) catch |err| return runner.backlog_failed(arena, id, err);
+        const item = found orelse return runner.backlog_refused(arena, id, .no_item, item_id);
+        _ = try runner.publish(.@"x-ymir/backlog.changed", null, null, null, protocol.XBacklogChangedData{ .change = change, .id = item_id }, null);
+        try runner.agent.notice(try backlog_module.notice_line(arena, change, item));
+        try runner.reply(id, protocol.XBacklogItemResult{ .item = item });
+    }
+
     // Requests
 
     /// Serves one line from the host. Replies and events go to `out`.
@@ -1771,7 +1986,10 @@ pub const Runner = struct {
             .message => |message| message,
         };
         // Notifications get no reply; a reply answers the runner's own call.
-        if (message.kind == .reply) return runner.approval_reply(arena, message);
+        if (message.kind == .reply) {
+            if (runner.is_ask_reply(message)) return runner.ask_reply(arena, message);
+            return runner.approval_reply(arena, message);
+        }
         if (message.kind != .request) return;
         const index = methods.find(message.method) orelse {
             return runner.reply_error(message.id, envelope.method_not_found(message.method));
@@ -1810,6 +2028,10 @@ pub const Runner = struct {
             .@"files/history" => runner.files_history(arena, message),
             .@"files/undo" => runner.files_undo(arena, message, caller),
             .@"x-ymir/payload" => runner.payload(arena, message),
+            .@"x-ymir/backlog/list" => runner.backlog_list(arena, message),
+            .@"x-ymir/backlog/answer" => runner.backlog_answer(arena, message),
+            .@"x-ymir/backlog/set" => runner.backlog_set(arena, message),
+            .@"x-ymir/backlog/clear" => runner.backlog_clear(arena, message),
             else => runner.reply_unsupported(message.id, message.method, "not served by the fake agent"),
         };
     }
@@ -2623,6 +2845,13 @@ pub const Runner = struct {
     /// An answer by `request/respond`: the open request resolves; a resolved one gets conflict.
     fn request_respond(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller) !void {
         const params = try runner.params_of(protocol.RespondParams, arena, message) orelse return;
+        if (runner.ask_request.items.len > 0 and std.mem.eql(u8, params.request, runner.ask_request.items)) {
+            const answer = ask_answer_of(arena, params.decision.json) orelse {
+                return runner.reply_kind(message.id, .invalid_params, "decision: {\"value\": the answers} or {\"cancelled\": true}");
+            };
+            const seq = try runner.resolve_ask(arena, answer, caller.author);
+            return runner.reply(message.id, protocol.SeqResult{ .seq = seq });
+        }
         if (runner.approval_request.items.len == 0 or !std.mem.eql(u8, params.request, runner.approval_request.items)) {
             if (std.mem.eql(u8, params.request, runner.resolved_request.items) and params.request.len > 0) {
                 return runner.reply_kind(message.id, .conflict, "the request is resolved");

@@ -18,6 +18,7 @@ const limit_module = @import("limit.zig");
 const cleanup_module = @import("cleanup.zig");
 const protocol = @import("../wire/protocol.zig");
 const sources = @import("../search/sources.zig");
+const risk_review = @import("risk_review.zig");
 
 const Actor = actor_module.Actor;
 const Msg = actor_module.Msg;
@@ -117,13 +118,16 @@ pub const LIMIT_PREFIX = "[ymir limit] ";
 /// `subtree`: the totals of the run and every run under it; the token count and the
 /// subtree cost come from them, the own cost from the run.
 pub fn end_text(gpa: std.mem.Allocator, run: *const Run, subtree: run_module.Usage, answer: []const u8, config: actor_module.Config) error{OutOfMemory}![]u8 {
+    var review_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer review_arena.deinit();
+    const review = try risk_review.notice_of(review_arena.allocator(), run);
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
-    end_text_write(&out.writer, run, subtree, answer, config) catch return error.OutOfMemory;
+    end_text_write(&out.writer, run, subtree, answer, review, config) catch return error.OutOfMemory;
     return out.toOwnedSlice();
 }
 
-fn end_text_write(w: *std.Io.Writer, run: *const Run, subtree: run_module.Usage, answer: []const u8, config: actor_module.Config) std.Io.Writer.Error!void {
+fn end_text_write(w: *std.Io.Writer, run: *const Run, subtree: run_module.Usage, answer: []const u8, review: []const u8, config: actor_module.Config) std.Io.Writer.Error!void {
     const head = switch (run.state) {
         .done => "completed",
         .cancelled => "cancelled",
@@ -150,6 +154,7 @@ fn end_text_write(w: *std.Io.Writer, run: *const Run, subtree: run_module.Usage,
     try w.writeAll("; subtree: ");
     try cost_text(w, subtree.cost);
     try w.writeAll(" (excludes summaries and keepwarm)");
+    if (review.len != 0) try w.print("\n\n{s}", .{review});
     if (answer.len != 0) try w.print("\n\n{s}", .{answer});
 }
 
@@ -344,7 +349,7 @@ pub const Scheduler = struct {
 
     /// The full last answer of `index` (owned by `gpa`): the kept one whose write failed, else
     /// the row's; null when there is no row.
-    fn answer_read(scheduler: *Scheduler, gpa: std.mem.Allocator, index: u32) Error!?[]u8 {
+    pub fn answer_read(scheduler: *Scheduler, gpa: std.mem.Allocator, index: u32) Error!?[]u8 {
         const entry = &scheduler.actor.entries.items[index];
         if (entry.answer_unsaved) |answer| return try gpa.dupe(u8, answer);
         return db_module.run_answer(scheduler.db, gpa, entry.run.id);
@@ -526,7 +531,7 @@ pub const Scheduler = struct {
     /// Writes the run row, with the kept answer whose write failed. A write that fails marks
     /// the run unsaved, with one log line until a write reaches project.db again; the caller
     /// gets the error.
-    fn persist(scheduler: *Scheduler, index: u32) Error!void {
+    pub fn persist(scheduler: *Scheduler, index: u32) Error!void {
         const entry = &scheduler.actor.entries.items[index];
         db_module.run_put(scheduler.db, scheduler.gpa, &entry.run, scheduler.actor.session_of(index), entry.answer_unsaved) catch |err| {
             if (!entry.unsaved) std.log.warn("workers: run {s} ({t}) did not reach project.db: {t}; it is written again on a later tick", .{ entry.run.id, entry.run.state, err });
@@ -556,8 +561,10 @@ pub const Scheduler = struct {
         defer gpa.free(text);
         const now = scheduler.clock.wall_ms();
         // A consultant's answer is its caller's tool result: the notice is read history, and
-        // the ring still ends the caller's wait.
-        _ = try db_module.mail_send(scheduler.db, .{ .sender = db_module.SENDER_YMIR, .recipient = recipient, .text = text, .read = run.agent == .consultant }, now);
+        // the ring still ends the caller's wait. A risk reviewer's answer is its parent's
+        // verdict, which goes in the parent's own end notice.
+        const read = run.agent == .consultant or risk_review.is_reviewer(run);
+        _ = try db_module.mail_send(scheduler.db, .{ .sender = db_module.SENDER_YMIR, .recipient = recipient, .text = text, .read = read }, now);
         if (scheduler.options.ring) |r| r.ring(run.parent);
         const watchers = try db_module.monitors_of(scheduler.db, gpa, run.id);
         defer {

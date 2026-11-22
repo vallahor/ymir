@@ -49,6 +49,8 @@ pub const Request = struct {
     how: ?run_module.CleanupHow = null,
     /// report: the status the sender's done{} gave.
     status: ?run_module.Report = null,
+    /// report: the pending risk review (`risk_review.Review` as JSON); empty: none.
+    review: []const u8 = "",
 };
 
 pub const Reply = struct {
@@ -150,7 +152,7 @@ fn handle(scheduler: *scheduler_module.Scheduler, arena: std.mem.Allocator, send
         .report => {
             const status = request.status orelse return .{ .ok = false, .@"error" = "report needs a status: pass, issues or blocked" };
             const index = scheduler.actor.find(sender) orelse return .{ .ok = false, .@"error" = "no such run" };
-            try scheduler.send(.{ .report = .{ .run = index, .status = status } });
+            try scheduler.send(.{ .report = .{ .run = index, .status = status, .review = request.review } });
             return .{ .ok = true, .id = sender };
         },
     }

@@ -122,7 +122,8 @@ pub const Msg = union(enum) {
     /// The parent (or a person) sends a run text: a done or sleeping run starts again.
     @"resume": struct { run: u32, text: []const u8 },
     /// The run's done{} gave its status.
-    report: struct { run: u32, status: run_module.Report },
+    /// `review`: its pending risk review as JSON; empty: none.
+    report: struct { run: u32, status: run_module.Report, review: []const u8 = "" },
     /// The bell rang for a new mail row to `run`.
     mail: struct { run: u32, sender: []const u8, reply_to: i64 = 0 },
     /// The end notice of `run` reached its parent (after the scheduler's hold point).
@@ -294,6 +295,8 @@ pub const Actor = struct {
                 const run = actor.get(r.run);
                 if (run.state.terminal()) return;
                 run.report = r.status;
+                try run.set(actor.gpa, "risk_review", r.review);
+                run.risk_review_state = if (r.review.len != 0) .pending else .none;
                 try out.add(.{ .persist = r.run });
             },
             .@"resume" => |r| {
@@ -305,6 +308,9 @@ pub const Actor = struct {
                         run.wait_kind = .none;
                         run.told = false;
                         run.cleanup_asks = 0;
+                        // A review covers one report: the next done{} classifies again.
+                        try run.set(actor.gpa, "risk_review", "");
+                        run.risk_review_state = .none;
                         actor.requeue(r.run);
                         try out.add(.{ .persist = r.run });
                     },

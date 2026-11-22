@@ -216,6 +216,25 @@ pub const Cut = struct {
     prev: Digest,
 };
 
+/// The head of the backlog block: a fold note ends with the project's approved items and open
+/// questions when it has any (workers/backlog.zig), before the codemode digest.
+pub const BACKLOG_HEAD = "[ymir backlog] The project's backlog: an answer here is the user's and stands; do not ask it again.";
+
+/// The lines of the backlog block now; "" when the project has none. The text lives in `arena`.
+pub const BlockSource = struct {
+    context: *anyopaque,
+    block: *const fn (context: *anyopaque, arena: Allocator) Allocator.Error![]const u8,
+};
+
+/// `text` without the backlog block (from its head to the first empty line or the end), trimmed:
+/// each fold writes the block again from the rows, never from a summary.
+pub fn backlog_cut(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    const at = std.mem.find(u8, text, BACKLOG_HEAD) orelse return text;
+    const after = text[at..];
+    const tail = if (std.mem.find(u8, after, "\n\n")) |end| after[end..] else "";
+    return std.mem.trim(u8, try std.mem.concat(arena, u8, &.{ text[0..at], tail }), " \t\r\n");
+}
+
 /// `text` without the digest block (from its head to the first empty line or the end), trimmed,
 /// and the block's items.
 pub fn codemode_cut(arena: Allocator, text: []const u8) Allocator.Error!Cut {

@@ -6,6 +6,8 @@ pub const db = @import("db.zig");
 pub const bus = @import("bus.zig");
 pub const bell = @import("bell.zig");
 pub const planner = @import("planner.zig");
+pub const backlog = @import("backlog.zig");
+pub const risk_review = @import("risk_review.zig");
 pub const scheduler = @import("scheduler.zig");
 pub const requests = @import("requests.zig");
 pub const tools = @import("tools.zig");
@@ -37,6 +39,8 @@ test {
     _ = requests;
     _ = scheduler;
     _ = planner;
+    _ = backlog;
+    _ = risk_review;
     _ = bell;
     _ = run;
     _ = actor;

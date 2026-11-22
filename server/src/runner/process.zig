@@ -72,6 +72,7 @@ const WorkerRun = @import("../workers/run.zig").Run;
 const worker_status = @import("../workers/status.zig");
 const description = @import("../codemode/description.zig");
 const Coordination = @import("coordination.zig").Coordination;
+const AskCard = @import("ask_card.zig").Card;
 const oracle_seed = @import("oracle_seed.zig");
 const worker_tools = @import("../workers/tools.zig");
 const planner = @import("../workers/planner.zig");
@@ -510,6 +511,9 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .services = .{ .transport = service_http.transport(), .credentials = .of_environ(init.environ_map) },
     });
     defer plugins.deinit();
+    // The user's question card of ask_user{}: before the coordination that points at it.
+    var question_card: AskCard = .init(gpa, io);
+    defer question_card.deinit();
     // The coordination tools; they outlive the session's catalog, which points at them.
     var coordination: Coordination = undefined;
     const own_db = session_db orelse try session.db_path(arena, root, session_id);
@@ -518,6 +522,12 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         break :no_tools false;
     };
     defer if (coordinated) coordination.deinit();
+    // A worker has no user: its ask_user{} is refused.
+    if (coordinated and worker_run == null) coordination.ask_card = &question_card;
+    if (coordinated and worker_run != null) {
+        const risk = try settings_layers.risk_review(arena, &loaded.stack);
+        coordination.risk = .{ .on = risk.on, .model = risk.model, .timeout_ms = @as(i64, risk.timeout_minutes) * 60_000 };
+    }
     // The test runners and the gate: the user's checks.json, then the project's, key by key.
     const checks = try checks_config.load(arena, io, loads.checks_files);
     if (checks.problems.len > 0) std.log.warn("{s}", .{checks.problems});
@@ -626,6 +636,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         note_sources.focus = .{ .state = state, .clock = system_clock.clock(), .io = io, .cwd = launch, .notes = loads.notes };
     };
     models.notes = note_sources.sources();
+    if (coordinated) models.fold_block = coordination.fold_block();
     // The model at the start; the runner gives the model in force again before each turn.
     const start_model = parsed.model orelse start_model: {
         const value = try settings_layers.merge(arena, &loaded.stack, "model");
@@ -696,6 +707,8 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         return fail.send(out, session_id, runner_module.open_error_text(&message_buffer, session_id, err, holder));
     };
     defer runner.close();
+    // The backlog's project key: the runner's, so the wire methods and the agent see one list.
+    if (coordinated) coordination.backlog_project = try arena.dupe(u8, runner.backlog_project());
     gate.db = runner.writer.db;
     backend_agent.backend = runner.backend;
     var claude_session: ClaudeSession = .{ .db = runner.writer.db, .clock = system_clock.clock() };
@@ -755,6 +768,8 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     defer input.deinit(gpa);
     try input.start(gpa);
     models.set_wake(.{ .context = &loop, .function = wake_loop });
+    question_card.wake = .{ .context = &loop, .function = wake_loop };
+    runner.ask_card = &question_card;
     // Before the loop goes: the agent's thread may still post to it.
     defer models.halt();
 
@@ -791,6 +806,10 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
             else => {},
         };
         runner.command_poll() catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return err,
+            else => {},
+        };
+        runner.ask_poll() catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return err,
             else => {},
         };
@@ -1196,6 +1215,8 @@ const Models = struct {
     notes: notes_module.Sources = .none,
     /// The turn loop's hooks: file undo.
     hooks: tools_module.Hooks = .none,
+    /// The backlog block of a fold note; null: no coordination.
+    fold_block: ?@import("../agent/fold.zig").BlockSource = null,
     /// The published plugin set: its providers name models too. The runner reloads it on its
     /// own thread, the one that selects.
     registry: ?*const plugin.registry.Registry = null,
@@ -1330,6 +1351,7 @@ const Models = struct {
             models.native.log = models.log;
             models.native.notes = models.notes;
             models.native.hooks = models.hooks;
+            models.native.fold_block = models.fold_block;
             // No memory for the block: the agent runs without it.
             models.native.set_tooling_block(models.tooling_text) catch |err| std.log.warn("runner: the tooling block is left out: {t}", .{err});
             if (models.tooling_source) |source| models.native.set_tooling_source(source);
@@ -3128,7 +3150,7 @@ test "runner process: decide{}, decisions{} and ask_user{} in a worker's codemod
         \\status=historical/unverified at_ms={d} source_day=2 days ago project="/other" key="db" question_bytes=22 answer_bytes=8
         \\Q: "Which database engine?"
         \\A: "Postgres"
-        \\|[string "codemode"]:8: decisions: id is not built in this server yet; fields: query, limit|[string "codemode"]:9: ask_user: no questions|[string "codemode"]:10: ask_user: the questions could not be read (each needs question and options or a kind)|[string "codemode"]:11: ask_user: the user's question card is not built in this server yet; ask in your final answer.
+        \\|[string "codemode"]:8: decisions: id is not built in this server yet; fields: query, limit|[string "codemode"]:9: ask_user: no questions|[string "codemode"]:10: ask_user: the questions could not be read (each needs question and options or a kind)|[string "codemode"]:11: ask_user: this run has no user card; a worker asks its parent: msg{{call=true, text=...}}
     , .{ today, two_days });
     try testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ expected, trace_tail(1, "  2,plan,ok,-") }), output.text);
 

@@ -298,6 +298,10 @@ pub const Agent = enum { worker, reviewer, consultant };
 /// The status a run's `report{}` gave in its current attempt.
 pub const Report = enum { none, pass, issues, blocked };
 
+/// The state of a run's risk review (`risk_review.zig`): pending at done{}, running once the
+/// host started the reviewer, then done (the verdict) or failed ("review failed: <why>").
+pub const RiskReview = enum { none, pending, running, done, failed };
+
 /// One table lookup from a request or row field to an enum; unknown text is an error.
 pub fn parse(comptime E: type, text: []const u8) error{UnknownName}!E {
     return std.meta.stringToEnum(E, text) orelse error.UnknownName;
@@ -431,6 +435,9 @@ pub const Run = struct {
     report: Report = .none,
     /// The end notice was sent to the parent (or held and then sent).
     told: bool = false,
+    risk_review_state: RiskReview = .none,
+    /// The risk review of the current report (`risk_review.Review` as JSON); empty: none.
+    risk_review: []const u8 = "",
 
     const INFO = @typeInfo(Run).@"struct";
 

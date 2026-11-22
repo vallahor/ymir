@@ -465,6 +465,20 @@ pub const in_place = struct {
         \\ written INTEGER NOT NULL DEFAULT 0, needs_trim INTEGER NOT NULL DEFAULT 0, missing_paths TEXT NOT NULL DEFAULT '[]',
         \\ missing_symbols TEXT NOT NULL DEFAULT '[]', check_stamp TEXT NOT NULL DEFAULT '', checked INTEGER NOT NULL DEFAULT 0)
     };
+    /// planner.db: the project's backlog (workers/backlog.zig). AUTOINCREMENT: a removed
+    /// item's id is never given again.
+    pub const backlog: Object = .{ .name = "backlog", .sql =
+        \\CREATE TABLE backlog (id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL,
+        \\ kind TEXT NOT NULL CHECK(kind IN ('question','task')), text TEXT NOT NULL CHECK(text!=''),
+        \\ state TEXT NOT NULL DEFAULT 'open' CHECK(state IN ('open','approved','rejected','done','blocked')),
+        \\ answer TEXT NOT NULL DEFAULT '', answer_ref TEXT NOT NULL DEFAULT '',
+        \\ answer_by TEXT NOT NULL DEFAULT '' CHECK(answer_by IN ('','user','fold')),
+        \\ need TEXT NOT NULL DEFAULT '', done_ref TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '',
+        \\ created INTEGER NOT NULL, updated INTEGER NOT NULL)
+    };
+    pub const backlog_project: Object = .{ .name = "backlog_project", .sql =
+        \\CREATE INDEX backlog_project ON backlog (project, state, id)
+    };
     /// project.db: the search index; only when SQLite has FTS5.
     pub const search_fts: Object = .{ .name = "search_fts", .sql =
         \\CREATE VIRTUAL TABLE search_fts USING fts5(title, body, terms, path, tokenize='unicode61 remove_diacritics 2', prefix='2 3')
