@@ -44,6 +44,9 @@ fn exercise(comptime region: a.Region) !void {
     try std.testing.expectEqualStrings("/", app.composer.text());
     try std.testing.expect(app.focus == .composer and app.menu.cursor == 0);
     try std.testing.expect(a.bounds(ctx, "menu") != null);
+    try std.testing.expectEqual(0, app.toasts.count);
+    try std.testing.expectEqual(2, app.diff.count);
+    try std.testing.expect(app.diff.files[0].open and app.diff.files[1].open);
     var report: a.Report = .{ .region = region };
     const inspect = switch (region) {
         .tabs => @import("regions/tabs.zig"),
