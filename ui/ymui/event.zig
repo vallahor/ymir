@@ -129,6 +129,12 @@ pub const Compose = struct {
     cursor: u32 = 0,
 };
 
+/// A file dropped on the window: its path, at a point of the window.
+pub const Drop = struct {
+    path: Span,
+    position: Point,
+};
+
 /// A size in the renderer's unit.
 pub const Size = struct { width: f32, height: f32 };
 
@@ -139,6 +145,7 @@ pub const Data = union(enum) {
     wheel: Wheel,
     paste: Paste,
     compose: Compose,
+    drop: Drop,
     resize: Size,
     focus_gained,
     focus_lost,
@@ -241,6 +248,11 @@ pub const EventList = struct {
                 "compose {f} at {d}",
                 .{ std.json.fmt(list.text(compose.text), .{}), compose.cursor },
             ),
+            .drop => |drop| try w.print("drop {f} at {d},{d}", .{
+                std.json.fmt(list.text(drop.path), .{}),
+                drop.position.x,
+                drop.position.y,
+            }),
             .resize => |size| try w.print("resize {d}x{d}", .{ size.width, size.height }),
             .focus_gained => try w.writeAll("focus_gained"),
             .focus_lost => try w.writeAll("focus_lost"),
@@ -270,6 +282,8 @@ test "the event list keeps text by span and describes each event" {
     const paste_span = try list.append_text(gpa, "a\nb");
     try list.append(gpa, .{ .paste = .{ .text = paste_span } });
     try list.append(gpa, .focus_lost);
+    const drop_span = try list.append_text(gpa, "a.png");
+    try list.append(gpa, .{ .drop = .{ .path = drop_span, .position = .{ .x = 5, .y = 6 } } });
 
     var buffer: [256]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buffer);
@@ -278,7 +292,8 @@ test "the event list keeps text by span and describes each event" {
         try w.writeByte('|');
     }
     try testing.expectEqualStrings(
-        "key shift+'a' text=\"A\"|key ctrl+up|mouse left press 3,4 x2|paste \"a\\nb\"|focus_lost|",
+        "key shift+'a' text=\"A\"|key ctrl+up|mouse left press 3,4 x2|paste \"a\\nb\"|focus_lost|" ++
+            "drop \"a.png\" at 5,6|",
         w.buffered(),
     );
 

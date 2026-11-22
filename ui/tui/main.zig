@@ -118,7 +118,7 @@ fn app_screen(init: std.process.Init, folder: []const u8) !u8 {
     defer app.deinit();
     app.set_project(std.fs.path.basename(cwd));
     app.status.host = .terminal;
-    link.host_notice(&app, hello.server_info);
+    link.host_notice(&app, hello.server_info, ymir_client.client.BUILD_ID);
     try link.start_sessions(&app, &client, arena_state.allocator(), project);
     _ = arena_state.reset(.retain_capacity);
 

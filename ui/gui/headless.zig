@@ -364,17 +364,11 @@ pub const Unsupported = enum(u8) {
     die,
     reload,
     mic,
-    drop,
     @"agent-oracle",
     @"tabs-native",
-    @"host-build",
     @"host-wire",
     @"oracle-ready",
     @"wait-session",
-    advance,
-    @"fake-model",
-    window,
-    @"expect-notdef",
     @"expect-fill",
 };
 
@@ -429,23 +423,23 @@ pub const CommandKind = enum(u8) {
     def,
     end,
     call,
+    advance,
+    @"fake-model",
+    drop,
+    @"expect-notdef",
+    @"host-build",
+    window,
     // The reference runner's commands that this GUI does not serve.
     @"stats-reset",
     mem,
     die,
     reload,
     mic,
-    drop,
     @"agent-oracle",
     @"tabs-native",
-    @"host-build",
     @"host-wire",
     @"oracle-ready",
     @"wait-session",
-    advance,
-    @"fake-model",
-    window,
-    @"expect-notdef",
     @"expect-fill",
 };
 
@@ -521,6 +515,18 @@ pub const Command = union(enum) {
     client_state,
     agent_sent,
     clip,
+    /// `advance MS`: the app's clock jumps MS ahead.
+    advance: u32,
+    /// `fake-model PROVIDER MODEL`: the open session runs this model from now on.
+    fake_model: struct { provider: Span, model: Span },
+    /// `drop PATH...`: the files dropped on the window, a range of `spans`.
+    drop: Range,
+    /// `expect-notdef [N]`: at most N missing-glyph boxes since the start or the last one.
+    expect_notdef: u32,
+    /// `host-build [ID]`: the app's build against the host's, as a link compares them;
+    /// empty: its real one.
+    host_build: Span,
+    window: WindowAction,
     unsupported: Unsupported,
 };
 
@@ -536,6 +542,8 @@ pub const Script = struct {
     bytes: std.ArrayList(u8) = .empty,
     keys: std.ArrayList(KeySpec) = .empty,
     targets: std.ArrayList(Target) = .empty,
+    /// The texts of a command that takes many (`drop`).
+    spans: std.ArrayList(Span) = .empty,
     events: agent.EventList = .empty,
 
     pub fn deinit(script: *Script, gpa: Allocator) void {
@@ -543,6 +551,7 @@ pub const Script = struct {
         script.bytes.deinit(gpa);
         script.keys.deinit(gpa);
         script.targets.deinit(gpa);
+        script.spans.deinit(gpa);
         script.events.deinit(gpa);
         script.* = undefined;
     }
@@ -1230,22 +1239,36 @@ fn decode(
         .@"client-state" => .client_state,
         .@"agent-sent" => .agent_sent,
         .clip => .clip,
+        .advance => .{ .advance = try number_of(u32, argument(args, 0)) },
+        .@"fake-model" => model: {
+            if (args.len != 2) return error.BadArgument;
+            break :model .{ .fake_model = .{
+                .provider = try script.add_text(gpa, args[0].text),
+                .model = try script.add_text(gpa, args[1].text),
+            } };
+        },
+        .drop => drop: {
+            if (args.len == 0) return error.BadArgument;
+            const start: u32 = @intCast(script.spans.items.len);
+            for (args) |token| try script.spans.append(gpa, try script.add_text(gpa, token.text));
+            break :drop .{ .drop = .{ .start = start, .len = @intCast(args.len) } };
+        },
+        .@"expect-notdef" => .{ .expect_notdef = try number_or(u32, args, 0, 0) },
+        .@"host-build" => .{ .host_build = try script.add_text(gpa, argument(args, 0)) },
+        .window => .{
+            .window = std.meta.stringToEnum(WindowAction, argument(args, 0)) orelse
+                return error.BadArgument,
+        },
         inline .@"stats-reset",
         .mem,
         .die,
         .reload,
         .mic,
-        .drop,
         .@"agent-oracle",
         .@"tabs-native",
-        .@"host-build",
         .@"host-wire",
         .@"oracle-ready",
         .@"wait-session",
-        .advance,
-        .@"fake-model",
-        .window,
-        .@"expect-notdef",
         .@"expect-fill",
         => |tag| .{ .unsupported = @field(Unsupported, @tagName(tag)) },
     };
@@ -1423,18 +1446,72 @@ test "headless: a command this GUI lacks parses, so the run fails on its line wi
     const gpa = std.testing.allocator;
     var diagnostics: Diagnostics = .{};
     const source =
-        \\advance 100
-        \\expect-notdef "x"
-        \\window hide
-        \\host-build stale
-        \\drop a.png
+        \\mic
+        \\host-wire other
+        \\stats-reset
+        \\wait-session
     ;
     var script = try parse(gpa, std.testing.io, source, "", &diagnostics);
     defer script.deinit(gpa);
     const commands = script.entries.items(.command);
-    const expected = [_]Unsupported{ .advance, .@"expect-notdef", .window, .@"host-build", .drop };
+    const expected = [_]Unsupported{ .mic, .@"host-wire", .@"stats-reset", .@"wait-session" };
     try std.testing.expectEqual(expected.len, commands.len);
     for (expected, commands) |word, command| try std.testing.expectEqual(word, command.unsupported);
+}
+
+test "headless: advance, fake-model, drop, expect-notdef, host-build and window decode" {
+    const gpa = std.testing.allocator;
+    var diagnostics: Diagnostics = .{};
+    const source =
+        \\advance 1500
+        \\fake-model anthropic claude-opus-5-5
+        \\drop a.png "b c.png"
+        \\expect-notdef
+        \\expect-notdef 2
+        \\host-build stale-build
+        \\host-build
+        \\window blur
+        \\window close
+    ;
+    var script = try parse(gpa, std.testing.io, source, "", &diagnostics);
+    defer script.deinit(gpa);
+    const commands = script.entries.items(.command);
+    try std.testing.expectEqual(9, commands.len);
+    try std.testing.expectEqual(1500, commands[0].advance);
+    try std.testing.expectEqualStrings("anthropic", script.text(commands[1].fake_model.provider));
+    const model = commands[1].fake_model.model;
+    try std.testing.expectEqualStrings("claude-opus-5-5", script.text(model));
+    const dropped = commands[2].drop;
+    try std.testing.expectEqual(2, dropped.len);
+    const paths = script.spans.items[dropped.start..][0..dropped.len];
+    try std.testing.expectEqualStrings("a.png", script.text(paths[0]));
+    try std.testing.expectEqualStrings("b c.png", script.text(paths[1]));
+    // No count: no box at all.
+    try std.testing.expectEqual(0, commands[3].expect_notdef);
+    try std.testing.expectEqual(2, commands[4].expect_notdef);
+    try std.testing.expectEqualStrings("stale-build", script.text(commands[5].host_build));
+    // No id: the app's real build again.
+    try std.testing.expectEqual(0, commands[6].host_build.len);
+    try std.testing.expectEqual(WindowAction.blur, commands[7].window);
+    try std.testing.expectEqual(WindowAction.close, commands[8].window);
+}
+
+test "headless: the new commands refuse a missing or unknown argument" {
+    const gpa = std.testing.allocator;
+    const sources = [_][]const u8{
+        "advance",
+        "advance -5",
+        "fake-model anthropic",
+        "drop",
+        "expect-notdef many",
+        "window minimize",
+        "window",
+    };
+    for (sources) |source| {
+        var diagnostics: Diagnostics = .{};
+        const parsed = parse(gpa, std.testing.io, source, "", &diagnostics);
+        try std.testing.expectError(error.BadArgument, parsed);
+    }
 }
 
 test {
