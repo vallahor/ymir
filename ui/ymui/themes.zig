@@ -32,6 +32,25 @@ pub const Tone = enum(u8) { dark, light };
 /// window does not have.
 pub const Reach = enum(u8) { all, terminal_only };
 
+/// The kind of front end that shows a theme.
+pub const Host = enum(u8) { terminal, window };
+
+/// The preset a front end shows when the setting names none, or one it does not list.
+pub fn default_of(host: Host) ThemeId {
+    return switch (host) {
+        .terminal => .terminal,
+        .window => .catppuccin_mocha,
+    };
+}
+
+/// A front end of `host` lists the preset `id`.
+pub fn listed(id: ThemeId, host: Host) bool {
+    return switch (preset(id).reach) {
+        .all => true,
+        .terminal_only => host == .terminal,
+    };
+}
+
 pub const Preset = struct {
     name: []const u8,
     tone: Tone,

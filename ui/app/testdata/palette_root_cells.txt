@@ -23,7 +23,7 @@ text 75,19 8x1 role=ui color=muted "no model" tag=status_model
 text 84,19 10x1 role=ui color=muted "-/- tokens" tag=status_tokens
 text 95,19 5x1 role=ui color=muted "$0.00" tag=status_cost
 scissor_end 0,0 0x0
-rectangle 13,0 74x7 z=20 color=raised radius=round tag=palette
+rectangle 13,0 74x8 z=20 color=raised radius=round tag=palette
 text 14,1 1x1 z=20 role=ui color=accent "/"
 text 17,1 1x1 z=20 role=ui color=focus "▏"
 scissor_start 14,2 72x1 z=20
@@ -33,13 +33,18 @@ text 16,2 5x1 z=20 role=ui color=strong "model"
 scissor_end 0,0 0x0
 scissor_start 14,3 72x1 z=20
 text 14,3 1x0 z=20 role=ui color=accent " "
-text 16,3 8x1 z=20 role=ui color=text "settings"
-text 25,3 28x1 z=20 role=ui color=muted "the settings of this session"
+text 16,3 5x1 z=20 role=ui color=text "theme"
+text 22,3 16x1 z=20 role=ui color=muted "Catppuccin Mocha"
 scissor_end 0,0 0x0
 scissor_start 14,4 72x1 z=20
 text 14,4 1x0 z=20 role=ui color=accent " "
-text 16,4 6x1 z=20 role=ui color=text "review"
-text 23,4 15x1 z=20 role=ui color=muted "Review the diff"
+text 16,4 8x1 z=20 role=ui color=text "settings"
+text 25,4 28x1 z=20 role=ui color=muted "the settings of this session"
 scissor_end 0,0 0x0
-text 14,5 44x1 z=20 role=ui color=faint "type to filter · ↑↓ · Enter open · Esc close"
-border 13,0 74x7 color=border kind=thin radius=round width=1,1,1,1 tag=palette
+scissor_start 14,5 72x1 z=20
+text 14,5 1x0 z=20 role=ui color=accent " "
+text 16,5 6x1 z=20 role=ui color=text "review"
+text 23,5 15x1 z=20 role=ui color=muted "Review the diff"
+scissor_end 0,0 0x0
+text 14,6 44x1 z=20 role=ui color=faint "type to filter · ↑↓ · Enter open · Esc close"
+border 13,0 74x8 color=border kind=thin radius=round width=1,1,1,1 tag=palette
