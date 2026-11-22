@@ -25,6 +25,20 @@ fn draw(renderer: *Renderer) !void {
     });
 }
 
+test "cache submission flushes dirty target work but not an unchanged target" {
+    var r: Renderer = undefined;
+    try r.init(gpa, testing.io, .{ .target = .offscreen, .width = 160, .height = 100 });
+    defer r.deinit();
+    r.observing = true;
+    try draw(&r);
+    try testing.expectEqual(6, r.last_paint.dirty_tiles);
+    try testing.expectEqual(1, r.sample.calls.flush);
+    r.sample = .{};
+    try draw(&r);
+    try testing.expectEqual(0, r.last_paint.dirty_tiles);
+    try testing.expectEqual(0, r.sample.calls.flush);
+}
+
 fn reference(width: u16, height: u16) !Image {
     var renderer: Renderer = undefined;
     try renderer.init(gpa, testing.io, .{
