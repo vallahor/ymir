@@ -167,8 +167,12 @@ static float pair_em(CTFontRef face, CGGlyph left, CGGlyph right, const uint32_t
             CTRunGetPositions(run, CFRangeMake(0, 2), positions);
             // CoreText can copy a descriptor when it disables ligatures. Compare the
             // resolved face and point size rather than attributes unrelated to the glyphs.
-            bool same = owner && CTFontGetSize(face) == CTFontGetSize(owner) &&
-                [[(NSFont *)face fontName] isEqualToString:[(NSFont *)owner fontName]];
+            CGFontRef base = CTFontCopyGraphicsFont(face, NULL);
+            CGFontRef resolved = owner ? CTFontCopyGraphicsFont(owner, NULL) : NULL;
+            bool same = base && resolved && CFEqual(base, resolved) &&
+                CTFontGetSize(face) == CTFontGetSize(owner);
+            if (resolved) CGFontRelease(resolved);
+            if (base) CGFontRelease(base);
             if (same && !(CTRunGetStatus(run) & kCTRunStatusRightToLeft)
                 && glyphs[0] == left && glyphs[1] == right && positions[0].x == 0
                 && positions[0].y == 0 && positions[1].y == 0) {
