@@ -264,11 +264,19 @@ pub fn Painter(comptime Backend: type) type {
             try p.upload();
             const bottom = box.y + box.height;
             var area: Area = .{ .x = mask.x, .y = mask.y + r, .width = r, .height = r };
-            var dest: PixelRect = .{ .x = box.x + box.width, .y = bottom - r, .width = r, .height = r };
+            var dest: PixelRect = .{
+                .x = box.x + box.width,
+                .y = bottom - r,
+                .width = r,
+                .height = r,
+            };
             try p.backend.image(area, dest, color);
             if (flush_left > 0) {
                 const width = corner_pixels(flush_left, box, p.scale.density);
-                try p.backend.fill(.{ .x = box.x, .y = bottom, .width = width, .height = width }, color);
+                try p.backend.fill(
+                    .{ .x = box.x, .y = bottom, .width = width, .height = width },
+                    color,
+                );
             } else {
                 area.x += r;
                 dest.x = box.x - r;

@@ -730,7 +730,10 @@ fn measure_text(
         if (data.text_width == .advance) return .{ .width = size.width, .height = size.height };
         const all = ctx.event_text(data.contents);
         if (bytes.ptr + bytes.len == all.ptr + all.len) {
-            const raw = if (bytes.len == all.len) size.width else measure.function(measure.renderer, role, all).width;
+            const raw = if (bytes.len == all.len)
+                size.width
+            else
+                measure.function(measure.renderer, role, all).width;
             size.width += ctx.metrics.text_width(raw) - raw;
         }
     }

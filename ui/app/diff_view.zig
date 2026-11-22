@@ -294,7 +294,12 @@ fn strip_end(ctx: *Context) void {
     ymui.row_end(ctx);
 }
 
-fn tab_begin(ctx: *Context, sizes: Sizes, tag: []const u8, alignment: ymui.element.Align) Error!void {
+fn tab_begin(
+    ctx: *Context,
+    sizes: Sizes,
+    tag: []const u8,
+    alignment: ymui.element.Align,
+) Error!void {
     _ = try ymui.row_begin(ctx, @src(), .{
         .tag = tag,
         .height = .{ .fixed = sizes.tab_height },
@@ -341,14 +346,24 @@ fn center_tab(view: *DiffView, ctx: *Context, sizes: Sizes, tab: CenterTab) Erro
     });
     try space(ctx, @src(), sizes.tab_pad);
     if (tab.worker) {
-        _ = try ymui.label(ctx, @src(), Icon.square.glyph(), .{ .icon = .square, .color = tab.icon_color });
+        _ = try ymui.label(ctx, @src(), Icon.square.glyph(), .{
+            .icon = .square,
+            .color = tab.icon_color,
+        });
         try space(ctx, @src(), sizes.tab_gap);
     }
     if (tab.pinned) {
-        _ = try ymui.label(ctx, @src(), Icon.oct_pin.glyph(), .{ .icon = .oct_pin, .color = .muted });
+        _ = try ymui.label(ctx, @src(), Icon.oct_pin.glyph(), .{
+            .icon = .oct_pin,
+            .color = .muted,
+        });
         try space(ctx, @src(), sizes.tab_gap);
     }
-    _ = try ymui.label(ctx, @src(), tab.label, .{ .role = .small, .color = if (tab.active) .text else .muted, .wrap = .none });
+    _ = try ymui.label(ctx, @src(), tab.label, .{
+        .role = .small,
+        .color = if (tab.active) .text else .muted,
+        .wrap = .none,
+    });
     var closed = false;
     if (tab.worker) {
         try space(ctx, @src(), sizes.tab_gap);
@@ -365,7 +380,13 @@ fn center_tab(view: *DiffView, ctx: *Context, sizes: Sizes, tab: CenterTab) Erro
     return .none;
 }
 
-fn worker_menu(view: *DiffView, ctx: *Context, id: ymui.Id, hit: ymui.element.Interaction, pinned: bool) Error!bool {
+fn worker_menu(
+    view: *DiffView,
+    ctx: *Context,
+    id: ymui.Id,
+    hit: ymui.element.Interaction,
+    pinned: bool,
+) Error!bool {
     if (hit.target) |target| for (ctx.frame_events()) |*event| {
         if (event.data != .mouse or ctx.match(event, target) != .yes) continue;
         const mouse = event.data.mouse;
@@ -385,7 +406,10 @@ fn worker_menu(view: *DiffView, ctx: *Context, id: ymui.Id, hit: ymui.element.In
         .radius = .round,
     } });
     defer ymui.layer_end(ctx);
-    if (try ymui.list_item(ctx, @src(), if (pinned) "Unpin tab" else "Pin tab", .{ .tag = "worker_pin", .icon = .oct_pin })) {
+    if (try ymui.list_item(ctx, @src(), if (pinned) "Unpin tab" else "Pin tab", .{
+        .tag = "worker_pin",
+        .icon = .oct_pin,
+    })) {
         view.launcher = .closed;
         return true;
     }
@@ -395,7 +419,11 @@ fn worker_menu(view: *DiffView, ctx: *Context, id: ymui.Id, hit: ymui.element.In
 pub fn main_strip(view: *DiffView, ctx: *Context, sizes: Sizes, app: *App) Error!bool {
     try strip_begin(ctx, sizes, "center_tabs");
     const active = app.active_worker_tab();
-    const main = try center_tab(view, ctx, sizes, .{ .tag = "main_tab", .label = "Main", .active = active == null });
+    const main = try center_tab(view, ctx, sizes, .{
+        .tag = "main_tab",
+        .label = "Main",
+        .active = active == null,
+    });
     if (main == .select and active != null) {
         app.activate_worker_tab(null);
         ctx.refresh(@src());
@@ -468,7 +496,13 @@ fn draw_strip(view: *DiffView, ctx: *Context, sizes: Sizes, maxed: bool) Error!A
 }
 
 /// Both strips open the same choices. Keep rows disabled until their views exist.
-fn view_launcher(view: *DiffView, ctx: *Context, sizes: Sizes, owner: Launcher, app: ?*App) Error!bool {
+fn view_launcher(
+    view: *DiffView,
+    ctx: *Context,
+    sizes: Sizes,
+    owner: Launcher,
+    app: ?*App,
+) Error!bool {
     assert(owner != .closed);
     const tag = if (owner == .center) "center_plus" else "surf_plus";
     _ = try ymui.row_begin(ctx, @src(), .{ .key = .{ .text = tag } });
@@ -492,9 +526,18 @@ fn view_launcher(view: *DiffView, ctx: *Context, sizes: Sizes, owner: Launcher, 
         },
     });
     defer ymui.layer_end(ctx);
-    const picked = try ymui.list_item(ctx, @src(), "Diff", .{ .tag = "view_diff", .icon = .file_diff });
-    inline for (.{ "Files", "Plan", "Terminal", "Image", "/btw" }, .{ .folder, .file, .terminal, .file, .message_square }) |name, icon| {
-        _ = try ymui.list_item(ctx, @src(), name, .{ .key = .{ .text = name }, .icon = icon, .disabled = true });
+    const picked = try ymui.list_item(ctx, @src(), "Diff", .{
+        .tag = "view_diff",
+        .icon = .file_diff,
+    });
+    const names = .{ "Files", "Plan", "Terminal", "Image", "/btw" };
+    const icons = .{ .folder, .file, .terminal, .file, .message_square };
+    inline for (names, icons) |name, icon| {
+        _ = try ymui.list_item(ctx, @src(), name, .{
+            .key = .{ .text = name },
+            .icon = icon,
+            .disabled = true,
+        });
     }
     if (app) |current| for (0..current.worker_count()) |i| {
         const worker: u32 = @intCast(i);

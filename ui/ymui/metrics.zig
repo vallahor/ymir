@@ -9,7 +9,18 @@ const event = @import("event.zig");
 pub const Unit = enum(u8) { cell, pixel };
 
 /// The spacing scale.
-pub const Space = enum(u8) { none, xs, sm, md, lg, xl, tab_gap, toolbar_pad, row_gap, file_icon_gap };
+pub const Space = enum(u8) {
+    none,
+    xs,
+    sm,
+    md,
+    lg,
+    xl,
+    tab_gap,
+    toolbar_pad,
+    row_gap,
+    file_icon_gap,
+};
 
 /// A border: none, a thin line, or the focus ring.
 pub const BorderKind = enum(u8) { none, thin, focus };

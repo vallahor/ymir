@@ -34,7 +34,9 @@ fn sample(image: Image, x: f32, y: f32) Color {
 fn expect_pixel(image: Image, x: f32, y: f32, color: Color) !void {
     const actual = sample(image, x, y);
     if (!std.mem.eql(u8, &actual, &color)) {
-        std.debug.print("tab pixel at ({d}, {d}): expected {any}, got {any}\n", .{ x, y, color, actual });
+        std.debug.print("tab pixel at ({d}, {d}): expected {any}, got {any}\n", .{
+            x, y, color, actual,
+        });
         return error.TestExpectedEqual;
     }
 }
@@ -154,13 +156,19 @@ fn check_frame(driver: *Driver, ctx: *Context, app: *App, main: State, worker: S
     // and middle height, so the tab edge or its foot cannot supply the ink.
     const lead = w.x + 6;
     try expect(label.x > lead + 2);
-    try expect_ink(image, .{ .x = lead, .y = w.center().y - 6, .width = label.x - lead - 2, .height = 12 }, worker_fill);
+    try expect_ink(
+        image,
+        .{ .x = lead, .y = w.center().y - 6, .width = label.x - lead - 2, .height = 12 },
+        worker_fill,
+    );
 }
 
 fn toggle_pin(driver: *Driver, ctx: *Context, app: *App) !void {
     const at = (try box(ctx, "worker_tab_0")).center();
     inline for (.{ .press, .release }) |action| {
-        try driver.script.push(.{ .mouse = .{ .button = .right, .action = action, .position = at } });
+        try driver.script.push(.{
+            .mouse = .{ .button = .right, .action = action, .position = at },
+        });
     }
     _ = try driver.settle(ctx, app);
     try driver.script.click_tag(ctx, "worker_pin");
@@ -179,7 +187,12 @@ test "tab paint: Main and a wire worker select, hover, pin and close" {
     _ = try ymir_app.link.apply(&app, arena.allocator(), .{ .event = event });
     try std.testing.expectEqual(1, app.worker_count());
     var driver: Driver = .{ .inner = undefined, .script = .{ .gpa = gpa }, .frame_ms = 0 };
-    try driver.inner.init(gpa, std.testing.io, .{ .width = 1280, .height = 800, .density = DENSITY, .target = .offscreen });
+    try driver.inner.init(gpa, std.testing.io, .{
+        .width = 1280,
+        .height = 800,
+        .density = DENSITY,
+        .target = .offscreen,
+    });
     defer driver.inner.deinit();
     defer driver.script.deinit();
     const ctx = try Context.create(gpa, .{ .reduce_motion = true });
