@@ -37,6 +37,7 @@ pub const runners = @import("runners.zig");
 pub const work = @import("work.zig");
 pub const records = @import("records.zig");
 pub const workers = @import("workers.zig");
+pub const session_index = @import("session_index.zig");
 const bell_module = @import("../workers/bell.zig");
 const prep_module = @import("../workers/prep.zig");
 
@@ -861,6 +862,7 @@ pub fn handle(h: *Host, ref: Ref, line: []const u8) void {
         };
     }
     if (index == .@"session/create") return create_session(h, ref, id, params, known);
+    if (index == .@"project/sessions") return session_index.serve(h, ref, id, params, known);
     const session = string_member(h, params, "session") orelse {
         reply_error(h, ref, id, .method_not_found, method);
         return;
@@ -1216,6 +1218,7 @@ fn create_session(h: *Host, ref: Ref, id: []const u8, params: []const Member, kn
             reply_error(h, ref, id, .internal, "the session runner did not start");
             return;
         };
+        session_index.created(h, @intCast(index), .{ .id = session, .backend = backend, .at_ms = h.now_ms() });
         reply_session(h, ref, id, session);
         return;
     }
