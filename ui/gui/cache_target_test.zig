@@ -38,6 +38,30 @@ fn reference(width: u16, height: u16) !Image {
     return renderer.capture(gpa);
 }
 
+test "cache recovery: a rejected target paints directly and retries on a later frame" {
+    var expected = try reference(160, 100);
+    defer expected.deinit(gpa);
+    var renderer: Renderer = undefined;
+    try renderer.init(gpa, testing.io, .{ .target = .offscreen, .width = 160, .height = 100 });
+    defer renderer.deinit();
+    // SDL validates every texture allocation against the device's declared side limit.
+    // The atlas is already allocated. Only the new persistent target exceeds the limit.
+    const props = sdl.SDL_GetRendererProperties(renderer.sdl_renderer);
+    const key = sdl.SDL_PROP_RENDERER_MAX_TEXTURE_SIZE_NUMBER;
+    const limit = sdl.SDL_GetNumberProperty(props, key, 0);
+    try testing.expect(sdl.SDL_SetNumberProperty(props, key, 80));
+    try draw(&renderer);
+    try testing.expect(renderer.last_paint.fallback);
+    try testing.expectEqual(0, renderer.last_paint.composites);
+    var actual = try renderer.capture(gpa);
+    defer actual.deinit(gpa);
+    try testing.expectEqualSlices(u8, expected.pixels, actual.pixels);
+    try testing.expect(sdl.SDL_SetNumberProperty(props, key, limit));
+    try draw(&renderer);
+    try testing.expect(!renderer.last_paint.fallback);
+    try testing.expectEqual(6, renderer.last_paint.dirty_tiles);
+}
+
 test "recreate a lost target and paint its contents again" {
     var expected = try reference(160, 100);
     defer expected.deinit(gpa);
