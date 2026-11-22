@@ -481,6 +481,33 @@ const snapshot_json =
     \\ ]}
 ;
 
+test "center: tabs, bubble and working line" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = undefined;
+    try fixed_app(&app);
+    defer app.deinit();
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena.allocator(), snapshot_json, .{});
+    try app.timeline.load(arena.allocator(), snapshot);
+    app.timeline.turn_status = .running;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(80, 30));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    const tab = try box_of(ctx, "main_tab");
+    const bubble = try box_of(ctx, "user_bubble");
+    const list = try box_of(ctx, "timeline");
+    try testing.expect(tab.y < bubble.y);
+    try testing.expect(bubble.x > list.x + list.width / 2);
+    try testing.expectEqual(list.x + list.width, bubble.x + bubble.width);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Working for 0s") != null);
+    try expect_golden("center_turn_cells.txt", t.recorded());
+    app.timeline.turn_status = .completed;
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Working for") == null);
+}
+
 test "app timeline: messages, a code block, nested tool rows, and Enter opens a call" {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
