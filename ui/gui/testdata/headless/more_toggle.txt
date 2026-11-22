@@ -1,0 +1,23 @@
+# The … button closes what it opened: with Skills (or Plugins) open from its bar, a click on … closes the list and
+# the bar together (the Skills list used to close on the press, the bar with it, and the release opened the bar again).
+size 1050 900
+wait "Send a prompt to start"
+agent {"type":"response","command":"get_commands","success":true,"data":{"commands":[{"name":"ymir-mode","source":"extension","description":"ymir security mode"},{"name":"skill:pdf","source":"skill","description":"Read, fill and merge PDF files with the bundled scripts; long descriptions are cut in the row and shown whole in the card","sourceInfo":{"path":"/tmp/skills/pdf/SKILL.md"}},{"name":"skill:odin","source":"skill","description":"Odin language help","sourceInfo":{"path":"/tmp/skills/odin/SKILL.md"}},{"name":"skill:gamedev","source":"skill","description":"Game development router","sourceInfo":{"path":"/tmp/skills/gamedev/SKILL.md"}},{"name":"skill:accessibility-checklist","source":"skill","description":"WCAG checks","sourceInfo":{"path":"/tmp/skills/accessibility-checklist/SKILL.md"}}]}}
+click "<Ellipsis>" #2
+wait "Skills (0)"
+click "Skills (0)"
+wait "Manage skills…"
+down "<Ellipsis>" #2
+wait 200
+up "<Ellipsis>" #2
+wait-gone "Manage skills…"
+wait-gone "Skills (0)"
+wait 300
+expect-not "Skills (0)"
+# open again: the bar only
+click "<Ellipsis>" #2
+wait "Skills (0)"
+expect-not "Manage skills…"
+click "<Ellipsis>" #2
+wait-gone "Skills (0)"
+quit

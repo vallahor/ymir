@@ -1,0 +1,34 @@
+# The Changes panel's file tree (side file list): "Files N", a row scrolls the diff to its file; Split keeps it there.
+size 1400 600
+wait "Send a prompt to start"
+type "edit"
+key enter
+agent-expect prompt
+agent {"type": "agent_start"}
+agent {"type": "message_start", "message": {"role": "user", "content": [{"type": "text", "text": "edit"}], "timestamp": 1761700000000}}
+agent {"type": "message_end", "message": {"role": "user", "content": [{"type": "text", "text": "edit"}], "timestamp": 1761700000000}}
+agent {"type": "message_start", "message": {"role": "assistant", "content": [], "timestamp": 1761700001000}}
+agent {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "t1", "name": "write", "arguments": {"path": "src/new.odin", "content": "line 1 of the new file\nline 2 of the new file\nline 3 of the new file\nline 4 of the new file\nline 5 of the new file\nline 6 of the new file\nline 7 of the new file\nline 8 of the new file\nline 9 of the new file\nline 10 of the new file\nline 11 of the new file\nline 12 of the new file\nline 13 of the new file\nline 14 of the new file\nline 15 of the new file\nline 16 of the new file\nline 17 of the new file\nline 18 of the new file\nline 19 of the new file\nline 20 of the new file\nline 21 of the new file\nline 22 of the new file\nline 23 of the new file\nline 24 of the new file\nline 25 of the new file\nline 26 of the new file\nline 27 of the new file\nline 28 of the new file\nline 29 of the new file\nline 30 of the new file\nline 31 of the new file\nline 32 of the new file\nline 33 of the new file\nline 34 of the new file\nline 35 of the new file\nline 36 of the new file\nline 37 of the new file\nline 38 of the new file\nline 39 of the new file\nline 40 of the new file\nline 41 of the new file\nline 42 of the new file\nline 43 of the new file\nline 44 of the new file\nline 45 of the new file\nline 46 of the new file\nline 47 of the new file\nline 48 of the new file\nline 49 of the new file\nline 50 of the new file\nline 51 of the new file\nline 52 of the new file\nline 53 of the new file\nline 54 of the new file\nline 55 of the new file\nline 56 of the new file\nline 57 of the new file\nline 58 of the new file\nline 59 of the new file\nline 60 of the new file"}}, {"type": "toolCall", "id": "t2", "name": "edit", "arguments": {"path": "src/foo.odin"}}], "timestamp": 1761700001000}}
+agent {"type": "tool_execution_start", "toolCallId": "t1", "toolName": "write", "args": {"path": "src/new.odin", "content": "line 1 of the new file\nline 2 of the new file\nline 3 of the new file\nline 4 of the new file\nline 5 of the new file\nline 6 of the new file\nline 7 of the new file\nline 8 of the new file\nline 9 of the new file\nline 10 of the new file\nline 11 of the new file\nline 12 of the new file\nline 13 of the new file\nline 14 of the new file\nline 15 of the new file\nline 16 of the new file\nline 17 of the new file\nline 18 of the new file\nline 19 of the new file\nline 20 of the new file\nline 21 of the new file\nline 22 of the new file\nline 23 of the new file\nline 24 of the new file\nline 25 of the new file\nline 26 of the new file\nline 27 of the new file\nline 28 of the new file\nline 29 of the new file\nline 30 of the new file\nline 31 of the new file\nline 32 of the new file\nline 33 of the new file\nline 34 of the new file\nline 35 of the new file\nline 36 of the new file\nline 37 of the new file\nline 38 of the new file\nline 39 of the new file\nline 40 of the new file\nline 41 of the new file\nline 42 of the new file\nline 43 of the new file\nline 44 of the new file\nline 45 of the new file\nline 46 of the new file\nline 47 of the new file\nline 48 of the new file\nline 49 of the new file\nline 50 of the new file\nline 51 of the new file\nline 52 of the new file\nline 53 of the new file\nline 54 of the new file\nline 55 of the new file\nline 56 of the new file\nline 57 of the new file\nline 58 of the new file\nline 59 of the new file\nline 60 of the new file"}}
+agent {"type": "tool_execution_end", "toolCallId": "t1", "toolName": "write", "result": {"content": [{"type": "text", "text": "ok"}]}, "isError": false}
+agent {"type": "tool_execution_start", "toolCallId": "t2", "toolName": "edit", "args": {"path": "src/foo.odin"}}
+agent {"type": "tool_execution_end", "toolCallId": "t2", "toolName": "edit", "result": {"content": [{"type": "text", "text": "ok"}], "details": {"patch": "--- a/src/foo.odin\n+++ b/src/foo.odin\n@@ -10,7 +10,8 @@\n ctx a\n ctx b\n-old line\n+new line one\n+new line two\n ctx c\n ctx d\n ctx e\n@@ -120,3 +121,3 @@\n keep\n-gone 120\n+here 121\n"}}, "isError": false}
+agent {"type": "agent_end"}
+agent {"type": "agent_settled"}
+wait "a.txt" 5000
+click "=Changes"
+click "=All recorded edits"
+wait-gone "Uncommitted"
+expect-not "new line one"
+click "<Folder_Tree>"
+wait "=Files"
+expect "=2"
+expect "=new.odin" #2
+click "=foo.odin"
+wait 300
+expect "new line one"
+click "<Columns_2>"
+wait 300
+expect "new line on" # the narrow split side wraps it
+expect "=old line"
+quit

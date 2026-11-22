@@ -1,0 +1,31 @@
+# slow: runs only with YMIR_SLOW=1 (./test.sh --slow, tools/audit.sh); 17 s, the rest of the suite takes a few
+# A width change measures only the items in view (and around it) at once; the others keep their old heights as
+# guesses and settle a few ms per frame (P1). The item at the top of the view stays there through the resize and the
+# settling; a view at the end stays at the end. perf_resize.sh makes the session (480 items).
+size 1400 900
+wait "ZE119Z"
+# at the end: it stays there through narrower / wider
+size 900 700
+expect "ZE119Z"
+size 1600 1000
+expect "ZE119Z"
+# mid-session: find puts an answer in view (the end of the one before it at the top). Narrower, everything above
+# wraps to more lines: the old offset would show answers far above; the one at the top stays there, as far into it
+# proportionally (its end, then the next prompt, still in view), and so on through wider
+key cmd+f
+type "MK060K"
+key enter
+key esc
+expect "ZE059Z"
+expect "MK060K"
+size 800 700
+expect "ZE059Z"
+expect "question 060"
+expect-not "ZE058Z"
+size 1500 950
+expect "ZE059Z"
+expect "MK060K"
+size 1000 800
+expect "ZE059Z"
+expect "question 060"
+shot build/headless-shots/perf_resize-ymir_perf_resize.png

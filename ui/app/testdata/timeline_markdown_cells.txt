@@ -52,7 +52,6 @@ text 28,8 15x1 role=mono color=text "# not a heading"
 scissor_end 0,0 0x0
 scissor_start 28,12 92x3
 rectangle 28,12 92x3 color=surface radius=none tag=prompt
-text 29,13 6x1 role=ui color=faint "Prompt"
 border 28,12 92x3 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
 scissor_end 0,0 0x0
 scissor_start 28,15 92x1

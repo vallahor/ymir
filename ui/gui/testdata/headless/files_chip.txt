@@ -1,0 +1,18 @@
+# A chat file chip (app_markdown.odin md_click): a file the session did not change opens in a File tab at that line
+# (scrolled to it, the line pulsed); src/main.txt:40 shows line 40. files_chip.sh: files_tree.sh's repo.
+include lib/start_turn.txt
+size 1400 900
+call start_turn "where?"
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"See `src/main.txt:40` for it."}],"timestamp":1761700001000}}
+call end_turn
+wait "main.txt:40"
+click "main.txt:40"
+wait "=main.txt"
+wait "line 40 of main"
+# the chip's tooltip (its path) is muted after the click until the pointer leaves the chip
+move 700 300
+move "main.txt:40"
+wait "src/main.txt"
+expect-not "=line 1 of main"
+quit

@@ -1,0 +1,43 @@
+# Explicit navigation does not send, edit or expand a prompt.
+size 1400 1000
+include lib/start_turn.txt
+call start_turn "Single @nav.lua:first_target tail"
+call end_turn
+click "Deferred"
+wait "nav.lua"
+expect "2"
+agent-expect-not prompt
+# Multiple targets: pick the non-first row with the keyboard.
+agent {"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"Multiple @nav.lua:first_target:second_target"}],"timestamp":1761700001000}}
+agent {"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"Multiple @nav.lua:first_target:second_target"}],"timestamp":1761700001000}}
+click "Deferred" #2
+wait "Choose definition"
+expect "first_target"
+expect "second_target"
+expect "nav.lua:4"
+key end enter
+wait-gone "Choose definition"
+agent-expect-not prompt
+# Scoped kind expansion and Esc.
+agent {"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"Kinds @nav.lua:$functions"}],"timestamp":1761700002000}}
+agent {"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"Kinds @nav.lua:$functions"}],"timestamp":1761700002000}}
+click "Deferred" #3
+wait "Choose definition"
+expect "second_guess"
+key esc
+wait-gone "Choose definition"
+agent-expect-not prompt
+# A repo-only chip has concrete destination choices.
+agent {"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"Repo @:same_target"}],"timestamp":1761700003000}}
+agent {"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"Repo @:same_target"}],"timestamp":1761700003000}}
+click "Deferred" #4
+wait "Choose definition"
+expect "other.lua:1"
+key down enter
+wait "other.lua"
+# Missing source fails visibly, never opens a line-zero target.
+agent {"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"Missing @deleted.lua:gone"}],"timestamp":1761700004000}}
+agent {"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"Missing @deleted.lua:gone"}],"timestamp":1761700004000}}
+click "deleted.lua"
+wait "Definition lookup found no available"
+agent-expect-not prompt

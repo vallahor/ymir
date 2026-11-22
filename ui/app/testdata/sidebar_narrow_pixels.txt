@@ -31,10 +31,9 @@ scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 scissor_start 64,32 634x166
 rectangle 64,32 634x166 color=surface radius=round tag=center_card
-text 76,34 96x16 role=ui color=muted "No items yet"
+text 76,34 176x16 role=ui color=muted "Send a prompt to start"
 scissor_start 64,152 634x20
 rectangle 64,152 634x20 color=surface radius=none tag=prompt
-text 66,154 48x16 role=ui color=faint "Prompt"
 border 64,152 634x20 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
 scissor_end 0,0 0x0
 scissor_start 64,172 634x20
