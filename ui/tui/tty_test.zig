@@ -261,7 +261,7 @@ test "restore on SIGHUP, then the signal ends the process" {
     try expect_old_termios(outcome);
 }
 
-test "stop: SIGTSTP restores, SIGCONT enters again" {
+test "stop: SIGTSTP restores, SIGCONT enters again; a dropped stop enters again at once" {
     if (test_options.restore_fixture.len == 0) return error.SkipZigTest;
     var pty: Pty = undefined;
     try pty.open(80, 24);
@@ -290,17 +290,19 @@ test "stop: SIGTSTP restores, SIGCONT enters again" {
         _ = c.waitpid(pid, &status, 0);
         return error.FixtureTimeout;
     }
-    // In an orphaned process group the system drops SIGTSTP and the fixture goes on.
-    if (!stopped) return error.SkipZigTest;
-    len = read_available(pty.master, &output, len);
-    try testing.expectEqualStrings(RUN, output[0..len]);
-    const during = try posix.tcgetattr(pty.slave);
-    try testing.expectEqual(before.lflag, during.lflag);
-    try testing.expectEqual(before.oflag, during.oflag);
-
-    try testing.expectEqual(0, c.kill(pid, .CONT));
-    var ended = false;
+    // In an orphaned process group the system drops SIGTSTP: the fixture enters again at once
+    // and goes on, with the same output.
+    var ended = !stopped;
+    if (stopped) {
+        len = read_available(pty.master, &output, len);
+        try testing.expectEqualStrings(RUN, output[0..len]);
+        const during = try posix.tcgetattr(pty.slave);
+        try testing.expectEqual(before.lflag, during.lflag);
+        try testing.expectEqual(before.oflag, during.oflag);
+        try testing.expectEqual(0, c.kill(pid, .CONT));
+    }
     for (0..POLLS_MAX) |_| {
+        if (ended) break;
         len = read_available(pty.master, &output, len);
         if (c.waitpid(pid, &status, c.W.NOHANG) == pid) {
             ended = true;

@@ -73,6 +73,8 @@ var saved: Saved = .{};
 /// run once, also when a signal comes while `close` runs.
 var entered: std.atomic.Value(bool) = .init(false);
 var resized: std.atomic.Value(bool) = .init(false);
+/// The continue handler ran since the last `stop_process`.
+var continued: std.atomic.Value(bool) = .init(false);
 
 /// The signals that end the process: restore, then the action from before (the default one
 /// ends the process with the same signal, so the exit status stays true).
@@ -207,7 +209,15 @@ pub fn panic(message: []const u8, first_trace_address: ?usize) noreturn {
 /// goes on here after SIGCONT; the continue handler has entered the terminal again, unless the
 /// process goes on as a background job.
 pub fn stop_process() void {
+    continued.store(false, .release);
     _ = c.raise(.TSTP);
+    if (continued.load(.acquire)) return;
+    // No stop came: the system drops SIGTSTP in an orphaned process group (a session that
+    // `script` or `setsid` starts). Take the terminal again at once.
+    if (handled[signal_index(.TSTP).?]) install(.TSTP);
+    if (!is_foreground()) return;
+    // The screen is new: the resize event makes the app draw all of it.
+    if (enter()) wake_resize();
 }
 
 /// True while the terminal is in raw mode on the alternate screen.
@@ -478,6 +488,7 @@ fn on_stop(sig: posix.SIG) callconv(.c) void {
 fn on_continue(_: posix.SIG) callconv(.c) void {
     const errno_before = errno_save();
     defer errno_load(errno_before);
+    continued.store(true, .release);
     install(.TSTP);
     if (entered.load(.acquire)) return;
     // A background job (`bg`) must not take the terminal: tcsetattr would stop it with
