@@ -430,10 +430,12 @@ pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
         .tag = "sidebar",
         .width = .grow,
         .height = .grow,
-        .padding = padding,
+        .padding_x = padding,
     });
     try draw_search(app, ctx, sizes);
-    const list_height = frame.height - 2 * pad - sizes.search - sizes.foot;
+    const search_gap: f32 = if (cells) 0 else @floatFromInt(ctx.metrics.space(.toolbar_pad));
+    try gap_box(ctx, @src(), search_gap);
+    const list_height = frame.height - search_gap - sizes.search - sizes.foot;
     if (list_height > 0) {
         try draw_list(app, ctx, sizes, .{
             .width = frame.width - 2 * pad - border,
@@ -460,6 +462,7 @@ fn draw_search(app: *App, ctx: *Context, sizes: Sizes) Error!void {
     try ymui.element.box_open(ctx, id, .{
         .tag = "side_search",
         .semantic = .button,
+        .padding_x = if (ctx.metrics.unit == .pixel) .md else .none,
         .width = .grow,
         .height = .{ .fixed = sizes.search },
         .gap = .md,
@@ -467,7 +470,6 @@ fn draw_search(app: *App, ctx: *Context, sizes: Sizes) Error!void {
         .radius = .round,
         .align_y = .center,
     });
-    try space(ctx, @src(), sizes.row_left);
     const color: ColorToken = if (hit.hovered) .strong else .muted;
     const search: Icon = .oct_search;
     _ = try ymui.label(ctx, @src(), search.glyph(), .{
@@ -598,8 +600,9 @@ fn draw_list(app: *App, ctx: *Context, sizes: Sizes, frame: Frame) Error!void {
             _ = try ymui.column_begin(ctx, @src(), .{
                 .key = .{ .number = @intCast(at) },
                 .width = .{ .percent = 1 },
-                .fill = .hover,
-                .radius = .round,
+                .padding_x = if (ctx.metrics.unit == .pixel) .sm else .none,
+                .fill = if (ctx.metrics.unit == .pixel) .surface else .hover,
+                .radius = if (ctx.metrics.unit == .pixel) .card else .round,
             });
             in_card = true;
         }
@@ -738,19 +741,20 @@ fn draw_session(
     var tag_buffer: [TAG_BYTES_MAX]u8 = undefined;
     const tag = std.mem.print(&tag_buffer, "session_{d}", .{index}) catch unreachable;
     var fill: ColorToken = if (hit.hovered) .hover else .none;
-    if (cursor) fill = .raised;
+    if (cursor and ctx.metrics.unit == .cell) fill = .raised;
     if (current) fill = .selection;
     try ymui.element.box_open(ctx, id, .{
         .tag = tag,
         .width = .{ .percent = 1 },
         .height = .{ .fixed = sizes.row },
-        .gap = .md,
+        .gap = if (ctx.metrics.unit == .pixel) .none else .md,
         .fill = fill,
         .radius = .round,
         .align_y = .center,
     });
     const left = sizes.row_left + if (card) sizes.card_indent else 0;
     try space(ctx, @src(), left);
+    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .row_gap, .align_y = .center });
     const status = row_status(app, index);
     var icon_color = status_color(status);
     if (status == .idle and hit.hovered) icon_color = .muted;
@@ -758,11 +762,10 @@ fn draw_session(
     _ = try ymui.label(ctx, @src(), Icon.pyramid.glyph(), .{ .icon = .pyramid, .color = icon_color, .wrap = .none });
     // The title takes the room the icon, the project and the age leave, with a gap after
     // each box before it and before the age.
-    const gap: f32 = @floatFromInt(ctx.metrics.space(.md));
-    var gaps: f32 = 2;
-    if (left > 0) gaps += 1;
-    if (sizes.row_right > 0) gaps += 1;
-    var room = frame.width - left - Icon.pyramid.side(&ctx.metrics) - gaps * gap -
+    const gap: f32 = @floatFromInt(ctx.metrics.space(.row_gap));
+    const inset = if (card and ctx.metrics.unit == .pixel) sizes.card_pad * 2 else 0;
+    const cell_gap = if (ctx.metrics.unit == .cell and left > 0) gap else 0;
+    var room = frame.width - inset - cell_gap - left - Icon.pyramid.side(&ctx.metrics) - 2 * gap -
         sizes.age - sizes.row_right;
     var project_buffer: [TEXT_BYTES_MAX]u8 = undefined;
     var project_text: []const u8 = "";
@@ -778,7 +781,7 @@ fn draw_session(
     const title_or_id = if (title.len > 0) title else app.session_id(index);
     const shown = fit_text(ctx, .ui, title_or_id, room, &title_buffer);
     _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
-    const strong = current or status == .unread or hit.hovered;
+    const strong = cursor or current or status == .unread or hit.hovered;
     _ = try ymui.label(ctx, @src(), shown, .{
         .color = if (strong) .strong else .text,
         .wrap = .none,
@@ -803,6 +806,7 @@ fn draw_session(
         _ = try ymui.label(ctx, @src(), age, .{ .role = .small, .color = .faint, .wrap = .none });
     }
     ymui.box_end(ctx);
+    ymui.row_end(ctx);
     try space(ctx, @src(), sizes.row_right);
     ymui.element.box_end(ctx);
 }

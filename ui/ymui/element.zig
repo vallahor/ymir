@@ -60,12 +60,14 @@ pub const BoxOptions = struct {
     width: Sizing = .fit,
     height: Sizing = .fit,
     padding: metrics.Space = .none,
+    padding_x: ?metrics.Space = null,
     gap: metrics.Space = .none,
     fill: ColorToken = .none,
     border: metrics.BorderKind = .none,
     border_color: ColorToken = .border,
     border_sides: Sides = .all,
     radius: metrics.Radius = .none,
+    square_bottom: bool = false,
     align_x: Align = .start,
     align_y: Align = .start,
     clip_x: bool = false,
@@ -109,6 +111,9 @@ pub fn box_declaration(ctx: *const Context, options: BoxOptions) clay.ElementDec
     const frame_metrics = &ctx.metrics;
     const space = frame_metrics.space(options.padding);
     const framed = box_padding(frame_metrics, options.padding, options.border);
+    const horizontal = options.padding_x orelse options.padding;
+    const x = frame_metrics.space(horizontal);
+    const framed_x = box_padding(frame_metrics, horizontal, options.border);
     const border_width = frame_metrics.border(options.border);
     const sides = options.border_sides;
     const radius = frame_metrics.radius(options.radius);
@@ -116,8 +121,8 @@ pub fn box_declaration(ctx: *const Context, options: BoxOptions) clay.ElementDec
         .layout = .{
             .sizing = .{ .width = sizing_axis(options.width), .height = sizing_axis(options.height) },
             .padding = .{
-                .left = if (sides.left) framed else space,
-                .right = if (sides.right) framed else space,
+                .left = if (sides.left) framed_x else x,
+                .right = if (sides.right) framed_x else x,
                 .top = if (sides.top) framed else space,
                 .bottom = if (sides.bottom) framed else space,
             },
@@ -143,8 +148,8 @@ pub fn box_declaration(ctx: *const Context, options: BoxOptions) clay.ElementDec
         .corner_radius = .{
             .top_left = radius,
             .top_right = radius,
-            .bottom_left = radius,
-            .bottom_right = radius,
+            .bottom_left = if (options.square_bottom) 0 else radius,
+            .bottom_right = if (options.square_bottom) 0 else radius,
         },
         .clip = .{ .horizontal = options.clip_x, .vertical = options.clip_y },
         .border = .{

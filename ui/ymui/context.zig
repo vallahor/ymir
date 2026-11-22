@@ -914,6 +914,7 @@ fn convert(ctx: *const Context, source: *const clay.RenderCommand) ?Command {
         .rectangle => .{ .rectangle = .{
             .color = theme.rgba(data.color),
             .radius = render.rectangle.corner_radius.top_left,
+            .square_bottom = render.rectangle.corner_radius.top_left > render.rectangle.corner_radius.bottom_left,
         } },
         .border => .{ .border = .{
             .color = theme.rgba(data.border_color),

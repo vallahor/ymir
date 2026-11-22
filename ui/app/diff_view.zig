@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const ymui = @import("ymui");
+const frame_layout = @import("frame_layout.zig");
 
 const Context = ymui.Context;
 const Metrics = ymui.Metrics;
@@ -68,10 +69,10 @@ pub const Action = enum(u8) {
 
 /// The sizes of the pane in the unit of its metrics.
 pub const Sizes = struct {
-    /// The tab strip, a tab's pill in it, the space before a tab's icon, its close button and
+    /// The tab strip, its active tab, the space before a tab's icon, its close button and
     /// the strip's square buttons.
     strip: f32,
-    pill: f32,
+    tab_height: f32,
     tab_pad: f32,
     tab_gap: f32,
     tab_close: f32,
@@ -94,9 +95,9 @@ pub const Sizes = struct {
 
     const PIXELS: Sizes = .{
         .strip = 32,
-        .pill = 25,
+        .tab_height = 30,
         .tab_pad = 10,
-        .tab_gap = 5,
+        .tab_gap = 7,
         .tab_close = 14,
         .strip_button = 24,
         .toolbar = 34,
@@ -113,7 +114,7 @@ pub const Sizes = struct {
 
     const CELLS: Sizes = .{
         .strip = 1,
-        .pill = 1,
+        .tab_height = 1,
         .tab_pad = 1,
         .tab_gap = 1,
         .tab_close = 1,
@@ -248,33 +249,63 @@ pub fn draw(view: *DiffView, ctx: *Context, maxed: bool) Error!Action {
     });
     const pane_width = if (ctx.box_of(pane)) |box| box.width else sizes.narrow + 1;
     const action = try draw_strip(ctx, sizes, maxed);
+    if (ctx.metrics.unit == .pixel) try frame_layout.body_begin(ctx, @src());
     if (try draw_toolbar(view, ctx, sizes, pane_width)) ctx.refresh(@src());
     _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
     if (try draw_files(view, ctx, sizes)) ctx.refresh(@src());
     if (view.tree) try draw_tree(view, ctx, sizes);
     ymui.row_end(ctx);
+    if (ctx.metrics.unit == .pixel) ymui.column_end(ctx);
     ymui.column_end(ctx);
     return action;
 }
 
-fn draw_strip(ctx: *Context, sizes: Sizes, maxed: bool) Error!Action {
-    var action: Action = .none;
+fn strip_begin(ctx: *Context, sizes: Sizes, tag: []const u8) Error!void {
     _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = "panel_tabs",
+        .tag = tag,
         .width = .grow,
         .height = .{ .fixed = sizes.strip },
-        .padding = .xs,
-        .gap = .xs,
-        .align_y = .center,
+        .fill = if (ctx.metrics.unit == .pixel) .background else .none,
+        .align_y = .end,
     });
     _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = "panel_tab",
-        .height = .{ .fixed = sizes.pill },
-        .fill = .raised,
+        .width = .grow,
+        .height = .{ .fixed = sizes.tab_height },
+        .gap = .tab_gap,
+    });
+}
+
+fn strip_end(ctx: *Context) void {
+    ymui.row_end(ctx);
+    ymui.row_end(ctx);
+}
+
+fn tab_begin(ctx: *Context, sizes: Sizes, tag: []const u8) Error!void {
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .tag = tag,
+        .height = .{ .fixed = sizes.tab_height },
+        .square_bottom = ctx.metrics.unit == .pixel,
+        .fill = if (ctx.metrics.unit == .pixel) .surface else .raised,
         .radius = .round,
         .align_y = .center,
     });
     try space(ctx, @src(), sizes.tab_pad);
+}
+
+pub fn main_strip(ctx: *Context, sizes: Sizes) Error!void {
+    try strip_begin(ctx, sizes, "center_tabs");
+    try tab_begin(ctx, sizes, "main_tab");
+    _ = try ymui.label(ctx, @src(), "Main", .{ .color = .strong, .wrap = .none });
+    try space(ctx, @src(), sizes.tab_pad);
+    ymui.row_end(ctx);
+    _ = try square(ctx, @src(), .plus, sizes.strip_button, false, false, "center_plus");
+    strip_end(ctx);
+}
+
+fn draw_strip(ctx: *Context, sizes: Sizes, maxed: bool) Error!Action {
+    var action: Action = .none;
+    try strip_begin(ctx, sizes, "panel_tabs");
+    try tab_begin(ctx, sizes, "panel_tab");
     const icon: Icon = .file_diff;
     _ = try ymui.label(ctx, @src(), icon.glyph(), .{
         .color = .strong,
@@ -287,7 +318,7 @@ fn draw_strip(ctx: *Context, sizes: Sizes, maxed: bool) Error!Action {
     if (try square(ctx, @src(), .close, sizes.tab_close, false, false, "tab_close")) {
         action = .close;
     }
-    try space(ctx, @src(), sizes.tab_gap);
+    try space(ctx, @src(), if (ctx.metrics.unit == .cell) sizes.tab_gap else sizes.tab_pad / 2);
     ymui.row_end(ctx);
     // The `+` menu of the other surfaces comes with them.
     _ = try square(ctx, @src(), .plus, sizes.strip_button, false, false, "surf_plus");
@@ -303,7 +334,7 @@ fn draw_strip(ctx: *Context, sizes: Sizes, maxed: bool) Error!Action {
     } else if (try square(ctx, @src(), .expand, sizes.strip_button, false, false, "panel_max")) {
         action = .maximize;
     }
-    ymui.row_end(ctx);
+    strip_end(ctx);
     return action;
 }
 
@@ -314,8 +345,8 @@ fn draw_toolbar(view: *DiffView, ctx: *Context, sizes: Sizes, pane_width: f32) E
         .tag = "diff_toolbar",
         .width = .grow,
         .height = .{ .fixed = sizes.toolbar },
-        .padding = .sm,
-        .gap = .xs,
+        .padding_x = .toolbar_pad,
+        .gap = if (ctx.metrics.unit == .pixel) .sm else .xs,
         .align_y = .center,
         .border = .thin,
         .border_sides = .{ .left = false, .right = false, .top = false },
