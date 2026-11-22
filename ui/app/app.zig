@@ -138,6 +138,7 @@ pub const App = struct {
     selected: u32 = 0,
     current_bytes: [SESSION_ID_BYTES_MAX]u8 = undefined,
     current_len: u32 = 0,
+    workers: @import("worker_tabs.zig").Tabs = .{},
     /// Which side cards show (Cmd+B, Cmd+D and the title strip's toggles).
     panels: frame_layout.Panels = .{},
     /// The project folder's name for the breadcrumb.
@@ -190,6 +191,55 @@ pub const App = struct {
         app.palette.deinit(app.gpa);
         app.mention.deinit(app.gpa);
         app.* = undefined;
+    }
+
+    pub fn worker_count(app: *const App) u32 {
+        return app.workers.count;
+    }
+
+    pub fn worker_label(app: *const App, index: u32) []const u8 {
+        return app.workers.label(index);
+    }
+
+    pub fn open_worker(app: *App, index: u32) void {
+        if (index >= app.worker_count()) return;
+        app.workers.open(index);
+        app.intent = .none;
+    }
+
+    pub fn worker_tab_count(app: *const App) u32 {
+        return app.workers.open_count;
+    }
+
+    /// The wire carries the run id and state, but no separate display name.
+    pub fn worker_tab_id(app: *const App, index: u32) []const u8 {
+        return app.worker_label(app.workers.index_at(index));
+    }
+
+    pub fn worker_tab_label(app: *const App, index: u32) []const u8 {
+        return app.worker_label(app.workers.index_at(index));
+    }
+
+    pub fn worker_tab_pinned(app: *const App, index: u32) bool {
+        return index < app.worker_tab_count() and app.workers.pinned[index];
+    }
+
+    pub fn toggle_worker_tab_pin(app: *App, index: u32) void {
+        app.workers.toggle_pin(index);
+    }
+
+    pub fn active_worker_tab(app: *const App) ?u32 {
+        return app.workers.active;
+    }
+
+    pub fn activate_worker_tab(app: *App, index: ?u32) void {
+        if (index) |tab| if (tab >= app.worker_tab_count()) return;
+        app.workers.active = index;
+        app.intent = .none;
+    }
+
+    pub fn close_worker_tab(app: *App, index: u32) void {
+        app.workers.close(index);
     }
 
     pub fn session_count(app: *const App) u32 {
@@ -332,6 +382,7 @@ pub const App = struct {
         if (!same) {
             if (app.current()) |old| try app.composer.leave(app.gpa, old);
             app.composer.arrive(id);
+            app.workers = .{};
         }
         @memcpy(app.current_bytes[0..id.len], id);
         app.current_len = @intCast(id.len);
@@ -413,6 +464,10 @@ pub const App = struct {
     pub fn take_intent(app: *App) Intent {
         const intent = app.intent;
         app.intent = .none;
+        if (app.active_worker_tab() != null) switch (intent) {
+            .none, .open, .create => {},
+            else => return .none,
+        };
         return intent;
     }
 
@@ -446,7 +501,8 @@ pub const App = struct {
         try ctx.set_title(app.window_title());
         app.track_focus(ctx);
         app.dismiss_view_menu(ctx);
-        const card_row: ?u32 = if (app.current() != null) app.card.sync(&app.timeline) else null;
+        const worker_view = app.active_worker_tab() != null;
+        const card_row: ?u32 = if (!worker_view and app.current() != null) app.card.sync(&app.timeline) else null;
         // The grammar card waits while a request's card shows. Its notice takes no key: the
         // prompt keeps them.
         const grammars_shown = card_row == null and app.grammars.visible() and
@@ -460,7 +516,9 @@ pub const App = struct {
         const card_opens = (card_row != null or grammars_shown) and
             app.popup_style == .modal and !app.modal_shown;
         if (!card_opens) app.pointer_focus(ctx, 0, keys_at);
-        if (card_row) |row| {
+        if (worker_view) {
+            if (app.focus == .sidebar) app.take_keys(ctx);
+        } else if (card_row) |row| {
             const view = app.timeline.row(row);
             if (app.card.take_keys(ctx, view)) |answer| app.ask(.{ .respond = answer });
         } else if (grammars_shown) {
@@ -486,7 +544,9 @@ pub const App = struct {
         app.show_theme(ctx);
         // A key of this frame may have changed the card's mode.
         const notice = app.grammars.notice();
-        const popup: Popup = if (card_row != null)
+        const popup: Popup = if (worker_view)
+            .none
+        else if (card_row != null)
             .card
         else if (app.grammars.visible() and !notice)
             .grammars
@@ -587,10 +647,11 @@ pub const App = struct {
         }
         if (app.diff.launcher != .closed) {
             const tag = if (app.diff.launcher == .center) "center_plus" else "surf_plus";
-            app.launcher_button = ctx.find_tag(tag) orelse .none;
+            app.launcher_button = if (app.diff.launcher == .worker) app.diff.worker_menu_owner else ctx.find_tag(tag) orelse .none;
             app.launcher_menu = ctx.find_tag("view_menu") orelse .none;
             if (app.launcher_menu == .none) app.diff.launcher = .closed;
         }
+        if (worker_view or app.active_worker_tab() != null) return;
         switch (popup) {
             .card => app.card.swallow_keys(ctx),
             .grammars => if (notice) app.late_keys(ctx) else app.grammars.swallow_keys(ctx),
@@ -680,14 +741,28 @@ pub const App = struct {
         try frame_layout.card_begin(ctx, @src(), .center, center.width);
         const sizes: diff_view.Sizes = .of(&ctx.metrics);
         var below = center.prompt_lines + center.status_lines + center.flow_lines;
+        const before = app.active_worker_tab();
         if (ctx.metrics.unit == .pixel) {
-            if (try diff_view.main_strip(&app.diff, ctx, sizes)) {
+            if (try diff_view.main_strip(&app.diff, ctx, sizes, app)) {
                 if (!app.panels.shown(.right)) app.toggle_side(.right);
             }
             try frame_layout.body_begin(ctx, @src());
         } else if (lines_total > 1) {
             try tabs.draw(ctx, sizes);
             below += 1;
+        }
+        // Main owns the writable connection and draft. A worker shows its real run state,
+        // never Main's composer or request card. On return, input resumes next frame.
+        if (app.active_worker_tab() != null or before != null) {
+            if (app.active_worker_tab()) |tab| {
+                _ = try ymui.label(ctx, @src(), app.worker_tab_label(tab), .{});
+                _ = try ymui.label(ctx, @src(), "Runs on its own", .{});
+                const state = app.workers.state(app.workers.index_at(tab));
+                _ = try ymui.label(ctx, @src(), state, .{});
+            }
+            if (ctx.metrics.unit == .pixel) ymui.column_end(ctx);
+            frame_layout.card_end(ctx);
+            return;
         }
         if (lines_total > below) {
             try timeline_view.draw(&app.view, app.gpa, &app.timeline, ctx, .{
@@ -970,6 +1045,7 @@ pub const App = struct {
             switch (event.data) {
                 .key => |key| {
                     if (!key.mods.is_none()) continue;
+                    if (app.diff.launcher == .worker and key.code != .escape) continue;
                     ctx.handle(event, @src());
                     if (key.action != .press) continue;
                     if (key.code == .enter or (key.code == .codepoint and key.codepoint == 'd')) {
