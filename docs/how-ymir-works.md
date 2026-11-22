@@ -424,8 +424,23 @@ Only the user widens a policy: a narrow layer can never turn a deny or an ask in
 
 **Asks.** In the main session an ask opens the user's card: the runner writes `request.opened` and sends
 `request/approval` to the host, which sends it to every drive client. The first answer wins; the runner writes
-`request.resolved` with the answer and its author, and the turn goes on. A later answer gets `conflict`. A worker
-cannot ask yet, so its ask is a deny with the rule's reason.
+`request.resolved` with the answer and its author, and the turn goes on. A later answer gets `conflict`.
+
+**Worker asks.** A worker's ask goes up its chain as one row of the `approval` table in `project.db`
+(`server/src/policy/approval.zig:begin`). The row's holder is the worker's parent: a worker run, or the top session
+as `sup:<session>`. A wake mail wakes the holder; no model mail read gets it. The holder's code takes the row once
+and decides by its own policy and grants (`server/src/policy/approval.zig:serve`): an allow is an allow for this
+call, a deny is a deny with the rule's reason, and an ask goes on to the holder's parent. At the top an ask opens the
+user's card, which names the worker, the action, the rule and the chain. Only `once` allows a worker's call; the
+other answers are a deny, and an interrupt gives the row back. The asker waits on its own database connection
+(`server/src/policy/approval.zig:settle`) and accepts only an answer to its own row and nonce. Every timeout is a
+deny, and so is a holder that ended or a top with no user. The audit row of the ask gets the answer and who gave it.
+
+**Escalation.** The policy key `escalate` lists the actions that a holder must not allow by itself. For an action
+that the holder's policy allows and an entry matches, the row goes to the user of the top session (`to: user`) or
+to the holder's own model (`to: parent_model`). The model gets one mail, `[ymir approval item] #id`, and answers
+with the `approval` tool (`server/src/policy/approval.zig:answer_held`). A deny stays a deny, and a user entry wins
+over a model entry.
 
 **Scripts.** Before a codemode script runs, every call with a literal table argument is checked, in loops and
 functions too (`server/src/policy/prerun.zig:prerun`). One deny refuses the whole script before any statement runs,
