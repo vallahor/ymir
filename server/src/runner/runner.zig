@@ -1232,8 +1232,10 @@ pub const Runner = struct {
         var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
         defer arena_state.deinit();
         // A finished message is highlighted once; a running one gets `item.updated` spans.
-        const highlights: []const protocol.Highlight = if (event_type == .@"item.completed" and runner.highlighter != null)
-            try highlight.message_highlights(runner.highlighter.?, arena_state.allocator(), runner.message_text.items)
+        const message_text = runner.message_text.items;
+        const highlighter = if (event_type == .@"item.completed") runner.highlighter else null;
+        const highlights: []const protocol.Highlight = if (highlighter) |active|
+            try highlight.message_highlights(active, arena_state.allocator(), message_text)
         else
             &.{};
         const Item = protocol.ItemOf(protocol.AgentMessageData);
@@ -1243,7 +1245,11 @@ pub const Runner = struct {
             .kind = .agent_message,
             .status = status,
             .at = runner.now_text(&time_buffer),
-            .data = .{ .text = runner.message_text.items, .@"x-ymir/error" = error_text, .@"x-ymir/highlight" = highlights },
+            .data = .{
+                .text = message_text,
+                .@"x-ymir/error" = error_text,
+                .@"x-ymir/highlight" = highlights,
+            },
         };
         _ = try runner.publish(event_type, runner.turn.items, runner.message_id.items, null, item, item);
     }
@@ -1255,12 +1261,13 @@ pub const Runner = struct {
         if (!runner.message_throttle.due(runner.clock.monotonic_ns())) return;
         var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
         defer arena_state.deinit();
-        const highlights = try highlight.message_highlights(highlighter, arena_state.allocator(), runner.message_text.items);
+        const message_text = runner.message_text.items;
+        const scratch = arena_state.allocator();
+        const highlights = try highlight.message_highlights(highlighter, scratch, message_text);
         if (highlights.len == 0) return;
-        _ = try runner.publish(.@"item.updated", runner.turn.items, runner.message_id.items, null, protocol.ItemUpdatedData{
-            .item = runner.message_id.items,
-            .@"x-ymir/highlight" = highlights,
-        }, null);
+        const id = runner.message_id.items;
+        const update: protocol.ItemUpdatedData = .{ .item = id, .@"x-ymir/highlight" = highlights };
+        _ = try runner.publish(.@"item.updated", runner.turn.items, id, null, update, null);
     }
 
     /// What a tool item carries when its call ends; empty while the call runs.
@@ -1282,13 +1289,17 @@ pub const Runner = struct {
         var time_buffer: [24]u8 = undefined;
         var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
         defer arena_state.deinit();
-        const highlights: []const protocol.Highlight = if (runner.highlighter) |highlighter| try highlight.tool_highlights(highlighter, arena_state.allocator(), .{
+        const tool_item: highlight.ToolItem = .{
             .tool = tool.name,
             .args = tool.args,
             .output = out.output,
             .details = out.details,
             .nested = out.nested,
-        }) else &.{};
+        };
+        const highlights: []const protocol.Highlight = if (runner.highlighter) |highlighter|
+            try highlight.tool_highlights(highlighter, arena_state.allocator(), tool_item)
+        else
+            &.{};
         const Item = protocol.ItemOf(protocol.ToolCallData);
         const item: Item = .{
             .id = tool.item,

@@ -503,7 +503,12 @@ test "syntax store: a pinned grammar downloads, compiles with zig cc and loads" 
     defer highlighter.deinit();
     const source = "{\n  \"name\": 1\n}\n";
     var budget: highlight.Budget = .{};
-    const spans = try highlighter.spans(arena, highlighter.grammar_of_path("a.json").?, source, &budget);
+    const spans = try highlighter.spans(
+        arena,
+        highlighter.grammar_of_path("a.json").?,
+        source,
+        &budget,
+    );
     try testing.expect(spans.len > 0);
     const number = std.mem.findScalar(u8, source, '1').?;
     var number_role: highlight.Role = .plain;
@@ -549,7 +554,12 @@ test "syntax store: a user grammar of the same id wins over the pinned download"
     var highlighter: highlight.Highlighter = .init(testing.allocator, testing.io, &store);
     defer highlighter.deinit();
     var budget: highlight.Budget = .{};
-    const spans = try highlighter.spans(arena, highlighter.grammar_of_path("a.json").?, "{\n  \"name\": 42\n}\n", &budget);
+    const spans = try highlighter.spans(
+        arena,
+        highlighter.grammar_of_path("a.json").?,
+        "{\n  \"name\": 42\n}\n",
+        &budget,
+    );
     try testing.expectEqual(1, spans.len);
     try testing.expectEqual(highlight.Role.keyword, spans[0].role);
 }

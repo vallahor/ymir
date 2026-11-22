@@ -439,7 +439,10 @@ pub const Store = struct {
             }
         }
         var diagnostics: Diagnostics = .{};
-        const loaded = if (slot.user) store.load_user(scratch.allocator(), slot, &diagnostics) else store.install(scratch.allocator(), slot, mode, &diagnostics);
+        const loaded = if (slot.user)
+            store.load_user(scratch.allocator(), slot, &diagnostics)
+        else
+            store.install(scratch.allocator(), slot, mode, &diagnostics);
         loaded catch |err| {
             slot.state = .failed;
             const reason = switch (err) {
@@ -473,7 +476,8 @@ pub const Store = struct {
     fn library_built(store: *Store, scratch: Allocator, slot: *const Slot) bool {
         if (!slot.user) return store.library_present(scratch, slot);
         // With no memory the library counts as absent.
-        const path = std.fs.path.join(scratch, &.{ store.root, slot.id, "local", library_name(store.os) }) catch |err| switch (err) {
+        const parts = [_][]const u8{ store.root, slot.id, "local", library_name(store.os) };
+        const path = std.fs.path.join(scratch, &parts) catch |err| switch (err) {
             error.OutOfMemory => return false,
         };
         return store.exists(path);
@@ -482,7 +486,9 @@ pub const Store = struct {
     /// The highlight query at `path`, kept in the store arena; "": none or unreadable (the
     /// grammar's text gets no span).
     fn read_highlights(store: *Store, path: []const u8) Allocator.Error![]const u8 {
-        return Io.Dir.cwd().readFileAlloc(store.io, path, store.arena.allocator(), .limited(SMALL_BYTES_MAX)) catch |err| switch (err) {
+        const arena = store.arena.allocator();
+        const limit: Io.Limit = .limited(SMALL_BYTES_MAX);
+        return Io.Dir.cwd().readFileAlloc(store.io, path, arena, limit) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => "",
         };
@@ -491,28 +497,49 @@ pub const Store = struct {
     /// The highlight query of a pinned version installed before the query was a pinned file:
     /// fetched alone into `<folder>.download`, checked against its sha256, then put in
     /// `<folder>/queries/`. A failure leaves the grammar without spans.
-    fn fetch_highlights(store: *Store, scratch: Allocator, entry: grammars.DownloadEntry, folder: []const u8) Allocator.Error!void {
+    fn fetch_highlights(
+        store: *Store,
+        scratch: Allocator,
+        entry: grammars.DownloadEntry,
+        folder: []const u8,
+    ) Allocator.Error!void {
         const sha256 = for (entry.files) |file| {
             if (std.mem.eql(u8, file.path, grammars.HIGHLIGHTS_PATH)) break file.sha256;
         } else return;
         const download = try std.mem.concat(scratch, u8, &.{ folder, ".download" });
         store.remove_tree(download);
         defer store.remove_tree(download);
-        const url = try std.fmt.allocPrint(scratch, "https://raw.githubusercontent.com/{s}/{s}/{s}", .{ entry.repo, entry.rev, grammars.HIGHLIGHTS_PATH });
+        const url_format = "https://raw.githubusercontent.com/{s}/{s}/{s}";
+        const url = try std.fmt.allocPrint(scratch, url_format, .{
+            entry.repo,
+            entry.rev,
+            grammars.HIGHLIGHTS_PATH,
+        });
         const fetched = try std.fs.path.join(scratch, &.{ download, grammars.HIGHLIGHTS_PATH });
         Io.Dir.cwd().createDirPath(store.io, std.fs.path.dirname(fetched).?) catch return;
         var tool: ToolDiagnostics = .{};
-        store.network.fetch(store.network.context, scratch, url, fetched, FILE_BYTES_MAX, &tool) catch |err| switch (err) {
+        store.network.fetch(
+            store.network.context,
+            scratch,
+            url,
+            fetched,
+            FILE_BYTES_MAX,
+            &tool,
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Refused, error.NotRun, error.Failed => return,
         };
-        const data = Io.Dir.cwd().readFileAlloc(store.io, fetched, scratch, .limited(FILE_BYTES_MAX)) catch |err| switch (err) {
+        const limit: Io.Limit = .limited(FILE_BYTES_MAX);
+        const cwd = Io.Dir.cwd();
+        const data = cwd.readFileAlloc(store.io, fetched, scratch, limit) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return,
         };
         if (!sha256_matches(data, sha256)) return;
         const path = try std.fs.path.join(scratch, &.{ folder, grammars.HIGHLIGHTS_PATH });
-        store.write(path, data) catch |err| std.log.debug("grammar store: write {s}: {t}", .{ path, err });
+        store.write(path, data) catch |err| {
+            std.log.debug("grammar store: write {s}: {t}", .{ path, err });
+        };
     }
 
     /// The library of a pinned grammar's current version is in the store.
@@ -584,13 +611,20 @@ pub const Store = struct {
             try store.compile(scratch, source, library_path, local, diagnostics);
         }
         if (grammars.known_of_id(slot.id)) |known| slot.precedence = grammars.precedence_of(known);
-        slot.highlights = try store.read_highlights(try std.fs.path.join(scratch, &.{ local, grammars.HIGHLIGHTS_PATH }));
+        const local_highlights =
+            try std.fs.path.join(scratch, &.{ local, grammars.HIGHLIGHTS_PATH });
+        slot.highlights = try store.read_highlights(local_highlights);
         if (slot.highlights.len == 0) {
             if (grammars.known_of_id(slot.id)) |known| switch (known) {
-                .builtin => |known_builtin| slot.highlights = grammars.BUILTINS.get(known_builtin).highlights,
+                .builtin => |known_builtin| {
+                    slot.highlights = grammars.BUILTINS.get(known_builtin).highlights;
+                },
                 .download => |download| {
                     const rev = grammars.DOWNLOADS.get(download).rev;
-                    slot.highlights = try store.read_highlights(try std.fs.path.join(scratch, &.{ store.root, slot.id, rev, grammars.HIGHLIGHTS_PATH }));
+                    const version = try std.fs.path.join(scratch, &.{ store.root, slot.id, rev });
+                    slot.highlights = try store.read_highlights(
+                        try std.fs.path.join(scratch, &.{ version, grammars.HIGHLIGHTS_PATH }),
+                    );
                 },
             };
         }
@@ -610,15 +644,23 @@ pub const Store = struct {
     /// checked against the built parser; 5. `<rev>.tmp` is renamed to `<rev>`, the store index
     /// is updated and old versions are pruned. A failed step leaves no `<rev>` folder and no
     /// `.download` or `.tmp` folder, so a later install starts clean.
-    fn install(store: *Store, scratch: Allocator, slot: *Slot, mode: LoadMode, diagnostics: *Diagnostics) LoadError!void {
+    fn install(
+        store: *Store,
+        scratch: Allocator,
+        slot: *Slot,
+        mode: LoadMode,
+        diagnostics: *Diagnostics,
+    ) LoadError!void {
         const entry = grammars.DOWNLOADS.get(slot.download.?);
         slot.outline = entry.outline;
         slot.precedence = entry.precedence;
         const folder = try std.fs.path.join(scratch, &.{ store.root, slot.id, entry.rev });
         const library_path = try std.fs.path.join(scratch, &.{ folder, library_name(store.os) });
-        const highlights_path = try std.fs.path.join(scratch, &.{ folder, grammars.HIGHLIGHTS_PATH });
+        const highlights_path =
+            try std.fs.path.join(scratch, &.{ folder, grammars.HIGHLIGHTS_PATH });
         if (store.exists(library_path)) {
-            if (mode == .install and !store.exists(highlights_path) and store.auto_download.load(.monotonic)) {
+            const may_fetch = mode == .install and store.auto_download.load(.monotonic);
+            if (may_fetch and !store.exists(highlights_path)) {
                 try store.fetch_highlights(scratch, entry, folder);
             }
             slot.highlights = try store.read_highlights(highlights_path);

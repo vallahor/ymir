@@ -446,7 +446,10 @@ pub const Timeline = struct {
                 break :change .applied;
             },
             .resync => .resync,
-            .@"item.updated" => try timeline.update_item(scratch, try decode(wire.ItemUpdatedData, scratch, event.data)),
+            .@"item.updated" => try timeline.update_item(
+                scratch,
+                try decode(wire.ItemUpdatedData, scratch, event.data),
+            ),
             .@"queue.updated",
             .@"settings.updated",
             .@"inbox.updated",
@@ -674,13 +677,19 @@ pub const Timeline = struct {
 
     /// `item.updated`: new code spans replace the spans of the texts they name; a text the
     /// update does not name keeps its spans. Other changes do not show.
-    fn update_item(timeline: *Timeline, scratch: Allocator, update: wire.ItemUpdatedData) Error!Change {
+    fn update_item(
+        timeline: *Timeline,
+        scratch: Allocator,
+        update: wire.ItemUpdatedData,
+    ) Error!Change {
         if (update.@"x-ymir/highlight" == .null) return .ignored;
         const index = timeline.find(update.item) orelse return .ignored;
         const view = timeline.row(index);
         var lens: Lens = .initFill(0);
         lens.set(.body, @intCast(view.body.len));
-        if (view.detail == .tool and view.detail.tool.block_kind == .script) lens.set(.block, @intCast(view.block.len));
+        if (view.detail == .tool and view.detail.tool.block_kind == .script) {
+            lens.set(.block, @intCast(view.block.len));
+        }
         lens.set(.patch, @intCast(view.patch.len));
         // A script's records name the patch the item made: an update has none.
         const found = try code_of_highlights(scratch, update.@"x-ymir/highlight", lens, null);
@@ -879,7 +888,11 @@ fn tool_block(scratch: Allocator, tool_name: []const u8, args: wire.Value) Alloc
 /// `x-ymir/nested` with a patch, as a path line and its patch lines; a last `\` line counts the
 /// records not shown (the server's `omitted`, the records past PATCH_RECORDS_MAX and the ones
 /// past BLOCK_BYTES_MAX). A write's or an edit's: the `patch` of its result. "": none.
-fn tool_patch(scratch: Allocator, fields: wire.ToolCallData, starts: *PatchStarts) Allocator.Error![]const u8 {
+fn tool_patch(
+    scratch: Allocator,
+    fields: wire.ToolCallData,
+    starts: *PatchStarts,
+) Allocator.Error![]const u8 {
     switch (fields.@"x-ymir/nested") {
         .object => |nested| return nested_patch(scratch, nested, starts),
         else => {},
@@ -893,7 +906,11 @@ fn tool_patch(scratch: Allocator, fields: wire.ToolCallData, starts: *PatchStart
 }
 
 /// `starts`: where the patch of each record it shows starts.
-fn nested_patch(scratch: Allocator, nested: std.json.ObjectMap, starts: *PatchStarts) Allocator.Error![]const u8 {
+fn nested_patch(
+    scratch: Allocator,
+    nested: std.json.ObjectMap,
+    starts: *PatchStarts,
+) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var hidden: u64 = 0;
     if (nested.get("omitted")) |omitted| {
@@ -975,7 +992,8 @@ fn code_of_highlights(
         var base: u32 = 0;
         if (field == .@"x-ymir/nested") {
             const record_starts = starts orelse continue;
-            const index = u32_of(entry.object.get("index") orelse .{ .integer = 0 }) orelse continue;
+            const index_value: wire.Value = entry.object.get("index") orelse .{ .integer = 0 };
+            const index = u32_of(index_value) orelse continue;
             if (index >= PATCH_RECORDS_MAX) continue;
             base = record_starts[index];
             if (base == NOT_SHOWN) continue;
@@ -1037,7 +1055,8 @@ fn u32_of(value: wire.Value) ?u32 {
 fn spans_equal(a: []const CodeSpan, b: []const CodeSpan) bool {
     if (a.len != b.len) return false;
     for (a, b) |left, right| {
-        if (left.start != right.start or left.len != right.len or left.role != right.role) return false;
+        if (left.start != right.start or left.len != right.len) return false;
+        if (left.role != right.role) return false;
     }
     return true;
 }
@@ -1565,7 +1584,10 @@ test "timeline: the change log names the changed rows; a reader too far behind g
 /// The text of each code span of `spans` in `text`, with its role, one per line.
 fn spans_text(arena: Allocator, text: []const u8, spans: []const CodeSpan) ![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
-    for (spans) |span| try out.writer.print("{t} {s}\n", .{ span.role, text[span.start..][0..span.len] });
+    for (spans) |span| try out.writer.print(
+        "{t} {s}\n",
+        .{ span.role, text[span.start..][0..span.len] },
+    );
     return out.written();
 }
 
@@ -1585,7 +1607,10 @@ test "timeline: code spans of a script and an edit's patch; bad spans are skippe
         \\  {"field":"x-other","spans":[[0,1,1]]}]}}}
     );
     const script = timeline.row(0);
-    try testing.expectEqualStrings("keyword local\nnumber 1\n", try spans_text(arena, script.block, script.block_code));
+    try testing.expectEqualStrings(
+        "keyword local\nnumber 1\n",
+        try spans_text(arena, script.block, script.block_code),
+    );
     try testing.expectEqual(0, script.body_code.len);
     try testing.expectEqual(0, script.patch_code.len);
 
@@ -1596,7 +1621,10 @@ test "timeline: code spans of a script and an edit's patch; bad spans are skippe
         \\ "x-ymir/highlight":[{"field":"result.patch","spans":[[13,5,1],[22,3,1]]}]}}}
     );
     const edit = timeline.row(1);
-    try testing.expectEqualStrings("keyword const\nkeyword var\n", try spans_text(arena, edit.patch, edit.patch_code));
+    try testing.expectEqualStrings(
+        "keyword const\nkeyword var\n",
+        try spans_text(arena, edit.patch, edit.patch_code),
+    );
     // A tool's output spans count only when the output shows; a block that is not a script
     // takes none.
     _ = try apply_text(&timeline, arena,
@@ -1612,7 +1640,10 @@ test "timeline: code spans of a script and an edit's patch; bad spans are skippe
         \\ "x-ymir/highlight":[{"field":"output","spans":[[0,6,2],[7,3,7]]}]}}}
     );
     const read = timeline.row(3);
-    try testing.expectEqualStrings("keyword_control return\nconstant_builtin nil\n", try spans_text(arena, read.body, read.body_code));
+    try testing.expectEqualStrings(
+        "keyword_control return\nconstant_builtin nil\n",
+        try spans_text(arena, read.body, read.body_code),
+    );
 }
 
 test "timeline: the spans of a script's nested record move to the record's place in the row's patch" {
@@ -1637,8 +1668,14 @@ test "timeline: the spans of a script's nested record move to the record's place
         \\  {"field":"x-ymir/nested","index":9,"spans":[[0,1,1]]}]}}}
     );
     const script = timeline.row(0);
-    try testing.expectEqualStrings("=a.zig\n@@ -1,1 +1,1 @@\n-a\n+b\n=b.zig\n@@ -0,0 +1,1 @@\n+c\n", script.patch);
-    try testing.expectEqualStrings("function a\nstring c\n", try spans_text(arena, script.patch, script.patch_code));
+    try testing.expectEqualStrings(
+        "=a.zig\n@@ -1,1 +1,1 @@\n-a\n+b\n=b.zig\n@@ -0,0 +1,1 @@\n+c\n",
+        script.patch,
+    );
+    try testing.expectEqualStrings(
+        "function a\nstring c\n",
+        try spans_text(arena, script.patch, script.patch_code),
+    );
 }
 
 test "timeline: item.updated replaces the spans of the texts it names; a delta drops the spans past its offset" {
@@ -1662,7 +1699,10 @@ test "timeline: item.updated replaces the spans of the texts it names; a delta d
     ));
     try testing.expect(timeline.rows.items(.revision)[0] > before);
     const message = timeline.row(0);
-    try testing.expectEqualStrings("keyword const\nnumber 1\n", try spans_text(arena, message.body, message.body_code));
+    try testing.expectEqualStrings(
+        "keyword const\nnumber 1\n",
+        try spans_text(arena, message.body, message.body_code),
+    );
     // The same spans again, an update with no spans field, and an unknown item change nothing.
     try testing.expectEqual(.ignored, try apply_text(&timeline, arena,
         \\{"session":"s","type":"item.updated","data":{"item":"i_1","x-ymir/highlight":[{"field":"text","spans":[[7,5,1],[17,1,10]]}]}}
@@ -1678,7 +1718,10 @@ test "timeline: item.updated replaces the spans of the texts it names; a delta d
         \\{"session":"s","type":"item.delta","data":{"item":"i_1","field":"text","offset":17,"text":"2;\n```\n"}}
     );
     const cut = timeline.row(0);
-    try testing.expectEqualStrings("keyword const\n", try spans_text(arena, cut.body, cut.body_code));
+    try testing.expectEqualStrings(
+        "keyword const\n",
+        try spans_text(arena, cut.body, cut.body_code),
+    );
     // An update that names no text of the row keeps the spans; an empty list clears them.
     try testing.expectEqual(.ignored, try apply_text(&timeline, arena,
         \\{"session":"s","type":"item.updated","data":{"item":"i_1","x-ymir/highlight":[{"field":"args.code","spans":[[0,1,1]]}]}}

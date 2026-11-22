@@ -187,19 +187,24 @@ pub const Highlighter = struct {
             .{ "ruby", "rb" },       .{ "rust", "rs" },   .{ "yaml", "yml" },
         });
         const name = ALIASES.get(lower) orelse lower;
-        if (grammars.known_of_id(name)) |known| return highlighter.grammar_of_extension(grammars.extensions_of(known)[0]);
+        if (grammars.known_of_id(name)) |known| {
+            return highlighter.grammar_of_extension(grammars.extensions_of(known)[0]);
+        }
         return highlighter.grammar_of_extension(name);
     }
 
     /// The compiled highlight query of a grammar; null: it has none, it does not compile, or
     /// the cache is full.
     fn query_of(highlighter: *Highlighter, grammar: Grammar) Allocator.Error!?*const Compiled {
-        if (grammar.highlights.len == 0 or grammar.highlights.len > std.math.maxInt(u32)) return null;
+        const highlights = grammar.highlights;
+        if (highlights.len == 0 or highlights.len > std.math.maxInt(u32)) return null;
         highlighter.mutex.lockUncancelable(highlighter.io);
         defer highlighter.mutex.unlock(highlighter.io);
         for (highlighter.compiled[0..highlighter.compiled_count]) |*compiled| {
             if (compiled.language != grammar.language) continue;
-            if (compiled.highlights.ptr != grammar.highlights.ptr or compiled.highlights.len != grammar.highlights.len) continue;
+            const same = compiled.highlights.ptr == highlights.ptr and
+                compiled.highlights.len == highlights.len;
+            if (!same) continue;
             return if (compiled.query != null) compiled else null;
         }
         if (highlighter.compiled_count == QUERIES_MAX) return null;
@@ -217,8 +222,15 @@ pub const Highlighter = struct {
         highlighter.compiled_count += 1;
         var error_offset: u32 = 0;
         var error_type: ts.QueryError = .none;
-        const query = ts.ts_query_new(grammar.language, grammar.highlights.ptr, @intCast(grammar.highlights.len), &error_offset, &error_type) orelse {
-            std.log.debug("highlight query of {s}: {t} at byte {d}", .{ grammar.name, error_type, error_offset });
+        const query = ts.ts_query_new(
+            grammar.language,
+            highlights.ptr,
+            @intCast(highlights.len),
+            &error_offset,
+            &error_type,
+        ) orelse {
+            const note = "highlight query of {s}: {t} at byte {d}";
+            std.log.debug(note, .{ grammar.name, error_type, error_offset });
             return null;
         };
         errdefer ts.ts_query_delete(query);
@@ -256,7 +268,13 @@ pub const Highlighter = struct {
     /// The spans of `source` with `grammar`, sorted by start, none overlapping. Only a prefix
     /// of whole lines within the budget is read; the spans past the budget are left out.
     /// Empty: no highlight query, or the parse failed.
-    pub fn spans(highlighter: *Highlighter, arena: Allocator, grammar: Grammar, source: []const u8, budget: *Budget) Allocator.Error![]const Span {
+    pub fn spans(
+        highlighter: *Highlighter,
+        arena: Allocator,
+        grammar: Grammar,
+        source: []const u8,
+        budget: *Budget,
+    ) Allocator.Error![]const Span {
         const compiled = (try highlighter.query_of(grammar)) orelse return &.{};
         const read = prefix_of(source, budget.bytes);
         if (read.len == 0) return &.{};
@@ -264,7 +282,8 @@ pub const Highlighter = struct {
         const parser = ts.ts_parser_new() orelse return &.{};
         defer ts.ts_parser_delete(parser);
         if (!ts.ts_parser_set_language(parser, grammar.language)) return &.{};
-        const tree = ts.ts_parser_parse_string(parser, null, read.ptr, @intCast(read.len)) orelse return &.{};
+        const length: u32 = @intCast(read.len);
+        const tree = ts.ts_parser_parse_string(parser, null, read.ptr, length) orelse return &.{};
         defer ts.ts_tree_delete(tree);
         const cursor = ts.ts_query_cursor_new() orelse return &.{};
         defer ts.ts_query_cursor_delete(cursor);
@@ -274,7 +293,8 @@ pub const Highlighter = struct {
         @memset(machines, null);
         var captures: std.ArrayList(Capture) = .empty;
         var match: ts.QueryMatch = undefined;
-        while (captures.items.len < CAPTURES_MAX and ts.ts_query_cursor_next_match(cursor, &match)) {
+        while (captures.items.len < CAPTURES_MAX) {
+            if (!ts.ts_query_cursor_next_match(cursor, &match)) break;
             if (!try predicates_pass(arena, compiled, &machines, match, read)) continue;
             for (match.captures[0..match.capture_count]) |capture| {
                 if (capture.index >= compiled.roles.len) continue;
@@ -302,7 +322,14 @@ pub const Highlighter = struct {
 
     /// The spans of `pieces` of `text`, read as one text with a line end between two pieces;
     /// each span is in `text`'s bytes and none crosses a piece's end.
-    pub fn piece_spans(highlighter: *Highlighter, arena: Allocator, grammar: Grammar, text: []const u8, pieces: []const Piece, budget: *Budget) Allocator.Error![]const Span {
+    pub fn piece_spans(
+        highlighter: *Highlighter,
+        arena: Allocator,
+        grammar: Grammar,
+        text: []const u8,
+        pieces: []const Piece,
+        budget: *Budget,
+    ) Allocator.Error![]const Span {
         var joined: std.ArrayList(u8) = .empty;
         var starts: std.ArrayList(u32) = .empty;
         for (pieces) |piece| {
@@ -328,7 +355,11 @@ pub const Highlighter = struct {
                 if (start < piece_start) start = piece_start;
                 if (start >= piece_end) continue;
                 const cut = @min(end, piece_end);
-                try out.append(arena, .{ .start = piece.start + (start - piece_start), .len = cut - start, .role = span.role });
+                try out.append(arena, .{
+                    .start = piece.start + (start - piece_start),
+                    .len = cut - start,
+                    .role = span.role,
+                });
                 start = cut;
             }
         }
@@ -338,7 +369,12 @@ pub const Highlighter = struct {
     /// The spans of the fenced code blocks of a markdown text that name a language the server
     /// has a grammar for, in the text's bytes. A block with no closing fence runs to the end
     /// of the text: a message that streams shows its open block in colour.
-    pub fn markdown_spans(highlighter: *Highlighter, arena: Allocator, text: []const u8, budget: *Budget) Allocator.Error![]const Span {
+    pub fn markdown_spans(
+        highlighter: *Highlighter,
+        arena: Allocator,
+        text: []const u8,
+        budget: *Budget,
+    ) Allocator.Error![]const Span {
         var out: std.ArrayList(Span) = .empty;
         var fence: ?Fence = null;
         var block_start: u32 = 0;
@@ -351,14 +387,19 @@ pub const Highlighter = struct {
             defer position = next;
             const found = fence_of(line) orelse continue;
             if (fence) |open| {
-                if (found.mark != open.mark or found.count < open.count or found.info.len > 0) continue;
+                const closes = found.mark == open.mark and found.count >= open.count;
+                if (!closes or found.info.len > 0) continue;
                 fence = null;
                 const grammar = highlighter.grammar_of_language(open.info) orelse continue;
                 const block = text[block_start..position];
                 const block_spans = try highlighter.spans(arena, grammar, block, budget);
                 try out.ensureUnusedCapacity(arena, block_spans.len);
                 for (block_spans) |span| {
-                    out.appendAssumeCapacity(.{ .start = block_start + span.start, .len = span.len, .role = span.role });
+                    out.appendAssumeCapacity(.{
+                        .start = block_start + span.start,
+                        .len = span.len,
+                        .role = span.role,
+                    });
                 }
             } else {
                 fence = found;
@@ -371,7 +412,11 @@ pub const Highlighter = struct {
         const block_spans = try highlighter.spans(arena, grammar, text[block_start..], budget);
         try out.ensureUnusedCapacity(arena, block_spans.len);
         for (block_spans) |span| {
-            out.appendAssumeCapacity(.{ .start = block_start + span.start, .len = span.len, .role = span.role });
+            out.appendAssumeCapacity(.{
+                .start = block_start + span.start,
+                .len = span.len,
+                .role = span.role,
+            });
         }
         return out.items;
     }
@@ -396,7 +441,12 @@ const Capture = struct {
 
 /// The spans of the captures: larger nodes paint first and smaller ones over them, so the
 /// most specific capture of each byte wins; equal ranges paint in their pattern order.
-fn paint(arena: Allocator, captures: []Capture, length: u32, budget: *Budget) Allocator.Error![]const Span {
+fn paint(
+    arena: Allocator,
+    captures: []Capture,
+    length: u32,
+    budget: *Budget,
+) Allocator.Error![]const Span {
     std.mem.sort(Capture, captures, {}, Capture.before);
     const roles = try arena.alloc(Role, length);
     @memset(roles, .plain);
@@ -439,7 +489,13 @@ fn fence_of(line: []const u8) ?Fence {
 }
 
 /// Compiles the regex of each match predicate of `pattern` once per string id.
-fn compile_patterns(arena: Allocator, query: *const ts.Query, pattern: u32, predicates: []const ?Predicate, programs: []?pike.Program) Allocator.Error!void {
+fn compile_patterns(
+    arena: Allocator,
+    query: *const ts.Query,
+    pattern: u32,
+    predicates: []const ?Predicate,
+    programs: []?pike.Program,
+) Allocator.Error!void {
     var step_count: u32 = 0;
     const steps = ts.ts_query_predicates_for_pattern(query, pattern, &step_count);
     var at: u32 = 0;
@@ -448,7 +504,8 @@ fn compile_patterns(arena: Allocator, query: *const ts.Query, pattern: u32, pred
         while (end < step_count and steps[end].type != .done) end += 1;
         const predicate = steps[at..end];
         at = end + 1;
-        if (predicate.len != 3 or predicate[0].type != .string or predicate[2].type != .string) continue;
+        if (predicate.len != 3) continue;
+        if (predicate[0].type != .string or predicate[2].type != .string) continue;
         const kind = predicates[predicate[0].value_id] orelse continue;
         const lua = switch (kind) {
             .@"match?", .@"not-match?" => false,
@@ -497,7 +554,13 @@ fn regex_of_lua_pattern(pattern: []const u8, buffer: []u8) ?[]const u8 {
 
 /// Whether a match passes its pattern's text predicates. A directive (`#set!`) and a
 /// predicate the highlighter does not know (`#is-not?`) pass.
-fn predicates_pass(arena: Allocator, compiled: *const Compiled, machines: *[]?pike.Machine, match: ts.QueryMatch, data: []const u8) Allocator.Error!bool {
+fn predicates_pass(
+    arena: Allocator,
+    compiled: *const Compiled,
+    machines: *[]?pike.Machine,
+    match: ts.QueryMatch,
+    data: []const u8,
+) Allocator.Error!bool {
     const query = compiled.query.?;
     var step_count: u32 = 0;
     const steps = ts.ts_query_predicates_for_pattern(query, match.pattern_index, &step_count);
@@ -507,22 +570,41 @@ fn predicates_pass(arena: Allocator, compiled: *const Compiled, machines: *[]?pi
         while (end < step_count and steps[end].type != .done) end += 1;
         const predicate = steps[at..end];
         at = end + 1;
-        if (predicate.len < 3 or predicate[0].type != .string or predicate[1].type != .capture) continue;
+        if (predicate.len < 3) continue;
+        if (predicate[0].type != .string or predicate[1].type != .capture) continue;
         const kind = compiled.predicates[predicate[0].value_id] orelse continue;
         // A capture a quantifier left empty passes.
         const subject = capture_text(match, predicate[1].value_id, data) orelse continue;
         const pass = switch (kind) {
             .@"eq?", .@"any-of?" => any_equal(query, match, predicate[2..], subject, data),
             .@"not-eq?", .@"not-any-of?" => !any_equal(query, match, predicate[2..], subject, data),
-            .@"match?", .@"lua-match?" => try regex_matches(arena, compiled, machines, predicate[2], subject),
-            .@"not-match?", .@"not-lua-match?" => !try regex_matches(arena, compiled, machines, predicate[2], subject),
+            .@"match?", .@"lua-match?" => try regex_matches(
+                arena,
+                compiled,
+                machines,
+                predicate[2],
+                subject,
+            ),
+            .@"not-match?", .@"not-lua-match?" => !try regex_matches(
+                arena,
+                compiled,
+                machines,
+                predicate[2],
+                subject,
+            ),
         };
         if (!pass) return false;
     }
     return true;
 }
 
-fn any_equal(query: *const ts.Query, match: ts.QueryMatch, args: []const ts.PredicateStep, subject: []const u8, data: []const u8) bool {
+fn any_equal(
+    query: *const ts.Query,
+    match: ts.QueryMatch,
+    args: []const ts.PredicateStep,
+    subject: []const u8,
+    data: []const u8,
+) bool {
     for (args) |arg| {
         const value = switch (arg.type) {
             .string => string_value(query, arg.value_id),
@@ -536,14 +618,21 @@ fn any_equal(query: *const ts.Query, match: ts.QueryMatch, args: []const ts.Pred
 
 /// Whether the program of a match predicate finds a match in `subject`; a pattern that did
 /// not compile, or a run past its memory, matches nothing.
-fn regex_matches(arena: Allocator, compiled: *const Compiled, machines: *[]?pike.Machine, arg: ts.PredicateStep, subject: []const u8) Allocator.Error!bool {
+fn regex_matches(
+    arena: Allocator,
+    compiled: *const Compiled,
+    machines: *[]?pike.Machine,
+    arg: ts.PredicateStep,
+    subject: []const u8,
+) Allocator.Error!bool {
     if (arg.type != .string) return false;
     const program = if (compiled.programs[arg.value_id]) |*program| program else return false;
     const machine = if (machines.*[arg.value_id]) |*machine| machine else blk: {
         machines.*[arg.value_id] = try pike.Machine.init(arena, program, REGEX_BYTES_MAX);
         break :blk &machines.*[arg.value_id].?;
     };
-    const result = pike.run(arena, machine, program, subject, 0, program.facts.unicode) catch |err| switch (err) {
+    const unicode = program.facts.unicode;
+    const result = pike.run(arena, machine, program, subject, 0, unicode) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Over => return false,
     };
@@ -579,7 +668,10 @@ pub const Throttle = struct {
 };
 
 /// The wire form of spans: `[start, len, role]` each.
-pub fn wire_spans(arena: Allocator, found: []const Span) Allocator.Error![]const protocol.HighlightSpan {
+pub fn wire_spans(
+    arena: Allocator,
+    found: []const Span,
+) Allocator.Error![]const protocol.HighlightSpan {
     const out = try arena.alloc(protocol.HighlightSpan, found.len);
     for (out, found) |*item, span| item.* = .{ span.start, span.len, @backingInt(span.role) };
     return out;
@@ -610,27 +702,41 @@ pub const ToolItem = struct {
 
 /// The highlights of a tool item, all within one Budget. A field whose file has no grammar
 /// the server has gets none.
-pub fn tool_highlights(highlighter: *Highlighter, arena: Allocator, item: ToolItem) Allocator.Error![]const protocol.Highlight {
+pub fn tool_highlights(
+    highlighter: *Highlighter,
+    arena: Allocator,
+    item: ToolItem,
+) Allocator.Error![]const protocol.Highlight {
     var budget: Budget = .{};
     var out: std.ArrayList(protocol.Highlight) = .empty;
     const args = object_of(arena, item.args);
     if (std.meta.stringToEnum(HighlightTool, item.tool)) |tool| switch (tool) {
         .codemode => if (string_of(args, "code")) |code| {
             if (highlighter.grammar_of_language(SCRIPT_LANGUAGE)) |grammar| {
-                try add_highlight(arena, &out, .@"args.code", 0, try highlighter.spans(arena, grammar, code, &budget));
+                const found = try highlighter.spans(arena, grammar, code, &budget);
+                try add_highlight(arena, &out, .@"args.code", 0, found);
             }
         },
         .read => if (string_of(args, "path")) |path| {
             if (highlighter.grammar_of_path(path)) |grammar| {
                 const pieces = try read_pieces(arena, item.output);
-                try add_highlight(arena, &out, .output, 0, try highlighter.piece_spans(arena, grammar, item.output, pieces, &budget));
+                const output = item.output;
+                const found = try highlighter.piece_spans(arena, grammar, output, pieces, &budget);
+                try add_highlight(arena, &out, .output, 0, found);
             }
         },
         .write, .edit => if (string_of(args, "path")) |path| {
             if (highlighter.grammar_of_path(path)) |grammar| {
                 if (string_of(object_of(arena, item.details), "patch")) |patch| {
                     const pieces = try patch_pieces(arena, patch);
-                    try add_highlight(arena, &out, .@"result.patch", 0, try highlighter.piece_spans(arena, grammar, patch, pieces, &budget));
+                    const found = try highlighter.piece_spans(
+                        arena,
+                        grammar,
+                        patch,
+                        pieces,
+                        &budget,
+                    );
+                    try add_highlight(arena, &out, .@"result.patch", 0, found);
                 }
             }
         },
@@ -648,22 +754,34 @@ pub fn tool_highlights(highlighter: *Highlighter, arena: Allocator, item: ToolIt
         const path = string_of(inner_object(call.object, "arguments"), "path") orelse continue;
         const grammar = highlighter.grammar_of_path(path) orelse continue;
         const pieces = try patch_pieces(arena, patch);
-        try add_highlight(arena, &out, .@"x-ymir/nested", @intCast(index), try highlighter.piece_spans(arena, grammar, patch, pieces, &budget));
+        const found = try highlighter.piece_spans(arena, grammar, patch, pieces, &budget);
+        try add_highlight(arena, &out, .@"x-ymir/nested", @intCast(index), found);
     }
     return out.items;
 }
 
 /// The highlights of an agent message: its fenced code blocks.
-pub fn message_highlights(highlighter: *Highlighter, arena: Allocator, text: []const u8) Allocator.Error![]const protocol.Highlight {
+pub fn message_highlights(
+    highlighter: *Highlighter,
+    arena: Allocator,
+    text: []const u8,
+) Allocator.Error![]const protocol.Highlight {
     var budget: Budget = .{};
     var out: std.ArrayList(protocol.Highlight) = .empty;
     try add_highlight(arena, &out, .text, 0, try highlighter.markdown_spans(arena, text, &budget));
     return out.items;
 }
 
-fn add_highlight(arena: Allocator, out: *std.ArrayList(protocol.Highlight), field: protocol.HighlightField, index: u32, found: []const Span) Allocator.Error!void {
+fn add_highlight(
+    arena: Allocator,
+    out: *std.ArrayList(protocol.Highlight),
+    field: protocol.HighlightField,
+    index: u32,
+    found: []const Span,
+) Allocator.Error!void {
     if (found.len == 0) return;
-    try out.append(arena, .{ .field = field, .index = index, .spans = try wire_spans(arena, found) });
+    const spans = try wire_spans(arena, found);
+    try out.append(arena, .{ .field = field, .index = index, .spans = spans });
 }
 
 /// The source of each row of a read's text: the bytes after the tab of each `  N\t` line.
@@ -693,7 +811,10 @@ fn patch_pieces(arena: Allocator, patch: []const u8) Allocator.Error![]const Pie
         defer position = end + 1;
         if (end == position) continue;
         switch (patch[position]) {
-            ' ', '-', '+' => try out.append(arena, .{ .start = @intCast(position + 1), .len = @intCast(end - position - 1) }),
+            ' ', '-', '+' => try out.append(arena, .{
+                .start = @intCast(position + 1),
+                .len = @intCast(end - position - 1),
+            }),
             else => {},
         }
     }

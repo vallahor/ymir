@@ -1431,7 +1431,11 @@ test "runner: highlight: a streaming message gets item.updated spans at most eve
     const fixture = try Fixture.init();
     defer fixture.deinit();
     const outputs = [_]agent_seam.Output{
-        .{ .tool_start = .{ .call_id = "c1", .name = "codemode", .args = "{\"code\":\"local x = 1\"}" } },
+        .{ .tool_start = .{
+            .call_id = "c1",
+            .name = "codemode",
+            .args = "{\"code\":\"local x = 1\"}",
+        } },
         .{ .tool_end = .{ .call_id = "c1", .output = "done" } },
         .{ .tool_start = .{ .call_id = "c2", .name = "read", .args = "{\"path\":\"a.odin\"}" } },
         .{ .tool_end = .{ .call_id = "c2", .output = "path: a.odin\n  1\tx :: 1\n" } },
@@ -1443,7 +1447,12 @@ test "runner: highlight: a streaming message gets item.updated spans at most eve
         .{ .delta = "local d\n" },
         .{ .message_end = "```lua\nlocal a\nlocal b\nlocal c\nlocal d\n```\n" },
     };
-    var script_agent: ScriptCallsAgent = .{ .fake = &fixture.fake, .outputs = &outputs, .clock = &fixture.clock, .step_ns = 40 * std.time.ns_per_ms };
+    var script_agent: ScriptCallsAgent = .{
+        .fake = &fixture.fake,
+        .outputs = &outputs,
+        .clock = &fixture.clock,
+        .step_ns = 40 * std.time.ns_per_ms,
+    };
     var highlighter: highlight.Highlighter = .init(testing.allocator, testing.io, null);
     defer highlighter.deinit();
     var options = fixture.options(fixture.root, null);
@@ -1451,22 +1460,43 @@ test "runner: highlight: a streaming message gets item.updated spans at most eve
     options.highlighter = &highlighter;
     var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
     defer runner.close();
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
+    try runner.handle_line(
+        \\{"jsonrpc":"2.0","id":1,"method":"turn/start","params":{"session":"s_1","input":{"text":"go"}}}
+    );
     try run_turn(&runner);
     const lines = try fixture.take();
     defer testing.allocator.free(lines);
     // The script's started and completed items colour its code; the .odin read has no grammar.
-    try testing.expectEqual(@as(usize, 2), count(lines, "\"x-ymir/highlight\":[{\"field\":\"args.code\",\"spans\":[[0,5,1],[10,1,10]]}]"));
+    try testing.expectEqual(
+        @as(usize, 2),
+        count(
+            lines,
+            "\"x-ymir/highlight\":[{\"field\":\"args.code\",\"spans\":[[0,5,1],[10,1,10]]}]",
+        ),
+    );
     try testing.expectEqual(@as(usize, 2), count(lines, "\"field\":\"args.code\""));
     try testing.expectEqual(@as(usize, 0), count(lines, "\"field\":\"output\""));
     // Two updates while the message streams: after the first delta and after the fourth (120
     // ms later); the open block runs to the end of the text. The completed message has all.
     try testing.expectEqual(@as(usize, 2), count(lines, "\"type\":\"item.updated\""));
-    try testing.expectEqual(@as(usize, 1), count(lines, "\"x-ymir/highlight\":[{\"field\":\"text\",\"spans\":[[7,5,1]]}]}}"));
+    try testing.expectEqual(
+        @as(usize, 1),
+        count(lines, "\"x-ymir/highlight\":[{\"field\":\"text\",\"spans\":[[7,5,1]]}]}}"),
+    );
     const all = "[[7,5,1],[15,5,1],[23,5,1],[31,5,1]]";
     // The second update and the completed item.
-    try testing.expectEqual(@as(usize, 2), count(lines, "\"x-ymir/highlight\":[{\"field\":\"text\",\"spans\":" ++ all ++ "}]}}"));
-    try testing.expectEqual(@as(usize, 1), count(lines, "local d\\n```\\n\",\"x-ymir/highlight\":[{\"field\":\"text\",\"spans\":" ++ all ++ "}]"));
+    try testing.expectEqual(
+        @as(usize, 2),
+        count(lines, "\"x-ymir/highlight\":[{\"field\":\"text\",\"spans\":" ++ all ++ "}]}}"),
+    );
+    try testing.expectEqual(
+        @as(usize, 1),
+        count(
+            lines,
+            "local d\\n```\\n\",\"x-ymir/highlight\":[{\"field\":\"text\",\"spans\":" ++
+                all ++ "}]",
+        ),
+    );
 }
 
 test "runner: a direct edit's completed tool item has its patch in the result" {

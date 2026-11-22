@@ -428,7 +428,9 @@ const Decoder = struct {
             },
             .array => |fixed| {
                 const items = try decoder.array(fixed.child);
-                if (items.len != fixed.len) return decoder.fail(error.WrongKind, "wrong array length");
+                if (items.len != fixed.len) {
+                    return decoder.fail(error.WrongKind, "wrong array length");
+                }
                 return items[0..fixed.len].*;
             },
             .@"struct" => return decoder.object(T),

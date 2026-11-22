@@ -1726,21 +1726,37 @@ test "protocol: x-ymir/highlight round-trips on a tool item, a message and an up
     try testing.expectEqual(2, data.@"x-ymir/highlight".len);
     try testing.expectEqual(HighlightField.@"x-ymir/nested", data.@"x-ymir/highlight"[1].field);
     try testing.expectEqual(2, data.@"x-ymir/highlight"[1].index);
-    try testing.expectEqual(HighlightRole.comment, @as(HighlightRole, @fromBackingInt(@as(u8, @intCast(data.@"x-ymir/highlight"[1].spans[1][2])))));
+    const comment_role: u8 = @intCast(data.@"x-ymir/highlight"[1].spans[1][2]);
+    try testing.expectEqual(
+        HighlightRole.comment,
+        @as(HighlightRole, @fromBackingInt(comment_role)),
+    );
     var out: std.Io.Writer.Allocating = .init(arena);
     try codec.encode(&out.writer, data);
-    try testing.expect(std.mem.find(u8, out.written(), "\"x-ymir/highlight\":[{\"field\":\"args.code\",\"spans\":[[0,5,1]]},{\"field\":\"x-ymir/nested\",\"index\":2,\"spans\":[[1,4,8],[6,2,12]]}]") != null);
+    const tool_wanted =
+        \\"x-ymir/highlight":[{"field":"args.code","spans":[[0,5,1]]},{"field":"x-ymir/nested","index":2,"spans":[[1,4,8],[6,2,12]]}]
+    ;
+    try testing.expect(std.mem.find(u8, out.written(), tool_wanted) != null);
     // A span is three numbers: two or four is refused.
-    try testing.expectError(error.WrongKind, codec.decode(Highlight, arena, "{\"field\":\"text\",\"spans\":[[0,5]]}", null));
-    try testing.expectError(error.WrongKind, codec.decode(Highlight, arena, "{\"field\":\"text\",\"spans\":[[0,5,1,2]]}", null));
-    try testing.expectError(error.UnknownName, codec.decode(Highlight, arena, "{\"field\":\"body\",\"spans\":[]}", null));
+    const two_numbers = "{\"field\":\"text\",\"spans\":[[0,5]]}";
+    try testing.expectError(error.WrongKind, codec.decode(Highlight, arena, two_numbers, null));
+    const four_numbers = "{\"field\":\"text\",\"spans\":[[0,5,1,2]]}";
+    try testing.expectError(error.WrongKind, codec.decode(Highlight, arena, four_numbers, null));
+    const unknown_field = "{\"field\":\"body\",\"spans\":[]}";
+    try testing.expectError(error.UnknownName, codec.decode(Highlight, arena, unknown_field, null));
     // No spans: the member is left out, so an older client sees the item as before.
     var empty: std.Io.Writer.Allocating = .init(arena);
     try codec.encode(&empty.writer, AgentMessageData{ .text = "x" });
     try testing.expectEqualStrings("{\"text\":\"x\"}", empty.written());
     var update: std.Io.Writer.Allocating = .init(arena);
-    try codec.encode(&update.writer, ItemUpdatedData{ .item = "a_1", .@"x-ymir/highlight" = &.{.{ .field = .text, .spans = &.{.{ 3, 2, 4 }} }} });
-    try testing.expectEqualStrings("{\"item\":\"a_1\",\"x-ymir/highlight\":[{\"field\":\"text\",\"spans\":[[3,2,4]]}]}", update.written());
+    const update_spans: []const HighlightSpan = &.{.{ 3, 2, 4 }};
+    const update_highlights: []const Highlight = &.{.{ .field = .text, .spans = update_spans }};
+    const updated: ItemUpdatedData = .{ .item = "a_1", .@"x-ymir/highlight" = update_highlights };
+    try codec.encode(&update.writer, updated);
+    const update_wanted =
+        \\{"item":"a_1","x-ymir/highlight":[{"field":"text","spans":[[3,2,4]]}]}
+    ;
+    try testing.expectEqualStrings(update_wanted, update.written());
 }
 
 test "protocol: decode rules" {
