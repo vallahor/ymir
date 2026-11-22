@@ -485,7 +485,7 @@ const Run = struct {
     }
 };
 
-test "tui app: an approval card opens and y answers it; /settings sets a setting" {
+test "tui app: an approval card opens and y answers it; the gear opens settings" {
     if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
     var run: Run = .{};
     try run.start(&.{ "--tool", "echo hi", "--text", "Approved and done" }, &.{
@@ -506,13 +506,9 @@ test "tui app: an approval card opens and y answers it; /settings sets a setting
     defer testing.allocator.free(shown);
     try testing.expect(std.mem.find(u8, shown, "Allow this tool call?") == null);
 
-    // `/` opens the menu above the prompt; `/settings` and Enter open the settings; "search"
-    // and Enter open its values; Down and Enter write the second value.
-    try run.write("/");
-    try run.wait_for("the settings and their values");
-    try run.write("settings");
-    try run.wait_for("/settings");
-    try run.write("\r");
+    // The gear is in the first cell of the last row. SGR mouse coordinates start at one.
+    const click_gear = std.fmt.comptimePrint("\x1b[<0;1;{d}M\x1b[<0;1;{d}m", .{ ROWS, ROWS });
+    try run.write(click_gear);
     try run.wait_for("type to filter");
     try run.write("search\r");
     try run.wait_for("Settings › search");
@@ -542,13 +538,13 @@ test "tui app: the prompt takes keys after a send and after Escape closes the / 
     try run.wait_for("zebra");
     try run.write("\x7f\x7f\x7f\x7f\x7f");
     // `/` and a word: the menu shows above the prompt; Escape closes it and keeps the text.
-    try run.write("/se");
-    try run.wait_for("the settings and their values");
+    try run.write("/pla");
+    try run.wait_for("Show the project's plan");
     try run.write("\x1b");
     // A lone ESC is Escape only after the terminal parser's wait; ESC and a space is Alt+Space.
     try testing.io.sleep(.fromMilliseconds(200), .awake);
     try run.write(" now");
-    try run.wait_for("/se now");
+    try run.wait_for("/pla now");
     try run.quit();
 }
 
