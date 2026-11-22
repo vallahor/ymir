@@ -2249,7 +2249,12 @@ pub const Runner = struct {
 
     /// The `model` and `x-ymir/state` settings of an agent with a model: JSON values. Not
     /// `usable`: the agent cannot run the model (no key), and the state's model says so.
-    fn model_settings(runner: *const Runner, arena: std.mem.Allocator, of: agent_module.Stats, usable: bool) !struct { model: []const u8, state: []const u8 } {
+    fn model_settings(
+        runner: *const Runner,
+        arena: std.mem.Allocator,
+        of: agent_module.Stats,
+        usable: bool,
+    ) !struct { model: []const u8, state: []const u8 } {
         var model: std.Io.Writer.Allocating = .init(arena);
         const full = try std.fmt.allocPrint(arena, "{s}/{s}", .{ of.provider, of.model });
         try codec.write_string(&model.writer, full);
@@ -2284,7 +2289,10 @@ pub const Runner = struct {
     /// The model that `session/read` shows: the one the agent runs; with none yet, the one it is
     /// set to run (before Claude's first init line, or a model with no key); in a claude-code
     /// session with neither, Claude's own default. Empty model: none.
-    fn shown_model(runner: *Runner, arena: std.mem.Allocator) !struct { stats: agent_module.Stats, usable: bool } {
+    fn shown_model(
+        runner: *Runner,
+        arena: std.mem.Allocator,
+    ) !struct { stats: agent_module.Stats, usable: bool } {
         var of = runner.agent.stats();
         if (of.model.len > 0) return .{ .stats = of, .usable = true };
         const chosen = try runner.agent.selected(arena);
@@ -2294,7 +2302,8 @@ pub const Runner = struct {
             of.model = claude_module.DEFAULT_MODEL;
             return .{ .stats = of, .usable = true };
         }
-        const slash = std.mem.findScalar(u8, chosen, '/') orelse return .{ .stats = of, .usable = true };
+        const slash = std.mem.findScalar(u8, chosen, '/') orelse
+            return .{ .stats = of, .usable = true };
         if (slash == 0 or slash + 1 == chosen.len) return .{ .stats = of, .usable = true };
         of.provider = chosen[0..slash];
         of.model = chosen[slash + 1 ..];

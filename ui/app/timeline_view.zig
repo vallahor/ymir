@@ -194,7 +194,12 @@ pub const View = struct {
     }
 
     /// The lines of `timeline` now, the messages wrapped by `layout`.
-    pub fn build(view: *View, gpa: Allocator, timeline: *const Timeline, layout: Layout) Allocator.Error!void {
+    pub fn build(
+        view: *View,
+        gpa: Allocator,
+        timeline: *const Timeline,
+        layout: Layout,
+    ) Allocator.Error!void {
         view.lines.clearRetainingCapacity();
         if (layout.width != view.wrap_width) {
             view.forget_wraps();
@@ -243,7 +248,12 @@ pub const View = struct {
     }
 
     /// The cached lines of a message row; a row whose text changed wraps again.
-    fn message_lines(view: *View, gpa: Allocator, row: RowView, layout: Layout) Allocator.Error!RowWrap {
+    fn message_lines(
+        view: *View,
+        gpa: Allocator,
+        row: RowView,
+        layout: Layout,
+    ) Allocator.Error!RowWrap {
         const hash = message_hash(row);
         if (view.wraps.items.len <= row.index) {
             try view.wraps.appendNTimes(gpa, .{}, row.index + 1 - view.wraps.items.len);
@@ -259,7 +269,9 @@ pub const View = struct {
                 view.stale += old.count;
             }
         }
-        if (view.stale > WRAP_STALE_MIN and view.stale * 2 > view.cached.items.len) view.forget_wraps();
+        if (view.stale > WRAP_STALE_MIN and view.stale * 2 > view.cached.items.len) {
+            view.forget_wraps();
+        }
         const start: u32 = @intCast(view.cached.items.len);
         errdefer view.cached.shrinkRetainingCapacity(start);
         try view.wrap_message(gpa, row, layout);
@@ -275,7 +287,12 @@ pub const View = struct {
 
     /// Appends the wrapped lines of a message row to `cached`: at least one line, at most
     /// `LINES_MAX` lines of its text and its error.
-    fn wrap_message(view: *View, gpa: Allocator, row: RowView, layout: Layout) Allocator.Error!void {
+    fn wrap_message(
+        view: *View,
+        gpa: Allocator,
+        row: RowView,
+        layout: Layout,
+    ) Allocator.Error!void {
         const user = row.kind == .user_message;
         const kind: LineKind = if (user) .user else .text;
         const before = view.cached.items.len;
@@ -284,7 +301,12 @@ pub const View = struct {
         while (lines.next()) |line| {
             if (view.cached.items.len - before >= LINES_MAX) break;
             const part = lines.bytes(line);
-            var base: Line = .{ .row = row.index, .kind = kind, .start = line.start, .len = line.len };
+            var base: Line = .{
+                .row = row.index,
+                .kind = kind,
+                .start = line.start,
+                .len = line.len,
+            };
             var content = part;
             var width = layout.width;
             const runs: []const text_wrap.Run = switch (line.kind) {
@@ -317,7 +339,9 @@ pub const View = struct {
             };
             try view.add_pieces(gpa, layout.measure, base, content, runs, width);
         }
-        if (view.cached.items.len == before) try view.cached.append(gpa, .{ .row = row.index, .kind = kind });
+        if (view.cached.items.len == before) {
+            try view.cached.append(gpa, .{ .row = row.index, .kind = kind });
+        }
         view.cached.items[before].first = true;
         // Each line of the error wraps: its later lines say what to do next. An empty line
         // between two parts does not show.
@@ -761,7 +785,8 @@ fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView) Error!void {
             } else {
                 try app_file.blank(ctx, @src(), "›");
             }
-            _ = try ymui.label(ctx, @src(), piece_of(part, line), .{ .color = .strong, .wrap = .none });
+            const options: ymui.element.LabelOptions = .{ .color = .strong, .wrap = .none };
+            _ = try ymui.label(ctx, @src(), piece_of(part, line), options);
         },
         .text => try draw_inline(ctx, part, line.piece_start, line.piece_end),
         .heading => {
