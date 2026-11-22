@@ -2,6 +2,7 @@ const std = @import("std");
 const a = @import("inspect.zig");
 const Hit = struct { box: a.Rect, color: []const u8, role: []const u8, code: []const u8 };
 const note = "Review the main procedure.";
+const Change = enum { added, removed, context };
 
 // Restrict searches to the actual right pane. The conversation repeats the code and path.
 fn find(ctx: *const a.Context, value: []const u8, near: ?a.Rect, icon: bool, substring: bool) ?Hit {
@@ -31,11 +32,16 @@ fn compare(r: *a.Report, ctx: *const a.Context, comptime id: []const u8, text: [
     if (color) |c| r.string(id ++ "-color", c, if (h) |v| v.color else "missing");
 }
 
-fn hunk(r: *a.Report, ctx: *const a.Context, comptime id: []const u8, marker: []const u8, line: []const u8, n: []const u8, y: f32, color: []const u8) void {
+fn hunk(r: *a.Report, ctx: *const a.Context, comptime id: []const u8, marker: []const u8, line: []const u8, n: []const u8, y: f32, change: Change) void {
+    const ink: []const u8 = switch (change) {
+        .added => "success",
+        .removed => "danger",
+        .context => "faint",
+    };
     const anchor = find(ctx, marker, null, false, false) orelse find(ctx, if (std.mem.eql(u8, marker, "proc")) "proc()" else marker, null, false, true);
     const g = if (anchor) |v| find(ctx, n, v.box, false, false) else null;
     r.rect(id ++ "-gutter", a.box(869, y, 8, 20), hit_box(g), 0.5);
-    r.string(id ++ "-gutter-color", color, if (g) |v| v.color else "missing");
+    r.string(id ++ "-gutter-color", ink, if (g) |v| v.color else "missing");
     var bytes: [128]u8 = undefined;
     var used: usize = 0;
     var first: ?a.Rect = null;
@@ -59,6 +65,17 @@ fn hunk(r: *a.Report, ctx: *const a.Context, comptime id: []const u8, marker: []
     r.number(id ++ "-code-x", 895, if (first) |b| b.x else null, 0.5);
     r.number(id ++ "-code-y", y, if (first) |b| b.y else null, 0.5);
     r.flag(id ++ "-mono", used != 0 and mono);
+    if (change == .context) return;
+    // A text background behind one token does not tint the empty part of the row.
+    var filled = false;
+    if (first != null and pane != null) for (ctx.commands.items) |cmd| {
+        if (cmd.kind != .rectangle or cmd.data == .none or cmd.kind.rectangle.color.a == 0) continue;
+        const token = ctx.data.items[@backingInt(cmd.data)].color;
+        if (token != (if (change == .added) @as(@TypeOf(token), .diff_add) else .diff_remove)) continue;
+        const line_center = first.?.center();
+        if (cmd.box.contains(line_center) and cmd.box.contains(.{ .x = pane.?.x + pane.?.width - 24, .y = line_center.y })) filled = true;
+    };
+    r.flag(id ++ "-row-fill", filled);
 }
 
 fn toggle(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context, comptime id: []const u8, name: []const u8, material: []const u8, other: []const u8) !void {
@@ -88,31 +105,31 @@ pub fn run(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context) !void {
     compare(r, ctx, "diff-source", "Changes", a.box(871, 70, 57, 22), "ui", null, null);
     compare(r, ctx, "diff-head", "feat", a.box(953, 72, 22, 18), "small", null, bar);
     compare(r, ctx, "diff-base", "main", a.box(1003, 72, 28, 18), "small", null, bar);
-    compare(r, ctx, "diff-total-add", "+3", a.box(1164, 72, 14, 17), "mono", "diff_add", bar);
-    compare(r, ctx, "diff-total-del", "-1", a.box(1182, 72, 14, 17), "mono", "diff_remove", bar);
+    compare(r, ctx, "diff-total-add", "+3", a.box(1164, 72, 14, 17), "mono", "success", bar);
+    compare(r, ctx, "diff-total-del", "-1", a.box(1182, 72, 14, 17), "mono", "danger", bar);
     inline for (.{ "collapse_all", "stacked", "split", "wrap", "whitespace", "tree" }, .{ 1239, 1267, 1289, 1317, 1345, 1373 }) |icon, x| {
         r.rect("diff-toolbar-" ++ icon, a.box(x, 74, 14, 14), if (bar != null) hit_box(find(ctx, icon, bar, true, false)) else null, 0.5);
     }
     const notes = text_box(ctx, "notes.txt");
     const main = text_box(ctx, "main.odin");
-    compare(r, ctx, "diff-added-file", "notes.txt", a.box(904, 103, 57, 22), "ui", "diff_add", null);
+    compare(r, ctx, "diff-added-file", "notes.txt", a.box(904, 103, 57, 22), "ui", "success", null);
     compare(r, ctx, "diff-folder", "src/", a.box(904, 155, 24, 22), "ui", "muted", main);
     compare(r, ctx, "diff-name", "main.odin", a.box(928, 155, 63, 22), "ui", null, null);
-    compare(r, ctx, "diff-notes-add", "+1", a.box(1371, 106, 14, 17), "mono", "diff_add", notes);
-    compare(r, ctx, "diff-main-add", "+2", a.box(1350, 157, 14, 17), "mono", "diff_add", main);
-    compare(r, ctx, "diff-main-del", "-1", a.box(1371, 157, 14, 17), "mono", "diff_remove", main);
+    compare(r, ctx, "diff-notes-add", "+1", a.box(1371, 106, 14, 17), "mono", "success", notes);
+    compare(r, ctx, "diff-main-add", "+2", a.box(1350, 157, 14, 17), "mono", "success", main);
+    compare(r, ctx, "diff-main-del", "-1", a.box(1371, 157, 14, 17), "mono", "danger", main);
     inline for (.{ notes, main }, .{ "diff-notes", "diff-main" }, .{ 106, 158 }, .{ 970, 1000 }) |row, id, y, copy_x| {
         inline for (.{ "chevron_down", "file", "copy" }, .{ "arrow", "file-icon", "copy" }, .{ 866, 882, copy_x }, .{ 16, 16, 12 }, .{ 0, 0, 2 }) |icon, key, x, side, dy| {
             r.rect(id ++ "-" ++ key, a.box(x, y + dy, side, side), if (row != null) hit_box(find(ctx, icon, row, true, false)) else null, 0.5);
         }
     }
-    hunk(r, ctx, "diff-note", note, note, "1", 130, "diff_add");
-    hunk(r, ctx, "diff-context", "package", "package main", "1", 182, "faint");
-    hunk(r, ctx, "diff-declaration", "proc", "main :: proc() {", "3", 220, "faint");
-    hunk(r, ctx, "diff-removed", "\"hi\"", "    println(\"hi\")", "4", 240, "diff_remove");
-    hunk(r, ctx, "diff-added-hello", "\"hello\"", "    println(\"hello\")", "4", 260, "diff_add");
-    hunk(r, ctx, "diff-added-world", "\"world\"", "    println(\"world\")", "5", 279, "diff_add");
-    hunk(r, ctx, "diff-end", "}", "}", "6", 298, "faint");
+    hunk(r, ctx, "diff-note", note, note, "1", 130, .added);
+    hunk(r, ctx, "diff-context", "package", "package main", "1", 182, .context);
+    hunk(r, ctx, "diff-declaration", "proc", "main :: proc() {", "3", 220, .context);
+    hunk(r, ctx, "diff-removed", "\"hi\"", "    println(\"hi\")", "4", 240, .removed);
+    hunk(r, ctx, "diff-added-hello", "\"hello\"", "    println(\"hello\")", "4", 260, .added);
+    hunk(r, ctx, "diff-added-world", "\"world\"", "    println(\"world\")", "5", 279, .added);
+    hunk(r, ctx, "diff-end", "}", "}", "6", 298, .context);
     compare(r, ctx, "diff-blank-gutter", "2", a.box(869, 201, 8, 20), "mono", "faint", null);
     inline for (.{ "package", "\"hi\"", "\"hello\"", "\"world\"" }, .{ "keyword", "string", "string", "string" }, .{ "package", "hi", "hello", "world" }) |token, role, id| {
         const hit = find(ctx, token, null, false, false);
