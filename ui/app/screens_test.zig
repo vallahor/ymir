@@ -392,6 +392,21 @@ test "app frame: three cards, breadcrumb and toggles" {
     const center_card = try box_of(ctx, "center_card");
     const right_card = try box_of(ctx, "right_card");
     try testing.expectEqual(256, sidebar_card.width);
+    const search = try box_of(ctx, "side_search");
+    try testing.expectEqual(sidebar_card.y + 2, search.y);
+    try testing.expectEqual(32, search.height);
+    const selected = try box_of(ctx, "session_1");
+    try testing.expectEqual(sidebar_card.x + 8 + 4, selected.x);
+    try testing.expectEqual(sidebar_card.width - 2 * (8 + 4), selected.width);
+    try testing.expectEqual(30, selected.height);
+    try testing.expectEqual(search.y + search.height + 6 + 32 + 30, selected.y);
+    var selected_rows: usize = 0;
+    var records = std.mem.splitScalar(u8, t.recorded(), '\n');
+    while (records.next()) |record| {
+        if (std.mem.find(u8, record, "tag=session_") == null) continue;
+        if (std.mem.find(u8, record, "color=selection") != null) selected_rows += 1;
+    }
+    try testing.expectEqual(1, selected_rows);
     try testing.expectEqual(32, sidebar_card.y);
     try testing.expectEqual(596, center_card.width);
     try testing.expectEqual(260, center_card.x);
@@ -407,6 +422,11 @@ test "app frame: three cards, breadcrumb and toggles" {
     try testing.expectApproxEqAbs(left_space, right_space, 1);
     try testing.expectEqual(title.x + title.width - 3, pair.x + pair.width);
     try testing.expectEqual(24, pair.height);
+    try testing.expectEqual(46, pair.width);
+    const main = try box_of(ctx, "main_tab");
+    try testing.expectEqual(center_card.x, main.x);
+    try testing.expectEqual(center_card.y + 2, main.y);
+    try testing.expectEqual(30, main.height);
     try expect_golden("app_frame_pixels.txt", t.recorded());
 
     // Cmd+D hides the right pane, Cmd+B the sidebar; the center takes their place.
@@ -481,6 +501,149 @@ const snapshot_json =
     \\ ]}
 ;
 
+test "center: tabs, bubble and working line" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = undefined;
+    try fixed_app(&app);
+    defer app.deinit();
+    const snapshot = try std.json.parseFromSliceLeaky(
+        wire.Snapshot,
+        arena.allocator(),
+        snapshot_json,
+        .{},
+    );
+    try app.timeline.load(arena.allocator(), snapshot);
+    app.timeline.turn_status = .running;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(80, 30));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    const tab = try box_of(ctx, "main_tab");
+    const bubble = try box_of(ctx, "user_bubble");
+    const list = try box_of(ctx, "timeline");
+    try testing.expect(tab.y < bubble.y);
+    try testing.expect(bubble.x > list.x + list.width / 2);
+    try testing.expectEqual(list.x + list.width, bubble.x + bubble.width);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Working for 0s") != null);
+    try expect_golden("center_turn_cells.txt", t.recorded());
+    app.timeline.turn_status = .completed;
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Working for") == null);
+}
+
+fn text_y(record: []const u8, needle: []const u8) !f32 {
+    var lines = std.mem.tokenizeScalar(u8, record, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "text ")) continue;
+        if (std.mem.find(u8, line, needle) == null) continue;
+        _, const xy = std.mem.cutScalar(u8, line, ',') orelse return error.MissingCoordinate;
+        const y, _ = std.mem.cutScalar(u8, xy, ' ') orelse return error.MissingCoordinate;
+        return std.fmt.parseFloat(f32, y);
+    }
+    return error.MissingLabel;
+}
+
+test "timeline: pixel rhythm between messages, work rows and headings" {
+    const json =
+        \\{"session":{"id":"s_beta","status":"idle","last_seq":5},"snapshot_seq":5,"items":[
+        \\{"id":"u","kind":"user_message","status":"completed","data":{"text":"Check both files"}},
+        \\{"id":"a","kind":"agent_message","status":"completed","data":{"text":"Checking now."}},
+        \\{"id":"r","kind":"tool_call","status":"completed","data":{"tool":"read","args":{"path":"a"}}},
+        \\{"id":"l","kind":"tool_call","status":"completed","data":{"tool":"list","args":{"path":"."}}},
+        \\{"id":"s","kind":"agent_message","status":"completed","data":{"text":"## Summary\n\nBoth exist.\n\n## Details"}}]}
+    ;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = undefined;
+    try fixed_app(&app);
+    defer app.deinit();
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena.allocator(), json, .{});
+    try app.timeline.load(arena.allocator(), snapshot);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    const bubble = try box_of(ctx, "user_bubble");
+    const intro = try text_y(t.recorded(), "\"Checking now.\"");
+    const header = try text_y(t.recorded(), "\"Show Work");
+    try testing.expectEqual(8, try text_y(t.recorded(), "\"Check both files\"") - bubble.y);
+    try testing.expectEqual(32.5, intro - (bubble.y + bubble.height)); // action line + footer
+    try testing.expectEqual(46, header - intro); // paragraph + action line + reply + run lead
+    try t.click(.{ .x = (try box_of(ctx, "timeline")).x + 32, .y = header + 10 });
+    _ = try t.settle(ctx, &app);
+    const open = try text_y(t.recorded(), "\"Hide Work");
+    const read = try text_y(t.recorded(), "\"Read\"");
+    const listed = try text_y(t.recorded(), "\"Listed\"");
+    const heading = try text_y(t.recorded(), "\"Summary\"");
+    const prose = try text_y(t.recorded(), "\"Both exist.\"");
+    try testing.expectEqual(header, open);
+    try testing.expectEqual(23.5, read - open);
+    try testing.expectEqual(23.5, listed - read);
+    try testing.expectEqual(31.5, heading - listed); // run end; no margin above first block
+    try testing.expectEqual(37.5, prose - heading); // H2 + block margin
+    try testing.expectEqual(37.5, try text_y(t.recorded(), "\"Details\"") - prose); // body + 10 + 6
+    try testing.expectApproxEqAbs(@as(f32, 196), open, 0.5);
+    try testing.expectApproxEqAbs(@as(f32, 274), heading, 0.5);
+}
+
+test "timeline: show work fold and script rows" {
+    const json =
+        \\{"session":{"id":"s_beta","status":"idle","last_seq":4},"snapshot_seq":4,"items":[
+        \\{"id":"u","kind":"user_message","status":"completed","data":{"text":"check the files"}},
+        \\{"id":"a","kind":"tool_call","status":"completed","data":{"tool":"read","args":{"path":"src/main.zig"}}},
+        \\{"id":"batch","kind":"agent_message","status":"completed","data":{"text":""}},
+        \\{"id":"b","kind":"tool_call","status":"completed","data":{"tool":"bash","args":{"command":"ls -la"}}},
+        \\{"id":"c","kind":"tool_call","status":"completed","data":{"tool":"codemode","args":{"code":"local a = 1\ntext(a)"}}}]}
+    ;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = undefined;
+    try fixed_app(&app);
+    defer app.deinit();
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena.allocator(), json, .{});
+    try app.timeline.load(arena.allocator(), snapshot);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(80, 24));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    const caption = "Show Work · 3 tools · 0 retained calls";
+    try testing.expect(std.mem.find(u8, t.recorded(), caption) != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "main.zig") == null);
+    const list = try box_of(ctx, "timeline");
+    const click: ymui.metrics.Point = .{ .x = list.x + 3, .y = list.y + 1.5 };
+    try t.click(click);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Hide Work · 3 tools") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "src/main.zig") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Listed") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "icon=eye") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "icon=terminal") != null);
+    try expect_golden("work_open_cells.txt", t.recorded());
+    try t.click(click);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Hide Work") == null);
+    app.view.toggle_group(1);
+    var pixels: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer pixels.deinit();
+    _ = try pixels.settle(ctx, &app);
+    const edge = (try box_of(ctx, "timeline")).x;
+    for ([_][]const u8{ "\"Hide Work", "\"Read\"", "\"Listed\"" }) |needle| {
+        var lines = std.mem.tokenizeScalar(u8, pixels.recorded(), '\n');
+        while (lines.next()) |line| {
+            if (!std.mem.startsWith(u8, line, "text ")) continue;
+            if (std.mem.find(u8, line, needle) == null) continue;
+            const x, _ = std.mem.cutScalar(u8, line[5..], ',') orelse
+                return error.MissingCoordinate;
+            try testing.expectEqual(edge + 28, try std.fmt.parseFloat(f32, x));
+            break;
+        } else return error.MissingLabel;
+    }
+}
+
 test "app timeline: messages, a code block, nested tool rows, and Enter opens a call" {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -500,6 +663,9 @@ test "app timeline: messages, a code block, nested tool rows, and Enter opens a 
 
     // Up from the end reaches the notice, then the nested call, then its parent.
     for (0..3) |_| try t.press_key(.up, .{});
+    try t.press_key(.enter, .{});
+    _ = try t.settle(ctx, &app);
+    try testing.expect(app.view.groups_open.isSet(2));
     try t.press_key(.enter, .{});
     _ = try t.settle(ctx, &app);
     try testing.expectEqual(@as(?u32, 2), app.view.cursor);
@@ -604,15 +770,24 @@ fn script_frame(comptime name: []const u8, frame_metrics: Metrics) !void {
     var t: Testing = .init(gpa, frame_metrics);
     defer t.deinit();
     _ = try t.settle(ctx, &app);
+    app.view.toggle_group(0);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Hide Work") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "code=keyword") != null);
+    // The footer leaves less room for the script. Follow the turn to see its nested edit.
+    app.view.key(&app.timeline, .follow);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "color=diff_add") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "color=diff_remove") != null);
     try expect_golden(name, t.recorded());
 }
 
 test "app timeline: a codemode call shows its script in the colors of its code spans and its edit's diff, in cells" {
-    try script_frame("timeline_script_cells.txt", .cells(80, 20));
+    try script_frame("timeline_script_cells.txt", .cells(80, 24));
 }
 
 test "app timeline: a codemode call shows its script in the colors of its code spans and its edit's diff, in pixels" {
-    const frame_metrics: Metrics = .pixels(.{ .width = 800, .height = 400 }, 1);
+    const frame_metrics: Metrics = .pixels(.{ .width = 800, .height = 480 }, 1);
     try script_frame("timeline_script_pixels.txt", frame_metrics);
 }
 
@@ -1027,15 +1202,20 @@ test "app right pane: the tab strip, the toolbar and the file rows, in pixels" {
     const close = try box_of(ctx, "tab_close");
     const plus = try box_of(ctx, "surf_plus");
     const max = try box_of(ctx, "panel_max");
-    try testing.expectEqual(25, tab.height);
+    try testing.expectEqual(30, tab.height);
+    try testing.expectEqual(strip.x, tab.x);
+    try testing.expectEqual(strip.y + 2, tab.y);
+    try testing.expectEqual(tab.x + tab.width + 3, plus.x);
+    try testing.expectEqual(tab.y, plus.y);
     try testing.expect(close.x > tab.x and close.x + close.width < tab.x + tab.width);
     try testing.expect(plus.x > tab.x + tab.width);
     try testing.expectEqual(24, max.width);
-    try testing.expectEqual(strip.x + strip.width - 2, max.x + max.width);
+    try testing.expectEqual(strip.x + strip.width, max.x + max.width);
     // The toolbar: source, head → base, the totals, then the icon buttons in this order on
     // one line.
     const toolbar = try box_of(ctx, "diff_toolbar");
     try testing.expectEqual(34, toolbar.height);
+    try testing.expectEqual(toolbar.x + 6, (try box_of(ctx, "source")).x);
     try testing.expectEqual(strip.y + strip.height, toolbar.y);
     const order = [_][]const u8{
         "source",  "head",  "base", "diff_counts", "refresh", "all",

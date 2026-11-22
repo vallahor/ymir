@@ -1,8 +1,8 @@
 frame pixel 720x560
 rectangle 0,0 720x560 color=background radius=none tag=gallery
 text 4,4 70x20 role=h2 color=text "Gallery"
-text 690,6 8x16 role=ui color=muted "≡" icon=menu
-text 706,6 8x16 role=ui color=muted "×" icon=close
+text 674,6 16x16 role=ui color=muted "≡" icon=menu
+text 698,6 16x16 role=ui color=muted "×" icon=close
 border 4,28 712x1 color=border kind=thin radius=none width=0,0,1,0
 rectangle 4,33 36x20 color=raised radius=round tag=save
 text 6,35 32x16 role=ui color=text "Save"
@@ -11,7 +11,7 @@ text 46,35 48x16 role=ui color=text "Cancel"
 rectangle 100,33 28x20 color=surface radius=round tag=off
 text 102,35 24x16 role=ui color=faint "Off"
 border 100,33 28x20 color=border kind=thin radius=round width=1,1,1,1 tag=off
-text 134,35 8x16 role=ui color=muted "+" icon=plus
+text 134,35 16x16 role=ui color=muted "+" icon=plus
 rectangle 6,59 16x16 color=accent radius=round
 text 6,59 16x16 role=ui color=strong " ●"
 text 26,59 80x16 role=ui color=text "Wrap lines"
@@ -40,7 +40,7 @@ text 6,209 48x16 role=ui color=text "Item 2"
 text 6,229 48x16 role=ui color=text "Item 3"
 text 6,249 48x16 role=ui color=text "Item 4"
 scissor_end 0,0 0x0
-rectangle 660,536 60x24 z=5 color=raised radius=round tag=toast
-text 662,540 40x16 z=5 role=ui color=text "Saved"
-text 708,540 8x16 z=5 role=ui color=muted "×" icon=close
-border 660,536 60x24 color=border kind=thin radius=round width=1,1,1,1 tag=toast
+rectangle 652,536 68x24 z=5 color=raised radius=round tag=toast
+text 654,540 40x16 z=5 role=ui color=text "Saved"
+text 700,540 16x16 z=5 role=ui color=muted "×" icon=close
+border 652,536 68x24 color=border kind=thin radius=round width=1,1,1,1 tag=toast

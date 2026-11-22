@@ -253,7 +253,7 @@ test "tui app: the sidebar lists a session, a turn shows in the timeline, Ctrl+C
     _ = try client.call(arena, .@"turn/start", .{ .session = created.session.id, .input = .{ .text = "hello" } });
     try screen.wait_for_text(&stream, &pty, &tui, "Done:");
     try screen.wait_for_text(&stream, &pty, &tui, "hello");
-    try screen.wait_for_text(&stream, &pty, &tui, "echo hi");
+    try screen.wait_for_text(&stream, &pty, &tui, "Show Work · 1 tools");
 
     try write_all(pty.master, "\x03");
     try screen.wait_end(&stream, &pty, &tui);
@@ -563,8 +563,8 @@ test "tui app: Escape interrupts a running turn" {
     _ = try run.client.subscribe(arena, .{ .session = run.session, .snapshot = .none });
 
     try run.write("a slow reply\r");
-    // The status row shows the running turn.
-    try run.wait_for("running");
+    // The stop control replaces send while the turn runs.
+    try run.wait_for("■");
     try run.write("\x1b");
     // The test's own subscription sees the end of the turn.
     for (0..MESSAGES_MAX) |_| {

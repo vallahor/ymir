@@ -117,7 +117,6 @@ pub const Icon = enum(u8) {
     close,
     menu,
     plus,
-    minus,
     check,
     search,
     chevron_left,
@@ -157,14 +156,80 @@ pub const Icon = enum(u8) {
     /// An arrow to the right: from one side to the other.
     arrow_right,
 
+    arrow_up,
+    circle,
+    circle_dot,
+    circle_x,
+    eye,
+    eye_off,
+    folder,
+    folder_plus,
+    loader_circle,
+    message_square,
+    mic,
+    oct_chevron_down,
+    oct_chevron_right,
+    oct_folder,
+    oct_gear,
+    oct_pin,
+    oct_search,
+    paperclip,
+    pyramid,
+    square,
+    square_pen,
+    terminal,
+
+    /// The side of an icon cell at UI scale 1, in logical pixels.
+    pub fn pixels(icon: Icon) f32 {
+        return switch (icon) {
+            .none => 0,
+            .oct_folder,
+            .oct_pin,
+            .oct_search,
+            .oct_chevron_right,
+            .oct_chevron_down,
+            .pyramid,
+            => 14,
+            else => 16,
+        };
+    }
+
+    pub fn side(icon: Icon, frame_metrics: *const metrics.Metrics) f32 {
+        return switch (frame_metrics.unit) {
+            .cell => 1,
+            .pixel => icon.pixels() * frame_metrics.line / 20,
+        };
+    }
+
     /// One cell wide in a terminal.
     pub fn glyph(icon: Icon) []const u8 {
         return switch (icon) {
+            .arrow_up => "↑",
+            .circle => "○",
+            .circle_dot => "●",
+            .circle_x => "✗",
+            .eye => "◉",
+            .eye_off => "⊘",
+            .folder => "▱",
+            .folder_plus => "⊞",
+            .loader_circle => "◐",
+            .message_square => "□",
+            .mic => "♪",
+            .oct_chevron_down => "▾",
+            .oct_chevron_right => "›",
+            .oct_folder => "▱",
+            .oct_gear => "⚙",
+            .oct_pin => "⌖",
+            .oct_search => "⌕",
+            .paperclip => "&",
+            .pyramid => "△",
+            .square => "■",
+            .square_pen => "✎",
+            .terminal => ">",
             .none => "",
             .close => "×",
             .menu => "≡",
             .plus => "+",
-            .minus => "−",
             .check => "✓",
             .search => "⌕",
             .chevron_left => "‹",
@@ -191,6 +256,8 @@ pub const Icon = enum(u8) {
     }
 };
 
+pub const FileIcon = @import("file_icon.zig").FileIcon;
+
 /// What an element is to a screen reader. The accessible name of an element is the text of
 /// the labels in its box; a box with no semantic is a part of the layout only.
 pub const Semantic = enum(u8) { none, button, toggle, list_item, segmented, text_field };
@@ -210,6 +277,7 @@ pub const UserData = struct {
     radius: metrics.Radius = .none,
     link: Span = .empty,
     icon: Icon = .none,
+    file_icon: ?FileIcon = null,
     /// The test tag of the element (G9), in the frame's text.
     tag: Span = .empty,
 };
@@ -231,7 +299,7 @@ pub const Command = struct {
     kind: Kind,
 
     pub const Kind = union(enum) {
-        rectangle: struct { color: Rgba, radius: f32 = 0 },
+        rectangle: struct { color: Rgba, radius: f32 = 0, square_bottom: bool = false },
         border: struct { color: Rgba, width: Sides, radius: f32 = 0 },
         text: struct { text: Span, color: Rgba },
         image: struct { color: Rgba },

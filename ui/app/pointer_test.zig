@@ -165,6 +165,9 @@ test "app pointer: a press selects a timeline row; a double press or the chevron
     try testing.expect(!screen.app.view.open.isSet(1));
 
     // A double press on the call's text opens it, and one more closes it.
+    const work = try screen.line_of(2, .work);
+    try screen.press(try screen.timeline_point(work, 0, 4), 1);
+    try screen.settle();
     const call = try screen.line_of(2, .tool);
     try screen.press(try screen.timeline_point(call, 0, 6), 1);
     try screen.press(try screen.timeline_point(call, 0, 6), 2);
@@ -276,9 +279,8 @@ test "app pointer: a press places the composer's caret; a drag selects and Cmd+C
     screen.app.composer.set_text("hello world");
     try screen.settle();
     const prompt = try screen.box("prompt");
-    const padding: f32 = @floatFromInt(ymui.element.box_padding(&screen.ctx.metrics, .xs, .thin));
-    const y = prompt.y + padding + 0.5;
-    const x = prompt.x + padding;
+    const y = prompt.y + 0.5;
+    const x = prompt.x;
     try screen.t.click(.{ .x = x + 5.2, .y = y });
     try screen.settle();
     try testing.expectEqual(.composer, screen.app.focus);
@@ -334,13 +336,18 @@ test "app pointer: a paste stops at the composer's limit" {
     try screen.init(wide);
     defer screen.deinit();
     screen.app.focus = .composer;
-    const long = try gpa.alloc(u8, composer_file.TEXT_BYTES_MAX + 100);
-    defer gpa.free(long);
-    @memset(long, 'x');
+    // A big paste is a chip: the text before the paste fills the box but 100 bytes.
+    const filled = try gpa.alloc(u8, composer_file.TEXT_BYTES_MAX - 100);
+    defer gpa.free(filled);
+    @memset(filled, 'y');
+    screen.app.composer.set_text(filled);
+    try screen.settle();
+    var pasted: [200]u8 = undefined;
+    @memset(&pasted, 'x');
     // A two-byte codepoint across the limit does not go in by half.
-    long[composer_file.TEXT_BYTES_MAX - 1] = 0xc3;
-    long[composer_file.TEXT_BYTES_MAX] = 0xa9;
-    try screen.t.paste(long);
+    pasted[99] = 0xc3;
+    pasted[100] = 0xa9;
+    try screen.t.paste(&pasted);
     try screen.settle();
     try testing.expectEqual(composer_file.TEXT_BYTES_MAX - 1, screen.app.composer.len);
 }

@@ -9,13 +9,13 @@ const event = @import("event.zig");
 pub const Unit = enum(u8) { cell, pixel };
 
 /// The spacing scale.
-pub const Space = enum(u8) { none, xs, sm, md, lg, xl };
+pub const Space = enum(u8) { none, xs, sm, md, lg, xl, tab_gap, toolbar_pad, row_gap };
 
 /// A border: none, a thin line, or the focus ring.
 pub const BorderKind = enum(u8) { none, thin, focus };
 
 /// Corners: square, or round (╭ ╮ ╰ ╯ in cells).
-pub const Radius = enum(u8) { none, round };
+pub const Radius = enum(u8) { none, round, card, group, inner, pill };
 
 /// The text role picks a font in pixels and SGR attributes in cells.
 pub const TextRole = enum(u8) { ui, mono, small, bold, h1, h2, h3 };
@@ -62,7 +62,41 @@ pub const Support = packed struct(u8) {
     _padding: u1 = 0,
 };
 
+/// Logical pixel defaults for conversation rows. Device density is applied by the renderer,
+/// not here. Keep fractional line boxes: rounding each tool pitch makes a long run drift.
+pub const ChatSpacing = struct {
+    message: f32 = 8,
+    footer: f32 = 14,
+    reply: f32 = 4,
+    run: f32 = 8,
+    tool_row: f32 = 2,
+    notice: f32 = 3,
+    queue: f32 = 12,
+    worker_row: f32 = 24,
+    bubble_inner: f32 = 8,
+    own_neighbor: f32 = 4,
+    block: f32 = 10,
+    heading_lead: f32 = 6,
+    item: f32 = 4,
+    // Body and action rows include their leading. The H2 line includes six points of leading.
+    body_line: f32 = 21.5,
+    action_line: f32 = 18.5,
+    heading_line: [3]f32 = .{ 31, 27.5, 24 },
+
+    fn pixels(scale: f32) ChatSpacing {
+        var result: ChatSpacing = .{};
+        inline for (@typeInfo(ChatSpacing).@"struct".field_names) |name| {
+            const field = &@field(result, name);
+            if (@TypeOf(field.*) == f32) field.* *= scale else for (field) |*height| {
+                height.* *= scale;
+            }
+        }
+        return result;
+    }
+};
+
 pub const Metrics = struct {
+    chat: ChatSpacing = .{},
     unit: Unit,
     /// The layout area of the frame, in the unit.
     size: Size,
@@ -82,9 +116,26 @@ pub const Metrics = struct {
         return .{
             .unit = .cell,
             .size = .{ .width = @floatFromInt(columns), .height = @floatFromInt(rows) },
-            .spacing = .init(.{ .none = 0, .xs = 0, .sm = 1, .md = 1, .lg = 2, .xl = 3 }),
+            .spacing = .init(.{
+                .none = 0,
+                .xs = 0,
+                .sm = 1,
+                .md = 1,
+                .lg = 2,
+                .xl = 3,
+                .tab_gap = 0,
+                .toolbar_pad = 1,
+                .row_gap = 1,
+            }),
             .borders = .init(.{ .none = 0, .thin = 1, .focus = 1 }),
-            .radii = .init(.{ .none = 0, .round = 1 }),
+            .radii = .init(.{
+                .none = 0,
+                .round = 1,
+                .card = 1,
+                .group = 1,
+                .inner = 1,
+                .pill = 1,
+            }),
             .line = 1,
             .side_panel_width = 28,
             .side_panel_frame_min = 100,
@@ -94,17 +145,25 @@ pub const Metrics = struct {
     /// A window of `size` logical pixels at the UI `scale`.
     pub fn pixels(size: Size, scale: f32) Metrics {
         std.debug.assert(scale > 0);
-        const base = [_]f32{ 0, 2, 4, 8, 12, 16 };
+        const base = [_]f32{ 0, 2, 4, 8, 12, 16, 3, 6, 10 };
         var spacing: std.EnumArray(Space, u16) = .initFill(0);
         for (std.enums.values(Space), base) |token, value| {
             spacing.set(token, @intFromFloat(@round(value * scale)));
         }
         return .{
             .unit = .pixel,
+            .chat = .pixels(scale),
             .size = size,
             .spacing = spacing,
             .borders = .init(.{ .none = 0, .thin = 1, .focus = 2 }),
-            .radii = .init(.{ .none = 0, .round = 6 * scale }),
+            .radii = .init(.{
+                .none = 0,
+                .round = 6 * scale,
+                .card = 8 * scale,
+                .group = 7 * scale,
+                .inner = 5 * scale,
+                .pill = 16 * scale,
+            }),
             .line = 20 * scale,
             .side_panel_width = 224 * scale,
             .side_panel_frame_min = 800 * scale,
@@ -140,8 +199,8 @@ test "ymui metrics: the cell and pixel scales" {
     const cells = Metrics.cells(80, 24);
     try std.testing.expectEqual(Unit.cell, cells.unit);
     try std.testing.expectEqual(80, cells.size.width);
-    const cell_steps = [_]u16{ 0, 0, 1, 1, 2, 3 };
-    const pixel_steps = [_]u16{ 0, 2, 4, 8, 12, 16 };
+    const cell_steps = [_]u16{ 0, 0, 1, 1, 2, 3, 0, 1, 1 };
+    const pixel_steps = [_]u16{ 0, 2, 4, 8, 12, 16, 3, 6, 10 };
     const pixels = Metrics.pixels(.{ .width = 800, .height = 600 }, 1);
     const doubled = Metrics.pixels(.{ .width = 800, .height = 600 }, 2);
     for (std.enums.values(Space), cell_steps, pixel_steps) |token, cell_step, pixel_step| {
@@ -152,6 +211,10 @@ test "ymui metrics: the cell and pixel scales" {
     try std.testing.expectEqual(1, cells.border(.thin));
     try std.testing.expectEqual(1, cells.border(.focus));
     try std.testing.expectEqual(2, pixels.border(.focus));
+    try std.testing.expectEqual(8, pixels.radius(.card));
+    try std.testing.expectEqual(7, pixels.radius(.group));
+    try std.testing.expectEqual(5, pixels.radius(.inner));
+    try std.testing.expectEqual(16, doubled.radius(.card));
     try std.testing.expectEqual(1, cells.line);
 }
 

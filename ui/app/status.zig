@@ -136,9 +136,13 @@ pub const SETTING_KEYS: [SETTINGS.len][]const u8 = keys: {
 
 /// The index of `mode` in SETTINGS.
 pub const MODE_SETTING: u8 = 0;
+pub const SANDBOX_SETTING: u8 = 3;
+pub const Mode = enum(u8) { read_only, ask, auto, full };
+pub const MODE_NAMES = [_][]const u8{ "Read-only", "Ask", "Auto", "Full access" };
 
 comptime {
     assert(std.mem.eql(u8, SETTINGS[MODE_SETTING].key, "mode"));
+    assert(std.mem.eql(u8, SETTINGS[SANDBOX_SETTING].key, "sandbox"));
     assert(std.mem.eql(u8, SETTINGS[THEME_SETTING].key, "theme"));
     assert(SETTINGS.len < std.math.maxInt(u8));
     for (SETTINGS) |setting| assert(setting.values.len < std.math.maxInt(u8));
@@ -174,6 +178,9 @@ pub fn value_json(setting: *const Setting, index: u8) wire.Value {
     };
 }
 
+/// The window's "Skills (N)" button: N skills are in the context; `open`: its menu shows.
+pub const SkillsButton = struct { loaded: u32, open: bool };
+
 pub const Status = struct {
     model_bytes: [MODEL_BYTES_MAX]u8 = undefined,
     model_len: u8 = 0,
@@ -183,6 +190,10 @@ pub const Status = struct {
     current: [SETTINGS.len]?u8 = @splat(null),
     context_tokens: ?i64 = null,
     context_window: i64 = 0,
+    input: i64 = 0,
+    output: i64 = 0,
+    /// No live quota window is sent by the host yet.
+    weekly_percent: ?u8 = null,
     cost: f64 = 0,
     /// The terminal has the focus: the spinner turns only then.
     terminal_focused: bool = true,
@@ -201,6 +212,17 @@ pub const Status = struct {
         const index = status.current[THEME_SETTING] orelse return default;
         const id: themes.ThemeId = @fromBackingInt(index);
         return if (themes.listed(id, status.host)) id else default;
+    }
+
+    pub fn access_label(status: *const Status) []const u8 {
+        const index = status.current[MODE_SETTING] orelse return "Access";
+        const mode: Mode = @fromBackingInt(index);
+        return switch (mode) {
+            inline else => |each| if (status.current[SANDBOX_SETTING] == 0)
+                MODE_NAMES[@backingInt(each)] ++ " · sandbox"
+            else
+                MODE_NAMES[@backingInt(each)],
+        };
     }
 
     pub fn model(status: *const Status) []const u8 {
@@ -234,6 +256,8 @@ pub const Status = struct {
     }
 
     pub fn set_stats(status: *Status, stats: wire.SessionStats) void {
+        status.input = stats.input;
+        status.output = stats.output;
         status.context_tokens = stats.context_tokens;
         status.context_window = stats.context_window;
         status.cost = stats.cost;
@@ -245,8 +269,14 @@ pub const Status = struct {
         status.cost = stats.cost;
     }
 
-    /// The row, one line high. `running`: a turn of the open session runs.
-    pub fn draw(status: *const Status, ctx: *Context, running: bool) Error!void {
+    /// The row, one line high. `running`: a turn of the open session runs. `skills`: the
+    /// "Skills (N)" button at the right end; true on its click.
+    pub fn draw(
+        status: *const Status,
+        ctx: *Context,
+        running: bool,
+        skills: ?SkillsButton,
+    ) Error!bool {
         const line = ctx.metrics.line;
         _ = try ymui.row_begin(ctx, @src(), .{
             .tag = "status",
@@ -266,17 +296,7 @@ pub const Status = struct {
             _ = try ymui.label(ctx, @src(), glyph, spinner);
             ctx.wake_at((ctx.now_ms / SPIN_MS + 1) * SPIN_MS, @src());
         }
-        if (running) {
-            _ = try ymui.label(ctx, @src(), "running", .{ .color = .muted, .wrap = .none });
-        }
-        try ymui.spacer(ctx, @src(), .none);
-        const model_name = status.model();
-        _ = try ymui.label(ctx, @src(), if (model_name.len > 0) model_name else "no model", .{
-            .tag = "status_model",
-            .color = if (model_name.len > 0) .text else .muted,
-            .wrap = .none,
-        });
-        if (model_name.len > 0 and status.no_key) {
+        if (status.no_key) {
             const options: ymui.element.LabelOptions = .{
                 .tag = "status_no_key",
                 .color = .warning,
@@ -284,31 +304,72 @@ pub const Status = struct {
             };
             _ = try ymui.label(ctx, @src(), "no key", options);
         }
-        if (status.value_name(MODE_SETTING)) |mode| {
-            const options: ymui.element.LabelOptions = .{
-                .tag = "status_mode",
-                .color = .accent,
-                .wrap = .none,
-            };
-            _ = try ymui.label(ctx, @src(), mode, options);
+        const small: ymui.element.LabelOptions = .{
+            .role = .small,
+            .color = .muted,
+            .wrap = .none,
+        };
+        if (status.context_window > 0) {
+            var buffer: [PART_BYTES_MAX]u8 = undefined;
+            const tokens = format_tokens(&buffer, status.context_tokens, status.context_window);
+            _ = try ymui.label(ctx, @src(), tokens, small);
         }
-        var tokens_buffer: [PART_BYTES_MAX]u8 = undefined;
-        const tokens = format_tokens(&tokens_buffer, status.context_tokens, status.context_window);
-        const tokens_options: ymui.element.LabelOptions = .{
-            .tag = "status_tokens",
-            .color = .muted,
-            .wrap = .none,
-        };
-        _ = try ymui.label(ctx, @src(), tokens, tokens_options);
-        var cost_buffer: [PART_BYTES_MAX]u8 = undefined;
-        const cost = std.mem.print(&cost_buffer, "${d:.2}", .{status.cost}) catch "$?";
-        const cost_options: ymui.element.LabelOptions = .{
-            .tag = "status_cost",
-            .color = .muted,
-            .wrap = .none,
-        };
-        _ = try ymui.label(ctx, @src(), cost, cost_options);
+        const counts = [_]i64{ status.input, status.output };
+        for (counts, [_][]const u8{ "↑", "↓" }, 0..) |count, arrow, index| {
+            if (count <= 0) continue;
+            var buffer: [PART_BYTES_MAX]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&buffer);
+            w.writeAll(arrow) catch unreachable;
+            write_count(&w, count) catch unreachable; // an arrow and a compact i64 fit
+            var part = small;
+            part.key = .{ .number = @intCast(index) };
+            _ = try ymui.label(ctx, @src(), w.buffered(), part);
+        }
+        if (status.cost > 0) {
+            var buffer: [PART_BYTES_MAX]u8 = undefined;
+            const cost = std.mem.print(&buffer, "${d:.2}", .{status.cost}) catch "$?";
+            _ = try ymui.label(ctx, @src(), cost, small);
+        }
+        _ = try ymui.label(ctx, @src(), "…", small);
+        try ymui.spacer(ctx, @src(), .none);
+        var clicked = false;
+        if (skills) |button| {
+            var skills_buffer: [PART_BYTES_MAX]u8 = undefined;
+            const skills_text = std.mem.print(
+                &skills_buffer,
+                "Skills ({d})",
+                .{button.loaded},
+            ) catch "Skills";
+            clicked = try ymui.button(ctx, @src(), skills_text, .{
+                .tag = "status_skills",
+                .style = .subtle,
+                .on = button.open,
+            });
+        }
+        if (status.weekly_percent) |percent| {
+            const width = ctx.metrics.line * 3;
+            const height: f32 = @floatFromInt(@max(1, ctx.metrics.space(.sm)));
+            _ = try ymui.label(ctx, @src(), "wk", small);
+            _ = try ymui.row_begin(ctx, @src(), .{
+                .width = .{ .fixed = width },
+                .height = .{ .fixed = height },
+                .fill = .border,
+                .radius = .round,
+            });
+            _ = try ymui.box_begin(ctx, @src(), .{
+                .width = .{ .percent = @as(f32, @floatFromInt(percent)) / 100 },
+                .height = .grow,
+                .fill = .accent,
+                .radius = .round,
+            });
+            ymui.box_end(ctx);
+            ymui.row_end(ctx);
+            var buffer: [4]u8 = undefined;
+            const percent_text = std.mem.print(&buffer, "{d}%", .{percent}) catch unreachable;
+            _ = try ymui.label(ctx, @src(), percent_text, small);
+        }
         ymui.row_end(ctx);
+        return clicked;
     }
 };
 
@@ -328,23 +389,30 @@ fn model_usable(state: wire.Value) bool {
     };
 }
 
-/// `12.3k/200k tokens`; with no measure, `-/200k tokens`.
+/// The percentage is not known until a measured token count arrives.
 fn format_tokens(buffer: *[PART_BYTES_MAX]u8, used: ?i64, window: i64) []const u8 {
     var w: std.Io.Writer = .fixed(buffer);
+    if (used) |count| if (window > 0) {
+        const percent = @divTrunc(@as(i128, @max(0, count)) * 100 + @divTrunc(window, 2), window);
+        w.print("◔ {d}% · ", .{percent}) catch return "";
+    };
     write_count(&w, used) catch return "";
     w.writeByte('/') catch return "";
     write_count(&w, if (window > 0) window else null) catch return "";
-    w.writeAll(" tokens") catch return "";
     return w.buffered();
 }
 
-/// 950, 12.3k, 1.2M; null: `-`.
 fn write_count(w: *std.Io.Writer, count: ?i64) std.Io.Writer.Error!void {
     const value = count orelse return w.writeByte('-');
-    const real: f64 = @floatFromInt(value);
     if (value < 1000) return w.print("{d}", .{value});
-    if (value < 1_000_000) return w.print("{d:.1}k", .{real / 1000});
-    return w.print("{d:.1}M", .{real / 1_000_000});
+    const divisor: i64, const suffix: u8 = if (value < 1_000_000)
+        .{ 1000, 'k' }
+    else
+        .{ 1_000_000, 'M' };
+    const tenths = @divTrunc(value +| @divTrunc(divisor, 20), @divTrunc(divisor, 10));
+    try w.print("{d}", .{@divTrunc(tenths, 10)});
+    if (@rem(tenths, 10) != 0) try w.print(".{d}", .{@rem(tenths, 10)});
+    try w.writeByte(suffix);
 }
 
 const testing = std.testing;
@@ -365,8 +433,8 @@ test "status: a setting value maps to its index; the model and the stats are kep
     status.update_stats(.{ .context_tokens = 12_345, .context_window = 200_000, .cost = 0.5 });
     var buffer: [PART_BYTES_MAX]u8 = undefined;
     const tokens = format_tokens(&buffer, status.context_tokens, status.context_window);
-    try testing.expectEqualStrings("12.3k/200.0k tokens", tokens);
-    try testing.expectEqualStrings("-/- tokens", format_tokens(&buffer, null, 0));
+    try testing.expectEqualStrings("◔ 6% · 12.3k/200k", tokens);
+    try testing.expectEqualStrings("-/-", format_tokens(&buffer, null, 0));
     status.terminal_focused = false;
     status.clear();
     try testing.expectEqual(0, status.model().len);

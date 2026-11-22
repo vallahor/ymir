@@ -167,7 +167,7 @@ test "gui paint: each command kind at density 2, in the frame's order" {
     recorder.images = false;
     try paint.paint(&frame, &recorder, fixture.resources(), scale_of(2), RED);
     // The texts are images, counted here: "hi", the bold-marked "b" twice (one pixel apart)
-    // and the icon's "b".
+    // and the close icon (not its fallback text).
     try std.testing.expectEqualStrings(
         \\fill 2,4 20x10 #ff0000ff
         \\fill 0,0 20x4 #ffffffff
@@ -620,7 +620,7 @@ test "gui paint: a fill with a radius takes its corners from a disc mask" {
         // The radius is cut to half of the shorter side: 2 pixels.
         .{
             .box = .{ .x = 0, .y = 30, .width = 10, .height = 2 },
-            .kind = .{ .rectangle = .{ .color = RED, .radius = 6 } },
+            .kind = .{ .rectangle = .{ .color = RED, .radius = 6, .square_bottom = true } },
         },
     };
     const frame: Frame = .{
@@ -645,8 +645,8 @@ test "gui paint: a fill with a radius takes its corners from a disc mask" {
         \\upload 25,0 4x4
         \\image 0,60 2x2 <- 25,0 #ff0000ff
         \\image 18,60 2x2 <- 27,0 #ff0000ff
-        \\image 0,62 2x2 <- 25,2 #ff0000ff
-        \\image 18,62 2x2 <- 27,2 #ff0000ff
+        \\fill 0,62 2x2 #ff0000ff
+        \\fill 18,62 2x2 #ff0000ff
         \\fill 2,60 16x2 #ff0000ff
         \\fill 2,62 16x2 #ff0000ff
         \\

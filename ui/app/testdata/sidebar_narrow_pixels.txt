@@ -3,43 +3,64 @@ rectangle 0,0 700x200 color=background radius=none tag=app
 scissor_start 290.5,5 98x24
 text 294.5,9 88x16 role=ui color=strong "New session"
 scissor_end 0,0 0x0
-text 398.5,9 8x16 role=ui color=muted "⋯" icon=more
-rectangle 649,5 46x24 color=surface radius=round tag=panel_pair
-rectangle 651,7 20x20 color=selection radius=round tag=toggle_side
-text 657,9 8x16 role=ui color=strong "◧" icon=panel_left
-text 679,9 8x16 role=ui color=muted "◨" icon=panel_right
+text 394.5,9 16x16 role=ui color=muted "⋯" icon=more
+rectangle 649,5 46x24 color=surface radius=group tag=panel_pair
+rectangle 651,7 20x20 color=selection radius=inner tag=toggle_side
+text 653,9 16x16 role=ui color=strong "◧" icon=panel_left
+text 675,9 16x16 role=ui color=muted "◨" icon=panel_right
 scissor_start 2,32 60x166
-rectangle 2,32 60x166 color=surface radius=round tag=sidebar_card
-text 28,48 8x16 role=ui color=muted "⌕" icon=search
-text 44,48 48x16 role=ui color=muted "Search"
-text 106,48 8x16 role=ui color=muted "◉"
-text 140,48 8x16 role=ui color=muted "⊞"
-text 174,48 8x16 role=ui color=muted "✎"
-scissor_start 10,72 184x74
-rectangle 10,72 184x94 color=hover radius=round
-text 36,79 8x16 role=ui color=accent "△"
-scissor_start 52,87 94x0
+rectangle 2,34 204x164 color=surface radius=card
+text 18,43 14x14 role=ui color=muted "⌕" icon=oct_search
+text 40,42 48x16 role=ui color=muted "Search"
+text 106,42 16x16 role=ui color=muted "◉" icon=eye
+text 140,42 16x16 role=ui color=muted "⊞" icon=folder_plus
+text 174,42 16x16 role=ui color=muted "✎" icon=square_pen
+scissor_start 10,72 188x82
+rectangle 10,72 188x94 color=surface radius=card
+text 32,80 14x14 role=ui color=accent "△" icon=pyramid
+scissor_start 56,87 96x0
 scissor_end 0,0 0x0
-rectangle 10,102 184x30 color=selection radius=round tag=session_1
-text 36,109 8x16 role=ui color=focus "△"
-scissor_start 52,117 94x0
+rectangle 14,102 180x30 color=selection radius=round tag=session_1
+text 32,110 14x14 role=ui color=focus "△" icon=pyramid
+scissor_start 56,117 96x0
 scissor_end 0,0 0x0
-text 36,139 8x16 role=ui color=warning "△"
-scissor_start 52,147 94x0
+text 32,140 14x14 role=ui color=warning "△" icon=pyramid
+scissor_start 56,147 96x0
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-text 22,160 8x16 role=ui color=muted "⚙"
+text 18,168 16x16 role=ui color=muted "⚙" icon=oct_gear
 scissor_end 0,0 0x0
 scissor_start 64,32 634x166
-rectangle 64,32 634x166 color=surface radius=round tag=center_card
-text 76,34 176x16 role=ui color=muted "Send a prompt to start"
-scissor_start 64,152 634x20
-rectangle 64,152 634x20 color=surface radius=none tag=prompt
-border 64,152 634x20 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
+rectangle 64,32 634x32 color=background radius=none tag=center_tabs
+rectangle 64,34 52x30 color=surface radius=round tag=main_tab
+text 74,41 32x16 role=ui color=strong "Main"
+text 123,38 16x16 role=ui color=muted "+" icon=plus
+rectangle 64,64 634x134 color=surface radius=card
+scissor_start 72,64 618x100
+rectangle 72,64 618x100 color=background radius=pill tag=prompt_card
+scissor_start 80,72 602x16
 scissor_end 0,0 0x0
-scissor_start 64,172 634x20
-text 506,174 64x16 role=ui color=muted "no model" tag=status_model
-text 574,174 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
-text 658,174 40x16 role=ui color=muted "$0.00" tag=status_cost
+scissor_start 80,128 602x28
+scissor_start 80,128 28x28
+text 86,134 16x16 role=ui color=muted "&" icon=paperclip
+scissor_end 0,0 0x0
+scissor_start 112,128 78x28
+text 116,135 70x14 role=small color=muted "no model ▾"
+scissor_end 0,0 0x0
+scissor_start 554,128 64x28
+text 558,135 56x14 role=small color=muted "Access ▾"
+scissor_end 0,0 0x0
+scissor_start 622,128 28x28
+text 628,134 16x16 role=ui color=muted "♪" icon=mic
+scissor_end 0,0 0x0
+scissor_start 654,128 28x28
+rectangle 654,128 28x28 color=border radius=pill tag=send
+text 660,134 16x16 role=ui color=surface "↑" icon=arrow_up
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+border 72,64 618x100 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
+scissor_end 0,0 0x0
+scissor_start 64,164 634x20
+text 64,167 7x14 role=small color=muted "…"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0

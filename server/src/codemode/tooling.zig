@@ -371,11 +371,11 @@ test "tooling: the system probe gives no block when no grammar and no server cov
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
-    // odin has no grammar, and its server (ols) is not on an empty PATH.
+    // TypeScript has no grammar and no server on an empty PATH.
     const table = try languages.merge(arena, &.{});
     var system: SystemProbe = .init(testing.allocator, testing.io, &table, "");
     defer system.deinit();
-    const types = [_]FileType{.{ .extension = ".odin", .language = .odin }};
+    const types = [_]FileType{.{ .extension = ".ts", .language = .typescript }};
     try testing.expectEqualStrings("", try section(arena, &types, system.probe()));
     // The python grammar can be downloaded but is not installed: it does not count.
     const python = [_]FileType{.{ .extension = ".py", .language = .python }};

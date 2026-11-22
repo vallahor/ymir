@@ -14,13 +14,15 @@ const std = @import("std");
 const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const sidebar = @import("sidebar.zig");
+const tabs = @import("tabs.zig");
 const timeline_view = @import("timeline_view.zig");
 const markdown = @import("markdown.zig");
 const composer_file = @import("composer.zig");
 const card_file = @import("card.zig");
 const palette_file = @import("palette.zig");
-const finder_file = @import("finder.zig");
+const mention_file = @import("mention.zig");
 const slash_menu_file = @import("slash_menu.zig");
+const skills_menu_file = @import("skills_menu.zig");
 const grammar_card_file = @import("grammar_card.zig");
 const status_file = @import("status.zig");
 const frame_layout = @import("frame_layout.zig");
@@ -59,7 +61,7 @@ pub const Pane = enum(u8) { sidebar, timeline, composer };
 pub const PopupStyle = enum(u8) { modal, flow };
 
 /// The popup of a frame; at most one shows.
-pub const Popup = enum(u8) { none, card, grammars, palette, menu, finder };
+pub const Popup = enum(u8) { none, card, grammars, palette, menu, mention, skills };
 
 /// What the frame asks of the server.
 pub const Intent = union(enum) {
@@ -80,6 +82,8 @@ pub const Intent = union(enum) {
     write_setting: palette_file.Chosen,
     /// The files for the composer's `@` word: `x-ymir/files/find`.
     find_files,
+    /// The declarations for the selector of the `@` mention: `x-ymir/symbols/find`.
+    find_symbols,
     /// The project's languages for the grammar card: `x-ymir/grammars/status`.
     grammars_status: grammar_card_file.Reason,
     /// The grammar card's queued grammars: `x-ymir/grammars/install`.
@@ -149,7 +153,8 @@ pub const App = struct {
     card: card_file.Card = .{},
     palette: palette_file.Palette = .{},
     menu: slash_menu_file.SlashMenu = .{},
-    finder: finder_file.Finder = .{},
+    mention: mention_file.Menu = .{},
+    skills: skills_menu_file.SkillsMenu = .{},
     grammars: grammar_card_file.GrammarCard = .{},
     status: status_file.Status = .{},
     /// The item of the last shell line this app sent, for Escape.
@@ -181,7 +186,7 @@ pub const App = struct {
         app.view.deinit(app.gpa);
         app.composer.deinit(app.gpa);
         app.palette.deinit(app.gpa);
-        app.finder.deinit(app.gpa);
+        app.mention.deinit(app.gpa);
         app.* = undefined;
     }
 
@@ -315,14 +320,24 @@ pub const App = struct {
     }
 
     /// Marks `id` as the open session and selects it; the timeline view starts again.
-    pub fn set_current(app: *App, id: []const u8) error{SessionIdTooLong}!void {
+    pub fn set_current(
+        app: *App,
+        id: []const u8,
+    ) (Allocator.Error || error{SessionIdTooLong})!void {
         if (id.len == 0 or id.len > SESSION_ID_BYTES_MAX) return error.SessionIdTooLong;
+        // The composer keeps a draft per session.
+        const same = if (app.current()) |old| std.mem.eql(u8, old, id) else false;
+        if (!same) {
+            if (app.current()) |old| try app.composer.leave(app.gpa, old);
+            app.composer.arrive(id);
+        }
         @memcpy(app.current_bytes[0..id.len], id);
         app.current_len = @intCast(id.len);
         if (app.find_session(id)) |index| app.selected = index;
         app.view.reset();
         app.status.clear();
         app.palette.forget();
+        app.skills.close();
         app.shell_item_len = 0;
     }
 
@@ -450,9 +465,14 @@ pub const App = struct {
         } else if (app.palette.shown) {
             if (app.palette.take_keys(ctx, &app.status)) |action| app.palette_action(action);
         } else {
-            if (app.focus == .composer) {
+            if (app.skills.shown) {
+                if (app.skills.take_keys(
+                    ctx,
+                    &app.palette,
+                )) |choice| try app.skills_choice(ctx, choice);
+            } else if (app.focus == .composer) {
                 app.menu_keys(ctx);
-                app.finder_keys(ctx);
+                try app.mention_keys(ctx);
             }
             app.take_keys(ctx);
             // The menu opened the navigation: it takes the keys of this frame that came after.
@@ -469,16 +489,20 @@ pub const App = struct {
             .grammars
         else if (app.palette.shown)
             .palette
+        else if (app.skills_shown())
+            .skills
         else if (app.menu_shown())
             .menu
-        else if (app.finder.visible() and app.focus == .composer)
-            .finder
+        else if (app.mention.visible() and app.focus == .composer)
+            .mention
         else if (notice)
             .grammars
         else
             .none;
         // The popups that float above the composer leave it the keys.
-        const above = popup == .menu or popup == .finder or (popup == .grammars and notice);
+        const footer_menu = popup == .palette and app.palette.from_footer;
+        const above = footer_menu or popup == .menu or popup == .mention or popup == .skills or
+            (popup == .grammars and notice);
         const modal = app.popup_style == .modal and
             (popup == .card or popup == .grammars or popup == .palette) and !above;
         if (modal and !app.modal_shown) {
@@ -497,7 +521,11 @@ pub const App = struct {
             };
         }
         const cards_height = frame_metrics.size.height - sizes.title - 2 * sizes.gap;
-        const lines_total = frame_metrics.lines_in(cards_height);
+        const tab_height = if (frame_metrics.unit == .pixel)
+            diff_view.Sizes.of(frame_metrics).strip
+        else
+            0;
+        const lines_total = frame_metrics.lines_in(@max(0, cards_height - tab_height));
         const status_lines: u16 = @min(1, lines_total);
         const prompt_lines = @min(app.composer.frame_lines(ctx), lines_total - status_lines);
         const flow_lines: u16 = switch (app.popup_style) {
@@ -512,11 +540,17 @@ pub const App = struct {
         try frame_layout.cards_begin(ctx, @src());
         if (cards.sidebar > 0) {
             try frame_layout.card_begin(ctx, @src(), .sidebar, cards.sidebar);
+            if (frame_metrics.unit == .pixel) {
+                _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = sizes.gap } });
+                ymui.box_end(ctx);
+                try frame_layout.body_begin(ctx, @src());
+            }
             try sidebar.draw(app, ctx, .{
                 .width = cards.sidebar,
-                .height = cards_height,
+                .height = cards_height - sizes.gap,
                 .focused = app.focus == .sidebar,
             });
+            if (frame_metrics.unit == .pixel) ymui.column_end(ctx);
             frame_layout.card_end(ctx);
         }
         if (cards.center > 0) try app.draw_center(ctx, .{
@@ -552,7 +586,68 @@ pub const App = struct {
             .card => app.card.swallow_keys(ctx),
             .grammars => if (notice) app.late_keys(ctx) else app.grammars.swallow_keys(ctx),
             .palette => {},
-            .none, .menu, .finder => app.late_keys(ctx),
+            .none, .menu, .mention, .skills => app.late_keys(ctx),
+        }
+    }
+
+    /// The skills menu shows while the session's lists hold a skill (or have not come yet).
+    fn skills_shown(app: *App) bool {
+        if (!app.skills.shown) return false;
+        const total = skills_menu_file.skill_count(&app.palette, true) +
+            skills_menu_file.skill_count(&app.palette, false);
+        if (app.palette.loaded and total == 0) app.skills.close();
+        return app.skills.shown;
+    }
+
+    /// The "Skills (N)" button of a client that has no skill rows in its `/` menu, while the
+    /// open session has a skill. It asks for the session's lists once, for N.
+    fn skills_button(app: *App) ?status_file.SkillsButton {
+        if (app.palette.skill_rows or app.current() == null) return null;
+        if (!app.palette.loaded) {
+            app.ask(.palette_load);
+            return null;
+        }
+        const loaded = skills_menu_file.skill_count(&app.palette, true);
+        if (loaded + skills_menu_file.skill_count(&app.palette, false) == 0) return null;
+        return .{ .loaded = loaded, .open = app.skills.shown };
+    }
+
+    /// A click on the "Skills (N)" button opens or closes its menu.
+    fn toggle_skills(app: *App, ctx: *Context) void {
+        ctx.refresh(@src());
+        if (app.skills.shown) {
+            app.skills.close();
+        } else {
+            app.skills.open();
+            app.focus = .composer;
+        }
+    }
+
+    /// A skill row puts `/skill:NAME ` at the start of the prompt as one undo step; "Manage
+    /// skills…" opens the settings navigation.
+    fn skills_choice(
+        app: *App,
+        ctx: *Context,
+        choice: skills_menu_file.Choice,
+    ) Allocator.Error!void {
+        ctx.refresh(@src());
+        app.skills.close();
+        switch (choice) {
+            .insert => |index| {
+                const label = app.palette.text(app.palette.entries.items[index].name);
+                var edit: mention_file.Edit = .{ .count = 1 };
+                const replace = &edit.parts[0];
+                replace.* = .{ .start = 0, .end = 0 };
+                const parts = [_][]const u8{ "/", label, " " };
+                for (parts) |part| {
+                    @memcpy(replace.bytes[replace.len..][0..part.len], part);
+                    replace.len += @intCast(part.len);
+                }
+                edit.caret = app.composer.caret + replace.len;
+                try app.composer.apply(app.gpa, edit, ctx.now_ms);
+                app.focus = .composer;
+            },
+            .manage => app.palette.open_settings(),
         }
     }
 
@@ -574,7 +669,15 @@ pub const App = struct {
         const above = center.above;
         const card_row = center.card_row;
         try frame_layout.card_begin(ctx, @src(), .center, center.width);
-        const below = center.prompt_lines + center.status_lines + center.flow_lines;
+        const sizes: diff_view.Sizes = .of(&ctx.metrics);
+        var below = center.prompt_lines + center.status_lines + center.flow_lines;
+        if (ctx.metrics.unit == .pixel) {
+            try diff_view.main_strip(ctx, sizes);
+            try frame_layout.body_begin(ctx, @src());
+        } else if (lines_total > 1) {
+            try tabs.draw(ctx, sizes);
+            below += 1;
+        }
         if (lines_total > below) {
             try timeline_view.draw(&app.view, app.gpa, &app.timeline, ctx, .{
                 .lines = lines_total - below,
@@ -586,18 +689,46 @@ pub const App = struct {
         if (popup != .none and !above) try app.draw_popup(ctx, popup, card_row);
         // The menu, the file list and the grammar notice float above the composer: its box is
         // their parent.
-        _ = try ymui.column_begin(ctx, @src(), .{ .tag = "composer_area", .width = .grow });
+        const inset: f32 = @floatFromInt(ctx.metrics.space(.md));
+        const width = @max(0, center.width - 2 * inset);
+        _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_x = .center });
+        _ = try ymui.column_begin(ctx, @src(), .{
+            .tag = "composer_area",
+            .width = .{ .fixed = width },
+        });
         if (above) try app.draw_popup(ctx, popup, card_row);
         const typed = try app.composer.draw(app.gpa, ctx, .{
-            .focused = app.focus == .composer and (popup == .none or above),
+            .focused = app.focus == .composer and (popup == .none or (above and popup != .palette)),
+            .timeline = &app.timeline,
             .lines_max = center.prompt_lines,
+            .status = &app.status,
+            .width = width,
+            .running = app.turn_running(),
         });
         ymui.column_end(ctx);
+        ymui.row_end(ctx);
+        switch (typed.action) {
+            .none => {},
+            .model, .access => if (app.current() != null) {
+                app.palette.open_footer(if (typed.action == .model) .model else .access);
+                if (!app.palette.loaded) app.ask(.palette_load);
+                ctx.refresh(@src());
+            },
+            .send => app.ask(.submit),
+            .stop => app.ask(.interrupt),
+        }
         if (typed.focused) app.focus = .composer;
         if (typed.submitted) app.ask(.submit);
         app.follow_menu(ctx);
-        if (app.finder.follow(app.composer.text()) and app.current() != null) app.ask(.find_files);
-        if (center.status_lines > 0) try app.status.draw(ctx, app.turn_running());
+        try app.follow_mention(ctx);
+        if (center.status_lines > 0) {
+            if (try app.status.draw(
+                ctx,
+                app.turn_running(),
+                app.skills_button(),
+            )) app.toggle_skills(ctx);
+        }
+        if (ctx.metrics.unit == .pixel) ymui.column_end(ctx);
         frame_layout.card_end(ctx);
     }
 
@@ -667,7 +798,8 @@ pub const App = struct {
             .grammars => app.grammars.frame_lines(),
             .palette => app.palette.frame_lines(&app.status),
             .menu => app.menu.frame_lines(&app.palette, &app.status),
-            .finder => app.finder.frame_lines(),
+            .mention => app.mention.frame_lines(),
+            .skills => app.skills.frame_lines(&app.palette),
         };
     }
 
@@ -680,8 +812,11 @@ pub const App = struct {
             else
                 .{ .layer = .modal, .placement = .center },
             .card => .{ .layer = .modal, .placement = .center },
-            .palette => .{ .layer = .modal, .placement = .top },
-            .menu, .finder => .{ .layer = .menu, .placement = .above },
+            .palette => if (app.palette.from_footer)
+                .{ .layer = .menu, .placement = .above, .trap = true }
+            else
+                .{ .layer = .modal, .placement = .top },
+            .menu, .mention, .skills => .{ .layer = .menu, .placement = .above },
         };
         options.card.tag = @tagName(popup);
         switch (app.popup_style) {
@@ -701,9 +836,17 @@ pub const App = struct {
             .grammars => {
                 if (try app.grammars.draw(ctx)) |answer| app.grammar_answer(answer);
             },
-            .palette => try app.palette.draw(ctx, &app.status),
+            .palette => {
+                if (try app.palette.draw(ctx, &app.status)) |action| app.palette_action(action);
+            },
             .menu => try app.menu.draw(ctx, &app.palette, &app.status),
-            .finder => try app.finder.draw(ctx),
+            .mention => try app.mention.draw(ctx),
+            .skills => {
+                if (try app.skills.draw(
+                    ctx,
+                    &app.palette,
+                )) |choice| try app.skills_choice(ctx, choice);
+            },
         }
         switch (app.popup_style) {
             .modal => ymui.layer_end(ctx),
@@ -759,15 +902,34 @@ pub const App = struct {
         return @intCast(ctx.frame_events().len);
     }
 
-    /// The `@` list's keys; a chosen path takes the place of the word.
-    fn finder_keys(app: *App, ctx: *Context) void {
-        const chosen = app.finder.take_keys(ctx) orelse return;
-        const word = finder_file.at_word(app.composer.text()) orelse return;
-        var path_buffer: [finder_file.PATH_BYTES_MAX + 1]u8 = undefined;
-        const value = std.mem.print(&path_buffer, "{s} ", .{chosen}) catch return;
-        app.composer.replace_end(@intCast(word.len), value);
-        app.finder.active = false;
+    /// The `@` popup's keys, before the composer's.
+    fn mention_keys(app: *App, ctx: *Context) Error!void {
+        const text_now = app.composer.text();
+        const choice = app.mention.take_keys(ctx, text_now, app.composer.caret) orelse return;
+        try app.mention_choice(ctx, choice);
+    }
+
+    /// The popup follows the composer's new text and caret; the keys that waited for it act. A
+    /// new path asks the server for the files, a new selector for the declarations.
+    fn follow_mention(app: *App, ctx: *Context) Error!void {
+        const was_visible = app.mention.visible();
+        const text_now = app.composer.text();
+        const caret = app.composer.caret;
+        if (app.mention.follow(text_now, caret) and app.current() != null) {
+            app.ask(if (app.mention.in_selector) .find_symbols else .find_files);
+        }
+        if (app.mention.visible() != was_visible) ctx.refresh(@src());
+        const choice = app.mention.take_pending(text_now, caret) orelse return;
+        try app.mention_choice(ctx, choice);
+    }
+
+    /// A row of the popup changes the text as one undo step; Enter with no row sends it.
+    fn mention_choice(app: *App, ctx: *Context, choice: mention_file.Choice) Error!void {
         ctx.refresh(@src());
+        switch (choice) {
+            .submit => app.ask(.submit),
+            .edit => |edit| try app.composer.apply(app.gpa, edit, ctx.now_ms),
+        }
     }
 
     /// What the navigation's Enter chose: a model or a value goes to the server.

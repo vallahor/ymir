@@ -139,6 +139,7 @@ later `initialize` replies.
 | `x-ymir/backlog/set` | drive | runner | `session`, `op`, `id`, `kind`, `text`, `ref`, `need` | `{item}` |
 | `x-ymir/backlog/clear` | drive | runner | `session`, `state`, `id`, `confirm` | `{removed}` |
 | `x-ymir/files/find` | view | runner | `session`, `query`, `limit` | `{paths, backend}` |
+| `x-ymir/symbols/find` | view | runner | `session`, `path`, `query` | `{symbols, state, bind_path}` |
 | `x-ymir/grammars/status` | view | runner | `session` | `{languages, files, truncated}` |
 | `x-ymir/grammars/install` | drive | runner | `session`, `ids` | `{ids}` |
 | `session/policy_log` | view | runner | `session`, `limit` | `{events}` |
@@ -242,11 +243,33 @@ Notes on the served methods:
   `server/src/runner/runner_test.zig` "runner: the backlog methods add, answer, set, list and clear; each change sends backlog.changed".
 - `x-ymir/files/find` gives a client's file finder the files of the session's project root, best first for `query`
   (at most 256 bytes; empty: the files nearest the root first). `limit` is 50 by default, at most 500. `paths` are
-  relative to the root, with `/` separators. `backend` says who found them: `fff`, `rg` or `builtin` (the server's
+  relative to the root, with `/` separators; a path with a symbolic link at any part is left out, so `paths` can be
+  fewer than `limit`. `backend` says who found them: `fff`, `rg` or `builtin` (the server's
   own walk), in the order of the `search` setting. fff ranks its paths; the server ranks the others. A search that
   does not end in 2 s (the first fff scan of a large project) gets `overloaded` with `retry_after_ms` 500; the scan
   goes on. A bad `query` or `limit` gets `invalid_params` with `path`. Test:
   `server/src/runner/runner_test.zig` "runner: x-ymir/files/find ranks the project's files for a query and checks its params".
+- `x-ymir/symbols/find` gives a client's `@path:symbol` mention the definitions it can name, best first: an exact
+  name, then the better match of `query` (at most 256 bytes). `path` is relative to the project root, without `..`,
+  a leading separator or (on Windows) a `:` (else `invalid_params` with `path`). Each file opens part by part from the
+  root with no symbolic link followed, at the last part or at a folder on the way: a path through a link is not read
+  and makes the answer `partial`. A file path selects one file. A folder selects files that contain the query
+  (all files for an empty query) and sets `bind_path`. An empty path selects project files that contain the last
+  dotted part of the query. Discovery walks the held handle of the scope folder, depth first, and reads each file once
+  from its folder's handle. It skips links, special files, hidden entries, `node_modules`, `zig-out`, `target` and
+  `__pycache__`. It applies the project's `.git/info/exclude` if reachable inside the root, then `.gitignore` rules
+  from the root down, read on the same descent that opens the scope. No ignore file outside the project is opened. A
+  folder whose ignore file is there but does not open or read whole within the limits is not walked. Discovery names
+  no path longer than a request may name.
+  Each of the at most 8 `symbols` has `path`, `name` (dotted with its enclosing definitions, `Parser.next`),
+  `kind`, `signature` (the first line, at most 160 bytes) and `line` (from 1). Only an installed or built-in
+  grammar is used: nothing downloads. Discovery budgets 100 ms and 16 MiB of reads. The outline search reads at
+  most 48 candidate files of at most 256 KiB, 4 MiB in all. The 300 ms search deadline and cancellation are also
+  checked during parsing, outline queries and ranking. `state` is `ready` when every candidate was read, `partial`
+  when a limit cut the result, `unavailable` when no grammar reads the file, or `hint` with no path and no query.
+  It shares the find threads of `x-ymir/files/find`; a busy server returns `overloaded`. Test:
+  `server/src/runner/runner_test.zig`
+  "runner: x-ymir/symbols/find gives the definitions of a mention's file and checks its params".
 - `x-ymir/grammars/status` gives the census of the project's languages: the runner counts the files of the
   project root by extension when the session opens (at most 20000 files, 5 s, 32 languages; `truncated` says a
   limit stopped it). Each language has `name` (the grammar id; for an unknown extension, the extension),

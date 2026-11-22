@@ -483,6 +483,12 @@ fn add_gui(
         .file = b.path("ui/gui/stb_truetype.c"),
         .flags = &.{"-std=c11"},
     });
+    if (target.result.os.tag == .macos) {
+        rasterizer.root_module.addCSourceFile(.{ .file = b.path("ui/gui/system_font.m") });
+        gui.linkSystemLibrary("objc", .{});
+        for ([_][]const u8{ "AppKit", "CoreFoundation", "CoreText", "CoreGraphics" }) |framework|
+            gui.linkFramework(framework, .{});
+    }
     gui.linkLibrary(rasterizer);
     // The tests use the SDL types and constants only: no window, and no SDL library to link.
     // They link the rasterizer: the font tests draw glyphs.
@@ -554,6 +560,9 @@ fn add_gui(
     const licences = [_]struct { std.Build.LazyPath, []const u8 }{
         .{ sdl_host.path("LICENSE.txt"), "SDL-LICENSE.txt" },
         .{ stb.path("LICENSE"), "stb-LICENSE.txt" },
+        .{ b.path("ui/gui/icons/LICENSE"), "lucide-LICENSE.txt" },
+        .{ b.path("ui/gui/icons/LICENSE-jetbrains-icons"), "JetBrains-icons-LICENSE.txt" },
+        .{ b.path("ui/gui/icons/LICENSE-octicons"), "octicons-LICENSE.txt" },
         .{ b.path("ui/gui/fonts/SourceSans3-LICENSE.md"), "SourceSans3-LICENSE.md" },
         .{ b.path("ui/gui/fonts/SourceCodePro-LICENSE.md"), "SourceCodePro-LICENSE.md" },
     };
@@ -650,13 +659,24 @@ fn script_step(b: *std.Build, exe: *std.Build.Step.Compile, file: []const u8) *s
 
 /// A grammar built into the binary: its build.zig.zon dependency, the folder of its
 /// `parser.c` and whether it has a `scanner.c`. server/src/syntax/grammars.zig lists the same ids.
-const BuiltinGrammar = struct { dependency: []const u8, src: []const u8, scanner: bool };
+const BuiltinGrammar = struct {
+    dependency: []const u8,
+    src: []const u8,
+    scanner: bool,
+    local_highlights: ?[]const u8 = null,
+};
 
-/// The highlight query of each built-in grammar: `queries/highlights.scm` of its package,
+/// The default highlight query: `queries/highlights.scm` of its package,
 /// embedded as `<dependency>_highlights` (server/src/syntax/grammars.zig).
 const HIGHLIGHTS_PATH = "queries/highlights.scm";
 
 const BUILTIN_GRAMMARS = [_]BuiltinGrammar{
+    .{
+        .dependency = "grammar_odin",
+        .src = "src",
+        .scanner = true,
+        .local_highlights = "server/src/syntax/queries/odin/highlights.scm",
+    },
     .{ .dependency = "grammar_lua", .src = "src", .scanner = true },
     .{ .dependency = "grammar_go", .src = "src", .scanner = false },
     .{ .dependency = "grammar_rust", .src = "src", .scanner = true },
@@ -695,10 +715,14 @@ fn link_tree_sitter(b: *std.Build, modules: []const *std.Build.Module, target: s
             .file = source.path(b.fmt("{s}/scanner.c", .{grammar.src})),
             .flags = &.{"-std=c11"},
         });
+        const highlights = if (grammar.local_highlights) |path|
+            b.path(path)
+        else
+            source.path(HIGHLIGHTS_PATH);
         for (modules) |module| {
             module.linkLibrary(grammar_library);
             module.addAnonymousImport(b.fmt("{s}_highlights", .{grammar.dependency}), .{
-                .root_source_file = source.path(HIGHLIGHTS_PATH),
+                .root_source_file = highlights,
             });
         }
     }

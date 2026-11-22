@@ -229,7 +229,7 @@ pub fn Painter(comptime Backend: type) type {
             if (radius == 0) return p.backend.fill(rect, payload.color);
             const mask = p.resources.atlas.disc(radius);
             try p.upload();
-            try p.corners(rect, mask.area, radius, payload.color);
+            try p.corners(rect, mask.area, radius, payload.color, payload.square_bottom);
             const r: i32 = radius;
             const parts = [_]PixelRect{
                 .{ .x = rect.x + r, .y = rect.y, .width = rect.width - 2 * r, .height = r },
@@ -302,7 +302,7 @@ pub fn Painter(comptime Backend: type) type {
             const line: u16 = @intCast(@min(thickness, radius));
             const mask = p.resources.atlas.ring(radius, line);
             try p.upload();
-            try p.corners(box, mask.area, radius, color);
+            try p.corners(box, mask.area, radius, color, false);
             const r: i32 = radius;
             const sides = [_]PixelRect{
                 .{ .x = box.x + r, .y = box.y, .width = box.width - 2 * r, .height = thickness },
@@ -326,7 +326,14 @@ pub fn Painter(comptime Backend: type) type {
         }
 
         /// The four quarters of a 2 × radius mask at the four corners of `box`.
-        fn corners(p: *P, box: PixelRect, mask: Area, radius: u16, color: Rgba) Error!void {
+        fn corners(
+            p: *P,
+            box: PixelRect,
+            mask: Area,
+            radius: u16,
+            color: Rgba,
+            square_bottom: bool,
+        ) Error!void {
             assert(mask.width == 2 * radius and mask.height == 2 * radius);
             const r: i32 = radius;
             const right = box.x + box.width - r;
@@ -354,9 +361,13 @@ pub fn Painter(comptime Backend: type) type {
                     .{ .x = right, .y = bottom, .width = r, .height = r },
                 },
             };
-            for (quarters) |quarter| {
+            for (quarters, 0..) |quarter, index| {
                 const source, const target = quarter;
-                try p.backend.image(source, target, color);
+                if (square_bottom and index >= 2) {
+                    try p.backend.fill(target, color);
+                } else {
+                    try p.backend.image(source, target, color);
+                }
             }
         }
 
@@ -389,6 +400,30 @@ pub fn Painter(comptime Backend: type) type {
             const bytes = frame.bytes(payload.text);
             if (bytes.len == 0 or payload.color.a == 0) return;
             const box = pixel_rect(command.box, p.scale.density);
+            if (data) |item| if (item.icon != .none) {
+                const px: u16 = @intFromFloat(std.math.clamp(@round(item.icon.pixels() *
+                    p.scale.ui * p.scale.density), font.PIXELS_MIN, font.PIXELS_MAX));
+                if (item.file_icon) |file_icon| {
+                    const layers = @import("file_layers.zig");
+                    const span = layers.LAYERS.get(file_icon);
+                    for (span.first..@as(usize, span.first) + span.count) |k| {
+                        const rgba = layers.COLORS[k];
+                        try p.icon_layer(box, .files, layers.FIRST + @as(u21, @intCast(k)), px, .{
+                            .r = @truncate(rgba >> 24),
+                            .g = @truncate(rgba >> 16),
+                            .b = @truncate(rgba >> 8),
+                            .a = @truncate(rgba),
+                        });
+                    }
+                } else try p.icon_layer(
+                    box,
+                    .lucide,
+                    @import("icon.zig").codepoint(item.icon),
+                    px,
+                    payload.color,
+                );
+                return;
+            };
             const sized = fonts.sized(role, p.scale.ui * p.scale.density);
             const box_height: f32 = @floatFromInt(box.height);
             const top = @as(f32, @floatFromInt(box.y)) + (box_height - sized.line) / 2;
@@ -422,6 +457,25 @@ pub fn Painter(comptime Backend: type) type {
                     .height = target.height,
                 }, payload.color);
             }
+        }
+
+        fn icon_layer(
+            p: *P,
+            box: PixelRect,
+            face: font.IconFace,
+            codepoint: u21,
+            px: u16,
+            color: Rgba,
+        ) Error!void {
+            const entry = p.resources.atlas.icon(p.resources.fonts, face, codepoint, px);
+            if (entry.area.is_empty()) return;
+            try p.upload();
+            try p.backend.image(entry.area, .{
+                .x = box.x + @divFloor(box.width - px, 2) + entry.offset_x,
+                .y = box.y + @divFloor(box.height - px, 2) + entry.offset_y,
+                .width = entry.area.width,
+                .height = entry.area.height,
+            }, color);
         }
 
         /// No images yet: the box shows its color.

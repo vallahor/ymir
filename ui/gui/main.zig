@@ -82,8 +82,9 @@ pub fn main(init: std.process.Init) !u8 {
             defer arena_state.deinit();
             var app: App = .init(init.gpa);
             defer app.deinit();
-            // The window starts with the keys in the prompt.
+            // The window starts with the keys in the prompt; its skills have their own menu.
             app.focus = .composer;
+            app.palette.skill_rows = false;
             load_fixture(&app, init.io, arena_state.allocator(), options.fixture) catch |err|
                 return fail(err_out, "ymir: {s}: {t}\n", .{ options.fixture, err });
             return show(init.gpa, init.io, err_out, out, &app, options);
@@ -369,6 +370,12 @@ fn read_png(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Image {
 
 /// A fixture file: what a host would send, for a capture with no host.
 const Fixture = struct {
+    draft: []const u8 = "",
+    settings: []const wire.SettingValue = &.{},
+    stats: ?wire.SessionStats = null,
+    weekly_percent: ?u8 = null,
+    commands: wire.CommandsListResult = .{},
+    models: wire.ModelListResult = .{},
     sessions: []const wire.SessionSummary = &.{},
     current: ?[]const u8 = null,
     snapshot: ?wire.Snapshot = null,
@@ -397,6 +404,15 @@ fn load_fixture(app: *App, io: std.Io, arena: std.mem.Allocator, path: []const u
     if (fixture.current) |id| try app.set_current(id);
     try ymir_app.sidebar.load_fixture(app, fixture.sidebar);
     if (fixture.snapshot) |snapshot| try app.timeline.load(arena, snapshot);
+    app.composer.set_text(fixture.draft);
+    if (fixture.settings.len > app.palette.schema.entries.len) return error.TooManySettings;
+    for (fixture.settings) |setting| app.take_setting(setting.key, setting.value);
+    if (fixture.stats) |stats| app.status.set_stats(stats);
+    if (fixture.weekly_percent) |pct| {
+        if (pct > 100) return error.InvalidQuota;
+        app.status.weekly_percent = pct;
+    }
+    try app.palette.fill(app.gpa, fixture.commands, fixture.models, &.{});
     if (fixture.focus) |pane| app.focus = pane;
     if (fixture.diff) |diff| try app.diff.load(diff.files, diff.head, diff.base);
     for (fixture.errors) |text| app.toasts.push_error(text, 0);
@@ -543,8 +559,9 @@ fn app_screen(init: std.process.Init, err_out: *std.Io.Writer, options: Argument
     defer app.deinit();
     app.set_project(std.fs.path.basename(project_folder));
     link.host_notice(&app, hello.server_info, ymir_client.client.BUILD_ID);
-    // The window starts with the keys in the prompt.
+    // The window starts with the keys in the prompt; its skills have their own menu.
     app.focus = .composer;
+    app.palette.skill_rows = false;
     try link.start_sessions(&app, &client, arena_state.allocator(), project);
     _ = arena_state.reset(.retain_capacity);
 

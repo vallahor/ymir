@@ -109,6 +109,7 @@ pub const Method = enum {
     @"settings/write",
     @"settings/schema",
     @"x-ymir/files/find",
+    @"x-ymir/symbols/find",
     @"x-ymir/grammars/status",
     @"x-ymir/grammars/install",
     @"workers/list",
@@ -479,6 +480,56 @@ pub const FilesFindResult = struct {
     backend: SearchBackend,
 };
 
+/// `path`: relative to the project root, a file or a folder; null or empty: the whole project.
+/// `query`: at most 256 bytes.
+pub const SymbolsFindParams = struct {
+    session: []const u8,
+    path: ?[]const u8 = null,
+    query: ?[]const u8 = null,
+};
+
+/// What a definition is.
+pub const SymbolKind = enum {
+    function,
+    method,
+    procedure,
+    type,
+    class,
+    constant,
+    @"test",
+    module,
+    macro,
+    heading,
+    @"struct",
+    @"enum",
+    @"union",
+    interface,
+    variable,
+    section,
+};
+
+/// `ready`: every candidate file was read; `partial`: a limit cut the answer; `unavailable`: no
+/// grammar reads the file; `hint`: no path and no query.
+pub const SymbolsState = enum { ready, partial, unavailable, hint };
+
+pub const Symbol = struct {
+    path: []const u8,
+    /// Dotted with its enclosing definitions: `Parser.next`.
+    name: []const u8,
+    kind: SymbolKind,
+    /// The first line of the definition.
+    signature: []const u8 = "",
+    line: i64 = 0,
+};
+
+/// Best first; `bind_path`: the path is a folder, so a chosen symbol puts its own file in the
+/// mention.
+pub const SymbolsFindResult = struct {
+    symbols: []const Symbol = &.{},
+    state: SymbolsState,
+    bind_path: bool = false,
+};
+
 /// `builtin`: compiled into the server; `installed`: in the global grammar store; `missing`:
 /// pinned, not installed; `unknown`: no grammar.
 pub const GrammarStatus = enum { builtin, installed, missing, unknown };
@@ -594,6 +645,7 @@ pub fn Params(comptime method: Method) type {
         .@"settings/read" => SettingsReadParams,
         .@"settings/write" => SettingsWriteParams,
         .@"x-ymir/files/find" => FilesFindParams,
+        .@"x-ymir/symbols/find" => SymbolsFindParams,
         .@"x-ymir/grammars/status" => SessionParams,
         .@"x-ymir/grammars/install" => GrammarsInstallParams,
     };
@@ -620,6 +672,7 @@ pub fn Result(comptime method: Method) type {
         .@"settings/write" => SettingsWriteResult,
         .@"settings/schema" => SettingsSchemaResult,
         .@"x-ymir/files/find" => FilesFindResult,
+        .@"x-ymir/symbols/find" => SymbolsFindResult,
         .@"x-ymir/grammars/status" => GrammarsStatusResult,
         .@"x-ymir/grammars/install" => GrammarsInstallResult,
     };
