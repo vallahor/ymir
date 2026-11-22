@@ -32,7 +32,7 @@ const Fixture = struct {
     env: []const []const u8,
     system: SystemClock,
     procs: Procs,
-    secrets: ?*const secret_mask.Known,
+    secrets: ?*secret_mask.Known,
     no_stop: std.atomic.Value(bool) = .init(false),
 
     fn init(fixture: *Fixture) !void {

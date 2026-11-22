@@ -71,7 +71,7 @@ pub const AgentTool = struct {
     log_dir: []const u8 = "",
     /// The secret values masked in a spill file besides the shapes; null: the shapes only.
     /// Must outlive the tool.
-    secrets: ?*const secret_mask.Known = null,
+    secrets: ?*secret_mask.Known = null,
     /// The workspace a run's trace reads; null: the results have no trace.
     workspace: ?trace_module.Workspace = null,
     /// A result said that its script rewrote existing files whole: once per session.

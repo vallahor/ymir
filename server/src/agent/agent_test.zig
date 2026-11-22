@@ -35,6 +35,7 @@ const server_db = @import("../store/server_db.zig");
 const prices = @import("../spend/prices.zig");
 const tooling = @import("../codemode/tooling.zig");
 const notes = @import("notes.zig");
+const secret_mask = @import("secret_mask.zig");
 
 const Native = native_module.Native;
 const ServeFuture = std.Io.Future(@typeInfo(@TypeOf(fake.Server.serve)).@"fn".return_type.?);
@@ -301,6 +302,49 @@ test "agent core: a result's details and nested call texts are masked, the detai
     try testing.expectEqualStrings("", result.nested[1].text);
     // The caller's nested calls stay as they were.
     try testing.expectEqualStrings("a.txt:1: " ++ token, nested[0].text);
+}
+
+test "agent core: the known secret values are built again before each batch" {
+    // The second answer has a tool result before it: a recorded call makes the second batch.
+    const second = "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
+    const replies = [_]fake.Reply{ .{ .script = .{ .tool = "ls" } }, .{ .recorded = second }, .{ .script = .{ .text = "done" } } };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{ .text = "out fresh1value" };
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    var known: secret_mask.Known = .{};
+    defer known.deinit(testing.allocator);
+    const Rebuild = struct {
+        known: *secret_mask.Known,
+        count: u32 = 0,
+
+        fn run(context: ?*anyopaque) void {
+            const rebuild: *@This() = @ptrCast(@alignCast(context.?));
+            rebuild.count += 1;
+            var fresh: secret_mask.Known = .{};
+            fresh.add(testing.allocator, "fresh1value", "fresh_key") catch {
+                fresh.deinit(testing.allocator);
+                return;
+            };
+            fresh.sort();
+            rebuild.known.swap(testing.allocator, fresh);
+        }
+    };
+    var rebuild: Rebuild = .{ .known = &known };
+    // The set is empty at the start: only the rebuild before the batch knows the value.
+    h.native.config.secrets = &known;
+    h.native.config.secrets_refresh = .{ .context = &rebuild, .refresh_fn = Rebuild.run };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt("list the files twice");
+    try pull(&h.native, &out, null);
+    try testing.expectEqual(@as(u32, 2), rebuild.count);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, out.written(), "result out [secret: fresh_key]\n[ymir: 1 secret masked]"));
+    try testing.expectEqual(@as(usize, 0), std.mem.count(u8, out.written(), "fresh1value"));
+    try h.finish();
 }
 
 /// Note sources that each give one line, so the order test sees every note.

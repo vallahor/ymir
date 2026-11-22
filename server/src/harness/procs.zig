@@ -495,7 +495,7 @@ pub const Options = struct {
     spill_run: u64 = 0,
     /// The secret values masked in each spill file besides the shapes; null: the shapes only.
     /// Must outlive the thread.
-    secrets: ?*const secret_mask.Known = null,
+    secrets: ?*secret_mask.Known = null,
     /// The bash program.
     bash: []const u8,
     /// The missing sandbox capabilities the user accepted.
@@ -536,7 +536,7 @@ pub const Procs = struct {
     spill_dir: []const u8,
     spill_run: u64,
     spill_number: u64 = 0,
-    secrets: ?*const secret_mask.Known,
+    secrets: ?*secret_mask.Known,
     bash: []const u8,
     accepted: Capabilities,
     self_exe: []const u8,

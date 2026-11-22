@@ -430,10 +430,19 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     const shell_env = try env_of(arena, init.environ_map);
     var sandbox_guard = guard_module.detect(gpa, io, .native());
     try guard_module.add_ps(&sandbox_guard, arena, gpa, io, folders.home);
-    // The environment's secret values, masked in each tool result of the native agent and in
-    // each spill file. They outlive the tools and the agent.
-    var secrets: secret_mask.Known = try .of_environ(gpa, init.environ_map);
-    defer secrets.deinit(gpa);
+    // The known secret values, masked in each tool result of both agents and in each spill
+    // file; built again before each batch. They outlive the tools and the agents.
+    var secrets: SecretSources = .{
+        .gpa = gpa,
+        .io = io,
+        .names = init.environ_map.keys(),
+        .values = init.environ_map.values(),
+        .env_file = try layout.file(arena, os, ENV_FILE),
+        .files = settings_files,
+        .known = .{ .io = io },
+    };
+    defer secrets.known.deinit(gpa);
+    secrets.refresh();
     var session_tools: SessionTools = undefined;
     session_tools.start(gpa, io, system_clock.clock(), arena, .{
         .root = if (worker_run != null) launch else root,
@@ -444,7 +453,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .stack = &loaded.stack,
         .spill_dir = try spill_module.session_folder(arena, try spill_module.root_of(arena, io, tmp), session_id),
         .spill_run = @intCast(@max(system_clock.clock().wall_ms(), 0)),
-        .secrets = &secrets,
+        .secrets = &secrets.known,
         .guard = sandbox_guard,
         .bash = try procs_module.find_bash(arena, io, shell_env) orelse "",
         .settings_files = settings_files,
@@ -579,7 +588,8 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .policy_block = try policy_section.text(arena, &gate.policy, section_on),
         .keepwarm = std.meta.stringToEnum(EnvSwitch, init.environ_map.get("YMIR_KEEPWARM") orelse "1") != .@"0",
         .pricer = if (price_db != null) db_pricer.pricer() else .none,
-        .secrets = &secrets,
+        .secrets = &secrets.known,
+        .secrets_refresh = secrets.refresher(),
     });
     defer models.deinit();
     models.hooks = undo.hooks();
@@ -619,6 +629,8 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
             .guard = &session_tools.guard,
             .profile = if (claude_profile) |*profile| profile else null,
         },
+        .secrets = &secrets.known,
+        .secrets_refresh = secrets.refresher(),
     });
     defer claude_agent.deinit();
     claude_agent.gate = gate.agent_gate();
@@ -1423,7 +1435,7 @@ const SessionTools = struct {
         spill_dir: []const u8,
         spill_run: u64,
         /// The secret values masked in each spill file; null: the shapes only.
-        secrets: ?*const secret_mask.Known = null,
+        secrets: ?*secret_mask.Known = null,
         guard: guard_module.Guard,
         /// Empty: no bash on this machine (the bash tool says so).
         bash: []const u8,
@@ -1576,6 +1588,75 @@ const SandboxSetting = struct {
         const value = settings_layers.merge(scratch.allocator(), &loaded.stack, "sandbox") catch return setting.on_now;
         setting.on_now = guard_module.sandbox_on(value.value orelse "\"on\"");
         return setting.on_now;
+    }
+};
+
+/// ymir's env file in the state root: `NAME=value` lines that only the user reads.
+const ENV_FILE = "env";
+/// The most bytes of ymir's env file that are read; a larger file gives no values.
+const ENV_FILE_BYTES_MAX: usize = 64 << 10;
+/// The most granted secret files that give tokens; the grants after it give none.
+const GRANTED_FILES_MAX: usize = 64;
+
+/// The sources of the known secret values: the process environment, ymir's env file, the
+/// `secrets` setting and the files the user granted from the hidden secret paths
+/// (`secret_grants`). `refresh` builds the set again from all of them, so a new grant or a
+/// changed env file counts from the next batch on, and a removed grant stops counting.
+const SecretSources = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    /// The process environment: one name and value per index.
+    names: []const []const u8,
+    values: []const []const u8,
+    env_file: []const u8,
+    files: files.Files,
+    known: secret_mask.Known,
+
+    fn refresher(sources: *SecretSources) secret_mask.Refresh {
+        return .{ .context = sources, .refresh_fn = refresh_entry };
+    }
+
+    fn refresh_entry(context: ?*anyopaque) void {
+        const sources: *SecretSources = @ptrCast(@alignCast(context.?));
+        sources.refresh();
+    }
+
+    /// Out of memory keeps the values in force.
+    fn refresh(sources: *SecretSources) void {
+        var scratch: std.heap.ArenaAllocator = .init(sources.gpa);
+        defer scratch.deinit();
+        const fresh = sources.build(scratch.allocator()) catch |err| switch (err) {
+            error.OutOfMemory => return,
+        };
+        sources.known.swap(sources.gpa, fresh);
+    }
+
+    /// The values of all sources, sorted. A source that does not read gives nothing.
+    fn build(sources: *const SecretSources, scratch: std.mem.Allocator) std.mem.Allocator.Error!secret_mask.Known {
+        const gpa = sources.gpa;
+        const cwd = std.Io.Dir.cwd();
+        var fresh: secret_mask.Known = .{};
+        errdefer fresh.deinit(gpa);
+        try fresh.add_environ(gpa, sources.names, sources.values);
+        if (cwd.readFileAlloc(sources.io, sources.env_file, scratch, .limited(ENV_FILE_BYTES_MAX))) |text| {
+            try fresh.add_env_text(gpa, text);
+        } else |_| {}
+        const loaded = files.load(scratch, sources.io, cwd, sources.files, false) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => {
+                fresh.sort();
+                return fresh;
+            },
+        };
+        const setting = try settings_layers.merge(scratch, &loaded.stack, "secrets");
+        if (setting.value) |json| try fresh.add_setting(gpa, scratch, json);
+        const grants = try settings_layers.grants_of(scratch, &loaded.stack, "secret_grants");
+        for (grants[0..@min(grants.len, GRANTED_FILES_MAX)]) |path| {
+            const bytes = cwd.readFileAlloc(sources.io, path, scratch, .limited(secret_mask.GRANTED_FILE_MAX)) catch continue;
+            try fresh.add_file_tokens(gpa, bytes);
+        }
+        fresh.sort();
+        return fresh;
     }
 };
 
@@ -2101,6 +2182,46 @@ test "runner process: the sandbox switch reads the settings files again after ea
     try testing.expect(!setting.on());
     try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{\"sandbox\":\"on\"}" });
     try testing.expect(setting.on());
+}
+
+test "runner process: the secret sources read the env file, the secrets setting and the granted files again at each refresh" {
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const granted = try std.fs.path.join(arena, &.{ base, "granted.txt" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "granted.txt", .data = "token = abcdEFGH1234ijklMNOP\n" });
+    const names = [_][]const u8{ "GH_TOKEN", "PATH" };
+    const values = [_][]const u8{ "envvalue1x", "/usr/bin:/bin" };
+    var sources: SecretSources = .{
+        .gpa = gpa,
+        .io = io,
+        .names = &names,
+        .values = &values,
+        .env_file = try std.fs.path.join(arena, &.{ base, "env" }),
+        .files = .{ .local = try std.fs.path.join(arena, &.{ base, "local.json" }), .session = try std.fs.path.join(arena, &.{ base, "session.json" }) },
+        .known = .{ .io = io },
+    };
+    defer sources.known.deinit(gpa);
+    const text = "envvalue1x filevalue2x settingvalue3x abcdEFGH1234ijklMNOP";
+    // No env file and no settings: the process environment only.
+    sources.refresh();
+    try testing.expectEqualStrings("[secret: gh_token] filevalue2x settingvalue3x abcdEFGH1234ijklMNOP", (try secret_mask.replace(arena, text, &sources.known)).text);
+    try tmp.dir.writeFile(io, .{ .sub_path = "env", .data = "# ymir's keys\nexport API_KEY=\"filevalue2x\"\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "local.json", .data = "{\"secrets\":{\"Deploy\":\"settingvalue3x\"}}" });
+    const grants = try std.json.Stringify.valueAlloc(arena, .{ .secret_grants = &[_][]const u8{granted} }, .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "session.json", .data = grants });
+    sources.refresh();
+    try testing.expectEqualStrings("[secret: gh_token] [secret: api_key] [secret: deploy] [secret: granted_secret]", (try secret_mask.replace(arena, text, &sources.known)).text);
+    // A removed grant stops counting at the next refresh.
+    try tmp.dir.writeFile(io, .{ .sub_path = "session.json", .data = "{\"secret_grants\":[]}" });
+    sources.refresh();
+    try testing.expectEqualStrings("[secret: gh_token] [secret: api_key] [secret: deploy] abcdEFGH1234ijklMNOP", (try secret_mask.replace(arena, text, &sources.known)).text);
 }
 
 test "runner process: a session's bash call runs in the sandbox and its network goes through the proxy" {

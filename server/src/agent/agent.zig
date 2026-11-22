@@ -101,7 +101,9 @@ pub const Config = struct {
     /// Prices a call whose provider reports no cost (server.db's model_price).
     pricer: prices.Pricer = .none,
     /// The values ymir knows to be secret: masked in each tool result with the key shapes.
-    secrets: ?*const secret_mask.Known = null,
+    secrets: ?*secret_mask.Known = null,
+    /// Builds `secrets` again before each batch: a grant or a changed env file counts at once.
+    secrets_refresh: secret_mask.Refresh = .none,
 };
 
 const Kind = enum { message_start, delta, message_end, tool_start, tool_end, approval, failure, done, notice };
@@ -158,7 +160,7 @@ const Task = enum { none, turn, ping };
 /// batch come after it. The details (JSON for the app and the session) and a script's nested
 /// call texts (the guide reads them) are masked too, without a count line, so they stay as their
 /// readers parse them.
-pub fn mask_result(arena: std.mem.Allocator, result: tools_module.Result, known: ?*const secret_mask.Known) error{OutOfMemory}!tools_module.Result {
+pub fn mask_result(arena: std.mem.Allocator, result: tools_module.Result, known: ?*secret_mask.Known) error{OutOfMemory}!tools_module.Result {
     var masked = result;
     masked.text = (try secret_mask.mask(arena, result.text, known)).text;
     if (result.details.len > 0) masked.details = (try secret_mask.mask_json(arena, result.details, known)).text;
@@ -1093,6 +1095,7 @@ pub const Native = struct {
             lanes[count_calls] = slots[count_calls].lane;
             count_calls += 1;
         }
+        native.config.secrets_refresh.run();
         // The tree before the batch: a change no edit explains shows after it.
         try native.guide.begin(native.io, native.config.parts.cwd);
         const plan = tools_module.plan_of(lanes[0..count_calls]);
