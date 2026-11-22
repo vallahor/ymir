@@ -117,7 +117,12 @@ fn pass(mode: Mode, reference: *Captures) !void {
             try testing.expect(work.repaint_pixels < WIDTH * HEIGHT);
         }
     }
-    if (mode == .cached) try testing.expect(blit_frames >= 5);
+    if (mode == .cached) {
+        std.debug.print("scroll sequence: {d}/{d} frames reused pixels\n", .{
+            blit_frames, OFFSETS.len,
+        });
+        try testing.expect(blit_frames >= 5);
+    }
 }
 
 test "cached SDL scroll sequence matches full paint through clips, overlays and reversals" {
