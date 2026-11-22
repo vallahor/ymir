@@ -49,6 +49,8 @@ pub const Files = struct {
 
 const AppendError = error{ NameTooLong, OpenFailed, WriteFailed } ||
     std.Io.File.OpenError || std.Io.File.LengthError || std.Io.File.WritePositionalError;
+/// The errors of a telemetry write: an append, a replace, or a line over `LINE_BYTES_MAX`.
+const WriteError = AppendError || std.Io.Dir.WriteFileError || error{LineTooLong};
 
 /// Appends one line (with its line end) to `path`. Empty path: nothing.
 pub fn append(io: std.Io, kind: Kind, path: []const u8, line: []const u8) void {
@@ -83,7 +85,7 @@ pub fn replace(io: std.Io, kind: Kind, path: []const u8, bytes: []const u8) void
     std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes }) catch |err| warn_once(kind, path, err);
 }
 
-fn warn_once(kind: Kind, path: []const u8, err: anyerror) void {
+fn warn_once(kind: Kind, path: []const u8, err: WriteError) void {
     if (warned.getPtr(kind).swap(true, .monotonic)) return;
     std.log.warn("telemetry: {s} ({s}) was not written: {t}; later failures are not logged", .{ ENV_NAMES.get(kind), path, err });
 }
