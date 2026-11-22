@@ -114,26 +114,57 @@ extern fn sel_registerName([*:0]const u8) *anyopaque;
 extern fn objc_msgSend(*anyopaque, *anyopaque) isize;
 extern fn CGPreflightScreenCaptureAccess() bool;
 
+extern const kCFRunLoopDefaultMode: *const anyopaque;
+extern fn CFRunLoopRunInMode(*const anyopaque, f64, u8) i32;
+
+fn pump() void {
+    c.SDL_PumpEvents();
+    if (@import("builtin").os.tag == .macos)
+        _ = CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.010, 0);
+    c.SDL_Delay(10);
+}
+
+fn own_cocoa_window(r: *Renderer) ?*anyopaque {
+    const props = c.SDL_GetWindowProperties(r.window);
+    return c.SDL_GetPointerProperty(props, c.SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, null);
+}
+
+fn order_for_capture(r: *Renderer) !void {
+    if (@import("builtin").os.tag != .macos) return;
+    const native = own_cocoa_window(r) orelse return error.NoCocoaWindow;
+    // Nonactivating SDL windows can start behind an opaque app. Order only this
+    // window forward, without making it key or asking the application to activate.
+    const send_void: *const fn (*anyopaque, *anyopaque) callconv(.c) void = @ptrCast(&objc_msgSend);
+    send_void(native, sel_registerName("orderFrontRegardless"));
+}
+
 fn capture_marker(r: *Renderer, buf: []u8) ![]const u8 {
     if (@import("builtin").os.tag != .macos) return "not macOS\n";
     if (!CGPreflightScreenCaptureAccess()) return "Screen Recording access unavailable\n";
-    const props = c.SDL_GetWindowProperties(r.window);
-    const key = c.SDL_PROP_WINDOW_COCOA_WINDOW_POINTER;
-    const native = c.SDL_GetPointerProperty(props, key, null) orelse return "no Cocoa window\n";
+    const native = own_cocoa_window(r) orelse return "no Cocoa window\n";
     const id = objc_msgSend(native, sel_registerName("windowNumber"));
     if (id <= 0) return "no window number\n";
-    return std.mem.print(buf, "{d}\n", .{id});
+    // NSWindowOcclusionStateVisible: at least part of our own window is visible.
+    const state = objc_msgSend(native, sel_registerName("occlusionState"));
+    if (state & 2 == 0) return error.WindowNotVisible;
+    const v = r.cells.viewport;
+    return std.mem.print(buf, "{d} {d} {d} {d} {d} {d} {d}\n", .{
+        id, r.target_width, r.target_height, v.x, v.y, v.width, v.height,
+    });
 }
 
 fn pause(r: *Renderer, comptime phase: []const u8) !void {
-    var buf: [32]u8 = undefined;
+    // Let Cocoa commit its pending layer transaction. Do not draw a different frame.
+    const start = c.SDL_GetTicks();
+    while (c.SDL_GetTicks() - start < 500) pump();
+    var buf: [128]u8 = undefined;
     const io = r.io;
     const cwd = std.Io.Dir.cwd();
     try cwd.writeFile(io, .{ .sub_path = phase ++ ".ready", .data = try capture_marker(r, &buf) });
     for (0..500) |_| {
         cwd.access(io, phase ++ ".ack", .{}) catch |err| switch (err) {
             error.FileNotFound => {
-                c.SDL_Delay(20);
+                pump();
                 continue;
             },
             else => return err,
@@ -157,6 +188,7 @@ pub fn main(init: std.process.Init) !void {
         .display = .{ .reduce_motion = true, .font_scale_percent = 200 },
     });
     defer r.deinit();
+    try order_for_capture(&r);
     r.observing = true;
     var app: app_mod.App = .init(gpa);
     defer app.deinit();
