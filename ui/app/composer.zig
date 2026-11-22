@@ -544,7 +544,13 @@ pub const Composer = struct {
             .paste_hook = .{ .context = &paste_chip, .function = PasteChip.hook },
         });
         try ymui.spacer(ctx, @src(), .none);
-        const action = try footer.draw(ctx, options.status, options.width, options.running, buffer.len > 0);
+        const action = try footer.draw(
+            ctx,
+            options.status,
+            options.width,
+            options.running,
+            buffer.len > 0,
+        );
         ymui.column_end(ctx);
         if (paste_chip.failed) |err| return err;
         composer.len = buffer.len;

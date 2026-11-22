@@ -580,11 +580,18 @@ pub const Palette = struct {
             .access => {
                 for (status_file.MODE_NAMES, 0..) |label, index| {
                     const value: u8 = @intCast(index);
-                    buffer[count] = .{ .label = label, .marked = status.current[status_file.MODE_SETTING] == value, .action = .{ .chosen = .{ .setting = .{ .setting = status_file.MODE_SETTING, .value = value } } } };
+                    const mode = status_file.MODE_SETTING;
+                    const chosen: Chosen = .{ .setting = .{ .setting = mode, .value = value } };
+                    buffer[count] = .{
+                        .label = label,
+                        .marked = status.current[mode] == value,
+                        .action = .{ .chosen = chosen },
+                    };
                     count += 1;
                 }
                 for (palette.schema.slice()) |entry| {
-                    if (entry.edit != .choices or entry.known != status_file.SANDBOX_SETTING) continue;
+                    if (entry.edit != .choices) continue;
+                    if (entry.known != status_file.SANDBOX_SETTING) continue;
                     const on = status.current[entry.known] == 0;
                     buffer[count] = .{ .label = "Sandbox", .marked = on, .action = .{ .chosen = .{
                         .setting = .{ .setting = entry.known, .value = @intFromBool(on) },

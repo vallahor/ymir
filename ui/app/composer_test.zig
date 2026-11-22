@@ -113,11 +113,23 @@ test "status row and prompt footer: chips open their lists; send and stop use th
     app.take_setting("model", .{ .string = "claude-sonnet-4-5" });
     app.take_setting("mode", .{ .string = "auto" });
     app.take_setting("sandbox", .{ .string = "on" });
-    app.status.set_stats(.{ .context_tokens = 132_000, .context_window = 1_000_000, .input = 4500, .output = 1_100_000, .cost = 1.67 });
+    app.status.set_stats(.{
+        .context_tokens = 132_000,
+        .context_window = 1_000_000,
+        .input = 4500,
+        .output = 1_100_000,
+        .cost = 1.67,
+    });
     app.status.weekly_percent = 61;
     try app.palette.fill(gpa, .{}, .{ .models = &.{.{ .provider = "test", .id = "one" }} }, &.{});
     try screen.settle();
     try expect_golden("prompt_footer_cells.txt", screen.t.recorded());
+    const model_only = "claude-sonnet-4-5 ▾";
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), model_only) != null);
+    app.take_setting("thinking", .{ .string = "high" });
+    try screen.settle();
+    const model_with_thinking = "claude-sonnet-4-5 · high ▾";
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), model_with_thinking) != null);
     try testing.expect(std.mem.find(u8, screen.t.recorded(), "Balanced") == null);
     try screen.t.click_tag(screen.ctx, "model");
     try screen.settle();
