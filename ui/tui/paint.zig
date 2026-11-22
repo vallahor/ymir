@@ -42,7 +42,7 @@ pub fn paint(frame: *const Frame, buffer: *Buffer, options: Options) void {
 /// Small is dim; Ui and Mono have none.
 pub fn role_mods(role: ymui.metrics.TextRole) cells.Mods {
     return switch (role) {
-        .ui, .mono => .{},
+        .ui, .medium, .mono => .{},
         .small => .{ .dim = true },
         .bold, .h2, .h3 => .{ .bold = true },
         .h1 => .{ .bold = true, .underline = .single },

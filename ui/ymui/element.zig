@@ -50,6 +50,14 @@ pub const Sides = packed struct(u8) {
     pub const all: Sides = .{};
 };
 
+/// Optional per-edge padding. The other edges keep the box's symmetric padding.
+pub const Insets = struct {
+    left: ?metrics.Space = null,
+    right: ?metrics.Space = null,
+    top: ?metrics.Space = null,
+    bottom: ?metrics.Space = null,
+};
+
 pub const BoxOptions = struct {
     key: Key = .none,
     /// The test tag (G9): tests find the element by it.
@@ -61,6 +69,7 @@ pub const BoxOptions = struct {
     height: Sizing = .fit,
     padding: metrics.Space = .none,
     padding_x: ?metrics.Space = null,
+    insets: Insets = .{},
     gap: metrics.Space = .none,
     fill: ColorToken = .none,
     border: metrics.BorderKind = .none,
@@ -88,6 +97,7 @@ pub const LabelOptions = struct {
     wrap: Wrap = .words,
     text_width: command.TextWidth = .label,
     icon: command.Icon = .none,
+    icon_size: command.IconSize = .normal,
     file_icon: ?command.FileIcon = null,
     /// The target of a link text; empty: not a link. A terminal gets it as OSC 8.
     link: []const u8 = "",
@@ -111,11 +121,9 @@ pub fn box_padding(frame_metrics: *const Metrics, padding: metrics.Space, border
 /// The Clay declaration of a box in the frame's unit.
 pub fn box_declaration(ctx: *const Context, options: BoxOptions) clay.ElementDeclaration {
     const frame_metrics = &ctx.metrics;
-    const space = frame_metrics.space(options.padding);
-    const framed = box_padding(frame_metrics, options.padding, options.border);
     const horizontal = options.padding_x orelse options.padding;
-    const x = frame_metrics.space(horizontal);
-    const framed_x = box_padding(frame_metrics, horizontal, options.border);
+    const insets = options.insets;
+    const b = options.border;
     const border_width = frame_metrics.border(options.border);
     const sides = options.border_sides;
     const radius = frame_metrics.radius(options.radius);
@@ -123,10 +131,26 @@ pub fn box_declaration(ctx: *const Context, options: BoxOptions) clay.ElementDec
         .layout = .{
             .sizing = .{ .width = sizing_axis(options.width), .height = sizing_axis(options.height) },
             .padding = .{
-                .left = if (sides.left) framed_x else x,
-                .right = if (sides.right) framed_x else x,
-                .top = if (sides.top) framed else space,
-                .bottom = if (sides.bottom) framed else space,
+                .left = box_padding(
+                    frame_metrics,
+                    insets.left orelse horizontal,
+                    if (sides.left) b else .none,
+                ),
+                .right = box_padding(
+                    frame_metrics,
+                    insets.right orelse horizontal,
+                    if (sides.right) b else .none,
+                ),
+                .top = box_padding(
+                    frame_metrics,
+                    insets.top orelse options.padding,
+                    if (sides.top) b else .none,
+                ),
+                .bottom = box_padding(
+                    frame_metrics,
+                    insets.bottom orelse options.padding,
+                    if (sides.bottom) b else .none,
+                ),
             },
             .child_gap = frame_metrics.space(options.gap),
             .child_alignment = .{
@@ -212,6 +236,7 @@ pub fn label(ctx: *Context, src: SourceLocation, text: []const u8, options: Labe
         .color = options.color,
         .code = options.code,
         .icon = options.icon,
+        .icon_size = options.icon_size,
         .file_icon = options.file_icon,
         .link = link,
         .tag = tag,

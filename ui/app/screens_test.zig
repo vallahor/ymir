@@ -95,6 +95,31 @@ test "app sidebar: Ctrl+B shows it in a narrow frame, in pixels" {
     try sidebar_frame("sidebar_narrow_toggle_pixels.txt", pixels_narrow, true);
 }
 
+test "app sidebar: a narrow pixel card keeps its allocated width" {
+    var app: App = undefined;
+    try fixed_app(&app);
+    defer app.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 800, .height = 480 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    const card = try box_of(ctx, "sidebar_card");
+    const body = try box_of(ctx, "sidebar");
+    const compose = try box_of(ctx, "side_new_session");
+    try testing.expectEqual(card.width, body.width);
+    try testing.expect(compose.x + compose.width <= card.x + card.width);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"Search\"") == null);
+
+    t.frame_metrics = pixels_narrow;
+    _ = try t.settle(ctx, &app);
+    const clipped_card = try box_of(ctx, "sidebar_card");
+    const toolbar = try box_of(ctx, "side_search_row");
+    try testing.expectEqual(clipped_card.width, (try box_of(ctx, "sidebar")).width);
+    try testing.expect(toolbar.width > clipped_card.width);
+    try testing.expectEqual(32, (try box_of(ctx, "side_new_session")).width);
+}
+
 test "app sidebar: Up and Down select in range, Enter opens, n makes a session" {
     var app: App = undefined;
     try fixed_app(&app);
