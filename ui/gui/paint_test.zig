@@ -167,7 +167,7 @@ test "gui paint: each command kind at density 2, in the frame's order" {
     recorder.images = false;
     try paint.paint(&frame, &recorder, fixture.resources(), scale_of(2), RED);
     // The texts are images, counted here: "hi", the bold-marked "b" twice (one pixel apart)
-    // and the icon's "b".
+    // and the close icon (not its fallback text).
     try std.testing.expectEqualStrings(
         \\fill 2,4 20x10 #ff0000ff
         \\fill 0,0 20x4 #ffffffff

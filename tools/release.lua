@@ -80,6 +80,9 @@ local LICENSES = {
   { name = "stb_truetype", package = "stb", file = "LICENSE", into = { GUI } },
   { name = "SourceSans3", package = "font_sans", repo = "ui/gui/fonts/SourceSans3-LICENSE.md", into = { GUI } },
   { name = "SourceCodePro", package = "font_mono", repo = "ui/gui/fonts/SourceCodePro-LICENSE.md", into = { GUI } },
+  { name = "lucide", repo = "ui/gui/icons/LICENSE", into = { GUI } },
+  { name = "JetBrains-icons", repo = "ui/gui/icons/LICENSE-jetbrains-icons", into = { GUI } },
+  { name = "octicons", repo = "ui/gui/icons/LICENSE-octicons", into = { GUI } },
   -- The colors of the theme presets (ui/ymui/themes.zig).
   { name = "catppuccin-palette", repo = "licenses/catppuccin-palette-LICENSE", into = { TUI, GUI } },
   { name = "rose-pine-neovim", repo = "licenses/rose-pine-neovim-LICENSE", into = { TUI, GUI } },
