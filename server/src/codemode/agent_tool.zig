@@ -271,9 +271,11 @@ pub const AgentTool = struct {
                     if (call.observer) |observer| {
                         const target = observer.context;
                         for (s.recorded_calls()) |recorded| {
-                            observer.started(target, recorded.number, recorded.name, recorded.args_json);
+                            const number = recorded.number;
+                            observer.started(target, number, recorded.name, recorded.args_json);
                             if (!recorded.ended) continue;
-                            observer.ended(target, recorded.number, recorded.text, recorded.details_json, recorded.failed);
+                            const details = recorded.details_json;
+                            observer.ended(target, number, recorded.text, details, recorded.failed);
                         }
                     }
                     const text = tool.capped(arena, call.id, result.text) catch return .{ .text = OUT_OF_MEMORY, .is_error = true };

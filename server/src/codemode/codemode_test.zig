@@ -871,20 +871,32 @@ fn observed_calls(mode: stream_module.Mode, code: []const u8) ![]u8 {
     var r: Run = .init();
     defer r.deinit();
     r.fake.tools = &Fake.WIDE;
-    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = r.fake.catalog(), .mode = mode };
+    var tool: agent_tool.AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = r.fake.catalog(),
+        .mode = mode,
+    };
     defer tool.deinit();
     const tools = tool.tools();
     var observed: Observed = .{};
     errdefer observed.lines.deinit(testing.allocator);
     const args = try std.fmt.allocPrint(r.arena.allocator(), "{{\"code\":\"{s}\"}}", .{code});
     stream_in_pieces(tools, "p1", args);
-    const result = tools.run(r.arena.allocator(), .{ .id = "p1", .name = "codemode", .args_json = args, .observer = observed.observer() }, &r.stop);
+    const call: agent_tools.Call = .{
+        .id = "p1",
+        .name = "codemode",
+        .args_json = args,
+        .observer = observed.observer(),
+    };
+    const result = tools.run(r.arena.allocator(), call, &r.stop);
     try testing.expect(!result.is_error);
     return observed.lines.toOwnedSlice(testing.allocator);
 }
 
 test "codemode stream on: each call's item has the output and details of a run with stream off" {
-    const code = "tools.read{path='a'}\\ntools.grep{pattern='x'}\\ntools.edit{path='b.txt', oldText='x', newText='y'}\\n";
+    const code = "tools.read{path='a'}\\ntools.grep{pattern='x'}\\n" ++
+        "tools.edit{path='b.txt', oldText='x', newText='y'}\\n";
     const off = try observed_calls(.off, code);
     defer testing.allocator.free(off);
     const on = try observed_calls(.on, code);
@@ -924,14 +936,24 @@ const Ended = struct {
 test "codemode stream on: an item's text is cut to the tool limit; past the run's budget it is the cut mark" {
     var r: Run = .init();
     defer r.deinit();
-    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = r.fake.catalog() };
+    var tool: agent_tool.AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = r.fake.catalog(),
+    };
     defer tool.deinit();
     const tools = tool.tools();
     var ended: Ended = .{};
     defer ended.deinit();
     const args = "{\"code\":\"for i = 1, 25 do tools.read{path=string.rep('x', 60000)} end\\n\"}";
     stream_in_pieces(tools, "c1", args);
-    const result = tools.run(r.arena.allocator(), .{ .id = "c1", .name = "codemode", .args_json = args, .observer = ended.observer() }, &r.stop);
+    const call: agent_tools.Call = .{
+        .id = "c1",
+        .name = "codemode",
+        .args_json = args,
+        .observer = ended.observer(),
+    };
+    const result = tools.run(r.arena.allocator(), call, &r.stop);
     try testing.expect(!result.is_error);
     const texts = ended.texts.items;
     try testing.expectEqual(25, texts.len);
@@ -948,7 +970,8 @@ test "codemode stream on: an item's text is cut to the tool limit; past the run'
     }
     try testing.expect(kept <= stream_module.RECORDED_BYTES_MAX);
     try testing.expect(kept > stream_module.RECORDED_BYTES_MAX - texts[0].len);
-    try testing.expectEqualStrings("[output not kept: the calls of this script passed 1024 KiB of output]", texts[24]);
+    const cut = "[output not kept: the calls of this script passed 1024 KiB of output]";
+    try testing.expectEqualStrings(cut, texts[24]);
 }
 
 test "codemode stream off: nothing starts before the end; the write runs once" {

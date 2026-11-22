@@ -49,7 +49,10 @@ const WAKE_MS: i64 = 20;
 pub const RECORDED_BYTES_MAX: u32 = 1 << 20;
 /// The text of a recorded call whose output did not fit in RECORDED_BYTES_MAX.
 pub const RECORDED_CUT =
-    std.fmt.comptimePrint("[output not kept: the calls of this script passed {d} KiB of output]", .{RECORDED_BYTES_MAX >> 10});
+    std.fmt.comptimePrint(
+        "[output not kept: the calls of this script passed {d} KiB of output]",
+        .{RECORDED_BYTES_MAX >> 10},
+    );
 
 /// What a codemode call runs while its arguments stream (setting `codemode_stream`).
 pub const Mode = enum {
@@ -428,7 +431,12 @@ pub const Stream = struct {
     }
 
     /// The run thread starts a call: a record, unless memory ran out (its item does not show).
-    fn record_started(context: *anyopaque, number: u32, name: []const u8, args_json: []const u8) void {
+    fn record_started(
+        context: *anyopaque,
+        number: u32,
+        name: []const u8,
+        args_json: []const u8,
+    ) void {
         const stream: *Stream = @ptrCast(@alignCast(context));
         const arena = stream.run_memory.allocator();
         stream.add_record(arena, number, name, args_json) catch |e| switch (e) {
@@ -436,15 +444,31 @@ pub const Stream = struct {
         };
     }
 
-    fn add_record(stream: *Stream, arena: Allocator, number: u32, name: []const u8, args_json: []const u8) Allocator.Error!void {
+    fn add_record(
+        stream: *Stream,
+        arena: Allocator,
+        number: u32,
+        name: []const u8,
+        args_json: []const u8,
+    ) Allocator.Error!void {
         try stream.recorded.ensureUnusedCapacity(arena, 1);
-        const record: Recorded = .{ .number = number, .name = try arena.dupe(u8, name), .args_json = try arena.dupe(u8, args_json) };
+        const record: Recorded = .{
+            .number = number,
+            .name = try arena.dupe(u8, name),
+            .args_json = try arena.dupe(u8, args_json),
+        };
         stream.recorded.appendAssumeCapacity(record);
     }
 
     /// The run thread ends a call: its record keeps the text, cut to the tool limit, and the
     /// details, while the run's records hold less than RECORDED_BYTES_MAX; past it the cut mark.
-    fn record_ended(context: *anyopaque, number: u32, text: []const u8, details_json: []const u8, failed: bool) void {
+    fn record_ended(
+        context: *anyopaque,
+        number: u32,
+        text: []const u8,
+        details_json: []const u8,
+        failed: bool,
+    ) void {
         const stream: *Stream = @ptrCast(@alignCast(context));
         const records = stream.recorded.items;
         if (records.len == 0) return;
