@@ -1119,7 +1119,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     try view.build(gpa, timeline, .{
         .measure = ctx.measure.?,
         .width = width,
-        .user_mark = width * 0.18 + inset,
+        .user_mark = if (cells) width * 0.18 + inset else width * (1 - BUBBLE_FRACTION) + bubble_padding(ctx),
     });
     if (view.copy_pending) {
         view.copy_pending = false;
@@ -1197,8 +1197,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             const last_index = index + offset - start - 1;
             const pad = if (cells) 0 else ctx.metrics.chat.bubble_inner;
             const bottom = if (offset == entry.count) pad else 0;
-            try bubble(ctx, index, row, view.cached.items[entry.start + start .. entry.start + offset], inset, if (line.first) pad else 0, bottom);
-            try vertical_gap(ctx, @src(), index, band(view, ctx, last_index).after - bottom);
+            try bubble(ctx, row, view.cached.items[entry.start + start .. entry.start + offset], width, if (line.first) pad else 0, bottom, band(view, ctx, last_index).after - bottom);
             index += offset - start - 1;
             continue;
         }
@@ -1374,26 +1373,57 @@ fn cut(ctx: *Context, role: ymui.metrics.TextRole, text: []const u8, offset: f32
 }
 
 /// `offset`: the width the line moves sideways (a shifted line only).
-fn bubble(ctx: *Context, index: u32, row: RowView, lines: []const Line, inset: f32, top: f32, bottom: f32) Error!void {
+const BUBBLE_FRACTION = 0.8;
+
+fn bubble_padding(ctx: *const Context) f32 {
+    const pad: f32 = @floatFromInt(ctx.metrics.space(.lg));
+    return 2 * pad + @as(f32, @floatFromInt(ctx.metrics.border(.thin)));
+}
+
+fn bubble(ctx: *Context, row: RowView, lines: []const Line, width: f32, top: f32, bottom: f32, footer: f32) Error!void {
     assert(lines.len > 0 and lines.len <= LINES_MAX);
-    _ = try ymui.row_begin(ctx, @src(), .{ .key = .{ .number = index }, .width = .{ .percent = 1 }, .align_x = .end });
-    _ = try ymui.row_begin(ctx, @src(), .{ .tag = "user_bubble", .fill = .raised, .radius = .round });
-    _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = inset / 2 } });
-    ymui.box_end(ctx);
-    _ = try ymui.column_begin(ctx, @src(), .{});
-    try vertical_gap(ctx, @src(), index, top);
-    const body = if (ctx.metrics.unit == .cell) ctx.metrics.line else ctx.metrics.chat.body_line;
+    const pixel = ctx.metrics.unit == .pixel;
+    const group = try ymui.column_begin(ctx, @src(), .{ .key = .{ .number = row.index }, .width = .{ .percent = 1 }, .align_x = .end });
+    defer ymui.column_end(ctx);
+    var longest: f32 = 0;
+    for (lines) |line| longest = @max(longest, ctx.text_size(.ui, piece_of(part_of(line, row), line)).width);
+    const border: f32 = if (pixel) @floatFromInt(ctx.metrics.border(.thin)) else 0;
+    _ = try ymui.column_begin(ctx, @src(), .{
+        .width = if (pixel) .{ .fixed = @min(width * BUBBLE_FRACTION, longest + bubble_padding(ctx)) } else .fit,
+        .padding_x = if (pixel) .lg else .none,
+        .border = if (pixel) .thin else .none,
+        .fill = .raised,
+        .radius = .bubble,
+        .tag = "user_bubble",
+    });
+    try vertical_gap(ctx, @src(), row.index, @max(0, top - border));
+    const body = if (pixel) ctx.metrics.chat.body_line else ctx.metrics.line;
     for (lines, 0..) |line, at| {
         _ = try ymui.row_begin(ctx, @src(), .{ .key = .{ .number = at }, .height = .{ .fixed = body } });
-        _ = try ymui.label(ctx, @src(), piece_of(part_of(line, row), line), .{ .wrap = .none });
+        _ = try ymui.label(ctx, @src(), piece_of(part_of(line, row), line), .{ .color = .strong, .wrap = .none });
         ymui.row_end(ctx);
     }
-    try vertical_gap(ctx, @src(), index, bottom);
+    try vertical_gap(ctx, @src(), row.index, @max(0, bottom - border));
     ymui.column_end(ctx);
-    _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = inset / 2 } });
+    if (!pixel or footer <= 0) return;
+    _ = try ymui.row_begin(ctx, @src(), .{ .height = .{ .fixed = footer }, .gap = .md });
+    defer ymui.row_end(ctx);
+    if (footer < ctx.metrics.chat.action_line) return;
+    const copy = try ctx.make_id(@src(), .none);
+    const group_hit = try ctx.tab_stop(group, .field, 0);
+    const over = if (ctx.target_of(group)) |target| ctx.hovered(target) else false;
+    if (!over and !group_hit.ring and ctx.focus != copy and ctx.capture != copy) return;
+    var buffer: [5]u8 = undefined;
+    if (row.at_s) |seconds| {
+        const minutes: u16 = @intCast(@mod(@divFloor(seconds, 60), 24 * 60));
+        const time = std.mem.print(&buffer, "{d:0>2}:{d:0>2}", .{ minutes / 60, minutes % 60 }) catch unreachable;
+        _ = try ymui.label(ctx, @src(), time, .{ .role = .small, .color = .faint, .wrap = .none });
+    }
+    const hit = try ymui.element.interact(ctx, @src(), copy, .{});
+    try ymui.element.box_open(ctx, copy, .{ .semantic = .button, .height = .{ .fixed = ctx.metrics.chat.action_line }, .align_y = .center });
+    try icon_label(ctx, @src(), .copy);
     ymui.box_end(ctx);
-    ymui.row_end(ctx);
-    ymui.row_end(ctx);
+    if (hit.fired()) try ctx.copy(copy_text(row));
 }
 
 fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, offset: f32) Error!void {
