@@ -722,7 +722,7 @@ test "codemode vm_golden: a filed report gives its line in place of no output, e
     try testing.expectEqualStrings("pass · s", try run_desk(arena, "text(done{status = 'pass', summary = 's'}.line)"));
 }
 
-test "codemode vm_golden: a gate runner step reads its report from the log its start line names" {
+test "codemode vm_golden: a gate marker does not grant a read of the named path" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -738,9 +738,9 @@ test "codemode vm_golden: a gate runner step reads its report from the log its s
         code,
         golden_options(&stop, &desk),
     );
-    try testing.expect(std.mem.startsWith(u8, result.text, "/tmp/g4.log\n1\n"));
-    try testing.expect(std.mem.find(u8, result.text, "t9") != null);
-    try testing.expect(std.mem.find(u8, fake.calls.items, "/tmp/g4.log") != null);
+    try testing.expect(has(result.text, "FAIL 1 of 1 tests\nt1: FAIL t1"));
+    try testing.expect(!has(result.text, "t9"));
+    try testing.expect(std.mem.find(u8, fake.calls.items, "/tmp/g4.log") == null);
     // The log stays in the spill folder: gate removes nothing.
     try testing.expect(std.mem.find(u8, fake.calls.items, "rm ") == null);
 }
@@ -761,6 +761,7 @@ test "codemode vm_golden: the gate script makes each runner step's log in the lo
     );
     const prelude = "\"command\":\"mkdir -p -m 700 '/s/spill' && log2=$(mktemp '/s/spill/gate-XXXXXX') || { echo 'test_run: no private folder for the log'; exit 1; }\\necho '@@ymir-gate 1 command - build'";
     try testing.expect(std.mem.find(u8, fake.calls.items, prelude) != null);
+    try testing.expect(has(fake.calls.items, "echo '@@ymir-gate 2 tests - tests'"));
     // A runner whose exit file is missing ends its step with 127.
     try testing.expect(std.mem.find(u8, fake.calls.items, "rc=$(cat \\\"$log2.rc\\\" 2>/dev/null || echo 127)") != null);
 }

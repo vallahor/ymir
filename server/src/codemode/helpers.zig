@@ -2583,8 +2583,7 @@ fn gate_name(word: []const u8) []const u8 {
 
 /// The job's script: per step a start line, the step, an end line; it stops at a failure. A
 /// runner step writes its output to its own log file in `log_dir` (the session's spill folder)
-/// and its exit to LOG.rc, and its start line names LOG; tee keeps its output in the job's output
-/// too. The script makes every log before the first step: when one does not open it prints
+/// and its exit to LOG.rc. Its start line hides the path; tee copies output to the job. The script makes every log before the first step: when one does not open it prints
 /// NO_LOG_FOLDER and no step runs. A runner step whose exit file is missing ends with 127. A
 /// command step has no log: its start line has `-`.
 fn gate_script(arena: Allocator, list: []const GateStep, log_dir: []const u8) Allocator.Error![]const u8 {
@@ -2602,9 +2601,10 @@ fn gate_script(arena: Allocator, list: []const GateStep, log_dir: []const u8) Al
     for (list, 1..) |s, n| {
         if (n > 1) try out.append(arena, '\n');
         if (s.runner) |runner| {
-            const head = try std.fmt.allocPrint(arena, "{s} {d} {s} ", .{ GATE_MARK, n, @tagName(runner) });
-            const name = try std.fmt.allocPrint(arena, " {s}", .{s.name});
-            try out.print(arena, "echo {s}\"$log{d}\"{s}; t=$SECONDS\n", .{ try quote(arena, head), n, try quote(arena, name) });
+            const mark = try arena.print("{s} {d} {s} - {s}", .{
+                GATE_MARK, n, @tagName(runner), s.name,
+            });
+            try out.print(arena, "echo {s}; t=$SECONDS\n", .{try quote(arena, mark)});
             try out.print(arena, "{{ (\n{s}\n) 2>&1; echo $? > \"$log{d}.rc\"; }} | tee \"$log{d}\"; rc=$(cat \"$log{d}.rc\" 2>/dev/null || echo 127)\n", .{ s.command, n, n, n });
         } else {
             const mark = try std.fmt.allocPrint(arena, "{s} {d} command - {s}", .{ GATE_MARK, n, s.name });
@@ -2716,9 +2716,8 @@ fn gate_poll(c: Call, id: Value, left: f64) LuaFailure!Value {
     return c.call_tool("bash", value.table_value(bash_args), true);
 }
 
-/// The step that a start line opened and its output lines so far. `log`: the runner's own log
-/// file, `-` for none.
-const GateCur = struct { kind: []const u8, log: []const u8, name: []const u8, command: []const u8 };
+/// The step that a start line opened.
+const GateCur = struct { kind: []const u8, name: []const u8, command: []const u8 };
 
 /// The job's output as steps{} rows in `rows`: each started step with its output (its tail; a
 /// runner's parsed report), its exit and seconds; a step with no end line is the one running
@@ -2748,7 +2747,7 @@ fn gate_rows(c: Call, rows: TableId, output: []const u8, spill: Value, state: []
         const start = gate_start(rest) orelse continue;
         const n = start.n;
         const command = if (n >= 1 and n <= c.context.checks.gate.len) c.context.checks.gate[n - 1] else "";
-        cur = .{ .kind = start.kind, .log = start.log, .name = start.name, .command = command };
+        cur = .{ .kind = start.kind, .name = start.name, .command = command };
     }
     if (cur) |s| {
         count += 1;
@@ -2773,7 +2772,7 @@ fn gate_end(s: []const u8) ?GateEnd {
     };
 }
 
-const GateStart = struct { n: usize, kind: []const u8, log: []const u8, name: []const u8 };
+const GateStart = struct { n: usize, kind: []const u8, name: []const u8 };
 
 /// " <step> <kind> <log> <name>" of a start line, or null.
 fn gate_start(s: []const u8) ?GateStart {
@@ -2789,11 +2788,10 @@ fn gate_start(s: []const u8) ?GateStart {
     for (parts[0]) |ch| {
         if (!std.ascii.isDigit(ch)) return null;
     }
-    return .{ .n = std.fmt.parseUnsigned(usize, parts[0], 10) catch return null, .kind = parts[1], .log = parts[2], .name = w };
+    return .{ .n = std.fmt.parseUnsigned(usize, parts[0], 10) catch return null, .kind = parts[1], .name = w };
 }
 
-/// One step's row of gate: a runner step that ended gets its parsed report, from its own log
-/// when it has one (else from its lines of the job's output).
+/// Parse a runner's report from its lines of job output, never from a path in a marker.
 fn gate_row(c: Call, s: GateCur, lines_of_step: []const []const u8, spill: Value, state: []const u8, end: ?GateEnd) LuaFailure!TableId {
     const ev = c.ev;
     const text = try std.mem.join(ev.arena, "\n", lines_of_step);
@@ -2817,7 +2815,6 @@ fn gate_row(c: Call, s: GateCur, lines_of_step: []const []const u8, spill: Value
     try put_text(ev, b, "state", if (e.rc == 0) "passed" else "failed");
     try put(ev, b, "ms", value.int_value(e.seconds * std.time.ms_per_s));
     try put_text(ev, b, "output", text);
-    if (!std.mem.eql(u8, s.log, "-")) try put_text(ev, b, "spill", s.log);
     const t = (try runner_report(c, kind, r, try checks_config.words(ev.arena, r, &.{}, &.{}), value.table_value(b))).table;
     try put_text(ev, row, "runner", s.kind);
     const FIELDS = [_][2][]const u8{ .{ "ok", "ok" }, .{ "exit", "exit_code" }, .{ "failures", "failures" }, .{ "leaks", "leaks" }, .{ "results", "results" }, .{ "spill", "log" }, .{ "text", "text" }, .{ "error", "error" } };
