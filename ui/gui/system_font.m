@@ -31,7 +31,9 @@ unsigned ym_fonts_face(Faces *set, unsigned kind, unsigned points) {
         switch (kind) {
             case 1: font = [NSFont systemFontOfSize:points weight:NSFontWeightRegular]; break;
             case 2: font = [NSFont systemFontOfSize:points weight:NSFontWeightSemibold]; break;
-            default: font = [NSFont monospacedSystemFontOfSize:points weight:NSFontWeightRegular]; break;
+            default:
+                font = [NSFont monospacedSystemFontOfSize:points weight:NSFontWeightRegular];
+                break;
         }
         if (!font) return 0;
         set->face[slot] = (CTFontRef)CFRetain((CTFontRef)font);
