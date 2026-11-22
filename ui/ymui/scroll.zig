@@ -101,7 +101,8 @@ pub fn scroll_list_begin(ctx: *Context, src: SourceLocation, count: u32, options
     const id = try ctx.make_id(src, options.key);
     const scroll = try ctx.state(ScrollState, id, 0, .{});
     var moved: i64 = scroll.offset;
-    if (options.force_reveal or options.reveal != scroll.revealed or options.rows != scroll.rows) scroll.wheeled = false;
+    const changed = options.reveal != scroll.revealed or options.rows != scroll.rows;
+    if (options.force_reveal or changed) scroll.wheeled = false;
     scroll.revealed = options.reveal;
     scroll.rows = options.rows;
     var sideways: f32 = 0;

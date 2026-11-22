@@ -270,7 +270,10 @@ pub const View = struct {
             return;
         }
         const before = view.cursor;
-        const group = if (before != null and before.? < view.rows.items.len) view.rows.items[before.?].group.get() else null;
+        const group = if (before != null and before.? < view.rows.items.len)
+            view.rows.items[before.?].group.get()
+        else
+            null;
         switch (key_command) {
             .up => view.cursor = if (view.cursor) |row| row -| 1 else count - 1,
             .down => if (view.cursor) |row| {
@@ -302,7 +305,10 @@ pub const View = struct {
                     if (!view.groups_open.isSet(head)) {
                         if (key_command == .down and group == head) {
                             const next = view.line_starts.items[head] + 1;
-                            view.cursor = if (next < view.line_count()) view.row_of_line(next) else null;
+                            view.cursor = if (next < view.line_count())
+                                view.row_of_line(next)
+                            else
+                                null;
                         } else view.cursor = head;
                     }
                 }
@@ -342,7 +348,21 @@ pub const View = struct {
             .patch_path,
             .script,
             => true,
-            .blank, .user, .text, .heading, .list, .tool, .note, .failure, .more, .work, .language, .quote, .table_head, .table_body => false,
+            .blank,
+            .user,
+            .text,
+            .heading,
+            .list,
+            .tool,
+            .note,
+            .failure,
+            .more,
+            .work,
+            .language,
+            .quote,
+            .table_head,
+            .table_body,
+            => false,
         };
     }
 
@@ -496,13 +516,18 @@ pub const View = struct {
         }
         var entry = fresh_key;
         entry.foldable = row.kind == .tool_call and row.state != .failed and row.patch.len == 0;
-        entry.empty_message = row.kind == .agent_message and row.body.len == 0 and row.extra.len == 0;
+        entry.empty_message = row.kind == .agent_message and row.body.len == 0 and
+            row.extra.len == 0;
         entry.group = old.group;
         entry.start = start;
         entry.count = @intCast(view.cached.items.len - start);
         assert(entry.count > 0);
         view.rows.items[index] = entry;
-        if (old.count != entry.count or old.foldable or entry.foldable or old.empty_message != entry.empty_message) view.starts_valid = @min(view.starts_valid, index);
+        if (old.count != entry.count or old.foldable or entry.foldable or
+            old.empty_message != entry.empty_message)
+        {
+            view.starts_valid = @min(view.starts_valid, index);
+        }
         if (old.laid and old.patch != entry.patch) {
             view.check_from = @min(view.check_from, index + 1);
         }
@@ -668,7 +693,10 @@ pub const View = struct {
                             const values = markdown.table_cells(scan.bytes(next));
                             widest = @max(widest, widest_cell(&values, layout.measure));
                         }
-                        cell_width = @min(widest + measure_width(layout.measure, "    "), width / @as(f32, @floatFromInt(cells.count)));
+                        cell_width = @min(
+                            widest + measure_width(layout.measure, "    "),
+                            width / @as(f32, @floatFromInt(cells.count)),
+                        );
                     } else base.kind = .table_body;
                     base.cell_width = cell_width;
                     try view.cached.append(gpa, base);
@@ -919,7 +947,9 @@ fn parent_shows_patch(timeline: *const Timeline, row: RowView) bool {
 
 fn widest_cell(cells: *const markdown.TableCells, measure: MeasureText) f32 {
     var width: f32 = 0;
-    for (cells.values[0..cells.count]) |value| width = @max(width, measure_width(measure, clip(value)));
+    for (cells.values[0..cells.count]) |value| {
+        width = @max(width, measure_width(measure, clip(value)));
+    }
     return width;
 }
 
@@ -1033,7 +1063,8 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
             if (line.first) b.before = s.bubble_inner;
             if (last) {
                 const another = index + 2 < n and view.line_at(index + 2).kind == .user;
-                b.after = s.bubble_inner + if (another) s.own_neighbor else s.action_line + s.footer;
+                const gap = if (another) s.own_neighbor else s.action_line + s.footer;
+                b.after = s.bubble_inner + gap;
             }
             return b;
         },
@@ -1094,7 +1125,10 @@ fn first_ending_at(view: *const View, ctx: *const Context, end: u32, height: f32
 
 fn vertical_gap(ctx: *Context, src: std.lang.SourceLocation, index: u32, height: f32) Error!void {
     if (height <= 0) return;
-    _ = try ymui.box_begin(ctx, src, .{ .key = .{ .number = index }, .height = .{ .fixed = height } });
+    _ = try ymui.box_begin(ctx, src, .{
+        .key = .{ .number = index },
+        .height = .{ .fixed = height },
+    });
     ymui.box_end(ctx);
 }
 
@@ -1106,7 +1140,11 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     const empty = timeline.row_count() == 0 and timeline.turn_status != .running;
     const top = if (cells or empty) @as(f32, 0) else ctx.metrics.line * 0.8;
     const row_budget = options.lines - @as(u16, @intFromBool(top > 0 and options.lines > 1));
-    _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .align_x = .center, .height = .{ .fixed = @as(f32, @floatFromInt(options.lines)) * ctx.metrics.line } });
+    _ = try ymui.column_begin(ctx, @src(), .{
+        .width = .grow,
+        .align_x = .center,
+        .height = .{ .fixed = @as(f32, @floatFromInt(options.lines)) * ctx.metrics.line },
+    });
     defer ymui.column_end(ctx);
     _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = top } });
     ymui.box_end(ctx);
@@ -1149,7 +1187,11 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             .gap = .sm,
             .align_y = .center,
         });
-        if (cells) try ymui.spacer(ctx, @src(), .none) else try app_file.blank(ctx, @src(), app_file.OPEN_MARK);
+        if (cells) {
+            try ymui.spacer(ctx, @src(), .none);
+        } else {
+            try app_file.blank(ctx, @src(), app_file.OPEN_MARK);
+        }
         _ = try ymui.label(ctx, @src(), hint, .{ .color = .muted, .wrap = .none });
         if (cells) try ymui.spacer(ctx, @src(), .none);
         ymui.row_end(ctx);
@@ -1197,7 +1239,15 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             const last_index = index + offset - start - 1;
             const pad = if (cells) 0 else ctx.metrics.chat.bubble_inner;
             const bottom = if (offset == entry.count) pad else 0;
-            try bubble(ctx, index, row, view.cached.items[entry.start + start .. entry.start + offset], inset, if (line.first) pad else 0, bottom);
+            try bubble(
+                ctx,
+                index,
+                row,
+                view.cached.items[entry.start + start .. entry.start + offset],
+                inset,
+                if (line.first) pad else 0,
+                bottom,
+            );
             try vertical_gap(ctx, @src(), index, band(view, ctx, last_index).after - bottom);
             index += offset - start - 1;
             continue;
@@ -1230,12 +1280,16 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         const since = view.working_since_ms.?;
         const elapsed = ctx.now_ms -| since;
         var buffer: [64]u8 = undefined;
-        const caption = std.mem.print(&buffer, "Working for {d}s", .{elapsed / 1000}) catch unreachable;
+        const caption = std.mem.print(&buffer, "Working for {d}s", .{elapsed / 1000}) catch
+            unreachable;
         _ = try ymui.label(ctx, @src(), caption, .{ .color = .muted, .wrap = .none });
         ctx.wake_at(ctx.now_ms +| (1000 - elapsed % 1000), @src());
     }
     if (window.end < count) {
-        _ = try ymui.layer.layer_begin(ctx, @src(), .{ .placement = .parent_bottom, .card = .{ .fill = .raised, .radius = .round } });
+        _ = try ymui.layer.layer_begin(ctx, @src(), .{
+            .placement = .parent_bottom,
+            .card = .{ .fill = .raised, .radius = .round },
+        });
         if (try ymui.button(ctx, @src(), "Scroll to end", .{})) {
             view.cursor = null;
             view.follow_requested = true;
@@ -1246,7 +1300,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     ymui.scroll.scroll_list_end(ctx);
     view.last_first = window.first;
     view.last_list = window.id;
-    if (ctx.target_of(window.id)) |target| list_press(view, ctx, timeline, target, window.first, .rows);
+    if (ctx.target_of(window.id)) |target| {
+        list_press(view, ctx, timeline, target, window.first, .rows);
+    }
 }
 
 /// A left press on a line of the list (in the last layout) puts the cursor on its row; the
@@ -1374,17 +1430,36 @@ fn cut(ctx: *Context, role: ymui.metrics.TextRole, text: []const u8, offset: f32
 }
 
 /// `offset`: the width the line moves sideways (a shifted line only).
-fn bubble(ctx: *Context, index: u32, row: RowView, lines: []const Line, inset: f32, top: f32, bottom: f32) Error!void {
+fn bubble(
+    ctx: *Context,
+    index: u32,
+    row: RowView,
+    lines: []const Line,
+    inset: f32,
+    top: f32,
+    bottom: f32,
+) Error!void {
     assert(lines.len > 0 and lines.len <= LINES_MAX);
-    _ = try ymui.row_begin(ctx, @src(), .{ .key = .{ .number = index }, .width = .{ .percent = 1 }, .align_x = .end });
-    _ = try ymui.row_begin(ctx, @src(), .{ .tag = "user_bubble", .fill = .raised, .radius = .round });
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .key = .{ .number = index },
+        .width = .{ .percent = 1 },
+        .align_x = .end,
+    });
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .tag = "user_bubble",
+        .fill = .raised,
+        .radius = .round,
+    });
     _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = inset / 2 } });
     ymui.box_end(ctx);
     _ = try ymui.column_begin(ctx, @src(), .{});
     try vertical_gap(ctx, @src(), index, top);
     const body = if (ctx.metrics.unit == .cell) ctx.metrics.line else ctx.metrics.chat.body_line;
     for (lines, 0..) |line, at| {
-        _ = try ymui.row_begin(ctx, @src(), .{ .key = .{ .number = at }, .height = .{ .fixed = body } });
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .key = .{ .number = at },
+            .height = .{ .fixed = body },
+        });
         _ = try ymui.label(ctx, @src(), piece_of(part_of(line, row), line), .{ .wrap = .none });
         ymui.row_end(ctx);
     }
@@ -1406,7 +1481,11 @@ fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, offset: f32) 
             const expanded = view.groups_open.isSet(line.row);
             _ = try work_icon(ctx, @src(), .chevron_left, .muted);
             var buffer: [128]u8 = undefined;
-            const caption = std.mem.print(&buffer, "{s} Work · {d} tools · {d} retained calls · {d} running shown", .{ if (expanded) "Hide" else "Show", entry.tools, entry.retained, entry.running }) catch unreachable;
+            const caption = std.mem.print(
+                &buffer,
+                "{s} Work · {d} tools · {d} retained calls · {d} running shown",
+                .{ if (expanded) "Hide" else "Show", entry.tools, entry.retained, entry.running },
+            ) catch unreachable;
             _ = try ymui.label(ctx, @src(), caption, .{ .color = .muted, .wrap = .none });
             if (expanded) {
                 try ymui.spacer(ctx, @src(), .none);
@@ -1420,12 +1499,23 @@ fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, offset: f32) 
         },
         .language => {
             try icon_label(ctx, @src(), .file);
-            _ = try ymui.label(ctx, @src(), if (part.len == 0) "text" else clip(part), .{ .role = .small, .color = .muted, .wrap = .none });
+            _ = try ymui.label(ctx, @src(), if (part.len == 0) "text" else clip(part), .{
+                .role = .small,
+                .color = .muted,
+                .wrap = .none,
+            });
         },
         .table_head, .table_body => {
             const cells = markdown.table_cells(part);
             for (cells.values[0..cells.count], 0..) |cell, i| {
-                _ = try ymui.row_begin(ctx, @src(), .{ .key = .{ .number = i }, .width = .{ .fixed = line.cell_width }, .height = .grow, .clip_x = true, .align_y = .center, .fill = if (line.kind == .table_head) .raised else .none });
+                _ = try ymui.row_begin(ctx, @src(), .{
+                    .key = .{ .number = i },
+                    .width = .{ .fixed = line.cell_width },
+                    .height = .grow,
+                    .clip_x = true,
+                    .align_y = .center,
+                    .fill = if (line.kind == .table_head) .raised else .none,
+                });
                 try app_file.blank(ctx, @src(), " ");
                 if (line.kind == .table_head) {
                     _ = try ymui.label(ctx, @src(), clip(cell), .{ .role = .bold, .wrap = .none });
@@ -1476,7 +1566,9 @@ fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, offset: f32) 
         },
         .tool => {
             if (depth_of(row) > 0) try app_file.blank(ctx, @src(), indent(depth_of(row)));
-            const icon: ymui.command.Icon = if (row.state == .failed) .circle_x else switch (row.detail) {
+            const icon: ymui.command.Icon = if (row.state == .failed)
+                .circle_x
+            else switch (row.detail) {
                 .tool => |tool| switch (tool.verb) {
                     .read => .eye,
                     .bash, .shell_list => .terminal,
@@ -1489,7 +1581,12 @@ fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, offset: f32) 
                 .file_change => .file_diff,
                 else => unreachable,
             };
-            const action = try work_icon(ctx, @src(), icon, if (row.state == .failed) .danger else .muted);
+            const action = try work_icon(
+                ctx,
+                @src(),
+                icon,
+                if (row.state == .failed) .danger else .muted,
+            );
             chevron_press(view, ctx, action, row.index);
             if (row.detail == .tool) {
                 const verb = row.detail.tool.verb;
@@ -1507,9 +1604,16 @@ fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, offset: f32) 
                 const file = verb == .read or verb == .edit or verb == .write;
                 const subject = first_line(row.subject);
                 if (subject.len > 0) {
-                    _ = try ymui.row_begin(ctx, @src(), .{ .align_y = .center, .fill = if (file) .raised else .none, .radius = .round });
+                    _ = try ymui.row_begin(ctx, @src(), .{
+                        .align_y = .center,
+                        .fill = if (file) .raised else .none,
+                        .radius = .round,
+                    });
                     if (file) try file_badge(ctx, @src(), subject);
-                    _ = try ymui.label(ctx, @src(), clip(subject), .{ .role = if (file or verb == .list) .ui else .mono, .wrap = .none });
+                    _ = try ymui.label(ctx, @src(), clip(subject), .{
+                        .role = if (file or verb == .list) .ui else .mono,
+                        .wrap = .none,
+                    });
                     ymui.row_end(ctx);
                 }
             } else {
@@ -1604,10 +1708,20 @@ fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, offset: f32) 
 }
 
 /// The 16-point glyph is centered in a 24-point lane; the normal row gap supplies four more.
-fn work_icon(ctx: *Context, src: std.lang.SourceLocation, icon: ymui.command.Icon, color: ColorToken) Error!ymui.Id {
+fn work_icon(
+    ctx: *Context,
+    src: std.lang.SourceLocation,
+    icon: ymui.command.Icon,
+    color: ColorToken,
+) Error!ymui.Id {
     const side = icon.side(&ctx.metrics);
     const width = if (ctx.metrics.unit == .pixel) side * 1.5 else side;
-    const id = try ymui.row_begin(ctx, src, .{ .width = .{ .fixed = width }, .height = .grow, .align_x = .center, .align_y = .center });
+    const id = try ymui.row_begin(ctx, src, .{
+        .width = .{ .fixed = width },
+        .height = .grow,
+        .align_x = .center,
+        .align_y = .center,
+    });
     _ = try ymui.label(ctx, @src(), icon.glyph(), .{ .icon = icon, .color = color, .wrap = .none });
     ymui.row_end(ctx);
     return id;
@@ -1615,7 +1729,12 @@ fn work_icon(ctx: *Context, src: std.lang.SourceLocation, icon: ymui.command.Ico
 
 fn file_badge(ctx: *Context, src: std.lang.SourceLocation, path: []const u8) Error!void {
     const icon: ymui.command.Icon = .file;
-    _ = try ymui.label(ctx, src, icon.glyph(), .{ .icon = icon, .file_icon = ymui.command.FileIcon.from_path(path), .color = .muted, .wrap = .none });
+    _ = try ymui.label(ctx, src, icon.glyph(), .{
+        .icon = icon,
+        .file_icon = ymui.command.FileIcon.from_path(path),
+        .color = .muted,
+        .wrap = .none,
+    });
 }
 
 fn icon_label(ctx: *Context, src: std.lang.SourceLocation, icon: ymui.command.Icon) Error!void {
@@ -1659,11 +1778,22 @@ fn draw_inline(ctx: *Context, bytes: []const u8, from: u32, to: u32) Error!void 
                 continue;
             },
             .code, .path => {
-                _ = try ymui.row_begin(ctx, @src(), .{ .key = .{ .number = count }, .fill = .raised, .radius = .round, .align_y = .center, .height = .{ .fixed = ctx.metrics.line } });
+                _ = try ymui.row_begin(ctx, @src(), .{
+                    .key = .{ .number = count },
+                    .fill = .raised,
+                    .radius = .round,
+                    .align_y = .center,
+                    .height = .{ .fixed = ctx.metrics.line },
+                });
                 const file = span.kind == .path and span.start >= from and span_end <= to;
                 if (file) try file_badge(ctx, @src(), shown);
                 options.role = if (file) .ui else .mono;
-                _ = try ymui.label(ctx, @src(), if (file) std.fs.path.basenamePosix(shown) else shown, options);
+                _ = try ymui.label(
+                    ctx,
+                    @src(),
+                    if (file) std.fs.path.basenamePosix(shown) else shown,
+                    options,
+                );
                 ymui.row_end(ctx);
                 continue;
             },

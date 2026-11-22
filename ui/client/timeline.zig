@@ -522,7 +522,10 @@ pub const Timeline = struct {
                 const nested = fields.@"x-ymir/nested";
                 if (nested == .object) {
                     if (nested.object.get("calls")) |calls| {
-                        if (calls == .array) tool.retained = @intCast(@min(calls.array.items.len, std.math.maxInt(u32)));
+                        if (calls == .array) {
+                            const count = @min(calls.array.items.len, std.math.maxInt(u32));
+                            tool.retained = @intCast(count);
+                        }
                     }
                 }
                 var subject: []const u8 = "";
