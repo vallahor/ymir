@@ -11,7 +11,7 @@ Reference `a0301b53d:docs/design/zig-port/15a-visual-parity.md` §2 lines 24, 29
 | `project`, `branch` (`.run/.face/.ink`); `oct_folder`, `oct_chevron_down` | Draw rows 32–35; `side:643–660,965–1010`. Bold strong project, Small secondary branch, folder and downward disclosure. Project chrome must not pass on a similarly named Diff branch or title breadcrumb. |
 | `session`, `age` (`.run/.face/.ink`); `pyramid`, `session.fill/radius` | Draw rows 44,47,48; `side:136–149,191–201,712–795`. Current session has a selection fill and 6 pt corners; title Medium strong, trailing Small faint age, current status accent (Mocha `focus`). Copy and File at draw rows 45–46 belong to Diff and are outside this test. |
 | `oct_gear.icon/ink` | Draw row 157 and `side:1114–1131`: muted bottom-left gear. |
-| `project.click-hides-session`, contingent `project.click-restores-session` | `side:965–972,1134–1151`: click inside the header, observe the previously drawn session title disappear. Click again only after this transition; the title must return to the same logical rect. No credit for two absent rows. |
+| `project.click-folds`, contingent `project.fold-keeps-current`, `project.click-unfolds` | `side:971,1006`: the first click must change the project header disclosure from down to right; the second must change it back to down. `a0301b53d:src/state/sidebar.odin:97–101` keeps the current session listed when folded and excludes other sessions. Require the selected title in its sidebar row before and after the observed fold. The fixture has no non-selected session; its exclusion is outside this scene. |
 | `eye.click-filters`, contingent `eye.filtered-icon`, `eye.click-restores` | `side:1100–1109`: click reference target center to toggle the real filter. Check the off-eye icon and inverse transition only if the first click enabled it. The open session may remain visible in active-only mode. |
 | `gear.click-settings` | `side:1124–1130`: click reference gear center with navigation closed; require newly shown Settings navigation. Checks routing, not equivalence of Settings screen layout. |
 
@@ -21,9 +21,9 @@ All `.run` and `.icon` comparisons allow 0.5 logical pt per independently rounde
 
 | Production pin / receipt | Pass | Fail | Blocked interaction | Outside this scene |
 |---|---:|---:|---:|---:|
-| [`92cb75c`](../observations/regions/92cb75c.txt) | 14 | 32 | 1 | 1 |
-| [`817ede2`](../observations/regions/817ede2.txt) | 31 | 15 | 1 | 1 |
-| [`975bd5f`](../observations/regions/975bd5f.txt) | 31 | 15 | 1 | 1 |
-| [`07cebf8`](../observations/regions/07cebf8.txt) | 31 | 15 | 1 | 1 |
+| [`92cb75c`](../observations/regions/sidebar-92cb75c.txt) | 17 | 31 | 0 | 2 |
+| [`817ede2`](../observations/regions/sidebar-817ede2.txt) | 34 | 14 | 0 | 2 |
+| [`975bd5f`](../observations/regions/sidebar-975bd5f.txt) | 34 | 14 | 0 | 2 |
+| [`07cebf8`](../observations/regions/sidebar-07cebf8.txt) | 34 | 14 | 0 | 2 |
 
-At `07cebf8` the eye target filtered and restored the list, and the gear opened Settings. Clicking the project did not hide the session, so restoration was not exercised. The gear drawn at 16 × 16 pt did not match the 14 × 14 pt reference.
+At `07cebf8` the eye target filtered and restored the list, and the gear opened Settings. All four pins changed the disclosure from down to right, kept the selected title visible in its session row, and changed the disclosure back to down on the second click. The frozen scene cannot show whether a fold hides other sessions. The gear drawn at 16 × 16 pt did not match the 14 × 14 pt reference.
