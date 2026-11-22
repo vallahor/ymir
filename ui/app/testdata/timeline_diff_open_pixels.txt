@@ -43,41 +43,33 @@ rectangle 164,34 52x30 color=surface radius=round tag=main_tab
 text 174,41 32x16 role=ui color=strong "Main"
 text 223,38 16x16 role=ui color=muted "+" icon=plus
 rectangle 164,64 634x414 color=surface radius=card
-scissor_start 164,64 634x280
-rectangle 164,64 634x20 color=selection radius=none
-text 164,64 16x16 role=ui color=muted "▾" icon=chevron_down
-text 184,64 16x16 role=ui color=success "✓" icon=check
-text 204,64 32x16 role=bold color=text "edit"
-text 240,64 1872x16 role=ui color=muted "{\"path\":\"a.zig\",\"edits\":[{\"oldText\":\"const a = 1;\\nconst b = 2;\",\"newText\":\"const alpha = 1;\\nconst beta = 2;\"},{\"oldText\":\"fn f() void {}\\nfn g() void {}\\n\",\"newText\":\"fn first() void {}\\nfn second() void {}\\nfn third() void {}\\n\"}]}"
-rectangle 164,84 634x20 color=diff_remove radius=none
-text 184,84 104x16 role=mono color=text "-const a = 1;"
-rectangle 164,104 634x20 color=diff_remove radius=none
-text 184,104 104x16 role=mono color=text "-const b = 2;"
-rectangle 164,124 634x20 color=diff_add radius=none
-text 184,124 136x16 role=mono color=text "+const alpha = 1;"
-rectangle 164,144 634x20 color=diff_add radius=none
-text 184,144 128x16 role=mono color=text "+const beta = 2;"
-rectangle 164,164 634x20 color=diff_remove radius=none
-text 184,164 120x16 role=mono color=text "-fn f() void {}"
-rectangle 164,184 634x20 color=diff_remove radius=none
-text 184,184 120x16 role=mono color=text "-fn g() void {}"
-rectangle 164,204 634x20 color=diff_add radius=none
-text 184,204 152x16 role=mono color=text "+fn first() void {}"
-rectangle 164,224 634x20 color=diff_add radius=none
-text 184,224 160x16 role=mono color=text "+fn second() void {}"
-rectangle 164,244 634x20 color=diff_add radius=none
-text 184,244 152x16 role=mono color=text "+fn third() void {}"
-rectangle 164,264 634x20 color=selection radius=none
-text 184,264 192x16 role=mono color=muted "Edited a.zig (2 changes)"
-text 164,284 16x16 role=ui color=muted "›" icon=chevron_right
-text 184,284 16x16 role=ui color=danger "✗" icon=circle_x
-text 204,284 32x16 role=bold color=text "edit"
-text 240,284 352x16 role=ui color=muted "{\"path\":\"b.zig\",\"oldText\":\"x\",\"newText\":\"y\"}"
-text 164,304 16x16 role=ui color=muted "›" icon=chevron_right
-text 184,304 16x16 role=ui color=success "✓" icon=check
-text 204,304 40x16 role=bold color=text "c.zig"
-text 248,304 48x16 role=ui color=muted "modify"
-text 184,324 88x16 role=mono color=text "--- a/c.zig"
+scissor_start 188,80 586x260
+rectangle 662,80 112x37.5 color=raised radius=round tag=user_bubble
+text 674,88 88x16 role=ui color=text "Rename them"
+rectangle 188,152 586x21.5 color=selection radius=none
+text 192,154.75 16x16 role=ui color=muted "‹" icon=chevron_left
+text 216,152 448x16 role=ui color=muted "Hide Work · 1 tools · 0 retained calls · 0 running shown"
+text 758,152 16x16 role=ui color=muted "▾" icon=chevron_down
+rectangle 188,175.5 586x21.5 color=selection radius=none
+text 192,178.25 16x16 role=ui color=muted "✎" icon=square_pen
+text 216,175.5 48x16 role=ui color=muted "Edited"
+rectangle 268,175.5 56x16 color=raised radius=round
+text 268,175.5 16x16 role=ui color=muted "▯" icon=file
+text 284,175.5 40x16 role=ui color=text "a.zig"
+rectangle 188,199 586x21.5 color=diff_remove radius=none
+text 208,199 104x16 role=mono color=text "-const a = 1;"
+rectangle 188,220.5 586x21.5 color=diff_remove radius=none
+text 208,220.5 104x16 role=mono color=text "-const b = 2;"
+rectangle 188,242 586x21.5 color=diff_add radius=none
+text 208,242 136x16 role=mono color=text "+const alpha = 1;"
+rectangle 188,263.5 586x21.5 color=diff_add radius=none
+text 208,263.5 128x16 role=mono color=text "+const beta = 2;"
+rectangle 188,285 586x21.5 color=diff_remove radius=none
+text 208,285 120x16 role=mono color=text "-fn f() void {}"
+rectangle 188,306.5 586x21.5 color=diff_remove radius=none
+text 208,306.5 120x16 role=mono color=text "-fn g() void {}"
+rectangle 188,328 586x21.5 color=diff_add radius=none
+text 208,328 152x16 role=mono color=text "+fn first() void {}"
 scissor_end 0,0 0x0
 scissor_start 164,350 634x20
 text 164,353 7x14 role=small color=muted "…"
@@ -107,3 +99,7 @@ scissor_end 0,0 0x0
 border 172,370 618x96 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
+rectangle 427,320 108x20 z=10 color=raised radius=round
+rectangle 427,320 108x20 z=10 color=raised radius=round
+text 429,322 104x16 z=10 role=ui color=text "Scroll to end"
+border 427,320 108x20 color=border kind=thin radius=round width=1,1,1,1

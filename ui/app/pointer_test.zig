@@ -165,6 +165,9 @@ test "app pointer: a press selects a timeline row; a double press or the chevron
     try testing.expect(!screen.app.view.open.isSet(1));
 
     // A double press on the call's text opens it, and one more closes it.
+    const work = try screen.line_of(2, .work);
+    try screen.press(try screen.timeline_point(work, 0, 4), 1);
+    try screen.settle();
     const call = try screen.line_of(2, .tool);
     try screen.press(try screen.timeline_point(call, 0, 6), 1);
     try screen.press(try screen.timeline_point(call, 0, 6), 2);
