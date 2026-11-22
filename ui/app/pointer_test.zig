@@ -242,9 +242,16 @@ fn label_box(frame: *const ymui.Frame, label: []const u8) !ymui.metrics.Rect {
 }
 
 test "app pointer: the pixel timeline hint follows the measured wheel displacement" {
+    const fine = try check_pixel_wheel(2);
+    // The same discrete wheel step lands between two density-1 device pixels.
+    try testing.expect(fine != @round(fine));
+    try testing.expectEqual(@round(fine), try check_pixel_wheel(1));
+}
+
+fn check_pixel_wheel(density: f32) !f32 {
     var screen: Screen = undefined;
     var metrics: Metrics = .pixels(.{ .width = 1200, .height = 380 }, 1);
-    metrics.density = 2;
+    metrics.density = density;
     try screen.init(metrics);
     defer screen.deinit();
     screen.app.view.cursor = 0;
@@ -252,6 +259,7 @@ test "app pointer: the pixel timeline hint follows the measured wheel displaceme
     const list = try screen.box("timeline");
     const before = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
     try testing.expectEqual(list, before.scroll_hint.?.box);
+    const bubble = try screen.box("user_bubble");
     const origin = before.scroll_hint.?.offset_y;
     const previous = try label_box(&before, "I run them:");
     // Scroll to end floats over the bottom center of the list. Wheel on exposed content.
@@ -265,15 +273,32 @@ test "app pointer: the pixel timeline hint follows the measured wheel displaceme
     try testing.expectEqual(previous.x, current.x);
     try testing.expectEqual(previous.width, current.width);
     try testing.expectEqual(previous.height, current.height);
-    try testing.expectEqual(previous.y - current.y, after.scroll_hint.?.offset_y - origin);
+    const movement = previous.y - current.y;
+    try testing.expectEqual(movement, after.scroll_hint.?.offset_y - origin);
+    try testing.expectEqual(bubble.width, (try screen.box("user_bubble")).width);
+    const pixels = after.scroll_hint.?.offset_y * density;
+    try testing.expectEqual(@round(pixels), pixels);
     try testing.expectEqual(list, after.scroll_hint.?.box);
-    for ([_]f32{ list.x, list.y, list.x + list.width, list.y + list.height }) |edge| {
+    if (density == 2) for ([_]f32{ list.x, list.y, list.x + list.width, list.y + list.height }) |edge| {
         const physical = edge * metrics.density;
         try testing.expectEqual(@trunc(physical), physical);
-    }
+    };
     for (after.commands) |item| {
         if (item.kind == .scissor_start and std.meta.eql(list, item.box)) break;
     } else return error.MissingTimelineScissor;
+
+    try screen.t.push(.{ .motion = .{ .position = .{ .x = 0, .y = 0 } } });
+    const away = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    const clipped = try screen.box("user_bubble");
+    try testing.expect(clipped.height < bubble.height);
+    try testing.expectEqual(bubble.width, clipped.width);
+    const glyph = ymui.command.Icon.copy.glyph();
+    try testing.expectError(error.LabelNotFound, label_box(&away, glyph));
+    try screen.t.push(.{ .motion = .{ .position = clipped.center() } });
+    const hover = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    _ = try label_box(&hover, glyph);
+    try testing.expectEqual(clipped, try screen.box("user_bubble"));
+    return movement;
 }
 
 test "app pointer: the sideways wheel and Shift with the wheel move the selected row's code" {
