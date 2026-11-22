@@ -385,7 +385,8 @@ test "app status: the chosen model shows; one the agent cannot run gets a no key
     const app = &screen.app;
     // No model: the row says so, with no mark.
     try screen.settle();
-    try testing.expect(std.mem.indexOf(u8, screen.t.recorded(), "\"no model\" tag=status_model") != null);
+    const t = &screen.t;
+    try testing.expect(std.mem.indexOf(u8, t.recorded(), "\"no model\" tag=status_model") != null);
     try testing.expect(screen.ctx.find_tag("status_no_key") == null);
 
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -394,15 +395,20 @@ test "app status: the chosen model shows; one the agent cannot run gets a no key
     const no_key = "{\"model\":{\"id\":\"x\",\"provider\":\"anthropic\",\"x-ymir/usable\":false}}";
     const runs = "{\"model\":{\"id\":\"default\",\"provider\":\"claude-code\"}}";
     app.status.set_setting("model", .{ .string = "anthropic/x" });
-    app.status.set_setting("x-ymir/state", try std.json.parseFromSliceLeaky(wire.Value, arena, no_key, .{}));
+    const no_key_state = try std.json.parseFromSliceLeaky(wire.Value, arena, no_key, .{});
+    app.status.set_setting("x-ymir/state", no_key_state);
     try screen.settle();
-    try testing.expect(std.mem.indexOf(u8, screen.t.recorded(), "\"anthropic/x\" tag=status_model") != null);
-    try testing.expect(std.mem.indexOf(u8, screen.t.recorded(), "color=warning \"no key\" tag=status_no_key") != null);
+    const model = "\"anthropic/x\" tag=status_model";
+    try testing.expect(std.mem.indexOf(u8, t.recorded(), model) != null);
+    const mark = "color=warning \"no key\" tag=status_no_key";
+    try testing.expect(std.mem.indexOf(u8, t.recorded(), mark) != null);
 
     // Claude Code before its first turn: its default model, with no mark.
     app.status.set_setting("model", .{ .string = "claude-code/default" });
-    app.status.set_setting("x-ymir/state", try std.json.parseFromSliceLeaky(wire.Value, arena, runs, .{}));
+    const runs_state = try std.json.parseFromSliceLeaky(wire.Value, arena, runs, .{});
+    app.status.set_setting("x-ymir/state", runs_state);
     try screen.settle();
-    try testing.expect(std.mem.indexOf(u8, screen.t.recorded(), "\"claude-code/default\" tag=status_model") != null);
+    const default_model = "\"claude-code/default\" tag=status_model";
+    try testing.expect(std.mem.indexOf(u8, t.recorded(), default_model) != null);
     try testing.expect(screen.ctx.find_tag("status_no_key") == null);
 }

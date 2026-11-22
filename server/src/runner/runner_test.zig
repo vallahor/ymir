@@ -2499,19 +2499,23 @@ test "runner: session/read shows the model that the agent is set to run before i
     options.agent = list_agent.agent();
     var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
     defer runner.close();
-    const line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/read\",\"params\":{\"session\":\"s_1\"}}";
+    const line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/read\"," ++
+        "\"params\":{\"session\":\"s_1\"}}";
 
     // The agent has no key for gone/x: the model shows, and its state says it cannot run it.
     const missing = try send(fixture, &runner, line);
     defer testing.allocator.free(missing);
-    try testing.expectEqual(@as(usize, 1), count(missing, "{\"key\":\"model\",\"value\":\"gone/x\",\"scope\":\"session\"}"));
-    try testing.expectEqual(@as(usize, 1), count(missing, "\"provider\":\"gone\",\"x-ymir/usable\":false}"));
+    const gone = "{\"key\":\"model\",\"value\":\"gone/x\",\"scope\":\"session\"}";
+    try testing.expectEqual(@as(usize, 1), count(missing, gone));
+    const no_key = "\"provider\":\"gone\",\"x-ymir/usable\":false}";
+    try testing.expectEqual(@as(usize, 1), count(missing, no_key));
 
     // A model that the agent lists has no mark.
     list_agent.selected = "fake/m";
     const listed = try send(fixture, &runner, line);
     defer testing.allocator.free(listed);
-    try testing.expectEqual(@as(usize, 1), count(listed, "{\"key\":\"model\",\"value\":\"fake/m\",\"scope\":\"session\"}"));
+    const fake = "{\"key\":\"model\",\"value\":\"fake/m\",\"scope\":\"session\"}";
+    try testing.expectEqual(@as(usize, 1), count(listed, fake));
     try testing.expectEqual(@as(usize, 0), count(listed, "x-ymir/usable"));
 
     // No model at all: session/read shows none.

@@ -189,9 +189,11 @@ test "runner claude: default model: before the first turn, session/read shows Cl
     defer fixture.deinit();
     var runner = try fixture.open(.@"claude-code");
     defer runner.close();
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/read\",\"params\":{\"session\":\"s_1\"}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/read\"," ++
+        "\"params\":{\"session\":\"s_1\"}}");
     const lines = fixture.out.written();
-    try testing.expectEqual(@as(usize, 1), count(lines, "{\"key\":\"model\",\"value\":\"claude-code/default\",\"scope\":\"session\"}"));
+    const model = "{\"key\":\"model\",\"value\":\"claude-code/default\",\"scope\":\"session\"}";
+    try testing.expectEqual(@as(usize, 1), count(lines, model));
     try testing.expectEqual(@as(usize, 0), count(lines, "x-ymir/usable"));
 }
 
