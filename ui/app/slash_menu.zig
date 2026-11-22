@@ -30,7 +30,7 @@ pub const PENDING_MAX = 16;
 /// The width of the menu in characters, at most; a narrow composer gives less.
 const WIDTH_CHARS = 72;
 /// The bytes of a cut description: the longest text of an entry and "…".
-const DETAIL_BYTES_MAX = 160 + "…".len;
+pub const DETAIL_BYTES_MAX = 160 + "…".len;
 
 /// A key of the menu.
 pub const MenuKey = enum(u8) { up, down, escape, tab, enter };
@@ -256,7 +256,7 @@ pub const SlashMenu = struct {
 
 /// The width of the rows: the composer's width inside the menu's card (the last frame's), at
 /// most `WIDTH_CHARS` characters; before the composer has a box, the frame's width.
-fn menu_width(ctx: *const Context) f32 {
+pub fn menu_width(ctx: *const Context) f32 {
     const char_width = ctx.text_size(.ui, "x").width;
     const card_inset: f32 = @floatFromInt(2 * ymui.element.box_padding(&ctx.metrics, .sm, .thin));
     const most = char_width * WIDTH_CHARS;
@@ -361,7 +361,7 @@ fn last_codepoint_start(bytes: []const u8) u8 {
     return @intCast(len);
 }
 
-fn menu_key_of(key: ymui.event.Key) ?MenuKey {
+pub fn menu_key_of(key: ymui.event.Key) ?MenuKey {
     if (!key.mods.is_none()) return null;
     return switch (key.code) {
         .up => .up,
@@ -374,13 +374,13 @@ fn menu_key_of(key: ymui.event.Key) ?MenuKey {
 }
 
 /// A key that types into the composer: a character or Backspace.
-fn typed_key(key: ymui.event.Key) bool {
+pub fn typed_key(key: ymui.event.Key) bool {
     if (key.mods.ctrl or key.mods.alt or key.mods.super) return false;
     return key.code == .codepoint or key.code == .backspace;
 }
 
 /// A key that may edit the text or move the caret in ways the menu does not follow.
-fn edit_key(key: ymui.event.Key) bool {
+pub fn edit_key(key: ymui.event.Key) bool {
     return switch (key.code) {
         .codepoint, .backspace => false,
         .up, .down, .escape, .tab, .enter => key.mods.shift or key.mods.alt,
