@@ -5,10 +5,12 @@
 //! its arrow, a file icon, the folder (dim) and the name (bright), the copy and open buttons and
 //! its `+N -M` totals. The file tree beside the list shows `Files N` and the names.
 //!
-//! The files come from the app's data (a fixture for now): no wire method gives a diff yet.
+//! The client supplies a unified patch per file. Drawing uses the decoded rows only.
 
 const std = @import("std");
 const ymui = @import("ymui");
+const patch = @import("diff_patch.zig");
+const body_file = @import("diff_body.zig");
 const frame_layout = @import("frame_layout.zig");
 
 const Context = ymui.Context;
@@ -36,14 +38,10 @@ const COUNT_BYTES_MAX = 24;
 /// The line height of the pixel metrics at the ui scale 1.
 const PIXEL_LINE: f32 = 20;
 
-pub const LoadError = error{ TooManyFiles, PathsTooLong, BranchTooLong };
+pub const LoadError = patch.LoadError || error{ TooManyFiles, PathsTooLong, BranchTooLong };
 
 /// A changed file as the data gives it.
-pub const FileInput = struct {
-    path: []const u8,
-    add: u32 = 0,
-    del: u32 = 0,
-};
+pub const FileInput = @import("ymir_client").diff.FileInput;
 
 /// A changed file of the list.
 pub const File = struct {
@@ -59,6 +57,7 @@ pub const File = struct {
 /// What a click in the pane asks of the frame.
 pub const Action = enum(u8) {
     none,
+    refresh,
     /// The tab's ✕: the pane hides (as Cmd+D).
     close,
     /// The expand button: the pane takes the whole frame.
@@ -150,6 +149,10 @@ pub const Sizes = struct {
 
 /// The Changes view: the files, the branches and the toolbar's toggles.
 pub const DiffView = struct {
+    gpa: std.mem.Allocator,
+    rows: patch.Store = .{},
+    body: body_file.Body = .{},
+    wants_refresh: bool = false,
     files: [FILES_MAX]File = undefined,
     count: u32 = 0,
     paths: [PATH_BYTES_MAX]u8 = undefined,
@@ -180,6 +183,8 @@ pub const DiffView = struct {
         var bytes: usize = 0;
         for (files) |file| bytes += file.path.len;
         if (bytes > PATH_BYTES_MAX) return error.PathsTooLong;
+        try view.rows.load(view.gpa, files);
+        view.body = .{};
         view.paths_len = 0;
         for (files, 0..) |file, index| {
             const start = view.paths_len;
@@ -200,6 +205,11 @@ pub const DiffView = struct {
         @memcpy(view.base_bytes[0..base_name.len], base_name);
         view.base_len = @intCast(base_name.len);
         view.copied = null;
+    }
+
+    pub fn clear(view: *DiffView) void {
+        view.rows.deinit(view.gpa);
+        view.* = .{ .gpa = view.gpa };
     }
 
     pub fn path(view: *const DiffView, index: u32) []const u8 {
@@ -257,6 +267,10 @@ pub fn draw(view: *DiffView, ctx: *Context, maxed: bool) Error!Action {
     ymui.row_end(ctx);
     if (ctx.metrics.unit == .pixel) ymui.column_end(ctx);
     ymui.column_end(ctx);
+    if (view.wants_refresh) {
+        view.wants_refresh = false;
+        return .refresh;
+    }
     return action;
 }
 
@@ -369,13 +383,14 @@ fn draw_toolbar(view: *DiffView, ctx: *Context, sizes: Sizes, pane_width: f32) E
         try counts(ctx, totals.add, totals.del);
         ymui.row_end(ctx);
     }
-    // Refresh asks git again: no wire method gives the diff yet.
-    _ = try square(ctx, @src(), .refresh, sizes.tool_button, false, false, "refresh");
+    const button = sizes.tool_button;
+    view.wants_refresh = try square(ctx, @src(), .refresh, button, false, false, "refresh");
     if (view.count > 0) {
         const open = view.any_open();
         const icon: Icon = if (open) .collapse_all else .expand_all;
         if (try square(ctx, @src(), icon, sizes.tool_button, false, false, "all")) {
             for (view.files[0..view.count]) |*file| file.open = !open;
+            view.body.selection = null;
         }
     }
     _ = try ymui.row_begin(ctx, @src(), .{
@@ -439,7 +454,7 @@ fn draw_branches(view: *const DiffView, ctx: *Context, sizes: Sizes, pane_width:
 /// Draws the rows; true when a click changed a row.
 fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes) Error!bool {
     var changed = false;
-    _ = try ymui.column_begin(ctx, @src(), .{
+    const list = try ymui.column_begin(ctx, @src(), .{
         .tag = "diff_list",
         .width = .grow,
         .height = .grow,
@@ -448,9 +463,52 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes) Error!bool {
     });
     if (view.copied != null and ctx.now_ms >= view.copied_at_ms + COPIED_MS) view.copied = null;
     if (view.copied != null) ctx.wake_at(view.copied_at_ms + COPIED_MS, @src());
-    for (0..view.count) |index_usize| {
-        const index: u32 = @intCast(index_usize);
-        if (try file_row(view, ctx, sizes, index)) changed = true;
+    const g: body_file.Geometry = .of(ctx);
+    const height = if (ctx.box_of(list)) |box| box.height else ctx.metrics.size.height;
+    const body = &view.body;
+    body.input(ctx, list, &view.rows, g);
+    body.count = 0;
+    // Work backwards in section-sized steps to find the last top row that fills the list.
+    var left = height;
+    var total: u32 = 0;
+    var tail: u32 = 0;
+    for (0..view.count) |back| {
+        const i = view.count - 1 - back;
+        const n = if (view.files[i].open) view.rows.section(@intCast(i)).count else 0;
+        total += 1 + n;
+        if (left <= 0) continue;
+        const lines: u32 = @intFromFloat(@floor(left / g.pitch));
+        const used = @min(n, lines);
+        tail += used;
+        left -= @as(f32, @floatFromInt(used)) * g.pitch;
+        if (used < n or left < sizes.row) {
+            left = 0;
+        } else {
+            tail += 1;
+            left -= sizes.row;
+        }
+    }
+    body.first = @min(body.first, total -| @max(1, tail));
+    var skip = body.first;
+    var y: f32 = 0;
+    for (view.files[0..view.count], 0..) |*file, file_index| {
+        if (y >= height) break;
+        const index: u32 = @intCast(file_index);
+        if (skip > 0) {
+            skip -= 1;
+        } else {
+            if (try file_row(view, ctx, sizes, index)) changed = true;
+            y += sizes.row;
+        }
+        if (!file.open) continue;
+        const section = view.rows.section(index);
+        const skipped = @min(skip, section.count);
+        skip -= skipped;
+        for (section.first + skipped..section.first + section.count) |row_index| {
+            if (y >= height) break;
+            try body.draw_line(&view.rows, ctx, g, index, @intCast(row_index), y);
+            y += g.pitch;
+        }
     }
     ymui.column_end(ctx);
     return changed;
@@ -466,7 +524,7 @@ fn file_row(view: *DiffView, ctx: *Context, sizes: Sizes, index: u32) Error!bool
         .tag = std.mem.print(&tag_buffer, "file_{d}", .{index}) catch unreachable,
         .width = .{ .percent = 1 },
         .height = .{ .fixed = sizes.row },
-        .padding = .sm,
+        .padding_x = .md,
         .gap = .none,
         .fill = .raised,
         .align_y = .center,
@@ -475,6 +533,7 @@ fn file_row(view: *DiffView, ctx: *Context, sizes: Sizes, index: u32) Error!bool
     const arrow: Icon = if (file.open) .chevron_down else .chevron_right;
     try icon_cell(ctx, @src(), arrow, null, sizes.row_icon, .muted);
     try icon_cell(ctx, @src(), .file, file.icon, sizes.row_icon, .muted);
+    if (ctx.metrics.unit == .pixel) try space(ctx, @src(), sizes.tab_pad * 0.6);
     const full = view.path(index);
     const cut = std.mem.findScalarLast(u8, full, '/');
     const folder = if (cut) |at| full[0 .. at + 1] else "";
@@ -483,7 +542,12 @@ fn file_row(view: *DiffView, ctx: *Context, sizes: Sizes, index: u32) Error!bool
     if (folder.len > 0) {
         _ = try ymui.label(ctx, @src(), folder, .{ .color = .muted, .wrap = .none });
     }
-    _ = try ymui.label(ctx, @src(), name, .{ .color = .strong, .wrap = .none });
+    const color: ColorToken = switch (view.rows.section(index).kind) {
+        .added => .success,
+        .deleted => .danger,
+        .changed => .strong,
+    };
+    _ = try ymui.label(ctx, @src(), name, .{ .color = color, .wrap = .none });
     ymui.row_end(ctx);
     const copied = view.copied == index;
     const copy_icon: Icon = if (copied) .check else .copy;
@@ -514,7 +578,10 @@ fn file_row(view: *DiffView, ctx: *Context, sizes: Sizes, index: u32) Error!bool
     ymui.box_end(ctx);
     // The row takes the press after its buttons: a press on a button is the button's.
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
-    if (hit.clicked and !copy_clicked and !open_clicked) file.open = !file.open;
+    if (hit.clicked and !copy_clicked and !open_clicked) {
+        file.open = !file.open;
+        if (!file.open) view.body.selection = null;
+    }
     return hit.clicked or copy_clicked;
 }
 
@@ -553,7 +620,7 @@ fn counts(ctx: *Context, add: u64, del: u64) Error!void {
         const text = signed_count(&add_buffer, '+', add);
         _ = try ymui.label(ctx, @src(), text, .{
             .role = .mono,
-            .color = .diff_add,
+            .color = .success,
             .wrap = .none,
         });
     }
@@ -561,7 +628,7 @@ fn counts(ctx: *Context, add: u64, del: u64) Error!void {
         const text = signed_count(&del_buffer, '-', del);
         _ = try ymui.label(ctx, @src(), text, .{
             .role = .mono,
-            .color = .diff_remove,
+            .color = .danger,
             .wrap = .none,
         });
     }
@@ -645,7 +712,12 @@ fn icon_cell(
         .align_x = icon_align(ctx),
         .align_y = .center,
     });
-    _ = try ymui.label(ctx, src, icon.glyph(), .{ .color = color, .icon = icon, .file_icon = file_icon, .wrap = .none });
+    _ = try ymui.label(ctx, src, icon.glyph(), .{
+        .color = color,
+        .icon = icon,
+        .file_icon = file_icon,
+        .wrap = .none,
+    });
     ymui.box_end(ctx);
 }
 
@@ -737,7 +809,8 @@ test "diff view: compact counts" {
 }
 
 test "diff view: load keeps the files, and refuses too many" {
-    var view: DiffView = .{};
+    var view: DiffView = .{ .gpa = std.testing.allocator };
+    defer view.clear();
     try view.load(&.{
         .{ .path = "src/a.zig", .add = 3, .del = 1 },
         .{ .path = "b.md", .add = 2 },

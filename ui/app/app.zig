@@ -53,7 +53,7 @@ pub const FrameError = Error || error{LayoutFailed};
 pub const SessionsError = Allocator.Error || error{ TooManySessions, SessionIdTooLong };
 
 /// The pane that takes the keys.
-pub const Pane = enum(u8) { sidebar, timeline, composer };
+pub const Pane = enum(u8) { sidebar, timeline, composer, diff_view };
 
 /// Where a popup shows: `modal` floats it over the frame in a layer; `flow` puts it in the
 /// frame's flow above the composer, and the timeline gives it the lines.
@@ -81,6 +81,7 @@ pub const Intent = union(enum) {
     write_setting: palette_file.Chosen,
     /// The files for the composer's `@` word: `x-ymir/files/find`.
     find_files,
+    load_diff,
     /// The declarations for the selector of the `@` mention: `x-ymir/symbols/find`.
     find_symbols,
     /// The project's languages for the grammar card: `x-ymir/grammars/status`.
@@ -169,16 +170,18 @@ pub const App = struct {
     /// in the last layout and keeps the presses from the panes under it.
     modal_shown: bool = false,
     /// The right pane's Changes view, and the toasts at the frame's bottom right.
-    diff: diff_view.DiffView = .{},
+    diff: diff_view.DiffView,
+    diff_pending: bool = false,
     toasts: toasts_file.Toasts = .{},
     /// The right pane covers the frame (its expand button, Shift+Escape).
     panel_maxed: bool = false,
 
     pub fn init(gpa: Allocator) App {
-        return .{ .gpa = gpa, .timeline = .init(gpa) };
+        return .{ .gpa = gpa, .timeline = .init(gpa), .diff = .{ .gpa = gpa } };
     }
 
     pub fn deinit(app: *App) void {
+        app.diff.clear();
         app.sessions.deinit(app.gpa);
         app.store.deinit(app.gpa);
         app.timeline.deinit();
@@ -329,6 +332,8 @@ pub const App = struct {
         if (!same) {
             if (app.current()) |old| try app.composer.leave(app.gpa, old);
             app.composer.arrive(id);
+            app.diff.clear();
+            app.diff_pending = false;
         }
         @memcpy(app.current_bytes[0..id.len], id);
         app.current_len = @intCast(id.len);
@@ -397,6 +402,15 @@ pub const App = struct {
         if (app.intent == .none) app.intent = intent;
     }
 
+    pub fn take_diff(app: *App, files: []const diff_view.FileInput) void {
+        const id = app.current() orelse return;
+        const index = app.find_session(id);
+        const group = if (index) |i| app.sessions.items[i].project else 0;
+        app.diff.load(files, app.side.projects[group].branch.get(), "HEAD") catch |err| {
+            app.composer.set_notice(.failure, "Cannot display changes: {t}", .{err});
+        };
+    }
+
     /// The first open session of the run asks for the project's languages: the grammar card
     /// shows when a grammar is missing. It does not take the intent, so no key of the user's
     /// waits behind it.
@@ -410,6 +424,10 @@ pub const App = struct {
     pub fn take_intent(app: *App) Intent {
         const intent = app.intent;
         app.intent = .none;
+        if (intent == .none and app.diff_pending and app.panels.shown(.right)) {
+            app.diff_pending = false;
+            return .load_diff;
+        }
         return intent;
     }
 
@@ -430,6 +448,7 @@ pub const App = struct {
     /// the composer when it hides.
     fn toggle_side(app: *App, side: frame_layout.Side) void {
         app.panels.toggle(side);
+        if (side == .right and app.current() != null) app.diff_pending = app.panels.shown(.right);
         if (side == .left) app.focus = if (app.panels.shown(.left)) .sidebar else .composer;
     }
 
@@ -473,7 +492,7 @@ pub const App = struct {
                 app.menu_keys(ctx);
                 try app.mention_keys(ctx);
             }
-            app.take_keys(ctx);
+            try app.take_keys(ctx);
             // The menu opened the navigation: it takes the keys of this frame that came after.
             if (app.palette.shown) {
                 if (app.palette.take_keys(ctx, &app.status)) |action| app.palette_action(action);
@@ -564,6 +583,7 @@ pub const App = struct {
             if (pane_action != .none) ctx.refresh(@src());
             switch (pane_action) {
                 .none => {},
+                .refresh => app.diff_pending = app.current() != null,
                 .close => app.toggle_side(.right),
                 .maximize => app.panel_maxed = true,
                 .restore => app.panel_maxed = false,
@@ -946,7 +966,8 @@ pub const App = struct {
         }
     }
 
-    fn take_keys(app: *App, ctx: *Context) void {
+    fn take_keys(app: *App, ctx: *Context) Error!void {
+        if (app.focus == .diff_view and !app.panels.shown(.right)) app.focus = .composer;
         var show_sidebar = app.panels.shown(.left);
         // A hidden sidebar gives its keys to the composer.
         if (!show_sidebar and app.focus == .sidebar) app.focus = .composer;
@@ -970,6 +991,9 @@ pub const App = struct {
                     .sidebar => app.sidebar_key(key_command),
                     .timeline => app.view.key(&app.timeline, key_command),
                     // The composer's keys go to its text input.
+                    .diff_view => if (app.diff.body.selection) |selection| {
+                        try selection.copy(&app.diff.rows, ctx);
+                    },
                     .composer => unreachable,
                 },
             }
@@ -1003,7 +1027,7 @@ fn next_pane(pane: Pane, show_sidebar: bool) Pane {
     return switch (pane) {
         .sidebar => .timeline,
         .timeline => .composer,
-        .composer => if (show_sidebar) .sidebar else .timeline,
+        .composer, .diff_view => if (show_sidebar) .sidebar else .timeline,
     };
 }
 
@@ -1016,10 +1040,12 @@ pub fn command_of(key: ymui.event.Key, pane: Pane) ?KeyCommand {
     if (command_letter and key.codepoint == 'b') return if (pressed) .toggle_sidebar else null;
     if (command_letter and key.codepoint == 'd') return if (pressed) .toggle_right else null;
     const letter_c = key.code == .codepoint and key.codepoint == 'c';
-    if (pane == .timeline and letter_c and key.mods.is_command()) return .copy;
+    if ((pane == .timeline or pane == .diff_view) and letter_c and key.mods.is_command()) {
+        return .copy;
+    }
     if (!key.mods.is_none()) return null;
     if (key.code == .tab) return .switch_pane;
-    if (pane == .composer) return null;
+    if (pane == .composer or pane == .diff_view) return null;
     return switch (key.code) {
         .up => .up,
         .down => .down,
@@ -1030,7 +1056,7 @@ pub fn command_of(key: ymui.event.Key, pane: Pane) ?KeyCommand {
         .codepoint => switch (pane) {
             .sidebar => if (key.codepoint == 'n') .new_session else null,
             .timeline => if (key.codepoint == 'c') .copy else null,
-            .composer => null,
+            .composer, .diff_view => null,
         },
         else => null,
     };
