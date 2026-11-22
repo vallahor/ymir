@@ -48,7 +48,7 @@ pub const TypeStyle = enum(u2) {
             .normal => null,
             .body => .{ .em = 14, .line = 22 },
             .caption => .{ .em = 12, .line = 18 },
-            .stat => .{ .em = 12, .line = 17 },
+            .stat => .{ .em = 11, .line = 17 },
         };
     }
 };
