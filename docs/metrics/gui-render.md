@@ -95,8 +95,9 @@ logical and drawable sizes and VSync interval; at 2× density request `960x540` 
   timeout with zero SDL events is not an event wake. The wake's `present` count also includes
   an exposure that restored a cached window without a frame build. The watch's socket poll is not a build.
 * `metrics_frame` is emitted after a successful build. `build` increments on entry to frame
-  construction, `present` after `SDL_RenderPresent` succeeds. `reason` records the cause that
-  won the frame check. Dirty app state takes precedence over an input or a scheduled deadline.
+  construction, `present` after `SDL_RenderPresent` returns success. This counts SDL API
+  successes; it does not prove that the pixels reached the display. `reason` records the cause
+  that won the frame check. Dirty app state takes precedence over an input or a scheduled deadline.
   `refresh` (if present) and `wake_at_ms` are requests made by the newly built frame.
 * Durations are monotonic wall-clock nanoseconds on the GUI thread, **not GPU timings**.
   `frame` contains `app` (`screen.run`), `clay` (`Clay_EndLayout`), `paint` (clear and encode,
