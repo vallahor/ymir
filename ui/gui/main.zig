@@ -82,6 +82,8 @@ pub fn main(init: std.process.Init) !u8 {
             defer arena_state.deinit();
             var app: App = .init(init.gpa);
             defer app.deinit();
+            // The window starts with the keys in the prompt.
+            app.focus = .composer;
             load_fixture(&app, init.io, arena_state.allocator(), options.fixture) catch |err|
                 return fail(err_out, "ymir: {s}: {t}\n", .{ options.fixture, err });
             return show(init.gpa, init.io, err_out, out, &app, options);
@@ -512,6 +514,8 @@ fn app_screen(init: std.process.Init, err_out: *std.Io.Writer, options: Argument
     const project = try init.arena.allocator().dupe(u8, project_ref.id);
     var app: App = .init(gpa);
     defer app.deinit();
+    // The window starts with the keys in the prompt.
+    app.focus = .composer;
     try link.load_sessions(&app, &client, arena_state.allocator(), project);
     _ = arena_state.reset(.retain_capacity);
 

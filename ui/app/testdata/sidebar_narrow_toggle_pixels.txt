@@ -20,7 +20,7 @@ scissor_end 0,0 0x0
 text 135,62 88x16 role=ui color=warning "interrupted"
 scissor_end 0,0 0x0
 border 0,0 224x200 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar
-text 224,0 96x16 role=ui color=muted "No items yet"
+text 224,0 176x16 role=ui color=muted "Send a prompt to start"
 scissor_start 224,160 476x20
 rectangle 224,160 476x20 color=surface radius=none tag=prompt
 text 226,162 48x16 role=ui color=faint "Prompt"
