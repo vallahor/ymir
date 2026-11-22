@@ -18,6 +18,8 @@ const Command = command.Command;
 /// `settle` stops with an error after this many frames.
 pub const settle_frames_max = 100;
 
+pub const clipboard_bytes_max = 256;
+
 pub const Testing = struct {
     gpa: std.mem.Allocator,
     frame_metrics: Metrics,
@@ -27,6 +29,8 @@ pub const Testing = struct {
     /// The clock of the frames: each frame is `frame_ms` after the one before.
     clock_ms: u64 = 0,
     frame_ms: u32 = 16,
+    clipboard: [clipboard_bytes_max]u8 = undefined,
+    clipboard_len: u32 = 0,
 
     pub const support_mouse = true;
     pub const support_hover = true;
@@ -90,9 +94,15 @@ pub const Testing = struct {
         return .timeout;
     }
 
+    /// Keeps the start of the last copy, up to `clipboard_bytes_max`.
     pub fn clipboard_set(t: *Testing, text: []const u8) void {
-        _ = t;
-        _ = text;
+        const len = @min(text.len, clipboard_bytes_max);
+        @memcpy(t.clipboard[0..len], text[0..len]);
+        t.clipboard_len = @intCast(len);
+    }
+
+    pub fn clipboard_text(t: *const Testing) []const u8 {
+        return t.clipboard[0..t.clipboard_len];
     }
 
     pub fn title_set(t: *Testing, text: []const u8) void {
@@ -249,4 +259,8 @@ pub fn record(frame: *const Frame, writer: *std.Io.Writer) std.Io.Writer.Error!v
     try writer.print("frame {t} {d}x{d}\n", .{ frame.metrics.unit, size.width, size.height });
     var recorder: Recorder = .{ .writer = writer };
     try command.dispatch(frame, &recorder);
+    if (frame.extras.caret) |caret| {
+        const box = caret.box;
+        try writer.print("caret {d},{d} {d}x{d} shape={t}\n", .{ box.x, box.y, box.width, box.height, caret.shape });
+    }
 }

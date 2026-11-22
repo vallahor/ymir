@@ -19,6 +19,9 @@ pub const focus = @import("focus.zig");
 pub const layer = @import("layer.zig");
 pub const animation = @import("animation.zig");
 pub const component = @import("component.zig");
+pub const text_input = @import("text_input.zig");
+pub const scroll = @import("scroll.zig");
+pub const gallery = @import("gallery.zig");
 pub const renderer = @import("renderer.zig");
 pub const cells = @import("cells.zig");
 pub const testing = @import("testing.zig");
@@ -54,4 +57,5 @@ test {
     std.testing.refAllDecls(@This());
     _ = @import("frame_test.zig");
     _ = @import("component_test.zig");
+    _ = @import("gallery_test.zig");
 }

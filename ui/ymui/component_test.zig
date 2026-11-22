@@ -9,6 +9,7 @@ const element = @import("element.zig");
 const renderer = @import("renderer.zig");
 const layer_file = @import("layer.zig");
 const animation = @import("animation.zig");
+const text_input = @import("text_input.zig");
 const Id = @import("id.zig").Id;
 const Testing = @import("testing.zig").Testing;
 
@@ -277,4 +278,67 @@ test "ymui component: G7, a timer asks for a frame at its time and fires once" {
     try std.testing.expectEqual(50, first.wake_at_ms.?);
     for (0..10) |_| try probe.frame(Delay{ .fired = &fired });
     try std.testing.expectEqual(1, fired);
+}
+
+const Field = struct {
+    buffer: *text_input.TextBuffer,
+
+    pub fn run(screen: Field, ctx: *Context) Error!void {
+        _ = try component.column_begin(ctx, @src(), .{ .padding = .xs, .width = .grow });
+        _ = try text_input.text_input(ctx, @src(), screen.buffer, .{ .tag = "field" });
+        component.column_end(ctx);
+    }
+};
+
+fn expect_field(frame_metrics: Metrics, golden: []const u8) !void {
+    var probe: Probe = try .init(frame_metrics, .{});
+    defer probe.deinit();
+    var bytes: [16]u8 = undefined;
+    var buffer: text_input.TextBuffer = .init(&bytes);
+    const screen: Field = .{ .buffer = &buffer };
+    _ = try probe.settle(screen);
+    try probe.t.click_tag(probe.ctx, "field");
+    try probe.t.write_text("hello");
+    try probe.t.press_key(.left, .{ .shift = true });
+    try probe.t.press_key(.left, .{ .shift = true });
+    _ = try probe.settle(screen);
+    try std.testing.expectEqualStrings("hello", buffer.text());
+    try std.testing.expectEqualStrings(golden, probe.t.recorded());
+}
+
+test "ymui component: a text input with a caret and a selection in cells" {
+    try expect_field(.cells(20, 5), @embedFile("testdata/field_cells.txt"));
+}
+
+test "ymui component: a text input with a caret and a selection in pixels" {
+    try expect_field(pixels, @embedFile("testdata/field_pixels.txt"));
+}
+
+test "ymui component: G4, a drag in a text input keeps the capture outside its box" {
+    var probe: Probe = try .init(.cells(20, 5), .{});
+    defer probe.deinit();
+    var bytes: [16]u8 = undefined;
+    var buffer: text_input.TextBuffer = .init(&bytes);
+    try buffer.set("hello");
+    const screen: Field = .{ .buffer = &buffer };
+    _ = try probe.settle(screen);
+    const field = try probe.id_of("field");
+    // The text starts at 1,1: the press is before "e", the motion goes below the box.
+    try probe.t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = .{ .x = 2.2, .y = 1.5 } } });
+    try probe.t.push(.{ .motion = .{ .position = .{ .x = 18, .y = 4.5 }, .button = .left } });
+    _ = try probe.settle(screen);
+    try std.testing.expectEqual(field, probe.ctx.capture);
+    try std.testing.expectEqual(field, probe.ctx.focus);
+    try probe.t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = .{ .x = 18, .y = 4.5 } } });
+    try probe.t.write_text("X");
+    _ = try probe.settle(screen);
+    try std.testing.expectEqual(Id.none, probe.ctx.capture);
+    try std.testing.expectEqualStrings("hX", buffer.text());
+    // Ctrl+A and Ctrl+C put the text on the clipboard; a paste replaces the selection as one edit.
+    try probe.t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'a', .mods = .{ .ctrl = true } } });
+    try probe.t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'c', .mods = .{ .ctrl = true } } });
+    try probe.t.paste("a\nb");
+    _ = try probe.settle(screen);
+    try std.testing.expectEqualStrings("hX", probe.t.clipboard_text());
+    try std.testing.expectEqualStrings("a b", buffer.text());
 }
