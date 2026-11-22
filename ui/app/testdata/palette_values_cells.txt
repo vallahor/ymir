@@ -1,7 +1,7 @@
 frame cell 100x20
 rectangle 0,0 100x20 color=background radius=none tag=app
 rectangle 0,0 28x20 color=surface radius=none tag=sidebar
-text 0,0 8x1 role=bold color=text "Sessions"
+text 2,0 8x1 role=bold color=text "Sessions"
 text 22,0 5x1 role=ui color=muted "n new"
 scissor_start 0,1 27x19
 rectangle 0,1 27x1 color=raised radius=none tag=session_0
@@ -12,7 +12,7 @@ scissor_end 0,0 0x0
 text 23,1 4x1 role=ui color=muted "idle"
 scissor_end 0,0 0x0
 border 0,0 28x20 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar
-text 28,0 12x1 role=ui color=muted "No items yet"
+text 30,0 12x1 role=ui color=muted "No items yet"
 scissor_start 28,16 72x3
 rectangle 28,16 72x3 color=surface radius=none tag=prompt
 text 29,17 6x1 role=ui color=faint "Prompt"

@@ -1,7 +1,7 @@
 frame pixel 800x400
 rectangle 0,0 800x400 color=background radius=none tag=app
 rectangle 0,0 224x400 color=surface radius=none tag=sidebar
-text 0,2 64x16 role=bold color=text "Sessions"
+text 12,2 64x16 role=bold color=text "Sessions"
 text 183,2 40x16 role=ui color=muted "n new"
 scissor_start 0,20 223x380
 scissor_start 12,22 151x16

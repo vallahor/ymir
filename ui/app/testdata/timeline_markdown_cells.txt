@@ -1,7 +1,7 @@
 frame cell 120x16
 rectangle 0,0 120x16 color=background radius=none tag=app
 rectangle 0,0 28x16 color=surface radius=none tag=sidebar
-text 0,0 8x1 role=bold color=text "Sessions"
+text 2,0 8x1 role=bold color=text "Sessions"
 text 22,0 5x1 role=ui color=muted "n new"
 scissor_start 0,1 27x15
 scissor_start 2,1 17x1

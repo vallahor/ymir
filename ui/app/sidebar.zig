@@ -11,6 +11,8 @@ const Context = ymui.Context;
 const App = app_file.App;
 const Error = app_file.Error;
 
+const OPEN_MARK = app_file.OPEN_MARK;
+
 /// The bytes of a row's test tag (`session_N`).
 const TAG_BYTES_MAX = 24;
 
@@ -24,14 +26,17 @@ pub fn draw(app: *App, ctx: *Context, lines: u16, focused: bool) Error!void {
         .border = .thin,
         .border_sides = .{ .left = false, .top = false, .bottom = false },
     });
-    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .{ .fixed = line }, .align_y = .center });
+    // The header and the empty list start where a row's title starts: after the open mark.
+    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .{ .fixed = line }, .gap = .sm, .align_y = .center });
+    try app_file.blank(ctx, @src(), OPEN_MARK);
     _ = try ymui.label(ctx, @src(), "Sessions", .{ .role = .bold, .wrap = .none });
     try ymui.spacer(ctx, @src(), .none);
     _ = try ymui.label(ctx, @src(), "n new", .{ .color = .muted, .wrap = .none });
     ymui.row_end(ctx);
     const count = app.session_count();
     if (lines > 1 and count == 0) {
-        _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .{ .fixed = line } });
+        _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .{ .fixed = line }, .gap = .sm });
+        try app_file.blank(ctx, @src(), OPEN_MARK);
         _ = try ymui.label(ctx, @src(), "No sessions", .{ .color = .muted, .wrap = .none });
         ymui.row_end(ctx);
     } else if (lines > 1) {
@@ -72,9 +77,9 @@ fn draw_list(app: *App, ctx: *Context, lines: u16, focused: bool) Error!void {
         });
         const current = app.is_current(index);
         if (current) {
-            _ = try ymui.label(ctx, @src(), "●", .{ .color = .accent, .wrap = .none });
+            _ = try ymui.label(ctx, @src(), OPEN_MARK, .{ .color = .accent, .wrap = .none });
         } else {
-            try app_file.blank(ctx, @src(), "●");
+            try app_file.blank(ctx, @src(), OPEN_MARK);
         }
         // The title takes the width the status leaves, and a long title is cut at its edge.
         _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
