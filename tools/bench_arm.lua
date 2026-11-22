@@ -13,7 +13,8 @@
 --   DIR/build/ymir-server        this server, built with ID
 --   DIR/build/libfff_c.dylib     when APP_TREE has it
 -- and prints DIR. The bench runner takes it as BENCH_BUILD=DIR (with COMMIT, the commit of APP_TREE). The app then
--- links its sessions to DIR/build/ymir-server. --clean DIR removes such a dir. Env ZIG: the zig binary (default:
+-- links its sessions to DIR/build/ymir-server. The runner's CTX_AT reaches this server through the env: a main session
+-- folds past CTX_AT tokens, over the `context` setting's `at`. --clean DIR removes such a dir. Env ZIG: the zig binary (default:
 -- zig on PATH). Exit 0 on success, 1 on a failure, 2 on a usage error.
 
 local BUILD_SECONDS_MAX = 3600

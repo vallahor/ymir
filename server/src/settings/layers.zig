@@ -623,6 +623,29 @@ comptime {
     for (table.ON_OFF ++ table.OFF_ON ++ table.SANDBOX_VALUES) |text| assert(std.meta.stringToEnum(OnOff, text) != null);
 }
 
+/// The `context` setting's `at`: the fold trigger in tokens; 0: not set. The layers' objects
+/// merge field by field: the most specific layer with a positive integer `at` gives it. A
+/// layer that may not set the key, or whose value is not an object, gives nothing.
+pub fn context_at(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocator.Error!u64 {
+    const allowed = table.layers_of("context");
+    var at: u64 = 0;
+    for ([_]Layer{ .global, .project_shared, .project, .session }) |layer| {
+        if (!allowed.contains(layer)) continue;
+        const text = stack.get(layer).get("context") orelse continue;
+        var document = Document.parse(gpa, text) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        defer document.deinit(gpa);
+        if (document.tag(.root) != .object) continue;
+        const field = document.find(.root, "at") orelse continue;
+        if (document.tag(field) != .integer) continue;
+        const value = document.integer(field);
+        if (value > 0) at = @intCast(value);
+    }
+    return at;
+}
+
 /// The `codemode_preferred` setting: true unless the layer in force sets false.
 pub fn codemode_preferred(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocator.Error!bool {
     const merged = try merge(gpa, stack, "codemode_preferred");
@@ -1038,6 +1061,26 @@ test "settings merge: tools mode" {
     try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .global, "tools_mode", "\"tools\""));
     try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .project, "tools_mode_models", "{\"nope\":\"all\"}"));
     try testing.expectEqual(WriteCheck.ok, try write_check(gpa, .project, "tools_mode_models", "{\"p/m\":\"all\"}"));
+}
+
+test "settings merge: context at merges field by field; a bad value gives nothing" {
+    const gpa = testing.allocator;
+    var stack = empty_stack();
+    try testing.expectEqual(@as(u64, 0), try context_at(gpa, &stack));
+    stack.set(.global, .{ .members = &.{.{ .key = "context", .value = "{\"at\":90000,\"keep\":6000}" }} });
+    try testing.expectEqual(@as(u64, 90_000), try context_at(gpa, &stack));
+    // A layer above without `at` keeps the one below; one with `at` wins.
+    stack.set(.project, .{ .members = &.{.{ .key = "context", .value = "{\"keep\":8000}" }} });
+    try testing.expectEqual(@as(u64, 90_000), try context_at(gpa, &stack));
+    stack.set(.session, .{ .members = &.{.{ .key = "context", .value = "{\"at\":24000}" }} });
+    try testing.expectEqual(@as(u64, 24_000), try context_at(gpa, &stack));
+    // Not an object, not an integer, 0 or negative: nothing from that layer.
+    stack.set(.session, .{ .members = &.{.{ .key = "context", .value = "24000" }} });
+    try testing.expectEqual(@as(u64, 90_000), try context_at(gpa, &stack));
+    stack.set(.session, .{ .members = &.{.{ .key = "context", .value = "{\"at\":\"24000\"}" }} });
+    try testing.expectEqual(@as(u64, 90_000), try context_at(gpa, &stack));
+    stack.set(.session, .{ .members = &.{.{ .key = "context", .value = "{\"at\":-5}" }} });
+    try testing.expectEqual(@as(u64, 90_000), try context_at(gpa, &stack));
 }
 
 test "settings merge: thinking" {

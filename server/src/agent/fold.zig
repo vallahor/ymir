@@ -34,14 +34,17 @@ pub const SUMMARY_PROMPT =
     \\steps. Keep exact names, paths, commands and numbers. Write no greeting.
 ;
 
-/// The context size in tokens where the next request folds first.
-pub fn trigger(window: u64) u64 {
+/// The context size in tokens where the next request folds first. `at` (the `context`
+/// setting's `at`; 0: not set) replaces the default; it stays at most the window's share.
+pub fn trigger(window: u64, at: u64) u64 {
+    const share = window * TRIGGER_PERCENT / 100;
+    if (at > 0) return if (window == 0) at else @min(at, share);
     if (window == 0) return AT_DEFAULT_MAX;
-    return @min(window * TRIGGER_PERCENT / 100, AT_DEFAULT_MAX);
+    return @min(share, AT_DEFAULT_MAX);
 }
 
-pub fn due(context_tokens: u64, window: u64) bool {
-    return context_tokens > trigger(window);
+pub fn due(context_tokens: u64, window: u64, at: u64) bool {
+    return context_tokens > trigger(window, at);
 }
 
 /// Where the kept messages start: the newest step (the last assistant message and the results
@@ -368,10 +371,17 @@ fn script_cut(arena: Allocator, code: []const u8) Allocator.Error![]const u8 {
 const testing = std.testing;
 
 test "agent fold: trigger, kept step, id and the head and tail cut" {
-    try testing.expectEqual(AT_DEFAULT_MAX, trigger(1_000_000));
-    try testing.expectEqual(@as(u64, 170_000), trigger(200_000));
-    try testing.expect(due(180_001, 0));
-    try testing.expect(!due(180_000, 0));
+    try testing.expectEqual(AT_DEFAULT_MAX, trigger(1_000_000, 0));
+    try testing.expectEqual(@as(u64, 170_000), trigger(200_000, 0));
+    try testing.expect(due(180_001, 0, 0));
+    try testing.expect(!due(180_000, 0, 0));
+    // A set `at` replaces the default, also past AT_DEFAULT_MAX, and stays under the share.
+    try testing.expectEqual(@as(u64, 24_000), trigger(200_000, 24_000));
+    try testing.expectEqual(@as(u64, 500_000), trigger(1_000_000, 500_000));
+    try testing.expectEqual(@as(u64, 170_000), trigger(200_000, 900_000));
+    try testing.expectEqual(@as(u64, 24_000), trigger(0, 24_000));
+    try testing.expect(due(24_001, 200_000, 24_000));
+    try testing.expect(!due(24_000, 200_000, 24_000));
 
     const call = [_]types.Block{.{ .tool_call = .{ .id = "c1", .name = "bash", .args_json = "{}" } }};
     const messages = [_]Message{
