@@ -1,0 +1,15 @@
+# A one-line field does not wrap: a long status-row format stays one line in Settings, the label as wide as its text,
+# and the line scrolls sideways to keep the caret in view while typing at its end.
+size 800 800
+click "<Oct_Gear>"
+wait 800
+wheel "<Settings>" -20 # (the icon nav is taller than the window here)
+wait 200
+click "<Rows_3>"
+wait 300
+expect "={ctx} {tokens} {cost} {fill} {more} {fill} {usage}"
+click "Default" x=500
+key end
+type " abc_END"
+wait 200
+expect "={ctx} {tokens} {cost} {fill} {more} {fill} {usage} abc_END"

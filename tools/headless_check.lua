@@ -1,0 +1,288 @@
+-- The headless check: the GUI's headless scripts (ui/gui/testdata/headless) on the ymir binary.
+--
+--   ymir-server script tools/headless_check.lua GUI [SCRIPT...]
+--
+-- GUI is the ymir binary (`zig build gui -Dgui`). With no SCRIPT the check runs every script of the folder and its
+-- subfolders but lib/ (shared defs), less the ones in SKIP; a SCRIPT is a name (`ask`, `p246_matrix/stop`) or a
+-- path, and a named script runs even when SKIP lists it. Each script runs as `GUI --headless SCRIPT` with a clean
+-- environment (`env -i`), a private HOME and state folder under a short root in /tmp, its own working folder (shots
+-- go there), a timeout and a low priority (`nice`), at most JOBS_MAX at once.
+--
+-- SKIP: one line per script, `NAME: reason`; `#` lines are comments. Every skipped script needs a reason.
+--
+-- YMIR_HEADLESS_REAL=1: only the scripts whose first line is `# real ARGS` run, one at a time, on the real host with
+-- `ymir-server fake-provider ARGS` as model fake/m. The server is next to GUI (or YMIR_SERVER). Without it, those
+-- scripts are skipped.
+--
+-- Prints `ok NAME`, `FAIL NAME: reason` with the last lines of the app's output, `skip NAME: reason`, and
+-- `headless: P passed, F failed, S skipped`. Exit 0 when no script failed, 1 when one failed, 2 on a usage error.
+
+local gui = arg[1]
+if not gui then
+  io.stderr:write("usage: ymir-server script tools/headless_check.lua GUI [SCRIPT...]\n")
+  os.exit(2)
+end
+local function absolute(p)
+  if p:sub(1, 1) == "/" or p:find("^%a:") then return p end
+  return path.join(fs.cwd(), p)
+end
+gui = absolute(gui)
+if not fs.exists(gui) then
+  io.stderr:write("headless: no ymir at " .. gui .. "\n")
+  os.exit(2)
+end
+
+local FOLDER = absolute("ui/gui/testdata/headless")
+local JOBS_MAX = 4
+local TIMEOUT_S = 180
+local TAIL_LINES = 8
+local POLL_MS = 20
+local READY_MS = 10000
+local REAL = env.get("YMIR_HEADLESS_REAL") == "1"
+local SERVER = absolute(env.get("YMIR_SERVER") or path.join(path.dir(gui), "ymir-server"))
+
+local passed, failed, skipped = 0, 0, 0
+local function skip(name, why)
+  skipped = skipped + 1
+  print("skip " .. name .. ": " .. why)
+end
+
+-- The skip list: NAME -> reason.
+local function read_skips()
+  local skips = {}
+  local text = fs.read(path.join(FOLDER, "SKIP")) or ""
+  local number = 0
+  for line in text:gmatch("[^\n]*") do
+    number = number + 1
+    if line ~= "" and not line:find("^%s*#") then
+      local name, why = line:match("^%s*([^:%s]+)%s*:%s*(.-)%s*$")
+      if not name or why == "" then
+        io.stderr:write(("headless: SKIP line %d has no `NAME: reason`: %s\n"):format(number, line))
+        os.exit(2)
+      end
+      skips[name] = why
+    end
+  end
+  return skips
+end
+
+-- The scripts of the folder: names without .txt, sorted, lib/ left out.
+local function all_scripts()
+  local names = {}
+  local function walk(dir, prefix, depth)
+    if depth > 4 then return end
+    for _, entry in ipairs(assert(fs.list(dir))) do
+      local full = path.join(dir, entry)
+      if fs.is_dir(full) then
+        if not (prefix == "" and entry == "lib") then walk(full, prefix .. entry .. "/", depth + 1) end
+      elseif path.ext(entry) == ".txt" then
+        names[#names + 1] = prefix .. entry:sub(1, -5)
+      end
+    end
+  end
+  walk(FOLDER, "", 0)
+  table.sort(names)
+  return names
+end
+
+-- The fake provider's arguments of a `# real ARGS` first line, or nil.
+local function real_args(file)
+  local first = (fs.read(file) or ""):match("^[^\n]*")
+  local rest = first:match("^#%s*real%s*(.*)$")
+  if not rest then return nil end
+  local args = {}
+  for word in rest:gmatch("%S+") do args[#args + 1] = word end
+  return args
+end
+
+local root = ("/tmp/yhc-%d"):format(math.floor(time.now() * 1000) % 1000000000)
+local PATH = env.get("PATH") or "/usr/bin:/bin"
+
+-- A clean environment: only these variables.
+local function clean(argv, vars)
+  local out = { "env", "-i", "PATH=" .. PATH }
+  for _, name in ipairs({ "HOME", "TMPDIR", "YMIR_STATE_DIR", "YMIR_PROVIDER_FAKE_URL", "YMIR_PROVIDER_FAKE_MODELS",
+    "YMIR_MODEL", "YMIR_HEADLESS_REAL" }) do
+    if vars[name] then out[#out + 1] = name .. "=" .. vars[name] end
+  end
+  for _, a in ipairs(argv) do out[#out + 1] = a end
+  return out
+end
+
+local function tail_of(lines, stderr)
+  local out = {}
+  for _, line in ipairs(lines) do out[#out + 1] = line end
+  for line in (stderr or ""):gmatch("[^\n]+") do out[#out + 1] = line end
+  local first = math.max(1, #out - TAIL_LINES + 1)
+  local kept = {}
+  for i = first, #out do kept[#kept + 1] = "    " .. out[i]:sub(1, 400) end
+  return table.concat(kept, "\n")
+end
+
+local function finish(job, exit, why)
+  if exit == 0 then
+    passed = passed + 1
+    print("ok   " .. job.name)
+  else
+    failed = failed + 1
+    print(("FAIL %s: %s\n%s"):format(job.name, why or ("exit " .. tostring(exit)), tail_of(job.lines, job.handle:stderr())))
+  end
+end
+
+-- One script's private root: HOME, state, TMPDIR and the working folder.
+local function vars_of(index)
+  local base = path.join(root, tostring(index))
+  local vars = { HOME = path.join(base, "home"), YMIR_STATE_DIR = path.join(base, "state"),
+    TMPDIR = path.join(base, "tmp") .. "/" }
+  for _, dir in ipairs({ vars.HOME, vars.YMIR_STATE_DIR, vars.TMPDIR, path.join(base, "work") }) do
+    assert(fs.mkdir(dir))
+  end
+  return vars, path.join(base, "work")
+end
+
+local function start(job, index, vars, work)
+  local argv = { "nice", "-n", "10", gui, "--headless", job.file }
+  if job.project then argv[#argv + 1] = job.project end
+  local handle, err = proc.spawn(clean(argv, vars), { cwd = work })
+  if not handle then
+    failed = failed + 1
+    print("FAIL " .. job.name .. ": did not start: " .. tostring(err))
+    return false
+  end
+  job.handle, job.lines, job.started = handle, {}, time.clock()
+  return true
+end
+
+-- Reads what the job wrote so far; true when it ended (and is counted).
+local function poll(job)
+  for _ = 1, 1000 do
+    local line = job.handle:read_line(0)
+    if not line then break end
+    job.lines[#job.lines + 1] = line
+    if #job.lines > TAIL_LINES * 4 then table.remove(job.lines, 1) end
+  end
+  local exit, why = job.handle:wait(POLL_MS)
+  if exit ~= nil then
+    for _ = 1, 1000 do
+      local line = job.handle:read_line(0)
+      if not line then break end
+      job.lines[#job.lines + 1] = line
+    end
+    finish(job, exit)
+    return true
+  end
+  if why ~= "timeout" then
+    finish(job, nil, why)
+    return true
+  end
+  if time.clock() - job.started > TIMEOUT_S then
+    job.handle:kill()
+    finish(job, nil, ("timed out after %d s"):format(TIMEOUT_S))
+    return true
+  end
+  return false
+end
+
+local handles = {}
+local function spawn_ready(argv, cwd, pattern, what)
+  local h = assert(proc.spawn(argv, { cwd = cwd }))
+  handles[#handles + 1] = h
+  local line = h:read_line(READY_MS)
+  local value = line and line:match(pattern)
+  assert(value, what .. " did not start: " .. tostring(line) .. " " .. h:stderr())
+  return h, value
+end
+
+-- The real host and the fake provider for one script; they stop with the script.
+local function real_setup(job, index)
+  local vars, work = vars_of(index)
+  local project = path.join(root, tostring(index), "proj")
+  assert(fs.mkdir(project))
+  local argv = { SERVER, "fake-provider" }
+  for _, a in ipairs(job.real) do argv[#argv + 1] = a end
+  local fake, url = spawn_ready(clean(argv, vars), work, "^listening on (%S+)$", "the fake provider")
+  vars.YMIR_PROVIDER_FAKE_URL, vars.YMIR_PROVIDER_FAKE_MODELS, vars.YMIR_MODEL = url, "m", "fake/m"
+  vars.YMIR_HEADLESS_REAL = "1"
+  local host = spawn_ready(clean({ SERVER, "--host", "--state", vars.YMIR_STATE_DIR, "--project", project }, vars),
+    work, "^ready unix:(%S+)$", "the host")
+  job.project = project
+  return vars, work, { fake, host }
+end
+
+local function body()
+  local skips = read_skips()
+  local names = {}
+  local named = #arg > 1
+  if named then
+    for i = 2, #arg do names[#names + 1] = arg[i] end
+  else
+    names = all_scripts()
+  end
+  local queue = {}
+  for _, name in ipairs(names) do
+    local file = name
+    if not fs.exists(file) then file = path.join(FOLDER, name .. ".txt") end
+    if not fs.exists(file) then
+      failed = failed + 1
+      print("FAIL " .. name .. ": no such script")
+    else
+      file = absolute(file)
+      local short = name:gsub("%.txt$", "")
+      local real = real_args(file)
+      if skips[short] and not named then
+        skip(short, skips[short])
+      elseif real and not REAL then
+        skip(short, "a real-host script: YMIR_HEADLESS_REAL=1 runs it")
+      elseif REAL and not real then
+        skip(short, "not a real-host script (no `# real` first line)")
+      else
+        queue[#queue + 1] = { name = short, file = file, real = real }
+      end
+    end
+  end
+  assert(fs.mkdir(root))
+  local jobs_max = REAL and 1 or JOBS_MAX
+  local running = {}
+  local next_index = 1
+  for _ = 1, #queue * (TIMEOUT_S * 1000 / POLL_MS + 10) do
+    while #running < jobs_max and next_index <= #queue do
+      local job = queue[next_index]
+      local vars, work, extra
+      local ready, why = true, nil
+      if job.real then
+        -- A host or provider that does not start fails this script only.
+        ready, why = pcall(function() vars, work, extra = real_setup(job, next_index) end)
+      else
+        vars, work = vars_of(next_index)
+      end
+      job.extra = extra
+      if not ready then
+        failed = failed + 1
+        print("FAIL " .. job.name .. ": " .. tostring(why))
+      elseif start(job, next_index, vars, work) then
+        running[#running + 1] = job
+      end
+      next_index = next_index + 1
+    end
+    if #running == 0 then break end
+    local still = {}
+    for _, job in ipairs(running) do
+      if poll(job) then
+        for _, h in ipairs(job.extra or {}) do h:kill() end
+      else
+        still[#still + 1] = job
+      end
+    end
+    running = still
+  end
+end
+
+local ok, err = pcall(body)
+if not ok then
+  failed = failed + 1
+  print("FAIL setup: " .. tostring(err))
+end
+for _, h in ipairs(handles) do h:kill() end
+fs.remove_tree(root)
+print(("headless: %d passed, %d failed, %d skipped"):format(passed, failed, skipped))
+os.exit(failed == 0 and 0 or 1)

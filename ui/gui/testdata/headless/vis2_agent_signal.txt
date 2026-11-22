@@ -1,0 +1,4 @@
+# agent killed by a signal (the OOM killer, kill -9) says which, not just "The agent exited" (qa_agent_exit.txt: a plain exit).
+wait "Send a prompt to start"
+agent-exit -9
+wait "The agent was stopped by SIGKILL"

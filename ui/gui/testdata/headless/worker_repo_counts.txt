@@ -1,0 +1,19 @@
+# Git counts must reach sidebar rows even with no recorded edit patches.
+size 1700 900
+wait "Supervise the stats" 8000
+wait "=+2" 8000
+expect-not "=+0"
+wait "=worker: Count" #2 5000
+click "=worker: Count" #2
+wait "Counting now"
+expect "=+2"
+click "=Worktree changes"
+click "=Worktree changes"
+wait "new.txt"
+expect "one"
+expect "=+2"
+click "=Main"
+wait "=Changes"
+expect "=+2"
+expect-not "=+0"
+quit

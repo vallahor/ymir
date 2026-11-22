@@ -1,0 +1,20 @@
+# Plan 738 wave 1 (docs/design/ui-gpui.md): the Files surface's icon buttons (Refresh, Copy path) at rest and
+# hovered, in the base theme and the example theme. The shots compare before / after the port.
+size 1400 900
+wait "Send a prompt to start"
+key cmd+shift+e
+wait "=README.md"
+shot build/headless-shots/w1-files.png 0 0 1400 900 scale 1
+move "<Refresh_Cw>"
+advance 600
+shot build/headless-shots/w1-files-refresh-hover.png 0 0 1400 900 scale 1
+click "=README.md"
+wait "Title here"
+move "<Copy>"
+advance 600
+shot build/headless-shots/w1-files-copy-hover.png 0 0 1400 900 scale 1
+include lib/theme_accent.txt
+move "<Copy>"
+advance 600
+shot build/headless-shots/w1-files-copy-hover-themed.png 0 0 1400 900 scale 1
+quit

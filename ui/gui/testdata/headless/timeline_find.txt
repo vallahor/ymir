@@ -1,0 +1,34 @@
+# Timeline: Cmd+F (composer focused) finds in the messages, Enter / Shift+Enter step and scroll, Esc closes.
+size 1400 900
+wait "Send a prompt to start"
+type "find apples"
+key enter
+agent-expect prompt
+agent {"type": "agent_start"}
+agent {"type": "message_start", "message": {"role": "user", "content": [{"type": "text", "text": "find apples"}], "timestamp": 1761700000000}}
+agent {"type": "message_end", "message": {"role": "user", "content": [{"type": "text", "text": "find apples"}], "timestamp": 1761700000000}}
+agent {"type": "message_start", "message": {"role": "assistant", "content": [], "timestamp": 1761700001000}}
+agent {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Apple one is first.\n\nFiller paragraph number 1 with nothing to see.\n\nFiller paragraph number 2 with nothing to see.\n\nFiller paragraph number 3 with nothing to see.\n\nFiller paragraph number 4 with nothing to see.\n\nFiller paragraph number 5 with nothing to see.\n\nFiller paragraph number 6 with nothing to see.\n\nFiller paragraph number 7 with nothing to see.\n\nFiller paragraph number 8 with nothing to see.\n\nFiller paragraph number 9 with nothing to see.\n\nFiller paragraph number 10 with nothing to see.\n\nFiller paragraph number 11 with nothing to see.\n\nFiller paragraph number 12 with nothing to see.\n\nFiller paragraph number 13 with nothing to see.\n\nFiller paragraph number 14 with nothing to see.\n\nFiller paragraph number 15 with nothing to see.\n\nFiller paragraph number 16 with nothing to see.\n\nFiller paragraph number 17 with nothing to see.\n\nFiller paragraph number 18 with nothing to see.\n\nFiller paragraph number 19 with nothing to see.\n\nFiller paragraph number 20 with nothing to see.\n\nFiller paragraph number 21 with nothing to see.\n\nFiller paragraph number 22 with nothing to see.\n\nFiller paragraph number 23 with nothing to see.\n\nFiller paragraph number 24 with nothing to see.\n\nFiller paragraph number 25 with nothing to see.\n\nFiller paragraph number 26 with nothing to see.\n\nFiller paragraph number 27 with nothing to see.\n\nFiller paragraph number 28 with nothing to see.\n\nFiller paragraph number 29 with nothing to see.\n\nFiller paragraph number 30 with nothing to see.\n\nFiller paragraph number 31 with nothing to see.\n\nFiller paragraph number 32 with nothing to see.\n\nFiller paragraph number 33 with nothing to see.\n\nFiller paragraph number 34 with nothing to see.\n\nFiller paragraph number 35 with nothing to see.\n\nFiller paragraph number 36 with nothing to see.\n\nFiller paragraph number 37 with nothing to see.\n\nFiller paragraph number 38 with nothing to see.\n\nFiller paragraph number 39 with nothing to see.\n\nFiller paragraph number 40 with nothing to see.\n\nThe last apple is here.\n\nAnd an **APPLE** pie at the end."}], "timestamp": 1761700001000}}
+agent {"type": "agent_end"}
+agent {"type": "agent_settled"}
+wait "And an"
+key cmd+f
+expect "Find in conversation"
+expect-not "Find in changes"
+type "apple"
+expect "2/4"
+shot build/headless-shots/timeline_find-timeline_find_1.png 420 80 560 300
+key enter
+expect "3/4"
+key enter
+expect "4/4"
+key enter
+expect "1/4"
+expect "find apples"
+shot build/headless-shots/timeline_find-timeline_find_2.png 420 80 560 300
+key shift+enter
+expect "4/4"
+type "zzz"
+expect "No results"
+key escape
+expect-not "Find in conversation"

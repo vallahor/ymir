@@ -315,7 +315,6 @@ pub const Composer = struct {
             .history_keys = true,
             .focus = options.focused,
             .lines = composer.text_lines(),
-            .placeholder = "Prompt",
         });
         composer.len = buffer.len;
         composer.caret_to = buffer.caret_to;

@@ -23,7 +23,7 @@ scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 scissor_start 260,32 638x266
 rectangle 260,32 638x266 color=surface radius=round tag=center_card
-text 272,34 96x16 role=ui color=muted "No items yet"
+text 272,34 176x16 role=ui color=muted "Send a prompt to start"
 scissor_start 260,200 638x20
 text 260,200 192x16 role=ui color=danger "conflict: a command runs" tag=notice
 scissor_end 0,0 0x0

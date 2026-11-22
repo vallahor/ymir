@@ -1,0 +1,24 @@
+size 1400 900
+wait "Send a prompt to start"
+type "[ymir wake] explain this exact prefix"
+key enter
+agent-expect prompt
+agent {"type":"agent_start"}
+agent {"type":"message_start","message":{"role":"user","content":"[ymir wake] explain this exact prefix"}}
+wait "[ymir wake] explain this exact prefix"
+expect-not "ymir · Wake"
+agent {"type":"message_start","message":{"role":"assistant","content":[{"type":"text","text":"working"}]}}
+agent {"type":"message_start","message":{"role":"user","ymirNotice":false,"content":"[ymir wake] user typed this"}}
+wait "[ymir wake] user typed this"
+expect "=Steer"
+click "<Square>"
+agent-expect clear_queue
+agent-expect abort
+agent {"type":"queue_update","steering":["[ymir wake] editable user text"],"followUp":[]}
+wait "[ymir wake] editable user text"
+click "<Pencil>"
+agent-expect clear_queue
+agent {"type":"queue_update","steering":[],"followUp":[]}
+wait "Editing in the composer"
+expect "[ymir wake] editable user text"
+quit

@@ -1,0 +1,15 @@
+# Direct ChatGPT: website access without incompatible quota reads, even before the first reply.
+wait "Send a prompt to start"
+fake-model openai-chatgpt gpt
+wait "View usage in ChatGPT"
+expect-not "no answer"
+expect-not "refresh failed"
+move "View usage in ChatGPT"
+wait "ChatGPT usage"
+expect "This sign-in shows plan usage in your browser."
+click "ChatGPT usage"
+wait 100
+# open_url writes the target to headless stdout, not drawn text.
+move 10 10
+expect-not "This sign-in shows plan usage in your browser."
+quit

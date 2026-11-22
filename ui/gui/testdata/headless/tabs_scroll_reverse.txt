@@ -1,0 +1,29 @@
+# Settings → Chat → Reverse tab scrolling: the wheel over an overflowing tab strip moves its tabs the other way
+# (tabs_scroll.txt has the default).
+size 1000 900
+wait "Compare role icons"
+click "<Oct_Gear>"
+# the Chat page (the narrow window shows the pages as icons)
+click 286 194
+wait "Reverse tab scrolling"
+# its toggle, under the note (the narrow page stacks it)
+click 350 570
+wait 200
+shot build/headless-shots/tabs_scroll_reverse-tabs_rev_set.png 260 450 300 150 1
+click "=Close"
+wait "Compare role icons"
+wait "Task number 1 for the strip" 8000
+expect-not "PRIVATE SCROLL INSTRUCTIONS"
+# the sideways wheel that moves them back by default moves them left here: the first worker tab leaves, the last comes in
+wheel 300 48 0 -600
+settle
+expect "Task number 7 for the strip" #2
+# P645.37: the sidebar now fits this full title after removing worker actions.
+# Exactly one visible occurrence is the sidebar; a second would be the tab.
+expect-not "Task number 1 for the strip" #2
+# the vertical wheel moves them back
+wheel 300 48 600
+settle
+expect "Task number 1 for the strip" #2
+expect-not "Task number 7 for the strip" #2
+quit
