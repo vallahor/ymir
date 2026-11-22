@@ -575,6 +575,10 @@ pub fn deny_text(arena: std.mem.Allocator, verdict: Verdict) Error![]const u8 {
     if (verdict.lock.len > 0) {
         return std.fmt.allocPrint(arena, "Blocked by a hard lock: {s}", .{verdict.lock});
     }
+    // A mode denial is not a denial by a configured rule.
+    if (verdict.layer == .mode) {
+        return "Blocked by ymir's read-only mode (the user did not allow it).";
+    }
     const layer = action.layer_name(verdict.layer);
     if (verdict.why.len > 0) {
         return std.fmt.allocPrint(arena, "Blocked by the {s} policy: {s} (rule \"{s}\").", .{ layer, verdict.why, verdict.rule });

@@ -340,7 +340,9 @@ pub const PolicyGate = struct {
     /// hard lock's text stays as it is.
     fn guided(gate: *PolicyGate, arena: std.mem.Allocator, outcome: *const check_module.Outcome) std.mem.Allocator.Error![]const u8 {
         const verdict = outcome.verdict;
-        if (verdict.rule.len == 0 or verdict.lock.len > 0) return outcome.text;
+        if (verdict.rule.len == 0 or verdict.lock.len > 0 or verdict.layer == .mode) {
+            return outcome.text;
+        }
         const key = try std.mem.concat(arena, u8, &.{ action.layer_name(verdict.layer), "\x00", verdict.rule });
         const line = gate.guide.line(key, gate.session != .main, gate.guide_on) orelse return outcome.text;
         return std.mem.concat(arena, u8, &.{ outcome.text, "\n", line });
