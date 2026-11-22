@@ -206,3 +206,59 @@ test "app timeline: messages, a code block, nested tool rows, and Enter opens a 
     try testing.expect(!app.view.open.isSet(1));
     try testing.expectEqual(@as(?u32, null), app.view.cursor);
 }
+
+/// An edit call with two changes (9 diff lines), a failed edit, and a file change with a
+/// unified diff.
+const diff_snapshot_json =
+    \\{"snapshot_seq":4,"session":{"id":"s_beta","status":"idle","last_seq":4},
+    \\ "items":[
+    \\  {"id":"i_1","kind":"user_message","status":"completed","data":{"text":"Rename them"}},
+    \\  {"id":"i_2","kind":"tool_call","status":"completed","data":{"tool":"edit","args":{"path":"a.zig","edits":[
+    \\   {"oldText":"const a = 1;\nconst b = 2;","newText":"const alpha = 1;\nconst beta = 2;"},
+    \\   {"oldText":"fn f() void {}\nfn g() void {}\n","newText":"fn first() void {}\nfn second() void {}\nfn third() void {}\n"}]},
+    \\   "output":"Edited a.zig (2 changes)","x-ymir/call_id":"c_1"}},
+    \\  {"id":"i_3","kind":"tool_call","status":"failed","data":{"tool":"edit","args":{"path":"b.zig","oldText":"x","newText":"y"},
+    \\   "error":"oldText not found","x-ymir/call_id":"c_2"}},
+    \\  {"id":"i_4","kind":"file_change","status":"completed","data":{"path":"c.zig","kind":"modify",
+    \\   "diff":"--- a/c.zig\n+++ b/c.zig\n@@ -1 +1 @@\n-old\n+new"}}
+    \\ ]}
+;
+
+/// The frames of the diff snapshot at `frame_metrics`: closed, then Enter on the edit row.
+fn diff_frames(
+    comptime closed_name: []const u8,
+    comptime open_name: []const u8,
+    frame_metrics: Metrics,
+) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: App = undefined;
+    try fixed_app(&app);
+    defer app.deinit();
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena, diff_snapshot_json, options);
+    try app.timeline.load(arena, snapshot);
+    app.focus = .timeline;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, frame_metrics);
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try expect_golden(closed_name, t.recorded());
+
+    for (0..3) |_| try t.press_key(.up, .{});
+    try t.press_key(.enter, .{});
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(@as(?u32, 1), app.view.cursor);
+    try expect_golden(open_name, t.recorded());
+}
+
+test "app timeline: an edit's diff block shows 8 lines and Enter shows all, in cells" {
+    try diff_frames("timeline_diff_cells.txt", "timeline_diff_open_cells.txt", .cells(80, 24));
+}
+
+test "app timeline: an edit's diff block shows 8 lines and Enter shows all, in pixels" {
+    const frame_metrics: Metrics = .pixels(.{ .width = 800, .height = 480 }, 1);
+    try diff_frames("timeline_diff_pixels.txt", "timeline_diff_open_pixels.txt", frame_metrics);
+}

@@ -1,8 +1,10 @@
 //! The timeline screen: the client's timeline model as text lines in a ymui scroll list. User
 //! and agent messages show their text (agent text with the markdown subset: plain lines and
 //! code blocks); a tool call, a command or a file change is one line with its status, a nested
-//! call indented under its parent, and Enter opens its output below it. The lines come again
-//! from the model each frame, so a streamed delta shows in the next frame.
+//! call indented under its parent, and Enter opens its output below it. An edit call and a file
+//! change show their diff under their line: removed lines on red, added lines on green, the
+//! first `BLOCK_LINES_COLLAPSED` lines until Enter. The lines come again from the model each
+//! frame, so a streamed delta shows in the next frame.
 
 const std = @import("std");
 const ymui = @import("ymui");
@@ -24,6 +26,9 @@ const KeyCommand = app_file.KeyCommand;
 pub const LINES_MAX: u32 = 1 << 20;
 /// The bytes of one drawn line; a longer line shows its start.
 pub const LINE_BYTES_MAX: u32 = 1024;
+/// The block lines a closed tool row shows (an edit's diff, a codemode script); Enter shows
+/// the rest.
+pub const BLOCK_LINES_COLLAPSED: u32 = 8;
 
 pub const LineKind = enum(u8) {
     /// The space before a message.
@@ -39,9 +44,16 @@ pub const LineKind = enum(u8) {
     note,
     /// An agent message's error.
     failure,
+    /// A line of a diff block: `+`, `-`, or another line (a unified diff's header or context).
+    diff_add,
+    diff_remove,
+    diff_context,
+    /// How many block lines a closed row hides, in `len`.
+    more,
 };
 
-/// A line: its row, and its part of the row's body (or of its extra for `failure`).
+/// A line: its row, and its part of the row's body (of its extra for `failure`, of its block
+/// for a block line).
 pub const Line = struct {
     row: u32,
     kind: LineKind,
@@ -107,7 +119,10 @@ pub const View = struct {
                 },
                 .tool_call, .command, .file_change => full: {
                     if (!try view.add(gpa, .{ .row = index, .kind = .tool, .first = true })) break :full false;
-                    if (!view.open.isSet(index)) break :full true;
+                    const open = view.open.isSet(index);
+                    if (!try view.add_block(gpa, row, open)) break :full false;
+                    // A file change's body is its diff: the block shows it.
+                    if (!open or row.kind == .file_change) break :full true;
                     break :full try view.add_lines(gpa, row, .output, false);
                 },
                 .reasoning, .request, .notice, .mail, .compaction, .reference, .worker, .@"x-ymir/custom" => try view.add(gpa, .{
@@ -149,6 +164,28 @@ pub const View = struct {
         return true;
     }
 
+    /// The block of a tool row under its line: all of it when `open`, else its first
+    /// `BLOCK_LINES_COLLAPSED` lines and a line with the count of the others.
+    fn add_block(view: *View, gpa: Allocator, row: RowView, open: bool) Allocator.Error!bool {
+        const kind = block_kind_of(row);
+        if (kind == .none) return true;
+        var lines: markdown.Lines = .init(block_of(row), false);
+        var shown: u32 = 0;
+        var hidden: u32 = 0;
+        while (lines.next()) |line| {
+            if (!open and shown >= BLOCK_LINES_COLLAPSED) {
+                hidden += 1;
+                continue;
+            }
+            const line_kind = diff_line_kind(lines.bytes(line), row.kind == .file_change);
+            const block_line: Line = .{ .row = row.index, .kind = line_kind, .start = line.start, .len = line.len };
+            if (!try view.add(gpa, block_line)) return false;
+            shown += 1;
+        }
+        if (hidden == 0) return true;
+        return view.add(gpa, .{ .row = row.index, .kind = .more, .len = hidden });
+    }
+
     fn add(view: *View, gpa: Allocator, line: Line) Allocator.Error!bool {
         if (view.lines.items.len >= LINES_MAX) return false;
         try view.lines.append(gpa, line);
@@ -170,6 +207,40 @@ fn openable(kind: wire.ItemKind) bool {
     return switch (kind) {
         .tool_call, .command, .file_change => true,
         else => false,
+    };
+}
+
+/// The block a row shows under its line. A failed edit wrote nothing, so it shows none.
+fn block_kind_of(row: RowView) timeline_file.BlockKind {
+    return switch (row.detail) {
+        .tool => |tool| if (tool.block_kind == .diff and row.state == .failed)
+            .none
+        else
+            tool.block_kind,
+        .file_change => .diff,
+        else => .none,
+    };
+}
+
+fn block_of(row: RowView) []const u8 {
+    return switch (row.detail) {
+        .tool => row.block,
+        .file_change => row.body,
+        else => "",
+    };
+}
+
+/// The kind of a diff line by its first byte. In a unified diff (`headers`) the `---` and
+/// `+++` lines name the files: they are not changes.
+fn diff_line_kind(bytes: []const u8, headers: bool) LineKind {
+    if (bytes.len == 0) return .diff_context;
+    if (headers) {
+        if (std.mem.startsWith(u8, bytes, "---") or std.mem.startsWith(u8, bytes, "+++")) return .diff_context;
+    }
+    return switch (bytes[0]) {
+        '+' => .diff_add,
+        '-' => .diff_remove,
+        else => .diff_context,
     };
 }
 
@@ -217,7 +288,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             .width = .{ .percent = 1 },
             .height = .{ .fixed = ctx.metrics.line },
             .gap = .sm,
-            .fill = if (selected) .selection else if (line.kind == .code) .surface else .none,
+            .fill = if (selected and !keeps_fill(line.kind)) .selection else fill_of(line.kind),
         });
         try draw_line(view, ctx, line, row);
         ymui.row_end(ctx);
@@ -225,8 +296,31 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     ymui.scroll.scroll_list_end(ctx);
 }
 
+fn fill_of(kind: LineKind) ColorToken {
+    return switch (kind) {
+        .code => .surface,
+        .diff_add => .diff_add,
+        .diff_remove => .diff_remove,
+        else => .none,
+    };
+}
+
+/// A diff line keeps its color under the cursor: the change stays readable.
+fn keeps_fill(kind: LineKind) bool {
+    return switch (kind) {
+        .diff_add, .diff_remove => true,
+        else => false,
+    };
+}
+
 fn draw_line(view: *const View, ctx: *Context, line: Line, row: RowView) Error!void {
-    const part = row.body[line.start..][0..line.len];
+    const part = switch (line.kind) {
+        .diff_add, .diff_remove, .diff_context => block_of(row)[line.start..][0..line.len],
+        .failure => row.extra[0..line.len],
+        // A count, not a part of a text.
+        .more => "",
+        else => row.body[line.start..][0..line.len],
+    };
     switch (line.kind) {
         .blank => {},
         .user => {
@@ -239,7 +333,7 @@ fn draw_line(view: *const View, ctx: *Context, line: Line, row: RowView) Error!v
         },
         .text => _ = try ymui.label(ctx, @src(), clip(part), .{ .wrap = .none }),
         .code => _ = try ymui.label(ctx, @src(), clip(part), .{ .role = .mono, .wrap = .none }),
-        .failure => _ = try ymui.label(ctx, @src(), clip(row.extra[0..line.len]), .{ .color = .danger, .wrap = .none }),
+        .failure => _ = try ymui.label(ctx, @src(), clip(part), .{ .color = .danger, .wrap = .none }),
         .note => {
             _ = try ymui.label(ctx, @src(), @tagName(row.kind), .{ .color = .faint, .wrap = .none });
             _ = try ymui.label(ctx, @src(), clip(if (part.len > 0) part else row.title), .{ .color = .muted, .wrap = .none });
@@ -256,6 +350,19 @@ fn draw_line(view: *const View, ctx: *Context, line: Line, row: RowView) Error!v
         .output => {
             try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
             _ = try ymui.label(ctx, @src(), clip(part), .{ .role = .mono, .color = .muted, .wrap = .none });
+        },
+        .diff_add, .diff_remove, .diff_context => {
+            try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
+            _ = try ymui.label(ctx, @src(), clip(part), .{ .role = .mono, .wrap = .none });
+        },
+        .more => {
+            try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
+            var buffer: [64]u8 = undefined;
+            const noun = if (line.len == 1) "line" else "lines";
+            const shown = std.mem.print(&buffer, "… {d} more {s}", .{ line.len, noun }) catch
+                unreachable;
+            const options: ymui.element.LabelOptions = .{ .role = .mono, .color = .faint, .wrap = .none };
+            _ = try ymui.label(ctx, @src(), shown, options);
         },
     }
 }
