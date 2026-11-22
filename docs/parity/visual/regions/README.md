@@ -1,5 +1,7 @@
 # First-screen region checks
 
+[Tab centers and Diff glyph sizes at 1× and 2×](sizes.md)
+
 ## Current GUI method
 
 1. At reference commit `a0301b53d`, read the component, the code that places it, and its tests. Cite those paths when defining the region checks. Use captures to verify the result, not to infer the layout rules.

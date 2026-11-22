@@ -18,6 +18,21 @@ fn mark(ctx: *const a.Context, area: a.Rect, label: []const u8, plus: bool) ?Mar
     return null;
 }
 
+pub fn centers(r: *a.Report, d: *a.Driver, ctx: *const a.Context) !void {
+    const center = a.bounds(ctx, "center_tabs");
+    const main = if (center) |c| mark(ctx, c, "Main", false) else null;
+    const plus = if (center) |c| mark(ctx, c, "", true) else null;
+    const ink = @import("glyph_ink.zig");
+    var frame = try d.inner.capture(std.testing.allocator);
+    defer frame.deinit(std.testing.allocator);
+    inline for (.{ main, plus }, .{ "Main", "plus" }) |glyph, name| {
+        const box = if (glyph) |g| g.rect else null;
+        const want: f32 = if (frame.width == 1920) -0.5 else 0;
+        const got = ink.center_offset(frame, center, box);
+        r.number("tabs." ++ name ++ "-ink-center-pt", want, got, 0.5);
+    }
+}
+
 pub fn run(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context) !void {
     const center = a.box(260, 32, 596, 32);
     const main = mark(ctx, center, "Main", false);
@@ -60,6 +75,8 @@ pub fn run(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context) !void {
         a.box(1352, 39, 14, 14),
         if (right) |p| p.rect else null,
     );
+
+    try centers(r, d, ctx);
 
     try d.script.press_key(.escape, .{});
     _ = try d.settle(ctx, app);

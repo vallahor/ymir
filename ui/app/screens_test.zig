@@ -1193,12 +1193,101 @@ test "app timeline: wide characters, combining marks and a long word wrap at a c
 /// The app frame with the right pane's files: four files, 238 added lines.
 fn diff_app(app: *App) !void {
     try frame_app(app);
-    try app.diff.load(&.{
+    try app.diff.load_ordered(&.{
         .{ .path = "ui/app/diff_view.zig", .add = 142 },
         .{ .path = "ui/app/toasts.zig", .add = 61 },
         .{ .path = "docs/gui-parity.md", .add = 23 },
         .{ .path = "build.zig", .add = 12 },
     }, "main", "main");
+}
+
+const sample_patch = "@@ -1,2 +1,2 @@\n top\n-\told\n+\tnew\n";
+
+fn with_hunks(app: *App) !void {
+    try app.diff.load_ordered(&.{
+        .{ .path = "src/x.lua", .add = 1, .del = 1, .patch = sample_patch, .spans = &.{.{
+            .start = sample_patch.len - 4,
+            .len = 3,
+            .role = .keyword,
+        }} },
+        .{ .path = "notes.txt", .add = 1, .patch = "--- /dev/null\n@@ -0,0 +1 @@\n+Note\n" },
+    }, "feat", "main");
+}
+
+test "app right pane: mono geometry, semantic colors and stable disclosure" {
+    var app: App = undefined;
+    try frame_app(&app);
+    defer app.deinit();
+    try with_hunks(&app);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    const head = try box_of(ctx, "file_0");
+    const row = try box_of(ctx, "diff_line_0");
+    // One mono line, then the next. The text follows the bar, number cell and rule.
+    try testing.expectEqual(head.y + 32, row.y);
+    try testing.expectEqual(19.5, row.height);
+    try testing.expectEqual(row.y + 19.5, (try box_of(ctx, "diff_line_1")).y);
+    try testing.expectEqual(3 + 8 + 8 + 8 + 2 + 8, app.diff.body.hits[0].text_x);
+    const record = t.recorded();
+    for ([_][]const u8{
+        "color=diff_add radius=none tag=diff_line_2",
+        "color=diff_remove radius=none tag=diff_line_1",
+        "role=mono color=text \"top\"",
+        "role=ui color=success \"notes.txt\"",
+        "code=keyword",
+        "role=mono color=success \"+2\"",
+        "role=mono color=danger \"-1\"",
+    }) |part| try testing.expect(std.mem.find(u8, record, part) != null);
+    const next = try box_of(ctx, "file_1");
+    try testing.expectEqual(row.y + 3 * 19.5, next.y);
+    try t.click_tag(ctx, "file_0");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("diff_line_0") == null);
+    try testing.expectEqual(head, try box_of(ctx, "file_0"));
+    try testing.expectEqual(row.y, (try box_of(ctx, "file_1")).y);
+    try t.click_tag(ctx, "file_0");
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(next, try box_of(ctx, "file_1"));
+    // Start in the gutter. Copy source bytes, including the tab, but no sign or number.
+    const from = ymui.event.Point{ .x = row.x + 3, .y = row.y + 20 };
+    const to = ymui.event.Point{ .x = from.x, .y = from.y + 19.5 };
+    try t.push(.{ .mouse = .{ .action = .press, .button = .left, .position = from } });
+    try t.push(.{ .motion = .{ .position = to, .button = .left } });
+    try t.push(.{ .mouse = .{ .action = .release, .button = .left, .position = to } });
+    _ = try t.settle(ctx, &app);
+    try t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'c', .mods = .{ .super = true } } });
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqualStrings("\told\n\tnew", t.clipboard_text());
+}
+
+test "app right pane: wheel over the diff does not move the timeline" {
+    var app: App = undefined;
+    try frame_app(&app);
+    defer app.deinit();
+    try with_hunks(&app);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    // Keep a timeline row below the center tabs while the Diff body overflows.
+    var t: Testing = .init(gpa, .cells(150, 8));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    const list = (try box_of(ctx, "diff_list")).center();
+    const before = try box_of(ctx, "diff_toolbar");
+    try t.push(.{ .wheel = .{ .position = list, .delta = .{ .x = 0, .y = 3 } } });
+    _ = try t.settle(ctx, &app);
+    try testing.expect(app.diff.body.first > 0);
+    try testing.expect(ctx.find_tag("file_0") == null);
+    try testing.expect(ctx.find_tag("diff_line_3") != null);
+    try testing.expectEqual(null, app.view.cursor);
+    try testing.expectEqual(before, try box_of(ctx, "diff_toolbar"));
+    const first = app.diff.body.first;
+    const center = (try box_of(ctx, "timeline")).center();
+    try t.push(.{ .wheel = .{ .position = center, .delta = .{ .x = 0, .y = -10 } } });
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(first, app.diff.body.first);
 }
 
 test "app right pane: the tab strip, the toolbar and the file rows, in pixels" {
@@ -1265,8 +1354,9 @@ test "app right pane: the tab strip, the toolbar and the file rows, in pixels" {
 
 test "app right pane: the terminal form at 150 columns" {
     var app: App = undefined;
-    try diff_app(&app);
+    try frame_app(&app);
     defer app.deinit();
+    try with_hunks(&app);
     app.toasts.push_error("model not found: foo", 0);
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
@@ -1398,7 +1488,7 @@ test "app right pane: open both view menus and show Diff from the center" {
     try testing.expect(ctx.find_tag("right_card") != null);
 }
 
-test "app right pane: design gaps: refresh, the source button and the disk toast's button change nothing" {
+test "app right pane: refresh requests the open session diff once" {
     var app: App = undefined;
     try diff_app(&app);
     defer app.deinit();
@@ -1408,9 +1498,11 @@ test "app right pane: design gaps: refresh, the source button and the disk toast
     var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
     defer t.deinit();
     _ = try t.settle(ctx, &app);
-    // Design gap: refresh needs a wire diff, the source menu
-    // needs the other sources, "See what takes it" needs the storage view.
-    for ([_][]const u8{ "refresh", "source", "toast_button" }) |tag| {
+    try t.click_tag(ctx, "refresh");
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(app_file.Intent.load_diff, app.take_intent());
+    try testing.expectEqual(app_file.Intent.none, app.take_intent());
+    for ([_][]const u8{ "source", "toast_button" }) |tag| {
         try t.click_tag(ctx, tag);
         _ = try t.settle(ctx, &app);
     }

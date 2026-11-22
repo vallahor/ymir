@@ -108,6 +108,7 @@ pub const Method = enum {
     @"settings/read",
     @"settings/write",
     @"settings/schema",
+    @"vcs/diff",
     @"x-ymir/files/find",
     @"x-ymir/symbols/find",
     @"x-ymir/grammars/status",
@@ -620,6 +621,14 @@ pub const SettingsWriteResult = struct {
     seq: i64,
 };
 
+pub const VcsDiffParams = struct {
+    session: []const u8,
+    path: ?[]const u8 = null,
+    against: ?[]const u8 = null,
+};
+
+pub const VcsDiffResult = struct { diff: []const u8 };
+
 /// The params type of a method.
 pub fn Params(comptime method: Method) type {
     return switch (method) {
@@ -645,6 +654,7 @@ pub fn Params(comptime method: Method) type {
         .@"request/respond" => RespondParams,
         .@"settings/read" => SettingsReadParams,
         .@"settings/write" => SettingsWriteParams,
+        .@"vcs/diff" => VcsDiffParams,
         .@"x-ymir/files/find" => FilesFindParams,
         .@"x-ymir/symbols/find" => SymbolsFindParams,
         .@"x-ymir/grammars/status" => SessionParams,
@@ -672,6 +682,7 @@ pub fn Result(comptime method: Method) type {
         .@"settings/read" => SettingsReadResult,
         .@"settings/write" => SettingsWriteResult,
         .@"settings/schema" => SettingsSchemaResult,
+        .@"vcs/diff" => VcsDiffResult,
         .@"x-ymir/files/find" => FilesFindResult,
         .@"x-ymir/symbols/find" => SymbolsFindResult,
         .@"x-ymir/grammars/status" => GrammarsStatusResult,
