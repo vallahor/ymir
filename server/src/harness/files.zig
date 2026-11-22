@@ -84,6 +84,8 @@ pub const Context = struct {
     /// The definitions and references of read's and grep's definition forms; null: the line
     /// finder's guesses. It must be safe to call from several threads.
     finder: ?finder_module.Finder = null,
+    /// grep's model rows show the match column (`YMIR_GREP_COL=1`, a bench control arm).
+    grep_column: bool = false,
 };
 
 /// The arguments of one call: a JSON object.
@@ -888,6 +890,8 @@ const GrepRun = struct {
     nav: bool,
     context_lines: u32,
     limit: u32,
+    /// The model rows show the match column.
+    column: bool = false,
     rows: std.ArrayList(model_text.Hit) = .empty,
     plain: std.ArrayList(PlainLine) = .empty,
     items: std.ArrayList(GrepItem) = .empty,
@@ -931,6 +935,7 @@ const GrepRun = struct {
                 .text = shown_text,
                 .role = hit_role.of(file.shown, text, match.column, entries, enclosing, line),
                 .enclosing = try run.arena.dupe(u8, enclosing),
+                .col = if (run.column) match.column + 1 else null,
             });
             try run.items.append(run.arena, .{ .path = file.shown, .line = line, .col = match.column + 1, .text = shown_text });
             if (file.grammar) run.code_hits += 1;
@@ -1095,7 +1100,7 @@ pub fn grep(arena: std.mem.Allocator, context: *const Context, args: Args, struc
         files = &single;
     }
 
-    var run: GrepRun = .{ .arena = arena, .finder = finder, .guesses = lines_state.finder(), .form = form, .nav = nav, .context_lines = context_lines, .limit = limit };
+    var run: GrepRun = .{ .arena = arena, .finder = finder, .guesses = lines_state.finder(), .form = form, .nav = nav, .context_lines = context_lines, .limit = limit, .column = context.grep_column };
     for (files) |file| {
         search.stop.check() catch |err| return stopped(arena, "grep", err);
         if (glob) |g| {
@@ -1763,6 +1768,18 @@ test "harness files: grep rows carry a role and an enclosing definition, find an
         \\
     , hits.text);
     try testing.expectEqualStrings("{\"items\":[{\"path\":\"src/a.zig\",\"line\":1,\"col\":4,\"text\":\"fn main() void {}\"},{\"path\":\"src/a.zig\",\"line\":2,\"col\":11,\"text\":\"const x = main;\"}],\"truncated\":false}", hits.details_json);
+    // The bench's control arm (YMIR_GREP_COL=1): the rows show the column again.
+    fixture.context.grep_column = true;
+    const columns = try fixture.search(grep, "{\"pattern\":\"ma[i]n\\\\b\",\"glob\":\"*.zig\"}", false);
+    fixture.context.grep_column = false;
+    try testing.expectEqualStrings(
+        \\summary: 2 occurrences of ma[i]n\b in 1 file
+        \\shown: all
+        \\"src/a.zig"[2]{line,col,role,enclosing,text:raw}:
+        \\  1,4,def,main,fn main() void {}
+        \\  2,11,ref,x,const x = main;
+        \\
+    , columns.text);
     const bad = try fixture.search(grep, "{\"pattern\":\"(a\"}", false);
     try testing.expect(bad.failed);
     const none = try fixture.search(grep, "{\"pattern\":\"qqq\"}", false);

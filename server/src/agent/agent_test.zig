@@ -161,6 +161,8 @@ const TestTools = struct {
     failed: bool = false,
     /// Each call runs one call of its own, as a script does, and shows it to the observer.
     script_call: bool = false,
+    /// The set also has codemode.
+    with_codemode: bool = false,
 
     const NESTED = [_]tools_module.Nested{
         .{ .name = "read", .args_json = "{}", .text = "", .failed = false },
@@ -172,6 +174,9 @@ const TestTools = struct {
         .{ .name = "bash", .description = "Run a shell command.", .schema = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}}}" },
         .{ .name = "read", .description = "Read a file.", .schema = "{\"type\":\"object\"}" },
         .{ .name = "edit", .description = "Edit a file.", .schema = "{\"type\":\"object\"}" },
+    };
+    const SCHEMAS_CODEMODE = SCHEMAS ++ [_]types.ToolSchema{
+        .{ .name = "codemode", .description = "Run a script.", .schema = "{\"type\":\"object\"}" },
     };
 
     fn tools(t: *TestTools) tools_module.Tools {
@@ -186,7 +191,8 @@ const TestTools = struct {
         return @ptrCast(@alignCast(context));
     }
 
-    fn schemas(_: *anyopaque) []const types.ToolSchema {
+    fn schemas(context: *anyopaque) []const types.ToolSchema {
+        if (from(context).with_codemode) return &SCHEMAS_CODEMODE;
         return &SCHEMAS;
     }
 
@@ -823,6 +829,74 @@ const REWIND_REPLIES = [_]fake.Reply{
     .{ .recorded = one_call("r3", "rewind", "{\\\"report\\\":\\\"the bug is at a.zig:7\\\"}") },
     .{ .script = .{ .text = "done" } },
 };
+
+test "agent core: thinking: the setting goes out in the provider's form from the next request" {
+    const replies = [_]fake.Reply{ .{ .script = .{ .text = "one" } }, .{ .script = .{ .text = "two" } }, .{ .script = .{ .text = "three" } } };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.descriptor.flags.effort_levels = true;
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    // Adaptive (the default): no effort, the provider decides.
+    try h.native.agent().prompt("a");
+    try pull(&h.native, &out, null);
+    // An effort level: the chat wire's reasoning_effort.
+    h.native.set_thinking(.low);
+    try h.native.agent().prompt("b");
+    try pull(&h.native, &out, null);
+    // Off on GLM: its thinking block is disabled.
+    h.descriptor.quirks.glm = true;
+    h.native.set_thinking(.off);
+    try h.native.agent().prompt("c");
+    try pull(&h.native, &out, null);
+    try h.finish();
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(@as(usize, 3), bodies.len);
+    try testing.expect(std.mem.find(u8, bodies[0], "reasoning_effort") == null);
+    try testing.expect(std.mem.find(u8, bodies[1], "\"reasoning_effort\":\"low\"") != null);
+    try testing.expect(std.mem.find(u8, bodies[2], "\"thinking\":{\"type\":\"disabled\"") != null);
+    try testing.expect(std.mem.find(u8, bodies[2], "reasoning_effort") == null);
+}
+
+test "agent core: tools mode codemode: the provider gets codemode alone and a direct call is refused" {
+    const replies = [_]fake.Reply{ .{ .recorded = TWO_CALLS }, .{ .script = .{ .text = "ok" } } };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{ .with_codemode = true };
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    h.native.set_tools_mode(.codemode);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt("list the files");
+    try pull(&h.native, &out, null);
+    // No direct call ran.
+    try testing.expectEqualStrings("", t.runs.items);
+    try h.finish();
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(@as(usize, 2), bodies.len);
+    try testing.expect(std.mem.find(u8, bodies[0], "\"name\":\"codemode\"") != null);
+    for ([_][]const u8{ "bash", "read", "edit" }) |name| {
+        var buffer: [32]u8 = undefined;
+        const field = try std.fmt.bufPrint(&buffer, "\"name\":\"{s}\"", .{name});
+        try testing.expect(std.mem.find(u8, bodies[0], field) == null);
+    }
+    try testing.expect(std.mem.find(u8, bodies[1], "Direct tool calls are off for this model: bash did not run. Call codemode and run it in the script: tools.bash{...}.") != null);
+    try testing.expect(std.mem.find(u8, bodies[1], "read did not run") != null);
+}
+
+test "agent core: tools mode all: every tool goes to the provider" {
+    var t: TestTools = .{ .with_codemode = true };
+    const offered = t.tools().schemas();
+    try testing.expectEqual(offered.len, native_module.schemas_for(offered, .all).len);
+    const alone = native_module.schemas_for(offered, .codemode);
+    try testing.expectEqual(@as(usize, 1), alone.len);
+    try testing.expectEqualStrings("codemode", alone[0].name);
+    // A set with no codemode goes out whole.
+    try testing.expectEqual(TestTools.SCHEMAS.len, native_module.schemas_for(&TestTools.SCHEMAS, .codemode).len);
+}
 
 test "agent core: rewind: the messages since the checkpoint leave the context and the report takes their place" {
     var h: Harness = undefined;

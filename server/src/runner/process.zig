@@ -542,6 +542,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     checks_with_parsers.io = io;
     checks_with_parsers.files = loads.checks_files;
     session_tools.harness.checks = checks_with_parsers;
+    session_tools.harness.context.grep_column = std.meta.stringToEnum(EnvSwitch, init.environ_map.get("YMIR_GREP_COL") orelse "") == .@"1";
     // The backends of grep and find: fff from YMIR_FFF_LIB, the installed version or the one
     // beside the binary, then rg from PATH.
     var program_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -641,8 +642,10 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .effort_escalate = try settings_layers.effort_escalate(arena, &loaded.stack),
         .transport = .{ .call_body = bench_files.call_body, .http_log = bench_files.http_log },
         .run_stats = bench_files.run_stats,
+        .thinking = try settings_layers.thinking_level(arena, &loaded.stack),
     });
     defer models.deinit();
+    models.put_tools_settings(try models.tools_settings_of(&loaded.stack));
     models.hooks = undo.hooks();
     models.registry = &plugins.registry;
     models.tools = session_catalog.tools();
@@ -1196,6 +1199,9 @@ const PolicyFeed = struct {
         const preferred = try settings_layers.codemode_preferred(scratch.allocator(), stack);
         const effort = try settings_layers.effort_escalate(scratch.allocator(), stack);
         const search_order = try settings_layers.search_order(scratch.allocator(), stack);
+        const thinking = try settings_layers.thinking_level(scratch.allocator(), stack);
+        var tools_settings = try feed.models.tools_settings_of(stack);
+        errdefer tools_settings.arena.deinit();
         var next = try feed.gate.build(stack, mode_written);
         errdefer next.deinit();
         const block = try policy_section.text(feed.models.gpa, &next, feed.section_on);
@@ -1206,6 +1212,8 @@ const PolicyFeed = struct {
         feed.gate.put(next, mode_written);
         feed.models.set_policy_block(block);
         feed.models.set_effort_escalate(effort);
+        feed.models.set_thinking(thinking);
+        feed.models.put_tools_settings(tools_settings);
         if (feed.grammars) |grammars| grammars.set_auto_download(auto_download);
         if (feed.catalog) |catalog| catalog.set_preferred(preferred);
         if (feed.search) |searcher| searcher.set_order(search_order);
@@ -1264,15 +1272,58 @@ const Models = struct {
     registry: ?*const plugin.registry.Registry = null,
     /// The registry generation of `selected`; a new one selects again.
     generation: u32 = 0,
+    /// The `tools_mode` and `tools_mode_models` members of each layer (in `tools_arena`):
+    /// each select gives the new model its tools mode.
+    tools_stack: settings_layers.Stack,
+    tools_arena: std.heap.ArenaAllocator,
+
+    /// The settings keys of the tools mode, and the environment variable over them.
+    const TOOLS_KEYS = [_][]const u8{ "tools_mode", "tools_mode_models" };
+    const TOOLS_ENV = "YMIR_TOOLS";
+
+    /// The tools settings of a stack and the mode of the model in force under them.
+    const ToolsSettings = struct {
+        arena: std.heap.ArenaAllocator,
+        stack: settings_layers.Stack,
+        mode: tools_module.Mode,
+    };
 
     fn init(gpa: std.mem.Allocator, io: std.Io, clock: Clock, env: *const std.process.Environ.Map, fake_only: bool, base: native_module.Config) Models {
-        return .{ .gpa = gpa, .io = io, .clock = clock, .env = env, .fake_only = fake_only, .base = base, .fake = .init(gpa), .model_arena = .init(gpa) };
+        return .{ .gpa = gpa, .io = io, .clock = clock, .env = env, .fake_only = fake_only, .base = base, .fake = .init(gpa), .model_arena = .init(gpa), .tools_stack = settings_layers.empty_stack(), .tools_arena = .init(gpa) };
+    }
+
+    /// The tools settings of `stack`, with the mode of the model in force.
+    fn tools_settings_of(models: *const Models, stack: *const settings_layers.Stack) error{OutOfMemory}!ToolsSettings {
+        var arena: std.heap.ArenaAllocator = .init(models.gpa);
+        errdefer arena.deinit();
+        const kept = try settings_layers.keep_keys(arena.allocator(), stack, &TOOLS_KEYS);
+        const mode = try models.tools_mode_for(&kept, models.selected.items);
+        return .{ .arena = arena, .stack = kept, .mode = mode };
+    }
+
+    /// Takes `settings`: the tools settings in force from now on.
+    fn put_tools_settings(models: *Models, settings: ToolsSettings) void {
+        models.tools_arena.deinit();
+        models.tools_arena = settings.arena;
+        models.tools_stack = settings.stack;
+        if (models.native_ready) models.native.set_tools_mode(settings.mode);
+    }
+
+    fn tools_mode_for(models: *const Models, stack: *const settings_layers.Stack, model: []const u8) error{OutOfMemory}!tools_module.Mode {
+        return settings_layers.tools_mode_of(models.gpa, stack, model, models.env.get(TOOLS_ENV));
+    }
+
+    /// The `thinking` setting in force from the next request.
+    fn set_thinking(models: *Models, level: native_module.thinking_module.Level) void {
+        models.base.thinking = level;
+        if (models.native_ready) models.native.set_thinking(level);
     }
 
     fn deinit(models: *Models) void {
         if (models.native_ready) models.native.deinit();
         models.fake.deinit();
         models.model_arena.deinit();
+        models.tools_arena.deinit();
         models.selected.deinit(models.gpa);
         models.gpa.free(models.policy_text);
         models.gpa.free(models.tooling_text);
@@ -1367,6 +1418,7 @@ const Models = struct {
         errdefer next_arena.deinit();
         const entries: []const plugin.registry.Entry = if (models.registry) |registry| registry.entries else &.{};
         const found = try model_of(next_arena.allocator(), full, models.env, entries);
+        const tools_mode = try models.tools_mode_for(&models.tools_stack, full);
         errdefer comptime unreachable;
         models.selected.clearRetainingCapacity();
         models.selected.appendSliceAssumeCapacity(full);
@@ -1399,6 +1451,7 @@ const Models = struct {
             if (models.tooling_source) |source| models.native.set_tooling_source(source);
             models.native_ready = true;
         }
+        models.native.set_tools_mode(tools_mode);
         models.slot = slot;
         models.model_arena.deinit();
         models.model_arena = next_arena;
@@ -2190,6 +2243,44 @@ test "runner process: the policy feed puts a new policy in the gate and in the l
     stack = settings_layers.empty_stack();
     try feed.sink().swap(&stack, false);
     try testing.expectEqual(@as(usize, 0), models.native.policy_now.len);
+}
+
+test "runner process: the tools mode: YMIR_TOOLS first, then the model's row, then tools_mode; each select and each settings change" {
+    const testing = std.testing;
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("YMIR_PROVIDER_FAKE_URL", "http://127.0.0.1:9/v1");
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
+    var models: Models = .init(testing.allocator, testing.io, clock.clock(), &env, false, .{
+        .descriptor = undefined,
+        .model = "",
+        .session = "s_1",
+        .parts = .{ .cwd = "/p", .date = "2026-01-01" },
+        .keepwarm = false,
+    });
+    defer models.deinit();
+    const agent = models.agent();
+    try agent.select_model("fake/m1");
+    try testing.expectEqual(tools_module.Mode.all, models.native.tools_mode.load(.acquire));
+    // The settings: a row for fake/m2 only.
+    var stack = settings_layers.empty_stack();
+    stack.set(.global, .{ .members = &.{.{ .key = "tools_mode_models", .value = "{\"fake/m2\":\"codemode\"}" }} });
+    models.put_tools_settings(try models.tools_settings_of(&stack));
+    try testing.expectEqual(tools_module.Mode.all, models.native.tools_mode.load(.acquire));
+    try agent.select_model("fake/m2");
+    try testing.expectEqual(tools_module.Mode.codemode, models.native.tools_mode.load(.acquire));
+    try agent.select_model("fake/m1");
+    try testing.expectEqual(tools_module.Mode.all, models.native.tools_mode.load(.acquire));
+    // YMIR_TOOLS comes before the settings.
+    try env.put("YMIR_TOOLS", "codemode");
+    try agent.select_model("fake/m3");
+    try testing.expectEqual(tools_module.Mode.codemode, models.native.tools_mode.load(.acquire));
+    try env.put("YMIR_TOOLS", "all");
+    try agent.select_model("fake/m2");
+    try testing.expectEqual(tools_module.Mode.all, models.native.tools_mode.load(.acquire));
+    // The thinking setting reaches the live agent.
+    models.set_thinking(.high);
+    try testing.expectEqual(native_module.thinking_module.Level.high, models.native.thinking_level.load(.acquire));
 }
 
 test "runner process: the model in force picks the agent and its provider model" {
