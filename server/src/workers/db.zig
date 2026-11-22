@@ -89,7 +89,8 @@ pub fn run_load_held(db: Db, gpa: std.mem.Allocator) Error![]Run {
 /// Marks the end notice of run `id` as told on its row. The caller writes the notice in the
 /// same transaction: a crash then leaves both or neither, and a restart never sends it twice.
 pub fn run_told_mark(db: Db, id: []const u8) Error!void {
-    var statement = try db.prepare("UPDATE run SET data = json_set(data, '$.told', json('true')) WHERE id = ?1");
+    const sql = "UPDATE run SET data = json_set(data, '$.told', json('true')) WHERE id = ?1";
+    var statement = try db.prepare(sql);
     defer statement.finalize();
     try statement.bind_text(1, id);
     _ = try statement.step();

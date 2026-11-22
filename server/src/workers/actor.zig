@@ -126,7 +126,12 @@ pub const Msg = union(enum) {
     /// The run's done{} gave its status.
     /// `review`: its pending risk review as JSON; empty: none.
     /// `git`: the git facts of its checkout as JSON; empty: none.
-    report: struct { run: u32, status: run_module.Report, review: []const u8 = "", git: []const u8 = "" },
+    report: struct {
+        run: u32,
+        status: run_module.Report,
+        review: []const u8 = "",
+        git: []const u8 = "",
+    },
     /// The bell rang for a new mail row to `run`.
     mail: struct { run: u32, sender: []const u8, reply_to: i64 = 0 },
     /// The end notice of `run` reached its parent (after the scheduler's hold point).

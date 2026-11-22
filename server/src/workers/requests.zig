@@ -157,8 +157,16 @@ fn handle(scheduler: *scheduler_module.Scheduler, arena: std.mem.Allocator, send
         .report => {
             const status = request.status orelse return .{ .ok = false, .@"error" = "report needs a status: pass, issues or blocked" };
             const index = scheduler.actor.find(sender) orelse return .{ .ok = false, .@"error" = "no such run" };
-            const git = if (request.git) |facts| try std.json.Stringify.valueAlloc(arena, facts, .{}) else "";
-            try scheduler.send(.{ .report = .{ .run = index, .status = status, .review = request.review, .git = git } });
+            const git = if (request.git) |facts|
+                try std.json.Stringify.valueAlloc(arena, facts, .{})
+            else
+                "";
+            try scheduler.send(.{ .report = .{
+                .run = index,
+                .status = status,
+                .review = request.review,
+                .git = git,
+            } });
             return .{ .ok = true, .id = sender };
         },
     }

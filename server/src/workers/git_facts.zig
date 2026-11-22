@@ -42,20 +42,25 @@ pub const GitFacts = struct {
 pub fn read(arena: Allocator, io: Io, cwd: []const u8) error{OutOfMemory}!?GitFacts {
     if (cwd.len == 0) return null;
     // One command: the common git folder, the HEAD commit and the branch ("HEAD": detached).
-    const own = (try risk_review.git(arena, io, cwd, &.{ "rev-parse", "--path-format=absolute", "--git-common-dir", "HEAD", "--abbrev-ref", "HEAD" })) orelse return null;
+    const own_args = [_][]const u8{
+        "rev-parse", "--path-format=absolute", "--git-common-dir", "HEAD", "--abbrev-ref", "HEAD",
+    };
+    const own = (try risk_review.git(arena, io, cwd, &own_args)) orelse return null;
     var own_lines = std.mem.tokenizeAny(u8, own, "\r\n");
     const common = own_lines.next() orelse return null;
     const head = own_lines.next() orelse return null;
     var facts: GitFacts = .{ .head = head, .branch = name_of(own_lines.next()) };
     const git_dir = try std.fmt.allocPrint(arena, "--git-dir={s}", .{common});
-    if (try risk_review.git(arena, io, cwd, &.{ git_dir, "rev-parse", "HEAD", "--abbrev-ref", "HEAD" })) |main| {
+    const main_args = [_][]const u8{ git_dir, "rev-parse", "HEAD", "--abbrev-ref", "HEAD" };
+    if (try risk_review.git(arena, io, cwd, &main_args)) |main| {
         var main_lines = std.mem.tokenizeAny(u8, main, "\r\n");
         const base_head = main_lines.next() orelse "";
         facts.base = name_of(main_lines.next());
         const on_base = facts.branch.len != 0 and std.mem.eql(u8, facts.branch, facts.base);
         if (base_head.len != 0 and !on_base) {
             const range = try std.fmt.allocPrint(arena, "{s}...HEAD", .{base_head});
-            if (try risk_review.git(arena, io, cwd, &.{ "rev-list", "--left-right", "--count", range })) |counts| {
+            const count_args = [_][]const u8{ "rev-list", "--left-right", "--count", range };
+            if (try risk_review.git(arena, io, cwd, &count_args)) |counts| {
                 var fields = std.mem.tokenizeAny(u8, counts, " \t\r\n");
                 facts.behind = count_of(fields.next());
                 facts.ahead = count_of(fields.next());
@@ -96,11 +101,19 @@ pub fn short(head: []const u8) []const u8 {
 /// behind main · 1 uncommitted file".
 pub fn write_line(w: *std.Io.Writer, facts: *const GitFacts) std.Io.Writer.Error!void {
     try w.writeAll("Git: ");
-    if (facts.branch.len != 0) try w.print("branch {s}", .{facts.branch}) else try w.writeAll("detached");
+    if (facts.branch.len != 0) {
+        try w.print("branch {s}", .{facts.branch});
+    } else try w.writeAll("detached");
     try w.print(" · head {s}", .{short(facts.head)});
-    if (facts.ahead) |ahead| try w.print(" · {d} ahead, {d} behind {s}", .{ ahead, facts.behind.?, if (facts.base.len != 0) facts.base else "the base" });
+    if (facts.ahead) |ahead| {
+        const base = if (facts.base.len != 0) facts.base else "the base";
+        try w.print(" · {d} ahead, {d} behind {s}", .{ ahead, facts.behind.?, base });
+    }
     if (facts.dirty) |dirty| {
-        if (dirty == 0) try w.writeAll(" · clean") else try w.print(" · {d} uncommitted file{s}", .{ dirty, if (dirty == 1) "" else "s" });
+        const plural = if (dirty == 1) "" else "s";
+        if (dirty == 0) {
+            try w.writeAll(" · clean");
+        } else try w.print(" · {d} uncommitted file{s}", .{ dirty, plural });
     }
 }
 
@@ -119,7 +132,8 @@ fn git_test(io: Io, cwd: []const u8, args: []const []const u8) !void {
 /// A repository on `main` with one commit and a worktree on branch `ymir/w` with 2 commits
 /// and one uncommitted file. Returns the worktree's path, in `arena`.
 pub fn test_repo(arena: Allocator, io: Io, tmp: *testing.TmpDir) ![]const u8 {
-    const root = try std.fs.path.join(arena, &.{ try tmp.dir.realPathFileAlloc(io, ".", arena), "repo" });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const root = try std.fs.path.join(arena, &.{ base, "repo" });
     try tmp.dir.createDirPath(io, "repo");
     try git_test(io, root, &.{ "init", "-q", "-b", "main" });
     try tmp.dir.writeFile(io, .{ .sub_path = "repo/readme.md", .data = "a\n" });
@@ -155,7 +169,8 @@ test "git facts: a worktree with 2 commits and one uncommitted file; the main ch
     try testing.expect(!facts.no_changes());
     var out: std.Io.Writer.Allocating = .init(arena);
     try write_line(&out.writer, &facts);
-    const want = try std.fmt.allocPrint(arena, "Git: branch ymir/w · head {s} · 2 ahead, 0 behind main · 1 uncommitted file", .{facts.head[0..SHORT_LEN]});
+    const line = "Git: branch ymir/w · head {s} · 2 ahead, 0 behind main · 1 uncommitted file";
+    const want = try std.fmt.allocPrint(arena, line, .{facts.head[0..SHORT_LEN]});
     try testing.expectEqualStrings(want, out.written());
 
     // The main checkout is on the base: ahead and behind are unknown, so it is never "no changes".
@@ -174,5 +189,6 @@ test "git facts: a worktree with 2 commits and one uncommitted file; the main ch
 
     // No checkout: no facts.
     try testing.expectEqual(null, try read(arena, io, ""));
-    try testing.expectEqual(null, try read(arena, io, try std.fs.path.join(arena, &.{ tree, "missing" })));
+    const missing = try std.fs.path.join(arena, &.{ tree, "missing" });
+    try testing.expectEqual(null, try read(arena, io, missing));
 }

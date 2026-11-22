@@ -138,17 +138,28 @@ pub fn end_text(gpa: std.mem.Allocator, run: *const Run, subtree: run_module.Usa
     const git = git_of(review_arena.allocator(), run);
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
-    end_text_write(&out.writer, run, subtree, answer, review, git, config) catch return error.OutOfMemory;
+    end_text_write(&out.writer, run, subtree, answer, review, git, config) catch
+        return error.OutOfMemory;
     return out.toOwnedSlice();
 }
 
 /// The git facts of a done run's report; null: none, or the row's JSON does not read.
 fn git_of(arena: std.mem.Allocator, run: *const Run) ?git_facts.GitFacts {
     if (run.state != .done or run.report_git.len == 0) return null;
-    return std.json.parseFromSliceLeaky(git_facts.GitFacts, arena, run.report_git, .{ .ignore_unknown_fields = true }) catch null;
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const GitFacts = git_facts.GitFacts;
+    return std.json.parseFromSliceLeaky(GitFacts, arena, run.report_git, options) catch null;
 }
 
-fn end_text_write(w: *std.Io.Writer, run: *const Run, subtree: run_module.Usage, answer: []const u8, review: []const u8, git: ?git_facts.GitFacts, config: actor_module.Config) std.Io.Writer.Error!void {
+fn end_text_write(
+    w: *std.Io.Writer,
+    run: *const Run,
+    subtree: run_module.Usage,
+    answer: []const u8,
+    review: []const u8,
+    git: ?git_facts.GitFacts,
+    config: actor_module.Config,
+) std.Io.Writer.Error!void {
     const head = switch (run.state) {
         .done => "completed",
         .cancelled => "cancelled",
@@ -211,7 +222,8 @@ pub const LOST = "no scheduler held it (its record was lost); its agent is gone"
 pub const ADOPT_CHECK_MS: i64 = cleanup_module.CHECK_MS;
 
 /// The named points between two writes where a test injects a failure (a crash).
-pub const FailPoint = enum { notice_before_told };
+/// `told_write`: the told mark fails as an ordinary row write.
+pub const FailPoint = enum { notice_before_told, told_write };
 
 /// The fail points: a no-op outside tests.
 pub const fail_points = struct {
@@ -626,13 +638,20 @@ pub const Scheduler = struct {
         try scheduler.db.begin_immediate();
         {
             errdefer scheduler.db.rollback();
-            _ = try db_module.mail_send(scheduler.db, .{ .sender = db_module.SENDER_YMIR, .recipient = recipient, .text = text, .read = read }, now);
+            const notice: db_module.Mail = .{
+                .sender = db_module.SENDER_YMIR,
+                .recipient = recipient,
+                .text = text,
+                .read = read,
+            };
+            _ = try db_module.mail_send(scheduler.db, notice, now);
             for (watchers) |watcher| {
                 _ = try db_module.mail_send(scheduler.db, .{ .sender = db_module.SENDER_YMIR, .recipient = watcher, .text = down }, now);
             }
             try fail_points.check(.notice_before_told);
-            db_module.run_told_mark(scheduler.db, run.id) catch |err| {
-                std.log.warn("workers: the told mark of run {s} did not reach project.db: {t}", .{ run.id, err });
+            told_mark(scheduler.db, run.id) catch |err| {
+                const warning = "workers: the told mark of run {s} did not reach project.db: {t}";
+                std.log.warn(warning, .{ run.id, err });
             };
         }
         try scheduler.db.commit();
@@ -642,6 +661,12 @@ pub const Scheduler = struct {
             for (watchers) |watcher| r.ring(watcher);
         }
         scheduler.send_end(.{ .told = .{ .run = index } });
+    }
+
+    /// The told mark of run `id` on its row (the `told_write` fail point fails it).
+    fn told_mark(db: db_module.Db, id: []const u8) (db_module.Error || error{Injected})!void {
+        try fail_points.check(.told_write);
+        try db_module.run_told_mark(db, id);
     }
 
     /// Sends the nudge notice of `index` to its parent as mail from `ymir` and rings it. Not
