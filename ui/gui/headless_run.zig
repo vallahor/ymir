@@ -648,7 +648,7 @@ const Runner = struct {
                 }
                 const steer = app.turn_running();
                 const line = try arena.print("{{\"type\":\"prompt\",\"message\":{f}{s}}}", .{
-                    std.json.fmt(typed, .{}),
+                    std.json.fmt(try app.composer.send_text(arena), .{}),
                     if (steer) ",\"streamingBehavior\":\"steer\"" else "",
                 });
                 try runner.log_sent(.prompt, line);
@@ -692,6 +692,7 @@ const Runner = struct {
             .create,
             .write_setting,
             .find_files,
+            .find_symbols,
             .grammars_status,
             .grammars_install,
             .grammars_never,
@@ -718,8 +719,22 @@ const Runner = struct {
         const intent = app.take_intent();
         _ = app.grammars.take_census_wanted();
         switch (intent) {
-            .none, .find_files, .grammars_status, .grammars_install, .grammars_never => {},
-            .write_setting, .palette_load, .interrupt => {},
+            .none, .grammars_status, .grammars_install, .grammars_never => {},
+            .write_setting, .interrupt => {},
+            .palette_load => try app.palette.fill(runner.gpa, .{}, .{}, &.{}),
+            .find_files => {
+                app.mention.asked = true;
+                try app.mention.set_paths(runner.gpa, app.mention.query(), &.{});
+            },
+            .find_symbols => {
+                app.mention.asked = true;
+                try app.mention.set_symbols(
+                    runner.gpa,
+                    app.mention.mention_path(),
+                    app.mention.query(),
+                    .{ .state = .unavailable },
+                );
+            },
             .open => |index| {
                 if (index >= app.session_count()) return;
                 try runner.open_session(runner.scripted_find(app.session_id(index)) orelse return);
@@ -729,7 +744,7 @@ const Runner = struct {
                 if (asked.command == null) return;
                 if (runner.scripted_current()) |open| try runner.start_session(open);
                 if (asked.command == .bash) app.set_shell_item("headless-command");
-                try app.composer.sent(runner.gpa, false);
+                app.composer.sent(false);
             },
             .respond => {
                 const open = runner.scripted_current() orelse return;
@@ -1632,6 +1647,7 @@ pub fn run(
     defer app.deinit();
     // The window starts with the keys in the prompt.
     app.focus = .composer;
+    app.palette.skill_rows = false;
     var runner: Runner = .{
         .gpa = gpa,
         .io = io,
