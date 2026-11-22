@@ -25,6 +25,9 @@ const assert = std.debug.assert;
 pub const TextBuffer = struct {
     bytes: []u8,
     len: u32 = 0,
+    /// A caret the caller set with the text: the input moves its caret there (and drops its
+    /// selection) in its next frame. `set` puts it at the end.
+    caret_to: ?u32 = null,
 
     pub fn init(bytes: []u8) TextBuffer {
         assert(bytes.len <= std.math.maxInt(u32));
@@ -39,6 +42,7 @@ pub const TextBuffer = struct {
         if (value.len > buffer.bytes.len) return error.NoSpaceLeft;
         @memcpy(buffer.bytes[0..value.len], value);
         buffer.len = @intCast(value.len);
+        buffer.caret_to = buffer.len;
     }
 
     /// Replaces the bytes from `start` to `end` with `value`, cut at a codepoint boundary to
@@ -135,6 +139,15 @@ const Edit = struct {
     }
 };
 
+/// What Enter does in an input of many lines.
+pub const EnterKey = enum(u8) {
+    /// Enter types a new line.
+    new_line,
+    /// Enter submits; Shift+Enter and Alt+Enter type a new line (a legacy terminal sends
+    /// Shift+Enter as Enter, and Alt+Enter as Escape and Enter, which its parser reads as Alt).
+    submit,
+};
+
 pub const InputOptions = struct {
     key: Key = .none,
     tag: []const u8 = "",
@@ -142,6 +155,13 @@ pub const InputOptions = struct {
     /// Many lines: Enter types a new line. One line: Enter submits, and a paste puts spaces for
     /// its new lines.
     multiline: bool = false,
+    enter: EnterKey = .new_line,
+    /// Many lines: Up on the first line and Down on the last line stay for the caller, which
+    /// steps a history with them.
+    history_keys: bool = false,
+    /// Null: the focus follows Tab and the pointer. True: the input takes the focus in this
+    /// frame; false: it gives the focus up. A screen with its own focus model sets it.
+    focus: ?bool = null,
     /// The lines in view (many lines); the view follows the caret.
     lines: u16 = 1,
     width: element.Sizing = .grow,
@@ -153,8 +173,10 @@ pub const InputOptions = struct {
 pub const InputResult = struct {
     /// The text changed in this frame.
     changed: bool = false,
-    /// Enter on one line.
+    /// Enter on one line, or Enter with `enter = .submit`.
     submitted: bool = false,
+    /// The input holds the focus after this frame's events (a press may give it).
+    focused: bool = false,
 };
 
 /// A text input over `buffer`. Tab reaches it and leaves it; Escape drops a selection.
@@ -167,6 +189,13 @@ pub fn text_input(
     assert(options.lines > 0);
     if (!options.multiline) assert(options.lines == 1);
     const id = try ctx.make_id(src, options.key);
+    if (options.focus) |wanted| {
+        if (wanted) {
+            ctx.focus = id;
+        } else if (ctx.focus == id) {
+            ctx.focus = .none;
+        }
+    }
     const hit = try element.interact(ctx, src, id, .{
         .tab = .field,
         .tab_index = options.tab_index,
@@ -174,6 +203,10 @@ pub fn text_input(
         .click = false,
     });
     const edit = try ctx.state(Edit, id, 0, .{ .caret = buffer.len, .anchor = buffer.len });
+    if (buffer.caret_to) |at| {
+        edit.move(@min(at, buffer.len), false);
+        buffer.caret_to = null;
+    }
     edit.caret = @min(edit.caret, buffer.len);
     edit.anchor = @min(edit.anchor, buffer.len);
     var result: InputResult = .{};
@@ -184,12 +217,18 @@ pub fn text_input(
         pointer(ctx, src, target, buffer.text(), edit, origin, line_height, options.role);
     }
     if (hit.focused) {
-        result = keys(ctx, src, buffer, edit, options.multiline);
+        result = keys(ctx, src, buffer, edit, options);
     }
+    result.focused = hit.focused;
     // The view follows the caret.
     const caret_line = line_index(buffer.text(), edit.caret);
     if (caret_line < edit.top_line) edit.top_line = caret_line;
     if (caret_line >= edit.top_line + options.lines) edit.top_line = caret_line + 1 - options.lines;
+    // A view that grew shows the lines above it again.
+    const last_line = line_index(buffer.text(), buffer.len);
+    if (last_line + 1 < edit.top_line + options.lines) {
+        edit.top_line = (last_line + 1) -| options.lines;
+    }
 
     const resolved = element.resolve(ctx, .input, .xs, .{
         .hover = hit.hovered,
@@ -217,15 +256,13 @@ pub fn text_input(
         const text = buffer.text();
         const start = line_start(text, edit.caret);
         const prefix = ctx.text_size(options.role, text[start..edit.caret]).width;
-        if (hit.target) |target| {
-            const row: f32 = @floatFromInt(caret_line - edit.top_line);
-            ctx.extras.caret = .{ .box = .{
-                .x = target.box.x + padding + prefix,
-                .y = target.box.y + padding + row * line_height,
-                .width = @floatFromInt(ctx.metrics.border(.thin)),
-                .height = line_height,
-            } };
-        }
+        const row: f32 = @floatFromInt(caret_line - edit.top_line);
+        ctx.set_caret(id, .{ .box = .{
+            .x = padding + prefix,
+            .y = padding + row * line_height,
+            .width = @floatFromInt(ctx.metrics.border(.thin)),
+            .height = line_height,
+        } });
     }
     return result;
 }
@@ -351,7 +388,7 @@ fn keys(
     src: SourceLocation,
     buffer: *TextBuffer,
     edit: *Edit,
-    multiline: bool,
+    options: InputOptions,
 ) InputResult {
     var result: InputResult = .{};
     for (ctx.frame_events()) |*event| {
@@ -359,7 +396,7 @@ fn keys(
         switch (event.data) {
             .paste => |paste| {
                 const pasted = ctx.event_text(paste.text);
-                if (multiline) {
+                if (options.multiline) {
                     insert(buffer, edit, pasted);
                 } else {
                     insert_one_line(buffer, edit, pasted);
@@ -368,7 +405,7 @@ fn keys(
                 ctx.handle(event, src);
             },
             .key => |key| {
-                if (key_edit(ctx, buffer, edit, key, multiline, &result)) ctx.handle(event, src);
+                if (key_edit(ctx, buffer, edit, key, options, &result)) ctx.handle(event, src);
             },
             else => {},
         }
@@ -408,11 +445,23 @@ fn key_edit(
     buffer: *TextBuffer,
     edit: *Edit,
     key: event_file.Key,
-    multiline: bool,
+    options: InputOptions,
     result: *InputResult,
 ) bool {
     const text = buffer.text();
     const mods = key.mods;
+    const multiline = options.multiline;
+    if (key.code == .enter and multiline and options.enter == .submit) {
+        if (mods.is_none()) {
+            result.submitted = true;
+            return true;
+        }
+        const new_line_mods: event_file.Modifiers = .{ .shift = mods.shift, .alt = mods.alt };
+        if (!mods.eql(new_line_mods)) return false;
+        insert(buffer, edit, "\n");
+        result.changed = true;
+        return true;
+    }
     if (mods.alt or mods.super) return false;
     if (mods.ctrl) {
         if (key.code != .codepoint) return false;
@@ -479,6 +528,10 @@ fn key_edit(
             if (!multiline) return false;
             const start = line_start(text, edit.caret);
             const column = codepoints(text[start..edit.caret]);
+            if (options.history_keys and !extend) {
+                if (key.code == .up and start == 0) return false;
+                if (key.code == .down and line_end(text, edit.caret) >= text.len) return false;
+            }
             if (key.code == .up) {
                 if (start == 0) {
                     edit.move(0, extend);

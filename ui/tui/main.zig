@@ -21,8 +21,15 @@ const wire = ymir_client.wire;
 
 pub const panic = std.debug.FullPanic(tui.tty.panic);
 /// stderr is the terminal the screen draws on: the debug log of a Debug build (ymui logs each
-/// handled key) would write over the frame.
-pub const std_options: std.Options = .{ .log_level = .warn };
+/// handled key) would write over the frame, and while the app screen is up the log goes to a
+/// file (`log`).
+pub const std_options: std.Options = .{ .log_level = .warn, .logFn = log };
+
+/// The log file of the app screen, in the host's run folder of the state folder; null: the log
+/// goes to stderr.
+var log_file: ?std.Io.File = null;
+var log_io: std.Io = undefined;
+const LOG_NAME = "ymir-tui.log";
 
 const USAGE = "usage: ymir-tui [--inspect-events | --gallery | --bench]\n";
 const READ_BYTES_MAX = 4096;
@@ -112,8 +119,42 @@ fn app_screen(init: std.process.Init) !u8 {
     try renderer.probe();
     const ctx = try ymui.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
+    try open_log(io, socket_path);
+    defer close_log();
     try app_loop(&renderer, ctx, &app, &client, &arena_state, project);
     return 0;
+}
+
+/// The log goes to `ymir-tui.log` next to the host's socket while the screen is up; a run
+/// starts the file again.
+fn open_log(io: std.Io, socket_path: []const u8) !void {
+    const folder = std.fs.path.dirname(socket_path) orelse return error.NoLogFolder;
+    var path_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const separator = std.fs.path.sep;
+    const path = try std.mem.print(&path_buffer, "{s}{c}{s}", .{ folder, separator, LOG_NAME });
+    log_file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
+    log_io = io;
+}
+
+fn close_log() void {
+    const file = log_file orelse return;
+    log_file = null;
+    file.close(log_io);
+}
+
+fn log(
+    comptime level: std.log.Level,
+    comptime scope: @EnumLiteral(),
+    comptime format: []const u8,
+    args: anytype,
+) void {
+    const file = log_file orelse return std.log.defaultLog(level, scope, format, args);
+    const prefix = comptime if (scope == .default) "" else "(" ++ @tagName(scope) ++ ")";
+    var buffer: [256]u8 = undefined;
+    var writer = file.writerStreaming(log_io, &buffer);
+    // The log has no other place to report its own write failure.
+    writer.interface.print(level.asText() ++ prefix ++ ": " ++ format ++ "\n", args) catch return;
+    writer.interface.flush() catch return;
 }
 
 fn fail(err_out: *std.Io.Writer, comptime format: []const u8, args: anytype) std.Io.Writer.Error!u8 {

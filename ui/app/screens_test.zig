@@ -121,12 +121,13 @@ test "app sidebar: Up and Down select in range, Enter opens, n makes a session" 
     try t.press_key(.enter, .{});
     _ = try t.settle(ctx, &app);
     try testing.expectEqual(app_file.Intent{ .open = 2 }, app.take_intent());
-    try testing.expectEqual(app_file.Pane.timeline, app.focus);
+    try testing.expectEqual(app_file.Pane.composer, app.focus);
 
-    // In the timeline `n` is not a command; Tab gives the keys back to the sidebar.
+    // In the composer `n` is text, not a command; Tab gives the keys back to the sidebar.
     try t.type_char('n');
     _ = try t.settle(ctx, &app);
     try testing.expectEqual(app_file.Intent.none, app.take_intent());
+    try testing.expectEqualStrings("n", app.composer.text());
     try t.press_key(.tab, .{});
     _ = try t.settle(ctx, &app);
     try testing.expectEqual(app_file.Pane.sidebar, app.focus);

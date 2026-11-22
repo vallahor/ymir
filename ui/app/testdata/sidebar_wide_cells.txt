@@ -21,6 +21,8 @@ text 16,3 11x1 role=ui color=warning "interrupted"
 scissor_end 0,0 0x0
 border 0,0 28x10 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar
 text 28,0 12x1 role=ui color=muted "No items yet"
-rectangle 28,7 92x3 color=surface radius=round tag=prompt
+scissor_start 28,7 92x3
+rectangle 28,7 92x3 color=surface radius=none tag=prompt
 text 29,8 6x1 role=ui color=faint "Prompt"
-border 28,7 92x3 color=border kind=thin radius=round width=1,1,1,1 tag=prompt
+border 28,7 92x3 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
+scissor_end 0,0 0x0

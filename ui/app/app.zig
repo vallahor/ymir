@@ -1,7 +1,7 @@
 //! The app state and its frame: the session sidebar, the timeline of the open session and the
-//! prompt's place at the bottom. The frame reads its keys from the ymui context and draws with
-//! ymui elements and the frame's Metrics only; it does no I/O. What needs the server (open a
-//! session, make one) waits in `intent` for `link.perform`.
+//! composer at the bottom. The frame reads its keys from the ymui context and draws with ymui
+//! elements and the frame's Metrics only; it does no I/O. What needs the server (open a
+//! session, make one, send a prompt, interrupt a turn) waits in `intent` for `link.perform`.
 
 const std = @import("std");
 const ymui = @import("ymui");
@@ -9,6 +9,7 @@ const ymir_client = @import("ymir_client");
 const sidebar = @import("sidebar.zig");
 const timeline_view = @import("timeline_view.zig");
 const markdown = @import("markdown.zig");
+const composer_file = @import("composer.zig");
 
 const wire = ymir_client.wire;
 const Allocator = std.mem.Allocator;
@@ -28,7 +29,7 @@ pub const FrameError = Error || error{LayoutFailed};
 pub const SessionsError = Allocator.Error || error{ TooManySessions, SessionIdTooLong };
 
 /// The pane that takes the keys.
-pub const Pane = enum(u8) { sidebar, timeline };
+pub const Pane = enum(u8) { sidebar, timeline, composer };
 
 /// Whether the sidebar shows: `auto` from the frame's width; Ctrl+B sets `shown` or `hidden`.
 pub const SidebarChoice = enum(u8) { auto, shown, hidden };
@@ -40,6 +41,10 @@ pub const Intent = union(enum) {
     open: u32,
     /// Make a session in the project, then open it.
     create,
+    /// Send the composer's text: `turn/start` (with no open session, make one first).
+    submit,
+    /// Interrupt the running turn.
+    interrupt,
 };
 
 /// What a key does in the app.
@@ -79,6 +84,7 @@ pub const App = struct {
     /// The open session's timeline.
     timeline: Timeline,
     view: timeline_view.View = .{},
+    composer: composer_file.Composer = .{},
     intent: Intent = .none,
 
     pub fn init(gpa: Allocator) App {
@@ -90,6 +96,7 @@ pub const App = struct {
         app.store.deinit(app.gpa);
         app.timeline.deinit();
         app.view.deinit(app.gpa);
+        app.composer.deinit(app.gpa);
         app.* = undefined;
     }
 
@@ -182,6 +189,12 @@ pub const App = struct {
         return intent;
     }
 
+    /// A turn of the open session runs.
+    pub fn turn_running(app: *const App) bool {
+        if (app.current() == null) return false;
+        return app.timeline.turn_status == .running;
+    }
+
     pub fn sidebar_visible(app: *const App, frame_metrics: *const Metrics) bool {
         return switch (app.sidebar) {
             .auto => frame_metrics.side_panel_fits(),
@@ -196,45 +209,68 @@ pub const App = struct {
         app.take_keys(ctx);
         const show_sidebar = app.sidebar_visible(frame_metrics);
         const lines_total = frame_metrics.lines_in(frame_metrics.size.height);
-        const prompt_lines = prompt_lines_of(frame_metrics);
+        const prompt_lines = @min(app.composer.frame_lines(ctx), lines_total);
         _ = try ymui.row_begin(ctx, @src(), .{ .tag = "app", .width = .grow, .height = .grow, .fill = .background });
         if (show_sidebar) try sidebar.draw(app, ctx, lines_total, app.focus == .sidebar);
         _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
         if (lines_total > prompt_lines) {
             try timeline_view.draw(&app.view, app.gpa, &app.timeline, ctx, .{
                 .lines = lines_total - prompt_lines,
-                .focused = !show_sidebar or app.focus == .timeline,
+                .focused = app.focus == .timeline,
                 .open = app.current() != null,
             });
         }
-        try draw_prompt(ctx, prompt_lines);
+        const typed = try app.composer.draw(app.gpa, ctx, .{
+            .focused = app.focus == .composer,
+            .lines_max = prompt_lines,
+        });
+        if (typed.focused) app.focus = .composer;
+        if (typed.submitted and app.intent == .none) app.intent = .submit;
         ymui.column_end(ctx);
         ymui.row_end(ctx);
+        app.late_keys(ctx);
     }
 
-    fn take_keys(app: *App, ctx: *Context) void {
-        var show_sidebar = app.sidebar_visible(&ctx.metrics);
+    /// The keys no element took: Escape interrupts the running turn.
+    fn late_keys(app: *App, ctx: *Context) void {
         for (ctx.frame_events()) |*event| {
             if (event.handled) continue;
             const key = switch (event.data) {
                 .key => |key| key,
                 else => continue,
             };
-            const pane: Pane = if (show_sidebar) app.focus else .timeline;
+            if (key.code != .escape or !key.mods.is_none()) continue;
+            if (!app.turn_running()) continue;
+            ctx.handle(event, @src());
+            if (app.intent == .none) app.intent = .interrupt;
+        }
+    }
+
+    fn take_keys(app: *App, ctx: *Context) void {
+        var show_sidebar = app.sidebar_visible(&ctx.metrics);
+        // A hidden sidebar gives its keys to the composer.
+        if (!show_sidebar and app.focus == .sidebar) app.focus = .composer;
+        for (ctx.frame_events()) |*event| {
+            if (event.handled) continue;
+            const key = switch (event.data) {
+                .key => |key| key,
+                else => continue,
+            };
+            const pane = app.focus;
             const key_command = command_of(key, pane) orelse continue;
             ctx.handle(event, @src());
             switch (key_command) {
                 .toggle_sidebar => {
                     app.sidebar = if (show_sidebar) .hidden else .shown;
-                    app.focus = if (show_sidebar) .timeline else .sidebar;
+                    app.focus = if (show_sidebar) .composer else .sidebar;
                     show_sidebar = !show_sidebar;
                 },
-                .switch_pane => {
-                    if (show_sidebar) app.focus = if (app.focus == .sidebar) .timeline else .sidebar;
-                },
+                .switch_pane => app.focus = next_pane(app.focus, show_sidebar),
                 .up, .down, .enter, .new_session, .follow => switch (pane) {
                     .sidebar => app.sidebar_key(key_command),
                     .timeline => app.view.key(&app.timeline, key_command),
+                    // The composer's keys go to its text input.
+                    .composer => unreachable,
                 },
             }
         }
@@ -250,7 +286,7 @@ pub const App = struct {
             .enter => {
                 if (app.selected < count) {
                     app.intent = .{ .open = app.selected };
-                    app.focus = .timeline;
+                    app.focus = .composer;
                 }
             },
             .new_session => app.intent = .create,
@@ -259,13 +295,25 @@ pub const App = struct {
     }
 };
 
-/// The key map: Ctrl+B and Tab in every pane, `n` in the sidebar, End in the timeline.
+/// Tab goes from the sidebar to the timeline, to the composer, and back to the sidebar when it
+/// shows.
+fn next_pane(pane: Pane, show_sidebar: bool) Pane {
+    return switch (pane) {
+        .sidebar => .timeline,
+        .timeline => .composer,
+        .composer => if (show_sidebar) .sidebar else .timeline,
+    };
+}
+
+/// The key map: Ctrl+B and Tab in every pane, `n` in the sidebar, End in the timeline; the
+/// composer's other keys go to its text input.
 pub fn command_of(key: ymui.event.Key, pane: Pane) ?KeyCommand {
     const ctrl_only: ymui.event.Modifiers = .{ .ctrl = true };
     if (key.code == .codepoint and key.codepoint == 'b' and key.mods.eql(ctrl_only)) return .toggle_sidebar;
     if (!key.mods.is_none()) return null;
+    if (key.code == .tab) return .switch_pane;
+    if (pane == .composer) return null;
     return switch (key.code) {
-        .tab => .switch_pane,
         .up => .up,
         .down => .down,
         .enter => .enter,
@@ -273,29 +321,6 @@ pub fn command_of(key: ymui.event.Key, pane: Pane) ?KeyCommand {
         .codepoint => if (pane == .sidebar and key.codepoint == 'n') .new_session else null,
         else => null,
     };
-}
-
-/// The prompt box: one text line and its border, in whole lines.
-fn prompt_lines_of(frame_metrics: *const Metrics) u16 {
-    const border: f32 = @floatFromInt(frame_metrics.border(.thin));
-    const height = frame_metrics.line + 2 * border;
-    return @intFromFloat(@ceil(height / frame_metrics.line));
-}
-
-/// The prompt's place; C2 puts the prompt in it.
-fn draw_prompt(ctx: *Context, lines: u16) Error!void {
-    const height = @as(f32, @floatFromInt(lines)) * ctx.metrics.line;
-    _ = try ymui.box_begin(ctx, @src(), .{
-        .tag = "prompt",
-        .width = .grow,
-        .height = .{ .fixed = height },
-        .border = .thin,
-        .radius = .round,
-        .fill = .surface,
-        .align_y = .center,
-    });
-    _ = try ymui.label(ctx, @src(), "Prompt", .{ .color = .faint, .wrap = .none });
-    ymui.box_end(ctx);
 }
 
 /// An empty place as wide as `sample` in the text role `.ui`, one line high. A label of only
