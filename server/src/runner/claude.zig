@@ -58,6 +58,9 @@ pub const MODELS = [_]agent_module.Model{
     .{ .provider = PROVIDER, .id = "opus", .name = "Claude Opus (Claude Code)", .context_window = WINDOW },
     .{ .provider = PROVIDER, .id = "haiku", .name = "Claude Haiku (Claude Code)", .context_window = WINDOW },
 };
+/// The model id that a claude-code session shows before Claude names its own: Claude's
+/// `--model` alias of its default.
+pub const DEFAULT_MODEL = "default";
 pub const MISSING_TEXT = "Claude Code did not start: Claude Code (claude) is not on PATH; install it and log in (claude auth login)";
 const START_FAILED_TEXT = "Claude Code did not start";
 const UNSUPPORTED_TEXT = "Claude Code did not start: this system cannot run the claude child yet";

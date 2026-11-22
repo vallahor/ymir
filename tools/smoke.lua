@@ -11,7 +11,7 @@
 -- Checks: the usage exit code (2); a run whose fake model calls codemode once to read a file, edit a file and run a
 -- bash command, then answers (exit 0, the file changed on disk, the tool output, the result object); a run whose
 -- provider is gone (exit 1, an error result); ymir-tui in a pseudo terminal of 120 by 40 (`pty.spawn`), driven by keys:
--- a new session, a prompt, the reply and the edit's diff, Ctrl+B hides the sidebar, Ctrl+C exits 0 and restores the
+-- a new session, a prompt, the reply (wrapped: its last word shows) and the edit's diff, Ctrl+B hides the sidebar, Ctrl+C exits 0 and restores the
 -- terminal. Prints `ok NAME`, `FAIL NAME: why` or `skip NAME: why` per check
 -- and a summary. Exit 0 when no check failed, 1 when one failed, 2 on a usage error. The root, the host and the
 -- fake provider go away also when a check fails.
@@ -81,7 +81,9 @@ if tostring(r):find("GREETING", 1, true) then text("READ-" .. "OK") end
 tools.edit{path="greet.py", oldText=[[GREETING = 'hello']], newText=[[GREETING = 'hello, smoke']]}
 text(tools.bash{command="echo BASH-$((6*7))"})
 ]=]
-local ANSWER = "SMOKE-DONE"
+-- The answer is wider than the timeline: the screen flow sees its last word only when the line wraps.
+local ANSWER = "SMOKE-DONE " .. string.rep("the reply is long, so the timeline wraps it at the pane width; ", 4)
+  .. "SMOKE-END"
 
 -- A clean environment for a program: only these variables.
 local function clean(argv, vars)
@@ -162,7 +164,8 @@ local function tui_screen(vars)
   h:send(prompt)
   if not wait_for("tui: n opens the composer, the typed prompt shows", prompt) then return h:kill() end
   h:send("\r")
-  wait_for("tui: the reply shows", ANSWER)
+  wait_for("tui: the reply shows", "SMOKE-DONE")
+  wait_for("tui: the long reply wraps: its last word shows", "SMOKE-END")
   wait_for("tui: the edit diff shows under the tool row", "+GREETING = 'hello, smoke'")
   local edited = fs.read(path.join(project, "greet.py")) or ""
   check("tui: greet.py changed on disk", edited:find("GREETING = 'hello, smoke'", 1, true), edited)

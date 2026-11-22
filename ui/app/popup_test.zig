@@ -1,7 +1,7 @@
 //! The popups and the status row through the ymui testing renderer, in both metric sets: the
 //! card of an approval and of a select dialog (a trap with its keys), the `/` palette with its
 //! levels and Escape back, the `@` file list, the tag of a shell line, and the status row with
-//! the spinner that stops when the terminal loses the focus.
+//! the spinner that stops when the terminal loses the focus, and its model with a "no key" mark.
 
 const std = @import("std");
 const ymui = @import("ymui");
@@ -355,4 +355,33 @@ test "app status: model, mode, tokens, cost; the spinner needs the focus, in cel
 
 test "app status: model, mode, tokens, cost; the spinner needs the focus, in pixels" {
     try status_frames(pixels, "status_running_pixels.txt");
+}
+
+test "app status: the chosen model shows; one the agent cannot run gets a no key mark" {
+    var screen: Screen = .{};
+    try screen.init(cells);
+    defer screen.deinit();
+    const app = &screen.app;
+    // No model: the row says so, with no mark.
+    try screen.settle();
+    try testing.expect(std.mem.indexOf(u8, screen.t.recorded(), "\"no model\" tag=status_model") != null);
+    try testing.expect(screen.ctx.find_tag("status_no_key") == null);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const no_key = "{\"model\":{\"id\":\"x\",\"provider\":\"anthropic\",\"x-ymir/usable\":false}}";
+    const runs = "{\"model\":{\"id\":\"default\",\"provider\":\"claude-code\"}}";
+    app.status.set_setting("model", .{ .string = "anthropic/x" });
+    app.status.set_setting("x-ymir/state", try std.json.parseFromSliceLeaky(wire.Value, arena, no_key, .{}));
+    try screen.settle();
+    try testing.expect(std.mem.indexOf(u8, screen.t.recorded(), "\"anthropic/x\" tag=status_model") != null);
+    try testing.expect(std.mem.indexOf(u8, screen.t.recorded(), "color=warning \"no key\" tag=status_no_key") != null);
+
+    // Claude Code before its first turn: its default model, with no mark.
+    app.status.set_setting("model", .{ .string = "claude-code/default" });
+    app.status.set_setting("x-ymir/state", try std.json.parseFromSliceLeaky(wire.Value, arena, runs, .{}));
+    try screen.settle();
+    try testing.expect(std.mem.indexOf(u8, screen.t.recorded(), "\"claude-code/default\" tag=status_model") != null);
+    try testing.expect(screen.ctx.find_tag("status_no_key") == null);
 }
