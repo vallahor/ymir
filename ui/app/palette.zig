@@ -540,8 +540,7 @@ pub const Palette = struct {
         }
         for (palette.entries.items, 0..) |entry, index| {
             if (entry.kind == .model or entry.builtin != null) continue;
-            if (entry.kind == .skill and (!palette.skill_rows or
-                !std.mem.startsWith(u8, needle, SKILL_PREFIX))) continue;
+            if (entry.kind == .skill and !palette.skill_rows) continue;
             buffer[count] = .{
                 .label = palette.text(entry.name),
                 .detail = palette.text(entry.detail),
