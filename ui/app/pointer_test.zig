@@ -1,0 +1,347 @@
+//! The app with the pointer, the clipboard and the IME, through the ymui testing renderer: a
+//! press gives a pane the keys, a press on a timeline row selects it, a double press or a press
+//! on the chevron opens it, the wheel scrolls the pane under the pointer, a press and a drag
+//! in the composer place the caret and select, Ctrl+C and Cmd+C copy, a paste stops at the
+//! composer's limit, the window title follows the session, and an IME composition shows at
+//! the caret until it commits.
+
+const std = @import("std");
+const ymui = @import("ymui");
+const ymir_client = @import("ymir_client");
+const app_file = @import("app.zig");
+const composer_file = @import("composer.zig");
+
+const wire = ymir_client.wire;
+const testing = std.testing;
+const Testing = ymui.testing.Testing;
+const Context = ymui.Context;
+const Metrics = ymui.Metrics;
+const Point = ymui.metrics.Point;
+const App = app_file.App;
+const gpa = testing.allocator;
+
+const sessions = [_]wire.SessionSummary{
+    .{ .id = "s_alpha", .title = "Fix the parser", .status = .running },
+    .{ .id = "s_beta", .status = .idle },
+};
+
+/// A user message, an agent message with a code block, a tool call with output and a nested
+/// call, and a notice.
+const snapshot_json =
+    \\{"snapshot_seq":9,"session":{"id":"s_beta","status":"idle","last_seq":9},
+    \\ "items":[
+    \\  {"id":"i_1","kind":"user_message","status":"completed","data":{"text":"Run the tests\nand fix them"}},
+    \\  {"id":"i_2","kind":"agent_message","status":"completed","data":{"text":"I run them:\n```zig\nzig build test\n```\nDone."}},
+    \\  {"id":"i_3","kind":"tool_call","status":"completed","data":{"tool":"bash","args":{"command":"ls"},"output":"two\nlines","x-ymir/call_id":"c_1"}},
+    \\  {"id":"i_4","kind":"tool_call","status":"failed","data":{"tool":"bash","args":{"command":"false"},"parent":"i_3","x-ymir/call_id":"c_1/1"}},
+    \\  {"id":"i_5","kind":"notice","status":"completed","data":{"level":"info","text":"Context folded"}}
+    \\ ]}
+;
+
+/// A wide frame: the sidebar shows, and every timeline line is in view.
+const wide: Metrics = .cells(120, 30);
+
+const Screen = struct {
+    arena_state: std.heap.ArenaAllocator,
+    app: App,
+    ctx: *Context,
+    t: Testing,
+
+    /// The app with `s_beta` open and its timeline loaded, settled in `frame_metrics`.
+    fn init(screen: *Screen, frame_metrics: Metrics) !void {
+        screen.arena_state = .init(gpa);
+        errdefer screen.arena_state.deinit();
+        const arena = screen.arena_state.allocator();
+        screen.app = .init(gpa);
+        errdefer screen.app.deinit();
+        try screen.app.set_sessions(&sessions);
+        try screen.app.set_current("s_beta");
+        const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+        const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena, snapshot_json, options);
+        try screen.app.timeline.load(arena, snapshot);
+        screen.ctx = try Context.create(gpa, .{});
+        errdefer screen.ctx.destroy(gpa);
+        screen.t = .init(gpa, frame_metrics);
+        errdefer screen.t.deinit();
+        try screen.settle();
+    }
+
+    fn deinit(screen: *Screen) void {
+        screen.t.deinit();
+        screen.ctx.destroy(gpa);
+        screen.app.deinit();
+        screen.arena_state.deinit();
+    }
+
+    fn settle(screen: *Screen) !void {
+        _ = try screen.t.settle(screen.ctx, &screen.app);
+    }
+
+    fn box(screen: *const Screen, tag: []const u8) !ymui.metrics.Rect {
+        const id = screen.ctx.find_tag(tag) orelse return error.TagNotFound;
+        return screen.ctx.box_of(id) orelse error.TagNotFound;
+    }
+
+    /// The index of the first timeline line of `row` with `kind`.
+    fn line_of(screen: *const Screen, row: u32, kind: @import("timeline_view.zig").LineKind) !u32 {
+        for (screen.app.view.lines.items, 0..) |line, index| {
+            if (line.row == row and line.kind == kind) return @intCast(index);
+        }
+        return error.LineNotFound;
+    }
+
+    /// A point on timeline line `index` (the list shows from line `first`), `x` cells in.
+    fn timeline_point(screen: *const Screen, index: u32, first: u32, x: f32) !Point {
+        const list = try screen.box("timeline");
+        const line = screen.ctx.metrics.line;
+        const y = list.y + @as(f32, @floatFromInt(index - first)) * line + line / 2;
+        return .{ .x = list.x + x, .y = y };
+    }
+
+    fn press(screen: *Screen, position: Point, clicks: u8) !void {
+        try screen.t.push(.{ .mouse = .{
+            .button = .left,
+            .action = .press,
+            .position = position,
+            .clicks = clicks,
+        } });
+        try screen.t.push(.{ .mouse = .{
+            .button = .left,
+            .action = .release,
+            .position = position,
+            .clicks = clicks,
+        } });
+    }
+
+    fn command_key(screen: *Screen, codepoint: u21, mods: ymui.event.Modifiers) !void {
+        try screen.t.push(.{ .key = .{ .code = .codepoint, .codepoint = codepoint, .mods = mods } });
+    }
+};
+
+test "app pointer: a press gives the keys to the pane under it" {
+    var screen: Screen = undefined;
+    try screen.init(wide);
+    defer screen.deinit();
+    try testing.expectEqual(.sidebar, screen.app.focus);
+    try screen.t.click(try Testing.center_of(screen.ctx, "timeline"));
+    try screen.settle();
+    try testing.expectEqual(.timeline, screen.app.focus);
+    try screen.t.click(try Testing.center_of(screen.ctx, "prompt"));
+    try screen.settle();
+    try testing.expectEqual(.composer, screen.app.focus);
+    // The sidebar's title line: the pane, not a session row.
+    const sidebar = try screen.box("sidebar");
+    try screen.t.click(.{ .x = sidebar.x + 1.5, .y = sidebar.y + 0.5 });
+    try screen.settle();
+    try testing.expectEqual(.sidebar, screen.app.focus);
+    try testing.expectEqual(app_file.Intent.none, screen.app.take_intent());
+    // A press on a session row opens it; the composer takes the keys.
+    try screen.t.click_tag(screen.ctx, "session_0");
+    try screen.settle();
+    try testing.expectEqual(app_file.Intent{ .open = 0 }, screen.app.take_intent());
+    try testing.expectEqual(.composer, screen.app.focus);
+}
+
+test "app pointer: a press selects a timeline row; a double press or the chevron opens it" {
+    var screen: Screen = undefined;
+    try screen.init(wide);
+    defer screen.deinit();
+    const message = try screen.line_of(1, .text);
+    try screen.press(try screen.timeline_point(message, 0, 4), 1);
+    try screen.settle();
+    try testing.expectEqual(.timeline, screen.app.focus);
+    try testing.expectEqual(@as(?u32, 1), screen.app.view.cursor);
+    // A double press on a message opens nothing.
+    try screen.press(try screen.timeline_point(message, 0, 4), 2);
+    try screen.settle();
+    try testing.expect(!screen.app.view.open.isSet(1));
+
+    // A double press on the call's text opens it, and one more closes it.
+    const call = try screen.line_of(2, .tool);
+    try screen.press(try screen.timeline_point(call, 0, 6), 1);
+    try screen.press(try screen.timeline_point(call, 0, 6), 2);
+    try screen.settle();
+    try testing.expectEqual(@as(?u32, 2), screen.app.view.cursor);
+    try testing.expect(screen.app.view.open.isSet(2));
+    try testing.expect(try screen.line_of(2, .output) > call);
+    try screen.press(try screen.timeline_point(call, 0, 6), 1);
+    try screen.press(try screen.timeline_point(call, 0, 6), 2);
+    try screen.settle();
+    try testing.expect(!screen.app.view.open.isSet(2));
+
+    // A press on the chevron opens it; the double press's second press does nothing more.
+    try screen.press(try screen.timeline_point(call, 0, 0.5), 1);
+    try screen.press(try screen.timeline_point(call, 0, 0.5), 2);
+    try screen.settle();
+    try testing.expect(screen.app.view.open.isSet(2));
+    try screen.press(try screen.timeline_point(call, 0, 0.5), 1);
+    try screen.settle();
+    try testing.expect(!screen.app.view.open.isSet(2));
+    // The nested call's chevron is after its indent (2 cells) and the gap (1 cell).
+    const nested = try screen.line_of(3, .tool);
+    try screen.press(try screen.timeline_point(nested, 0, 3.5), 1);
+    try screen.settle();
+    try testing.expectEqual(@as(?u32, 3), screen.app.view.cursor);
+    try testing.expect(screen.app.view.open.isSet(3));
+}
+
+test "app pointer: the wheel scrolls the timeline under it, not over the sidebar" {
+    var screen: Screen = undefined;
+    try screen.init(.cells(120, 10));
+    defer screen.deinit();
+    const list = try screen.box("timeline");
+    const rows: u32 = @intFromFloat(list.height / screen.ctx.metrics.line);
+    const count: u32 = @intCast(screen.app.view.lines.items.len);
+    try testing.expect(count > rows + 2);
+    // The view follows the end: its first line is `count - rows`.
+    const end_first = count - rows;
+    try screen.t.push(.{ .wheel = .{
+        .position = try Testing.center_of(screen.ctx, "sidebar"),
+        .delta = .{ .x = 0, .y = -2 },
+    } });
+    try screen.settle();
+    try screen.press(try screen.timeline_point(end_first, end_first, 4), 1);
+    try screen.settle();
+    try testing.expectEqual(screen.app.view.lines.items[end_first].row, screen.app.view.cursor.?);
+
+    // Up by 2 over the timeline: its top line is 2 lines earlier, also in the next frames.
+    screen.app.view.key(&screen.app.timeline, .follow);
+    try screen.settle();
+    try screen.t.push(.{ .wheel = .{
+        .position = try Testing.center_of(screen.ctx, "timeline"),
+        .delta = .{ .x = 0, .y = -2 },
+    } });
+    try screen.settle();
+    try screen.settle();
+    const first = end_first - 2;
+    var top = first;
+    // A blank line has no row to select: the line under it.
+    if (screen.app.view.lines.items[top].kind == .blank) top += 1;
+    try screen.press(try screen.timeline_point(top, first, 4), 1);
+    try screen.settle();
+    try testing.expectEqual(screen.app.view.lines.items[top].row, screen.app.view.cursor.?);
+}
+
+test "app pointer: a press places the composer's caret; a drag selects and Cmd+C copies" {
+    var screen: Screen = undefined;
+    try screen.init(wide);
+    defer screen.deinit();
+    screen.app.composer.set_text("hello world");
+    try screen.settle();
+    const prompt = try screen.box("prompt");
+    const padding: f32 = @floatFromInt(ymui.element.box_padding(&screen.ctx.metrics, .xs, .thin));
+    const y = prompt.y + padding + 0.5;
+    const x = prompt.x + padding;
+    try screen.t.click(.{ .x = x + 5.2, .y = y });
+    try screen.settle();
+    try testing.expectEqual(.composer, screen.app.focus);
+    try screen.t.type_char('X');
+    try screen.settle();
+    try testing.expectEqualStrings("helloX world", screen.app.composer.text());
+
+    // A drag from the start over "hello" selects it; Cmd+C copies it and changes nothing.
+    try screen.t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = .{ .x = x, .y = y } } });
+    try screen.t.push(.{ .motion = .{ .position = .{ .x = x + 5.2, .y = y }, .button = .left } });
+    try screen.t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = .{ .x = x + 5.2, .y = y } } });
+    try screen.settle();
+    try screen.command_key('c', .{ .super = true });
+    try screen.settle();
+    try testing.expectEqualStrings("hello", screen.t.clipboard_text());
+    try testing.expectEqualStrings("helloX world", screen.app.composer.text());
+    // Ctrl+X cuts the same way.
+    try screen.command_key('x', .{ .ctrl = true });
+    try screen.settle();
+    try testing.expectEqualStrings("X world", screen.app.composer.text());
+    // Cmd with Ctrl is not a shortcut.
+    try screen.command_key('a', .{ .ctrl = true, .super = true });
+    try screen.t.type_char('!');
+    try screen.settle();
+    try testing.expectEqualStrings("!X world", screen.app.composer.text());
+}
+
+test "app pointer: Ctrl+C and Cmd+C copy the timeline's row" {
+    var screen: Screen = undefined;
+    try screen.init(wide);
+    defer screen.deinit();
+    screen.app.focus = .timeline;
+    try screen.t.press_key(.up, .{});
+    try screen.command_key('c', .{ .ctrl = true });
+    try screen.settle();
+    try testing.expectEqualStrings("Context folded", screen.t.clipboard_text());
+    try screen.t.press_key(.up, .{});
+    try screen.t.press_key(.up, .{});
+    try screen.command_key('c', .{ .super = true });
+    try screen.settle();
+    try testing.expectEqualStrings("two\nlines", screen.t.clipboard_text());
+    // Ctrl+Shift+C is not a copy.
+    try screen.t.press_key(.up, .{});
+    try screen.command_key('c', .{ .ctrl = true, .shift = true });
+    try screen.settle();
+    try testing.expectEqualStrings("two\nlines", screen.t.clipboard_text());
+}
+
+test "app pointer: a paste stops at the composer's limit" {
+    var screen: Screen = undefined;
+    try screen.init(wide);
+    defer screen.deinit();
+    screen.app.focus = .composer;
+    const long = try gpa.alloc(u8, composer_file.TEXT_BYTES_MAX + 100);
+    defer gpa.free(long);
+    @memset(long, 'x');
+    // A two-byte codepoint across the limit does not go in by half.
+    long[composer_file.TEXT_BYTES_MAX - 1] = 0xc3;
+    long[composer_file.TEXT_BYTES_MAX] = 0xa9;
+    try screen.t.paste(long);
+    try screen.settle();
+    try testing.expectEqual(composer_file.TEXT_BYTES_MAX - 1, screen.app.composer.len);
+}
+
+test "app pointer: the window title follows the open session" {
+    var screen: Screen = undefined;
+    try screen.init(wide);
+    defer screen.deinit();
+    var frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    try testing.expectEqualStrings("s_beta", frame.bytes(frame.extras.title.?));
+    try screen.app.set_current("s_alpha");
+    frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    try testing.expectEqualStrings("Fix the parser", frame.bytes(frame.extras.title.?));
+}
+
+test "app pointer: an IME composition shows at the caret and goes in only when it commits" {
+    var screen: Screen = undefined;
+    try screen.init(wide);
+    defer screen.deinit();
+    screen.app.focus = .composer;
+    screen.app.composer.set_text("ab");
+    try screen.settle();
+    const span = try screen.t.script.append_text(gpa, "にほ");
+    try screen.t.push(.{ .compose = .{ .text = span, .cursor = 3 } });
+    try screen.settle();
+    try testing.expectEqualStrings("ab", screen.app.composer.text());
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "にほ") != null);
+    try testing.expectEqualStrings("にほ", screen.ctx.composition()[0]);
+
+    // Enter and Backspace while it composes are the IME's: nothing is sent or deleted.
+    try screen.t.press_key(.enter, .{});
+    try screen.t.press_key(.backspace, .{});
+    try screen.settle();
+    try testing.expectEqual(app_file.Intent.none, screen.app.take_intent());
+    try testing.expectEqualStrings("ab", screen.app.composer.text());
+
+    // The commit: the composition ends and its text goes in at the caret.
+    const empty = try screen.t.script.append_text(gpa, "");
+    try screen.t.push(.{ .compose = .{ .text = empty } });
+    try screen.t.write_text("日本");
+    try screen.settle();
+    try testing.expectEqualStrings("ab日本", screen.app.composer.text());
+    try testing.expectEqualStrings("", screen.ctx.composition()[0]);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "にほ") == null);
+
+    // A press on another pane drops a composition.
+    try screen.t.push(.{ .compose = .{ .text = try screen.t.script.append_text(gpa, "x") } });
+    try screen.settle();
+    try screen.t.click(try Testing.center_of(screen.ctx, "timeline"));
+    try screen.settle();
+    try testing.expectEqualStrings("", screen.ctx.composition()[0]);
+    try testing.expectEqualStrings("ab日本", screen.app.composer.text());
+}

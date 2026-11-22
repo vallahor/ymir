@@ -2,7 +2,8 @@
 //! rows of the window that the list answers. Every row has the same height (one text line by
 //! default), so the window comes from the offset alone. The offset is in rows and lives in the
 //! retained store; the wheel over the list moves it, and `reveal` keeps a row in view (a
-//! selection that moves with the keys).
+//! selection that moves with the keys). After the wheel moved the list, `reveal` waits until
+//! its row or the rows in view change: the wheel can take the view away from the row.
 
 const std = @import("std");
 const metrics = @import("metrics.zig");
@@ -26,6 +27,11 @@ pub const WHEEL_ROWS_MAX: f32 = 1024;
 const ScrollState = struct {
     offset: u32 = 0,
     remainder: f32 = 0,
+    /// The wheel moved the list since `reveal` or `rows` last changed: `reveal` waits.
+    wheeled: bool = false,
+    /// The `reveal` and the `rows` of the last frame.
+    revealed: ?u32 = null,
+    rows: u16 = 0,
 };
 
 /// The whole rows of a wheel `delta` plus `remainder`; the fraction stays in `remainder`. The
@@ -79,6 +85,9 @@ pub fn scroll_list_begin(ctx: *Context, src: SourceLocation, count: u32, options
     const id = try ctx.make_id(src, options.key);
     const scroll = try ctx.state(ScrollState, id, 0, .{});
     var moved: i64 = scroll.offset;
+    if (options.reveal != scroll.revealed or options.rows != scroll.rows) scroll.wheeled = false;
+    scroll.revealed = options.reveal;
+    scroll.rows = options.rows;
     if (ctx.target_of(id)) |target| {
         const events = ctx.frame_events();
         assert(events.len <= ctx.options.events_max);
@@ -91,9 +100,11 @@ pub fn scroll_list_begin(ctx: *Context, src: SourceLocation, count: u32, options
             ctx.handle(event, src);
             // At most maxInt(u32) events of WHEEL_ROWS_MAX + 1 rows each: far inside i64.
             moved += wheel_rows(&scroll.remainder, wheel.delta.y);
+            scroll.wheeled = true;
         }
     }
-    scroll.offset = clamp_offset(moved, count, options.rows, options.reveal);
+    const reveal = if (scroll.wheeled) null else options.reveal;
+    scroll.offset = clamp_offset(moved, count, options.rows, reveal);
     // At an edge the rest of a row does not wait for the next event.
     if (scroll.offset != moved) scroll.remainder = 0;
     const row_height = options.row_height orelse ctx.metrics.line;
@@ -136,9 +147,10 @@ test "ymui scroll: fractional wheel deltas add up to rows and a huge delta clamp
 const ScrollProbe = struct {
     count: u32,
     first: *u32,
+    reveal: ?u32 = null,
 
     pub fn run(probe: ScrollProbe, ctx: *Context) Error!void {
-        const options: ScrollListOptions = .{ .tag = "list", .rows = 4 };
+        const options: ScrollListOptions = .{ .tag = "list", .rows = 4, .reveal = probe.reveal };
         const window = try scroll_list_begin(ctx, @src(), probe.count, options);
         probe.first.* = window.first;
         scroll_list_end(ctx);
@@ -167,6 +179,33 @@ test "ymui scroll: the list keeps the rest of a row between frames and clamps a 
     try t.push(.{ .wheel = .{ .position = center, .delta = .{ .x = 0, .y = 1e30 } } });
     _ = try t.settle(ctx, probe);
     try std.testing.expectEqual(1 + 1024, first);
+}
+
+test "ymui scroll: the wheel takes the view from the revealed row until the row changes" {
+    const gpa = std.testing.allocator;
+    const Testing = @import("testing.zig").Testing;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(20, 5));
+    defer t.deinit();
+    var first: u32 = 0;
+    var probe: ScrollProbe = .{ .count = 20, .first = &first, .reveal = 0 };
+    _ = try t.settle(ctx, probe);
+    try std.testing.expectEqual(0, first);
+    const center = try Testing.center_of(ctx, "list");
+    try t.push(.{ .wheel = .{ .position = center, .delta = .{ .x = 0, .y = 3 } } });
+    _ = try t.settle(ctx, probe);
+    try std.testing.expectEqual(3, first);
+    // The same row in the next frames does not take the view back.
+    _ = try t.settle(ctx, probe);
+    try std.testing.expectEqual(3, first);
+    // A new row comes into view again.
+    probe.reveal = 1;
+    _ = try t.settle(ctx, probe);
+    try std.testing.expectEqual(1, first);
+    probe.reveal = 12;
+    _ = try t.settle(ctx, probe);
+    try std.testing.expectEqual(9, first);
 }
 
 test "ymui scroll: the offset stays in range and follows the revealed row" {

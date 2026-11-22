@@ -84,6 +84,10 @@ pub const Renderer = struct {
         errdefer atlas.deinit(gpa);
         const upload_buffer = try gpa.alloc(u8, font.ATLAS_SIDE * UPLOAD_ROWS * 4);
         errdefer gpa.free(upload_buffer);
+        // The window shows the IME's composition at the caret (compose events); the system
+        // shows its candidate list. SDL reads the hint at init.
+        if (!c.SDL_SetHint(c.SDL_HINT_IME_IMPLEMENTED_UI, "composition"))
+            log.info("SDL_SetHint IME: {s}", .{std.mem.span(c.SDL_GetError())});
         if (!c.SDL_Init(c.SDL_INIT_VIDEO)) return sdl_error("SDL_Init");
         errdefer c.SDL_Quit();
         const flags = c.SDL_WINDOW_RESIZABLE | c.SDL_WINDOW_HIGH_PIXEL_DENSITY;
