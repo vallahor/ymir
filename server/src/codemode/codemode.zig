@@ -807,10 +807,9 @@ fn setup(ev: *Eval) LuaFailure!void {
     ev.on_stmt = record_stmt;
     const table = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "tools", value.table_value(table));
-    const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
-    try value.raw_set_str(&ev.o, ev.arena, mt, "__index", try lib.builtin(ev, "__index", tools_alias));
-    ev.o.tables.items(.mt)[@backingInt(table)] = mt;
     for (runner.tools, 0..) |tool, index| {
+        // The catalog's wait ends a turn: in a script, tools.wait is the wait of `tools_alias`.
+        if (std.mem.eql(u8, tool.name, "wait")) continue;
         const f = try lib.builtin(ev, tool.name, tool_call);
         const vals = try ev.arena.alloc(Value, 1);
         vals[0] = value.int_value(@intCast(index));
@@ -833,23 +832,84 @@ fn setup(ev: *Eval) LuaFailure!void {
         ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
         try value.raw_set_str(&ev.o, ev.arena, ev.globals, @tagName(helper), f);
     }
+    // tools.wait keeps the wait helper as it is now, before a trace wraps it.
+    const wait_any = try lib.builtin(ev, "wait", lua_wait_any);
+    try set_vals(ev, wait_any, &.{value.raw_get_str(&ev.o, ev.globals, "wait")});
+    const alias = try lib.builtin(ev, "__index", tools_alias);
+    try set_vals(ev, alias, &.{wait_any});
+    const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
+    try value.raw_set_str(&ev.o, ev.arena, mt, "__index", alias);
+    ev.o.tables.items(.mt)[@backingInt(table)] = mt;
     try helpers.setup(ev, table, runner.tools, read_file, read_page, amend_record, runner.catalog_global, runner.options.checks, runner.options.log_dir, runner.options.coordination, runner.options.stop);
     if (runner.trace != null) try trace_helpers(ev, table);
 }
 
-/// __index of `tools`: `tools.mcp__ymir__NAME` and `tools.ymir__NAME` give the tool NAME of
-/// the catalog; any other missing name, and a prefixed helper, give nil.
+/// The values a native function `f` reads from its `vals`, copied to the run's arena.
+fn set_vals(ev: *Eval, f: Value, vals: []const Value) LuaFailure!void {
+    assert(f.kind == .function);
+    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = try ev.arena.dupe(Value, vals);
+}
+
+/// __index of `tools`: `tools.wait` and `tools.read_mail` give `lua_wait_any`;
+/// `tools.mcp__ymir__NAME` and `tools.ymir__NAME` give the tool NAME of the catalog; any other
+/// missing name, and a prefixed helper, give nil.
 fn tools_alias(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    _ = f;
     const t = lib.arg(args, 0);
     const k = lib.arg(args, 1);
     assert(t.kind == .table);
     if (k.kind != .string) return lib.ret1(ev, NIL);
-    const base = name_check.unprefixed(value.as_str(&ev.o, k)) orelse return lib.ret1(ev, NIL);
+    const name = value.as_str(&ev.o, k);
+    for (name_check.WAIT_ALIASES) |alias| {
+        if (std.mem.eql(u8, name, alias)) return lib.ret1(ev, ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0]);
+    }
+    const base = name_check.unprefixed(name) orelse return lib.ret1(ev, NIL);
     for (runner_of(ev).tools) |tool| {
         if (std.mem.eql(u8, tool.name, base)) return lib.ret1(ev, value.raw_get_str(&ev.o, t.u.t, base));
     }
     return lib.ret1(ev, NIL);
+}
+
+/// tools.wait and tools.read_mail: `ids` (or `id`, `run`) wait for those runs through the global
+/// wait helper; else the next mail (or the answer to `call`), through the wait helper that the
+/// trace does not name: a mail wait changes nothing. A number is `seconds`.
+fn lua_wait_any(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const a = lib.arg(args, 0);
+    const given: ?TableId = switch (a.kind) {
+        .table => a.u.t,
+        .nil, .string, .int, .float => null,
+        else => return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "attempt to index a {s} value (local 'a')", .{value.type_name(a)})),
+    };
+    var ids = NIL;
+    var seconds = if (a.kind == .int or a.kind == .float) a else NIL;
+    var call = NIL;
+    if (given) |t| {
+        for ([_][]const u8{ "ids", "id", "run" }) |key| {
+            ids = value.raw_get_str(&ev.o, t, key);
+            if (value.truthy(ids)) break;
+        }
+        seconds = value.raw_get_str(&ev.o, t, "seconds");
+        if (!value.truthy(seconds)) seconds = value.raw_get_str(&ev.o, t, "timeout");
+        call = value.raw_get_str(&ev.o, t, "call");
+    }
+    const q = try value.new_table(&ev.o, ev.arena, 0, .none);
+    if (seconds.kind != .nil) try value.raw_set_str(&ev.o, ev.arena, q, "seconds", seconds);
+    if (ids.kind == .nil) {
+        if (call.kind != .nil) try value.raw_set_str(&ev.o, ev.arena, q, "call", call);
+        const untraced = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0];
+        // No field: no argument, as an empty table encodes as a JSON list.
+        const empty = seconds.kind == .nil and call.kind == .nil;
+        return eval.call_value(ev, untraced, if (empty) &.{} else &.{value.table_value(q)});
+    }
+    var list = ids;
+    if (ids.kind != .table) {
+        const one = try value.new_table(&ev.o, ev.arena, 1, .none);
+        try value.raw_set(&ev.o, ev.arena, one, value.int_value(1), ids);
+        list = value.table_value(one);
+    }
+    try value.raw_set_str(&ev.o, ev.arena, q, "ids", list);
+    const wait = value.raw_get_str(&ev.o, ev.globals, "wait");
+    if (wait.kind != .function) return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "attempt to call a {s} value (global 'wait')", .{value.type_name(wait)}));
+    return eval.call_value(ev, wait, &.{value.table_value(q)});
 }
 
 /// With a trace, each helper with effects is bound through `lua_traced`: its call is a call of
@@ -1059,7 +1119,8 @@ fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const 
     if (traced) |i| {
         const t = &runner.trace.?;
         try t.call_end(runner.arena, i, result.failed);
-        if (result.failed and expect != .ok) t.expected(i);
+        // A helper's own calls take no expect of the script: their failure is a failure.
+        if (result.failed and expect != .ok and t.inner == 0) t.expected(i);
     }
     runner.last_details = try runner.arena.dupe(u8, result.details_json);
     if (result.nav.len > 0) try keep_nav(runner, result.nav);

@@ -1454,6 +1454,21 @@ test "codemode: without the outcome pieces an unread failure does not stop, no t
     try testing.expect(std.mem.find(u8, off.text, "net: ") == null);
 }
 
+test "codemode trace: a helper's failed call is a failure of its row; the script's expect marks only its own calls" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var disk: Disk = .{ .gpa = testing.allocator };
+    defer disk.deinit();
+    const source =
+        \\local r = wait_for{pid=7, seconds=1}
+        \\tools.bash({command="x"}, {structured=true, expect="any"})
+        \\return r.text
+    ;
+    const result = try disk.go(arena_state.allocator(), source, true);
+    try expect_has(result.text, "not found in 1 s (the process still runs)\nexit 1");
+    try expect_has(result.text, "  1,wait_for,failed,-\n  2,bash,expected fail,-\n");
+}
+
 test "codemode revert: e:revert() restores the file one edit changed; a second call reverts nothing" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

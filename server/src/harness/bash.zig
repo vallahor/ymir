@@ -235,6 +235,18 @@ fn seconds_arg(args: Args, name: []const u8, fallback: u32, max: u32) ?u32 {
     return @intFromFloat(@ceil(value));
 }
 
+/// A job id that names no job of this session: the id as given and the jobs it can read.
+fn unknown_job(arena: std.mem.Allocator, shells: *Procs, args: Args) error{OutOfMemory}!Result {
+    const given = if (args.string("job")) |text| text else if (args.int("job")) |n| try std.fmt.allocPrint(arena, "{d}", .{n}) else "";
+    var numbers: [procs_module.SLOTS_MAX]u32 = undefined;
+    var known: std.Io.Writer.Allocating = .init(arena);
+    for (shells.job_numbers(&numbers), 0..) |n, i| {
+        known.writer.print("{s}{d}", .{ if (i > 0) ", " else "", n }) catch return error.OutOfMemory;
+    }
+    const list = if (known.written().len > 0) known.written() else "none";
+    return files.fail(arena, "no background job \"{s}\" in this session (jobs: {s}); a job ends with the session", .{ given, list });
+}
+
 fn job_arg(args: Args) ?u32 {
     if (args.int("job")) |n| {
         if (n > 0 and n <= std.math.maxInt(u32)) return @intCast(n);
@@ -296,8 +308,8 @@ pub fn user_end(arena: std.mem.Allocator, spill: *Spill, finished: procs_module.
 }
 
 fn run_job(arena: std.mem.Allocator, shells: *Procs, spill: *Spill, args: Args, structured: bool, stop: *const std.atomic.Value(bool)) error{OutOfMemory}!Result {
-    const number = job_arg(args) orelse return files.fail(arena, "job must be a job number", .{});
-    const id = shells.find_job(number) orelse return files.fail(arena, "no job {d}: it ended and was read, or never started", .{number});
+    const number = job_arg(args) orelse return unknown_job(arena, shells, args);
+    const id = shells.find_job(number) orelse return unknown_job(arena, shells, args);
     const kill = args.boolean("kill");
     const status_only = args.boolean("status_only");
     if (kill) shells.cancel(id, .kill);

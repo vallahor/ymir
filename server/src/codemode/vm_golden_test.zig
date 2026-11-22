@@ -121,6 +121,8 @@ fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
             .{ .text = "mail #9 from w2: the answer" }
         else if (has(args, "\"mail\":true"))
             .{ .text = "mail #4 from w1: done", .details_json = "{\"outcome\":\"found\",\"mail_id\":4}" }
+        else if (!has(args, "\"ids\""))
+            .{ .text = "No mail after 30 s.", .details_json = "{\"outcome\":\"timeout\"}" }
         else
             .{ .text = "w1 · ended\n\nthe report\nline 2\nw2 · running", .details_json = "{\"runs\":[{\"id\":\"w1\",\"state\":\"ended\",\"reason\":\"pass\",\"report\":\"the report\\nline 2\"},{\"id\":\"w2\",\"state\":\"running\",\"reason\":\"working\"}]}" },
         .plan => if (has(args, "\"title\""))
