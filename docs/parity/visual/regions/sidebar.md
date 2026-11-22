@@ -21,9 +21,9 @@ All `.run` and `.icon` comparisons allow 0.5 logical pt per independently rounde
 
 | Production pin / receipt | Pass | Fail | Blocked interaction | Outside this scene |
 |---|---:|---:|---:|---:|
-| [`92cb75c`](../observations/regions/92cb75c.txt) | 14 | 32 | 1 | 1 |
-| [`817ede2`](../observations/regions/817ede2.txt) | 31 | 15 | 1 | 1 |
-| [`975bd5f`](../observations/regions/975bd5f.txt) | 31 | 15 | 1 | 1 |
-| [`07cebf8`](../observations/regions/07cebf8.txt) | 31 | 15 | 1 | 1 |
+| [`92cb75c`](../observations/regions/sidebar-92cb75c.txt) | 17 | 31 | 0 | 2 |
+| [`817ede2`](../observations/regions/sidebar-817ede2.txt) | 34 | 14 | 0 | 2 |
+| [`975bd5f`](../observations/regions/sidebar-975bd5f.txt) | 34 | 14 | 0 | 2 |
+| [`07cebf8`](../observations/regions/sidebar-07cebf8.txt) | 34 | 14 | 0 | 2 |
 
-At `07cebf8` the eye target filtered and restored the list, and the gear opened Settings. Clicking the project did not hide the session, so restoration was not exercised. The gear drawn at 16 × 16 pt did not match the 14 × 14 pt reference.
+At `07cebf8` the eye target filtered and restored the list, and the gear opened Settings. All four pins changed the disclosure from down to right, kept the selected title visible in its session row, and changed the disclosure back to down on the second click. The frozen scene cannot show whether a fold hides other sessions. The gear drawn at 16 × 16 pt did not match the 14 × 14 pt reference.
