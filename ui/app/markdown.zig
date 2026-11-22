@@ -10,7 +10,7 @@ const std = @import("std");
 
 const assert = std.debug.assert;
 
-pub const Kind = enum(u8) { text, code, fence, heading, list };
+pub const Kind = enum(u8) { text, code, fence, heading, list, quote, table_head, table_body };
 
 /// A line of the text, without its line end.
 pub const Line = struct {
@@ -25,6 +25,7 @@ pub const Lines = struct {
     markdown: bool = true,
     position: u32 = 0,
     in_code: bool = false,
+    table_columns: u8 = 0,
 
     pub fn init(text: []const u8, markdown: bool) Lines {
         std.debug.assert(text.len <= std.math.maxInt(u32));
@@ -42,6 +43,23 @@ pub const Lines = struct {
         const line_bytes = rest[0..len];
         var kind: Kind = .text;
         if (lines.markdown) {
+            if (!lines.in_code) {
+                const cells = table_cells(line_bytes);
+                if (cells.count > 0 and cells.count == lines.table_columns) {
+                    return .{ .kind = .table_body, .start = start, .len = @intCast(len) };
+                }
+                lines.table_columns = 0;
+                if (cells.count > 0) {
+                    const tail = lines.text[lines.position..];
+                    const sep_len = std.mem.findScalar(u8, tail, '\n') orelse tail.len;
+                    const sep = table_cells(tail[0..sep_len]);
+                    if (sep.count == cells.count and sep.is_rule()) {
+                        lines.table_columns = cells.count;
+                        lines.position += @intCast(@min(sep_len + 1, tail.len));
+                        return .{ .kind = .table_head, .start = start, .len = @intCast(len) };
+                    }
+                }
+            }
             if (is_fence(line_bytes)) {
                 kind = .fence;
                 lines.in_code = !lines.in_code;
@@ -51,6 +69,8 @@ pub const Lines = struct {
                 kind = .heading;
             } else if (list_item_of(line_bytes) != null) {
                 kind = .list;
+            } else if (std.mem.startsWith(u8, line_bytes, "> ")) {
+                kind = .quote;
             }
         }
         return .{ .kind = kind, .start = start, .len = @intCast(len) };
@@ -131,7 +151,35 @@ pub fn list_item_of(line: []const u8) ?ListItem {
     };
 }
 
-pub const SpanKind = enum(u8) { text, code, bold, link };
+pub const TABLE_COLUMNS_MAX = 16;
+pub const TableCells = struct {
+    values: [TABLE_COLUMNS_MAX][]const u8 = undefined,
+    count: u8 = 0,
+
+    fn is_rule(cells: *const TableCells) bool {
+        for (cells.values[0..cells.count]) |cell| {
+            const marks = std.mem.trim(u8, cell, ":");
+            if (marks.len < 3 or std.mem.trim(u8, marks, "-").len != 0) return false;
+        }
+        return cells.count > 0;
+    }
+};
+
+/// A row with more columns than the display limit stays ordinary text.
+pub fn table_cells(bytes: []const u8) TableCells {
+    const row = std.mem.trim(u8, bytes, " \t\r");
+    if (row.len < 2 or row[0] != '|' or row[row.len - 1] != '|') return .{};
+    var cells: TableCells = .{};
+    var it = std.mem.splitScalar(u8, row[1 .. row.len - 1], '|');
+    while (it.next()) |part| {
+        if (cells.count == TABLE_COLUMNS_MAX) return .{};
+        cells.values[cells.count] = std.mem.trim(u8, part, " \t");
+        cells.count += 1;
+    }
+    return cells;
+}
+
+pub const SpanKind = enum(u8) { text, code, path, bold, italic, link };
 
 /// A part of a line's text: its shown bytes and, for a link, its target.
 pub const Span = struct {
@@ -143,7 +191,7 @@ pub const Span = struct {
 };
 
 /// The ends an inline part looks ahead for.
-const Closer = enum(u8) { backtick, stars, bracket, paren };
+const Closer = enum(u8) { backtick, stars, star, underscore, bracket, paren };
 
 /// The first match of a closer at or after a search start. The searches of one line move
 /// forward, so a later search that starts inside [from, at] gets `at` again and reads no byte
@@ -206,6 +254,8 @@ pub const Inline = struct {
             const hit = switch (closer) {
                 .backtick => text[at] == '`',
                 .stars => text[at] == '*' and at + 1 < text.len and text[at + 1] == '*',
+                .star => text[at] == '*',
+                .underscore => text[at] == '_',
                 .bracket => text[at] == ']',
                 .paren => text[at] == ')',
             };
@@ -223,15 +273,30 @@ pub const Inline = struct {
             '`' => if (parts.find(.backtick, start + 1)) |end| {
                 if (end > start + 1) {
                     parts.position = @intCast(end + 1);
-                    return .{ .kind = .code, .start = start + 1, .len = @intCast(end - start - 1) };
+                    const value = text[start + 1 .. end];
+                    const base = std.fs.path.basenamePosix(value);
+                    const path = base.len > 0 and base.len < value.len and
+                        std.mem.findAny(u8, value, " \t") == null;
+                    return .{ .kind = if (path) .path else .code, .start = start + 1, .len = @intCast(value.len) };
                 }
             },
-            '*' => if (std.mem.startsWith(u8, text[start..], "**")) {
+            '*', '_' => if (std.mem.startsWith(u8, text[start..], "**")) {
                 if (parts.find(.stars, start + 2)) |end| {
                     if (end > start + 2) {
                         parts.position = end + 2;
                         const len: u32 = end - start - 2;
                         return .{ .kind = .bold, .start = start + 2, .len = len };
+                    }
+                }
+            } else if (start == 0 or !std.ascii.isAlphanumeric(text[start - 1])) {
+                const closer: Closer = if (text[start] == '*') .star else .underscore;
+                if (parts.find(closer, start + 1)) |end| {
+                    if (end > start + 1 and !std.ascii.isWhitespace(text[start + 1]) and
+                        !std.ascii.isWhitespace(text[end - 1]) and
+                        (end + 1 == text.len or !std.ascii.isAlphanumeric(text[end + 1])))
+                    {
+                        parts.position = end + 1;
+                        return .{ .kind = .italic, .start = start + 1, .len = end - start - 1 };
                     }
                 }
             },
@@ -374,6 +439,14 @@ test "markdown: inline code, bold and links; an open one is text" {
     const open = "a `b and **c and [d] (e) and [f](g";
     try expect_spans(open, &.{.{ .text, open, "" }});
     try expect_spans("``, ****, []()", &.{.{ .text, "``, ****, []()", "" }});
+}
+
+test "markdown: lists, chips, tables, quotes" {
+    try expect_lines("1. item\n> text\n| a | b |\n|---|:---:|\n| c | d |\n|not a table|", true, &.{ .{ .list, "1. item" }, .{ .quote, "> text" }, .{ .table_head, "| a | b |" }, .{ .table_body, "| c | d |" }, .{ .text, "|not a table|" } });
+    try expect_spans("*one* `src/main.zig` _two_", &.{
+        .{ .italic, "one", "" }, .{ .text, " ", "" },     .{ .path, "src/main.zig", "" },
+        .{ .text, " ", "" },     .{ .italic, "two", "" },
+    });
 }
 
 test "markdown: a 64 KiB line of open parts parses in steps linear in its length" {
