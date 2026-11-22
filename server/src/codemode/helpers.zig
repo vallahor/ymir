@@ -3754,8 +3754,14 @@ fn git_worktree(
             "{s}{{ {s} diff --no-color --no-ext-diff --no-textconv -U{d} {s}{s}{s}; }}" ++
                 " | head -n {d} | head -c {d}",
             .{
-                sep,                            g,                        context, diff, scope, git_report.FINISH,
-                git_report.PATCH_LINES_MAX + 2, git_report.BYTES_MAX + 1,
+                sep,
+                g,
+                context,
+                diff,
+                scope,
+                git_report.FINISH,
+                git_report.PATCH_LINES_MAX + 2,
+                git_report.BYTES_MAX + 1,
             },
         );
     } else try cmd.appendSlice(arena, git_report.FINISH);
