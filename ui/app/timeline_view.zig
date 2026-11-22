@@ -132,6 +132,7 @@ pub const Line = struct {
     /// A wrapped line after the first piece of its line.
     continued: bool = false,
     heading_level: u8 = 0,
+    fence_icon: ymui.command.FileIcon = .default,
     cell_width: f32 = 0,
     /// Source offset of the opening fence or the table header.
     block_start: u32 = 0,
@@ -222,6 +223,7 @@ pub const View = struct {
     pieces: std.ArrayList(text_wrap.Piece) = .empty,
     /// `c` came: the next frame copies the cursor's row.
     copy_pending: bool = false,
+    copied_fence: ?struct { key: BlockKey, until_ms: u64 } = null,
     stats: FrameStats = .{},
     working_since_ms: ?u64 = null,
     follow_requested: bool = false,
@@ -258,6 +260,7 @@ pub const View = struct {
         view.working_since_ms = null;
         view.follow_requested = false;
         view.copy_pending = false;
+        view.copied_fence = null;
         view.shift = 0;
         view.forget();
     }
@@ -742,6 +745,7 @@ pub const View = struct {
                     block_start = line.start;
                     base.block_start = block_start;
                     base.kind = .language;
+                    base.fence_icon = fence_icon(language);
                     base.start += @intCast(language.ptr - part.ptr);
                     base.len = @intCast(language.len);
                     try view.cached.append(gpa, base);
@@ -1094,7 +1098,7 @@ fn inline_runs(bytes: []const u8, buffer: *[INLINE_SPANS_MAX]text_wrap.Run) []co
         const role: ymui.metrics.TextRole = switch (span.kind) {
             .code => .mono,
             .bold => .bold,
-            .text, .link, .italic, .path => .ui,
+            .text, .link, .italic, .strike, .path => .ui,
         };
         buffer[count] = .{ .start = span.start, .len = span.len, .role = role };
         count += 1;
@@ -1112,7 +1116,11 @@ fn heading_role(level: u8) ymui.metrics.TextRole {
 
 /// The marker of a list item and a space: its number, or a bullet.
 fn bullet_of(item: markdown.ListItem, buffer: *[16]u8) []const u8 {
-    const marker = if (item.ordered()) item.marker else "•";
+    const marker = switch (item.task) {
+        .open => "☐",
+        .done => "☑",
+        .none => if (item.ordered()) item.marker else "•",
+    };
     return std.mem.print(buffer, "{s} ", .{marker}) catch unreachable;
 }
 
@@ -1548,6 +1556,21 @@ fn chevron_press(view: *View, ctx: *Context, chevron: ymui.Id, row: u32) void {
 }
 
 const BlockKey = struct { row: u32, start: u32 };
+const COPIED_MS = 1200;
+
+/// Info strings start with a language name. Common short names are file extensions.
+fn fence_icon(info: []const u8) ymui.command.FileIcon {
+    const lang = info[0 .. std.mem.findAny(u8, info, " \t") orelse info.len];
+    var extension: [32]u8 = undefined;
+    if (lang.len == 0 or lang.len >= extension.len) return .default;
+    extension[0] = '.';
+    const lower = std.ascii.lowerString(extension[1..], lang);
+    if (std.meta.stringToEnum(ymui.command.FileIcon, lower)) |icon| return icon;
+    const aliases = comptime std.StaticStringMap(ymui.command.FileIcon).initComptime(.{
+        .{ "c#", .csharp }, .{ "bash", .shell }, .{ "shellscript", .shell },
+    });
+    return aliases.get(lower) orelse ymui.command.FileIcon.from_path(extension[0 .. lower.len + 1]);
+}
 const rich = ymui.metrics.RichText;
 
 fn rich_scale(ctx: *const Context) f32 {
@@ -1596,6 +1619,7 @@ fn draw_fence(
     const scale = rich_scale(ctx);
     const card = try ymui.column_begin(ctx, @src(), .{
         .key = .{ .number = first },
+        .tag = "markdown_fence",
         .fill = .raised,
         .radius = .card,
         .width = .{ .fixed = width },
@@ -1609,7 +1633,7 @@ fn draw_fence(
             line.block_start != key.start)) break;
         const header = line.kind == .language;
         const height = band(view, ctx, i).body;
-        _ = try ymui.row_begin(ctx, @src(), .{
+        const lane = try ymui.row_begin(ctx, @src(), .{
             .key = .{ .number = i },
             .width = .grow,
             .height = .{ .fixed = height },
@@ -1617,15 +1641,32 @@ fn draw_fence(
         });
         try horizontal_gap(ctx, @src(), rich.FENCE_PAD_X * scale);
         if (header) {
-            _ = try ymui.label(ctx, @src(), part_of(line, row), .{
-                .role = .small,
-                .color = .muted,
-                .wrap = .none,
-            });
-            if (hovered) {
+            if (line.fence_icon != .default) {
+                try file_icon_label(ctx, @src(), line.fence_icon);
+            } else if (line.len > 0) {
+                _ = try ymui.label(ctx, @src(), part_of(line, row), .{
+                    .role = .small,
+                    .color = .muted,
+                    .wrap = .none,
+                });
+            }
+            const feedback = view.copied_fence;
+            const copied = if (feedback) |f| std.meta.eql(f.key, key) and
+                ctx.now_ms < f.until_ms else false;
+            const copy_src = @src();
+            // A press can hold the copy button while the card itself is not hovered.
+            const held = ctx.capture == ymui.id.make(lane, copy_src, .none);
+            if (hovered or copied or held) {
                 try ymui.spacer(ctx, @src(), .none);
-                if (try ymui.icon_button(ctx, @src(), .copy, .{})) {
+                if (copied) {
+                    _ = try ymui.label(ctx, @src(), "Copied", .{ .role = .small, .wrap = .none });
+                    ctx.wake_at(feedback.?.until_ms, @src());
+                }
+                const icon: ymui.command.Icon = if (copied) .check else .copy;
+                if (try ymui.icon_button(ctx, copy_src, icon, .{ .tag = "copy_fence" })) {
                     try ctx.copy(fence_body(row.body, key.start));
+                    view.copied_fence = .{ .key = key, .until_ms = ctx.now_ms +| COPIED_MS };
+                    ctx.refresh(@src());
                 }
                 if (try ymui.icon_button(ctx, @src(), .wrap, .{
                     .on = !view.unwrapped.contains(key),
@@ -2071,7 +2112,7 @@ fn draw_line(
             try draw_inline(ctx, diff, part, line.piece_start, line.piece_end);
         },
         .language => {
-            try icon_label(ctx, @src(), .file);
+            try file_icon_label(ctx, @src(), line.fence_icon);
             _ = try ymui.label(ctx, @src(), if (part.len == 0) "text" else clip(part), .{
                 .role = .small,
                 .color = .muted,
@@ -2115,14 +2156,19 @@ fn draw_line(
                 const scale = rich_scale(ctx);
                 _ = try ymui.row_begin(ctx, @src(), .{
                     .width = .{ .fixed = rich.LIST_INDENT * scale },
+                    .height = .grow,
+                    .align_y = .center,
                 });
                 try horizontal_gap(ctx, @src(), rich.LIST_MARK_X * scale);
                 const trimmed = std.mem.trimEnd(u8, bullet, " ");
-                if (!line.continued) _ = try ymui.label(ctx, @src(), trimmed, .{
-                    .color = .muted,
-                    .wrap = .none,
-                    .text_width = .advance,
-                });
+                if (!line.continued) switch (item.task) {
+                    .open, .done => try task_box(ctx, item.task),
+                    .none => _ = try ymui.label(ctx, @src(), trimmed, .{
+                        .color = .muted,
+                        .wrap = .none,
+                        .text_width = .advance,
+                    }),
+                };
                 ymui.row_end(ctx);
             } else
             // The later lines of an item hang under its text.
@@ -2131,7 +2177,14 @@ fn draw_line(
             } else {
                 _ = try ymui.label(ctx, @src(), bullet, .{ .color = .accent, .wrap = .none });
             }
-            try draw_inline(ctx, diff, item.content, line.piece_start, line.piece_end);
+            try draw_inline_color(
+                ctx,
+                diff,
+                item.content,
+                line.piece_start,
+                line.piece_end,
+                if (item.task == .done) .muted else .text,
+            );
         },
         .code => {
             const spans = code_of(line, row);
@@ -2365,11 +2418,42 @@ fn work_icon(
     return id;
 }
 
+fn task_box(ctx: *Context, task: markdown.Task) Error!void {
+    assert(task != .none);
+    const check_icon: ymui.command.Icon = .check;
+    const side = check_icon.side(&ctx.metrics);
+    const done = task == .done;
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .width = .{ .fixed = side },
+        .height = .{ .fixed = side },
+        .align_x = .center,
+        .align_y = .center,
+        .fill = if (done) .accent else .surface,
+        .border = if (done) .none else .thin,
+        .border_color = .muted,
+        .radius = .inner,
+    });
+    if (done) _ = try ymui.label(ctx, @src(), check_icon.glyph(), .{
+        .icon = check_icon,
+        .color = .background,
+        .wrap = .none,
+    });
+    ymui.row_end(ctx);
+}
+
 fn file_badge(ctx: *Context, src: std.lang.SourceLocation, path: []const u8) Error!void {
+    try file_icon_label(ctx, src, ymui.command.FileIcon.from_path(path));
+}
+
+fn file_icon_label(
+    ctx: *Context,
+    src: std.lang.SourceLocation,
+    file_icon: ymui.command.FileIcon,
+) Error!void {
     const icon: ymui.command.Icon = .file;
     _ = try ymui.label(ctx, src, icon.glyph(), .{
         .icon = icon,
-        .file_icon = ymui.command.FileIcon.from_path(path),
+        .file_icon = file_icon,
         .color = .muted,
         .wrap = .none,
     });
@@ -2407,6 +2491,17 @@ fn chip_begin(ctx: *Context, count: u32, file: bool) Error!ymui.Id {
 /// The inline parts of a markdown line in `[from, to)` (a piece of its wrap) as labels side by
 /// side: code in mono, bold text in bold, a link underlined with its target.
 fn draw_inline(ctx: *Context, diff: ?*DiffView, bytes: []const u8, from: u32, to: u32) Error!void {
+    try draw_inline_color(ctx, diff, bytes, from, to, .text);
+}
+
+fn draw_inline_color(
+    ctx: *Context,
+    diff: ?*DiffView,
+    bytes: []const u8,
+    from: u32,
+    to: u32,
+    color: ColorToken,
+) Error!void {
     var parts: markdown.Inline = .init(bytes);
     var count: u32 = 0;
     var start: u32 = 0;
@@ -2414,6 +2509,7 @@ fn draw_inline(ctx: *Context, diff: ?*DiffView, bytes: []const u8, from: u32, to
         count += 1;
         var options: ymui.element.LabelOptions = .{
             .key = .{ .number = count },
+            .color = color,
             .wrap = .none,
             .text_width = .advance,
         };
@@ -2474,12 +2570,13 @@ fn draw_inline(ctx: *Context, diff: ?*DiffView, bytes: []const u8, from: u32, to
                 continue;
             },
             .italic => options.mods.italic = true,
+            .strike => options.mods.strike = true,
             .bold => {
                 options.role = .bold;
-                options.color = .strong;
+                if (color == .text) options.color = .strong;
             },
             .link => {
-                options.color = .accent;
+                if (color == .text) options.color = .accent;
                 options.mods = .{ .underline = true };
                 options.link = parts.url(span);
             },
