@@ -114,7 +114,7 @@ pub const table = [_]Method{
     entry("fs/read", .view, .client, .{}, .none),
     entry("fs/write", .drive, .client, .{}, .none),
     entry("vcs/status", .view, .client, .{}, .none),
-    entry("vcs/diff", .view, .client, .{}, .none),
+    entry("vcs/diff", .view, .client, .{}, .runner),
     entry("x-ymir/pty/open", .drive, .client, experimental, .none),
     entry("x-ymir/pty/write", .drive, .client, experimental, .none),
     entry("x-ymir/pty/resize", .drive, .client, experimental, .none),
@@ -207,7 +207,7 @@ test "methods: table lookups and the advertised list" {
     try testing.expectEqual(Served.runner, get(find("x-ymir/settings/reload").?).served);
     try testing.expectEqual(Served.host, get(find("workers/start").?).served);
     try testing.expectEqual(Served.host, get(find("workers/cancel").?).served);
-    try testing.expectEqual(@as(usize, 50), advertised.len);
+    try testing.expectEqual(@as(usize, 51), advertised.len);
     try testing.expectEqual(Served.runner, get(find("settings/schema").?).served);
     const finder = get(find("x-ymir/files/find").?);
     try testing.expectEqual(Level.view, finder.level);
