@@ -1620,6 +1620,7 @@ fn key_code(key: headless.Key) ymui.event.KeyCode {
         .f1 => .f1,
         .f2 => .f2,
         .f5 => .f5,
+        .f6 => .f6,
         .char => .codepoint,
     };
 }

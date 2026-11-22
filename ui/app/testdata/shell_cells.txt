@@ -37,7 +37,9 @@ text 29,1 4x1 role=small color=text "Main"
 text 35,1 1x1 role=ui color=muted "+" icon=plus
 text 53,2 22x1 role=ui color=muted "Send a prompt to start"
 scissor_start 29,14 70x1
-text 29,14 42x1 role=ui color=danger "!! shell line: no policy check, no sandbox" tag=shell_tag
+rectangle 29,14 35x1 color=surface radius=none tag=shell_exclude
+text 29,14 35x1 role=small color=text "[ ] Exclude from model context (F6)"
+text 65,14 30x1 role=ui color=danger "!! no policy check, no sandbox" tag=shell_tag
 scissor_end 0,0 0x0
 scissor_start 29,15 70x4
 rectangle 29,15 70x4 color=background radius=pill tag=prompt_card

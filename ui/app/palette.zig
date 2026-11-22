@@ -1,7 +1,7 @@
 //! The lists of the `/` commands and the settings navigation. The top rows (`Level.root`) are
 //! the session's commands and skills (`commands/list`, a skill as `skill:NAME`) and the rows of
-//! this front end: `settings`, `theme` and `grammars`; the slash menu (`slash_menu.zig`) shows
-//! them for the composer's `/` word. The navigation shows the settings (`settings/schema`) and
+//! this front end: `settings`, `theme` and `grammars`. Slash suggestions use a separate catalog
+//! without these navigation actions. The navigation shows the settings (`settings/schema`) and
 //! their levels in a popup that takes every key. Typing filters the list of the level that shows
 //! (a fuzzy match: the matched characters show in the accent color); the better match comes
 //! first, and a tie keeps the list order. Up and Down move and wrap at the ends; a changed
@@ -75,7 +75,16 @@ pub const Span = struct {
     len: u32 = 0,
 };
 
+pub const Builtin = enum { compact, btw, plan };
+
+const descriptions = std.EnumArray(Builtin, []const u8).init(.{
+    .compact = "Compress the context now (one summary of the older steps; not sent)",
+    .btw = "Ask on the side, in a copy of this session (⌘N)",
+    .plan = "Show the project's plan here (not sent)",
+});
+
 pub const Entry = struct {
+    builtin: ?Builtin = null,
     kind: EntryKind,
     name: Span,
     detail: Span,
@@ -110,6 +119,7 @@ pub const Action = union(enum) {
     open: u8,
     /// The command or the skill at this entry goes into the composer.
     insert: u32,
+    builtin: Builtin,
     chosen: Chosen,
     /// The grammar card of the project's languages.
     grammars,
@@ -383,7 +393,7 @@ pub const Palette = struct {
                 .setting => |setting| @fromBackingInt(setting.value),
                 .model, .typed, .toggle, .number, .text => null,
             },
-            .settings, .themes, .open, .insert, .grammars => null,
+            .settings, .themes, .open, .builtin, .insert, .grammars => null,
         };
     }
 
@@ -458,6 +468,7 @@ pub const Palette = struct {
         try palette.store.ensureUnusedCapacity(gpa, name_kept.len + detail_kept.len);
         palette.entries.appendAssumeCapacity(.{
             .kind = kind,
+            .builtin = if (kind == .command) std.meta.stringToEnum(Builtin, name) else null,
             .name = palette.put(name_kept),
             .detail = palette.put(detail_kept),
         });
@@ -511,6 +522,33 @@ pub const Palette = struct {
         buffer: *[ROWS_MAX]Row,
     ) []const Row {
         return palette.level_rows(.root, needle, status, buffer);
+    }
+
+    pub fn slash_rows(
+        palette: *const Palette,
+        needle: []const u8,
+        buffer: *[ROWS_MAX]Row,
+    ) []const Row {
+        var count: usize = 0;
+        for (std.enums.values(Builtin)) |builtin| {
+            buffer[count] = .{
+                .label = @tagName(builtin),
+                .detail = descriptions.get(builtin),
+                .action = .{ .builtin = builtin },
+            };
+            count += 1;
+        }
+        for (palette.entries.items, 0..) |entry, index| {
+            if (entry.kind == .model or entry.builtin != null) continue;
+            if (entry.kind == .skill and !palette.skill_rows) continue;
+            buffer[count] = .{
+                .label = palette.text(entry.name),
+                .detail = palette.text(entry.detail),
+                .action = .{ .insert = @intCast(index) },
+            };
+            count += 1;
+        }
+        return ranked(buffer, count, needle);
     }
 
     fn level_rows(
@@ -618,6 +656,10 @@ pub const Palette = struct {
             // The filter line is the typed value.
             .edit => return buffer[0..0],
         }
+        return ranked(buffer, count, needle);
+    }
+
+    fn ranked(buffer: *[ROWS_MAX]Row, count: usize, needle: []const u8) []const Row {
         assert(count <= ROWS_MAX);
         var kept: usize = 0;
         var runs: [FILTER_BYTES_MAX]Span = undefined;
@@ -685,7 +727,7 @@ pub const Palette = struct {
                         return toggled;
                     },
                     // The top rows show in the slash menu, not in the navigation.
-                    .settings, .themes, .insert, .grammars => unreachable,
+                    .settings, .themes, .builtin, .insert, .grammars => unreachable,
                     .chosen => |chosen| {
                         if (chosen == .typed) palette.keep_typed(palette.filter());
                         palette.close();
@@ -1162,7 +1204,7 @@ test "palette: the top rows are the commands, the skills as skill:NAME and the o
     palette.open_settings();
     try testing.expectEqual(Level.settings, palette.level);
     palette.schema.take("search", .{ .string = "rg" });
-    status.set_setting("model", .{ .string = "fake/one" });
+    status.set_setting(.{ .key = "model", .value = .{ .string = "fake/one" } });
     const listed = palette.rows(&status, &buffer);
     try testing.expectEqual(schema_file.KNOWN.len, listed.len);
     try testing.expectEqualStrings("model", listed[0].label);
@@ -1279,7 +1321,7 @@ test "palette: Enter opens a level in place; Escape comes back to its filter and
     var palette: Palette = .{};
     defer palette.deinit(gpa);
     var status: Status = .{};
-    status.set_setting("search", .{ .string = "rg" });
+    status.set_setting(.{ .key = "search", .value = .{ .string = "rg" } });
     try palette.fill(gpa, .{}, .{}, &.{});
     palette.open_settings();
     var path_buffer: [BREADCRUMB_BYTES_MAX]u8 = undefined;
