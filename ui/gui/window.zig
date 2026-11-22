@@ -34,7 +34,7 @@ const PixelRect = paint.PixelRect;
 
 pub const Error = error{SdlFailed};
 pub const InitError = Error || font.Error || error{OutOfMemory};
-pub const WaitError = Error || ymui.event.Error || std.Thread.SpawnError || error{OutOfMemory};
+pub const WaitError = Error || ymui.event.Error || std.Thread.SpawnError || error{ OutOfMemory, RenderDeviceLost };
 
 pub const Options = struct {
     title: [:0]const u8 = "ymir",
@@ -510,10 +510,14 @@ pub const Renderer = struct {
         }
         // The window backbuffer has unspecified contents after a present. Always replace it.
         try b.clip(null);
+        try r.composite(texture);
+        return true;
+    }
+
+    fn composite(r: *Renderer, texture: *c.SDL_Texture) Error!void {
         if (!c.SDL_RenderTexture(r.sdl_renderer, texture, null, null))
             return sdl_error("composite cached target");
-        r.last_paint.composites = 1;
-        return true;
+        r.last_paint.composites += 1;
     }
 
     /// The pixels of the last frame of an offscreen target, as RGBA rows in physical pixels.
@@ -597,6 +601,7 @@ pub const Renderer = struct {
             }
         }
         var woke = false;
+        var exposed = false;
         var sdl_event: c.SDL_Event = undefined;
         const got = if (timeout) |limit|
             c.SDL_WaitEventTimeout(&sdl_event, @intCast(@min(limit, std.math.maxInt(i32))))
@@ -604,21 +609,37 @@ pub const Renderer = struct {
             c.SDL_WaitEvent(&sdl_event);
         r.wait_events = @intFromBool(got);
         if (got) {
-            if (try r.take(&sdl_event)) woke = true;
+            if (try r.take(&sdl_event, &exposed)) woke = true;
             for (0..EVENTS_PER_WAIT_MAX) |_| {
                 if (!c.SDL_PollEvent(&sdl_event)) break;
                 r.wait_events += 1;
-                if (try r.take(&sdl_event)) woke = true;
+                if (try r.take(&sdl_event, &exposed)) woke = true;
             }
         } else if (timeout_is_wake) woke = true;
         if (r.event_list.events.items.len > 0 or r.quit_requested) return .input;
+        // Coalesce exposes. Input (including resize or focus) already schedules a frame.
+        if (exposed and r.surface == null) {
+            const texture = r.target_texture orelse return .input;
+            if (r.paint_mode != .cached or r.grid.phase != .finished or
+                r.cached_generation != r.measure_generation()) return .input;
+            var width: c_int = 0;
+            var height: c_int = 0;
+            if (!c.SDL_GetCurrentRenderOutputSize(r.sdl_renderer, &width, &height))
+                return sdl_error("SDL_GetCurrentRenderOutputSize");
+            if (width != r.target_width or height != r.target_height) return .input;
+            r.last_paint = .{};
+            try r.composite(texture);
+            if (!c.SDL_RenderPresent(r.sdl_renderer)) return sdl_error("SDL_RenderPresent");
+            r.presents += 1;
+        }
         if (woke) return .{ .handle = 0 };
         return .timeout;
     }
 
     /// One SDL event into the list; true when it is the host watch's wake.
-    fn take(r: *Renderer, sdl_event: *const c.SDL_Event) WaitError!bool {
+    fn take(r: *Renderer, sdl_event: *const c.SDL_Event, exposed: *bool) WaitError!bool {
         switch (sdl_event.type) {
+            c.SDL_EVENT_RENDER_DEVICE_LOST => return error.RenderDeviceLost,
             c.SDL_EVENT_RENDER_TARGETS_RESET => {
                 r.invalidate_target();
                 try r.append_size();
@@ -642,6 +663,7 @@ pub const Renderer = struct {
                 r.take_scale();
                 try r.append_size();
             },
+            .expose => exposed.* = true,
             .paste => try r.append_paste(),
             .wake => return true,
             .quit => r.quit_requested = true,

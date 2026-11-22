@@ -25,6 +25,8 @@ pub const Outcome = enum(u8) {
     /// The window size or its scale changed: the window takes its scales again and appends a
     /// resize.
     resize,
+    /// The window needs its pixels again, not a new layout.
+    expose,
     /// The paste key: the window reads the clipboard and appends a paste.
     paste,
     /// The host watch woke the loop.
@@ -157,6 +159,7 @@ pub fn translate(
     if (options.wake_type != 0 and kind == options.wake_type) return .wake;
     switch (kind) {
         c.SDL_EVENT_QUIT, c.SDL_EVENT_WINDOW_CLOSE_REQUESTED => return .quit,
+        c.SDL_EVENT_WINDOW_EXPOSED => return .expose,
         c.SDL_EVENT_WINDOW_RESIZED,
         c.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED,
         c.SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED,
