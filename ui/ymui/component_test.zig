@@ -20,6 +20,33 @@ const gpa = std.testing.allocator;
 
 const pixels: Metrics = .pixels(.{ .width = 320, .height = 200 }, 1);
 
+test "ymui component: edges override axes and an overlay border does not move content" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    ctx.metrics = pixels;
+    var options: element.BoxOptions = .{
+        .padding = .md,
+        .padding_x = .sm,
+        .padding_left = .tab_gap,
+        .padding_bottom = .none,
+        .border = .focus,
+        .overlay_border = true,
+    };
+    const first = element.box_declaration(ctx, options).layout.padding;
+    try std.testing.expectEqual(3, first.left);
+    try std.testing.expectEqual(4, first.right);
+    try std.testing.expectEqual(8, first.top);
+    try std.testing.expectEqual(0, first.bottom);
+    options.padding_y = .xs;
+    const next = element.box_declaration(ctx, options).layout.padding;
+    try std.testing.expectEqual(first.left, next.left);
+    try std.testing.expectEqual(first.right, next.right);
+    try std.testing.expectEqual(2, next.top);
+    try std.testing.expectEqual(0, next.bottom);
+    ctx.metrics = .cells(80, 24);
+    try std.testing.expectEqual(1, element.box_declaration(ctx, options).layout.padding.bottom);
+}
+
 const Items = struct {
     on: *bool,
 

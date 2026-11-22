@@ -70,7 +70,9 @@ pub const Gallery = struct {
             .tag = "gallery",
             .width = .grow,
             .height = .grow,
-            .padding = .sm,
+            .padding_x = .sm,
+            .padding_top = .sm,
+            .padding_bottom = .sm,
             .gap = .sm,
             .fill = .background,
         });
