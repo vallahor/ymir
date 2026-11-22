@@ -31,30 +31,16 @@ pub const Edit = enum(u8) {
     themes,
     /// `model`: the models of `model/list`, or a typed `provider/id`.
     models,
-    /// An integer or a number: a typed whole number in its bounds.
+    /// An integer or a number: a typed whole number of NUMBER_MIN or more.
     number,
     /// Another string: a typed text.
     text,
 };
 
-/// The values a number key takes, both ends in.
-pub const Bounds = struct { min: i64, max: i64 };
-
-/// The wire's integer keys are integers of 1 or more; the top end keeps a typed value small.
-pub const DEFAULT_BOUNDS: Bounds = .{ .min = 1, .max = std.math.maxInt(i32) };
-
-/// The bounds of the number keys the client knows; another number key takes DEFAULT_BOUNDS.
-const KNOWN_BOUNDS = [_]struct { key: []const u8, bounds: Bounds }{
-    // Minutes: at least one, at most a day.
-    .{ .key = "review_timeout", .bounds = .{ .min = 1, .max = 24 * 60 } },
-};
-
-pub fn bounds_of(key: []const u8) Bounds {
-    for (KNOWN_BOUNDS) |known| {
-        if (std.mem.eql(u8, known.key, key)) return known.bounds;
-    }
-    return DEFAULT_BOUNDS;
-}
+/// The smallest value of a number key. The server takes an integer of 1 or more for each of
+/// its number keys, up to the largest JSON integer it reads (an i64), and checks no other
+/// bound: the client refuses the same values.
+pub const NUMBER_MIN: i64 = 1;
 
 pub const Entry = struct {
     key_bytes: [KEY_BYTES_MAX]u8 = @splat(0),
@@ -294,12 +280,10 @@ test "schema: each type gets its edit and the narrowest scope; arrays, objects a
     try testing.expectEqual(null, schema.entries[schema.find("review_timeout").?].value());
 }
 
-test "schema: the known list holds the model and every status setting; bounds by key" {
+test "schema: the known list holds the model and every status setting" {
     try testing.expectEqual(SETTINGS.len + 1, KNOWN.len);
     try testing.expectEqual(Edit.models, KNOWN.entries[0].edit);
     try testing.expectEqual(Edit.toggle, KNOWN.entries[KNOWN.find("codemode_preferred").?].edit);
     try testing.expectEqual(Edit.themes, KNOWN.entries[KNOWN.find("theme").?].edit);
     try testing.expectEqual(Edit.choices, KNOWN.entries[KNOWN.find("mode").?].edit);
-    try testing.expectEqual(Bounds{ .min = 1, .max = 1440 }, bounds_of("review_timeout"));
-    try testing.expectEqual(DEFAULT_BOUNDS, bounds_of("other"));
 }
