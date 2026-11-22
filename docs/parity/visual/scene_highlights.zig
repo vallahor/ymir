@@ -13,8 +13,8 @@ const Sidecar = struct {
 };
 
 // Decode patches even on pins whose FileInput only carries the path and counts.
-pub const RawFile = struct { path: []const u8, add: u32, del: u32, patch: []const u8 };
-const SNAPSHOT_HASH = "ada96e28d0cb16ccd53b4af51dc3d9136ca078fe916fdbc2551fd7a54d48aa8b";
+pub const RawFile = struct { path: []const u8, add: u32 = 0, del: u32 = 0, patch: []const u8 };
+const SNAPSHOT_HASH = "4dfce8a25deca38bf21313fca11534ea1fb1466174bfffd1dab1cb4fede2c964";
 const SIDECAR_BYTES_MAX = 128 * 1024;
 const SPANS_MAX = 4096;
 

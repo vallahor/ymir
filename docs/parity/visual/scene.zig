@@ -32,7 +32,13 @@ pub fn load(app: *App, arena: std.mem.Allocator) !void {
     try ymir_app.sidebar.load_fixture(app, input.sidebar);
     try app.timeline.load(arena, input.snapshot);
     try app.palette.fill(app.gpa, input.commands, .{}, &.{});
-    for (input.settings) |setting| app.take_setting(setting.key, setting.value);
+    for (input.settings) |setting| {
+        if (@hasField(wire.SettingValue, "scope")) {
+            app.take_setting(setting);
+        } else {
+            app.take_setting(setting.key, setting.value);
+        }
+    }
     if (input.stats) |stats| app.status.set_stats(stats);
     try app.diff.load(files, input.diff.head, input.diff.base);
     app.toasts.observe_disk(input.disk_free);
