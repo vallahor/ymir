@@ -124,6 +124,11 @@ const Edit = struct {
     anchor: u32 = 0,
     /// The first line in view (many lines).
     top_line: u32 = 0,
+    /// One line: the first byte in view, on a codepoint edge of the caret's line.
+    first: u32 = 0,
+    /// One line: the width of the text before `first`, in the frame's unit (cells in a
+    /// terminal). The view moves sideways by it so the caret stays in the box.
+    scroll_x: f32 = 0,
 
     fn selection(edit: Edit) struct { u32, u32 } {
         return .{ @min(edit.caret, edit.anchor), @max(edit.caret, edit.anchor) };
@@ -212,6 +217,7 @@ pub fn text_input(
     var result: InputResult = .{};
     const line_height = ctx.text_size(options.role, " ").height;
     const padding: f32 = @floatFromInt(element.box_padding(&ctx.metrics, .xs, .thin));
+    const caret_width: f32 = @floatFromInt(ctx.metrics.border(.thin));
     if (hit.target) |target| {
         const origin: Point = .{ .x = target.box.x + padding, .y = target.box.y + padding };
         pointer(ctx, src, target, buffer.text(), edit, origin, line_height, options.role);
@@ -228,6 +234,27 @@ pub fn text_input(
     const last_line = line_index(buffer.text(), buffer.len);
     if (last_line + 1 < edit.top_line + options.lines) {
         edit.top_line = (last_line + 1) -| options.lines;
+    }
+    // One line: the view moves sideways with the caret, in the width of the last layout.
+    edit.first = 0;
+    if (options.multiline) {
+        edit.scroll_x = 0;
+    } else if (hit.target) |target| {
+        const text = buffer.text();
+        const start = line_start(text, edit.caret);
+        const line = text[start..line_end(text, edit.caret)];
+        const inner = target.box.width - padding * 2;
+        const first, edit.scroll_x = follow_caret(ctx, options.role, line, .{
+            .caret = edit.caret - start,
+            .scroll_x = edit.scroll_x,
+            .inner = inner,
+            .caret_width = caret_width,
+        });
+        edit.first = start + first;
+    } else {
+        edit.scroll_x = 0;
+        // The first frame has no width yet: the next one places the view.
+        if (buffer.len > 0) ctx.refresh(src);
     }
 
     const resolved = element.resolve(ctx, .input, .xs, .{
@@ -258,13 +285,50 @@ pub fn text_input(
         const prefix = ctx.text_size(options.role, text[start..edit.caret]).width;
         const row: f32 = @floatFromInt(caret_line - edit.top_line);
         ctx.set_caret(id, .{ .box = .{
-            .x = padding + prefix,
+            .x = padding + prefix - edit.scroll_x,
             .y = padding + row * line_height,
-            .width = @floatFromInt(ctx.metrics.border(.thin)),
+            .width = caret_width,
             .height = line_height,
         } });
     }
     return result;
+}
+
+const Follow = struct {
+    /// The caret's byte in the line.
+    caret: u32,
+    /// The offset of the last frame.
+    scroll_x: f32,
+    /// The width for the text in the box.
+    inner: f32,
+    caret_width: f32,
+};
+
+/// The view of one line after the caret moved: the first byte in view and the width before it.
+/// The caret stays inside `inner`; a view with room after the end of the text moves back to show
+/// more of its start. A line that fits has no offset.
+fn follow_caret(
+    ctx: *Context,
+    role: metrics.TextRole,
+    line: []const u8,
+    follow: Follow,
+) struct { u32, f32 } {
+    assert(follow.caret <= line.len);
+    const total = ctx.text_size(role, line).width;
+    if (total + follow.caret_width <= follow.inner) return .{ 0, 0 };
+    const caret_x = ctx.text_size(role, line[0..follow.caret]).width;
+    const lowest = @max(0, caret_x + follow.caret_width - follow.inner);
+    const highest = @max(lowest, @min(caret_x, total + follow.caret_width - follow.inner));
+    const wanted = std.math.clamp(follow.scroll_x, lowest, highest);
+    // The first codepoint edge at or after `wanted`, not past the caret: a grapheme is never cut
+    // at the left edge. Each step passes at least one byte.
+    var at: u32 = 0;
+    var width: f32 = 0;
+    while (at < follow.caret and width < wanted) {
+        at = next_boundary(line, at);
+        width = ctx.text_size(role, line[0..at]).width;
+    }
+    return .{ at, width };
 }
 
 /// The lines in view; the selection on each line is a box with the selection fill.
@@ -287,10 +351,12 @@ fn draw_lines(
         if (line >= edit.top_line + options.lines) break;
         if (line >= edit.top_line) {
             _ = try element.box_begin(ctx, src, .{ .key = .{ .number = line } });
+            // One line moved sideways starts at its first byte in view.
+            const from = if (edit.first > start and edit.first <= end) edit.first else start;
             // With no selection the line is one text.
-            const a = if (show_selection) std.math.clamp(selection_start, start, end) else end;
-            const b = if (show_selection) std.math.clamp(selection_end, start, end) else end;
-            const parts = [3][]const u8{ text[start..a], text[a..b], text[b..end] };
+            const a = if (show_selection) std.math.clamp(selection_start, from, end) else end;
+            const b = if (show_selection) std.math.clamp(selection_end, from, end) else end;
+            const parts = [3][]const u8{ text[from..a], text[a..b], text[b..end] };
             for (parts, 0..) |part, index| {
                 if (part.len == 0) continue;
                 const chosen = index == 1 and show_selection;
@@ -332,7 +398,7 @@ fn byte_at(
         start = end + 1;
     }
     const end = line_end(text, start);
-    const x = position.x - origin.x;
+    const x = position.x - origin.x + edit.scroll_x;
     var at = start;
     while (at < end) {
         const next = next_boundary(text, at);
