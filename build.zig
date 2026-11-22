@@ -557,6 +557,15 @@ fn add_gui(
     b.step("tab_paint_test", "Check tab interactions and paint on the offscreen GUI").dependOn(&tab_run.step);
     ui_test.dependOn(&tab_run.step);
 
+    // A separate native executable. The window probe is not part of the app or its tests.
+    var probe_options = main_options;
+    probe_options.root_source_file = b.path("ui/gui/window_scroll_probe.zig");
+    const probe_module = b.createModule(probe_options);
+    probe_module.linkLibrary(sdl_host.artifact("SDL3"));
+    const probe = b.addExecutable(.{ .name = "gui-scroll-probe", .root_module = probe_module });
+    b.step("gui_scroll_probe", "Install the native window scroll probe (-Dgui)")
+        .dependOn(&b.addInstallArtifact(probe, .{}).step);
+
     // Run only on request. Use the same modules and SDL library as the GUI.
     var scene_options = main_options;
     scene_options.root_source_file = b.path("docs/parity/visual/visual_scene.zig");
