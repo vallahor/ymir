@@ -117,8 +117,9 @@ test "gui font: the UI symbols no face has draw as shapes, never another letter"
     const half = atlas.glyph(&fonts, .{ .symbol = .half_disc }, 28);
     // The left half is full, the right half is clear inside the ring.
     const center_y = half.area.height / 2;
-    try std.testing.expectEqual(255, coverage_at(&atlas, half.area, half.area.width / 2 - 3, center_y));
-    try std.testing.expectEqual(0, coverage_at(&atlas, half.area, half.area.width / 2 + 3, center_y));
+    const middle_x = half.area.width / 2;
+    try std.testing.expectEqual(255, coverage_at(&atlas, half.area, middle_x - 3, center_y));
+    try std.testing.expectEqual(0, coverage_at(&atlas, half.area, middle_x + 3, center_y));
     // The blank pattern has no dots: no pixels, one cell of advance.
     try std.testing.expect(atlas.glyph(&fonts, .{ .braille = 0 }, 28).area.is_empty());
     try std.testing.expectApproxEqAbs(fonts.cell(28), fonts.advance(.{ .braille = 0 }, 28), 0.001);

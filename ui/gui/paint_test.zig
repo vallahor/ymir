@@ -371,7 +371,8 @@ test "gui paint: kerning narrows the measure, and the measure is the drawn width
     const fonts = &fixture.fonts;
     const scale = scale_of(2);
     const pair = paint.measure(fonts, .ui, "AV", scale).width;
-    const apart = paint.measure(fonts, .ui, "A", scale).width + paint.measure(fonts, .ui, "V", scale).width;
+    const apart = paint.measure(fonts, .ui, "A", scale).width +
+        paint.measure(fonts, .ui, "V", scale).width;
     try std.testing.expect(pair < apart);
     // The code face does not kern.
     const code_pair = paint.measure(fonts, .mono, "AV", scale).width;
@@ -461,7 +462,10 @@ test "gui paint: a frame with more glyphs than the atlas holds draws each one fr
             .box = .{ .x = 0, .y = @floatFromInt(index * 30), .width = 300, .height = 24 },
             .data = @fromBackingInt(@as(u32, @intCast(index))),
             .kind = .{
-                .text = .{ .text = .{ .start = 0, .len = @intCast(text.items.len) }, .color = WHITE },
+                .text = .{
+                    .text = .{ .start = 0, .len = @intCast(text.items.len) },
+                    .color = WHITE,
+                },
             },
         };
         item.* = .{ .role = role };

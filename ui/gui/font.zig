@@ -180,7 +180,9 @@ pub const Fonts = struct {
     /// The glyph of `codepoint`: from `face`, else from the first other face that has it, else
     /// its shape (a UI symbol), else a tofu box.
     pub fn glyph(fonts: *const Fonts, face: Face, codepoint: u21) Glyph {
-        if (fonts.find(face, codepoint)) |index| return .{ .font = .{ .face = face, .index = index } };
+        if (fonts.find(face, codepoint)) |index| {
+            return .{ .font = .{ .face = face, .index = index } };
+        }
         for (std.enums.values(Face)) |other| {
             if (other == face) continue;
             if (fonts.find(other, codepoint)) |index| {
@@ -552,7 +554,12 @@ fn shape_of(item: Glyph, pixels: u16, cell: f32) Shape {
         .symbol => |symbol| switch (symbol) {
             .half_disc => {
                 const radius = @min(0.28 * em, cell / 2 - 0.5);
-                shape.add(.{ .ring = .{ .x = middle_x, .y = middle_y, .radius = radius, .width = line } });
+                shape.add(.{ .ring = .{
+                    .x = middle_x,
+                    .y = middle_y,
+                    .radius = radius,
+                    .width = line,
+                } });
                 shape.add(.{ .half_disc = .{ .x = middle_x, .y = middle_y, .radius = radius } });
             },
             .search => {
@@ -560,7 +567,12 @@ fn shape_of(item: Glyph, pixels: u16, cell: f32) Shape {
                 const radius = 0.2 * em;
                 const lens_x = middle_x + 0.08 * em;
                 const lens_y = middle_y - 0.08 * em;
-                shape.add(.{ .ring = .{ .x = lens_x, .y = lens_y, .radius = radius, .width = line } });
+                shape.add(.{ .ring = .{
+                    .x = lens_x,
+                    .y = lens_y,
+                    .radius = radius,
+                    .width = line,
+                } });
                 const edge = (radius - line / 2) / std.math.sqrt2;
                 shape.add(.{ .segment = .{
                     .x0 = lens_x - edge,
@@ -651,7 +663,10 @@ pub const Atlas = struct {
         atlas.room_for_one();
         const entry = switch (item) {
             .font => |face_glyph| atlas.draw_face_glyph(fonts, face_glyph, pixels),
-            .symbol, .braille, .tofu => atlas.draw_shape(shape_of(item, pixels, fonts.cell(pixels))),
+            .symbol, .braille, .tofu => shape: {
+                const shape = shape_of(item, pixels, fonts.cell(pixels));
+                break :shape atlas.draw_shape(shape);
+            },
         };
         atlas.entries.putAssumeCapacity(key, entry);
         return entry;
