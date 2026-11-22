@@ -20,7 +20,17 @@ pub const ItemStatus = enum { running, completed, failed };
 pub const TurnMode = enum { steer, queue };
 /// `session/subscribe` `snapshot`: `auto` sends a snapshot only to a client with no state.
 pub const SnapshotMode = enum { auto, full, none };
-pub const WriteScope = enum { session, project, global };
+pub const WriteScope = enum {
+    session,
+    project,
+    global,
+
+    pub fn layer(scope: WriteScope) SettingLayer {
+        return switch (scope) {
+            inline else => |which| @field(SettingLayer, @tagName(which)),
+        };
+    }
+};
 /// Who found the paths of `x-ymir/files/find`.
 pub const SearchBackend = enum { fff, rg, builtin };
 pub const Level = enum { view, mail, drive, admin };
@@ -454,8 +464,9 @@ pub const ModelListResult = struct {
     models: []const ModelInfo = &.{},
 };
 
-/// A setting in force. The layer that gives it is not read here.
+/// A setting in force. A snapshot without its source leaves the layer unknown.
 pub const SettingValue = struct {
+    scope: ?SettingLayer = null,
     key: []const u8,
     value: Value = .null,
 };

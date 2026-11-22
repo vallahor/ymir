@@ -146,9 +146,9 @@ test "status row and prompt footer: chips open their lists; send and stop use th
     try screen.init(cells);
     defer screen.deinit();
     const app = &screen.app;
-    app.take_setting("model", .{ .string = "claude-sonnet-4-5" });
-    app.take_setting("mode", .{ .string = "auto" });
-    app.take_setting("sandbox", .{ .string = "on" });
+    app.take_setting(.{ .key = "model", .value = .{ .string = "claude-sonnet-4-5" } });
+    app.take_setting(.{ .key = "mode", .value = .{ .string = "auto" } });
+    app.take_setting(.{ .key = "sandbox", .value = .{ .string = "on" } });
     app.status.set_stats(.{
         .context_tokens = 132_000,
         .context_window = 1_000_000,
@@ -162,7 +162,7 @@ test "status row and prompt footer: chips open their lists; send and stop use th
     try expect_golden("prompt_footer_cells.txt", screen.t.recorded());
     const model_only = "claude-sonnet-4-5 ▾";
     try testing.expect(std.mem.find(u8, screen.t.recorded(), model_only) != null);
-    app.take_setting("thinking", .{ .string = "high" });
+    app.take_setting(.{ .key = "thinking", .value = .{ .string = "high" } });
     try screen.settle();
     const model_with_thinking = "claude-sonnet-4-5 · high ▾";
     try testing.expect(std.mem.find(u8, screen.t.recorded(), model_with_thinking) != null);
@@ -183,7 +183,7 @@ test "status row and prompt footer: chips open their lists; send and stop use th
     const sandbox = app.palette.write_of(app.take_intent().write_setting).?;
     try testing.expectEqualStrings("sandbox", sandbox.key);
     try testing.expectEqualStrings("off", sandbox.value.string);
-    app.take_setting("sandbox", sandbox.value);
+    app.take_setting(.{ .key = "sandbox", .value = sandbox.value });
     try testing.expectEqualStrings("Auto", app.status.access_label());
     try screen.t.click_tag(screen.ctx, "send");
     try screen.settle();
