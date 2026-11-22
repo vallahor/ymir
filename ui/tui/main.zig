@@ -6,6 +6,7 @@
 //! frame.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const tui = @import("tui");
 const ymui = @import("ymui");
 const ymir_app = @import("ymir_app");
@@ -29,7 +30,15 @@ pub const std_options: std.Options = .{ .log_level = .warn, .logFn = log };
 /// goes to stderr.
 var log_file: ?std.Io.File = null;
 var log_io: std.Io = undefined;
+/// The bytes written to `log_file` in this run.
+var log_bytes: usize = 0;
 const LOG_NAME = "ymir-tui.log";
+/// The most bytes of the log file in one run: past it the lines are dropped.
+const LOG_BYTES_MAX: usize = 1 << 20;
+/// The longest log line; a longer one is cut.
+const LOG_LINE_BYTES_MAX = 1024;
+/// The log can hold what the host and its sessions log: the owner reads it, no other user.
+const LOG_PERMISSIONS: std.Io.File.Permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600);
 
 const USAGE = "usage: ymir-tui [--inspect-events | --gallery | --bench]\n";
 const READ_BYTES_MAX = 4096;
@@ -126,14 +135,20 @@ fn app_screen(init: std.process.Init) !u8 {
 }
 
 /// The log goes to `ymir-tui.log` next to the host's socket while the screen is up; a run
-/// starts the file again.
+/// starts the file again. Only the owner reads and writes it, and a run writes at most
+/// `LOG_BYTES_MAX` bytes.
 fn open_log(io: std.Io, socket_path: []const u8) !void {
     const folder = std.fs.path.dirname(socket_path) orelse return error.NoLogFolder;
     var path_buffer: [PATH_BYTES_MAX]u8 = undefined;
     const separator = std.fs.path.sep;
     const path = try std.mem.print(&path_buffer, "{s}{c}{s}", .{ folder, separator, LOG_NAME });
-    log_file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
+    const file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true, .permissions = LOG_PERMISSIONS });
+    errdefer file.close(io);
+    // A file of an earlier run keeps its mode at create.
+    if (builtin.os.tag != .windows) try file.setPermissions(io, LOG_PERMISSIONS);
+    log_file = file;
     log_io = io;
+    log_bytes = 0;
 }
 
 fn close_log() void {
@@ -150,11 +165,15 @@ fn log(
 ) void {
     const file = log_file orelse return std.log.defaultLog(level, scope, format, args);
     const prefix = comptime if (scope == .default) "" else "(" ++ @tagName(scope) ++ ")";
-    var buffer: [256]u8 = undefined;
-    var writer = file.writerStreaming(log_io, &buffer);
+    if (log_bytes >= LOG_BYTES_MAX) return;
+    var line: [LOG_LINE_BYTES_MAX]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&line);
+    // A line past the buffer keeps its start.
+    writer.print(level.asText() ++ prefix ++ ": " ++ format ++ "\n", args) catch {};
+    const text = writer.buffered()[0..@min(writer.buffered().len, LOG_BYTES_MAX - log_bytes)];
+    log_bytes += text.len;
     // The log has no other place to report its own write failure.
-    writer.interface.print(level.asText() ++ prefix ++ ": " ++ format ++ "\n", args) catch return;
-    writer.interface.flush() catch return;
+    file.writeStreamingAll(log_io, text) catch return;
 }
 
 fn fail(err_out: *std.Io.Writer, comptime format: []const u8, args: anytype) std.Io.Writer.Error!u8 {

@@ -296,10 +296,12 @@ test "tui app: a prompt typed in the composer and sent with Enter starts a turn 
     try write_all(pty.master, "\x03");
     try screen.wait_end(&stream, &pty, &tui);
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui.term());
-    // While the screen was up the log went to a file in the state folder, not over the frame.
+    // While the screen was up the log went to a file in the state folder, not over the frame;
+    // only the owner reads it.
     var log_buffer: [PATH_BYTES_MAX]u8 = undefined;
     const log_path = try std.mem.print(&log_buffer, "{s}/run/host/ymir-tui.log", .{fixture.root()});
-    try std.Io.Dir.cwd().access(io, log_path, .{});
+    const log_stat = try std.Io.Dir.cwd().statFile(io, log_path, .{});
+    try testing.expectEqual(@as(std.posix.mode_t, 0o600), log_stat.permissions.toMode() & 0o777);
 }
 
 test "tui app: the end of the terminal ends ymir-tui with exit 0" {
