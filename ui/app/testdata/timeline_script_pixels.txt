@@ -81,7 +81,6 @@ text 428,279.5 40x16 role=mono color=text "2.5e3" code=number
 text 208,301 104x16 role=mono color=faint "… 1 more line"
 text 212,325.25 16x16 role=ui color=muted "✎" icon=square_pen
 text 236,325.25 48x16 role=ui color=muted "Edited"
-rectangle 288,325.25 70x16 color=raised radius=round
 text 292,325.25 16x16 role=ui color=muted "▯" icon=file
 text 314,325.25 40x16 role=ui color=text "a.zig"
 rectangle 188,346 586x21.5 color=diff_remove radius=none

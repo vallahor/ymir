@@ -54,7 +54,6 @@ text 759,154.75 16x16 role=ui color=muted "▾" icon=chevron_down
 rectangle 188,175.5 586x21.5 color=selection radius=none
 text 192,178.25 16x16 role=ui color=muted "✎" icon=square_pen
 text 216,178.25 48x16 role=ui color=muted "Edited"
-rectangle 268,178.25 70x16 color=raised radius=round
 text 272,178.25 16x16 role=ui color=muted "▯" icon=file
 text 294,178.25 40x16 role=ui color=text "a.zig"
 rectangle 188,199 586x21.5 color=diff_remove radius=none
@@ -79,7 +78,6 @@ rectangle 188,392.5 586x21.5 color=selection radius=none
 text 208,392.5 192x16 role=mono color=muted "Edited a.zig (2 changes)"
 text 192,416.75 16x16 role=ui color=danger "✗" icon=circle_x
 text 216,416.75 48x16 role=ui color=muted "Edited"
-rectangle 268,416.75 70x16 color=raised radius=round
 text 272,416.75 16x16 role=ui color=muted "▯" icon=file
 text 294,416.75 40x16 role=ui color=text "b.zig"
 text 192,440.25 16x16 role=ui color=muted "±" icon=file_diff
