@@ -692,6 +692,7 @@ const Runner = struct {
             .create,
             .write_setting,
             .find_files,
+            .find_symbols,
             .grammars_status,
             .grammars_install,
             .grammars_never,
@@ -718,7 +719,7 @@ const Runner = struct {
         const intent = app.take_intent();
         _ = app.grammars.take_census_wanted();
         switch (intent) {
-            .none, .find_files, .grammars_status, .grammars_install, .grammars_never => {},
+            .none, .find_files, .find_symbols, .grammars_status, .grammars_install, .grammars_never => {},
             .write_setting, .palette_load, .interrupt => {},
             .open => |index| {
                 if (index >= app.session_count()) return;
