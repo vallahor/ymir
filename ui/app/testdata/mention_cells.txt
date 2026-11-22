@@ -43,9 +43,15 @@ text 84,19 10x1 role=ui color=muted "-/- tokens" tag=status_tokens
 text 95,19 5x1 role=ui color=muted "$0.00" tag=status_cost
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-rectangle 28,12 14x4 z=10 color=raised radius=round tag=finder
-rectangle 29,13 12x1 z=10 color=selection radius=none tag=finder_selected
-text 29,13 12x1 z=10 role=ui color=strong "src/main.zig"
-text 29,14 11x1 z=10 role=ui color=text "src/app.zig"
-border 28,12 14x4 color=border kind=thin radius=round width=1,1,1,1 tag=finder
+rectangle 28,12 72x4 z=10 color=raised radius=round tag=mention
+scissor_start 29,13 70x1 z=10
+rectangle 29,13 70x1 z=10 color=selection radius=none tag=mention_selected
+text 29,13 2x1 z=10 role=mono color=accent "sr" tag=palette_match
+text 31,13 10x1 z=10 role=mono color=strong "c/main.zig"
+scissor_end 0,0 0x0
+scissor_start 29,14 70x1 z=10
+text 29,14 2x1 z=10 role=mono color=accent "sr" tag=palette_match
+text 31,14 9x1 z=10 role=mono color=text "c/app.zig"
+scissor_end 0,0 0x0
+border 28,12 72x4 color=border kind=thin radius=round width=1,1,1,1 tag=mention
 caret 36,17 1x1 shape=bar

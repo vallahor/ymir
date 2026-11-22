@@ -132,8 +132,8 @@ These change the reference behaviour on purpose. The rows they touch say "user d
 
 | ID | Feature | Reference | The user sees and does | Wire | Zig | Size |
 |---|---|---|---|---|---|---|
-| F58 | `@` files | `gui/app_mention:618` mention_draw [707] | A popup above the caret with the project's files; Up, Down, Enter, Tab, Esc. | `x-ymir/files/find` ✓ | present: `ui/app/finder.zig` | S |
-| F59 | `@` chips, kinds, symbols | `gui/app_mention_chips` [150], `gui/app_mention_nav` [107], `gui/prompt_mentions` [26] | A mention becomes a chip; kinds: file, folder, symbol, session; arrows step over chips. | symbols: G22 | missing | M |
+| F58 | `@` files | `gui/app_mention:618` mention_draw [707] | A popup above the caret with the project's files; Up, Down, Enter, Tab, Esc. | `x-ymir/files/find` ✓ | present: `ui/app/mention.zig` | S |
+| F59 | `@` chips, kinds, symbols | `gui/app_mention_chips` [150], `gui/app_mention_nav` [107], `gui/prompt_mentions` [26] | A mention becomes a chip; kinds: file, folder, symbol, session; arrows step over chips. | symbols: G22 ✓ | present: `ui/app/mention.zig` (chips, kinds, symbols; no session kind) | M |
 | F60 | `/` menu | `gui/app_mention` | `/` opens the commands above the caret (/btw, /compact, /plan, the agent's commands). | `commands/list` ✓ | partial: `ui/app/palette.zig` (one centred palette with settings) | S |
 | F61 | `$` skills | `gui/app_mention` | `$` opens the skills. | `commands/list` ✓ (`skills`) | missing | S |
 | F62 | ⌘K palette | `gui/app_palette:222` [532], `gui/main:817` run_action [1425] | "Search sessions (title or project) and actions": sessions, then actions with their keys: New session (⌘⇧N), New session in…, Open folder… (⌘O), Settings (⌘,), Settings pages, Model…, Mode, Thinking level, Toggle panels, Find in changes, Close tab, Plugins: Reload and Inspect. | `project/sessions` ✓, `x-ymir/plugin/*` ✓ | partial: `ui/app/palette.zig` (commands and settings only) | M |
@@ -200,7 +200,7 @@ These change the reference behaviour on purpose. The rows they touch say "user d
 | F93 | Context popover | `gui/app_ctxmeter:49` [122] | Click the ring: tokens, cost, Compact. | `context/compact` ✓ | missing | S |
 | F94 | `…` menu, payload | `gui/app_payload:44` [126] | The last request's segments in K tokens. | `x-ymir/payload` ✓ | missing | S |
 | F95 | Usage popup | `gui/app_usage:413` [524] | The plan's 5 h and weekly use, reset times. | G10 | missing | S |
-| F96 | Skills dropdown | `gui/app_queue:576` draw_skills_popup | The skills in force; turn one on or off. | `commands/list` ✓; on or off: G16 | missing | S |
+| F96 | Skills dropdown | `gui/app_queue:576` draw_skills_popup | The skills in force; turn one on or off. | `commands/list` ✓; on or off: G16 | partial: the status row's "Skills (N)" button and `ui/app/skills_menu.zig` (the loaded skills, the Available submenu, Manage skills…). Open: Inject and Remove on a skill, the hover card. "Manage skills…" opens the settings navigation until the Skills page (F109, G16) exists | S |
 | F97 | Spend alerts | `gui/app_spend_watch` [85] | A toast when a run loses its cache or a worker costs far more. | `x-ymir/usage` event ✓ | missing | S |
 | F98 | Toasts | `gui/app_toasts:167` [250] | A stack bottom right; errors with Copy and ✕; undo for a reversible action; Recent errors. | none | missing (`ui/ymui/layer.zig` has layers) | S |
 | F99 | Disk toast | `gui/app_disk` [200], `gui/app_scratch` [77] | "Only 19.5 GB left on the disk · See what takes it ×". | G18 | missing | S |
@@ -331,7 +331,7 @@ with tokens up and down and cost, a quota, a diff file list and a toast.
 | # | Slice | Reference | Zig | Needs first | Check | Size |
 |---|---|---|---|---|---|---|
 | 2 | Footer menus: model (providers, thinking band), access (mode and sandbox; no profile menu: user decision 4); breadcrumb menus | F49 F50 F04, `16` `18` | `ui/app/composer.zig`, `ui/app/palette.zig` (lists) | none | test "footer menus write the setting" | M |
-| 3 | Trigger popups above the caret: `/` commands, `$` skills, `@` files with the same look; `@` chips | F58 F60 F61, part of F59, `06` | `ui/app/palette.zig`, `ui/app/finder.zig` | none | test "trigger popups: slash, dollar, at" | M |
+| 3 | Trigger popups above the caret: `/` commands, `$` skills, `@` files with the same look; `@` chips | F58 F60 F61, part of F59, `06` | `ui/app/palette.zig`, `ui/app/mention.zig` | none | test "trigger popups: slash, dollar, at" | M |
 | 4 | ⌘K palette: sessions by title or project, then the actions with their keys | F62, `07` | `ui/app/palette.zig` | none | test "command palette: sessions and actions" | M |
 | 5a | Full-window settings screen (user decision): nav with search, row kinds (switch, choice, number, text, ↺), Close, Esc, ⌘, | F100, `08` | new ui/app/settings_view.zig, `ui/app/schema.zig` | none | test "settings: full window, nav and rows"; golden beside `08` | M |
 | 5b | Settings pages from the schema: General, Context, Security, Models, Chat, Status bar, Keyboard | F101 F103 F104 F105 F107 | ui/app/settings_view.zig | G24 for prices (late) | test "settings pages list their keys" | M |
@@ -409,7 +409,7 @@ The git and jj views need none: they are excluded.
 | G19 | a worker's cleanup choice: keep files, retry (new `x-ymir/workers/cleanup`) | F83 | S |
 | G20 | a plugin's sandbox switch (new `x-ymir/plugin/sandbox`) | F110 | S |
 | G21 | code checks: read and write the checkers, formatters and language servers | F111 | S |
-| G22 | symbol search for `@` (new `x-ymir/symbols/find`) | F59 | M |
+| G22 | symbol search for `@` (new `x-ymir/symbols/find`) ✓ | F59 | M |
 | G23 | the workers profile: a setting key and the profile table | F108 | S |
 | G24 | model prices refresh and the update check (new `x-ymir/prices/refresh`, `x-ymir/update/check`) | F105 F116 | S |
 | G25 | profiler data: a run's turns and calls on a time line (new `x-ymir/profile`) | F124 | M |

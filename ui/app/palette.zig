@@ -20,7 +20,7 @@ const status_file = @import("status.zig");
 const schema_file = @import("schema.zig");
 const markdown = @import("markdown.zig");
 
-const wire = ymir_client.wire;
+pub const wire = ymir_client.wire;
 const Allocator = std.mem.Allocator;
 const Context = ymui.Context;
 const Error = ymui.context.Error || Allocator.Error;
@@ -79,6 +79,8 @@ pub const Entry = struct {
     kind: EntryKind,
     name: Span,
     detail: Span,
+    /// A skill that is loaded in the session.
+    on: bool = false,
 };
 
 /// What the palette chose for the server.
@@ -153,6 +155,9 @@ pub const Palette = struct {
     cursor: u32 = 0,
     /// The lists of the open session came.
     loaded: bool = false,
+    /// The skills are top rows (`skill:NAME`); false in the window, whose skills menu lists
+    /// them.
+    skill_rows: bool = true,
     entries: std.ArrayList(Entry) = .empty,
     store: std.ArrayList(u8) = .empty,
     /// The settings the palette lists, with their values in force.
@@ -391,7 +396,9 @@ pub const Palette = struct {
             var name_buffer: [TEXT_BYTES_MAX]u8 = undefined;
             const name = std.mem.print(&name_buffer, SKILL_PREFIX ++ "{s}", .{skill.name}) catch
                 markdown.clip_utf8(skill.name, TEXT_BYTES_MAX);
+            const before = palette.entries.items.len;
             try palette.add(gpa, .skill, name, skill.description);
+            if (palette.entries.items.len > before) palette.entries.items[before].on = skill.on;
         }
         for (models.models) |model| {
             var name_buffer: [TEXT_BYTES_MAX]u8 = undefined;
@@ -496,6 +503,7 @@ pub const Palette = struct {
             .root => {
                 for (palette.entries.items, 0..) |entry, index| {
                     if (entry.kind == .model) continue;
+                    if (entry.kind == .skill and !palette.skill_rows) continue;
                     buffer[count] = .{
                         .label = palette.text(entry.name),
                         .detail = palette.text(entry.detail),

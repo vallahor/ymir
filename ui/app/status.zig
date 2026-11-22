@@ -174,6 +174,9 @@ pub fn value_json(setting: *const Setting, index: u8) wire.Value {
     };
 }
 
+/// The window's "Skills (N)" button: N skills are in the context; `open`: its menu shows.
+pub const SkillsButton = struct { loaded: u32, open: bool };
+
 pub const Status = struct {
     model_bytes: [MODEL_BYTES_MAX]u8 = undefined,
     model_len: u8 = 0,
@@ -245,8 +248,14 @@ pub const Status = struct {
         status.cost = stats.cost;
     }
 
-    /// The row, one line high. `running`: a turn of the open session runs.
-    pub fn draw(status: *const Status, ctx: *Context, running: bool) Error!void {
+    /// The row, one line high. `running`: a turn of the open session runs. `skills`: the
+    /// "Skills (N)" button at the right end; true on its click.
+    pub fn draw(
+        status: *const Status,
+        ctx: *Context,
+        running: bool,
+        skills: ?SkillsButton,
+    ) Error!bool {
         const line = ctx.metrics.line;
         _ = try ymui.row_begin(ctx, @src(), .{
             .tag = "status",
@@ -308,7 +317,22 @@ pub const Status = struct {
             .wrap = .none,
         };
         _ = try ymui.label(ctx, @src(), cost, cost_options);
+        var clicked = false;
+        if (skills) |button| {
+            var skills_buffer: [PART_BYTES_MAX]u8 = undefined;
+            const skills_text = std.mem.print(
+                &skills_buffer,
+                "Skills ({d})",
+                .{button.loaded},
+            ) catch "Skills";
+            clicked = try ymui.button(ctx, @src(), skills_text, .{
+                .tag = "status_skills",
+                .style = .subtle,
+                .on = button.open,
+            });
+        }
         ymui.row_end(ctx);
+        return clicked;
     }
 };
 
