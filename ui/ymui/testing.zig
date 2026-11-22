@@ -1,6 +1,10 @@
 //! The testing renderer: fixed metrics (a cell set and a pixel set), a fixed text measure,
 //! scripted events, `settle`, and a record of each frame as text, one line per command (kind,
 //! box, role, color token, text). Tests compare the record with golden files.
+//!
+//! The test helpers (G9) also run on a real renderer: `Driver(R)` measures and paints with `R`
+//! and takes its events from a `Script` only, with a frame clock, so a run gives the same
+//! frames each time (the GUI's frame capture and its conformance check).
 
 const std = @import("std");
 const metrics_file = @import("metrics.zig");
@@ -20,10 +24,159 @@ pub const settle_frames_max = 100;
 
 pub const clipboard_bytes_max = 256;
 
+/// The events of the next frame, made by the test helpers: keys, text, a paste, and clicks and
+/// moves by tag. The frame takes them all and the renderer clears the list at the frame's end.
+pub const Script = struct {
+    gpa: std.mem.Allocator,
+    events: event.EventList = .empty,
+
+    pub fn deinit(s: *Script) void {
+        s.events.deinit(s.gpa);
+        s.* = undefined;
+    }
+
+    pub fn push(s: *Script, data: event.Data) event.Error!void {
+        try s.events.append(s.gpa, data);
+    }
+
+    /// A left press and its release at `position`.
+    pub fn click(s: *Script, position: Point) event.Error!void {
+        try s.push(.{ .mouse = .{ .button = .left, .action = .press, .position = position } });
+        try s.push(.{ .mouse = .{ .button = .left, .action = .release, .position = position } });
+    }
+
+    /// A key that types `codepoint`.
+    pub fn type_char(s: *Script, codepoint: u21) event.Error!void {
+        var buffer: [4]u8 = undefined;
+        const len = std.unicode.utf8Encode(codepoint, &buffer) catch unreachable;
+        const span = try s.events.append_text(s.gpa, buffer[0..len]);
+        try s.push(.{ .key = .{ .code = .codepoint, .codepoint = codepoint, .text = span } });
+    }
+
+    /// A key with no text (Tab, an arrow, Enter).
+    pub fn press_key(s: *Script, code: event.KeyCode, mods: event.Modifiers) event.Error!void {
+        try s.push(.{ .key = .{ .code = code, .mods = mods } });
+    }
+
+    /// Keys that type `text`, one per codepoint.
+    pub fn write_text(s: *Script, text: []const u8) !void {
+        const view = try std.unicode.Utf8View.init(text);
+        var codepoints = view.iterator();
+        while (codepoints.nextCodepoint()) |codepoint| try s.type_char(codepoint);
+    }
+
+    /// A paste of `text` as one event.
+    pub fn paste(s: *Script, text: []const u8) event.Error!void {
+        const span = try s.events.append_text(s.gpa, text);
+        try s.push(.{ .paste = .{ .text = span } });
+    }
+
+    /// The center of the element with `tag` in the last frame.
+    pub fn center_of(ctx: *const context.Context, tag: []const u8) error{TagNotFound}!Point {
+        const id = ctx.find_tag(tag) orelse return error.TagNotFound;
+        const box = ctx.box_of(id) orelse return error.TagNotFound;
+        return box.center();
+    }
+
+    /// A click on the center of the element with `tag` in the last frame (G9).
+    pub fn click_tag(s: *Script, ctx: *const context.Context, tag: []const u8) !void {
+        try s.click(try center_of(ctx, tag));
+    }
+
+    /// The pointer moves to the center of the element with `tag` (G9).
+    pub fn move_to(s: *Script, ctx: *const context.Context, tag: []const u8) !void {
+        try s.push(.{ .motion = .{ .position = try center_of(ctx, tag) } });
+    }
+};
+
+/// Runs frames on `r` until one asks for no refresh; returns the number of frames.
+pub fn settle_frames(ctx: *context.Context, r: anytype, build: anytype) !u32 {
+    for (1..settle_frames_max + 1) |count| {
+        const frame = try renderer.run_frame(ctx, r, build);
+        if (frame.refresh == null) return @intCast(count);
+    }
+    return error.NotSettled;
+}
+
+/// A real renderer `Inner` with scripted events (G9 on the real renderer). It measures, draws
+/// and sets the title with `Inner`; the events come from `script` only, the clock moves
+/// `frame_ms` per frame, and a copy stays here, not on the system clipboard.
+pub fn Driver(comptime Inner: type) type {
+    comptime renderer.check(Inner);
+    return struct {
+        const D = @This();
+        const flags = renderer.support(Inner);
+
+        inner: Inner,
+        script: Script,
+        clock_ms: u64 = 0,
+        frame_ms: u32 = 16,
+        clipboard: [clipboard_bytes_max]u8 = undefined,
+        clipboard_len: u32 = 0,
+
+        pub const support_mouse = flags.mouse;
+        pub const support_hover = flags.hover;
+        pub const support_overlay_color = flags.overlay_color;
+        pub const support_images = flags.images;
+        pub const support_ime_rect = flags.ime_rect;
+        pub const support_open_url = flags.open_url;
+        pub const support_accessibility = flags.accessibility;
+
+        pub fn metrics(d: *D) Metrics {
+            return d.inner.metrics();
+        }
+
+        pub fn measure_text(d: *D, role: metrics_file.TextRole, text: []const u8) Size {
+            return d.inner.measure_text(role, text);
+        }
+
+        pub fn begin_frame(d: *D) !void {
+            try d.inner.begin_frame();
+        }
+
+        pub fn end_frame(d: *D, frame: *const Frame) !void {
+            try d.inner.end_frame(frame);
+            d.script.events.clear();
+            d.clock_ms += d.frame_ms;
+        }
+
+        pub fn now_ms(d: *const D) u64 {
+            return d.clock_ms;
+        }
+
+        pub fn events(d: *const D) *const event.EventList {
+            return &d.script.events;
+        }
+
+        pub fn wait(_: *D, _: ?u32, _: []const u32) renderer.Wake {
+            return .timeout;
+        }
+
+        /// Keeps the start of the last copy, up to `clipboard_bytes_max`.
+        pub fn clipboard_set(d: *D, text: []const u8) void {
+            const len = @min(text.len, clipboard_bytes_max);
+            @memcpy(d.clipboard[0..len], text[0..len]);
+            d.clipboard_len = @intCast(len);
+        }
+
+        pub fn clipboard_text(d: *const D) []const u8 {
+            return d.clipboard[0..d.clipboard_len];
+        }
+
+        pub fn title_set(d: *D, text: []const u8) void {
+            d.inner.title_set(text);
+        }
+
+        pub fn settle(d: *D, ctx: *context.Context, build: anytype) !u32 {
+            return settle_frames(ctx, d, build);
+        }
+    };
+}
+
 pub const Testing = struct {
     gpa: std.mem.Allocator,
     frame_metrics: Metrics,
-    script: event.EventList = .empty,
+    script: Script,
     output: std.Io.Writer.Allocating,
     frames: u32 = 0,
     /// The clock of the frames: each frame is `frame_ms` after the one before.
@@ -37,11 +190,16 @@ pub const Testing = struct {
     pub const support_overlay_color = true;
 
     pub fn init(gpa: std.mem.Allocator, frame_metrics: Metrics) Testing {
-        return .{ .gpa = gpa, .frame_metrics = frame_metrics, .output = .init(gpa) };
+        return .{
+            .gpa = gpa,
+            .frame_metrics = frame_metrics,
+            .script = .{ .gpa = gpa },
+            .output = .init(gpa),
+        };
     }
 
     pub fn deinit(t: *Testing) void {
-        t.script.deinit(t.gpa);
+        t.script.deinit();
         t.output.deinit();
         t.* = undefined;
     }
@@ -74,7 +232,7 @@ pub const Testing = struct {
 
     pub fn end_frame(t: *Testing, frame: *const Frame) !void {
         try record(frame, &t.output.writer);
-        t.script.clear();
+        t.script.events.clear();
         t.frames += 1;
         t.clock_ms += t.frame_ms;
     }
@@ -84,7 +242,7 @@ pub const Testing = struct {
     }
 
     pub fn events(t: *Testing) *const event.EventList {
-        return &t.script;
+        return &t.script.events;
     }
 
     pub fn wait(t: *Testing, timeout_ms: u32, handles: []const u32) renderer.Wake {
@@ -116,65 +274,50 @@ pub const Testing = struct {
     }
 
     pub fn push(t: *Testing, data: event.Data) event.Error!void {
-        try t.script.append(t.gpa, data);
+        try t.script.push(data);
     }
 
     /// A left press and its release at `position`, in the next frame.
     pub fn click(t: *Testing, position: Point) event.Error!void {
-        try t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = position } });
-        try t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = position } });
+        try t.script.click(position);
     }
 
     /// A key that types `codepoint`, in the next frame.
     pub fn type_char(t: *Testing, codepoint: u21) event.Error!void {
-        var buffer: [4]u8 = undefined;
-        const len = std.unicode.utf8Encode(codepoint, &buffer) catch unreachable;
-        const span = try t.script.append_text(t.gpa, buffer[0..len]);
-        try t.push(.{ .key = .{ .code = .codepoint, .codepoint = codepoint, .text = span } });
+        try t.script.type_char(codepoint);
     }
 
     /// A key with no text (Tab, an arrow, Enter), in the next frame.
     pub fn press_key(t: *Testing, code: event.KeyCode, mods: event.Modifiers) event.Error!void {
-        try t.push(.{ .key = .{ .code = code, .mods = mods } });
+        try t.script.press_key(code, mods);
     }
 
     /// Keys that type `text`, one per codepoint, in the next frame.
     pub fn write_text(t: *Testing, text: []const u8) !void {
-        const view = try std.unicode.Utf8View.init(text);
-        var codepoints = view.iterator();
-        while (codepoints.nextCodepoint()) |codepoint| try t.type_char(codepoint);
+        try t.script.write_text(text);
     }
 
     /// A paste of `text` as one event, in the next frame.
     pub fn paste(t: *Testing, text: []const u8) event.Error!void {
-        const span = try t.script.append_text(t.gpa, text);
-        try t.push(.{ .paste = .{ .text = span } });
+        try t.script.paste(text);
     }
 
     /// The center of the element with `tag` in the last frame.
-    pub fn center_of(ctx: *const context.Context, tag: []const u8) error{TagNotFound}!Point {
-        const id = ctx.find_tag(tag) orelse return error.TagNotFound;
-        const box = ctx.box_of(id) orelse return error.TagNotFound;
-        return box.center();
-    }
+    pub const center_of = Script.center_of;
 
     /// A click on the center of the element with `tag` in the last frame (G9).
     pub fn click_tag(t: *Testing, ctx: *const context.Context, tag: []const u8) !void {
-        try t.click(try center_of(ctx, tag));
+        try t.script.click_tag(ctx, tag);
     }
 
     /// The pointer moves to the center of the element with `tag` (G9).
     pub fn move_to(t: *Testing, ctx: *const context.Context, tag: []const u8) !void {
-        try t.push(.{ .motion = .{ .position = try center_of(ctx, tag) } });
+        try t.script.move_to(ctx, tag);
     }
 
     /// Runs frames until one asks for no refresh; returns the number of frames.
     pub fn settle(t: *Testing, ctx: *context.Context, build: anytype) !u32 {
-        for (1..settle_frames_max + 1) |count| {
-            const frame = try renderer.run_frame(ctx, t, build);
-            if (frame.refresh == null) return @intCast(count);
-        }
-        return error.NotSettled;
+        return settle_frames(ctx, t, build);
     }
 };
 
