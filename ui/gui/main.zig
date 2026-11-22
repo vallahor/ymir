@@ -458,13 +458,12 @@ fn app_screen(init: std.process.Init, err_out: *std.Io.Writer, options: Argument
         "ymir: the server at {s} is not a host\n",
         .{socket_path},
     );
-    const project_ref = discover.project_of(io, host.projects, project_folder) orelse
-        return fail(
-            err_out,
-            "ymir: the host at {s} serves no project at {s}\n",
-            .{ socket_path, project_folder },
-        );
-    const project = try init.arena.allocator().dupe(u8, project_ref.id);
+    // A host that another client started for another folder: the folder goes as `root`, and
+    // the host registers it.
+    const project: link.Project = if (discover.project_of(io, host.projects, project_folder)) |found|
+        .{ .id = try init.arena.allocator().dupe(u8, found.id) }
+    else
+        .{ .root = project_folder };
     var app: App = .init(gpa);
     defer app.deinit();
     link.host_notice(&app, hello.server_info);
@@ -501,7 +500,7 @@ fn app_loop(
     app: *App,
     client: *Client,
     arena_state: *std.heap.ArenaAllocator,
-    project: []const u8,
+    project: link.Project,
     loop: Loop,
 ) !void {
     const frames_max = loop.frames_max;

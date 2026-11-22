@@ -108,9 +108,12 @@ fn app_screen(init: std.process.Init, folder: []const u8) !u8 {
     defer arena_state.deinit();
     const hello = try client.handshake(arena_state.allocator());
     const host = hello.host orelse return fail(err_out, "ymir-tui: the server at {s} is not a host\n", .{socket_path});
-    const project_ref = discover.project_of(io, host.projects, cwd) orelse
-        return fail(err_out, "ymir-tui: the host at {s} serves no project at {s}\n", .{ socket_path, cwd });
-    const project = try init.arena.allocator().dupe(u8, project_ref.id);
+    // A host that another client started for another folder: the folder goes as `root`, and
+    // the host registers it.
+    const project: link.Project = if (discover.project_of(io, host.projects, cwd)) |found|
+        .{ .id = try init.arena.allocator().dupe(u8, found.id) }
+    else
+        .{ .root = cwd };
     var app: App = .init(gpa);
     defer app.deinit();
     app.status.host = .terminal;
@@ -191,7 +194,7 @@ fn app_loop(
     app: *App,
     client: *Client,
     arena_state: *std.heap.ArenaAllocator,
-    project: []const u8,
+    project: link.Project,
 ) !void {
     var schedule: tui.renderer.Schedule = .{ .input = true };
     // A frame is due at once: the host or the last intent changed the app.

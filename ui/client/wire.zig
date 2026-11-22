@@ -277,8 +277,10 @@ pub const InitializeResult = struct {
     host: ?HostInfo = null,
 };
 
+/// `project` (an id) or `root` (an absolute folder) names the project.
 pub const ProjectSessionsParams = struct {
-    project: []const u8,
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
     limit: ?i64 = null,
     before: ?[]const u8 = null,
 };

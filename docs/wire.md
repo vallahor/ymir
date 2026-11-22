@@ -144,7 +144,7 @@ later `initialize` replies.
 | `session/policy_log` | view | runner | `session`, `limit` | `{events}` |
 | `session/items` | view | unsupported | `session`, `before`, `limit`, `kinds` | `{items, next}` |
 | `session/end` | admin | unsupported | `session` | `{}` |
-| `project/sessions` | view | host | `project`, `limit`, `before` | `{sessions, next}` |
+| `project/sessions` | view | host | `project` or `root`, `limit`, `before` | `{sessions, next}` |
 | `skills/set` | admin | unsupported | `session`, `name`, `on` | `{seq}` |
 | `context/fold` | drive | unsupported | `session` | `{item, seq}` |
 | `session/revert` | admin | unsupported | `session`, `to_item` | `{seq}` |
