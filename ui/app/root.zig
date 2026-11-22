@@ -18,6 +18,7 @@ pub const frame = app.frame;
 test {
     std.testing.refAllDecls(@This());
     _ = @import("screens_test.zig");
+    _ = @import("timeline_view_test.zig");
     _ = @import("composer_test.zig");
     _ = @import("host_test.zig");
     _ = @import("popup_test.zig");
