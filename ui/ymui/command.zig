@@ -285,6 +285,9 @@ pub const UserData = struct {
     border: metrics.BorderKind = .none,
     radius: metrics.Radius = .none,
     join: BottomJoin = .none,
+    /// A run keeps its full hit box and line height while its surface sits inside the line.
+    paint_inset_y: f32 = 0,
+    fill_alpha_max: u8 = 255,
     contents: Span = .empty,
     text_width: TextWidth = .label,
     link: Span = .empty,
