@@ -280,7 +280,12 @@ fn find_files(app: *App, client: *Client, arena: Allocator) Error!void {
 /// `x-ymir/grammars/status` for the grammar card. On the first open the card shows only when a
 /// grammar is missing and `grammar_offer` is not `never`; a refusal then shows nothing. Asked
 /// from the palette, it shows always, and a refusal shows its reason.
-fn grammars_status(app: *App, client: *Client, arena: Allocator, reason: grammar_card_file.Reason) Error!void {
+fn grammars_status(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    reason: grammar_card_file.Reason,
+) Error!void {
     const session = try arena.dupe(u8, app.current() orelse return);
     const params: wire.SessionParams = .{ .session = session };
     const census = client.call(arena, .@"x-ymir/grammars/status", params) catch |err| switch (err) {
@@ -359,7 +364,8 @@ fn grammars_never(app: *App, client: *Client, arena: Allocator) Error!void {
         error.Remote => return app.composer.refused(&client.last_error),
         else => |other| return other,
     };
-    app.composer.set_notice(.info, "grammars: no offer for this project; / grammars shows them", .{});
+    const notice = "grammars: no offer for this project; / grammars shows them";
+    app.composer.set_notice(.info, notice, .{});
 }
 
 /// An event of the open session goes into its timeline; its status goes to the list. On
@@ -390,7 +396,8 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
             return .applied;
         },
         .@"x-ymir/grammars.installed" => {
-            const data = decode(wire.GrammarsInstalledData, scratch, event.data) orelse return change;
+            const data = decode(wire.GrammarsInstalledData, scratch, event.data) orelse
+                return change;
             app.grammars.ended(data);
             const note = "grammars: {d} installed, {d} failed";
             app.composer.set_notice(.info, note, .{ data.installed.len, data.failed.len });

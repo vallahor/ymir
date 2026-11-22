@@ -2695,7 +2695,14 @@ pub const Runner = struct {
 
     fn jobs_of(runner: *Runner) error{OutOfMemory}!*grammar_jobs.Jobs {
         if (runner.grammar_jobs) |jobs| return jobs;
-        const jobs = try grammar_jobs.Jobs.create(runner.gpa, runner.io, runner.search, runner.grammar_store, runner.root, runner.find_wake);
+        const jobs = try grammar_jobs.Jobs.create(
+            runner.gpa,
+            runner.io,
+            runner.search,
+            runner.grammar_store,
+            runner.root,
+            runner.find_wake,
+        );
         runner.grammar_jobs = jobs;
         return jobs;
     }
@@ -2717,11 +2724,19 @@ pub const Runner = struct {
         if (jobs.census_of()) |census| return runner.reply_census(arena, message.id, census);
         jobs.wait_census(message.id.json) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.Busy => return runner.reply_find_overloaded(message.id, "The language census is busy: ask again."),
+            error.Busy => return runner.reply_find_overloaded(
+                message.id,
+                "The language census is busy: ask again.",
+            ),
         };
     }
 
-    fn reply_census(runner: *Runner, arena: std.mem.Allocator, id: codec.Raw, census: *const grammar_jobs.Census) !void {
+    fn reply_census(
+        runner: *Runner,
+        arena: std.mem.Allocator,
+        id: codec.Raw,
+        census: *const grammar_jobs.Census,
+    ) !void {
         const listed = try arena.alloc(protocol.XGrammarLanguage, census.languages.len);
         for (census.languages, listed) |language, *out| out.* = .{
             .name = language.name,
@@ -2735,30 +2750,54 @@ pub const Runner = struct {
             .version = if (language.version.len > 0) language.version else null,
             .bytes = if (language.bytes > 0) language.bytes else null,
         };
-        try runner.reply(id, protocol.XGrammarsStatusResult{ .languages = listed, .files = census.files, .truncated = census.truncated });
+        try runner.reply(id, protocol.XGrammarsStatusResult{
+            .languages = listed,
+            .files = census.files,
+            .truncated = census.truncated,
+        });
     }
 
     /// `x-ymir/grammars/install`: the user's install of pinned grammars. It runs on its own
     /// thread with the store's network and compiler checks; `auto_download` does not apply. The
     /// reply names the ids taken; `x-ymir/grammar.progress` and `x-ymir/grammars.installed`
     /// follow.
-    fn grammars_install(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        const params = try runner.params_of(protocol.XGrammarsInstallParams, arena, message) orelse return;
-        if (runner.grammar_store == null) return runner.reply_unsupported(message.id, message.method, "this session has no grammar store");
+    fn grammars_install(
+        runner: *Runner,
+        arena: std.mem.Allocator,
+        message: envelope.Message,
+    ) !void {
+        const params =
+            try runner.params_of(protocol.XGrammarsInstallParams, arena, message) orelse return;
+        if (runner.grammar_store == null) {
+            return runner.reply_unsupported(
+                message.id,
+                message.method,
+                "this session has no grammar store",
+            );
+        }
         if (params.ids.len == 0) return runner.reply_path(message.id, "ids", "ids: at least one");
-        if (params.ids.len > grammar_jobs.DOWNLOADS_MAX) return runner.reply_path(message.id, "ids", "ids: each pinned grammar at most once");
+        if (params.ids.len > grammar_jobs.DOWNLOADS_MAX) {
+            return runner.reply_path(message.id, "ids", "ids: each pinned grammar at most once");
+        }
         var ids: [grammar_jobs.DOWNLOADS_MAX]grammars.Download = undefined;
         for (params.ids, 0..) |name, index| {
             const download = std.meta.stringToEnum(grammars.Download, name) orelse
                 return runner.reply_path(message.id, "ids", "ids: not a pinned grammar");
             if (std.mem.findScalar(grammars.Download, ids[0..index], download) != null) {
-                return runner.reply_path(message.id, "ids", "ids: each pinned grammar at most once");
+                return runner.reply_path(
+                    message.id,
+                    "ids",
+                    "ids: each pinned grammar at most once",
+                );
             }
             ids[index] = download;
         }
         const jobs = try runner.jobs_of();
         jobs.start_install(ids[0..params.ids.len]) catch |err| switch (err) {
-            error.Busy => return runner.reply_find_overloaded(message.id, "A grammar install runs: ask again at its end."),
+            error.Busy => return runner.reply_find_overloaded(
+                message.id,
+                "A grammar install runs: ask again at its end.",
+            ),
         };
         try runner.reply(message.id, protocol.XGrammarsInstallResult{ .ids = params.ids });
     }
@@ -2798,13 +2837,27 @@ pub const Runner = struct {
         for (jobs.install_ids[0..jobs.install_count], 0..) |download, index| {
             switch (jobs.step_of(@intCast(index))) {
                 .installed => try installed.append(arena, @tagName(download)),
-                .failed => try failed.append(arena, .{ .id = @tagName(download), .note = jobs.notes[index] }),
+                .failed => try failed.append(arena, .{
+                    .id = @tagName(download),
+                    .note = jobs.notes[index],
+                }),
                 .queued, .running => unreachable,
             }
         }
         jobs.install_count = 0;
         jobs.release_install();
-        _ = try runner.publish(.@"x-ymir/grammars.installed", null, null, null, protocol.XGrammarsInstalledData{ .installed = installed.items, .failed = failed.items }, null);
+        const installed_data: protocol.XGrammarsInstalledData = .{
+            .installed = installed.items,
+            .failed = failed.items,
+        };
+        _ = try runner.publish(
+            .@"x-ymir/grammars.installed",
+            null,
+            null,
+            null,
+            installed_data,
+            null,
+        );
     }
 
     fn files_history(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {

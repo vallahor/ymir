@@ -27,7 +27,8 @@ const WIDTH_CHARS = 88;
 /// The bytes of one row's text.
 const ROW_BYTES_MAX = 256;
 
-pub const ABOUT = "Grammars help the harness (outline, symbols, references) and the syntax highlight.";
+pub const ABOUT = "Grammars help the harness (outline, symbols, references) and the " ++
+    "syntax highlight.";
 
 /// Why the census was asked for: the session's first open, or the user's `grammars` row.
 pub const Reason = enum(u8) { open, asked };
@@ -105,7 +106,12 @@ pub const GrammarCard = struct {
 
     /// Keeps the languages with files of `census`. The card shows when the user asked, or when
     /// a grammar is missing and the project did not say `never`.
-    pub fn fill(card: *GrammarCard, census: wire.GrammarsStatusResult, reason: Reason, never: bool) void {
+    pub fn fill(
+        card: *GrammarCard,
+        census: wire.GrammarsStatusResult,
+        reason: Reason,
+        never: bool,
+    ) void {
         card.count = 0;
         card.cursor = 0;
         card.truncated = census.truncated;
@@ -116,7 +122,11 @@ pub const GrammarCard = struct {
                 break;
             }
             const slot = &card.languages[card.count];
-            slot.* = .{ .status = language.status, .files = clamp(language.files), .bytes = clamp(language.bytes orelse 0) };
+            slot.* = .{
+                .status = language.status,
+                .files = clamp(language.files),
+                .bytes = clamp(language.bytes orelse 0),
+            };
             const kept = language.name[0..@min(language.name.len, NAME_BYTES_MAX)];
             @memcpy(slot.name_bytes[0..kept.len], kept);
             slot.name_len = @intCast(kept.len);
@@ -138,7 +148,10 @@ pub const GrammarCard = struct {
     }
 
     /// The ids of the grammars the install takes (step `queued`), names in the card's storage.
-    pub fn queued_ids(card: *const GrammarCard, buffer: *[LANGUAGES_MAX][]const u8) []const []const u8 {
+    pub fn queued_ids(
+        card: *const GrammarCard,
+        buffer: *[LANGUAGES_MAX][]const u8,
+    ) []const []const u8 {
         var count: usize = 0;
         for (card.listed()) |*language| {
             if (language.step != .queued) continue;
@@ -223,7 +236,9 @@ pub const GrammarCard = struct {
                     return .never;
                 }
                 if (letter == 'a') {
-                    for (card.languages[0..card.count]) |*language| language.chosen = language.installable();
+                    for (card.languages[0..card.count]) |*language| {
+                        language.chosen = language.installable();
+                    }
                     return card.start();
                 }
                 if (letter == 'c' and card.installable_count() > 0) {
@@ -290,7 +305,11 @@ pub const GrammarCard = struct {
             .width = .{ .fixed = width },
             .clip_x = true,
         });
-        _ = try ymui.label(ctx, @src(), card.heading(), .{ .role = .bold, .color = .warning, .wrap = .none });
+        _ = try ymui.label(ctx, @src(), card.heading(), .{
+            .role = .bold,
+            .color = .warning,
+            .wrap = .none,
+        });
         _ = try ymui.label(ctx, @src(), ABOUT, .{ .color = .muted, .wrap = .words });
         var position: u32 = 0;
         for (card.listed(), 0..) |*language, index| {
@@ -303,17 +322,29 @@ pub const GrammarCard = struct {
                 });
                 position += 1;
             } else {
-                _ = try ymui.label(ctx, @src(), text, .{ .key = .{ .number = @intCast(index) }, .wrap = .none });
+                _ = try ymui.label(ctx, @src(), text, .{
+                    .key = .{ .number = @intCast(index) },
+                    .wrap = .none,
+                });
             }
         }
         for (card.listed(), 0..) |*language, index| {
             if (language.step != .failed) continue;
             var buffer: [ROW_BYTES_MAX]u8 = undefined;
-            const line = std.mem.print(&buffer, "{s}: {s}", .{ language.name(), language.note() }) catch language.note();
-            _ = try ymui.label(ctx, @src(), line, .{ .key = .{ .number = @intCast(index) }, .color = .danger, .wrap = .none });
+            const line = std.mem.print(
+                &buffer,
+                "{s}: {s}",
+                .{ language.name(), language.note() },
+            ) catch language.note();
+            _ = try ymui.label(ctx, @src(), line, .{
+                .key = .{ .number = @intCast(index) },
+                .color = .danger,
+                .wrap = .none,
+            });
         }
         if (card.truncated) {
-            _ = try ymui.label(ctx, @src(), "The count stopped at a limit: more languages may be in the project.", .{ .color = .faint, .wrap = .none });
+            const cut_line = "The count stopped at a limit: more languages may be in the project.";
+            _ = try ymui.label(ctx, @src(), cut_line, .{ .color = .faint, .wrap = .none });
         }
         _ = try ymui.label(ctx, @src(), card.hint(), .{ .color = .faint, .wrap = .none });
         ymui.column_end(ctx);
@@ -321,7 +352,10 @@ pub const GrammarCard = struct {
 
     fn heading(card: *const GrammarCard) []const u8 {
         return switch (card.mode) {
-            .hidden, .offer => if (card.installable_count() > 0) "Install the missing grammars?" else "The grammars of this project",
+            .hidden, .offer => if (card.installable_count() > 0)
+                "Install the missing grammars?"
+            else
+                "The grammars of this project",
             .choose => "Choose the grammars to install",
             .progress => "Installing grammars",
         };
@@ -397,7 +431,13 @@ pub fn row_text(buffer: *[ROW_BYTES_MAX]u8, language: *const Language, choosing:
     else
         "[ ] ";
     const files_word: []const u8 = if (language.files == 1) "file" else "files";
-    return std.mem.print(buffer, "{s}{s:<12} {d:>6} {s:<6} {s}", .{ mark, language.name(), language.files, files_word, state }) catch language.name();
+    return std.mem.print(buffer, "{s}{s:<12} {d:>6} {s:<6} {s}", .{
+        mark,
+        language.name(),
+        language.files,
+        files_word,
+        state,
+    }) catch language.name();
 }
 
 /// "to install, 3.8 MB": the download size of a missing grammar.
@@ -406,7 +446,8 @@ fn size_text(buffer: *[32]u8, bytes: u32) []const u8 {
     const megabytes = bytes / 1_000_000;
     if (megabytes > 0) {
         const tenths = (bytes / 100_000) % 10;
-        return std.mem.print(buffer, "to install, {d}.{d} MB", .{ megabytes, tenths }) catch "to install";
+        return std.mem.print(buffer, "to install, {d}.{d} MB", .{ megabytes, tenths }) catch
+            "to install";
     }
     const kilobytes = @max(1, bytes / 1_000);
     return std.mem.print(buffer, "to install, {d} kB", .{kilobytes}) catch "to install";
@@ -423,7 +464,13 @@ test "grammar card: the size and the row of a missing grammar" {
     @memcpy(language.name_bytes[0..4], "json");
     language.name_len = 4;
     var row: [ROW_BYTES_MAX]u8 = undefined;
-    try testing.expectEqualStrings("json              1 file   to install, 47 kB", row_text(&row, &language, false));
+    try testing.expectEqualStrings(
+        "json              1 file   to install, 47 kB",
+        row_text(&row, &language, false),
+    );
     language.chosen = true;
-    try testing.expectEqualStrings("[x] json              1 file   to install, 47 kB", row_text(&row, &language, true));
+    try testing.expectEqualStrings(
+        "[x] json              1 file   to install, 47 kB",
+        row_text(&row, &language, true),
+    );
 }

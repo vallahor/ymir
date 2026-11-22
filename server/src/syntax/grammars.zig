@@ -175,7 +175,10 @@ pub const DOWNLOADS = std.EnumArray(Download, DownloadEntry).init(.{
                 .path = HIGHLIGHTS_PATH,
                 .sha256 = "3378d854dda695b2b282b9468247524ed4271ef74af691033d2e36883379409c",
             },
-            .{ .path = "queries/tags.scm", .sha256 = "774ca67cfe23b0e0d1d3a4f01788049a822beb1311feee72b20a595a37be1e28" },
+            .{
+                .path = "queries/tags.scm",
+                .sha256 = "774ca67cfe23b0e0d1d3a4f01788049a822beb1311feee72b20a595a37be1e28",
+            },
         },
         .bytes = 3_896_777,
     },
@@ -191,14 +194,20 @@ pub const DOWNLOADS = std.EnumArray(Download, DownloadEntry).init(.{
             .{ .path = "src/tree_sitter/parser.h", .sha256 = PARSER_H },
             .{ .path = "src/tree_sitter/alloc.h", .sha256 = ALLOC_H },
             .{ .path = "src/tree_sitter/array.h", .sha256 = "5bdf6ed1a78e3409fd443e085ca967a64c188a5d082aaf7f819bccd53a471c94" },
-            .{ .path = "LICENSE", .sha256 = "d724405ce238a22c0d35769c5a36b386ad5958192efe8bbb304fb2896254575f" },
+            .{
+                .path = "LICENSE",
+                .sha256 = "d724405ce238a22c0d35769c5a36b386ad5958192efe8bbb304fb2896254575f",
+            },
         },
         .queries = &.{
             .{
                 .path = HIGHLIGHTS_PATH,
                 .sha256 = "a6708f209381618e2b398972c8f1ccd892f0c064eab35a2a3f911c3e22e79a7e",
             },
-            .{ .path = "queries/tags.scm", .sha256 = "d0f3e577878167bfabc30e526e497bce58d1699b9bcabf8ab3a50698efb5ca3e" },
+            .{
+                .path = "queries/tags.scm",
+                .sha256 = "d0f3e577878167bfabc30e526e497bce58d1699b9bcabf8ab3a50698efb5ca3e",
+            },
         },
         .bytes = 3_477_543,
     },
@@ -221,8 +230,14 @@ pub const DOWNLOADS = std.EnumArray(Download, DownloadEntry).init(.{
                 .path = HIGHLIGHTS_PATH,
                 .sha256 = "d3630ae6dc9b2b27b230b5f8bb92b05cd491fb12bff353dae62a0a6d780461ee",
             },
-            .{ .path = "queries/locals.scm", .sha256 = "c1dd2cfa1400d397fa974208fc9edfe817be4a3c8b42bb99af5c8d193b1bb753" },
-            .{ .path = "queries/tags.scm", .sha256 = "6ef988cce5a428a15b5460e3ee96f1478705f965fc6e848a91a18bfa6c6f0212" },
+            .{
+                .path = "queries/locals.scm",
+                .sha256 = "c1dd2cfa1400d397fa974208fc9edfe817be4a3c8b42bb99af5c8d193b1bb753",
+            },
+            .{
+                .path = "queries/tags.scm",
+                .sha256 = "6ef988cce5a428a15b5460e3ee96f1478705f965fc6e848a91a18bfa6c6f0212",
+            },
         },
         .bytes = 2_891_923,
     },
@@ -387,10 +402,14 @@ test "syntax grammars: ids, extensions and node kinds" {
     try testing.expectEqual(@as(?Known, null), known_of_extension("a_very_long_extension_name"));
     // Each extension of a grammar maps back to it.
     for (std.enums.values(Builtin)) |builtin| {
-        for (BUILTINS.get(builtin).extensions) |extension| try testing.expectEqual(Known{ .builtin = builtin }, known_of_extension(extension).?);
+        for (BUILTINS.get(builtin).extensions) |extension| {
+            try testing.expectEqual(Known{ .builtin = builtin }, known_of_extension(extension).?);
+        }
     }
     for (std.enums.values(Download)) |download| {
-        for (DOWNLOADS.get(download).extensions) |extension| try testing.expectEqual(Known{ .download = download }, known_of_extension(extension).?);
+        for (DOWNLOADS.get(download).extensions) |extension| {
+            try testing.expectEqual(Known{ .download = download }, known_of_extension(extension).?);
+        }
         try testing.expect(DOWNLOADS.get(download).queries.len > 0);
     }
     try testing.expectEqual(Known{ .builtin = .csharp }, known_of_id("csharp").?);

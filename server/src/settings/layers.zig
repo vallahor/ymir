@@ -1476,15 +1476,33 @@ test "settings local file of an untrusted tree: grammar_offer applies only as ne
     const arena = arena_state.allocator();
     var below = empty_stack();
     var ignored: std.ArrayList([]const u8) = .empty;
-    const never = try shared_narrow(arena, .{ .members = &.{.{ .key = "grammar_offer", .value = "\"never\"" }} }, &below, &ignored, .untrusted, .local);
+    const never = try shared_narrow(
+        arena,
+        .{ .members = &.{.{ .key = "grammar_offer", .value = "\"never\"" }} },
+        &below,
+        &ignored,
+        .untrusted,
+        .local,
+    );
     try testing.expectEqual(@as(usize, 1), never.members.len);
     try testing.expectEqual(@as(usize, 0), ignored.items.len);
     // `ask` over a global `never` is wider: the user's `never` stays.
     below.set(.global, .{ .members = &.{.{ .key = "grammar_offer", .value = "\"never\"" }} });
-    const ask = try shared_narrow(arena, .{ .members = &.{.{ .key = "grammar_offer", .value = "\"ask\"" }} }, &below, &ignored, .untrusted, .local);
+    const ask = try shared_narrow(
+        arena,
+        .{ .members = &.{.{ .key = "grammar_offer", .value = "\"ask\"" }} },
+        &below,
+        &ignored,
+        .untrusted,
+        .local,
+    );
     try testing.expectEqual(@as(usize, 0), ask.members.len);
     try testing.expectEqual(@as(usize, 1), ignored.items.len);
-    try testing.expectEqualStrings("grammar_offer \"ask\": the local project file of an untrusted working tree only narrows it", ignored.items[0]);
+    try testing.expectEqualStrings(
+        "grammar_offer \"ask\": the local project file of an untrusted working tree " ++
+            "only narrows it",
+        ignored.items[0],
+    );
 }
 
 test "settings shared file: the policy keeps only its deny and ask rules" {

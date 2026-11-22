@@ -21,7 +21,8 @@ pub const MS_MAX: u64 = 5_000;
 pub const LANGUAGES_MAX: u32 = 32;
 
 comptime {
-    assert(LANGUAGES_MAX >= std.enums.values(grammars.Builtin).len + std.enums.values(grammars.Download).len);
+    assert(LANGUAGES_MAX >=
+        std.enums.values(grammars.Builtin).len + std.enums.values(grammars.Download).len);
     assert(FILES_MAX <= harness_files.WALK_FILES_MAX);
 }
 
@@ -62,7 +63,13 @@ pub const Error = backends.Error;
 
 /// The census of the project at `root`. `search.stop` ends it (a deadline of MS_MAX is the
 /// caller's). `store` null: no grammar counts as installed.
-pub fn take(arena: std.mem.Allocator, io: Io, search: harness_files.Search, root: []const u8, store: ?*installer.Store) Error!Census {
+pub fn take(
+    arena: std.mem.Allocator,
+    io: Io,
+    search: harness_files.Search,
+    root: []const u8,
+    store: ?*installer.Store,
+) Error!Census {
     assert(root.len > 0);
     const listed = try harness_files.listed_files(arena, io, search, root);
     var census = try count(arena, listed.files.items);
@@ -81,7 +88,8 @@ pub fn count(arena: std.mem.Allocator, paths: []const []const u8) error{OutOfMem
         if (extension.len == 0 or extension.len > grammars.EXTENSION_BYTES_MAX) continue;
         var buffer: [grammars.EXTENSION_BYTES_MAX]u8 = undefined;
         const lower = std.ascii.lowerString(&buffer, extension);
-        const name = if (grammars.known_of_extension(lower)) |known| grammars.id_of(known) else lower;
+        const known_grammar = grammars.known_of_extension(lower);
+        const name = if (known_grammar) |known| grammars.id_of(known) else lower;
         const entry = try names.getOrPut(arena, name);
         if (!entry.found_existing) {
             entry.key_ptr.* = try arena.dupe(u8, name);
@@ -97,7 +105,13 @@ pub fn count(arena: std.mem.Allocator, paths: []const []const u8) error{OutOfMem
             .builtin => language.status = .builtin,
             .download => |download| {
                 const entry = grammars.DOWNLOADS.get(download);
-                language.* = .{ .name = name, .status = .missing, .files = files, .version = entry.rev, .bytes = entry.bytes };
+                language.* = .{
+                    .name = name,
+                    .status = .missing,
+                    .files = files,
+                    .version = entry.rev,
+                    .bytes = entry.bytes,
+                };
             },
         }
     }
@@ -117,7 +131,8 @@ pub fn classify(languages: []Language, store: *installer.Store) void {
             .builtin, .installed => {},
             .missing => {
                 const known = grammars.known_of_id(language.name).?;
-                if (store.has_installed(grammars.extensions_of(known)[0])) language.status = .installed;
+                const first_extension = grammars.extensions_of(known)[0];
+                if (store.has_installed(first_extension)) language.status = .installed;
             },
             .unknown => if (store.has_installed(language.name)) {
                 language.status = .installed;
@@ -157,7 +172,17 @@ test "census: a fixture tree of Zig, Lua, Python and an unknown extension, with 
     const arena = state.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const files = [_][]const u8{ "build.zig", "src/main.zig", "src/util.ZIG", "lua/init.lua", "tools/x.py", "notes.xyz", "README", "out/skip.zig", ".hidden/a.zig" };
+    const files = [_][]const u8{
+        "build.zig",
+        "src/main.zig",
+        "src/util.ZIG",
+        "lua/init.lua",
+        "tools/x.py",
+        "notes.xyz",
+        "README",
+        "out/skip.zig",
+        ".hidden/a.zig",
+    };
     for (files) |path| {
         if (std.fs.path.dirname(path)) |parent| try tmp.dir.createDirPath(testing.io, parent);
         try tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = "x\n" });
@@ -191,12 +216,17 @@ test "census: at most FILES_MAX files and LANGUAGES_MAX languages are counted" {
     defer state.deinit();
     const arena = state.allocator();
     const paths = try arena.alloc([]const u8, FILES_MAX + 10);
-    for (paths, 0..) |*path, index| path.* = try std.fmt.allocPrint(arena, "f{d}.e{d}", .{ index, index % 100 });
+    for (paths, 0..) |*path, index| {
+        path.* = try std.fmt.allocPrint(arena, "f{d}.e{d}", .{ index, index % 100 });
+    }
     const census = try count(arena, paths);
     try testing.expect(census.truncated);
     try testing.expectEqual(FILES_MAX, census.files);
     try testing.expectEqual(@as(usize, LANGUAGES_MAX), census.languages.len);
     // A stop that has passed ends the census.
-    const passed: harness_files.Search = .{ .stop = .{ .io = testing.io, .deadline = .fromNow(testing.io, .{ .raw = .fromMilliseconds(-1), .clock = .awake }) } };
+    const passed: harness_files.Search = .{ .stop = .{
+        .io = testing.io,
+        .deadline = .fromNow(testing.io, .{ .raw = .fromMilliseconds(-1), .clock = .awake }),
+    } };
     try testing.expectError(error.Timeout, take(arena, testing.io, passed, "/", null));
 }

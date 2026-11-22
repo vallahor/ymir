@@ -59,7 +59,14 @@ pub const Jobs = struct {
     /// The step of each grammar the loop published last.
     published: [DOWNLOADS_MAX]Step = @splat(.queued),
 
-    pub fn create(gpa: std.mem.Allocator, io: std.Io, searcher: ?*backends.Searcher, store: ?*installer.Store, root: []const u8, wake: Wake) error{OutOfMemory}!*Jobs {
+    pub fn create(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        searcher: ?*backends.Searcher,
+        store: ?*installer.Store,
+        root: []const u8,
+        wake: Wake,
+    ) error{OutOfMemory}!*Jobs {
         assert(root.len > 0);
         const jobs = try gpa.create(Jobs);
         errdefer gpa.destroy(jobs);
@@ -136,7 +143,8 @@ pub const Jobs = struct {
             .stop = .after_ms(jobs.io, &jobs.cancel, census_module.MS_MAX),
         };
         const arena = jobs.census_arena.allocator();
-        jobs.census = census_module.take(arena, jobs.io, search, jobs.root, jobs.store) catch |err| failed: {
+        const taken = census_module.take(arena, jobs.io, search, jobs.root, jobs.store);
+        jobs.census = taken catch |err| failed: {
             // A census that did not end offers nothing: no language, and it says so.
             std.log.info("grammar census: {t}", .{err});
             break :failed .{ .languages = &.{}, .files = 0, .truncated = true };
@@ -201,6 +209,8 @@ pub const Jobs = struct {
         assert(jobs.install_state.load(.acquire) == .running);
         const store = jobs.store.?;
         for (jobs.install_ids[0..jobs.install_count], 0..) |download, index| {
+            // `destroy` waits: the grammars after the current one stay queued.
+            if (jobs.cancel.load(.acquire)) break;
             jobs.steps[index].store(.running, .release);
             jobs.wake.call();
             switch (store.install_now(download)) {

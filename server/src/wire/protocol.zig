@@ -1883,8 +1883,17 @@ test "protocol: the grammar Install notice is an x-ymir event that is not stored
     try expect_json("{\"id\":\"json\",\"version\":\"v1\",\"extensions\":[\"json\"]}", XGrammarNoticeData{ .id = "json", .version = "v1", .extensions = &.{"json"} });
     try testing.expect(!EventType.@"x-ymir/grammar.progress".durable());
     try testing.expect(!EventType.@"x-ymir/grammars.installed".durable());
-    try expect_json("{\"id\":\"c\",\"state\":\"failed\",\"note\":\"c: no compiler\"}", XGrammarProgressData{ .id = "c", .state = .failed, .note = "c: no compiler" });
-    try expect_json("{\"installed\":[\"json\"],\"failed\":[{\"id\":\"c\",\"note\":\"x\"}]}", XGrammarsInstalledData{ .installed = &.{"json"}, .failed = &.{.{ .id = "c", .note = "x" }} });
+    try expect_json(
+        "{\"id\":\"c\",\"state\":\"failed\",\"note\":\"c: no compiler\"}",
+        XGrammarProgressData{ .id = "c", .state = .failed, .note = "c: no compiler" },
+    );
+    try expect_json(
+        "{\"installed\":[\"json\"],\"failed\":[{\"id\":\"c\",\"note\":\"x\"}]}",
+        XGrammarsInstalledData{
+            .installed = &.{"json"},
+            .failed = &.{.{ .id = "c", .note = "x" }},
+        },
+    );
 }
 
 test "protocol: backlog changes are an x-ymir event that is not stored; an item leaves out empty texts" {

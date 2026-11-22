@@ -788,7 +788,12 @@ fn grep_skips(io: Io, path: []const u8) bool {
 
 /// The project's files under `root` from the first backend that lists them, else from the walk,
 /// with the ignore rules and at most WALK_FILES_MAX of them: the grammar census reads them.
-pub fn listed_files(arena: std.mem.Allocator, io: Io, search: Search, root: []const u8) backends.Error!Walk {
+pub fn listed_files(
+    arena: std.mem.Allocator,
+    io: Io,
+    search: Search,
+    root: []const u8,
+) backends.Error!Walk {
     return search_files(arena, io, search, root, root, .list);
 }
 

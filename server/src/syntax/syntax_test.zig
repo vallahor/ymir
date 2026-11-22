@@ -424,17 +424,37 @@ test "syntax census: the status of each language: built in, installed, a user gr
     try fixture.init_with(arena, network.network(), compiler.compiler(), false);
     defer fixture.deinit();
     // The json library is in the store; the user brings an odin grammar with its own query.
-    const library = try std.fs.path.join(arena, &.{ fixture.root, "json", grammars.DOWNLOADS.get(.json).rev, installer.library_name(builtin.os.tag) });
+    const library = try std.fs.path.join(arena, &.{
+        fixture.root,
+        "json",
+        grammars.DOWNLOADS.get(.json).rev,
+        installer.library_name(builtin.os.tag),
+    });
     try Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(library).?);
     try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = library, .data = "" });
     const local = try std.fs.path.join(arena, &.{ fixture.root, "odin", "local" });
     try Io.Dir.cwd().createDirPath(testing.io, try std.fs.path.join(arena, &.{ local, "queries" }));
-    try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ local, "meta.json" }), .data = "{\"extensions\":[\"odin\"]}" });
-    try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ local, "queries", "outline.scm" }), .data = "" });
+    try Io.Dir.cwd().writeFile(testing.io, .{
+        .sub_path = try std.fs.path.join(arena, &.{ local, "meta.json" }),
+        .data = "{\"extensions\":[\"odin\"]}",
+    });
+    try Io.Dir.cwd().writeFile(testing.io, .{
+        .sub_path = try std.fs.path.join(arena, &.{ local, "queries", "outline.scm" }),
+        .data = "",
+    });
     // The store reads the user grammars at its start.
     fixture.store.deinit();
-    try fixture.store.init(.{ .gpa = testing.allocator, .io = testing.io, .root = fixture.root, .network = network.network(), .compiler = compiler.compiler() });
-    const counted = try census.count(arena, &.{ "a.zig", "b.json", "c.json", "d.c", "e.h", "f.odin", "g.md" });
+    try fixture.store.init(.{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .root = fixture.root,
+        .network = network.network(),
+        .compiler = compiler.compiler(),
+    });
+    const counted = try census.count(
+        arena,
+        &.{ "a.zig", "b.json", "c.json", "d.c", "e.h", "f.odin", "g.md" },
+    );
     census.classify(counted.languages, &fixture.store);
     const expected = [_]struct { []const u8, census.Status, u32 }{
         .{ "c", .missing, 2 },
@@ -517,7 +537,11 @@ test "syntax install_now: a user install with a good file, a bad sha and no comp
     const rev = grammars.DOWNLOADS.get(.json).rev;
     // A bad sha: refused, with its one line; nothing compiles and no version folder stays.
     const bad = fixture.store.install_now(.json);
-    try testing.expectEqualStrings("grammar json: src/parser.c does not match its sha256; it is not installed; the line finder reads its files", bad.failed);
+    try testing.expectEqualStrings(
+        "grammar json: src/parser.c does not match its sha256; it is not installed; " ++
+            "the line finder reads its files",
+        bad.failed,
+    );
     try testing.expectEqual(@as(u32, 0), compiler.runs);
     try testing.expect(!try fixture.exists(arena, &.{ "json", rev }));
     // No compiler: the earlier failure is tried again and gives its own line.
@@ -526,14 +550,20 @@ test "syntax install_now: a user install with a good file, a bad sha and no comp
     const none = fixture.store.install_now(.json);
     try testing.expect(network.fetches > fetches);
     const name = if (builtin.os.tag == .windows) "zig cc, clang" else "zig cc, clang, cc";
-    const expected = try std.fmt.allocPrint(arena, "grammar json: no C compiler found ({s}); install one to read these files with the grammar; the line finder reads its files", .{name});
+    const expected = try std.fmt.allocPrint(
+        arena,
+        "grammar json: no C compiler found ({s}); install one to read these files with the " ++
+            "grammar; the line finder reads its files",
+        .{name},
+    );
     try testing.expectEqualStrings(expected, none.failed);
     try testing.expect(!fixture.store.has_installed("json"));
     // Good files and a compiler: installed with its query files, and the store says so.
     if (!have_zig(arena)) return error.SkipZigTest;
     compiler.mode = .real;
     try testing.expect(fixture.store.install_now(.json) == .installed);
-    try testing.expect(try fixture.exists(arena, &.{ "json", rev, installer.library_name(builtin.os.tag) }));
+    const library_parts = [_][]const u8{ "json", rev, installer.library_name(builtin.os.tag) };
+    try testing.expect(try fixture.exists(arena, &library_parts));
     try testing.expect(try fixture.exists(arena, &.{ "json", rev, "queries", "highlights.scm" }));
     try testing.expect(fixture.store.has_installed("json"));
     // Installed: a second install is the loaded grammar, with no fetch.

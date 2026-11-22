@@ -317,10 +317,11 @@ pub const Store = struct {
 
     /// The grammar of `extension` that the store has already: a user grammar with its library
     /// built, else a pinned grammar whose library is installed. Nothing downloads or compiles,
-    /// and a missing grammar makes no Install notice. Null: none, or it failed.
+    /// and a missing grammar makes no Install notice. Null: none, it failed, or an install holds
+    /// the store (the caller does not wait for a download or a compile).
     pub fn present_grammar(store: *Store, extension: []const u8) ?Grammar {
         if (extension.len == 0) return null;
-        store.mutex.lockUncancelable(store.io);
+        if (!store.mutex.tryLock()) return null;
         defer store.mutex.unlock(store.io);
         if (store.find_user(extension)) |index| return store.ready(index, .present);
         const known = grammars.known_of_extension(extension) orelse return null;
