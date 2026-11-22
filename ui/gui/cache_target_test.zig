@@ -82,6 +82,61 @@ test "recreate a lost target and paint its contents again" {
     try testing.expectEqualSlices(u8, expected.pixels, actual.pixels);
 }
 
+fn event_window(renderer: *Renderer) !void {
+    try testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "dummy", sdl.SDL_HINT_OVERRIDE));
+    try testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_RENDER_DRIVER, "software", sdl.SDL_HINT_OVERRIDE));
+    try renderer.init(gpa, testing.io, .{ .width = 160, .height = 100 });
+}
+
+fn push_only(renderer: *Renderer, kind: u32) !void {
+    // Remove startup and focus events. Only the event under test may wake the frame loop.
+    sdl.SDL_PumpEvents();
+    sdl.SDL_FlushEvents(sdl.SDL_EVENT_FIRST, sdl.SDL_EVENT_LAST);
+    var event = std.mem.zeroes(sdl.SDL_Event);
+    event.type = kind;
+    if (kind == sdl.SDL_EVENT_WINDOW_EXPOSED) {
+        event.window.windowID = sdl.SDL_GetWindowID(renderer.window);
+    } else {
+        event.render.windowID = sdl.SDL_GetWindowID(renderer.window);
+    }
+    try testing.expect(sdl.SDL_PushEvent(&event));
+}
+
+test "SDL window event: expose presents the cached target without building a frame" {
+    var renderer: Renderer = undefined;
+    try event_window(&renderer);
+    defer renderer.deinit();
+    try draw(&renderer);
+    const presents = renderer.presents;
+    renderer.last_paint = .{};
+    try push_only(&renderer, sdl.SDL_EVENT_WINDOW_EXPOSED);
+    const wake = try renderer.wait(50, &.{});
+    try testing.expectEqual(presents + 1, renderer.presents);
+    try testing.expectEqual(1, renderer.last_paint.composites);
+    try testing.expectEqual(0, renderer.last_paint.replay_fills);
+    try testing.expectEqual(0, renderer.last_paint.replay_images);
+    try testing.expect(wake == .timeout);
+    try testing.expectEqual(0, renderer.events().events.items.len);
+}
+
+test "SDL window event: expose requests a redraw without a cached target" {
+    var renderer: Renderer = undefined;
+    try event_window(&renderer);
+    defer renderer.deinit();
+    try push_only(&renderer, sdl.SDL_EVENT_WINDOW_EXPOSED);
+    try testing.expect(try renderer.wait(50, &.{}) == .input);
+    try testing.expectEqual(0, renderer.presents);
+    try testing.expectEqual(0, renderer.last_paint.composites);
+}
+
+test "SDL window event: device loss reports an error" {
+    var renderer: Renderer = undefined;
+    try event_window(&renderer);
+    defer renderer.deinit();
+    try push_only(&renderer, sdl.SDL_EVENT_RENDER_DEVICE_LOST);
+    try testing.expectError(error.RenderDeviceLost, renderer.wait(50, &.{}));
+}
+
 test "resize the software window and paint the new target including its exposed edge" {
     var expected = try reference(218, 133);
     defer expected.deinit(gpa);
