@@ -21,7 +21,16 @@ fn color(image: Image, x: i32, y: i32) Color {
 
 // Horizontal and vertical mirror signs point into the sample from its corner vertex.
 // For a foot, the circle contains the strip, not the panel (app_tabs.odin:546–552).
-fn arc_error(image: Image, x: i32, y: i32, dx: i32, dy: i32, radius_pt: u8, inside: Color, outside: Color) f32 {
+fn arc_error(
+    image: Image,
+    x: i32,
+    y: i32,
+    dx: i32,
+    dy: i32,
+    radius_pt: u8,
+    inside: Color,
+    outside: Color,
+) f32 {
     const radius = radius_pt * density;
     const rf: f32 = @floatFromInt(radius);
     var error_sum: f32 = 0;
@@ -29,13 +38,20 @@ fn arc_error(image: Image, x: i32, y: i32, dx: i32, dy: i32, radius_pt: u8, insi
         const sx = @as(f32, @floatFromInt(i)) + 0.5 - rf;
         const sy = @as(f32, @floatFromInt(j)) + 0.5 - rf;
         const coverage = std.math.clamp(rf + 0.5 - @sqrt(sx * sx + sy * sy), 0, 1);
-        const actual = color(image, x + @as(i32, @intCast(i)) * dx - @intFromBool(dx < 0), y + @as(i32, @intCast(j)) * dy - @intFromBool(dy < 0));
+        const actual = color(
+            image,
+            x + @as(i32, @intCast(i)) * dx - @intFromBool(dx < 0),
+            y + @as(i32, @intCast(j)) * dy - @intFromBool(dy < 0),
+        );
         var max_error: f32 = 0;
         var contrast: f32 = 0;
         for (actual, inside, outside) |got, on, off| {
             const base: f32 = @floatFromInt(off);
             const delta = @as(f32, @floatFromInt(on)) - base;
-            max_error = @max(max_error, @abs(@as(f32, @floatFromInt(got)) - (base + coverage * delta)));
+            max_error = @max(
+                max_error,
+                @abs(@as(f32, @floatFromInt(got)) - (base + coverage * delta)),
+            );
             contrast = @max(contrast, @abs(delta));
         }
         error_sum += max_error / contrast;
@@ -45,7 +61,11 @@ fn arc_error(image: Image, x: i32, y: i32, dx: i32, dy: i32, radius_pt: u8, insi
 
 fn square_base(image: Image, x: i32, y: i32, dx: i32) bool {
     for (0..6 * density) |i| for (0..6 * density) |j| {
-        if (!std.meta.eql(panel, color(image, x + @as(i32, @intCast(i)) * dx, y - 1 - @as(i32, @intCast(j))))) return false;
+        if (!std.meta.eql(panel, color(
+            image,
+            x + @as(i32, @intCast(i)) * dx,
+            y - 1 - @as(i32, @intCast(j)),
+        ))) return false;
     };
     return true;
 }
@@ -66,7 +86,15 @@ pub fn reference_control() !void {
     try std.testing.expect(arc_error(image, 615, 128, 1, -1, 5, bg, fill) <= 1);
 }
 
-pub fn inspect(r: *a.Report, d: *a.Driver, ctx: *const a.Context, comptime id: []const u8, tab: ?a.Rect, comptime state: State, first: bool) !void {
+pub fn inspect(
+    r: *a.Report,
+    d: *a.Driver,
+    ctx: *const a.Context,
+    comptime id: []const u8,
+    tab: ?a.Rect,
+    comptime state: State,
+    first: bool,
+) !void {
     const t = tab orelse return r.flag(id ++ ".paint-target", false);
     // Both test scenes have an unclipped tab, left of the launcher. Never read another pane.
     const center = a.bounds(ctx, "center_tabs") orelse return r.flag(id ++ ".strip", false);
@@ -99,22 +127,48 @@ pub fn inspect(r: *a.Report, d: *a.Driver, ctx: *const a.Context, comptime id: [
         const edge = if (right_side) x - 1 else x;
         switch (state) {
             .active => {
-                r.number(id ++ side ++ ".top-r6-error-pt2", 0, arc_error(image, x, top, dx, 1, 6, panel, strip), 1);
+                r.number(
+                    id ++ side ++ ".top-r6-error-pt2",
+                    0,
+                    arc_error(image, x, top, dx, 1, 6, panel, strip),
+                    1,
+                );
                 r.flag(id ++ side ++ ".square-base", square_base(image, edge, bottom, dx));
                 if (first and !right_side) {
-                    r.flag(id ++ side ++ ".card-join", std.meta.eql(panel, color(image, edge, bottom + 1)));
+                    r.flag(
+                        id ++ side ++ ".card-join",
+                        std.meta.eql(panel, color(image, edge, bottom + 1)),
+                    );
                 } else {
                     // Mirror a convex mask into the outside foot: its circle center is
                     // at (x - dx * 5 pt, bottom - 5 pt), the diagonally opposite vertex.
-                    r.number(id ++ side ++ ".foot-r5-error-pt2", 0, arc_error(image, x, bottom, -dx, -1, 5, strip, panel), 1);
+                    r.number(
+                        id ++ side ++ ".foot-r5-error-pt2",
+                        0,
+                        arc_error(image, x, bottom, -dx, -1, 5, strip, panel),
+                        1,
+                    );
                 }
             },
             .hover => {
-                r.number(id ++ side ++ ".pill-top-r5-error-pt2", 0, arc_error(image, x, top + px(2), dx, 1, 5, hover, strip), 1);
-                r.number(id ++ side ++ ".pill-bottom-r5-error-pt2", 0, arc_error(image, x, top + px(27), dx, -1, 5, hover, strip), 1);
+                r.number(
+                    id ++ side ++ ".pill-top-r5-error-pt2",
+                    0,
+                    arc_error(image, x, top + px(2), dx, 1, 5, hover, strip),
+                    1,
+                );
+                r.number(
+                    id ++ side ++ ".pill-bottom-r5-error-pt2",
+                    0,
+                    arc_error(image, x, top + px(27), dx, -1, 5, hover, strip),
+                    1,
+                );
             },
             .idle => {
-                r.flag(id ++ side ++ ".no-pill", std.meta.eql(strip, color(image, edge, top + px(15))));
+                r.flag(
+                    id ++ side ++ ".no-pill",
+                    std.meta.eql(strip, color(image, edge, top + px(15))),
+                );
             },
         }
     }

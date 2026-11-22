@@ -43,7 +43,14 @@ fn box(x: f32, y: f32, w: f32, h: f32) Rect {
 const Report = struct {
     failed: u16 = 0,
 
-    fn line(r: *Report, name: []const u8, want: []const u8, got: []const u8, tol: f32, pass: bool) void {
+    fn line(
+        r: *Report,
+        name: []const u8,
+        want: []const u8,
+        got: []const u8,
+        tol: f32,
+        pass: bool,
+    ) void {
         std.debug.print("VIS\t{s}\t{s}\t{d}\t{s}\t{s}\n", .{
             name, want, tol, got, if (pass) "pass" else "fail",
         });
@@ -79,7 +86,11 @@ const Report = struct {
 };
 
 fn print_rect(buf: *[96]u8, b: Rect) []const u8 {
-    return std.mem.print(buf, "{d:.2},{d:.2},{d:.2},{d:.2}", .{ b.x, b.y, b.width, b.height }) catch unreachable;
+    return std.mem.print(
+        buf,
+        "{d:.2},{d:.2},{d:.2},{d:.2}",
+        .{ b.x, b.y, b.width, b.height },
+    ) catch unreachable;
 }
 
 fn card_box(ctx: *const ymui.Context) ?Rect {
@@ -134,7 +145,8 @@ fn control_paint(ctx: *const ymui.Context, tag: Tag) Paint {
                 const w = edge.width;
                 // The GUI draws a ring only for a uniform nonzero border; other widths draw bands.
                 if (w.top == 0 and w.left == 0 and w.right == 0 and w.bottom == 0) continue;
-                paint.border_radius = if (w.top == w.left and w.top == w.right and w.top == w.bottom) edge.radius else 0;
+                paint.border_radius = if (w.top == w.left and w.top == w.right and
+                    w.top == w.bottom) edge.radius else 0;
             },
             else => {},
         }
@@ -149,14 +161,22 @@ fn composer_radii(r: *Report, d: *Driver, app: *App, ctx: *ymui.Context) !void {
     r.number("send-fill-radius", 14, control_paint(ctx, .send).fill_radius, 0);
     const ghosts = [_]Tag{ .attach, .model, .access, .mic };
     inline for (ghosts) |tag| {
-        r.flag(@tagName(tag) ++ "-idle-clear", bounds(ctx, tag) != null and control_paint(ctx, tag).fill_radius == null);
+        r.flag(
+            @tagName(tag) ++ "-idle-clear",
+            bounds(ctx, tag) != null and control_paint(ctx, tag).fill_radius == null,
+        );
     }
     inline for (ghosts) |tag| {
         if (bounds(ctx, tag) != null) {
             try d.script.move_to(ctx, @tagName(tag));
             _ = try d.settle(ctx, app);
         }
-        r.number(@tagName(tag) ++ "-hover-radius", if (tag == .attach) 14 else 7, control_paint(ctx, tag).fill_radius, 0);
+        r.number(
+            @tagName(tag) ++ "-hover-radius",
+            if (tag == .attach) 14 else 7,
+            control_paint(ctx, tag).fill_radius,
+            0,
+        );
     }
     try d.script.move_to(ctx, "prompt");
     _ = try d.settle(ctx, app);
@@ -221,7 +241,12 @@ fn popup(r: *Report, ctx: *const ymui.Context, rows: *const Rows) void {
     r.number("popup-inset-left", 13, if (both) menu.?.x - card.?.x else null, 0.5);
     r.number("popup-inset-right", 7, if (both) right(card.?) - right(menu.?) else null, 0.5);
     // The GUI uses the text line rect as the IME anchor. Its bottom is not the anchor.
-    r.number("popup-anchor-gap", 4, if (menu != null and caret != null) caret.?.box.y - bottom(menu.?) else null, 0);
+    r.number(
+        "popup-anchor-gap",
+        4,
+        if (menu != null and caret != null) caret.?.box.y - bottom(menu.?) else null,
+        0,
+    );
     r.rect("selected-hit", box(285, 711, 552, 26), bounds(ctx, .menu_selected), 0.5);
     r.number("visible-rows", 3, @floatFromInt(rows.count), 0);
     const names = [_][]const u8{ "/compact", "/btw", "/plan" };
@@ -232,7 +257,11 @@ fn popup(r: *Report, ctx: *const ymui.Context, rows: *const Rows) void {
     };
     inline for (.{ "compact", "btw", "plan" }, 0..) |label, i| {
         r.string(label ++ "-label", names[i], rows.name(i));
-        r.string(label ++ "-description", details[i], if (i < rows.count) ctx.event_text(rows.details[i]) else "missing");
+        r.string(
+            label ++ "-description",
+            details[i],
+            if (i < rows.count) ctx.event_text(rows.details[i]) else "missing",
+        );
     }
     r.string("first-selection", "/compact", rows.selected(ctx));
 }
@@ -246,7 +275,9 @@ fn timeline_anchor(ctx: *const ymui.Context) ?Rect {
     const region = bounds(ctx, .timeline) orelse return null;
     for (ctx.commands.items) |cmd| {
         if (cmd.kind != .text or !region.contains(cmd.box.center())) continue;
-        if (std.mem.eql(u8, ctx.event_text(cmd.kind.text.text), "explain the main file")) return cmd.box;
+        if (std.mem.eql(u8, ctx.event_text(cmd.kind.text.text), "explain the main file")) {
+            return cmd.box;
+        }
     }
     return null;
 }
@@ -280,14 +311,20 @@ fn exercise(r: *Report, d: *Driver, app: *App, ctx: *ymui.Context) !void {
     try key(d, app, ctx, .down);
     rows = try visible_rows(ctx);
     r.string("down-selects-btw", "/btw", rows.selected(ctx));
-    r.flag("down-keeps-timeline", anchor != null and std.meta.eql(anchor, timeline_anchor(ctx)) and cursor == app.view.cursor);
+    r.flag(
+        "down-keeps-timeline",
+        anchor != null and std.meta.eql(anchor, timeline_anchor(ctx)) and cursor == app.view.cursor,
+    );
     try key(d, app, ctx, .up);
     rows = try visible_rows(ctx);
     r.string("up-selects-compact", "/compact", rows.selected(ctx));
     try key(d, app, ctx, .up);
     rows = try visible_rows(ctx);
     r.string("up-wraps-to-plan", "/plan", rows.selected(ctx));
-    r.flag("up-keeps-timeline", anchor != null and std.meta.eql(anchor, timeline_anchor(ctx)) and cursor == app.view.cursor);
+    r.flag(
+        "up-keeps-timeline",
+        anchor != null and std.meta.eql(anchor, timeline_anchor(ctx)) and cursor == app.view.cursor,
+    );
     try key(d, app, ctx, .escape);
     r.flag("escape-closes", bounds(ctx, .menu) == null);
     r.string("escape-keeps-text", "/", app.composer.text());
@@ -324,7 +361,12 @@ test "visual acceptance: focused composer and three slash suggestions" {
     try scene.load(&app, arena.allocator());
     const ctx = try ymui.Context.create(gpa, .{ .reduce_motion = true });
     defer ctx.destroy(gpa);
-    var d: Driver = .{ .inner = undefined, .script = .{ .gpa = gpa }, .clock_ms = 1000, .frame_ms = 0 };
+    var d: Driver = .{
+        .inner = undefined,
+        .script = .{ .gpa = gpa },
+        .clock_ms = 1000,
+        .frame_ms = 0,
+    };
     try d.inner.init(gpa, std.testing.io, .{
         .target = .offscreen,
         .width = 1400,

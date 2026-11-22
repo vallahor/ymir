@@ -66,7 +66,14 @@ fn wire_entry(arena: Allocator, spans: []const Triple) !wire.Value {
 
 /// `snapshot` and `files` are decoded from `bytes` by the fixture loader. Bind all targets
 /// before publishing new items; offsets are never recomputed from labels or hunk lines.
-pub fn materialize(comptime File: type, arena: Allocator, bytes: []const u8, sidecar: []const u8, snapshot: *wire.Snapshot, files: []const RawFile) ![]const File {
+pub fn materialize(
+    comptime File: type,
+    arena: Allocator,
+    bytes: []const u8,
+    sidecar: []const u8,
+    snapshot: *wire.Snapshot,
+    files: []const RawFile,
+) ![]const File {
     if (bytes.len > 128 * 1024 or sidecar.len > SIDECAR_BYTES_MAX) return error.InputTooLarge;
     const meta = try std.json.parseFromSliceLeaky(Sidecar, arena, sidecar, .{});
     if (meta.version != 1) return error.BadVersion;
@@ -80,7 +87,8 @@ pub fn materialize(comptime File: type, arena: Allocator, bytes: []const u8, sid
     var item_at: ?usize = null;
     for (snapshot.items, 0..) |item, i| {
         if (!std.mem.eql(u8, row.id, item.id)) continue;
-        if (item_at != null or item.kind != .agent_message or item.data != .object) return error.BadItem;
+        if (item_at != null or item.kind != .agent_message or item.data != .object)
+            return error.BadItem;
         const body = item.data.object.get("text") orelse return error.BadItem;
         if (body != .string or item.data.object.contains("x-ymir/highlight")) return error.BadItem;
         try verify(body.string, row.spans, meta.odin);
@@ -120,21 +128,38 @@ const TestFile = struct {
 const TestInput = struct { snapshot: wire.Snapshot, diff: struct { files: []const RawFile } };
 const frozen = @embedFile("inputs/snapshot.json");
 
-fn side(comptime mode: []const u8, comptime item: []const u8, comptime file: []const u8) []const u8 {
+fn side(
+    comptime mode: []const u8,
+    comptime item: []const u8,
+    comptime file: []const u8,
+) []const u8 {
     return "{\"version\":1,\"snapshot_sha256\":\"" ++ SNAPSHOT_HASH ++ "\",\"odin\":\"" ++ mode ++
         "\",\"items\":[{\"id\":\"a2\",\"field\":\"text\",\"spans\":" ++ item ++
-        "}],\"files\":[{\"path\":\"notes.txt\",\"spans\":[]},{\"path\":\"src/main.odin\",\"spans\":" ++ file ++ "}]}";
+        "}],\"files\":[{\"path\":\"notes.txt\",\"spans\":[]}," ++
+        "{\"path\":\"src/main.odin\",\"spans\":" ++ file ++ "}]}";
 }
 
 test "scene materializer: known and unknown use exact message and patch offsets" {
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
-    const original = try std.json.parseFromSliceLeaky(TestInput, arena, frozen, .{ .ignore_unknown_fields = true });
+    const original = try std.json.parseFromSliceLeaky(TestInput, arena, frozen, .{
+        .ignore_unknown_fields = true,
+    });
     inline for (.{ true, false }) |known| {
         var snapshot = original.snapshot;
-        const meta = if (known) side("known", "[[7,2,1]]", "[[100,3,8]]") else side("unknown", "[]", "[]");
-        const files = try materialize(TestFile, arena, frozen, meta, &snapshot, original.diff.files);
+        const meta = if (known)
+            side("known", "[[7,2,1]]", "[[100,3,8]]")
+        else
+            side("unknown", "[]", "[]");
+        const files = try materialize(
+            TestFile,
+            arena,
+            frozen,
+            meta,
+            &snapshot,
+            original.diff.files,
+        );
         const n: usize = @intFromBool(known);
         try std.testing.expectEqual(n, files[0].spans.len);
         try std.testing.expectEqual(0, files[1].spans.len);
@@ -153,7 +178,9 @@ test "scene materializer: known and unknown use exact message and patch offsets"
             try std.testing.expectEqual(2, t[1].integer);
             try std.testing.expectEqual(1, t[2].integer);
         }
-        try std.testing.expect(!original.snapshot.items[4].data.object.contains("x-ymir/highlight"));
+        try std.testing.expect(
+            !original.snapshot.items[4].data.object.contains("x-ymir/highlight"),
+        );
     }
 }
 
@@ -161,9 +188,18 @@ test "scene materializer: reject stale identity, bad targets and invalid ranges"
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
-    var input = try std.json.parseFromSliceLeaky(TestInput, arena, frozen, .{ .ignore_unknown_fields = true });
+    var input = try std.json.parseFromSliceLeaky(TestInput, arena, frozen, .{
+        .ignore_unknown_fields = true,
+    });
     const empty = side("unknown", "[]", "[]");
-    try std.testing.expectError(error.WrongSnapshot, materialize(TestFile, arena, "changed", empty, &input.snapshot, input.diff.files));
+    try std.testing.expectError(error.WrongSnapshot, materialize(
+        TestFile,
+        arena,
+        "changed",
+        empty,
+        &input.snapshot,
+        input.diff.files,
+    ));
     inline for (.{
         .{ "\"version\":1", "\"version\":2", error.BadVersion },
         .{ SNAPSHOT_HASH, "other", error.WrongSnapshot },
@@ -171,7 +207,14 @@ test "scene materializer: reject stale identity, bad targets and invalid ranges"
         .{ "src/main.odin", "notes.txt", error.BadPath },
     }) |change| {
         const bad = try std.mem.replaceOwned(u8, arena, empty, change[0], change[1]);
-        try std.testing.expectError(change[2], materialize(TestFile, arena, frozen, bad, &input.snapshot, input.diff.files));
+        try std.testing.expectError(change[2], materialize(
+            TestFile,
+            arena,
+            frozen,
+            bad,
+            &input.snapshot,
+            input.diff.files,
+        ));
     }
     inline for (.{
         .{ side("unknown", "[[0,1,1]]", "[]"), error.UnexpectedSpans },
@@ -179,6 +222,13 @@ test "scene materializer: reject stale identity, bad targets and invalid ranges"
         .{ side("known", "[[0,0,1]]", "[]"), error.BadSpan },
         .{ side("known", "[[0,3,1],[2,1,8]]", "[]"), error.BadSpan },
         .{ side("known", "[]", "[[180,4294967295,1]]"), error.BadSpan },
-    }) |case| try std.testing.expectError(case[1], materialize(TestFile, arena, frozen, case[0], &input.snapshot, input.diff.files));
+    }) |case| try std.testing.expectError(case[1], materialize(
+        TestFile,
+        arena,
+        frozen,
+        case[0],
+        &input.snapshot,
+        input.diff.files,
+    ));
     try std.testing.expectError(error.BadSpan, verify("é", &.{.{ 1, 1, 1 }}, .known));
 }

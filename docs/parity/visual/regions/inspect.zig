@@ -23,7 +23,8 @@ fn rect_matches(want: Rect, actual: Rect, tol: f32, measure: Measure) bool {
     if (!(@abs(actual.x - want.x) <= tol and @abs(actual.y - want.y) <= tol)) return false;
     return switch (measure) {
         // a0301b53d:src/gui/app_headless.odin:1227-1228 prints four independent fields.
-        .draw_fields => @abs(actual.width - want.width) <= tol and @abs(actual.height - want.height) <= tol,
+        .draw_fields => @abs(actual.width - want.width) <= tol and
+            @abs(actual.height - want.height) <= tol,
         .edges => @abs((actual.x + actual.width) - (want.x + want.width)) <= tol and
             @abs((actual.y + actual.height) - (want.y + want.height)) <= tol,
     };
@@ -34,7 +35,14 @@ pub const Report = struct {
     failed: u16 = 0,
     checked: u16 = 0,
 
-    fn line(r: *Report, name: []const u8, want: []const u8, actual: []const u8, tol: f32, ok: bool) void {
+    fn line(
+        r: *Report,
+        name: []const u8,
+        want: []const u8,
+        actual: []const u8,
+        tol: f32,
+        ok: bool,
+    ) void {
         // Quote text at the output edge: pasted text and rendered snippets can contain tabs.
         std.debug.print("REG\t{t}\t{s}\t{q}\t{d}\t{q}\t{s}\n", .{
             r.region, name, want, tol, actual, if (ok) "pass" else "fail",
@@ -51,7 +59,14 @@ pub const Report = struct {
         r.report_rect(name, want, got, 0.5, .draw_fields);
     }
 
-    fn report_rect(r: *Report, name: []const u8, want: Rect, got: ?Rect, tol: f32, measure: Measure) void {
+    fn report_rect(
+        r: *Report,
+        name: []const u8,
+        want: Rect,
+        got: ?Rect,
+        tol: f32,
+        measure: Measure,
+    ) void {
         var a: [96]u8 = undefined;
         var b: [96]u8 = undefined;
         const expected = format_rect(&a, want);
@@ -88,5 +103,9 @@ test "oracle rounding: dump fields do not share an edge error budget" {
 }
 
 fn format_rect(buf: *[96]u8, b: Rect) []const u8 {
-    return std.mem.print(buf, "{d:.3},{d:.3},{d:.3},{d:.3}", .{ b.x, b.y, b.width, b.height }) catch unreachable;
+    return std.mem.print(
+        buf,
+        "{d:.3},{d:.3},{d:.3},{d:.3}",
+        .{ b.x, b.y, b.width, b.height },
+    ) catch unreachable;
 }
