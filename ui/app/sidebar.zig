@@ -430,11 +430,11 @@ pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
     const border: f32 = if (cells) @floatFromInt(ctx.metrics.border(.thin)) else 0;
     _ = try ymui.column_begin(ctx, @src(), .{
         .tag = "sidebar",
-        .width = .grow,
+        .width = if (cells) .grow else .{ .fixed = frame.width },
         .height = .grow,
         .padding_x = padding,
     });
-    try draw_search(app, ctx, sizes);
+    try draw_search(app, ctx, sizes, frame.width - 2 * pad);
     const search_gap: f32 = if (cells) 0 else @floatFromInt(ctx.metrics.space(.toolbar_pad));
     try gap_box(ctx, @src(), search_gap);
     const list_height = frame.height - search_gap - sizes.search - sizes.foot;
@@ -451,10 +451,18 @@ pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
 }
 
 /// The Search field, then the eye, open a folder and a new session.
-fn draw_search(app: *App, ctx: *Context, sizes: Sizes) Error!void {
+fn draw_search(app: *App, ctx: *Context, sizes: Sizes, width: f32) Error!void {
+    const pixels = ctx.metrics.unit == .pixel;
+    const button_count = 3;
+    const row_gap: f32 = @floatFromInt(ctx.metrics.space(.xs));
+    const field_pad: f32 = @floatFromInt(ctx.metrics.space(.md));
+    // Reserve the field's two insets, its icon and its gap before the caption. The buttons
+    // keep their targets even when the surrounding card clips the end of the toolbar.
+    const field_min = 2 * field_pad + sizes.icon_tile + field_pad;
+    const row_min = field_min + button_count * (sizes.search + row_gap);
     _ = try ymui.row_begin(ctx, @src(), .{
         .tag = "side_search_row",
-        .width = .grow,
+        .width = if (pixels) .{ .fixed = @max(width, row_min) } else .grow,
         .height = .{ .fixed = sizes.search },
         .gap = .xs,
         .align_y = .center,
@@ -464,7 +472,7 @@ fn draw_search(app: *App, ctx: *Context, sizes: Sizes) Error!void {
     try ymui.element.box_open(ctx, id, .{
         .tag = "side_search",
         .semantic = .button,
-        .padding_x = if (ctx.metrics.unit == .pixel) .md else .none,
+        .padding_x = if (pixels) .md else .none,
         .width = .grow,
         .height = .{ .fixed = sizes.search },
         .gap = .md,
@@ -474,7 +482,14 @@ fn draw_search(app: *App, ctx: *Context, sizes: Sizes) Error!void {
     });
     const color: ColorToken = if (hit.hovered) .strong else .muted;
     try icon_tile(ctx, @src(), sizes.icon_tile, .oct_search, color);
-    _ = try ymui.label(ctx, @src(), "Search", .{ .color = color, .wrap = .none });
+    var buffer: [TEXT_BYTES_MAX]u8 = undefined;
+    const caption = if (pixels)
+        fit_text(ctx, .ui, "Search", @max(0, width - row_min), &buffer)
+    else
+        "Search";
+    if (caption.len > 0) {
+        _ = try ymui.label(ctx, @src(), caption, .{ .color = color, .wrap = .none });
+    }
     ymui.box_end(ctx);
     const eye: Icon = if (app.side.active_only) .eye_off else .eye;
     if (try icon_button(ctx, @src(), eye, sizes.search, "side_active_only")) {
