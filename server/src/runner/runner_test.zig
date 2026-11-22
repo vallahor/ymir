@@ -2650,3 +2650,79 @@ test "runner: a /ymir-undo turn/start text is a files/undo with item \"\" and no
     defer testing.allocator.free(none);
     try testing.expectEqual(@as(usize, 1), count(none, "\"message\":\"redo: no undo to undo\",\"data\":{\"kind\":\"not_found\"}"));
 }
+
+test "runner: ask_user's card is a request/dialog select; its answer goes to the waiting call, a stop closes it" {
+    const ask_card = @import("ask_card.zig");
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try fixture.open();
+    defer runner.close();
+    var card: ask_card.Card = .init(testing.allocator, testing.io);
+    defer card.deinit();
+    runner.ask_card = &card;
+    const AskCall = struct {
+        place: ask_card.Place,
+        stop: std.atomic.Value(bool) = .init(false),
+        arena: std.heap.ArenaAllocator,
+        text: []const u8 = "",
+        fn run(call: *@This()) void {
+            const args = "{\"questions\":[{\"question\":\"Which database?\",\"options\":[{\"label\":\"SQLite\",\"recommended\":true},{\"label\":\"Postgres\"}]}]}";
+            const result = ask_card.ask_user(call.arena.allocator(), call.place, args, &call.stop) catch return;
+            call.text = result.text;
+        }
+        fn wait_open(r: *Runner) !bool {
+            for (0..2000) |_| {
+                try r.ask_poll();
+                if (r.ask_request.items.len > 0) return true;
+                try testing.io.sleep(.fromMilliseconds(1), .awake);
+            }
+            return false;
+        }
+    };
+    const place: ask_card.Place = .{ .card = &card, .answers = null, .cwd = fixture.root, .session = "s_1", .clock = fixture.clock.clock() };
+
+    var call: AskCall = .{ .place = place, .arena = .init(testing.allocator) };
+    defer call.arena.deinit();
+    const thread = try std.Thread.spawn(.{}, AskCall.run, .{&call});
+    const opened_ok = AskCall.wait_open(&runner) catch false;
+    if (!opened_ok) call.stop.store(true, .release);
+    const opened = try fixture.take();
+    defer testing.allocator.free(opened);
+    var request_buffer: [64]u8 = undefined;
+    const request = try std.fmt.bufPrint(&request_buffer, "{s}", .{runner.ask_request.items});
+    var line_buffer: [512]u8 = undefined;
+    try runner.handle_line(try std.fmt.bufPrint(&line_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":{{\"value\":\"{{\\\"answers\\\":[{{\\\"picked\\\":[0],\\\"text\\\":\\\"\\\"}}]}}\"}}}}}}", .{request}));
+    thread.join();
+    try testing.expect(opened_ok);
+    // The card: one select whose title is the prefix and the questions as JSON, in
+    // request.opened and in the call to the host.
+    try testing.expectEqual(@as(usize, 1), count(opened, "\"method\":\"request/dialog\""));
+    try testing.expectEqual(@as(usize, 2), count(opened, "\"kind\":\"select\",\"title\":\"ymir.ask_user {\\\"questions\\\":[{\\\"question\\\":\\\"Which database?\\\",\\\"options\\\":[{\\\"label\\\":\\\"SQLite\\\",\\\"recommended\\\":true},{\\\"label\\\":\\\"Postgres\\\"}]}]}\"}"));
+    try testing.expectEqualStrings("The user answered:\nQ: Which database?\nA: SQLite (your recommendation)\n", call.text);
+    const resolved = try fixture.take();
+    defer testing.allocator.free(resolved);
+    try testing.expectEqual(@as(usize, 1), count(resolved, "\"type\":\"request.resolved\""));
+    try testing.expectEqual(@as(usize, 1), count(resolved, "\"decision\":{\"value\":\"{\\\"answers\\\":[{\\\"picked\\\":[0],\\\"text\\\":\\\"\\\"}]}\"}"));
+    try testing.expectEqual(@as(usize, 1), count(resolved, "\"id\":7,\"result\":{\"seq\":"));
+    try testing.expectEqualStrings("", runner.ask_request.items);
+
+    // A stop while the card is open: the runner resolves it cancelled; a late answer gets
+    // conflict.
+    var stopped: AskCall = .{ .place = place, .arena = .init(testing.allocator) };
+    defer stopped.arena.deinit();
+    const second = try std.Thread.spawn(.{}, AskCall.run, .{&stopped});
+    const second_open = AskCall.wait_open(&runner) catch false;
+    const second_request = try std.fmt.bufPrint(&request_buffer, "{s}", .{runner.ask_request.items});
+    stopped.stop.store(true, .release);
+    second.join();
+    try testing.expect(second_open);
+    try runner.ask_poll();
+    try testing.expectEqualStrings(ask_card.STOPPED, stopped.text);
+    try testing.expectEqualStrings("", runner.ask_request.items);
+    try runner.handle_line(try std.fmt.bufPrint(&line_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":{{\"cancelled\":true}}}}}}", .{second_request}));
+    const closed = try fixture.take();
+    defer testing.allocator.free(closed);
+    try testing.expectEqual(@as(usize, 1), count(closed, "\"decision\":{\"cancelled\":true}"));
+    try testing.expectEqual(@as(usize, 1), count(closed, "\"id\":8,\"error\":"));
+    try testing.expectEqual(@as(usize, 1), count(closed, "conflict"));
+}

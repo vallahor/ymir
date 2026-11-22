@@ -71,6 +71,7 @@ const WorkerRun = @import("../workers/run.zig").Run;
 const worker_status = @import("../workers/status.zig");
 const description = @import("../codemode/description.zig");
 const Coordination = @import("coordination.zig").Coordination;
+const AskCard = @import("ask_card.zig").Card;
 const oracle_seed = @import("oracle_seed.zig");
 const worker_tools = @import("../workers/tools.zig");
 const planner = @import("../workers/planner.zig");
@@ -482,6 +483,9 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .services = .{ .transport = service_http.transport(), .credentials = .of_environ(init.environ_map) },
     });
     defer plugins.deinit();
+    // The user's question card of ask_user{}: before the coordination that points at it.
+    var question_card: AskCard = .init(gpa, io);
+    defer question_card.deinit();
     // The coordination tools; they outlive the session's catalog, which points at them.
     var coordination: Coordination = undefined;
     const own_db = session_db orelse try session.db_path(arena, root, session_id);
@@ -490,6 +494,8 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         break :no_tools false;
     };
     defer if (coordinated) coordination.deinit();
+    // A worker has no user: its ask_user{} is refused.
+    if (coordinated and worker_run == null) coordination.ask_card = &question_card;
     // The test runners and the gate: the user's checks.json, then the project's, key by key.
     const checks_files = [_][]const u8{
         try layout.file(arena, os, "checks.json"),
@@ -721,6 +727,8 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     defer input.deinit(gpa);
     try input.start(gpa);
     models.set_wake(.{ .context = &loop, .function = wake_loop });
+    question_card.wake = .{ .context = &loop, .function = wake_loop };
+    runner.ask_card = &question_card;
     // Before the loop goes: the agent's thread may still post to it.
     defer models.halt();
 
@@ -756,6 +764,10 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
             else => {},
         };
         runner.command_poll() catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return err,
+            else => {},
+        };
+        runner.ask_poll() catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return err,
             else => {},
         };
@@ -2804,7 +2816,7 @@ test "runner process: decide{}, decisions{} and ask_user{} in a worker's codemod
         \\status=historical/unverified at_ms={d} source_day=2 days ago project="/other" key="db" question_bytes=22 answer_bytes=8
         \\Q: "Which database engine?"
         \\A: "Postgres"
-        \\|[string "codemode"]:8: decisions: id is not built in this server yet; fields: query, limit|[string "codemode"]:9: ask_user: no questions|[string "codemode"]:10: ask_user: the questions could not be read (each needs question and options or a kind)|[string "codemode"]:11: ask_user: the user's question card is not built in this server yet; ask in your final answer.
+        \\|[string "codemode"]:8: decisions: id is not built in this server yet; fields: query, limit|[string "codemode"]:9: ask_user: no questions|[string "codemode"]:10: ask_user: the questions could not be read (each needs question and options or a kind)|[string "codemode"]:11: ask_user: this run has no user card; a worker asks its parent: msg{{call=true, text=...}}
     , .{ today, two_days });
     try testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ expected, trace_tail(1, "  2,plan,ok,-") }), output.text);
 

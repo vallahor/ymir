@@ -22,6 +22,7 @@ const schema = @import("../store/schema.zig");
 const paths = @import("../platform/paths.zig");
 const oracle_seed = @import("oracle_seed.zig");
 const lesson_calls = @import("../lessons/calls.zig");
+const ask_card = @import("ask_card.zig");
 
 /// The longest a request waits for the host's reply row.
 pub const REPLY_TIMEOUT_MS: i64 = 30_000;
@@ -58,6 +59,8 @@ pub const Coordination = struct {
     coordinator: tools.Coordinator,
     coord: tools.CoordCatalog = undefined,
     coord_ready: bool = false,
+    /// The user's question card of ask_user{}; null: this run has none (a worker).
+    ask_card: ?*ask_card.Card = null,
 
     pub const OpenError = store.OpenError || db_module.Error || std.Io.net.IpAddress.BindError;
 
@@ -140,7 +143,7 @@ pub const Coordination = struct {
             .done => coordination.done(arena, args_json),
             .decide => coordination.decide(arena, args_json),
             .decisions => coordination.decisions(arena, args_json),
-            .ask_user => ask_user(arena, args_json),
+            .ask_user => coordination.ask_user(arena, args_json, stop),
             .consult => coordination.consult(arena, args_json, stop),
             .search, .lessons, .lesson => coordination.lessons_call(arena, helper, args_json),
             else => .{ .text = try std.fmt.allocPrint(arena, "{t}: not available in this server yet", .{helper}), .failed = true },
@@ -955,30 +958,17 @@ pub const Coordination = struct {
         return std.fmt.allocPrint(arena, "{d} days ago", .{days});
     }
 
-    /// ask_user{questions}: the questions are read as the user's card needs them, but the card
-    /// itself (a dialog that a codemode call waits on) is not built in this server yet.
-    fn ask_user(arena: Allocator, args_json: []const u8) Allocator.Error!catalog_module.Result {
-        const args = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            return .{ .text = "ask_user: arguments are not JSON", .failed = true };
-        };
-        const questions = switch (args) {
-            .object => |object| object.get("questions") orelse std.json.Value{ .null = {} },
-            else => std.json.Value{ .null = {} },
-        };
-        if (questions != .array or questions.array.items.len == 0) return .{ .text = "ask_user: no questions", .failed = true };
-        for (questions.array.items) |question| {
-            const readable = question == .object and readable: {
-                const object = question.object;
-                const asked = object.get("question") orelse break :readable false;
-                if (asked != .string or std.mem.trim(u8, asked.string, " \t\r\n").len == 0) break :readable false;
-                if (object.get("kind")) |kind| if (kind == .string) break :readable true;
-                const options = object.get("options") orelse break :readable false;
-                break :readable options == .array and options.array.items.len > 0;
-            };
-            if (!readable) return .{ .text = "ask_user: the questions could not be read (each needs question and options or a kind)", .failed = true };
-        }
-        return .{ .text = "ask_user: the user's question card is not built in this server yet; ask in your final answer.", .failed = true };
+    /// ask_user{questions}: the user's card (ask_card.zig), with the caller's folder and
+    /// session for the answer log.
+    fn ask_user(coordination: *Coordination, arena: Allocator, args_json: []const u8, stop: *const std.atomic.Value(bool)) Allocator.Error!catalog_module.Result {
+        const caller = coordination.coordinator.caller;
+        return ask_card.ask_user(arena, .{
+            .card = coordination.ask_card,
+            .answers = coordination.server_db,
+            .cwd = caller.cwd,
+            .session = caller.session,
+            .clock = coordination.clock,
+        }, args_json, stop);
     }
 
     /// state null: no run has that id or name.

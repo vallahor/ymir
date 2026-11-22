@@ -56,6 +56,7 @@ const file_undo = @import("../agent/file_undo.zig");
 
 pub const Agent = agent_module.Agent;
 const claude_module = @import("claude.zig");
+const ask_card_module = @import("ask_card.zig");
 pub const Backend = claude_module.Backend;
 pub const Queue = queue_module.Queue;
 pub const QUEUE_MAX = queue_module.QUEUE_MAX;
@@ -350,6 +351,11 @@ pub const Runner = struct {
     approval_dialog: bool = false,
     /// The last resolved request: a later answer to it gets conflict.
     resolved_request: std.ArrayList(u8) = .empty,
+    /// The user's question card of ask_user{} (ask_card.zig); null: this runner has none.
+    ask_card: ?*ask_card_module.Card = null,
+    /// The open question card: its request id (empty: none) and its `request/dialog` call id.
+    ask_request: std.ArrayList(u8) = .empty,
+    ask_rpc: u64 = 0,
     /// The ids of the runner's calls to the host.
     rpc_count: u64 = 0,
     /// The agent said `pending`: no step until its wake (or the loop's fallback timeout).
@@ -739,6 +745,7 @@ pub const Runner = struct {
         runner.approval_call.deinit(runner.gpa);
         runner.approval_asked.deinit(runner.gpa);
         runner.resolved_request.deinit(runner.gpa);
+        runner.ask_request.deinit(runner.gpa);
         // A closing oracle gives main's calls back; it cannot end a later oracle.
         if (runner.oracle_source.len > 0 and valid_session_id(runner.oracle_source)) {
             var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
@@ -1650,6 +1657,91 @@ pub const Runner = struct {
         _ = try runner.resolve_approval(decision, answer.author orelse LOCAL_AUTHOR, true);
     }
 
+    // The question card
+
+    /// ask_user{}'s card: a posted card opens as a `request/dialog` select whose title is
+    /// ASK_TITLE and the questions; a card whose call stopped waiting resolves as cancelled.
+    pub fn ask_poll(runner: *Runner) !void {
+        const card = runner.ask_card orelse return;
+        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        if (card.take_withdrawn()) {
+            if (runner.ask_request.items.len > 0) _ = try runner.resolve_ask(arena, .{ .value = null }, LOCAL_AUTHOR);
+            return;
+        }
+        if (runner.ask_request.items.len > 0) return;
+        const questions = try card.take_posted(arena) orelse return;
+        var id_buffer: [ID_BYTES]u8 = undefined;
+        try runner.ask_request.appendSlice(runner.gpa, runner.new_id(&id_buffer, "rq"));
+        runner.rpc_count += 1;
+        runner.ask_rpc = runner.rpc_count;
+        const request: protocol.Request = .{
+            .request = runner.ask_request.items,
+            .session = runner.session_id,
+            .kind = .select,
+            .title = try std.mem.concat(arena, u8, &.{ ask_card_module.ASK_TITLE, questions }),
+        };
+        _ = try runner.publish(.@"request.opened", runner.turn_or_null(), null, null, request, null);
+        try event.write_request(runner.out, runner.ask_rpc, "request/dialog", request);
+        try runner.out.writeByte('\n');
+    }
+
+    /// A select's answer to the card: the answers (the value as sent, or the text of a string
+    /// value); null value: cancelled.
+    const AskAnswer = struct { value: ?[]const u8, author: ?protocol.Author = null };
+
+    /// The answer of a `DialogResult`; null: not one.
+    fn ask_answer_of(arena: std.mem.Allocator, json: []const u8) ?AskAnswer {
+        const Result = struct { value: codec.Raw = .{}, cancelled: bool = false, author: ?protocol.Author = null };
+        const result = codec.decode(Result, arena, json, null) catch return null;
+        const value = result.value.json;
+        if (result.cancelled or value.len == 0 or std.mem.eql(u8, value, "null")) return .{ .value = null, .author = result.author };
+        if (value[0] != '"') return .{ .value = value, .author = result.author };
+        const text = codec.decode([]const u8, arena, value, null) catch return null;
+        return .{ .value = text, .author = result.author };
+    }
+
+    fn is_ask_reply(runner: *const Runner, message: envelope.Message) bool {
+        if (runner.ask_request.items.len == 0) return false;
+        const id = std.fmt.parseInt(u64, message.id.json, 10) catch return false;
+        return id == runner.ask_rpc;
+    }
+
+    /// The host's reply to the card's `request/dialog`; an error reply cancels it.
+    fn ask_reply(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        const failed = message.@"error" != null or message.result.json.len == 0;
+        const answer = if (failed) AskAnswer{ .value = null } else ask_answer_of(arena, message.result.json) orelse AskAnswer{ .value = null };
+        _ = try runner.resolve_ask(arena, answer, answer.author orelse LOCAL_AUTHOR);
+    }
+
+    /// Resolves the open card: `request.resolved`, then the waiting call gets the answer.
+    /// Returns the event's seq.
+    fn resolve_ask(runner: *Runner, arena: std.mem.Allocator, answer: AskAnswer, author: protocol.Author) !i64 {
+        assert(runner.ask_request.items.len > 0);
+        var decision: std.Io.Writer.Allocating = .init(arena);
+        if (answer.value) |value| {
+            try decision.writer.writeAll("{\"value\":");
+            try codec.write_string(&decision.writer, value);
+            try decision.writer.writeByte('}');
+        } else try decision.writer.writeAll("{\"cancelled\":true}");
+        const seq = try runner.publish(.@"request.resolved", runner.turn_or_null(), null, author, protocol.RequestResolvedData{
+            .request = runner.ask_request.items,
+            .decision = .{ .json = decision.written() },
+            .author = author,
+        }, null);
+        runner.resolved_request.clearRetainingCapacity();
+        try runner.resolved_request.appendSlice(runner.gpa, runner.ask_request.items);
+        runner.ask_request.clearRetainingCapacity();
+        const card = runner.ask_card orelse return seq;
+        const value = answer.value orelse {
+            try card.resolve(null);
+            return seq;
+        };
+        try card.resolve(if (value.len <= ask_card_module.ANSWER_BYTES_MAX) value else null);
+        return seq;
+    }
+
     // Requests
 
     /// Serves one line from the host. Replies and events go to `out`.
@@ -1662,7 +1754,10 @@ pub const Runner = struct {
             .message => |message| message,
         };
         // Notifications get no reply; a reply answers the runner's own call.
-        if (message.kind == .reply) return runner.approval_reply(arena, message);
+        if (message.kind == .reply) {
+            if (runner.is_ask_reply(message)) return runner.ask_reply(arena, message);
+            return runner.approval_reply(arena, message);
+        }
         if (message.kind != .request) return;
         const index = methods.find(message.method) orelse {
             return runner.reply_error(message.id, envelope.method_not_found(message.method));
@@ -2397,6 +2492,13 @@ pub const Runner = struct {
     /// An answer by `request/respond`: the open request resolves; a resolved one gets conflict.
     fn request_respond(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller) !void {
         const params = try runner.params_of(protocol.RespondParams, arena, message) orelse return;
+        if (runner.ask_request.items.len > 0 and std.mem.eql(u8, params.request, runner.ask_request.items)) {
+            const answer = ask_answer_of(arena, params.decision.json) orelse {
+                return runner.reply_kind(message.id, .invalid_params, "decision: {\"value\": the answers} or {\"cancelled\": true}");
+            };
+            const seq = try runner.resolve_ask(arena, answer, caller.author);
+            return runner.reply(message.id, protocol.SeqResult{ .seq = seq });
+        }
         if (runner.approval_request.items.len == 0 or !std.mem.eql(u8, params.request, runner.approval_request.items)) {
             if (std.mem.eql(u8, params.request, runner.resolved_request.items) and params.request.len > 0) {
                 return runner.reply_kind(message.id, .conflict, "the request is resolved");

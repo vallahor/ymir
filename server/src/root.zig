@@ -76,6 +76,7 @@ pub const runner = struct {
     pub const process = @import("runner/process.zig");
     pub const claude = @import("runner/claude.zig");
     pub const coordination = @import("runner/coordination.zig");
+    pub const ask_card = @import("runner/ask_card.zig");
     pub const message_log = @import("runner/message_log.zig");
     pub const session_catalog = @import("runner/session_catalog.zig");
     pub const oracle_seed = @import("runner/oracle_seed.zig");

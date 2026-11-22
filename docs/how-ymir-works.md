@@ -300,8 +300,8 @@ its methods are the string functions (`r:match(p)`).
   `db`, `transcript`, `claim`, `worker`, `done`, `decide`, `decisions`, `ask_user`. They bind through an interface
   passed in (`server/src/codemode/helpers.zig:Coordination`). Without it each raises "NAME: not available in this
   server yet". A runner binds it for main, a worker and an oracle (`server/src/runner/coordination.zig`), and each
-  helper refuses what the caller's role may not do. `db` and `transcript` are not built there yet. `ask_user` reads its
-  questions and then raises: the user's question card from a codemode call is not built yet.
+  helper refuses what the caller's role may not do. `db` and `transcript` are not built there yet. `ask_user` opens the
+  user's question card (section 6) and waits for the answer; a worker has no card, so its call fails and names msg{}.
 
 A list of a helper result encodes as `[]` also when it is empty; `json.encode({})` gives `{}`. In the arguments of a
 tool call an empty table is an empty list (`accept={}` is sent as `"accept":[]`).

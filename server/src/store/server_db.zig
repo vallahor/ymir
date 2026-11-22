@@ -98,6 +98,18 @@ pub fn ask_log_find(db: Db, arena: Allocator, cwd: []const u8, query: []const u8
     return out.items;
 }
 
+/// The newest answer of `key` in `cwd` at `since_ms` or later, in `arena`; null: none.
+pub fn ask_log_latest(db: Db, arena: Allocator, cwd: []const u8, key: []const u8, since_ms: i64) (sqlite.Error || Allocator.Error)!?[]const u8 {
+    assert(key.len > 0);
+    var statement = try db.prepare("SELECT answer FROM ask_log WHERE cwd = ? AND key = ? AND at >= ? ORDER BY at DESC LIMIT 1");
+    defer statement.finalize();
+    try statement.bind_text(1, cwd);
+    try statement.bind_text(2, key);
+    try statement.bind_int(3, since_ms);
+    if (!try statement.step()) return null;
+    return try arena.dupe(u8, statement.column_text(0));
+}
+
 /// True when each space-separated word of `words` (lower case) is in one of `fields`.
 fn all_words_in(words: []const u8, fields: []const []const u8) bool {
     var iterator = std.mem.tokenizeAny(u8, words, " \t\r\n");
