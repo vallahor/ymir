@@ -467,10 +467,10 @@ pub const Composer = struct {
         const minimum = 3 * metrics.line;
         const wanted = pitch * @as(f32, @floatFromInt(lines)) + 2 * inner + top;
         const editor = std.math.clamp(wanted, minimum, @max(minimum, pane_height * 0.30));
-        const notice = composer.notice_len > 0 or composer.shell() != null;
+        const has_notice = composer.notice_len > 0 or composer.shell() != null;
         const footer_height = footer.diameter(metrics) + @as(f32, @floatFromInt(metrics.space(.md)));
         return .{
-            .height = editor + footer_height + (if (notice) metrics.line else 0),
+            .height = editor + footer_height + (if (has_notice) metrics.line else 0),
             .visible_lines = @intFromFloat(@max(1, @floor((editor - top - 2 * inner) / pitch))),
         };
     }
