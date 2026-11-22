@@ -452,14 +452,7 @@ fn app_screen(init: std.process.Init, err_out: *std.Io.Writer, options: Argument
     });
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    const hello = client.handshake(arena_state.allocator()) catch |err| switch (err) {
-        error.ForeignHost => return fail(
-            err_out,
-            "ymir: the host on {s} is not the Zig ymir-server ({s})\n",
-            .{ socket_path, client.foreign_host() },
-        ),
-        else => |other| return other,
-    };
+    const hello = try client.handshake(arena_state.allocator());
     const host = hello.host orelse return fail(
         err_out,
         "ymir: the server at {s} is not a host\n",
