@@ -199,8 +199,7 @@ fn render(
                 .equal, .delete => a[op.line],
                 .insert => b[op.line],
             };
-            const bytes = out.items.len + body.items.len + line.len + 2 + RESERVE_BYTES;
-            if (shown == PATCH_LINES_MAX or bytes > PATCH_BYTES_MAX) {
+            if (shown == PATCH_LINES_MAX) {
                 cut_at = at;
                 break;
             }
@@ -209,9 +208,15 @@ fn render(
                 .delete => '-',
                 .insert => '+',
             };
+            const kept = body.items.len;
             try body.append(arena, sign);
-            try body.appendSlice(arena, line);
+            try append_utf8(arena, &body, line);
             try body.append(arena, '\n');
+            if (out.items.len + body.items.len + RESERVE_BYTES > PATCH_BYTES_MAX) {
+                body.shrinkRetainingCapacity(kept);
+                cut_at = at;
+                break;
+            }
             shown += 1;
         }
         const stop = cut_at orelse end;
@@ -227,6 +232,27 @@ fn render(
         index = end;
     }
     return out.items;
+}
+
+/// Appends `line` with each byte that starts no valid UTF-8 sequence as U+FFFD, in one pass:
+/// the patch goes out in a JSON string, and JSON text is UTF-8. A file that is not binary can
+/// still hold invalid UTF-8.
+fn append_utf8(arena: Allocator, out: *std.ArrayList(u8), line: []const u8) error{OutOfMemory}!void {
+    try out.ensureUnusedCapacity(arena, line.len);
+    var index: usize = 0;
+    while (index < line.len) {
+        const length: usize = std.unicode.utf8ByteSequenceLength(line[index]) catch 0;
+        if (length > 0 and index + length <= line.len) {
+            const sequence = line[index..][0..length];
+            if (std.unicode.utf8Decode(sequence)) |_| {
+                try out.appendSlice(arena, sequence);
+                index += length;
+                continue;
+            } else |_| {}
+        }
+        try out.appendSlice(arena, &std.unicode.replacement_character_utf8);
+        index += 1;
+    }
 }
 
 /// The index of the first op from `from` on that is not equal.
@@ -302,6 +328,16 @@ test "line diff: lines kept between two changes are context; far changes are two
     for (0..20) |i| try old.print(arena, "l{d}\n", .{i});
     const new = try std.mem.replaceOwned(u8, arena, try std.mem.replaceOwned(u8, arena, old.items, "l1\n", "x\n"), "l18\n", "y\n");
     try testing.expectEqualStrings("@@ -1,5 +1,5 @@\n l0\n-l1\n+x\n l2\n l3\n l4\n@@ -16,5 +16,5 @@\n l15\n l16\n l17\n-l18\n+y\n l19\n", (try patch(arena, old.items, new)).?);
+}
+
+test "line diff: invalid UTF-8 in a line goes out as U+FFFD; valid text is kept" {
+    // A stray byte, a cut sequence at the line end, an encoded surrogate and an overlong form.
+    try expect_patch("@@ -0,0 +1,4 @@\n+a\u{FFFD}b\n+\u{20AC}\u{FFFD}\u{FFFD}\n+\u{FFFD}\u{FFFD}\u{FFFD}\n+\u{FFFD}\u{FFFD}\n", "", "a\xffb\n\xe2\x82\xac\xe2\x82\n\xed\xa0\x80\n\xc0\xaf\n");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const text = (try patch(arena_state.allocator(), "\xff\n", "ok\n")).?;
+    try testing.expect(std.unicode.utf8ValidateSlice(text));
+    try testing.expectEqualStrings("@@ -1,1 +1,1 @@\n-\u{FFFD}\n+ok\n", text);
 }
 
 test "line diff: an insert and a delete find the shortest script" {

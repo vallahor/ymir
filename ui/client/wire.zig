@@ -689,6 +689,11 @@ pub const ToolCallData = struct {
     @"x-ymir/pending": bool = false,
     /// The agent's id of the call; a script's call is `<parent call id>/<n>`.
     @"x-ymir/call_id": []const u8 = "",
+    /// The tool's result details; a write's or an edit's has its unified `patch`.
+    result: Value = .null,
+    /// A script's writes and edits: `{calls: [{id, name, status, arguments: {path},
+    /// details?: {patch}}], complete, omitted}`.
+    @"x-ymir/nested": Value = .null,
 };
 
 pub const CommandData = struct {

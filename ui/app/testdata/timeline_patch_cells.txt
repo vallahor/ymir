@@ -1,0 +1,70 @@
+frame cell 80x32
+rectangle 0,0 80x32 color=background radius=none tag=app
+scissor_start 0,0 80x28
+text 0,0 1x1 role=ui color=accent "›"
+text 2,0 11x1 role=ui color=strong "Change them"
+text 0,1 1x1 role=ui color=muted "›" icon=chevron_right
+text 2,1 1x1 role=ui color=success "✓"
+text 4,1 8x1 role=bold color=text "codemode"
+text 3,2 5x1 role=bold color=strong "a.zig"
+text 3,3 15x1 role=mono color=faint "@@ -1,3 +1,3 @@"
+text 3,4 13x1 role=mono color=text " const a = 0;"
+rectangle 0,5 80x1 color=diff_remove radius=none
+text 3,5 15x1 role=mono color=text "-const b = one;"
+rectangle 0,6 80x1 color=diff_add radius=none
+text 3,6 15x1 role=mono color=text "+const b = two;"
+text 3,7 13x1 role=mono color=text " const c = 2;"
+text 3,8 5x1 role=bold color=strong "b.zig"
+text 3,9 15x1 role=mono color=faint "@@ -0,0 +1,5 @@"
+rectangle 0,10 80x1 color=diff_add radius=none
+text 3,10 3x1 role=mono color=text "+x1"
+rectangle 0,11 80x1 color=diff_add radius=none
+text 3,11 3x1 role=mono color=text "+x2"
+text 3,12 35x1 role=mono color=faint "\\ patch cut: 3 more lines not shown"
+text 3,13 25x1 role=mono color=faint "\\ 1 more change not shown"
+text 3,14 16x1 role=mono color=text "tools.edit{path="
+text 19,14 7x1 role=mono color=success "\"a.zig\""
+text 26,14 9x1 role=mono color=text ",oldText="
+text 35,14 5x1 role=mono color=success "\"one\""
+text 40,14 9x1 role=mono color=text ",newText="
+text 49,14 5x1 role=mono color=success "\"two\""
+text 54,14 1x1 role=mono color=text "}"
+text 3,15 17x1 role=mono color=text "tools.write{path="
+text 20,15 7x1 role=mono color=success "\"b.zig\""
+text 27,15 9x1 role=mono color=text ",content="
+text 36,15 3x1 role=mono color=success "\"x\""
+text 39,15 1x1 role=mono color=text "}"
+text 3,16 1x1 role=ui color=muted "›" icon=chevron_right
+text 5,16 1x1 role=ui color=success "✓"
+text 7,16 4x1 role=bold color=text "edit"
+text 12,16 48x1 role=ui color=muted "{\"path\":\"a.zig\",\"oldText\":\"one\",\"newText\":\"two\"}"
+text 0,17 1x1 role=ui color=muted "›" icon=chevron_right
+text 2,17 1x1 role=ui color=success "✓"
+text 4,17 4x1 role=bold color=text "edit"
+text 9,17 48x1 role=ui color=muted "{\"path\":\"c.zig\",\"oldText\":\"old\",\"newText\":\"new\"}"
+text 3,18 15x1 role=mono color=faint "@@ -3,3 +3,3 @@"
+text 3,19 14x1 role=mono color=text " fn f() void {"
+rectangle 0,20 80x1 color=diff_remove radius=none
+text 3,20 11x1 role=mono color=text "-    old();"
+rectangle 0,21 80x1 color=diff_add radius=none
+text 3,21 11x1 role=mono color=text "+    new();"
+text 3,22 2x1 role=mono color=text " }"
+text 0,23 1x1 role=ui color=muted "›" icon=chevron_right
+text 2,23 1x1 role=ui color=success "✓"
+text 4,23 4x1 role=bold color=text "edit"
+text 9,23 44x1 role=ui color=muted "{\"path\":\"d.zig\",\"oldText\":\"x\",\"newText\":\"y\"}"
+rectangle 0,24 80x1 color=diff_remove radius=none
+text 3,24 2x1 role=mono color=text "-x"
+rectangle 0,25 80x1 color=diff_add radius=none
+text 3,25 2x1 role=mono color=text "+y"
+scissor_end 0,0 0x0
+scissor_start 0,28 80x3
+rectangle 0,28 80x3 color=surface radius=none tag=prompt
+border 0,28 80x3 color=focus kind=focus radius=none width=1,1,1,1 tag=prompt
+scissor_end 0,0 0x0
+scissor_start 0,31 80x1
+text 55,31 8x1 role=ui color=muted "no model" tag=status_model
+text 64,31 10x1 role=ui color=muted "-/- tokens" tag=status_tokens
+text 75,31 5x1 role=ui color=muted "$0.00" tag=status_cost
+scissor_end 0,0 0x0
+caret 1,29 1x1 shape=bar

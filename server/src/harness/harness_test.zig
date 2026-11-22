@@ -325,6 +325,22 @@ test "harness agent tools: schemas, lanes and calls through the seam" {
     }, &fixture.no_stop);
     try testing.expect(!echo.is_error);
     try testing.expectEqualStrings("hi\n", echo.text);
+    // A direct write and edit give their details with the patch; a read gives none.
+    const wrote = tools.run(arena, .{ .id = "4", .name = "write", .args_json =
+        \\{"path":"p.txt","content":"a\nb\n"}
+    }, &fixture.no_stop);
+    try testing.expect(!wrote.is_error);
+    try testing.expectEqualStrings("{\"path\":\"p.txt\",\"bytes\":4,\"created\":true,\"patch\":\"@@ -0,0 +1,2 @@\\n+a\\n+b\\n\"}", wrote.details);
+    const edited = tools.run(arena, .{ .id = "5", .name = "edit", .args_json =
+        \\{"path":"p.txt","oldText":"b","newText":"B"}
+    }, &fixture.no_stop);
+    try testing.expect(!edited.is_error);
+    try testing.expectEqualStrings("{\"path\":\"p.txt\",\"edits\":1,\"line\":2,\"patch\":\"@@ -1,2 +1,2 @@\\n a\\n-b\\n+B\\n\"}", edited.details);
+    const read = tools.run(arena, .{ .id = "6", .name = "read", .args_json =
+        \\{"path":"p.txt"}
+    }, &fixture.no_stop);
+    try testing.expect(!read.is_error);
+    try testing.expectEqualStrings("", read.details);
     const unknown = tools.run(arena, .{ .id = "2", .name = "scout", .args_json = "{}" }, &fixture.no_stop);
     try testing.expect(unknown.is_error);
     var stop: std.atomic.Value(bool) = .init(true);
