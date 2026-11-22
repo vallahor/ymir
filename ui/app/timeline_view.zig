@@ -11,6 +11,13 @@
 //! call shows its Lua script the same way, with its keywords, strings, comments and numbers in
 //! color. The lines come again from the model each frame, so a streamed delta shows in the next
 //! frame.
+//!
+//! Message text, markdown paragraphs, headings and list items, and an agent's error wrap at
+//! spaces to the timeline's width (`ymui.text_wrap`); a list item's later lines hang under its
+//! text. Code blocks, diffs, scripts and tool output do not wrap: a line wider than the
+//! timeline is cut at its edge, so columns stay in place and a line stays one line. The wrapped
+//! lines of a message are cached per row and width; a change of its text or of the width wraps
+//! it again. `c` copies the text of the cursor's row, without the breaks of the wrap.
 
 const std = @import("std");
 const ymui = @import("ymui");
@@ -21,7 +28,9 @@ const lua_highlight = @import("lua_highlight.zig");
 
 const wire = ymir_client.wire;
 const timeline_file = ymir_client.timeline;
+const text_wrap = ymui.text_wrap;
 const Allocator = std.mem.Allocator;
+const MeasureText = ymui.context.MeasureText;
 const Context = ymui.Context;
 const ColorToken = ymui.command.ColorToken;
 const Timeline = timeline_file.Timeline;
@@ -42,6 +51,10 @@ pub const PATCH_LINES_COLLAPSED: u32 = 24;
 pub const SCRIPT_TOKENS_MAX: u32 = 64;
 /// The inline parts of one markdown line; the rest of the line is one plain part.
 pub const INLINE_SPANS_MAX: u32 = 64;
+/// The stale lines of the wrap cache before it starts again, if they are half of it.
+pub const WRAP_STALE_MIN: u32 = 4096;
+/// The bytes `c` copies of a row; a longer text copies its start.
+pub const COPY_BYTES_MAX: u32 = 1 << 18;
 
 pub const LineKind = enum(u8) {
     /// The space before a message.
@@ -87,6 +100,29 @@ pub const Line = struct {
     script_state: lua_highlight.State = .{},
     /// A part of the row's patch, not of its block.
     patch: bool = false,
+    /// A wrapped line (`user`, `text`, `heading`, `list`, `failure`): its piece of the
+    /// line's content (the text, the heading's text, or the list item's text after its
+    /// marker), as offsets in the content.
+    piece_start: u32 = 0,
+    piece_end: u32 = 0,
+    /// A wrapped line after the first piece of its line.
+    continued: bool = false,
+};
+
+/// What the wrap of a message needs.
+pub const Layout = struct {
+    measure: MeasureText,
+    /// The width of the timeline in the frame's unit.
+    width: f32,
+    /// The width of the mark of a user line and the gap after it.
+    user_mark: f32,
+};
+
+/// The cached lines of a message row: `count` lines from `start` of `View.cached`; 0: none.
+const RowWrap = struct {
+    hash: u64 = 0,
+    start: u32 = 0,
+    count: u32 = 0,
 };
 
 pub const View = struct {
@@ -95,16 +131,40 @@ pub const View = struct {
     /// The rows whose output shows.
     open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     lines: std.ArrayList(Line) = .empty,
+    /// The width of the cached lines.
+    wrap_width: f32 = 0,
+    /// Per row: its cached lines in `cached`.
+    wraps: std.ArrayList(RowWrap) = .empty,
+    /// The wrapped lines of the message rows.
+    cached: std.ArrayList(Line) = .empty,
+    /// The lines of `cached` no row names.
+    stale: u32 = 0,
+    /// The pieces of one wrap.
+    pieces: std.ArrayList(text_wrap.Piece) = .empty,
+    /// `c` came: the next frame copies the cursor's row.
+    copy_pending: bool = false,
 
     pub fn deinit(view: *View, gpa: Allocator) void {
         view.lines.deinit(gpa);
+        view.wraps.deinit(gpa);
+        view.cached.deinit(gpa);
+        view.pieces.deinit(gpa);
         view.* = undefined;
     }
 
     pub fn reset(view: *View) void {
         view.cursor = null;
         view.open = .empty;
+        view.copy_pending = false;
         view.lines.clearRetainingCapacity();
+        view.forget_wraps();
+    }
+
+    /// Drops the cached lines: each message wraps again.
+    fn forget_wraps(view: *View) void {
+        @memset(view.wraps.items, .{});
+        view.cached.clearRetainingCapacity();
+        view.stale = 0;
     }
 
     pub fn key(view: *View, timeline: *const Timeline, key_command: KeyCommand) void {
@@ -122,6 +182,7 @@ pub const View = struct {
                 if (row < count and openable(timeline.row(row).kind)) view.open.toggle(row);
             },
             .follow => view.cursor = null,
+            .copy => view.copy_pending = view.cursor != null,
             .toggle_sidebar, .switch_pane, .new_session => {},
         }
         if (view.cursor) |row| {
@@ -129,20 +190,19 @@ pub const View = struct {
         }
     }
 
-    /// The lines of `timeline` now.
-    pub fn build(view: *View, gpa: Allocator, timeline: *const Timeline) Allocator.Error!void {
+    /// The lines of `timeline` now, the messages wrapped by `layout`.
+    pub fn build(view: *View, gpa: Allocator, timeline: *const Timeline, layout: Layout) Allocator.Error!void {
         view.lines.clearRetainingCapacity();
+        if (layout.width != view.wrap_width) {
+            view.forget_wraps();
+            view.wrap_width = layout.width;
+        }
         const count = timeline.row_count();
         for (0..count) |index_usize| {
             const index: u32 = @intCast(index_usize);
             const row = timeline.row(index);
             const full = switch (row.kind) {
-                .user_message => try view.add_text(gpa, row, .user, false),
-                .agent_message => full: {
-                    if (!try view.add_text(gpa, row, .text, true)) break :full false;
-                    if (row.extra.len == 0) break :full true;
-                    break :full try view.add(gpa, .{ .row = index, .kind = .failure, .len = first_line_len(row.extra) });
-                },
+                .user_message, .agent_message => try view.add_message(gpa, row, layout),
                 .tool_call, .command, .file_change => full: {
                     if (!try view.add(gpa, .{ .row = index, .kind = .tool, .first = true })) break :full false;
                     const open = view.open.isSet(index);
@@ -166,18 +226,123 @@ pub const View = struct {
         }
     }
 
-    /// A message: a blank line before it (not before the first line), then its lines.
-    fn add_text(view: *View, gpa: Allocator, row: RowView, kind: LineKind, with_markdown: bool) Allocator.Error!bool {
+    /// A message: a blank line before it (not before the first line), then its wrapped
+    /// lines; false at `LINES_MAX`.
+    fn add_message(view: *View, gpa: Allocator, row: RowView, layout: Layout) Allocator.Error!bool {
         if (view.lines.items.len > 0) {
             if (!try view.add(gpa, .{ .row = row.index, .kind = .blank })) return false;
         }
-        const before = view.lines.items.len;
-        if (!try view.add_lines(gpa, row, kind, with_markdown)) return false;
-        if (view.lines.items.len == before) {
-            if (!try view.add(gpa, .{ .row = row.index, .kind = kind })) return false;
+        const entry = try view.message_lines(gpa, row, layout);
+        for (entry.start..entry.start + entry.count) |index| {
+            if (!try view.add(gpa, view.cached.items[index])) return false;
         }
-        view.lines.items[before].first = true;
         return true;
+    }
+
+    /// The cached lines of a message row; a row whose text changed wraps again.
+    fn message_lines(view: *View, gpa: Allocator, row: RowView, layout: Layout) Allocator.Error!RowWrap {
+        const hash = message_hash(row);
+        if (view.wraps.items.len <= row.index) {
+            try view.wraps.appendNTimes(gpa, .{}, row.index + 1 - view.wraps.items.len);
+        }
+        const old = view.wraps.items[row.index];
+        if (old.count > 0 and old.hash == hash) return old;
+        view.wraps.items[row.index] = .{};
+        if (old.count > 0) {
+            if (old.start + old.count == view.cached.items.len) {
+                // The last row (a streamed message): its lines go in the same place.
+                view.cached.shrinkRetainingCapacity(old.start);
+            } else {
+                view.stale += old.count;
+            }
+        }
+        if (view.stale > WRAP_STALE_MIN and view.stale * 2 > view.cached.items.len) view.forget_wraps();
+        const start: u32 = @intCast(view.cached.items.len);
+        errdefer view.cached.shrinkRetainingCapacity(start);
+        try view.wrap_message(gpa, row, layout);
+        const entry: RowWrap = .{
+            .hash = hash,
+            .start = start,
+            .count = @intCast(view.cached.items.len - start),
+        };
+        std.debug.assert(entry.count > 0);
+        view.wraps.items[row.index] = entry;
+        return entry;
+    }
+
+    /// Appends the wrapped lines of a message row to `cached`: at least one line, at most
+    /// `LINES_MAX` lines of its text and its error.
+    fn wrap_message(view: *View, gpa: Allocator, row: RowView, layout: Layout) Allocator.Error!void {
+        const user = row.kind == .user_message;
+        const kind: LineKind = if (user) .user else .text;
+        const before = view.cached.items.len;
+        var runs_buffer: [INLINE_SPANS_MAX]text_wrap.Run = undefined;
+        var lines: markdown.Lines = .init(row.body, !user);
+        while (lines.next()) |line| {
+            if (view.cached.items.len - before >= LINES_MAX) break;
+            const part = lines.bytes(line);
+            var base: Line = .{ .row = row.index, .kind = kind, .start = line.start, .len = line.len };
+            var content = part;
+            var width = layout.width;
+            const runs: []const text_wrap.Run = switch (line.kind) {
+                .fence => continue,
+                .code => {
+                    base.kind = .code;
+                    try view.cached.append(gpa, base);
+                    continue;
+                },
+                .heading => runs: {
+                    base.kind = .heading;
+                    const heading = markdown.heading_of(part).?;
+                    content = heading.content;
+                    break :runs plain_runs(content, heading_role(heading.level), &runs_buffer);
+                },
+                .list => runs: {
+                    base.kind = .list;
+                    const item = markdown.list_item_of(part).?;
+                    content = item.content;
+                    var bullet_buffer: [16]u8 = undefined;
+                    width -= measure_width(layout.measure, item.indent);
+                    width -= measure_width(layout.measure, bullet_of(item, &bullet_buffer));
+                    break :runs inline_runs(content, &runs_buffer);
+                },
+                .text => runs: {
+                    if (!user) break :runs inline_runs(content, &runs_buffer);
+                    width -= layout.user_mark;
+                    break :runs plain_runs(content, .ui, &runs_buffer);
+                },
+            };
+            try view.add_pieces(gpa, layout.measure, base, content, runs, width);
+        }
+        if (view.cached.items.len == before) try view.cached.append(gpa, .{ .row = row.index, .kind = kind });
+        view.cached.items[before].first = true;
+        if (row.extra.len == 0) return;
+        const failure = first_line(row.extra);
+        const base: Line = .{ .row = row.index, .kind = .failure, .len = @intCast(failure.len) };
+        const runs = plain_runs(failure, .ui, &runs_buffer);
+        try view.add_pieces(gpa, layout.measure, base, failure, runs, layout.width);
+    }
+
+    /// The lines of `content` wrapped at `width`: `base` with each piece.
+    fn add_pieces(
+        view: *View,
+        gpa: Allocator,
+        measure: MeasureText,
+        base: Line,
+        content: []const u8,
+        runs: []const text_wrap.Run,
+        width: f32,
+    ) Allocator.Error!void {
+        view.pieces.clearRetainingCapacity();
+        try text_wrap.wrap(gpa, measure, content, runs, width, &view.pieces);
+        try view.cached.ensureUnusedCapacity(gpa, view.pieces.items.len);
+        for (view.pieces.items, 0..) |piece, index| {
+            var line = base;
+            line.piece_start = piece.start;
+            line.piece_end = piece.end;
+            line.continued = index > 0;
+            view.cached.appendAssumeCapacity(line);
+        }
     }
 
     /// The body's lines; false at `LINES_MAX`.
@@ -353,6 +518,79 @@ fn parent_shows_patch(timeline: *const Timeline, row: RowView) bool {
     return timeline.row(parent).patch.len > 0;
 }
 
+/// The text and the error of a message: a change of either wraps it again.
+fn message_hash(row: RowView) u64 {
+    var hasher: std.hash.Wyhash = .init(0);
+    hasher.update(@tagName(row.kind));
+    const body_len: u64 = row.body.len;
+    hasher.update(std.mem.asBytes(&body_len));
+    hasher.update(row.body);
+    hasher.update(row.extra);
+    return hasher.final();
+}
+
+fn measure_width(measure: MeasureText, bytes: []const u8) f32 {
+    if (bytes.len == 0) return 0;
+    return measure.function(measure.renderer, .ui, bytes).width;
+}
+
+/// The whole text as one run in `role`; an empty text has none.
+fn plain_runs(
+    bytes: []const u8,
+    role: ymui.metrics.TextRole,
+    buffer: *[INLINE_SPANS_MAX]text_wrap.Run,
+) []const text_wrap.Run {
+    buffer[0] = .{ .start = 0, .len = @intCast(bytes.len), .role = role };
+    return buffer[0..@intFromBool(bytes.len > 0)];
+}
+
+/// The parts of a markdown line that show, in the roles `draw_inline` gives them.
+fn inline_runs(bytes: []const u8, buffer: *[INLINE_SPANS_MAX]text_wrap.Run) []const text_wrap.Run {
+    var parts: markdown.Inline = .init(bytes);
+    var count: u32 = 0;
+    var start: u32 = 0;
+    while (parts.next()) |span| : (start = parts.position) {
+        if (count + 1 == INLINE_SPANS_MAX) {
+            // The rest of the line is one plain part.
+            buffer[count] = .{ .start = start, .len = @as(u32, @intCast(bytes.len)) - start };
+            return buffer[0 .. count + 1];
+        }
+        const role: ymui.metrics.TextRole = switch (span.kind) {
+            .code => .mono,
+            .bold => .bold,
+            .text, .link => .ui,
+        };
+        buffer[count] = .{ .start = span.start, .len = span.len, .role = role };
+        count += 1;
+    }
+    return buffer[0..count];
+}
+
+fn heading_role(level: u8) ymui.metrics.TextRole {
+    return switch (level) {
+        1 => .h1,
+        2 => .h2,
+        else => .h3,
+    };
+}
+
+/// The marker of a list item and a space: its number, or a bullet.
+fn bullet_of(item: markdown.ListItem, buffer: *[16]u8) []const u8 {
+    const marker = if (item.ordered()) item.marker else "•";
+    return std.mem.print(buffer, "{s} ", .{marker}) catch unreachable;
+}
+
+/// The text `c` copies of a row: its text as the model has it, with no breaks of the wrap.
+pub fn copy_text(row: RowView) []const u8 {
+    const text = if (row.body.len > 0) row.body else row.title;
+    return markdown.clip_utf8(text, COPY_BYTES_MAX);
+}
+
+/// The piece of `content` that a wrapped line shows.
+fn piece_of(content: []const u8, line: Line) []const u8 {
+    return content[line.piece_start..line.piece_end];
+}
+
 fn first_line_len(text: []const u8) u32 {
     return @intCast(std.mem.findScalar(u8, text, '\n') orelse text.len);
 }
@@ -364,11 +602,24 @@ pub const DrawOptions = struct {
     focused: bool,
     /// A session is open.
     open: bool,
+    /// The width of the timeline in the frame's unit: the messages wrap to it.
+    width: f32,
 };
 
 pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Context, options: DrawOptions) Error!void {
     std.debug.assert(options.lines > 0);
-    try view.build(gpa, timeline);
+    const user_gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
+    try view.build(gpa, timeline, .{
+        .measure = ctx.measure.?,
+        .width = options.width,
+        .user_mark = ctx.text_size(.ui, "›").width + user_gap,
+    });
+    if (view.copy_pending) {
+        view.copy_pending = false;
+        if (view.cursor) |row| {
+            if (row < timeline.row_count()) try ctx.copy(copy_text(timeline.row(row)));
+        }
+    }
     const count: u32 = @intCast(view.lines.items.len);
     if (count == 0) {
         _ = try ymui.box_begin(ctx, @src(), .{
@@ -448,36 +699,35 @@ fn draw_line(view: *const View, ctx: *Context, line: Line, row: RowView) Error!v
             } else {
                 try app_file.blank(ctx, @src(), "›");
             }
-            _ = try ymui.label(ctx, @src(), clip(part), .{ .color = .strong, .wrap = .none });
+            _ = try ymui.label(ctx, @src(), piece_of(part, line), .{ .color = .strong, .wrap = .none });
         },
-        .text => try draw_inline(ctx, clip(part)),
+        .text => try draw_inline(ctx, part, line.piece_start, line.piece_end),
         .heading => {
             const heading = markdown.heading_of(part).?;
-            const role: ymui.metrics.TextRole = switch (heading.level) {
-                1 => .h1,
-                2 => .h2,
-                else => .h3,
-            };
             const options: ymui.element.LabelOptions = .{
-                .role = role,
+                .role = heading_role(heading.level),
                 .color = .strong,
                 .wrap = .none,
             };
-            _ = try ymui.label(ctx, @src(), clip(heading.content), options);
+            _ = try ymui.label(ctx, @src(), piece_of(heading.content, line), options);
         },
         .list => {
             const item = markdown.list_item_of(part).?;
             if (item.indent.len > 0) try app_file.blank(ctx, @src(), clip(item.indent));
             var buffer: [16]u8 = undefined;
-            const marker = if (item.ordered()) item.marker else "•";
-            const bullet = std.mem.print(&buffer, "{s} ", .{marker}) catch unreachable;
-            _ = try ymui.label(ctx, @src(), bullet, .{ .color = .accent, .wrap = .none });
-            try draw_inline(ctx, clip(item.content));
+            const bullet = bullet_of(item, &buffer);
+            // The later lines of an item hang under its text.
+            if (line.continued) {
+                try app_file.blank(ctx, @src(), bullet);
+            } else {
+                _ = try ymui.label(ctx, @src(), bullet, .{ .color = .accent, .wrap = .none });
+            }
+            try draw_inline(ctx, item.content, line.piece_start, line.piece_end);
         },
         .code => _ = try ymui.label(ctx, @src(), clip(part), .{ .role = .mono, .wrap = .none }),
         .failure => {
             const options: ymui.element.LabelOptions = .{ .color = .danger, .wrap = .none };
-            _ = try ymui.label(ctx, @src(), clip(part), options);
+            _ = try ymui.label(ctx, @src(), piece_of(part, line), options);
         },
         .note => {
             _ = try ymui.label(ctx, @src(), @tagName(row.kind), .{ .color = .faint, .wrap = .none });
@@ -539,20 +789,31 @@ fn draw_line(view: *const View, ctx: *Context, line: Line, row: RowView) Error!v
     }
 }
 
-/// The inline parts of a markdown line as labels side by side: code in mono, bold text in
-/// bold, a link underlined with its target.
-fn draw_inline(ctx: *Context, bytes: []const u8) Error!void {
+/// The inline parts of a markdown line in `[from, to)` (a piece of its wrap) as labels side by
+/// side: code in mono, bold text in bold, a link underlined with its target.
+fn draw_inline(ctx: *Context, bytes: []const u8, from: u32, to: u32) Error!void {
     var parts: markdown.Inline = .init(bytes);
     var count: u32 = 0;
     var start: u32 = 0;
     while (parts.next()) |span| : (start = parts.position) {
         count += 1;
         var options: ymui.element.LabelOptions = .{ .key = .{ .number = count }, .wrap = .none };
-        if (count == INLINE_SPANS_MAX) {
-            _ = try ymui.label(ctx, @src(), bytes[start..], options);
+        // The rest of the line is one plain part at the limit.
+        const last = count == INLINE_SPANS_MAX;
+        const span_start = if (last) start else span.start;
+        const span_end: u32 = if (last) @intCast(bytes.len) else span.start + span.len;
+        if (span_start >= to) return;
+        const shown_start = @max(span_start, from);
+        const shown_end = @min(span_end, to);
+        if (shown_start >= shown_end) {
+            if (last) return;
+            continue;
+        }
+        const shown = bytes[shown_start..shown_end];
+        if (last) {
+            _ = try ymui.label(ctx, @src(), shown, options);
             return;
         }
-        const shown = parts.bytes(span);
         switch (span.kind) {
             .text => if (std.mem.trimStart(u8, shown, " ").len == 0) {
                 // A label of only spaces has no height: the spaces are a blank box.
