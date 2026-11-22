@@ -26,6 +26,8 @@ pub const PROBE_WAIT_MS: i64 = 100;
 const PROBE_WAITS_MAX = 32;
 /// A frame that asks for the next one gets it after this interval: at most 60 frames a second.
 pub const FRAME_INTERVAL_MS: u64 = 16;
+/// The longest window title, in bytes.
+pub const TITLE_BYTES_MAX = 256;
 
 pub const Options = struct {
     depth: diff.Depth = .truecolor,
@@ -353,22 +355,50 @@ pub const Renderer = struct {
     /// OSC 52 comes in C3; until then a copy does not reach the terminal.
     pub fn clipboard_set(_: *Renderer, _: []const u8) void {}
 
-    /// OSC 2, without control characters; the terminal pops the old title at the end.
+    /// OSC 2 with the text of `title_text`; the terminal pops the old title at the end.
     pub fn title_set(r: *Renderer, text: []const u8) void {
         const terminal = &(r.terminal orelse return);
-        var buffer: [256]u8 = undefined;
-        var len: usize = 0;
-        for (text) |byte| {
-            if (len == buffer.len) break;
-            if (byte < 0x20 or byte == 0x7f) continue;
-            buffer[len] = byte;
-            len += 1;
-        }
+        var buffer: [TITLE_BYTES_MAX]u8 = undefined;
         terminal.write("\x1b]2;") catch return;
-        terminal.write(buffer[0..len]) catch return;
+        terminal.write(title_text(&buffer, text)) catch return;
         terminal.write("\x1b\\") catch return;
     }
 };
+
+/// The title that OSC 2 gets: no control bytes (C0 and DEL), at most TITLE_BYTES_MAX bytes,
+/// and a cut never splits a codepoint.
+pub fn title_text(buffer: *[TITLE_BYTES_MAX]u8, text: []const u8) []const u8 {
+    var len: usize = 0;
+    for (text) |byte| {
+        if (byte < 0x20 or byte == 0x7f) continue;
+        if (len == buffer.len) {
+            // The cut byte continues the last codepoint: that codepoint goes too. A codepoint
+            // has at most 4 bytes.
+            if (byte & 0xc0 != 0x80) break;
+            for (0..4) |_| {
+                if (len == 0) break;
+                len -= 1;
+                if (buffer[len] & 0xc0 != 0x80) break;
+            }
+            break;
+        }
+        buffer[len] = byte;
+        len += 1;
+    }
+    return buffer[0..len];
+}
+
+test "tui title: the title drops control bytes and cuts at a codepoint boundary" {
+    var buffer: [TITLE_BYTES_MAX]u8 = undefined;
+    // ESC, BEL, a new line and DEL go: no title text ends the OSC sequence.
+    try std.testing.expectEqualStrings("a]2;xbc", title_text(&buffer, "a\x1b]2;x\x07b\nc\x7f"));
+    const a: [TITLE_BYTES_MAX - 1]u8 = @splat('a');
+    // "é" has 2 bytes and 1 byte is left: it goes whole.
+    try std.testing.expectEqualStrings(&a, title_text(&buffer, a ++ "é"));
+    try std.testing.expectEqualStrings(a ++ "b", title_text(&buffer, a ++ "bc"));
+    const b: [TITLE_BYTES_MAX - 2]u8 = @splat('a');
+    try std.testing.expectEqualStrings(b ++ "é", title_text(&buffer, b ++ "éz"));
+}
 
 /// The frame loop: draw, wait, and draw again only when an event came or a timer is due. It
 /// runs until Ctrl+C.
