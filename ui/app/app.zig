@@ -21,6 +21,7 @@ const card_file = @import("card.zig");
 const palette_file = @import("palette.zig");
 const mention_file = @import("mention.zig");
 const slash_menu_file = @import("slash_menu.zig");
+const skills_menu_file = @import("skills_menu.zig");
 const grammar_card_file = @import("grammar_card.zig");
 const status_file = @import("status.zig");
 const frame_layout = @import("frame_layout.zig");
@@ -57,7 +58,7 @@ pub const Pane = enum(u8) { sidebar, timeline, composer };
 pub const PopupStyle = enum(u8) { modal, flow };
 
 /// The popup of a frame; at most one shows.
-pub const Popup = enum(u8) { none, card, grammars, palette, menu, mention };
+pub const Popup = enum(u8) { none, card, grammars, palette, menu, mention, skills };
 
 /// What the frame asks of the server.
 pub const Intent = union(enum) {
@@ -105,6 +106,8 @@ pub const KeyCommand = enum(u8) {
     /// Move the blocks of the timeline's cursor row sideways.
     left,
     right,
+    /// Open the skills menu (in the window).
+    skills,
 };
 
 pub const Span = struct {
@@ -142,6 +145,7 @@ pub const App = struct {
     palette: palette_file.Palette = .{},
     menu: slash_menu_file.SlashMenu = .{},
     mention: mention_file.Menu = .{},
+    skills: skills_menu_file.SkillsMenu = .{},
     grammars: grammar_card_file.GrammarCard = .{},
     status: status_file.Status = .{},
     /// The item of the last shell line this app sent, for Escape.
@@ -315,6 +319,7 @@ pub const App = struct {
         app.view.reset();
         app.status.clear();
         app.palette.forget();
+        app.skills.close();
         app.shell_item_len = 0;
     }
 
@@ -442,7 +447,9 @@ pub const App = struct {
         } else if (app.palette.shown) {
             if (app.palette.take_keys(ctx, &app.status)) |action| app.palette_action(action);
         } else {
-            if (app.focus == .composer) {
+            if (app.skills.shown) {
+                if (app.skills.take_keys(ctx, &app.palette)) |choice| try app.skills_choice(ctx, choice);
+            } else if (app.focus == .composer) {
                 app.menu_keys(ctx);
                 try app.mention_keys(ctx);
             }
@@ -461,6 +468,8 @@ pub const App = struct {
             .grammars
         else if (app.palette.shown)
             .palette
+        else if (app.skills_shown())
+            .skills
         else if (app.menu_shown())
             .menu
         else if (app.mention.visible() and app.focus == .composer)
@@ -470,7 +479,8 @@ pub const App = struct {
         else
             .none;
         // The popups that float above the composer leave it the keys.
-        const above = popup == .menu or popup == .mention or (popup == .grammars and notice);
+        const above = popup == .menu or popup == .mention or popup == .skills or
+            (popup == .grammars and notice);
         const modal = app.popup_style == .modal and
             (popup == .card or popup == .grammars or popup == .palette) and !above;
         if (modal and !app.modal_shown) {
@@ -540,7 +550,49 @@ pub const App = struct {
             .card => app.card.swallow_keys(ctx),
             .grammars => if (notice) app.late_keys(ctx) else app.grammars.swallow_keys(ctx),
             .palette => {},
-            .none, .menu, .mention => app.late_keys(ctx),
+            .none, .menu, .mention, .skills => app.late_keys(ctx),
+        }
+    }
+
+    /// The skills menu shows while the session's lists hold a skill (or have not come yet).
+    fn skills_shown(app: *App) bool {
+        if (!app.skills.shown) return false;
+        const total = skills_menu_file.skill_count(&app.palette, true) +
+            skills_menu_file.skill_count(&app.palette, false);
+        if (app.palette.loaded and total == 0) app.skills.close();
+        return app.skills.shown;
+    }
+
+    /// Cmd+K: the skills menu of a client that has no skill rows in its `/` menu. It asks for
+    /// the session's lists once.
+    fn open_skills(app: *App) void {
+        if (app.palette.skill_rows or app.current() == null) return;
+        app.skills.open();
+        app.focus = .composer;
+        if (!app.palette.loaded) app.ask(.palette_load);
+    }
+
+    /// A skill row puts `/skill:NAME ` at the start of the prompt as one undo step; "Manage
+    /// skills…" opens the settings navigation.
+    fn skills_choice(app: *App, ctx: *Context, choice: skills_menu_file.Choice) Allocator.Error!void {
+        ctx.refresh(@src());
+        app.skills.close();
+        switch (choice) {
+            .insert => |index| {
+                const label = app.palette.text(app.palette.entries.items[index].name);
+                var edit: mention_file.Edit = .{ .count = 1 };
+                const replace = &edit.parts[0];
+                replace.* = .{ .start = 0, .end = 0 };
+                const parts = [_][]const u8{ "/", label, " " };
+                for (parts) |part| {
+                    @memcpy(replace.bytes[replace.len..][0..part.len], part);
+                    replace.len += @intCast(part.len);
+                }
+                edit.caret = app.composer.caret + replace.len;
+                try app.composer.apply(app.gpa, edit, ctx.now_ms);
+                app.focus = .composer;
+            },
+            .manage => app.palette.open_settings(),
         }
     }
 
@@ -624,6 +676,7 @@ pub const App = struct {
             .palette => app.palette.frame_lines(&app.status),
             .menu => app.menu.frame_lines(&app.palette, &app.status),
             .mention => app.mention.frame_lines(),
+            .skills => app.skills.frame_lines(&app.palette),
         };
     }
 
@@ -637,7 +690,7 @@ pub const App = struct {
                 .{ .layer = .modal, .placement = .center },
             .card => .{ .layer = .modal, .placement = .center },
             .palette => .{ .layer = .modal, .placement = .top },
-            .menu, .mention => .{ .layer = .menu, .placement = .above },
+            .menu, .mention, .skills => .{ .layer = .menu, .placement = .above },
         };
         options.card.tag = @tagName(popup);
         switch (app.popup_style) {
@@ -660,6 +713,9 @@ pub const App = struct {
             .palette => try app.palette.draw(ctx, &app.status),
             .menu => try app.menu.draw(ctx, &app.palette, &app.status),
             .mention => try app.mention.draw(ctx),
+            .skills => {
+                if (try app.skills.draw(ctx, &app.palette)) |choice| try app.skills_choice(ctx, choice);
+            },
         }
         switch (app.popup_style) {
             .modal => ymui.layer_end(ctx),
@@ -797,6 +853,7 @@ pub const App = struct {
                     show_sidebar = app.panels.shown(.left);
                 },
                 .toggle_right => app.toggle_side(.right),
+                .skills => app.open_skills(),
                 .switch_pane => app.focus = next_pane(app.focus, show_sidebar),
                 .up, .down, .enter, .new_session, .follow, .copy, .left, .right => switch (pane) {
                     .sidebar => app.sidebar_key(key_command),
@@ -826,7 +883,7 @@ pub const App = struct {
                 app.intent = .create;
                 app.focus = .composer;
             },
-            .toggle_sidebar, .toggle_right, .switch_pane, .follow, .copy, .left, .right => {},
+            .toggle_sidebar, .toggle_right, .switch_pane, .follow, .copy, .left, .right, .skills => {},
         }
     }
 };
@@ -843,12 +900,15 @@ fn next_pane(pane: Pane, show_sidebar: bool) Pane {
 
 /// The key map: Cmd+B (or Ctrl+B), Cmd+D (or Ctrl+D) and Tab in every pane, `n` in the
 /// sidebar, End, `c`, Ctrl+C or Cmd+C, Left and Right in the timeline; the composer's other
-/// keys go to its text input. A held Cmd+B or Cmd+D does not repeat its toggle.
+/// keys go to its text input. A held Cmd+B or Cmd+D does not repeat its toggle. Cmd+K opens
+/// the skills menu (not Ctrl+K: in the prompt it cuts to the line end).
 pub fn command_of(key: ymui.event.Key, pane: Pane) ?KeyCommand {
     const command_letter = key.code == .codepoint and key.mods.is_command();
     const pressed = key.action == .press;
     if (command_letter and key.codepoint == 'b') return if (pressed) .toggle_sidebar else null;
     if (command_letter and key.codepoint == 'd') return if (pressed) .toggle_right else null;
+    const super_only = key.mods.eql(.{ .super = true });
+    if (key.code == .codepoint and super_only and key.codepoint == 'k') return if (pressed) .skills else null;
     const letter_c = key.code == .codepoint and key.codepoint == 'c';
     if (pane == .timeline and letter_c and key.mods.is_command()) return .copy;
     if (!key.mods.is_none()) return null;
