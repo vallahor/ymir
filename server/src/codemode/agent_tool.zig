@@ -114,8 +114,10 @@ pub const AgentTool = struct {
 
     /// The `<start_evidence>` section of a worker's start notice for the latest request (its
     /// brief); `mapped`: the notice holds a <scout_map>. It takes the request's one block, so the
-    /// brief's first search gets no second one. "" when there is nothing to say.
+    /// brief's first search gets no second one. "" when there is nothing to say, or when the
+    /// `handoff` piece is off: the brief's first search then gets the block.
     pub fn start_evidence(tool: *AgentTool, arena: Allocator, mapped: bool, stop: *const std.atomic.Value(bool)) Allocator.Error![]const u8 {
+        if (!tool.explore.pieces.contains(.handoff)) return "";
         const folder = tool.root();
         var body: []const u8 = "";
         if (folder.len > 0 and tool.explore.request.len > 0 and !tool.explore.done.swap(true, .acq_rel)) {

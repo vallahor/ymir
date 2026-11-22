@@ -79,6 +79,7 @@ const oracle_seed = @import("oracle_seed.zig");
 const worker_tools = @import("../workers/tools.zig");
 const planner = @import("../workers/planner.zig");
 const focus = @import("../agent/focus.zig");
+const explore_module = @import("../harness/explore.zig");
 
 pub const USAGE = "usage: ymir-server --run --root DIR --session ID [--backend ymir|claude-code|fake] [--cwd DIR] [--state DIR]\n";
 pub const WORKER_USAGE = "usage: ymir-server --run --worker --session RUN --cwd DIR --session-db FILE [--model M]\n";
@@ -587,6 +588,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     }) catch return fail.send(out, session_id, "the session runner did not open: the tools did not start");
     defer session_catalog.deinit();
     session_catalog.codemode.notes = loads.notes;
+    session_catalog.codemode.explore.pieces = explore_module.pieces_of(init.environ_map.get(explore_module.ENV));
     {
         var scratch: std.heap.ArenaAllocator = .init(gpa);
         defer scratch.deinit();

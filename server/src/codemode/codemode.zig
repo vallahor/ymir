@@ -128,6 +128,8 @@ pub const Explore = struct {
     done: std.atomic.Value(bool) = .init(false),
     /// The definitions; null: the line finder.
     finder: ?finder_module.Finder = null,
+    /// The pieces on (`YMIR_EXPLORE`): without `first` no search gets the block.
+    pieces: explore_module.Pieces = .full,
 };
 
 pub const Options = struct {
@@ -982,6 +984,7 @@ fn explore_first(runner: *Runner, name: []const u8, args_json: []const u8) Alloc
     const state = runner.options.explore orelse return;
     const io = runner.options.io orelse return;
     if (runner.options.root.len == 0 or state.request.len == 0) return;
+    if (!state.pieces.contains(.first)) return;
     const path = try call_path(runner.arena, args_json);
     if (path.len == 0 and std.mem.eql(u8, name, "scout")) return;
     if (state.done.swap(true, .acq_rel)) return;

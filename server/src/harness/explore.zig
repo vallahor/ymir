@@ -63,6 +63,50 @@ pub const HANDOFF_END = "</start_evidence>";
 /// The block's form: after the first search of a request, or in a worker's start notice.
 pub const Intro = enum { next, handoff };
 
+/// The explore pieces: `first`, the block after a request's first grep or scout; `handoff`, the
+/// block in a worker's start notice (with it off, the brief's first search gets the block).
+pub const Piece = enum { first, handoff };
+pub const Pieces = std.EnumSet(Piece);
+
+/// The bench's switch of the pieces: a comma list of words in order. A piece name turns it on,
+/// "-piece" turns it off (a list that starts with one starts from all pieces), "default" and
+/// "all" turn every piece on, "none" clears the set. Unset or empty: every piece. An unknown
+/// word is ignored.
+pub const ENV = "YMIR_EXPLORE";
+/// Words of one value at most.
+pub const WORDS_MAX: u32 = 32;
+
+/// The pieces of a `YMIR_EXPLORE` value; null: unset.
+pub fn pieces_of(value: ?[]const u8) Pieces {
+    const all: Pieces = .full;
+    const text = std.mem.trim(u8, value orelse "", " \t");
+    if (text.len == 0) return all;
+    var on: Pieces = .empty;
+    var words = std.mem.splitScalar(u8, text, ',');
+    var count: u32 = 0;
+    while (words.next()) |raw| : (count += 1) {
+        if (count == WORDS_MAX) break;
+        var word = std.mem.trim(u8, raw, " \t");
+        const off = std.mem.startsWith(u8, word, "-");
+        if (off) word = word[1..];
+        if (off and count == 0) on = all;
+        const set: Pieces = switch (std.meta.stringToEnum(Word, word) orelse continue) {
+            .none => {
+                on = .empty;
+                continue;
+            },
+            .default, .all => all,
+            .first => .initOne(.first),
+            .handoff => .initOne(.handoff),
+        };
+        if (off) on = on.differenceWith(set) else on.setUnion(set);
+    }
+    return on;
+}
+
+/// The words of a `YMIR_EXPLORE` value: the pieces and the set words.
+const Word = enum { none, default, all, first, handoff };
+
 /// One definition a name resolves to; `parent`: the definition around it ("" at the top).
 pub const FoundDef = struct {
     path: []const u8,
@@ -734,6 +778,20 @@ fn test_lines(arena: Allocator, b: *std.ArrayList(u8), context: *const files.Con
 }
 
 const testing = std.testing;
+
+test "explore pieces: the words of YMIR_EXPLORE in order" {
+    const all: Pieces = .full;
+    try testing.expect(pieces_of(null).eql(all));
+    try testing.expect(pieces_of(" ").eql(all));
+    try testing.expect(pieces_of("none").eql(.empty));
+    try testing.expect(pieces_of("-handoff").eql(.initOne(.first)));
+    try testing.expect(pieces_of("first").eql(.initOne(.first)));
+    try testing.expect(pieces_of("first,handoff").eql(all));
+    try testing.expect(pieces_of("all,-first").eql(.initOne(.handoff)));
+    try testing.expect(pieces_of("none,handoff").eql(.initOne(.handoff)));
+    try testing.expect(pieces_of("default").eql(all));
+    try testing.expect(pieces_of("nope").eql(.empty));
+}
 const tree_finder = @import("../syntax/tree_finder.zig");
 
 const Fixture = struct {
