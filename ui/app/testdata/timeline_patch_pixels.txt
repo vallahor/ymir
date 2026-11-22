@@ -3,118 +3,120 @@ rectangle 0,0 800x640 color=background radius=none tag=app
 scissor_start 340.5,5 98x24
 text 344.5,9 88x16 role=ui color=strong "New session"
 scissor_end 0,0 0x0
-text 448.5,9 8x16 role=ui color=muted "⋯" icon=more
-rectangle 749,5 46x24 color=surface radius=round tag=panel_pair
-rectangle 751,7 20x20 color=selection radius=round tag=toggle_side
-text 757,9 8x16 role=ui color=strong "◧" icon=panel_left
-text 779,9 8x16 role=ui color=muted "◨" icon=panel_right
+text 444.5,9 16x16 role=ui color=muted "⋯" icon=more
+rectangle 749,5 46x24 color=surface radius=group tag=panel_pair
+rectangle 751,7 20x20 color=selection radius=inner tag=toggle_side
+text 753,9 16x16 role=ui color=strong "◧" icon=panel_left
+text 775,9 16x16 role=ui color=muted "◨" icon=panel_right
 scissor_start 2,32 160x606
-rectangle 2,32 160x606 color=surface radius=round tag=sidebar_card
-text 28,48 8x16 role=ui color=muted "⌕" icon=search
-text 44,48 48x16 role=ui color=muted "Search"
-text 106,48 8x16 role=ui color=muted "◉"
-text 140,48 8x16 role=ui color=muted "⊞"
-text 174,48 8x16 role=ui color=muted "✎"
-scissor_start 10,72 184x514
-rectangle 10,72 184x126 color=hover radius=round
-text 28,80 8x16 role=ui color=muted "▱"
-scissor_start 44,88 118x0
+rectangle 2,34 204x604 color=surface radius=card
+text 18,43 14x14 role=ui color=muted "⌕" icon=oct_search
+text 40,42 48x16 role=ui color=muted "Search"
+text 106,42 16x16 role=ui color=muted "◉" icon=eye
+text 140,42 16x16 role=ui color=muted "⊞" icon=folder_plus
+text 174,42 16x16 role=ui color=muted "✎" icon=square_pen
+scissor_start 10,72 188x522
+rectangle 10,72 188x126 color=surface radius=card
+text 32,81 14x14 role=ui color=muted "▱" icon=oct_folder
+scissor_start 54,88 102x0
 scissor_end 0,0 0x0
-text 170,80 8x16 role=ui color=faint "▾" icon=chevron_down
-text 36,111 8x16 role=ui color=accent "△"
-scissor_start 52,111 94x16
-text 52,111 48x16 role=ui color=text "Fix t…"
+text 164,81 14x14 role=ui color=faint "▾" icon=oct_chevron_down
+text 32,112 14x14 role=ui color=accent "△" icon=pyramid
+scissor_start 56,111 96x16
+text 56,111 48x16 role=ui color=text "Fix t…"
 scissor_end 0,0 0x0
-rectangle 10,134 184x30 color=selection radius=round tag=session_1
-text 36,141 8x16 role=ui color=focus "△"
-scissor_start 52,141 94x16
-text 52,141 48x16 role=ui color=strong "s_beta"
+rectangle 14,134 180x30 color=selection radius=round tag=session_1
+text 32,142 14x14 role=ui color=focus "△" icon=pyramid
+scissor_start 56,141 96x16
+text 56,141 48x16 role=ui color=strong "s_beta"
 scissor_end 0,0 0x0
-text 36,171 8x16 role=ui color=warning "△"
-scissor_start 52,171 94x16
-text 52,171 48x16 role=ui color=text "Write…"
+text 32,172 14x14 role=ui color=warning "△" icon=pyramid
+scissor_start 56,171 96x16
+text 56,171 48x16 role=ui color=text "Write…"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-text 22,600 8x16 role=ui color=muted "⚙"
+text 18,608 16x16 role=ui color=muted "⚙" icon=oct_gear
 scissor_end 0,0 0x0
 scissor_start 164,32 634x606
-rectangle 164,32 634x606 color=surface radius=round tag=center_card
-scissor_start 164,32 634x480
-text 184,32 40x16 role=bold color=strong "a.zig"
-text 184,52 120x16 role=mono color=faint "@@ -1,3 +1,3 @@"
-text 184,72 104x16 role=mono color=text " const a = 0;"
-rectangle 164,92 634x20 color=diff_remove radius=none
-text 184,92 120x16 role=mono color=text "-const b = one;"
-rectangle 164,112 634x20 color=diff_add radius=none
-text 184,112 120x16 role=mono color=text "+const b = two;"
-text 184,132 104x16 role=mono color=text " const c = 2;"
-text 184,152 40x16 role=bold color=strong "b.zig"
-text 184,172 120x16 role=mono color=faint "@@ -0,0 +1,5 @@"
-rectangle 164,192 634x20 color=diff_add radius=none
-text 184,192 24x16 role=mono color=text "+x1"
-rectangle 164,212 634x20 color=diff_add radius=none
-text 184,212 24x16 role=mono color=text "+x2"
-text 184,232 280x16 role=mono color=faint "\\ patch cut: 3 more lines not shown"
-text 184,252 200x16 role=mono color=faint "\\ 1 more change not shown"
-text 188,272 416x16 role=mono color=text "tools.edit{path=\"a.zig\",oldText=\"one\",newText=\"two\"}"
-text 188,292 296x16 role=mono color=text "tools.write{path=\"b.zig\",content=\"x\"}"
-text 184,312 8x16 role=ui color=muted "›" icon=chevron_right
-text 196,312 8x16 role=ui color=success "✓"
-text 208,312 32x16 role=bold color=text "edit"
-text 244,312 384x16 role=ui color=muted "{\"path\":\"a.zig\",\"oldText\":\"one\",\"newText\":\"two\"}"
-text 164,332 8x16 role=ui color=muted "›" icon=chevron_right
-text 176,332 8x16 role=ui color=success "✓"
-text 188,332 32x16 role=bold color=text "edit"
-text 224,332 384x16 role=ui color=muted "{\"path\":\"c.zig\",\"oldText\":\"old\",\"newText\":\"new\"}"
-text 184,352 120x16 role=mono color=faint "@@ -3,3 +3,3 @@"
-text 184,372 24x16 role=mono color=text " fn" code=keyword
-text 212,372 16x16 role=mono color=text " f" code=function
-text 232,372 24x16 role=mono color=text "() "
-text 260,372 32x16 role=mono color=text "void" code=type
-text 296,372 16x16 role=mono color=text " {"
-rectangle 164,392 634x20 color=diff_remove radius=none
-text 184,392 40x16 role=mono color=text "-    "
-text 228,392 24x16 role=mono color=text "old" code=function
-text 256,392 24x16 role=mono color=text "();"
-rectangle 164,412 634x20 color=diff_add radius=none
-text 184,412 40x16 role=mono color=text "+    "
-text 228,412 24x16 role=mono color=text "new" code=function
-text 256,412 24x16 role=mono color=text "();"
-text 184,432 16x16 role=mono color=text " }"
-text 164,452 8x16 role=ui color=muted "›" icon=chevron_right
-text 176,452 8x16 role=ui color=success "✓"
-text 188,452 32x16 role=bold color=text "edit"
-text 224,452 352x16 role=ui color=muted "{\"path\":\"d.zig\",\"oldText\":\"x\",\"newText\":\"y\"}"
-rectangle 164,472 634x20 color=diff_remove radius=none
-text 184,472 16x16 role=mono color=text "-x"
-rectangle 164,492 634x20 color=diff_add radius=none
-text 184,492 16x16 role=mono color=text "+y"
+rectangle 164,32 634x32 color=background radius=none tag=center_tabs
+rectangle 164,34 52x30 color=surface radius=round tag=main_tab
+text 174,41 32x16 role=ui color=strong "Main"
+text 223,38 16x16 role=ui color=muted "+" icon=plus
+rectangle 164,64 634x574 color=surface radius=card
+scissor_start 164,64 634x440
+text 184,64 104x16 role=mono color=text " const a = 0;"
+rectangle 164,84 634x20 color=diff_remove radius=none
+text 184,84 120x16 role=mono color=text "-const b = one;"
+rectangle 164,104 634x20 color=diff_add radius=none
+text 184,104 120x16 role=mono color=text "+const b = two;"
+text 184,124 104x16 role=mono color=text " const c = 2;"
+text 184,144 40x16 role=bold color=strong "b.zig"
+text 184,164 120x16 role=mono color=faint "@@ -0,0 +1,5 @@"
+rectangle 164,184 634x20 color=diff_add radius=none
+text 184,184 24x16 role=mono color=text "+x1"
+rectangle 164,204 634x20 color=diff_add radius=none
+text 184,204 24x16 role=mono color=text "+x2"
+text 184,224 280x16 role=mono color=faint "\\ patch cut: 3 more lines not shown"
+text 184,244 200x16 role=mono color=faint "\\ 1 more change not shown"
+text 188,264 416x16 role=mono color=text "tools.edit{path=\"a.zig\",oldText=\"one\",newText=\"two\"}"
+text 188,284 296x16 role=mono color=text "tools.write{path=\"b.zig\",content=\"x\"}"
+text 184,304 16x16 role=ui color=muted "›" icon=chevron_right
+text 204,304 16x16 role=ui color=success "✓" icon=check
+text 224,304 32x16 role=bold color=text "edit"
+text 260,304 384x16 role=ui color=muted "{\"path\":\"a.zig\",\"oldText\":\"one\",\"newText\":\"two\"}"
+text 164,324 16x16 role=ui color=muted "›" icon=chevron_right
+text 184,324 16x16 role=ui color=success "✓" icon=check
+text 204,324 32x16 role=bold color=text "edit"
+text 240,324 384x16 role=ui color=muted "{\"path\":\"c.zig\",\"oldText\":\"old\",\"newText\":\"new\"}"
+text 184,344 120x16 role=mono color=faint "@@ -3,3 +3,3 @@"
+text 184,364 24x16 role=mono color=text " fn" code=keyword
+text 212,364 16x16 role=mono color=text " f" code=function
+text 232,364 24x16 role=mono color=text "() "
+text 260,364 32x16 role=mono color=text "void" code=type
+text 296,364 16x16 role=mono color=text " {"
+rectangle 164,384 634x20 color=diff_remove radius=none
+text 184,384 40x16 role=mono color=text "-    "
+text 228,384 24x16 role=mono color=text "old" code=function
+text 256,384 24x16 role=mono color=text "();"
+rectangle 164,404 634x20 color=diff_add radius=none
+text 184,404 40x16 role=mono color=text "+    "
+text 228,404 24x16 role=mono color=text "new" code=function
+text 256,404 24x16 role=mono color=text "();"
+text 184,424 16x16 role=mono color=text " }"
+text 164,444 16x16 role=ui color=muted "›" icon=chevron_right
+text 184,444 16x16 role=ui color=success "✓" icon=check
+text 204,444 32x16 role=bold color=text "edit"
+text 240,444 352x16 role=ui color=muted "{\"path\":\"d.zig\",\"oldText\":\"x\",\"newText\":\"y\"}"
+rectangle 164,464 634x20 color=diff_remove radius=none
+text 184,464 16x16 role=mono color=text "-x"
+rectangle 164,484 634x20 color=diff_add radius=none
+text 184,484 16x16 role=mono color=text "+y"
 scissor_end 0,0 0x0
-scissor_start 172,512 618x100
-rectangle 172,512 618x100 color=background radius=pill tag=prompt_card
-scissor_start 180,520 602x16
+scissor_start 172,504 618x100
+rectangle 172,504 618x100 color=background radius=pill tag=prompt_card
+scissor_start 180,512 602x16
 scissor_end 0,0 0x0
-scissor_start 180,576 602x28
-scissor_start 180,576 28x28
-text 190,582 8x16 role=ui color=muted "⌕" icon=paperclip
+scissor_start 180,568 602x28
+scissor_start 180,568 28x28
+text 186,574 16x16 role=ui color=muted "&" icon=paperclip
 scissor_end 0,0 0x0
-scissor_start 212,576 78x28
-text 216,583 70x14 role=small color=muted "no model ▾"
+scissor_start 212,568 78x28
+text 216,575 70x14 role=small color=muted "no model ▾"
 scissor_end 0,0 0x0
-scissor_start 654,576 64x28
-text 658,583 56x14 role=small color=muted "Access ▾"
+scissor_start 654,568 64x28
+text 658,575 56x14 role=small color=muted "Access ▾"
 scissor_end 0,0 0x0
-scissor_start 722,576 28x28
-text 732,582 8x16 role=ui color=muted "♩" icon=mic
+scissor_start 722,568 28x28
+text 728,574 16x16 role=ui color=muted "♪" icon=mic
 scissor_end 0,0 0x0
-scissor_start 754,576 28x28
-rectangle 754,576 28x28 color=border radius=pill tag=send
-text 764,582 8x16 role=ui color=surface "↑" icon=arrow_up
+scissor_start 754,568 28x28
+rectangle 754,568 28x28 color=border radius=pill tag=send
+text 760,574 16x16 role=ui color=surface "↑" icon=arrow_up
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-border 172,512 618x100 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
+border 172,504 618x100 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0
-scissor_start 164,612 634x20
-text 164,615 7x14 role=small color=muted "…"
+scissor_start 164,604 634x20
+text 164,607 7x14 role=small color=muted "…"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0

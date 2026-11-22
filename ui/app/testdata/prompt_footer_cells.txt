@@ -10,24 +10,24 @@ text 97,0 1x1 role=ui color=strong "◧" icon=panel_left
 text 98,0 1x1 role=ui color=muted "◨" icon=panel_right
 scissor_start 0,1 28x11
 rectangle 0,1 28x11 color=surface radius=none tag=sidebar_card
-text 0,1 1x1 role=ui color=muted "⌕" icon=search
+text 0,1 1x1 role=ui color=muted "⌕" icon=oct_search
 text 2,1 6x1 role=ui color=muted "Search"
-text 24,1 1x1 role=ui color=muted "◉"
-text 25,1 1x1 role=ui color=muted "⊞"
-text 26,1 1x1 role=ui color=muted "✎"
+text 24,1 1x1 role=ui color=muted "◉" icon=eye
+text 25,1 1x1 role=ui color=muted "⊞" icon=folder_plus
+text 26,1 1x1 role=ui color=muted "✎" icon=square_pen
 scissor_start 0,2 27x9
 rectangle 0,2 27x2 color=hover radius=round
-text 0,2 1x1 role=ui color=muted "▱"
+text 0,2 1x1 role=ui color=muted "▱" icon=oct_folder
 scissor_start 2,2.5 23x0
 scissor_end 0,0 0x0
-text 26,2 1x1 role=ui color=faint "▾" icon=chevron_down
+text 26,2 1x1 role=ui color=faint "▾" icon=oct_chevron_down
 rectangle 0,3 27x1 color=selection radius=round tag=session_0
-text 2,3 1x1 role=ui color=focus "△"
+text 2,3 1x1 role=ui color=focus "△" icon=pyramid
 scissor_start 4,3 19x1
 text 4,3 14x1 role=ui color=strong "Fix the parser"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-text 0,11 1x1 role=ui color=muted "⚙"
+text 0,11 1x1 role=ui color=muted "⚙" icon=oct_gear
 border 0,1 28x11 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar_card
 scissor_end 0,0 0x0
 scissor_start 28,1 72x11
@@ -38,7 +38,7 @@ scissor_start 30,8 68x1
 scissor_end 0,0 0x0
 scissor_start 30,9 68x1
 scissor_start 30,9 1x1
-text 30,9 1x1 role=ui color=muted "⌕" icon=paperclip
+text 30,9 1x1 role=ui color=muted "&" icon=paperclip
 scissor_end 0,0 0x0
 scissor_start 32,9 21x1
 text 33,9 19x1 role=small color=muted "claude-sonnet-4-5 ▾"
@@ -47,7 +47,7 @@ scissor_start 76,9 18x1
 text 77,9 16x1 role=small color=muted "Auto · sandbox ▾"
 scissor_end 0,0 0x0
 scissor_start 95,9 1x1
-text 95,9 1x1 role=ui color=muted "♩" icon=mic
+text 95,9 1x1 role=ui color=muted "♪" icon=mic
 scissor_end 0,0 0x0
 scissor_start 97,9 1x1
 rectangle 97,9 1x1 color=border radius=pill tag=send
