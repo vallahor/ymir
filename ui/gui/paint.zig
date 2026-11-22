@@ -401,8 +401,12 @@ pub fn Painter(comptime Backend: type) type {
             if (bytes.len == 0 or payload.color.a == 0) return;
             const box = pixel_rect(command.box, p.scale.density);
             if (data) |item| if (item.icon != .none) {
-                const px: u16 = @intFromFloat(std.math.clamp(@round(item.icon.pixels() *
-                    p.scale.ui * p.scale.density), font.PIXELS_MIN, font.PIXELS_MAX));
+                const physical = item.icon_size.pixels(item.icon) * p.scale.ui * p.scale.density;
+                const px: u16 = @intFromFloat(std.math.clamp(
+                    @round(physical),
+                    font.PIXELS_MIN,
+                    font.PIXELS_MAX,
+                ));
                 if (item.file_icon) |file_icon| {
                     const layers = @import("file_layers.zig");
                     const span = layers.LAYERS.get(file_icon);
