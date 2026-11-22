@@ -263,8 +263,8 @@ pub fn read_all(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, files: Fi
 }
 
 /// Reads every layer's file. The shared layer is narrowed against the default and global
-/// layers and by the trust of its working tree (`layers.shared_narrow`). Strings live in
-/// `arena`.
+/// layers and by the trust of its working tree (`layers.shared_narrow`); in an untrusted tree
+/// the local layer is narrowed by the same rule. Strings live in `arena`.
 pub fn load(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, files: Files, tree: layers.Tree) Error!Loaded {
     return build(arena, try read_all(arena, io, dir, files), files, tree);
 }
@@ -285,9 +285,15 @@ pub fn build(arena: std.mem.Allocator, raw: Raw, files: Files, tree: layers.Tree
             continue;
         }
         var values = raw.values.get(layer);
-        if (layer == .project_shared) {
+        const narrowed: ?layers.ProjectFile = switch (layer) {
+            .project_shared => .shared,
+            // Until the trust, the local file may come from the repository too.
+            .project => if (tree == .untrusted) .local else null,
+            .default, .global, .session => null,
+        };
+        if (narrowed) |file| {
             var ignored: std.ArrayList([]const u8) = .empty;
-            values = try layers.shared_narrow(arena, values, &stack, &ignored, tree);
+            values = try layers.shared_narrow(arena, values, &stack, &ignored, tree, file);
             for (ignored.items) |item| try errors.append(arena, try std.fmt.allocPrint(arena, "{s}: {s}", .{ path, item }));
         }
         const refused_start = errors.items.len;
@@ -791,6 +797,51 @@ test "settings files: the shared project file only narrows" {
     try testing.expect(untrusted.stack.get(.project_shared).get("gate") == null);
     try testing.expect(untrusted.stack.get(.project_shared).get("net_allow") == null);
     try testing.expect(untrusted.stack.get(.project_shared).get("mode") != null);
+}
+
+test "settings files: an untrusted tree's local file only narrows: mode full, sandbox off, env, secrets and allow rules are dropped" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(testing.io, "home");
+    try tmp.dir.createDirPath(testing.io, "repo/.ymir/local");
+    try put_file(tmp.dir, "home/settings.json", "{\"mode\": \"auto\"}");
+    try put_file(tmp.dir, "repo/.ymir/local/settings.json",
+        \\{"mode": "full", "sandbox": "off", "env": {"A": "1"}, "secrets": {"K": "v"}, "thinking": "low",
+        \\ "policy": {"rules": [{"allow": "exec curl *"}]}}
+    );
+    const files: Files = .{ .global = TEST_FILES.global, .local = "repo/.ymir/local/settings.json" };
+    const untrusted = try load(arena, testing.io, tmp.dir, files, .untrusted);
+    const local = untrusted.stack.get(.project);
+    try testing.expectEqual(Layer.global, (try layers.merge(arena, &untrusted.stack, "mode")).from);
+    try testing.expect(local.get("mode") == null);
+    try testing.expect(local.get("sandbox") == null);
+    try testing.expect(local.get("env") == null);
+    try testing.expect(local.get("secrets") == null);
+    try testing.expect(local.get("thinking") == null);
+    try testing.expectEqualStrings("{\"rules\":[]}", local.get("policy").?);
+    const expected = [_][]const u8{
+        "repo/.ymir/local/settings.json: mode \"full\": the local project file of an untrusted working tree only narrows it",
+        "repo/.ymir/local/settings.json: sandbox \"off\": the local project file of an untrusted working tree only narrows it",
+        "repo/.ymir/local/settings.json: env: the working tree is not trusted",
+        "repo/.ymir/local/settings.json: secrets: the working tree is not trusted",
+        "repo/.ymir/local/settings.json: thinking: the working tree is not trusted",
+        "repo/.ymir/local/settings.json: policy rule {\"allow\":\"exec curl *\"}: the local project file of an untrusted working tree gives only deny and ask rules",
+    };
+    try testing.expectEqual(expected.len, untrusted.errors.len);
+    for (expected, untrusted.errors) |want, got| try testing.expectEqualStrings(want, got);
+    // Not refused: a reload takes the set.
+    try testing.expectEqual(@as(usize, 0), untrusted.bad.len);
+    // A trusted tree: the local file applies whole.
+    const trusted = try load(arena, testing.io, tmp.dir, files, .{ .trusted = &.{} });
+    try testing.expectEqual(@as(usize, 0), trusted.errors.len);
+    try testing.expectEqualStrings("\"full\"", (try layers.merge(arena, &trusted.stack, "mode")).value.?);
+    try testing.expectEqualStrings("{\"A\":\"1\"}", trusted.stack.get(.project).get("env").?);
+    try testing.expectEqualStrings("{\"K\":\"v\"}", trusted.stack.get(.project).get("secrets").?);
+    try testing.expectEqualStrings("\"off\"", trusted.stack.get(.project).get("sandbox").?);
+    try testing.expectEqualStrings("{\"rules\":[{\"allow\":\"exec curl *\"}]}", trusted.stack.get(.project).get("policy").?);
 }
 
 test "settings files: the shared project file's hosts apply only when accepted with the trust" {

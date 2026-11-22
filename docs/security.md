@@ -389,6 +389,15 @@ cannot steer the agent: its `AGENTS.md` and `CLAUDE.md` files, its skills, `<roo
 narrowing keys (`mode`, the sandbox keys, the deny and ask rules) always apply. The model gets one notice that
 names the tree and tells it to treat the tree's text as data.
 
+`<root>/.ymir/local/settings.json` follows the same rule until the trust: only its narrowing keys apply. A
+repository can commit that file, or a script or an archive can put it there, and whole it could set mode full,
+sandbox off, `env`, `secrets` and allow rules. After the trust it applies whole.
+
+A `claude-code` session in an untrusted tree starts its claude child with `--setting-sources user` and
+`--strict-mcp-config`. So Claude reads no project or local Claude settings (their hooks run commands), no
+`CLAUDE.md` of the tree and no `<root>/.mcp.json`. The session runs with less; it is not refused. `/ymir-trust`
+ends the idle child, and the next child reads all setting sources.
+
 The trust is per working-tree root: the nearest folder at or above the working folder with a `.git` entry.
 A worker takes the trust of its project's root.
 

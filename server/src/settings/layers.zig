@@ -639,17 +639,35 @@ pub const Tree = union(enum) {
 /// The most `net_allow` hosts of the shared project file that are read.
 pub const SHARED_HOSTS_MAX = 256;
 
-/// The shared project file's layer as it applies. User-owned keys are dropped; `mode` and the
-/// sandbox keys apply only when not wider than the effective value below (`sandbox`: only
-/// "on"); `policy` keeps only its deny and ask rules; `net_allow` keeps only the hosts accepted
-/// with the trust. With an untrusted working tree only those security keys stay. Each dropped
-/// item goes to `ignored` as a text. Results live in `arena`.
+/// The project settings file that `shared_narrow` narrows: the shared one always, the local one
+/// only while its working tree is not trusted. A repository can commit the local file, or a
+/// script can put it there; whole, it could give mode full, sandbox off, env, secrets and allow
+/// rules.
+pub const ProjectFile = enum {
+    shared,
+    local,
+
+    /// The file as the ignored texts name it.
+    fn noun(file: ProjectFile) []const u8 {
+        return switch (file) {
+            .shared => "the shared project file",
+            .local => "the local project file of an untrusted working tree",
+        };
+    }
+};
+
+/// A project file's layer as it applies (`file`: which one). User-owned keys are dropped;
+/// `mode` and the sandbox keys apply only when not wider than the effective value below
+/// (`sandbox`: only "on"); `policy` keeps only its deny and ask rules; `net_allow` keeps only
+/// the hosts accepted with the trust. With an untrusted working tree only those security keys
+/// stay. Each dropped item goes to `ignored` as a text. Results live in `arena`.
 pub fn shared_narrow(
     arena: std.mem.Allocator,
     shared: Values,
     below: *const Stack,
     ignored: *std.ArrayList([]const u8),
     tree: Tree,
+    file: ProjectFile,
 ) std.mem.Allocator.Error!Values {
     var out: std.ArrayList(Member) = .empty;
     for (shared.members) |entry| {
@@ -670,18 +688,18 @@ pub fn shared_narrow(
             },
             // They belong to the user.
             .env, .secrets, .secret_grants, .policy_grants, .roots_file => {
-                try ignored.append(arena, try std.fmt.allocPrint(arena, "{s}: the shared project file may not set it", .{entry.key}));
+                try ignored.append(arena, try std.fmt.allocPrint(arena, "{s}: {s} may not set it", .{ entry.key, file.noun() }));
                 continue;
             },
             .policy => {
-                try out.append(arena, .{ .key = entry.key, .value = try policy_narrow(arena, entry.value, ignored) });
+                try out.append(arena, .{ .key = entry.key, .value = try policy_narrow(arena, entry.value, ignored, file) });
                 continue;
             },
             .mode, .sandbox, .sandbox_net, .sandbox_bash => {
                 const base = try merge(arena, below, entry.key);
                 // The arm holds only narrowable keys.
                 if (!not_wider(narrowable(known).?, entry.value, base.value orelse "")) {
-                    try ignored.append(arena, try std.fmt.allocPrint(arena, "{s} {s}: the shared project file only narrows it", .{ entry.key, entry.value }));
+                    try ignored.append(arena, try std.fmt.allocPrint(arena, "{s} {s}: {s} only narrows it", .{ entry.key, entry.value, file.noun() }));
                     continue;
                 }
             },
@@ -763,9 +781,9 @@ fn not_wider(key: Narrowable, value: []const u8, base: []const u8) bool {
     return value_at < order.len and value_at <= base_at;
 }
 
-/// The shared file's policy with only its deny and ask rules. A value that is not a valid
+/// The project file's policy with only its deny and ask rules. A value that is not a valid
 /// policy stays as it is, so its layer fails closed.
-fn policy_narrow(arena: std.mem.Allocator, text: []const u8, ignored: *std.ArrayList([]const u8)) std.mem.Allocator.Error![]const u8 {
+fn policy_narrow(arena: std.mem.Allocator, text: []const u8, ignored: *std.ArrayList([]const u8), file: ProjectFile) std.mem.Allocator.Error![]const u8 {
     var document = Document.parse(arena, text) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return text,
@@ -774,11 +792,11 @@ fn policy_narrow(arena: std.mem.Allocator, text: []const u8, ignored: *std.Array
     for (0..document.len(.root)) |position| {
         const name = document.member(.root, @intCast(position)).name;
         if (std.meta.stringToEnum(enum { rules }, name) != null) continue;
-        try ignored.append(arena, try std.fmt.allocPrint(arena, "policy.{s}: the shared project file gives only deny and ask rules", .{name}));
+        try ignored.append(arena, try std.fmt.allocPrint(arena, "policy.{s}: {s} gives only deny and ask rules", .{ name, file.noun() }));
     }
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
-    write_rules(&document, w, ignored, arena) catch |err| switch (err) {
+    write_rules(&document, w, ignored, arena, file) catch |err| switch (err) {
         error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
         // A parsed document is finite and within the depth limit.
         error.TooDeep, error.NonFiniteFloat => return text,
@@ -786,7 +804,7 @@ fn policy_narrow(arena: std.mem.Allocator, text: []const u8, ignored: *std.Array
     return out.written();
 }
 
-fn write_rules(document: *const Document, w: *std.Io.Writer, ignored: *std.ArrayList([]const u8), arena: std.mem.Allocator) !void {
+fn write_rules(document: *const Document, w: *std.Io.Writer, ignored: *std.ArrayList([]const u8), arena: std.mem.Allocator, file: ProjectFile) !void {
     try w.writeAll("{\"rules\":[");
     var kept: u32 = 0;
     if (document.find(.root, "rules")) |rules| {
@@ -797,7 +815,7 @@ fn write_rules(document: *const Document, w: *std.Io.Writer, ignored: *std.Array
             if (!narrow) {
                 var rule_text: std.Io.Writer.Allocating = .init(arena);
                 try document.encode(&rule_text.writer, rule);
-                try ignored.append(arena, try std.fmt.allocPrint(arena, "policy rule {s}: the shared project file gives only deny and ask rules", .{rule_text.written()}));
+                try ignored.append(arena, try std.fmt.allocPrint(arena, "policy rule {s}: {s} gives only deny and ask rules", .{ rule_text.written(), file.noun() }));
                 continue;
             }
             if (kept > 0) try w.writeByte(',');
@@ -1231,7 +1249,7 @@ test "settings merge: a value that fails its check is skipped and the value belo
 
 /// The shared layer `members` narrowed over `below`; the ignored texts go to `ignored`.
 fn narrow_test(arena: std.mem.Allocator, members: []const Member, below: *const Stack, ignored: *std.ArrayList([]const u8)) !Values {
-    return shared_narrow(arena, .{ .members = members }, below, ignored, .{ .trusted = null });
+    return shared_narrow(arena, .{ .members = members }, below, ignored, .{ .trusted = null }, .shared);
 }
 
 test "settings shared file: drops env, secrets, both grant lists and roots_file" {

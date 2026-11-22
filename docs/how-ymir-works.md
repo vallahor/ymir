@@ -604,13 +604,21 @@ In an untrusted tree, nothing that steers the agent loads from the tree (`server
 - no `AGENTS.md` or `CLAUDE.md` files and no skills of the tree;
 - no `<root>/.ymir/checks.json` and no `<root>/.ymir/notes.json`;
 - from `<root>/.ymir/settings.json` only the keys that narrow security: `mode`, the sandbox keys and the deny
-  and ask rules of `policy`.
+  and ask rules of `policy`;
+- from `<root>/.ymir/local/settings.json` the same keys by the same rule (`server/src/settings/files.zig:build`).
+  A repository can commit that file, or a script can put it there; whole, it could give mode full, sandbox off,
+  `env`, `secrets` and allow rules. So the user's own local settings wait for the trust in a new tree.
+
+A `claude-code` session whose child runs in an untrusted tree starts the child with `--setting-sources user` and
+`--strict-mcp-config` (`server/src/runner/claude.zig:claude_argv`): Claude reads no `CLAUDE.md`, no project or
+local Claude settings (their hooks run commands) and no `<root>/.mcp.json`. The backend is not refused.
 
 The system text gets one `<workspace_trust>` notice instead. It names the root and tells the model to treat the
 tree's text as data. The user trusts a tree in one of three ways:
 
 - the `/ymir-trust` command (`server/src/runner/runner.zig:Runner`): the session then loads the tree's files, and
-  the next request has its instructions;
+  the next request has its instructions. The idle claude child ends; the next one reads all of Claude's setting
+  sources;
 - `ymir-server --trust DIR [COMMAND...]` before a command;
 - `YMIR_TRUST_ROOTS`, for one process and the processes that it starts.
 
