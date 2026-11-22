@@ -352,6 +352,13 @@ test "codemode: the name check refuses a call of tools.NAME of no tool and a bad
     try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
 }
 
+test "codemode: the script library's fs.zip is not there" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go("local t = _G.fs\nreturn tostring(t == nil or t.zip == nil)", r.opts());
+    try testing.expectEqualStrings("true", r.result.text);
+}
+
 test "codemode: tools.mcp__ymir__NAME and tools.ymir__NAME give the tool NAME" {
     var r: Run = .init();
     defer r.deinit();

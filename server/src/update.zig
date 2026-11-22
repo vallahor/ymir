@@ -3,8 +3,9 @@
 //! The check runs only when a person runs the command; the server never checks by itself. It
 //! sends one GET to api.github.com and nothing about the machine or its projects.
 //!
-//! The command only reports. It downloads and replaces nothing: get a newer release from the
-//! repository's release page (docs/install.md).
+//! `--check` only reports. `--install` (update_install.zig) also downloads the release archive
+//! for this system and replaces the binaries. The source of both is `Source`: HTTPS with the
+//! standard client, or a fake in the tests.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -15,6 +16,15 @@ const transport = @import("providers/transport.zig");
 pub const API_URL = "https://api.github.com/repos/";
 /// The longest wait for GitHub: the connect and the whole exchange.
 pub const TIMEOUT_MS: u32 = 30_000;
+/// The longest wait for one release file (the archive or SHA256SUMS): the whole download.
+pub const ASSET_TIMEOUT_MS: u32 = 600_000;
+/// The most redirects that a release file download follows.
+pub const REDIRECTS_MAX: u32 = 3;
+/// The hosts that serve GitHub's release files: the only hosts a redirect may lead to.
+pub const ASSET_HOSTS = [_][]const u8{
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+};
 /// The largest answer read: one release object.
 pub const RESPONSE_BYTES_MAX: u32 = 1 << 20;
 /// The longest OWNER/REPO.
@@ -23,12 +33,20 @@ pub const REPO_BYTES_MAX: u32 = 200;
 pub const TAG_BYTES_MAX: u32 = 128;
 pub const EXIT_FAILED: u8 = 1;
 pub const EXIT_USAGE: u8 = 2;
-pub const USAGE = "usage: ymir-server update --check\n";
+pub const USAGE = "usage: ymir-server update --check|--install\n";
 
 /// The options of `update`.
-const Option = enum { @"--check" };
+const Option = enum { @"--check", @"--install" };
 
-/// The network side of a check: one URL to its bytes, at most `bytes_max`.
+/// What one fetch reads.
+pub const FetchKind = enum {
+    /// The release object from api.github.com: TIMEOUT_MS, no redirect.
+    api,
+    /// A release file: ASSET_TIMEOUT_MS, at most REDIRECTS_MAX redirects to ASSET_HOSTS.
+    asset,
+};
+
+/// The network side of an update: one URL to its bytes, at most `bytes_max`.
 pub const Source = struct {
     context: *anyopaque,
     fetch_fn: *const fn (
@@ -36,6 +54,7 @@ pub const Source = struct {
         arena: Allocator,
         url: []const u8,
         bytes_max: u32,
+        kind: FetchKind,
     ) Allocator.Error!Fetched,
 
     pub const Fetched = union(enum) { data: []const u8, failure: []const u8 };
@@ -45,14 +64,17 @@ pub const Source = struct {
         arena: Allocator,
         url: []const u8,
         bytes_max: u32,
+        kind: FetchKind,
     ) Allocator.Error!Fetched {
-        return source.fetch_fn(source.context, arena, url, bytes_max);
+        return source.fetch_fn(source.context, arena, url, bytes_max, kind);
     }
 };
 
 /// The source over HTTPS with the standard client. GitHub refuses a request without a
-/// user agent, so the request names ymir-server and its build. TIMEOUT_MS bounds the connect
-/// and the whole exchange; a redirect is not followed.
+/// user agent, so the request names ymir-server and its build. TIMEOUT_MS bounds each connect;
+/// the whole fetch has TIMEOUT_MS for the API and ASSET_TIMEOUT_MS for a release file. The API
+/// answer follows no redirect; a release file follows at most REDIRECTS_MAX, each to an HTTPS
+/// URL on ASSET_HOSTS.
 pub const HttpSource = struct {
     client: *std.http.Client,
     /// The connect tasks that a timeout leaves; the owner cancels the group at the end.
@@ -69,46 +91,77 @@ pub const HttpSource = struct {
         arena: Allocator,
         url: []const u8,
         bytes_max: u32,
+        kind: FetchKind,
     ) Allocator.Error!Source.Fetched {
         const http: *HttpSource = @ptrCast(@alignCast(context));
-        const client = http.client;
-        const io = client.io;
+        const io = http.client.io;
         var abort: transport.Abort = .{};
-        // The deadline of the whole exchange: the watch shuts the socket down. With no
-        // concurrency only the connect has its limit.
-        var watch_future: ?std.Io.Future(void) = io.concurrent(watch, .{ io, &abort }) catch |err|
-            switch (err) {
+        // The deadline of the whole fetch: the watch shuts the socket down. With no
+        // concurrency only each connect has its limit.
+        const timeout_ms = switch (kind) {
+            .api => TIMEOUT_MS,
+            .asset => ASSET_TIMEOUT_MS,
+        };
+        var watch_future: ?std.Io.Future(void) =
+            io.concurrent(watch, .{ io, &abort, timeout_ms }) catch |err| switch (err) {
                 error.ConcurrencyUnavailable => null,
             };
         defer if (watch_future) |*future| future.cancel(io);
+        var current = url;
+        for (0..REDIRECTS_MAX + 1) |_| {
+            switch (try http.exchange(arena, current, bytes_max, kind, &abort)) {
+                .done => |fetched| return fetched,
+                .redirect => |location| current = location,
+            }
+        }
+        return .{ .failure = "the download has more than 3 redirects" };
+    }
+
+    /// One request: its answer, or the location of a redirect to follow.
+    const Hop = union(enum) { done: Source.Fetched, redirect: []const u8 };
+
+    fn exchange(
+        http: *HttpSource,
+        arena: Allocator,
+        url: []const u8,
+        bytes_max: u32,
+        kind: FetchKind,
+        abort: *transport.Abort,
+    ) Allocator.Error!Hop {
+        const client = http.client;
+        const io = client.io;
         const lookups = &http.lookups;
         const detached = http.detached;
-        const result = transport.connect(client, detached, lookups, url, &abort, TIMEOUT_MS);
+        const result = transport.connect(client, detached, lookups, url, abort, TIMEOUT_MS);
         const connected = result catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => return reach_failure(arena, @errorName(err)),
+                else => return .{ .done = try reach_failure(arena, @errorName(err)) },
             };
         const connection = switch (connected) {
             .connection => |connection| connection,
-            .cancelled => return timed_out,
+            .cancelled => return .{ .done = timed_out(kind) },
             .failed => |err| {
-                if (err == error.Timeout) return timed_out;
-                return reach_failure(arena, @errorName(err));
+                if (err == error.Timeout) return .{ .done = timed_out(kind) };
+                return .{ .done = try reach_failure(arena, @errorName(err)) };
             },
         };
         const uri = std.Uri.parse(url) catch {
             client.connection_pool.release(connection, io);
-            return .{ .failure = "the release URL is not valid" };
+            return .{ .done = .{ .failure = "the release URL is not valid" } };
+        };
+        const accept = switch (kind) {
+            .api => "application/vnd.github+json",
+            .asset => "application/octet-stream",
         };
         var sent = client.request(.GET, uri, .{
             .redirect_behavior = .unhandled,
             .headers = .{ .user_agent = .{ .override = http.user_agent } },
-            .extra_headers = &.{.{ .name = "accept", .value = "application/vnd.github+json" }},
+            .extra_headers = &.{.{ .name = "accept", .value = accept }},
             .connection = connection,
         }) catch |err| {
             client.connection_pool.release(connection, io);
-            return reach_failure(arena, @errorName(err));
+            return .{ .done = try reach_failure(arena, @errorName(err)) };
         };
         abort.attach(io, connection.stream_reader.stream);
         defer {
@@ -118,29 +171,55 @@ pub const HttpSource = struct {
         }
         sent.accept_encoding = @splat(false);
         sent.accept_encoding[@backingInt(std.http.ContentEncoding.identity)] = true;
-        sent.sendBodiless() catch |err| return lost(arena, &abort, @errorName(err));
+        sent.sendBodiless() catch |err|
+            return .{ .done = try lost(arena, abort, kind, @errorName(err)) };
         var redirect_buffer: [0]u8 = undefined;
         var response = sent.receiveHead(&redirect_buffer) catch |err|
-            return lost(arena, &abort, @errorName(err));
-        switch (response.head.status) {
+            return .{ .done = try lost(arena, abort, kind, @errorName(err)) };
+        const status = response.head.status;
+        if (kind == .asset and status.class() == .redirect) {
+            // The body of the redirect stays unread, so the connection is not reused.
+            connection.closing = true;
+            const location = response.head.location orelse
+                return .{ .done = .{ .failure = "a redirect of the download names no location" } };
+            if (!redirect_allowed(location)) {
+                const text = "the download redirects outside GitHub's file hosts: {s}";
+                const why = try std.fmt.allocPrint(arena, text, .{location});
+                return .{ .done = .{ .failure = why } };
+            }
+            return .{ .redirect = try arena.dupe(u8, location) };
+        }
+        switch (status) {
             .ok => {},
-            .not_found => return .{ .failure = "the repository has no published release" },
-            else => |status| {
+            .not_found => return .{ .done = .{ .failure = switch (kind) {
+                .api => "the repository has no published release",
+                .asset => "the release file is not there (HTTP 404)",
+            } } },
+            else => {
                 const text = "GitHub answered HTTP {d}";
-                return .{ .failure = try std.fmt.allocPrint(arena, text, .{@backingInt(status)}) };
+                const why = try std.fmt.allocPrint(arena, text, .{@backingInt(status)});
+                return .{ .done = .{ .failure = why } };
             },
         }
         var transfer_buffer: [transport.CHUNK_BYTES]u8 = undefined;
         const reader = response.reader(&transfer_buffer);
         const body = reader.allocRemaining(arena, .limited(bytes_max)) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.StreamTooLong => return .{ .failure = "the release answer is too large" },
-            error.ReadFailed => return lost(arena, &abort, @errorName(err)),
+            error.StreamTooLong => return .{ .done = .{ .failure = switch (kind) {
+                .api => "the release answer is too large",
+                .asset => "the release file is larger than its limit",
+            } } },
+            error.ReadFailed => return .{ .done = try lost(arena, abort, kind, @errorName(err)) },
         };
-        return .{ .data = body };
+        return .{ .done = .{ .data = body } };
     }
 
-    const timed_out: Source.Fetched = .{ .failure = "GitHub did not answer in 30 s" };
+    fn timed_out(kind: FetchKind) Source.Fetched {
+        return .{ .failure = switch (kind) {
+            .api => "GitHub did not answer in 30 s",
+            .asset => "the download did not end in 600 s",
+        } };
+    }
 
     /// `why`: the name of the error.
     fn reach_failure(arena: Allocator, why: []const u8) Allocator.Error!Source.Fetched {
@@ -151,19 +230,43 @@ pub const HttpSource = struct {
     fn lost(
         arena: Allocator,
         abort: *const transport.Abort,
+        kind: FetchKind,
         why: []const u8,
     ) Allocator.Error!Source.Fetched {
-        return if (abort.is_set()) timed_out else reach_failure(arena, why);
+        return if (abort.is_set()) timed_out(kind) else reach_failure(arena, why);
     }
 
-    fn watch(io: std.Io, abort: *transport.Abort) void {
-        io.sleep(.fromMilliseconds(TIMEOUT_MS), .awake) catch return;
+    fn watch(io: std.Io, abort: *transport.Abort, timeout_ms: u32) void {
+        io.sleep(.fromMilliseconds(timeout_ms), .awake) catch return;
         abort.set(io);
     }
 };
 
+/// A redirect of a release file download may go to an HTTPS URL on ASSET_HOSTS only, with no
+/// user, no password and no port but 443.
+pub fn redirect_allowed(location: []const u8) bool {
+    const uri = std.Uri.parse(location) catch return false;
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "https")) return false;
+    if (uri.user != null or uri.password != null) return false;
+    if (uri.port) |port| {
+        if (port != 443) return false;
+    }
+    const host = uri.host orelse return false;
+    const name = switch (host) {
+        .raw => |raw| raw,
+        // A percent-encoded host matches no name of the list.
+        .percent_encoded => |encoded| encoded,
+    };
+    for (ASSET_HOSTS) |allowed| {
+        if (std.ascii.eqlIgnoreCase(name, allowed)) return true;
+    }
+    return false;
+}
+
 /// The failure of a build with no `-Drelease_repo`.
 pub const NO_REPO = "this build names no release repository (build option -Drelease_repo)";
+pub const BAD_REPO = "the release repository of this build is not OWNER/REPO";
+pub const NO_VERSION = "the latest release tag is not vX.Y.Z";
 
 /// What one check found. Each text is in the arena of the check.
 pub const Outcome = union(enum) {
@@ -185,17 +288,15 @@ pub fn check(
     build_id: []const u8,
 ) Allocator.Error!Outcome {
     if (repo.len == 0) return .{ .failure = NO_REPO };
-    const bad_repo = "the release repository of this build is not OWNER/REPO";
-    if (!repo_valid(repo)) return .{ .failure = bad_repo };
+    if (!repo_valid(repo)) return .{ .failure = BAD_REPO };
     const url = try std.mem.concat(arena, u8, &.{ API_URL, repo, "/releases/latest" });
-    const text = switch (try source.fetch(arena, url, RESPONSE_BYTES_MAX)) {
+    const text = switch (try source.fetch(arena, url, RESPONSE_BYTES_MAX, .api)) {
         .data => |data| data,
         .failure => |why| return .{ .failure = why },
     };
     const no_tag = "the latest release has no valid tag_name";
     const tag = try tag_of(arena, text) orelse return .{ .failure = no_tag };
-    const no_version = "the latest release tag is not vX.Y.Z";
-    const latest = version_of(tag) orelse return .{ .failure = no_version };
+    const latest = version_of(tag) orelse return .{ .failure = NO_VERSION };
     const current = version_of(build_id) orelse return .{ .unversioned = tag };
     return switch (latest.order(current)) {
         .gt => .{ .newer = tag },
@@ -204,7 +305,7 @@ pub fn check(
 }
 
 /// OWNER/REPO: two parts of letters, digits, `.`, `-` and `_`, neither `.` nor `..`.
-fn repo_valid(repo: []const u8) bool {
+pub fn repo_valid(repo: []const u8) bool {
     if (repo.len > REPO_BYTES_MAX) return false;
     const owner, const name = std.mem.cutScalar(u8, repo, '/') orelse return false;
     return part_valid(owner) and part_valid(name);
@@ -233,7 +334,7 @@ fn tag_of(arena: Allocator, text: []const u8) Allocator.Error!?[]const u8 {
 }
 
 /// A tag or build id as a semantic version; a leading `v` is dropped. Null when it is none.
-fn version_of(text: []const u8) ?std.SemanticVersion {
+pub fn version_of(text: []const u8) ?std.SemanticVersion {
     const bare = if (std.mem.startsWith(u8, text, "v")) text[1..] else text;
     return std.SemanticVersion.parse(bare) catch null;
 }
@@ -269,7 +370,7 @@ pub fn report(
     return 0;
 }
 
-/// `ymir-server update --check`.
+/// `ymir-server update --check` and `ymir-server update --install`.
 pub fn run(
     init: std.process.Init,
     args: []const []const u8,
@@ -283,9 +384,6 @@ pub fn run(
         try err.writeAll(USAGE);
         return EXIT_USAGE;
     }
-    switch (option.?) {
-        .@"--check" => {},
-    }
     const arena = init.arena.allocator();
     var client: std.http.Client = .{ .allocator = init.gpa, .io = init.io };
     defer client.deinit();
@@ -293,8 +391,16 @@ pub fn run(
     defer detached.cancel(init.io);
     const user_agent = try std.mem.concat(arena, u8, &.{ "ymir-server/", build_id });
     var http: HttpSource = .{ .client = &client, .detached = &detached, .user_agent = user_agent };
-    const outcome = try check(arena, http.source(), repo, build_id);
-    return report(outcome, repo, build_id, out, err);
+    switch (option.?) {
+        .@"--check" => {
+            const outcome = try check(arena, http.source(), repo, build_id);
+            return report(outcome, repo, build_id, out, err);
+        },
+        .@"--install" => {
+            const install = @import("update_install.zig");
+            return install.run(init.io, arena, http.source(), out, err, repo, build_id);
+        },
+    }
 }
 
 const testing = std.testing;
@@ -314,8 +420,10 @@ const FakeSource = struct {
         arena: Allocator,
         url: []const u8,
         bytes_max: u32,
+        kind: FetchKind,
     ) Allocator.Error!Source.Fetched {
         const fake: *FakeSource = @ptrCast(@alignCast(context));
+        std.debug.assert(kind == .api);
         fake.url = try arena.dupe(u8, url);
         fake.calls += 1;
         const large = fake.answer == .data and fake.answer.data.len > bytes_max;
@@ -424,4 +532,24 @@ test "update: the report lines and exit codes" {
     const failed = try report(.{ .failure = "no net" }, "o/r", "1.0.0", &out, &err);
     try testing.expectEqual(EXIT_FAILED, failed);
     try testing.expectEqualStrings("update: no net\n", err.buffered());
+}
+
+test "update: a release file redirect goes only to GitHub's file hosts over HTTPS" {
+    const allowed = [_][]const u8{
+        "https://objects.githubusercontent.com/github-production-release-asset/1/2?x=1",
+        "https://release-assets.githubusercontent.com/a/b",
+        "https://Release-Assets.GitHubUserContent.com:443/a",
+    };
+    for (allowed) |location| try testing.expect(redirect_allowed(location));
+    const refused = [_][]const u8{
+        "http://objects.githubusercontent.com/a",
+        "https://objects.githubusercontent.com:8443/a",
+        "https://user@objects.githubusercontent.com/a",
+        "https://objects.githubusercontent.com.example.com/a",
+        "https://example.com/objects.githubusercontent.com",
+        "https://github.com/o/r/releases/download/v1/x.zip",
+        "/relative/path",
+        "not a url",
+    };
+    for (refused) |location| try testing.expect(!redirect_allowed(location));
 }

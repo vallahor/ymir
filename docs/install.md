@@ -14,12 +14,14 @@ The OS sandbox needs `/usr/bin/sandbox-exec` on macOS (part of the system) and `
 
 ## The release folder
 
-A release has one folder per system, `ymir-VERSION-OS-ARCH`. `tools/release.lua` makes it. It holds:
+A release has one archive per system, `ymir-VERSION-OS-ARCH.zip`, and one `SHA256SUMS` with the sha256 of each
+archive. `tools/release.lua` makes them. The archive holds one folder, `ymir-VERSION-OS-ARCH`, with:
 
 | File | What it is |
 |---|---|
 | `ymir-server` | the server: the host, the runners and the command line tools |
 | `ymir-tui` | the terminal client (not on Windows yet) |
+| `ymir`, `share/licenses/ymir/` | the GUI and the licences of SDL, stb_truetype and the fonts, in a release built with `--gui` |
 | `libfff_c.dylib`, `libfff_c.so` | the file search library; the server loads it from the folder of its binary |
 | `libfff_c-LICENSE` | the licence of the file search library |
 | `LICENSE`, `THIRD_PARTY.md`, `licenses/` | ymir's licence and the licences of the packages in the binaries |
@@ -29,9 +31,16 @@ Without `libfff_c`, the file search uses `rg` when it is on PATH, else its own w
 
 ## Verify the download
 
-Check the files before you run them. Compare `SHA256SUMS` with the release page, then check each file:
+Check the files before you run them. First check the archive with the `SHA256SUMS` of the release page:
 
 ```
+shasum -a 256 -c --ignore-missing SHA256SUMS
+```
+
+Then unpack it and check each file with the `SHA256SUMS` of the folder:
+
+```
+unzip ymir-VERSION-OS-ARCH.zip
 cd ymir-VERSION-OS-ARCH
 shasum -a 256 -c SHA256SUMS
 ```
@@ -86,9 +95,30 @@ ymir-server update --check
 ```
 
 It reads the latest release of the repository that the build names (the build option `-Drelease_repo`) from GitHub
-and compares its tag with this build's version (`server/src/update.zig`). It only reports: download the new folder,
-verify it and replace the old files. A build with no repository says so and stops. The check waits at most 30 s
-for GitHub.
+and compares its tag with this build's version (`server/src/update.zig`). It only reports. A build with no
+repository says so and stops. The check waits at most 30 s for GitHub.
+
+To install the latest release over this one, run:
+
+```
+ymir-server update --install
+```
+
+It does what `--check` does. When the release is newer, it also (`server/src/update_install.zig`):
+
+1. Finds `ymir-VERSION-OS-ARCH.zip` for this system and `SHA256SUMS` among the files of the release. It downloads
+   only files under `https://github.com/OWNER/REPO/releases/download/`, over HTTPS, and follows at most 3 redirects,
+   each only to GitHub's file hosts. The archive may have at most 256 MiB, and each download may take at most 600 s.
+2. Checks the sha256 of the archive against its line in `SHA256SUMS`. A wrong sum, a cut download or a release with
+   no archive for this system stops the install, and no file changes.
+3. Unpacks the programs into `.ymir-update/` beside the binary.
+4. Replaces each program that is in the folder of this binary (`ymir-server`, and `ymir-tui`, `ymir` and `libfff_c.*`
+   when they are there) by a rename. The old file stays as `NAME.old`; to go back, rename it to `NAME`. On Windows,
+   the running `.exe` is renamed to `.old` first. When one rename fails, the files replaced before it go back.
+5. Prints each file that it replaced. A running host keeps the old version until it starts again.
+
+It does not add a program that the folder does not have, and it does not replace the licence files. It never runs by
+itself.
 
 ## Uninstall
 
