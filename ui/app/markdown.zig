@@ -10,7 +10,7 @@ const std = @import("std");
 
 const assert = std.debug.assert;
 
-pub const Kind = enum(u8) { text, code, fence, heading, list, quote, table_head, table_body };
+pub const Kind = enum(u8) { text, code, fence, heading, list, rule, quote, table_head, table_body };
 
 /// A line of the text, without its line end.
 pub const Line = struct {
@@ -67,6 +67,8 @@ pub const Lines = struct {
                 kind = .code;
             } else if (heading_of(line_bytes) != null) {
                 kind = .heading;
+            } else if (is_rule(line_bytes)) {
+                kind = .rule;
             } else if (list_item_of(line_bytes) != null) {
                 kind = .list;
             } else if (std.mem.startsWith(u8, line_bytes, "> ")) {
@@ -87,6 +89,22 @@ pub fn is_fence(line: []const u8) bool {
     while (index < line.len and index < 3 and line[index] == ' ') index += 1;
     const ticks = line[index..];
     return ticks.len >= 3 and std.mem.startsWith(u8, ticks, "```");
+}
+
+fn is_rule(line: []const u8) bool {
+    const marks = std.mem.trimStart(u8, line, " \t");
+    if (marks.len < 3) return false;
+    switch (marks[0]) {
+        '-', '_', '*' => {},
+        else => return false,
+    }
+    var count: u32 = 0;
+    for (marks) |byte| {
+        if (byte == marks[0]) {
+            count += 1;
+        } else if (byte != ' ' and byte != '\t') return false;
+    }
+    return count >= 3;
 }
 
 pub const Heading = struct {
