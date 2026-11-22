@@ -73,6 +73,9 @@ pub const Renderer = struct {
     /// The RGBA rows of an upload to the atlas texture.
     upload_buffer: []u8,
     scale: paint.Scale,
+    /// The fonts and scales of the last measure: its generation keys the caches of measured
+    /// text.
+    measure_state: paint.MeasureState,
     theme: ymui.command.Theme = .default,
     event_list: ymui.EventList = .empty,
     /// The window closed or the app quit: the loop ends.
@@ -166,10 +169,12 @@ pub const Renderer = struct {
                 },
                 .density = @floatFromInt(options.density),
             },
+            .measure_state = undefined,
             .wake_type = wake_type,
             .surface = surface,
         };
         r.take_scale();
+        r.measure_state = .of(&r.fonts, r.scale);
     }
 
     pub fn deinit(r: *Renderer) void {
@@ -232,7 +237,15 @@ pub const Renderer = struct {
         return paint.measure(&r.fonts, role, text, r.scale);
     }
 
-    pub fn begin_frame(_: *Renderer) error{}!void {}
+    /// A change of the density, the ui scale or the fonts since the last frame starts a new
+    /// measure generation.
+    pub fn measure_generation(r: *const Renderer) u32 {
+        return r.measure_state.generation;
+    }
+
+    pub fn begin_frame(r: *Renderer) error{}!void {
+        r.measure_state.update(&r.fonts, r.scale);
+    }
 
     pub fn end_frame(
         r: *Renderer,
@@ -494,6 +507,11 @@ const Backend = struct {
     pub fn fill(b: *Backend, rect: PixelRect, rgba: Rgba) Backend.Error!void {
         try b.color(rgba);
         if (!c.SDL_RenderFillRect(b.renderer, &frect(rect))) return sdl_error("SDL_RenderFillRect");
+    }
+
+    /// The queued draws go to the target before the atlas texture changes under them.
+    pub fn flush(b: *Backend) Backend.Error!void {
+        if (!c.SDL_FlushRenderer(b.renderer)) return sdl_error("SDL_FlushRenderer");
     }
 
     pub fn clip(b: *Backend, rect: ?PixelRect) Backend.Error!void {

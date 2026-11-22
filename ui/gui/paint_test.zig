@@ -50,6 +50,10 @@ const Recorder = struct {
         );
     }
 
+    pub fn flush(r: *Recorder) Error!void {
+        try r.output.writer.writeAll("flush\n");
+    }
+
     pub fn upload(r: *Recorder, _: *const font.Atlas, area: font.Area) Error!void {
         if (!r.images) return;
         try r.output.writer.print(
@@ -327,17 +331,23 @@ fn expect_parity(density: f32, role: ymui.metrics.TextRole, text: []const u8) !v
     const left = paint.pixel_rect(box, density).x;
     var image_index: usize = 0;
     var index: usize = 0;
+    var previous: ?font.Glyph = null;
     for (0..text.len) |_| {
         if (index >= text.len) break;
         const codepoint, const len = font.decode(text[index..]);
         const before = paint.measure(fonts, role, text[0..index], scale).width * density;
         index += len;
-        const entry = fixture.atlas.glyph(fonts, fonts.glyph(sized.face, codepoint), sized.pixels);
+        if (font.is_invisible(codepoint)) continue;
+        const item = fonts.glyph(sized.face, codepoint);
+        // A kerned pair: the glyph starts the kerning after the measure of the text before it.
+        const kern = if (previous) |left_glyph| fonts.kern(left_glyph, item, sized.pixels) else 0;
+        previous = item;
+        const entry = fixture.atlas.glyph(fonts, item, sized.pixels);
         if (entry.area.is_empty()) continue;
         const target = recorder.targets.items[image_index];
         image_index += 1;
         try std.testing.expectEqual(
-            left + @as(i32, @intFromFloat(@round(before))),
+            left + @as(i32, @intFromFloat(@round(before + kern))),
             target.x - entry.offset_x,
         );
         try std.testing.expectEqual(@as(i32, entry.area.width), target.width);
@@ -350,6 +360,151 @@ test "gui paint: each glyph starts where the measure of the text before it ends"
     try expect_parity(1, .ui, "Hello, wörld ✓ — 日");
     try expect_parity(2, .mono, "fn main() { return 0; }");
     try expect_parity(2, .h1, "Heading");
+    // Kerned pairs, a symbol shape and tofu boxes.
+    try expect_parity(1, .ui, "AVA To Wave ⌕ ◐ ⠋ \u{e000}日");
+    try expect_parity(2, .bold, "AVA To Wave");
+}
+
+test "gui paint: kerning narrows the measure, and the measure is the drawn width" {
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    const fonts = &fixture.fonts;
+    const scale = scale_of(2);
+    const pair = paint.measure(fonts, .ui, "AV", scale).width;
+    const apart = paint.measure(fonts, .ui, "A", scale).width + paint.measure(fonts, .ui, "V", scale).width;
+    try std.testing.expect(pair < apart);
+    // The code face does not kern.
+    const code_pair = paint.measure(fonts, .mono, "AV", scale).width;
+    const code_apart = paint.measure(fonts, .mono, "A", scale).width +
+        paint.measure(fonts, .mono, "V", scale).width;
+    try std.testing.expectApproxEqAbs(code_apart, code_pair, 0.001);
+}
+
+/// A backend that draws late, as a GPU does: an image reads the texture when the queued draws
+/// run (at `flush` or at the end of the frame), not when it is sent. An upload writes the
+/// texture at once. An image whose texture pixels changed between its send and its draw counts
+/// as wrong.
+const LateBackend = struct {
+    texture: []u8,
+    queued: std.ArrayList(Queued) = .empty,
+    images: u32 = 0,
+    flushes: u32 = 0,
+    wrong: u32 = 0,
+
+    const Queued = struct { area: font.Area, sum: u64 };
+
+    pub const Error = error{OutOfMemory};
+
+    fn init() !LateBackend {
+        const texture = try gpa.alloc(u8, font.ATLAS_SIDE * font.ATLAS_SIDE);
+        @memset(texture, 0);
+        return .{ .texture = texture };
+    }
+
+    fn deinit(b: *LateBackend) void {
+        b.queued.deinit(gpa);
+        gpa.free(b.texture);
+    }
+
+    fn sum_of(b: *const LateBackend, area: font.Area) u64 {
+        var sum: u64 = 0;
+        for (0..area.height) |row| {
+            const start = (@as(usize, area.y) + row) * font.ATLAS_SIDE + area.x;
+            for (b.texture[start..][0..area.width]) |pixel| sum += pixel;
+        }
+        return sum;
+    }
+
+    pub fn fill(_: *LateBackend, _: PixelRect, _: Rgba) Error!void {}
+    pub fn clip(_: *LateBackend, _: ?PixelRect) Error!void {}
+
+    pub fn upload(b: *LateBackend, atlas: *const font.Atlas, area: font.Area) Error!void {
+        for (0..area.height) |row| {
+            const start = (@as(usize, area.y) + row) * font.ATLAS_SIDE + area.x;
+            @memcpy(b.texture[start..][0..area.width], atlas.pixels[start..][0..area.width]);
+        }
+    }
+
+    pub fn image(b: *LateBackend, source: font.Area, _: PixelRect, _: Rgba) Error!void {
+        b.images += 1;
+        try b.queued.append(gpa, .{ .area = source, .sum = b.sum_of(source) });
+    }
+
+    pub fn flush(b: *LateBackend) Error!void {
+        b.flushes += 1;
+        for (b.queued.items) |item| b.wrong += @intFromBool(b.sum_of(item.area) != item.sum);
+        b.queued.clearRetainingCapacity();
+    }
+};
+
+test "gui paint: a frame with more glyphs than the atlas holds draws each one from its pixels" {
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    // Latin, Greek and Cyrillic in every role: more glyph entries than the atlas holds.
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    const ranges = [_][2]u21{
+        .{ 0x21, 0x7e }, .{ 0xa1, 0x24f }, .{ 0x370, 0x4ff }, .{ 0x1e00, 0x1eff },
+    };
+    for (ranges) |range| {
+        for (range[0]..range[1] + 1) |codepoint| {
+            var bytes: [4]u8 = undefined;
+            const len = try std.unicode.utf8Encode(@intCast(codepoint), &bytes);
+            try text.appendSlice(gpa, bytes[0..len]);
+        }
+    }
+    const roles = std.enums.values(ymui.metrics.TextRole);
+    var commands: [roles.len]Command = undefined;
+    var data: [roles.len]ymui.command.UserData = undefined;
+    for (roles, &commands, &data, 0..) |role, *command, *item, index| {
+        command.* = .{
+            .box = .{ .x = 0, .y = @floatFromInt(index * 30), .width = 300, .height = 24 },
+            .data = @fromBackingInt(@as(u32, @intCast(index))),
+            .kind = .{
+                .text = .{ .text = .{ .start = 0, .len = @intCast(text.items.len) }, .color = WHITE },
+            },
+        };
+        item.* = .{ .role = role };
+    }
+    const frame: Frame = .{
+        .metrics = .pixels(.{ .width = 400, .height = 300 }, 1),
+        .commands = &commands,
+        .data = &data,
+        .text = text.items,
+    };
+    var backend: LateBackend = try .init();
+    defer backend.deinit();
+    try paint.paint(&frame, &backend, fixture.resources(), scale_of(1), RED);
+    // The end of the frame draws what is left.
+    try backend.flush();
+    try std.testing.expect(backend.images > font.ENTRIES_MAX);
+    try std.testing.expect(fixture.atlas.resets >= 1);
+    // A flush before each upload of an empty atlas, and the end's.
+    try std.testing.expectEqual(fixture.atlas.resets + 1, backend.flushes);
+    try std.testing.expectEqual(0, backend.wrong);
+}
+
+test "gui paint: the measure generation changes with the density, the ui scale or the fonts" {
+    var fonts: font.Fonts = try .init();
+    const base = scale_of(1);
+    var state: paint.MeasureState = .of(&fonts, base);
+    state.update(&fonts, base);
+    try std.testing.expectEqual(0, state.generation);
+    // Another window size measures the same.
+    state.update(&fonts, .{ .logical = .{ .width = 800, .height = 600 } });
+    try std.testing.expectEqual(0, state.generation);
+    // A new density measures the same text to another width: a new generation.
+    try std.testing.expect(paint.measure(&fonts, .ui, "save", scale_of(1.5)).width !=
+        paint.measure(&fonts, .ui, "save", base).width);
+    state.update(&fonts, scale_of(1.5));
+    try std.testing.expectEqual(1, state.generation);
+    state.update(&fonts, .{ .logical = base.logical, .density = 1.5, .ui = 1.25 });
+    try std.testing.expectEqual(2, state.generation);
+    fonts.roles.set(.ui, .{ .face = .sans, .size = 16 });
+    state.update(&fonts, .{ .logical = base.logical, .density = 1.5, .ui = 1.25 });
+    try std.testing.expectEqual(3, state.generation);
+    state.update(&fonts, .{ .logical = base.logical, .density = 1.5, .ui = 1.25 });
+    try std.testing.expectEqual(3, state.generation);
 }
 
 test "gui paint: a fill with a radius takes its corners from a disc mask" {

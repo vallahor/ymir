@@ -12,7 +12,8 @@
 //! color.
 //!
 //! The lines of each row are cached, keyed by the row's revision in the timeline, its open state,
-//! whether its parent shows the patch, and the width. The timeline's change log names the rows
+//! whether its parent shows the patch, the width and the measure's generation (a new density or
+//! font measures the same text to another width). The timeline's change log names the rows
 //! that changed, so a frame lays out only those rows (a streamed delta shows in the next frame),
 //! and a sum of the line counts of the rows before each row maps the scroll offset to its row:
 //! a frame with no change draws only the rows in view, whatever the length of the timeline.
@@ -165,6 +166,8 @@ pub const View = struct {
     open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     /// The width of the cached lines.
     wrap_width: f32 = 0,
+    /// The measure generation of the cached lines.
+    measure_generation: u32 = 0,
     /// Per row: its cached lines in `cached`.
     rows: std.ArrayList(RowLines) = .empty,
     /// Per row and one more: the lines of the rows before it (saturated at maxInt).
@@ -248,8 +251,8 @@ pub const View = struct {
 
     /// Brings the cached lines up to `timeline`, the messages wrapped by `layout`. Only the
     /// rows the timeline changed since the last build (its change log), new rows and the rows
-    /// from `check_from` lay out again; a width change or a timeline the log does not cover
-    /// lays out every row.
+    /// from `check_from` lay out again; a width change, a new measure generation or a
+    /// timeline the log does not cover lays out every row.
     pub fn build(
         view: *View,
         gpa: Allocator,
@@ -260,9 +263,11 @@ pub const View = struct {
         // A half-built cache is not right: the next frame lays out every row.
         errdefer view.forget();
         const count = timeline.row_count();
-        if (layout.width != view.wrap_width or view.rows.items.len > count) {
+        const measure_changed = layout.measure.generation != view.measure_generation;
+        if (layout.width != view.wrap_width or measure_changed or view.rows.items.len > count) {
             view.forget();
             view.wrap_width = layout.width;
+            view.measure_generation = layout.measure.generation;
         }
         const changes = if (view.revision) |since| timeline.changes_since(since) else null;
         if (changes == null and view.rows.items.len > 0) view.check_from = 0;
