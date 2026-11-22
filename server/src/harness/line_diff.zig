@@ -17,7 +17,9 @@ pub const EDITS_MAX: u32 = 1000;
 /// The most lines of a patch after its headers; the rest is cut with CUT_MARK.
 pub const PATCH_LINES_MAX: u32 = 2000;
 /// The most bytes of a patch; the rest is cut with CUT_MARK.
-pub const PATCH_BYTES_MAX: u32 = 64 * 1024;
+pub const PATCH_BYTES_MAX: u32 = 16 * 1024;
+/// The bytes a hunk keeps free for its header and the cut mark.
+const RESERVE_BYTES: u32 = 96;
 /// The last line of a cut patch, with the count of patch lines not shown. A unified patch
 /// reader skips a line that starts with `\`.
 pub const CUT_MARK = "\\ patch cut: {d} more lines not shown\n";
@@ -172,7 +174,7 @@ fn render(arena: Allocator, a: []const []const u8, b: []const []const u8, ops: [
                 .equal, .delete => a[op.line],
                 .insert => b[op.line],
             };
-            if (shown == PATCH_LINES_MAX or out.items.len + body.items.len + line.len + 2 + 40 > PATCH_BYTES_MAX) {
+            if (shown == PATCH_LINES_MAX or out.items.len + body.items.len + line.len + 2 + RESERVE_BYTES > PATCH_BYTES_MAX) {
                 cut_at = at;
                 break;
             }
@@ -292,8 +294,8 @@ test "line diff: a patch is cut at PATCH_BYTES_MAX bytes" {
     }
     const text = (try patch(arena, "", new.items)).?;
     try testing.expect(text.len <= PATCH_BYTES_MAX);
-    try testing.expect(std.mem.startsWith(u8, text, "@@ -0,0 +1,65 @@\n"));
-    try testing.expect(std.mem.endsWith(u8, text, "\\ patch cut: 35 more lines not shown\n"));
+    try testing.expect(std.mem.startsWith(u8, text, "@@ -0,0 +1,16 @@\n"));
+    try testing.expect(std.mem.endsWith(u8, text, "\\ patch cut: 84 more lines not shown\n"));
 }
 
 test "line diff: past EDITS_MAX the middle is removed and added whole" {
