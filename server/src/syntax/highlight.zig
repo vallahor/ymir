@@ -112,6 +112,7 @@ const Predicate = enum {
     @"not-match?",
     @"lua-match?",
     @"not-lua-match?",
+    @"not-has-parent?",
 };
 
 /// One grammar's highlight query, compiled once and then read by every thread. `query` null:
@@ -574,8 +575,14 @@ fn predicates_pass(
         if (predicate[0].type != .string or predicate[1].type != .capture) continue;
         const kind = compiled.predicates[predicate[0].value_id] orelse continue;
         // A capture a quantifier left empty passes.
-        const subject = capture_text(match, predicate[1].value_id, data) orelse continue;
+        const node = capture_node(match, predicate[1].value_id) orelse continue;
+        const subject = ts.text(node, data);
         const pass = switch (kind) {
+            .@"not-has-parent?" => pass: {
+                const parent = ts.ts_node_parent(node);
+                break :pass ts.ts_node_is_null(parent) or
+                    !any_equal(query, match, predicate[2..], ts.kind(parent), data);
+            },
             .@"eq?", .@"any-of?" => any_equal(query, match, predicate[2..], subject, data),
             .@"not-eq?", .@"not-any-of?" => !any_equal(query, match, predicate[2..], subject, data),
             .@"match?", .@"lua-match?" => try regex_matches(
@@ -608,7 +615,7 @@ fn any_equal(
     for (args) |arg| {
         const value = switch (arg.type) {
             .string => string_value(query, arg.value_id),
-            .capture => capture_text(match, arg.value_id, data) orelse "",
+            .capture => if (capture_node(match, arg.value_id)) |node| ts.text(node, data) else "",
             .done => "",
         };
         if (std.mem.eql(u8, subject, value)) return true;
@@ -645,9 +652,9 @@ fn string_value(query: *const ts.Query, id: u32) []const u8 {
     return value[0..length];
 }
 
-fn capture_text(match: ts.QueryMatch, id: u32, data: []const u8) ?[]const u8 {
+fn capture_node(match: ts.QueryMatch, id: u32) ?ts.Node {
     for (match.captures[0..match.capture_count]) |capture| {
-        if (capture.index == id) return ts.text(capture.node, data);
+        if (capture.index == id) return capture.node;
     }
     return null;
 }
