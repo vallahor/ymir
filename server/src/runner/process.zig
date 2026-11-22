@@ -443,10 +443,19 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     const shell_env = try env_of(arena, init.environ_map);
     var sandbox_guard = guard_module.detect(gpa, io, .native());
     try guard_module.add_ps(&sandbox_guard, arena, gpa, io, folders.home);
-    // The environment's secret values, masked in each tool result of the native agent and in
-    // each spill file. They outlive the tools and the agent.
-    var secrets: secret_mask.Known = try .of_environ(gpa, init.environ_map);
-    defer secrets.deinit(gpa);
+    // The known secret values, masked in each tool result of both agents and in each spill
+    // file; built again before each batch. They outlive the tools and the agents.
+    var secrets: SecretSources = .{
+        .gpa = gpa,
+        .io = io,
+        .names = init.environ_map.keys(),
+        .values = init.environ_map.values(),
+        .env_file = try layout.file(arena, os, ENV_FILE),
+        .files = settings_files,
+        .known = .{ .io = io },
+    };
+    defer secrets.known.deinit(gpa);
+    secrets.refresh();
     var session_tools: SessionTools = undefined;
     session_tools.start(gpa, io, system_clock.clock(), arena, .{
         .root = if (worker_run != null) launch else root,
@@ -457,9 +466,11 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .stack = &loaded.stack,
         .spill_dir = try spill_module.session_folder(arena, try spill_module.root_of(arena, io, tmp), session_id),
         .spill_run = @intCast(@max(system_clock.clock().wall_ms(), 0)),
-        .secrets = &secrets,
+        .secrets = &secrets.known,
         .guard = sandbox_guard,
         .bash = try procs_module.find_bash(arena, io, shell_env) orelse "",
+        .settings_files = settings_files,
+        .stamps = loaded.stamps,
     }) catch return fail.send(out, session_id, "the session runner did not open: the tools did not start");
     defer session_tools.deinit(gpa, io);
     // The MCP servers the user trusted for this project. They outlive the agent, which calls
@@ -590,7 +601,8 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .policy_block = try policy_section.text(arena, &gate.policy, section_on),
         .keepwarm = std.meta.stringToEnum(EnvSwitch, init.environ_map.get("YMIR_KEEPWARM") orelse "1") != .@"0",
         .pricer = if (price_db != null) db_pricer.pricer() else .none,
-        .secrets = &secrets,
+        .secrets = &secrets.known,
+        .secrets_refresh = secrets.refresher(),
         .effort_escalate = try settings_layers.effort_escalate(arena, &loaded.stack),
     });
     defer models.deinit();
@@ -621,7 +633,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     // The Claude Code backend: on the child route its child starts at the session's open,
     // under the shells' sandbox with the network on and Claude's own trees writable.
     const claude_own = try claude_settings.own_trees(arena, folders.home, init.environ_map.get("CLAUDE_CONFIG_DIR") orelse "");
-    var claude_profile: ?profile_module.Profile = if (session_tools.profiles[0]) |profile| claude_settings.sandbox_profile(profile, claude_own) else null;
+    var claude_profile: ?profile_module.Profile = if (session_tools.start_profile()) |profile| claude_settings.sandbox_profile(profile, claude_own) else null;
     var claude_agent: claude_module.ClaudeAgent = .init(gpa, io, system_clock.clock(), .{
         .env = shell_env,
         .path_env = init.environ_map.get("PATH") orelse "",
@@ -631,6 +643,8 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
             .guard = &session_tools.guard,
             .profile = if (claude_profile) |*profile| profile else null,
         },
+        .secrets = &secrets.known,
+        .secrets_refresh = secrets.refresher(),
     });
     defer claude_agent.deinit();
     claude_agent.gate = gate.agent_gate();
@@ -800,7 +814,8 @@ fn worker_turn(gpa: std.mem.Allocator, runner: *Runner, loop: *loop_module.Loop,
     try codec.write_string(&line.writer, session_id);
     try line.writer.writeAll(",\"input\":{\"text\":");
     try codec.write_string(&line.writer, prompt_text);
-    try line.writer.writeAll("}}}");
+    // An agent wrote the task: a text that only the user may send is refused.
+    try line.writer.writeAll("},\"author\":{\"id\":\"" ++ runner_module.AGENT_VIA ++ "\",\"name\":\"\",\"via\":\"" ++ runner_module.AGENT_VIA ++ "\"}}}");
     try runner.handle_line(line.written());
     var events: [EVENTS_MAX]loop_module.Event = undefined;
     var sent: u32 = 0;
@@ -1395,7 +1410,7 @@ fn start_mcp(gpa: std.mem.Allocator, io: std.Io, clock: Clock, arena: std.mem.Al
     const session_tools = inputs.session_tools;
     const sandbox: mcp.stdio.Sandbox = .{
         .guard = &session_tools.guard,
-        .profile = if (session_tools.profiles[0]) |*profile| profile else null,
+        .profile = if (session_tools.start_profile() != null) &session_tools.profiles[0].? else null,
     };
     try servers.start(gpa, io, clock, configs[0..count], sandbox, .{}, mcp.servers.STARTUP_TIMEOUT_MS, stop);
     if (servers.failure()) |failed| {
@@ -1436,6 +1451,8 @@ const SessionTools = struct {
     proxy: proxy_module.Proxy,
     proxy_on: bool,
     profiles: [1]?profile_module.Profile,
+    /// The user's `sandbox` switch; the shells ask it at each command.
+    sandbox: SandboxSetting,
     /// The sandbox of the MCP stdio servers too.
     guard: guard_module.Guard,
     harness: Harness,
@@ -1450,10 +1467,14 @@ const SessionTools = struct {
         spill_dir: []const u8,
         spill_run: u64,
         /// The secret values masked in each spill file; null: the shapes only.
-        secrets: ?*const secret_mask.Known = null,
+        secrets: ?*secret_mask.Known = null,
         guard: guard_module.Guard,
         /// Empty: no bash on this machine (the bash tool says so).
         bash: []const u8,
+        /// The settings files the sandbox switch reads again when one changes, and their
+        /// stamps when `stack` was read.
+        settings_files: files.Files = .{},
+        stamps: files.Stamps = .initFill(.{}),
     };
 
     /// The profile and the list live in `arena` and `gpa`; `arena` must outlive the tools.
@@ -1493,7 +1514,14 @@ const SessionTools = struct {
             },
         });
         const sandbox = (try settings_layers.merge(arena, inputs.stack, "sandbox")).value orelse "\"on\"";
-        session_tools.profiles = .{if (guard_module.profile_for(sandbox, &profile) != null) profile else null};
+        session_tools.profiles = .{profile};
+        session_tools.sandbox = .{
+            .gpa = gpa,
+            .io = io,
+            .files = inputs.settings_files,
+            .stamps = inputs.stamps,
+            .on_now = guard_module.sandbox_on(sandbox),
+        };
         session_tools.guard = inputs.guard;
         try session_tools.harness.init(.{
             .gpa = gpa,
@@ -1508,7 +1536,14 @@ const SessionTools = struct {
             .spill_run = inputs.spill_run,
             .secrets = inputs.secrets,
             .bash = inputs.bash,
+            .sandbox = session_tools.sandbox.procs_switch(),
         });
+    }
+
+    /// The profile of a child that starts now and runs on (the claude child, an MCP server):
+    /// null when the switch is off.
+    fn start_profile(session_tools: *SessionTools) ?profile_module.Profile {
+        return if (session_tools.sandbox.on()) session_tools.profiles[0] else null;
     }
 
     fn deinit(session_tools: *SessionTools, gpa: std.mem.Allocator, io: std.Io) void {
@@ -1546,6 +1581,114 @@ const SessionTools = struct {
             }
         }
         return out.items;
+    }
+};
+
+/// The user's `sandbox` setting for the shells. Each command reads the settings files again
+/// when one changed (time or size), so a `/ymir-sandbox` write or a hand edit holds from the
+/// next command. A file that does not read or parse keeps the switch in force, as the
+/// runner keeps its settings in force. Must not move after `procs_switch`.
+const SandboxSetting = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    files: files.Files,
+    stamps: files.Stamps,
+    on_now: bool,
+    /// The shells of the tools and the runner ask from their own threads.
+    mutex: std.Io.Mutex = .init,
+
+    fn procs_switch(setting: *SandboxSetting) procs_module.SandboxSwitch {
+        return .{ .context = setting, .on_fn = on_entry };
+    }
+
+    fn on_entry(context: *anyopaque) bool {
+        const setting: *SandboxSetting = @ptrCast(@alignCast(context));
+        return setting.on();
+    }
+
+    fn on(setting: *SandboxSetting) bool {
+        setting.mutex.lockUncancelable(setting.io);
+        defer setting.mutex.unlock(setting.io);
+        const now = files.stamps_of(setting.io, std.Io.Dir.cwd(), setting.files) catch return setting.on_now;
+        if (files.stamps_equal(&now, &setting.stamps)) return setting.on_now;
+        var scratch: std.heap.ArenaAllocator = .init(setting.gpa);
+        defer scratch.deinit();
+        const loaded = files.load(scratch.allocator(), setting.io, std.Io.Dir.cwd(), setting.files, false) catch return setting.on_now;
+        // The stamps of a bad file too: it is read again only after its next change.
+        setting.stamps = loaded.stamps;
+        if (loaded.bad.len > 0) return setting.on_now;
+        const value = settings_layers.merge(scratch.allocator(), &loaded.stack, "sandbox") catch return setting.on_now;
+        setting.on_now = guard_module.sandbox_on(value.value orelse "\"on\"");
+        return setting.on_now;
+    }
+};
+
+/// ymir's env file in the state root: `NAME=value` lines that only the user reads.
+const ENV_FILE = "env";
+/// The most bytes of ymir's env file that are read; a larger file gives no values.
+const ENV_FILE_BYTES_MAX: usize = 64 << 10;
+/// The most granted secret files that give tokens; the grants after it give none.
+const GRANTED_FILES_MAX: usize = 64;
+
+/// The sources of the known secret values: the process environment, ymir's env file, the
+/// `secrets` setting and the files the user granted from the hidden secret paths
+/// (`secret_grants`). `refresh` builds the set again from all of them, so a new grant or a
+/// changed env file counts from the next batch on, and a removed grant stops counting.
+const SecretSources = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    /// The process environment: one name and value per index.
+    names: []const []const u8,
+    values: []const []const u8,
+    env_file: []const u8,
+    files: files.Files,
+    known: secret_mask.Known,
+
+    fn refresher(sources: *SecretSources) secret_mask.Refresh {
+        return .{ .context = sources, .refresh_fn = refresh_entry };
+    }
+
+    fn refresh_entry(context: ?*anyopaque) void {
+        const sources: *SecretSources = @ptrCast(@alignCast(context.?));
+        sources.refresh();
+    }
+
+    /// Out of memory keeps the values in force.
+    fn refresh(sources: *SecretSources) void {
+        var scratch: std.heap.ArenaAllocator = .init(sources.gpa);
+        defer scratch.deinit();
+        const fresh = sources.build(scratch.allocator()) catch |err| switch (err) {
+            error.OutOfMemory => return,
+        };
+        sources.known.swap(sources.gpa, fresh);
+    }
+
+    /// The values of all sources, sorted. A source that does not read gives nothing.
+    fn build(sources: *const SecretSources, scratch: std.mem.Allocator) std.mem.Allocator.Error!secret_mask.Known {
+        const gpa = sources.gpa;
+        const cwd = std.Io.Dir.cwd();
+        var fresh: secret_mask.Known = .{};
+        errdefer fresh.deinit(gpa);
+        try fresh.add_environ(gpa, sources.names, sources.values);
+        if (cwd.readFileAlloc(sources.io, sources.env_file, scratch, .limited(ENV_FILE_BYTES_MAX))) |text| {
+            try fresh.add_env_text(gpa, text);
+        } else |_| {}
+        const loaded = files.load(scratch, sources.io, cwd, sources.files, false) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => {
+                fresh.sort();
+                return fresh;
+            },
+        };
+        const setting = try settings_layers.merge(scratch, &loaded.stack, "secrets");
+        if (setting.value) |json| try fresh.add_setting(gpa, scratch, json);
+        const grants = try settings_layers.grants_of(scratch, &loaded.stack, "secret_grants");
+        for (grants[0..@min(grants.len, GRANTED_FILES_MAX)]) |path| {
+            const bytes = cwd.readFileAlloc(sources.io, path, scratch, .limited(secret_mask.GRANTED_FILE_MAX)) catch continue;
+            try fresh.add_file_tokens(gpa, bytes);
+        }
+        fresh.sort();
+        return fresh;
     }
 };
 
@@ -2044,6 +2187,73 @@ fn http_serve(server: *std.Io.net.Server, io: std.Io, count: u32) void {
         writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok") catch return;
         writer.interface.flush() catch return;
     }
+}
+
+test "runner process: the sandbox switch reads the settings files again after each change" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var setting: SandboxSetting = .{
+        .gpa = testing.allocator,
+        .io = io,
+        .files = .{ .session = try std.fs.path.join(arena, &.{ base, "settings.json" }) },
+        .stamps = .initFill(.{}),
+        .on_now = true,
+    };
+    // No file: the switch in force holds.
+    try testing.expect(setting.on());
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{\"sandbox\":\"off\"}" });
+    try testing.expect(!setting.on());
+    // A file that does not parse keeps the switch in force.
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{\"sandbox\":" });
+    try testing.expect(!setting.on());
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{\"sandbox\":\"on\"}" });
+    try testing.expect(setting.on());
+}
+
+test "runner process: the secret sources read the env file, the secrets setting and the granted files again at each refresh" {
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const granted = try std.fs.path.join(arena, &.{ base, "granted.txt" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "granted.txt", .data = "token = abcdEFGH1234ijklMNOP\n" });
+    const names = [_][]const u8{ "GH_TOKEN", "PATH" };
+    const values = [_][]const u8{ "envvalue1x", "/usr/bin:/bin" };
+    var sources: SecretSources = .{
+        .gpa = gpa,
+        .io = io,
+        .names = &names,
+        .values = &values,
+        .env_file = try std.fs.path.join(arena, &.{ base, "env" }),
+        .files = .{ .local = try std.fs.path.join(arena, &.{ base, "local.json" }), .session = try std.fs.path.join(arena, &.{ base, "session.json" }) },
+        .known = .{ .io = io },
+    };
+    defer sources.known.deinit(gpa);
+    const text = "envvalue1x filevalue2x settingvalue3x abcdEFGH1234ijklMNOP";
+    // No env file and no settings: the process environment only.
+    sources.refresh();
+    try testing.expectEqualStrings("[secret: gh_token] filevalue2x settingvalue3x abcdEFGH1234ijklMNOP", (try secret_mask.replace(arena, text, &sources.known)).text);
+    try tmp.dir.writeFile(io, .{ .sub_path = "env", .data = "# ymir's keys\nexport API_KEY=\"filevalue2x\"\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "local.json", .data = "{\"secrets\":{\"Deploy\":\"settingvalue3x\"}}" });
+    const grants = try std.json.Stringify.valueAlloc(arena, .{ .secret_grants = &[_][]const u8{granted} }, .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "session.json", .data = grants });
+    sources.refresh();
+    try testing.expectEqualStrings("[secret: gh_token] [secret: api_key] [secret: deploy] [secret: granted_secret]", (try secret_mask.replace(arena, text, &sources.known)).text);
+    // A removed grant stops counting at the next refresh.
+    try tmp.dir.writeFile(io, .{ .sub_path = "session.json", .data = "{\"secret_grants\":[]}" });
+    sources.refresh();
+    try testing.expectEqualStrings("[secret: gh_token] [secret: api_key] [secret: deploy] abcdEFGH1234ijklMNOP", (try secret_mask.replace(arena, text, &sources.known)).text);
 }
 
 test "runner process: a session's bash call runs in the sandbox and its network goes through the proxy" {

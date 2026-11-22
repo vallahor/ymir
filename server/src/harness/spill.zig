@@ -27,7 +27,7 @@ pub const Spill = struct {
     number: std.atomic.Value(u64) = .init(0),
     /// The secret values masked in each file besides the shapes; null: the shapes only. Must
     /// outlive the spill.
-    secrets: ?*const secret_mask.Known = null,
+    secrets: ?*secret_mask.Known = null,
 
     /// Writes `bytes`, its secrets masked, to a new spill file named for `kind`. The path is in
     /// `arena`; null when the harness has no spill folder or the file could not be written (the

@@ -495,7 +495,7 @@ pub const Options = struct {
     spill_run: u64 = 0,
     /// The secret values masked in each spill file besides the shapes; null: the shapes only.
     /// Must outlive the thread.
-    secrets: ?*const secret_mask.Known = null,
+    secrets: ?*secret_mask.Known = null,
     /// The bash program.
     bash: []const u8,
     /// The missing sandbox capabilities the user accepted.
@@ -503,6 +503,18 @@ pub const Options = struct {
     self_exe: []const u8 = "",
     /// Keep a warm shell per profile ready (POSIX).
     warm: bool = true,
+    /// The user's sandbox switch, asked at each command; null: always on.
+    sandbox: ?SandboxSwitch = null,
+};
+
+/// The user's sandbox switch. Off: a command starts as a plain child, with no profile.
+pub const SandboxSwitch = struct {
+    context: *anyopaque,
+    on_fn: *const fn (context: *anyopaque) bool,
+
+    pub fn on(switch_: SandboxSwitch) bool {
+        return switch_.on_fn(switch_.context);
+    }
 };
 
 pub const Procs = struct {
@@ -524,11 +536,12 @@ pub const Procs = struct {
     spill_dir: []const u8,
     spill_run: u64,
     spill_number: u64 = 0,
-    secrets: ?*const secret_mask.Known,
+    secrets: ?*secret_mask.Known,
     bash: []const u8,
     accepted: Capabilities,
     self_exe: []const u8,
     warm: bool,
+    sandbox: ?SandboxSwitch,
     warm_failures: u32 = 0,
     job_counter: u32 = 0,
 
@@ -560,6 +573,7 @@ pub const Procs = struct {
             .accepted = options.accepted,
             .self_exe = options.self_exe,
             .warm = options.warm and !IS_WINDOWS,
+            .sandbox = options.sandbox,
         };
         procs.thread = std.Thread.spawn(.{}, thread_main, .{procs}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -628,6 +642,8 @@ pub const Procs = struct {
         if (request.command.len > COMMAND_MAX) return error.CommandTooLong;
         if (std.mem.findScalar(u8, request.command, 0) != null) return error.BadCommand;
         assert(request.profile < procs.profiles.len);
+        // The switch is read before the lock: it can read the settings files.
+        const plain = request.plain or (if (procs.sandbox) |switch_| !switch_.on() else false);
         procs.mutex.lockUncancelable(procs.io);
         defer procs.mutex.unlock(procs.io);
         if (request.job) {
@@ -640,7 +656,7 @@ pub const Procs = struct {
         var chosen: ?usize = null;
         // A warm shell has the old environment while a new one waits.
         for (procs.slots, 0..) |slot, index| {
-            if (request.plain) break;
+            if (plain) break;
             if (procs.env_next == null and slot.phase == .warm and slot.profile == request.profile) {
                 chosen = index;
                 break;
@@ -664,7 +680,7 @@ pub const Procs = struct {
         slot.job = request.job;
         if (request.job) assert(request.streams == .merged);
         slot.streams = request.streams;
-        slot.plain = request.plain;
+        slot.plain = plain;
         slot.cancel = .none;
         slot.done.reset();
         if (request.job) {

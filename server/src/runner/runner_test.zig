@@ -700,6 +700,61 @@ test "runner: /ymir-mode writes the session mode, starts no turn and makes the n
     try testing.expect(!runner.busy());
 }
 
+test "runner: /ymir-sandbox writes the session switch, starts no turn, refuses an agent's off and shows the header" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const session_file = try std.fs.path.join(testing.allocator, &.{ fixture.root, "session.json" });
+    defer testing.allocator.free(session_file);
+    var options = fixture.options(fixture.root, null);
+    options.settings_files.session = session_file;
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+
+    // A bad word: an error that names it, nothing written.
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-sandbox maybe\"}}}");
+    const bad = try fixture.take();
+    defer testing.allocator.free(bad);
+    try testing.expectEqual(@as(usize, 1), count(bad, "\"id\":1,\"error\":"));
+    try testing.expectEqual(@as(usize, 1), count(bad, "/ymir-sandbox on|off, not \\\"maybe\\\""));
+    try testing.expectEqual(@as(usize, 0), count(bad, "\"type\":"));
+
+    // An agent's text (a worker's task) does not turn the sandbox off.
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-sandbox off\"},\"author\":{\"id\":\"agent\",\"name\":\"\",\"via\":\"agent\"}}}");
+    const refused = try fixture.take();
+    defer testing.allocator.free(refused);
+    try testing.expectEqual(@as(usize, 1), count(refused, "\"id\":2,\"error\":"));
+    try testing.expectEqual(@as(usize, 1), count(refused, "only the user turns the sandbox off"));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, session_file, .{}));
+
+    // The user's off: a session write with item "", no turn, and the header line.
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-sandbox off\"}}}");
+    try testing.expect(!runner.busy());
+    const off = try fixture.take();
+    defer testing.allocator.free(off);
+    try testing.expectEqual(@as(usize, 1), count(off, "\"id\":3,\"result\":{\"item\":\"\",\"queued\":false,\"seq\":"));
+    try testing.expectEqual(@as(usize, 1), count(off, "\"type\":\"settings.updated\""));
+    try testing.expectEqual(@as(usize, 0), count(off, "\"type\":\"turn.started\""));
+    try testing.expectEqual(@as(usize, 1), count(off, "\"status_line\":\"auto \u{b7} no sandbox\""));
+    try testing.expectEqual(@as(usize, 1), count(off, "\"x-ymir/status_key\":\"switches\""));
+    const stored = try std.Io.Dir.cwd().readFileAlloc(testing.io, session_file, testing.allocator, .limited(4096));
+    defer testing.allocator.free(stored);
+    try testing.expect(std.mem.find(u8, stored, "\"sandbox\"") != null);
+    try testing.expect(std.mem.find(u8, stored, "\"off\"") != null);
+
+    // The mode is the other switch: the header shows both.
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-mode full\"}}}");
+    const mode = try fixture.take();
+    defer testing.allocator.free(mode);
+    try testing.expectEqual(@as(usize, 1), count(mode, "\"status_line\":\"full \u{b7} no sandbox\""));
+
+    // An agent may turn it on again.
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-sandbox on\"},\"author\":{\"id\":\"agent\",\"name\":\"\",\"via\":\"agent\"}}}");
+    const on = try fixture.take();
+    defer testing.allocator.free(on);
+    try testing.expectEqual(@as(usize, 1), count(on, "\"id\":5,\"result\":{\"item\":\"\""));
+    try testing.expectEqual(@as(usize, 1), count(on, "\"status_line\":\"full \u{b7} sandbox\""));
+}
+
 test "runner: another /ymir- text is no prompt: idle or busy, the reply has item \"\" and no event" {
     const fixture = try Fixture.init();
     defer fixture.deinit();

@@ -54,6 +54,7 @@ const procs_module = @import("../harness/procs.zig");
 const bash_tool = @import("../harness/bash.zig");
 const Spill = @import("../harness/spill.zig").Spill;
 const file_undo = @import("../agent/file_undo.zig");
+const guard_module = @import("../sandbox/guard.zig");
 
 pub const Agent = agent_module.Agent;
 const claude_module = @import("claude.zig");
@@ -96,6 +97,15 @@ const GRANTS_KEY = "policy_grants";
 /// A `turn/start` text that starts with this is no prompt: it writes the session's security
 /// mode (the client's mode chip). The reply has item "".
 const MODE_COMMAND = "/ymir-mode ";
+/// `/ymir-sandbox on|off` as a `turn/start` text writes the session's `sandbox` setting. The
+/// reply has item "".
+const SANDBOX_COMMAND = "/ymir-sandbox";
+/// The author `via` of a prompt that an agent wrote (a worker's task).
+pub const AGENT_VIA = "agent";
+/// The author `via` prefix of a text that another session sent.
+const SESSION_VIA_PREFIX = "session:";
+/// The `x-ymir/status_key` of the header line of the two switches (mode and sandbox).
+const SWITCHES_STATUS_KEY = "switches";
 /// A `turn/start` text that starts with this and is not a command of the runner is a client's
 /// own command for its agent (as `/ymir-workers {…}`): no prompt. The reply has item "".
 const CLIENT_COMMAND = "/ymir-";
@@ -143,10 +153,20 @@ fn start_env_host_owned(name: []const u8) bool {
 
 /// The words after `/ymir-undo` of a `turn/start` text; null: another text.
 fn undo_words(text: []const u8) ?[]const u8 {
-    if (!std.mem.startsWith(u8, text, UNDO_COMMAND)) return null;
-    const rest = text[UNDO_COMMAND.len..];
+    return command_rest(text, UNDO_COMMAND);
+}
+
+/// The words after `command` of a `turn/start` text; null: another text.
+fn command_rest(text: []const u8, command: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, text, command)) return null;
+    const rest = text[command.len..];
     if (rest.len == 0) return rest;
     return if (std.ascii.isWhitespace(rest[0])) rest else null;
+}
+
+/// An agent wrote the text: a worker's task, or a message of another session.
+fn agent_author(author: protocol.Author) bool {
+    return std.mem.eql(u8, author.via, AGENT_VIA) or std.mem.startsWith(u8, author.via, SESSION_VIA_PREFIX);
 }
 
 pub const OpenError = error{
@@ -1993,6 +2013,9 @@ pub const Runner = struct {
         const params = try runner.params_of(protocol.TurnStartParams, arena, message) orelse return;
         if (params.input.text.len == 0) return runner.reply_kind(message.id, .invalid_params, "input.text: empty");
         if (undo_words(params.input.text)) |words| return runner.undo_command(arena, message, caller, words);
+        if (command_rest(params.input.text, SANDBOX_COMMAND)) |rest| {
+            return runner.sandbox_command(arena, message, caller, std.mem.trim(u8, rest, " \t\r\n"));
+        }
         if (std.mem.startsWith(u8, params.input.text, MODE_COMMAND)) {
             const word = std.mem.trim(u8, params.input.text[MODE_COMMAND.len..], " \t\r\n");
             return runner.mode_command(arena, message, caller, word);
@@ -2037,8 +2060,50 @@ pub const Runner = struct {
         const pairs = [_]files.Pair{.{ .key = "mode", .value = value.written() }};
         switch (try runner.store_settings(arena, .session, &pairs, caller.author)) {
             .refused => |refused| return runner.reply_kind(message.id, refused.kind, refused.text),
-            .seq => |seq| return runner.reply(message.id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = seq }),
+            .seq => |seq| {
+                try runner.publish_switches(arena);
+                return runner.reply(message.id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = seq });
+            },
         }
+    }
+
+    /// `/ymir-sandbox on|off`: a session settings write of `sandbox`, idle or busy; no turn and
+    /// no user item. The shells read it at their next command. Only the user turns the sandbox
+    /// off: an agent's text (a worker's task, a session's message) is refused.
+    fn sandbox_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller, word: []const u8) !void {
+        const value = std.meta.stringToEnum(guard_module.SandboxSwitch, word) orelse {
+            return runner.reply_kind(message.id, .invalid_params, try std.fmt.allocPrint(arena, "/ymir-sandbox on|off, not \"{s}\"", .{word}));
+        };
+        if (value == .off and agent_author(caller.author)) {
+            return runner.reply_kind(message.id, .forbidden, "only the user turns the sandbox off");
+        }
+        const json = switch (value) {
+            .on => "\"on\"",
+            .off => "\"off\"",
+        };
+        const pairs = [_]files.Pair{.{ .key = "sandbox", .value = json }};
+        switch (try runner.store_settings(arena, .session, &pairs, caller.author)) {
+            .refused => |refused| return runner.reply_kind(message.id, refused.kind, refused.text),
+            .seq => |seq| {
+                try runner.publish_switches(arena);
+                return runner.reply(message.id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = seq });
+            },
+        }
+    }
+
+    /// The session header of the two switches in force, as a `status.updated` line:
+    /// `auto · sandbox` or `auto · no sandbox`.
+    fn publish_switches(runner: *Runner, arena: std.mem.Allocator) !void {
+        const mode_value = try layers.merge(arena, &runner.settings.stack, "mode");
+        const mode_word = if (mode_value.value) |json| layers.plain_string(json) orelse "" else "";
+        const mode = SecurityMode.parse(mode_word) orelse .auto;
+        const sandbox_value = try layers.merge(arena, &runner.settings.stack, "sandbox");
+        var buffer: [guard_module.SWITCH_HEADER_MAX]u8 = undefined;
+        _ = try runner.publish(.@"status.updated", runner.turn_or_null(), null, null, protocol.StatusUpdatedData{
+            .busy = runner.busy(),
+            .status_line = guard_module.switch_header(&buffer, mode.text(), guard_module.sandbox_on(sandbox_value.value orelse "\"on\"")),
+            .@"x-ymir/status_key" = SWITCHES_STATUS_KEY,
+        }, null);
     }
 
     // File undo
