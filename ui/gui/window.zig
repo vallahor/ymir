@@ -577,7 +577,9 @@ pub const Renderer = struct {
             var left = viewport.x;
             while (left < right) {
                 const edge = @min(right, left + side - @mod(left, side));
-                if (r.grid.is_dirty(@intCast(@divFloor(left, side)), @intCast(@divFloor(top, side)))) {
+                const column: u32 = @intCast(@divFloor(left, side));
+                const row: u32 = @intCast(@divFloor(top, side));
+                if (r.grid.is_dirty(column, row)) {
                     var y = top;
                     while (y < end) : (y = r.cells.row_end(y, end)) {
                         var x = left;
