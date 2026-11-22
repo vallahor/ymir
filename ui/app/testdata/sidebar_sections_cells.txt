@@ -1,0 +1,100 @@
+frame cell 150x24
+rectangle 0,0 150x24 color=background radius=none tag=app
+scissor_start 58.5,0 32x1
+text 59.5,0 30x1 role=ui color=strong "Add a frame capture to the GUI"
+scissor_end 0,0 0x0
+text 90.5,0 1x1 role=ui color=muted "⋯" icon=more
+rectangle 147,0 2x1 color=surface radius=round tag=panel_pair
+rectangle 147,0 1x1 color=selection radius=round tag=toggle_side
+text 147,0 1x1 role=ui color=strong "◧" icon=panel_left
+rectangle 148,0 1x1 color=selection radius=round tag=toggle_diff
+text 148,0 1x1 role=ui color=strong "◨" icon=panel_right
+scissor_start 0,1 28x23
+rectangle 0,1 28x23 color=surface radius=none tag=sidebar_card
+text 0,1 1x1 role=ui color=muted "⌕" icon=search
+text 2,1 6x1 role=ui color=muted "Search"
+text 24,1 1x1 role=ui color=muted "◉"
+text 25,1 1x1 role=ui color=muted "⊞"
+text 26,1 1x1 role=ui color=muted "✎"
+scissor_start 0,2 27x21
+text 0,2 1x1 role=ui color=faint "⌖"
+text 2,2 6x1 role=small color=muted "Pinned"
+text 0,3 1x1 role=ui color=faint "△"
+scissor_start 2,3 16x1
+text 2,3 16x1 role=ui color=text "Release checkli…"
+scissor_end 0,0 0x0
+text 19,3 4x1 role=small color=faint "ymir"
+text 25,3 2x1 role=small color=faint "1d"
+rectangle 0,5 27x7 color=hover radius=round
+text 0,5 1x1 role=ui color=muted "▱"
+scissor_start 2,5 23x1
+text 2,5 4x1 role=bold color=strong "ymir"
+text 7,5 4x1 role=small color=faint "main"
+scissor_end 0,0 0x0
+text 26,5 1x1 role=ui color=faint "▾" icon=chevron_down
+rectangle 0,6 27x1 color=selection radius=round tag=session_1
+text 2,6 1x1 role=ui color=focus "△"
+scissor_start 4,6 19x1
+text 4,6 19x1 role=ui color=strong "Add a frame captur…"
+scissor_end 0,0 0x0
+text 25,6 2x1 role=small color=faint "3m"
+text 2,7 1x1 role=ui color=success "△"
+scissor_start 4,7 19x1
+text 4,7 19x1 role=ui color=strong "Fix the parser tes…"
+scissor_end 0,0 0x0
+text 24,7 3x1 role=small color=faint "20m"
+text 2,8 1x1 role=ui color=warning "△"
+scissor_start 4,8 19x1
+text 4,8 19x1 role=ui color=text "Review the release…"
+scissor_end 0,0 0x0
+text 25,8 2x1 role=small color=faint "3h"
+text 2,9 1x1 role=ui color=faint "△"
+scissor_start 4,9 19x1
+text 4,9 14x1 role=ui color=text "Write the docs"
+scissor_end 0,0 0x0
+text 25,9 2x1 role=small color=faint "1d"
+text 2,10 1x1 role=ui color=faint "△"
+scissor_start 4,10 19x1
+text 4,10 16x1 role=ui color=text "Bench the parser"
+scissor_end 0,0 0x0
+text 25,10 2x1 role=small color=faint "3d"
+text 3,11 11x1 role=small color=muted "Show 2 more"
+rectangle 0,13 27x2 color=hover radius=round
+text 0,13 1x1 role=ui color=muted "▱"
+scissor_start 2,13 23x1
+text 2,13 4x1 role=bold color=strong "odin"
+text 7,13 3x1 role=small color=faint "dev"
+scissor_end 0,0 0x0
+text 26,13 1x1 role=ui color=faint "▾" icon=chevron_down
+text 2,14 1x1 role=ui color=success "△"
+scissor_start 4,14 19x1
+text 4,14 17x1 role=ui color=strong "Draw the renderer"
+scissor_end 0,0 0x0
+text 25,14 2x1 role=small color=faint "2h"
+text 0,16 1x1 role=ui color=muted "▱"
+scissor_start 2,16 23x1
+text 2,16 5x1 role=bold color=text "notes"
+scissor_end 0,0 0x0
+text 26,16 1x1 role=ui color=faint "›" icon=chevron_right
+scissor_end 0,0 0x0
+text 0,23 1x1 role=ui color=muted "⚙"
+border 0,1 28x23 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar_card
+scissor_end 0,0 0x0
+scissor_start 28,1 77x23
+text 30,1 12x1 role=ui color=muted "No items yet"
+scissor_start 28,20 77x3
+rectangle 28,20 77x3 color=surface radius=none tag=prompt
+text 29,21 6x1 role=ui color=faint "Prompt"
+border 28,20 77x3 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
+scissor_end 0,0 0x0
+scissor_start 28,23 77x1
+text 80,23 8x1 role=ui color=muted "no model" tag=status_model
+text 89,23 10x1 role=ui color=muted "-/- tokens" tag=status_tokens
+text 100,23 5x1 role=ui color=muted "$0.00" tag=status_cost
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+scissor_start 105,1 45x23
+rectangle 105,1 45x23 color=surface radius=none tag=right_card
+text 107,1 4x1 role=ui color=text "Diff"
+border 105,1 45x23 color=border kind=thin radius=none width=1,0,0,0 tag=right_card
+scissor_end 0,0 0x0

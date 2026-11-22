@@ -114,6 +114,13 @@ pub const SessionEntry = struct {
     id: Span,
     title: Span,
     status: wire.SessionStatus,
+    /// The last activity in seconds since 1970; 0: not known.
+    active_s: i64 = 0,
+    /// The session's project: an index of `App.side.projects`.
+    project: u8 = 0,
+    pinned: bool = false,
+    /// Written since the user last opened it.
+    unread: bool = false,
 };
 
 pub const App = struct {
@@ -135,6 +142,7 @@ pub const App = struct {
     timeline: Timeline,
     view: timeline_view.View = .{},
     composer: composer_file.Composer = .{},
+    side: sidebar.Side = .{},
     popup_style: PopupStyle = .modal,
     card: card_file.Card = .{},
     palette: palette_file.Palette = .{},
@@ -254,6 +262,7 @@ pub const App = struct {
                 .id = id,
                 .title = title,
                 .status = summary.status,
+                .active_s = sidebar.epoch_seconds(summary.last_active) orelse 0,
             });
         }
         const count = app.session_count();
@@ -488,7 +497,11 @@ pub const App = struct {
         try frame_layout.cards_begin(ctx, @src());
         if (cards.sidebar > 0) {
             try frame_layout.card_begin(ctx, @src(), .sidebar, cards.sidebar);
-            try sidebar.draw(app, ctx, lines_total, app.focus == .sidebar);
+            try sidebar.draw(app, ctx, .{
+                .width = cards.sidebar,
+                .height = cards_height,
+                .focused = app.focus == .sidebar,
+            });
             frame_layout.card_end(ctx);
         }
         try frame_layout.card_begin(ctx, @src(), .center, cards.center);
@@ -783,10 +796,8 @@ pub const App = struct {
     fn sidebar_key(app: *App, key_command: KeyCommand) void {
         const count = app.session_count();
         switch (key_command) {
-            .up => app.selected -|= 1,
-            .down => {
-                if (app.selected + 1 < count) app.selected += 1;
-            },
+            .up => sidebar.step(app, .up),
+            .down => sidebar.step(app, .down),
             .enter => {
                 if (app.selected < count) {
                     app.intent = .{ .open = app.selected };

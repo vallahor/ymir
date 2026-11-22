@@ -10,24 +10,32 @@ text 757,9 8x16 role=ui color=strong "◧" icon=panel_left
 text 779,9 8x16 role=ui color=muted "◨" icon=panel_right
 scissor_start 2,32 160x366
 rectangle 2,32 160x366 color=surface radius=round tag=sidebar_card
-text 14,34 64x16 role=bold color=text "Sessions"
-text 122,34 40x16 role=ui color=muted "n new"
-scissor_start 2,52 160x340
-scissor_start 14,54 88x16
-text 14,54 112x16 role=ui color=text "Fix the parser"
+text 28,48 8x16 role=ui color=muted "⌕" icon=search
+text 44,48 48x16 role=ui color=muted "Search"
+text 106,48 8x16 role=ui color=muted "◉"
+text 140,48 8x16 role=ui color=muted "⊞"
+text 174,48 8x16 role=ui color=muted "✎"
+scissor_start 10,72 184x274
+rectangle 10,72 184x126 color=hover radius=round
+text 28,80 8x16 role=ui color=muted "▱"
+scissor_start 44,88 118x0
 scissor_end 0,0 0x0
-text 106,54 56x16 role=ui color=accent "running"
-rectangle 2,72 160x20 color=selection radius=none tag=session_1
-text 2,74 8x16 role=ui color=accent "●"
-scissor_start 14,74 112x16
-text 14,74 48x16 role=ui color=strong "s_beta"
+text 170,80 8x16 role=ui color=faint "▾" icon=chevron_down
+text 36,111 8x16 role=ui color=accent "△"
+scissor_start 52,111 94x16
+text 52,111 48x16 role=ui color=text "Fix t…"
 scissor_end 0,0 0x0
-text 130,74 32x16 role=ui color=muted "idle"
-scissor_start 14,94 56x16
-text 14,94 112x16 role=ui color=text "Write the docs"
+rectangle 10,134 184x30 color=selection radius=round tag=session_1
+text 36,141 8x16 role=ui color=focus "△"
+scissor_start 52,141 94x16
+text 52,141 48x16 role=ui color=strong "s_beta"
 scissor_end 0,0 0x0
-text 74,94 88x16 role=ui color=warning "interrupted"
+text 36,171 8x16 role=ui color=warning "△"
+scissor_start 52,171 94x16
+text 52,171 48x16 role=ui color=text "Write…"
 scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+text 22,360 8x16 role=ui color=muted "⚙"
 scissor_end 0,0 0x0
 scissor_start 164,32 634x366
 rectangle 164,32 634x366 color=surface radius=round tag=center_card

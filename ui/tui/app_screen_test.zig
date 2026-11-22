@@ -662,10 +662,11 @@ test "tui app: two ymir-tui for two folders on one host; FOLDER that the host do
     var second: Side = .{};
     try second.start(&fixture, folder);
     defer second.stop();
-    try second.wait_for("No sessions");
+    try second.wait_for("Search");
     try second.write("n");
     try second.wait_for("No items yet");
-    try testing.expect(!try second.shows("No sessions"));
+    // The new session's row shows with its status icon.
+    try testing.expect(try second.shows("△"));
     try testing.expect(!try second.shows("failed"));
     // The new session is open and the composer has the keys.
     try second.write("hello from the second folder");
@@ -677,7 +678,7 @@ test "tui app: two ymir-tui for two folders on one host; FOLDER that the host do
     var first: Side = .{};
     try first.start(&fixture, null);
     defer first.stop();
-    try first.wait_for("No sessions");
+    try first.wait_for("Search");
     try first.write("n");
     try first.wait_for("No items yet");
 
@@ -718,7 +719,7 @@ test "tui app: a folder the host refuses gives notices and the app goes on; a mi
     try refused.start(&fixture, home);
     defer refused.stop();
     try refused.wait_for("project/sessions failed: ");
-    try refused.wait_for("No sessions");
+    try refused.wait_for("Search");
     try refused.write("n");
     try refused.wait_for("session/create failed: ");
     try refused.write("typed after the failure");
