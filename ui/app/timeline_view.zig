@@ -316,11 +316,21 @@ pub const View = struct {
         }
         if (view.cached.items.len == before) try view.cached.append(gpa, .{ .row = row.index, .kind = kind });
         view.cached.items[before].first = true;
-        if (row.extra.len == 0) return;
-        const failure = first_line(row.extra);
-        const base: Line = .{ .row = row.index, .kind = .failure, .len = @intCast(failure.len) };
-        const runs = plain_runs(failure, .ui, &runs_buffer);
-        try view.add_pieces(gpa, layout.measure, base, failure, runs, layout.width);
+        // Each line of the error wraps: its later lines say what to do next. An empty line
+        // between two parts does not show.
+        var parts = std.mem.splitScalar(u8, row.extra, '\n');
+        while (parts.next()) |part| {
+            if (view.cached.items.len - before >= LINES_MAX) break;
+            if (part.len == 0) continue;
+            const base: Line = .{
+                .row = row.index,
+                .kind = .failure,
+                .start = @intCast(part.ptr - row.extra.ptr),
+                .len = @intCast(part.len),
+            };
+            const runs = plain_runs(part, .ui, &runs_buffer);
+            try view.add_pieces(gpa, layout.measure, base, part, runs, layout.width);
+        }
     }
 
     /// The lines of `content` wrapped at `width`: `base` with each piece.
@@ -686,7 +696,7 @@ fn draw_line(view: *const View, ctx: *Context, line: Line, row: RowView) Error!v
         .patch_path,
         .script,
         => block_of(row)[line.start..][0..line.len],
-        .failure => row.extra[0..line.len],
+        .failure => row.extra[line.start..][0..line.len],
         // A count, not a part of a text.
         .more => "",
         else => row.body[line.start..][0..line.len],

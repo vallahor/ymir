@@ -29,6 +29,38 @@ pub const Wake = union(enum) {
     timeout,
 };
 
+/// A frame that asks for the next one gets it after this interval: at most 60 frames a second.
+pub const FRAME_INTERVAL_MS: u64 = 16;
+
+/// When a frame loop draws: after an event, when the frame's timer is due, or after the frame
+/// interval when the frame asked for the next one. Else it waits with no limit.
+pub const Schedule = struct {
+    wake_at_ms: ?u64 = null,
+    input: bool = false,
+
+    pub fn after_frame(frame: *const command.Frame, now_ms: u64) Schedule {
+        var wake_at_ms = frame.wake_at_ms;
+        if (frame.refresh != null) {
+            const next = now_ms + FRAME_INTERVAL_MS;
+            wake_at_ms = if (wake_at_ms) |at| @min(at, next) else next;
+        }
+        return .{ .wake_at_ms = wake_at_ms };
+    }
+
+    pub fn due(schedule: Schedule, now_ms: u64) bool {
+        if (schedule.input) return true;
+        const at = schedule.wake_at_ms orelse return false;
+        return now_ms >= at;
+    }
+
+    /// The wait before the next check; null: until an event.
+    pub fn timeout_ms(schedule: Schedule, now_ms: u64) ?u32 {
+        const at = schedule.wake_at_ms orelse return null;
+        if (at <= now_ms) return 0;
+        return @intCast(@min(at - now_ms, std.math.maxInt(u32)));
+    }
+};
+
 /// The first required declaration that `R` lacks, or null.
 pub fn missing(comptime R: type) ?[]const u8 {
     for (required) |name| {

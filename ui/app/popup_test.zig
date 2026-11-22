@@ -267,6 +267,27 @@ test "app palette: a command goes into the composer; / in a typed text is text" 
     try testing.expectEqualStrings("/review /", app.composer.text());
 }
 
+test "app palette: with no model listed the models level says to type provider/id; Enter writes it" {
+    var screen: Screen = .{};
+    try screen.init(cells);
+    defer screen.deinit();
+    const app = &screen.app;
+    try app.palette.fill(gpa, .{}, .{});
+    try screen.t.type_char('/');
+    try screen.t.write_text("model");
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expectEqual(.models, app.palette.level);
+    const no_model = @import("palette.zig").NO_MODEL_TEXT;
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), no_model) != null);
+    try screen.t.write_text("anthropic/claude-x");
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expect(!app.palette.shown);
+    try testing.expectEqual(Intent{ .write_setting = .typed }, app.take_intent());
+    try testing.expectEqualStrings("anthropic/claude-x", app.palette.typed_model());
+}
+
 /// The `@` word asks for files; the list shows over the composer and Tab puts the path after
 /// the `@`.
 fn finder_frames(frame_metrics: Metrics, comptime golden: []const u8) !void {

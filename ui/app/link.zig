@@ -21,6 +21,11 @@ const Change = ymir_client.timeline.Change;
 
 /// The sessions one `project/sessions` call asks for.
 pub const SESSIONS_PAGE: i64 = 200;
+/// The host's messages one `read_host` reads; the rest wait for the next pass, after a frame.
+const MESSAGES_PER_PASS_MAX = 256;
+/// After a link loss `relink` tries this often to connect again, this far apart.
+const RECONNECT_TRIES_MAX = 50;
+const RECONNECT_DELAY_MS = 100;
 /// The paths one `x-ymir/files/find` asks for.
 const FIND_LIMIT: i64 = finder_file.PATHS_MAX;
 
@@ -206,6 +211,10 @@ fn write_setting(
             key = "model";
             value = .{ .string = try arena.dupe(u8, name) };
         },
+        .typed => {
+            key = "model";
+            value = .{ .string = try arena.dupe(u8, app.palette.typed_model()) };
+        },
         .setting => |setting| {
             const entry = &status_file.SETTINGS[setting.setting];
             key = entry.key;
@@ -272,6 +281,49 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
         },
         else => return change,
     }
+}
+
+/// Reads what the host sent, with no wait, into the app: at most MESSAGES_PER_PASS_MAX
+/// messages. True when the app changed or more may wait.
+pub fn read_host(app: *App, client: *Client, arena: Allocator, project: []const u8) !bool {
+    var changed = false;
+    for (0..MESSAGES_PER_PASS_MAX) |_| {
+        const polled = client.poll_message(arena) catch |err| switch (err) {
+            error.Closed, error.NotConnected => {
+                try relink(app, client, arena, project);
+                return true;
+            },
+            else => |other| return other,
+        };
+        const message = polled orelse return changed;
+        switch (try apply(app, arena, message)) {
+            .ignored => {},
+            .applied => changed = true,
+            // The host lost events for this client: a new snapshot of the open session.
+            .resync => if (app.current()) |current| {
+                try open(app, client, arena, try arena.dupe(u8, current));
+                changed = true;
+            },
+        }
+    }
+    return true;
+}
+
+/// After a link loss: connect to the same socket again and subscribe after the last seq the
+/// app got (the client's reconnect), then load the list again. The screen does not draw while
+/// it tries.
+pub fn relink(app: *App, client: *Client, arena: Allocator, project: []const u8) !void {
+    for (0..RECONNECT_TRIES_MAX) |_| {
+        if (client.reconnect(arena)) |_| {
+            try load_sessions(app, client, arena, project);
+            return;
+        } else |err| switch (err) {
+            error.FileNotFound, error.ConnectionRefused, error.Closed, error.NotConnected => {},
+            else => |other| return other,
+        }
+        try client.io.sleep(.fromMilliseconds(RECONNECT_DELAY_MS), .awake);
+    }
+    return error.HostGone;
 }
 
 /// The data of an event for the status row; null: it does not decode, and the row keeps what
