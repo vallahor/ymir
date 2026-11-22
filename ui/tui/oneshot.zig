@@ -1,0 +1,635 @@
+//! `ymir-tui -p PROMPT [dir]`: one prompt through the host with no screen. It is a client of
+//! the wire only, as the app screen is: it creates a session, writes its mode and model, starts
+//! one turn, answers every approval and dialog with no (nobody is there to answer), and waits
+//! until the session is idle with no live worker. The output is the answer (`text`), one result
+//! object (`json`), or each event of the session on its own line and then the result object
+//! (`stream-json`). With `--max-cost` it reads the `x-ymir/usage` events and interrupts the
+//! session's turn when the cost reaches the value.
+
+const std = @import("std");
+const ymir_client = @import("ymir_client");
+
+const Allocator = std.mem.Allocator;
+const Writer = std.Io.Writer;
+const Client = ymir_client.Client;
+const discover = ymir_client.discover;
+const wire = ymir_client.wire;
+
+pub const USAGE =
+    \\usage: ymir-tui -p PROMPT [--output-format text|json|stream-json] [--mode read-only|ask|auto|full] [--model PROVIDER/ID] [--max-cost USD] [dir]
+    \\  -p PROMPT  the prompt (- = read it from stdin); --print is the same flag
+    \\  --output-format  text: the answer (default); json: one result object; stream-json: one event per line, then the result object
+    \\  --mode  the session's security mode (default: the project's)
+    \\  --model  the model, as provider/id (default: the session's)
+    \\  --max-cost USD  stop the run when it costs this much (exit code 3)
+    \\  dir  the working folder (default: the current folder)
+    \\  exit codes: 0 done, 1 error (the run failed, no host), 2 usage, 3 the cost cap stopped the run
+    \\
+;
+
+/// The exit code of a run.
+pub const Exit = enum(u8) { done = 0, failed = 1, usage = 2, capped = 3 };
+pub const OutputFormat = enum { text, json, @"stream-json" };
+/// The security modes (the settings key `mode`).
+pub const Mode = enum { @"read-only", ask, auto, full };
+
+/// The highest `--max-cost` in US$: a guard against a typo, not a budget.
+pub const COST_MAX: f64 = 1_000_000;
+pub const PROMPT_BYTES_MAX: u32 = 1024 * 1024;
+/// Idle with no live worker this long: the turn chain ended (a worker's answer can start a
+/// turn after an idle moment).
+pub const SETTLE_MS: i64 = 1000;
+/// After the cap: the longest wait for the interrupted turn to end.
+pub const CAP_WAIT_MS: i64 = 30_000;
+/// The longest run: past it the run ends as failed.
+pub const RUN_MS_MAX: i64 = 24 * 60 * 60 * 1000;
+/// The workers of the session one run tracks.
+pub const WORKERS_MAX: u32 = 256;
+/// The wait between two reads of the socket when nothing came.
+const POLL_MS: u32 = 20;
+/// The host's messages one pass reads; the rest wait for the next pass.
+const MESSAGES_PER_PASS_MAX: u32 = 256;
+/// The passes of one run. The clock (`RUN_MS_MAX`) ends a run first: a pass with no message
+/// sleeps `POLL_MS`, and a pass with messages reads at least one.
+const PASSES_MAX: u64 = 1 << 40;
+const PATH_BYTES_MAX = 4096;
+const NOTE_BYTES_MAX = 512;
+const NAME = "ymir-tui -p";
+const CAP_NOTE = "the run reached its cost cap (--max-cost)";
+const HOST_CLOSED = "the host closed the connection";
+
+pub const Options = struct {
+    /// The prompt; "-": read it from stdin.
+    prompt: []const u8 = "",
+    format: OutputFormat = .text,
+    /// Null: the project's mode.
+    mode: ?Mode = null,
+    /// `provider/id`; null: the session's model.
+    model: ?[]const u8 = null,
+    /// US$; null: no cap.
+    max_cost: ?f64 = null,
+    /// The working folder: the session's project holds it.
+    dir: []const u8 = ".",
+    help: bool = false,
+};
+
+pub const ParseError = error{ MissingValue, TwoPrompts, BadFormat, BadMode, BadModel, BadCost, UnknownFlag, TwoDirs, NoPrompt };
+
+const Flag = enum { @"-p", @"--print", @"--output-format", @"--mode", @"--model", @"--max-cost", @"-h", @"--help", @"--" };
+
+/// The command line (without the program name) asks for a one-shot run: `-p` or `--print`
+/// before `--`.
+pub fn wanted(args: []const []const u8) bool {
+    for (args) |arg| {
+        const flag = std.meta.stringToEnum(Flag, arg) orelse continue;
+        switch (flag) {
+            .@"--" => return false,
+            .@"-p", .@"--print" => return true,
+            else => {},
+        }
+    }
+    return false;
+}
+
+/// The options of a command line without the program name.
+pub fn parse(args: []const []const u8) ParseError!Options {
+    var options: Options = .{};
+    var have_prompt = false;
+    var have_dir = false;
+    var flags = true;
+    var index: usize = 0;
+    while (index < args.len) : (index += 1) {
+        const arg = args[index];
+        const flag = (if (flags) std.meta.stringToEnum(Flag, arg) else null) orelse {
+            if (flags and arg.len > 1 and arg[0] == '-') return error.UnknownFlag;
+            if (have_dir) return error.TwoDirs;
+            options.dir = arg;
+            have_dir = true;
+            continue;
+        };
+        switch (flag) {
+            .@"--" => {
+                flags = false;
+                continue;
+            },
+            .@"-h", .@"--help" => {
+                options.help = true;
+                continue;
+            },
+            .@"-p", .@"--print", .@"--output-format", .@"--mode", .@"--model", .@"--max-cost" => {},
+        }
+        if (index + 1 >= args.len) return error.MissingValue;
+        index += 1;
+        const value = args[index];
+        switch (flag) {
+            .@"-p", .@"--print" => {
+                if (have_prompt) return error.TwoPrompts;
+                options.prompt = value;
+                have_prompt = true;
+            },
+            .@"--output-format" => options.format = std.meta.stringToEnum(OutputFormat, value) orelse return error.BadFormat,
+            .@"--mode" => options.mode = std.meta.stringToEnum(Mode, value) orelse return error.BadMode,
+            .@"--model" => {
+                const slash = std.mem.findScalar(u8, value, '/') orelse return error.BadModel;
+                if (slash == 0 or slash + 1 == value.len) return error.BadModel;
+                options.model = value;
+            },
+            .@"--max-cost" => {
+                const cost = std.fmt.parseFloat(f64, value) catch return error.BadCost;
+                if (!(cost > 0) or cost > COST_MAX) return error.BadCost;
+                options.max_cost = cost;
+            },
+            .@"--", .@"-h", .@"--help" => unreachable,
+        }
+    }
+    if (!have_prompt and !options.help) return error.NoPrompt;
+    return options;
+}
+
+/// What is wrong with a command line, for a person.
+pub fn describe(err: ParseError) []const u8 {
+    return switch (err) {
+        error.MissingValue => "a flag without its value",
+        error.TwoPrompts => "more than one prompt",
+        error.BadFormat => "--output-format is text, json or stream-json",
+        error.BadMode => "--mode is read-only, ask, auto or full",
+        error.BadModel => "--model is provider/id",
+        error.BadCost => "--max-cost is a number of USD above 0",
+        error.UnknownFlag => "unknown flag",
+        error.TwoDirs => "more than one dir",
+        error.NoPrompt => "no prompt (-p PROMPT)",
+    };
+}
+
+/// `ymir-tui -p ...` (`args` without the program name): the exit code. It connects to the host
+/// of the state folder, or starts one that serves the working folder.
+pub fn main_run(init: std.process.Init, args: []const []const u8) !u8 {
+    const io = init.io;
+    var stdout_buffer: [4096]u8 = undefined;
+    var stdout = std.Io.File.stdout().writer(io, &stdout_buffer);
+    const out = &stdout.interface;
+    var stderr_buffer: [1024]u8 = undefined;
+    var stderr = std.Io.File.stderr().writer(io, &stderr_buffer);
+    const err_out = &stderr.interface;
+
+    var options = parse(args) catch |err| {
+        try err_out.print(NAME ++ ": {s}\n" ++ USAGE, .{describe(err)});
+        try err_out.flush();
+        return @backingInt(Exit.usage);
+    };
+    if (options.help) {
+        try out.writeAll(USAGE);
+        try out.flush();
+        return @backingInt(Exit.done);
+    }
+    if (std.mem.eql(u8, options.prompt, "-")) {
+        var stdin_buffer: [4096]u8 = undefined;
+        var stdin = std.Io.File.stdin().reader(io, &stdin_buffer);
+        options.prompt = stdin.interface.allocRemaining(init.arena.allocator(), .limited(PROMPT_BYTES_MAX)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.StreamTooLong => return fail(err_out, "the prompt on stdin is longer than {d} bytes\n", .{PROMPT_BYTES_MAX}),
+            error.ReadFailed => return fail(err_out, "cannot read the prompt from stdin\n", .{}),
+        };
+    }
+    if (std.mem.trim(u8, options.prompt, " \t\r\n").len == 0) {
+        try err_out.writeAll(NAME ++ ": the prompt is empty\n" ++ USAGE);
+        try err_out.flush();
+        return @backingInt(Exit.usage);
+    }
+    var dir_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const dir_len = std.Io.Dir.cwd().realPathFile(io, options.dir, &dir_buffer) catch |err|
+        return fail(err_out, "no folder at {s}: {t}\n", .{ options.dir, err });
+    const dir = dir_buffer[0..dir_len];
+
+    var socket_buffer: [ymir_client.client.SOCKET_PATH_BYTES_MAX]u8 = undefined;
+    const socket_path = discover.default_socket_path(&socket_buffer, init.environ_map) catch |err| switch (err) {
+        error.NoStateFolder => return fail(err_out, "no state folder: set HOME or YMIR_STATE_DIR\n", .{}),
+        error.NoSpaceLeft => return fail(err_out, "the host socket path is too long\n", .{}),
+    };
+    var server_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const server_path = discover.server_next_to_self(io, &server_buffer) catch |err|
+        return fail(err_out, "no server next to this program: {t}\n", .{err});
+    var client: Client = try .init(init.gpa, io, .{ .name = "ymir-tui" });
+    defer client.deinit();
+    _ = discover.connect_or_start(&client, io, socket_path, .{
+        .server_path = server_path,
+        .args = &.{ "--project", dir },
+    }) catch |err| return fail(err_out, "no host at {s}: {t}\n", .{ socket_path, err });
+    var arena_state: std.heap.ArenaAllocator = .init(init.gpa);
+    defer arena_state.deinit();
+    _ = client.handshake(arena_state.allocator()) catch |err|
+        return @backingInt(try call_failed(&client, err_out, "initialize", err));
+    const exit = try run(init.gpa, &client, options, dir, out, err_out);
+    try out.flush();
+    try err_out.flush();
+    return @backingInt(exit);
+}
+
+fn fail(err_out: *Writer, comptime format: []const u8, args: anytype) Writer.Error!u8 {
+    try err_out.print(NAME ++ ": " ++ format, args);
+    try err_out.flush();
+    return @backingInt(Exit.failed);
+}
+
+/// The worker states of a live worker; any other state is an ended one.
+const LiveState = enum { queued, running, sleeping };
+
+const Worker = struct {
+    id_buffer: [ymir_client.client.SESSION_ID_BYTES_MAX]u8 = undefined,
+    id_len: u8 = 0,
+    live: bool = false,
+
+    fn id(worker: *const Worker) []const u8 {
+        return worker.id_buffer[0..worker.id_len];
+    }
+};
+
+/// What one run saw of its session.
+const Run = struct {
+    gpa: Allocator,
+    session: []const u8,
+    max_cost: ?f64,
+    /// The text of the last agent message.
+    answer: std.ArrayList(u8) = .empty,
+    /// The last error: an agent message's or an error notice's.
+    failure: std.ArrayList(u8) = .empty,
+    /// The status of the last `turn.completed`.
+    status: ?wire.TurnStatus = null,
+    turns_done: u32 = 0,
+    /// A turn runs: `turn/start` was sent, or the host says so.
+    busy: bool = true,
+    /// The sums of the `turn.completed` usages.
+    turn_cost: f64 = 0,
+    turn_tokens: i64 = 0,
+    /// The highest tree total of the `x-ymir/usage` events.
+    usage_cost: f64 = 0,
+    usage_tokens: i64 = 0,
+    /// `session/stats` at the end.
+    stats_cost: f64 = 0,
+    stats_tokens: i64 = 0,
+    workers: [WORKERS_MAX]Worker = undefined,
+    worker_count: u32 = 0,
+    capped: bool = false,
+    /// A turn runs past the cap: the next pass interrupts it.
+    interrupt_wanted: bool = false,
+
+    fn deinit(state: *Run) void {
+        state.answer.deinit(state.gpa);
+        state.failure.deinit(state.gpa);
+    }
+
+    /// The cost so far in US$: the session's and its workers'.
+    fn cost(state: *const Run) f64 {
+        return @max(state.usage_cost, state.turn_cost, state.stats_cost);
+    }
+
+    fn tokens(state: *const Run) i64 {
+        return @max(state.usage_tokens, state.turn_tokens, state.stats_tokens);
+    }
+
+    fn over_cap(state: *const Run) bool {
+        const max_cost = state.max_cost orelse return false;
+        return state.cost() >= max_cost;
+    }
+
+    /// The run went well: its last turn completed with no error and no cap.
+    fn ok(state: *const Run) bool {
+        return !state.capped and state.status == .completed and state.failure.items.len == 0;
+    }
+
+    fn exit(state: *const Run) Exit {
+        if (state.capped) return .capped;
+        return if (state.ok()) .done else .failed;
+    }
+
+    fn live_workers(state: *const Run) u32 {
+        var count: u32 = 0;
+        for (state.workers[0..state.worker_count]) |worker| {
+            if (worker.live) count += 1;
+        }
+        return count;
+    }
+
+    /// The turn chain ended: a turn ended, none runs and no worker lives.
+    fn settled(state: *const Run) bool {
+        return state.turns_done > 0 and !state.busy and state.live_workers() == 0;
+    }
+
+    fn set(state: *Run, list: *std.ArrayList(u8), text: []const u8) error{OutOfMemory}!void {
+        list.clearRetainingCapacity();
+        try list.appendSlice(state.gpa, text);
+    }
+
+    /// One event of the session into the run. A `request.opened` returns its request: the
+    /// caller answers it with no.
+    fn apply(state: *Run, arena: Allocator, event: wire.Event) error{ OutOfMemory, TooManyWorkers }!?wire.Request {
+        switch (event.type) {
+            .@"turn.started" => {
+                state.busy = true;
+                if (state.capped) state.interrupt_wanted = true;
+            },
+            .@"turn.completed" => {
+                const data = try decode(wire.TurnCompletedData, arena, event.data) orelse return null;
+                state.busy = false;
+                state.turns_done += 1;
+                state.status = data.status;
+                state.turn_cost += data.usage.cost;
+                state.turn_tokens += data.usage.input + data.usage.output + data.usage.cache_read + data.usage.cache_write;
+            },
+            .@"status.updated" => {
+                const data = try decode(wire.StatusUpdatedData, arena, event.data) orelse return null;
+                state.busy = data.busy;
+            },
+            .@"item.completed" => {
+                const item = try decode(wire.Item, arena, event.data) orelse return null;
+                switch (item.kind) {
+                    .agent_message => {
+                        const data = try decode(wire.AgentMessageData, arena, item.data) orelse return null;
+                        try state.set(&state.answer, data.text);
+                        if (data.@"x-ymir/error".len > 0) try state.set(&state.failure, data.@"x-ymir/error");
+                    },
+                    .notice => {
+                        const data = try decode(wire.NoticeData, arena, item.data) orelse return null;
+                        if (data.level == .@"error") try state.set(&state.failure, data.text);
+                    },
+                    else => {},
+                }
+            },
+            .@"request.opened" => return try decode(wire.Request, arena, event.data),
+            .@"worker.updated" => {
+                const data = try decode(wire.WorkerUpdatedData, arena, event.data) orelse return null;
+                try state.set_worker(data.session, std.meta.stringToEnum(LiveState, data.state) != null);
+            },
+            .@"x-ymir/usage" => {
+                const data = try decode(wire.UsageData, arena, event.data) orelse return null;
+                const total = data.tree_total;
+                state.usage_cost = @max(state.usage_cost, total.cost orelse 0);
+                state.usage_tokens = @max(state.usage_tokens, total.input + total.output + total.cache_read + total.cache_write);
+            },
+            else => {},
+        }
+        return null;
+    }
+
+    fn set_worker(state: *Run, id: []const u8, live: bool) error{TooManyWorkers}!void {
+        for (state.workers[0..state.worker_count]) |*worker| {
+            if (std.mem.eql(u8, worker.id(), id)) {
+                worker.live = live;
+                return;
+            }
+        }
+        if (state.worker_count == WORKERS_MAX) return error.TooManyWorkers;
+        const worker = &state.workers[state.worker_count];
+        worker.* = .{ .live = live };
+        const length = @min(id.len, worker.id_buffer.len);
+        @memcpy(worker.id_buffer[0..length], id[0..length]);
+        worker.id_len = @intCast(length);
+        state.worker_count += 1;
+    }
+};
+
+/// The data of an event or an item as `T`; null when it is not one.
+fn decode(comptime T: type, arena: Allocator, value: wire.Value) error{OutOfMemory}!?T {
+    return std.json.parseFromValueLeaky(T, arena, value, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
+    };
+}
+
+/// The status in the result object: the last turn's, or the cap.
+pub const ResultStatus = enum { completed, interrupted, failed, running, cost_cap, none };
+
+/// The result object of `json` and the last line of `stream-json`.
+const ResultLine = struct {
+    type: []const u8 = "result",
+    result: []const u8,
+    session_id: []const u8,
+    status: ResultStatus,
+    /// US$: the session's and its workers'.
+    cost: f64,
+    tokens: i64,
+    /// The turns that ended.
+    turns: u32,
+    is_error: bool,
+    @"error": ?[]const u8 = null,
+};
+
+const ENCODE: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
+
+/// Runs `options.prompt` in a new session under `root` on the host of `client` (connected and
+/// initialized) and writes the output. The exit code says how the run ended.
+pub fn run(gpa: Allocator, client: *Client, options: Options, root: []const u8, out: *Writer, err_out: *Writer) !Exit {
+    const io = client.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var pass_state: std.heap.ArenaAllocator = .init(gpa);
+    defer pass_state.deinit();
+
+    const created = client.call(arena, .@"session/create", .{ .root = root }) catch |err|
+        return call_failed(client, err_out, "session/create", err);
+    const session = created.session.id;
+    _ = client.subscribe(arena, .{ .session = session, .snapshot = .none }) catch |err|
+        return call_failed(client, err_out, "session/subscribe", err);
+    if (options.mode) |mode| {
+        _ = client.call(arena, .@"settings/write", .{
+            .session = session,
+            .scope = .session,
+            .key = "mode",
+            .value = .{ .string = @tagName(mode) },
+        }) catch |err| return call_failed(client, err_out, "settings/write", err);
+    }
+    if (options.model) |model| {
+        _ = client.call(arena, .@"settings/write", .{
+            .session = session,
+            .scope = .session,
+            .key = "model",
+            .value = .{ .string = model },
+        }) catch |err| return call_failed(client, err_out, "settings/write", err);
+    }
+    _ = client.call(arena, .@"turn/start", .{ .session = session, .input = .{ .text = options.prompt } }) catch |err|
+        return call_failed(client, err_out, "turn/start", err);
+
+    var state: Run = .{ .gpa = gpa, .session = session, .max_cost = options.max_cost };
+    defer state.deinit();
+    const started_ms = now_ms(io);
+    var idle_since_ms: ?i64 = null;
+    var capped_at_ms: i64 = 0;
+    var host_closed = false;
+    for (0..PASSES_MAX) |_| {
+        _ = pass_state.reset(.retain_capacity);
+        const pass = pass_state.allocator();
+        const read = read_messages(&state, client, pass, options.format, out) catch |err| switch (err) {
+            error.Closed, error.NotConnected => {
+                host_closed = true;
+                break;
+            },
+            else => |other| return other,
+        };
+        try out.flush();
+        const now = now_ms(io);
+        if (!state.capped and state.over_cap()) {
+            state.capped = true;
+            state.interrupt_wanted = true;
+            capped_at_ms = now;
+        }
+        if (state.interrupt_wanted) {
+            state.interrupt_wanted = false;
+            interrupt(client, pass, session) catch |err| switch (err) {
+                error.Closed, error.NotConnected => {
+                    host_closed = true;
+                    break;
+                },
+                else => |other| return other,
+            };
+        }
+        if (state.capped and now - capped_at_ms > CAP_WAIT_MS) break;
+        if (now - started_ms > RUN_MS_MAX) {
+            try state.set(&state.failure, "the run took longer than its limit");
+            break;
+        }
+        if (state.settled()) {
+            const since = idle_since_ms orelse now;
+            idle_since_ms = since;
+            if (now - since >= SETTLE_MS) break;
+        } else {
+            idle_since_ms = null;
+        }
+        if (read == 0) try io.sleep(.fromMilliseconds(POLL_MS), .awake);
+    }
+
+    _ = pass_state.reset(.retain_capacity);
+    if (!host_closed) host_closed = try end_session(&state, client, pass_state.allocator());
+    if (host_closed) try state.set(&state.failure, HOST_CLOSED);
+    // The last turn's cost went over the cap as it ended.
+    if (!state.capped and state.over_cap()) state.capped = true;
+    try write_result(&state, options.format, out, err_out);
+    return state.exit();
+}
+
+/// Reads what the host sent, with no wait: at most MESSAGES_PER_PASS_MAX messages. Each event
+/// of the session goes into the run (and to `out` for stream-json); each opened request is
+/// answered with no. Returns the messages read.
+fn read_messages(state: *Run, client: *Client, arena: Allocator, format: OutputFormat, out: *Writer) !u32 {
+    var count: u32 = 0;
+    for (0..MESSAGES_PER_PASS_MAX) |_| {
+        const message = (try client.poll_message(arena)) orelse return count;
+        count += 1;
+        const event = switch (message) {
+            .event => |event| event,
+            // An approval or a dialog also comes as `request.opened`: it is answered there.
+            .request, .unknown => continue,
+        };
+        if (!std.mem.eql(u8, event.session, state.session)) continue;
+        if (format == .@"stream-json") {
+            try std.json.Stringify.value(event, ENCODE, out);
+            try out.writeByte('\n');
+        }
+        const request = try state.apply(arena, event) orelse continue;
+        try answer_no(client, arena, state.session, request);
+    }
+    return count;
+}
+
+/// `request/respond` with no: an approval is denied, a dialog cancelled (the agent goes on
+/// without it). A request another client answered first gets an error reply; it is resolved.
+fn answer_no(client: *Client, arena: Allocator, session: []const u8, request: wire.Request) !void {
+    const decision: []const u8 = switch (request.kind) {
+        .tool, .command, .file_change => "\"deny\"",
+        .select, .confirm, .input, .editor => "{\"cancelled\":true}",
+    };
+    const value = try std.json.parseFromSliceLeaky(wire.Value, arena, decision, .{});
+    _ = client.call(arena, .@"request/respond", .{
+        .session = session,
+        .request = request.request,
+        .decision = value,
+    }) catch |err| switch (err) {
+        error.Remote => {},
+        else => |other| return other,
+    };
+}
+
+/// `turn/interrupt`; a session with no running turn gets an error reply: nothing to stop.
+fn interrupt(client: *Client, arena: Allocator, session: []const u8) !void {
+    _ = client.call(arena, .@"turn/interrupt", .{ .session = session }) catch |err| switch (err) {
+        error.Remote => {},
+        else => |other| return other,
+    };
+}
+
+/// `session/stats` into the run, then `session/unsubscribe`; the session stays on the host.
+/// True when the host closed the link.
+fn end_session(state: *Run, client: *Client, arena: Allocator) error{OutOfMemory}!bool {
+    if (client.call(arena, .@"session/stats", .{ .session = state.session })) |stats| {
+        state.stats_cost = stats.cost;
+        state.stats_tokens = stats.tokens;
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Closed, error.NotConnected => return true,
+        // The stats are a floor of the cost; the run's own sums stand without them.
+        else => {},
+    }
+    client.unsubscribe(arena, state.session) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Closed, error.NotConnected => return true,
+        else => {},
+    };
+    return false;
+}
+
+fn write_result(state: *const Run, format: OutputFormat, out: *Writer, err_out: *Writer) !void {
+    var note_buffer: [NOTE_BYTES_MAX]u8 = undefined;
+    switch (format) {
+        .text => {
+            if (state.answer.items.len > 0) try out.print("{s}\n", .{state.answer.items});
+            if (!state.ok()) try err_out.print(NAME ++ ": {s}\n", .{note(state, &note_buffer)});
+        },
+        .json, .@"stream-json" => {
+            const status: ResultStatus = if (state.capped) .cost_cap else if (state.status) |status| switch (status) {
+                .running => .running,
+                .completed => .completed,
+                .interrupted => .interrupted,
+                .failed => .failed,
+            } else .none;
+            const line: ResultLine = .{
+                .result = state.answer.items,
+                .session_id = state.session,
+                .status = status,
+                .cost = state.cost(),
+                .tokens = state.tokens(),
+                .turns = state.turns_done,
+                .is_error = !state.ok(),
+                .@"error" = if (state.ok()) null else note(state, &note_buffer),
+            };
+            try std.json.Stringify.value(line, ENCODE, out);
+            try out.writeByte('\n');
+        },
+    }
+    try out.flush();
+    try err_out.flush();
+}
+
+/// Why the run did not go well.
+fn note(state: *const Run, buffer: []u8) []const u8 {
+    if (state.capped) {
+        return std.mem.print(buffer, CAP_NOTE ++ ": ${d:.4} of ${d:.4}", .{ state.cost(), state.max_cost orelse 0 }) catch CAP_NOTE;
+    }
+    if (state.failure.items.len > 0) return state.failure.items;
+    const status = state.status orelse return "the turn did not end";
+    return std.mem.print(buffer, "the turn ended {t}", .{status}) catch "the turn did not complete";
+}
+
+/// A call before the turn failed: its method and why on `err_out`.
+fn call_failed(client: *const Client, err_out: *Writer, method: []const u8, err: ymir_client.client.Error) !Exit {
+    switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Remote => try err_out.print(NAME ++ ": {s}: {s}\n", .{ method, client.last_error.message() }),
+        else => try err_out.print(NAME ++ ": {s}: {t}\n", .{ method, err }),
+    }
+    try err_out.flush();
+    return .failed;
+}
+
+fn now_ms(io: std.Io) i64 {
+    return std.Io.Timestamp.now(io, .awake).toMilliseconds();
+}

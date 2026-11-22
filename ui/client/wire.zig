@@ -542,6 +542,31 @@ pub const StatsUpdatedData = struct {
     cost: f64 = 0,
 };
 
+/// Tokens, calls and the provider-reported US$ of one call or a sum of calls.
+pub const UsageCount = struct {
+    input: i64 = 0,
+    output: i64 = 0,
+    cache_read: i64 = 0,
+    cache_write: i64 = 0,
+    /// Null: no price is known for any of its calls.
+    cost: ?f64 = null,
+    calls: i64 = 0,
+};
+
+/// `x-ymir/usage`: one model call or one run end, with the running total of the session's
+/// worker tree (every run under the session).
+pub const UsageData = struct {
+    run: []const u8 = "",
+    session: []const u8 = "",
+    tree_total: UsageCount = .{},
+};
+
+/// `worker.updated`: a worker session of this session and its run state.
+pub const WorkerUpdatedData = struct {
+    session: []const u8,
+    state: []const u8,
+};
+
 pub const SessionUpdatedData = struct {
     title: ?[]const u8 = null,
     status: ?SessionStatus = null,

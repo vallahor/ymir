@@ -1,7 +1,8 @@
 //! ymir-tui. With no argument, the app screen: the sessions of the working folder's project in
 //! the sidebar and the open session's timeline, from the host of this machine. The checks of
-//! the renderer: `--inspect-events` prints each input event on its own line, to check what the
-//! terminal sends and how the parser reads it; `--gallery` draws the ymui gallery on the
+//! the renderer: `-p PROMPT` runs one prompt with no screen (`oneshot.zig`);
+//! `--inspect-events` prints each input event on its own line, to check what the terminal sends
+//! and how the parser reads it; `--gallery` draws the ymui gallery on the
 //! terminal; `--bench` draws the gallery off screen at 200 × 60 cells and prints the cost of a
 //! frame.
 
@@ -40,7 +41,7 @@ const LOG_LINE_BYTES_MAX = 1024;
 /// The log can hold what the host and its sessions log: the owner reads it, no other user.
 const LOG_PERMISSIONS: std.Io.File.Permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600);
 
-const USAGE = "usage: ymir-tui [--inspect-events | --gallery | --bench]\n";
+const USAGE = "usage: ymir-tui [--inspect-events | --gallery | --bench | -p PROMPT ...]\n";
 const READ_BYTES_MAX = 4096;
 /// The host's messages one pass of the app screen reads; the rest wait for the next pass,
 /// after a frame.
@@ -58,6 +59,7 @@ const BENCH_ROWS = 60;
 pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len == 1) return app_screen(init);
+    if (tui.oneshot.wanted(args[1..])) return tui.oneshot.main_run(init, args[1..]);
     if (args.len == 2 and std.mem.eql(u8, args[1], "--inspect-events")) {
         try inspect_events(init.gpa, init.io);
         return 0;
