@@ -535,3 +535,273 @@ repo-feat@9ccb58b	work	interaction after dismissing slash	visual/regions/work.md
 repo-feat@9ccb58b	work	interaction after dismissing slash	visual/regions/work.md	"312.000,219.500,32.867,20.000"	0	visual/regions/work.zig::work-restored-Read	"312.000,219.500,32.867,20.000"	pass	Measured; not acceptance.
 repo-feat@9ccb58b	work	interaction after dismissing slash	visual/regions/work.md	"312.000,243.000,39.519,20.000"	0	visual/regions/work.zig::work-restored-Listed	"312.000,243.000,39.519,20.000"	pass	Measured; not acceptance.
 repo-feat@9ccb58b	work	interaction after dismissing slash	visual/regions/work.md	"284.000,274.500,82.514,21.500"	0	visual/regions/work.zig::work-restored-Summary	"284.000,274.500,82.514,21.500"	pass	Measured; not acceptance.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"284.000,274.000,81.000,28.000"	0.5	visual/regions/rich.zig::rich.heading-run	"260.000,152.000,75.366,24.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"h2"	0	visual/regions/rich.zig::rich.heading-face	"h2"	pass	Measured; not acceptance.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"284.000,312.000,48.000,22.000"	0.5	visual/regions/rich.zig::rich.paragraph-run	"260.000,192.000,45.710,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"ui"	0	visual/regions/rich.zig::rich.paragraph-face	"ui"	pass	Measured; not acceptance.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"485.000,312.000,25.000,22.000"	0.5	visual/regions/rich.zig::rich.one-run	"455.424,192.000,22.624,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"bold"	0	visual/regions/rich.zig::rich.one-face	"bold"	pass	Measured; not acceptance.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"288.000,344.000,6.000,22.000"	0.5	visual/regions/rich.zig::rich.bullet-1-run	"260.000,232.000,7.056,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"ui"	0	visual/regions/rich.zig::rich.bullet-1-face	"ui"	pass	Measured; not acceptance.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"288.000,369.000,6.000,22.000"	0.5	visual/regions/rich.zig::rich.bullet-2-run	"260.000,252.000,7.056,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"ui"	0	visual/regions/rich.zig::rich.bullet-2-face	"ui"	pass	Measured; not acceptance.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"313.000,344.000,32.000,20.000"	0.5	visual/regions/rich.zig::rich.bullet-code-run	"267.056,232.000,31.200,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"mono"	0	visual/regions/rich.zig::rich.bullet-code-face	"mono"	pass	Measured; not acceptance.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"350.000,344.000,101.000,22.000"	0.5	visual/regions/rich.zig::rich.bullet-tail-run	"298.256,232.000,92.400,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"ui"	0	visual/regions/rich.zig::rich.bullet-tail-face	"ui"	pass	Measured; not acceptance.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"308.000,369.000,108.000,22.000"	0.5	visual/regions/rich.zig::rich.bullet-body-run	"267.056,252.000,98.084,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"ui"	0	visual/regions/rich.zig::rich.bullet-body-face	"ui"	pass	Measured; not acceptance.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"298.000,405.000,24.000,18.000"	0.5	visual/regions/rich.zig::rich.language-run	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"small"	0	visual/regions/rich.zig::rich.language-face	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"362.000,428.000,32.000,20.000"	0.5	visual/regions/rich.zig::rich.keyword-run	"322.600,292.000,39.000,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"mono"	0	visual/regions/rich.zig::rich.keyword-face	"mono"	pass	Measured; not acceptance.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"keyword"	0	visual/regions/rich.zig::rich.keyword-syntax	"keyword"	pass	Measured; not acceptance.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"330.000,448.000,56.000,20.000"	0.5	visual/regions/rich.zig::rich.call-1-run	"264.000,312.000,54.600,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"mono"	0	visual/regions/rich.zig::rich.call-1-face	"mono"	pass	Measured; not acceptance.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"function"	0	visual/regions/rich.zig::rich.call-1-syntax	"function"	pass	Measured; not acceptance.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"394.000,448.000,56.000,20.000"	0.5	visual/regions/rich.zig::rich.literal-1-run	"334.400,312.000,54.600,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"mono"	0	visual/regions/rich.zig::rich.literal-1-face	"mono"	pass	Measured; not acceptance.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"string"	0	visual/regions/rich.zig::rich.literal-1-syntax	"string"	pass	Measured; not acceptance.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"330.000,468.000,56.000,20.000"	0.5	visual/regions/rich.zig::rich.call-2-run	"264.000,332.000,54.600,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"mono"	0	visual/regions/rich.zig::rich.call-2-face	"mono"	pass	Measured; not acceptance.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"function"	0	visual/regions/rich.zig::rich.call-2-syntax	"function"	pass	Measured; not acceptance.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"394.000,468.000,56.000,20.000"	0.5	visual/regions/rich.zig::rich.literal-2-run	"334.400,332.000,54.600,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"mono"	0	visual/regions/rich.zig::rich.literal-2-face	"mono"	pass	Measured; not acceptance.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"string"	0	visual/regions/rich.zig::rich.literal-2-syntax	"string"	pass	Measured; not acceptance.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"298.000,487.000,8.000,20.000"	0.5	visual/regions/rich.zig::rich.end-run	"260.000,352.000,7.800,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"mono"	0	visual/regions/rich.zig::rich.end-face	"mono"	pass	Measured; not acceptance.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"296.000,534.000,39.000,22.000"	0.5	visual/regions/rich.zig::rich.table-key-run	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"bold"	0	visual/regions/rich.zig::rich.table-key-face	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"360.000,534.000,30.000,22.000"	0.5	visual/regions/rich.zig::rich.table-value-run	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"bold"	0	visual/regions/rich.zig::rich.table-value-face	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"10.000"	0.5	visual/regions/rich.zig::rich.heading-after	"16.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"362.000,312.000,63.000,22.000"	0.5	visual/regions/rich.zig::rich.file-label	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"true"	0	visual/regions/rich.zig::rich.file-chip	"false"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"284.000,400.500,548.000,118.000"	0.5	visual/regions/rich.zig::rich.fence-surface	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"296.000,568.000,31.000,22.000"	0.5	visual/regions/rich.zig::rich.table-main	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"360.000,568.000,29.000,22.000"	0.5	visual/regions/rich.zig::rich.table-proc	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"ui"	0	visual/regions/rich.zig::rich.table-main-face	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"ui"	0	visual/regions/rich.zig::rich.table-proc-face	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"284.000,528.500,120.000,67.500"	0.5	visual/regions/rich.zig::rich.table-border	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"true"	0	visual/regions/rich.zig::rich.row-rule	"false"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	rich	first screen; focused /	visual/regions/rich.md	"true"	0	visual/regions/rich.zig::rich.column-rule	"false"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	rich	interaction after dismissing slash	visual/regions/rich.md	"main :: proc() {\n\tprintln(\"hello\")\n\tprintln(\"world\")\n}"	0	visual/regions/rich.zig::rich.copy-body	"missing action"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	rich	interaction after dismissing slash	visual/regions/rich.md	"true"	0	visual/regions/rich.zig::rich.wrap-changes-state	"false"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	rich	interaction after dismissing slash	visual/regions/rich.md	"true"	0	visual/regions/rich.zig::rich.link-opens-changed-file	"false"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	rich	outside frozen scene	visual/regions/rich.md	Separate fixture required.	n/a	visual/regions/rich.zig::long-code-wrap	Both lines fit without wrapping.	unexercised	No measurement or acceptance credit.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"284.000,274.000,81.000,28.000"	0.5	visual/regions/rich.zig::rich.heading-run	"284.000,220.000,82.514,21.500"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"h2"	0	visual/regions/rich.zig::rich.heading-face	"h2"	pass	Measured; not acceptance.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"284.000,312.000,48.000,22.000"	0.5	visual/regions/rich.zig::rich.paragraph-run	"284.000,260.000,51.693,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"ui"	0	visual/regions/rich.zig::rich.paragraph-face	"ui"	pass	Measured; not acceptance.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"485.000,312.000,25.000,22.000"	0.5	visual/regions/rich.zig::rich.one-run	"469.668,260.000,24.892,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"bold"	0	visual/regions/rich.zig::rich.one-face	"bold"	pass	Measured; not acceptance.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"288.000,344.000,6.000,22.000"	0.5	visual/regions/rich.zig::rich.bullet-1-run	"284.000,300.000,10.240,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"ui"	0	visual/regions/rich.zig::rich.bullet-1-face	"ui"	pass	Measured; not acceptance.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"288.000,369.000,6.000,22.000"	0.5	visual/regions/rich.zig::rich.bullet-2-run	"284.000,320.000,10.240,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"ui"	0	visual/regions/rich.zig::rich.bullet-2-face	"ui"	pass	Measured; not acceptance.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"313.000,344.000,32.000,20.000"	0.5	visual/regions/rich.zig::rich.bullet-code-run	"294.240,300.000,32.145,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"mono"	0	visual/regions/rich.zig::rich.bullet-code-face	"mono"	pass	Measured; not acceptance.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"350.000,344.000,101.000,22.000"	0.5	visual/regions/rich.zig::rich.bullet-tail-run	"326.385,300.000,101.869,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"ui"	0	visual/regions/rich.zig::rich.bullet-tail-face	"ui"	pass	Measured; not acceptance.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"308.000,369.000,108.000,22.000"	0.5	visual/regions/rich.zig::rich.bullet-body-run	"294.240,320.000,107.734,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"ui"	0	visual/regions/rich.zig::rich.bullet-body-face	"ui"	pass	Measured; not acceptance.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"298.000,405.000,24.000,18.000"	0.5	visual/regions/rich.zig::rich.language-run	"304.000,360.000,23.912,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"small"	0	visual/regions/rich.zig::rich.language-face	"small"	pass	Measured; not acceptance.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"362.000,428.000,32.000,20.000"	0.5	visual/regions/rich.zig::rich.keyword-run	"340.253,380.000,40.181,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"mono"	0	visual/regions/rich.zig::rich.keyword-face	"mono"	pass	Measured; not acceptance.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"keyword"	0	visual/regions/rich.zig::rich.keyword-syntax	"keyword"	pass	Measured; not acceptance.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"330.000,448.000,56.000,20.000"	0.5	visual/regions/rich.zig::rich.call-1-run	"284.000,400.000,56.253,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"mono"	0	visual/regions/rich.zig::rich.call-1-face	"mono"	pass	Measured; not acceptance.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"function"	0	visual/regions/rich.zig::rich.call-1-syntax	"function"	pass	Measured; not acceptance.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"394.000,448.000,56.000,20.000"	0.5	visual/regions/rich.zig::rich.literal-1-run	"348.289,400.000,56.253,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"mono"	0	visual/regions/rich.zig::rich.literal-1-face	"mono"	pass	Measured; not acceptance.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"string"	0	visual/regions/rich.zig::rich.literal-1-syntax	"string"	pass	Measured; not acceptance.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"330.000,468.000,56.000,20.000"	0.5	visual/regions/rich.zig::rich.call-2-run	"284.000,420.000,56.253,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"mono"	0	visual/regions/rich.zig::rich.call-2-face	"mono"	pass	Measured; not acceptance.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"function"	0	visual/regions/rich.zig::rich.call-2-syntax	"function"	pass	Measured; not acceptance.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"394.000,468.000,56.000,20.000"	0.5	visual/regions/rich.zig::rich.literal-2-run	"348.289,420.000,56.253,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"mono"	0	visual/regions/rich.zig::rich.literal-2-face	"mono"	pass	Measured; not acceptance.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"string"	0	visual/regions/rich.zig::rich.literal-2-syntax	"string"	pass	Measured; not acceptance.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"298.000,487.000,8.000,20.000"	0.5	visual/regions/rich.zig::rich.end-run	"284.000,440.000,8.036,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"mono"	0	visual/regions/rich.zig::rich.end-face	"mono"	pass	Measured; not acceptance.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"296.000,534.000,39.000,22.000"	0.5	visual/regions/rich.zig::rich.table-key-run	"287.787,480.000,39.070,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"bold"	0	visual/regions/rich.zig::rich.table-key-face	"bold"	pass	Measured; not acceptance.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"360.000,534.000,30.000,22.000"	0.5	visual/regions/rich.zig::rich.table-value-run	"340.629,480.000,30.367,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"bold"	0	visual/regions/rich.zig::rich.table-value-face	"bold"	pass	Measured; not acceptance.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"10.000"	0.5	visual/regions/rich.zig::rich.heading-after	"18.500"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"362.000,312.000,63.000,22.000"	0.5	visual/regions/rich.zig::rich.file-label	"351.693,260.000,62.836,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"true"	0	visual/regions/rich.zig::rich.file-chip	"false"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"284.000,400.500,548.000,118.000"	0.5	visual/regions/rich.zig::rich.fence-surface	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"296.000,568.000,31.000,22.000"	0.5	visual/regions/rich.zig::rich.table-main	"287.787,500.000,30.933,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"360.000,568.000,29.000,22.000"	0.5	visual/regions/rich.zig::rich.table-proc	"340.629,500.000,29.381,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"ui"	0	visual/regions/rich.zig::rich.table-main-face	"ui"	pass	Measured; not acceptance.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"ui"	0	visual/regions/rich.zig::rich.table-proc-face	"ui"	pass	Measured; not acceptance.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"284.000,528.500,120.000,67.500"	0.5	visual/regions/rich.zig::rich.table-border	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"true"	0	visual/regions/rich.zig::rich.row-rule	"false"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@817ede2	rich	first screen; focused /	visual/regions/rich.md	"true"	0	visual/regions/rich.zig::rich.column-rule	"false"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@817ede2	rich	interaction after dismissing slash	visual/regions/rich.md	"main :: proc() {\n\tprintln(\"hello\")\n\tprintln(\"world\")\n}"	0	visual/regions/rich.zig::rich.copy-body	"missing action"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@817ede2	rich	interaction after dismissing slash	visual/regions/rich.md	"true"	0	visual/regions/rich.zig::rich.wrap-changes-state	"false"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@817ede2	rich	interaction after dismissing slash	visual/regions/rich.md	"true"	0	visual/regions/rich.zig::rich.link-opens-changed-file	"false"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@817ede2	rich	outside frozen scene	visual/regions/rich.md	Separate fixture required.	n/a	visual/regions/rich.zig::long-code-wrap	Both lines fit without wrapping.	unexercised	No measurement or acceptance credit.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"284.000,274.000,81.000,28.000"	0.5	visual/regions/rich.zig::rich.heading-run	"260.000,184.000,82.514,21.500"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"h2"	0	visual/regions/rich.zig::rich.heading-face	"h2"	pass	Measured; not acceptance.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"284.000,312.000,48.000,22.000"	0.5	visual/regions/rich.zig::rich.paragraph-run	"260.000,224.000,51.693,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"ui"	0	visual/regions/rich.zig::rich.paragraph-face	"ui"	pass	Measured; not acceptance.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"485.000,312.000,25.000,22.000"	0.5	visual/regions/rich.zig::rich.one-run	"471.302,224.000,24.892,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"bold"	0	visual/regions/rich.zig::rich.one-face	"bold"	pass	Measured; not acceptance.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"288.000,344.000,6.000,22.000"	0.5	visual/regions/rich.zig::rich.bullet-1-run	"260.000,264.000,10.240,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"ui"	0	visual/regions/rich.zig::rich.bullet-1-face	"ui"	pass	Measured; not acceptance.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"288.000,369.000,6.000,22.000"	0.5	visual/regions/rich.zig::rich.bullet-2-run	"260.000,284.000,10.240,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"ui"	0	visual/regions/rich.zig::rich.bullet-2-face	"ui"	pass	Measured; not acceptance.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"313.000,344.000,32.000,20.000"	0.5	visual/regions/rich.zig::rich.bullet-code-run	"270.240,264.000,32.145,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"mono"	0	visual/regions/rich.zig::rich.bullet-code-face	"mono"	pass	Measured; not acceptance.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"350.000,344.000,101.000,22.000"	0.5	visual/regions/rich.zig::rich.bullet-tail-run	"302.385,264.000,101.869,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"ui"	0	visual/regions/rich.zig::rich.bullet-tail-face	"ui"	pass	Measured; not acceptance.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"308.000,369.000,108.000,22.000"	0.5	visual/regions/rich.zig::rich.bullet-body-run	"270.240,284.000,107.734,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"ui"	0	visual/regions/rich.zig::rich.bullet-body-face	"ui"	pass	Measured; not acceptance.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"298.000,405.000,24.000,18.000"	0.5	visual/regions/rich.zig::rich.language-run	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"small"	0	visual/regions/rich.zig::rich.language-face	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"362.000,428.000,32.000,20.000"	0.5	visual/regions/rich.zig::rich.keyword-run	"324.253,324.000,40.181,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"mono"	0	visual/regions/rich.zig::rich.keyword-face	"mono"	pass	Measured; not acceptance.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"keyword"	0	visual/regions/rich.zig::rich.keyword-syntax	"keyword"	pass	Measured; not acceptance.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"330.000,448.000,56.000,20.000"	0.5	visual/regions/rich.zig::rich.call-1-run	"264.000,344.000,56.253,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"mono"	0	visual/regions/rich.zig::rich.call-1-face	"mono"	pass	Measured; not acceptance.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"function"	0	visual/regions/rich.zig::rich.call-1-syntax	"function"	pass	Measured; not acceptance.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"394.000,448.000,56.000,20.000"	0.5	visual/regions/rich.zig::rich.literal-1-run	"336.289,344.000,56.253,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"mono"	0	visual/regions/rich.zig::rich.literal-1-face	"mono"	pass	Measured; not acceptance.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"string"	0	visual/regions/rich.zig::rich.literal-1-syntax	"string"	pass	Measured; not acceptance.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"330.000,468.000,56.000,20.000"	0.5	visual/regions/rich.zig::rich.call-2-run	"264.000,364.000,56.253,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"mono"	0	visual/regions/rich.zig::rich.call-2-face	"mono"	pass	Measured; not acceptance.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"function"	0	visual/regions/rich.zig::rich.call-2-syntax	"function"	pass	Measured; not acceptance.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"394.000,468.000,56.000,20.000"	0.5	visual/regions/rich.zig::rich.literal-2-run	"336.289,364.000,56.253,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"mono"	0	visual/regions/rich.zig::rich.literal-2-face	"mono"	pass	Measured; not acceptance.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"string"	0	visual/regions/rich.zig::rich.literal-2-syntax	"string"	pass	Measured; not acceptance.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"298.000,487.000,8.000,20.000"	0.5	visual/regions/rich.zig::rich.end-run	"260.000,384.000,8.036,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"mono"	0	visual/regions/rich.zig::rich.end-face	"mono"	pass	Measured; not acceptance.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"296.000,534.000,39.000,22.000"	0.5	visual/regions/rich.zig::rich.table-key-run	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"bold"	0	visual/regions/rich.zig::rich.table-key-face	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"360.000,534.000,30.000,22.000"	0.5	visual/regions/rich.zig::rich.table-value-run	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"bold"	0	visual/regions/rich.zig::rich.table-value-face	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"10.000"	0.5	visual/regions/rich.zig::rich.heading-after	"18.500"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"362.000,312.000,63.000,22.000"	0.5	visual/regions/rich.zig::rich.file-label	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"true"	0	visual/regions/rich.zig::rich.file-chip	"false"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"284.000,400.500,548.000,118.000"	0.5	visual/regions/rich.zig::rich.fence-surface	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"296.000,568.000,31.000,22.000"	0.5	visual/regions/rich.zig::rich.table-main	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"360.000,568.000,29.000,22.000"	0.5	visual/regions/rich.zig::rich.table-proc	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"ui"	0	visual/regions/rich.zig::rich.table-main-face	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"ui"	0	visual/regions/rich.zig::rich.table-proc-face	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"284.000,528.500,120.000,67.500"	0.5	visual/regions/rich.zig::rich.table-border	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"true"	0	visual/regions/rich.zig::rich.row-rule	"false"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	rich	first screen; focused /	visual/regions/rich.md	"true"	0	visual/regions/rich.zig::rich.column-rule	"false"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	rich	interaction after dismissing slash	visual/regions/rich.md	"main :: proc() {\n\tprintln(\"hello\")\n\tprintln(\"world\")\n}"	0	visual/regions/rich.zig::rich.copy-body	"missing action"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	rich	interaction after dismissing slash	visual/regions/rich.md	"true"	0	visual/regions/rich.zig::rich.wrap-changes-state	"false"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	rich	interaction after dismissing slash	visual/regions/rich.md	"true"	0	visual/regions/rich.zig::rich.link-opens-changed-file	"false"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	rich	outside frozen scene	visual/regions/rich.md	Separate fixture required.	n/a	visual/regions/rich.zig::long-code-wrap	Both lines fit without wrapping.	unexercised	No measurement or acceptance credit.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"284.000,274.000,81.000,28.000"	0.5	visual/regions/rich.zig::rich.heading-run	"260.000,184.000,82.514,21.500"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"h2"	0	visual/regions/rich.zig::rich.heading-face	"h2"	pass	Measured; not acceptance.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"284.000,312.000,48.000,22.000"	0.5	visual/regions/rich.zig::rich.paragraph-run	"260.000,224.000,51.693,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"ui"	0	visual/regions/rich.zig::rich.paragraph-face	"ui"	pass	Measured; not acceptance.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"485.000,312.000,25.000,22.000"	0.5	visual/regions/rich.zig::rich.one-run	"471.302,224.000,24.892,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"bold"	0	visual/regions/rich.zig::rich.one-face	"bold"	pass	Measured; not acceptance.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"288.000,344.000,6.000,22.000"	0.5	visual/regions/rich.zig::rich.bullet-1-run	"260.000,264.000,10.240,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"ui"	0	visual/regions/rich.zig::rich.bullet-1-face	"ui"	pass	Measured; not acceptance.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"288.000,369.000,6.000,22.000"	0.5	visual/regions/rich.zig::rich.bullet-2-run	"260.000,284.000,10.240,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"ui"	0	visual/regions/rich.zig::rich.bullet-2-face	"ui"	pass	Measured; not acceptance.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"313.000,344.000,32.000,20.000"	0.5	visual/regions/rich.zig::rich.bullet-code-run	"270.240,264.000,32.145,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"mono"	0	visual/regions/rich.zig::rich.bullet-code-face	"mono"	pass	Measured; not acceptance.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"350.000,344.000,101.000,22.000"	0.5	visual/regions/rich.zig::rich.bullet-tail-run	"302.385,264.000,101.869,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"ui"	0	visual/regions/rich.zig::rich.bullet-tail-face	"ui"	pass	Measured; not acceptance.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"308.000,369.000,108.000,22.000"	0.5	visual/regions/rich.zig::rich.bullet-body-run	"270.240,284.000,107.734,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"ui"	0	visual/regions/rich.zig::rich.bullet-body-face	"ui"	pass	Measured; not acceptance.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"298.000,405.000,24.000,18.000"	0.5	visual/regions/rich.zig::rich.language-run	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"small"	0	visual/regions/rich.zig::rich.language-face	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"362.000,428.000,32.000,20.000"	0.5	visual/regions/rich.zig::rich.keyword-run	"324.253,324.000,40.181,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"mono"	0	visual/regions/rich.zig::rich.keyword-face	"mono"	pass	Measured; not acceptance.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"keyword"	0	visual/regions/rich.zig::rich.keyword-syntax	"keyword"	pass	Measured; not acceptance.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"330.000,448.000,56.000,20.000"	0.5	visual/regions/rich.zig::rich.call-1-run	"264.000,344.000,56.253,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"mono"	0	visual/regions/rich.zig::rich.call-1-face	"mono"	pass	Measured; not acceptance.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"function"	0	visual/regions/rich.zig::rich.call-1-syntax	"function"	pass	Measured; not acceptance.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"394.000,448.000,56.000,20.000"	0.5	visual/regions/rich.zig::rich.literal-1-run	"336.289,344.000,56.253,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"mono"	0	visual/regions/rich.zig::rich.literal-1-face	"mono"	pass	Measured; not acceptance.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"string"	0	visual/regions/rich.zig::rich.literal-1-syntax	"string"	pass	Measured; not acceptance.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"330.000,468.000,56.000,20.000"	0.5	visual/regions/rich.zig::rich.call-2-run	"264.000,364.000,56.253,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"mono"	0	visual/regions/rich.zig::rich.call-2-face	"mono"	pass	Measured; not acceptance.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"function"	0	visual/regions/rich.zig::rich.call-2-syntax	"function"	pass	Measured; not acceptance.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"394.000,468.000,56.000,20.000"	0.5	visual/regions/rich.zig::rich.literal-2-run	"336.289,364.000,56.253,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"mono"	0	visual/regions/rich.zig::rich.literal-2-face	"mono"	pass	Measured; not acceptance.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"string"	0	visual/regions/rich.zig::rich.literal-2-syntax	"string"	pass	Measured; not acceptance.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"298.000,487.000,8.000,20.000"	0.5	visual/regions/rich.zig::rich.end-run	"260.000,384.000,8.036,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"mono"	0	visual/regions/rich.zig::rich.end-face	"mono"	pass	Measured; not acceptance.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"296.000,534.000,39.000,22.000"	0.5	visual/regions/rich.zig::rich.table-key-run	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"bold"	0	visual/regions/rich.zig::rich.table-key-face	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"360.000,534.000,30.000,22.000"	0.5	visual/regions/rich.zig::rich.table-value-run	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"bold"	0	visual/regions/rich.zig::rich.table-value-face	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"10.000"	0.5	visual/regions/rich.zig::rich.heading-after	"18.500"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"362.000,312.000,63.000,22.000"	0.5	visual/regions/rich.zig::rich.file-label	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"true"	0	visual/regions/rich.zig::rich.file-chip	"false"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"284.000,400.500,548.000,118.000"	0.5	visual/regions/rich.zig::rich.fence-surface	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"296.000,568.000,31.000,22.000"	0.5	visual/regions/rich.zig::rich.table-main	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"360.000,568.000,29.000,22.000"	0.5	visual/regions/rich.zig::rich.table-proc	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"ui"	0	visual/regions/rich.zig::rich.table-main-face	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"ui"	0	visual/regions/rich.zig::rich.table-proc-face	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"284.000,528.500,120.000,67.500"	0.5	visual/regions/rich.zig::rich.table-border	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"true"	0	visual/regions/rich.zig::rich.row-rule	"false"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	rich	first screen; focused /	visual/regions/rich.md	"true"	0	visual/regions/rich.zig::rich.column-rule	"false"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	rich	interaction after dismissing slash	visual/regions/rich.md	"main :: proc() {\n\tprintln(\"hello\")\n\tprintln(\"world\")\n}"	0	visual/regions/rich.zig::rich.copy-body	"missing action"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	rich	interaction after dismissing slash	visual/regions/rich.md	"true"	0	visual/regions/rich.zig::rich.wrap-changes-state	"false"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	rich	interaction after dismissing slash	visual/regions/rich.md	"true"	0	visual/regions/rich.zig::rich.link-opens-changed-file	"false"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	rich	outside frozen scene	visual/regions/rich.md	Separate fixture required.	n/a	visual/regions/rich.zig::long-code-wrap	Both lines fit without wrapping.	unexercised	No measurement or acceptance credit.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"284.000,274.000,81.000,28.000"	0.5	visual/regions/rich.zig::rich.heading-run	"284.000,274.500,82.514,21.500"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"h2"	0	visual/regions/rich.zig::rich.heading-face	"h2"	pass	Measured; not acceptance.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"284.000,312.000,48.000,22.000"	0.5	visual/regions/rich.zig::rich.paragraph-run	"284.000,312.000,51.693,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"ui"	0	visual/regions/rich.zig::rich.paragraph-face	"ui"	pass	Measured; not acceptance.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"485.000,312.000,25.000,22.000"	0.5	visual/regions/rich.zig::rich.one-run	"469.668,312.000,24.892,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"bold"	0	visual/regions/rich.zig::rich.one-face	"bold"	pass	Measured; not acceptance.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"288.000,344.000,6.000,22.000"	0.5	visual/regions/rich.zig::rich.bullet-1-run	"284.000,343.500,10.240,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"ui"	0	visual/regions/rich.zig::rich.bullet-1-face	"ui"	pass	Measured; not acceptance.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"288.000,369.000,6.000,22.000"	0.5	visual/regions/rich.zig::rich.bullet-2-run	"284.000,369.000,10.240,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"ui"	0	visual/regions/rich.zig::rich.bullet-2-face	"ui"	pass	Measured; not acceptance.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"313.000,344.000,32.000,20.000"	0.5	visual/regions/rich.zig::rich.bullet-code-run	"294.240,343.500,32.145,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"mono"	0	visual/regions/rich.zig::rich.bullet-code-face	"mono"	pass	Measured; not acceptance.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"350.000,344.000,101.000,22.000"	0.5	visual/regions/rich.zig::rich.bullet-tail-run	"326.385,343.500,101.869,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"ui"	0	visual/regions/rich.zig::rich.bullet-tail-face	"ui"	pass	Measured; not acceptance.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"308.000,369.000,108.000,22.000"	0.5	visual/regions/rich.zig::rich.bullet-body-run	"294.240,369.000,107.734,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"ui"	0	visual/regions/rich.zig::rich.bullet-body-face	"ui"	pass	Measured; not acceptance.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"298.000,405.000,24.000,18.000"	0.5	visual/regions/rich.zig::rich.language-run	"304.000,400.500,23.912,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"small"	0	visual/regions/rich.zig::rich.language-face	"small"	pass	Measured; not acceptance.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"362.000,428.000,32.000,20.000"	0.5	visual/regions/rich.zig::rich.keyword-run	"340.253,422.000,40.181,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"mono"	0	visual/regions/rich.zig::rich.keyword-face	"mono"	pass	Measured; not acceptance.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"keyword"	0	visual/regions/rich.zig::rich.keyword-syntax	"keyword"	pass	Measured; not acceptance.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"330.000,448.000,56.000,20.000"	0.5	visual/regions/rich.zig::rich.call-1-run	"284.000,443.500,56.253,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"mono"	0	visual/regions/rich.zig::rich.call-1-face	"mono"	pass	Measured; not acceptance.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"function"	0	visual/regions/rich.zig::rich.call-1-syntax	"function"	pass	Measured; not acceptance.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"394.000,448.000,56.000,20.000"	0.5	visual/regions/rich.zig::rich.literal-1-run	"348.289,443.500,56.253,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"mono"	0	visual/regions/rich.zig::rich.literal-1-face	"mono"	pass	Measured; not acceptance.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"string"	0	visual/regions/rich.zig::rich.literal-1-syntax	"string"	pass	Measured; not acceptance.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"330.000,468.000,56.000,20.000"	0.5	visual/regions/rich.zig::rich.call-2-run	"284.000,465.000,56.253,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"mono"	0	visual/regions/rich.zig::rich.call-2-face	"mono"	pass	Measured; not acceptance.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"function"	0	visual/regions/rich.zig::rich.call-2-syntax	"function"	pass	Measured; not acceptance.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"394.000,468.000,56.000,20.000"	0.5	visual/regions/rich.zig::rich.literal-2-run	"348.289,465.000,56.253,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"mono"	0	visual/regions/rich.zig::rich.literal-2-face	"mono"	pass	Measured; not acceptance.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"string"	0	visual/regions/rich.zig::rich.literal-2-syntax	"string"	pass	Measured; not acceptance.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"298.000,487.000,8.000,20.000"	0.5	visual/regions/rich.zig::rich.end-run	"284.000,486.500,8.036,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"mono"	0	visual/regions/rich.zig::rich.end-face	"mono"	pass	Measured; not acceptance.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"296.000,534.000,39.000,22.000"	0.5	visual/regions/rich.zig::rich.table-key-run	"287.787,518.750,39.070,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"bold"	0	visual/regions/rich.zig::rich.table-key-face	"bold"	pass	Measured; not acceptance.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"360.000,534.000,30.000,22.000"	0.5	visual/regions/rich.zig::rich.table-value-run	"340.629,518.750,30.367,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"bold"	0	visual/regions/rich.zig::rich.table-value-face	"bold"	pass	Measured; not acceptance.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"10.000"	0.5	visual/regions/rich.zig::rich.heading-after	"16.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"362.000,312.000,63.000,22.000"	0.5	visual/regions/rich.zig::rich.file-label	"351.693,312.000,62.836,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"true"	0	visual/regions/rich.zig::rich.file-chip	"false"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"284.000,400.500,548.000,118.000"	0.5	visual/regions/rich.zig::rich.fence-surface	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"296.000,568.000,31.000,22.000"	0.5	visual/regions/rich.zig::rich.table-main	"287.787,540.250,30.933,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"360.000,568.000,29.000,22.000"	0.5	visual/regions/rich.zig::rich.table-proc	"340.629,540.250,29.381,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"ui"	0	visual/regions/rich.zig::rich.table-main-face	"ui"	pass	Measured; not acceptance.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"ui"	0	visual/regions/rich.zig::rich.table-proc-face	"ui"	pass	Measured; not acceptance.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"284.000,528.500,120.000,67.500"	0.5	visual/regions/rich.zig::rich.table-border	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"true"	0	visual/regions/rich.zig::rich.row-rule	"false"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@9ccb58b	rich	first screen; focused /	visual/regions/rich.md	"true"	0	visual/regions/rich.zig::rich.column-rule	"false"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@9ccb58b	rich	interaction after dismissing slash	visual/regions/rich.md	"main :: proc() {\n\tprintln(\"hello\")\n\tprintln(\"world\")\n}"	0	visual/regions/rich.zig::rich.copy-body	"missing action"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@9ccb58b	rich	interaction after dismissing slash	visual/regions/rich.md	"true"	0	visual/regions/rich.zig::rich.wrap-changes-state	"false"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@9ccb58b	rich	interaction after dismissing slash	visual/regions/rich.md	"true"	0	visual/regions/rich.zig::rich.link-opens-changed-file	"false"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@9ccb58b	rich	outside frozen scene	visual/regions/rich.md	Separate fixture required.	n/a	visual/regions/rich.zig::long-code-wrap	Both lines fit without wrapping.	unexercised	No measurement or acceptance credit.

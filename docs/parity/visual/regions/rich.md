@@ -13,3 +13,15 @@ Expected geometry is independent of the candidate. Input: `d064efb:docs/parity/v
 | `link-opens-changed-file` | `app_markdown.odin:1001–1014,1128–1138`: changed file opens in Diff. Both files begin open, so first click `src/main.odin`'s diff header to close it. Then click the path on the actual paragraph line, not the work row or diff header. Require a closed → open transition for that file. If either hit is unavailable there is no interaction credit. No external URL launch. |
 
 The reporter keeps layout and interaction assertions separate. A missing heading does not suppress fence, table or link checks. Missing grouped spans or physical separators are reported even if the same characters exist inside raw markdown. No candidate binary, interaction result, resolved-font proof, pixel comparison, independent no-grammar replay or long/localized fixture was produced here. Those require the integration run; these checks are not visual acceptance by themselves.
+
+## Step 2 results
+
+| Production pin / receipt | Pass | Fail | Blocked interaction | Outside this scene |
+|---|---:|---:|---:|---:|
+| [`92cb75c`](../observations/regions/92cb75c.txt) | 19 | 34 | 0 | 1 |
+| [`817ede2`](../observations/regions/817ede2.txt) | 24 | 29 | 0 | 1 |
+| [`975bd5f`](../observations/regions/975bd5f.txt) | 19 | 34 | 0 | 1 |
+| [`07cebf8`](../observations/regions/07cebf8.txt) | 19 | 34 | 0 | 1 |
+| [`9ccb58b`](../observations/regions/9ccb58b.txt) | 24 | 29 | 0 | 1 |
+
+At `9ccb58b` the keyword, both function calls and both string roles passed. The heading-to-paragraph gap was 16 pt rather than 10 pt. The table rules, Copy, Wrap and changed-file link checks failed. Server spans alone do not establish rich reply parity.
