@@ -49,29 +49,53 @@ fn draw(renderer: *Renderer, frame: usize, mode: Mode) !void {
     // 40 rows, 20 borders, 8 nested clip/fill/pop groups and 7 commands around them.
     var storage: [40 + 20 + 8 * 3 + 7]Command = undefined;
     var scene: std.ArrayList(Command) = .initBuffer(&storage);
-    scene.appendAssumeCapacity(fill(rect(0, 0, WIDTH, HEIGHT), .{ .r = 6, .g = 7, .b = 6, .a = 255 }, 0));
-    scene.appendAssumeCapacity(fill(rect(10, 20, 280, 350), .{ .r = 15, .g = 21, .b = 22, .a = 255 }, 8));
+    scene.appendAssumeCapacity(fill(
+        rect(0, 0, WIDTH, HEIGHT),
+        .{ .r = 6, .g = 7, .b = 6, .a = 255 },
+        0,
+    ));
+    scene.appendAssumeCapacity(fill(
+        rect(10, 20, 280, 350),
+        .{ .r = 15, .g = 21, .b = 22, .a = 255 },
+        8,
+    ));
     scene.appendAssumeCapacity(clip(VIEW));
     for (0..40) |i| {
         const y = VIEW.y - offset + @as(f32, @floatFromInt(i)) * 37.5;
         const box = rect(VIEW.x + 10 + @as(f32, @floatFromInt(i % 4 * 3)), y, 180, 30);
         const radius: f32 = @floatFromInt(i % 3 * 5);
-        const color: Color = if (i == 9 and frame % 2 == 1) .{ .r = 255, .g = 255, .a = 255 } else .{
+        const color: Color = if (i == 9 and frame % 2 == 1) .{
+            .r = 255,
+            .g = 255,
+            .a = 255,
+        } else .{
             .r = @intCast(40 + i * 5),
             .g = @intCast(200 - i * 3),
             .b = 90,
             .a = if (i % 3 == 0) 140 else 255,
         };
         scene.appendAssumeCapacity(fill(box, color, radius));
-        if (i % 2 == 0) scene.appendAssumeCapacity(stroke(box, .{ .r = 200, .g = 200, .b = 200, .a = 255 }, radius));
+        if (i % 2 == 0) scene.appendAssumeCapacity(stroke(
+            box,
+            .{ .r = 200, .g = 200, .b = 200, .a = 255 },
+            radius,
+        ));
         if (i % 5 == 0) {
             scene.appendAssumeCapacity(clip(rect(VIEW.x + 100, y, 60, 20)));
-            scene.appendAssumeCapacity(fill(rect(VIEW.x + 90, y - 5, 80, 30), .{ .r = 250, .g = 80, .b = 80, .a = 200 }, 4));
+            scene.appendAssumeCapacity(fill(
+                rect(VIEW.x + 90, y - 5, 80, 30),
+                .{ .r = 250, .g = 80, .b = 80, .a = 200 },
+                4,
+            ));
             scene.appendAssumeCapacity(POP);
         }
     }
     // The sticky item belongs to the viewport; the stationary popup paints above it.
-    scene.appendAssumeCapacity(fill(rect(VIEW.x + 200, VIEW.y + 100, 40, 40), .{ .r = 120, .g = 120, .b = 255, .a = 255 }, 6));
+    scene.appendAssumeCapacity(fill(
+        rect(VIEW.x + 200, VIEW.y + 100, 40, 40),
+        .{ .r = 120, .g = 120, .b = 255, .a = 255 },
+        6,
+    ));
     scene.appendAssumeCapacity(POP);
     const popup = rect(150, 200, 120, 60);
     scene.appendAssumeCapacity(fill(popup, .{ .r = 30, .g = 30, .b = 30, .a = 220 }, 10));
@@ -97,7 +121,11 @@ fn pass(mode: Mode, reference: *Captures) !void {
     defer renderer.deinit();
     var blit_frames: usize = 0;
     for (reference, OFFSETS, 0..) |*slot, offset, frame| {
-        errdefer std.debug.print("scroll sequence: {t} frame {d}, offset {d}\n", .{ mode, frame, offset });
+        errdefer std.debug.print("scroll sequence: {t} frame {d}, offset {d}\n", .{
+            mode,
+            frame,
+            offset,
+        });
         try draw(&renderer, frame, mode);
         var image = try renderer.capture(gpa);
         if (mode == .full) {
