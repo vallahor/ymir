@@ -282,21 +282,15 @@ pub const Palette = struct {
         const typed_value = std.mem.trim(u8, palette.filter(), " \t");
         switch (entry.edit) {
             .number => {
-                const bounds = schema_file.bounds_of(entry.key());
                 const number = std.fmt.parseInt(i64, typed_value, 10) catch {
-                    palette.set_note("{s}: a whole number from {d} to {d}", .{
-                        entry.key(),
-                        bounds.min,
-                        bounds.max,
-                    });
+                    palette.set_note("{s}: {s}", .{ entry.key(), NUMBER_ABOUT });
                     return null;
                 };
-                if (number < bounds.min or number > bounds.max) {
-                    palette.set_note("{s}: {d} is out of bounds: from {d} to {d}", .{
+                if (number < schema_file.NUMBER_MIN) {
+                    palette.set_note("{s}: {d} is out of bounds: {s}", .{
                         entry.key(),
                         number,
-                        bounds.min,
-                        bounds.max,
+                        NUMBER_ABOUT,
                     });
                     return null;
                 }
@@ -531,8 +525,9 @@ pub const Palette = struct {
             buffer[kept].rank = group * 4 + @backingInt(found.kind);
             kept += 1;
         }
-        // Stable: rows of one rank keep their order.
-        std.sort.insertion(Row, buffer[0..kept], {}, rank_less);
+        // Stable: rows of one rank keep their order. A block sort: no quadratic cost at
+        // ROWS_MAX rows.
+        std.mem.sort(Row, buffer[0..kept], {}, rank_less);
         return buffer[0..kept];
     }
 
@@ -722,8 +717,7 @@ pub const Palette = struct {
         }
         ymui.row_end(ctx);
         if (palette.level == .edit) {
-            var about_buffer: [NOTE_BYTES_MAX]u8 = undefined;
-            const about = palette.edit_about(&about_buffer);
+            const about = palette.edit_about();
             _ = try ymui.label(ctx, @src(), about, .{ .color = .muted, .wrap = .none });
         } else if (listed.len == 0) {
             const empty = switch (palette.level) {
@@ -764,21 +758,19 @@ pub const Palette = struct {
     }
 
     /// What the typed value of the `edit` level takes.
-    fn edit_about(palette: *const Palette, buffer: *[NOTE_BYTES_MAX]u8) []const u8 {
+    fn edit_about(palette: *const Palette) []const u8 {
         const entry = &palette.schema.entries[palette.setting];
         return switch (entry.edit) {
-            .number => {
-                const bounds = schema_file.bounds_of(entry.key());
-                return std.mem.print(buffer, "a whole number from {d} to {d}", .{
-                    bounds.min,
-                    bounds.max,
-                }) catch "a whole number";
-            },
+            .number => NUMBER_ABOUT,
             .text => "a text",
             .toggle, .choices, .themes, .models => "",
         };
     }
 };
+
+/// The values a number key takes, as a note says them.
+const NUMBER_ABOUT =
+    std.fmt.comptimePrint("a whole number of {d} or more", .{schema_file.NUMBER_MIN});
 
 fn rank_less(_: void, a: Row, b: Row) bool {
     return a.rank < b.rank;
@@ -1104,18 +1096,23 @@ test "palette: a typed number out of its bounds stays with a note; one in them g
     try testing.expectEqualStrings("Settings › review_timeout", palette.breadcrumb(&path_buffer));
     // The value in force, to change in place.
     try testing.expectEqualStrings("15", palette.filter());
-    set_filter(&palette, "2000");
-    try testing.expectEqual(null, palette.commit_edit());
-    const above = "review_timeout: 2000 is out of bounds: from 1 to 1440";
-    try testing.expectEqualStrings(above, palette.note());
-    try testing.expectEqual(Level.edit, palette.level);
+    // The server's rule: an integer of 1 or more, with no top bound but the i64's.
     set_filter(&palette, "0");
     try testing.expectEqual(null, palette.commit_edit());
-    const below = "review_timeout: 0 is out of bounds: from 1 to 1440";
+    const below = "review_timeout: 0 is out of bounds: a whole number of 1 or more";
     try testing.expectEqualStrings(below, palette.note());
+    try testing.expectEqual(Level.edit, palette.level);
     set_filter(&palette, "ten");
     try testing.expectEqual(null, palette.commit_edit());
-    try testing.expectEqualStrings("review_timeout: a whole number from 1 to 1440", palette.note());
+    const word = "review_timeout: a whole number of 1 or more";
+    try testing.expectEqualStrings(word, palette.note());
+    set_filter(&palette, "9223372036854775808");
+    try testing.expectEqual(null, palette.commit_edit());
+    try testing.expectEqualStrings(word, palette.note());
+    set_filter(&palette, "2000");
+    try testing.expect(palette.commit_edit() != null);
+    try testing.expectEqual(Level.root, palette.level);
+    try testing.expectEqual(null, palette.open_setting(0, &status));
     set_filter(&palette, "30");
     const chosen = palette.commit_edit().?;
     try testing.expectEqual(Level.root, palette.level);
