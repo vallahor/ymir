@@ -1,5 +1,5 @@
-//! The GUI's text: the bundled fonts, the font of each text role, the glyphs of a text and the
-//! atlas. stb_truetype reads the fonts and draws the glyphs at the physical pixel size. The
+//! CoreText selects and rasterizes system text on macOS. Only the bundled fallback faces
+//! go through stb_truetype. The
 //! atlas keeps the drawn glyphs and the corner masks of the shapes in one coverage bitmap of a
 //! fixed size, filled when a glyph or a mask is first asked for; the window uploads what changed
 //! to one texture.
@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const ymui = @import("ymui");
+const system = @import("system_font.zig");
 const stb = @import("stb_truetype");
 const fonts_data = @import("fonts");
 
@@ -45,7 +46,7 @@ pub const ROLES_DEFAULT: std.EnumArray(TextRole, RoleFont) = .init(.{
     .mono = .{ .face = .mono, .size = 13 },
     .small = .{ .face = .sans, .size = 12 },
     .bold = .{ .face = .sans_bold, .size = 14 },
-    .h1 = .{ .face = .sans_bold, .size = 22 },
+    .h1 = .{ .face = .sans_bold, .size = 20 },
     .h2 = .{ .face = .sans_bold, .size = 18 },
     .h3 = .{ .face = .sans_bold, .size = 16 },
 });
@@ -91,7 +92,7 @@ pub const Cells = enum(u8) {
 
 pub const IconFace = enum(u8) { lucide, files };
 
-/// A glyph of a bundled face, by its index in the font.
+/// A bundled glyph index, or a CoreText face slot above its 16-bit glyph index.
 pub const FaceGlyph = struct {
     face: Face,
     index: u32,
@@ -117,11 +118,24 @@ pub const Sized = struct {
 };
 
 pub const Fonts = struct {
+    native: ?*system.Faces = null,
+
     icon_faces: std.EnumArray(IconFace, stb.stbtt_fontinfo) = .initUndefined(),
     faces: std.EnumArray(Face, stb.stbtt_fontinfo),
     roles: std.EnumArray(TextRole, RoleFont) = ROLES_DEFAULT,
     /// The advance of a cell of the code face, in its font units: the width of a shape.
     cell_units: f32 = 0,
+
+    pub fn init_system() Error!Fonts {
+        var fonts = try init();
+        if (system.available) fonts.native = system.ym_fonts_open();
+        return fonts;
+    }
+
+    pub fn deinit(fonts: *Fonts) void {
+        if (system.available) if (fonts.native) |set| system.ym_fonts_close(set);
+        fonts.native = null;
+    }
 
     /// Reads the bundled faces. The faces point into the program's own bytes, so a copy of the
     /// value stays valid.
@@ -162,6 +176,11 @@ pub const Fonts = struct {
         const role_font = fonts.roles.get(role);
         const wanted = @round(role_font.size * pixels_per_logical);
         const pixels: u16 = @intFromFloat(std.math.clamp(wanted, PIXELS_MIN, PIXELS_MAX));
+        if (system.available) if (fonts.native) |set| {
+            var result: Sized = .{ .face = role_font.face, .pixels = pixels, .ascent = 0, .line = 0 };
+            if (system.ym_fonts_metrics(set, native_slot(role_font.face), pixels, &result.ascent, &result.line))
+                return result;
+        };
         const face_info = fonts.info(role_font.face);
         const scale = scale_of(face_info, pixels);
         var ascent: c_int = 0;
@@ -179,6 +198,11 @@ pub const Fonts = struct {
     /// The glyph of `codepoint`: from `face`, else from the first other face that has it, else
     /// its shape (a UI symbol), else a tofu box.
     pub fn glyph(fonts: *const Fonts, face: Face, codepoint: u21) Glyph {
+        if (system.available) if (fonts.native) |set| {
+            if (shape_glyph(codepoint)) |shape| return shape;
+            const key = system.ym_fonts_lookup(set, native_slot(face), codepoint);
+            if (key != 0) return .{ .font = .{ .face = face, .index = key } };
+        };
         if (fonts.find(face, codepoint)) |index| {
             return .{ .font = .{ .face = face, .index = index } };
         }
@@ -202,6 +226,8 @@ pub const Fonts = struct {
     pub fn advance(fonts: *const Fonts, item: Glyph, pixels: u16) f32 {
         switch (item) {
             .font => |face_glyph| {
+                if (system.available and face_glyph.index > 0xffff)
+                    return system.ym_fonts_advance(fonts.native.?, face_glyph.index, pixels);
                 const face_info = fonts.info(face_glyph.face);
                 var advance_width: c_int = 0;
                 var bearing: c_int = 0;
@@ -225,6 +251,8 @@ pub const Fonts = struct {
             .font => |face_glyph| face_glyph,
             .braille, .tofu => return 0,
         };
+        // A system glyph ID is local to its CoreText face, never an stb glyph ID.
+        if (left.index > 0xffff or right.index > 0xffff) return 0;
         if (left.face != right.face or !left.face.kerns()) return 0;
         const face_info = fonts.info(left.face);
         const units = stb.stbtt_GetGlyphKernAdvance(
@@ -237,9 +265,21 @@ pub const Fonts = struct {
 
     /// The width of a cell of the code face at the em size `pixels`, in physical pixels.
     pub fn cell(fonts: *const Fonts, pixels: u16) f32 {
+        if (system.available) if (fonts.native) |set| {
+            const space = system.ym_fonts_lookup(set, native_slot(.mono), ' ');
+            if (space != 0) return system.ym_fonts_advance(set, space, pixels);
+        };
         return fonts.cell_units * scale_of(fonts.info(.mono), pixels);
     }
 };
+
+fn native_slot(face: Face) u32 {
+    return switch (face) {
+        .sans => 1,
+        .sans_bold => 2,
+        .mono => 3,
+    };
+}
 
 fn face_data(face: Face) []const u8 {
     return switch (face) {
@@ -623,6 +663,17 @@ pub const Atlas = struct {
     }
 
     fn draw_face_glyph(atlas: *Atlas, fonts: *const Fonts, item: FaceGlyph, pixels: u16) Entry {
+        if (system.available and item.index > 0xffff) {
+            var box: [4]i16 = undefined;
+            const bitmap = system.ym_fonts_draw(fonts.native.?, item.index, pixels, GLYPH_SIDE_MAX, &box) orelse return .{};
+            const area = atlas.reserve(@intCast(box[2]), @intCast(box[3]));
+            for (0..area.height) |row| {
+                const start = (@as(usize, area.y) + row) * ATLAS_SIDE + area.x;
+                @memcpy(atlas.pixels[start..][0..area.width], bitmap[row * area.width ..][0..area.width]);
+            }
+            atlas.mark_dirty(area);
+            return .{ .area = area, .offset_x = box[0], .offset_y = box[1] };
+        }
         return atlas.draw_bitmap(fonts.info(item.face), @intCast(item.index), pixels);
     }
 
