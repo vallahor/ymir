@@ -1,5 +1,6 @@
 //! The text input, on one line or on many: a caret, a selection, keys, a paste as one edit, and
-//! the pointer (a press places the caret, a drag selects, Shift+press extends). The text lives
+//! the pointer (a press places the caret, a drag selects, Shift+press extends), and the IME
+//! (its composition shows at the caret, underlined, and goes in only when it commits). The text lives
 //! in a buffer that the caller owns, with a fixed capacity; the caret and the selection live in
 //! the retained store. The caret goes to the renderer in the frame's extras (a terminal moves its
 //! cursor there), so the text of the frame is the same in cells and in pixels.
@@ -275,14 +276,22 @@ pub fn text_input(
     if (buffer.len == 0 and !hit.focused and options.placeholder.len > 0) {
         _ = try element.label(ctx, src, options.placeholder, .{ .role = options.role, .color = .faint, .wrap = .none });
     } else {
-        try draw_lines(ctx, src, buffer.text(), edit.*, hit.focused, resolved.text(), options);
+        const composition = if (hit.focused) ctx.composition()[0] else "";
+        try draw_lines(ctx, src, buffer.text(), edit.*, .{
+            .focused = hit.focused,
+            .color = resolved.text(),
+            .composition = composition,
+        }, options);
     }
     ctx.close();
 
     if (hit.focused) {
         const text = buffer.text();
         const start = line_start(text, edit.caret);
-        const prefix = ctx.text_size(options.role, text[start..edit.caret]).width;
+        const composition, const composition_cursor = ctx.composition();
+        // The caret stands at the IME's cursor in the composition.
+        const prefix = ctx.text_size(options.role, text[start..edit.caret]).width +
+            ctx.text_size(options.role, composition[0..composition_cursor]).width;
         const row: f32 = @floatFromInt(caret_line - edit.top_line);
         ctx.set_caret(id, .{ .box = .{
             .x = padding + prefix - edit.scroll_x,
@@ -331,18 +340,28 @@ fn follow_caret(
     return .{ at, width };
 }
 
-/// The lines in view; the selection on each line is a box with the text selection fill.
+const LinesLook = struct {
+    focused: bool,
+    color: command.ColorToken,
+    /// The IME's text that has not committed: it shows at the caret, underlined.
+    composition: []const u8,
+};
+
+/// The lines in view; the selection on each line is a box with the text selection fill. A
+/// composition takes the place of the selection: it shows between the two parts of the
+/// caret's line.
 fn draw_lines(
     ctx: *Context,
     src: SourceLocation,
     text: []const u8,
     edit: Edit,
-    focused: bool,
-    color: command.ColorToken,
+    look: LinesLook,
     options: InputOptions,
 ) Error!void {
     const selection_start, const selection_end = edit.selection();
-    const show_selection = focused and edit.selected();
+    const composing = look.focused and look.composition.len > 0;
+    const show_selection = look.focused and edit.selected() and !composing;
+    const color = look.color;
     var start: u32 = 0;
     var line: u32 = 0;
     // A line per new line, at most one per byte and one more.
@@ -353,12 +372,26 @@ fn draw_lines(
             _ = try element.box_begin(ctx, src, .{ .key = .{ .number = line } });
             // One line moved sideways starts at its first byte in view.
             const from = if (edit.first > start and edit.first <= end) edit.first else start;
+            const caret_here = composing and edit.caret >= from and edit.caret <= end;
             // With no selection the line is one text.
             const a = if (show_selection) std.math.clamp(selection_start, from, end) else end;
             const b = if (show_selection) std.math.clamp(selection_end, from, end) else end;
-            const parts = [3][]const u8{ text[from..a], text[a..b], text[b..end] };
+            const parts = if (caret_here)
+                [3][]const u8{ text[from..edit.caret], look.composition, text[edit.caret..end] }
+            else
+                [3][]const u8{ text[from..a], text[a..b], text[b..end] };
             for (parts, 0..) |part, index| {
                 if (part.len == 0) continue;
+                if (index == 1 and caret_here) {
+                    _ = try element.label(ctx, src, part, .{
+                        .key = .{ .number = index },
+                        .role = options.role,
+                        .color = color,
+                        .mods = .{ .underline = true },
+                        .wrap = .none,
+                    });
+                    continue;
+                }
                 const chosen = index == 1 and show_selection;
                 if (chosen) {
                     _ = try element.box_begin(ctx, src, .{
@@ -451,7 +484,9 @@ fn pointer(
     }
 }
 
-/// The keys and pastes of a focused input.
+/// The keys and pastes of a focused input. While the IME composes, the keys with no text are
+/// its own (Enter, Backspace and the arrows edit the composition): the input drops them. The
+/// commit is a key with its text.
 fn keys(
     ctx: *Context,
     src: SourceLocation,
@@ -460,9 +495,14 @@ fn keys(
     options: InputOptions,
 ) InputResult {
     var result: InputResult = .{};
+    var composing = ctx.composing_at_begin;
     for (ctx.frame_events()) |*event| {
         if (event.handled) continue;
         switch (event.data) {
+            .compose => |compose| {
+                composing = compose.text.len > 0;
+                ctx.handle(event, src);
+            },
             .paste => |paste| {
                 const pasted = ctx.event_text(paste.text);
                 if (options.multiline) {
@@ -474,6 +514,13 @@ fn keys(
                 ctx.handle(event, src);
             },
             .key => |key| {
+                if (composing) {
+                    if (key.text.len == 0) {
+                        ctx.handle(event, src);
+                        continue;
+                    }
+                    composing = false;
+                }
                 if (key_edit(ctx, buffer, edit, key, options, &result)) ctx.handle(event, src);
             },
             else => {},
@@ -531,8 +578,10 @@ fn key_edit(
         result.changed = true;
         return true;
     }
-    if (mods.alt or mods.super) return false;
-    if (mods.ctrl) {
+    if (mods.alt) return false;
+    // Ctrl, or Super (the Command key of macOS): the edit shortcuts.
+    if (mods.ctrl or mods.super) {
+        if (mods.ctrl and mods.super) return false;
         if (key.code != .codepoint) return false;
         switch (key.codepoint) {
             'a' => {
