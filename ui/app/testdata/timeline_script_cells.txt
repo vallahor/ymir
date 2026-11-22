@@ -1,5 +1,5 @@
-frame cell 80x20
-rectangle 0,0 80x20 color=background radius=none tag=app
+frame cell 80x24
+rectangle 0,0 80x24 color=background radius=none tag=app
 scissor_start 33,0 13x1
 text 34,0 11x1 role=ui color=strong "New session"
 scissor_end 0,0 0x0
@@ -7,59 +7,66 @@ text 46,0 1x1 role=ui color=muted "⋯" icon=more
 rectangle 77,0 2x1 color=surface radius=round tag=panel_pair
 text 77,0 1x1 role=ui color=muted "◧" icon=panel_left
 text 78,0 1x1 role=ui color=muted "◨" icon=panel_right
-scissor_start 0,1 80x19
-scissor_start 0,1 80x15
-text 0,1 1x1 role=ui color=muted "›" icon=chevron_right
-text 2,1 1x1 role=ui color=success "✓"
-text 4,1 8x1 role=bold color=text "codemode"
-text 3,2 22x1 role=mono color=text "-- rename in two files" code=comment
-text 3,3 5x1 role=mono color=text "local" code=keyword
-text 8,3 9x1 role=mono color=text " paths = "
-text 17,3 1x1 role=mono color=text "{" code=punct_bracket
-text 18,3 7x1 role=mono color=text "\"a.zig\"" code=string
-text 25,3 2x1 role=mono color=text ", "
-text 27,3 7x1 role=mono color=text "'b.zig'" code=string
-text 34,3 1x1 role=mono color=text "}" code=punct_bracket
-text 3,4 3x1 role=mono color=text "for" code=keyword_control
-text 6,4 5x1 role=mono color=text " i = "
-text 11,4 1x1 role=mono color=text "1" code=number
-text 12,4 9x1 role=mono color=text ", #paths "
-text 21,4 2x1 role=mono color=text "do" code=keyword_control
-text 3,5 8x1 role=mono color=text "  tools."
-text 11,5 4x1 role=mono color=text "edit" code=function
-text 15,5 28x1 role=mono color=text "{path = paths[i], oldText = "
-text 43,5 3x1 role=mono color=text "\"x\"" code=string
-text 46,5 12x1 role=mono color=text ", newText = "
-text 58,5 3x1 role=mono color=text "[[y" code=string
-text 3,6 3x1 role=mono color=text "z]]" code=string
-text 6,6 1x1 role=mono color=text "}"
-text 3,7 3x1 role=mono color=text "end" code=keyword
-text 3,8 13x1 role=mono color=text "--[==[ a long" code=comment
-text 3,9 12x1 role=mono color=text "comment ]==]" code=comment
-text 15,9 7x1 role=mono color=text " return" code=keyword_control
-text 22,9 5x1 role=mono color=text " 0x1F" code=number
-text 27,9 3x1 role=mono color=text " + "
-text 30,9 5x1 role=mono color=text "2.5e3" code=number
-text 3,10 13x1 role=mono color=faint "… 1 more line"
-text 3,11 1x1 role=ui color=muted "›" icon=chevron_right
-text 5,11 1x1 role=ui color=success "✓"
-text 7,11 4x1 role=bold color=text "edit"
-text 12,11 47x1 role=ui color=muted "{\"path\":\"a.zig\",\"oldText\":\"x\",\"newText\":\"y\\nz\"}"
-rectangle 0,12 80x1 color=diff_remove radius=none
-text 5,12 2x1 role=mono color=text "-x"
-rectangle 0,13 80x1 color=diff_add radius=none
-text 5,13 2x1 role=mono color=text "+y"
-rectangle 0,14 80x1 color=diff_add radius=none
-text 5,14 2x1 role=mono color=text "+z"
+scissor_start 0,1 80x23
+rectangle 0,1 80x1 color=background radius=none tag=center_tabs
+rectangle 0,1 6x1 color=surface radius=round tag=main_tab
+text 1,1 4x1 role=small color=text "Main"
+text 7,1 1x1 role=ui color=muted "+" icon=plus
+scissor_start 1,2 78x18
+text 1,2 1x1 role=ui color=muted "▾" icon=chevron_down
+text 3,2 56x1 role=ui color=muted "Hide Work · 1 tools · 0 retained calls · 0 running shown"
+text 1,3 1x1 role=ui color=muted "›" icon=chevron_right
+text 3,3 6x1 role=ui color=muted "Script"
+text 10,3 22x1 role=mono color=text "-- rename in two files"
+text 4,4 22x1 role=mono color=text "-- rename in two files" code=comment
+text 4,5 5x1 role=mono color=text "local" code=keyword
+text 9,5 9x1 role=mono color=text " paths = "
+text 18,5 1x1 role=mono color=text "{" code=punct_bracket
+text 19,5 7x1 role=mono color=text "\"a.zig\"" code=string
+text 26,5 2x1 role=mono color=text ", "
+text 28,5 7x1 role=mono color=text "'b.zig'" code=string
+text 35,5 1x1 role=mono color=text "}" code=punct_bracket
+text 4,6 3x1 role=mono color=text "for" code=keyword_control
+text 7,6 5x1 role=mono color=text " i = "
+text 12,6 1x1 role=mono color=text "1" code=number
+text 13,6 9x1 role=mono color=text ", #paths "
+text 22,6 2x1 role=mono color=text "do" code=keyword_control
+text 4,7 8x1 role=mono color=text "  tools."
+text 12,7 4x1 role=mono color=text "edit" code=function
+text 16,7 28x1 role=mono color=text "{path = paths[i], oldText = "
+text 44,7 3x1 role=mono color=text "\"x\"" code=string
+text 47,7 12x1 role=mono color=text ", newText = "
+text 59,7 3x1 role=mono color=text "[[y" code=string
+text 4,8 3x1 role=mono color=text "z]]" code=string
+text 7,8 1x1 role=mono color=text "}"
+text 4,9 3x1 role=mono color=text "end" code=keyword
+text 4,10 13x1 role=mono color=text "--[==[ a long" code=comment
+text 4,11 12x1 role=mono color=text "comment ]==]" code=comment
+text 16,11 7x1 role=mono color=text " return" code=keyword_control
+text 23,11 5x1 role=mono color=text " 0x1F" code=number
+text 28,11 3x1 role=mono color=text " + "
+text 31,11 5x1 role=mono color=text "2.5e3" code=number
+text 4,12 13x1 role=mono color=faint "… 1 more line"
+text 4,13 1x1 role=ui color=muted "›" icon=chevron_right
+text 6,13 6x1 role=ui color=muted "Edited"
+rectangle 13,13 6x1 color=raised radius=round
+text 13,13 1x1 role=ui color=muted "▯" icon=file
+text 14,13 5x1 role=ui color=text "a.zig"
+rectangle 1,14 78x1 color=diff_remove radius=none
+text 6,14 2x1 role=mono color=text "-x"
+rectangle 1,15 78x1 color=diff_add radius=none
+text 6,15 2x1 role=mono color=text "+y"
+rectangle 1,16 78x1 color=diff_add radius=none
+text 6,16 2x1 role=mono color=text "+z"
 scissor_end 0,0 0x0
-scissor_start 0,16 80x3
-rectangle 0,16 80x3 color=surface radius=none tag=prompt
-border 0,16 80x3 color=focus kind=focus radius=none width=1,1,1,1 tag=prompt
+scissor_start 0,20 80x3
+rectangle 0,20 80x3 color=surface radius=none tag=prompt
+border 0,20 80x3 color=focus kind=focus radius=none width=1,1,1,1 tag=prompt
 scissor_end 0,0 0x0
-scissor_start 0,19 80x1
-text 55,19 8x1 role=ui color=muted "no model" tag=status_model
-text 64,19 10x1 role=ui color=muted "-/- tokens" tag=status_tokens
-text 75,19 5x1 role=ui color=muted "$0.00" tag=status_cost
+scissor_start 0,23 80x1
+text 55,23 8x1 role=ui color=muted "no model" tag=status_model
+text 64,23 10x1 role=ui color=muted "-/- tokens" tag=status_tokens
+text 75,23 5x1 role=ui color=muted "$0.00" tag=status_cost
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-caret 1,17 1x1 shape=bar
+caret 1,21 1x1 shape=bar

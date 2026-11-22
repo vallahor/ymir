@@ -513,6 +513,7 @@ test "timeline: show work fold and script rows" {
         \\{"session":{"id":"s_beta","status":"idle","last_seq":4},"snapshot_seq":4,"items":[
         \\{"id":"u","kind":"user_message","status":"completed","data":{"text":"check the files"}},
         \\{"id":"a","kind":"tool_call","status":"completed","data":{"tool":"read","args":{"path":"src/main.zig"}}},
+        \\{"id":"batch","kind":"agent_message","status":"completed","data":{"text":""}},
         \\{"id":"b","kind":"tool_call","status":"completed","data":{"tool":"bash","args":{"command":"ls -la"}}},
         \\{"id":"c","kind":"tool_call","status":"completed","data":{"tool":"codemode","args":{"code":"local a = 1\ntext(a)"}}}]}
     ;
@@ -669,15 +670,21 @@ fn script_frame(comptime name: []const u8, frame_metrics: Metrics) !void {
     var t: Testing = .init(gpa, frame_metrics);
     defer t.deinit();
     _ = try t.settle(ctx, &app);
+    app.view.toggle_group(0);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "Hide Work") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "code=keyword") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "color=diff_add") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "color=diff_remove") != null);
     try expect_golden(name, t.recorded());
 }
 
 test "app timeline: a codemode call shows its script in the colors of its code spans and its edit's diff, in cells" {
-    try script_frame("timeline_script_cells.txt", .cells(80, 20));
+    try script_frame("timeline_script_cells.txt", .cells(80, 24));
 }
 
 test "app timeline: a codemode call shows its script in the colors of its code spans and its edit's diff, in pixels" {
-    const frame_metrics: Metrics = .pixels(.{ .width = 800, .height = 400 }, 1);
+    const frame_metrics: Metrics = .pixels(.{ .width = 800, .height = 480 }, 1);
     try script_frame("timeline_script_pixels.txt", frame_metrics);
 }
 
