@@ -182,6 +182,19 @@ test "runner claude: init model: with no model setting, session/read shows the m
     try testing.expectEqual(@as(usize, 1), count(lines, "\"contextWindow\":200000"));
 }
 
+test "runner claude: default model: before the first turn, session/read shows Claude's default" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=reply", null);
+    defer fixture.deinit();
+    var runner = try fixture.open(.@"claude-code");
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/read\",\"params\":{\"session\":\"s_1\"}}");
+    const lines = fixture.out.written();
+    try testing.expectEqual(@as(usize, 1), count(lines, "{\"key\":\"model\",\"value\":\"claude-code/default\",\"scope\":\"session\"}"));
+    try testing.expectEqual(@as(usize, 0), count(lines, "x-ymir/usable"));
+}
+
 test "runner claude: missing: no claude on PATH fails the turn with the install text" {
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;

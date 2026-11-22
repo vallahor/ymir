@@ -81,6 +81,8 @@ pub const KeyCommand = enum(u8) {
     new_session,
     /// The timeline follows its end again.
     follow,
+    /// Copy the text of the timeline's cursor row (OSC 52 in a terminal).
+    copy,
 };
 
 pub const Span = struct {
@@ -324,10 +326,12 @@ pub const App = struct {
         _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
         const below = prompt_lines + status_lines + flow_lines;
         if (lines_total > below) {
+            const sidebar_width = if (show_sidebar) frame_metrics.side_panel_width else 0;
             try timeline_view.draw(&app.view, app.gpa, &app.timeline, ctx, .{
                 .lines = lines_total - below,
                 .focused = app.focus == .timeline,
                 .open = app.current() != null,
+                .width = frame_metrics.size.width - sidebar_width,
             });
         }
         if (popup == .card or popup == .palette) try app.draw_popup(ctx, popup, card_row);
@@ -477,7 +481,7 @@ pub const App = struct {
                     show_sidebar = !show_sidebar;
                 },
                 .switch_pane => app.focus = next_pane(app.focus, show_sidebar),
-                .up, .down, .enter, .new_session, .follow => switch (pane) {
+                .up, .down, .enter, .new_session, .follow, .copy => switch (pane) {
                     .sidebar => app.sidebar_key(key_command),
                     .timeline => app.view.key(&app.timeline, key_command),
                     // The composer's keys go to its text input.
@@ -511,7 +515,7 @@ pub const App = struct {
                 app.intent = .create;
                 app.focus = .composer;
             },
-            .toggle_sidebar, .switch_pane, .follow => {},
+            .toggle_sidebar, .switch_pane, .follow, .copy => {},
         }
     }
 };
@@ -526,8 +530,8 @@ fn next_pane(pane: Pane, show_sidebar: bool) Pane {
     };
 }
 
-/// The key map: Ctrl+B and Tab in every pane, `n` in the sidebar, End in the timeline; the
-/// composer's other keys go to its text input.
+/// The key map: Ctrl+B and Tab in every pane, `n` in the sidebar, End and `c` in the
+/// timeline; the composer's other keys go to its text input.
 pub fn command_of(key: ymui.event.Key, pane: Pane) ?KeyCommand {
     const ctrl_only: ymui.event.Modifiers = .{ .ctrl = true };
     const ctrl_b = key.code == .codepoint and key.codepoint == 'b' and key.mods.eql(ctrl_only);
@@ -540,7 +544,11 @@ pub fn command_of(key: ymui.event.Key, pane: Pane) ?KeyCommand {
         .down => .down,
         .enter => .enter,
         .end => if (pane == .timeline) .follow else null,
-        .codepoint => if (pane == .sidebar and key.codepoint == 'n') .new_session else null,
+        .codepoint => switch (pane) {
+            .sidebar => if (key.codepoint == 'n') .new_session else null,
+            .timeline => if (key.codepoint == 'c') .copy else null,
+            .composer => null,
+        },
         else => null,
     };
 }

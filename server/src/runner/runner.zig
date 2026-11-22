@@ -2247,8 +2247,9 @@ pub const Runner = struct {
         return out;
     }
 
-    /// The `model` and `x-ymir/state` settings of an agent with a model: JSON values.
-    fn model_settings(runner: *const Runner, arena: std.mem.Allocator, of: agent_module.Stats) !struct { model: []const u8, state: []const u8 } {
+    /// The `model` and `x-ymir/state` settings of an agent with a model: JSON values. Not
+    /// `usable`: the agent cannot run the model (no key), and the state's model says so.
+    fn model_settings(runner: *const Runner, arena: std.mem.Allocator, of: agent_module.Stats, usable: bool) !struct { model: []const u8, state: []const u8 } {
         var model: std.Io.Writer.Allocating = .init(arena);
         const full = try std.fmt.allocPrint(arena, "{s}/{s}", .{ of.provider, of.model });
         try codec.write_string(&model.writer, full);
@@ -2261,6 +2262,7 @@ pub const Runner = struct {
         try codec.write_string(w, of.model);
         try w.writeAll(",\"provider\":");
         try codec.write_string(w, of.provider);
+        if (!usable) try w.writeAll(",\"x-ymir/usable\":false");
         try w.writeAll("},\"oracleImport\":");
         if (runner.oracle_import.len > 0) try w.writeAll(runner.oracle_import) else try codec.encode(w, oracle_seed.Import{});
         try w.writeAll(",\"sessionFile\":");
@@ -2279,6 +2281,26 @@ pub const Runner = struct {
         return .{ .model = model.written(), .state = state.written() };
     }
 
+    /// The model that `session/read` shows: the one the agent runs; with none yet, the one it is
+    /// set to run (before Claude's first init line, or a model with no key); in a claude-code
+    /// session with neither, Claude's own default. Empty model: none.
+    fn shown_model(runner: *Runner, arena: std.mem.Allocator) !struct { stats: agent_module.Stats, usable: bool } {
+        var of = runner.agent.stats();
+        if (of.model.len > 0) return .{ .stats = of, .usable = true };
+        const chosen = try runner.agent.selected(arena);
+        if (chosen.len == 0 and runner.backend == .@"claude-code") {
+            // Claude runs its own default when it is given no model.
+            of.provider = claude_module.PROVIDER;
+            of.model = claude_module.DEFAULT_MODEL;
+            return .{ .stats = of, .usable = true };
+        }
+        const slash = std.mem.findScalar(u8, chosen, '/') orelse return .{ .stats = of, .usable = true };
+        if (slash == 0 or slash + 1 == chosen.len) return .{ .stats = of, .usable = true };
+        of.provider = chosen[0..slash];
+        of.model = chosen[slash + 1 ..];
+        return .{ .stats = of, .usable = try runner.agent.usable(arena, chosen) };
+    }
+
     fn session_read(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
         _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
         var time_buffer: [24]u8 = undefined;
@@ -2294,9 +2316,9 @@ pub const Runner = struct {
         };
         var setting_count: usize = 2;
         try runner.select_idle(arena);
-        const of = runner.agent.stats();
-        if (of.model.len > 0) {
-            const values = try runner.model_settings(arena, of);
+        const shown = try runner.shown_model(arena);
+        if (shown.stats.model.len > 0) {
+            const values = try runner.model_settings(arena, shown.stats, shown.usable);
             settings[2] = .{ .key = "model", .value = .{ .json = values.model }, .scope = .session };
             settings[3] = .{ .key = "x-ymir/state", .value = .{ .json = values.state }, .scope = .session };
             setting_count = 4;

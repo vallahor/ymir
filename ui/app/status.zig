@@ -1,6 +1,7 @@
 //! The open session's settings and stats as the app knows them, and the status row under the
-//! composer: a spinner while a turn runs and the terminal has the focus, then the model, the
-//! security mode, the context tokens and the cost.
+//! composer: a spinner while a turn runs and the terminal has the focus, then the model (with
+//! a "no key" mark when the agent cannot run it), the security mode, the context tokens and the
+//! cost.
 
 const std = @import("std");
 const ymui = @import("ymui");
@@ -154,6 +155,8 @@ pub fn value_json(setting: *const Setting, index: u8) wire.Value {
 pub const Status = struct {
     model_bytes: [MODEL_BYTES_MAX]u8 = undefined,
     model_len: u8 = 0,
+    /// The agent cannot run the model: `x-ymir/state` gives its model `"x-ymir/usable": false`.
+    no_key: bool = false,
     /// The value in force of each of SETTINGS, as an index in its values; null: unknown.
     current: [SETTINGS.len]?u8 = @splat(null),
     context_tokens: ?i64 = null,
@@ -187,6 +190,10 @@ pub const Status = struct {
             };
             @memcpy(status.model_bytes[0..name.len], name);
             status.model_len = @intCast(name.len);
+            return;
+        }
+        if (std.mem.eql(u8, key, "x-ymir/state")) {
+            status.no_key = !model_usable(value);
             return;
         }
         const index = setting_index(key) orelse return;
@@ -236,6 +243,14 @@ pub const Status = struct {
             .color = if (model_name.len > 0) .text else .muted,
             .wrap = .none,
         });
+        if (model_name.len > 0 and status.no_key) {
+            const options: ymui.element.LabelOptions = .{
+                .tag = "status_no_key",
+                .color = .warning,
+                .wrap = .none,
+            };
+            _ = try ymui.label(ctx, @src(), "no key", options);
+        }
         if (status.value_name(MODE_SETTING)) |mode| {
             const options: ymui.element.LabelOptions = .{
                 .tag = "status_mode",
@@ -263,6 +278,22 @@ pub const Status = struct {
         ymui.row_end(ctx);
     }
 };
+
+/// False when the model of an `x-ymir/state` value says `"x-ymir/usable": false`.
+fn model_usable(state: wire.Value) bool {
+    const fields = switch (state) {
+        .object => |object| object,
+        else => return true,
+    };
+    const model_fields = switch (fields.get("model") orelse return true) {
+        .object => |object| object,
+        else => return true,
+    };
+    return switch (model_fields.get("x-ymir/usable") orelse return true) {
+        .bool => |usable| usable,
+        else => true,
+    };
+}
 
 /// `12.3k/200k tokens`; with no measure, `-/200k tokens`.
 fn format_tokens(buffer: *[PART_BYTES_MAX]u8, used: ?i64, window: i64) []const u8 {
@@ -306,5 +337,6 @@ test "status: a setting value maps to its index; the model and the stats are kep
     status.terminal_focused = false;
     status.clear();
     try testing.expectEqual(0, status.model().len);
+    try testing.expect(!status.no_key);
     try testing.expect(!status.terminal_focused);
 }

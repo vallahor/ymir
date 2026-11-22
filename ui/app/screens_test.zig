@@ -383,9 +383,12 @@ test "app timeline: a closed patch shows its first lines and a count; an open on
     try timeline.load(arena, snapshot);
     var view: timeline_view.View = .{};
     defer view.deinit(gpa);
+    var t: Testing = .init(gpa, .cells(80, 24));
+    defer t.deinit();
+    const layout: timeline_view.Layout = .{ .measure = .of(&t), .width = 80, .user_mark = 2 };
     for ([_]bool{ false, true }) |open| {
         view.open.setValue(0, open);
-        try view.build(gpa, &timeline);
+        try view.build(gpa, &timeline, layout);
         var shown: u32 = 0;
         var hidden: u32 = 0;
         for (view.lines.items) |line| {
@@ -415,7 +418,9 @@ test "app timeline: each line of a failed message's error shows, in its order" {
     try timeline.load(arena, snapshot);
     var view: timeline_view.View = .{};
     defer view.deinit(gpa);
-    try view.build(gpa, &timeline);
+    var t: Testing = .init(gpa, .cells(80, 24));
+    defer t.deinit();
+    try view.build(gpa, &timeline, .{ .measure = .of(&t), .width = 80, .user_mark = 2 });
     const extra = timeline.row(0).extra;
     var shown: std.ArrayList([]const u8) = .empty;
     for (view.lines.items) |line| {
@@ -463,4 +468,210 @@ test "app timeline: an agent message shows the markdown subset, in cells" {
 test "app timeline: an agent message shows the markdown subset, in pixels" {
     const frame_metrics: Metrics = .pixels(.{ .width = 800, .height = 400 }, 1);
     try markdown_frame("timeline_markdown_pixels.txt", frame_metrics);
+}
+
+/// A long user message, and a failed agent reply with a long paragraph, a long word, a long
+/// list item, a long code line and a long error.
+const wrap_snapshot_json =
+    \\{"snapshot_seq":2,"session":{"id":"s_beta","status":"idle","last_seq":2},
+    \\ "items":[
+    \\  {"id":"i_1","kind":"user_message","status":"completed","data":{"text":"Please explain why the timeline cuts long lines at the edge of the pane"}},
+    \\  {"id":"i_2","kind":"agent_message","status":"failed","data":{"text":
+    \\   "The view gives each line one row, so a **long** line with `inline code` ends at the edge of the pane and the last word is lost.\n- A list item that is long enough to wrap keeps its later lines under its text\nsupercalifragilisticexpialidocious_and_more_letters_than_a_narrow_pane\n```\nconst a_very_long_code_line = call(with, many, arguments, that, do, not, fit, here);\n```",
+    \\   "x-ymir/error":"The model stopped: the provider closed the stream before the end of the reply"}}
+    \\ ]}
+;
+
+/// The body of the reply in `wrap_snapshot_json`, as the model sent it.
+const wrap_reply = "The view gives each line one row, so a **long** line with `inline code` ends at the edge of the pane and the last word is lost.\n- A list item that is long enough to wrap keeps its later lines under its text\nsupercalifragilisticexpialidocious_and_more_letters_than_a_narrow_pane\n```\nconst a_very_long_code_line = call(with, many, arguments, that, do, not, fit, here);\n```";
+
+fn load_wrap_snapshot(app: *App, arena: std.mem.Allocator) !void {
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena, wrap_snapshot_json, options);
+    try app.timeline.load(arena, snapshot);
+}
+
+/// The lines of the view of `row` with `kind`.
+fn count_lines(view: *const timeline_view.View, row: u32, kind: timeline_view.LineKind) u32 {
+    var count: u32 = 0;
+    for (view.lines.items) |line| {
+        if (line.row == row and line.kind == kind) count += 1;
+    }
+    return count;
+}
+
+/// The frame of the wrap snapshot at `wide`, then at `narrow` after a resize: the messages
+/// wrap again, the code line stays one cut line.
+fn wrap_frames(
+    comptime wide_name: []const u8,
+    comptime narrow_name: []const u8,
+    wide: Metrics,
+    narrow: Metrics,
+) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var app: App = undefined;
+    try fixed_app(&app);
+    defer app.deinit();
+    try load_wrap_snapshot(&app, arena_state.allocator());
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, wide);
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try expect_golden(wide_name, t.recorded());
+    const wide_text = count_lines(&app.view, 1, .text);
+    const wide_user = count_lines(&app.view, 0, .user);
+
+    t.frame_metrics = narrow;
+    _ = try t.settle(ctx, &app);
+    try expect_golden(narrow_name, t.recorded());
+    try testing.expect(count_lines(&app.view, 1, .text) > wide_text);
+    try testing.expect(count_lines(&app.view, 0, .user) > wide_user);
+    try testing.expect(count_lines(&app.view, 1, .list) > 1);
+    try testing.expect(count_lines(&app.view, 1, .failure) > 1);
+    // Code does not wrap: its line is cut at the edge.
+    try testing.expectEqual(1, count_lines(&app.view, 1, .code));
+    // The last word of the paragraph shows.
+    try testing.expect(std.mem.find(u8, t.recorded(), "lost.") != null);
+}
+
+test "app timeline: long messages wrap at the width and again after a resize, in cells" {
+    try wrap_frames("timeline_wrap_cells.txt", "timeline_wrap_narrow_cells.txt", .cells(80, 40), .cells(44, 40));
+}
+
+test "app timeline: long messages wrap at the width and again after a resize, in pixels" {
+    const wide: Metrics = .pixels(.{ .width = 760, .height = 800 }, 1);
+    const narrow: Metrics = .pixels(.{ .width = 400, .height = 800 }, 1);
+    try wrap_frames("timeline_wrap_pixels.txt", "timeline_wrap_narrow_pixels.txt", wide, narrow);
+}
+
+test "app timeline: c copies a wrapped reply as the model sent it, without the breaks" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var app: App = undefined;
+    try fixed_app(&app);
+    defer app.deinit();
+    try load_wrap_snapshot(&app, arena_state.allocator());
+    app.focus = .timeline;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(44, 40));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try t.press_key(.up, .{});
+    try t.type_char('c');
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(@as(?u32, 1), app.view.cursor);
+    try testing.expect(count_lines(&app.view, 1, .text) > 2);
+    // The testing renderer keeps the start of a copy: the wrapped paragraph and more.
+    const copied = t.clipboard_text();
+    try testing.expect(copied.len > std.mem.findScalar(u8, wrap_reply, '\n').? + 1);
+    try testing.expectStringStartsWith(wrap_reply, copied);
+}
+
+/// The wrapped pieces of `row`'s lines of `kind`, joined by `|`.
+fn pieces_of(
+    out: *std.Io.Writer,
+    view: *const timeline_view.View,
+    timeline: *const ymir_client.timeline.Timeline,
+    row: u32,
+    kind: timeline_view.LineKind,
+) !void {
+    for (view.lines.items) |line| {
+        if (line.row != row or line.kind != kind) continue;
+        if (line.continued) try out.writeByte('|');
+        const body = timeline.row(row).body;
+        try out.writeAll(body[line.start..][0..line.len][line.piece_start..line.piece_end]);
+    }
+}
+
+test "app timeline: a streamed reply wraps again; a width change wraps it again" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var timeline: ymir_client.timeline.Timeline = .init(gpa);
+    defer timeline.deinit();
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const json =
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"running","last_seq":1},"items":[
+        \\ {"id":"i_1","kind":"agent_message","status":"running","data":{"text":"one two three"}}]}
+    ;
+    try timeline.load(arena, try std.json.parseFromSliceLeaky(wire.Snapshot, arena, json, options));
+    var view: timeline_view.View = .{};
+    defer view.deinit(gpa);
+    var t: Testing = .init(gpa, .cells(80, 24));
+    defer t.deinit();
+    var layout: timeline_view.Layout = .{ .measure = .of(&t), .width = 9, .user_mark = 2 };
+    try view.build(gpa, &timeline, layout);
+    var joined: std.Io.Writer.Allocating = .init(gpa);
+    defer joined.deinit();
+    try pieces_of(&joined.writer, &view, &timeline, 0, .text);
+    try testing.expectEqualStrings("one two|three", joined.written());
+
+    const delta =
+        \\{"session":"s","type":"item.delta","data":{"item":"i_1","field":"text","offset":13,"text":" four five"}}
+    ;
+    const event = try std.json.parseFromSliceLeaky(wire.Event, arena, delta, options);
+    try testing.expectEqual(.applied, try timeline.apply(arena, event));
+    try view.build(gpa, &timeline, layout);
+    joined.clearRetainingCapacity();
+    try pieces_of(&joined.writer, &view, &timeline, 0, .text);
+    try testing.expectEqualStrings("one two|three|four five", joined.written());
+    // The last row wrapped again in its own place: no stale lines.
+    try testing.expectEqual(0, view.stale);
+    try testing.expectEqual(3, view.cached.items.len);
+
+    layout.width = 14;
+    try view.build(gpa, &timeline, layout);
+    joined.clearRetainingCapacity();
+    try pieces_of(&joined.writer, &view, &timeline, 0, .text);
+    try testing.expectEqualStrings("one two three|four five", joined.written());
+}
+
+/// A cell measure with wide characters: a CJK ideograph takes two cells, a combining mark
+/// none.
+const WideMeasure = struct {
+    calls: u32 = 0,
+
+    pub fn measure_text(measure: *WideMeasure, _: ymui.metrics.TextRole, bytes: []const u8) ymui.metrics.Size {
+        measure.calls += 1;
+        var cells: f32 = 0;
+        var view = std.unicode.Utf8View.initUnchecked(bytes);
+        var codepoints = view.iterator();
+        while (codepoints.nextCodepoint()) |codepoint| {
+            if (codepoint >= 0x300 and codepoint <= 0x36f) continue;
+            cells += if (codepoint >= 0x4e00 and codepoint <= 0x9fff) 2 else 1;
+        }
+        return .{ .width = cells, .height = 1 };
+    }
+};
+
+test "app timeline: wide characters, combining marks and a long word wrap at a cell" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var timeline: ymir_client.timeline.Timeline = .init(gpa);
+    defer timeline.deinit();
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const json =
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":1},"items":[
+        \\ {"id":"i_1","kind":"user_message","status":"completed","data":{"text":"中文字符中文字符 cafe\u0301s abcdefghijkl"}}]}
+    ;
+    try timeline.load(arena, try std.json.parseFromSliceLeaky(wire.Snapshot, arena, json, options));
+    var view: timeline_view.View = .{};
+    defer view.deinit(gpa);
+    var measure: WideMeasure = .{};
+    // 10 cells, 2 for the mark of a user line: 8 for the text. A word wider than that fills
+    // the rest of its line first.
+    const layout: timeline_view.Layout = .{ .measure = .of(&measure), .width = 10, .user_mark = 2 };
+    try view.build(gpa, &timeline, layout);
+    var joined: std.Io.Writer.Allocating = .init(gpa);
+    defer joined.deinit();
+    try pieces_of(&joined.writer, &view, &timeline, 0, .user);
+    try testing.expectEqualStrings("中文字符|中文字符|cafe\u{301}s ab|cdefghij|kl", joined.written());
+    // A second frame at the same width measures nothing again.
+    const calls = measure.calls;
+    try view.build(gpa, &timeline, layout);
+    try testing.expectEqual(calls, measure.calls);
 }

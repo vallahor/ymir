@@ -2490,6 +2490,36 @@ test "runner: x-ymir/start with no model: the fallback runs when the agent canno
     defer testing.allocator.free(read);
     try testing.expectEqualStrings("fake/m", fixture.fake.model.items);
 }
+
+test "runner: session/read shows the model that the agent is set to run before it runs it; a model it cannot run is marked" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var list_agent: ListAgent = .{ .fake = &fixture.fake, .list = &LIST, .selected = "gone/x" };
+    var options = fixture.options(fixture.root, null);
+    options.agent = list_agent.agent();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    const line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/read\",\"params\":{\"session\":\"s_1\"}}";
+
+    // The agent has no key for gone/x: the model shows, and its state says it cannot run it.
+    const missing = try send(fixture, &runner, line);
+    defer testing.allocator.free(missing);
+    try testing.expectEqual(@as(usize, 1), count(missing, "{\"key\":\"model\",\"value\":\"gone/x\",\"scope\":\"session\"}"));
+    try testing.expectEqual(@as(usize, 1), count(missing, "\"provider\":\"gone\",\"x-ymir/usable\":false}"));
+
+    // A model that the agent lists has no mark.
+    list_agent.selected = "fake/m";
+    const listed = try send(fixture, &runner, line);
+    defer testing.allocator.free(listed);
+    try testing.expectEqual(@as(usize, 1), count(listed, "{\"key\":\"model\",\"value\":\"fake/m\",\"scope\":\"session\"}"));
+    try testing.expectEqual(@as(usize, 0), count(listed, "x-ymir/usable"));
+
+    // No model at all: session/read shows none.
+    list_agent.selected = "";
+    const none = try send(fixture, &runner, line);
+    defer testing.allocator.free(none);
+    try testing.expectEqual(@as(usize, 0), count(none, "\"key\":\"model\""));
+}
 const plugin_host = @import("../plugin/host.zig");
 
 const PLUGIN_MANIFEST = "{\"id\":\"demo\",\"version\":\"1\",\"contract\":1,\"experimental\":true,\"runtime\":\"lua\",\"entry\":\"plugin.lua\",\"roles\":\"server\"}";
