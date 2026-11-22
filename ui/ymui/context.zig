@@ -370,6 +370,7 @@ pub const Context = struct {
         const span = try ctx.add_text(bytes);
         var with_data = data;
         with_data.id = id;
+        with_data.contents = span;
         const index = try ctx.add_data(with_data);
         var text_config = config;
         text_config.user_data = encode(index);
@@ -402,7 +403,9 @@ pub const Context = struct {
     pub fn text_size(ctx: *const Context, role: TextRole, bytes: []const u8) Size {
         assert(ctx.in_frame);
         const measure = ctx.measure.?;
-        return measure.function(measure.renderer, role, bytes);
+        var size = measure.function(measure.renderer, role, bytes);
+        size.width = ctx.metrics.text_width(size.width);
+        return size;
     }
 
     /// Puts `bytes` on the clipboard at the end of the frame (`Extras.clipboard`).
@@ -711,7 +714,16 @@ fn measure_text(
     }
     const bytes = if (slice.chars) |chars| chars[0..@intCast(slice.length)] else "";
     const measure = ctx.measure.?;
-    const size = measure.function(measure.renderer, role, bytes);
+    var size = measure.function(measure.renderer, role, bytes);
+    // Clay asks for one word at a time. Round once per complete label, not once per
+    // fragment: rounding the fragments would move the last word of a long line.
+    if (ctx.metrics.density > 0 and index != .none and bytes.len > 0) {
+        const all = ctx.event_text(ctx.data.items[@backingInt(index)].contents);
+        if (bytes.ptr + bytes.len == all.ptr + all.len) {
+            const raw = if (bytes.len == all.len) size.width else measure.function(measure.renderer, role, all).width;
+            size.width += ctx.metrics.text_width(raw) - raw;
+        }
+    }
     return .{ .width = size.width, .height = size.height };
 }
 

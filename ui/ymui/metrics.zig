@@ -62,6 +62,24 @@ pub const Support = packed struct(u8) {
     _padding: u1 = 0,
 };
 
+/// Base layout dimensions for formatted text, before the UI scale. The table bearing
+/// is in device pixels, and tab width is in monospace cells.
+pub const RichText = struct {
+    pub const FENCE_HEADER = 28;
+    pub const FENCE_PAD_X = 14;
+    pub const FENCE_PAD_Y = 12;
+    pub const MONO_PITCH = 19.5;
+    pub const TAB_COLUMNS = 4;
+    pub const TABLE_PAD_X = 12;
+    pub const TABLE_PAD_Y = 6;
+    pub const TABLE_BEARING = 2;
+    pub const LIST_INDENT = 24;
+    pub const LIST_MARK_X = 4;
+    pub const FILE_PAD = 6;
+    pub const FILE_ICON_SLOT = 20;
+    pub const CODE_PAD = 5;
+};
+
 /// Logical pixel defaults for conversation rows. Device density is applied by the renderer,
 /// not here. Keep fractional line boxes: rounding each tool pitch makes a long run drift.
 pub const ChatSpacing = struct {
@@ -98,6 +116,9 @@ pub const ChatSpacing = struct {
 
 pub const Metrics = struct {
     chat: ChatSpacing = .{},
+    /// Physical pixels per layout point. Zero keeps the exact cell or test measure.
+    density: f32 = 0,
+
     unit: Unit,
     /// The layout area of the frame, in the unit.
     size: Size,
@@ -111,6 +132,10 @@ pub const Metrics = struct {
     /// The narrowest frame that shows a side panel by default: narrower, the main column takes
     /// the whole frame.
     side_panel_frame_min: f32,
+
+    pub fn text_width(m: Metrics, width: f32) f32 {
+        return if (m.density > 0) @ceil(width * m.density - 0.01) / m.density else width;
+    }
 
     /// A terminal of `columns` × `rows` cells.
     pub fn cells(columns: u16, rows: u16) Metrics {

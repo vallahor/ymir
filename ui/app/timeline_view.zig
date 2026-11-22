@@ -144,6 +144,7 @@ pub const Layout = struct {
     /// The width of the mark of a user line and the gap after it.
     user_mark: f32,
     pixel_scale: f32 = 0,
+    density: f32 = 1,
 };
 
 /// The cached lines of a row: `count` lines from `start` of `View.cached`, and what they come
@@ -705,7 +706,7 @@ pub const View = struct {
                     base.block_start = block_start;
                     if (layout.pixel_scale > 0 and !view.unwrapped.contains(.{ .row = row.index, .start = block_start })) {
                         const code_runs = plain_runs(content, .mono, &runs_buffer);
-                        const inner = width - 2 * FENCE_PAD_X * layout.pixel_scale;
+                        const inner = width - 2 * rich.FENCE_PAD_X * layout.pixel_scale;
                         try view.add_pieces(gpa, layout.measure, base, content, code_runs, inner);
                         continue;
                     }
@@ -726,7 +727,7 @@ pub const View = struct {
                     content = item.content;
                     var bullet_buffer: [16]u8 = undefined;
                     width -= measure_width(layout.measure, item.indent);
-                    width -= if (layout.pixel_scale > 0) LIST_INDENT * layout.pixel_scale else measure_width(layout.measure, bullet_of(item, &bullet_buffer));
+                    width -= if (layout.pixel_scale > 0) rich.LIST_INDENT * layout.pixel_scale else measure_width(layout.measure, bullet_of(item, &bullet_buffer));
                     break :runs inline_runs(content, &runs_buffer);
                 },
                 .text => runs: {
@@ -1078,9 +1079,9 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
                 !view.rows.items[prev.?.row].foldable)) b.before = s.tool_row;
             b.after = s.tool_row;
         },
-        .language => b.body = FENCE_HEADER * scale,
-        .code => b.body = MONO_PITCH * scale,
-        .table_head, .table_body => b.body += 2 * TABLE_PAD_Y * scale,
+        .language => b.body = rich.FENCE_HEADER * scale,
+        .code => b.body = rich.MONO_PITCH * scale,
+        .table_head, .table_body => b.body += 2 * rich.TABLE_PAD_Y * scale,
         .note => b.after = s.notice,
         .heading => {
             if (line.heading_level <= 3) b.body = s.heading_line[line.heading_level - 1];
@@ -1109,7 +1110,7 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
             }
         }
         if ((line.kind == .code or line.kind == .language) and
-            (last or next.?.kind != .code)) b.after += FENCE_PAD_Y * scale;
+            (last or next.?.kind != .code)) b.after += rich.FENCE_PAD_Y * scale;
         if (last) b.after += s.action_line + s.reply;
     } else if (last and (view.rows.items[line.row].foldable or line.kind == .tool) and
         (next == null or (next.?.kind != .work and next.?.kind != .tool)))
@@ -1161,6 +1162,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         .measure = ctx.measure.?,
         .width = width,
         .pixel_scale = if (cells) 0 else rich_scale(ctx),
+        .density = @max(1, ctx.metrics.density),
         .user_mark = if (cells) width * 0.18 + inset else width * (1 - BUBBLE_FRACTION) + bubble_padding(ctx),
     });
     if (view.copy_pending) {
@@ -1239,7 +1241,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             const last_index = index + offset - start - 1;
             const pad = if (cells) 0 else ctx.metrics.chat.bubble_inner;
             const bottom = if (offset == entry.count) pad else 0;
-            try bubble(ctx, row, view.cached.items[entry.start + start .. entry.start + offset], width, if (line.first) pad else 0, bottom, band(view, ctx, last_index).after - bottom);
+            const lines = view.cached.items[entry.start + start .. entry.start + offset];
+            if (cells) try cell_bubble(ctx, row, lines, inset) else try bubble(ctx, row, lines, width, if (line.first) pad else 0, bottom, band(view, ctx, last_index).after - bottom);
             index += offset - start - 1;
             continue;
         }
@@ -1366,19 +1369,7 @@ fn chevron_press(view: *View, ctx: *Context, chevron: ymui.Id, row: u32) void {
 }
 
 const BlockKey = struct { row: u32, start: u32 };
-const FENCE_HEADER = 28;
-const FENCE_PAD_X = 14;
-const FENCE_PAD_Y = 12;
-const MONO_PITCH = 19.5;
-const TAB_COLUMNS = 4;
-const TABLE_PAD_X = 12;
-const TABLE_PAD_Y = 6;
-const TABLE_BEARING = 2;
-const LIST_INDENT = 24;
-const LIST_MARK_X = 4;
-const FILE_PAD = 6;
-const FILE_ICON_SLOT = 20;
-const CODE_PAD = 5;
+const rich = ymui.metrics.RichText;
 
 fn rich_scale(ctx: *const Context) f32 {
     return ctx.metrics.line / 20;
@@ -1421,7 +1412,7 @@ fn draw_fence(view: *View, gpa: Allocator, ctx: *Context, row: RowView, first: u
         const header = line.kind == .language;
         const height = band(view, ctx, i).body;
         _ = try ymui.row_begin(ctx, @src(), .{ .key = .{ .number = i }, .width = .grow, .height = .{ .fixed = height }, .align_y = if (header) .center else .start });
-        try horizontal_gap(ctx, @src(), FENCE_PAD_X * scale);
+        try horizontal_gap(ctx, @src(), rich.FENCE_PAD_X * scale);
         if (header) {
             _ = try ymui.label(ctx, @src(), part_of(line, row), .{ .role = .small, .color = .muted, .wrap = .none });
             if (hovered) {
@@ -1443,7 +1434,7 @@ fn draw_fence(view: *View, gpa: Allocator, ctx: *Context, row: RowView, first: u
         ymui.row_end(ctx);
     }
     const after = band(view, ctx, i - 1).after;
-    const bottom = @min(after, FENCE_PAD_Y * scale);
+    const bottom = @min(after, rich.FENCE_PAD_Y * scale);
     try vertical_gap(ctx, @src(), i, bottom);
     ymui.column_end(ctx);
     try vertical_gap(ctx, @src(), i, after - bottom);
@@ -1466,7 +1457,7 @@ fn draw_fence_code(ctx: *Context, bytes: []const u8, offset: u32, spans: []const
         if (bytes[at] == '\t' or bytes[at] == ' ') {
             var columns: u32 = 0;
             while (at < stop) : (at += 1) switch (bytes[at]) {
-                '\t' => columns += TAB_COLUMNS,
+                '\t' => columns += rich.TAB_COLUMNS,
                 ' ' => columns += 1,
                 else => break,
             };
@@ -1495,7 +1486,8 @@ const Grid = struct {
     fn measure(grid: *Grid, cells: *const markdown.TableCells, layout: Layout, role: ymui.metrics.TextRole) void {
         for (cells.values[0..cells.count], 0..) |cell, i| {
             const size = layout.measure.function(layout.measure.renderer, role, clip(cell));
-            grid.widths[i] = @max(grid.widths[i], size.width + (2 * TABLE_PAD_X + TABLE_BEARING) * layout.pixel_scale);
+            const content = (@ceil(size.width * layout.density - 0.01) + rich.TABLE_BEARING) / layout.density;
+            grid.widths[i] = @max(grid.widths[i], content + 2 * rich.TABLE_PAD_X * layout.pixel_scale);
         }
     }
 
@@ -1566,7 +1558,7 @@ fn draw_grid(view: *View, ctx: *Context, row: RowView, first: u32, end: u32, dif
         const cells = markdown.table_cells(part_of(view.line_at(@intCast(i)), row));
         for (cells.values[0..cells.count], 0..) |cell, j| {
             _ = try ymui.row_begin(ctx, @src(), .{ .key = .{ .number = j }, .width = .{ .fixed = grid.widths[j] }, .height = .grow, .align_y = .center, .clip_x = true });
-            try horizontal_gap(ctx, @src(), TABLE_PAD_X * scale);
+            try horizontal_gap(ctx, @src(), rich.TABLE_PAD_X * scale);
             if (i == first and initial.kind == .table_head) {
                 _ = try ymui.label(ctx, @src(), clip(cell), .{ .role = .bold, .wrap = .none });
             } else try draw_inline(ctx, diff, clip(cell), 0, @intCast(clip(cell).len));
@@ -1640,32 +1632,49 @@ fn cut(ctx: *Context, role: ymui.metrics.TextRole, text: []const u8, offset: f32
     return text[text_wrap.cut_start(ctx.measure.?, role, text, offset)..];
 }
 
-/// `offset`: the width the line moves sideways (a shifted line only).
+/// Maximum fraction of the timeline occupied by a user message.
 const BUBBLE_FRACTION = 0.8;
 
 fn bubble_padding(ctx: *const Context) f32 {
     const pad: f32 = @floatFromInt(ctx.metrics.space(.lg));
-    return 2 * pad + @as(f32, @floatFromInt(ctx.metrics.border(.thin)));
+    return 2 * pad + 2 / @max(1, ctx.metrics.density);
+}
+
+/// Keep the terminal's half-cell margins. The cell painter rounds the two edges.
+fn cell_bubble(ctx: *Context, row: RowView, lines: []const Line, inset: f32) Error!void {
+    _ = try ymui.row_begin(ctx, @src(), .{ .key = .{ .number = row.index }, .width = .{ .percent = 1 }, .align_x = .end });
+    defer ymui.row_end(ctx);
+    _ = try ymui.row_begin(ctx, @src(), .{ .tag = "user_bubble", .fill = .raised, .radius = .round });
+    defer ymui.row_end(ctx);
+    try horizontal_gap(ctx, @src(), inset / 2);
+    _ = try ymui.column_begin(ctx, @src(), .{});
+    for (lines, 0..) |line, at| {
+        _ = try ymui.row_begin(ctx, @src(), .{ .key = .{ .number = at }, .height = .{ .fixed = ctx.metrics.line } });
+        _ = try ymui.label(ctx, @src(), piece_of(part_of(line, row), line), .{ .wrap = .none });
+        ymui.row_end(ctx);
+    }
+    ymui.column_end(ctx);
+    try horizontal_gap(ctx, @src(), inset / 2);
 }
 
 fn bubble(ctx: *Context, row: RowView, lines: []const Line, width: f32, top: f32, bottom: f32, footer: f32) Error!void {
     assert(lines.len > 0 and lines.len <= LINES_MAX);
-    const pixel = ctx.metrics.unit == .pixel;
+    assert(ctx.metrics.unit == .pixel);
     const group = try ymui.column_begin(ctx, @src(), .{ .key = .{ .number = row.index }, .width = .{ .percent = 1 }, .align_x = .end });
     defer ymui.column_end(ctx);
     var longest: f32 = 0;
     for (lines) |line| longest = @max(longest, ctx.text_size(.ui, piece_of(part_of(line, row), line)).width);
-    const border: f32 = if (pixel) @floatFromInt(ctx.metrics.border(.thin)) else 0;
+    const border: f32 = @floatFromInt(ctx.metrics.border(.thin));
     _ = try ymui.column_begin(ctx, @src(), .{
-        .width = if (pixel) .{ .fixed = @min(width * BUBBLE_FRACTION, longest + bubble_padding(ctx)) } else .fit,
-        .padding_x = if (pixel) .lg else .none,
-        .border = if (pixel) .thin else .none,
+        .width = .{ .fixed = @min(width * BUBBLE_FRACTION, longest + bubble_padding(ctx)) },
+        .padding_x = .lg,
+        .border = .thin,
         .fill = .raised,
         .radius = .bubble,
         .tag = "user_bubble",
     });
     try vertical_gap(ctx, @src(), row.index, @max(0, top - border));
-    const body = if (pixel) ctx.metrics.chat.body_line else ctx.metrics.line;
+    const body = ctx.metrics.chat.body_line;
     for (lines, 0..) |line, at| {
         _ = try ymui.row_begin(ctx, @src(), .{ .key = .{ .number = at }, .height = .{ .fixed = body } });
         _ = try ymui.label(ctx, @src(), piece_of(part_of(line, row), line), .{ .color = .strong, .wrap = .none });
@@ -1673,7 +1682,7 @@ fn bubble(ctx: *Context, row: RowView, lines: []const Line, width: f32, top: f32
     }
     try vertical_gap(ctx, @src(), row.index, @max(0, bottom - border));
     ymui.column_end(ctx);
-    if (!pixel or footer <= 0) return;
+    if (footer <= 0) return;
     _ = try ymui.row_begin(ctx, @src(), .{ .height = .{ .fixed = footer }, .gap = .md });
     defer ymui.row_end(ctx);
     if (footer < ctx.metrics.chat.action_line) return;
@@ -1754,8 +1763,8 @@ fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, diff: ?*DiffV
             const bullet = bullet_of(item, &buffer);
             if (ctx.metrics.unit == .pixel) {
                 const scale = rich_scale(ctx);
-                _ = try ymui.row_begin(ctx, @src(), .{ .width = .{ .fixed = LIST_INDENT * scale } });
-                try horizontal_gap(ctx, @src(), LIST_MARK_X * scale);
+                _ = try ymui.row_begin(ctx, @src(), .{ .width = .{ .fixed = rich.LIST_INDENT * scale } });
+                try horizontal_gap(ctx, @src(), rich.LIST_MARK_X * scale);
                 if (!line.continued) _ = try ymui.label(ctx, @src(), std.mem.trimEnd(u8, bullet, " "), .{ .color = .muted, .wrap = .none });
                 ymui.row_end(ctx);
             } else
@@ -1986,10 +1995,10 @@ fn draw_inline(ctx: *Context, diff: ?*DiffView, bytes: []const u8, from: u32, to
                 });
                 const file = span.kind == .path and span.start >= from and span_end <= to;
                 const pixels = ctx.metrics.unit == .pixel;
-                const pad: f32 = if (file) FILE_PAD else CODE_PAD;
+                const pad: f32 = if (file) rich.FILE_PAD else rich.CODE_PAD;
                 if (pixels) try horizontal_gap(ctx, @src(), pad * rich_scale(ctx));
                 if (file) {
-                    if (pixels) _ = try ymui.row_begin(ctx, @src(), .{ .width = .{ .fixed = FILE_ICON_SLOT * rich_scale(ctx) } });
+                    if (pixels) _ = try ymui.row_begin(ctx, @src(), .{ .width = .{ .fixed = rich.FILE_ICON_SLOT * rich_scale(ctx) } });
                     try file_badge(ctx, @src(), shown);
                     if (pixels) ymui.row_end(ctx);
                     if (pixels) if (diff) |changes| if (ctx.target_of(chip)) |target| {
