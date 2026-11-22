@@ -1,8 +1,10 @@
 -- The parity ledger check: every reference test case has a reviewed disposition, and each
 -- mapping names a Zig test that exists.
 --
---   ymir-server script tools/parity_ledger.lua [BIN] [--scope AREA,...]
+--   ymir-server script tools/parity_ledger.lua [BIN] [--scope AREA,...] [--test-log FILE]
 --
+-- --test-log FILE checks one `zig build test --summary all` log. A skip is not a pass.
+-- Supply a skip-free run for the mapped tests; report platform blocks separately.
 -- BIN (the binary path that `zig build parity_ledger` passes) is not used.
 -- Run it from the repository root. It reads docs/parity/ledger*.tsv (the ledger) and
 -- docs/parity/discovered*.tsv (the reference cases found from the reference runners). Each file
@@ -41,10 +43,10 @@ local NEEDS_TEST = { mapped = true, verified = true }
 local HEADER = "area\tid\tinput\tassertions\tzig_test\tstatus\tevidence"
 local DIR = "docs/parity"
 local ROWS_MAX = 100000
-local USAGE = "usage: ymir-server script tools/parity_ledger.lua [BIN] [--scope AREA,...]\n"
+local USAGE = "usage: ymir-server script tools/parity_ledger.lua [BIN] [--scope AREA,...] [--test-log FILE]\n"
 
 local scope = {}
-local scoped = false
+local test_log
 local at = 1
 if arg[1] and arg[1]:sub(1, 2) ~= "--" then at = 2 end
 while arg[at] do
@@ -59,8 +61,10 @@ while arg[at] do
         os.exit(2)
       end
       scope[a] = true
-      scoped = true
     end
+    at = at + 2
+  elseif arg[at] == "--test-log" and arg[at + 1] and not test_log then
+    test_log = arg[at + 1]
     at = at + 2
   else
     io.stderr:write(USAGE)
@@ -71,6 +75,24 @@ end
 local problems = {}
 local function problem(text)
   problems[#problems + 1] = text
+end
+
+-- Do not infer test identities from a count of skips. A log with no test count (cached
+-- steps only), more than one summary, or any skipped or failed test is not a clean run.
+if test_log then
+  local data = fs.read(test_log)
+  local count = 0
+  for line in (data or ""):gmatch("[^\r\n]+") do
+    if line:match("^Build Summary:") then
+      count = count + 1
+      local ok, steps, ran, total = line:match(
+        "^Build Summary: (%d+)/(%d+) steps succeeded; (%d+)/(%d+) tests passed$")
+      if not ok or ok ~= steps or ran ~= total or tonumber(total) == 0 then
+        problem(test_log .. ": not a complete skip-free test run: " .. line)
+      end
+    end
+  end
+  if count ~= 1 then problem(test_log .. ": expected one build summary, got " .. count) end
 end
 
 -- The rows of one TSV file, each a table of the seven fields.
