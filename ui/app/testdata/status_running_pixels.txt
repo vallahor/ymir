@@ -36,17 +36,35 @@ text 270,41 32x16 role=ui color=strong "Main"
 text 319,38 16x16 role=ui color=muted "+" icon=plus
 rectangle 260,64 638x434 color=surface radius=card
 text 272,66 176x16 role=ui color=muted "Send a prompt to start"
-scissor_start 260,444 638x20
-rectangle 260,444 638x20 color=surface radius=none tag=prompt
-border 260,444 638x20 color=focus kind=focus radius=none width=2,2,2,2 tag=prompt
+scissor_start 260,370 638x20
+text 260,372 8x16 role=ui color=accent "⠋" tag=spinner
+text 272,373 119x14 role=small color=muted "◔ 6% · 12.3k/200k"
+text 395,373 35x14 role=small color=muted "$0.50"
+text 434,373 7x14 role=small color=muted "…"
 scissor_end 0,0 0x0
-scissor_start 260,464 638x20
-text 260,466 8x16 role=ui color=accent "⠋" tag=spinner
-text 272,466 56x16 role=ui color=muted "running"
-text 622,466 48x16 role=ui color=text "fake/m" tag=status_model
-text 674,466 24x16 role=ui color=accent "ask" tag=status_mode
-text 702,466 152x16 role=ui color=muted "12.3k/200.0k tokens" tag=status_tokens
-text 858,466 40x16 role=ui color=muted "$0.50" tag=status_cost
+scissor_start 268,390 622x96
+rectangle 268,390 622x96 color=background radius=pill tag=prompt_card
+scissor_start 274,394 610x56
+scissor_end 0,0 0x0
+scissor_start 268,450 622x36
+scissor_start 276,450 28x28
+text 282,456 16x16 role=ui color=muted "&" icon=paperclip
+scissor_end 0,0 0x0
+scissor_start 309,450 74x28
+text 317,457 56x14 role=small color=muted "fake/m ▾"
+scissor_end 0,0 0x0
+scissor_start 761,450 53x28
+text 769,457 35x14 role=small color=muted "Ask ▾"
+scissor_end 0,0 0x0
+scissor_start 815,450 28x28
+text 821,456 16x16 role=ui color=muted "♪" icon=mic
+scissor_end 0,0 0x0
+scissor_start 854,450 28x28
+rectangle 854,450 28x28 color=text radius=pill tag=stop
+text 860,456 16x16 role=ui color=danger "■" icon=square
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-caret 262,446 1x16 shape=bar
+border 268,390 622x96 color=focus kind=focus radius=pill width=2,2,2,2 tag=prompt_card
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+caret 280,400 1x16 shape=bar

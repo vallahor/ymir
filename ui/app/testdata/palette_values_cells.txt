@@ -27,7 +27,8 @@ scissor_start 4,3 19x1
 text 4,3 14x1 role=ui color=strong "Fix the parser"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-text 0,19 1x1 role=ui color=muted "⚙" icon=oct_gear
+rectangle 0,19 1x1 color=hover radius=round tag=side_settings
+text 0,19 1x1 role=ui color=strong "⚙" icon=oct_gear
 border 0,1 28x19 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar_card
 scissor_end 0,0 0x0
 scissor_start 28,1 72x19
@@ -38,7 +39,7 @@ scissor_start 30,16 68x1
 scissor_end 0,0 0x0
 scissor_start 30,17 68x1
 scissor_start 30,17 1x1
-text 30,17 1x1 role=ui color=muted "⌕" icon=paperclip
+text 30,17 1x1 role=ui color=muted "&" icon=paperclip
 scissor_end 0,0 0x0
 scissor_start 32,17 12x1
 text 33,17 10x1 role=small color=muted "no model ▾"
@@ -47,7 +48,7 @@ scissor_start 84,17 10x1
 text 85,17 8x1 role=small color=muted "Access ▾"
 scissor_end 0,0 0x0
 scissor_start 95,17 1x1
-text 95,17 1x1 role=ui color=muted "♩" icon=mic
+text 95,17 1x1 role=ui color=muted "♪" icon=mic
 scissor_end 0,0 0x0
 scissor_start 97,17 1x1
 rectangle 97,17 1x1 color=border radius=pill tag=send

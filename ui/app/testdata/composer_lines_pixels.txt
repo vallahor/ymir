@@ -36,17 +36,35 @@ text 270,41 32x16 role=ui color=strong "Main"
 text 319,38 16x16 role=ui color=muted "+" icon=plus
 rectangle 260,64 638x234 color=surface radius=card
 text 272,66 176x16 role=ui color=muted "Send a prompt to start"
-scissor_start 260,212 638x52
-rectangle 260,212 638x52 color=surface radius=none tag=prompt
-text 262,214 56x16 role=ui color=text "Fix the"
-text 262,230 48x16 role=ui color=text "parser"
-text 262,246 24x16 role=ui color=text "now"
-border 260,212 638x52 color=focus kind=focus radius=none width=2,2,2,2 tag=prompt
+scissor_start 260,166 638x20
+text 260,169 7x14 role=small color=muted "…"
 scissor_end 0,0 0x0
-scissor_start 260,264 638x20
-text 706,266 64x16 role=ui color=muted "no model" tag=status_model
-text 774,266 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
-text 858,266 40x16 role=ui color=muted "$0.00" tag=status_cost
+scissor_start 268,186 622x100
+rectangle 268,186 622x100 color=background radius=pill tag=prompt_card
+scissor_start 274,190 610x60
+text 280,196 56x16 role=ui color=text "Fix the"
+text 280,212 48x16 role=ui color=text "parser"
+text 280,228 24x16 role=ui color=text "now"
+scissor_end 0,0 0x0
+scissor_start 268,250 622x36
+scissor_start 276,250 28x28
+text 282,256 16x16 role=ui color=muted "&" icon=paperclip
+scissor_end 0,0 0x0
+scissor_start 309,250 88x28
+text 317,257 70x14 role=small color=muted "no model ▾"
+scissor_end 0,0 0x0
+scissor_start 740,250 74x28
+text 748,257 56x14 role=small color=muted "Access ▾"
+scissor_end 0,0 0x0
+scissor_start 815,250 28x28
+text 821,256 16x16 role=ui color=muted "♪" icon=mic
+scissor_end 0,0 0x0
+scissor_start 854,250 28x28
+rectangle 854,250 28x28 color=text radius=pill tag=send
+text 860,256 16x16 role=ui color=surface "↑" icon=arrow_up
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-caret 286,246 1x16 shape=bar
+border 268,186 622x100 color=focus kind=focus radius=pill width=2,2,2,2 tag=prompt_card
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+caret 304,228 1x16 shape=bar
