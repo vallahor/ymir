@@ -303,7 +303,7 @@ test "ymui text wrap: the viewport, pointer and vertical keys use pixel rows; un
     try testing.expectEqualStrings("abcdefghi|jk", harness.buffer.text());
 }
 
-test "ymui text wrap: desired rows include whitespace, graphemes and empty hard lines, up to the cap" {
+test "ymui text wrap: count whitespace, graphemes and empty hard lines up to the cap" {
     const harness = try Harness.create();
     defer harness.destroy();
     const ctx = harness.ctx;

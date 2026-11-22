@@ -471,7 +471,7 @@ fn background_of(id: ymui.themes.ThemeId) ymui.command.Rgba {
     return ymui.themes.theme(id).colors.get(.background);
 }
 
-test "app themes: the picker shows the chip and the placeholder; the filter keeps names in any case" {
+test "app themes: the picker shows its chip and placeholder; names match in any case" {
     var screen: Screen = .{};
     try screen.init(cells);
     defer screen.deinit();

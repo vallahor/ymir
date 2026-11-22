@@ -130,10 +130,26 @@ pub fn box_declaration(ctx: *const Context, options: BoxOptions) clay.ElementDec
         .layout = .{
             .sizing = .{ .width = sizing_axis(options.width), .height = sizing_axis(options.height) },
             .padding = .{
-                .left = box_padding(frame_metrics, options.padding_left orelse horizontal, if (sides.left) border else .none),
-                .right = box_padding(frame_metrics, options.padding_right orelse horizontal, if (sides.right) border else .none),
-                .top = box_padding(frame_metrics, options.padding_top orelse vertical, if (sides.top) border else .none),
-                .bottom = box_padding(frame_metrics, options.padding_bottom orelse vertical, if (sides.bottom) border else .none),
+                .left = box_padding(
+                    frame_metrics,
+                    options.padding_left orelse horizontal,
+                    if (sides.left) border else .none,
+                ),
+                .right = box_padding(
+                    frame_metrics,
+                    options.padding_right orelse horizontal,
+                    if (sides.right) border else .none,
+                ),
+                .top = box_padding(
+                    frame_metrics,
+                    options.padding_top orelse vertical,
+                    if (sides.top) border else .none,
+                ),
+                .bottom = box_padding(
+                    frame_metrics,
+                    options.padding_bottom orelse vertical,
+                    if (sides.bottom) border else .none,
+                ),
             },
             .child_gap = frame_metrics.space(options.gap),
             .child_alignment = .{
