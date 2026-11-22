@@ -1,6 +1,28 @@
 const std = @import("std");
 const font = @import("font.zig");
 
+test "gui font: native optical size follows logical size, not density" {
+    if (!@import("system_font.zig").available) return error.SkipZigTest;
+    var fonts = try font.Fonts.init_system();
+    defer fonts.deinit();
+    const small = fonts.sized(.small, 1);
+    const retina = fonts.sized(.small, 2);
+    try std.testing.expect(small.slot != 0);
+    try std.testing.expectEqual(small.slot, retina.slot);
+    try std.testing.expectEqual(small.pixels * 2, retina.pixels);
+    const larger = fonts.sized_scaled(.small, 2, 1);
+    try std.testing.expectEqual(retina.pixels, larger.pixels);
+    try std.testing.expect(retina.slot != larger.slot);
+    var a: font.Run = .{ .fonts = &fonts, .sized = retina, .bytes = "A" };
+    var b: font.Run = .{ .fonts = &fonts, .sized = larger, .bytes = "A" };
+    // At equal raster size the atlas must still distinguish the two optical outlines.
+    try std.testing.expectEqual(retina.slot, a.next().?.glyph.font.index >> 16);
+    try std.testing.expectEqual(larger.slot, b.next().?.glyph.font.index >> 16);
+    const scale: @import("paint.zig").Scale = .{ .logical = .{ .width = 100, .height = 50 }, .density = 2 };
+    const measured = @import("paint.zig").measure(&fonts, .small, "A", scale);
+    try std.testing.expectEqual(@ceil(a.pen) / 2, measured.width);
+}
+
 test "gui font: native text uses the system face and its CJK fallback in the atlas" {
     if (!@import("system_font.zig").available) return error.SkipZigTest;
     var fonts = try font.Fonts.init_system();

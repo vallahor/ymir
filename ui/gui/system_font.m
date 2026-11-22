@@ -4,7 +4,10 @@
 #include <math.h>
 
 // Slots stay valid until the renderer closes. Slot zero means a bundled face.
-enum { face_limit = 64, base_size = 14, bitmap_side_max = 512, lookup_count = 4096 };
+enum { point_min = 6, point_max = 160, kinds = 3,
+       base_slots = kinds * (point_max - point_min + 1), face_limit = base_slots + 64,
+       bitmap_side_max = 512, lookup_count = 4096 };
+_Static_assert(face_limit < (1 << 11), "slot and Unicode scalar must fit the lookup key");
 typedef struct {
     CTFontRef face[face_limit + 1];
     unsigned count;
@@ -13,20 +16,27 @@ typedef struct {
 } Faces;
 
 Faces *ym_fonts_open(void) {
-    @autoreleasepool {
-        Faces *set = calloc(1, sizeof(*set));
-        if (!set) return NULL;
-        NSFont *fonts[] = {
-            [NSFont systemFontOfSize:base_size weight:NSFontWeightRegular],
-            [NSFont systemFontOfSize:base_size weight:NSFontWeightSemibold],
-            [NSFont monospacedSystemFontOfSize:base_size weight:NSFontWeightRegular],
-        };
-        for (unsigned i = 0; i < 3; ++i) {
-            if (fonts[i]) set->face[i + 1] = (CTFontRef)CFRetain((CTFontRef)fonts[i]);
+    Faces *set = calloc(1, sizeof(*set));
+    if (set) set->count = base_slots;
+    return set;
+}
+
+// Keep a stable slot per style and whole-point optical size. Display density changes
+// the raster scale, not the font that supplies the outlines and advances.
+unsigned ym_fonts_face(Faces *set, unsigned kind, unsigned points) {
+    if (kind < 1 || kind > kinds || points < point_min || points > point_max) return 0;
+    unsigned slot = (points - point_min) * kinds + kind;
+    if (!set->face[slot]) @autoreleasepool {
+        NSFont *font;
+        switch (kind) {
+            case 1: font = [NSFont systemFontOfSize:points weight:NSFontWeightRegular]; break;
+            case 2: font = [NSFont systemFontOfSize:points weight:NSFontWeightSemibold]; break;
+            default: font = [NSFont monospacedSystemFontOfSize:points weight:NSFontWeightRegular]; break;
         }
-        set->count = 3;
-        return set;
+        if (!font) return 0;
+        set->face[slot] = (CTFontRef)CFRetain((CTFontRef)font);
     }
+    return slot;
 }
 
 void ym_fonts_close(Faces *set) {
@@ -34,8 +44,9 @@ void ym_fonts_close(Faces *set) {
     free(set);
 }
 
-static uint32_t keep_glyph(Faces *set, CTFontRef font, CGGlyph glyph) {
-    for (unsigned i = 1; i <= set->count; ++i) {
+static uint32_t keep_glyph(Faces *set, unsigned base, CTFontRef font, CGGlyph glyph) {
+    if (CFEqual(set->face[base], font)) return base << 16 | glyph;
+    for (unsigned i = base_slots + 1; i <= set->count; ++i) {
         if (set->face[i] && CFEqual(set->face[i], font)) return i << 16 | glyph;
     }
     if (set->count == face_limit) return 0;
@@ -68,7 +79,7 @@ uint32_t ym_fonts_sequence(Faces *set, unsigned slot, const uint8_t *bytes, unsi
             CGGlyph glyph = 0;
             CTRunGetGlyphs(run, CFRangeMake(0, 1), &glyph);
             CTFontRef font = CFDictionaryGetValue(CTRunGetAttributes(run), kCTFontAttributeName);
-            if (font && glyph) result = keep_glyph(set, font, glyph);
+            if (font && glyph) result = keep_glyph(set, slot, font, glyph);
         }
         CFRelease(line);
         return result;
@@ -94,7 +105,7 @@ static uint32_t resolve_glyph(Faces *set, unsigned slot, uint32_t scalar) {
     CFRelease(str);
     if (!other) return 0;
     uint32_t result = CTFontGetGlyphsForCharacters(other, chars, g, n) && g[0]
-        ? keep_glyph(set, other, g[0]) : 0;
+        ? keep_glyph(set, slot, other, g[0]) : 0;
     CFRelease(other);
     return result;
 }
@@ -133,10 +144,11 @@ const uint8_t *ym_fonts_draw(Faces *set, uint32_t key, unsigned px, unsigned lim
                    int16_t box[4]) {
     uint8_t *scratch = set->scratch;
     if (limit > bitmap_side_max) return NULL;
-    CTFontRef f = CTFontCreateCopyWithAttributes(set->face[key >> 16], px, NULL, NULL);
-    if (!f) return NULL;
+    CTFontRef f = set->face[key >> 16];
+    double scale = (double)px / CTFontGetSize(f);
     CGGlyph g = key;
     CGRect r = CTFontGetBoundingRectsForGlyphs(f, kCTFontOrientationHorizontal, &g, NULL, 1);
+    r = CGRectApplyAffineTransform(r, CGAffineTransformMakeScale(scale, scale));
     bool drawn = false;
     if (!CGRectIsEmpty(r)) {
         double x = floor(CGRectGetMinX(r)) - 1, y = floor(CGRectGetMinY(r)) - 1;
@@ -146,7 +158,9 @@ const uint8_t *ym_fonts_draw(Faces *set, uint32_t key, unsigned px, unsigned lim
             CGContextRef ctx = CGBitmapContextCreate(scratch, w, h, 8, w, NULL, (CGBitmapInfo)kCGImageAlphaOnly);
             if (ctx) {
                 CGContextSetShouldSmoothFonts(ctx, false);
-                CGPoint pos = {-x, -y};
+                CGContextTranslateCTM(ctx, -x, -y);
+                CGContextScaleCTM(ctx, scale, scale);
+                CGPoint pos = CGPointZero;
                 CTFontDrawGlyphs(f, &g, &pos, 1, ctx);
                 CGContextRelease(ctx);
                 box[0] = x; box[1] = -(y+h); box[2] = w; box[3] = h;
@@ -154,6 +168,5 @@ const uint8_t *ym_fonts_draw(Faces *set, uint32_t key, unsigned px, unsigned lim
             }
         }
     }
-    CFRelease(f);
     return drawn ? scratch : NULL;
 }
