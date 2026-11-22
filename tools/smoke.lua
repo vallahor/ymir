@@ -10,8 +10,9 @@
 --
 -- Checks: the usage exit code (2); a run whose fake model calls codemode once to read a file, edit a file and run a
 -- bash command, then answers (exit 0, the file changed on disk, the tool output, the result object); a run whose
--- provider is gone (exit 1, an error result). The TUI screen needs a pseudo terminal, which the script library does
--- not give: that check is printed as skipped. Prints `ok NAME`, `FAIL NAME: why` or `skip NAME: why` per check
+-- provider is gone (exit 1, an error result); ymir-tui in a pseudo terminal of 120 by 40 (`pty.spawn`), driven by keys:
+-- a new session, a prompt, the reply and the edit's diff, Ctrl+B hides the sidebar, Ctrl+C exits 0 and restores the
+-- terminal. Prints `ok NAME`, `FAIL NAME: why` or `skip NAME: why` per check
 -- and a summary. Exit 0 when no check failed, 1 when one failed, 2 on a usage error. The root, the host and the
 -- fake provider go away also when a check fails.
 
@@ -135,6 +136,48 @@ local function exit_of(r)
   return tostring(r.error) .. (r.timed_out and " (timed out)" or "")
 end
 
+-- The screen flow: ymir-tui in a pseudo terminal on the same host, driven by keys. The fake model makes the
+-- same codemode call as in the one-shot run, so greet.py gets its first text back first.
+local SCREEN_MS = 10000
+local function tui_screen(vars)
+  assert(fs.write(path.join(project, "greet.py"), FILES["greet.py"]))
+  local h, err = pty.spawn({ tui }, {
+    cols = 120,
+    rows = 40,
+    cwd = project,
+    env = { HOME = vars.HOME, TMPDIR = vars.TMPDIR, YMIR_STATE_DIR = state, PATH = env.get("PATH") or "/usr/bin:/bin",
+      TERM = "xterm-256color" },
+  })
+  if not h then return check("tui: starts in a pseudo terminal", false, err) end
+  local function shot() return "\n" .. h:screen() end
+  local function wait_for(name, text)
+    local ok, why = h:wait_for(text, SCREEN_MS)
+    check(name, ok, tostring(why) .. ": no " .. text .. " on the screen:" .. shot())
+    return ok
+  end
+  local started = time.clock()
+  if not wait_for("tui: the sidebar shows", "Sessions") then return h:kill() end
+  h:send("n")
+  local prompt = "Change the greeting from the screen."
+  h:send(prompt)
+  if not wait_for("tui: n opens the composer, the typed prompt shows", prompt) then return h:kill() end
+  h:send("\r")
+  wait_for("tui: the reply shows", ANSWER)
+  wait_for("tui: the edit diff shows under the tool row", "+GREETING = 'hello, smoke'")
+  local edited = fs.read(path.join(project, "greet.py")) or ""
+  check("tui: greet.py changed on disk", edited:find("GREETING = 'hello, smoke'", 1, true), edited)
+  h:send("\x02")
+  local gone, why = h:wait_gone("Sessions", SCREEN_MS)
+  check("tui: Ctrl+B hides the sidebar", gone, tostring(why) .. shot())
+  h:send("\x03")
+  local code, how = h:wait(SCREEN_MS)
+  check("tui: Ctrl+C exits 0", code == 0, tostring(code) .. " " .. tostring(how) .. shot())
+  local restored, left = h:restored()
+  check("tui: the terminal is restored", restored, tostring(left) .. shot())
+  print(("tui: start to exit %.0f ms"):format((time.clock() - started) * 1000))
+  h:kill()
+end
+
 local function body()
   for _, dir in ipairs({ home, state, project, path.join(root, "tmp") }) do assert(fs.mkdir(dir)) end
   for name, text in pairs(FILES) do assert(fs.write(path.join(project, name), text)) end
@@ -187,6 +230,8 @@ local function body()
   check("answer: the result object", why == nil, why)
   print(("run: prompt to result %.0f ms"):format(ms))
 
+  tui_screen(vars)
+
   -- The provider goes away: the next turn fails, and the run says so.
   fake:kill()
   local gone = tui_run(vars, { "-p", "say hi", "--output-format", "json", project })
@@ -213,8 +258,6 @@ end
 
 local ok, err = pcall(body)
 if not ok then check("setup", false, err) end
-skip("tui", "the script library has no pseudo terminal (proc.spawn gives pipes); "
-  .. "the TUI tests in ui/tui cover the screen")
 for _, h in ipairs(handles) do h:kill() end
 fs.remove_tree(root)
 summary()
