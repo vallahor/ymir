@@ -9,6 +9,7 @@ pub const sidebar = @import("sidebar.zig");
 pub const timeline_view = @import("timeline_view.zig");
 pub const markdown = @import("markdown.zig");
 pub const link = @import("link.zig");
+pub const composer = @import("composer.zig");
 
 pub const App = app.App;
 pub const frame = app.frame;
@@ -16,5 +17,6 @@ pub const frame = app.frame;
 test {
     std.testing.refAllDecls(@This());
     _ = @import("screens_test.zig");
+    _ = @import("composer_test.zig");
     _ = @import("host_test.zig");
 }
