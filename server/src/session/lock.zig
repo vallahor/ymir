@@ -9,6 +9,9 @@
 //! The lock file holds the holder's pid: 24 bytes at offset 0, "\n", the pid padded with
 //! spaces, "\n" (blank: no holder). Byte 0 is never data, because Windows locks it; a reader
 //! reads from offset 1. Never delete a lock file: another writer may hold its inode already.
+//!
+//! `WriterLock.acquire_file` takes the same kind of lock on a named file: the host takes
+//! "<state>/run/host/server.lock" with it, so one host at a time serves a state folder.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -36,6 +39,20 @@ pub const WriterLock = struct {
     pub fn acquire(gpa: std.mem.Allocator, io: std.Io, db_path: []const u8) AcquireError!WriterLock {
         const name = try lock_name(gpa, io, db_path);
         defer gpa.free(name);
+        return acquire_name(gpa, name);
+    }
+
+    /// Takes the lock file at `lock_path` itself (no suffix, no link resolution) without
+    /// waiting: a lock that guards something other than a database, such as the host's
+    /// state folder.
+    pub fn acquire_file(gpa: std.mem.Allocator, lock_path: []const u8) AcquireError!WriterLock {
+        if (lock_path.len == 0 or std.mem.findScalar(u8, lock_path, 0) != null) return error.Busy;
+        const name = try gpa.dupeSentinel(u8, lock_path, 0);
+        defer gpa.free(name);
+        return acquire_name(gpa, name);
+    }
+
+    fn acquire_name(gpa: std.mem.Allocator, name: [:0]const u8) AcquireError!WriterLock {
         const handle = if (is_windows) try windows_part.acquire(gpa, name) else try posix_part.acquire(name);
         var lock: WriterLock = .{ .handle = handle };
         lock.write_holder(current_pid());
@@ -70,6 +87,17 @@ pub fn busy(gpa: std.mem.Allocator, io: std.Io, db_path: []const u8) error{OutOf
 pub fn holder(gpa: std.mem.Allocator, io: std.Io, db_path: []const u8) u32 {
     const name = lock_name(gpa, io, db_path) catch return 0;
     defer gpa.free(name);
+    return holder_of_name(gpa, name);
+}
+
+/// The pid that the holder of the lock file at `lock_path` wrote; 0 when not known.
+pub fn file_holder(gpa: std.mem.Allocator, lock_path: []const u8) u32 {
+    const name = gpa.dupeSentinel(u8, lock_path, 0) catch return 0;
+    defer gpa.free(name);
+    return holder_of_name(gpa, name);
+}
+
+fn holder_of_name(gpa: std.mem.Allocator, name: [:0]const u8) u32 {
     var buffer: [HOLDER_BYTES - 1]u8 = undefined;
     const count = if (is_windows) windows_part.read_holder(gpa, name, &buffer) else posix_part.read_holder(name, &buffer);
     const text = std.mem.trim(u8, buffer[0..count], " \n\r\t");

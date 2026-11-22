@@ -661,6 +661,81 @@ test "host: a socket path over the limit fails before listen with the path and i
     const base = listen_dir[0 .. "/tmp/yl_".len + 8];
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, base, .{}));
 }
+
+test "host: a second host for the same state folder stops before it listens; the first one holds the lock" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var random: [4]u8 = undefined;
+    io.random(&random);
+    var base_buffer: [64]u8 = undefined;
+    const base = try std.fmt.bufPrint(&base_buffer, "/tmp/ys_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
+    try std.Io.Dir.cwd().createDirPath(io, base);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    const state = try paths.real_path(gpa, io, base);
+    defer gpa.free(state);
+    const lock_path = try paths.join(gpa, .native, &.{ state, "run", "host", host.STATE_LOCK_FILE });
+    defer gpa.free(lock_path);
+    const first_listen = try paths.join(gpa, .native, &.{ state, "a" });
+    defer gpa.free(first_listen);
+    const second_listen = try paths.join(gpa, .native, &.{ state, "b" });
+    defer gpa.free(second_listen);
+
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var system_clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = first_listen,
+        .starter = stub.starter(),
+        .clock = system_clock.clock(),
+        .build = "test",
+        .state_root = state,
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    var joined = false;
+    defer if (!joined) {
+        host.request_stop();
+        thread.join();
+    };
+    for (0..500) |_| {
+        if (ready.done.load(.acquire)) break;
+        sleep_ms(10);
+    }
+    try testing.expect(ready.done.load(.acquire));
+    try testing.expectError(error.Busy, session_module.lock.WriterLock.acquire_file(gpa, lock_path));
+    try testing.expectEqual(@as(u32, @intCast(c.getpid())), session_module.lock.file_holder(gpa, lock_path));
+
+    // Another socket folder does not help: the state folder is held.
+    var error_buffer: [std.fs.max_path_bytes + 256]u8 = undefined;
+    var errors: std.Io.Writer = .fixed(&error_buffer);
+    var second_stub: StubStarter = .{};
+    const second_code = host.run(gpa, io, .{
+        .listen_dir = second_listen,
+        .starter = second_stub.starter(),
+        .clock = system_clock.clock(),
+        .build = "test",
+        .state_root = state,
+        .pool_threads = 1,
+        .error_out = &errors,
+    });
+    try testing.expectEqual(@as(u8, 1), second_code);
+    var line_buffer: [std.fs.max_path_bytes + 256]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&line_buffer, "ymir-server: another host (pid {d}) serves the state folder {s}\n", .{ c.getpid(), state }), errors.buffered());
+    const second_socket = try paths.join(gpa, .native, &.{ second_listen, host.SOCKET_FILE });
+    defer gpa.free(second_socket);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, second_socket, .{}));
+
+    // The first host's stop releases the lock.
+    host.request_stop();
+    thread.join();
+    joined = true;
+    try testing.expectEqual(@as(u8, 0), code);
+    var lock = try session_module.lock.WriterLock.acquire_file(gpa, lock_path);
+    lock.release();
+}
 test "host workers: a start request row gets its reply row through the host's bell" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;

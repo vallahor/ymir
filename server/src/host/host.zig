@@ -28,6 +28,8 @@ const errors = @import("../wire/errors.zig");
 const protocol = @import("../wire/protocol.zig");
 pub const session_module = @import("../session/session.zig");
 const project = @import("../platform/project.zig");
+const WriterLock = @import("../session/lock.zig").WriterLock;
+const file_holder = @import("../session/lock.zig").file_holder;
 pub const paths = @import("../platform/paths.zig");
 pub const process = @import("../process/root.zig");
 /// The agent backends of a session; the tags are the wire names.
@@ -51,6 +53,9 @@ pub const PROTOCOL_VERSION: i64 = 1;
 pub const QUEUE: u32 = 64;
 pub const EVENT_PREFIX = session_module.EVENT_PREFIX;
 pub const SOCKET_FILE = "server.sock";
+/// `<state_root>/run/host/server.lock`: the host holds it while it runs, so a second host for
+/// the same state folder stops before it listens.
+pub const STATE_LOCK_FILE = "server.lock";
 
 pub const CLIENTS_MAX: u32 = 256;
 pub const RUNNERS_MAX: u32 = 256;
@@ -354,6 +359,10 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
         dir_z[config.listen_dir.len] = 0;
         _ = c.chmod(&dir_z, 0o700);
     }
+    // Before the listen: a stale socket goes only while this host holds the state.
+    var state_lock: ?WriterLock = null;
+    if (config.state_root.len > 0) state_lock = take_state_lock(gpa, io, config) orelse return 1;
+    defer if (state_lock) |*lock| lock.release();
     const listener = listen_socket(io, config.error_out, socket_path) orelse return 1;
     var listener_open = true;
     defer if (listener_open) fd_module.close(listener);
@@ -487,6 +496,38 @@ fn fail(error_out: ?*std.Io.Writer, message: []const u8) u8 {
         error.WriteFailed => {},
     };
     return 1;
+}
+
+/// Takes `<state_root>/run/host/server.lock`. Null: another host holds it, or it cannot be
+/// made (the failure is written).
+fn take_state_lock(gpa: std.mem.Allocator, io: std.Io, config: Config) ?WriterLock {
+    const folder = paths.join(gpa, .native, &.{ config.state_root, "run", "host" }) catch {
+        _ = fail(config.error_out, "out of memory");
+        return null;
+    };
+    defer gpa.free(folder);
+    std.Io.Dir.cwd().createDirPath(io, folder) catch {
+        _ = fail(config.error_out, "cannot make the host's run folder");
+        return null;
+    };
+    const lock_path = paths.join(gpa, .native, &.{ folder, STATE_LOCK_FILE }) catch {
+        _ = fail(config.error_out, "out of memory");
+        return null;
+    };
+    defer gpa.free(lock_path);
+    return WriterLock.acquire_file(gpa, lock_path) catch |err| switch (err) {
+        error.OutOfMemory => {
+            _ = fail(config.error_out, "out of memory");
+            return null;
+        },
+        error.Busy => {
+            var buffer: [std.fs.max_path_bytes + 128]u8 = undefined;
+            const pid = file_holder(gpa, lock_path);
+            const message = std.fmt.bufPrint(&buffer, "another host (pid {d}) serves the state folder {s}", .{ pid, config.state_root }) catch "another host serves the state folder";
+            _ = fail(config.error_out, message);
+            return null;
+        },
+    };
 }
 
 /// Listens on `path`. A socket file that no host answers is stale and goes; one that a host
