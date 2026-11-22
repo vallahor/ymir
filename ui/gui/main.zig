@@ -99,6 +99,7 @@ pub fn main(init: std.process.Init) !u8 {
             .session = options.session,
             .fixture = if (options.fixture.len > 0) options.fixture else null,
             .display = options.display,
+            .paint_mode = options.paint_mode,
             .real = real_of(init.environ_map),
             .environ_map = init.environ_map,
         }),
@@ -123,6 +124,7 @@ const Arguments = struct {
     /// The offscreen size in logical pixels and the physical pixels per logical pixel.
     width: u16 = 1280,
     size_given: bool = false,
+    paint_mode: gui.window.PaintMode = .cached,
     height: u16 = 800,
     scale: u8 = 1,
     /// The two captures of `--diff`.
@@ -244,6 +246,8 @@ fn options_of(args: []const []const u8) error{Usage}!Arguments {
             options.new = true;
         } else if (std.mem.eql(u8, arg, "--metrics")) {
             options.metrics = true;
+        } else if (std.mem.eql(u8, arg, "--full-paint")) {
+            options.paint_mode = .full;
         } else if (std.mem.eql(u8, arg, "--reduce-motion")) {
             options.display.reduce_motion = true;
         } else if (!folder_given and !std.mem.startsWith(u8, arg, "-")) {
@@ -347,6 +351,7 @@ fn offscreen(gpa: std.mem.Allocator, io: std.Io, title: [:0]const u8, options: A
         .height = options.height,
         .target = .offscreen,
         .density = options.scale,
+        .paint_mode = options.paint_mode,
         .display = options.display,
     });
     return driver;
@@ -513,7 +518,7 @@ fn fail(
 }
 
 fn window_options(title: [:0]const u8, options: Arguments) gui.window.Options {
-    var window: gui.window.Options = .{ .title = title, .display = options.display };
+    var window: gui.window.Options = .{ .title = title, .display = options.display, .paint_mode = options.paint_mode };
     if (options.size_given) {
         window.width = options.width;
         window.height = options.height;

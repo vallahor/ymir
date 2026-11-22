@@ -29,6 +29,8 @@ test {
     _ = headless;
     _ = headless_agent;
     _ = headless_fixture;
+    _ = @import("damage.zig");
+    _ = @import("replay.zig");
     _ = @import("paint_test.zig");
     _ = @import("input_test.zig");
     _ = @import("font_test.zig");
