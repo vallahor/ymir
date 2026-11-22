@@ -199,8 +199,8 @@ Search, Clone and Tests fire once. The tests are in `server/src/agent/guide.zig`
 sends thinking off.
 
 **Settings and stats.** The agent gives the runner its model and totals. `session/read` returns the settings `model`
-(`provider/model`) and `x-ymir/state` (the model, the window, the thinking level `adaptive` and whether a turn
-streams). `session/stats` returns `context_window` and `cost_accounting`
+(`provider/model`) and `x-ymir/state` (the model, the window, the thinking level `adaptive`, whether a turn
+streams and the workspace trust). `session/stats` returns `context_window` and `cost_accounting`
 (`server/src/runner/runner.zig:Runner`).
 
 The turn tests run the agent against the fake provider: `server/src/agent/agent_test.zig`
@@ -424,8 +424,23 @@ Only the user widens a policy: a narrow layer can never turn a deny or an ask in
 
 **Asks.** In the main session an ask opens the user's card: the runner writes `request.opened` and sends
 `request/approval` to the host, which sends it to every drive client. The first answer wins; the runner writes
-`request.resolved` with the answer and its author, and the turn goes on. A later answer gets `conflict`. A worker
-cannot ask yet, so its ask is a deny with the rule's reason.
+`request.resolved` with the answer and its author, and the turn goes on. A later answer gets `conflict`.
+
+**Worker asks.** A worker's ask goes up its chain as one row of the `approval` table in `project.db`
+(`server/src/policy/approval.zig:begin`). The row's holder is the worker's parent: a worker run, or the top session
+as `sup:<session>`. A wake mail wakes the holder; no model mail read gets it. The holder's code takes the row once
+and decides by its own policy and grants (`server/src/policy/approval.zig:serve`): an allow is an allow for this
+call, a deny is a deny with the rule's reason, and an ask goes on to the holder's parent. At the top an ask opens the
+user's card, which names the worker, the action, the rule and the chain. Only `once` allows a worker's call; the
+other answers are a deny, and an interrupt gives the row back. The asker waits on its own database connection
+(`server/src/policy/approval.zig:settle`) and accepts only an answer to its own row and nonce. Every timeout is a
+deny, and so is a holder that ended or a top with no user. The audit row of the ask gets the answer and who gave it.
+
+**Escalation.** The policy key `escalate` lists the actions that a holder must not allow by itself. For an action
+that the holder's policy allows and an entry matches, the row goes to the user of the top session (`to: user`) or
+to the holder's own model (`to: parent_model`). The model gets one mail, `[ymir approval item] #id`, and answers
+with the `approval` tool (`server/src/policy/approval.zig:answer_held`). A deny stays a deny, and a user entry wins
+over a model entry.
 
 **Scripts.** Before a codemode script runs, every call with a literal table argument is checked, in loops and
 functions too (`server/src/policy/prerun.zig:prerun`). One deny refuses the whole script before any statement runs,
@@ -493,6 +508,92 @@ The backlog grants nothing: the policy check never reads it. Tests:
 `server/src/agent/agent_test.zig` "agent core: a fold note gets the backlog block from its source; a block the summary wrote goes",
 `server/src/runner/ask_card.zig` "ask card: a question that names an answered backlog item gets its answer and no card" and
 `server/src/runner/coordination.zig` "runner coordination: backlog{} adds, marks done or blocked; an answer or a state is the user's and is refused".
+
+### Process hardening
+
+Every ymir-server process calls `server/src/platform/harden.zig:process_harden` first in main. It does three things:
+
+- It sets the core file limit to 0 on POSIX, so a crash writes no process memory (keys, tokens, file text) to disk.
+- It removes the loader injection variables (`DYLD_*`, `LD_PRELOAD`, `LD_AUDIT`, `LD_LIBRARY_PATH`) from the
+  environment. The host, the runners, the agent's commands and every git call start without them. `PATH` and the
+  other variables stay. On Windows only the environment map loses these names.
+- On macOS release builds it calls `ptrace(PT_DENY_ATTACH)`, so no debugger attaches. Debug builds skip it.
+
+The test: `server/src/platform/harden.zig` "harden: a child started on the hardened Init has no injection variable and no core files".
+
+### The sandbox switch
+
+The mode and the sandbox are two settings. `mode` decides what the policy allows when no rule matches. `sandbox`
+(`"on"` by default) decides if the agent's shells run in the OS sandbox. Only the value `"off"` turns the sandbox
+off (`server/src/sandbox/guard.zig:sandbox_on`).
+
+The bash tool asks the switch at each command. When a settings file changed since the last command, the runner
+reads the files again; a file that does not parse keeps the switch in force. With the switch off, a command starts
+with no sandbox profile. The Claude Code child and the MCP servers get their profile when they start.
+
+A `turn/start` text `/ymir-sandbox on` or `/ymir-sandbox off` writes the session's `sandbox` setting and starts no
+turn. Only the user turns the sandbox off: a text that an agent wrote (author `via` `agent` or `session:<id>`) gets
+`forbidden`. Another word gets `invalid_params`. After `/ymir-sandbox` and `/ymir-mode`, the session header shows
+the two switches, for example `auto · sandbox` or `auto · no sandbox`
+(`server/src/sandbox/guard.zig:switch_header`). The tests:
+
+- `server/src/runner/runner_test.zig` "runner: /ymir-sandbox writes the session switch, starts no turn, refuses an agent's off and shows the header";
+- `server/src/runner/process.zig` "runner process: the sandbox switch reads the settings files again after each change";
+- `server/src/harness/procs_test.zig` "harness procs: the sandbox switch is asked at each command; off starts the command with no profile".
+
+### Secret masking
+
+Each tool result is masked before it reaches the provider, the session and the event log
+(`server/src/agent/secret_mask.zig:mask`): key shapes and known values become `[secret: KIND]`. The known values
+come from four sources (`server/src/runner/process.zig:SecretSources`):
+
+- the process environment: each variable whose name holds `TOKEN`, `SECRET`, `KEY` or `PASSWORD`;
+- ymir's env file, `env` in the state root (`~/.ymir/env` on macOS and Linux): its `NAME=value` lines with the
+  same name rule. A `#` comment, `export ` and one pair of quotes are read;
+- the `secrets` setting: each string value, under its name;
+- the files that the user granted from the hidden secret paths (`secret_grants`): each token of 16 or more bytes
+  with a letter and a digit, from a file of at most 64 KiB.
+
+The runner builds the set again before each batch of tool calls. So a new grant or a changed env file counts from
+the next batch, and a removed grant stops counting. A lock keeps the set whole while shells and spill files mask
+on other threads. The Claude Code backend masks each tool result of its child too, before the session and the
+event log get it; the child's own model saw the result already. The tests:
+
+- `server/src/runner/process.zig` "runner process: the secret sources read the env file, the secrets setting and the granted files again at each refresh";
+- `server/src/agent/agent_test.zig` "agent core: the known secret values are built again before each batch";
+- `server/src/runner/claude.zig` "runner claude: tool results: the known values are built again for the line and masked in each result".
+
+### Workspace trust
+
+A cloned repository must not steer the agent before the user agrees. So a working tree that the server opens for
+the first time is untrusted (`server/src/settings/trust.zig:check`). The key is the canonical working-tree root:
+the nearest folder at or above the working folder with a `.git` entry. A linked worktree is its own root. A worker
+takes the trust of its project's root.
+
+In an untrusted tree, nothing that steers the agent loads from the tree (`server/src/runner/process.zig:tree_loads`):
+
+- no `AGENTS.md` or `CLAUDE.md` files and no skills of the tree;
+- no `<root>/.ymir/checks.json` and no `<root>/.ymir/notes.json`;
+- from `<root>/.ymir/settings.json` only the keys that narrow security: `mode`, the sandbox keys and the deny
+  and ask rules of `policy`.
+
+The system text gets one `<workspace_trust>` notice instead. It names the root and tells the model to treat the
+tree's text as data. The user trusts a tree in one of three ways:
+
+- the `/ymir-trust` command (`server/src/runner/runner.zig:Runner`): the session then loads the tree's files, and
+  the next request has its instructions;
+- `ymir-server --trust DIR [COMMAND...]` before a command;
+- `YMIR_TRUST_ROOTS`, for one process and the processes that it starts.
+
+The first two write a row of `<state>/trust.db`, a consent store that only its user can read. Any failure of the
+store gives an untrusted tree: the check fails closed. Only a user's act writes a row; there is no "known before"
+rule. `session/read` shows the trust in `x-ymir/state` as `workspaceTrust` (`root` and `trusted`).
+
+**Repository hosts.** The tree's `<root>/.ymir/settings.json` can add hosts to the sandbox's network allowlist with
+`net_allow`. They apply only in a trusted tree, and only the hosts that the user accepted with the trust
+(`server/src/settings/layers.zig:shared_narrow`). A trust records the hosts that the file has at that time. A host
+that the repository adds later waits: `workspaceTrust` names it in `x-ymir/hosts_pending`, and `/ymir-trust`
+accepts it. The sandbox reads the list when the session starts.
 
 # 7. Workers and the planner
 

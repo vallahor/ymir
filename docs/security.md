@@ -77,14 +77,15 @@ The settings key `mode` (or `YMIR_SECURITY`) gives the decision when no rule mat
 | `full` | allows |
 
 `YMIR_SECURITY` holds from the start. An unknown value stops the session runner with an error that names it. A settings write of `mode` (also `/ymir-mode`) replaces it: the next
-decision uses the merged `mode` setting, together with the policy rules of the same write.
+decision uses the merged `mode` setting, together with the policy rules of the same write. The mode does not
+turn the OS sandbox on or off: that is the second switch, `sandbox` (also `/ymir-sandbox`; see
+[The sandbox switch](#the-sandbox-switch)).
 
 ## Asks
 
 In the main session an ask shows a card to every client that drives the session. The first answer wins: `once`
-allows this call, `deny` refuses it. Any later answer gets `conflict`. An interrupt cancels an open card. A worker
-cannot show a card yet: its ask is a deny, and the refusal names the rule and its reason, so the worker can report
-the block to its parent.
+allows this call, `deny` refuses it. Any later answer gets `conflict`. An interrupt cancels an open card. A
+worker's ask goes up its chain (see [Worker asks and escalation](#worker-asks-and-escalation)).
 
 One call can hold more than one action (a bash command line with `&&` or `;`). The card names every asked action
 of the call at once. A refusal names every deny rule of the call once, then each asked action. An asked action
@@ -107,6 +108,42 @@ user writes an answer, an approval, a rejection, a reopen or a removal (the `x-y
 `backlog{}` only adds items and marks them done or blocked, and a call that tries to set a state or an answer is
 refused. An approved item never grants a tool permission: the policy check does not read the backlog. `clear` with
 `state: "all"` removes every item of the project and needs `confirm: true`.
+
+## Worker asks and escalation
+
+A worker shows no card. Its ask goes to its parent, the holder, which answers in code by its own policy and grants:
+
+- an allow allows this call only;
+- a deny refuses it with the rule's reason;
+- an ask goes on to the holder's parent. At the top session the ask shows the card to the user, with the worker,
+  the action, the rule and the chain. Only `once` allows a worker's call; `session`, `project` and `deny` refuse it.
+
+Only the holder of an ask answers it, once, and the worker accepts only the answer to its own ask. A message is
+never an answer: `msg` refuses a text that starts with `[ymir approval` (any case, after white space: a wake
+or an item mail) and a reply to such a mail. An ask with no answer after `ask_timeout_s` is a deny. A holder that
+ended, or a top session that no user watches, is a deny at once. The refusal tells the worker who denied the call
+and why, so it can report the block.
+
+A holder can send an action that its policy allows on to someone else, with the policy key `escalate`:
+
+```json
+{
+  "policy": {
+    "rules": [{ "allow": "exec make *" }],
+    "escalate": [
+      { "match": "exec make deploy*", "to": "user", "why": "production" },
+      { "match": "exec make release*", "to": "parent_model" }
+    ]
+  }
+}
+```
+
+- `match` is a rule pattern; `why` is shown with the ask.
+- `user` sends the ask to the card of the top session's user. A deny of the top session still holds.
+- `parent_model` hands the ask to the holder's model: it gets a mail `[ymir approval item] #id` and answers with the
+  tool `approval{id, answer="allow"|"deny", note?}`. Only the holder's model can answer, and only that row.
+- When both kinds match the actions of one call, `user` wins. `escalate` never turns a deny into an allow.
+- An entry without `match`, or with another `to`, closes its layer like a policy that does not parse.
 
 ## Scripts
 
@@ -176,8 +213,8 @@ Every agent process starts through one API: `server/src/sandbox/guard.zig:spawn`
 check commands, plugin processes and the provider CLI child. The policy check runs before the start and is the
 same on every system. The OS sandbox is a second boundary below it.
 
-The sandbox is on by default in every mode. The `sandbox` setting turns it off for a session; the shared
-project file may only turn it on. A profile (`server/src/sandbox/profile.zig:Profile`) holds:
+The sandbox is on by default in every mode. The `sandbox` setting turns it off (see
+[The sandbox switch](#the-sandbox-switch)); the shared project file may only turn it on. A profile (`server/src/sandbox/profile.zig:Profile`) holds:
 
 - The write roots: the workspace, the session's temp folder, `/tmp`, the system temp folder and the tool
   caches below the home folder (`.cache`, `Library/Caches`, `.npm`, `.cargo`, `go/pkg`).
@@ -241,6 +278,26 @@ the real `sandbox-exec` in a private temp folder with a private HOME, for exampl
 "sandbox macos: python, nested bash and a link do not leave the root". Seatbelt adds about 5.5 ms to a
 process start in a Debug build (7.5 ms against 2 ms).
 
+### The sandbox switch
+
+The mode and the sandbox are two settings. `mode` decides what the policy allows when no rule matches. `sandbox`
+(`"on"` by default) decides if the agent's shells run in the OS sandbox. Only the value `"off"` turns the sandbox
+off (`server/src/sandbox/guard.zig:sandbox_on`).
+
+The bash tool asks the switch at each command. When a settings file changed since the last command, the runner
+reads the files again; a file that does not parse keeps the switch in force. With the switch off, a command starts
+with no sandbox profile. The Claude Code child and the MCP servers get their profile when they start.
+
+A `turn/start` text `/ymir-sandbox on` or `/ymir-sandbox off` writes the session's `sandbox` setting and starts no
+turn. Only the user turns the sandbox off: a text that an agent wrote (author `via` `agent` or `session:<id>`) gets
+`forbidden`. Another word gets `invalid_params`. After `/ymir-sandbox` and `/ymir-mode`, the session header shows
+the two switches, for example `auto · sandbox` or `auto · no sandbox`
+(`server/src/sandbox/guard.zig:switch_header`). The tests:
+
+- `server/src/runner/runner_test.zig` "runner: /ymir-sandbox writes the session switch, starts no turn, refuses an agent's off and shows the header";
+- `server/src/runner/process.zig` "runner process: the sandbox switch reads the settings files again after each change";
+- `server/src/harness/procs_test.zig` "harness procs: the sandbox switch is asked at each command; off starts the command with no profile".
+
 ## Network allowlist and proxy
 
 `sandbox_net` sets the network of a sandboxed process:
@@ -277,3 +334,68 @@ The allowlist is the default list (`server/src/sandbox/net.zig:DEFAULT_HOSTS`) p
 layer; the list only grows. The default list has the git hosts and the package registries of the common
 languages. An entry is `host`, `host:port`, `*.host` (subdomains only, not `host` itself) or `host:*`
 (every port). An entry with no port number allows ports 80 and 443.
+
+The shared project file adds its `net_allow` hosts only in a trusted working tree, and only the hosts that
+the user accepted with the trust (see [workspace trust](#workspace-trust)).
+
+## Process hardening
+
+Every ymir-server process calls `server/src/platform/harden.zig:process_harden` first in main. It does three things:
+
+- It sets the core file limit to 0 on POSIX, so a crash writes no process memory (keys, tokens, file text) to disk.
+- It removes the loader injection variables (`DYLD_*`, `LD_PRELOAD`, `LD_AUDIT`, `LD_LIBRARY_PATH`) from the
+  environment. The host, the runners, the agent's commands and every git call start without them. `PATH` and the
+  other variables stay. On Windows only the environment map loses these names.
+- On macOS release builds it calls `ptrace(PT_DENY_ATTACH)`, so no debugger attaches. Debug builds skip it.
+
+The test: `server/src/platform/harden.zig` "harden: a child started on the hardened Init has no injection variable and no core files".
+
+## Secret masking
+
+Each tool result is masked before it reaches the provider, the session and the event log
+(`server/src/agent/secret_mask.zig:mask`): key shapes and known values become `[secret: KIND]`. The known values
+come from four sources (`server/src/runner/process.zig:SecretSources`):
+
+- the process environment: each variable whose name holds `TOKEN`, `SECRET`, `KEY` or `PASSWORD`;
+- ymir's env file, `env` in the state root (`~/.ymir/env` on macOS and Linux): its `NAME=value` lines with the
+  same name rule. A `#` comment, `export ` and one pair of quotes are read;
+- the `secrets` setting: each string value, under its name;
+- the files that the user granted from the hidden secret paths (`secret_grants`): each token of 16 or more bytes
+  with a letter and a digit, from a file of at most 64 KiB.
+
+The runner builds the set again before each batch of tool calls. So a new grant or a changed env file counts from
+the next batch, and a removed grant stops counting. A lock keeps the set whole while shells and spill files mask
+on other threads. The Claude Code backend masks each tool result of its child too, before the session and the
+event log get it; the child's own model saw the result already. The tests:
+
+- `server/src/runner/process.zig` "runner process: the secret sources read the env file, the secrets setting and the granted files again at each refresh";
+- `server/src/agent/agent_test.zig` "agent core: the known secret values are built again before each batch";
+- `server/src/runner/claude.zig` "runner claude: tool results: the known values are built again for the line and masked in each result".
+
+## Workspace trust
+
+A working tree that the server opens for the first time is untrusted. Until the user trusts it, the tree
+cannot steer the agent: its `AGENTS.md` and `CLAUDE.md` files, its skills, `<root>/.ymir/checks.json`,
+`<root>/.ymir/notes.json` and the keys of `<root>/.ymir/settings.json` that do not narrow security do not load. Its
+narrowing keys (`mode`, the sandbox keys, the deny and ask rules) always apply. The model gets one notice that
+names the tree and tells it to treat the tree's text as data.
+
+The trust is per working-tree root: the nearest folder at or above the working folder with a `.git` entry.
+A worker takes the trust of its project's root.
+
+| Way to trust | Scope | Stored |
+|---|---|---|
+| `/ymir-trust` in a session (idle only) | the session's tree, from now on | `<state>/trust.db` |
+| `ymir-server --trust DIR [COMMAND...]` | DIR's tree, before COMMAND runs | `<state>/trust.db` of COMMAND's `--state` |
+| `YMIR_TRUST_ROOTS` (roots joined by `:`, Windows `;`) | this process and the processes it starts | nothing |
+
+`<state>/trust.db` is a consent store (`server/src/settings/trust.zig:trust`). The server opens it only when
+the file and its folder belong to the user and nobody else can write them. A store that is unsafe or does not
+read gives an untrusted tree, and the runner logs why. Only a user's act writes a row: there is no rule that
+trusts a tree because the server saw it before.
+
+A trust records the `net_allow` hosts that the tree's shared settings file has at that time. When the
+repository adds a host later, the host does not apply. `session/read` names it in `x-ymir/state`
+(`workspaceTrust` with `x-ymir/hosts_pending`), commands/list offers `/ymir-trust` again, and `/ymir-trust`
+accepts it. A root in `YMIR_TRUST_ROOTS` accepts every host of its file. The sandbox reads the list when the
+session starts, so an accepted host reaches the shell from the next session.

@@ -147,6 +147,22 @@ pub const PolicySink = struct {
     }
 };
 
+/// Where the runner says that the user trusted the session's working tree: the session loads
+/// the tree's files that steer the agent. `none` loads nothing more.
+pub const TrustSink = struct {
+    context: ?*anyopaque = null,
+    trusted_fn: ?*const fn (context: ?*anyopaque) error{OutOfMemory}![]const []const u8 = null,
+
+    pub const none: TrustSink = .{};
+
+    /// Loads the trusted tree's files. Returns the checks.json files read from now on;
+    /// empty with `none`.
+    pub fn trusted(sink: TrustSink) error{OutOfMemory}![]const []const u8 {
+        const trusted_fn = sink.trusted_fn orelse return &.{};
+        return trusted_fn(sink.context);
+    }
+};
+
 /// A tool call as the model makes it.
 pub const ToolCall = struct {
     id: []const u8,

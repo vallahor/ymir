@@ -71,9 +71,11 @@ pub const AgentTool = struct {
     log_dir: []const u8 = "",
     /// The secret values masked in a spill file besides the shapes; null: the shapes only.
     /// Must outlive the tool.
-    secrets: ?*const secret_mask.Known = null,
+    secrets: ?*secret_mask.Known = null,
     /// The workspace a run's trace reads; null: the results have no trace.
     workspace: ?trace_module.Workspace = null,
+    /// False: the working tree is not trusted, so its `.ymir/notes.json` gives no hint lines.
+    notes: bool = true,
     /// A result said that its script rewrote existing files whole: once per session.
     rewrite_noted: std.atomic.Value(bool) = .init(false),
     /// The latest request (owned, at most REQUEST_BYTES_MAX) and whether its first search ran;
@@ -201,6 +203,7 @@ pub const AgentTool = struct {
             .log_dir = tool.log_dir,
             .files = tool.files(),
             .root = tool.root(),
+            .notes = tool.notes,
             .rewrite_noted = &tool.rewrite_noted,
             .explore = &tool.explore,
         };
@@ -273,6 +276,7 @@ pub const AgentTool = struct {
             .prefetched = if (streamed) |slot| slot.stream.?.reads() else &.{},
             .files = tool.files(),
             .root = tool.root(),
+            .notes = tool.notes,
             .rewrite_noted = &tool.rewrite_noted,
             .kept = &tool.kept,
             .explore = &tool.explore,

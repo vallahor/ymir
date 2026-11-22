@@ -105,6 +105,8 @@ pub const Setting = struct {
 const ALL: Layers = .initMany(&.{ .global, .project_shared, .project, .session });
 /// The shared project file may not set these either (shared narrowing).
 const NO_SESSION: Layers = .initMany(&.{ .global, .project });
+/// The shared project file too, in a trusted working tree only (`layers.shared_narrow`).
+const NO_SESSION_TRUSTED: Layers = .initMany(&.{ .global, .project_shared, .project });
 const PROJECT_TOO: Layers = .initMany(&.{ .global, .project_shared, .project });
 const PROJECT_AND_SESSION: Layers = .initMany(&.{ .project, .session });
 
@@ -179,13 +181,13 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
         .tools_mode_models = .{ .kind = .tools_models, .layers = ALL, .effect = "A model's own tools mode, over tools_mode. A layer replaces the object of the layers below whole." },
         .sandbox = .{ .kind = .choice, .choices = &SANDBOX_VALUES, .default = "\"on\"", .layers = ALL, .effect = "The OS sandbox around the agent's shells, in every mode. The shared project file may only set it to on." },
         .sandbox_net = .{ .kind = .choice, .choices = &SANDBOX_NET_VALUES, .default = "\"allowlist\"", .layers = ALL, .effect = "The network of sandboxed shells: off, localhost only, the hosts of net_allow, or open. The shared project file may only narrow it (off < localhost < allowlist < on)." },
-        .net_allow = .{ .kind = .hosts, .layers = NO_SESSION, .effect = "The hosts sandboxed shells may reach when sandbox_net is allowlist. A leading *. matches every subdomain; no port means ports 80 and 443; :* means every port." },
+        .net_allow = .{ .kind = .hosts, .layers = NO_SESSION_TRUSTED, .effect = "The hosts sandboxed shells may reach when sandbox_net is allowlist. A leading *. matches every subdomain; no port means ports 80 and 443; :* means every port. The shared project file adds hosts only in a trusted working tree, and only those the user accepted with the trust." },
         .sandbox_bash = .{ .kind = .choice, .choices = &SANDBOX_BASH_VALUES, .default = "\"all\"", .layers = ALL, .effect = "In ask mode, which sandboxed bash calls run without a card: none, read-only commands, or all. The shared project file may only narrow it (ask < read < all)." },
         .policy = .{ .kind = .policy, .layers = ALL, .effect = "The security policy rules. Every layer keeps its own rules; the shared project file gives only its deny and ask rules. A bad value fails closed." },
         .secret_grants = .{ .kind = .paths, .layers = PROJECT_AND_SESSION, .effect = "Hidden paths the user allowed. The project local and session lists add up." },
         .policy_grants = .{ .kind = .grants, .layers = PROJECT_AND_SESSION, .effect = "Asked actions the user allowed (\"<kind> <target>\"). The project local and session lists add up." },
         .env = .{ .kind = .object, .layers = NO_SESSION, .effect = "Environment variables for the agent's processes." },
-        .secrets = .{ .kind = .any, .layers = NO_SESSION, .effect = "Secret values the server masks and passes to tools." },
+        .secrets = .{ .kind = .any, .layers = NO_SESSION, .effect = "Secret values the server masks in tool results and spill files; tools do not get them." },
         .roots_file = .{ .kind = .file, .layers = NO_SESSION, .effect = "The user's library roots file, in place of ~/.ymir/roots.json." },
         .codemode_stream = .{ .kind = .choice, .choices = &CODEMODE_STREAM_VALUES, .default = "\"on\"", .layers = ALL, .effect = "What a codemode call runs while the model still writes it: on runs each complete statement at once, effects too, while no policy layer is set (under a layer, as reads); reads starts its literal reads early and the rest at the end; off runs it all at the end. The environment variable YMIR_CODEMODE_STREAM overrides it." },
         .codemode_preferred = .{ .kind = .boolean, .default = "true", .layers = ALL, .effect = "The codemode description starts with the line that prefers codemode for chains of calls, and bash's description ends with one. It is prompt text only: it allows or refuses no tool." },

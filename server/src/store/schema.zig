@@ -395,6 +395,10 @@ const trust = [_]Object{
     .{ .name = "trusted_root", .sql =
     \\CREATE TABLE trusted_root (root TEXT PRIMARY KEY, how TEXT NOT NULL, at INTEGER NOT NULL) WITHOUT ROWID
     },
+    // The `net_allow` hosts of a trusted root's shared settings file that the user accepted.
+    .{ .name = "trusted_host", .sql =
+    \\CREATE TABLE trusted_host (root TEXT NOT NULL, host TEXT NOT NULL, PRIMARY KEY (root, host)) WITHOUT ROWID
+    },
 };
 
 const mcp = [_]Object{

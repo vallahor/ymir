@@ -159,6 +159,8 @@ pub const Options = struct {
     /// The project folder whose `.ymir/notes.json` gives the hint lines of the nested calls;
     /// "" or no `io`: none.
     root: []const u8 = "",
+    /// False: the working tree is not trusted, so its `.ymir/notes.json` gives no hint lines.
+    notes: bool = true,
     /// Set once a result said that its script rewrote existing files whole: the note comes
     /// once per session. Null: no note.
     rewrite_noted: ?*std.atomic.Value(bool) = null,
@@ -1026,7 +1028,7 @@ fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const 
     }
     runner.last_details = try runner.arena.dupe(u8, result.details_json);
     if (result.nav.len > 0) try keep_nav(runner, result.nav);
-    if (runner.options.root.len > 0) {
+    if (runner.options.root.len > 0 and runner.options.notes) {
         if (runner.options.io) |io| try keep_hints(runner, try project_notes.hint(runner.arena, io, runner.options.root, name, args_json, result.text, result.failed));
     }
     const owned_name = try runner.arena.dupe(u8, name);

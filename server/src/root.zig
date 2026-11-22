@@ -30,12 +30,15 @@ pub const sandbox = @import("sandbox/root.zig");
 pub const paths = @import("platform/paths.zig");
 pub const project = @import("platform/project.zig");
 pub const lifeline = @import("platform/lifeline.zig");
+/// Process hardening: no core files, no loader injection variables, no debugger in release.
+pub const harden = @import("platform/harden.zig");
 pub const settings = struct {
     pub const table = @import("settings/table.zig");
     pub const layers = @import("settings/layers.zig");
     pub const files = @import("settings/files.zig");
     pub const languages = @import("settings/languages.zig");
     pub const doc = @import("settings/doc.zig");
+    pub const trust = @import("settings/trust.zig");
     /// The JSON5 reader of the config files that the user writes.
     pub const json5 = @import("settings/json5.zig");
 };
@@ -226,11 +229,13 @@ test {
     _ = paths;
     _ = project;
     _ = lifeline;
+    _ = harden;
     _ = settings.table;
     _ = settings.layers;
     _ = settings.files;
     _ = settings.languages;
     _ = settings.doc;
+    _ = settings.trust;
     _ = settings.json5;
     _ = @import("settings/json5_test.zig");
     _ = providers;

@@ -134,6 +134,33 @@ const OPEN_OTHERS = [_]Open{
 
 /// The variable names whose values are secret (any case).
 const ENV_WORDS = [_][]const u8{ "TOKEN", "SECRET", "KEY", "PASSWORD" };
+/// The most lines of an env file that are read; the lines after it give no values.
+pub const ENV_LINES_MAX: usize = 4096;
+/// The most bytes of a granted secret file that gives tokens; a larger file gives none.
+pub const GRANTED_FILE_MAX: usize = 64 << 10;
+/// The fewest bytes of a granted secret file's token.
+const GRANTED_TOKEN_MIN: usize = 16;
+/// The bytes that split a granted secret file into tokens.
+const GRANTED_SEPARATORS = " \t\r\n=:\"',;";
+/// The token characters of a granted secret file, besides the key characters.
+const GRANTED_EXTRA = "+/=.~";
+/// The kind of a granted secret file's token.
+const GRANTED_KIND = "granted_secret";
+
+/// Builds the known values again from their sources. The native agent runs it before each batch
+/// of tool calls and the Claude backend before each line of tool results, so a grant or a
+/// changed env file counts from the next batch on.
+pub const Refresh = struct {
+    context: ?*anyopaque = null,
+    refresh_fn: ?*const fn (context: ?*anyopaque) void = null,
+
+    pub const none: Refresh = .{};
+
+    pub fn run(refresh: Refresh) void {
+        const refresh_fn = refresh.refresh_fn orelse return;
+        refresh_fn(refresh.context);
+    }
+};
 
 /// Values ymir knows to be secret (env keys and their base64 forms), masked wherever they are,
 /// the longest first. The texts are owned by the gpa of `add`.
@@ -141,6 +168,10 @@ pub const Known = struct {
     items: std.ArrayList(Value) = .empty,
     /// The bytes a value starts with.
     first: [256]bool = @splat(false),
+    /// Set: `swap` may change the values while other threads mask, so each mask holds `lock`
+    /// shared. Null: the values do not change after the sort.
+    io: ?std.Io = null,
+    lock: std.Io.RwLock = .init,
 
     pub const Value = struct { value: []const u8, kind: []const u8 };
 
@@ -206,21 +237,126 @@ pub const Known = struct {
         return a.value.len > b.value.len;
     }
 
+    /// Puts the values of `fresh` (sorted) in place of the current ones and frees the old ones.
+    /// A mask on another thread sees one set or the other, whole.
+    pub fn swap(known: *Known, gpa: Allocator, fresh: Known) void {
+        assert(fresh.io == null);
+        var old = fresh;
+        if (known.io) |io| known.lock.lockUncancelable(io);
+        std.mem.swap(std.ArrayList(Value), &known.items, &old.items);
+        std.mem.swap([256]bool, &known.first, &old.first);
+        if (known.io) |io| known.lock.unlock(io);
+        old.deinit(gpa);
+    }
+
+    fn hold(known: ?*Known) void {
+        const set = known orelse return;
+        const io = set.io orelse return;
+        set.lock.lockSharedUncancelable(io);
+    }
+
+    fn release(known: ?*Known) void {
+        const set = known orelse return;
+        const io = set.io orelse return;
+        set.lock.unlockShared(io);
+    }
+
     /// The values of the variables whose name holds TOKEN, SECRET, KEY or PASSWORD (any case),
     /// when the value is worth masking; the kind is the name in lower case. Sorted.
     pub fn of_environ(gpa: Allocator, map: *const std.process.Environ.Map) Allocator.Error!Known {
         var known: Known = .{};
         errdefer known.deinit(gpa);
-        for (map.keys(), map.values()) |name, value| {
-            if (!env_name(name) or !known_value(value)) continue;
-            const kind = try std.ascii.allocLowerString(gpa, name);
-            defer gpa.free(kind);
-            try known.add(gpa, value, kind);
-        }
+        try known.add_environ(gpa, map.keys(), map.values());
         known.sort();
         return known;
     }
+
+    /// The variables of `names` and `values` (one pair per index) as `of_environ` picks them.
+    pub fn add_environ(known: *Known, gpa: Allocator, names: []const []const u8, values: []const []const u8) Allocator.Error!void {
+        assert(names.len == values.len);
+        for (names, values) |name, value| {
+            if (!env_name(name) or !known_value(value)) continue;
+            try known.add_named(gpa, name, value);
+        }
+    }
+
+    /// The variables of ymir's env file `text` as `of_environ` picks them. A line is
+    /// `NAME=value`, with an optional `export ` before it and one pair of quotes around the
+    /// value; a blank line, a `#` comment or a line with no `=` gives nothing.
+    pub fn add_env_text(known: *Known, gpa: Allocator, text: []const u8) Allocator.Error!void {
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        var count: usize = 0;
+        while (lines.next()) |line| : (count += 1) {
+            if (count == ENV_LINES_MAX) break;
+            const entry = env_entry(line) orelse continue;
+            if (!env_name(entry.name) or !known_value(entry.value)) continue;
+            try known.add_named(gpa, entry.name, entry.value);
+        }
+    }
+
+    /// The `secrets` setting (an object of names and values): each string value under its name
+    /// in lower case. The user named them secret, so only the length rule of `add` applies. A
+    /// text that is not a JSON object gives nothing.
+    pub fn add_setting(known: *Known, gpa: Allocator, scratch: Allocator, json: []const u8) Allocator.Error!void {
+        const root = std.json.parseFromSliceLeaky(std.json.Value, scratch, json, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+        if (root != .object) return;
+        for (root.object.keys(), root.object.values()) |name, value| {
+            if (value != .string) continue;
+            try known.add_named(gpa, name, value.string);
+        }
+    }
+
+    /// The tokens of a granted secret file's `bytes`, split at GRANTED_SEPARATORS: 16 or more
+    /// bytes, not a path, only key characters and GRANTED_EXTRA, with a letter and a digit.
+    pub fn add_file_tokens(known: *Known, gpa: Allocator, bytes: []const u8) Allocator.Error!void {
+        var tokens = std.mem.tokenizeAny(u8, bytes, GRANTED_SEPARATORS);
+        while (tokens.next()) |token| {
+            if (granted_token(token)) try known.add(gpa, token, GRANTED_KIND);
+        }
+    }
+
+    fn add_named(known: *Known, gpa: Allocator, name: []const u8, value: []const u8) Allocator.Error!void {
+        const kind = try std.ascii.allocLowerString(gpa, name);
+        defer gpa.free(kind);
+        try known.add(gpa, value, kind);
+    }
 };
+
+const EnvEntry = struct { name: []const u8, value: []const u8 };
+
+/// One `NAME=value` line of an env file; null: a blank line, a comment or no `=`.
+fn env_entry(line: []const u8) ?EnvEntry {
+    var rest = std.mem.trim(u8, line, " \t\r");
+    if (rest.len == 0 or rest[0] == '#') return null;
+    if (std.mem.startsWith(u8, rest, "export ")) rest = std.mem.trimStart(u8, rest["export ".len..], " \t");
+    const name, const raw = std.mem.cutScalar(u8, rest, '=') orelse return null;
+    const key = std.mem.trimEnd(u8, name, " \t");
+    if (key.len == 0) return null;
+    var value = std.mem.trimStart(u8, raw, " \t");
+    if (value.len >= 2 and (value[0] == '"' or value[0] == '\'') and value[value.len - 1] == value[0]) value = value[1 .. value.len - 1];
+    return .{ .name = key, .value = value };
+}
+
+/// A granted secret file's token worth masking (see `Known.add_file_tokens`).
+fn granted_token(token: []const u8) bool {
+    if (token.len < GRANTED_TOKEN_MIN) return false;
+    if (token[0] == '/' or token[0] == '~' or token[0] == '.') return false;
+    var letter = false;
+    var digit = false;
+    for (token) |c| {
+        if (std.ascii.isDigit(c)) {
+            digit = true;
+        } else if (std.ascii.isAlphabetic(c)) {
+            letter = true;
+        } else if (!key_char(c) and std.mem.findScalar(u8, GRANTED_EXTRA, c) == null) {
+            return false;
+        }
+    }
+    return letter and digit;
+}
 
 /// TOKEN, SECRET, KEY or PASSWORD in a variable's name, in any case.
 fn env_name(name: []const u8) bool {
@@ -244,7 +380,9 @@ pub const Masked = struct {
 };
 
 /// `text` with each secret masked and the count line, in `arena`.
-pub fn mask(arena: Allocator, text: []const u8, known: ?*const Known) Allocator.Error!Masked {
+pub fn mask(arena: Allocator, text: []const u8, known: ?*Known) Allocator.Error!Masked {
+    Known.hold(known);
+    defer Known.release(known);
     var out: std.ArrayList(u8) = .empty;
     const scanned = try scan(arena, &out, text, 0, known, false);
     assert(scanned.cut == text.len);
@@ -255,7 +393,14 @@ pub fn mask(arena: Allocator, text: []const u8, known: ?*const Known) Allocator.
 
 /// `text` with each secret masked and no count line, in `arena`: for a text that a reader
 /// parses (a script's nested call text, a spill file). The input itself when `count` is 0.
-pub fn replace(arena: Allocator, text: []const u8, known: ?*const Known) Allocator.Error!Masked {
+pub fn replace(arena: Allocator, text: []const u8, known: ?*Known) Allocator.Error!Masked {
+    Known.hold(known);
+    defer Known.release(known);
+    return replace_held(arena, text, known);
+}
+
+/// `replace` with the lock of `known` held by the caller.
+fn replace_held(arena: Allocator, text: []const u8, known: ?*const Known) Allocator.Error!Masked {
     var out: std.ArrayList(u8) = .empty;
     const scanned = try scan(arena, &out, text, 0, known, false);
     assert(scanned.cut == text.len);
@@ -267,10 +412,12 @@ pub fn replace(arena: Allocator, text: []const u8, known: ?*const Known) Allocat
 /// stays JSON; in `arena`. The input itself when `count` is 0. A string is masked decoded, so a
 /// secret with escaped bytes (a private key block's `\n`) is found too. A text that is not JSON
 /// is masked as plain text.
-pub fn mask_json(arena: Allocator, json: []const u8, known: ?*const Known) Allocator.Error!Masked {
+pub fn mask_json(arena: Allocator, json: []const u8, known: ?*Known) Allocator.Error!Masked {
+    Known.hold(known);
+    defer Known.release(known);
     var root = std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return replace(arena, json, known),
+        else => return replace_held(arena, json, known),
     };
     var count: u32 = 0;
     // Each value is pushed once, and the values are fewer than the bytes of the text.
@@ -282,7 +429,7 @@ pub fn mask_json(arena: Allocator, json: []const u8, known: ?*const Known) Alloc
         assert(visited <= json.len);
         switch (value.*) {
             .string => |text| {
-                const masked = try replace(arena, text, known);
+                const masked = try replace_held(arena, text, known);
                 count += masked.count;
                 value.* = .{ .string = masked.text };
             },
@@ -313,10 +460,12 @@ pub const FileMask = struct {
 
     /// The masked bytes to write for `bytes`, in `scratch`: `kept` grows by at most `bytes`, and
     /// keeps only the look-behind and the held tail after.
-    pub fn feed(file_mask: *FileMask, gpa: Allocator, scratch: Allocator, bytes: []const u8, known: ?*const Known, final: bool) Allocator.Error![]const u8 {
+    pub fn feed(file_mask: *FileMask, gpa: Allocator, scratch: Allocator, bytes: []const u8, known: ?*Known, final: bool) Allocator.Error![]const u8 {
         try file_mask.kept.appendSlice(gpa, bytes);
         const kept = file_mask.kept.items;
-        const part = try stream(scratch, kept, file_mask.from, known, final);
+        Known.hold(known);
+        defer Known.release(known);
+        const part = try stream_held(scratch, kept, file_mask.from, known, final);
         // An unmasked part points into `kept`, which moves below.
         const text = try scratch.dupe(u8, part.text);
         const start = part.cut -| LOOK_BEHIND;
@@ -337,7 +486,14 @@ pub const Streamed = struct {
 
 /// A live chunk: `text[0..from]` was sent already and is look-behind only. Not `final`: a tail
 /// that may still grow into a secret is held (it starts at `cut`).
-pub fn stream(arena: Allocator, text: []const u8, from: usize, known: ?*const Known, final: bool) Allocator.Error!Streamed {
+pub fn stream(arena: Allocator, text: []const u8, from: usize, known: ?*Known, final: bool) Allocator.Error!Streamed {
+    Known.hold(known);
+    defer Known.release(known);
+    return stream_held(arena, text, from, known, final);
+}
+
+/// `stream` with the lock of `known` held by the caller.
+fn stream_held(arena: Allocator, text: []const u8, from: usize, known: ?*const Known, final: bool) Allocator.Error!Streamed {
     assert(from <= text.len);
     var out: std.ArrayList(u8) = .empty;
     const scanned = try scan(arena, &out, text, from, known, !final);
@@ -622,7 +778,7 @@ fn sample(buffer: []u8, prefix: []const u8, n: usize) []const u8 {
     return buffer[0 .. prefix.len + n];
 }
 
-fn expect_masked(want: []const u8, text: []const u8, known: ?*const Known) !void {
+fn expect_masked(want: []const u8, text: []const u8, known: ?*Known) !void {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const got = try mask(arena_state.allocator(), text, known);
@@ -948,4 +1104,80 @@ test "secret mask: a known value's start is held; a tail past the hold limit goe
     const big = try stream(arena, long, 0, null, false);
     try testing.expectEqualStrings("[secret: github_token]", big.text);
     try testing.expectEqual(long.len, big.cut);
+}
+
+test "secret mask: the env file's lines give the values of secret names; comments, export and quotes are read" {
+    const gpa = testing.allocator;
+    var known: Known = .{};
+    defer known.deinit(gpa);
+    try known.add_env_text(gpa,
+        \\# MY_TOKEN=commented1x
+        \\export MY_TOKEN = "quoted2xyz"
+        \\API_KEY='single3xyz'
+        \\DB_PASSWORD=plain4xyz
+        \\HOME=/Users/someone
+        \\EDITOR=notsecret5x
+        \\SHORT_KEY=abc1
+        \\NO_EQUALS_LINE
+        \\
+    );
+    known.sort();
+    try expect_masked("[secret: my_token] [secret: api_key] [secret: db_password] commented1x notsecret5x" ++ "\n[ymir: 3 secrets masked]", "quoted2xyz single3xyz plain4xyz commented1x notsecret5x", &known);
+    // Only the values (and their base64 forms) of the 3 secret names.
+    for (known.items.items) |item| try testing.expect(std.mem.find(u8, item.kind, "editor") == null);
+}
+
+test "secret mask: the secrets setting gives each string value under its name, with no name rule" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var known: Known = .{};
+    defer known.deinit(gpa);
+    try known.add_setting(gpa, arena_state.allocator(), "{\"Deploy\":\"hunter9xyz\",\"N\":12345678901,\"Pin\":\"1234\"}");
+    try known.add_setting(gpa, arena_state.allocator(), "[\"notanobject\"]");
+    known.sort();
+    try expect_masked("[secret: deploy] 1234 notanobject" ++ ONE, "hunter9xyz 1234 notanobject", &known);
+}
+
+test "secret mask: a granted file gives its long mixed tokens that are not paths" {
+    const gpa = testing.allocator;
+    var known: Known = .{};
+    defer known.deinit(gpa);
+    try known.add_file_tokens(gpa,
+        \\[default]
+        \\aws_access_key_id = abcdEFGH1234ijklMNOP
+        \\aws_secret_access_key=wJalr/XUtnFEMI+K7MDENG.bPxRfiCY1
+        \\region: us-east-1-and-more-words
+        \\path "/home/user/abc123def456ghi"
+        \\short ab12cd34
+        \\odd tok@n1234567890abcdef
+    );
+    known.sort();
+    const text = "abcdEFGH1234ijklMNOP wJalr/XUtnFEMI+K7MDENG.bPxRfiCY1 us-east-1-and-more-words /home/user/abc123def456ghi ab12cd34";
+    try expect_masked("[secret: granted_secret] [secret: granted_secret] [secret: granted_secret] /home/user/abc123def456ghi ab12cd34" ++ "\n[ymir: 3 secrets masked]", text, &known);
+    // `@` is not a token character: the token is skipped whole.
+    for (known.items.items) |item| try testing.expect(std.mem.find(u8, item.value, "n1234567890abcdef") == null);
+}
+
+test "secret mask: a swap puts the fresh values in force under the lock and frees the old ones" {
+    const gpa = testing.allocator;
+    var known: Known = .{ .io = testing.io };
+    defer known.deinit(gpa);
+    try known.add(gpa, "oldvalue1x", "old_key");
+    known.sort();
+    try expect_masked("[secret: old_key]" ++ ONE, "oldvalue1x", &known);
+    {
+        var fresh: Known = .{};
+        errdefer fresh.deinit(gpa);
+        try fresh.add(gpa, "newvalue2x", "new_key");
+        fresh.sort();
+        known.swap(gpa, fresh);
+    }
+    try expect_masked("oldvalue1x [secret: new_key]" ++ ONE, "oldvalue1x newvalue2x", &known);
+    var file_mask: FileMask = .{};
+    defer file_mask.deinit(gpa);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const written = try file_mask.feed(gpa, arena_state.allocator(), "x newvalue2x y", &known, true);
+    try testing.expectEqualStrings("x [secret: new_key] y", written);
 }

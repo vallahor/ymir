@@ -12,13 +12,18 @@ const USAGE =
     \\       ymir-server --run --root DIR --session ID [--backend ymir|claude-code|fake] [--cwd DIR] [--state DIR]
     \\       ymir-server --host [--listen unix:DIR] [--project DIR]... [--state DIR]
     \\       ymir-server net-relay --socket PATH --listen HTTP_PORT,SOCKS_PORT -- COMMAND [ARG...]
+    \\       ymir-server --trust DIR [COMMAND...]
     \\
 ;
 
 /// The first argument: a subcommand or a mode flag.
 const Command = enum { script, @"fake-provider", @"provider-check", @"plugin-check", plugin, @"--run", @"--host", @"net-relay", @"--version" };
 
-pub fn main(init: std.process.Init) !u8 {
+pub fn main(os_init: std.process.Init) !u8 {
+    // First: no core files, no loader injection variables for children, no debugger in release.
+    var hardened_io: ?std.Io.Threaded = null;
+    defer if (hardened_io) |*threaded| threaded.deinit();
+    const init = try ymir_server.harden.process_harden(os_init, &hardened_io);
     const io = init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
@@ -27,16 +32,23 @@ pub fn main(init: std.process.Init) !u8 {
     const out = &stdout_file.interface;
     defer out.flush() catch |flush_err| std.log.debug("main: stdout: {t}", .{flush_err});
 
-    const command = if (args.len >= 2) std.meta.stringToEnum(Command, args[1]) else null;
-    if (command == null or (command == .@"--version" and args.len != 2)) {
-        try out.writeAll(USAGE);
-        return 2;
-    }
     var stderr_buffer: [1024]u8 = undefined;
     var stderr_file = std.Io.File.stderr().writer(io, &stderr_buffer);
     const err = &stderr_file.interface;
     defer err.flush() catch |flush_err| std.log.debug("main: stderr: {t}", .{flush_err});
-    const rest = args[2..];
+    // `--trust DIR` first records DIR's working tree as trusted, then runs the command, if any.
+    var first: usize = 1;
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "--trust")) {
+        const code = try ymir_server.settings.trust.run(init, args[2..], err);
+        if (code != 0 or args.len == 3) return code;
+        first = 3;
+    }
+    const command = if (args.len >= first + 1) std.meta.stringToEnum(Command, args[first]) else null;
+    if (command == null or (command == .@"--version" and args.len != first + 1)) {
+        try out.writeAll(USAGE);
+        return 2;
+    }
+    const rest = args[first + 1 ..];
     const providers = ymir_server.providers.cli;
     switch (command.?) {
         .script => return ymir_server.script.run(init, rest, out, err),

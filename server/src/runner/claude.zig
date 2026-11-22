@@ -23,6 +23,7 @@ const stdio = @import("../mcp/stdio.zig");
 const lsp_config = @import("../lsp/config.zig");
 const policy_layers = @import("../policy/layers.zig");
 const Clock = @import("../clock.zig").Clock;
+const secret_mask = @import("../agent/secret_mask.zig");
 const claude_settings = @import("claude_settings.zig");
 const plugin_registry = @import("../plugin/registry.zig");
 
@@ -283,6 +284,11 @@ pub const Config = struct {
     sandbox: ?stdio.Sandbox = null,
     /// How long a cancel waits for Claude to end its turn.
     interrupt_wait_ms: u32 = INTERRUPT_WAIT_MS,
+    /// The values ymir knows to be secret: masked in each tool result with the key shapes,
+    /// before the result reaches the session and the event log.
+    secrets: ?*secret_mask.Known = null,
+    /// Builds `secrets` again before each line of tool results.
+    secrets_refresh: secret_mask.Refresh = .none,
 };
 
 /// The line types of Claude's stream-json output that the backend reads; others are skipped.
@@ -767,12 +773,15 @@ pub const ClaudeAgent = struct {
         const message = object_of(object.get("message") orelse return) orelse return;
         const content = message.get("content") orelse return;
         if (content != .array) return;
+        claude.config.secrets_refresh.run();
         for (content.array.items) |item| {
             const block = object_of(item) orelse continue;
             const block_type = std.meta.stringToEnum(BlockType, string_of(block.get("type")) orelse continue) orelse continue;
             if (block_type != .tool_result) continue;
             const result = block.get("content") orelse .null;
-            const output = string_of(result) orelse try std.json.Stringify.valueAlloc(arena, result, .{});
+            const raw = string_of(result) orelse try std.json.Stringify.valueAlloc(arena, result, .{});
+            // Claude's own model saw the result; the session and the event log get it masked.
+            const output = (try secret_mask.mask(arena, raw, claude.config.secrets)).text;
             const is_error = if (block.get("is_error")) |flag| flag == .bool and flag.bool else false;
             claude.push(.{ .tool_end = .{ .call_id = string_of(block.get("tool_use_id")) orelse "", .output = output, .is_error = is_error } });
         }
@@ -1005,4 +1014,45 @@ test "runner claude: tool map: Read, Write, Edit, MultiEdit, Bash, Grep, Glob an
 test "runner claude: interrupt wait: a cancel waits 2 s for Claude's turn to end" {
     // `Config.interrupt_wait_ms` defaults to this constant.
     try std.testing.expectEqual(@as(u32, 2000), INTERRUPT_WAIT_MS);
+}
+
+test "runner claude: tool results: the known values are built again for the line and masked in each result" {
+    const testing = std.testing;
+    var known: secret_mask.Known = .{};
+    defer known.deinit(testing.allocator);
+    const Rebuild = struct {
+        known: *secret_mask.Known,
+        count: u32 = 0,
+
+        fn run(context: ?*anyopaque) void {
+            const rebuild: *@This() = @ptrCast(@alignCast(context.?));
+            rebuild.count += 1;
+            var fresh: secret_mask.Known = .{};
+            fresh.add(testing.allocator, "fresh1value", "fresh_key") catch {
+                fresh.deinit(testing.allocator);
+                return;
+            };
+            fresh.sort();
+            rebuild.known.swap(testing.allocator, fresh);
+        }
+    };
+    var rebuild: Rebuild = .{ .known = &known };
+    var fake_clock: @import("../clock.zig").FakeClock = .{};
+    var claude: ClaudeAgent = .init(testing.allocator, testing.io, fake_clock.clock(), .{
+        .env = &.{},
+        .path_env = "",
+        .secrets = &known,
+        .secrets_refresh = .{ .context = &rebuild, .refresh_fn = Rebuild.run },
+    });
+    defer claude.deinit();
+    const token = "ghp" ++ "_ab12ab12ab12ab12ab12";
+    try claude.handle_line(claude.arena.allocator(), "{\"type\":\"user\",\"message\":{\"content\":[" ++
+        "{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"cat: fresh1value\"}," ++
+        "{\"type\":\"tool_result\",\"tool_use_id\":\"t2\",\"content\":[{\"type\":\"text\",\"text\":\"" ++ token ++ "\"}]}]}}");
+    try testing.expectEqual(@as(u32, 1), rebuild.count);
+    try testing.expectEqual(@as(usize, 2), claude.outputs.items.len);
+    try testing.expectEqualStrings("cat: [secret: fresh_key]\n[ymir: 1 secret masked]", claude.outputs.items[0].tool_end.output);
+    const second = claude.outputs.items[1].tool_end.output;
+    try testing.expect(std.mem.find(u8, second, "[secret: github_token]") != null);
+    try testing.expect(std.mem.find(u8, second, token) == null);
 }
