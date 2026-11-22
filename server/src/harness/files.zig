@@ -732,13 +732,16 @@ fn grep_skips(io: Io, path: []const u8) bool {
 /// A client's file finder: at most `limit` files under `root`, best first for `query`.
 pub const Ranked = struct { paths: []const []const u8, backend: backends.Backend };
 
-/// The files of a client's file finder: fff ranks them when it is the first backend, else
-/// the first backend that lists them (or the walk) gives them and `rank` orders them.
+/// The files of a client's file finder: fff ranks them when it is the first backend and its
+/// index covers the walk's files (the kept verdict, as for a search), else the first backend
+/// that lists them (or the walk) gives them and `rank` orders them. So an ignore rule fff does
+/// not follow (`.git/info/exclude`, a `.gitignore`) hides a file here too.
 pub fn ranked_files(arena: std.mem.Allocator, io: Io, search: Search, root: []const u8, query: []const u8, limit: u32) backends.Error!Ranked {
     assert(limit >= 1);
     assert(query.len <= rank.QUERY_BYTES_MAX);
     if (search.searcher) |searcher| {
-        if (try searcher.ranked(arena, query, limit, search.stop)) |paths| {
+        if (try searcher.ranked(arena, query, limit, search.stop)) |paths| covered: {
+            if (!try fff_covers(arena, io, searcher, root, root, search.stop)) break :covered;
             var kept: std.ArrayList([]const u8) = try .initCapacity(arena, paths.len);
             for (paths) |path| {
                 if (!in_skipped_folder(path)) kept.appendAssumeCapacity(path);
@@ -1680,6 +1683,37 @@ test "harness files: grep and find skip the .gitignore'd files on every backend;
     try testing.expectEqualStrings("done\n", try fixture.tmp.dir.readFileAlloc(testing.io, "src/tmp/t.txt", fixture.arena_state.allocator(), .limited(64)));
     // Neither rg nor fff here: the walk's answers above are all this test checks.
     if (try expect_backends_agree(&fixture, &calls, &walk_texts) == 0) return error.SkipZigTest;
+}
+
+test "harness files: the file finder skips the files an ignore rule excludes, from the walk and from fff" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const root = fixture.context.root;
+    try fixture.put(".git/info/exclude", "local.txt\n");
+    try fixture.put(".gitignore", "*.log.txt\n");
+    try fixture.put("main.txt", "word\n");
+    try fixture.put("local.txt", "word\n");
+    try fixture.put("run.log.txt", "word\n");
+    const walked = try ranked_files(arena, testing.io, .{ .stop = Stop.after_ms(testing.io, null, 20_000) }, root, "txt", 10);
+    try testing.expectEqual(backends.Backend.builtin, walked.backend);
+    try testing.expectEqual(1, walked.paths.len);
+    try testing.expectEqualStrings("main.txt", walked.paths[0]);
+    // fff's ranked list gets the same rules; the fff part runs only with YMIR_FFF_LIB.
+    const library = testing.environ.getAlloc(arena, "YMIR_FFF_LIB") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => return error.SkipZigTest,
+        else => return err,
+    };
+    var searcher: backends.Searcher = .init(testing.allocator, testing.io, root);
+    defer searcher.deinit();
+    try searcher.configure(.{ .order = .fff, .rg = "", .fff = .{ .override = library } });
+    const search: Search = .{ .searcher = &searcher, .stop = Stop.after_ms(testing.io, null, 20_000) };
+    // The library answers.
+    try testing.expect((try searcher.ranked(arena, "txt", 10, search.stop)) != null);
+    const ranked = try ranked_files(arena, testing.io, search, root, "txt", 10);
+    try testing.expectEqual(1, ranked.paths.len);
+    try testing.expectEqualStrings("main.txt", ranked.paths[0]);
 }
 
 test "harness files: fff covers a search only when it indexes the walked files and no other, and grep skips its binary ones" {
