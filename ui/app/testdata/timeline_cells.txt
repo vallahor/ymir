@@ -29,7 +29,6 @@ text 7,9 14x1 role=ui color=muted "Context folded"
 scissor_end 0,0 0x0
 scissor_start 0,12 80x3
 rectangle 0,12 80x3 color=surface radius=none tag=prompt
-text 1,13 6x1 role=ui color=faint "Prompt"
 border 0,12 80x3 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
 scissor_end 0,0 0x0
 scissor_start 0,15 80x1
