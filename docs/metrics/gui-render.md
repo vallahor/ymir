@@ -80,6 +80,9 @@ Main has neither this retained screen target nor a scroll-blit equivalence check
 GUI paint path. For G-R2, keep shape correctness, pixels reused, work submitted and final
 present as separate claims; a static gallery comparison can establish only the first.
 
+For measured baseline window counters and the cached composer edit, see the
+[raw records and reproduction commands](gui-window/README.md).
+
 ## Reading a window trace
 
 `--metrics` writes local, flushed records on stderr. It does not turn on continuous drawing.
