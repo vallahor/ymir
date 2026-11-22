@@ -102,6 +102,17 @@ pub const REQUEST_BYTES_MAX: u32 = 64 * 1024 * 1024;
 /// The most connections the server serves at once; it closes one more at once.
 pub const CONNECTIONS_MAX: u32 = 16;
 
+/// What one connection's task can fail with.
+const ConnectionError = std.http.Server.ReceiveHeadError ||
+    std.Io.Reader.LimitedAllocError ||
+    std.http.Server.Request.ExpectContinueError ||
+    std.http.BodyWriter.Error ||
+    std.Io.Writer.Error ||
+    std.Io.Cancelable;
+
+/// The first failure of the server's tasks: the accept loop's or a connection's.
+pub const Failure = net.Server.AcceptError || std.Io.ConcurrentError || ConnectionError;
+
 pub const Server = struct {
     listener: net.Server,
     port: u16,
@@ -125,7 +136,7 @@ pub const Server = struct {
     /// The replies that a task writes now.
     responding: u32 = 0,
     /// The first failure of a task; `serve` returns it.
-    failure: ?anyerror = null,
+    failure: ?Failure = null,
     /// Set when every reply went out or a task failed: `serve` ends the connections.
     finished: std.Io.Event = .unset,
 
@@ -207,7 +218,12 @@ pub const Server = struct {
         server.open -= 1;
     }
 
-    fn serve_connection(server: *Server, io: std.Io, gpa: std.mem.Allocator, connection: net.Stream) !void {
+    fn serve_connection(
+        server: *Server,
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        connection: net.Stream,
+    ) ConnectionError!void {
         var in_buffer: [16 * 1024]u8 = undefined;
         var out_buffer: [16 * 1024]u8 = undefined;
         var reader = connection.reader(io, &in_buffer);
@@ -257,7 +273,7 @@ pub const Server = struct {
         if (!server.more() and server.responding == 0) server.finished.set(io);
     }
 
-    fn fail(server: *Server, io: std.Io, err: anyerror) void {
+    fn fail(server: *Server, io: std.Io, err: Failure) void {
         server.mutex.lockUncancelable(io);
         if (server.failure == null) server.failure = err;
         server.mutex.unlock(io);
@@ -281,7 +297,7 @@ pub const Server = struct {
         request: *std.http.Server.Request,
         reply: Reply,
         has_result: bool,
-    ) !void {
+    ) ConnectionError!void {
         switch (reply) {
             .status => |status| {
                 try request.respond(status.body, .{
