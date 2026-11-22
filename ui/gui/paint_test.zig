@@ -329,7 +329,7 @@ fn expect_parity(density: f32, role: ymui.metrics.TextRole, text: []const u8) !v
 
     const fonts = &fixture.fonts;
     const sized = fonts.sized(role, density);
-    const left = paint.pixel_rect(box, density).x;
+    const left = box.x * density;
     var image_index: usize = 0;
     var index: usize = 0;
     var previous: ?font.Glyph = null;
@@ -343,12 +343,14 @@ fn expect_parity(density: f32, role: ymui.metrics.TextRole, text: []const u8) !v
         // A kerned pair: the glyph starts the kerning after the measure of the text before it.
         const kern = if (previous) |left_glyph| fonts.kern(left_glyph, item, sized.pixels) else 0;
         previous = item;
-        const entry = fixture.atlas.glyph(fonts, item, sized.pixels);
+        const pen = font.GlyphPen.at(left + (before + kern));
+        const image = fixture.atlas.glyph_at(fonts, item, sized.pixels, pen);
+        const entry = image.entry;
         if (entry.area.is_empty()) continue;
         const target = recorder.targets.items[image_index];
         image_index += 1;
         try std.testing.expectEqual(
-            left + @as(i32, @intFromFloat(@round(before + kern))),
+            image.x,
             target.x - entry.offset_x,
         );
         try std.testing.expectEqual(@as(i32, entry.area.width), target.width);
@@ -384,11 +386,15 @@ test "gui paint: Diff label uses its declared icon size inside a larger box" {
         var recorder: Recorder = .init();
         defer recorder.deinit();
         try paint.paint(&frame, &recorder, fixture.resources(), scale_of(2), RED);
-        const glyph = fixture.atlas.icon(&fixture.fonts, .lucide, @import("icon.zig").codepoint(.close), @intCast(pixels));
+        const cp = @import("icon.zig").codepoint(.close);
+        const glyph = fixture.atlas.icon(&fixture.fonts, .lucide, cp, @intCast(pixels));
+        const small = fixture.fonts.sized(.small, 2);
+        const bias = if (size == .small) @max(0, small.cap - small.x_height) / 4 else 0;
+        const baseline: i32 = @intFromFloat(@floor(44 + glyph.ink_center + bias + 0.01));
         try std.testing.expectEqual(1, recorder.targets.items.len);
         try std.testing.expectEqual(PixelRect{
             .x = 2 + @divFloor(80 - pixels, 2) + glyph.offset_x,
-            .y = 4 + @divFloor(80 - pixels, 2) + glyph.offset_y,
+            .y = baseline + glyph.offset_y,
             .width = glyph.area.width,
             .height = glyph.area.height,
         }, recorder.targets.items[0]);
@@ -424,8 +430,9 @@ test "gui paint: Diff label measures and draws the same compact mono run" {
     var run: font.Run = .{ .fonts = fonts, .sized = sized, .bytes = "+3" };
     for (recorder.targets.items) |actual| {
         const placed = run.next() orelse return error.MissingGlyph;
-        const entry = fixture.atlas.glyph(fonts, placed.glyph, sized.pixels);
-        const origin: i32 = @intFromFloat(@round(placed.x));
+        const image = fixture.atlas.glyph_at(fonts, placed.glyph, sized.pixels, .at(placed.x));
+        const entry = image.entry;
+        const origin = image.x;
         try std.testing.expectEqual(origin + entry.offset_x, actual.x);
         try std.testing.expectEqual(@as(i32, entry.area.width), actual.width);
         try std.testing.expectEqual(@as(i32, entry.area.height), actual.height);
