@@ -32,6 +32,27 @@ pub const Radius = enum(u8) { none, round, card, group, inner, pill };
 /// The text role picks a font in pixels and SGR attributes in cells.
 pub const TextRole = enum(u8) { ui, mono, small, bold, h1, h2, h3 };
 
+/// Compact labels have an explicit em and line in logical points at scale one.
+pub const TypeStyle = enum(u2) {
+    normal,
+    body,
+    caption,
+    stat,
+
+    pub const Points = struct { em: f32, line: f32 };
+
+    pub fn points(style: TypeStyle) ?Points {
+        return switch (style) {
+            .normal => null,
+            .body => .{ .em = 14, .line = 22 },
+            .caption => .{ .em = 13, .line = 18 },
+            .stat => .{ .em = 12, .line = 17 },
+        };
+    }
+};
+
+pub const LabelType = struct { role: TextRole = .ui, style: TypeStyle = .normal };
+
 pub const Modifiers = packed struct(u8) {
     bold: bool = false,
     italic: bool = false,

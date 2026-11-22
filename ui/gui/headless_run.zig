@@ -178,6 +178,10 @@ const Screen = struct {
         return screen.inner.metrics();
     }
 
+    pub fn measure_label(screen: *Screen, kind: ymui.metrics.LabelType, text: []const u8) ymui.metrics.Size {
+        return screen.inner.measure_label(kind, text);
+    }
+
     pub fn measure_text(
         screen: *Screen,
         role: ymui.metrics.TextRole,

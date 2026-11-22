@@ -130,6 +130,11 @@ pub fn Driver(comptime Inner: type) type {
             return d.inner.measure_text(role, text);
         }
 
+        pub fn measure_label(d: *D, kind: metrics_file.LabelType, text: []const u8) Size {
+            if (@hasDecl(Inner, "measure_label")) return d.inner.measure_label(kind, text);
+            return d.inner.measure_text(kind.role, text);
+        }
+
         pub fn measure_generation(d: *const D) u32 {
             if (@hasDecl(Inner, "measure_generation")) return d.inner.measure_generation();
             return 0;
