@@ -35,7 +35,7 @@ pub const Corners = struct {
 /// ring, else light (┌ ┐ └ ┘).
 pub fn corners(radius: metrics.Radius, border: metrics.BorderKind) Corners {
     return switch (radius) {
-        .round => .{ .top_left = '╭', .top_right = '╮', .bottom_left = '╰', .bottom_right = '╯' },
+        .round, .card, .group, .inner => .{ .top_left = '╭', .top_right = '╮', .bottom_left = '╰', .bottom_right = '╯' },
         .none => switch (border) {
             .focus => .{ .top_left = '┏', .top_right = '┓', .bottom_left = '┗', .bottom_right = '┛' },
             .none, .thin => .{ .top_left = '┌', .top_right = '┐', .bottom_left = '└', .bottom_right = '┘' },

@@ -12,7 +12,7 @@ scissor_start 0,1 80x11
 text 0,1 1x1 role=ui color=accent "›"
 text 2,1 5x1 role=ui color=strong "hello"
 text 0,2 1x1 role=ui color=muted "›" icon=chevron_right
-text 2,2 1x1 role=ui color=success "✓"
+text 2,2 1x1 role=ui color=success "✓" icon=check
 text 4,2 4x1 role=bold color=text "bash"
 text 9,2 21x1 role=ui color=muted "{\"command\":\"echo hi\"}"
 text 0,4 5x1 role=ui color=text "Done:"

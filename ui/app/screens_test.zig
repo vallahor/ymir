@@ -392,6 +392,21 @@ test "app frame: three cards, breadcrumb and toggles" {
     const center_card = try box_of(ctx, "center_card");
     const right_card = try box_of(ctx, "right_card");
     try testing.expectEqual(256, sidebar_card.width);
+    const search = try box_of(ctx, "side_search");
+    try testing.expectEqual(sidebar_card.y + 2, search.y);
+    try testing.expectEqual(32, search.height);
+    const selected = try box_of(ctx, "session_1");
+    try testing.expectEqual(sidebar_card.x + 8 + 4, selected.x);
+    try testing.expectEqual(sidebar_card.width - 2 * (8 + 4), selected.width);
+    try testing.expectEqual(30, selected.height);
+    try testing.expectEqual(search.y + search.height + 6 + 32 + 30, selected.y);
+    var selected_rows: usize = 0;
+    var records = std.mem.splitScalar(u8, t.recorded(), '\n');
+    while (records.next()) |record| {
+        if (std.mem.find(u8, record, "tag=session_") == null) continue;
+        if (std.mem.find(u8, record, "color=selection") != null) selected_rows += 1;
+    }
+    try testing.expectEqual(1, selected_rows);
     try testing.expectEqual(32, sidebar_card.y);
     try testing.expectEqual(596, center_card.width);
     try testing.expectEqual(260, center_card.x);
@@ -407,6 +422,11 @@ test "app frame: three cards, breadcrumb and toggles" {
     try testing.expectApproxEqAbs(left_space, right_space, 1);
     try testing.expectEqual(title.x + title.width - 3, pair.x + pair.width);
     try testing.expectEqual(24, pair.height);
+    try testing.expectEqual(46, pair.width);
+    const main = try box_of(ctx, "main_tab");
+    try testing.expectEqual(center_card.x, main.x);
+    try testing.expectEqual(center_card.y + 2, main.y);
+    try testing.expectEqual(30, main.height);
     try expect_golden("app_frame_pixels.txt", t.recorded());
 
     // Cmd+D hides the right pane, Cmd+B the sidebar; the center takes their place.
@@ -1027,15 +1047,20 @@ test "app right pane: the tab strip, the toolbar and the file rows, in pixels" {
     const close = try box_of(ctx, "tab_close");
     const plus = try box_of(ctx, "surf_plus");
     const max = try box_of(ctx, "panel_max");
-    try testing.expectEqual(25, tab.height);
+    try testing.expectEqual(30, tab.height);
+    try testing.expectEqual(strip.x, tab.x);
+    try testing.expectEqual(strip.y + 2, tab.y);
+    try testing.expectEqual(tab.x + tab.width + 3, plus.x);
+    try testing.expectEqual(tab.y, plus.y);
     try testing.expect(close.x > tab.x and close.x + close.width < tab.x + tab.width);
     try testing.expect(plus.x > tab.x + tab.width);
     try testing.expectEqual(24, max.width);
-    try testing.expectEqual(strip.x + strip.width - 2, max.x + max.width);
+    try testing.expectEqual(strip.x + strip.width, max.x + max.width);
     // The toolbar: source, head → base, the totals, then the icon buttons in this order on
     // one line.
     const toolbar = try box_of(ctx, "diff_toolbar");
     try testing.expectEqual(34, toolbar.height);
+    try testing.expectEqual(toolbar.x + 6, (try box_of(ctx, "source")).x);
     try testing.expectEqual(strip.y + strip.height, toolbar.y);
     const order = [_][]const u8{
         "source",  "head",  "base", "diff_counts", "refresh", "all",
