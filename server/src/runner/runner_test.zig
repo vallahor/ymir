@@ -1422,6 +1422,28 @@ test "runner: a script's nested writes and edits go on its completed tool item a
     try testing.expectEqual(@as(usize, 1), count(lines, "\"x-ymir/nested\":"));
 }
 
+test "runner: a direct edit's completed tool item has its patch in the result" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const details = "{\"path\":\"a\",\"edits\":1,\"line\":1,\"patch\":\"@@ -1 +1 @@\\n-a\\n+b\\n\"}";
+    const outputs = [_]agent_seam.Output{
+        .{ .tool_start = .{ .call_id = "c1", .name = "edit", .args = "{\"path\":\"a\",\"oldText\":\"a\",\"newText\":\"b\"}" } },
+        .{ .tool_end = .{ .call_id = "c1", .output = "Edited a", .details = details } },
+    };
+    var script_agent: ScriptCallsAgent = .{ .fake = &fixture.fake, .outputs = &outputs };
+    var options = fixture.options(fixture.root, null);
+    options.agent = script_agent.agent();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
+    try run_turn(&runner);
+    const lines = try fixture.take();
+    defer testing.allocator.free(lines);
+    // The completed item has the details as its result; a direct call has no nested field.
+    try testing.expectEqual(@as(usize, 1), count(lines, "\"output\":\"Edited a\",\"result\":" ++ details));
+    try testing.expectEqual(@as(usize, 0), count(lines, "\"x-ymir/nested\":"));
+}
+
 test "runner: a call the model asked for opens its item as pending; its start reuses the item" {
     const fixture = try Fixture.init();
     defer fixture.deinit();

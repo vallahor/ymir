@@ -1,6 +1,6 @@
 //! The app screens through the ymui testing renderer, in both metric sets: the sidebar at a
 //! wide and a narrow width and Ctrl+B on each, the sidebar keys, and the timeline of a fixed
-//! snapshot with markdown, nested tool calls and an open call.
+//! snapshot with markdown, nested tool calls and an open call, and the patches of edits.
 
 const std = @import("std");
 const ymui = @import("ymui");
@@ -307,6 +307,60 @@ test "app timeline: a codemode call shows its script in Lua colors and its edit'
 test "app timeline: a codemode call shows its script in Lua colors and its edit's diff, in pixels" {
     const frame_metrics: Metrics = .pixels(.{ .width = 800, .height = 400 }, 1);
     try script_frame("timeline_script_pixels.txt", frame_metrics);
+}
+
+/// A codemode call with two nested patches (the second one cut, one more change omitted) and
+/// the nested edit item the patch covers, a direct edit with its patch, and an edit with no
+/// patch (an older server): its arguments' changes.
+const patch_snapshot_json =
+    \\{"snapshot_seq":5,"session":{"id":"s_beta","status":"idle","last_seq":5},
+    \\ "items":[
+    \\  {"id":"i_1","kind":"user_message","status":"completed","data":{"text":"Change them"}},
+    \\  {"id":"i_2","kind":"tool_call","status":"completed","data":{"tool":"codemode",
+    \\   "args":{"code":"tools.edit{path=\"a.zig\",oldText=\"one\",newText=\"two\"}\ntools.write{path=\"b.zig\",content=\"x\"}"},
+    \\   "output":"done","x-ymir/call_id":"c_1","x-ymir/nested":{"calls":[
+    \\    {"id":"c_1/1","name":"edit","status":"ok","arguments":{"path":"a.zig"},
+    \\     "details":{"patch":"@@ -1,3 +1,3 @@\n const a = 0;\n-const b = one;\n+const b = two;\n const c = 2;\n"}},
+    \\    {"id":"c_1/2","name":"write","status":"ok","arguments":{"path":"b.zig"},
+    \\     "details":{"patch":"@@ -0,0 +1,5 @@\n+x1\n+x2\n\\ patch cut: 3 more lines not shown\n"}}],
+    \\   "complete":false,"omitted":1}}},
+    \\  {"id":"i_3","kind":"tool_call","status":"completed","data":{"tool":"edit","args":{"path":"a.zig","oldText":"one","newText":"two"},
+    \\   "result":{"path":"a.zig","edits":1,"line":2,"patch":"@@ -1,3 +1,3 @@\n const a = 0;\n-const b = one;\n+const b = two;\n const c = 2;\n"},
+    \\   "parent":"i_2","x-ymir/call_id":"c_1/1"}},
+    \\  {"id":"i_4","kind":"tool_call","status":"completed","data":{"tool":"edit","args":{"path":"c.zig","oldText":"old","newText":"new"},
+    \\   "output":"Edited c.zig","result":{"path":"c.zig","edits":1,"line":4,"patch":"@@ -3,3 +3,3 @@\n fn f() void {\n-    old();\n+    new();\n }\n"},
+    \\   "x-ymir/call_id":"c_2"}},
+    \\  {"id":"i_5","kind":"tool_call","status":"completed","data":{"tool":"edit","args":{"path":"d.zig","oldText":"x","newText":"y"},
+    \\   "output":"Edited d.zig","x-ymir/call_id":"c_3"}}
+    \\ ]}
+;
+
+fn patch_frame(comptime name: []const u8, frame_metrics: Metrics) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: App = undefined;
+    try fixed_app(&app);
+    defer app.deinit();
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const json = patch_snapshot_json;
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena, json, options);
+    try app.timeline.load(arena, snapshot);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, frame_metrics);
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try expect_golden(name, t.recorded());
+}
+
+test "app timeline: the patches of a script, of a direct edit, and the fallback, in cells" {
+    try patch_frame("timeline_patch_cells.txt", .cells(80, 32));
+}
+
+test "app timeline: the patches of a script, of a direct edit, and the fallback, in pixels" {
+    const frame_metrics: Metrics = .pixels(.{ .width = 800, .height = 640 }, 1);
+    try patch_frame("timeline_patch_pixels.txt", frame_metrics);
 }
 
 /// An agent message with each part of the markdown subset.

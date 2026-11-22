@@ -2,11 +2,15 @@
 //! and agent messages show their text (agent text with the markdown subset of `markdown.zig`:
 //! headings, list items, code blocks, inline code, bold text and links); a tool call, a
 //! command or a file change is one line with its status, a nested call indented under its
-//! parent, and Enter opens its output below it. An edit call and a file
-//! change show their diff under their line: removed lines on red, added lines on green, the
-//! first `BLOCK_LINES_COLLAPSED` lines until Enter. A codemode call shows its Lua script the
-//! same way, with its keywords, strings, comments and numbers in color. The lines come again
-//! from the model each frame, so a streamed delta shows in the next frame.
+//! parent, and Enter opens its output below it. A write, an edit or a codemode call with a patch
+//! shows it right under its line: removed lines on red, added lines on green, hunk headers dim,
+//! and for a script the path of each file before its lines; the first
+//! `PATCH_LINES_COLLAPSED` lines until Enter. A nested call under a parent that shows the patch
+//! shows no diff of its own. An edit call with no patch (an older server) and a file change
+//! show their diff the same way, the first `BLOCK_LINES_COLLAPSED` lines until Enter. A codemode
+//! call shows its Lua script the same way, with its keywords, strings, comments and numbers in
+//! color. The lines come again from the model each frame, so a streamed delta shows in the next
+//! frame.
 
 const std = @import("std");
 const ymui = @import("ymui");
@@ -32,6 +36,8 @@ pub const LINE_BYTES_MAX: u32 = 1024;
 /// The block lines a closed tool row shows (an edit's diff, a codemode script); Enter shows
 /// the rest.
 pub const BLOCK_LINES_COLLAPSED: u32 = 8;
+/// The patch lines a closed tool row shows; Enter shows the rest.
+pub const PATCH_LINES_COLLAPSED: u32 = 24;
 /// The colored parts of one script line; the rest of the line is one plain part.
 pub const SCRIPT_TOKENS_MAX: u32 = 64;
 /// The inline parts of one markdown line; the rest of the line is one plain part.
@@ -58,6 +64,10 @@ pub const LineKind = enum(u8) {
     diff_add,
     diff_remove,
     diff_context,
+    /// A hunk header or a `\` note of a patch.
+    diff_meta,
+    /// The path of a file of a script's patch.
+    patch_path,
     /// A line of a codemode script, in the colors of its Lua tokens.
     script,
     /// How many block lines a closed row hides, in `len`.
@@ -75,6 +85,8 @@ pub const Line = struct {
     first: bool = false,
     /// A script line: the long string or comment it starts in.
     script_state: lua_highlight.State = .{},
+    /// A part of the row's patch, not of its block.
+    patch: bool = false,
 };
 
 pub const View = struct {
@@ -134,7 +146,11 @@ pub const View = struct {
                 .tool_call, .command, .file_change => full: {
                     if (!try view.add(gpa, .{ .row = index, .kind = .tool, .first = true })) break :full false;
                     const open = view.open.isSet(index);
-                    if (!try view.add_block(gpa, row, open)) break :full false;
+                    const covered = parent_shows_patch(timeline, row);
+                    if (!covered) {
+                        if (!try view.add_patch(gpa, row, open)) break :full false;
+                    }
+                    if (!try view.add_block(gpa, row, open, covered)) break :full false;
                     // A file change's body is its diff: the block shows it.
                     if (!open or row.kind == .file_change) break :full true;
                     break :full try view.add_lines(gpa, row, .output, false);
@@ -180,10 +196,43 @@ pub const View = struct {
         return true;
     }
 
+    /// The patch of a tool row under its line: all of it when `open`, else its first
+    /// `PATCH_LINES_COLLAPSED` lines and a line with the count of the others.
+    fn add_patch(view: *View, gpa: Allocator, row: RowView, open: bool) Allocator.Error!bool {
+        if (row.patch.len == 0) return true;
+        var lines: markdown.Lines = .init(row.patch, false);
+        var shown: u32 = 0;
+        var hidden: u32 = 0;
+        while (lines.next()) |line| {
+            if (!open and shown >= PATCH_LINES_COLLAPSED) {
+                hidden += 1;
+                continue;
+            }
+            var patch_line: Line = .{
+                .row = row.index,
+                .kind = patch_line_kind(lines.bytes(line)),
+                .start = line.start,
+                .len = line.len,
+                .patch = true,
+            };
+            if (patch_line.kind == .patch_path) {
+                // The path without its mark.
+                patch_line.start += 1;
+                patch_line.len -= 1;
+            }
+            if (!try view.add(gpa, patch_line)) return false;
+            shown += 1;
+        }
+        if (hidden == 0) return true;
+        return view.add(gpa, .{ .row = row.index, .kind = .more, .len = hidden });
+    }
+
     /// The block of a tool row under its line: all of it when `open`, else its first
-    /// `BLOCK_LINES_COLLAPSED` lines and a line with the count of the others.
-    fn add_block(view: *View, gpa: Allocator, row: RowView, open: bool) Allocator.Error!bool {
+    /// `BLOCK_LINES_COLLAPSED` lines and a line with the count of the others. `covered`: the
+    /// parent row shows the patch, so the row shows no diff.
+    fn add_block(view: *View, gpa: Allocator, row: RowView, open: bool, covered: bool) Allocator.Error!bool {
         const kind = block_kind_of(row);
+        if (covered and kind == .diff) return true;
         if (kind == .none) return true;
         var lines: markdown.Lines = .init(block_of(row), false);
         var shown: u32 = 0;
@@ -275,6 +324,29 @@ fn diff_line_kind(bytes: []const u8, headers: bool) LineKind {
     };
 }
 
+/// The kind of a patch line by its first byte (`Tool.patch`).
+fn patch_line_kind(bytes: []const u8) LineKind {
+    if (bytes.len == 0) return .diff_context;
+    return switch (bytes[0]) {
+        timeline_file.PATCH_PATH_MARK => .patch_path,
+        '@', '\\' => .diff_meta,
+        '+' => .diff_add,
+        '-' => .diff_remove,
+        else => .diff_context,
+    };
+}
+
+/// A nested call whose parent row shows a patch: the parent's patch has the call's change.
+fn parent_shows_patch(timeline: *const Timeline, row: RowView) bool {
+    const tool = switch (row.detail) {
+        .tool => |tool| tool,
+        else => return false,
+    };
+    const parent = tool.parent.get() orelse return false;
+    if (parent >= timeline.row_count()) return false;
+    return timeline.row(parent).patch.len > 0;
+}
+
 fn first_line_len(text: []const u8) u32 {
     return @intCast(std.mem.findScalar(u8, text, '\n') orelse text.len);
 }
@@ -349,8 +421,8 @@ fn keeps_fill(kind: LineKind) bool {
 }
 
 fn draw_line(view: *const View, ctx: *Context, line: Line, row: RowView) Error!void {
-    const part = switch (line.kind) {
-        .diff_add, .diff_remove, .diff_context, .script => block_of(row)[line.start..][0..line.len],
+    const part = if (line.patch) row.patch[line.start..][0..line.len] else switch (line.kind) {
+        .diff_add, .diff_remove, .diff_context, .diff_meta, .patch_path, .script => block_of(row)[line.start..][0..line.len],
         .failure => row.extra[0..line.len],
         // A count, not a part of a text.
         .more => "",
@@ -415,6 +487,24 @@ fn draw_line(view: *const View, ctx: *Context, line: Line, row: RowView) Error!v
         .diff_add, .diff_remove, .diff_context => {
             try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
             _ = try ymui.label(ctx, @src(), clip(part), .{ .role = .mono, .wrap = .none });
+        },
+        .diff_meta => {
+            try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
+            const options: ymui.element.LabelOptions = .{
+                .role = .mono,
+                .color = .faint,
+                .wrap = .none,
+            };
+            _ = try ymui.label(ctx, @src(), clip(part), options);
+        },
+        .patch_path => {
+            try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
+            const options: ymui.element.LabelOptions = .{
+                .role = .bold,
+                .color = .strong,
+                .wrap = .none,
+            };
+            _ = try ymui.label(ctx, @src(), clip(part), options);
         },
         .script => {
             // The gap the other block lines have after their indent, as a space.

@@ -19,6 +19,13 @@ pub const COMPACT_BYTES_MIN: u32 = 1024 * 1024;
 pub const BLOCK_BYTES_MAX: u32 = 64 * 1024;
 /// The changes of one edit call that its block shows.
 pub const BLOCK_EDITS_MAX: u32 = 64;
+/// The records of a script's `x-ymir/nested` that its patch reads; the others count as not
+/// shown.
+pub const PATCH_RECORDS_MAX: u32 = 256;
+/// The first byte of a patch line that names the file of the patch lines after it.
+pub const PATCH_PATH_MARK: u8 = '=';
+/// The bytes a script's patch keeps free for its last line, the count of changes not shown.
+const PATCH_NOTE_BYTES: u32 = 64;
 
 const DECODE: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
 
@@ -79,12 +86,21 @@ pub const BlockKind = enum(u8) {
 
 /// The tools whose arguments a tool row shows as a block.
 const BlockTool = enum { edit, codemode };
+/// The tools whose result has a `patch`.
+const PatchTool = enum { edit, write };
+/// The status of a record of `x-ymir/nested`.
+const NestedStatus = enum { ok, @"error" };
 
 pub const Tool = struct {
     /// The agent's id of the call; a script's call is `<parent call id>/<n>`.
     call_id: Span = .{},
     block: Span = .{},
     block_kind: BlockKind = .none,
+    /// The changes the call made, from the server's patches: unified patch lines (`@@` hunk
+    /// headers, ` ` context, `-` removed, `+` added, `\` notes), and before the lines of each
+    /// file of a script a line of PATCH_PATH_MARK and its path. Empty: the item has no patch
+    /// (a call that runs, or an older server).
+    patch: Span = .{},
     /// The row of the call that runs this one.
     parent: RowIndex = .none,
     /// 0: a call of the model; 1: a call of a script that a call of the model runs.
@@ -146,6 +162,8 @@ pub const RowView = struct {
     extra: []const u8,
     /// A tool row's block (`Tool.block`); empty for other rows.
     block: []const u8,
+    /// A tool row's patch (`Tool.patch`); empty for other rows.
+    patch: []const u8,
     detail: Detail,
 };
 
@@ -216,6 +234,7 @@ pub const Timeline = struct {
             .body = timeline.text(data.body),
             .extra = timeline.text(data.extra),
             .block = if (data.detail == .tool) timeline.text(data.detail.tool.block) else "",
+            .patch = if (data.detail == .tool) timeline.text(data.detail.tool.patch) else "",
             .detail = data.detail,
         };
     }
@@ -337,9 +356,13 @@ pub const Timeline = struct {
                 if (fields.@"x-ymir/pending" and item.status == .running) data.state = .pending;
                 var tool: Tool = if (detail_old == .tool) detail_old.tool else .{};
                 try timeline.set(&tool.call_id, fields.@"x-ymir/call_id");
-                const block = try tool_block(scratch, fields.tool, fields.args);
+                const patch = try tool_patch(scratch, fields);
+                // The real patch shows instead of the changes the arguments name.
+                var block = try tool_block(scratch, fields.tool, fields.args);
+                if (patch.len > 0 and block.kind == .diff) block = .{};
                 try timeline.set(&tool.block, block.text);
                 tool.block_kind = block.kind;
+                try timeline.set(&tool.patch, patch);
                 tool.parent = .none;
                 tool.depth = 0;
                 if (fields.parent) |parent_id| {
@@ -404,7 +427,11 @@ pub const Timeline = struct {
             },
             .request => unreachable,
         }
-        if (detail_old == .tool and data.detail != .tool) timeline.drop(detail_old.tool.call_id);
+        if (detail_old == .tool and data.detail != .tool) {
+            timeline.drop(detail_old.tool.call_id);
+            timeline.drop(detail_old.tool.block);
+            timeline.drop(detail_old.tool.patch);
+        }
         timeline.rows.set(index, data);
     }
 
@@ -545,6 +572,7 @@ pub const Timeline = struct {
             .tool => |*tool| {
                 move(old, &fresh, &tool.call_id);
                 move(old, &fresh, &tool.block);
+                move(old, &fresh, &tool.patch);
             },
             .request => |*request_row| move(old, &fresh, &request_row.answer_text),
             .text, .command, .file_change, .notice => {},
@@ -610,6 +638,79 @@ fn tool_block(scratch: Allocator, tool_name: []const u8, args: wire.Value) Alloc
             return .{ .kind = .diff, .text = out.items };
         },
     }
+}
+
+/// The patch of a tool row (`Tool.patch`). A script's: each successful record of
+/// `x-ymir/nested` with a patch, as a path line and its patch lines; a last `\` line counts the
+/// records not shown (the server's `omitted`, the records past PATCH_RECORDS_MAX and the ones
+/// past BLOCK_BYTES_MAX). A write's or an edit's: the `patch` of its result. "": none.
+fn tool_patch(scratch: Allocator, fields: wire.ToolCallData) Allocator.Error![]const u8 {
+    switch (fields.@"x-ymir/nested") {
+        .object => |nested| return nested_patch(scratch, nested),
+        else => {},
+    }
+    _ = std.meta.stringToEnum(PatchTool, fields.tool) orelse return "";
+    const result = switch (fields.result) {
+        .object => |object| object,
+        else => return "",
+    };
+    return whole_lines_prefix(string_field(result, "patch") orelse "", BLOCK_BYTES_MAX);
+}
+
+fn nested_patch(scratch: Allocator, nested: std.json.ObjectMap) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var hidden: u64 = 0;
+    if (nested.get("omitted")) |omitted| {
+        if (omitted == .integer) hidden = @intCast(@max(omitted.integer, 0));
+    }
+    const calls: []const wire.Value = if (nested.get("calls")) |calls| switch (calls) {
+        .array => |array| array.items,
+        else => &.{},
+    } else &.{};
+    for (calls, 0..) |call, index| {
+        if (index == PATCH_RECORDS_MAX) {
+            hidden += calls.len - index;
+            break;
+        }
+        if (call != .object) continue;
+        const status_text = string_field(call.object, "status") orelse continue;
+        const status = std.meta.stringToEnum(NestedStatus, status_text) orelse continue;
+        switch (status) {
+            .ok => {},
+            // A failed write or edit changed nothing.
+            .@"error" => continue,
+        }
+        const patch = inner_string(call.object, "details", "patch") orelse continue;
+        if (patch.len == 0) continue;
+        const path_text = inner_string(call.object, "arguments", "path") orelse "";
+        const path = path_text[0 .. std.mem.findScalar(u8, path_text, '\n') orelse path_text.len];
+        const line_end = patch[patch.len - 1] != '\n';
+        const bytes = 1 + path.len + 1 + patch.len + @intFromBool(line_end);
+        if (out.items.len + bytes + PATCH_NOTE_BYTES > BLOCK_BYTES_MAX) {
+            hidden += 1;
+            continue;
+        }
+        try out.ensureUnusedCapacity(scratch, bytes);
+        out.appendAssumeCapacity(PATCH_PATH_MARK);
+        out.appendSliceAssumeCapacity(path);
+        out.appendAssumeCapacity('\n');
+        out.appendSliceAssumeCapacity(patch);
+        if (line_end) out.appendAssumeCapacity('\n');
+    }
+    if (hidden > 0) {
+        const noun = if (hidden == 1) "change" else "changes";
+        try out.print(scratch, "\\ {d} more {s} not shown\n", .{ hidden, noun });
+    }
+    return out.items;
+}
+
+/// The string field `name` of the object field `outer`.
+fn inner_string(object: std.json.ObjectMap, outer: []const u8, name: []const u8) ?[]const u8 {
+    const inner = object.get(outer) orelse return null;
+    return switch (inner) {
+        .object => |inner_object| string_field(inner_object, name),
+        else => null,
+    };
 }
 
 fn string_field(object: std.json.ObjectMap, name: []const u8) ?[]const u8 {
@@ -985,6 +1086,74 @@ test "timeline: an edit call's block is its changes as diff lines; a codemode ca
         try testing.expectEqual(BlockKind.none, view.detail.tool.block_kind);
         try testing.expectEqualStrings("", view.block);
     }
+}
+
+test "timeline: a tool row's patch: a script's records, a write's or an edit's result, or none" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var timeline: Timeline = .init(testing.allocator);
+    defer timeline.deinit();
+
+    // A script: a path line before each patch, no failed record, the omitted count last.
+    _ = try apply_text(&timeline, arena,
+        \\{"seq":1,"session":"s","type":"item.completed","data":{"id":"i_1","kind":"tool_call","status":"completed","data":{"tool":"codemode",
+        \\ "args":{"code":"x"},"x-ymir/nested":{"calls":[
+        \\  {"id":"c/1","name":"edit","status":"ok","arguments":{"path":"a.zig"},"details":{"patch":"@@ -1,1 +1,1 @@\n-a\n+b\n"}},
+        \\  {"id":"c/2","name":"edit","status":"error","arguments":{"path":"x.zig"}},
+        \\  {"id":"c/3","name":"write","status":"ok","arguments":{"path":"b.zig"},"details":{"patch":"@@ -0,0 +1,1 @@\n+c"}}],
+        \\ "complete":false,"omitted":1}}}}
+    );
+    try testing.expectEqual(BlockKind.script, timeline.row(0).detail.tool.block_kind);
+    try testing.expectEqualStrings("=a.zig\n@@ -1,1 +1,1 @@\n-a\n+b\n=b.zig\n@@ -0,0 +1,1 @@\n+c\n\\ 1 more change not shown\n", timeline.row(0).patch);
+
+    // A direct edit's patch shows instead of its arguments' changes; a write has its patch.
+    _ = try apply_text(&timeline, arena,
+        \\{"seq":2,"session":"s","type":"item.completed","data":{"id":"i_2","kind":"tool_call","status":"completed","data":{"tool":"edit",
+        \\ "args":{"path":"a","oldText":"a","newText":"b"},"result":{"path":"a","edits":1,"line":1,"patch":"@@ -1,1 +1,1 @@\n-a\n+b\n"}}}}
+    );
+    try testing.expectEqual(BlockKind.none, timeline.row(1).detail.tool.block_kind);
+    try testing.expectEqualStrings("", timeline.row(1).block);
+    try testing.expectEqualStrings("@@ -1,1 +1,1 @@\n-a\n+b\n", timeline.row(1).patch);
+    _ = try apply_text(&timeline, arena,
+        \\{"seq":3,"session":"s","type":"item.completed","data":{"id":"i_3","kind":"tool_call","status":"completed","data":{"tool":"write",
+        \\ "args":{"path":"n","content":"x"},"result":{"patch":"@@ -0,0 +1,1 @@\n+x\n"}}}}
+    );
+    try testing.expectEqualStrings("@@ -0,0 +1,1 @@\n+x\n", timeline.row(2).patch);
+
+    // With no patch (an older server) the edit keeps its arguments' changes; another tool's
+    // result patch is not a change.
+    _ = try apply_text(&timeline, arena,
+        \\{"seq":4,"session":"s","type":"item.completed","data":{"id":"i_4","kind":"tool_call","status":"completed","data":{"tool":"edit",
+        \\ "args":{"path":"a","oldText":"a","newText":"b"},"result":{"path":"a"}}}}
+    );
+    try testing.expectEqual(BlockKind.diff, timeline.row(3).detail.tool.block_kind);
+    try testing.expectEqualStrings("-a\n+b\n", timeline.row(3).block);
+    try testing.expectEqualStrings("", timeline.row(3).patch);
+    _ = try apply_text(&timeline, arena,
+        \\{"seq":5,"session":"s","type":"item.completed","data":{"id":"i_5","kind":"tool_call","status":"completed","data":{"tool":"bash",
+        \\ "args":{},"result":{"patch":"+x\n"}}}}
+    );
+    try testing.expectEqualStrings("", timeline.row(4).patch);
+}
+
+test "timeline: a script's patch counts the records past its byte limit as not shown" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var timeline: Timeline = .init(testing.allocator);
+    defer timeline.deinit();
+    const long: [BLOCK_BYTES_MAX]u8 = @splat('x');
+    const event = try std.fmt.allocPrint(arena,
+        \\{{"seq":1,"session":"s","type":"item.completed","data":{{"id":"i_1","kind":"tool_call","status":"completed","data":{{"tool":"codemode",
+        \\ "args":{{"code":"x"}},"x-ymir/nested":{{"calls":[
+        \\  {{"id":"c/1","name":"edit","status":"ok","arguments":{{"path":"a"}},"details":{{"patch":"+a\n"}}}},
+        \\  {{"id":"c/2","name":"write","status":"ok","arguments":{{"path":"b"}},"details":{{"patch":"+{s}\n"}}}},
+        \\  {{"id":"c/3","name":"edit","status":"ok","arguments":{{"path":"c"}},"details":{{"patch":"+c\n"}}}}],
+        \\ "complete":true,"omitted":0}}}}}}}}
+    , .{&long});
+    _ = try apply_text(&timeline, arena, event);
+    try testing.expectEqualStrings("=a\n+a\n=c\n+c\n\\ 1 more change not shown\n", timeline.row(0).patch);
 }
 
 test "timeline: a block keeps whole lines within its byte limit" {

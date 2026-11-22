@@ -25,9 +25,15 @@ fn lane(_: *anyopaque, kind: catalog.Kind) tools_module.Lane {
 fn run(context: *anyopaque, arena: std.mem.Allocator, call: tools_module.Call, stop: *const std.atomic.Value(bool)) tools_module.Result {
     const harness: *Harness = @ptrCast(@alignCast(context));
     const kind = catalog.kind_of(call.name) orelse return .{ .text = "no such tool", .is_error = true };
-    const result = harness.run(arena, kind, call.args_json, false, stop);
-    if (result.nav.len == 0) return .{ .text = result.text, .is_error = result.failed };
+    // A write and an edit give their details: the call's tool item shows their patch.
+    const structured = switch (kind) {
+        .write, .edit => true,
+        .read, .bash, .grep, .find, .ls => false,
+    };
+    const result = harness.run(arena, kind, call.args_json, structured, stop);
+    const details = if (structured) result.details_json else "";
+    if (result.nav.len == 0) return .{ .text = result.text, .is_error = result.failed, .details = details };
     // Without memory for the navigation line, the text goes without it.
     const text = std.mem.concat(arena, u8, &.{ std.mem.trimEnd(u8, result.text, "\n"), "\n", result.nav }) catch result.text;
-    return .{ .text = text, .is_error = result.failed };
+    return .{ .text = text, .is_error = result.failed, .details = details };
 }
