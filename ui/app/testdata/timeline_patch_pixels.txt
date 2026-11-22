@@ -70,12 +70,10 @@ text 212,433.5 416x16 role=mono color=text "tools.edit{path=\"a.zig\",oldText=\"
 text 212,455 296x16 role=mono color=text "tools.write{path=\"b.zig\",content=\"x\"}"
 text 212,481.25 16x16 role=ui color=muted "✎" icon=square_pen
 text 236,481.25 48x16 role=ui color=muted "Edited"
-rectangle 288,481.25 70x16 color=raised radius=round
 text 292,481.25 16x16 role=ui color=muted "▯" icon=file
 text 314,481.25 40x16 role=ui color=text "a.zig"
 text 192,504.75 16x16 role=ui color=muted "✎" icon=square_pen
 text 216,504.75 48x16 role=ui color=muted "Edited"
-rectangle 268,504.75 70x16 color=raised radius=round
 text 272,504.75 16x16 role=ui color=muted "▯" icon=file
 text 294,504.75 40x16 role=ui color=text "c.zig"
 text 208,525.5 120x16 role=mono color=faint "@@ -3,3 +3,3 @@"
@@ -98,7 +96,6 @@ text 216,637.75 448x16 role=ui color=muted "Hide Work · 1 tools · 0 retained c
 text 759,637.75 16x16 role=ui color=muted "▾" icon=chevron_down
 text 192,661.25 16x16 role=ui color=muted "✎" icon=square_pen
 text 216,661.25 48x16 role=ui color=muted "Edited"
-rectangle 268,661.25 70x16 color=raised radius=round
 text 272,661.25 16x16 role=ui color=muted "▯" icon=file
 text 294,661.25 40x16 role=ui color=text "d.zig"
 rectangle 188,682 586x21.5 color=diff_remove radius=none

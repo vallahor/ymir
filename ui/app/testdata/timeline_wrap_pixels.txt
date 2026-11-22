@@ -51,7 +51,7 @@ border 276,80 458x59 color=border kind=thin radius=bubble width=1,1,1,1 tag=user
 text 148,171.5 304x16 role=ui color=text "The view gives each line one row, so a"
 text 460,171.5 32x16 role=bold color=strong "long"
 text 492,171.5 80x16 role=ui color=text " line with"
-rectangle 580,171.5 90x21.5 color=raised radius=round
+rectangle 580,173.5 90x17.5 color=text radius=chip
 text 585,174.25 88x16 role=mono color=text "inline code"
 text 670,171.5 64x16 role=ui color=text " ends at"
 text 148,193 376x16 role=ui color=text "the edge of the pane and the last word is lost."
