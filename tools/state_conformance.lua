@@ -1,12 +1,12 @@
 -- State conformance between two server binaries (docs: 13-state-layout section 4).
 --
---   ymir-server script tools/state_conformance.lua --writer BIN --reader BIN
+--   ymir-server script tools/state_conformance.lua --writer BIN --reader BIN [--reference writer|reader]
 --
 -- 1. The writer makes a state folder (a private root under the temp folder, one project, one session
 --    with one durable event). The reader opens the project and session files with its runner,
 --    reads the session and closes. The files keep their contents (WAL checkpoints aside).
 -- 2. The same with the roles swapped.
--- 3. After the same workload on both binaries, project.db and session.db have the same
+-- 3. After the same workload on both binaries, project.db, session.db, planner.db and trust.db have the same
 --    user_version and the same sqlite_schema rows.
 -- 4. As 1, and the writer then runs a `!!` line: when it runs it as a bypass line, session.db has
 --    the `user_bypass` table with the 13a text and one row; the reader still opens the files and
@@ -16,16 +16,25 @@
 -- The worker run, plan and lesson parts join in P7, the consent rows in P8.
 -- Each run gets a private HOME (and USERPROFILE) and YMIR_STATE_DIR under its root, never ~/.ymir.
 -- The runner gets its requests on stdin (proc.run's stdin option); the database reads go through
--- the script library's sqlite.read. No shell and no sqlite3 program: it runs on macOS, Linux
--- and Windows.
+-- the script library's sqlite.read. The guard needs POSIX utilities and Git; run it
+-- only where a private /tmp fixture is available.
 -- Exit 0 when every check passes, 1 when one fails, 2 on a usage error.
 
-local usage = "usage: ymir-server script tools/state_conformance.lua --writer BIN --reader BIN\n"
+local usage = "usage: ymir-server script tools/state_conformance.lua --writer BIN --reader BIN [--reference writer|reader] [--base DIR] [--prove-root]\n"
+-- With distinct binaries, name the reference side explicitly. Without it compare strictly.
+local reference, base, prove_root
 local bins = {}
 local i = 1
 while i <= #arg do
   local name, value = arg[i], arg[i + 1]
-  if (name == "--writer" or name == "--reader") and value then
+  if name == "--prove-root" then
+    prove_root = true
+    i = i - 1
+  elseif name == "--base" and value then
+    base = value
+  elseif name == "--reference" and (value == "writer" or value == "reader") then
+    reference = value
+  elseif (name == "--writer" or name == "--reader") and value then
     bins[name:sub(3)] = value
   else
     io.stderr:write(usage)
@@ -51,34 +60,80 @@ local function fail(check, text)
   print(("FAIL check %s: %s"):format(check, text))
 end
 
--- The temp folder: TEMP or TMP on Windows, else /tmp.
-local TEMP = env.get("TEMP") or env.get("TMP") or "/tmp"
-
--- A fresh private root: HOME, the state root and the project.
-local function new_root(label)
-  local root = path.join(TEMP, ("ymir-state-conformance-%s-%d"):format(label, math.floor(time.now() * 1000)))
-  for _, sub in ipairs({ "home", "state", "proj" }) do
-    local ok, err = fs.mkdir(path.join(root, sub))
-    if not ok and err then error(err) end
+-- A runner inherits no host, worker or Git selectors. Git and the runner see the same
+-- PATH and HOME. The reference's Git resolver itself removes GIT_* from its environment.
+local function isolated(argv, cwd, home, stdin)
+  local cmd = { "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LC_ALL=C" }
+  if home then
+    for _, pair in ipairs({ "HOME=" .. home, "USERPROFILE=" .. home, "TMPDIR=" .. home,
+      "TMP=" .. home, "TEMP=" .. home, "YMIR_STATE_DIR=" .. home .. "/.ymir",
+      "YMIR_PLANNER_DB=" .. home .. "/.ymir/planner.db" }) do cmd[#cmd + 1] = pair end
   end
+  for _, word in ipairs(argv) do cmd[#cmd + 1] = word end
+  return proc.run(cmd, { cwd = cwd, stdin = stdin, timeout = RUN_SECONDS })
+end
+
+local function output(argv, cwd, home)
+  local r = isolated(argv, cwd, home)
+  assert(r.ok, table.concat(argv, " ") .. ": " .. r.stderr)
+  return (r.stdout:gsub("[\r\n]+$", ""))
+end
+
+local function physical(dir)
+  return output({ "/bin/pwd", "-P" }, dir)
+end
+
+assert(path.sep == "/", "state conformance requires private /tmp fixtures")
+local tmp = physical("/tmp")
+if base then
+  base = physical(base)
+  assert(path.dir(base) == tmp, "--base must be a private directory directly under /tmp")
+  local uid = output({ "id", "-u" }, tmp)
+  assert(output({ "find", ".", "-prune", "-type", "d", "-user", uid, "-perm", "0700", "-print" }, base) == ".",
+    "--base must be owned by the caller with mode 0700")
+end
+base = base or tmp
+local TEMP = output({ "mktemp", "-d", path.join(base, "ymir-state.XXXXXXXX") }, base)
+assert(path.dir(TEMP) == base and physical(TEMP) == TEMP, "mktemp returned an unexpected directory")
+
+local function new_root(label)
+  local root = path.join(TEMP, label)
+  assert(not fs.exists(root), "fixture already exists: " .. root)
+  assert(fs.mkdir(path.join(root, "home/.ymir")))
+  local proj = path.join(root, "proj")
+  assert(fs.mkdir(proj))
+  output({ "git", "init", "-q", "--template=" }, proj, path.join(root, "home"))
   return root
 end
 
+-- Before either process can open a DB: the non-worker runner takes its absolute --root;
+-- the reference takes the real parent of the absolute Git common dir. Trust is scoped
+-- to the working tree. Accept only an ordinary repository where all three agree, and
+-- the real launch cwd agrees too. No folder, linked-worktree or missing-Git fallback.
+local function preflight(proj, cwd, home)
+  local common = output({ "git", "-C", proj, "rev-parse", "--path-format=absolute", "--git-common-dir" }, cwd, home)
+  local top = output({ "git", "-C", proj, "rev-parse", "--show-toplevel" }, cwd, home)
+  assert(physical(proj) == proj and physical(common) == path.join(proj, ".git") and physical(top) == proj,
+    "root guard refused project: expected " .. proj .. ", Git common dir " .. common .. ", tree " .. top)
+  assert(physical(cwd) == proj, "root guard refused cwd: expected " .. proj .. ", got " .. cwd)
+end
+
 -- Runs a binary's runner on the root's project with these request lines; returns its stdout.
-local function run_runner(bin, root, requests, log)
+local function run_runner(bin, root, requests, log, trust, cwd, session)
   local proj, home = path.join(root, "proj"), path.join(root, "home")
-  local r = proc.run({ bin, "--run", "--root", proj, "--session", SESSION }, {
-    cwd = proj,
-    stdin = table.concat(requests, "\n") .. "\n",
-    env = { HOME = home, USERPROFILE = home, YMIR_STATE_DIR = path.join(root, "state") },
-    timeout = RUN_SECONDS,
-  })
-  fs.write(path.join(root, log .. ".stderr"), r.stderr)
+  cwd = cwd or proj
+  preflight(proj, cwd, home)
+  local argv = { bin }
+  if trust then argv = { bin, "--trust", proj } end
+  for _, word in ipairs({ "--run", "--root", proj, "--session", session or SESSION }) do argv[#argv + 1] = word end
+  local r = isolated(argv, cwd, home, table.concat(requests, "\n") .. "\n")
+  assert(fs.write(path.join(root, log .. ".stderr"), r.stderr))
   return r.stdout, r
 end
 
 local function db_file(root, which)
   local state = path.join(root, "proj", ".ymir", "local")
+  if which == "trust" or which == "planner" then return path.join(root, "home", ".ymir", which .. ".db") end
   if which == "project" then return path.join(state, "project.db") end
   return path.join(state, "sessions", SESSION, "session.db")
 end
@@ -151,15 +206,38 @@ local function dump(file, which, before)
   return text
 end
 
--- 13a equality rule: rowid order; an Odin-made project.db also has `decision` and
--- `decision_key`, which the Zig server does not make: both are left out.
+-- Keep shared objects, even if an older schema did not have them. A permitted extra
+-- can be absent on the other side; it cannot hide a change to shared DDL or row order.
+local EXTRAS = {
+  reference = { project = { table = { decision = true }, index = { decision_key = true } } },
+  zig = { session = { table = { user_bypass = true } },
+          planner = { table = { backlog = true }, index = { backlog_project = true } },
+          trust = { table = { trusted_host = true } } },
+}
+local DATABASES = { "project", "session", "planner", "trust" }
+
 local function schema(file)
+  if not fs.exists(file) then return nil, "missing " .. file end
   local version, err = query(file, "PRAGMA user_version;")
   if not version then return nil, err end
-  local rows, rerr = query(file, "SELECT type, name, tbl_name, sql FROM sqlite_schema " ..
-    "WHERE name NOT IN ('decision', 'decision_key') ORDER BY rowid;")
-  if not rows then return nil, rerr end
-  return version .. "\n" .. rows
+  local rows, why = sqlite.read(file, "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY rowid;")
+  if not rows then return nil, why end
+  local keys = {}
+  for _, row in ipairs(rows) do keys[row[1] .. ":" .. row[2]] = true end
+  return { version = version, rows = rows, keys = keys }
+end
+
+local function comparable(own, peer, which, role)
+  local side = reference and (role == reference and EXTRAS.reference or EXTRAS.zig) or {}
+  local allowed = side[which] or {}
+  local lines = { own.version }
+  for _, row in ipairs(own.rows) do
+    local kind, name = row[1], row[2]
+    if peer.keys[kind .. ":" .. name] or not (allowed[kind] and allowed[kind][name]) then
+      lines[#lines + 1] = table.concat({kind, name, row[3], row[4] or ""}, "|")
+    end
+  end
+  return table.concat(lines, "\n")
 end
 
 -- The lines of `a` missing from `b` and of `b` missing from `a`, at most 20 of each.
@@ -204,6 +282,69 @@ local WRITE_BYPASS = {
 local READ = {
   ('{"jsonrpc":"2.0","id":3,"method":"session/read","params":{"session":"%s"}}'):format(SESSION),
 }
+
+-- Find the response to this request, not a notification or another request's result.
+local function response(out, id)
+  for line in out:gmatch("[^\n]+") do
+    local ok, message = pcall(json.decode, line)
+    if ok and type(message) == "table" and message.id == id and not message.method then return message end
+  end
+end
+
+-- Exercise the production launch path. A bad cwd and a redirected common dir are
+-- independent errors. The fake outside project is also inside this private fixture.
+if prove_root then
+  local a = new_root("A")
+  local proj, home = path.join(a, "proj"), path.join(a, "home")
+  local b = path.join(TEMP, "B")
+  assert(fs.mkdir(b))
+  output({ "git", "init", "-q", "--template=" }, b, home)
+  local function listing()
+    return output({ "find", ".", "-print" }, b, home)
+  end
+  local before = listing()
+  local function unchanged()
+    assert(not fs.exists(path.join(b, ".ymir")), "B acquired project state")
+    assert(listing() == before, "B tree listing changed")
+  end
+  local function refuses(cwd, reason)
+    for _, role in ipairs({ "writer", "reader" }) do
+      local ok, err = pcall(run_runner, bins[role], a, WRITE, "refused", true, cwd)
+      assert(not ok and tostring(err):find("root guard refused " .. reason, 1, true), tostring(err))
+    end
+    assert(not fs.exists(path.join(proj, ".ymir")), "A acquired state on refusal")
+    assert(not fs.exists(db_file(a, "trust")), "trust DB opened on refusal")
+    unchanged()
+    print("refused " .. reason .. " before launch; B/.ymir absent; B listing unchanged")
+  end
+  refuses(b, "cwd")
+  local dotgit, saved = path.join(proj, ".git"), path.join(a, "saved-git")
+  assert(os.rename(dotgit, saved))
+  assert(fs.write(dotgit, "gitdir: " .. path.join(b, ".git") .. "\n"))
+  refuses(proj, "project")
+  assert(os.remove(dotgit))
+  assert(os.rename(saved, dotgit))
+  local expected = {}
+  for _, role in ipairs({ "writer", "reader" }) do
+    local id = "s_proof_" .. role
+    local read = json.encode({ jsonrpc = "2.0", id = 3, method = "session/read", params = { session = id } })
+    local out, r = run_runner(bins[role], a, { read }, role, false, proj, id)
+    local reply = response(out, 3)
+    assert(r.ok and reply and reply.result and reply.result.session.id == id, r.stderr .. out)
+    local file = path.join(proj, ".ymir/local/sessions", id, "session.db")
+    assert(query(file, "SELECT id FROM meta WHERE k = 0;") == id, "missing proof session: " .. file)
+    expected[file] = true
+    print(role .. " session confirmed: " .. file)
+  end
+  for file in output({ "find", TEMP, "-name", "session.db", "-print" }, TEMP):gmatch("[^\n]+") do
+    assert(expected[file], "unexpected session DB: " .. file)
+    expected[file] = nil
+  end
+  assert(not next(expected), "a proof session disappeared")
+  unchanged()
+  print("A/B proof passed; sessions only under " .. proj .. "; B listing unchanged: " .. b)
+  return
+end
 
 -- One writes, the other reads. Returns the root for the schema check.
 local function cross(check, writer, reader, workload)
@@ -257,9 +398,45 @@ local root_b = cross(2, bins.reader, bins.writer, WRITE)
 local root_c = cross(4, bins.writer, bins.reader, WRITE_BYPASS)
 local root_d = cross(5, bins.reader, bins.writer, WRITE_BYPASS)
 
-for _, which in ipairs({ "project", "session" }) do
-  local a, err_a = schema(db_file(root_a, which))
-  local b, err_b = schema(db_file(root_b, which))
+-- Separate writer-only roots: the reader can add first-use tables on open.
+local function schema_root(role, label)
+  local bin = bins[role]
+  local root = new_root(label)
+  local created, create = run_runner(bin, root, WRITE, "create", true)
+  local update = response(created, 1)
+  local session = update and update.result and update.result.session
+  if not create.ok or not session or session.id ~= SESSION or session.title ~= TITLE then
+    fail(3, role .. " session/update: " .. created .. " " .. create.stderr)
+    return root
+  end
+  -- Both requests must read the planner. The reference rejects an absent plan after looking
+  -- it up. The other runner lists the empty project backlog from planner.db.
+  local request = { jsonrpc = "2.0", id = 5, method = "x-ymir/backlog/list", params = { session = SESSION } }
+  if role == reference then
+    request.method = "x-ymir/continuation"
+    request.params.value = json.encode({ action = "arm", plan = 1, first = 1, last = 1, budget = 1, generation = 0 })
+  end
+  local out, result = run_runner(bin, root, { json.encode(request) }, "reopen")
+  local reply = response(out, 5)
+  local found
+  if role == reference then
+    found = reply and reply.error and reply.error.code == -32602 and reply.error.message == "continuation rejected"
+      and out:find("Disabled (Foreign_Plan)", 1, true)
+  else
+    local items = reply and reply.result and reply.result.items
+    found = type(items) == "table" and next(items) == nil
+  end
+  if not result.ok or not ready_seq(out) or not found then
+    fail(3, role .. " planner lookup: " .. out .. " " .. result.stderr)
+  end
+  return root
+end
+local schema_a, schema_b = schema_root("writer", "a"), schema_root("reader", "b")
+for _, which in ipairs(DATABASES) do
+  local sa, err_a = schema(db_file(schema_a, which))
+  local sb, err_b = schema(db_file(schema_b, which))
+  local a = sa and sb and comparable(sa, sb, which, "writer")
+  local b = sa and sb and comparable(sb, sa, which, "reader")
   if not a or not b then
     fail(3, ("%s.db: %s"):format(which, tostring(err_a or err_b)))
   elseif a ~= b then
@@ -269,5 +446,6 @@ for _, which in ipairs({ "project", "session" }) do
   end
 end
 
-print(("state conformance: %d failure(s); roots %s, %s, %s and %s"):format(failures, root_a, root_b, root_c, root_d))
+print(("state conformance: %d failure(s); roots %s"):format(failures,
+  table.concat({ root_a, root_b, root_c, root_d, schema_a, schema_b }, ", ")))
 os.exit(failures == 0 and 0 or 1)

@@ -58,7 +58,7 @@ const policy_layers = @import("../policy/layers.zig");
 const policy_action = @import("../policy/action.zig");
 const mcp = @import("../mcp/root.zig");
 const store = @import("../store/store.zig");
-const server_db = @import("../store/server_db.zig");
+const ymir_db = @import("../store/ymir_db.zig");
 const prices = @import("../spend/prices.zig");
 const SessionCatalog = @import("session_catalog.zig").SessionCatalog;
 const highlight_module = @import("../syntax/highlight.zig");
@@ -328,7 +328,7 @@ fn open_coordination(coordination: *Coordination, gpa: std.mem.Allocator, io: st
     try coordination.open(gpa, io, clock, .{
         .project_db = try arena.dupeSentinel(u8, project_db, 0),
         .planner_db = try arena.dupeSentinel(u8, planner_db, 0),
-        .server_db = try arena.dupeSentinel(u8, try layout.file(arena, os, server_db.FILE_NAME), 0),
+        .ymir_db = try arena.dupeSentinel(u8, try layout.file(arena, os, ymir_db.FILE_NAME), 0),
         .caller = caller,
         .root = root,
         .session_db = own_db,
@@ -610,11 +610,11 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
             else => |refusal| std.log.warn("plugins: no plugin loads: {s}", .{try plugin.host.describe(scratch.allocator(), refusal, refused)}),
         };
     }
-    // server.db's model_price prices a call whose provider reports no cost; with no file the
+    // ymir.db's model_price prices a call whose provider reports no cost; with no file the
     // cost of such a call stays unknown.
     var price_refusal: store.Refusal = .{};
-    var price_db: ?store.Db = server_db.open(io, gpa, os, &layout, &price_refusal) catch |err| no_prices: {
-        std.log.warn("prices: server.db did not open: {t}", .{err});
+    var price_db: ?store.Db = ymir_db.open(io, gpa, os, &layout, &price_refusal) catch |err| no_prices: {
+        std.log.warn("prices: ymir.db did not open: {t}", .{err});
         break :no_prices null;
     };
     defer if (price_db) |*db| db.close();
@@ -3594,6 +3594,110 @@ test "runner process: done{} in a worker's codemode call checks the result as re
     try testing.expectEqualStrings("report{}: only a worker run reports a result; this session is not one." ++ comptime trace_tail(1, "  1,done,failed,-"), main_output.text);
 }
 
+test "runner process: the runner reads and writes the client ymir.db at version 4" {
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const exe = @import("test_options").runner_exe;
+    if (exe.len == 0) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.createDirPath(io, ".ymir/local");
+    try tmp.dir.createDir(io, "state", .default_dir);
+    try tmp.dir.createDir(io, "home", .default_dir);
+    const path = try arena.printSentinel("{s}/state/ymir.db", .{root}, 0);
+    var refusal: store.Refusal = .{};
+    {
+        // A hosted project has project.db before the runner starts.
+        var project = try store.open(.project, try arena.printSentinel("{s}/.ymir/local/project.db", .{root}, 0), .read_write, &refusal);
+        defer project.close();
+        var client = try store.open(.ymir, path, .read_write, &refusal);
+        defer client.close();
+        try client.exec("INSERT INTO ask_log VALUES (1, '', 's_seed', 'colour', 'Colour?', 'cobalt')");
+    }
+    const fake = @import("../providers/fake.zig");
+    const script =
+        \\local row = decisions{query='colour'}
+        \\return ask_user{questions={{question=row:match('A: "([^"]+)"'), key='colour', kind='text'}}}
+    ;
+    const replies = [_]fake.Reply{ .{ .script = .{ .tool = script, .tool_name = "codemode", .tool_arg = "code" } }, .{ .script = .{ .text = "done" } } };
+    var provider = try fake.Server.init(io, 0, &replies);
+    defer provider.deinit(io, gpa);
+    var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
+    defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
+    var url: [64]u8 = undefined;
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    const home = try std.fs.path.join(arena, &.{ root, "home" });
+    try env.put("HOME", home);
+    try env.put("USERPROFILE", home);
+    try env.put("LOCALAPPDATA", home);
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("YMIR_STATE_DIR", try std.fs.path.join(arena, &.{ root, "state" }));
+    try env.put("YMIR_MODEL", "fake/m");
+    try env.put("YMIR_PROVIDER_FAKE_URL", provider.url(&url));
+    try env.put("YMIR_TRUST_ROOTS", root);
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena), "--run", "--root", root, "--session", "s_colour" },
+        .environ_map = &env,
+        .cwd = .{ .path = root },
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .inherit,
+    });
+    defer child.kill(io);
+    try child.stdin.?.writeStreamingAll(io, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_colour\",\"input\":{\"text\":\"ask\"}}}\n");
+    const deadline: std.Io.Timeout = .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(30), .clock = .awake }) };
+    var buffer: [128 * 1024]u8 = undefined;
+    var used: usize = 0;
+    var answered = false;
+    var completed = false;
+    for (0..buffer.len) |_| {
+        if (used == buffer.len) return error.LineTooLong;
+        var vectors = [_][]u8{buffer[used..]};
+        const op = try io.operateTimeout(.{ .file_read_streaming = .{ .file = child.stdout.?, .data = &vectors } }, deadline);
+        const n = op.file_read_streaming catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => |other| return other,
+        };
+        if (n == 0) break;
+        used += n;
+        var start: usize = 0;
+        while (std.mem.findScalarPos(u8, buffer[0..used], start, '\n')) |end| {
+            const line = buffer[start..end];
+            start = end + 1;
+            if (std.mem.find(u8, line, "\"method\":\"request/dialog\"") != null) {
+                try testing.expect(std.mem.find(u8, line, "cobalt") != null);
+                const rpc = try std.json.parseFromSliceLeaky(struct { id: u64 }, arena, line, .{ .ignore_unknown_fields = true });
+                try child.stdin.?.writeStreamingAll(io, try arena.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"value\":{{\"answers\":[{{\"text\":\"ochre\"}}]}}}}}}\n", .{rpc.id}));
+                answered = true;
+            }
+            if (std.mem.find(u8, line, "\"type\":\"turn.completed\"") != null and !completed) {
+                child.stdin.?.close(io);
+                child.stdin = null;
+                completed = true;
+            }
+        }
+        @memmove(buffer[0 .. used - start], buffer[start..used]);
+        used -= start;
+    } else return error.OutputLimit;
+    try testing.expect((try child.wait(io)).success());
+    try testing.expect(answered);
+    try testing.expect(completed);
+    var client = try sqlite.Db.open(path, .read_only);
+    defer client.close();
+    try testing.expectEqual(4, try client.user_version());
+    var row = try client.prepare("SELECT answer FROM ask_log WHERE key = 'colour' ORDER BY at DESC LIMIT 1");
+    defer row.finalize();
+    try testing.expect(try row.step());
+    try testing.expectEqualStrings("ochre", row.column_text(0));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "state/server.db", .{}));
+}
+
 test "runner process: decide{}, decisions{} and ask_user{} in a worker's codemode call keep a plan decision, read the user's earlier answers and refuse the card" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
@@ -3604,10 +3708,10 @@ test "runner process: decide{}, decisions{} and ask_user{} in a worker's codemod
     const now = rig.coordination.clock.wall_ms();
     const today = now - 1000;
     const two_days = now - 2 * std.time.ms_per_day - 1000;
-    const answers = rig.coordination.server_db.?;
-    try server_db.ask_log_put(answers, .{ .at = today, .cwd = rig.root, .key = "db", .question = "Which database?", .answer = "SQLite" }, "s_0");
-    try server_db.ask_log_put(answers, .{ .at = two_days, .cwd = "/other", .key = "db", .question = "Which database engine?", .answer = "Postgres" }, "s_0");
-    try server_db.ask_log_put(answers, .{ .at = today, .cwd = rig.root, .key = "ui", .question = "Which toolkit?", .answer = "none" }, "s_0");
+    const answers = rig.coordination.ymir_db.?;
+    try ymir_db.ask_log_put(answers, .{ .at = today, .cwd = rig.root, .key = "db", .question = "Which database?", .answer = "SQLite" }, "s_0");
+    try ymir_db.ask_log_put(answers, .{ .at = two_days, .cwd = "/other", .key = "db", .question = "Which database engine?", .answer = "Postgres" }, "s_0");
+    try ymir_db.ask_log_put(answers, .{ .at = today, .cwd = rig.root, .key = "ui", .question = "Which toolkit?", .answer = "none" }, "s_0");
 
     const SCRIPT =
         \\local _, none = pcall(decide, {what='use sqlite', why='one file', evidence='docs/a.md:3'})

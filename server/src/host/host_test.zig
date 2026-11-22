@@ -1568,6 +1568,13 @@ test "host oracle: the app forks main's current capture by its seed file's path;
         try statement.bind_text(1, "backend");
         try testing.expect(try statement.step());
         try testing.expectEqualStrings("\"fake\"", statement.column_text(0));
+        var meta = try db.prepare("SELECT id, parent, fork_seq, (SELECT count(*) FROM event) FROM meta WHERE k = 0");
+        defer meta.finalize();
+        try testing.expect(try meta.step());
+        try testing.expectEqualStrings(oracle_session, meta.column_text(0));
+        try testing.expectEqualStrings("s_1", meta.column_text(1));
+        try testing.expectEqual(0, meta.column_int(2));
+        try testing.expectEqual(0, meta.column_int(3));
         // The capture's messages are the oracle's rows; the row after the capture is not.
         var rows = try db.prepare("SELECT data FROM agent_message ORDER BY n");
         defer rows.finalize();

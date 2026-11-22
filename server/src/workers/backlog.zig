@@ -385,6 +385,25 @@ const TestDb = struct {
     }
 };
 
+test "backlog: backlog_project indexes project, state and id in order" {
+    var t = try TestDb.init();
+    defer t.deinit();
+    try ensure(t.db);
+    var object = try t.db.prepare(
+        \\SELECT 1 FROM sqlite_master
+        \\WHERE type='index' AND name='backlog_project' AND tbl_name='backlog'
+    );
+    defer object.finalize();
+    try testing.expect(try object.step());
+    var columns = try t.db.prepare("SELECT name FROM pragma_index_info('backlog_project') ORDER BY seqno");
+    defer columns.finalize();
+    for ([_][]const u8{ "project", "state", "id" }) |name| {
+        try testing.expect(try columns.step());
+        try testing.expectEqualStrings(name, columns.column_text(0));
+    }
+    try testing.expect(!try columns.step());
+}
+
 test "backlog: add, answer, done, blocked, edit and open; an unknown id and empty text are refused" {
     var t = try TestDb.init();
     defer t.deinit();

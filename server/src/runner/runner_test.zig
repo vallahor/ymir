@@ -2371,6 +2371,43 @@ fn exec_bypass(fixture: *Fixture, runner: *Runner, id: u32, command: []const u8)
     return fixture.take();
 }
 
+test "runner: the local bypass audit row is committed before shell submission" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var system: @import("../clock.zig").SystemClock = .init(testing.io);
+    var procs: procs_module.Procs = undefined;
+    try start_shells(fixture, &procs, &system);
+    defer procs.deinit();
+    var gate = try mode_gate(fixture, .full);
+    defer gate.deinit();
+    var runner = try shell_runner(fixture, &procs, &gate);
+    defer runner.close();
+
+    // Stop at item.started, before the runner can hand the command to a shell.
+    try runner.writer.db.exec(
+        \\CREATE TEMP TRIGGER stop_start BEFORE INSERT ON event WHEN NEW.type = 'item.started'
+        \\BEGIN SELECT RAISE(ABORT, 'stop before shell submission'); END
+    );
+    try testing.expectError(error.Store, runner.handle_line(
+        \\{"jsonrpc":"2.0","id":1,"method":"command/exec","params":{"session":"s_1","command":"touch made.txt","x-ymir/bypass":true,"author":{"id":"u_a","name":"A","via":"local"}}}
+    ));
+    try testing.expect(!runner.command_runs());
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "made.txt", .{}));
+
+    const path = try fixture.db_path();
+    defer testing.allocator.free(path);
+    var db = try @import("../store/sqlite.zig").Db.open(path, .read_only);
+    defer db.close();
+    var row = try db.prepare("SELECT command, exit, ended_at FROM user_bypass WHERE client='local'");
+    defer row.finalize();
+    try testing.expect(try row.step());
+    try testing.expectEqualStrings("touch made.txt", row.column_text(0));
+    try testing.expectEqual(.null, row.column_type(1));
+    try testing.expectEqual(0, row.column_int(2));
+    try testing.expect(!try row.step());
+}
+
 test "runner: a !! shell line whose user_bypass row is not written is refused with the reason; nothing runs" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
@@ -3361,6 +3398,33 @@ test "runner: ask_user's card is a request/dialog select; its answer goes to the
     try testing.expectEqual(@as(usize, 1), count(closed, "\"decision\":{\"cancelled\":true}"));
     try testing.expectEqual(@as(usize, 1), count(closed, "\"id\":8,\"error\":"));
     try testing.expectEqual(@as(usize, 1), count(closed, "conflict"));
+}
+
+test "runner: a new session can read the project backlog answer" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var options = fixture.options(fixture.root, null);
+    options.state_root = fixture.root;
+    {
+        var first = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+        defer first.close();
+        try first.handle_line(
+            \\{"jsonrpc":"2.0","id":1,"method":"x-ymir/backlog/set","params":{"session":"s_1","op":"add","kind":"question","text":"Which store?"}}
+        );
+        try first.handle_line(
+            \\{"jsonrpc":"2.0","id":2,"method":"x-ymir/backlog/answer","params":{"session":"s_1","id":1,"state":"approved","answer":"Use SQLite"}}
+        );
+    }
+    options.session = "s_2";
+    var second = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer second.close();
+    const listed = try send(fixture, &second,
+        \\{"jsonrpc":"2.0","id":3,"method":"x-ymir/backlog/list","params":{"session":"s_2"}}
+    );
+    defer testing.allocator.free(listed);
+    try testing.expectEqual(1, count(listed, "\"id\":3,\"result\":{\"items\":[{\"id\":1,"));
+    try testing.expectEqual(1, count(listed, "\"source\":\"s_1\""));
+    try testing.expectEqual(1, count(listed, "\"answer\":\"Use SQLite\""));
 }
 
 test "runner: the backlog methods add, answer, set, list and clear; each change sends backlog.changed" {

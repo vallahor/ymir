@@ -21,7 +21,9 @@ pub const Error = error{
     NoId,
     /// project.json exists but is not a valid version 1 file; it is never overwritten.
     BadFile,
-    /// project.json could not be written (a read-only folder, for one).
+    /// The project folder is read-only: no state can be made in it.
+    ReadOnly,
+    /// project.json could not be written.
     Io,
     OutOfMemory,
 };
@@ -118,7 +120,10 @@ fn make_id(gpa: std.mem.Allocator, io: std.Io, root: []const u8, out: *[ID_LEN]u
     const dir_path = paths.join(gpa, .native, &.{ root, paths.STATE_FOLDER, "local" }) catch return error.Io;
     defer gpa.free(dir_path);
     const cwd = std.Io.Dir.cwd();
-    cwd.createDirPath(io, dir_path) catch return error.Io;
+    cwd.createDirPath(io, dir_path) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem => return error.ReadOnly,
+        else => return error.Io,
+    };
     var dir = cwd.openDir(io, dir_path, .{}) catch return error.Io;
     defer dir.close(io);
     // Sessions, databases and worktrees stay out of the user's git status.

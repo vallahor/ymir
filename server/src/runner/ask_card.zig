@@ -3,7 +3,7 @@
 //! its questions, the runner opens a `request/dialog` select whose title is ASK_TITLE and the
 //! questions as JSON, and the client's answer (a `DialogResult` whose value is
 //! `{"answers":[{"picked":[0],"text":""},...]}`) goes back to the call, which turns it into text
-//! for the model and writes each answer to server.db's `ask_log`.
+//! for the model and writes each answer to ymir.db's `ask_log`.
 //!
 //! A question with a `key` whose answer the user asked ymir to remember (`remember` in its
 //! answer) gets that answer for 90 days, in the same folder, without a card.
@@ -15,7 +15,7 @@ const agent_module = @import("agent.zig");
 const catalog_module = @import("../codemode/catalog.zig");
 const clock_module = @import("../clock.zig");
 const sqlite = @import("../store/sqlite.zig");
-const server_db = @import("../store/server_db.zig");
+const ymir_db = @import("../store/ymir_db.zig");
 const backlog = @import("../workers/backlog.zig");
 
 /// The title prefix that tells a client the select is ask_user's card.
@@ -378,7 +378,7 @@ fn bool_of(value: ?std.json.Value) bool {
 /// who asks.
 pub const Place = struct {
     card: ?*Card,
-    /// server.db: the answer log and the remembered answers; null: none.
+    /// ymir.db: the answer log and the remembered answers; null: none.
     answers: ?sqlite.Db,
     cwd: []const u8,
     session: []const u8,
@@ -477,7 +477,7 @@ fn remembered(arena: Allocator, place: Place, key: []const u8, now: i64) Allocat
     if (key.len == 0) return null;
     const db = place.answers orelse return null;
     const stored_key = try std.mem.concat(arena, u8, &.{ REMEMBER_PREFIX, key });
-    return server_db.ask_log_latest(db, arena, place.cwd, stored_key, now - REMEMBER_MS) catch |err| switch (err) {
+    return ymir_db.ask_log_latest(db, arena, place.cwd, stored_key, now - REMEMBER_MS) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             std.log.warn("ask_user: the remembered answers were not read: {t}", .{err});
@@ -493,13 +493,13 @@ fn log_answers(arena: Allocator, place: Place, questions: []const Question, give
     const db = place.answers orelse return;
     for (questions, given) |question, answer| {
         if (answer.answer.len == 0) continue;
-        server_db.ask_log_put(db, .{ .at = now, .cwd = place.cwd, .key = question.key, .question = question.text, .answer = answer.answer }, place.session) catch |err| {
+        ymir_db.ask_log_put(db, .{ .at = now, .cwd = place.cwd, .key = question.key, .question = question.text, .answer = answer.answer }, place.session) catch |err| {
             std.log.warn("ask_user: the answer was not logged: {t}", .{err});
             continue;
         };
         if (!answer.remember or question.key.len == 0) continue;
         const stored_key = std.mem.concat(arena, u8, &.{ REMEMBER_PREFIX, question.key }) catch continue;
-        server_db.ask_log_put(db, .{ .at = now, .cwd = place.cwd, .key = stored_key, .question = question.text, .answer = answer.answer }, place.session) catch |err| {
+        ymir_db.ask_log_put(db, .{ .at = now, .cwd = place.cwd, .key = stored_key, .question = question.text, .answer = answer.answer }, place.session) catch |err| {
             std.log.warn("ask_user: the kept answer was not logged: {t}", .{err});
         };
     }
@@ -635,7 +635,7 @@ const DATABASE_ARGS =
 ;
 
 test "ask card: the call waits for the answer, logs it, and a kept answer answers the next call without a card" {
-    var home = try server_db.TestHome.init();
+    var home = try ymir_db.TestHome.init();
     defer home.deinit();
     var db = try home.open_db();
     defer db.close();
@@ -661,9 +661,9 @@ test "ask card: the call waits for the answer, logs it, and a kept answer answer
     try testing.expect(!asker.result.failed);
     try testing.expectEqualStrings("The user answered:\nQ: Which database?\nA: SQLite (your recommendation)\n", asker.result.text);
     // The answer and its kept copy are in the log.
-    const logged = try server_db.ask_log_find(db, arena, "/here", "", 10);
+    const logged = try ymir_db.ask_log_find(db, arena, "/here", "", 10);
     try testing.expectEqual(@as(usize, 2), logged.len);
-    try testing.expectEqualStrings("SQLite (your recommendation)", (try server_db.ask_log_latest(db, arena, "/here", "remember:db", 0)).?);
+    try testing.expectEqualStrings("SQLite (your recommendation)", (try ymir_db.ask_log_latest(db, arena, "/here", "remember:db", 0)).?);
 
     // The same key again: answered from the log, and no card opens.
     fake_clock.wall += 1000;

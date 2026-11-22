@@ -1,0 +1,510 @@
+//! A session's conversation as Markdown: the user's and the assistant's texts, each tool call
+//! folded into a `<details>` block with its result, and the session's workers. It reads the
+//! `agent_message` rows of a session.db (a session's or a worker run's) and the `run` rows of
+//! each project.db it gets. Thinking and ymir's hidden messages (an injected skill) are left out.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Writer = std.Io.Writer;
+const store = @import("../store/store.zig");
+const sqlite = @import("../store/sqlite.zig");
+
+/// The bytes of a tool result kept in the export.
+pub const RESULT_BYTES_MAX: u32 = 4000;
+/// The codepoints of a call's arguments in its summary line.
+pub const ARGS_SHOWN: u32 = 80;
+/// The most rows one export reads.
+pub const MESSAGES_MAX: u32 = 1_000_000;
+/// The most workers one export lists.
+pub const WORKERS_MAX: u32 = 10_000;
+/// The deepest worker of a worker that an export lists.
+pub const WORKER_DEPTH_MAX: u32 = 64;
+
+pub const Worker = struct {
+    id: []const u8,
+    name: []const u8,
+    agent: []const u8,
+    state: []const u8,
+    /// 0: a worker of the session; 1: a worker of that worker, and so on.
+    depth: u32,
+};
+
+pub const Export = struct {
+    id: []const u8,
+    title: []const u8,
+    /// The `agent_message` rows: one message in pi's message JSON each.
+    messages: []const []const u8,
+    workers: []const Worker,
+};
+
+pub const ReadError = error{NoSession} || sqlite.Error || Allocator.Error;
+
+/// The session whose conversation is the session.db at `db_path`, with its workers from the
+/// project.db of each folder of `workers_dirs`, in `arena`. `error.NoSession`: the file does
+/// not open or has no `agent_message` table.
+pub fn read(arena: Allocator, db_path: []const u8, workers_dirs: []const []const u8) ReadError!Export {
+    var db = (try open_read_only(arena, .session, db_path)) orelse return error.NoSession;
+    defer db.close();
+    if (!try has_table(db, "agent_message")) return error.NoSession;
+    // sessions/<id>/session.db or runs/<id>/session.db
+    const id = std.fs.path.basename(std.fs.path.dirname(db_path) orelse "");
+    var title: []const u8 = "";
+    if (try has_table(db, "meta")) {
+        var meta = try db.prepare("SELECT title FROM meta WHERE k = 0");
+        defer meta.finalize();
+        if (try meta.step()) title = try arena.dupe(u8, meta.column_text(0));
+    }
+    var rows = try db.prepare("SELECT data FROM agent_message ORDER BY n LIMIT " ++
+        std.fmt.comptimePrint("{d}", .{MESSAGES_MAX}));
+    defer rows.finalize();
+    var messages: std.ArrayList([]const u8) = .empty;
+    while (try rows.step()) try messages.append(arena, try arena.dupe(u8, rows.column_text(0)));
+    return .{
+        .id = id,
+        .title = title,
+        .messages = messages.items,
+        .workers = try workers_of(arena, id, db_path, workers_dirs),
+    };
+}
+
+/// Null: the file does not open.
+fn open_read_only(arena: Allocator, kind: store.Kind, path: []const u8) Allocator.Error!?sqlite.Db {
+    const path_z = try arena.dupeSentinel(u8, path, 0);
+    var refusal: store.Refusal = .{};
+    return store.open(kind, path_z, .read_only, &refusal) catch null;
+}
+
+fn has_table(db: sqlite.Db, name: []const u8) sqlite.Error!bool {
+    var statement = try db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?");
+    defer statement.finalize();
+    try statement.bind_text(1, name);
+    return statement.step();
+}
+
+/// The runs started by the session (its id or its session.db path), each followed by its own
+/// runs, depth first.
+fn workers_of(arena: Allocator, id: []const u8, db_path: []const u8, dirs: []const []const u8) ReadError![]const Worker {
+    var out: std.ArrayList(Worker) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    try seen.put(arena, id, {});
+    for (dirs) |dir| {
+        const path = try std.fs.path.join(arena, &.{ dir, "project.db" });
+        var db = (try open_read_only(arena, .project, path)) orelse continue;
+        defer db.close();
+        if (!try has_table(db, "run")) continue;
+        var children = try db.prepare("SELECT id, name, coalesce(json_extract(data, '$.agent'), ''), state FROM run " ++
+            "WHERE parent IN (?, ?) ORDER BY created, id");
+        defer children.finalize();
+        // Depth first without recursion: the workers still to list, the next one on top.
+        var stack: std.ArrayList(Worker) = .empty;
+        try push_children(arena, children, id, db_path, 0, &seen, &stack);
+        while (stack.pop()) |worker| {
+            if (out.items.len >= WORKERS_MAX) break;
+            try out.append(arena, worker);
+            if (worker.depth + 1 < WORKER_DEPTH_MAX) {
+                try push_children(arena, children, worker.id, worker.id, worker.depth + 1, &seen, &stack);
+            }
+        }
+    }
+    return out.items;
+}
+
+/// Pushes the runs of `parent` (or of `parent_path`) not seen yet, the first one on top.
+fn push_children(arena: Allocator, children: sqlite.Statement, parent: []const u8, parent_path: []const u8, depth: u32, seen: *std.StringHashMapUnmanaged(void), stack: *std.ArrayList(Worker)) ReadError!void {
+    children.reset();
+    try children.bind_text(1, parent);
+    try children.bind_text(2, parent_path);
+    const start = stack.items.len;
+    var count: u32 = 0;
+    while (count < WORKERS_MAX and try children.step()) : (count += 1) {
+        if (seen.contains(children.column_text(0))) continue;
+        const worker: Worker = .{
+            .id = try arena.dupe(u8, children.column_text(0)),
+            .name = try arena.dupe(u8, children.column_text(1)),
+            .agent = try arena.dupe(u8, children.column_text(2)),
+            .state = try arena.dupe(u8, children.column_text(3)),
+            .depth = depth,
+        };
+        try seen.put(arena, worker.id, {});
+        try stack.append(arena, worker);
+    }
+    std.mem.reverse(Worker, stack.items[start..]);
+}
+
+// Reading the message JSON
+
+/// `custom`: ymir's hidden user messages (an injected skill).
+const Role = enum { user, custom, assistant, tool_result };
+
+const ROLES = std.StaticStringMap(Role).initComptime(.{
+    .{ "user", .user },
+    .{ "custom", .custom },
+    .{ "assistant", .assistant },
+    .{ "toolResult", .tool_result },
+});
+
+/// The block types an export shows; thinking and unknown types are left out.
+const BlockType = enum { text, image, tool_call };
+
+const BLOCK_TYPES = std.StaticStringMap(BlockType).initComptime(.{
+    .{ "text", .text },
+    .{ "image", .image },
+    .{ "toolCall", .tool_call },
+});
+
+const ToolCall = struct {
+    id: []const u8,
+    name: []const u8,
+    /// The arguments as JSON text.
+    args: []const u8,
+};
+
+const Block = union(BlockType) {
+    text: []const u8,
+    image,
+    tool_call: ToolCall,
+};
+
+const Message = struct {
+    role: Role,
+    blocks: []const Block,
+    model: []const u8,
+    error_text: []const u8,
+    call_id: []const u8,
+    tool_name: []const u8,
+    is_error: bool,
+    notice: bool,
+};
+
+/// The message of one row; null: the row is not a message.
+fn decode(arena: Allocator, text: []const u8) Allocator.Error!?Message {
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    if (value != .object) return null;
+    const object = value.object;
+    const role = ROLES.get(string_of(object.get("role"))) orelse return null;
+    var blocks: std.ArrayList(Block) = .empty;
+    if (object.get("content")) |content| switch (content) {
+        .string => |only| try blocks.append(arena, .{ .text = only }),
+        .array => |items| for (items.items) |item| {
+            if (item != .object) continue;
+            const block = item.object;
+            const kind = BLOCK_TYPES.get(string_of(block.get("type"))) orelse continue;
+            try blocks.append(arena, switch (kind) {
+                .text => .{ .text = string_of(block.get("text")) },
+                .image => .image,
+                .tool_call => .{ .tool_call = .{
+                    .id = string_of(block.get("id")),
+                    .name = string_of(block.get("name")),
+                    .args = try args_of(arena, block.get("arguments")),
+                } },
+            });
+        },
+        else => {},
+    };
+    return .{
+        .role = role,
+        .blocks = blocks.items,
+        .model = string_of(object.get("model")),
+        .error_text = string_of(object.get("errorMessage")),
+        .call_id = string_of(object.get("toolCallId")),
+        .tool_name = string_of(object.get("toolName")),
+        .is_error = flag_of(object.get("isError")),
+        .notice = flag_of(object.get("ymirNotice")),
+    };
+}
+
+fn string_of(value: ?std.json.Value) []const u8 {
+    const present = value orelse return "";
+    return switch (present) {
+        .string => |text| text,
+        else => "",
+    };
+}
+
+fn flag_of(value: ?std.json.Value) bool {
+    const present = value orelse return false;
+    return switch (present) {
+        .bool => |flag| flag,
+        else => false,
+    };
+}
+
+/// A string holds arguments that were no JSON object; other values go as JSON text.
+fn args_of(arena: Allocator, value: ?std.json.Value) Allocator.Error![]const u8 {
+    const present = value orelse return "";
+    return switch (present) {
+        .string => |text| text,
+        else => std.json.Stringify.valueAlloc(arena, present, .{}),
+    };
+}
+
+// Writing Markdown
+
+/// `e` as Markdown, in `arena`.
+pub fn markdown(arena: Allocator, e: Export) Allocator.Error![]const u8 {
+    var out: Writer.Allocating = .init(arena);
+    write_markdown(&out.writer, arena, e) catch |err| switch (err) {
+        error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
+    };
+    return out.written();
+}
+
+fn write_markdown(w: *Writer, arena: Allocator, e: Export) (Writer.Error || Allocator.Error)!void {
+    if (e.title.len > 0) {
+        try w.print("# {s}\n\n", .{e.title});
+    } else {
+        try w.print("# Session {s}\n\n", .{e.id});
+    }
+    try w.print("Session `{s}` · {d} messages · exported from ymir\n\n", .{ e.id, e.messages.len });
+    var messages: std.ArrayList(Message) = try .initCapacity(arena, e.messages.len);
+    // A call's id: the index of its result in `messages`.
+    var results: std.StringHashMapUnmanaged(u32) = .empty;
+    for (e.messages) |text| {
+        const message = (try decode(arena, text)) orelse continue;
+        if (message.role == .tool_result and message.call_id.len > 0) {
+            try results.put(arena, message.call_id, @intCast(messages.items.len));
+        }
+        messages.appendAssumeCapacity(message);
+    }
+    const used = try arena.alloc(bool, messages.items.len);
+    @memset(used, false);
+    for (messages.items) |message| switch (message.role) {
+        .custom, .tool_result => {},
+        .user => {
+            try w.print("## {s}\n\n", .{if (message.notice) "ymir" else "User"});
+            try write_blocks(w, message.blocks);
+        },
+        .assistant => {
+            if (message.model.len > 0) {
+                try w.print("## Assistant · {s}\n\n", .{message.model});
+            } else {
+                try w.writeAll("## Assistant\n\n");
+            }
+            try write_blocks(w, message.blocks);
+            for (message.blocks) |block| switch (block) {
+                .tool_call => |call| {
+                    const index = results.get(call.id);
+                    if (index) |i| used[i] = true;
+                    const result: ?Message = if (index) |i| messages.items[i] else null;
+                    try write_tool_call(w, arena, call.name, call.args, result);
+                },
+                .text, .image => {},
+            };
+            if (message.error_text.len > 0) try w.print("_Error: {s}_\n\n", .{message.error_text});
+        },
+    };
+    // A result without its call.
+    for (messages.items, used) |message, was_used| {
+        if (message.role == .tool_result and !was_used) try write_tool_call(w, arena, message.tool_name, "", message);
+    }
+    if (e.workers.len > 0) {
+        try w.writeAll("## Workers\n\n");
+        for (e.workers) |worker| {
+            try w.splatByteAll(' ', 2 * @as(usize, worker.depth));
+            try w.print("- `{s}`", .{worker.id});
+            for ([_][]const u8{ worker.name, worker.agent, worker.state }) |part| {
+                if (part.len > 0) try w.print(" · {s}", .{part});
+            }
+            try w.writeByte('\n');
+        }
+        try w.writeByte('\n');
+    }
+}
+
+/// The texts and images of a message.
+fn write_blocks(w: *Writer, blocks: []const Block) Writer.Error!void {
+    for (blocks) |block| switch (block) {
+        .text => |text| {
+            const trimmed = std.mem.trim(u8, text, " \t\r\n");
+            if (trimmed.len > 0) try w.print("{s}\n\n", .{trimmed});
+        },
+        .image => try w.writeAll("_[image]_\n\n"),
+        .tool_call => {},
+    };
+}
+
+/// One tool call folded: a summary line with the name and the start of the arguments, then the
+/// arguments and the result.
+fn write_tool_call(w: *Writer, arena: Allocator, name: []const u8, args_raw: []const u8, result: ?Message) (Writer.Error || Allocator.Error)!void {
+    const args = std.mem.trim(u8, args_raw, " \t\r\n");
+    var line = try std.mem.replaceOwned(u8, arena, args, "\n", " ");
+    if (std.mem.eql(u8, line, "{}")) line = "";
+    const shown = codepoint_offset(line, ARGS_SHOWN);
+    try w.writeAll("<details><summary>Tool: ");
+    try write_html(w, name);
+    if (line.len > 0) {
+        try w.writeByte(' ');
+        try write_html(w, line[0..shown]);
+        if (shown < line.len) try w.writeAll("…");
+    }
+    const status = if (result) |r| (if (r.is_error) " · error" else "") else " · no result";
+    try w.print("{s}</summary>\n\n", .{status});
+    if (args.len > 0 and !std.mem.eql(u8, args, "{}")) try write_fenced(w, args, "json");
+    if (result) |r| {
+        var out = try result_text(arena, r);
+        if (out.len > RESULT_BYTES_MAX) {
+            var cut: usize = RESULT_BYTES_MAX;
+            while (cut > 0 and out[cut] & 0xc0 == 0x80) cut -= 1;
+            out = try std.fmt.allocPrint(arena, "{s}\n… ({d} bytes more)", .{ out[0..cut], out.len - cut });
+        }
+        if (std.mem.trim(u8, out, " \t\r\n").len > 0) try write_fenced(w, out, "");
+    }
+    try w.writeAll("</details>\n\n");
+}
+
+/// The texts of a result, one per line.
+fn result_text(arena: Allocator, message: Message) Allocator.Error![]const u8 {
+    var texts: std.ArrayList([]const u8) = .empty;
+    for (message.blocks) |block| switch (block) {
+        .text => |text| try texts.append(arena, text),
+        .image, .tool_call => {},
+    };
+    return std.mem.join(arena, "\n", texts.items);
+}
+
+/// The byte offset of codepoint `n` of `text`, or its length.
+fn codepoint_offset(text: []const u8, n: u32) usize {
+    var count: u32 = 0;
+    for (text, 0..) |byte, index| {
+        if (byte & 0xc0 == 0x80) continue;
+        if (count == n) return index;
+        count += 1;
+    }
+    return text.len;
+}
+
+/// `text` in a code fence longer than any run of backticks in it.
+fn write_fenced(w: *Writer, text: []const u8, language: []const u8) Writer.Error!void {
+    var longest: usize = 0;
+    var run: usize = 0;
+    for (text) |byte| {
+        run = if (byte == '`') run + 1 else 0;
+        longest = @max(longest, run);
+    }
+    const fence = @max(3, longest + 1);
+    try w.splatByteAll('`', fence);
+    try w.print("{s}\n{s}\n", .{ language, std.mem.trimEnd(u8, text, "\n") });
+    try w.splatByteAll('`', fence);
+    try w.writeAll("\n\n");
+}
+
+fn write_html(w: *Writer, text: []const u8) Writer.Error!void {
+    for (text) |byte| switch (byte) {
+        '&' => try w.writeAll("&amp;"),
+        '<' => try w.writeAll("&lt;"),
+        '>' => try w.writeAll("&gt;"),
+        else => try w.writeByte(byte),
+    };
+}
+
+const testing = std.testing;
+const schema = @import("../store/schema.zig");
+const paths = @import("../platform/paths.zig");
+
+/// A session.db with a meta row and `agent_message` rows (pi's message JSON), and a project.db
+/// with workers of the session, of a worker and of another session.
+fn write_fixture(arena: Allocator, db_path: []const u8, workers_dir: []const u8) !void {
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.session, try arena.dupeSentinel(u8, db_path, 0), .read_write, &refusal);
+    defer db.close();
+    try store.ensure(db, schema.in_place.agent_message, &refusal);
+    try db.exec("INSERT INTO meta (k, id, created, title) VALUES (0, 's_one', 1, 'Fix the <parser>')");
+    const rows = [_][]const u8{
+        \\{"role":"user","content":[{"type":"text","text":"Please fix the parser."}],"timestamp":1}
+        ,
+        \\{"role":"custom","customType":"ymir-skill","content":"HIDDEN SKILL TEXT","timestamp":2}
+        ,
+        \\{"role":"assistant","content":[{"type":"thinking","thinking":"SECRET THOUGHT"},{"type":"text","text":"Reading it."},{"type":"toolCall","id":"c1","name":"read","arguments":{"path":"src/a.odin"}},{"type":"toolCall","id":"c2","name":"bash","arguments":{"command":"echo ```"}}],"model":"anthropic/claude","stopReason":"toolUse","timestamp":3}
+        ,
+        \\{"role":"toolResult","toolCallId":"c1","toolName":"read","content":[{"type":"text","text":"package a"}],"isError":false,"timestamp":4}
+        ,
+        \\{"role":"toolResult","toolCallId":"c2","toolName":"bash","content":[{"type":"text","text":"exit 1"}],"isError":true,"timestamp":5}
+        ,
+        \\{"role":"assistant","content":[{"type":"text","text":"Fixed."}],"model":"anthropic/claude","stopReason":"stop","timestamp":6}
+        ,
+    };
+    var insert = try db.prepare("INSERT INTO agent_message (at, data) VALUES (1, ?)");
+    defer insert.finalize();
+    for (rows) |row| {
+        insert.reset();
+        try insert.bind_text(1, row);
+        _ = try insert.step();
+    }
+    const project_path = try std.fs.path.join(arena, &.{ workers_dir, "project.db" });
+    var project = try store.open(.project, try arena.dupeSentinel(u8, project_path, 0), .read_write, &refusal);
+    defer project.close();
+    try project.exec("INSERT INTO run (id, parent, name, state, created, data) VALUES " ++
+        "('yw_a', 's_one', 'builder', 'done', 1, '{\"agent\":\"worker\"}'), ('yw_b', 'yw_a', 'reviewer', 'failed', 2, '{}'), " ++
+        "('yw_x', 's_other', 'other', 'done', 3, '{}')");
+}
+
+/// The real path of a test's private folder, in `arena`.
+fn tmp_root(arena: Allocator, tmp: *const testing.TmpDir) ![]const u8 {
+    const relative = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    return paths.real_path(arena, testing.io, relative);
+}
+
+fn expect_has(md: []const u8, part: []const u8) !void {
+    if (std.mem.indexOf(u8, md, part) != null) return;
+    std.debug.print("missing \"{s}\" in:\n{s}\n", .{ part, md });
+    return error.TestExpectedContains;
+}
+
+fn expect_not(md: []const u8, part: []const u8) !void {
+    if (std.mem.indexOf(u8, md, part) == null) return;
+    std.debug.print("unexpected \"{s}\" in:\n{s}\n", .{ part, md });
+    return error.TestUnexpectedContains;
+}
+
+test "session export: a fixture session becomes Markdown with its texts, folded calls and workers" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp_root(arena, &tmp);
+    try tmp.dir.createDirPath(testing.io, ".ymir/local/sessions/s_one");
+    const db_path = try std.fs.path.join(arena, &.{ root, ".ymir/local/sessions/s_one/session.db" });
+    const workers = try std.fs.path.join(arena, &.{ root, ".ymir/local" });
+    try write_fixture(arena, db_path, workers);
+    const e = try read(arena, db_path, &.{workers});
+    try testing.expectEqualStrings("s_one", e.id);
+    try testing.expectEqual(@as(usize, 6), e.messages.len);
+    const md = try markdown(arena, e);
+    try expect_has(md, "# Fix the <parser>\n");
+    // The user's and the assistant's texts.
+    try expect_has(md, "## User\n\nPlease fix the parser.\n");
+    try expect_has(md, "## Assistant · anthropic/claude\n\nReading it.\n");
+    try expect_has(md, "Fixed.\n");
+    // Each tool call folded with its result; an error marked; a fence longer than the
+    // backticks inside.
+    try expect_has(md, "<details><summary>Tool: read {\"path\":\"src/a.odin\"}</summary>");
+    try expect_has(md, "package a");
+    try expect_has(md, "<details><summary>Tool: bash");
+    try expect_has(md, " · error</summary>");
+    try expect_has(md, "````json\n");
+    // Thinking and ymir's hidden messages are left out.
+    try expect_not(md, "SECRET THOUGHT");
+    try expect_not(md, "HIDDEN SKILL TEXT");
+    // The session's workers, then theirs; another session's are not.
+    try expect_has(md, "## Workers\n\n- `yw_a` · builder · worker · done\n  - `yw_b` · reviewer · failed\n");
+    try expect_not(md, "yw_x");
+    const please = std.mem.indexOf(u8, md, "Please fix").?;
+    const reading = std.mem.indexOf(u8, md, "Reading it.").?;
+    const fixed = std.mem.indexOf(u8, md, "Fixed.").?;
+    try testing.expect(please < reading and reading < fixed);
+}
+
+test "session export: a missing session.db is no session" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp_root(arena, &tmp);
+    const db_path = try std.fs.path.join(arena, &.{ root, "nope/session.db" });
+    try testing.expectError(error.NoSession, read(arena, db_path, &.{}));
+}

@@ -2,8 +2,11 @@
 //!
 //! - An empty file gets the schema of its kind and its `user_version` in one transaction.
 //! - A file at the known version opens as it is.
-//! - A file at any other version is refused before any write, with a message that names the
-//!   path and both versions; its bytes stay unchanged. There is no upgrade path.
+//! - A read-write open of a file at any other version is refused before any write, with a
+//!   message that names the path and both versions; its bytes stay unchanged. There is no
+//!   upgrade path.
+//! - A read-only open reads a file at any version and writes nothing; `Refusal.newer` says
+//!   when a newer ymir wrote it.
 //! - Files without a version (consent databases, a worker run's session.db) get each missing
 //!   table on open; a table that exists with another definition is refused.
 //! - Read-write connections use WAL and synchronous NORMAL; read-only opens create nothing.
@@ -31,12 +34,18 @@ pub const OpenError = sqlite.Error || error{
     ObjectMismatch,
 };
 
-/// What `open` found when it refuses a file; `message` turns it into the user's text.
+/// What `open` found: the file's version and, when it refuses a file, why; `message` turns a
+/// refusal into the user's text.
 pub const Refusal = struct {
     found: u32 = 0,
     known: u32 = 0,
     /// The mismatched object, for `ObjectMismatch`; points into a static schema.
     object: []const u8 = "",
+
+    /// True when a newer ymir wrote the file; a read-only open still reads it.
+    pub fn newer(r: Refusal) bool {
+        return r.found > r.known;
+    }
 
     /// The user's message for `err` on `path`; written into `buffer`.
     pub fn message(r: Refusal, buffer: []u8, err: OpenError, path: []const u8) []const u8 {
@@ -69,17 +78,25 @@ pub fn open(kind: Kind, path: [:0]const u8, mode: Mode, refusal: *Refusal) OpenE
     const version = try db.user_version();
     refusal.found = version;
     if (mode == .read_only) {
-        try check_version(s, version);
+        // Reads only, so any version is safe to read; the caller checks what it needs.
         try db.exec("PRAGMA query_only = 1");
         return db;
     }
     if (s.versioned) {
-        if (version == 0 and try object_count(db) == 0) {
-            try use_wal(db);
-            try create(db, s, refusal);
-            return db;
+        var found = version;
+        if (found == 0) {
+            // Another connection may commit the schema between two reads: the objects and
+            // the version are read again in one statement, so they come from one snapshot.
+            const now = try snapshot_state(db);
+            if (now.objects == 0) {
+                try use_wal(db);
+                try create(db, s, refusal);
+                return db;
+            }
+            found = now.version;
+            refusal.found = found;
         }
-        try check_version(s, version);
+        try check_version(s, found);
         try use_wal(db);
         return db;
     }
@@ -109,9 +126,35 @@ fn check_version(s: schema.Schema, version: u32) OpenError!void {
     if (version < s.version) return error.VersionOlder;
 }
 
+/// The wait between two tries of the WAL switch.
+const WAL_RETRY_MS: u31 = 2;
+
+/// While another connection switches the same new file to WAL, the pragma fails with Busy at
+/// once: SQLite does not call the busy handler there. So it is tried again for about
+/// `BUSY_TIMEOUT_MS`.
 fn use_wal(db: Db) OpenError!void {
-    try db.exec("PRAGMA journal_mode = WAL");
-    try db.exec("PRAGMA synchronous = NORMAL");
+    const tries_max = BUSY_TIMEOUT_MS / WAL_RETRY_MS;
+    for (0..tries_max) |_| {
+        if (db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL")) |_| {
+            return;
+        } else |err| switch (err) {
+            error.Busy, error.Locked => sqlite.sleep_ms(WAL_RETRY_MS),
+            else => |rest| return rest,
+        }
+    }
+    return error.Busy;
+}
+
+const SnapshotState = struct { objects: i64, version: u32 };
+
+fn snapshot_state(db: Db) OpenError!SnapshotState {
+    var statement = try db.prepare("SELECT (SELECT count(*) FROM sqlite_schema), " ++
+        "(SELECT user_version FROM pragma_user_version)");
+    defer statement.finalize();
+    const has_row = try statement.step();
+    std.debug.assert(has_row);
+    const version = std.math.cast(u32, statement.column_int(1)) orelse return error.Mismatch;
+    return .{ .objects = statement.column_int(0), .version = version };
 }
 
 fn object_count(db: Db) OpenError!i64 {
@@ -268,16 +311,72 @@ test "store: a newer and an older file are refused with their text and stay unch
             try db.set_user_version(case.version);
         }
         const before = try file_digest(file_path);
-        for ([_]Mode{ .read_write, .read_only }) |mode| {
-            var refusal: Refusal = .{};
-            try testing.expectError(case.err, open(.session, file_path, mode, &refusal));
-            var buffer: [512]u8 = undefined;
-            const text = refusal.message(&buffer, case.err, file_path);
-            try testing.expect(std.mem.startsWith(u8, text, file_path));
-            try testing.expectEqualStrings(case.text, text[file_path.len + 2 ..]);
-        }
+        var refusal: Refusal = .{};
+        try testing.expectError(case.err, open(.session, file_path, .read_write, &refusal));
+        var buffer: [512]u8 = undefined;
+        const text = refusal.message(&buffer, case.err, file_path);
+        try testing.expect(std.mem.startsWith(u8, text, file_path));
+        try testing.expectEqualStrings(case.text, text[file_path.len + 2 ..]);
         try testing.expectEqualSlices(u8, &before, &(try file_digest(file_path)));
     }
+}
+
+test "store: a newer project file is refused for writing, read read-only, and keeps every byte" {
+    var dir: TestDir = .init();
+    defer dir.deinit();
+    const path = dir.path("project.db");
+    {
+        var made_refusal: Refusal = .{};
+        var made = try open(.project, path, .read_write, &made_refusal);
+        made.close();
+        // The file is made again by a newer ymir.
+        try dir.tmp.dir.deleteFile(testing.io, "project.db");
+        for ([_][]const u8{ "project.db-wal", "project.db-shm" }) |name| {
+            dir.tmp.dir.deleteFile(testing.io, name) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => |rest| return rest,
+            };
+        }
+        var db = try Db.open(path, .read_write_create);
+        defer db.close();
+        try db.exec("CREATE TABLE future (x TEXT); INSERT INTO future VALUES ('kept'); " ++
+            "PRAGMA journal_mode = DELETE; PRAGMA user_version = 99;");
+    }
+    const before = try file_digest(path);
+    var refusal: Refusal = .{};
+    try testing.expectError(error.VersionNewer, open(.project, path, .read_write, &refusal));
+    try testing.expect(refusal.newer());
+    try testing.expectEqualSlices(u8, &before, &(try file_digest(path)));
+    try testing.expectError(error.FileNotFound, dir.tmp.dir.statFile(testing.io, "archive", .{}));
+
+    var observed = try open(.project, path, .read_only, &refusal);
+    {
+        defer observed.close();
+        try testing.expect(refusal.newer());
+        try testing.expectEqual(@as(u32, 99), refusal.found);
+        var count = try observed.prepare("SELECT count(*) FROM future");
+        defer count.finalize();
+        try testing.expect(try count.step());
+        try testing.expectEqual(@as(i64, 1), count.column_int(0));
+        try testing.expectError(error.ReadOnly, observed.exec("DELETE FROM future"));
+    }
+    try testing.expectEqualSlices(u8, &before, &(try file_digest(path)));
+    try testing.expectError(error.FileNotFound, dir.tmp.dir.statFile(testing.io, "archive", .{}));
+    for ([_][]const u8{ "project.db-wal", "project.db-shm", "project.db-journal" }) |name| {
+        try testing.expectError(error.FileNotFound, dir.tmp.dir.statFile(testing.io, name, .{}));
+    }
+
+    // host.db the same way.
+    const host_path = dir.path("host.db");
+    {
+        var db = try Db.open(host_path, .read_write_create);
+        defer db.close();
+        try db.exec("CREATE TABLE future (x TEXT); INSERT INTO future VALUES ('kept'); " ++
+            "PRAGMA journal_mode = DELETE; PRAGMA user_version = 99;");
+    }
+    const host_before = try file_digest(host_path);
+    try testing.expectError(error.VersionNewer, open(.host, host_path, .read_write, &refusal));
+    try testing.expectEqualSlices(u8, &host_before, &(try file_digest(host_path)));
 }
 
 test "store: a file with objects but no version is refused as older" {
@@ -367,6 +466,50 @@ test "store: tables made on first use keep the version and their text" {
     }
 }
 
+test "store: a new project file has the decision table, its index and every object in order" {
+    var dir: TestDir = .init();
+    defer dir.deinit();
+    var refusal: Refusal = .{};
+    var db = try open(.project, dir.path("project.db"), .read_write, &refusal);
+    defer db.close();
+    try testing.expectEqual(@as(u32, 6), try db.user_version());
+
+    var names = try db.prepare("SELECT group_concat(name, ' ') FROM (SELECT name FROM sqlite_schema " ++
+        "WHERE name NOT LIKE 'sqlite_%' ORDER BY rowid)");
+    defer names.finalize();
+    try testing.expect(try names.step());
+    try testing.expectEqualStrings("session session_active setting share share_session request reply " ++
+        "link claim plan plan_state step plan_link criterion entry entry_step entry_source plan_delete " ++
+        "decision decision_key summary run_summary run run_parent run_supervisor mail mail_to mail_reply " ++
+        "kv event bell bell_who search_doc search_doc_unit search_unit task_context_task " ++
+        "task_context_bundle task_context_record task_context_expiry mail_sender", names.column_text(0));
+
+    // name|type|notnull|default|pk for each column, in column order.
+    var columns = try db.prepare("SELECT group_concat(name || '|' || type || '|' || \"notnull\" || '|' || " ++
+        "ifnull(dflt_value, '') || '|' || pk, ' ') FROM (SELECT * FROM pragma_table_info('decision') ORDER BY cid)");
+    defer columns.finalize();
+    try testing.expect(try columns.step());
+    try testing.expectEqualStrings("id|INTEGER|0||1 at|INTEGER|1||0 session|TEXT|1||0 key|TEXT|1||0 " ++
+        "question|TEXT|1||0 answer|TEXT|1||0", columns.column_text(0));
+
+    var index = try db.prepare("SELECT il.\"unique\", il.partial, (SELECT group_concat(name) FROM " ++
+        "pragma_index_info('decision_key')) FROM pragma_index_list('decision') il WHERE il.name = 'decision_key'");
+    defer index.finalize();
+    try testing.expect(try index.step());
+    try testing.expectEqual(@as(i64, 0), index.column_int(0));
+    try testing.expectEqual(@as(i64, 0), index.column_int(1));
+    try testing.expectEqualStrings("key", index.column_text(2));
+    try testing.expect(!try index.step());
+
+    // AUTOINCREMENT: an id is never given again after a delete.
+    try db.exec("INSERT INTO decision (at, session, key, question, answer) VALUES (1, 's', 'k', 'q', 'a'); " ++
+        "DELETE FROM decision; INSERT INTO decision (at, session, key, question, answer) VALUES (2, 's', 'k', 'q', 'a')");
+    var ids = try db.prepare("SELECT id FROM decision");
+    defer ids.finalize();
+    try testing.expect(try ids.step());
+    try testing.expectEqual(@as(i64, 2), ids.column_int(0));
+}
+
 test "store: two threads write one connection without a crash" {
     var dir: TestDir = .init();
     defer dir.deinit();
@@ -411,4 +554,301 @@ test "store: two threads write one connection without a crash" {
     defer total.finalize();
     _ = try total.step();
     try testing.expectEqual(@as(i64, 2 * rounds), total.column_int(0));
+}
+
+/// Holds `parties` threads until all arrive, so their work starts at once.
+const Barrier = struct {
+    arrived: std.atomic.Value(u32) = .init(0),
+    parties: u32,
+
+    const SPINS_MAX: u32 = 50_000_000;
+
+    /// False when the others did not arrive within the spin limit.
+    fn wait(barrier: *Barrier) bool {
+        _ = barrier.arrived.fetchAdd(1, .acq_rel);
+        for (0..SPINS_MAX) |_| {
+            if (barrier.arrived.load(.acquire) >= barrier.parties) return true;
+            std.atomic.spinLoopHint();
+        }
+        return false;
+    }
+};
+
+fn yield_thread() void {
+    std.Thread.yield() catch |err| switch (err) {
+        // Without a yield the other thread still runs; only the interleaving is coarser.
+        error.SystemCannotYield => {},
+    };
+}
+
+/// A file with WAL and the busy timeout of `open`, and the test's own table.
+fn test_db(dir: *TestDir, name: []const u8, sql: [:0]const u8) !Db {
+    var db = try Db.open(dir.path(name), .read_write_create);
+    errdefer db.close();
+    try db.busy_timeout(BUSY_TIMEOUT_MS);
+    try use_wal(db);
+    try db.exec(sql);
+    return db;
+}
+
+fn count_rows(db: Db, who: []const u8) !i64 {
+    var statement = try db.prepare("SELECT count(*) FROM t WHERE who = ?");
+    defer statement.finalize();
+    try statement.bind_text(1, who);
+    try testing.expect(try statement.step());
+    return statement.column_int(0);
+}
+
+test "store: opens of one new file at once all succeed" {
+    var dir: TestDir = .init();
+    defer dir.deinit();
+    const threads_count = 4;
+    const Opener = struct {
+        fn run(path: [:0]const u8, barrier: *Barrier, fails: *std.atomic.Value(u32)) void {
+            if (!barrier.wait()) {
+                _ = fails.fetchAdd(1, .monotonic);
+                return;
+            }
+            var refusal: Refusal = .{};
+            var db = open(.ymir, path, .read_write, &refusal) catch {
+                _ = fails.fetchAdd(1, .monotonic);
+                return;
+            };
+            db.close();
+        }
+    };
+    var fails: std.atomic.Value(u32) = .init(0);
+    for (0..50) |round| {
+        var name_buffer: [32]u8 = undefined;
+        const path = dir.path(try std.fmt.bufPrint(&name_buffer, "db{d}.db", .{round}));
+        var barrier: Barrier = .{ .parties = threads_count };
+        var threads: [threads_count]std.Thread = undefined;
+        for (&threads) |*thread| thread.* = try std.Thread.spawn(.{}, Opener.run, .{ path, &barrier, &fails });
+        for (threads) |thread| thread.join();
+    }
+    try testing.expectEqual(@as(u32, 0), fails.load(.monotonic));
+}
+
+test "store: two threads write and read one connection without a lock and without a failure" {
+    var dir: TestDir = .init();
+    defer dir.deinit();
+    var db = try test_db(&dir, "shared.db", "CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+    defer db.close();
+    const User = struct {
+        fn run(conn: Db, barrier: *Barrier, fails: *std.atomic.Value(u32)) void {
+            if (!barrier.wait()) {
+                _ = fails.fetchAdd(1, .monotonic);
+                return;
+            }
+            for (0..1500) |i| {
+                round(conn, @intCast(i)) catch {
+                    _ = fails.fetchAdd(1, .monotonic);
+                };
+            }
+        }
+        fn round(conn: Db, i: u32) !void {
+            var key_buffer: [16]u8 = undefined;
+            const key = try std.fmt.bufPrint(&key_buffer, "k{d}", .{i % 20});
+            var value_buffer: [48]u8 = undefined;
+            {
+                var insert = try conn.prepare("INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)");
+                defer insert.finalize();
+                try insert.bind_text(1, key);
+                try insert.bind_text(2, try std.fmt.bufPrint(&value_buffer, "setting {d} of a session", .{i}));
+                _ = try insert.step();
+            }
+            var scan = try conn.prepare("SELECT key, value FROM kv WHERE key >= ? ORDER BY key");
+            defer scan.finalize();
+            try scan.bind_text(1, key);
+            while (try scan.step()) _ = scan.column_text(1);
+        }
+    };
+    var fails: std.atomic.Value(u32) = .init(0);
+    var barrier: Barrier = .{ .parties = 2 };
+    const a = try std.Thread.spawn(.{}, User.run, .{ db, &barrier, &fails });
+    const b = try std.Thread.spawn(.{}, User.run, .{ db, &barrier, &fails });
+    a.join();
+    b.join();
+    try testing.expectEqual(@as(u32, 0), fails.load(.monotonic));
+}
+
+test "store: a rolled-back transaction on one thread undoes no single write of another" {
+    var dir: TestDir = .init();
+    defer dir.deinit();
+    var db = try test_db(&dir, "tx.db", "CREATE TABLE t (who TEXT NOT NULL, n INTEGER NOT NULL)");
+    defer db.close();
+    const rounds = 300;
+    const Writers = struct {
+        /// Transactions of three rows; every odd one is rolled back.
+        fn transactions(conn: Db, barrier: *Barrier, fails: *std.atomic.Value(u32)) void {
+            if (!barrier.wait()) {
+                _ = fails.fetchAdd(1, .monotonic);
+                return;
+            }
+            for (0..rounds) |i| {
+                transaction(conn, @intCast(i)) catch {
+                    _ = fails.fetchAdd(1, .monotonic);
+                };
+            }
+        }
+        fn transaction(conn: Db, i: u32) !void {
+            try conn.begin_immediate();
+            inserts(conn, i) catch |err| {
+                conn.rollback();
+                return err;
+            };
+            if (i % 2 == 0) return conn.commit();
+            conn.rollback();
+        }
+        fn inserts(conn: Db, i: u32) !void {
+            var insert = try conn.prepare("INSERT INTO t (who, n) VALUES ('tx', ?)");
+            defer insert.finalize();
+            for (0..3) |k| {
+                insert.reset();
+                try insert.bind_int(1, @intCast(i * 3 + k));
+                _ = try insert.step();
+            }
+        }
+        /// Single writes without a lock.
+        fn singles(conn: Db, barrier: *Barrier, fails: *std.atomic.Value(u32)) void {
+            if (!barrier.wait()) {
+                _ = fails.fetchAdd(1, .monotonic);
+                return;
+            }
+            for (0..3 * rounds) |i| {
+                single(conn, @intCast(i)) catch {
+                    _ = fails.fetchAdd(1, .monotonic);
+                };
+            }
+        }
+        fn single(conn: Db, i: u32) !void {
+            var insert = try conn.prepare("INSERT INTO t (who, n) VALUES ('one', ?)");
+            defer insert.finalize();
+            try insert.bind_int(1, i);
+            _ = try insert.step();
+        }
+    };
+    var fails: std.atomic.Value(u32) = .init(0);
+    var barrier: Barrier = .{ .parties = 2 };
+    const a = try std.Thread.spawn(.{}, Writers.transactions, .{ db, &barrier, &fails });
+    const b = try std.Thread.spawn(.{}, Writers.singles, .{ db, &barrier, &fails });
+    a.join();
+    b.join();
+    try testing.expectEqual(@as(u32, 0), fails.load(.monotonic));
+    // No single write was undone by the other thread's rollback.
+    try testing.expectEqual(@as(i64, 3 * rounds), try count_rows(db, "one"));
+    // The rows of the committed transactions.
+    try testing.expectEqual(@as(i64, 3 * (rounds / 2)), try count_rows(db, "tx"));
+}
+
+test "store: a read held under the connection lock sees one generation while another thread rewrites the rows" {
+    var dir: TestDir = .init();
+    defer dir.deinit();
+    var db = try test_db(&dir, "rd.db", "CREATE TABLE kv (key TEXT PRIMARY KEY, gen INTEGER NOT NULL)");
+    defer db.close();
+    const keys = 20;
+    {
+        var insert = try db.prepare("INSERT INTO kv (key, gen) VALUES (?, 0)");
+        defer insert.finalize();
+        for (0..keys) |k| {
+            var key_buffer: [16]u8 = undefined;
+            insert.reset();
+            try insert.bind_text(1, try std.fmt.bufPrint(&key_buffer, "k{d}", .{k}));
+            _ = try insert.step();
+        }
+    }
+    const Race = struct {
+        conn: Db,
+        barrier: Barrier = .{ .parties = 2 },
+        stop: std.atomic.Value(bool) = .init(false),
+        fails: std.atomic.Value(u32) = .init(0),
+        torn: std.atomic.Value(u32) = .init(0),
+
+        /// The writer's bound: a small WAL, checkpointed every 50 generations.
+        const generations = 300;
+        const scans = 200;
+
+        /// Rewrites every key in one transaction: INSERT OR REPLACE gives each row a new rowid.
+        fn writer(race: *@This()) void {
+            if (!race.barrier.wait()) {
+                _ = race.fails.fetchAdd(1, .monotonic);
+                return;
+            }
+            var generation: i64 = 1;
+            while (generation <= generations and !race.stop.load(.acquire)) : (generation += 1) {
+                race.conn.lock();
+                defer race.conn.unlock();
+                rewrite(race.conn, generation) catch {
+                    _ = race.fails.fetchAdd(1, .monotonic);
+                };
+                if (@mod(generation, 50) == 0) {
+                    race.conn.exec("PRAGMA wal_checkpoint(TRUNCATE)") catch {
+                        _ = race.fails.fetchAdd(1, .monotonic);
+                    };
+                }
+            }
+        }
+        fn rewrite(conn: Db, generation: i64) !void {
+            try conn.begin_immediate();
+            rows(conn, generation) catch |err| {
+                conn.rollback();
+                return err;
+            };
+            try conn.commit();
+        }
+        fn rows(conn: Db, generation: i64) !void {
+            var insert = try conn.prepare("INSERT OR REPLACE INTO kv (key, gen) VALUES (?, ?)");
+            defer insert.finalize();
+            for (0..keys) |k| {
+                var key_buffer: [16]u8 = undefined;
+                insert.reset();
+                try insert.bind_text(1, try std.fmt.bufPrint(&key_buffer, "k{d}", .{k}));
+                try insert.bind_int(2, generation);
+                _ = try insert.step();
+            }
+        }
+        /// Reads every key in one statement, the connection held around it.
+        fn reader(race: *@This()) void {
+            defer race.stop.store(true, .release);
+            if (!race.barrier.wait()) {
+                _ = race.fails.fetchAdd(1, .monotonic);
+                return;
+            }
+            for (0..scans) |_| {
+                race.conn.lock();
+                defer race.conn.unlock();
+                const whole = scan(race.conn) catch {
+                    _ = race.fails.fetchAdd(1, .monotonic);
+                    continue;
+                };
+                if (!whole) _ = race.torn.fetchAdd(1, .monotonic);
+            }
+        }
+        /// False when the scan saw two generations, a key twice or a key missing.
+        fn scan(conn: Db) !bool {
+            var statement = try conn.prepare("SELECT key, gen FROM kv");
+            defer statement.finalize();
+            var seen: u32 = 0;
+            var first: i64 = -1;
+            var mixed = false;
+            while (try statement.step()) {
+                const generation = statement.column_int(1);
+                if (first < 0) first = generation;
+                if (generation != first) mixed = true;
+                seen += 1;
+                // Rewritten rows come back with new rowids: a scan that is not held may never end.
+                if (seen > keys) break;
+                // The other thread runs between the steps of this statement.
+                yield_thread();
+            }
+            return !mixed and seen == keys;
+        }
+    };
+    var race: Race = .{ .conn = db };
+    const a = try std.Thread.spawn(.{}, Race.writer, .{&race});
+    const b = try std.Thread.spawn(.{}, Race.reader, .{&race});
+    a.join();
+    b.join();
+    try testing.expectEqual(@as(u32, 0), race.fails.load(.monotonic));
+    try testing.expectEqual(@as(u32, 0), race.torn.load(.monotonic));
 }

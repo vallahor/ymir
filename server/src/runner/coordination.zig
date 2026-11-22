@@ -16,7 +16,7 @@ const requests = @import("../workers/requests.zig");
 const tools = @import("../workers/tools.zig");
 const run_module = @import("../workers/run.zig");
 const planner = @import("../workers/planner.zig");
-const server_db_module = @import("../store/server_db.zig");
+const ymir_db_module = @import("../store/ymir_db.zig");
 const sqlite = @import("../store/sqlite.zig");
 const schema = @import("../store/schema.zig");
 const paths = @import("../platform/paths.zig");
@@ -40,8 +40,8 @@ pub const Options = struct {
     /// Who calls: a worker's run id, or `sup:<session>` for a session runner.
     caller: tools.Caller,
     reply_timeout_ms: i64 = REPLY_TIMEOUT_MS,
-    /// server.db, where decisions{} reads the user's earlier answers; null: none.
-    server_db: ?[:0]const u8 = null,
+    /// ymir.db, where decisions{} reads the user's earlier answers; null: none.
+    ymir_db: ?[:0]const u8 = null,
     /// The project root, where a run's folder is made (consult `context=full`).
     root: []const u8 = "",
     /// The caller's session.db: its context for a consult with `context=full`; empty: none.
@@ -55,8 +55,8 @@ pub const Coordination = struct {
     clock: clock_module.Clock,
     db: db_module.Db,
     planner_db: db_module.Db,
-    /// Null: server.db did not open; decisions{} has no records.
-    server_db: ?db_module.Db,
+    /// Null: ymir.db did not open; decisions{} has no records.
+    ymir_db: ?db_module.Db,
     bell: bell_module.Bell,
     reply_timeout_ms: i64,
     root: []const u8,
@@ -88,9 +88,9 @@ pub const Coordination = struct {
         errdefer bell.close(io);
         try db_module.bell_put(db, bell.port(), options.caller.id, own_pid());
         // Last: nothing after it fails, so it needs no errdefer.
-        const server_db: ?db_module.Db = if (options.server_db) |path| (store.open(.server, path, .read_write, &refusal) catch |err| no_server_db: {
-            std.log.warn("coordination: server.db did not open: {t}", .{err});
-            break :no_server_db null;
+        const ymir_db: ?db_module.Db = if (options.ymir_db) |path| (store.open(.ymir, path, .read_write, &refusal) catch |err| no_ymir_db: {
+            std.log.warn("coordination: ymir.db did not open: {t}", .{err});
+            break :no_ymir_db null;
         }) else null;
         var seed: [8]u8 = undefined;
         io.random(&seed);
@@ -100,7 +100,7 @@ pub const Coordination = struct {
             .clock = clock,
             .db = db,
             .planner_db = planner_db,
-            .server_db = server_db,
+            .ymir_db = ymir_db,
             .bell = bell,
             .reply_timeout_ms = options.reply_timeout_ms,
             .root = options.root,
@@ -120,7 +120,7 @@ pub const Coordination = struct {
         if (coordination.coord_ready) coordination.coord.deinit();
         db_module.bell_drop(coordination.db, coordination.bell.port()) catch |err| std.log.warn("coordination: the bell row was not dropped: {t}", .{err});
         coordination.bell.close(coordination.io);
-        if (coordination.server_db) |*server_db| server_db.close();
+        if (coordination.ymir_db) |*ymir_db| ymir_db.close();
         coordination.planner_db.close();
         coordination.db.close();
         coordination.* = undefined;
@@ -1000,7 +1000,7 @@ pub const Coordination = struct {
     const DECISIONS_QUERY_MAX = 256;
     const DECISIONS_BYTES_MAX = 11_950;
 
-    /// decisions{query?, limit?}: the user's earlier answers (server.db ask_log) whose question,
+    /// decisions{query?, limit?}: the user's earlier answers (ymir.db ask_log) whose question,
     /// answer or key holds every word of query, the caller's folder first.
     fn decisions(coordination: *Coordination, arena: Allocator, args_json: []const u8) Allocator.Error!catalog_module.Result {
         const args = parse_args(DecisionsArgs, arena, args_json) catch |err| return bad_args(arena, .decisions, err);
@@ -1008,9 +1008,9 @@ pub const Coordination = struct {
         if (args.query.len > DECISIONS_QUERY_MAX) return .{ .text = "Query exceeds 256 bytes.", .failed = true };
         const limit: u32 = if (args.limit <= 0 or args.limit > DECISIONS_MAX) DECISIONS_MAX else @intCast(args.limit);
         const unavailable: catalog_module.Result = .{ .text = "Decision records unavailable.", .failed = true };
-        const db = coordination.server_db orelse return unavailable;
+        const db = coordination.ymir_db orelse return unavailable;
         const cwd = coordination.coordinator.caller.cwd;
-        const hits = server_db_module.ask_log_find(db, arena, cwd, args.query, limit) catch |err| {
+        const hits = ymir_db_module.ask_log_find(db, arena, cwd, args.query, limit) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             return unavailable;
         };
@@ -1055,7 +1055,7 @@ pub const Coordination = struct {
         const caller = coordination.coordinator.caller;
         return ask_card.ask_user(arena, .{
             .card = coordination.ask_card,
-            .answers = coordination.server_db,
+            .answers = coordination.ymir_db,
             .cwd = caller.cwd,
             .session = caller.session,
             .clock = coordination.clock,

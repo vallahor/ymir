@@ -97,7 +97,7 @@ example `exec git commit -m y` of `git add x && git commit -m y` under `ask exec
 
 ask_user{} shows the user a question card in the main session only; a worker has none and asks its parent. The
 answer is data for the model: it never allows a tool call, and the policy check does not read it. Each answer is
-logged in server.db (`ask_log`: the time, the folder, the question key, the question and the answer). A kept answer
+logged in ymir.db (`ask_log`: the time, the folder, the question key, the question and the answer). A kept answer
 ("remember") answers the same key in the same folder for 90 days, and only when the user chose to keep it; it is
 marked "remembered" in the text the model gets.
 
