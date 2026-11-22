@@ -135,7 +135,6 @@ test "tui theme: the picker's preview changes the canvas color of the cells at o
     const mocha = "48;2;30;30;46m";
     const targino = "48;2;18;17;18m";
     try testing.expect(try settle_holds(ctx, &r, &app, mocha));
-    app.palette.open();
     app.palette.open_themes(&app.status);
     try r.event_list.append(gpa, .{ .key = .{ .code = .up } });
     try testing.expect(try settle_holds(ctx, &r, &app, targino));
@@ -180,7 +179,6 @@ test "tui theme: the terminal preset frames have only the terminal's own colors"
         if (frame.refresh == null) break;
     }
     try testing.expectEqual(ymui.themes.ThemeId.terminal, app.theme_shown.?);
-    app.palette.open();
     app.palette.open_themes(&app.status);
     for (0..SETTLE_FRAMES_MAX) |_| {
         const frame = try ymui.renderer.run_frame(ctx, &r, &app);
