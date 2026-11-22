@@ -193,6 +193,7 @@ file works on every OS. `zig build conformance` and `zig build doc_check` run th
 |---|---|---|
 | `tools/conformance.lua` | runs each Lua file of `server/tests/parity` and `server/tests/script` and compares its stdout, stderr and exit code with the file's `.expected` | `zig build conformance` |
 | `tools/doc_check.lua` | checks the public docs: headings, links, code pointers, Lua blocks, forbidden words, cited tests, and that docs/wire.md lists every method, event and error kind of the wire schema; it builds the C plugin example of docs/plugins.md and runs the plugin check on it | `zig build doc_check` |
+| `tools/smoke.lua` | runs the one-shot client `ymir-tui -p` with the fake provider in a throwaway project that is not ymir's own (not git, no `.ymir/`, no `AGENTS.md`, Python files) under a private HOME and state folder in `/tmp`: one turn that reads a file, edits a file and runs a bash command, the exit codes 0, 1 and 2 and the result object. It skips the TUI screen (no pseudo terminal in the script library) and, on Windows, the whole run (no host and no ymir-tui there yet) | `zig build smoke` |
 | `tools/plugin_check.lua` | checks a plugin package: load, ABI refusal, registration, publication and one call (docs/plugins.md) | none: run it on your package |
 
 Each takes the binary under test as its first argument. `zig build conformance -- NAME` runs only the corpus files

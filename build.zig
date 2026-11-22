@@ -165,6 +165,15 @@ pub fn build(b: *std.Build) void {
     state_conformance.addPassthruArgs();
     state_conformance.has_side_effects = true;
     b.step("state_conformance", "Check state conformance between two binaries (-- --writer BIN --reader BIN)").dependOn(&state_conformance.step);
+    // `zig build smoke`: the installed ymir-server and ymir-tui (next to each other, as ymir-tui needs) in a
+    // throwaway project that is not ymir's own.
+    const smoke = b.addRunArtifact(exe);
+    smoke.setCwd(b.path("."));
+    smoke.addArgs(&.{ "script", "tools/smoke.lua" });
+    smoke.addFileArg(.{ .relative = .{ .base = .install_bin, .sub_path = exe.out_filename } });
+    smoke.step.dependOn(b.getInstallStep());
+    smoke.has_side_effects = true;
+    b.step("smoke", "Run the one-shot client in a throwaway project with the fake provider").dependOn(&smoke.step);
 
     // The parse bench: the Lua parser alone on the vm_golden scripts (and the files after --).
     const parse_bench_module = b.createModule(.{
