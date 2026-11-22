@@ -53,10 +53,15 @@
             .url = "https://static.crates.io/crates/tree-sitter-zig/tree-sitter-zig-1.1.2.crate",
             .hash = "N-V-__8AAPIxXQAiBF4ZuU8WhivjhYqZTSEmksWrzRQWd30R",
         },
+        .ghostty = .{
+            .url = "https://github.com/ghostty-org/ghostty/archive/9ad3c422222e45b32c5f9ab9f4cd32e0e3694ef7.tar.gz",
+            .hash = "ghostty-1.4.1-dev-5UdBC2vBpgXvZ05x6pQfdiNSPXc7PotWnCbzePkAUH80",
+        },
     },
     .paths = .{
         "build.zig",
         "build.zig.zon",
         "server",
+        "ui",
     },
 }
