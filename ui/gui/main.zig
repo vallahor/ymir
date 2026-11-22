@@ -436,9 +436,11 @@ fn app_screen(init: std.process.Init, err_out: *std.Io.Writer, options: Argument
         error.NoSpaceLeft => return fail(err_out, "ymir: the host socket path is too long\n", .{}),
     };
     var folder_buffer: [PATH_BYTES_MAX]u8 = undefined;
-    const folder_len = std.Io.Dir.cwd().realPathFile(io, folder, &folder_buffer) catch |err|
-        return fail(err_out, "ymir: {s}: {t}\n", .{ folder, err });
-    const project_folder = folder_buffer[0..folder_len];
+    const project_folder = discover.real_folder(io, folder, &folder_buffer) catch |err| {
+        var text_buffer: [PATH_BYTES_MAX + 64]u8 = undefined;
+        const text = discover.folder_error_text(&text_buffer, folder, err);
+        return fail(err_out, "ymir: {s}\n", .{text});
+    };
     var server_buffer: [PATH_BYTES_MAX]u8 = undefined;
     const server_path = try discover.server_next_to_self(io, &server_buffer);
 
