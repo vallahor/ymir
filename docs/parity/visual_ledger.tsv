@@ -235,3 +235,63 @@ repo-feat@7ad3d3e	slash	click input	visual/oracle.md:41-46	true	0	visual/compose
 repo-feat@7ad3d3e	slash	click input	visual/oracle.md:41-46	/btw x	0	visual/composer_test.zig::click-returns-focus	/x	fail	Menu/input: ymir/yw_ed1ba6d0ab6be7a9-composer.
 repo-feat@a0301b53d	environment	sidebar age	visual/reference/README.md:56	fixed wall clock	0	not available	UI shows now; process wall clock not injected	blocked	Audit owner: no supported injection; exclude numeric age from this comparison.
 repo-feat@a0301b53d	environment	disk	visual/reference/README.md:56	64 GiB free	0	not available	headless skips disk probe; no low-disk toast	blocked	Audit owner: no supported injection; do not credit disk value.
+repo-feat@92cb75c	tabs	first screen; focused /	visual/regions/tabs.md	"260.000,32.000,596.000,32.000"	0	visual/regions/tabs.zig::tabs.strip	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	tabs	first screen; focused /	visual/regions/tabs.md	"260.000,34.000,48.000,30.000"	0.5	visual/regions/tabs.zig::tabs.active-tab	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	tabs	first screen; focused /	visual/regions/tabs.md	"270.000,39.000,28.000,18.000"	0.5	visual/regions/tabs.zig::tabs.Main	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	tabs	first screen; focused /	visual/regions/tabs.md	"small"	0	visual/regions/tabs.zig::tabs.Main-face	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	tabs	first screen; focused /	visual/regions/tabs.md	"surface"	0	visual/regions/tabs.zig::tabs.active-surface	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	tabs	first screen; focused /	visual/regions/tabs.md	"6.000"	0	visual/regions/tabs.zig::tabs.active-radius	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	tabs	first screen; focused /	visual/regions/tabs.md	"true"	0	visual/regions/tabs.zig::tabs.plus-after-Main	"false"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	tabs	first screen; focused /	visual/regions/tabs.md	"muted"	0	visual/regions/tabs.zig::tabs.plus-ink	"missing"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	tabs	first screen; focused /	visual/regions/tabs.md	"1352.000,39.000,14.000,14.000"	0.5	visual/regions/tabs.zig::tabs.right-plus-not-launcher	"936.709,38.000,6.958,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	tabs	interaction after dismissing slash	visual/regions/tabs.md	"true"	0	visual/regions/tabs.zig::tabs.click-opens-view-menu	"false"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@92cb75c	tabs	interaction after dismissing slash	visual/regions/tabs.md	Dependent observation; see reference.	n/a	visual/regions/tabs.zig::tabs.escape-closes-view-menu	The launcher must first open its menu.	blocked	No measurement or acceptance credit.
+repo-feat@92cb75c	tabs	outside frozen scene	visual/regions/tabs.md	Separate fixture required.	n/a	visual/regions/tabs.zig::multi-tab-traversal	The scene has one center tab.	unexercised	No measurement or acceptance credit.
+repo-feat@817ede2	tabs	first screen; focused /	visual/regions/tabs.md	"260.000,32.000,596.000,32.000"	0	visual/regions/tabs.zig::tabs.strip	"260.000,32.000,596.000,32.000"	pass	Measured; not acceptance.
+repo-feat@817ede2	tabs	first screen; focused /	visual/regions/tabs.md	"260.000,34.000,48.000,30.000"	0.5	visual/regions/tabs.zig::tabs.active-tab	"260.000,34.000,50.987,30.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@817ede2	tabs	first screen; focused /	visual/regions/tabs.md	"270.000,39.000,28.000,18.000"	0.5	visual/regions/tabs.zig::tabs.Main	"270.000,39.000,30.987,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@817ede2	tabs	first screen; focused /	visual/regions/tabs.md	"small"	0	visual/regions/tabs.zig::tabs.Main-face	"ui"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@817ede2	tabs	first screen; focused /	visual/regions/tabs.md	"surface"	0	visual/regions/tabs.zig::tabs.active-surface	"surface"	pass	Measured; not acceptance.
+repo-feat@817ede2	tabs	first screen; focused /	visual/regions/tabs.md	"6.000"	0	visual/regions/tabs.zig::tabs.active-radius	"6.000"	pass	Measured; not acceptance.
+repo-feat@817ede2	tabs	first screen; focused /	visual/regions/tabs.md	"true"	0	visual/regions/tabs.zig::tabs.plus-after-Main	"true"	pass	Measured; not acceptance.
+repo-feat@817ede2	tabs	first screen; focused /	visual/regions/tabs.md	"muted"	0	visual/regions/tabs.zig::tabs.plus-ink	"muted"	pass	Measured; not acceptance.
+repo-feat@817ede2	tabs	first screen; focused /	visual/regions/tabs.md	"1352.000,39.000,14.000,14.000"	0.5	visual/regions/tabs.zig::tabs.right-plus-not-launcher	"947.160,38.000,16.000,16.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@817ede2	tabs	interaction after dismissing slash	visual/regions/tabs.md	"true"	0	visual/regions/tabs.zig::tabs.click-opens-view-menu	"false"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@817ede2	tabs	interaction after dismissing slash	visual/regions/tabs.md	Dependent observation; see reference.	n/a	visual/regions/tabs.zig::tabs.escape-closes-view-menu	The launcher must first open its menu.	blocked	No measurement or acceptance credit.
+repo-feat@817ede2	tabs	outside frozen scene	visual/regions/tabs.md	Separate fixture required.	n/a	visual/regions/tabs.zig::multi-tab-traversal	The scene has one center tab.	unexercised	No measurement or acceptance credit.
+repo-feat@975bd5f	tabs	first screen; focused /	visual/regions/tabs.md	"260.000,32.000,596.000,32.000"	0	visual/regions/tabs.zig::tabs.strip	"260.000,32.000,596.000,32.000"	pass	Measured; not acceptance.
+repo-feat@975bd5f	tabs	first screen; focused /	visual/regions/tabs.md	"260.000,34.000,48.000,30.000"	0.5	visual/regions/tabs.zig::tabs.active-tab	"260.000,34.000,50.987,30.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	tabs	first screen; focused /	visual/regions/tabs.md	"270.000,39.000,28.000,18.000"	0.5	visual/regions/tabs.zig::tabs.Main	"270.000,39.000,30.987,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	tabs	first screen; focused /	visual/regions/tabs.md	"small"	0	visual/regions/tabs.zig::tabs.Main-face	"ui"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	tabs	first screen; focused /	visual/regions/tabs.md	"surface"	0	visual/regions/tabs.zig::tabs.active-surface	"surface"	pass	Measured; not acceptance.
+repo-feat@975bd5f	tabs	first screen; focused /	visual/regions/tabs.md	"6.000"	0	visual/regions/tabs.zig::tabs.active-radius	"6.000"	pass	Measured; not acceptance.
+repo-feat@975bd5f	tabs	first screen; focused /	visual/regions/tabs.md	"true"	0	visual/regions/tabs.zig::tabs.plus-after-Main	"true"	pass	Measured; not acceptance.
+repo-feat@975bd5f	tabs	first screen; focused /	visual/regions/tabs.md	"muted"	0	visual/regions/tabs.zig::tabs.plus-ink	"muted"	pass	Measured; not acceptance.
+repo-feat@975bd5f	tabs	first screen; focused /	visual/regions/tabs.md	"1352.000,39.000,14.000,14.000"	0.5	visual/regions/tabs.zig::tabs.right-plus-not-launcher	"947.160,38.000,16.000,16.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	tabs	interaction after dismissing slash	visual/regions/tabs.md	"true"	0	visual/regions/tabs.zig::tabs.click-opens-view-menu	"false"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@975bd5f	tabs	interaction after dismissing slash	visual/regions/tabs.md	Dependent observation; see reference.	n/a	visual/regions/tabs.zig::tabs.escape-closes-view-menu	The launcher must first open its menu.	blocked	No measurement or acceptance credit.
+repo-feat@975bd5f	tabs	outside frozen scene	visual/regions/tabs.md	Separate fixture required.	n/a	visual/regions/tabs.zig::multi-tab-traversal	The scene has one center tab.	unexercised	No measurement or acceptance credit.
+repo-feat@07cebf8	tabs	first screen; focused /	visual/regions/tabs.md	"260.000,32.000,596.000,32.000"	0	visual/regions/tabs.zig::tabs.strip	"260.000,32.000,596.000,32.000"	pass	Measured; not acceptance.
+repo-feat@07cebf8	tabs	first screen; focused /	visual/regions/tabs.md	"260.000,34.000,48.000,30.000"	0.5	visual/regions/tabs.zig::tabs.active-tab	"260.000,34.000,50.987,30.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	tabs	first screen; focused /	visual/regions/tabs.md	"270.000,39.000,28.000,18.000"	0.5	visual/regions/tabs.zig::tabs.Main	"270.000,39.000,30.987,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	tabs	first screen; focused /	visual/regions/tabs.md	"small"	0	visual/regions/tabs.zig::tabs.Main-face	"ui"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	tabs	first screen; focused /	visual/regions/tabs.md	"surface"	0	visual/regions/tabs.zig::tabs.active-surface	"surface"	pass	Measured; not acceptance.
+repo-feat@07cebf8	tabs	first screen; focused /	visual/regions/tabs.md	"6.000"	0	visual/regions/tabs.zig::tabs.active-radius	"6.000"	pass	Measured; not acceptance.
+repo-feat@07cebf8	tabs	first screen; focused /	visual/regions/tabs.md	"true"	0	visual/regions/tabs.zig::tabs.plus-after-Main	"true"	pass	Measured; not acceptance.
+repo-feat@07cebf8	tabs	first screen; focused /	visual/regions/tabs.md	"muted"	0	visual/regions/tabs.zig::tabs.plus-ink	"muted"	pass	Measured; not acceptance.
+repo-feat@07cebf8	tabs	first screen; focused /	visual/regions/tabs.md	"1352.000,39.000,14.000,14.000"	0.5	visual/regions/tabs.zig::tabs.right-plus-not-launcher	"947.160,38.000,16.000,16.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	tabs	interaction after dismissing slash	visual/regions/tabs.md	"true"	0	visual/regions/tabs.zig::tabs.click-opens-view-menu	"false"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@07cebf8	tabs	interaction after dismissing slash	visual/regions/tabs.md	Dependent observation; see reference.	n/a	visual/regions/tabs.zig::tabs.escape-closes-view-menu	The launcher must first open its menu.	blocked	No measurement or acceptance credit.
+repo-feat@07cebf8	tabs	outside frozen scene	visual/regions/tabs.md	Separate fixture required.	n/a	visual/regions/tabs.zig::multi-tab-traversal	The scene has one center tab.	unexercised	No measurement or acceptance credit.
+repo-feat@9ccb58b	tabs	first screen; focused /	visual/regions/tabs.md	"260.000,32.000,596.000,32.000"	0	visual/regions/tabs.zig::tabs.strip	"260.000,32.000,596.000,32.000"	pass	Measured; not acceptance.
+repo-feat@9ccb58b	tabs	first screen; focused /	visual/regions/tabs.md	"260.000,34.000,48.000,30.000"	0.5	visual/regions/tabs.zig::tabs.active-tab	"260.000,34.000,50.987,30.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@9ccb58b	tabs	first screen; focused /	visual/regions/tabs.md	"270.000,39.000,28.000,18.000"	0.5	visual/regions/tabs.zig::tabs.Main	"270.000,39.000,30.987,20.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@9ccb58b	tabs	first screen; focused /	visual/regions/tabs.md	"small"	0	visual/regions/tabs.zig::tabs.Main-face	"ui"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@9ccb58b	tabs	first screen; focused /	visual/regions/tabs.md	"surface"	0	visual/regions/tabs.zig::tabs.active-surface	"surface"	pass	Measured; not acceptance.
+repo-feat@9ccb58b	tabs	first screen; focused /	visual/regions/tabs.md	"6.000"	0	visual/regions/tabs.zig::tabs.active-radius	"6.000"	pass	Measured; not acceptance.
+repo-feat@9ccb58b	tabs	first screen; focused /	visual/regions/tabs.md	"true"	0	visual/regions/tabs.zig::tabs.plus-after-Main	"true"	pass	Measured; not acceptance.
+repo-feat@9ccb58b	tabs	first screen; focused /	visual/regions/tabs.md	"muted"	0	visual/regions/tabs.zig::tabs.plus-ink	"muted"	pass	Measured; not acceptance.
+repo-feat@9ccb58b	tabs	first screen; focused /	visual/regions/tabs.md	"1352.000,39.000,14.000,14.000"	0.5	visual/regions/tabs.zig::tabs.right-plus-not-launcher	"947.160,38.000,16.000,16.000"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@9ccb58b	tabs	interaction after dismissing slash	visual/regions/tabs.md	"true"	0	visual/regions/tabs.zig::tabs.click-opens-view-menu	"false"	fail	Timeline: yw_a6f9070d882319d1.
+repo-feat@9ccb58b	tabs	interaction after dismissing slash	visual/regions/tabs.md	Dependent observation; see reference.	n/a	visual/regions/tabs.zig::tabs.escape-closes-view-menu	The launcher must first open its menu.	blocked	No measurement or acceptance credit.
+repo-feat@9ccb58b	tabs	outside frozen scene	visual/regions/tabs.md	Separate fixture required.	n/a	visual/regions/tabs.zig::multi-tab-traversal	The scene has one center tab.	unexercised	No measurement or acceptance credit.

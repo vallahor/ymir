@@ -12,3 +12,15 @@ Use `region_test.zig` on 92cb75c, 817ede2, 975bd5f and 07cebf8, not a branch tip
 | `click-opens-view-menu`, contingent `escape-closes-view-menu` | §2 line 30, F08/F10 above. After dismissing slash, click the actual center Plus. Require newly drawn Files **and** Plan choices in the center, then dismiss and require both gone. No click without the target, no dismissal credit without an opened menu. This distinguishes a passive glyph (see `817ede2:ui/app/tabs.zig:23–29`) from a launcher. No new session or synthetic model mutation. |
 
 One Main tab cannot exercise multi-tab traversal, preview replacement, drag or split. The color check concerns semantic fill, not Odin RGB. Geometry does not verify raster fidelity. Use the full frames under `../candidates/<pin>/` for review; this check neither regenerates captures nor approves a crop.
+
+## Step 2 results
+
+| Production pin / receipt | Pass | Fail | Blocked interaction | Outside this scene |
+|---|---:|---:|---:|---:|
+| [`92cb75c`](../observations/regions/92cb75c.txt) | 0 | 10 | 1 | 1 |
+| [`817ede2`](../observations/regions/817ede2.txt) | 5 | 5 | 1 | 1 |
+| [`975bd5f`](../observations/regions/975bd5f.txt) | 5 | 5 | 1 | 1 |
+| [`07cebf8`](../observations/regions/07cebf8.txt) | 5 | 5 | 1 | 1 |
+| [`9ccb58b`](../observations/regions/9ccb58b.txt) | 5 | 5 | 1 | 1 |
+
+The center launcher did not open Files and Plan on any pin. Escape dismissal was therefore blocked. Do not count the right-pane Plus as a center control.
