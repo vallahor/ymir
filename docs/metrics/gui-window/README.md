@@ -87,6 +87,17 @@ moved the list by 29.5 logical points at 2×. Of 212,992 dirty physical pixels, 
 14,528 and repainted 198,464, with four SDL copy submissions. The remaining window pixels were
 already clean. These are software-renderer counters; they do not establish a GPU speedup.
 
+**Why this first scroll copied so little.** The production viewport was `(568,160) 696×320`.
+The 212,992 denominator counts 52 dirty screen tiles, not that viewport. Of those pixels,
+50,432 lay outside it, 41,064 were in the exposed band, 41,432 lay on incompletely covered
+cell edges, 65,536 lay in complete cells whose translated paint records differed, and
+14,528 were copied. Of 181,656 geometric overlap pixels, 60,160 were already clean.
+On the 65,536 rejected interior pixels, 3,706 actually differed from the shifted reference;
+the small differences invalidated entire cells. The truncated bubble kept its border, changed
+width, and showed a copy action. The “Scroll to end” button stayed fixed. Lower content moved
+57 px (the reply went from `y=343` to `286`); the old 59 px hint counted the retained top
+border as removed. A correct result from this test did **not** imply near-total scroll reuse.
+
 ### Region checks on the same production head
 
 The frozen composer/slash, tabs and Diff oracles from `ce8b674` ran on `c6ce173`, once cached and
