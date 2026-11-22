@@ -350,6 +350,12 @@ pub const Extras = struct {
     clipboard: ?Span = null,
 };
 
+/// A logical viewport and its scroll displacement: content y = screen y + offset_y.
+pub const ScrollHint = struct {
+    box: metrics.Rect,
+    offset_y: f32,
+};
+
 /// One frame: valid until the next `begin` of its context.
 pub const Frame = struct {
     metrics: metrics.Metrics,
@@ -358,6 +364,7 @@ pub const Frame = struct {
     /// The bytes that the spans index: the events' text, the labels, the title.
     text: []const u8,
     extras: Extras = .{},
+    scroll_hint: ?ScrollHint = null,
     /// Where the colors of the frame come from: the theme's source.
     source: ColorSource = .rgb,
     /// The call that asked for the next frame, if one did.

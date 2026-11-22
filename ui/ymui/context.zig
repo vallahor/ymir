@@ -204,6 +204,7 @@ pub const Context = struct {
     occluders: std.ArrayList(Occluder),
     reduce_motion: bool,
     extras: command.Extras = .{},
+    scroll_viewport: ?struct { id: Id, offset_y: f32 } = null,
     /// The element whose box the caret's box is relative to, until `end` places it in this
     /// frame's layout.
     caret_owner: Id = .none,
@@ -760,6 +761,7 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
     ctx.scope.clearRetainingCapacity();
     ctx.duplicate_ids = 0;
     ctx.extras = .{};
+    ctx.scroll_viewport = null;
     ctx.caret_owner = .none;
     ctx.refresh_source = null;
     ctx.wake_at_ms = null;
@@ -847,9 +849,17 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
 
     const length: usize = @intCast(clay_commands.length);
     if (length > ctx.options.commands_max) return error.CommandsFull;
+    const viewport = if (ctx.scroll_viewport) |v| ctx.box_of(v.id) else null;
+    var hint: ?command.ScrollHint = null;
     for (0..length) |index| {
         const source = &clay_commands.internal_array.?[index];
-        if (convert(ctx, source)) |converted| ctx.commands.appendAssumeCapacity(converted);
+        if (convert(ctx, source)) |converted| {
+            ctx.commands.appendAssumeCapacity(converted);
+            if (viewport) |box| {
+                if (converted.kind == .scissor_start and std.meta.eql(box, converted.box))
+                    hint = .{ .box = box, .offset_y = ctx.scroll_viewport.?.offset_y };
+            }
+        }
     }
     return .{
         .metrics = ctx.metrics,
@@ -857,6 +867,7 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
         .data = ctx.data.items,
         .text = ctx.text.items,
         .extras = ctx.extras,
+        .scroll_hint = hint,
         .source = ctx.options.theme.source,
         .refresh = ctx.refresh_source,
         .wake_at_ms = ctx.wake_at_ms,
