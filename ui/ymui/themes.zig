@@ -26,6 +26,11 @@ pub const ThemeId = enum(u8) {
     catppuccin_macchiato,
     catppuccin_frappe,
     catppuccin_latte,
+    rose_pine,
+    rose_pine_moon,
+    rose_pine_dawn,
+    nord,
+    dracula,
 };
 
 /// A dark theme has light text on a dark canvas; a light theme the reverse.
@@ -83,6 +88,11 @@ pub const PRESETS: std.EnumArray(ThemeId, Preset) = .init(.{
     .catppuccin_macchiato = catppuccin(CATPPUCCIN_MACCHIATO, "Catppuccin Macchiato", .dark),
     .catppuccin_frappe = catppuccin(CATPPUCCIN_FRAPPE, "Catppuccin Frappé", .dark),
     .catppuccin_latte = catppuccin(CATPPUCCIN_LATTE, "Catppuccin Latte", .light),
+    .rose_pine = rose_pine(ROSE_PINE_MAIN, "Rosé Pine", .dark),
+    .rose_pine_moon = rose_pine(ROSE_PINE_MOON, "Rosé Pine Moon", .dark),
+    .rose_pine_dawn = rose_pine(ROSE_PINE_DAWN, "Rosé Pine Dawn", .light),
+    .nord = NORD,
+    .dracula = DRACULA,
 });
 
 pub fn preset(id: ThemeId) *const Preset {
@@ -384,6 +394,267 @@ fn catppuccin(palette: CatppuccinPalette, name: []const u8, tone: Tone) Preset {
         }),
     };
 }
+
+/// The colors of one Rosé Pine variant, by their names in the source.
+pub const RosePinePalette = struct {
+    base: Rgba,
+    surface: Rgba,
+    overlay: Rgba,
+    muted: Rgba,
+    subtle: Rgba,
+    text: Rgba,
+    love: Rgba,
+    gold: Rgba,
+    rose: Rgba,
+    pine: Rgba,
+    foam: Rgba,
+    iris: Rgba,
+    highlight_low: Rgba,
+    highlight_med: Rgba,
+};
+
+/// Rosé Pine (MIT): https://github.com/rose-pine/neovim/blob/
+/// ff483051a47e27d84bdef47703538df1ed9f4a47/lua/rose-pine/palette.lua, the variants main,
+/// moon and dawn.
+const ROSE_PINE_MAIN: RosePinePalette = .{
+    .base = hex("#191724"),
+    .surface = hex("#1f1d2e"),
+    .overlay = hex("#26233a"),
+    .muted = hex("#6e6a86"),
+    .subtle = hex("#908caa"),
+    .text = hex("#e0def4"),
+    .love = hex("#eb6f92"),
+    .gold = hex("#f6c177"),
+    .rose = hex("#ebbcba"),
+    .pine = hex("#31748f"),
+    .foam = hex("#9ccfd8"),
+    .iris = hex("#c4a7e7"),
+    .highlight_low = hex("#21202e"),
+    .highlight_med = hex("#403d52"),
+};
+
+const ROSE_PINE_MOON: RosePinePalette = .{
+    .base = hex("#232136"),
+    .surface = hex("#2a273f"),
+    .overlay = hex("#393552"),
+    .muted = hex("#6e6a86"),
+    .subtle = hex("#908caa"),
+    .text = hex("#e0def4"),
+    .love = hex("#eb6f92"),
+    .gold = hex("#f6c177"),
+    .rose = hex("#ea9a97"),
+    .pine = hex("#3e8fb0"),
+    .foam = hex("#9ccfd8"),
+    .iris = hex("#c4a7e7"),
+    .highlight_low = hex("#2a283e"),
+    .highlight_med = hex("#44415a"),
+};
+
+const ROSE_PINE_DAWN: RosePinePalette = .{
+    .base = hex("#faf4ed"),
+    .surface = hex("#fffaf3"),
+    .overlay = hex("#f2e9e1"),
+    .muted = hex("#9893a5"),
+    .subtle = hex("#797593"),
+    .text = hex("#464261"),
+    .love = hex("#b4637a"),
+    .gold = hex("#ea9d34"),
+    .rose = hex("#d7827e"),
+    .pine = hex("#286983"),
+    .foam = hex("#56949f"),
+    .iris = hex("#907aa9"),
+    .highlight_low = hex("#f4ede8"),
+    .highlight_med = hex("#dfdad9"),
+};
+
+/// The Rosé Pine rule, from the groups of rose-pine/neovim at the same commit
+/// (lua/rose-pine/config.lua and lua/rose-pine.lua): the canvas is `base` (Normal), panels
+/// `surface` (groups.panel), raised elements `overlay` (PmenuSel), the border `muted`
+/// (groups.border), the text `text`, the dim text `subtle` (Pmenu, StatusLine), the faint
+/// text `muted` (NonText), the link `iris` (groups.link), errors `love`, warnings `gold`,
+/// success and additions `foam` (groups.git_add), the selection `iris` at 15 % (Visual), the
+/// hover `highlight_low`, the selected text of an input `highlight_med`, the diff fills
+/// `foam` and `love` at 20 % (DiffAdd, DiffDelete). The code: keywords and control keywords
+/// `pine`, types `foam`, functions `rose`, strings, numbers and constants `gold`, comments and
+/// punctuation `subtle`. The sources have no focus ring or strong text: they are `rose` and
+/// `text`; the scrim is `base`, dimmed.
+fn rose_pine(palette: RosePinePalette, name: []const u8, tone: Tone) Preset {
+    return .{
+        .name = name,
+        .tone = tone,
+        .colors = .init(.{
+            .none = .{},
+            .background = palette.base,
+            .surface = palette.surface,
+            .raised = palette.overlay,
+            .border = palette.muted,
+            .text = palette.text,
+            .muted = palette.subtle,
+            .accent = palette.iris,
+            .focus = palette.rose,
+            .danger = palette.love,
+            .success = palette.foam,
+            .warning = palette.gold,
+            .selection = mix(palette.base, palette.iris, 15),
+            .text_selection = palette.highlight_med,
+            .diff_add = mix(palette.base, palette.foam, 20),
+            .diff_remove = mix(palette.base, palette.love, 20),
+            .hover = palette.highlight_low,
+            .strong = palette.text,
+            .faint = palette.muted,
+            .scrim = with_alpha(palette.base, 0xa0),
+        }),
+        .code = .init(.{
+            .none = .{},
+            .plain = palette.text,
+            .keyword = palette.pine,
+            .keyword_control = palette.pine,
+            .type = palette.foam,
+            .function = palette.rose,
+            .string = palette.gold,
+            .number = palette.gold,
+            .constant = palette.gold,
+            .comment = palette.subtle,
+            .punctuation = palette.subtle,
+        }),
+    };
+}
+
+/// Nord (MIT): https://github.com/nordtheme/nord/blob/
+/// 1cef71605416a222e57225b544540ce0fcec18d4/src/nord.css. The rule is the use that the
+/// comment of each color states there: `nord0` the canvas, `nord1` UI elements such as status
+/// bars, `nord2` the selection and line highlight, `nord3` comments and disabled elements,
+/// `nord4` the text, variables and constants, `nord6` the brightest text, `nord7` types,
+/// `nord8` the accent, primary UI elements and functions, `nord9` keywords, operators and
+/// punctuation, `nord11` errors and deletions, `nord13` warnings, `nord14` strings, success
+/// and additions, `nord15` numbers. Nord has no color for dim text that `nord0` keeps
+/// readable (`nord3` is too dark): it is `nord4` at 60 % over `nord0`. The hover is `nord1`,
+/// the selected text of an input `nord3`, the diff fills `nord14` and `nord11` at 15 %, the
+/// scrim `nord0`, dimmed.
+const NORD: Preset = nord: {
+    const nord0 = hex("#2e3440");
+    const nord1 = hex("#3b4252");
+    const nord2 = hex("#434c5e");
+    const nord3 = hex("#4c566a");
+    const nord4 = hex("#d8dee9");
+    const nord6 = hex("#eceff4");
+    const nord7 = hex("#8fbcbb");
+    const nord8 = hex("#88c0d0");
+    const nord9 = hex("#81a1c1");
+    const nord11 = hex("#bf616a");
+    const nord13 = hex("#ebcb8b");
+    const nord14 = hex("#a3be8c");
+    const nord15 = hex("#b48ead");
+    break :nord .{
+        .name = "Nord",
+        .tone = .dark,
+        .colors = .init(.{
+            .none = .{},
+            .background = nord0,
+            .surface = nord1,
+            .raised = nord2,
+            .border = nord3,
+            .text = nord4,
+            .muted = mix(nord0, nord4, 60),
+            .accent = nord8,
+            .focus = nord8,
+            .danger = nord11,
+            .success = nord14,
+            .warning = nord13,
+            .selection = nord2,
+            .text_selection = nord3,
+            .diff_add = mix(nord0, nord14, 15),
+            .diff_remove = mix(nord0, nord11, 15),
+            .hover = nord1,
+            .strong = nord6,
+            .faint = nord3,
+            .scrim = with_alpha(nord0, 0xa0),
+        }),
+        .code = .init(.{
+            .none = .{},
+            .plain = nord4,
+            .keyword = nord9,
+            .keyword_control = nord9,
+            .type = nord7,
+            .function = nord8,
+            .string = nord14,
+            .number = nord15,
+            .constant = nord4,
+            .comment = nord3,
+            .punctuation = nord9,
+        }),
+    };
+};
+
+/// Dracula (MIT): https://github.com/dracula/visual-studio-code/blob/
+/// b50e62e320906d5f57a8bf05fd6ddf23b890d6dd/src/dracula.yml. The rule is the keys of that
+/// file: the canvas is BG (editor.background), panels BGDark (sideBar.background), raised
+/// elements BGLight (dropdown.background), the border SELECTION (editor.lineHighlightBorder),
+/// the focus ring COMMENT (focusBorder), the text FG, the dim and faint text COMMENT
+/// (editorLineNumber.foreground), the accent PURPLE (panel.border), errors RED
+/// (errorForeground), warnings CYAN (editorWarning.foreground), the selection SELECTION
+/// (list.activeSelectionBackground), the hover LineHighlight #44475A75 over BG, 46 %
+/// (list.hoverBackground), the diff fills GREEN at 0x20 and RED at 0x50 over BG, 13 % and
+/// 31 % (diffEditor.insertedTextBackground, removedTextBackground), the strong text WHITE.
+/// The code: keywords, storage and operators PINK, types CYAN, functions GREEN, strings
+/// YELLOW, numbers and constants PURPLE, comments COMMENT. The source has no success color and
+/// no selected text of an input apart from the selection: they are GREEN and COMMENT at 50 %
+/// over BG. The scrim is BGDarker, dimmed.
+const DRACULA: Preset = dracula: {
+    const bg = hex("#282a36");
+    const fg = hex("#f8f8f2");
+    const selection = hex("#44475a");
+    const comment = hex("#6272a4");
+    const cyan = hex("#8be9fd");
+    const green = hex("#50fa7b");
+    const pink = hex("#ff79c6");
+    const purple = hex("#bd93f9");
+    const red = hex("#ff5555");
+    const yellow = hex("#f1fa8c");
+    const white = hex("#ffffff");
+    const bg_light = hex("#343746");
+    const bg_dark = hex("#21222c");
+    const bg_darker = hex("#191a21");
+    break :dracula .{
+        .name = "Dracula",
+        .tone = .dark,
+        .colors = .init(.{
+            .none = .{},
+            .background = bg,
+            .surface = bg_dark,
+            .raised = bg_light,
+            .border = selection,
+            .text = fg,
+            .muted = comment,
+            .accent = purple,
+            .focus = comment,
+            .danger = red,
+            .success = green,
+            .warning = cyan,
+            .selection = selection,
+            .text_selection = mix(bg, comment, 50),
+            .diff_add = mix(bg, green, 13),
+            .diff_remove = mix(bg, red, 31),
+            .hover = mix(bg, selection, 46),
+            .strong = white,
+            .faint = comment,
+            .scrim = with_alpha(bg_darker, 0xa0),
+        }),
+        .code = .init(.{
+            .none = .{},
+            .plain = fg,
+            .keyword = pink,
+            .keyword_control = pink,
+            .type = cyan,
+            .function = green,
+            .string = yellow,
+            .number = purple,
+            .constant = purple,
+            .comment = comment,
+            .punctuation = pink,
+        }),
+    };
+};
 
 comptime {
     std.debug.assert(@typeInfo(ThemeId).@"enum".field_names.len <= std.math.maxInt(u8));
