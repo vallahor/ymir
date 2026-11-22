@@ -433,6 +433,36 @@ fn answer_of(db_path: [:0]const u8) ![2][]u8 {
     return .{ answer, by };
 }
 
+test "runner: approval: a worker's ask opens the card at the top; the user's answer closes its row" {
+    const approval_module = @import("../policy/approval.zig");
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var gate = try ask_gate(fixture);
+    defer gate.deinit();
+    var runner = try approval_runner(fixture, &gate);
+    defer runner.close();
+    runner.approvals = gate.approval_server();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const body: approval_module.Body = .{ .call = "c9", .tool = "bash", .what = "make all", .actions = &.{"exec make all"}, .chain = &.{"yw_a"} };
+    const id = try approval_module.post(runner.project_db, T0, "yw_a", "sup:s_1", "n1", try body.encode(arena));
+    // The session's mode asks: only its user can answer, so the card opens.
+    try runner.approval_watch();
+    const opened = try fixture.take();
+    defer testing.allocator.free(opened);
+    try testing.expectEqual(@as(usize, 1), count(opened, "\"id\":1,\"method\":\"request/approval\""));
+    try testing.expect(count(opened, "Allow for worker yw_a (bash): exec make all?") >= 1);
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"decision\":\"once\",\"author\":{\"id\":\"u_b\",\"name\":\"B\",\"via\":\"local\"}}}");
+    try testing.expectEqualStrings("", runner.open_request());
+    const row = (try approval_module.get(runner.project_db, arena, id)).?;
+    try testing.expectEqual(approval_module.Answer.allow_once, row.answer);
+    try testing.expectEqualStrings("user", row.answered_by);
+    // The row's asker accepts it with its nonce.
+    const got = (try approval_module.reply(runner.project_db, arena, id, "yw_a", "n1", .deny)).?;
+    try testing.expect(got.allowed());
+}
+
 test "runner: an ask opens request/approval; the first answer resolves it, a late one gets conflict" {
     const fixture = try Fixture.init();
     defer fixture.deinit();

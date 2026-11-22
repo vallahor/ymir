@@ -222,6 +222,15 @@ fn worker_prompt(arena: std.mem.Allocator, root: []const u8, run_row: WorkerRun)
     return text.written();
 }
 
+/// A worker's own connection to project.db for its asks; null: it does not open, and an ask
+/// is a deny.
+fn open_asker_db(arena: std.mem.Allocator, root: []const u8) ?store.Db {
+    const path = paths.project_file(arena, paths.Os.native, root, .project_db) catch return null;
+    const path_z = arena.dupeSentinel(u8, path, 0) catch return null;
+    var refusal: store.Refusal = .{};
+    return store.open(.project, path_z, .read_write, &refusal) catch null;
+}
+
 /// The focus role of a run's agent kind: a consultant answers one question and has none.
 fn focus_role_of(agent: anytype) focus.Role {
     return switch (agent) {
@@ -423,6 +432,10 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     gate.mode_override = mode_override;
     gate.chain = chain;
     if (worker_run != null) gate.run = session_id;
+    // A worker's ask goes up its chain; the agent's thread waits on its own connection.
+    var asker_db: ?store.Db = if (worker_run != null) open_asker_db(arena, root) else null;
+    defer if (asker_db) |*db| db.close();
+    if (asker_db) |db| gate.asker = .{ .db = db };
     // The grants of earlier session and project answers hold from the start.
     for (try settings_layers.grants_of(arena, &loaded.stack, "policy_grants")) |entry| try gate.grant(entry);
     // The session's tools: every shell in the OS sandbox, its network through the proxy. It
@@ -652,6 +665,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .gate = gate.user_gate(),
         .undo = &undo,
         .state_root = layout.root,
+        .approvals = gate.approval_server(),
     }) catch |err| {
         var holder: u32 = 0;
         if (err == error.Busy) {
@@ -738,7 +752,8 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         // A user's shell line streams its output: poll it.
         if (runner.command_runs()) timeout = @min(timeout orelse COMMAND_POLL_NS, COMMAND_POLL_NS);
         // An idle main watches its mail too: the same period.
-        if (runner.oracle_wants_check() or !runner.busy()) timeout = @min(timeout orelse ORACLE_CHECK_NS, ORACLE_CHECK_NS);
+        // A holder serves its workers' approvals while it works too.
+        if (runner.oracle_wants_check() or !runner.busy() or runner.approvals != null) timeout = @min(timeout orelse ORACLE_CHECK_NS, ORACLE_CHECK_NS);
         for (try loop.wait(&events, timeout)) |ready| {
             if (ready.token != STDIN_TOKEN) continue;
             ended = try input.read(&reader);
@@ -764,6 +779,10 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
             else => {},
         };
         runner.mail_watch() catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return err,
+            else => {},
+        };
+        runner.approval_watch() catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return err,
             else => {},
         };
@@ -795,6 +814,10 @@ fn worker_turn(gpa: std.mem.Allocator, runner: *Runner, loop: *loop_module.Loop,
             else => {},
         };
         try send_calls(runner, &sent, out);
+        runner.approval_watch() catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return err,
+            else => {},
+        };
     }
     // The calls of the turn's last outputs.
     runner.report_calls() catch |err| switch (err) {

@@ -82,15 +82,49 @@ decision uses the merged `mode` setting, together with the policy rules of the s
 ## Asks
 
 In the main session an ask shows a card to every client that drives the session. The first answer wins: `once`
-allows this call, `deny` refuses it. Any later answer gets `conflict`. An interrupt cancels an open card. A worker
-cannot show a card yet: its ask is a deny, and the refusal names the rule and its reason, so the worker can report
-the block to its parent.
+allows this call, `deny` refuses it. Any later answer gets `conflict`. An interrupt cancels an open card. A
+worker's ask goes up its chain (see [Worker asks and escalation](#worker-asks-and-escalation)).
 
 One call can hold more than one action (a bash command line with `&&` or `;`). The card names every asked action
 of the call at once. A refusal names every deny rule of the call once, then each asked action. An asked action
 that the user allowed for the session or the project (the `policy_grants` list) is allowed and left out of both
 texts; a grant never turns a deny into allow. The audit row names the action that the deciding rule covers, for
 example `exec git commit -m y` of `git add x && git commit -m y` under `ask exec git commit *`.
+
+## Worker asks and escalation
+
+A worker shows no card. Its ask goes to its parent, the holder, which answers in code by its own policy and grants:
+
+- an allow allows this call only;
+- a deny refuses it with the rule's reason;
+- an ask goes on to the holder's parent. At the top session the ask shows the card to the user, with the worker,
+  the action, the rule and the chain. Only `once` allows a worker's call; `session`, `project` and `deny` refuse it.
+
+Only the holder of an ask answers it, once, and the worker accepts only the answer to its own ask. A message is
+never an answer: `msg` refuses a text that starts with `[ymir approval] ` and a reply to such a mail. An ask with no
+answer after `ask_timeout_s` is a deny. A holder that ended, or a top session that no user watches, is a deny at
+once. The refusal tells the worker who denied the call and why, so it can report the block.
+
+A holder can send an action that its policy allows on to someone else, with the policy key `escalate`:
+
+```json
+{
+  "policy": {
+    "rules": [{ "allow": "exec make *" }],
+    "escalate": [
+      { "match": "exec make deploy*", "to": "user", "why": "production" },
+      { "match": "exec make release*", "to": "parent_model" }
+    ]
+  }
+}
+```
+
+- `match` is a rule pattern; `why` is shown with the ask.
+- `user` sends the ask to the card of the top session's user. A deny of the top session still holds.
+- `parent_model` hands the ask to the holder's model: it gets a mail `[ymir approval item] #id` and answers with the
+  tool `approval{id, answer="allow"|"deny", note?}`. Only the holder's model can answer, and only that row.
+- When both kinds match the actions of one call, `user` wins. `escalate` never turns a deny into an allow.
+- An entry without `match`, or with another `to`, closes its layer like a policy that does not parse.
 
 ## Scripts
 

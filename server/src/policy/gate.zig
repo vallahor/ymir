@@ -1,6 +1,7 @@
 //! The policy behind the agent seam: every tool call of the agent meets one check here. A deny
 //! and an ask each write one audit row; the deny's text goes back to the model, the ask opens
-//! the user's card (main session) or is a deny with the rule's reason (a worker).
+//! the user's card (main session) or goes up the worker's chain (`approval.zig`); with no
+//! chain to ask, a worker's ask is a deny with the rule's reason.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -9,6 +10,7 @@ const layers = @import("layers.zig");
 const check_module = @import("check.zig");
 const section = @import("section.zig");
 const audit = @import("audit.zig");
+const approval = @import("approval.zig");
 const prerun_module = @import("prerun.zig");
 const sqlite = @import("../store/sqlite.zig");
 const settings_layers = @import("../settings/layers.zig");
@@ -20,6 +22,13 @@ pub const Roots = action.Roots;
 
 /// The refusal when the check itself fails: nothing runs without a decision.
 pub const OUT_OF_MEMORY_TEXT = "Blocked: the policy check ran out of memory, so the call is refused.";
+
+/// Where a worker's ask goes: its own connection to the project database, for the agent's
+/// thread, and what an ask whose next hop has no user does.
+pub const Asker = struct {
+    db: sqlite.Db,
+    unattended: approval.Unattended = .deny,
+};
 
 pub const PolicyGate = struct {
     gpa: std.mem.Allocator,
@@ -51,6 +60,8 @@ pub const PolicyGate = struct {
     guide: section.Guide = .{},
     /// The guide line is on (`YMIR_POLICY_SECTION` is not 0).
     guide_on: bool = true,
+    /// A worker's asks go up its chain; null: they are denies.
+    asker: ?Asker = null,
 
     /// Takes `policy`; `deinit` frees it.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, policy: Policy, session: check_module.Session, clock: Clock) PolicyGate {
@@ -166,21 +177,51 @@ pub const PolicyGate = struct {
     /// Who made the call: a refusal of the model's call may get the guide line.
     pub const Caller = enum { model, user };
 
-    /// The decision on one call; the texts are valid until the next call.
+    /// A worker's ask on its way up: the request, its audit row, the question and the wait.
+    const Up = struct {
+        body: approval.Body,
+        audit_id: i64,
+        question: []const u8,
+        timeout_s: u32,
+    };
+
+    const Decided = union(enum) {
+        result: agent_module.GateResult,
+        up: Up,
+    };
+
+    /// The decision on one call; the texts are valid until the next call. A worker's ask
+    /// waits for its chain's answer without the gate's lock.
     pub fn decide(gate: *PolicyGate, tool_call: agent_module.ToolCall, caller: Caller) std.mem.Allocator.Error!agent_module.GateResult {
+        var scratch_state: std.heap.ArenaAllocator = .init(gate.gpa);
+        defer scratch_state.deinit();
         gate.mutex.lockUncancelable(gate.io);
-        defer gate.mutex.unlock(gate.io);
+        const decided = gate.decide_locked(scratch_state.allocator(), tool_call, caller);
+        gate.mutex.unlock(gate.io);
+        return switch (try decided) {
+            .result => |result| result,
+            .up => |up| gate.ask_up(scratch_state.allocator(), up),
+        };
+    }
+
+    fn decide_locked(gate: *PolicyGate, scratch: std.mem.Allocator, tool_call: agent_module.ToolCall, caller: Caller) std.mem.Allocator.Error!Decided {
         _ = gate.arena.reset(.retain_capacity);
         const arena = gate.arena.allocator();
         const call: check_module.Call = .{ .tool = tool_call.name, .args = tool_call.args, .id = tool_call.id };
         const list: check_module.GrantList = .{ .items = gate.granted.items };
         const outcome = try check_module.check(arena, &gate.policy, call, gate.session, gate.resolver, list.grants());
-        if (outcome.decision == .allow) return .allow;
+        if (outcome.decision == .allow) return .{ .result = .allow };
+        if (gate.session == .worker and gate.asker != null and outcome.decision == .deny and outcome.verdict.decision == .ask) {
+            // The ask goes up: its audit row is an ask that the chain's answer closes.
+            var as_ask = outcome;
+            as_ask.decision = .ask;
+            return .{ .up = try up_of(scratch, tool_call, &outcome, try gate.write_audit(arena, call, &as_ask), gate.policy.ask_timeout_s) };
+        }
         const audit_id = try gate.write_audit(arena, call, &outcome);
-        if (outcome.decision == .deny) return .{ .deny = switch (caller) {
+        if (outcome.decision == .deny) return .{ .result = .{ .deny = switch (caller) {
             .model => try gate.guided(arena, &outcome),
             .user => outcome.text,
-        } };
+        } } };
         assert(gate.session == .main);
         assert(outcome.verdicts.len == outcome.actions.len);
         var asked: std.ArrayList(u8) = .empty;
@@ -199,14 +240,66 @@ pub const PolicyGate = struct {
             ""
         else
             try std.fmt.allocPrint(arena, "The {s} policy asks: {s}", .{ action.layer_name(outcome.verdict.layer), outcome.verdict.rule });
-        return .{ .ask = .{
+        return .{ .result = .{ .ask = .{
             .call_id = tool_call.id,
             .tool = tool_call.name,
             .what = try what_of(arena, tool_call.args),
             .policy = policy_line,
             .audit_id = audit_id,
             .asked = asked.items,
-        } };
+        } } };
+    }
+
+    /// Posts the ask for the worker's parent and waits for the answer: allow runs the call,
+    /// anything else is a deny that names who answered. The audit row gets the answer.
+    fn ask_up(gate: *PolicyGate, scratch: std.mem.Allocator, up: Up) std.mem.Allocator.Error!agent_module.GateResult {
+        const asker = gate.asker.?;
+        var nonce_buffer: [approval.NONCE_HEX_BYTES]u8 = undefined;
+        const nonce = approval.nonce_new(gate.io, &nonce_buffer);
+        const got = gate.ask_wait(scratch, asker, up, nonce) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |rest| failed: {
+                std.log.warn("policy: the approval of call {s} failed: {t}", .{ up.body.call, rest });
+                break :failed approval.Reply{ .answer = .deny, .by = approval.BY_POLICY, .note = "the approval table failed" };
+            },
+        };
+        if (up.audit_id != 0) if (gate.db) |db| {
+            audit.write_answer(db, up.audit_id, got.answer, got.by, gate.clock.wall_ms()) catch |err| std.log.warn("policy: the audit answer was not written: {t}", .{err});
+        };
+        if (got.allowed()) return .allow;
+        gate.mutex.lockUncancelable(gate.io);
+        defer gate.mutex.unlock(gate.io);
+        return .{ .deny = try up_text(gate.arena.allocator(), up.question, got) };
+    }
+
+    fn ask_wait(gate: *PolicyGate, scratch: std.mem.Allocator, asker: Asker, up: Up, nonce: []const u8) approval.Error!approval.Reply {
+        return switch (try approval.begin(asker.db, scratch, gate.clock.wall_ms(), gate.run, nonce, up.body, asker.unattended)) {
+            .answered => |got| got,
+            .posted => |id| approval.settle(asker.db, scratch, gate.io, gate.clock, id, gate.run, nonce, .{
+                .unattended = asker.unattended,
+                .timeout_ms = @as(u64, up.timeout_s) * std.time.ms_per_s,
+            }, null),
+        };
+    }
+
+    /// The seam a holder's runner serves its worker approvals through: this gate's policy
+    /// and grants answer them.
+    pub fn approval_server(gate: *PolicyGate) approval.Server {
+        return .{ .context = gate, .serve_fn = serve_held };
+    }
+
+    fn serve_held(context: ?*anyopaque, db: sqlite.Db, arena: std.mem.Allocator, now_ms: i64, holder: []const u8, parent: []const u8) approval.Error![]approval.ForUser {
+        const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
+        gate.mutex.lockUncancelable(gate.io);
+        defer gate.mutex.unlock(gate.io);
+        const list: check_module.GrantList = .{ .items = gate.granted.items };
+        const rows = try approval.serve(db, arena, now_ms, .{ .id = holder, .parent = parent, .policy = &gate.policy, .grants = list.grants() });
+        // The rule texts live in the policy, which a swap frees: the card gets copies.
+        for (rows) |*row| if (row.rule) |*rule| {
+            rule.rule = try arena.dupe(u8, rule.rule);
+            rule.why = try arena.dupe(u8, rule.why);
+        };
+        return rows;
     }
 
     /// A deny's text, with the guide line the first time this session refuses by its rule.
@@ -225,6 +318,33 @@ pub const PolicyGate = struct {
         return audit.write(db, row) catch 0;
     }
 };
+
+/// The request of a worker's ask: the call, what it does and its asked actions.
+fn up_of(scratch: std.mem.Allocator, tool_call: agent_module.ToolCall, outcome: *const check_module.Outcome, audit_id: i64, timeout_s: u32) std.mem.Allocator.Error!PolicyGate.Up {
+    assert(outcome.verdicts.len == outcome.actions.len);
+    var actions: std.ArrayList([]const u8) = .empty;
+    for (outcome.actions, outcome.verdicts) |item, verdict| {
+        if (verdict.decision != .ask) continue;
+        if (actions.items.len >= approval.ACTIONS_MAX) break;
+        try actions.append(scratch, try std.fmt.allocPrint(scratch, "{s} {s}", .{ action.kind_word(item.kind), item.target }));
+    }
+    return .{
+        .body = .{ .call = tool_call.id, .tool = tool_call.name, .what = try what_of(scratch, tool_call.args), .actions = actions.items },
+        .audit_id = audit_id,
+        .question = try check_module.ask_text(scratch, outcome.verdict, outcome.subject),
+        .timeout_s = timeout_s,
+    };
+}
+
+/// The model's text of a worker's ask that the chain did not allow.
+fn up_text(arena: std.mem.Allocator, question: []const u8, got: approval.Reply) std.mem.Allocator.Error![]const u8 {
+    const note = if (got.note.len > 0) got.note else "no reason given";
+    return switch (got.answer) {
+        .timeout => std.fmt.allocPrint(arena, "Blocked: {s} Nobody answered in time, so the answer is deny.", .{question}),
+        .unattended => std.fmt.allocPrint(arena, "Blocked: {s} Nobody can answer ({s}), so the answer is deny.", .{ question, note }),
+        else => std.fmt.allocPrint(arena, "Blocked: {s} {s} denied it: {s}.", .{ question, got.by, note }),
+    };
+}
 
 /// What a card shows of a call: its `command` argument, else its `path` argument, else the raw
 /// JSON arguments.
@@ -406,6 +526,50 @@ test "policy gate: a worker's ask is a deny" {
     defer gate.deinit();
     const result = gate.agent_gate().check(.{ .id = "c1", .name = "bash", .args = "{\"command\":\"git push\"}" });
     try testing.expect(std.mem.find(u8, result.deny, "the parent merges") != null);
+}
+
+test "policy gate: a worker's ask goes up its chain; no user, or no answer in time, is a deny" {
+    const db_module = @import("../workers/db.zig");
+    var clock: FakeClock = .{ .wall = 5 };
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    try db_module.run_put(t.db, testing.allocator, &.{ .id = "yw_b", .parent = "sup:s1", .state = .running }, "s1", null);
+    var policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"ask\":\"exec git push *\",\"why\":\"the parent merges\"}]}"}, .{ .workspace = "/p" });
+    policy.ask_timeout_s = 0;
+    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .worker, clock.clock());
+    defer gate.deinit();
+    gate.run = "yw_b";
+    gate.asker = .{ .db = t.db };
+    var db = try sqlite.Db.open(":memory:", .read_write_create);
+    defer db.close();
+    for (@import("../store/schema.zig").of(.run_session).objects) |object| {
+        if (std.mem.eql(u8, object.name, "policy_event")) try db.exec(object.sql);
+    }
+    gate.db = db;
+    // The top session has no process: unattended at once (the default), no row.
+    const alone = gate.agent_gate().check(.{ .id = "c1", .name = "bash", .args = "{\"command\":\"git push\"}" });
+    try testing.expect(std.mem.find(u8, alone.deny, "Nobody can answer (no user to ask)") != null);
+    // It listens: the row goes up; nobody answers in time, a deny.
+    try db_module.bell_put(t.db, 40001, "sup:s1", 1);
+    const late = gate.agent_gate().check(.{ .id = "c2", .name = "bash", .args = "{\"command\":\"git push\"}" });
+    try testing.expect(std.mem.find(u8, late.deny, "Nobody answered in time") != null);
+    var rows = try t.db.prepare("SELECT origin, holder, answer FROM approval");
+    defer rows.finalize();
+    try testing.expect(try rows.step());
+    try testing.expectEqualStrings("yw_b", rows.column_text(0));
+    try testing.expectEqualStrings("sup:s1", rows.column_text(1));
+    try testing.expectEqualStrings("timeout", rows.column_text(2));
+    try testing.expect(!try rows.step());
+    // Each ask's audit row is an ask with the chain's answer.
+    var statement = try db.prepare("SELECT decision, answer, answered_by FROM policy_event ORDER BY rowid");
+    defer statement.finalize();
+    for ([_][]const u8{ "unattended", "timeout" }) |expected| {
+        try testing.expect(try statement.step());
+        try testing.expectEqualStrings("ask", statement.column_text(0));
+        try testing.expectEqualStrings(expected, statement.column_text(1));
+        try testing.expectEqualStrings("policy", statement.column_text(2));
+    }
+    try testing.expect(!try statement.step());
 }
 
 test "policy gate: MCP tools allow, ask and deny by server and tool, each refusal audited" {
