@@ -29,6 +29,7 @@ const policy_section = @import("../policy/section.zig");
 const session = @import("../session/session.zig");
 const paths = @import("../platform/paths.zig");
 const files = @import("../settings/files.zig");
+const trust = @import("../settings/trust.zig");
 const frame = @import("../wire/frame.zig");
 const event = @import("../wire/event.zig");
 const errors = @import("../wire/errors.zig");
@@ -404,10 +405,13 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     defer layout.deinit(gpa);
     const session_folder = if (session_db) |path| std.fs.path.dirname(path) orelse root else try paths.run_file(arena, os, root, .session, session_id);
     const settings_files = try files.files_of(arena, os, &layout, root, session_folder);
+    const workspace_trust = try workspace_trust_of(arena, io, &layout, init.environ_map, trust_folder(worker_run != null, root, launch));
+    const user_checks = try layout.file(arena, os, "checks.json");
+    const loads = try tree_loads(arena, io, user_checks, root, launch, workspace_trust);
 
     var system_clock: SystemClock = .init(io);
     // The policy: each settings layer's rules, and YMIR_SECURITY before the `mode` setting.
-    const loaded = files.load(arena, io, std.Io.Dir.cwd(), settings_files, false) catch return fail.send(out, session_id, "the session runner did not open: the settings did not load");
+    const loaded = files.load(arena, io, std.Io.Dir.cwd(), settings_files, workspace_trust.tree()) catch return fail.send(out, session_id, "the session runner did not open: the settings did not load");
     const tmp = paths.temp_folder(arena, os, init.environ_map, folders) catch return fail.send(out, session_id, "the session runner did not open: no temporary folder");
     // A worker writes only in its own folder (its worktree): that is its workspace.
     const roots: policy_gate.Roots = .{ .home = folders.home, .project = root, .workspace = if (worker_run != null) launch else root, .tmp = tmp };
@@ -515,16 +519,12 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     };
     defer if (coordinated) coordination.deinit();
     // The test runners and the gate: the user's checks.json, then the project's, key by key.
-    const checks_files = [_][]const u8{
-        try layout.file(arena, os, "checks.json"),
-        try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" }),
-    };
-    const checks = try checks_config.load(arena, io, &checks_files);
+    const checks = try checks_config.load(arena, io, loads.checks_files);
     if (checks.problems.len > 0) std.log.warn("{s}", .{checks.problems});
     var checks_with_parsers = checks.config;
     checks_with_parsers.parsers = try test_parsers_of(arena, io, &loaded.stack, folders.home);
     checks_with_parsers.io = io;
-    checks_with_parsers.files = &checks_files;
+    checks_with_parsers.files = loads.checks_files;
     session_tools.harness.checks = checks_with_parsers;
     // The agent's tools: the harness and MCP tools, and codemode over them plus scout, lsp and
     // the coordination tools. They outlive the agent (the defer of `models` runs first).
@@ -553,6 +553,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .checks = checks_with_parsers,
     }) catch return fail.send(out, session_id, "the session runner did not open: the tools did not start");
     defer session_catalog.deinit();
+    session_catalog.codemode.notes = loads.notes;
     {
         var scratch: std.heap.ArenaAllocator = .init(gpa);
         defer scratch.deinit();
@@ -596,7 +597,8 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .parts = .{
             .cwd = launch,
             .date = (try arena.dupe(u8, session.rfc3339_ms(&date_buffer, system_clock.clock().wall_ms())))[0..10],
-            .instructions = try instructions_of(arena, io, launch),
+            .instructions = loads.instructions,
+            .untrusted_root = loads.untrusted_root,
         },
         .policy_block = try policy_section.text(arena, &gate.policy, section_on),
         .keepwarm = std.meta.stringToEnum(EnvSwitch, init.environ_map.get("YMIR_KEEPWARM") orelse "1") != .@"0",
@@ -614,14 +616,14 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     // lesson a failure matches (the project's lessons, when its project.db is open) and, with
     // coordination, the status changes of the agent's workers; a worker's focus note.
     var note_sources: NoteSources = .{
-        .project_hints = .{ .io = io, .root = launch },
+        .project_hints = .{ .io = io, .root = if (loads.notes) launch else "" },
         .lesson_hints = .init(gpa, io, system_clock.clock(), if (coordinated) coordination.db else null, root),
     };
     defer note_sources.deinit();
     if (coordinated) note_sources.workers = .init(gpa, system_clock.clock(), coordination.db, coordination.planner_db, coordination.coordinator.caller.id);
     if (worker_run) |run_row| if (focus_role_of(run_row.agent) != .off) {
         const state = try worker_focus(gpa, arena, run_row, if (coordinated) coordination.planner_db else null, system_clock.clock().wall_ms());
-        note_sources.focus = .{ .state = state, .clock = system_clock.clock(), .io = io, .cwd = launch };
+        note_sources.focus = .{ .state = state, .clock = system_clock.clock(), .io = io, .cwd = launch, .notes = loads.notes };
     };
     models.notes = note_sources.sources();
     // The model at the start; the runner gives the model in force again before each turn.
@@ -660,16 +662,18 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     // A session asks its limit plugins after each model call; a worker run's usage goes to the
     // host, whose limit route decides on it.
     var limit_route: limit_module.PluginsRoute = .{ .plugins = &plugins };
+    var trust_feed: TrustFeed = .{ .arena = arena, .io = io, .user_checks = user_checks, .root = root, .launch = launch, .models = &models, .harness = &session_tools.harness, .codemode = &session_catalog.codemode, .note_sources = &note_sources };
     var runner = Runner.open(gpa, io, runner_out, .{
         .root = root,
         .session = session_id,
         .launch_folder = launch,
         .settings_files = settings_files,
-        .checks_files = &checks_files,
+        .checks_files = loads.checks_files,
         .agent = backend_agent.agent(),
         .clock = system_clock.clock(),
         .grants = gate.grant_sink(),
         .policy = policy_feed.sink(),
+        .trust = trust_feed.sink(),
         .db_path = session_db,
         .plugins = &plugins,
         .backend = backend,
@@ -680,6 +684,8 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .undo = &undo,
         .state_root = layout.root,
         .approvals = gate.approval_server(),
+        .untrusted_root = if (workspace_trust.trusted) null else loads.untrusted_root,
+        .trust_hosts = workspace_trust.hosts,
     }) catch |err| {
         var holder: u32 = 0;
         if (err == error.Busy) {
@@ -717,7 +723,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
             .form = if (worker_run != null) .worker else if (oracle_source_of(scratch.allocator(), root, session_id) != null) .oracle else .main,
             .report = if (worker_run) |run_row| worker_status.report_expected(&run_row) else false,
             .preferred = try settings_layers.codemode_preferred(scratch.allocator(), &loaded.stack),
-            .project_lines = try description.project_lines(scratch.allocator(), io, launch),
+            .project_lines = if (loads.notes) try description.project_lines(scratch.allocator(), io, launch) else &.{},
         });
     }
     var pin_kv: PinKv = .{ .db = runner.writer.db };
@@ -1069,6 +1075,45 @@ fn publish_grammar_notices(gpa: std.mem.Allocator, runner: *Runner, grammars: *i
     }
 }
 
+/// After `/ymir-trust`: the session loads the files of its working tree that steer the agent,
+/// as the session of a trusted tree does at its start. The codemode lines of
+/// `.ymir/notes.json` join the codemode description at the next start.
+const TrustFeed = struct {
+    /// The process arena: the loads live as long as the session.
+    arena: std.mem.Allocator,
+    io: std.Io,
+    user_checks: []const u8,
+    root: []const u8,
+    launch: []const u8,
+    models: *Models,
+    harness: *Harness,
+    codemode: *AgentTool,
+    note_sources: *NoteSources,
+
+    fn sink(feed: *TrustFeed) agent_module.TrustSink {
+        return .{ .context = feed, .trusted_fn = trusted };
+    }
+
+    fn trusted(context: ?*anyopaque) error{OutOfMemory}![]const []const u8 {
+        const feed: *TrustFeed = @ptrCast(@alignCast(context.?));
+        const loads = try tree_loads(feed.arena, feed.io, feed.user_checks, feed.root, feed.launch, .{ .trusted = true, .root = "" });
+        var checks = feed.harness.checks;
+        checks.files = loads.checks_files;
+        checks = try checks.reread(feed.arena);
+        errdefer comptime unreachable;
+        feed.harness.checks = checks;
+        feed.codemode.checks = checks;
+        var parts = feed.models.base.parts;
+        parts.instructions = loads.instructions;
+        parts.untrusted_root = loads.untrusted_root;
+        feed.models.set_parts(parts);
+        feed.codemode.notes = loads.notes;
+        feed.note_sources.project_hints.root = feed.launch;
+        if (feed.note_sources.focus) |*worker_focus_state| worker_focus_state.notes = loads.notes;
+        return loads.checks_files;
+    }
+};
+
 const PolicyFeed = struct {
     gate: *policy_gate.PolicyGate,
     models: *Models,
@@ -1191,6 +1236,12 @@ const Models = struct {
         models.gpa.free(models.tooling_text);
         models.tooling_text = owned;
         if (models.native_ready) try models.native.set_tooling_block(owned);
+    }
+
+    /// The per-session parts of the system text from now on; the slices outlive the agent.
+    fn set_parts(models: *Models, parts: prompt.Parts) void {
+        models.base.parts = parts;
+        if (models.native_ready) models.native.set_parts(parts);
     }
 
     fn set_tooling_source(models: *Models, source: tooling.Source) void {
@@ -1613,7 +1664,8 @@ const SandboxSetting = struct {
         if (files.stamps_equal(&now, &setting.stamps)) return setting.on_now;
         var scratch: std.heap.ArenaAllocator = .init(setting.gpa);
         defer scratch.deinit();
-        const loaded = files.load(scratch.allocator(), setting.io, std.Io.Dir.cwd(), setting.files, false) catch return setting.on_now;
+        // The shared file's `sandbox` only narrows, trusted or not: read it as untrusted.
+        const loaded = files.load(scratch.allocator(), setting.io, std.Io.Dir.cwd(), setting.files, .untrusted) catch return setting.on_now;
         // The stamps of a bad file too: it is read again only after its next change.
         setting.stamps = loaded.stamps;
         if (loaded.bad.len > 0) return setting.on_now;
@@ -1673,7 +1725,8 @@ const SecretSources = struct {
         if (cwd.readFileAlloc(sources.io, sources.env_file, scratch, .limited(ENV_FILE_BYTES_MAX))) |text| {
             try fresh.add_env_text(gpa, text);
         } else |_| {}
-        const loaded = files.load(scratch, sources.io, cwd, sources.files, false) catch |err| switch (err) {
+        // The secret keys are the user's: the shared file never gives them, trusted or not.
+        const loaded = files.load(scratch, sources.io, cwd, sources.files, .untrusted) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => {
                 fresh.sort();
@@ -1708,6 +1761,44 @@ fn test_parsers_of(arena: std.mem.Allocator, io: std.Io, stack: *const settings_
         try out.append(arena, .{ .name = entry.name, .source = source });
     }
     return out.items;
+}
+
+/// The workspace trust of the working tree of `folder` (settings/trust.zig). A store that
+/// gives no answer is logged; the tree is then untrusted.
+fn workspace_trust_of(arena: std.mem.Allocator, io: std.Io, layout: *const paths.StateLayout, environ_map: *const std.process.Environ.Map, folder: []const u8) !trust.Answer {
+    const store_path = try layout.file(arena, paths.Os.native, trust.STORE_FILE);
+    const answer = try trust.check(arena, io, store_path, folder, environ_map.get(trust.ENV) orelse "");
+    if (answer.failure) |failure| std.log.warn("workspace trust: {s}: the working tree is not trusted", .{failure.text()});
+    return answer;
+}
+
+/// The folder whose working tree's trust the session takes. A worker takes its project's
+/// trust: its own worktree is a tree the store never saw.
+fn trust_folder(worker: bool, root: []const u8, launch: []const u8) []const u8 {
+    return if (worker) root else launch;
+}
+
+/// What the session reads from its working tree. An untrusted tree gives none of the files
+/// that steer the agent: no instruction files, no `.ymir/checks.json` and no `.ymir/notes.json`
+/// lines or hints; its root goes in the prompt's notice instead.
+const TreeLoads = struct {
+    instructions: []const prompt.Instruction,
+    /// The user's checks.json, then the project's when the tree is trusted.
+    checks_files: []const []const u8,
+    /// The `.ymir/notes.json` of the tree gives hints, focus paths and codemode lines.
+    notes: bool,
+    /// The untrusted tree's root (the launch folder when it did not resolve); "": trusted.
+    untrusted_root: []const u8,
+};
+
+fn tree_loads(arena: std.mem.Allocator, io: std.Io, user_checks: []const u8, root: []const u8, launch: []const u8, answer: trust.Answer) !TreeLoads {
+    if (!answer.trusted) {
+        const user_only = try arena.dupe([]const u8, &.{user_checks});
+        const tree = if (answer.root.len > 0) answer.root else launch;
+        return .{ .instructions = &.{}, .checks_files = user_only, .notes = false, .untrusted_root = tree };
+    }
+    const both = try arena.dupe([]const u8, &.{ user_checks, try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" }) });
+    return .{ .instructions = try instructions_of(arena, io, launch), .checks_files = both, .notes = true, .untrusted_root = "" };
 }
 
 /// The instruction files of the launch folder, in `INSTRUCTION_FILES` order.
@@ -3172,4 +3263,54 @@ test "runner process: a codemode script with a literal denied call is refused be
     defer statement.finalize();
     try testing.expect(try statement.step());
     try testing.expectEqual(@as(i64, 1), statement.column_int(0));
+}
+
+test "runner process: an untrusted tree loads no instructions, project checks or notes and has one notice; trusted, today's loads" {
+    // The trust store's owner checks have no Windows form.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "repo/.git", "repo/sub", "state" }) |folder| try tmp.dir.createDirPath(testing.io, folder);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/AGENTS.md", .data = "REPO-RULES-926" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/sub/AGENTS.md", .data = "NESTED-RULES-926" });
+    const base = try paths.real_path(arena, testing.io, try tmp.dir.realPathFileAlloc(testing.io, ".", arena));
+    const root = try std.fs.path.join(arena, &.{ base, "repo" });
+    const launch = try std.fs.path.join(arena, &.{ root, "sub" });
+    const store_path = try std.fs.path.join(arena, &.{ base, "state", trust.STORE_FILE });
+    const user_checks = try std.fs.path.join(arena, &.{ base, "state", "checks.json" });
+
+    const untrusted = try tree_loads(arena, testing.io, user_checks, root, launch, try trust.check(arena, testing.io, store_path, launch, ""));
+    var tail: std.Io.Writer.Allocating = .init(arena);
+    try prompt.write_tail(&tail.writer, .{ .cwd = launch, .date = "2026-11-22", .instructions = untrusted.instructions, .untrusted_root = untrusted.untrusted_root });
+    try testing.expect(std.mem.find(u8, tail.written(), "REPO-RULES-926") == null);
+    try testing.expect(std.mem.find(u8, tail.written(), "NESTED-RULES-926") == null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, tail.written(), "<workspace_trust>"));
+    try testing.expect(std.mem.find(u8, tail.written(), root) != null);
+    try testing.expect(std.mem.find(u8, tail.written(), "/ymir-trust") != null);
+    try testing.expectEqual(@as(usize, 1), untrusted.checks_files.len);
+    try testing.expectEqualStrings(user_checks, untrusted.checks_files[0]);
+    try testing.expect(!untrusted.notes);
+
+    _ = try trust.trust(arena, testing.io, store_path, launch, 1);
+    const trusted = try tree_loads(arena, testing.io, user_checks, root, launch, try trust.check(arena, testing.io, store_path, launch, ""));
+    tail.clearRetainingCapacity();
+    try prompt.write_tail(&tail.writer, .{ .cwd = launch, .date = "2026-11-22", .instructions = trusted.instructions, .untrusted_root = trusted.untrusted_root });
+    // The launch folder's own file: the instructions of today.
+    try testing.expect(std.mem.find(u8, tail.written(), "NESTED-RULES-926") != null);
+    try testing.expect(std.mem.find(u8, tail.written(), "<workspace_trust>") == null);
+    try testing.expectEqual(@as(usize, 2), trusted.checks_files.len);
+    try testing.expectEqualStrings(try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" }), trusted.checks_files[1]);
+    try testing.expect(trusted.notes);
+
+    // A worker's linked worktree is its own root, which the store never saw: the worker takes
+    // its project's trust; another session in that worktree does not.
+    try tmp.dir.createDirPath(testing.io, "repo/.ymir/local/worktrees/w1");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/.ymir/local/worktrees/w1/.git", .data = "gitdir: x\n" });
+    const worktree = try std.fs.path.join(arena, &.{ root, ".ymir", "local", "worktrees", "w1" });
+    try testing.expect((try trust.check(arena, testing.io, store_path, trust_folder(true, root, worktree), "")).trusted);
+    try testing.expect(!(try trust.check(arena, testing.io, store_path, trust_folder(false, root, worktree), "")).trusted);
 }

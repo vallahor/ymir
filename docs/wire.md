@@ -190,7 +190,8 @@ Notes on the served methods:
   `mode: "queue"` starts the next turn. A full queue (64 entries) gets `overloaded` with `retry_after_ms` 1000.
   A text that starts with `/ymir-mode ` writes the session's `mode` setting. A text `/ymir-sandbox on|off` writes
   the session's `sandbox` setting; another word gets `invalid_params`, and an agent's `off` (author `via` `agent`
-  or `session:<id>`) gets `forbidden`. A text `/ymir-undo [force] [redo]
+  or `session:<id>`) gets `forbidden`. The text `/ymir-trust` trusts the session's working tree, when the agent is
+  idle (see [workspace trust](security.md#workspace-trust)). A text `/ymir-undo [force] [redo]
   [FILE...]` is served as `files/undo` (`force` and `redo` are flags, any other word is a path). Another text that
   starts with `/ymir-` is a client's own command: it is no prompt. All reply with item `""`, start no turn and make no
   user item.

@@ -20,12 +20,13 @@ const INDEX = "SKILL.md";
 const FOLDERS = [_][2][]const u8{ .{ ".ymir", "skills" }, .{ ".agents", "skills" } };
 const SPACE = " \t";
 
-/// The skills seen from `work`, then from `home` (empty: none), sorted by name. Each value is
-/// allocated in `arena`.
+/// The skills seen from `work`, then from `home`, sorted by name; an empty folder gives none
+/// (`work` of an untrusted working tree). Each value is allocated in `arena`.
 pub fn list(arena: std.mem.Allocator, io: std.Io, work: []const u8, home: []const u8) ![]protocol.SkillInfo {
     var catalog: Catalog = .{ .arena = arena, .io = io };
     var folder = work;
-    for (0..LEVELS_MAX) |_| {
+    const levels: usize = if (work.len > 0) LEVELS_MAX else 0;
+    for (0..levels) |_| {
         try catalog.scan_folders(folder);
         const git = try std.fs.path.join(arena, &.{ folder, ".git" });
         if (std.Io.Dir.cwd().access(io, git, .{})) |_| break else |_| {}

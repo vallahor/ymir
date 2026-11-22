@@ -18,6 +18,9 @@ pub const Focus = struct {
     clock: Clock,
     io: std.Io,
     cwd: []const u8,
+    /// The `focus` paths of `<cwd>/.ymir/notes.json` join the note; false: the working tree is
+    /// not trusted, so none.
+    notes: bool = true,
 };
 
 /// The workers' rows of an agent with coordination: project.db, planner.db and its push state.
@@ -87,7 +90,7 @@ pub const NoteSources = struct {
 
     fn focus_note(context: *anyopaque, arena: Allocator, calls: []const notes.Call) Allocator.Error![]const u8 {
         const focus = if (from(context).focus) |*focus| focus else return "";
-        const always = try project_notes.load_focus(arena, focus.io, focus.cwd);
+        const always = if (focus.notes) try project_notes.load_focus(arena, focus.io, focus.cwd) else &.{};
         return focus.state.note(arena, focus.cwd, calls, always, focus.clock.wall_ms());
     }
 
