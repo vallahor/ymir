@@ -753,8 +753,7 @@ pub const App = struct {
         }
     }
 
-    /// A menu row: a command or a skill goes into the composer; `settings` and `theme` open the
-    /// navigation and `grammars` asks for the grammar card, with the `/` word gone.
+    /// Slash completion puts a command or skill in the composer as one undo step.
     fn menu_choice(app: *App, ctx: *Context, choice: slash_menu_file.Choice) Error!void {
         ctx.refresh(@src());
         const action = switch (choice) {
@@ -777,20 +776,7 @@ pub const App = struct {
                 try app.composer.apply(app.gpa, edit, ctx.now_ms);
                 app.focus = .composer;
             },
-            .settings => {
-                app.composer.set_text("");
-                app.palette.open_settings();
-            },
-            .themes => {
-                app.composer.set_text("");
-                app.palette.open_themes(&app.status);
-            },
-            .grammars => {
-                app.composer.set_text("");
-                app.ask(.{ .grammars_status = .asked });
-            },
-            // The menu's rows are the top rows only.
-            .open, .chosen => unreachable,
+            .settings, .themes, .grammars, .open, .chosen => unreachable,
         }
         _ = app.menu.follow(app.composer.text());
     }
