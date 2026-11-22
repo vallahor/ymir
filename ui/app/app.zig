@@ -163,6 +163,8 @@ pub const App = struct {
     intent: Intent = .none,
     /// The box of each pane in the last frame (`.none`: not drawn): a left press on a pane
     /// gives it the keys.
+    launcher_button: ymui.Id = .none,
+    launcher_menu: ymui.Id = .none,
     pane_ids: std.EnumArray(Pane, ymui.Id) = .initFill(.none),
     /// The theme the context has; null: the app set none yet.
     theme_shown: ?ymui.themes.ThemeId = null,
@@ -443,6 +445,7 @@ pub const App = struct {
         app.panels.fit(sizes, frame_metrics.size.width);
         try ctx.set_title(app.window_title());
         app.track_focus(ctx);
+        app.dismiss_view_menu(ctx);
         const card_row: ?u32 = if (app.current() != null) app.card.sync(&app.timeline) else null;
         // The grammar card waits while a request's card shows. Its notice takes no key: the
         // prompt keeps them.
@@ -582,6 +585,12 @@ pub const App = struct {
         for (std.enums.values(Pane)) |pane| {
             app.pane_ids.set(pane, ctx.find_tag(@tagName(pane)) orelse .none);
         }
+        if (app.diff.launcher != .closed) {
+            const tag = if (app.diff.launcher == .center) "center_plus" else "surf_plus";
+            app.launcher_button = ctx.find_tag(tag) orelse .none;
+            app.launcher_menu = ctx.find_tag("view_menu") orelse .none;
+            if (app.launcher_menu == .none) app.diff.launcher = .closed;
+        }
         switch (popup) {
             .card => app.card.swallow_keys(ctx),
             .grammars => if (notice) app.late_keys(ctx) else app.grammars.swallow_keys(ctx),
@@ -672,7 +681,9 @@ pub const App = struct {
         const sizes: diff_view.Sizes = .of(&ctx.metrics);
         var below = center.prompt_lines + center.status_lines + center.flow_lines;
         if (ctx.metrics.unit == .pixel) {
-            try diff_view.main_strip(ctx, sizes);
+            if (try diff_view.main_strip(&app.diff, ctx, sizes)) {
+                if (!app.panels.shown(.right)) app.toggle_side(.right);
+            }
             try frame_layout.body_begin(ctx, @src());
         } else if (lines_total > 1) {
             try tabs.draw(ctx, sizes);
@@ -947,6 +958,40 @@ pub const App = struct {
             .install => app.ask(.grammars_install),
             .never => app.ask(.grammars_never),
             .later => {},
+        }
+    }
+
+    /// The launcher takes its keys before the panes. A press outside still reaches its target.
+    fn dismiss_view_menu(app: *App, ctx: *Context) void {
+        if (app.diff.launcher == .closed) return;
+        for (ctx.frame_events()) |*event| {
+            if (event.handled) continue;
+            switch (event.data) {
+                .key => |key| {
+                    if (!key.mods.is_none()) continue;
+                    ctx.handle(event, @src());
+                    if (key.action != .press) continue;
+                    if (key.code == .enter or (key.code == .codepoint and key.codepoint == 'd')) {
+                        if (!app.panels.shown(.right)) app.toggle_side(.right);
+                    } else if (key.code != .escape) continue;
+                },
+                .mouse => |mouse| {
+                    if (mouse.action != .press) continue;
+                    for ([_]ymui.Id{ app.launcher_button, app.launcher_menu }) |id| {
+                        if (id == .none) continue;
+                        const rect = ctx.box_of(id) orelse continue;
+                        if (rect.contains(mouse.position)) break;
+                    } else {
+                        app.diff.launcher = .closed;
+                        ctx.refresh(@src());
+                    }
+                    continue;
+                },
+                else => continue,
+            }
+            app.diff.launcher = .closed;
+            ctx.refresh(@src());
+            return;
         }
     }
 

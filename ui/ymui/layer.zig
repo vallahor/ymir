@@ -42,7 +42,7 @@ pub const Layer = enum(u8) {
 
 /// Where a layer's card goes: on the frame (the first five), or next to its opener (the box
 /// open around `layer_begin`).
-pub const Placement = enum(u8) { center, top, bottom, top_right, bottom_right, below, above, parent_bottom };
+pub const Placement = enum(u8) { center, top, bottom, top_right, bottom_right, below, below_right, above, parent_bottom };
 
 pub const LayerOptions = struct {
     layer: Layer = .menu,
@@ -69,6 +69,7 @@ fn attach_points(placement: Placement) clay.FloatingAttachPoints {
         .top_right => .{ .element = .right_top, .parent = .right_top },
         .bottom_right => .{ .element = .right_bottom, .parent = .right_bottom },
         .below => .{ .element = .left_top, .parent = .left_bottom },
+        .below_right => .{ .element = .right_top, .parent = .right_bottom },
         .above => .{ .element = .left_bottom, .parent = .left_top },
     };
 }
@@ -76,7 +77,7 @@ fn attach_points(placement: Placement) clay.FloatingAttachPoints {
 fn on_frame(placement: Placement) bool {
     return switch (placement) {
         .center, .top, .bottom, .top_right, .bottom_right => true,
-        .below, .above, .parent_bottom => false,
+        .below, .below_right, .above, .parent_bottom => false,
     };
 }
 

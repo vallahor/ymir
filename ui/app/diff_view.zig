@@ -67,6 +67,8 @@ pub const Action = enum(u8) {
     restore,
 };
 
+pub const Launcher = enum { closed, center, right };
+
 /// The sizes of the pane in the unit of its metrics.
 pub const Sizes = struct {
     /// The tab strip, its active tab, the space before a tab's icon, its close button and
@@ -77,6 +79,8 @@ pub const Sizes = struct {
     tab_gap: f32,
     tab_close: f32,
     strip_button: f32,
+    tab_label_lane: f32,
+    launcher_width: f32,
     /// The toolbar's row, its labelled buttons and its square icon buttons.
     toolbar: f32,
     label_button: f32,
@@ -100,6 +104,8 @@ pub const Sizes = struct {
         .tab_gap = 7,
         .tab_close = 14,
         .strip_button = 24,
+        .tab_label_lane = 28,
+        .launcher_width = 236,
         .toolbar = 34,
         .label_button = 26,
         .tool_button = 24,
@@ -119,6 +125,8 @@ pub const Sizes = struct {
         .tab_gap = 1,
         .tab_close = 1,
         .strip_button = 2,
+        .tab_label_lane = 1,
+        .launcher_width = 28,
         .toolbar = 1,
         .label_button = 1,
         .tool_button = 2,
@@ -150,6 +158,7 @@ pub const Sizes = struct {
 
 /// The Changes view: the files, the branches and the toolbar's toggles.
 pub const DiffView = struct {
+    launcher: Launcher = .closed,
     files: [FILES_MAX]File = undefined,
     count: u32 = 0,
     paths: [PATH_BYTES_MAX]u8 = undefined,
@@ -248,7 +257,7 @@ pub fn draw(view: *DiffView, ctx: *Context, maxed: bool) Error!Action {
         .height = .grow,
     });
     const pane_width = if (ctx.box_of(pane)) |box| box.width else sizes.narrow + 1;
-    const action = try draw_strip(ctx, sizes, maxed);
+    const action = try draw_strip(view, ctx, sizes, maxed);
     if (ctx.metrics.unit == .pixel) try frame_layout.body_begin(ctx, @src());
     if (try draw_toolbar(view, ctx, sizes, pane_width)) ctx.refresh(@src());
     _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
@@ -280,32 +289,35 @@ fn strip_end(ctx: *Context) void {
     ymui.row_end(ctx);
 }
 
-fn tab_begin(ctx: *Context, sizes: Sizes, tag: []const u8) Error!void {
+fn tab_begin(ctx: *Context, sizes: Sizes, tag: []const u8, alignment: ymui.element.Align) Error!void {
     _ = try ymui.row_begin(ctx, @src(), .{
         .tag = tag,
         .height = .{ .fixed = sizes.tab_height },
         .square_bottom = ctx.metrics.unit == .pixel,
         .fill = if (ctx.metrics.unit == .pixel) .surface else .raised,
         .radius = .round,
-        .align_y = .center,
+        .align_y = alignment,
     });
     try space(ctx, @src(), sizes.tab_pad);
 }
 
-pub fn main_strip(ctx: *Context, sizes: Sizes) Error!void {
+pub fn main_strip(view: *DiffView, ctx: *Context, sizes: Sizes) Error!bool {
     try strip_begin(ctx, sizes, "center_tabs");
-    try tab_begin(ctx, sizes, "main_tab");
-    _ = try ymui.label(ctx, @src(), "Main", .{ .color = .strong, .wrap = .none });
+    try tab_begin(ctx, sizes, "main_tab", .start);
+    _ = try ymui.row_begin(ctx, @src(), .{ .height = .{ .fixed = sizes.tab_label_lane }, .align_y = .center });
+    _ = try ymui.label(ctx, @src(), "Main", .{ .role = .small, .color = .strong, .wrap = .none });
+    ymui.row_end(ctx);
     try space(ctx, @src(), sizes.tab_pad);
     ymui.row_end(ctx);
-    _ = try square(ctx, @src(), .plus, sizes.strip_button, false, false, "center_plus");
+    const picked = try view_launcher(view, ctx, sizes, .center);
     strip_end(ctx);
+    return picked;
 }
 
-fn draw_strip(ctx: *Context, sizes: Sizes, maxed: bool) Error!Action {
+fn draw_strip(view: *DiffView, ctx: *Context, sizes: Sizes, maxed: bool) Error!Action {
     var action: Action = .none;
     try strip_begin(ctx, sizes, "panel_tabs");
-    try tab_begin(ctx, sizes, "panel_tab");
+    try tab_begin(ctx, sizes, "panel_tab", .center);
     const icon: Icon = .file_diff;
     _ = try ymui.label(ctx, @src(), icon.glyph(), .{
         .color = .strong,
@@ -320,9 +332,8 @@ fn draw_strip(ctx: *Context, sizes: Sizes, maxed: bool) Error!Action {
     }
     try space(ctx, @src(), if (ctx.metrics.unit == .cell) sizes.tab_gap else sizes.tab_pad / 2);
     ymui.row_end(ctx);
-    // The `+` menu of the other surfaces comes with them.
-    _ = try square(ctx, @src(), .plus, sizes.strip_button, false, false, "surf_plus");
     try ymui.spacer(ctx, @src(), .none);
+    _ = try view_launcher(view, ctx, sizes, .right);
     if (maxed) {
         if (try ymui.button(ctx, @src(), "Restore layout", .{
             .tag = "panel_restore",
@@ -336,6 +347,42 @@ fn draw_strip(ctx: *Context, sizes: Sizes, maxed: bool) Error!Action {
     }
     strip_end(ctx);
     return action;
+}
+
+/// Both strips open the same choices. Keep rows disabled until their views exist.
+fn view_launcher(view: *DiffView, ctx: *Context, sizes: Sizes, owner: Launcher) Error!bool {
+    assert(owner != .closed);
+    const tag = if (owner == .center) "center_plus" else "surf_plus";
+    _ = try ymui.row_begin(ctx, @src(), .{ .key = .{ .text = tag } });
+    defer ymui.row_end(ctx);
+    if (try square(ctx, @src(), .plus, sizes.strip_button, view.launcher == owner, false, tag)) {
+        view.launcher = if (view.launcher == owner) .closed else owner;
+        ctx.refresh(@src());
+    }
+    if (view.launcher != owner) return false;
+    _ = try ymui.layer_begin(ctx, @src(), .{
+        .placement = if (owner == .center) .below else .below_right,
+        .trap = true,
+        .card = .{
+            .tag = "view_menu",
+            .direction = .column,
+            .width = .{ .fixed = sizes.launcher_width },
+            .padding = .sm,
+            .fill = .surface,
+            .border = .thin,
+            .radius = .round,
+        },
+    });
+    defer ymui.layer_end(ctx);
+    const picked = try ymui.list_item(ctx, @src(), "Diff", .{ .tag = "view_diff", .icon = .file_diff });
+    inline for (.{ "Files", "Plan", "Terminal", "Image", "/btw" }, .{ .folder, .file, .terminal, .file, .message_square }) |name, icon| {
+        _ = try ymui.list_item(ctx, @src(), name, .{ .key = .{ .text = name }, .icon = icon, .disabled = true });
+    }
+    if (picked) {
+        view.launcher = .closed;
+        ctx.refresh(@src());
+    }
+    return picked;
 }
 
 /// Draws the toolbar; true when a toggle changed the view.
