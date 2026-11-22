@@ -7,7 +7,9 @@
 -- (`ask`, `p246_matrix/stop`) or a path, and a named script runs even when SKIP lists it. Each
 -- script runs as `GUI --headless SCRIPT` with a clean environment (`env -i`), a private HOME and
 -- state folder under a short root in /tmp, its own working folder (shots go there), a timeout and
--- a low priority (`nice`), at most JOBS_MAX at once.
+-- a low priority (`nice`), at most JOBS_MAX at once. The run makes its root (it must not exist
+-- yet) and deletes only a root it made. YMIR_HEADLESS_ROOT=DIR names the root; else the run
+-- picks a new /tmp/yhc-N.
 --
 -- SKIP: one line per script, `NAME: reason`; `#` lines are comments. Every skipped script needs
 -- a reason.
@@ -25,9 +27,21 @@ if not gui then
   io.stderr:write("usage: ymir-server script tools/headless_check.lua GUI [SCRIPT...]\n")
   os.exit(2)
 end
+local PATH_PARTS_MAX = 256
+-- An absolute path with no `.` or `..` parts.
 local function absolute(p)
-  if p:sub(1, 1) == "/" or p:find("^%a:") then return p end
-  return path.join(fs.cwd(), p)
+  if not (p:sub(1, 1) == "/" or p:find("^%a:")) then p = path.join(fs.cwd(), p) end
+  local parts = {}
+  for part in p:gmatch("[^/]+") do
+    assert(#parts < PATH_PARTS_MAX, "headless: a path has too many parts: " .. p)
+    if part == ".." then
+      if #parts > 0 then parts[#parts] = nil end
+    elseif part ~= "." then
+      parts[#parts + 1] = part
+    end
+  end
+  local lead = p:sub(1, 1) == "/" and "/" or ""
+  return lead .. table.concat(parts, "/")
 end
 gui = absolute(gui)
 if not fs.exists(gui) then
@@ -104,8 +118,47 @@ local function real_args(file)
   return args
 end
 
-local root = ("/tmp/yhc-%d"):format(math.floor(time.now() * 1000) % 1000000000)
 local PATH = env.get("PATH") or "/usr/bin:/bin"
+-- The run's root: nil until the run made it. Only a root the run made is deleted.
+local root = nil
+local ROOT_TRIES_MAX = 16
+
+-- Makes the run's private root. `mkdir` without -p fails when the folder exists, so two runs
+-- never share a root and a folder made by another never becomes this run's root.
+local function make_root()
+  local wanted = env.get("YMIR_HEADLESS_ROOT")
+  if wanted and wanted ~= "" then
+    local r = proc.run({ "mkdir", "-m", "700", absolute(wanted) }, { timeout = 10 })
+    if not r.ok then
+      error("the root " .. wanted .. " exists or cannot be made: " .. tostring(r.stderr))
+    end
+    root = absolute(wanted)
+    return
+  end
+  math.randomseed(math.floor(time.now() * 1000000) % 1000000007, math.floor(time.clock() * 1000000))
+  for _ = 1, ROOT_TRIES_MAX do
+    local candidate = ("/tmp/yhc-%d"):format(math.random(1, 999999999))
+    local r = proc.run({ "mkdir", "-m", "700", candidate }, { timeout = 10 })
+    if r.ok then
+      root = candidate
+      return
+    end
+  end
+  error(("no new root in /tmp after %d tries"):format(ROOT_TRIES_MAX))
+end
+
+-- The suite name of a script given by name or path: its path under FOLDER without `.txt`
+-- (`ask`, `p246_matrix/stop`), so SKIP and the fixture builders know it in both forms. A file
+-- outside the suite keeps its own path as its name. Nil: no such script.
+local function suite_name(name)
+  local file = name
+  if not (fs.exists(file) and not fs.is_dir(file)) then file = path.join(FOLDER, name .. ".txt") end
+  if not fs.exists(file) then return nil end
+  file = absolute(file)
+  local prefix = FOLDER .. "/"
+  if file:sub(1, #prefix) == prefix then return file:sub(#prefix + 1):gsub("%.txt$", ""), file end
+  return (name:gsub("%.txt$", "")), file
+end
 
 -- A clean environment: only these variables.
 local function clean(argv, vars)
@@ -270,14 +323,11 @@ local function body()
   local fixtures = fixture_names()
   local queue = {}
   for _, name in ipairs(names) do
-    local file = name
-    if not fs.exists(file) then file = path.join(FOLDER, name .. ".txt") end
-    if not fs.exists(file) then
+    local short, file = suite_name(name)
+    if not short then
       failed = failed + 1
       print("FAIL " .. name .. ": no such script")
     else
-      file = absolute(file)
-      local short = name:gsub("%.txt$", "")
       local real = real_args(file)
       if skips[short] and not named then
         skip(short, skips[short])
@@ -291,7 +341,7 @@ local function body()
       end
     end
   end
-  assert(fs.mkdir(root))
+  make_root()
   local jobs_max = REAL and 1 or JOBS_MAX
   local running = {}
   local next_index = 1
@@ -338,6 +388,6 @@ if not ok then
   print("FAIL setup: " .. tostring(err))
 end
 for _, h in ipairs(handles) do h:kill() end
-fs.remove_tree(root)
+if root then fs.remove_tree(root) end
 print(("headless: %d passed, %d failed, %d skipped"):format(passed, failed, skipped))
 os.exit(failed == 0 and 0 or 1)

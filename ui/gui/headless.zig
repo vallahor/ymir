@@ -1507,7 +1507,8 @@ test "headless: advance, fake-model, drop, expect-notdef, host-build and window 
 test "headless: wait-session takes the session's id ending and an optional time" {
     const gpa = std.testing.allocator;
     var diagnostics: Diagnostics = .{};
-    var script = try parse(gpa, std.testing.io, "wait-session aaa 3000\nwait-session bbb", "", &diagnostics);
+    const source = "wait-session aaa 3000\nwait-session bbb";
+    var script = try parse(gpa, std.testing.io, source, "", &diagnostics);
     defer script.deinit(gpa);
     const commands = script.entries.items(.command);
     try std.testing.expectEqual(2, commands.len);
