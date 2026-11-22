@@ -178,7 +178,7 @@ test "app card: a select dialog in the flow, 2 picks, Escape cancels, in pixels"
 }
 
 /// `/` opens the palette; Enter opens the settings and a setting's values; Escape goes back one
-/// level at a time; a value is a `settings/write` intent.
+/// level at a time; a value is a `settings/write` intent, and the palette closes.
 fn palette_frames(
     frame_metrics: Metrics,
     comptime root_golden: []const u8,
@@ -229,7 +229,7 @@ fn palette_frames(
     try testing.expect(!app.palette.shown);
     try testing.expectEqual(Intent.none, app.take_intent());
 
-    // Again, down to the settings row and to a value: Enter writes it, and the settings show.
+    // Again, down to the settings row and to a value: Enter writes it, and the palette closes.
     try t.type_char('/');
     try t.press_key(.down, .{});
     try t.press_key(.enter, .{});
@@ -238,8 +238,8 @@ fn palette_frames(
     try t.press_key(.down, .{});
     try t.press_key(.enter, .{});
     try screen.settle();
-    try testing.expect(app.palette.shown);
-    try testing.expectEqual(.settings, app.palette.level);
+    try testing.expect(!app.palette.shown);
+    try testing.expectEqual(.root, app.palette.level);
     const chosen: Intent = .{ .write_setting = .{ .setting = .{ .setting = search, .value = 1 } } };
     try testing.expectEqual(chosen, app.take_intent());
 }
@@ -250,6 +250,32 @@ test "app palette: levels, Escape back one level, a setting's value, in cells" {
 
 test "app palette: levels, Escape back one level, a setting's value, in pixels" {
     try palette_frames(pixels, "palette_root_pixels.txt", "palette_values_pixels.txt");
+}
+
+test "app palette: Up and Down wrap at the ends; a changed filter puts the cursor on the first row" {
+    var screen: Screen = .{};
+    try screen.init(cells);
+    defer screen.deinit();
+    const app = &screen.app;
+    try app.palette.fill(gpa, .{ .commands = &.{.{ .name = "review" }} }, .{}, &.{});
+    try screen.t.type_char('/');
+    try screen.settle();
+    var buffer: [palette_file.ROWS_MAX]palette_file.Row = undefined;
+    const last: u32 = @intCast(app.palette.rows(&app.status, &buffer).len - 1);
+    try screen.t.press_key(.up, .{});
+    try screen.settle();
+    try testing.expectEqual(last, app.palette.cursor);
+    try screen.t.press_key(.down, .{});
+    try screen.settle();
+    try testing.expectEqual(0, app.palette.cursor);
+    try screen.t.press_key(.down, .{});
+    try screen.t.write_text("se");
+    try screen.settle();
+    try testing.expectEqual(0, app.palette.cursor);
+    try screen.t.press_key(.down, .{});
+    try screen.t.press_key(.backspace, .{});
+    try screen.settle();
+    try testing.expectEqual(0, app.palette.cursor);
 }
 
 test "app palette: a command goes into the composer; / in a typed text is text" {
@@ -287,12 +313,12 @@ test "app palette: with no model listed the models level says to type provider/i
     try screen.t.write_text("anthropic/claude-x");
     try screen.t.press_key(.enter, .{});
     try screen.settle();
-    try testing.expectEqual(.root, app.palette.level);
+    try testing.expect(!app.palette.shown);
     try testing.expectEqual(Intent{ .write_setting = .typed }, app.take_intent());
     try testing.expectEqualStrings("anthropic/claude-x", app.palette.typed());
 }
 
-test "app palette: Enter on a boolean asks for one write at its scope; the palette stays" {
+test "app palette: Enter on a boolean asks for one write at its scope; the palette closes" {
     var screen: Screen = .{};
     try screen.init(cells);
     defer screen.deinit();
@@ -305,15 +331,17 @@ test "app palette: Enter on a boolean asks for one write at its scope; the palet
     try screen.t.write_text("auto");
     try screen.t.press_key(.enter, .{});
     try screen.settle();
-    try testing.expect(app.palette.shown);
+    try testing.expect(!app.palette.shown);
     const toggle: palette_file.Chosen = .{ .toggle = .{ .entry = 0, .on = true } };
     try testing.expectEqual(Intent{ .write_setting = toggle }, app.take_intent());
     try testing.expectEqual(Intent.none, app.take_intent());
     const write = app.palette.write_of(toggle).?;
     try testing.expectEqualStrings("auto_download", write.key);
     try testing.expectEqual(wire.WriteScope.project, write.scope);
-    // The written value shows beside the key; Enter again turns it off.
+    // The written value shows beside the key; Enter on it again turns it off.
     app.take_setting("auto_download", .{ .bool = true });
+    try screen.t.type_char('/');
+    try screen.t.write_text("auto");
     try screen.t.press_key(.enter, .{});
     try screen.settle();
     const off: palette_file.Chosen = .{ .toggle = .{ .entry = 0, .on = false } };
@@ -405,9 +433,7 @@ test "app themes: Enter writes the theme; the server's value keeps it" {
     try screen.t.press_key(.up, .{});
     try screen.t.press_key(.enter, .{});
     try screen.settle();
-    // Back to the level that opened the themes; its row shows the new theme.
-    try testing.expect(app.palette.shown);
-    try testing.expectEqual(.root, app.palette.level);
+    try testing.expect(!app.palette.shown);
     const targino = @backingInt(ymui.themes.ThemeId.targino);
     const setting: palette_file.Chosen = .{
         .setting = .{ .setting = status_file.THEME_SETTING, .value = targino },
