@@ -188,7 +188,10 @@ fn diagram(gpa: Allocator, sha: []const u8, boxes: Boxes) !Image {
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    if (args.len != 4) return error.ExpectedReferencePngMatchedDirCandidatesDir;
+    const one = args.len == 5;
+    if (args.len != 4 and !one) return error.ExpectedReferencePngMatchedDirCandidatesDir;
+    if (one) _ = std.meta.stringToEnum(enum { @"--matched-only" }, args[3]) orelse
+        return error.UnknownComparisonMode;
     const io = init.io;
     const gpa = init.gpa;
     var out = try Dir.cwd().openDir(io, OUTPUT, .{});
@@ -198,6 +201,21 @@ pub fn main(init: std.process.Init) !void {
     _ = try std.fmt.hexToBytes(&pin, "26a8eac3ccafa3d8442b3c3979ccbea673e20a7c5fc19b31c6ee9aef57d689a7");
     var reference = try load_crop(gpa, io, args[1], pin);
     defer reference.deinit(gpa);
+    if (one) {
+        const sha = args[4];
+        if (sha.len < 7 or sha.len > 40) return error.InvalidRevision;
+        for (sha) |byte| if (!std.ascii.isHex(byte)) return error.InvalidRevision;
+        const path = try std.fs.path.join(arena, &.{ args[2], sha, "frame.png" });
+        var matched = try load_crop(gpa, io, path, null);
+        defer matched.deinit(gpa);
+        var side = try pair(gpa, reference, matched);
+        defer side.deinit(gpa);
+        try out.createDir(io, sha, .default_dir);
+        const name = try arena.print("{s}/side-by-side.png", .{sha});
+        try save(gpa, io, out, name, side, &sums.writer);
+        const receipt = try arena.print("{s}/SHA256SUMS", .{sha});
+        return out.writeFile(io, .{ .sub_path = receipt, .data = sums.written() });
+    }
     try save(gpa, io, out, "reference.png", reference, &sums.writer);
     for (REVISIONS) |sha| {
         const matched_path = try std.fs.path.join(arena, &.{ args[2], sha, "frame.png" });

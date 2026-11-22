@@ -38,4 +38,8 @@ V=docs/parity/visual
     -- "$V/reference/scene.png" "$V/matched" "$V/candidates"
 ```
 
-[SHA256SUMS](SHA256SUMS) covers every comparison PNG. Paths are relative to this folder.
+[SHA256SUMS](SHA256SUMS) covers the six revision sets above. Paths are relative to this folder.
+
+For a new matched capture, replace `"$V/candidates"` in the command with `--matched-only "$SHA"`.
+The helper reads `"$V/matched/$SHA/frame.png"` and creates `$SHA/side-by-side.png` and its checksum.
+It refuses to replace an existing revision directory. It does not write a reference image.
