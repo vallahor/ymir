@@ -142,11 +142,27 @@ pub const Span = struct {
     url_len: u32 = 0,
 };
 
+/// The ends an inline part looks ahead for.
+const Closer = enum(u8) { backtick, stars, bracket, paren };
+
+/// The first match of a closer at or after a search start. The searches of one line move
+/// forward, so a later search that starts inside [from, at] gets `at` again and reads no byte
+/// twice: a line full of open parts parses in time linear in its length.
+const Found = struct {
+    /// The start of the search that found `at`; maxInt(u32): no search yet.
+    from: u32 = std.math.maxInt(u32),
+    /// The first match at or after `from`; the text length: none.
+    at: u32 = 0,
+};
+
 /// The inline parts of one line, one per `next` call. Adjacent plain parts come as one part.
 /// Each call moves on at least one byte.
 pub const Inline = struct {
     text: []const u8,
     position: u32 = 0,
+    found: std.enums.EnumArray(Closer, Found) = .initFill(.{}),
+    /// The bytes the closer searches read (saturated): at most one pass per closer kind.
+    scanned: u32 = 0,
 
     pub fn init(text: []const u8) Inline {
         assert(text.len <= std.math.maxInt(u32));
@@ -176,30 +192,53 @@ pub const Inline = struct {
         return parts.text[span.url_start..][0..span.url_len];
     }
 
+    /// The first `closer` at or after `from`; null: none.
+    fn find(parts: *Inline, closer: Closer, from_wanted: u32) ?u32 {
+        const text = parts.text;
+        const from: u32 = @min(from_wanted, @as(u32, @intCast(text.len)));
+        const found = parts.found.getPtr(closer);
+        if (found.from <= from and from <= found.at) {
+            return if (found.at < text.len) found.at else null;
+        }
+        var at = from;
+        while (at < text.len) : (at += 1) {
+            parts.scanned +|= 1;
+            const hit = switch (closer) {
+                .backtick => text[at] == '`',
+                .stars => text[at] == '*' and at + 1 < text.len and text[at + 1] == '*',
+                .bracket => text[at] == ']',
+                .paren => text[at] == ')',
+            };
+            if (hit) break;
+        }
+        found.* = .{ .from = from, .at = at };
+        return if (at < text.len) at else null;
+    }
+
     fn raw(parts: *Inline) ?Span {
         const text = parts.text;
         const start: u32 = parts.position;
         if (start >= text.len) return null;
         switch (text[start]) {
-            '`' => if (std.mem.findScalarPos(u8, text, start + 1, '`')) |end| {
+            '`' => if (parts.find(.backtick, start + 1)) |end| {
                 if (end > start + 1) {
                     parts.position = @intCast(end + 1);
                     return .{ .kind = .code, .start = start + 1, .len = @intCast(end - start - 1) };
                 }
             },
             '*' => if (std.mem.startsWith(u8, text[start..], "**")) {
-                if (std.mem.findPos(u8, text, start + 2, "**")) |end| {
+                if (parts.find(.stars, start + 2)) |end| {
                     if (end > start + 2) {
-                        parts.position = @intCast(end + 2);
-                        const len: u32 = @intCast(end - start - 2);
+                        parts.position = end + 2;
+                        const len: u32 = end - start - 2;
                         return .{ .kind = .bold, .start = start + 2, .len = len };
                     }
                 }
             },
-            '[' => if (std.mem.findScalarPos(u8, text, start + 1, ']')) |close| {
+            '[' => if (parts.find(.bracket, start + 1)) |close| {
                 const has_url = close + 1 < text.len and text[close + 1] == '(';
                 if (has_url and close > start + 1) {
-                    if (std.mem.findScalarPos(u8, text, close + 2, ')')) |end| {
+                    if (parts.find(.paren, close + 2)) |end| {
                         parts.position = @intCast(end + 1);
                         return .{
                             .kind = .link,
@@ -335,4 +374,22 @@ test "markdown: inline code, bold and links; an open one is text" {
     const open = "a `b and **c and [d] (e) and [f](g";
     try expect_spans(open, &.{.{ .text, open, "" }});
     try expect_spans("``, ****, []()", &.{.{ .text, "``, ****, []()", "" }});
+}
+
+test "markdown: a 64 KiB line of open parts parses in steps linear in its length" {
+    const len = 64 * 1024;
+    const line = try testing.allocator.alloc(u8, len);
+    defer testing.allocator.free(line);
+    const patterns = [_][]const u8{ "[", "**", "*", "`", "[a](", "[a]" };
+    for (patterns) |pattern| {
+        for (line, 0..) |*byte, i| byte.* = pattern[i % pattern.len];
+        var parts: Inline = .init(line);
+        // No part closes: the line is one plain part.
+        const span = parts.next() orelse return error.TestExpectedSpan;
+        try testing.expectEqual(SpanKind.text, span.kind);
+        try testing.expectEqual(len, span.len);
+        try testing.expectEqual(@as(?Span, null), parts.next());
+        // Each closer kind reads each byte at most once.
+        try testing.expect(parts.scanned <= 4 * len);
+    }
 }
