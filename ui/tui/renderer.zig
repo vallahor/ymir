@@ -144,6 +144,11 @@ pub const Renderer = struct {
     last: FrameStats = .{},
     /// The terminal is gone (its read gave the end): the loop ends, and `wait` returns at once.
     input_ended: bool = false,
+    /// The window title as `title_text` gave it; `title_len` 0: no title yet.
+    title: [TITLE_BYTES_MAX]u8 = undefined,
+    title_len: u16 = 0,
+    /// The title changed since the frame that wrote it last.
+    title_changed: bool = false,
 
     pub const support_mouse = true;
     pub const support_hover = true;
@@ -263,6 +268,13 @@ pub const Renderer = struct {
             .sync = false,
         });
         try r.write_caret(w, frame.extras.caret, w.end > body);
+        // A screen drawn whole (the first frame, a resize) also writes the title again.
+        if (r.title_len > 0 and (r.title_changed or r.clear_next)) {
+            try w.writeAll("\x1b]2;");
+            try w.writeAll(r.title[0..r.title_len]);
+            try w.writeAll("\x1b\\");
+        }
+        r.title_changed = false;
         if (w.end == body) {
             w.end = 0;
         } else {
@@ -367,13 +379,16 @@ pub const Renderer = struct {
     /// OSC 52 comes in C3; until then a copy does not reach the terminal.
     pub fn clipboard_set(_: *Renderer, _: []const u8) void {}
 
-    /// OSC 2 with the text of `title_text`; the terminal pops the old title at the end.
+    /// Keeps the text of `title_text`; the next `end_frame` writes it as OSC 2 when it
+    /// changed. The terminal pops the old title at the end.
     pub fn title_set(r: *Renderer, text: []const u8) void {
-        const terminal = &(r.terminal orelse return);
         var buffer: [TITLE_BYTES_MAX]u8 = undefined;
-        terminal.write("\x1b]2;") catch return;
-        terminal.write(title_text(&buffer, text)) catch return;
-        terminal.write("\x1b\\") catch return;
+        const title = title_text(&buffer, text);
+        assert(title.len <= r.title.len);
+        if (std.mem.eql(u8, title, r.title[0..r.title_len])) return;
+        @memcpy(r.title[0..title.len], title);
+        r.title_len = @intCast(title.len);
+        r.title_changed = true;
     }
 };
 
