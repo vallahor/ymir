@@ -12,6 +12,7 @@ const event_file = @import("event.zig");
 const id_file = @import("id.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
+const text_edit = @import("text_edit.zig");
 
 const Context = context.Context;
 const Error = context.Error;
@@ -19,6 +20,8 @@ const Id = id_file.Id;
 const Key = id_file.Key;
 const Point = metrics.Point;
 const SourceLocation = std.lang.SourceLocation;
+const Direction = text_edit.Direction;
+pub const Undo = text_edit.Undo;
 
 const assert = std.debug.assert;
 
@@ -29,6 +32,9 @@ pub const TextBuffer = struct {
     /// A caret the caller set with the text: the input moves its caret there (and drops its
     /// selection) in its next frame. `set` puts it at the end.
     caret_to: ?u32 = null,
+    /// The caller recorded its change of the text as an undo step: with `caret_to` the undo
+    /// steps stay.
+    undo_kept: bool = false,
 
     pub fn init(bytes: []u8) TextBuffer {
         assert(bytes.len <= std.math.maxInt(u32));
@@ -75,32 +81,10 @@ fn fit_codepoints(bytes: []const u8, room: usize) u32 {
     return @intCast(end);
 }
 
-fn previous_boundary(bytes: []const u8, at: u32) u32 {
-    if (at == 0) return 0;
-    var index = at - 1;
-    for (0..3) |_| {
-        if (index == 0) break;
-        if (bytes[index] & 0xc0 != 0x80) break;
-        index -= 1;
-    }
-    return index;
-}
-
-fn next_boundary(bytes: []const u8, at: u32) u32 {
-    if (at >= bytes.len) return @intCast(bytes.len);
-    const length = std.unicode.utf8ByteSequenceLength(bytes[at]) catch 1;
-    return @intCast(@min(bytes.len, at + length));
-}
-
-fn line_start(bytes: []const u8, at: u32) u32 {
-    const found = std.mem.findScalarLast(u8, bytes[0..at], '\n') orelse return 0;
-    return @intCast(found + 1);
-}
-
-fn line_end(bytes: []const u8, at: u32) u32 {
-    const found = std.mem.findScalar(u8, bytes[at..], '\n') orelse return @intCast(bytes.len);
-    return @intCast(at + found);
-}
+const previous_boundary = text_edit.previous_boundary;
+const next_boundary = text_edit.next_boundary;
+const line_start = text_edit.line_start;
+const line_end = text_edit.line_end;
 
 fn line_index(bytes: []const u8, at: u32) u32 {
     return @intCast(std.mem.count(u8, bytes[0..at], "\n"));
@@ -174,6 +158,22 @@ pub const InputOptions = struct {
     placeholder: []const u8 = "",
     disabled: bool = false,
     tab_index: u16 = 0,
+    /// The undo steps of the text (Ctrl or Super with Z, and with Shift for redo). Null: no
+    /// undo. A text set from outside (`TextBuffer.caret_to`) clears them.
+    undo: ?*Undo = null,
+    /// Where the word keys step code words (an @mention).
+    word_scope: ?text_edit.WordScope = null,
+    /// The atomic tokens: each shows as a chip, a delete takes one whole, and the caret does not
+    /// stop inside one.
+    chips: ?text_edit.Chips = null,
+    paste_hook: ?PasteHook = null,
+};
+
+/// The caller's look at a paste before it goes in: the text that goes in its place (a chip), or
+/// null for the pasted text itself.
+pub const PasteHook = struct {
+    context: *anyopaque,
+    function: *const fn (context: *anyopaque, pasted: []const u8) ?[]const u8,
 };
 
 pub const InputResult = struct {
@@ -183,6 +183,8 @@ pub const InputResult = struct {
     submitted: bool = false,
     /// The input holds the focus after this frame's events (a press may give it).
     focused: bool = false,
+    /// The caret after this frame's events.
+    caret: u32 = 0,
 };
 
 /// A text input over `buffer`. Tab reaches it and leaves it; Escape drops a selection.
@@ -212,6 +214,10 @@ pub fn text_input(
     if (buffer.caret_to) |at| {
         edit.move(@min(at, buffer.len), false);
         buffer.caret_to = null;
+        if (options.undo) |undo| {
+            if (!buffer.undo_kept) undo.clear();
+        }
+        buffer.undo_kept = false;
     }
     edit.caret = @min(edit.caret, buffer.len);
     edit.anchor = @min(edit.anchor, buffer.len);
@@ -227,6 +233,7 @@ pub fn text_input(
         result = keys(ctx, src, buffer, edit, options);
     }
     result.focused = hit.focused;
+    result.caret = edit.caret;
     // The view follows the caret.
     const caret_line = line_index(buffer.text(), edit.caret);
     if (caret_line < edit.top_line) edit.top_line = caret_line;
@@ -381,6 +388,7 @@ fn draw_lines(
                 [3][]const u8{ text[from..edit.caret], look.composition, text[edit.caret..end] }
             else
                 [3][]const u8{ text[from..a], text[a..b], text[b..end] };
+            const starts = [3]u32{ from, a, b };
             for (parts, 0..) |part, index| {
                 if (part.len == 0) continue;
                 if (index == 1 and caret_here) {
@@ -400,12 +408,18 @@ fn draw_lines(
                         .fill = .text_selection,
                     });
                 }
-                _ = try element.label(ctx, src, part, .{
-                    .key = .{ .number = index },
-                    .role = options.role,
-                    .color = color,
-                    .wrap = .none,
-                });
+                const chips = if (caret_here) null else options.chips;
+                try draw_part(
+                    ctx,
+                    src,
+                    text,
+                    starts[index],
+                    part,
+                    index,
+                    color,
+                    options.role,
+                    chips,
+                );
                 if (chosen) element.box_end(ctx);
             }
             element.box_end(ctx);
@@ -413,6 +427,77 @@ fn draw_lines(
         if (end >= text.len) break;
         start = end + 1;
     }
+}
+
+/// A part of a line at byte `start` of `text`: plain labels, and a chip (the raised fill, the
+/// accent color) for each chip in it. The chips do not cross a line or a selection edge.
+fn draw_part(
+    ctx: *Context,
+    src: SourceLocation,
+    text: []const u8,
+    start: u32,
+    part: []const u8,
+    index: usize,
+    color: command.ColorToken,
+    role: metrics.TextRole,
+    chips_or_null: ?text_edit.Chips,
+) Error!void {
+    const end: u32 = start + @as(u32, @intCast(part.len));
+    const chips = chips_or_null orelse return plain_part(ctx, src, part, index, color, role);
+    var chip = chips(text, start) orelse return plain_part(ctx, src, part, index, color, role);
+    if (chip.start >= end) return plain_part(ctx, src, part, index, color, role);
+    var at = start;
+    // Each pass draws one chip or the rest: at most a chip per byte, and the rest.
+    for (0..part.len + 1) |_| {
+        const chip_start = @max(chip.start, at);
+        const chip_end = @min(chip.end, end);
+        if (chip_start > at) {
+            _ = try element.label(ctx, src, text[at..chip_start], .{
+                .key = .{ .number = at },
+                .role = role,
+                .color = color,
+                .wrap = .none,
+            });
+        }
+        _ = try element.box_begin(ctx, src, .{
+            .key = .{ .number = chip_start },
+            .tag = "chip",
+            .fill = .raised,
+        });
+        _ = try element.label(ctx, src, text[chip_start..chip_end], .{
+            .role = role,
+            .color = .accent,
+            .wrap = .none,
+        });
+        element.box_end(ctx);
+        at = chip_end;
+        chip = chips(text, chip.end) orelse break;
+        if (chip.start >= end) break;
+    }
+    if (at < end) {
+        _ = try element.label(ctx, src, text[at..end], .{
+            .key = .{ .number = at },
+            .role = role,
+            .color = color,
+            .wrap = .none,
+        });
+    }
+}
+
+fn plain_part(
+    ctx: *Context,
+    src: SourceLocation,
+    part: []const u8,
+    index: usize,
+    color: command.ColorToken,
+    role: metrics.TextRole,
+) Error!void {
+    _ = try element.label(ctx, src, part, .{
+        .key = .{ .number = index },
+        .role = role,
+        .color = color,
+        .wrap = .none,
+    });
 }
 
 /// The byte under `position`: its line from the top line, then the nearest codepoint edge.
@@ -487,7 +572,7 @@ fn pointer(
 
 /// The keys and pastes of a focused input. While the IME composes, the keys with no text are
 /// its own (Enter, Backspace and the arrows edit the composition): the input drops them. The
-/// commit is a key with its text.
+/// commit is a key with its text. A caret that lands in an atomic token goes to its edge.
 fn keys(
     ctx: *Context,
     src: SourceLocation,
@@ -497,6 +582,8 @@ fn keys(
 ) InputResult {
     var result: InputResult = .{};
     var composing = ctx.composing_at_begin;
+    const caret_before = edit.caret;
+    const len_before = buffer.len;
     for (ctx.frame_events()) |*event| {
         if (event.handled) continue;
         switch (event.data) {
@@ -505,7 +592,13 @@ fn keys(
                 ctx.handle(event, src);
             },
             .paste => |paste| {
-                const pasted = ctx.event_text(paste.text);
+                const raw = ctx.event_text(paste.text);
+                const hooked = if (options.paste_hook) |hook| hook.function(
+                    hook.context,
+                    raw,
+                ) else null;
+                const pasted = hooked orelse raw;
+                record(ctx, buffer, edit, options, .step, true);
                 if (options.multiline) {
                     insert(buffer, edit, pasted);
                 } else {
@@ -527,13 +620,78 @@ fn keys(
             else => {},
         }
     }
+    if (options.chips) |chips| {
+        if (edit.caret != caret_before or buffer.len != len_before) {
+            const direction: Direction = if (buffer.len != len_before)
+                .none
+            else if (edit.caret > caret_before)
+                .forward
+            else
+                .backward;
+            const at = text_edit.snap_to_chip(chips, buffer.text(), edit.caret, direction);
+            assert(at <= buffer.len);
+            if (!edit.selected()) edit.anchor = at;
+            edit.caret = at;
+        }
+    }
     return result;
+}
+
+/// Before an edit: an undo step, unless the edit continues the last one.
+fn record(
+    ctx: *const Context,
+    buffer: *const TextBuffer,
+    edit: *const Edit,
+    options: InputOptions,
+    kind: Undo.Kind,
+    force: bool,
+) void {
+    const undo = options.undo orelse return;
+    undo.record(buffer.text(), edit.caret, edit.anchor, kind, force, ctx.now_ms);
+}
+
+fn moved(options: InputOptions) void {
+    if (options.undo) |undo| undo.moved();
 }
 
 fn insert(buffer: *TextBuffer, edit: *Edit, text: []const u8) void {
     const start, const end = edit.selection();
     const added = buffer.replace(start, end, text);
     edit.move(start + added, false);
+}
+
+/// Typed text replaces the selection; an edit of a selection is an undo step of its own.
+fn type_text(
+    ctx: *const Context,
+    buffer: *TextBuffer,
+    edit: *Edit,
+    options: InputOptions,
+    text: []const u8,
+) void {
+    record(ctx, buffer, edit, options, .insert, edit.selected());
+    insert(buffer, edit, text);
+}
+
+/// Deletes the selection, else the bytes between the caret and `to`. False: nothing to delete.
+fn delete_to(
+    ctx: *const Context,
+    buffer: *TextBuffer,
+    edit: *Edit,
+    options: InputOptions,
+    to: u32,
+) bool {
+    assert(to <= buffer.len);
+    var start, var end = edit.selection();
+    const selected = start != end;
+    if (!selected) {
+        start = @min(edit.caret, to);
+        end = @max(edit.caret, to);
+    }
+    if (start == end) return false;
+    record(ctx, buffer, edit, options, .delete, selected);
+    _ = buffer.replace(start, end, "");
+    edit.move(start, false);
+    return true;
 }
 
 /// A paste on one line: each new line becomes a space, in one edit.
@@ -556,6 +714,113 @@ fn insert_one_line(buffer: *TextBuffer, edit: *Edit, text: []const u8) void {
     edit.move(at, false);
 }
 
+/// How far a move or a delete goes.
+const Unit = enum(u8) { grapheme, word, line };
+
+/// What an edit key does.
+const Command = union(enum) {
+    left: Unit,
+    right: Unit,
+    delete_back: Unit,
+    delete_forward: Unit,
+    /// To the end of the line; at its end, the new line.
+    kill_line,
+    line_start,
+    line_end,
+    text_start,
+    text_end,
+    select_all,
+    copy,
+    cut,
+    undo,
+    redo,
+};
+
+/// The one modifier held with a key, besides Shift.
+const Held = enum(u8) { none, alt, ctrl, super };
+
+const ShiftRule = enum(u8) { any, without, with };
+
+const Binding = struct {
+    code: event_file.KeyCode,
+    /// The key's codepoint when `code` is `.codepoint`.
+    codepoint: u21 = 0,
+    held: Held,
+    shift: ShiftRule = .any,
+    command: Command,
+};
+
+/// The edit keys. Alt and Ctrl step words, Super (the Command key of macOS) steps to the line
+/// edges; inside a word scope both step code words. Shift with a move extends the selection.
+/// Ctrl or Super with a letter is an edit shortcut (a terminal sends no Super).
+const BINDINGS = [_]Binding{
+    .{ .code = .left, .held = .none, .command = .{ .left = .grapheme } },
+    .{ .code = .left, .held = .alt, .command = .{ .left = .word } },
+    .{ .code = .left, .held = .ctrl, .command = .{ .left = .word } },
+    .{ .code = .left, .held = .super, .command = .{ .left = .line } },
+    .{ .code = .right, .held = .none, .command = .{ .right = .grapheme } },
+    .{ .code = .right, .held = .alt, .command = .{ .right = .word } },
+    .{ .code = .right, .held = .ctrl, .command = .{ .right = .word } },
+    .{ .code = .right, .held = .super, .command = .{ .right = .line } },
+    .{ .code = .backspace, .held = .none, .command = .{ .delete_back = .grapheme } },
+    .{ .code = .backspace, .held = .alt, .command = .{ .delete_back = .word } },
+    .{ .code = .backspace, .held = .ctrl, .command = .{ .delete_back = .word } },
+    .{ .code = .backspace, .held = .super, .command = .{ .delete_back = .line } },
+    .{ .code = .delete, .held = .none, .command = .{ .delete_forward = .grapheme } },
+    .{ .code = .delete, .held = .alt, .command = .{ .delete_forward = .word } },
+    .{ .code = .delete, .held = .ctrl, .command = .{ .delete_forward = .word } },
+    .{ .code = .delete, .held = .super, .command = .{ .delete_forward = .line } },
+    .{ .code = .home, .held = .none, .command = .line_start },
+    .{ .code = .end, .held = .none, .command = .line_end },
+    .{ .code = .up, .held = .super, .command = .text_start },
+    .{ .code = .down, .held = .super, .command = .text_end },
+    .{
+        .code = .codepoint,
+        .codepoint = 'k',
+        .held = .ctrl,
+        .shift = .without,
+        .command = .kill_line,
+    },
+    .{ .code = .codepoint, .codepoint = 'a', .held = .ctrl, .command = .select_all },
+    .{ .code = .codepoint, .codepoint = 'a', .held = .super, .command = .select_all },
+    .{ .code = .codepoint, .codepoint = 'c', .held = .ctrl, .command = .copy },
+    .{ .code = .codepoint, .codepoint = 'c', .held = .super, .command = .copy },
+    .{ .code = .codepoint, .codepoint = 'x', .held = .ctrl, .command = .cut },
+    .{ .code = .codepoint, .codepoint = 'x', .held = .super, .command = .cut },
+    .{ .code = .codepoint, .codepoint = 'z', .held = .ctrl, .shift = .without, .command = .undo },
+    .{ .code = .codepoint, .codepoint = 'z', .held = .super, .shift = .without, .command = .undo },
+    .{ .code = .codepoint, .codepoint = 'z', .held = .ctrl, .shift = .with, .command = .redo },
+    .{ .code = .codepoint, .codepoint = 'z', .held = .super, .shift = .with, .command = .redo },
+};
+
+fn held_of(mods: event_file.Modifiers) ?Held {
+    const count = @as(
+        u8,
+        @intFromBool(mods.alt),
+    ) + @intFromBool(mods.ctrl) + @intFromBool(mods.super);
+    if (count > 1) return null;
+    if (mods.alt) return .alt;
+    if (mods.ctrl) return .ctrl;
+    if (mods.super) return .super;
+    return .none;
+}
+
+/// The command of a key in BINDINGS, or null.
+fn command_of(key: event_file.Key) ?Command {
+    const held = held_of(key.mods) orelse return null;
+    for (BINDINGS) |binding| {
+        if (binding.code != key.code or binding.held != held) continue;
+        if (key.code == .codepoint and binding.codepoint != key.codepoint) continue;
+        const shift_ok = switch (binding.shift) {
+            .any => true,
+            .without => !key.mods.shift,
+            .with => key.mods.shift,
+        };
+        if (shift_ok) return binding.command;
+    }
+    return null;
+}
+
 /// One key; true when the input took it.
 fn key_edit(
     ctx: *Context,
@@ -575,39 +840,20 @@ fn key_edit(
         }
         const new_line_mods: event_file.Modifiers = .{ .shift = mods.shift, .alt = mods.alt };
         if (!mods.eql(new_line_mods)) return false;
-        insert(buffer, edit, "\n");
+        type_text(ctx, buffer, edit, options, "\n");
         result.changed = true;
         return true;
     }
-    if (mods.alt) return false;
-    // Ctrl, or Super (the Command key of macOS): the edit shortcuts.
-    if (mods.ctrl or mods.super) {
-        if (mods.ctrl and mods.super) return false;
-        if (key.code != .codepoint) return false;
-        switch (key.codepoint) {
-            'a' => {
-                edit.anchor = 0;
-                edit.caret = buffer.len;
-            },
-            'c', 'x' => {
-                const start, const end = edit.selection();
-                if (start == end) return false;
-                ctx.copy(text[start..end]) catch return false;
-                if (key.codepoint == 'x') {
-                    insert(buffer, edit, "");
-                    result.changed = true;
-                }
-            },
-            else => return false,
-        }
-        return true;
+    if (command_of(key)) |key_command| {
+        return run_command(ctx, buffer, edit, key_command, mods.shift, options, result);
     }
+    if (mods.alt or mods.ctrl or mods.super) return false;
     const extend = mods.shift;
     switch (key.code) {
         .codepoint => {
             const typed = ctx.event_text(key.text);
             if (typed.len == 0) return false;
-            insert(buffer, edit, typed);
+            type_text(ctx, buffer, edit, options, typed);
             result.changed = true;
         },
         .enter => {
@@ -616,38 +862,14 @@ fn key_edit(
                 return true;
             }
             if (extend) return false;
-            insert(buffer, edit, "\n");
+            type_text(ctx, buffer, edit, options, "\n");
             result.changed = true;
         },
-        .backspace, .delete => {
-            if (!edit.selected()) {
-                if (key.code == .backspace) {
-                    edit.anchor = previous_boundary(text, edit.caret);
-                } else {
-                    edit.anchor = next_boundary(text, edit.caret);
-                }
-            }
-            if (!edit.selected()) return true;
-            insert(buffer, edit, "");
-            result.changed = true;
-        },
-        .left => {
-            const start, _ = edit.selection();
-            const at = if (edit.selected() and !extend) start else previous_boundary(text, edit.caret);
-            edit.move(at, extend);
-        },
-        .right => {
-            _, const end = edit.selection();
-            const at = if (edit.selected() and !extend) end else next_boundary(text, edit.caret);
-            edit.move(at, extend);
-        },
-        .home => edit.move(line_start(text, edit.caret), extend),
-        .end => edit.move(line_end(text, edit.caret), extend),
         .up, .down => {
             if (!multiline) return false;
             const start = line_start(text, edit.caret);
             const column = codepoints(text[start..edit.caret]);
-            if (options.history_keys and !extend) {
+            if (options.history_keys and !extend and !edit.selected()) {
                 if (key.code == .up and start == 0) return false;
                 if (key.code == .down and line_end(text, edit.caret) >= text.len) return false;
             }
@@ -665,12 +887,138 @@ fn key_edit(
                     edit.move(at_column(text, end + 1, column), extend);
                 }
             }
+            moved(options);
         },
         .escape => {
             if (!edit.selected()) return false;
             edit.anchor = edit.caret;
         },
         else => return false,
+    }
+    return true;
+}
+
+/// The code word edge in the input's word scope, for a word or line step; null outside it.
+fn scoped_target(
+    options: InputOptions,
+    text: []const u8,
+    caret: u32,
+    unit: Unit,
+    direction: Direction,
+) ?u32 {
+    if (unit == .grapheme) return null;
+    return text_edit.scoped_word_target(options.word_scope, text, caret, direction);
+}
+
+/// One edit command; true when the input took the key.
+fn run_command(
+    ctx: *Context,
+    buffer: *TextBuffer,
+    edit: *Edit,
+    edit_command: Command,
+    extend: bool,
+    options: InputOptions,
+    result: *InputResult,
+) bool {
+    const text = buffer.text();
+    const caret = edit.caret;
+    switch (edit_command) {
+        .left => |unit| {
+            const scoped = scoped_target(options, text, caret, unit, .backward);
+            const start, _ = edit.selection();
+            const at = if (scoped != null and scoped.? != caret) scoped.? else switch (unit) {
+                .word => text_edit.word_left(text, caret),
+                .line => line_start(text, caret),
+                .grapheme => if (edit.selected() and !extend) start else previous_boundary(
+                    text,
+                    caret,
+                ),
+            };
+            edit.move(at, extend);
+            moved(options);
+        },
+        .right => |unit| {
+            const scoped = scoped_target(options, text, caret, unit, .forward);
+            _, const end = edit.selection();
+            const at = if (scoped != null and scoped.? != caret) scoped.? else switch (unit) {
+                .word => text_edit.word_right(text, caret),
+                .line => line_end(text, caret),
+                .grapheme => if (edit.selected() and !extend) end else next_boundary(text, caret),
+            };
+            edit.move(at, extend);
+            moved(options);
+        },
+        .delete_back => |unit| {
+            var to = scoped_target(options, text, caret, unit, .backward) orelse switch (unit) {
+                .word => text_edit.word_left(text, caret),
+                .line => line_start(text, caret),
+                .grapheme => previous_boundary(text, caret),
+            };
+            // At a line start, the new line before it.
+            if (unit == .line and to == caret) to = previous_boundary(text, caret);
+            if (options.chips) |chips| {
+                if (!edit.selected()) to = text_edit.snap_to_chip(chips, text, to, .backward);
+            }
+            if (delete_to(ctx, buffer, edit, options, to)) result.changed = true;
+        },
+        .delete_forward => |unit| {
+            var to = scoped_target(options, text, caret, unit, .forward) orelse switch (unit) {
+                .word => text_edit.word_right(text, caret),
+                .line => line_end(text, caret),
+                .grapheme => next_boundary(text, caret),
+            };
+            // At a line end, the new line after it.
+            if (unit == .line and to == caret) to = next_boundary(text, caret);
+            if (options.chips) |chips| {
+                if (!edit.selected()) to = text_edit.snap_to_chip(chips, text, to, .forward);
+            }
+            if (delete_to(ctx, buffer, edit, options, to)) result.changed = true;
+        },
+        .kill_line => {
+            const end = line_end(text, caret);
+            const to = if (end > caret) end else next_boundary(text, caret);
+            if (delete_to(ctx, buffer, edit, options, to)) result.changed = true;
+        },
+        .line_start => {
+            edit.move(line_start(text, caret), extend);
+            moved(options);
+        },
+        .line_end => {
+            edit.move(line_end(text, caret), extend);
+            moved(options);
+        },
+        .text_start, .text_end => {
+            if (!options.multiline) return false;
+            edit.move(if (edit_command == .text_start) 0 else buffer.len, extend);
+            moved(options);
+        },
+        .select_all => {
+            edit.anchor = 0;
+            edit.caret = buffer.len;
+            moved(options);
+        },
+        .copy, .cut => {
+            const start, const end = edit.selection();
+            if (start == end) return false;
+            ctx.copy(text[start..end]) catch return false;
+            if (edit_command == .cut) {
+                record(ctx, buffer, edit, options, .step, true);
+                insert(buffer, edit, "");
+                result.changed = true;
+            }
+        },
+        .undo, .redo => {
+            const undo = options.undo orelse return false;
+            const restore = if (edit_command == .undo)
+                undo.undo_step(text, edit.caret, edit.anchor)
+            else
+                undo.redo_step(text, edit.caret, edit.anchor);
+            const step = restore orelse return true;
+            _ = buffer.replace(0, buffer.len, step.text);
+            edit.caret = @min(step.caret, buffer.len);
+            edit.anchor = @min(step.anchor, buffer.len);
+            result.changed = true;
+        },
     }
     return true;
 }
