@@ -1,0 +1,23 @@
+# First run of queue_keep.txt (its fixture runs it): a queued row with an image and a composer image, then a crash
+# (no quit): they were saved half a second after they changed.
+size 1400 900
+wait "Send a prompt to start"
+click "alpha one"
+wait 300
+type "go"
+key enter
+agent-expect prompt
+agent {"type":"response","command":"prompt","success":true}
+agent {"type":"agent_start"}
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Working on it."}}
+wait "Working on it."
+type "queued look at "
+drop testdata/headless/dot.png
+key enter
+wait "queued look at"
+type "draft with "
+drop testdata/headless/dot.png
+wait "dot.png"
+wait 1000
+die

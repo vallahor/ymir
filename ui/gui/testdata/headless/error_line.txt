@@ -1,0 +1,17 @@
+# A provider's / proxy's error body reads as one line (agent/errors.odin error_line); Details shows the raw text.
+size 1400 900
+wait "Send a prompt to start"
+type "go"
+key enter
+agent-expect prompt
+agent {"type":"response","command":"prompt","success":true}
+agent {"type":"agent_start"}
+agent {"type":"auto_retry_start","attempt":1,"maxAttempts":10,"delayMs":2000,"errorMessage":"502 {\"error\":\"acp-proxy failure: upstream-reset ECONNRESET api.anthropic.com\",\"upstreamFailure\":{\"code\":\"ECONNRESET\",\"hint\":\"upstream/network reset before the response — check upstream and local network; replay (X_MAX)\",\"host\":\"api.anthropic.com\"}}"}
+wait "retry 1/10: 502 · upstream/network reset"
+shot build/headless-shots/error_line-el.png 300 100 900 300 scale 0.8
+expect-not "acp-proxy failure"
+click "=Details"
+wait "acp-proxy failure"
+click "=Hide details"
+wait-gone "acp-proxy failure"
+quit

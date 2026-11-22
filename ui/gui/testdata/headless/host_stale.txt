@@ -1,0 +1,33 @@
+# A rebuild while the session host runs. The same wire (api.wire_id) and another build: the session opens and works,
+# the strip above the composer says the host is older, with Restart host. Another wire: the app refuses the host, the
+# same strip says so. The first click only asks again (the host's sessions reconnect); the second restarts it (the fake
+# run's host is in this process: the "new build" is the app's own ids again) and the session opens with its agent.
+wait "Send a prompt to start"
+wait "alpha one" # the sidebar fixture loads asynchronously
+host-build stale-build-for-test
+click "alpha one"
+wait "The session host runs an older build of Ymir"
+wait "Fake Model" # linked: the session works with the older host
+expect "Restart host"
+expect-not "=The agent exited"
+move "Restart host"
+advance 1500
+wait "ymir --host-stop" # the tooltip names the terminal command
+click "Restart host"
+wait "Restart: its sessions reconnect"
+expect "The session host runs an older build of Ymir"
+click "Restart: its sessions reconnect"
+wait-gone "The session host runs an older build of Ymir"
+wait "Fake Model"
+# another wire: refused
+host-wire other-wire-for-test
+click "alpha two"
+wait "The session host runs an older build of Ymir"
+expect "Restart host"
+expect-not "=The agent exited" # the strip is the host's, not the agent's (the toast and the marker say why)
+click "Restart host"
+wait "Restart: its sessions reconnect"
+click "Restart: its sessions reconnect"
+agent-expect get_state
+wait-gone "The session host runs an older build of Ymir"
+wait "Fake Model"

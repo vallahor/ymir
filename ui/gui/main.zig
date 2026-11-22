@@ -36,6 +36,7 @@ const Image = gui.png.Image;
 const discover = ymir_client.discover;
 const link = ymir_app.link;
 const wire = ymir_client.wire;
+const headless_run = @import("headless_run.zig");
 
 /// The debug log of a Debug build (ymui logs each handled key) is noise for a window.
 pub const std_options: std.Options = .{ .log_level = .warn };
@@ -47,6 +48,7 @@ const USAGE =
     \\            [DISPLAY]
     \\       ymir --conformance [--size WxH] [--scale N]
     \\       ymir --diff A B [--out FILE] [--tolerance N] [--changed-max N]
+    \\       ymir --headless SCRIPT [--new | --session ID] [DISPLAY] [FOLDER]
     \\DISPLAY: [--reduce-motion] [--font-scale PERCENT]
     \\
 ;
@@ -86,10 +88,25 @@ pub fn main(init: std.process.Init) !u8 {
         },
         .conformance => return conformance(init.gpa, init.io, out, options),
         .diff => return diff_files(init.gpa, init.io, err_out, out, options),
+        .headless => return headless_run.run(init.gpa, init.io, out, err_out, .{
+            .script = options.script,
+            .folder = options.folder,
+            .new = options.new,
+            .session = options.session,
+            .display = options.display,
+            .real = real_of(init.environ_map),
+            .environ_map = init.environ_map,
+        }),
     }
 }
 
-const Mode = enum { app, gallery, fixture, conformance, diff };
+/// `YMIR_HEADLESS_REAL=1`: a headless run talks to the real host.
+fn real_of(environ_map: *const std.process.Environ.Map) bool {
+    const value = environ_map.get("YMIR_HEADLESS_REAL") orelse return false;
+    return std.mem.eql(u8, value, "1");
+}
+
+const Mode = enum { app, gallery, fixture, conformance, diff, headless };
 
 const Arguments = struct {
     mode: Mode = .app,
@@ -111,10 +128,25 @@ const Arguments = struct {
     /// Write the frame stats of a window (`gui.frame_stats`) on the standard error.
     metrics: bool = false,
     display: gui.settings.Display = .{},
+    /// The script of `--headless`, and the session it starts in.
+    script: []const u8 = "",
+    new: bool = false,
+    session: ?[]const u8 = null,
 };
 
 /// The flags that take a value, and which mode or flag they need.
-const Flag = enum { frames, capture, size, scale, out, tolerance, changed_max, font_scale };
+const Flag = enum {
+    frames,
+    capture,
+    size,
+    scale,
+    out,
+    tolerance,
+    changed_max,
+    font_scale,
+    headless,
+    session,
+};
 
 const flag_names = std.StaticStringMap(Flag).initComptime(.{
     .{ "--frames", .frames },
@@ -125,6 +157,8 @@ const flag_names = std.StaticStringMap(Flag).initComptime(.{
     .{ "--tolerance", .tolerance },
     .{ "--changed-max", .changed_max },
     .{ "--font-scale", .font_scale },
+    .{ "--headless", .headless },
+    .{ "--session", .session },
 });
 
 /// The arguments after the program name.
@@ -167,6 +201,13 @@ fn options_of(args: []const []const u8) error{Usage}!Arguments {
                 .font_scale => {
                     options.display.font_scale_percent = try gui.settings.font_scale_of(value);
                 },
+                .headless => {
+                    if (mode_given) return error.Usage;
+                    mode_given = true;
+                    options.mode = .headless;
+                    options.script = value;
+                },
+                .session => options.session = value,
             }
             if (flag == .out or flag == .tolerance or flag == .changed_max) diff_given = true;
         } else if (std.mem.eql(u8, arg, "--gallery") or std.mem.eql(u8, arg, "--conformance")) {
@@ -187,6 +228,8 @@ fn options_of(args: []const []const u8) error{Usage}!Arguments {
                 options.second = args[index + 2];
             }
             index += values;
+        } else if (std.mem.eql(u8, arg, "--new")) {
+            options.new = true;
         } else if (std.mem.eql(u8, arg, "--metrics")) {
             options.metrics = true;
         } else if (std.mem.eql(u8, arg, "--reduce-motion")) {
@@ -207,7 +250,11 @@ fn check_options(
     offscreen_given: bool,
     diff_given: bool,
 ) error{Usage}!void {
-    if (folder_given and options.mode != .app) return error.Usage;
+    const folder_mode = options.mode == .app or options.mode == .headless;
+    if (folder_given and !folder_mode) return error.Usage;
+    const session_given = options.new or options.session != null;
+    if (session_given and options.mode != .headless) return error.Usage;
+    if (options.new and options.session != null) return error.Usage;
     if (diff_given and options.mode != .diff) return error.Usage;
     const screen = options.mode == .gallery or options.mode == .fixture;
     if (options.capture != null and !screen) return error.Usage;

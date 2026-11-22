@@ -1,0 +1,14 @@
+# A new size lays the screen out again: a narrow window hides the sidebar, a wide one shows it.
+size 1400 900
+wait "Prompt"
+expect "=Sessions"
+expect "=$0.00"
+size 700 500
+wait-gone "=Sessions"
+expect "No items yet"
+expect "=$0.00"
+expect-y "no model" 1 "$0.00" 1
+size 1400 900
+wait "=Sessions"
+expect "s_headless_1"
+quit

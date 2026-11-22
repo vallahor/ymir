@@ -1,0 +1,14 @@
+# An attached image is a chip in the prompt text, where it was dropped (or pasted); agent gets "[Image #n]" there and the
+# images in that order; the sent bubble shows the chips again.
+wait "Send a prompt to start"
+type "see"
+drop testdata/headless/dot.png
+type "and this"
+drop testdata/headless/dot.png
+expect "dot.png"
+key enter
+agent-expect prompt
+agent {"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"see [Image #1] and this [Image #2]"},{"type":"image","data":"AA","mimeType":"image/png"},{"type":"image","data":"AA","mimeType":"image/png"}],"timestamp":1761700000000}}
+agent {"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"see [Image #1] and this [Image #2]"},{"type":"image","data":"AA","mimeType":"image/png"},{"type":"image","data":"AA","mimeType":"image/png"}],"timestamp":1761700000000}}
+expect "Image"
+expect-not "dot.png"

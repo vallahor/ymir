@@ -1,0 +1,19 @@
+# P1: a hidden (minimized / covered) window draws nothing; the frame it owes comes when it shows again.
+# A window without focus is paced to 30 fps (src/ymui/ymui_test.odin: test_pace).
+include lib/start_turn.txt
+call start_turn "list the files"
+window blur
+agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
+agent {"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Visible1 "}}
+expect "Visible1"
+window hide
+agent {"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Hidden2 "}}
+expect-not "Hidden2"
+expect-not "Visible1"
+window show
+expect "Hidden2"
+window focus
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Visible1 Hidden2 "}],"timestamp":1761700001000}}
+agent {"type":"agent_end"}
+agent {"type":"agent_settled"}
+expect "Hidden2"

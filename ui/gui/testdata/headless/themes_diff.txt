@@ -1,0 +1,37 @@
+# Keep all syntax visible on restrained add/delete rows. Use normal Settings.
+size 1600 1100
+wait "Send a prompt to start"
+wait "=owner.odin"
+click "<Oct_Gear>"
+click "=Appearance"
+wait "=Interface theme"
+click "=Classic (default)" #2
+wait "=Targino"
+click "=Targino"
+click "<Oct_Gear>"
+wait "new comment remains readable"
+expect "old comment remains readable"
+shot build/headless-shots/themes-repair-amp-targino.png 800 50 790 750 scale 0.75
+click "<Oct_Gear>"
+click "=Classic (default)"
+wait "=Targino" #2
+click "=Targino" #2
+click "<Oct_Gear>"
+wait "new comment remains readable"
+expect "old comment remains readable"
+shot build/headless-shots/themes-repair-targino-targino.png 800 50 790 750 scale 0.75
+# Select a diff row; leave syntax and the narrow change marker intact.
+click 1070 166
+wait "Add to prompt"
+shot build/headless-shots/themes-repair-selected.png 800 50 790 750 scale 0.75
+key esc
+# The same source as a plain file, not only a diff.
+click "<Plus>"
+wait "=Files"
+click "=Files"
+wait "=owner.odin"
+click "=owner.odin"
+wait "new comment remains readable"
+expect "warm_call"
+shot build/headless-shots/themes-repair-file.png 800 50 790 750 scale 0.75
+quit

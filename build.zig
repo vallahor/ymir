@@ -290,7 +290,7 @@ fn add_ui(
     check.dependOn(&b.addTest(.{ .root_module = app }).step);
 
     const ui_modules: UiModules = .{ .ymui = ymui, .client = client, .app = app };
-    add_gui(b, target, optimize, test_filters, ui_test, check, ui_modules);
+    add_gui(b, target, optimize, test_filters, ui_test, check, ui_modules, server_exe);
 
     // The TUI has a POSIX terminal only: the Windows console comes after the first release.
     if (target.result.os.tag == .windows) return;
@@ -415,10 +415,13 @@ fn add_gui(
     ui_test: *std.Build.Step,
     check: *std.Build.Step,
     modules: UiModules,
+    server_exe: *std.Build.Step.Compile,
 ) void {
     const gui_text = "Build and install ymir, the GUI (with -Dgui; the native target only for now)";
     const gui_step = b.step("gui", gui_text);
     const run_step = b.step("run_gui", "Run ymir, the GUI (with -Dgui; arguments after --)");
+    const headless_text = "Run the GUI's headless scripts (with -Dgui; SCRIPT... after -- limits them)";
+    const headless_step = b.step("headless", headless_text);
     const option_text = "Fetch SDL3, stb_truetype and the fonts, and build ymir, the GUI, " ++
         "with its check and tests";
     const wanted = b.option(bool, "gui", option_text) orelse false;
@@ -427,6 +430,7 @@ fn add_gui(
             "which only -Dgui fetches: zig build gui -Dgui");
         gui_step.dependOn(&fail.step);
         run_step.dependOn(&fail.step);
+        headless_step.dependOn(&fail.step);
         return;
     }
     // The headers do not depend on the target, so they come from a configure for the host: a
@@ -501,6 +505,7 @@ fn add_gui(
             "drop -Dtarget, or use `zig build check` for a type check");
         gui_step.dependOn(&fail.step);
         run_step.dependOn(&fail.step);
+        headless_step.dependOn(&fail.step);
         return;
     }
     const main = b.createModule(main_options);
@@ -531,6 +536,17 @@ fn add_gui(
     run.step.dependOn(b.getInstallStep());
     run.step.dependOn(gui_step);
     run_step.dependOn(&run.step);
+    // The headless check runs the scripts on the installed ymir, with the ymir-server next to it
+    // for the real-host scripts.
+    const headless = b.addRunArtifact(server_exe);
+    headless.setCwd(b.path("."));
+    headless.addArgs(&.{ "script", "tools/headless_check.lua" });
+    headless.addFileArg(.{ .relative = .{ .base = .install_bin, .sub_path = exe.out_filename } });
+    headless.addPassthruArgs();
+    headless.step.dependOn(b.getInstallStep());
+    headless.step.dependOn(gui_step);
+    headless.has_side_effects = true;
+    headless_step.dependOn(&headless.step);
 }
 
 /// The GUI's fonts, from their packages (build.zig.zon), as a module of embedded files:
