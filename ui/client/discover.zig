@@ -4,6 +4,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const client_module = @import("client.zig");
+const wire = @import("wire.zig");
 
 const Io = std.Io;
 const Client = client_module.Client;
@@ -18,6 +19,8 @@ pub const LINES_MAX: u32 = 256;
 pub const HOST_ARGS_MAX: u32 = 16;
 pub const SERVER_NAME = if (builtin.os.tag == .windows) "ymir-server.exe" else "ymir-server";
 pub const STATE_ENV = "YMIR_STATE_DIR";
+/// The longest real path of a project root that `project_of` resolves.
+const ROOT_BYTES_MAX = 4096;
 
 pub const WaitLineError = error{ Timeout, Closed, LineTooLong, TooManyLines, ConcurrencyUnavailable, Canceled };
 
@@ -45,6 +48,31 @@ pub fn server_next_to_self(io: Io, buffer: []u8) (std.process.ExecutablePathErro
     const rest = buffer[length..];
     const tail = try std.mem.print(rest, "{c}{s}", .{ separator, SERVER_NAME });
     return buffer[0 .. length + tail.len];
+}
+
+/// The project of `folder` (a real path): the one whose root holds it, the deepest when roots
+/// nest. A root compares by its real path (macOS: `/tmp` is `/private/tmp`).
+pub fn project_of(io: Io, projects: []const wire.ProjectRef, folder: []const u8) ?wire.ProjectRef {
+    var found: ?wire.ProjectRef = null;
+    var found_len: usize = 0;
+    for (projects) |project| {
+        var root_buffer: [ROOT_BYTES_MAX]u8 = undefined;
+        // A root the client cannot resolve (gone, no access) compares as the host wrote it.
+        const root_len = std.Io.Dir.cwd().realPathFile(io, project.root, &root_buffer) catch 0;
+        const root = if (root_len > 0) root_buffer[0..root_len] else project.root;
+        if (!is_within(folder, root)) continue;
+        if (found != null and found_len >= root.len) continue;
+        found = project;
+        found_len = root.len;
+    }
+    return found;
+}
+
+pub fn is_within(folder: []const u8, root: []const u8) bool {
+    if (root.len == 0) return false;
+    if (!std.mem.startsWith(u8, folder, root)) return false;
+    if (folder.len == root.len) return true;
+    return folder[root.len] == '/' or root[root.len - 1] == '/';
 }
 
 /// A host process this client started.
