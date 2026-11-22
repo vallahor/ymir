@@ -1,0 +1,73 @@
+frame pixel 800x400
+rectangle 0,0 800x400 color=background radius=none tag=app
+rectangle 0,0 224x400 color=surface radius=none tag=sidebar
+text 0,2 64x16 role=bold color=text "Sessions"
+text 183,2 40x16 role=ui color=muted "n new"
+scissor_start 0,20 223x380
+scissor_start 12,22 151x16
+text 12,22 112x16 role=ui color=text "Fix the parser"
+scissor_end 0,0 0x0
+text 167,22 56x16 role=ui color=accent "running"
+rectangle 0,40 223x20 color=selection radius=none tag=session_1
+text 0,42 8x16 role=ui color=accent "●"
+scissor_start 12,42 175x16
+text 12,42 48x16 role=ui color=strong "s_beta"
+scissor_end 0,0 0x0
+text 191,42 32x16 role=ui color=muted "idle"
+scissor_start 12,62 119x16
+text 12,62 112x16 role=ui color=text "Write the docs"
+scissor_end 0,0 0x0
+text 135,62 88x16 role=ui color=warning "interrupted"
+scissor_end 0,0 0x0
+border 0,0 224x400 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar
+scissor_start 224,0 576x360
+text 224,0 8x16 role=ui color=muted "›" icon=chevron_right
+text 236,0 8x16 role=ui color=success "✓"
+text 248,0 64x16 role=bold color=text "codemode"
+text 248,20 176x16 role=mono color=faint "-- rename in two files"
+text 248,40 40x16 role=mono color=accent "local"
+text 288,40 80x16 role=mono color=text " paths = {"
+text 368,40 56x16 role=mono color=success "\"a.zig\""
+text 424,40 16x16 role=mono color=text ", "
+text 440,40 56x16 role=mono color=success "'b.zig'"
+text 496,40 8x16 role=mono color=text "}"
+text 248,60 24x16 role=mono color=accent "for"
+text 272,60 40x16 role=mono color=text " i = "
+text 312,60 8x16 role=mono color=warning "1"
+text 320,60 72x16 role=mono color=text ", #paths "
+text 392,60 16x16 role=mono color=accent "do"
+text 248,80 320x16 role=mono color=text "  tools.edit{path = paths[i], oldText = "
+text 568,80 24x16 role=mono color=success "\"x\""
+text 592,80 96x16 role=mono color=text ", newText = "
+text 688,80 24x16 role=mono color=success "[[y"
+text 248,100 24x16 role=mono color=success "z]]"
+text 272,100 8x16 role=mono color=text "}"
+text 248,120 24x16 role=mono color=accent "end"
+text 248,140 104x16 role=mono color=faint "--[==[ a long"
+text 248,160 96x16 role=mono color=faint "comment ]==]"
+text 344,160 56x16 role=mono color=accent " return"
+text 400,160 40x16 role=mono color=warning " 0x1F"
+text 440,160 24x16 role=mono color=text " + "
+text 464,160 40x16 role=mono color=warning "2.5e3"
+text 244,180 104x16 role=mono color=faint "… 1 more line"
+text 244,200 8x16 role=ui color=muted "›" icon=chevron_right
+text 256,200 8x16 role=ui color=success "✓"
+text 268,200 32x16 role=bold color=text "edit"
+text 304,200 376x16 role=ui color=muted "{\"path\":\"a.zig\",\"oldText\":\"x\",\"newText\":\"y\\nz\"}"
+rectangle 224,220 576x20 color=diff_remove radius=none
+text 260,220 16x16 role=mono color=text "-x"
+rectangle 224,240 576x20 color=diff_add radius=none
+text 260,240 16x16 role=mono color=text "+y"
+rectangle 224,260 576x20 color=diff_add radius=none
+text 260,260 16x16 role=mono color=text "+z"
+scissor_end 0,0 0x0
+scissor_start 224,360 576x20
+rectangle 224,360 576x20 color=surface radius=none tag=prompt
+text 226,362 48x16 role=ui color=faint "Prompt"
+border 224,360 576x20 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
+scissor_end 0,0 0x0
+scissor_start 224,380 576x20
+text 608,382 64x16 role=ui color=muted "no model" tag=status_model
+text 676,382 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
+text 760,382 40x16 role=ui color=muted "$0.00" tag=status_cost
+scissor_end 0,0 0x0

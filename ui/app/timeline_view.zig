@@ -1,7 +1,11 @@
 //! The timeline screen: the client's timeline model as text lines in a ymui scroll list. User
-//! and agent messages show their text (agent text with the markdown subset: plain lines and
-//! code blocks); a tool call, a command or a file change is one line with its status, a nested
-//! call indented under its parent, and Enter opens its output below it. The lines come again
+//! and agent messages show their text (agent text with the markdown subset of `markdown.zig`:
+//! headings, list items, code blocks, inline code, bold text and links); a tool call, a
+//! command or a file change is one line with its status, a nested call indented under its
+//! parent, and Enter opens its output below it. An edit call and a file
+//! change show their diff under their line: removed lines on red, added lines on green, the
+//! first `BLOCK_LINES_COLLAPSED` lines until Enter. A codemode call shows its Lua script the
+//! same way, with its keywords, strings, comments and numbers in color. The lines come again
 //! from the model each frame, so a streamed delta shows in the next frame.
 
 const std = @import("std");
@@ -9,6 +13,7 @@ const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
 const markdown = @import("markdown.zig");
+const lua_highlight = @import("lua_highlight.zig");
 
 const wire = ymir_client.wire;
 const timeline_file = ymir_client.timeline;
@@ -24,6 +29,13 @@ const KeyCommand = app_file.KeyCommand;
 pub const LINES_MAX: u32 = 1 << 20;
 /// The bytes of one drawn line; a longer line shows its start.
 pub const LINE_BYTES_MAX: u32 = 1024;
+/// The block lines a closed tool row shows (an edit's diff, a codemode script); Enter shows
+/// the rest.
+pub const BLOCK_LINES_COLLAPSED: u32 = 8;
+/// The colored parts of one script line; the rest of the line is one plain part.
+pub const SCRIPT_TOKENS_MAX: u32 = 64;
+/// The inline parts of one markdown line; the rest of the line is one plain part.
+pub const INLINE_SPANS_MAX: u32 = 64;
 
 pub const LineKind = enum(u8) {
     /// The space before a message.
@@ -31,6 +43,9 @@ pub const LineKind = enum(u8) {
     user,
     text,
     code,
+    /// A markdown heading or list item of an agent message.
+    heading,
+    list,
     /// The one line of a tool call, a command or a file change.
     tool,
     /// A line of an open call's output.
@@ -39,9 +54,18 @@ pub const LineKind = enum(u8) {
     note,
     /// An agent message's error.
     failure,
+    /// A line of a diff block: `+`, `-`, or another line (a unified diff's header or context).
+    diff_add,
+    diff_remove,
+    diff_context,
+    /// A line of a codemode script, in the colors of its Lua tokens.
+    script,
+    /// How many block lines a closed row hides, in `len`.
+    more,
 };
 
-/// A line: its row, and its part of the row's body (or of its extra for `failure`).
+/// A line: its row, and its part of the row's body (of its extra for `failure`, of its block
+/// for a block line).
 pub const Line = struct {
     row: u32,
     kind: LineKind,
@@ -49,6 +73,8 @@ pub const Line = struct {
     len: u32 = 0,
     /// The first line of its row.
     first: bool = false,
+    /// A script line: the long string or comment it starts in.
+    script_state: lua_highlight.State = .{},
 };
 
 pub const View = struct {
@@ -107,7 +133,10 @@ pub const View = struct {
                 },
                 .tool_call, .command, .file_change => full: {
                     if (!try view.add(gpa, .{ .row = index, .kind = .tool, .first = true })) break :full false;
-                    if (!view.open.isSet(index)) break :full true;
+                    const open = view.open.isSet(index);
+                    if (!try view.add_block(gpa, row, open)) break :full false;
+                    // A file change's body is its diff: the block shows it.
+                    if (!open or row.kind == .file_change) break :full true;
                     break :full try view.add_lines(gpa, row, .output, false);
                 },
                 .reasoning, .request, .notice, .mail, .compaction, .reference, .worker, .@"x-ymir/custom" => try view.add(gpa, .{
@@ -142,11 +171,49 @@ pub const View = struct {
             const line_kind: LineKind = switch (line.kind) {
                 .fence => continue,
                 .code => .code,
+                .heading => .heading,
+                .list => .list,
                 .text => kind,
             };
             if (!try view.add(gpa, .{ .row = row.index, .kind = line_kind, .start = line.start, .len = line.len })) return false;
         }
         return true;
+    }
+
+    /// The block of a tool row under its line: all of it when `open`, else its first
+    /// `BLOCK_LINES_COLLAPSED` lines and a line with the count of the others.
+    fn add_block(view: *View, gpa: Allocator, row: RowView, open: bool) Allocator.Error!bool {
+        const kind = block_kind_of(row);
+        if (kind == .none) return true;
+        var lines: markdown.Lines = .init(block_of(row), false);
+        var shown: u32 = 0;
+        var hidden: u32 = 0;
+        var script_state: lua_highlight.State = .{};
+        while (lines.next()) |line| {
+            if (!open and shown >= BLOCK_LINES_COLLAPSED) {
+                hidden += 1;
+                continue;
+            }
+            const bytes = lines.bytes(line);
+            var block_line: Line = .{
+                .row = row.index,
+                .kind = .script,
+                .start = line.start,
+                .len = line.len,
+            };
+            switch (kind) {
+                .none => unreachable,
+                .diff => block_line.kind = diff_line_kind(bytes, row.kind == .file_change),
+                .script => {
+                    block_line.script_state = script_state;
+                    script_state = lua_highlight.end_state(bytes, script_state);
+                },
+            }
+            if (!try view.add(gpa, block_line)) return false;
+            shown += 1;
+        }
+        if (hidden == 0) return true;
+        return view.add(gpa, .{ .row = row.index, .kind = .more, .len = hidden });
     }
 
     fn add(view: *View, gpa: Allocator, line: Line) Allocator.Error!bool {
@@ -170,6 +237,41 @@ fn openable(kind: wire.ItemKind) bool {
     return switch (kind) {
         .tool_call, .command, .file_change => true,
         else => false,
+    };
+}
+
+/// The block a row shows under its line. A failed edit wrote nothing, so it shows none.
+fn block_kind_of(row: RowView) timeline_file.BlockKind {
+    return switch (row.detail) {
+        .tool => |tool| if (tool.block_kind == .diff and row.state == .failed)
+            .none
+        else
+            tool.block_kind,
+        .file_change => .diff,
+        else => .none,
+    };
+}
+
+fn block_of(row: RowView) []const u8 {
+    return switch (row.detail) {
+        .tool => row.block,
+        .file_change => row.body,
+        else => "",
+    };
+}
+
+/// The kind of a diff line by its first byte. In a unified diff (`headers`) the `---` and
+/// `+++` lines name the files: they are not changes.
+fn diff_line_kind(bytes: []const u8, headers: bool) LineKind {
+    if (bytes.len == 0) return .diff_context;
+    if (headers) {
+        const header = std.mem.startsWith(u8, bytes, "---") or std.mem.startsWith(u8, bytes, "+++");
+        if (header) return .diff_context;
+    }
+    return switch (bytes[0]) {
+        '+' => .diff_add,
+        '-' => .diff_remove,
+        else => .diff_context,
     };
 }
 
@@ -216,8 +318,12 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             // the longest line.
             .width = .{ .percent = 1 },
             .height = .{ .fixed = ctx.metrics.line },
-            .gap = .sm,
-            .fill = if (selected) .selection else if (line.kind == .code) .surface else .none,
+            // A script line and a markdown line are their parts side by side.
+            .gap = switch (line.kind) {
+                .script, .text, .heading, .list => .none,
+                else => .sm,
+            },
+            .fill = if (selected and !keeps_fill(line.kind)) .selection else fill_of(line.kind),
         });
         try draw_line(view, ctx, line, row);
         ymui.row_end(ctx);
@@ -225,8 +331,31 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     ymui.scroll.scroll_list_end(ctx);
 }
 
+fn fill_of(kind: LineKind) ColorToken {
+    return switch (kind) {
+        .code => .surface,
+        .diff_add => .diff_add,
+        .diff_remove => .diff_remove,
+        else => .none,
+    };
+}
+
+/// A diff line keeps its color under the cursor: the change stays readable.
+fn keeps_fill(kind: LineKind) bool {
+    return switch (kind) {
+        .diff_add, .diff_remove => true,
+        else => false,
+    };
+}
+
 fn draw_line(view: *const View, ctx: *Context, line: Line, row: RowView) Error!void {
-    const part = row.body[line.start..][0..line.len];
+    const part = switch (line.kind) {
+        .diff_add, .diff_remove, .diff_context, .script => block_of(row)[line.start..][0..line.len],
+        .failure => row.extra[0..line.len],
+        // A count, not a part of a text.
+        .more => "",
+        else => row.body[line.start..][0..line.len],
+    };
     switch (line.kind) {
         .blank => {},
         .user => {
@@ -237,9 +366,35 @@ fn draw_line(view: *const View, ctx: *Context, line: Line, row: RowView) Error!v
             }
             _ = try ymui.label(ctx, @src(), clip(part), .{ .color = .strong, .wrap = .none });
         },
-        .text => _ = try ymui.label(ctx, @src(), clip(part), .{ .wrap = .none }),
+        .text => try draw_inline(ctx, clip(part)),
+        .heading => {
+            const heading = markdown.heading_of(part).?;
+            const role: ymui.metrics.TextRole = switch (heading.level) {
+                1 => .h1,
+                2 => .h2,
+                else => .h3,
+            };
+            const options: ymui.element.LabelOptions = .{
+                .role = role,
+                .color = .strong,
+                .wrap = .none,
+            };
+            _ = try ymui.label(ctx, @src(), clip(heading.content), options);
+        },
+        .list => {
+            const item = markdown.list_item_of(part).?;
+            if (item.indent.len > 0) try app_file.blank(ctx, @src(), clip(item.indent));
+            var buffer: [16]u8 = undefined;
+            const marker = if (item.ordered()) item.marker else "•";
+            const bullet = std.mem.print(&buffer, "{s} ", .{marker}) catch unreachable;
+            _ = try ymui.label(ctx, @src(), bullet, .{ .color = .accent, .wrap = .none });
+            try draw_inline(ctx, clip(item.content));
+        },
         .code => _ = try ymui.label(ctx, @src(), clip(part), .{ .role = .mono, .wrap = .none }),
-        .failure => _ = try ymui.label(ctx, @src(), clip(row.extra[0..line.len]), .{ .color = .danger, .wrap = .none }),
+        .failure => {
+            const options: ymui.element.LabelOptions = .{ .color = .danger, .wrap = .none };
+            _ = try ymui.label(ctx, @src(), clip(part), options);
+        },
         .note => {
             _ = try ymui.label(ctx, @src(), @tagName(row.kind), .{ .color = .faint, .wrap = .none });
             _ = try ymui.label(ctx, @src(), clip(if (part.len > 0) part else row.title), .{ .color = .muted, .wrap = .none });
@@ -257,7 +412,109 @@ fn draw_line(view: *const View, ctx: *Context, line: Line, row: RowView) Error!v
             try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
             _ = try ymui.label(ctx, @src(), clip(part), .{ .role = .mono, .color = .muted, .wrap = .none });
         },
+        .diff_add, .diff_remove, .diff_context => {
+            try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
+            _ = try ymui.label(ctx, @src(), clip(part), .{ .role = .mono, .wrap = .none });
+        },
+        .script => {
+            // The gap the other block lines have after their indent, as a space.
+            try app_file.blank(ctx, @src(), indent_and_space(depth_of(row) + 1));
+            try draw_script(ctx, clip(part), line.script_state);
+        },
+        .more => {
+            try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
+            var buffer: [64]u8 = undefined;
+            const noun = if (line.len == 1) "line" else "lines";
+            const shown = std.mem.print(&buffer, "… {d} more {s}", .{ line.len, noun }) catch
+                unreachable;
+            const options: ymui.element.LabelOptions = .{
+                .role = .mono,
+                .color = .faint,
+                .wrap = .none,
+            };
+            _ = try ymui.label(ctx, @src(), shown, options);
+        },
     }
+}
+
+/// The inline parts of a markdown line as labels side by side: code in mono, bold text in
+/// bold, a link underlined with its target.
+fn draw_inline(ctx: *Context, bytes: []const u8) Error!void {
+    var parts: markdown.Inline = .init(bytes);
+    var count: u32 = 0;
+    var start: u32 = 0;
+    while (parts.next()) |span| : (start = parts.position) {
+        count += 1;
+        var options: ymui.element.LabelOptions = .{ .key = .{ .number = count }, .wrap = .none };
+        if (count == INLINE_SPANS_MAX) {
+            _ = try ymui.label(ctx, @src(), bytes[start..], options);
+            return;
+        }
+        const shown = parts.bytes(span);
+        switch (span.kind) {
+            .text => if (std.mem.trimStart(u8, shown, " ").len == 0) {
+                // A label of only spaces has no height: the spaces are a blank box.
+                _ = try ymui.box_begin(ctx, @src(), .{
+                    .key = .{ .number = count },
+                    .width = .{ .fixed = ctx.text_size(.ui, shown).width },
+                    .height = .{ .fixed = ctx.metrics.line },
+                });
+                ymui.box_end(ctx);
+                continue;
+            },
+            .code => {
+                options.role = .mono;
+                options.color = .warning;
+            },
+            .bold => {
+                options.role = .bold;
+                options.color = .strong;
+            },
+            .link => {
+                options.color = .accent;
+                options.mods = .{ .underline = true };
+                options.link = parts.url(span);
+            },
+        }
+        _ = try ymui.label(ctx, @src(), shown, options);
+    }
+}
+
+/// The tokens of a script line as labels side by side, in the colors of their kinds.
+fn draw_script(ctx: *Context, bytes: []const u8, state: lua_highlight.State) Error!void {
+    var lexer: lua_highlight.Lexer = .init(bytes, state);
+    var count: u32 = 0;
+    // Spaces between two tokens go with the next token: a label of only spaces has no height.
+    var start: u32 = 0;
+    while (lexer.next()) |token| {
+        const end = token.start + token.len;
+        const spaces = std.mem.trimStart(u8, bytes[token.start..end], " ").len == 0;
+        if (token.kind == .plain and spaces and end < bytes.len) continue;
+        var options: ymui.element.LabelOptions = .{
+            .key = .{ .number = count },
+            .role = .mono,
+            .color = token_color(token.kind),
+            .wrap = .none,
+        };
+        count += 1;
+        if (count == SCRIPT_TOKENS_MAX) {
+            options.color = .text;
+            _ = try ymui.label(ctx, @src(), bytes[start..], options);
+            return;
+        }
+        _ = try ymui.label(ctx, @src(), bytes[start..end], options);
+        start = end;
+    }
+}
+
+fn token_color(kind: lua_highlight.TokenKind) ColorToken {
+    return switch (kind) {
+        .plain => .text,
+        .keyword => .accent,
+        .string => .success,
+        .comment => .faint,
+        .number => .warning,
+    };
 }
 
 fn clip(text: []const u8) []const u8 {
@@ -277,10 +534,17 @@ fn indent(depth: u8) []const u8 {
     return spaces[0 .. 2 * @as(usize, @min(depth, timeline_file.DEPTH_MAX + 1))];
 }
 
-/// The arguments of a tool call; the kind of a file change.
+/// Two spaces per level of nesting and one more.
+fn indent_and_space(depth: u8) []const u8 {
+    const spaces: [2 * (timeline_file.DEPTH_MAX + 1) + 1]u8 = @splat(' ');
+    return spaces[0 .. 2 * @as(usize, @min(depth, timeline_file.DEPTH_MAX + 1)) + 1];
+}
+
+/// The arguments of a tool call (none for a codemode call: its script shows under it); the
+/// kind of a file change.
 fn summary_of(row: RowView) []const u8 {
     return switch (row.detail) {
-        .tool => first_line(row.extra),
+        .tool => |tool| if (tool.block_kind == .script) "" else first_line(row.extra),
         .file_change => |kind| @tagName(kind),
         else => "",
     };
