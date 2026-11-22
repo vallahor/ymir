@@ -56,6 +56,8 @@ const START_PASSES = 4;
 const RUN_ID_MAX = host.SESSION_ID_MAX;
 /// The error text kept of a runner's output.
 const ERROR_MAX = run_module.RESULT_MAX;
+/// The text a run gets when a person resumes it with `workers/resume`.
+pub const RESUME_TEXT = "A person resumed you: go on with your task.";
 
 /// One worker runner process. `pending`: the scheduler asked for it; it starts after the
 /// scheduler's message (a start inside the message would read a row not yet written).
@@ -176,6 +178,7 @@ pub fn open(h: *Host, index: u32, create: bool) bool {
         .preparer = project.prep.preparer(),
         .ring = .{ .context = project, .ring_fn = ring },
         .usage = .{ .context = project, .publish_fn = publish_usage },
+        .updated = .{ .context = project, .publish_fn = publish_update },
         .limit = if (project.plugins_open) project.limit_route.hook() else null,
         .notice = risk_review.hook(),
     });
@@ -425,6 +428,146 @@ fn publish_usage(context: *anyopaque, data: *const protocol.UsageData) void {
     const line = h.gpa.dupe(u8, h.written()) catch return;
     defer h.gpa.free(line);
     host.fan_out(h, data.session, line, null);
+}
+
+/// Sends a `worker.updated` event to the subscribers of the run's root session. It is live
+/// only: the session's runner owns its log, so the event has no seq.
+fn publish_update(context: *anyopaque, run: *const Run, session: []const u8) void {
+    const project: *Project = @ptrCast(@alignCast(context));
+    const h = project.h;
+    if (session.len == 0) return;
+    const data: protocol.WorkerUpdatedData = .{
+        .session = run.id,
+        .state = @tagName(run.state),
+        .plan = if (run.plan > 0) run.plan else null,
+        .step = if (run.step > 0) run.step else null,
+        .usage = usage_of(run.usage()),
+    };
+    const w = h.begin();
+    (struct {
+        fn build(host_ptr: *Host, out: *std.Io.Writer, root: []const u8, update: *const protocol.WorkerUpdatedData) codec.EncodeError!void {
+            try out.writeAll(host.EVENT_PREFIX ++ "{\"session\":");
+            try host.quote(out, root);
+            try out.writeAll(",\"type\":\"worker.updated\",\"at\":");
+            try host.write_at(host_ptr, out);
+            try out.writeAll(",\"data\":");
+            try codec.encode(out, update.*);
+            try out.writeAll("}");
+        }
+    }).build(h, w, session, &data) catch return;
+    const line = h.gpa.dupe(u8, h.written()) catch return;
+    defer h.gpa.free(line);
+    host.fan_out(h, session, line, null);
+}
+
+fn usage_of(usage: run_module.Usage) protocol.Usage {
+    return .{
+        .input = usage.input,
+        .output = usage.output,
+        .cache_read = usage.cache_read,
+        .cache_write = usage.cache_write,
+        .cost = usage.cost,
+    };
+}
+
+/// What a person does to one worker over the wire.
+pub const Action = enum { cancel, pause, @"resume", discard };
+
+/// The run of a worker session: its project and its index in that project's scheduler.
+const Found = struct { project: u32, index: u32 };
+
+/// The run whose id is `id`. A project that is not open opens when it has the run's folder.
+fn find_run(h: *Host, id: []const u8) ?Found {
+    const count = @min(h.projects.items.len, h.workers.len);
+    for (h.projects.items[0..count], 0..) |entry, i| {
+        const index: u32 = @intCast(i);
+        if (!h.workers[index].open) {
+            const folder = paths.run_file(h.gpa, .native, entry.root, .run, id) catch continue;
+            defer h.gpa.free(folder);
+            std.Io.Dir.cwd().access(h.io, folder, .{}) catch continue;
+            if (!open(h, index, false)) continue;
+        }
+        const scheduler = &h.workers[index].scheduler;
+        const run = scheduler.find_or_adopt(id) catch |err| {
+            std.log.warn("workers: run {s} was not looked up: {t}", .{ id, err });
+            continue;
+        };
+        if (run) |run_index| return .{ .project = index, .index = run_index };
+    }
+    return null;
+}
+
+/// workers/list {session}: every run whose tree has `session` at its root, in start order.
+pub fn serve_list(h: *Host, ref: host.Ref, id: []const u8, session: []const u8) void {
+    const arena = h.arena.allocator();
+    var list: std.ArrayList(protocol.WorkerInfo) = .empty;
+    if (project_of_session(h, session)) |index| {
+        if (open(h, index, false)) {
+            const actor = &h.workers[index].scheduler.actor;
+            for (actor.entries.items, 0..) |*entry, i| {
+                if (!std.mem.eql(u8, actor.session_of(@intCast(i)), session)) continue;
+                const run = &entry.run;
+                list.append(arena, .{
+                    .session = run.id,
+                    .state = @tagName(run.state),
+                    .plan = if (run.plan > 0) run.plan else null,
+                    .step = if (run.step > 0) run.step else null,
+                    .model = run.model,
+                    .usage = usage_of(run.usage()),
+                }) catch return host.reply_error(h, ref, id, .internal, "out of memory");
+            }
+        }
+    }
+    var out: std.Io.Writer.Allocating = .init(arena);
+    codec.encode(&out.writer, protocol.WorkersListResult{ .workers = list.items }) catch
+        return host.reply_error(h, ref, id, .internal, "out of memory");
+    host.reply_raw(h, ref, id, .result, out.written());
+}
+
+/// workers/cancel, pause, resume or discard {session}: `session` is the worker's own session
+/// (its run id). A cancel or a pause of an ended run changes nothing and succeeds.
+pub fn serve_action(h: *Host, ref: host.Ref, id: []const u8, session: []const u8, action: Action) void {
+    const found = find_run(h, session) orelse return host.reply_error(h, ref, id, .not_found, "no such worker");
+    const project = &h.workers[found.project];
+    const why = act(project, h.arena.allocator(), found.index, action) catch |err| {
+        std.log.warn("workers: {t} of run {s} failed: {t}", .{ action, session, err });
+        return host.reply_error(h, ref, id, .internal, "the worker did not change");
+    };
+    start_pending(h);
+    if (why) |text| return host.reply_error(h, ref, id, .conflict, text);
+    host.reply_raw(h, ref, id, .result, "{}");
+}
+
+/// Sends `action` on run `index` to the scheduler. Returns why it does not apply, or null.
+fn act(project: *Project, arena: std.mem.Allocator, index: u32, action: Action) Scheduler.Error!?[]const u8 {
+    const scheduler = &project.scheduler;
+    const run = scheduler.actor.get(index);
+    switch (action) {
+        .cancel => try cancel_run(scheduler, arena, index),
+        .pause => try scheduler.send(.{ .pause = .{ .run = index } }),
+        .@"resume" => {
+            const held_start = run.state == .queued and run.wait_kind == .limit;
+            if (run.state != .sleeping and !held_start) return "the worker is not paused, held or asleep";
+            try scheduler.send(.{ .@"resume" = .{ .run = index, .text = RESUME_TEXT } });
+        },
+        // It ends first; then a tree it made is removed, its branch too.
+        .discard => {
+            try cancel_run(scheduler, arena, index);
+            const ended = scheduler.actor.get(index);
+            if (ended.wt_path.len == 0 or ended.cleanup == .deleted) return null;
+            cleanup_module.may_decide(ended, cleanup_module.PERSON, .discard) catch |refusal|
+                return cleanup_module.refusal_text(refusal);
+            try scheduler.send(.{ .cleanup_decide = .{ .run = index, .how = .discard } });
+            project.cleaner.kick();
+        },
+    }
+    return null;
+}
+
+/// Ends a live run as cancelled. A done run's held end notice goes at once.
+fn cancel_run(scheduler: *Scheduler, arena: std.mem.Allocator, index: u32) Scheduler.Error!void {
+    _ = try risk_review.cancel(scheduler, arena, index);
+    try scheduler.send(.{ .cancel = .{ .run = index } });
 }
 
 fn ring(context: *anyopaque, who: []const u8) void {

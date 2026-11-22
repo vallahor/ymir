@@ -93,6 +93,17 @@ pub const UsageSink = struct {
     }
 };
 
+/// Sends a run's change to the subscribers of its root session `session` (the wire). The run
+/// lives for the call only.
+pub const UpdateSink = struct {
+    context: *anyopaque,
+    publish_fn: *const fn (context: *anyopaque, run: *const Run, session: []const u8) void,
+
+    fn publish(sink: UpdateSink, run: *const Run, session: []const u8) void {
+        sink.publish_fn(sink.context, run, session);
+    }
+};
+
 pub const Options = struct {
     config: actor_module.Config = .{},
     runners: Runners,
@@ -100,6 +111,8 @@ pub const Options = struct {
     notice: ?NoticeHook = null,
     ring: ?Ring = null,
     usage: ?UsageSink = null,
+    /// Told after each row write of a run, also a failed one: the run changed in memory.
+    updated: ?UpdateSink = null,
     /// The limit plugins. Null: there is none, and nothing stops for usage.
     limit: ?limit_module.Hook = null,
 };
@@ -390,7 +403,10 @@ pub const Scheduler = struct {
 
     fn run_effect(scheduler: *Scheduler, effect: Effect) Error!void {
         switch (effect) {
-            .persist => |index| try scheduler.persist(index),
+            .persist => |index| {
+                defer if (scheduler.options.updated) |sink| sink.publish(scheduler.actor.get(index), scheduler.actor.session_of(index));
+                try scheduler.persist(index);
+            },
             .prepare => |index| scheduler.options.preparer.begin(index, scheduler.actor.get(index)),
             .spawn => |index| scheduler.options.runners.spawn(scheduler.actor.get(index)),
             .kill => |index| scheduler.options.runners.kill(scheduler.actor.get(index)),
@@ -1225,6 +1241,27 @@ test "workers scheduler: a mail row wakes a sleeping run; worktrees are prepared
     try testing.expectEqual(run_module.State.queued, s.actor.get(w).state);
     try s.send(.{ .prepared = .{ .run = w, .outcome = .{ .ready = .{ .path = "/wt", .branch = "ymir/yw_w" } } } });
     try testing.expectEqual(run_module.State.running, s.actor.get(w).state);
+}
+
+test "workers scheduler: a pause ends the process; the run sleeps through ticks until a resume" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    const a = try s.start(try new_run("yw_a", "sup:s1", false));
+    try testing.expectEqual(run_module.State.running, s.actor.get(a).state);
+    try s.send(.{ .pause = .{ .run = a } });
+    try testing.expectEqualStrings("yw_a", rig.runners.killed.items[0]);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(a).state);
+    try testing.expectEqual(run_module.WaitKind.paused, s.actor.get(a).wait_kind);
+    try testing.expectEqual(run_module.State.sleeping, try row_state(rig.t.db, "yw_a"));
+    // A second pause changes nothing; a tick does not wake it.
+    try s.send(.{ .pause = .{ .run = a } });
+    try s.send(.tick);
+    try testing.expectEqual(@as(usize, 1), rig.runners.killed.items.len);
+    try testing.expectEqual(run_module.State.sleeping, s.actor.get(a).state);
+    try s.send(.{ .@"resume" = .{ .run = a, .text = "go on" } });
+    try testing.expectEqual(run_module.State.running, s.actor.get(a).state);
 }
 
 test "workers scheduler: cancel and reload after a restart" {

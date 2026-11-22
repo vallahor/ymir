@@ -119,6 +119,8 @@ pub const Msg = union(enum) {
     /// last stderr line); its end cause is `run.cause_of_death(why)`.
     exited: struct { run: u32, why: []const u8 = "" },
     cancel: struct { run: u32 },
+    /// A person pauses a live run: its process ends and it sleeps until a resume.
+    pause: struct { run: u32 },
     /// The parent (or a person) sends a run text: a done or sleeping run starts again.
     @"resume": struct { run: u32, text: []const u8 },
     /// The run's done{} gave its status.
@@ -259,7 +261,9 @@ pub const Actor = struct {
             .prepared => |p| {
                 const entry = &actor.entries.items[p.run];
                 entry.preparing = false;
-                if (entry.run.state != .queued) return;
+                // A run paused while its tree was made keeps the tree for its resume.
+                const paused = entry.run.state == .sleeping and entry.run.wait_kind == .paused;
+                if (entry.run.state != .queued and !paused) return;
                 switch (p.outcome) {
                     .ready => |tree| {
                         try entry.run.set(actor.gpa, "wt_path", tree.path);
@@ -290,6 +294,17 @@ pub const Actor = struct {
                 if (run.state.terminal()) return;
                 if (run.state == .running) try out.add(.{ .kill = c.run });
                 try actor.end(c.run, .cancelled, .cancelled, "", now_ms, out);
+            },
+            .pause => |p| {
+                const run = actor.get(p.run);
+                if (run.state.terminal()) return;
+                if (run.state == .sleeping and run.wait_kind == .paused) return;
+                if (run.state == .running) try out.add(.{ .kill = p.run });
+                run.state = .sleeping;
+                run.wait_kind = .paused;
+                run.wait_until = 0;
+                try run.set(actor.gpa, "wait_arg", "");
+                try out.add(.{ .persist = p.run });
             },
             .report => |r| {
                 const run = actor.get(r.run);

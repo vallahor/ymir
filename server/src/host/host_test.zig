@@ -752,6 +752,167 @@ test "host workers: a start request row gets its reply row through the host's be
     try testing.expectEqual(@as(usize, 0), (try db_module.bell_ports(db, requests.SCHEDULER_BELL, &ports_buffer)).len);
 }
 
+/// Sends a request and reads lines until both its reply and a `worker.updated` event with
+/// `state` came, in any order. Returns the reply, copied to `reply_buffer`.
+fn request_and_update(client: *LineIn, buffer: []u8, reply_buffer: []u8, id: u32, method: []const u8, params: []const u8, state: []const u8) ![]const u8 {
+    try client.send(try std.mem.print(buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"{s}\",\"params\":{s}}}\n", .{ id, method, params }));
+    var id_needle: [32]u8 = undefined;
+    const id_text = try std.mem.print(&id_needle, "\"id\":{d},", .{id});
+    var state_needle: [48]u8 = undefined;
+    const state_text = try std.mem.print(&state_needle, "\"state\":\"{s}\"", .{state});
+    var reply: ?[]const u8 = null;
+    var updated = false;
+    for (0..LINES_MAX) |_| {
+        const line = try client.next();
+        if (std.mem.find(u8, line, id_text) != null) {
+            @memcpy(reply_buffer[0..line.len], line);
+            reply = reply_buffer[0..line.len];
+        } else if (std.mem.find(u8, line, "\"type\":\"worker.updated\"") != null and std.mem.find(u8, line, state_text) != null) {
+            updated = true;
+        }
+        if (updated) if (reply) |text| return text;
+    }
+    return error.NotFound;
+}
+
+/// Asks workers/list until the worker shows `state`. Returns the last list reply.
+fn list_until(client: *LineIn, buffer: []u8, id: *u32, state: []const u8) ![]const u8 {
+    var needle_buffer: [48]u8 = undefined;
+    const needle = try std.mem.print(&needle_buffer, "\"state\":\"{s}\"", .{state});
+    for (0..500) |_| {
+        id.* += 1;
+        const reply = try send_request(client, buffer, id.*, "workers/list", "{\"session\":\"s_1\"}");
+        if (std.mem.find(u8, reply, needle) != null) return reply;
+        sleep_ms(10);
+    }
+    return error.NotFound;
+}
+
+test "host workers: list shows a running worker; pause, resume, cancel and discard change it, each with worker.updated" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var random: [4]u8 = undefined;
+    io.random(&random);
+    var base_buffer: [64]u8 = undefined;
+    const base = try std.fmt.bufPrint(&base_buffer, "/tmp/yv_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
+    try std.Io.Dir.cwd().createDirPath(io, base);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    const root = try paths.real_path(gpa, io, base);
+    defer gpa.free(root);
+    const listen_dir = try paths.join(gpa, .native, &.{ root, "l" });
+    defer gpa.free(listen_dir);
+    {
+        const db = try session_module.db_path(gpa, root, SESSION);
+        defer gpa.free(db);
+        var writer = try session_module.Writer.open(gpa, io, db, SESSION, 1);
+        writer.close();
+    }
+    var resolved = try project.resolve(gpa, io, root, true);
+    defer resolved.deinit(gpa);
+
+    // The fake worker runner: it takes any arguments and runs until it is stopped.
+    const worker_exe = try paths.join(gpa, .native, &.{ root, "fake_worker" });
+    defer gpa.free(worker_exe);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = worker_exe, .data = "#!/bin/sh\nexec sleep 30\n" });
+    const worker_exe_z = try gpa.dupeSentinel(u8, worker_exe, 0);
+    defer gpa.free(worker_exe_z);
+    try testing.expectEqual(@as(c_int, 0), c.chmod(worker_exe_z, 0o755));
+
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var system_clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .projects = &.{.{ .id = &resolved.id, .root = root }},
+        .starter = stub.starter(),
+        .clock = system_clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+        .worker_exe = worker_exe,
+    }, &code });
+    var joined = false;
+    defer if (!joined) {
+        host.request_stop();
+        thread.join();
+    };
+    for (0..500) |_| {
+        if (ready.done.load(.acquire)) break;
+        sleep_ms(10);
+    }
+    try testing.expect(ready.done.load(.acquire));
+
+    const socket_path = try paths.join(gpa, .native, &.{ listen_dir, host.SOCKET_FILE });
+    defer gpa.free(socket_path);
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(client.fd);
+    var buffer: [1024]u8 = undefined;
+    var reply_buffer: [1 << 16]u8 = undefined;
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocol_version\":1}}\n");
+    _ = try client.expect("\"id\":1,");
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+    _ = try send_request(&client, &buffer, 2, "session/subscribe", "{\"session\":\"s_1\",\"snapshot\":\"none\"}");
+
+    // No worker yet: an empty list, which leaves its member out.
+    try testing.expectEqualStrings("{}", try result_of(try send_request(&client, &buffer, 3, "workers/list", "{\"session\":\"s_1\"}")));
+
+    const started = try send_request(&client, &buffer, 4, "workers/start", "{\"session\":\"s_1\",\"task\":\"do\",\"plan\":2,\"step\":3}");
+    var run_buffer: [32]u8 = undefined;
+    const run_id = blk: {
+        const Reply = struct { result: struct { session: []const u8 } };
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const parsed = try codec.decode(Reply, arena_state.allocator(), started, null);
+        @memcpy(run_buffer[0..parsed.result.session.len], parsed.result.session);
+        break :blk run_buffer[0..parsed.result.session.len];
+    };
+    var params_buffer: [64]u8 = undefined;
+    const params = try std.mem.print(&params_buffer, "{{\"session\":\"{s}\"}}", .{run_id});
+
+    var id: u32 = 10;
+    const running = try list_until(&client, &buffer, &id, "running");
+    var expected_buffer: [256]u8 = undefined;
+    const expected = try std.mem.print(&expected_buffer, "{{\"workers\":[{{\"session\":\"{s}\",\"state\":\"running\",\"plan\":2,\"step\":3,\"usage\":{{\"input\":0,\"output\":0,\"cache_read\":0,\"cache_write\":0,\"cost\":0}}}}]}}", .{run_id});
+    try testing.expectEqualStrings(expected, try result_of(running));
+
+    // Pause: its process ends and it sleeps; resume: it runs again.
+    try testing.expectEqualStrings("{}", try result_of(try request_and_update(&client, &buffer, &reply_buffer, 100, "workers/pause", params, "sleeping")));
+    _ = try list_until(&client, &buffer, &id, "sleeping");
+    try testing.expectEqualStrings("{}", try result_of(try request_and_update(&client, &buffer, &reply_buffer, 101, "workers/resume", params, "running")));
+    _ = try list_until(&client, &buffer, &id, "running");
+
+    // Cancel: it ends, and the event says so.
+    try testing.expectEqualStrings("{}", try result_of(try request_and_update(&client, &buffer, &reply_buffer, 102, "workers/cancel", params, "cancelled")));
+    _ = try list_until(&client, &buffer, &id, "cancelled");
+    // An ended worker does not resume; a second cancel changes nothing; an unknown one is not found.
+    const refused = try send_request(&client, &buffer, 103, "workers/resume", params);
+    try testing.expect(std.mem.find(u8, refused, "\"kind\":\"conflict\"") != null);
+    try testing.expectEqualStrings("{}", try result_of(try send_request(&client, &buffer, 104, "workers/cancel", params)));
+    const unknown = try send_request(&client, &buffer, 105, "workers/cancel", "{\"session\":\"yw_none\"}");
+    try testing.expect(std.mem.find(u8, unknown, "\"kind\":\"not_found\"") != null);
+
+    // Discard of a live worker ends it too.
+    const second = try send_request(&client, &buffer, 106, "workers/start", "{\"session\":\"s_1\",\"task\":\"two\"}");
+    const second_id = blk: {
+        const key = "\"session\":\"";
+        const start = (std.mem.find(u8, second, key) orelse return error.NoSession) + key.len;
+        const end = std.mem.findScalarPos(u8, second, start, '"') orelse return error.NoSession;
+        @memcpy(run_buffer[0 .. end - start], second[start..end]);
+        break :blk run_buffer[0 .. end - start];
+    };
+    const second_params = try std.mem.print(&params_buffer, "{{\"session\":\"{s}\"}}", .{second_id});
+    try testing.expectEqualStrings("{}", try result_of(try request_and_update(&client, &buffer, &reply_buffer, 107, "workers/discard", second_params, "cancelled")));
+
+    host.request_stop();
+    thread.join();
+    joined = true;
+    try testing.expectEqual(@as(u8, 0), code);
+}
+
 /// A main runner's note of capture `seed` (row `row`) of `generation`, in `buffer`, with its
 /// newline.
 fn oracle_note(buffer: []u8, generation: u32, seed: []const u8, row: i64) ![]const u8 {

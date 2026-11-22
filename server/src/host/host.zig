@@ -870,6 +870,11 @@ pub fn handle(h: *Host, ref: Ref, line: []const u8) void {
     if (index) |known_index| switch (known_index) {
         .@"session/fork" => return work.fork(h, ref, id, session, params, known),
         .@"workers/start" => return start_worker(h, ref, id, session, params),
+        .@"workers/list" => return workers.serve_list(h, ref, id, session),
+        .@"workers/cancel" => return workers.serve_action(h, ref, id, session, .cancel),
+        .@"workers/pause" => return workers.serve_action(h, ref, id, session, .pause),
+        .@"workers/resume" => return workers.serve_action(h, ref, id, session, .@"resume"),
+        .@"workers/discard" => return workers.serve_action(h, ref, id, session, .discard),
         .@"session/unsubscribe" => return unsubscribe(h, ref, session, id),
         .@"participants/list" => return participants(h, ref, session, id),
         .@"session/close" => {
