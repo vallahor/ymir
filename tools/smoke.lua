@@ -13,6 +13,7 @@
 -- Checks: the usage exit code (2); a run whose fake model calls codemode once to read a file, edit a file and run a
 -- bash command, then answers (exit 0, the file changed on disk, the tool output, the result object); a run whose
 -- provider is gone (exit 1, an error result); ymir-tui in a pseudo terminal of 120 by 40 (`pty.spawn`), driven by keys:
+-- the grammar card of the project's Python files, whose `n` writes `never` to the project's local settings,
 -- a new session, a prompt, the reply (wrapped: its last word shows) and the edit's diff, Ctrl+B hides the sidebar,
 -- Ctrl+C exits 0 and restores the terminal; ymir with SDL's dummy video driver (no display): the gallery and the app
 -- screen on the same host draw 3 frames each and exit 0 within 2 s; offscreen captures of the gallery and the app
@@ -166,11 +167,21 @@ local function tui_screen(vars)
   local started = time.clock()
   if not wait_for("tui: the sidebar shows", "Sessions") then return h:kill() end
   h:send("n")
+  -- The new session's project has Python files and no Python grammar: the card asks first, and takes the keys.
+  if not wait_for("tui: the grammar card offers the missing grammars", "Install the missing grammars?") then
+    return h:kill()
+  end
+  h:send("n")
+  local hidden, hidden_why = h:wait_gone("Install the missing grammars?", SCREEN_MS)
+  check("tui: n hides the grammar card", hidden, tostring(hidden_why) .. shot())
   local prompt = "Change the greeting from the screen."
   h:send(prompt)
   if not wait_for("tui: n opens the composer, the typed prompt shows", prompt) then return h:kill() end
   h:send("\r")
   wait_for("tui: the reply shows", "SMOKE-DONE")
+  local local_settings = fs.read(path.join(project, ".ymir", "local", "settings.json")) or ""
+  check("tui: n writes grammar_offer never for this project",
+    local_settings:find('"grammar_offer"%s*:%s*"never"'), local_settings .. shot())
   wait_for("tui: the long reply wraps: its last word shows", "SMOKE-END")
   wait_for("tui: the edit diff shows under the tool row", "+GREETING = 'hello, smoke'")
   local edited = fs.read(path.join(project, "greet.py")) or ""

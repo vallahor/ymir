@@ -351,6 +351,13 @@ const Caller = struct {
     fn admin(caller: Caller) bool {
         return caller.level == null or caller.level.? == .admin;
     }
+
+    /// The host lets a drive client call the admin methods: a local drive client is the
+    /// session's user (docs/wire.md, Methods).
+    fn drives(caller: Caller) bool {
+        const level = caller.level orelse return true;
+        return @backingInt(level) >= @backingInt(methods.Level.drive);
+    }
 };
 
 pub const Runner = struct {
@@ -828,6 +835,15 @@ pub const Runner = struct {
         }, null);
     }
 
+    /// Ends the finds and the grammar jobs and waits for their threads. Call it before the
+    /// loop that their wakes post to goes; `close` calls it too.
+    pub fn end_jobs(runner: *Runner) void {
+        if (runner.finds) |finds| finds.destroy();
+        runner.finds = null;
+        if (runner.grammar_jobs) |jobs| jobs.destroy();
+        runner.grammar_jobs = null;
+    }
+
     /// Ends a running turn as interrupted, then writes nothing more and releases the lock.
     pub fn close(runner: *Runner) void {
         if (runner.turn.items.len > 0) {
@@ -840,8 +856,7 @@ pub const Runner = struct {
             runner.finish_command(.failed, TOOL_INTERRUPTED, null) catch |err| std.log.warn("runner: the shell line did not end at close: {t}", .{err});
         }
         // The finds and the grammar jobs end before the root and the searcher go.
-        if (runner.finds) |finds| finds.destroy();
-        if (runner.grammar_jobs) |jobs| jobs.destroy();
+        runner.end_jobs();
         for (runner.open_tools.items) |*tool| tool.free(runner.gpa);
         runner.open_tools.deinit(runner.gpa);
         runner.approval_request.deinit(runner.gpa);
@@ -3558,7 +3573,7 @@ pub const Runner = struct {
 
     fn settings_write(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller) !void {
         const params = try runner.params_of(protocol.SettingsWriteParams, arena, message) orelse return;
-        if (params.scope != .session and !caller.admin()) {
+        if (params.scope != .session and !caller.drives()) {
             var rpc_error = errors.rpc_error(.forbidden, "project and global settings need admin");
             rpc_error.data.?.need = .admin;
             return runner.reply_error(message.id, rpc_error);
