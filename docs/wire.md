@@ -255,9 +255,12 @@ Notes on the served methods:
   root with no symbolic link followed, at the last part or at a folder on the way: a path through a link is not read
   and makes the answer `partial`. A file path selects one file. A folder selects files that contain the query
   (all files for an empty query) and sets `bind_path`. An empty path selects project files that contain the last
-  dotted part of the query. Discovery walks from the project handle. It skips links, special files, hidden entries,
-  `node_modules`, `zig-out`, `target` and `__pycache__`. It applies the project's `.git/info/exclude` if reachable
-  inside the root, then `.gitignore` rules from the root down. No ignore file outside the project is opened.
+  dotted part of the query. Discovery walks the held handle of the scope folder, depth first, and reads each file once
+  from its folder's handle. It skips links, special files, hidden entries, `node_modules`, `zig-out`, `target` and
+  `__pycache__`. It applies the project's `.git/info/exclude` if reachable inside the root, then `.gitignore` rules
+  from the root down, read on the same descent that opens the scope. No ignore file outside the project is opened. A
+  folder whose ignore file is there but does not open or read whole within the limits is not walked. Discovery names
+  no path longer than a request may name.
   Each of the at most 8 `symbols` has `path`, `name` (dotted with its enclosing definitions, `Parser.next`),
   `kind`, `signature` (the first line, at most 160 bytes) and `line` (from 1). Only an installed or built-in
   grammar is used: nothing downloads. Discovery budgets 100 ms and 16 MiB of reads. The outline search reads at

@@ -20,8 +20,10 @@ pub const PARTS_MAX = 128;
 
 pub const TextError = error{ TooLong, Absolute, Drive, Parent, NulByte, TooDeep };
 
-/// `Refused`: a part is missing, is a link or has the wrong kind, or it does not open.
-pub const OpenError = TextError || error{ Refused, Canceled };
+/// `Missing`: no entry has that name. `Skipped`: a part is a link or has the wrong kind (a file
+/// for a folder, a folder for a file, a FIFO, a device). `Refused`: the entry is there but does
+/// not open (no permission, a sharing violation, no handle left).
+pub const OpenError = TextError || error{ Missing, Skipped, Refused, Canceled };
 
 /// The parts of `path` (relative to the root; empty or `.` is the root) in `buffer`, without
 /// empty and `.` parts; an error when the text could leave the root on `platform`.
@@ -69,8 +71,62 @@ pub fn kind_of(io: Io, root: Io.Dir, path: []const u8) OpenError!Io.File.Kind {
     const parent = try open_folders(io, root, parts[0 .. parts.len - 1]);
     defer parent.close(io);
     const kind = try kind_no_follow(io, parent, parts[parts.len - 1]);
-    if (kind == .sym_link) return error.Refused;
+    if (kind == .sym_link) return error.Skipped;
     return kind;
+}
+
+/// A path's last part as it opened: a regular file for reading or a folder.
+pub const Opened = union(enum) {
+    file: Io.File,
+    folder: Io.Dir,
+};
+
+/// `path` under `root`, opened with no link followed at any part: a regular file for reading or
+/// a folder (a new handle of the root itself for an empty path). The last part opens once on
+/// POSIX: the kind of that handle decides, so a part swapped after a check is never read as
+/// something else. The caller closes it.
+pub fn open_entry(io: Io, root: Io.Dir, path: []const u8) OpenError!Opened {
+    var buffer: [PARTS_MAX][]const u8 = undefined;
+    const parts = try parts_of(path, NATIVE, &buffer);
+    if (parts.len == 0) return .{ .folder = try open_folders(io, root, parts) };
+    const parent = try open_folders(io, root, parts[0 .. parts.len - 1]);
+    defer parent.close(io);
+    return open_child(io, parent, parts[parts.len - 1]);
+}
+
+/// `name` (one part) in `dir`, opened as itself: a regular file for reading or a folder. On POSIX
+/// it opens once and the kind of that handle decides. The caller closes it.
+pub fn open_child(io: Io, parent: Io.Dir, name: []const u8) OpenError!Opened {
+    assert(name.len > 0);
+    switch (builtin.os.tag) {
+        .windows => {
+            if (open_folder(io, parent, name)) |folder| {
+                return .{ .folder = folder };
+            } else |err| switch (err) {
+                // Not a folder: it may be a file.
+                error.Skipped => {},
+                else => |other| return other,
+            }
+            return .{ .file = try open_regular(io, parent, name) };
+        },
+        else => {
+            const file = try open_nonblocking(parent, name);
+            errdefer file.close(io);
+            const stat = file.stat(io) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => return error.Refused,
+            };
+            switch (stat.kind) {
+                .file => {
+                    try set_blocking(file.handle);
+                    return .{ .file = file };
+                },
+                // The same handle reads the folder: it is not opened again by its name.
+                .directory => return .{ .folder = .{ .handle = file.handle } },
+                else => return error.Skipped,
+            }
+        },
+    }
 }
 
 /// The regular file `path` under `root`, opened for reading with no link followed at any part.
@@ -102,6 +158,8 @@ pub fn open_folder(io: Io, dir: Io.Dir, name: []const u8) OpenError!Io.Dir {
     ) catch |err| {
         return switch (err) {
             error.Canceled => error.Canceled,
+            error.FileNotFound => error.Missing,
+            error.NotDir, error.SymLinkLoop => error.Skipped,
             else => error.Refused,
         };
     };
@@ -111,23 +169,18 @@ pub fn open_folder(io: Io, dir: Io.Dir, name: []const u8) OpenError!Io.Dir {
         error.Canceled => return error.Canceled,
         else => return error.Refused,
     };
-    if (stat.kind != .directory) return error.Refused;
+    if (stat.kind != .directory) return error.Skipped;
     return opened;
 }
 
 /// The regular file `name` (one part) in `dir`, opened for reading, not followed when it is a
 /// link. On POSIX the open does not block (a FIFO swapped in after any check opens at once), the
-/// handle's own kind is checked, and then the handle blocks again for the reads.
+/// handle's own kind is checked, and then the handle blocks again for the reads. On Windows the
+/// open is tried once (see `open_windows`).
 pub fn open_regular(io: Io, dir: Io.Dir, name: []const u8) OpenError!Io.File {
     assert(name.len > 0);
     const file = switch (builtin.os.tag) {
-        .windows => dir.openFile(io, name, .{
-            .follow_symlinks = false,
-            .allow_directory = false,
-        }) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            else => return error.Refused,
-        },
+        .windows => try open_windows(dir, name),
         else => try open_nonblocking(dir, name),
     };
     errdefer file.close(io);
@@ -135,7 +188,7 @@ pub fn open_regular(io: Io, dir: Io.Dir, name: []const u8) OpenError!Io.File {
         error.Canceled => return error.Canceled,
         else => return error.Refused,
     };
-    if (stat.kind != .file) return error.Refused;
+    if (stat.kind != .file) return error.Skipped;
     switch (builtin.os.tag) {
         .windows => {},
         else => try set_blocking(file.handle),
@@ -150,8 +203,47 @@ fn open_nonblocking(dir: Io.Dir, name: []const u8) OpenError!Io.File {
     const name_z = std.posix.toPosixPath(name) catch return error.Refused;
     const flags: c.O = .{ .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true };
     const fd = c.openat(dir.handle, &name_z, flags);
-    if (fd < 0) return error.Refused;
+    if (fd < 0) return switch (c.errno(fd)) {
+        .NOENT => error.Missing,
+        // A link at the name: ELOOP, or EMLINK on FreeBSD.
+        .LOOP, .MLINK, .NOTDIR => error.Skipped,
+        else => error.Refused,
+    };
     return .{ .handle = fd, .flags = .{ .nonblocking = true } };
+}
+
+/// `name` in `dir` opened for reading as itself: a link is not followed. One try: a sharing
+/// violation refuses the file at once, where the std open sleeps and tries again, so the open
+/// never holds a search past its deadline.
+fn open_windows(dir: Io.Dir, name: []const u8) OpenError!Io.File {
+    const windows = std.os.windows;
+    if (name.len > PATH_BYTES_MAX) return error.Refused;
+    var name_buffer: [PATH_BYTES_MAX]u16 = undefined;
+    const length = std.unicode.wtf8ToWtf16Le(&name_buffer, name) catch return error.Refused;
+    var handle: windows.HANDLE = undefined;
+    var io_status: windows.IO_STATUS_BLOCK = undefined;
+    const status = windows.ntdll.NtCreateFile(
+        &handle,
+        .{ .STANDARD = .{ .SYNCHRONIZE = true }, .GENERIC = .{ .READ = true } },
+        &.{
+            .RootDirectory = dir.handle,
+            .ObjectName = @constCast(&windows.UNICODE_STRING.init(name_buffer[0..length])),
+        },
+        &io_status,
+        null,
+        .{ .NORMAL = true },
+        .VALID_FLAGS,
+        .OPEN,
+        .{ .IO = .SYNCHRONOUS_NONALERT, .NON_DIRECTORY_FILE = true, .OPEN_REPARSE_POINT = true },
+        null,
+        0,
+    );
+    return switch (status) {
+        .SUCCESS => .{ .handle = handle, .flags = .{ .nonblocking = false } },
+        .OBJECT_NAME_NOT_FOUND, .OBJECT_PATH_NOT_FOUND => error.Missing,
+        .FILE_IS_A_DIRECTORY => error.Skipped,
+        else => error.Refused,
+    };
 }
 
 /// Clears O_NONBLOCK on a regular file's handle.
@@ -185,6 +277,7 @@ fn open_folders(io: Io, root: Io.Dir, parts: []const []const u8) OpenError!Io.Di
 fn kind_no_follow(io: Io, dir: Io.Dir, name: []const u8) OpenError!Io.File.Kind {
     const stat = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
+        error.FileNotFound => return error.Missing,
         else => return error.Refused,
     };
     return stat.kind;
@@ -239,16 +332,36 @@ test "search confine: a link to a file outside and a linked folder on the way ar
     file.close(io);
     try testing.expectEqual(Io.File.Kind.directory, try kind_of(io, root, "src"));
     try testing.expectEqual(Io.File.Kind.directory, try kind_of(io, root, ""));
-    try testing.expectError(error.Refused, open_file(io, root, "link.zig"));
-    try testing.expectError(error.Refused, kind_of(io, root, "link.zig"));
-    try testing.expectError(error.Refused, open_file(io, root, "linked/secret.zig"));
-    try testing.expectError(error.Refused, kind_of(io, root, "linked"));
-    try testing.expectError(error.Refused, open_file(io, root, "src"));
-    try testing.expectError(error.Refused, open_file(io, root, "gone.zig"));
+    try testing.expectError(error.Skipped, open_file(io, root, "link.zig"));
+    try testing.expectError(error.Skipped, kind_of(io, root, "link.zig"));
+    try testing.expectError(error.Skipped, open_file(io, root, "linked/secret.zig"));
+    try testing.expectError(error.Skipped, kind_of(io, root, "linked"));
+    try testing.expectError(error.Skipped, open_file(io, root, "src"));
+    try testing.expectError(error.Missing, open_file(io, root, "gone.zig"));
+    try testing.expectError(error.Missing, open_dir(io, root, "gone"));
     try testing.expectError(error.Parent, open_file(io, root, "../outside/secret.zig"));
-    try testing.expectError(error.Refused, open_dir(io, root, "linked"));
+    try testing.expectError(error.Skipped, open_dir(io, root, "linked"));
     var src = try open_dir(io, root, "src");
     src.close(io);
+    // One open of the last part: its handle's kind says a file or a folder.
+    const entry_file = try open_entry(io, root, "src/a.zig");
+    try testing.expect(entry_file == .file);
+    entry_file.file.close(io);
+    const entry_folder = try open_entry(io, root, "src");
+    try testing.expect(entry_folder == .folder);
+    entry_folder.folder.close(io);
+    try testing.expectError(error.Skipped, open_entry(io, root, "link.zig"));
+    try testing.expectError(error.Skipped, open_entry(io, root, "linked"));
+    try testing.expectError(error.Skipped, open_entry(io, root, "linked/secret.zig"));
+    try testing.expectError(error.Missing, open_entry(io, root, "gone.zig"));
+    // A file there that does not open is refused, not missing.
+    if (std.c.geteuid() != 0) {
+        const locked = try root.createFile(io, "locked.zig", .{});
+        defer locked.close(io);
+        try testing.expectEqual(0, std.c.fchmod(locked.handle, 0));
+        try testing.expectError(error.Refused, open_file(io, root, "locked.zig"));
+        try testing.expectError(error.Refused, open_entry(io, root, "locked.zig"));
+    }
 }
 
 extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
@@ -265,6 +378,7 @@ test "search confine: a FIFO is refused at once, never opened for a blocking rea
     const fifo = try std.posix.toPosixPath(full);
     try testing.expectEqual(0, mkfifo(&fifo, 0o600));
     // No writer opens the FIFO: a blocking open would hold this thread forever.
-    try testing.expectError(error.Refused, open_file(io, tmp.dir, "pipe.zig"));
+    try testing.expectError(error.Skipped, open_file(io, tmp.dir, "pipe.zig"));
+    try testing.expectError(error.Skipped, open_entry(io, tmp.dir, "pipe.zig"));
     try testing.expectEqual(Io.File.Kind.named_pipe, try kind_of(io, tmp.dir, "pipe.zig"));
 }
