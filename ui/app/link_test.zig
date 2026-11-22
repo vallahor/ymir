@@ -42,7 +42,10 @@ test "shell exclusion: each client sends independent route and context flags" {
     const gpa = testing.allocator;
     const wire = ymir_client.wire;
     const Request = struct { method: wire.Method, params: wire.CommandExecParams };
-    const metrics = [_]ymui.Metrics{ .cells(100, 20), .pixels(.{ .width = 900, .height = 500 }, 1) };
+    const metrics = [_]ymui.Metrics{
+        .cells(100, 20),
+        .pixels(.{ .width = 900, .height = 500 }, 1),
+    };
     for (metrics) |frame_metrics| {
         var host = try FakeHost.init(io);
         defer host.deinit(io);
@@ -82,8 +85,14 @@ test "shell exclusion: each client sends independent route and context flags" {
                     .{id},
                 );
                 try link.perform(&app, &client, arena, .{ .id = "p" });
-                const line = try reader.interface.takeDelimiter('\n') orelse return error.TestUnexpectedResult;
-                const request = try std.json.parseFromSliceLeaky(Request, arena, line, .{ .ignore_unknown_fields = true });
+                const line = try reader.interface.takeDelimiter('\n') orelse
+                    return error.TestUnexpectedResult;
+                const request = try std.json.parseFromSliceLeaky(
+                    Request,
+                    arena,
+                    line,
+                    .{ .ignore_unknown_fields = true },
+                );
                 try testing.expectEqual(wire.Method.@"command/exec", request.method);
                 try testing.expectEqualStrings("whoami", request.params.command);
                 try testing.expectEqual(bypass, request.params.@"x-ymir/bypass");

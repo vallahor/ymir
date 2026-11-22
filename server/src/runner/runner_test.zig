@@ -2545,9 +2545,24 @@ test "runner: excluded shell commands stay in history but not in the provider re
 
     const Case = struct { file: []const u8, output: []const u8, exclude: bool, bypass: bool };
     const cases = [_]Case{
-        .{ .file = "private_checked", .output = "OUT_CHECKED_PRIVATE", .exclude = true, .bypass = false },
-        .{ .file = "public_checked", .output = "OUT_CHECKED_PUBLIC", .exclude = false, .bypass = false },
-        .{ .file = "private_plain", .output = "OUT_PLAIN_PRIVATE", .exclude = true, .bypass = true },
+        .{
+            .file = "private_checked",
+            .output = "OUT_CHECKED_PRIVATE",
+            .exclude = true,
+            .bypass = false,
+        },
+        .{
+            .file = "public_checked",
+            .output = "OUT_CHECKED_PUBLIC",
+            .exclude = false,
+            .bypass = false,
+        },
+        .{
+            .file = "private_plain",
+            .output = "OUT_PLAIN_PRIVATE",
+            .exclude = true,
+            .bypass = true,
+        },
         .{ .file = "public_plain", .output = "OUT_PLAIN_PUBLIC", .exclude = false, .bypass = true },
     };
     for (cases) |case| {
@@ -2576,14 +2591,19 @@ test "runner: excluded shell commands stay in history but not in the provider re
         }
         try testing.expect(runner.command_runs());
         try wait_command(&runner);
-        var row = try runner.writer.db.prepare("SELECT data FROM item WHERE kind = 'command' ORDER BY seq DESC LIMIT 1");
+        var row = try runner.writer.db.prepare(
+            "SELECT data FROM item WHERE kind = 'command' ORDER BY seq DESC LIMIT 1",
+        );
         defer row.finalize();
         try testing.expect(try row.step());
         const history = row.column_text(0);
         try testing.expect(count(history, command) == 1);
         try testing.expect(count(history, case.output) == 1);
         if (case.bypass) {
-            var audit = try runner.writer.db.prepare("SELECT command FROM user_bypass WHERE client = 'local' AND exit = 0 ORDER BY id DESC LIMIT 1");
+            var audit = try runner.writer.db.prepare(
+                "SELECT command FROM user_bypass WHERE client = 'local'" ++
+                    " AND exit = 0 ORDER BY id DESC LIMIT 1",
+            );
             defer audit.finalize();
             try testing.expect(try audit.step());
             try testing.expectEqualStrings(command, audit.column_text(0));

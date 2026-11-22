@@ -591,7 +591,10 @@ pub const App = struct {
         const cards_height = frame_metrics.size.height - sizes.title - 2 * sizes.gap;
         const pixels = frame_metrics.unit == .pixel;
         const cell_tab = !pixels and cards_height > 1;
-        const tab_height: f32 = if (pixels) diff_view.Sizes.of(frame_metrics).strip else @floatFromInt(@intFromBool(cell_tab));
+        const tab_height: f32 = if (pixels)
+            diff_view.Sizes.of(frame_metrics).strip
+        else
+            @floatFromInt(@intFromBool(cell_tab));
         const bottom: f32 = if (pixels) @floatFromInt(frame_metrics.space(.lg)) else 0;
         const pane_height = @max(0, cards_height - tab_height);
         const available = @max(0, pane_height - bottom);

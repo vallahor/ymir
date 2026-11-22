@@ -210,7 +210,13 @@ fn submit(app: *App, client: *Client, arena: Allocator, project: Project) Error!
 }
 
 /// `command/exec` of a `!cmd` or `!!cmd` line; the item is kept for Escape.
-fn exec(app: *App, client: *Client, arena: Allocator, kind: composer_file.ShellLine, exclude: bool) Error!void {
+fn exec(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    kind: composer_file.ShellLine,
+    exclude: bool,
+) Error!void {
     const command = try arena.dupe(u8, app.composer.shell_command());
     if (command.len == 0) return;
     const session = try arena.dupe(u8, app.current().?);

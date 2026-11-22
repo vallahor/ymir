@@ -365,7 +365,9 @@ test "shell exclusion: draft discard, switch, Tab, click and F6 in both clients"
         try t.press_key(.f6, .{});
         try screen.settle();
         try testing.expect(app.composer.exclude);
-        try t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'a', .mods = .{ .ctrl = true } } });
+        try t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'a', .mods = .{
+            .ctrl = true,
+        } } });
         try t.paste("!!another");
         try screen.settle();
         try testing.expectEqualStrings("!!another", app.composer.text());
@@ -373,7 +375,9 @@ test "shell exclusion: draft discard, switch, Tab, click and F6 in both clients"
         try t.press_key(.f6, .{});
         try screen.settle();
         try testing.expect(app.composer.exclude);
-        try t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'a', .mods = .{ .ctrl = true } } });
+        try t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'a', .mods = .{
+            .ctrl = true,
+        } } });
         try t.press_key(.backspace, .{});
         try screen.settle();
         try testing.expect(!app.composer.exclude);

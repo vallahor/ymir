@@ -154,7 +154,9 @@ fn control(
     _ = try ymui.label(ctx, @src(), if (icon == .none) visible else icon.glyph(), .{
         .icon = icon,
         .role = if (icon == .none) .small else .ui,
-        .color = if (which == .stop) .danger else if (round) .surface else if (hovered) .strong else .muted,
+        .color = if (which == .stop)
+            .danger
+        else if (round) .surface else if (hovered) .strong else .muted,
         .wrap = .none,
     });
     ymui.box_end(ctx);
