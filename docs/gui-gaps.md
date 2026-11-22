@@ -1477,3 +1477,60 @@ These are counts of individual behaviors, not a percentage of engineering effort
 | Cached paint correctness check | `src/gui/app_blit_check.odin:23` | partial | `ui/gui/cache_oracle.zig:175` Tests compare real paint paths on selected scenes; no switch to verify every displayed frame. | S | full/cached render targets |
 | Ink-centering audit | `src/gui/app_audit.odin:24` | missing | `ui/gui/frame_stats.zig:74` Metrics accumulate work, not miscentered glyph/box or icon/text pairs. | S | glyph ink bounds |
 | Timeline diagnostic ring | `src/gui/app_tl_ring.odin:35` | missing | `ui/gui/frame_stats.zig:39` Frame windows report timings; no recent timeline layout-decision ring dump. | S | timeline instrumentation |
+## Delivery index
+
+The ranges below refer to the original inventory at `558afa18`. A packet contains only
+its **partial and missing** rows at that revision. The counts here describe the initial
+backlog; the inventory counts above track implementation. Assigning a row does not close it.
+
+| Packet | Inventory lines | Initial open rows |
+|---|---:|---:|
+| Window chrome and shortcuts | 34–88 | 42 |
+| Sidebar, sessions and lifecycle | 90–182 | 66 |
+| Quit and worker shutdown | 184–192 | 5 |
+| Tabs and splits | 194–244 | 27 |
+| Prompt, shell, footer and field editing | 248–305 | 20 |
+| Pending queue and composer status | 307–333 | 17 |
+| Attachments and dictation | 339–365 | 18 |
+| Mention, chips, slash and skills | 367–419 | 23 |
+| Command palette | 421–489 | 55 |
+| Approval, dialogs and structured ask | 491–547 | 30 |
+| Timeline messages and Markdown | 551–595 | 23 |
+| Tools, reasoning and turn summaries | 597–657 | 46 |
+| Timeline selection and find | 659–684 | 17 |
+| Workers and side conversations | 686–743 | 38 |
+| Cleanup and plans | 745–790 | 32 |
+| Diff | 792–846 | 43 |
+| File tree, document and chat images | 848–908 | 47 |
+| Terminal | 910–931 | 18 |
+| Status, usage and popovers | 935–979 | 27 |
+| Notifications and toasts | 981–1027 | 28 |
+| Profiler | 1029–1055 | 18 |
+| Settings shell, state and fields | 1059–1097 | 25 |
+| Settings: General through Context | 1099–1192 | 65 |
+| Settings: Providers, Models and Security | 1194–1263 | 51 |
+| Settings: Workers, Skills and Plugins | 1265–1337 | 49 |
+| Settings: Checks through About | 1339–1401 | 29 |
+| Shared UI and renderer | 1405–1479 | 32 || **Total** | | **891** |
+
+Land the packets in slices. A slice owns its feature files and tests. Serialize changes
+that need the same dispatcher, wire adapter, sidebar, timeline, or palette file. Start
+with queue/steer and composer actions, timeline reading, then session and window actions.
+The Settings page groups depend on a reachable Settings shell. The file tree, document,
+image viewer and terminal need real data sources before file or Run links can count.
+
+Keep shared mechanics with their existing owners: tooltip and worker request bar, view
+and measured-list cache, drag and anchored popups, debug tools, animations, GUI state,
+sidebar session presentation, renderer and pacing, and Diff region layout. Leave paint
+and window changes to the renderer owner. A shared mechanism alone does not complete
+its application action.
+
+For Diff refresh, dictation, document navigation and citations, test the transition that
+starts and stops the visual feedback, not just the animation. At `10cd629` the host does
+not implement `vcs/diff` (`docs/wire.md:174`); a clickable Refresh is not a refresh.
+The microphone needs a recording state, a document needs a successful read or a visible
+error, and a citation needs a resolved target. Use the Zig host contract only.
+
+Close a row with its feature commit and a passing testing-renderer case or headless script.
+Keep unresolved dependencies in the evidence column. Check the affected visual regions;
+do not change a visual baseline to cover a regression.
