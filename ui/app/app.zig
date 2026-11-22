@@ -521,9 +521,15 @@ pub const App = struct {
         }
         const cards_height = frame_metrics.size.height - sizes.title - 2 * sizes.gap;
         const tab_height = if (frame_metrics.unit == .pixel) diff_view.Sizes.of(frame_metrics).strip else 0;
-        const lines_total = frame_metrics.lines_in(@max(0, cards_height - tab_height));
+        const pixels = frame_metrics.unit == .pixel;
+        const bottom: f32 = if (pixels) @floatFromInt(frame_metrics.space(.lg)) else 0;
+        const pane_height = @max(0, cards_height - tab_height);
+        const available = @max(0, pane_height - bottom);
+        const lines_total = frame_metrics.lines_in(available);
         const status_lines: u16 = @min(1, lines_total);
-        const prompt_lines = @min(app.composer.frame_lines(ctx), lines_total - status_lines);
+        const status_height = @as(f32, @floatFromInt(status_lines)) * frame_metrics.line;
+        const prompt = app.composer.extent(ctx, pane_height);
+        const prompt_height = @min(prompt.height, available - status_height);
         const flow_lines: u16 = switch (app.popup_style) {
             .modal => 0,
             .flow => app.popup_lines(popup, card_row),
@@ -551,8 +557,9 @@ pub const App = struct {
         }
         if (cards.center > 0) try app.draw_center(ctx, .{
             .width = cards.center,
-            .lines_total = lines_total,
-            .prompt_lines = prompt_lines,
+            .timeline_lines = frame_metrics.lines_in(available - prompt_height - status_height),
+            .prompt_height = prompt_height,
+            .visible_lines = prompt.visible_lines,
             .status_lines = status_lines,
             .flow_lines = flow_lines,
             .popup = popup,
@@ -649,8 +656,9 @@ pub const App = struct {
 
     const Center = struct {
         width: f32,
-        lines_total: u16,
-        prompt_lines: u16,
+        timeline_lines: u16,
+        prompt_height: f32,
+        visible_lines: u16,
         status_lines: u16,
         flow_lines: u16,
         popup: Popup,
@@ -660,7 +668,7 @@ pub const App = struct {
 
     /// The center card: the timeline, a popup, the composer and the status row.
     fn draw_center(app: *App, ctx: *Context, center: Center) Error!void {
-        const lines_total = center.lines_total;
+        const pixels = ctx.metrics.unit == .pixel;
         const popup = center.popup;
         const above = center.above;
         const card_row = center.card_row;
@@ -669,21 +677,28 @@ pub const App = struct {
             try diff_view.main_strip(ctx, .of(&ctx.metrics));
             try frame_layout.body_begin(ctx, @src());
         }
-        const below = center.prompt_lines + center.status_lines + center.flow_lines;
-        if (lines_total > below) {
+        if (pixels) _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
+        if (center.timeline_lines > center.flow_lines) {
             try timeline_view.draw(&app.view, app.gpa, &app.timeline, ctx, .{
-                .lines = lines_total - below,
+                .lines = center.timeline_lines - center.flow_lines,
                 .focused = app.focus == .timeline,
                 .open = app.current() != null,
                 .width = center.width,
             });
         }
+        if (pixels) {
+            ymui.column_end(ctx);
+            if (center.status_lines > 0) try app.draw_status(ctx);
+        }
         if (popup != .none and !above) try app.draw_popup(ctx, popup, card_row);
         // The menu, the file list and the grammar notice float above the composer: its box is
         // their parent.
-        const inset: f32 = @floatFromInt(ctx.metrics.space(.md));
-        const width = @max(0, center.width - 2 * inset);
-        _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_x = .center });
+        const width = composer_file.Composer.card_width(&ctx.metrics, center.width);
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .width = .grow,
+            .align_x = .center,
+            .padding_bottom = if (pixels) .lg else .none,
+        });
         _ = try ymui.column_begin(ctx, @src(), .{
             .tag = "composer_area",
             .width = .{ .fixed = width },
@@ -692,7 +707,8 @@ pub const App = struct {
         const typed = try app.composer.draw(app.gpa, ctx, .{
             .focused = app.focus == .composer and (popup == .none or (above and popup != .palette)),
             .timeline = &app.timeline,
-            .lines_max = center.prompt_lines,
+            .height = center.prompt_height,
+            .visible_lines = center.visible_lines,
             .status = &app.status,
             .width = width,
             .running = app.turn_running(),
@@ -713,15 +729,15 @@ pub const App = struct {
         if (typed.submitted) app.ask(.submit);
         app.follow_menu(ctx);
         try app.follow_mention(ctx);
-        if (center.status_lines > 0) {
-            if (try app.status.draw(
-                ctx,
-                app.turn_running(),
-                app.skills_button(),
-            )) app.toggle_skills(ctx);
-        }
-        if (ctx.metrics.unit == .pixel) ymui.column_end(ctx);
+        if (!pixels and center.status_lines > 0) try app.draw_status(ctx);
+        if (pixels) ymui.column_end(ctx);
         frame_layout.card_end(ctx);
+    }
+
+    fn draw_status(app: *App, ctx: *Context) Error!void {
+        if (try app.status.draw(ctx, app.turn_running(), app.skills_button())) {
+            app.toggle_skills(ctx);
+        }
     }
 
     /// The `/` menu shows over the composer of an open session.

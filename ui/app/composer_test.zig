@@ -97,6 +97,25 @@ fn composer_frames(
     try expect_golden(refused_golden, t.recorded());
 }
 
+test "app composer: a growing editor leaves the footer and the bottom edge in place" {
+    var screen: Screen = .{};
+    try screen.init(pixels);
+    defer screen.deinit();
+    const ctx = screen.ctx;
+    const card = ctx.box_of(ctx.find_tag("prompt_card").?).?;
+    const footer = ctx.box_of(ctx.find_tag("composer_footer").?).?;
+    const editor = ctx.box_of(ctx.find_tag("prompt").?).?;
+    try screen.t.paste("one\ntwo\nthree\nfour\nfive");
+    try screen.settle();
+    const grown = ctx.box_of(ctx.find_tag("prompt_card").?).?;
+    const input = ctx.box_of(ctx.find_tag("prompt").?).?;
+    try testing.expect(grown.y < card.y);
+    try testing.expect(input.height > editor.height);
+    try testing.expectEqual(card.y + card.height, grown.y + grown.height);
+    try testing.expectEqual(footer, ctx.box_of(ctx.find_tag("composer_footer").?).?);
+    try testing.expectEqual(footer.y, input.y + input.height);
+}
+
 test "app composer: new lines and a refused send, in cells" {
     try composer_frames(cells, "composer_lines_cells.txt", "composer_refused_cells.txt");
 }
