@@ -454,21 +454,40 @@ pub const Composer = struct {
 
     pub const Extent = struct { height: f32, visible_lines: u16 };
 
-    pub fn extent(composer: *const Composer, ctx: *const Context, pane_height: f32) Extent {
+    fn wrap_width(metrics: *const ymui.Metrics, width: f32) f32 {
+        const sides: f32 = @floatFromInt(metrics.space(.toolbar_pad) + metrics.space(.text_pad));
+        const caret: f32 = @floatFromInt(metrics.border(.thin));
+        return @max(1, width - 2 * sides - caret);
+    }
+
+    pub fn extent(
+        composer: *const Composer,
+        ctx: *const Context,
+        pane_height: f32,
+        width: f32,
+    ) Extent {
         const metrics = &ctx.metrics;
-        const lines = composer.text_lines();
         if (metrics.unit == .cell) return .{
             .height = @floatFromInt(composer.frame_lines(ctx)),
-            .visible_lines = lines,
+            .visible_lines = composer.text_lines(),
         };
         const pitch = ctx.text_size(.ui, " ").height;
         const top: f32 = @floatFromInt(metrics.space(.sm));
         const inner: f32 = @floatFromInt(metrics.space(.text_pad));
         const minimum = 3 * metrics.line;
+        const cap = @max(minimum, pane_height * 0.30);
+        const lines_max: u16 = @intFromFloat(@min(@ceil(cap / pitch), std.math.maxInt(u16)));
+        const lines = ymui.text_input.desired_line_count(
+            ctx,
+            composer.text(),
+            .ui,
+            wrap_width(metrics, width),
+            lines_max,
+        );
         const wanted = pitch * @as(f32, @floatFromInt(lines)) + 2 * inner + top;
-        const editor = std.math.clamp(wanted, minimum, @max(minimum, pane_height * 0.30));
+        const editor = std.math.clamp(wanted, minimum, cap);
         const has_notice = composer.notice_len > 0 or composer.shell() != null;
-        const footer_height = footer.diameter(metrics) + @as(f32, @floatFromInt(metrics.space(.md)));
+        const footer_height = footer.height(metrics);
         return .{
             .height = editor + footer_height + (if (has_notice) metrics.line else 0),
             .visible_lines = @intFromFloat(@max(1, @floor((editor - top - 2 * inner) / pitch))),
@@ -574,6 +593,7 @@ pub const Composer = struct {
             .embedded_padding = if (pixels) .text_pad else .none,
             .height = if (pixels) .grow else null,
             .multiline = true,
+            .wrap_width = if (pixels) wrap_width(frame_metrics, options.width) else null,
             .enter = .submit,
             .history_keys = true,
             .focus = options.focused,
