@@ -253,6 +253,11 @@ run(source):
   call. Reads still run.
 - With `"fail"` or `"any"`, a failed call gives its text or its table as its value.
 
+A failed run quotes the line its error names (`>    N | code`). A streamed run reports a run error as if it had
+no code (`server/src/codemode/codemode.zig:Runner.streamed`): no quoted line unless the error's own note holds it (a
+type error on a nil value, with a caret), no hint that reads the code and no "did not run" line. A syntax error and
+a name that the check before the run finds keep the quoted line.
+
 A failed run ends with the calls that already ran, so the model does not repeat their effects. Past 8 calls the list
 counts the calls per tool and shows the last 8 (`server/src/codemode/codemode.zig:RAN_MAX`).
 

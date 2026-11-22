@@ -299,6 +299,9 @@ const Runner = struct {
     write_failed: bool = false,
     /// A call with an effect started: a read after it does not take a prefetched result.
     effect_ran: bool = false,
+    /// The run streamed: its report sees the code only for a syntax error or the check before
+    /// the run.
+    streamed: bool = false,
     /// The details of the last call ("" without details); null before any call. outcome() reads it.
     last_details: ?[]const u8 = null,
     /// The head of an error that ended the run and is no tool's.
@@ -637,6 +640,12 @@ fn stream_verdict(s: *Streamed, batch: engine.StreamGate.Batch) value.Error!engi
     // A later statement may define a name the check misses: the batch waits for the end.
     if (try name_check.check(arena, batch.tree, &batch.ev.o, batch.ev.globals, s.names)) |problem| {
         if (!batch.last) return .hold;
+        // Statements that made no call left only their output: the run is as if no code ran.
+        if (s.ran and s.runner.calls.items.len == 0 and !s.runner.effect_ran) {
+            s.runner.texts.clearRetainingCapacity();
+            s.runner.console.clearRetainingCapacity();
+            s.ran = false;
+        }
         if (!s.ran) return .{ .stop = try std.fmt.allocPrint(arena, "{s}\n{s}", .{ problem, name_check.PRE_CHECK_NOTE }) };
         s.runner.failure_head = "script error: these statements did not run";
         return .{ .stop = problem };
@@ -680,6 +689,7 @@ pub fn stream_report(s: *Streamed, arena: Allocator, source: []const u8) Allocat
     } else if (s.end.end == .failed and parsed) {
         runner.statements = try failure_module.statements(arena, &parser.ast, runner.catalog);
     }
+    runner.streamed = true;
     return report(runner, s.end.end, source);
 }
 
@@ -2072,13 +2082,18 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
                 const message = try support_json.valid_utf8(arena, runner.err) orelse runner.err;
                 try part(&w, arena, runner.failure_head, if (message.len > 0) message else "the script failed");
             }
+            // A streamed run reports a run error as if it had no code: its hint reads only the
+            // error, it quotes no line and names no call it did not run. A syntax error and the
+            // check before the run quote the line they name.
+            const pre_check = syntax or std.mem.find(u8, runner.err, name_check.PRE_CHECK_NOTE) != null;
+            const code = if (runner.streamed and !pre_check) "" else source;
             // A note of the error may hold its own hint and quote its line already.
             if (std.mem.find(u8, runner.err, "\nhint: ") == null) {
-                const hint = try hint_module.hint_for(arena, source, runner.err, try tool_names(arena, runner.catalog));
+                const hint = try hint_module.hint_for(arena, code, runner.err, try tool_names(arena, runner.catalog));
                 if (hint.len > 0) try w.print(arena, "\nhint: {s}", .{hint});
             }
-            if (line > 0 and std.mem.find(u8, runner.err, try std.fmt.allocPrint(arena, "\n> {d:>4} | ", .{line})) == null) {
-                try w.appendSlice(arena, try hint_module.error_excerpt(arena, source, open, line));
+            if (code.len > 0 and line > 0 and std.mem.find(u8, runner.err, try std.fmt.allocPrint(arena, "\n> {d:>4} | ", .{line})) == null) {
+                try w.appendSlice(arena, try hint_module.error_excerpt(arena, code, open, line));
             }
             if (try failure_of(runner, tool_failed)) |f| {
                 var out: std.Io.Writer.Allocating = .init(arena);
@@ -2093,7 +2108,7 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
             } else {
                 const ran = try ran_list(arena, runner.calls.items);
                 if (ran.len > 0) try w.print(arena, "\n{s}", .{ran});
-                const not_run = try failure_module.not_run_line(arena, source, runner.err, runner.calls.items.len, tool_failed, RAN_MAX);
+                const not_run = try failure_module.not_run_line(arena, code, runner.err, runner.calls.items.len, tool_failed, RAN_MAX);
                 if (!syntax and not_run.len > 0) try w.print(arena, "\n{s}", .{not_run});
             }
         },
@@ -2109,13 +2124,14 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
             if (why == .run_limit and runner.stop_at.len > 0) try w.print(arena, "\n{s}", .{runner.stop_at});
             // A limit stopped the run: what was done and what was not.
             if (why == .timed_out or why == .run_limit) {
+                const code = if (runner.streamed) "" else source;
                 if (why == .run_limit) {
-                    const hint = try hint_module.hint_for(arena, source, runner.limit_err, try tool_names(arena, runner.catalog));
+                    const hint = try hint_module.hint_for(arena, code, runner.limit_err, try tool_names(arena, runner.catalog));
                     if (hint.len > 0) try w.print(arena, "\nhint: {s}", .{hint});
                 }
                 const ran = try ran_list(arena, runner.calls.items);
                 if (ran.len > 0) try w.print(arena, "\n{s}", .{ran});
-                const not_run = try failure_module.not_run_line(arena, source, "", runner.calls.items.len, true, RAN_MAX);
+                const not_run = try failure_module.not_run_line(arena, code, "", runner.calls.items.len, true, RAN_MAX);
                 if (not_run.len > 0) try w.print(arena, "\n{s}", .{not_run});
             }
         },

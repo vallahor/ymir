@@ -18,8 +18,14 @@
 -- Both texts are normalized as in server/src/runner/codemode_text_golden_test.zig: the repository folder becomes
 -- ROOT, a duration " DIGITS ms" becomes " N ms" and a word that holds "/ymir-out/" becomes SPILL. Prints per case
 -- `same`, `differs` with the first different byte and a window of each text, or `not run` with the reason; then the
--- counts per set. --out DIR keeps both texts of each case that is not the same. Exit 0 when every case is the same,
+-- counts per set. --out DIR keeps both texts of each case that is not the same. A case in EXPECTED differs on
+-- purpose: it prints `expected` with the reason and does not fail the run. Exit 0 when every other case is the same,
 -- 1 when one differs or did not run, 2 on a usage error.
+
+-- The cases whose texts differ by design, with the reason.
+local EXPECTED = {
+  ["vm/17"] = "codemode has no parallel helper: a call to it is an unknown name",
+}
 
 local USAGE = "usage: ymir-server script tools/codemode_parity.lua REF ZIG [--fake FILE] [--out DIR] [FILTER...]\n"
 
@@ -313,7 +319,7 @@ local sets = {}
 local bad = 0
 for index, case in ipairs(cases) do
   if not counts[case.set] then
-    counts[case.set] = { same = 0, differs = 0, not_run = 0 }
+    counts[case.set] = { same = 0, differs = 0, not_run = 0, expected = 0 }
     sets[#sets + 1] = case.set
   end
   local count = counts[case.set]
@@ -336,6 +342,11 @@ for index, case in ipairs(cases) do
     if not at and got.ref.is_error == got.zig.is_error then
       count.same = count.same + 1
       print("same     " .. id)
+    elseif EXPECTED[id] then
+      count.expected = count.expected + 1
+      print(("expected %s: %s"):format(id, EXPECTED[id]))
+      keep(case, "ref", got.ref.text)
+      keep(case, "zig", got.zig.text)
     else
       count.differs = count.differs + 1
       bad = bad + 1
@@ -353,6 +364,7 @@ end
 fs.remove_tree(base)
 for _, set in ipairs(sets) do
   local c = counts[set]
-  print(("codemode_parity %s: %d same, %d differ, %d not run"):format(set, c.same, c.differs, c.not_run))
+  print(("codemode_parity %s: %d same, %d expected, %d differ, %d not run"):format(set, c.same, c.expected, c.differs,
+    c.not_run))
 end
 os.exit(bad == 0 and 0 or 1)
