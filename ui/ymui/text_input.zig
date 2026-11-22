@@ -32,6 +32,9 @@ pub const TextBuffer = struct {
     /// A caret the caller set with the text: the input moves its caret there (and drops its
     /// selection) in its next frame. `set` puts it at the end.
     caret_to: ?u32 = null,
+    /// The caller recorded its change of the text as an undo step: with `caret_to` the undo
+    /// steps stay.
+    undo_kept: bool = false,
 
     pub fn init(bytes: []u8) TextBuffer {
         assert(bytes.len <= std.math.maxInt(u32));
@@ -160,8 +163,17 @@ pub const InputOptions = struct {
     undo: ?*Undo = null,
     /// Where the word keys step code words (an @mention).
     word_scope: ?text_edit.WordScope = null,
-    /// The atomic tokens: a delete takes one whole, and the caret does not stop inside one.
-    snap: ?text_edit.Snap = null,
+    /// The atomic tokens: each shows as a chip, a delete takes one whole, and the caret does not
+    /// stop inside one.
+    chips: ?text_edit.Chips = null,
+    paste_hook: ?PasteHook = null,
+};
+
+/// The caller's look at a paste before it goes in: the text that goes in its place (a chip), or
+/// null for the pasted text itself.
+pub const PasteHook = struct {
+    context: *anyopaque,
+    function: *const fn (context: *anyopaque, pasted: []const u8) ?[]const u8,
 };
 
 pub const InputResult = struct {
@@ -202,7 +214,10 @@ pub fn text_input(
     if (buffer.caret_to) |at| {
         edit.move(@min(at, buffer.len), false);
         buffer.caret_to = null;
-        if (options.undo) |undo| undo.clear();
+        if (options.undo) |undo| {
+            if (!buffer.undo_kept) undo.clear();
+        }
+        buffer.undo_kept = false;
     }
     edit.caret = @min(edit.caret, buffer.len);
     edit.anchor = @min(edit.anchor, buffer.len);
@@ -373,6 +388,7 @@ fn draw_lines(
                 [3][]const u8{ text[from..edit.caret], look.composition, text[edit.caret..end] }
             else
                 [3][]const u8{ text[from..a], text[a..b], text[b..end] };
+            const starts = [3]u32{ from, a, b };
             for (parts, 0..) |part, index| {
                 if (part.len == 0) continue;
                 if (index == 1 and caret_here) {
@@ -392,12 +408,8 @@ fn draw_lines(
                         .fill = .text_selection,
                     });
                 }
-                _ = try element.label(ctx, src, part, .{
-                    .key = .{ .number = index },
-                    .role = options.role,
-                    .color = color,
-                    .wrap = .none,
-                });
+                const chips = if (caret_here) null else options.chips;
+                try draw_part(ctx, src, text, starts[index], part, index, color, options.role, chips);
                 if (chosen) element.box_end(ctx);
             }
             element.box_end(ctx);
@@ -405,6 +417,77 @@ fn draw_lines(
         if (end >= text.len) break;
         start = end + 1;
     }
+}
+
+/// A part of a line at byte `start` of `text`: plain labels, and a chip (the raised fill, the
+/// accent color) for each chip in it. The chips do not cross a line or a selection edge.
+fn draw_part(
+    ctx: *Context,
+    src: SourceLocation,
+    text: []const u8,
+    start: u32,
+    part: []const u8,
+    index: usize,
+    color: command.ColorToken,
+    role: metrics.TextRole,
+    chips_or_null: ?text_edit.Chips,
+) Error!void {
+    const end: u32 = start + @as(u32, @intCast(part.len));
+    const chips = chips_or_null orelse return plain_part(ctx, src, part, index, color, role);
+    var chip = chips(text, start) orelse return plain_part(ctx, src, part, index, color, role);
+    if (chip.start >= end) return plain_part(ctx, src, part, index, color, role);
+    var at = start;
+    // Each pass draws one chip or the rest: at most a chip per byte, and the rest.
+    for (0..part.len + 1) |_| {
+        const chip_start = @max(chip.start, at);
+        const chip_end = @min(chip.end, end);
+        if (chip_start > at) {
+            _ = try element.label(ctx, src, text[at..chip_start], .{
+                .key = .{ .number = at },
+                .role = role,
+                .color = color,
+                .wrap = .none,
+            });
+        }
+        _ = try element.box_begin(ctx, src, .{
+            .key = .{ .number = chip_start },
+            .tag = "chip",
+            .fill = .raised,
+        });
+        _ = try element.label(ctx, src, text[chip_start..chip_end], .{
+            .role = role,
+            .color = .accent,
+            .wrap = .none,
+        });
+        element.box_end(ctx);
+        at = chip_end;
+        chip = chips(text, chip.end) orelse break;
+        if (chip.start >= end) break;
+    }
+    if (at < end) {
+        _ = try element.label(ctx, src, text[at..end], .{
+            .key = .{ .number = at },
+            .role = role,
+            .color = color,
+            .wrap = .none,
+        });
+    }
+}
+
+fn plain_part(
+    ctx: *Context,
+    src: SourceLocation,
+    part: []const u8,
+    index: usize,
+    color: command.ColorToken,
+    role: metrics.TextRole,
+) Error!void {
+    _ = try element.label(ctx, src, part, .{
+        .key = .{ .number = index },
+        .role = role,
+        .color = color,
+        .wrap = .none,
+    });
 }
 
 /// The byte under `position`: its line from the top line, then the nearest codepoint edge.
@@ -499,7 +582,9 @@ fn keys(
                 ctx.handle(event, src);
             },
             .paste => |paste| {
-                const pasted = ctx.event_text(paste.text);
+                const raw = ctx.event_text(paste.text);
+                const hooked = if (options.paste_hook) |hook| hook.function(hook.context, raw) else null;
+                const pasted = hooked orelse raw;
                 record(ctx, buffer, edit, options, .step, true);
                 if (options.multiline) {
                     insert(buffer, edit, pasted);
@@ -522,7 +607,7 @@ fn keys(
             else => {},
         }
     }
-    if (options.snap) |snap| {
+    if (options.chips) |chips| {
         if (edit.caret != caret_before or buffer.len != len_before) {
             const direction: Direction = if (buffer.len != len_before)
                 .none
@@ -530,7 +615,7 @@ fn keys(
                 .forward
             else
                 .backward;
-            const at = snap(buffer.text(), edit.caret, direction);
+            const at = text_edit.snap_to_chip(chips, buffer.text(), edit.caret, direction);
             assert(at <= buffer.len);
             if (!edit.selected()) edit.anchor = at;
             edit.caret = at;
@@ -846,8 +931,8 @@ fn run_command(
             };
             // At a line start, the new line before it.
             if (unit == .line and to == caret) to = previous_boundary(text, caret);
-            if (options.snap) |snap| {
-                if (!edit.selected()) to = snap(text, to, .backward);
+            if (options.chips) |chips| {
+                if (!edit.selected()) to = text_edit.snap_to_chip(chips, text, to, .backward);
             }
             if (delete_to(ctx, buffer, edit, options, to)) result.changed = true;
         },
@@ -859,8 +944,8 @@ fn run_command(
             };
             // At a line end, the new line after it.
             if (unit == .line and to == caret) to = next_boundary(text, caret);
-            if (options.snap) |snap| {
-                if (!edit.selected()) to = snap(text, to, .forward);
+            if (options.chips) |chips| {
+                if (!edit.selected()) to = text_edit.snap_to_chip(chips, text, to, .forward);
             }
             if (delete_to(ctx, buffer, edit, options, to)) result.changed = true;
         },
