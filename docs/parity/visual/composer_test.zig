@@ -177,9 +177,9 @@ fn popup(r: *Report, ctx: *const ymui.Context, rows: *const Rows) void {
         "Ask on the side, in a copy of this session (⌘N)",
         "Show the project's plan here (not sent)",
     };
-    inline for (.{ "compact", "btw", "plan" }, 0..) |key, i| {
-        r.string(key ++ "-label", names[i], rows.name(i));
-        r.string(key ++ "-description", details[i], if (i < rows.count) ctx.event_text(rows.details[i]) else "missing");
+    inline for (.{ "compact", "btw", "plan" }, 0..) |label, i| {
+        r.string(label ++ "-label", names[i], rows.name(i));
+        r.string(label ++ "-description", details[i], if (i < rows.count) ctx.event_text(rows.details[i]) else "missing");
     }
     r.string("first-selection", "/compact", rows.selected(ctx));
 }
@@ -189,10 +189,13 @@ fn key(d: *Driver, app: *App, ctx: *ymui.Context, code: ymui.event.KeyCode) !voi
     _ = try d.settle(ctx, app);
 }
 
-fn scroll_offset(ctx: *ymui.Context) !u32 {
-    const id = ctx.find_tag("timeline") orelse return error.MissingTimeline;
-    const scroll = try ctx.store.find(ymui.scroll.ScrollState, .{ .id = id, .slot = 0 });
-    return (scroll orelse return error.MissingTimeline).offset;
+fn timeline_anchor(ctx: *const ymui.Context) ?Rect {
+    const region = bounds(ctx, .timeline) orelse return null;
+    for (ctx.commands.items) |cmd| {
+        if (cmd.kind != .text or !region.contains(cmd.box.center())) continue;
+        if (std.mem.eql(u8, ctx.event_text(cmd.kind.text.text), "explain the main file")) return cmd.box;
+    }
+    return null;
 }
 
 fn visible_rows(ctx: *const ymui.Context) !Rows {
@@ -218,19 +221,19 @@ fn exercise(r: *Report, d: *Driver, app: *App, ctx: *ymui.Context) !void {
     composer(r, ctx);
     popup(r, ctx, &rows);
     r.rect("opening-keeps-card", before, card_box(ctx), 0);
-    const offset = try scroll_offset(ctx);
+    const anchor = timeline_anchor(ctx);
     const cursor = app.view.cursor;
     try key(d, app, ctx, .down);
     rows = try visible_rows(ctx);
     r.string("down-selects-btw", "/btw", rows.selected(ctx));
-    r.flag("down-keeps-timeline", offset == try scroll_offset(ctx) and cursor == app.view.cursor);
+    r.flag("down-keeps-timeline", anchor != null and std.meta.eql(anchor, timeline_anchor(ctx)) and cursor == app.view.cursor);
     try key(d, app, ctx, .up);
     rows = try visible_rows(ctx);
     r.string("up-selects-compact", "/compact", rows.selected(ctx));
     try key(d, app, ctx, .up);
     rows = try visible_rows(ctx);
     r.string("up-wraps-to-plan", "/plan", rows.selected(ctx));
-    r.flag("up-keeps-timeline", offset == try scroll_offset(ctx) and cursor == app.view.cursor);
+    r.flag("up-keeps-timeline", anchor != null and std.meta.eql(anchor, timeline_anchor(ctx)) and cursor == app.view.cursor);
     try key(d, app, ctx, .escape);
     r.flag("escape-closes", bounds(ctx, .menu) == null);
     r.string("escape-keeps-text", "/", app.composer.text());
