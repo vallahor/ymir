@@ -110,7 +110,8 @@ pub fn measure(fonts: *const font.Fonts, role: TextRole, text: []const u8, scale
     };
     return .{
         .width = run.pen / scale.density,
-        .height = @round(sized.line) / scale.density + leading * scale.ui,
+        // Reserve the complete font box: rounding down can cut its last device row.
+        .height = @ceil(sized.line) / scale.density + leading * scale.ui,
     };
 }
 
