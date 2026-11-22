@@ -71,7 +71,11 @@ fn draw_list(app: *App, ctx: *Context, lines: u16, focused: bool) Error!void {
             .fill = if (selected and focused) .selection else if (selected) .raised else if (hit.hovered) .hover else .none,
         });
         const current = app.is_current(index);
-        _ = try ymui.label(ctx, @src(), if (current) "●" else " ", .{ .color = .accent, .wrap = .none });
+        if (current) {
+            _ = try ymui.label(ctx, @src(), "●", .{ .color = .accent, .wrap = .none });
+        } else {
+            try app_file.blank(ctx, @src(), "●");
+        }
         // The title takes the width the status leaves, and a long title is cut at its edge.
         _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
         const title = app.session_title(index);

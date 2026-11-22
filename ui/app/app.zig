@@ -298,6 +298,16 @@ fn draw_prompt(ctx: *Context, lines: u16) Error!void {
     ymui.box_end(ctx);
 }
 
+/// An empty place as wide as `sample` in the text role `.ui`, one line high. A label of only
+/// spaces has no height, so a blank place is a box, not a text.
+pub fn blank(ctx: *Context, src: std.builtin.SourceLocation, sample: []const u8) Error!void {
+    _ = try ymui.box_begin(ctx, src, .{
+        .width = .{ .fixed = ctx.text_size(.ui, sample).width },
+        .height = .{ .fixed = ctx.metrics.line },
+    });
+    ymui.box_end(ctx);
+}
+
 /// One frame of the app from a renderer's input: the per-frame call of a client's loop. The
 /// events come in `input`; the commands go out in the frame, and `app.intent` holds what the
 /// frame asks of the server.
