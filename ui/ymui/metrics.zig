@@ -15,7 +15,7 @@ pub const Space = enum(u8) { none, xs, sm, md, lg, xl, tab_gap, toolbar_pad, row
 pub const BorderKind = enum(u8) { none, thin, focus };
 
 /// Corners: square, or round (╭ ╮ ╰ ╯ in cells).
-pub const Radius = enum(u8) { none, round, card, group, inner };
+pub const Radius = enum(u8) { none, round, card, group, inner, pill };
 
 /// The text role picks a font in pixels and SGR attributes in cells.
 pub const TextRole = enum(u8) { ui, mono, small, bold, h1, h2, h3 };
@@ -84,7 +84,7 @@ pub const Metrics = struct {
             .size = .{ .width = @floatFromInt(columns), .height = @floatFromInt(rows) },
             .spacing = .init(.{ .none = 0, .xs = 0, .sm = 1, .md = 1, .lg = 2, .xl = 3, .tab_gap = 0, .toolbar_pad = 1, .row_gap = 1 }),
             .borders = .init(.{ .none = 0, .thin = 1, .focus = 1 }),
-            .radii = .init(.{ .none = 0, .round = 1, .card = 1, .group = 1, .inner = 1 }),
+            .radii = .init(.{ .none = 0, .round = 1, .card = 1, .group = 1, .inner = 1, .pill = 1 }),
             .line = 1,
             .side_panel_width = 28,
             .side_panel_frame_min = 100,
@@ -104,7 +104,7 @@ pub const Metrics = struct {
             .size = size,
             .spacing = spacing,
             .borders = .init(.{ .none = 0, .thin = 1, .focus = 2 }),
-            .radii = .init(.{ .none = 0, .round = 6 * scale, .card = 8 * scale, .group = 7 * scale, .inner = 5 * scale }),
+            .radii = .init(.{ .none = 0, .round = 6 * scale, .card = 8 * scale, .group = 7 * scale, .inner = 5 * scale, .pill = 16 * scale }),
             .line = 20 * scale,
             .side_panel_width = 224 * scale,
             .side_panel_frame_min = 800 * scale,

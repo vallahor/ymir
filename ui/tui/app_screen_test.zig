@@ -563,8 +563,8 @@ test "tui app: Escape interrupts a running turn" {
     _ = try run.client.subscribe(arena, .{ .session = run.session, .snapshot = .none });
 
     try run.write("a slow reply\r");
-    // The status row shows the running turn.
-    try run.wait_for("running");
+    // The stop control replaces send while the turn runs.
+    try run.wait_for("■");
     try run.write("\x1b");
     // The test's own subscription sees the end of the turn.
     for (0..MESSAGES_MAX) |_| {
