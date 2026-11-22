@@ -26,7 +26,7 @@ At `a0301b53d:src/gui/app_headless.odin:1227–1228`, the reference prints `x`, 
 
 ## Measured candidate results
 
-The table and ledger below retain the outcomes of the original pinned runs, before the dump rounding correction. They have not been rescored.
+The table and ledger below retain the outcomes of the original pinned runs, before the dump rounding correction. They have not been rescored. See the [targeted current-head runs](../observations/rounding/README.md) for the corrected comparisons.
 
 Each cell is **pass / fail** for exercised assertions. A dash means that the region was not requested on that pin. Click the region for its per-candidate table, including blocked interactions and checks outside the frozen scene. Only main can accept a region.
 
