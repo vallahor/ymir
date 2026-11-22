@@ -43,55 +43,67 @@ rectangle 164,34 52x30 color=surface radius=round tag=main_tab
 text 174,41 32x16 role=ui color=strong "Main"
 text 223,38 16x16 role=ui color=muted "+" icon=plus
 rectangle 164,64 634x414 color=surface radius=card
-scissor_start 164,64 634x360
-text 164,64 8x16 role=ui color=accent "›"
-text 176,64 88x16 role=ui color=strong "Rename them"
-rectangle 164,84 634x20 color=selection radius=none
-text 164,84 16x16 role=ui color=muted "▾" icon=chevron_down
-text 184,84 16x16 role=ui color=success "✓" icon=check
-text 204,84 32x16 role=bold color=text "edit"
-text 240,84 1872x16 role=ui color=muted "{\"path\":\"a.zig\",\"edits\":[{\"oldText\":\"const a = 1;\\nconst b = 2;\",\"newText\":\"const alpha = 1;\\nconst beta = 2;\"},{\"oldText\":\"fn f() void {}\\nfn g() void {}\\n\",\"newText\":\"fn first() void {}\\nfn second() void {}\\nfn third() void {}\\n\"}]}"
+scissor_start 164,64 634x280
+rectangle 164,64 634x20 color=selection radius=none
+text 164,64 16x16 role=ui color=muted "▾" icon=chevron_down
+text 184,64 16x16 role=ui color=success "✓" icon=check
+text 204,64 32x16 role=bold color=text "edit"
+text 240,64 1872x16 role=ui color=muted "{\"path\":\"a.zig\",\"edits\":[{\"oldText\":\"const a = 1;\\nconst b = 2;\",\"newText\":\"const alpha = 1;\\nconst beta = 2;\"},{\"oldText\":\"fn f() void {}\\nfn g() void {}\\n\",\"newText\":\"fn first() void {}\\nfn second() void {}\\nfn third() void {}\\n\"}]}"
+rectangle 164,84 634x20 color=diff_remove radius=none
+text 184,84 104x16 role=mono color=text "-const a = 1;"
 rectangle 164,104 634x20 color=diff_remove radius=none
-text 184,104 104x16 role=mono color=text "-const a = 1;"
-rectangle 164,124 634x20 color=diff_remove radius=none
-text 184,124 104x16 role=mono color=text "-const b = 2;"
+text 184,104 104x16 role=mono color=text "-const b = 2;"
+rectangle 164,124 634x20 color=diff_add radius=none
+text 184,124 136x16 role=mono color=text "+const alpha = 1;"
 rectangle 164,144 634x20 color=diff_add radius=none
-text 184,144 136x16 role=mono color=text "+const alpha = 1;"
-rectangle 164,164 634x20 color=diff_add radius=none
-text 184,164 128x16 role=mono color=text "+const beta = 2;"
+text 184,144 128x16 role=mono color=text "+const beta = 2;"
+rectangle 164,164 634x20 color=diff_remove radius=none
+text 184,164 120x16 role=mono color=text "-fn f() void {}"
 rectangle 164,184 634x20 color=diff_remove radius=none
-text 184,184 120x16 role=mono color=text "-fn f() void {}"
-rectangle 164,204 634x20 color=diff_remove radius=none
-text 184,204 120x16 role=mono color=text "-fn g() void {}"
+text 184,184 120x16 role=mono color=text "-fn g() void {}"
+rectangle 164,204 634x20 color=diff_add radius=none
+text 184,204 152x16 role=mono color=text "+fn first() void {}"
 rectangle 164,224 634x20 color=diff_add radius=none
-text 184,224 152x16 role=mono color=text "+fn first() void {}"
+text 184,224 160x16 role=mono color=text "+fn second() void {}"
 rectangle 164,244 634x20 color=diff_add radius=none
-text 184,244 160x16 role=mono color=text "+fn second() void {}"
-rectangle 164,264 634x20 color=diff_add radius=none
-text 184,264 152x16 role=mono color=text "+fn third() void {}"
-rectangle 164,284 634x20 color=selection radius=none
-text 184,284 192x16 role=mono color=muted "Edited a.zig (2 changes)"
+text 184,244 152x16 role=mono color=text "+fn third() void {}"
+rectangle 164,264 634x20 color=selection radius=none
+text 184,264 192x16 role=mono color=muted "Edited a.zig (2 changes)"
+text 164,284 16x16 role=ui color=muted "›" icon=chevron_right
+text 184,284 16x16 role=ui color=danger "✗" icon=circle_x
+text 204,284 32x16 role=bold color=text "edit"
+text 240,284 352x16 role=ui color=muted "{\"path\":\"b.zig\",\"oldText\":\"x\",\"newText\":\"y\"}"
 text 164,304 16x16 role=ui color=muted "›" icon=chevron_right
-text 184,304 16x16 role=ui color=danger "✗" icon=circle_x
-text 204,304 32x16 role=bold color=text "edit"
-text 240,304 352x16 role=ui color=muted "{\"path\":\"b.zig\",\"oldText\":\"x\",\"newText\":\"y\"}"
-text 164,324 16x16 role=ui color=muted "›" icon=chevron_right
-text 184,324 16x16 role=ui color=success "✓" icon=check
-text 204,324 40x16 role=bold color=text "c.zig"
-text 248,324 48x16 role=ui color=muted "modify"
-text 184,344 88x16 role=mono color=text "--- a/c.zig"
-text 184,364 88x16 role=mono color=text "+++ b/c.zig"
-text 184,384 88x16 role=mono color=text "@@ -1 +1 @@"
-rectangle 164,404 634x20 color=diff_remove radius=none
-text 184,404 32x16 role=mono color=text "-old"
+text 184,304 16x16 role=ui color=success "✓" icon=check
+text 204,304 40x16 role=bold color=text "c.zig"
+text 248,304 48x16 role=ui color=muted "modify"
+text 184,324 88x16 role=mono color=text "--- a/c.zig"
 scissor_end 0,0 0x0
-scissor_start 164,424 634x20
-rectangle 164,424 634x20 color=surface radius=none tag=prompt
-border 164,424 634x20 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
+scissor_start 164,350 634x20
+text 164,353 7x14 role=small color=muted "…"
 scissor_end 0,0 0x0
-scissor_start 164,444 634x20
-text 606,446 64x16 role=ui color=muted "no model" tag=status_model
-text 674,446 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
-text 758,446 40x16 role=ui color=muted "$0.00" tag=status_cost
+scissor_start 172,370 618x96
+rectangle 172,370 618x96 color=background radius=pill tag=prompt_card
+scissor_start 178,374 606x56
+scissor_end 0,0 0x0
+scissor_start 172,430 618x36
+scissor_start 180,430 28x28
+text 186,436 16x16 role=ui color=muted "&" icon=paperclip
+scissor_end 0,0 0x0
+scissor_start 213,430 88x28
+text 221,437 70x14 role=small color=muted "no model ▾"
+scissor_end 0,0 0x0
+scissor_start 640,430 74x28
+text 648,437 56x14 role=small color=muted "Access ▾"
+scissor_end 0,0 0x0
+scissor_start 715,430 28x28
+text 721,436 16x16 role=ui color=muted "♪" icon=mic
+scissor_end 0,0 0x0
+scissor_start 754,430 28x28
+rectangle 754,430 28x28 color=border radius=pill tag=send
+text 760,436 16x16 role=ui color=surface "↑" icon=arrow_up
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+border 172,370 618x96 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0

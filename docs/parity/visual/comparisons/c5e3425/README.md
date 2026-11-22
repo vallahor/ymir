@@ -15,14 +15,6 @@ text-sized chips and horizontal menu placement. All other listed changes match e
 | editor-hit | `276,780,564,20` | `274,794,568,56` |
 | footer | `276,836,564,28` | `268,850,580,36` |
 | attach-hit | `276,836,28,28` | `276,850,28,28` |
-| card | `268,772,580,100` | `268,790,580,96` |
-| editor-inset-left | `8` | `6` |
-| editor-inset-right | `8` | `6` |
-| editor-inset-top | `8` | `4` |
-| editor-inset-bottom | `36` | `0` |
-| editor-hit | `276,780,564,20` | `274,794,568,56` |
-| footer | `276,836,564,28` | `268,850,580,36` |
-| attach-hit | `276,836,28,28` | `276,850,28,28` |
 | model-hit | `308,836,105.25,28` | `309,850,134.5,28` |
 | access-hit | `688.2,836,87.80,28` | `661.5,850,110.5,28` |
 | mic-hit | `780,836,28,28` | `773,850,28,28` |

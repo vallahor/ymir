@@ -43,57 +43,59 @@ rectangle 164,34 52x30 color=surface radius=round tag=main_tab
 text 174,41 32x16 role=ui color=strong "Main"
 text 223,38 16x16 role=ui color=muted "+" icon=plus
 rectangle 164,64 634x334 color=surface radius=card
-scissor_start 164,64 634x280
-text 164,64 16x16 role=ui color=muted "›" icon=chevron_right
-text 184,64 16x16 role=ui color=success "✓" icon=check
-text 204,64 64x16 role=bold color=text "codemode"
-text 188,84 176x16 role=mono color=text "-- rename in two files" code=comment
-text 188,104 40x16 role=mono color=text "local" code=keyword
-text 228,104 72x16 role=mono color=text " paths = "
-text 300,104 8x16 role=mono color=text "{" code=punct_bracket
-text 308,104 56x16 role=mono color=text "\"a.zig\"" code=string
-text 364,104 16x16 role=mono color=text ", "
-text 380,104 56x16 role=mono color=text "'b.zig'" code=string
-text 436,104 8x16 role=mono color=text "}" code=punct_bracket
-text 188,124 24x16 role=mono color=text "for" code=keyword_control
-text 212,124 40x16 role=mono color=text " i = "
-text 252,124 8x16 role=mono color=text "1" code=number
-text 260,124 72x16 role=mono color=text ", #paths "
-text 332,124 16x16 role=mono color=text "do" code=keyword_control
-text 188,144 64x16 role=mono color=text "  tools."
-text 252,144 32x16 role=mono color=text "edit" code=function
-text 284,144 224x16 role=mono color=text "{path = paths[i], oldText = "
-text 508,144 24x16 role=mono color=text "\"x\"" code=string
-text 532,144 96x16 role=mono color=text ", newText = "
-text 628,144 24x16 role=mono color=text "[[y" code=string
-text 188,164 24x16 role=mono color=text "z]]" code=string
-text 212,164 8x16 role=mono color=text "}"
-text 188,184 24x16 role=mono color=text "end" code=keyword
-text 188,204 104x16 role=mono color=text "--[==[ a long" code=comment
-text 188,224 96x16 role=mono color=text "comment ]==]" code=comment
-text 284,224 56x16 role=mono color=text " return" code=keyword_control
-text 340,224 40x16 role=mono color=text " 0x1F" code=number
-text 380,224 24x16 role=mono color=text " + "
-text 404,224 40x16 role=mono color=text "2.5e3" code=number
-text 184,244 104x16 role=mono color=faint "… 1 more line"
-text 184,264 16x16 role=ui color=muted "›" icon=chevron_right
-text 204,264 16x16 role=ui color=success "✓" icon=check
-text 224,264 32x16 role=bold color=text "edit"
-text 260,264 376x16 role=ui color=muted "{\"path\":\"a.zig\",\"oldText\":\"x\",\"newText\":\"y\\nz\"}"
-rectangle 164,284 634x20 color=diff_remove radius=none
-text 200,284 16x16 role=mono color=text "-x"
-rectangle 164,304 634x20 color=diff_add radius=none
-text 200,304 16x16 role=mono color=text "+y"
-rectangle 164,324 634x20 color=diff_add radius=none
-text 200,324 16x16 role=mono color=text "+z"
+scissor_start 164,64 634x200
+text 188,64 64x16 role=mono color=text "  tools."
+text 252,64 32x16 role=mono color=text "edit" code=function
+text 284,64 224x16 role=mono color=text "{path = paths[i], oldText = "
+text 508,64 24x16 role=mono color=text "\"x\"" code=string
+text 532,64 96x16 role=mono color=text ", newText = "
+text 628,64 24x16 role=mono color=text "[[y" code=string
+text 188,84 24x16 role=mono color=text "z]]" code=string
+text 212,84 8x16 role=mono color=text "}"
+text 188,104 24x16 role=mono color=text "end" code=keyword
+text 188,124 104x16 role=mono color=text "--[==[ a long" code=comment
+text 188,144 96x16 role=mono color=text "comment ]==]" code=comment
+text 284,144 56x16 role=mono color=text " return" code=keyword_control
+text 340,144 40x16 role=mono color=text " 0x1F" code=number
+text 380,144 24x16 role=mono color=text " + "
+text 404,144 40x16 role=mono color=text "2.5e3" code=number
+text 184,164 104x16 role=mono color=faint "… 1 more line"
+text 184,184 16x16 role=ui color=muted "›" icon=chevron_right
+text 204,184 16x16 role=ui color=success "✓" icon=check
+text 224,184 32x16 role=bold color=text "edit"
+text 260,184 376x16 role=ui color=muted "{\"path\":\"a.zig\",\"oldText\":\"x\",\"newText\":\"y\\nz\"}"
+rectangle 164,204 634x20 color=diff_remove radius=none
+text 200,204 16x16 role=mono color=text "-x"
+rectangle 164,224 634x20 color=diff_add radius=none
+text 200,224 16x16 role=mono color=text "+y"
+rectangle 164,244 634x20 color=diff_add radius=none
+text 200,244 16x16 role=mono color=text "+z"
 scissor_end 0,0 0x0
-scissor_start 164,344 634x20
-rectangle 164,344 634x20 color=surface radius=none tag=prompt
-border 164,344 634x20 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
+scissor_start 164,270 634x20
+text 164,273 7x14 role=small color=muted "…"
 scissor_end 0,0 0x0
-scissor_start 164,364 634x20
-text 606,366 64x16 role=ui color=muted "no model" tag=status_model
-text 674,366 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
-text 758,366 40x16 role=ui color=muted "$0.00" tag=status_cost
+scissor_start 172,290 618x96
+rectangle 172,290 618x96 color=background radius=pill tag=prompt_card
+scissor_start 178,294 606x56
+scissor_end 0,0 0x0
+scissor_start 172,350 618x36
+scissor_start 180,350 28x28
+text 186,356 16x16 role=ui color=muted "&" icon=paperclip
+scissor_end 0,0 0x0
+scissor_start 213,350 88x28
+text 221,357 70x14 role=small color=muted "no model ▾"
+scissor_end 0,0 0x0
+scissor_start 640,350 74x28
+text 648,357 56x14 role=small color=muted "Access ▾"
+scissor_end 0,0 0x0
+scissor_start 715,350 28x28
+text 721,356 16x16 role=ui color=muted "♪" icon=mic
+scissor_end 0,0 0x0
+scissor_start 754,350 28x28
+rectangle 754,350 28x28 color=border radius=pill tag=send
+text 760,356 16x16 role=ui color=surface "↑" icon=arrow_up
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+border 172,290 618x96 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0

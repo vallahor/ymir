@@ -30,7 +30,7 @@ scissor_start 2,36 76x1
 scissor_end 0,0 0x0
 scissor_start 2,37 76x1
 scissor_start 2,37 1x1
-text 2,37 1x1 role=ui color=muted "⌕" icon=paperclip
+text 2,37 1x1 role=ui color=muted "&" icon=paperclip
 scissor_end 0,0 0x0
 scissor_start 4,37 12x1
 text 5,37 10x1 role=small color=muted "no model ▾"
@@ -39,7 +39,7 @@ scissor_start 64,37 10x1
 text 65,37 8x1 role=small color=muted "Access ▾"
 scissor_end 0,0 0x0
 scissor_start 75,37 1x1
-text 75,37 1x1 role=ui color=muted "♩" icon=mic
+text 75,37 1x1 role=ui color=muted "♪" icon=mic
 scissor_end 0,0 0x0
 scissor_start 77,37 1x1
 rectangle 77,37 1x1 color=border radius=pill tag=send
