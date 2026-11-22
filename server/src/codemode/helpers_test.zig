@@ -808,7 +808,9 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         // msg is a tool of the fake: it serves the helper (below).
         if (std.mem.eql(u8, name, "msg")) continue;
         var fake: Fake = .{ .arena = arena };
-        const source = try std.fmt.allocPrint(arena, "return select(2, pcall({s}, {{}}))", .{name});
+        // A valid db request reaches the binding, not the missing-SQL check.
+        const args = if (std.mem.eql(u8, name, "db")) "{schema=true}" else "{}";
+        const source = try arena.print("return select(2, pcall({s}, {s}))", .{ name, args });
         const result = try codemode.run(testing.allocator, arena, fake.catalog(), source, .{ .stop = &stop });
         // a coordination helper's error has no position; the arguments are checked before the
         // call (the fields, then the tool)

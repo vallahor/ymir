@@ -3368,7 +3368,13 @@ test "runner process: claim{} in a worker's codemode call claims through kv bus,
     // pths is a typo of paths: claim takes it. zz is no field: one error names it and the
     // fields, and b is not claimed. expect and always are call options: they are not sent.
     // d is busy: the claim raises its busy line and waits in line.
-    try testing.expectEqualStrings("true|claim: unknown field zz; fields: paths, priority|true|[string \"codemode\"]:5: busy: d held by yw_2; a mail comes when granted" ++ comptime trace_tail(4, "  1,claim,ok,-\n  3,claim,failed,-\n  4,claim,ok,-\n  5,claim,failed,-"), output.text);
+    try testing.expectEqualStrings(
+        "true|claim: unknown field zz; fields: paths, priority|true|" ++
+            "busy: d held by yw_2; a mail comes when granted" ++
+            comptime trace_tail(4, "  1,claim,ok,-\n  3,claim,failed,-\n" ++
+                "  4,claim,ok,-\n  5,claim,failed,-"),
+        output.text,
+    );
     // kv bus: yw_2 holds d, the worker holds a and c (under its cwd) and waits for d.
     var bus = try worker_db.bus_load(coordination.db, arena);
     try testing.expectEqual(@as(usize, 3), bus.holds.items.len);
