@@ -127,12 +127,12 @@ pub fn open(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!
 /// palette's marks. `session/read` gives the agent's model; `settings/read` the other values.
 fn read_session(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void {
     const read = try client.call(arena, .@"session/read", .{ .session = id });
-    for (read.settings) |setting| app.take_setting(setting.key, setting.value);
+    for (read.settings) |setting| app.take_setting(setting);
     app.status.set_stats(read.stats);
     if (!client.serves(.@"settings/read")) return;
     const keys = &status_file.SETTING_KEYS;
     const values = try client.call(arena, .@"settings/read", .{ .session = id, .keys = keys });
-    for (values.settings) |setting| app.take_setting(setting.key, setting.value);
+    for (values.settings) |setting| app.take_setting(setting);
 }
 
 /// Does what the last frame asked. A failure is a notice; only a lost link is an error.
@@ -285,7 +285,7 @@ fn load_palette(app: *App, client: *Client, arena: Allocator) Error!void {
     try app.palette.fill(app.gpa, commands, models, settings);
     // No keys: the values of every key.
     if (client.call(arena, .@"settings/read", .{ .session = session })) |values| {
-        for (values.settings) |setting| app.take_setting(setting.key, setting.value);
+        for (values.settings) |setting| app.take_setting(setting);
     } else |err| switch (err) {
         error.Remote => app.composer.refused(&client.last_error),
         else => |other| return other,
@@ -319,7 +319,7 @@ fn write_setting(
         else => |other| return other,
     };
     // The value counts at once: a chosen theme stays, with no frame of the one before it.
-    app.take_setting(key, value);
+    app.take_setting(.{ .key = key, .value = value, .scope = write.scope.layer() });
     var number_buffer: [24]u8 = undefined;
     const shown = switch (value) {
         .string => |name| name,
@@ -479,7 +479,11 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
     switch (event.type) {
         .@"settings.updated" => {
             const data = decode(wire.SettingsUpdatedData, scratch, event.data) orelse return change;
-            app.take_setting(data.key, data.value);
+            app.take_setting(.{
+                .key = data.key,
+                .value = data.value,
+                .scope = data.scope.layer(),
+            });
             return .applied;
         },
         .@"stats.updated" => {

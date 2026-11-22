@@ -16,6 +16,26 @@ const App = app_file.App;
 
 const TIMEOUT_MS: u32 = 10_000;
 
+test "link: the thinking label source follows a settings read and a settings update" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var app: App = .init(testing.allocator);
+    defer app.deinit();
+    try app.set_current("s");
+    const wire = ymir_client.wire;
+    const read = try std.json.parseFromSliceLeaky(wire.SettingsReadResult, arena.allocator(),
+        \\{"settings":[{"key":"thinking","scope":"project_shared","value":"high"}]}
+    , .{});
+    for (read.settings) |setting| app.take_setting(setting);
+    try testing.expectEqual(wire.SettingLayer.project_shared, app.status.thinking_scope.?);
+    const event = try std.json.parseFromSliceLeaky(wire.Event, arena.allocator(),
+        \\{"session":"s","type":"settings.updated",
+        \\ "data":{"scope":"session","key":"thinking","value":"medium","rev":2}}
+    , .{});
+    _ = try link.apply(&app, arena.allocator(), .{ .event = event });
+    try testing.expectEqual(wire.SettingLayer.session, app.status.thinking_scope.?);
+}
+
 /// A unix socket at a short random path in /tmp, for a fake host.
 const FakeHost = struct {
     path_buffer: [64]u8,
