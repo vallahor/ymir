@@ -14,6 +14,7 @@ const Value = std.json.Value;
 const phase_module = @import("guide_phase.zig");
 const composite_module = @import("guide_composite.zig");
 const tree_print = @import("tree_print.zig");
+const effort_escalate = @import("effort_escalate.zig");
 
 pub const Kind = enum {
     /// A grep whose matches lie in at most 3 definitions of at most 2 files: read them by name.
@@ -144,6 +145,8 @@ pub const Guide = struct {
     /// The tree after the last batch: a change no edit explains is a change a command made.
     /// Null until the first batch (`begin`) or without a working folder.
     print: ?tree_print.Print = null,
+    /// The last batch's structured outcome: the effort escalation reads it.
+    outcome: effort_escalate.Outcome = .none,
 
     pub fn init(gpa: Allocator) Guide {
         return .{ .gpa = gpa, .phase = .init(gpa) };
@@ -188,6 +191,7 @@ pub const Guide = struct {
         const state = &guide.phase;
         try state.read_done(arena, context.answer);
         var ops = try ops_of(arena, context, calls);
+        guide.outcome = effort_escalate.outcome_of(ops.items);
         if (guide.print) |before| {
             try guide.shell_change(&ops, arena, context, before);
             // The next batch's baseline, this batch's changes in it.

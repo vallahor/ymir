@@ -213,7 +213,8 @@ test "harness catalog: names, lanes and effects agree" {
 }
 
 test "harness catalog: the tool payload stays under its ceilings" {
-    const payload = agent_module.tool_payload(&SCHEMAS);
+    // Each request also sends the agent's own checkpoint and rewind schemas.
+    const payload = agent_module.tool_payload(&SCHEMAS) + agent_module.tool_payload(&@import("../agent/rewind.zig").SCHEMAS);
     try testing.expect(payload <= agent_module.TOOL_PAYLOAD_CEILING);
     try testing.expect(payload <= agent_module.TOOL_PAYLOAD_DEFAULT_CEILING);
 }

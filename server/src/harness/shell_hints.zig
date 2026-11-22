@@ -102,25 +102,51 @@ pub const Shell = struct {
 /// scripts. "" none.
 pub fn runner_line(arena: Allocator, command: []const u8, runners: []const checks_config.Runner) Allocator.Error![]const u8 {
     var start: usize = 0;
-    var i: usize = 0;
     var segments: u32 = 0;
-    while (i <= command.len and segments < PARTS_MAX) {
-        const width: usize = if (i == command.len) 0 else if (std.mem.startsWith(u8, command[i..], "&&") or std.mem.startsWith(u8, command[i..], "||")) 2 else if (command[i] == ';' or command[i] == '|' or command[i] == '\n') 1 else {
-            i += 1;
-            continue;
-        };
-        segments += 1;
-        const words = try nav_words(arena, command[start..i]);
+    while (segments < PARTS_MAX) : (segments += 1) {
+        const segment = segment_end(command, start);
+        const words = try nav_words(arena, command[start..segment.end]);
         for (runners) |runner| {
             const kind = std.meta.stringToEnum(checks_config.Kind, runner.id) orelse continue;
             const items = runner_items(words, runner.run) orelse continue;
             return runner_text(arena, kind, items);
         }
-        if (i == command.len) break;
-        i += width;
-        start = i;
+        if (segment.width == 0) break;
+        start = segment.end + segment.width;
     }
     return "";
+}
+
+/// Where a command segment ends: at `end`, the first `&&`, `||`, `;`, `|` or newline outside
+/// quotes, `width` bytes long; width 0: the segment ends with the command.
+const SegmentEnd = struct { end: usize, width: usize };
+
+fn segment_end(command: []const u8, start: usize) SegmentEnd {
+    assert(start <= command.len);
+    var quote: u8 = 0;
+    var i = start;
+    while (i < command.len) : (i += 1) {
+        const c = command[i];
+        if (quote != 0) {
+            if (c == quote) {
+                quote = 0;
+            } else if (quote == '"' and c == '\\') {
+                i += 1;
+            }
+            continue;
+        }
+        switch (c) {
+            '\'', '"' => quote = c,
+            '\\' => i += 1,
+            ';', '\n' => return .{ .end = i, .width = 1 },
+            '&' => {
+                if (i + 1 < command.len and command[i + 1] == '&') return .{ .end = i, .width = 2 };
+            },
+            '|' => return .{ .end = i, .width = if (i + 1 < command.len and command[i + 1] == '|') 2 else 1 },
+            else => {},
+        }
+    }
+    return .{ .end = command.len, .width = 0 };
 }
 
 /// The packages or scripts of `words` when they run `run`; null: another command.
@@ -169,19 +195,13 @@ fn code_file(path: []const u8) bool {
 /// line; "" none.
 pub fn bash_nav(arena: Allocator, command: []const u8) Allocator.Error![]const u8 {
     var start: usize = 0;
-    var i: usize = 0;
     var segments: u32 = 0;
-    while (i <= command.len and segments < PARTS_MAX) {
-        const width: usize = if (i == command.len) 0 else if (std.mem.startsWith(u8, command[i..], "&&") or std.mem.startsWith(u8, command[i..], "||")) 2 else if (command[i] == ';' or command[i] == '|' or command[i] == '\n') 1 else {
-            i += 1;
-            continue;
-        };
-        segments += 1;
-        const line = try segment_nav(arena, command[start..i]);
+    while (segments < PARTS_MAX) : (segments += 1) {
+        const segment = segment_end(command, start);
+        const line = try segment_nav(arena, command[start..segment.end]);
         if (line.len > 0) return line;
-        if (i == command.len) break;
-        i += width;
-        start = i;
+        if (segment.width == 0) break;
+        start = segment.end + segment.width;
     }
     return "";
 }
@@ -248,16 +268,57 @@ fn segment_nav(arena: Allocator, segment: []const u8) Allocator.Error![]const u8
     }
 }
 
-/// A command segment's words, quotes removed; redirections and a leading assignment left out.
+/// A command segment's shell words, quotes removed; redirections and a leading assignment
+/// left out. Blanks inside quotes stay in the word. '...' keeps its bytes; "..." keeps them but
+/// for a backslash before " \ $ or `, which keeps the next byte; outside quotes a backslash keeps
+/// the next byte. A quote that is not closed runs to the segment's end. An empty word is left out.
 fn nav_words(arena: Allocator, segment: []const u8) Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
-    var words = std.mem.tokenizeAny(u8, segment, " \t\r\n");
-    while (words.next()) |x| {
-        if (out.items.len >= PARTS_MAX) break;
-        if (std.mem.findAny(u8, x, "<>") != null) continue;
-        if (out.items.len == 0 and std.mem.findScalar(u8, x, '=') != null) continue;
-        const y = std.mem.trim(u8, x, "'\"");
-        if (y.len > 0) try out.append(arena, y);
+    var i: usize = 0;
+    while (i < segment.len and out.items.len < PARTS_MAX) {
+        if (std.mem.findScalar(u8, " \t\r\n", segment[i]) != null) {
+            i += 1;
+            continue;
+        }
+        var word: std.ArrayList(u8) = .empty;
+        var quote: u8 = 0;
+        // An unquoted < or >: a redirection. An unquoted =: an assignment when first.
+        var redirect = false;
+        var assign = false;
+        while (i < segment.len) : (i += 1) {
+            const c = segment[i];
+            if (quote == '\'') {
+                if (c == '\'') quote = 0 else try word.append(arena, c);
+                continue;
+            }
+            if (quote == '"') {
+                if (c == '"') {
+                    quote = 0;
+                } else if (c == '\\' and i + 1 < segment.len and std.mem.findScalar(u8, "\"\\$`", segment[i + 1]) != null) {
+                    i += 1;
+                    try word.append(arena, segment[i]);
+                } else {
+                    try word.append(arena, c);
+                }
+                continue;
+            }
+            switch (c) {
+                ' ', '\t', '\r', '\n' => break,
+                '\'', '"' => quote = c,
+                '\\' => if (i + 1 < segment.len) {
+                    i += 1;
+                    try word.append(arena, segment[i]);
+                },
+                else => {
+                    if (c == '<' or c == '>') redirect = true;
+                    if (c == '=') assign = true;
+                    try word.append(arena, c);
+                },
+            }
+        }
+        if (redirect) continue;
+        if (out.items.len == 0 and assign) continue;
+        if (word.items.len > 0) try out.append(arena, word.items);
     }
     return out.items;
 }
@@ -368,6 +429,29 @@ test "shell hints: a bash read or search of code files names its read or grep ca
     try testing.expectEqualStrings("", try bash_nav(arena, "cat notes.txt"));
     // A redirection word is no file to read.
     try testing.expectEqualStrings("", try bash_nav(arena, "cat >a.zig"));
+}
+
+test "shell hints: a bash command's words keep the blanks and separators inside quotes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const grep_hint = "hint: grep{{pattern=..., path=\"{s}\", glob=\"{s}\"}} finds the same; expand=\"definition\" names each hit's definition";
+    // A quoted pattern with a blank is one word: the folder after it is the path.
+    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, grep_hint, .{ ".", "*.odin" }), try bash_nav(arena, "grep -rn --include=*.odin -l 'ymir status\\]' ."));
+    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, grep_hint, .{ "src", "*.zig" }), try bash_nav(arena, "grep -rn \"a b\" src --include=\"*.zig\""));
+    // A separator inside quotes does not end the segment.
+    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, grep_hint, .{ "src", "*.zig" }), try bash_nav(arena, "grep -rn 'a|b; c && d' --include=*.zig src"));
+    // A leading assignment is left out.
+    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, grep_hint, .{ "src", "*.zig" }), try bash_nav(arena, "LC_ALL=\"C x\" grep -rn x --include=*.zig src"));
+    // A quoted or escaped blank stays in a file name.
+    try testing.expectEqualStrings("hint: read{path=\"my file.zig\"}", try bash_nav(arena, "cat 'my file.zig'"));
+    try testing.expectEqualStrings("hint: read{path=\"a b.zig\"}", try bash_nav(arena, "cat a\\ b.zig"));
+    // In double quotes a backslash keeps " and \; in single quotes it is a byte; a quoted >
+    // is no redirection; a quote that is not closed runs to the end.
+    const words = try nav_words(arena, "grep -e \"x \\\"y\\\" \\n\" 'a>b\\' 2>&1 \"open end");
+    const expected = [_][]const u8{ "grep", "-e", "x \"y\" \\n", "a>b\\", "open end" };
+    try testing.expectEqual(expected.len, words.len);
+    for (expected, words) |want, got| try testing.expectEqualStrings(want, got);
 }
 
 test "shell hints: the habits a result covers" {

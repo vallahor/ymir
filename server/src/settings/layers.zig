@@ -14,6 +14,7 @@ const Document = document_module.Document;
 const Index = document_module.Index;
 const codec = @import("../wire/codec.zig");
 const StreamMode = @import("../codemode/stream.zig").Mode;
+const EffortMode = @import("../agent/effort_escalate.zig").Mode;
 
 pub const Layer = table.Layer;
 pub const Layers = table.Layers;
@@ -596,6 +597,18 @@ comptime {
     for (table.CODEMODE_STREAM_VALUES) |text| assert(std.meta.stringToEnum(StreamMode, text) != null);
 }
 
+/// The `effort_escalate` setting as the escalation's mode.
+pub fn effort_escalate(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocator.Error!EffortMode {
+    const merged = try merge(gpa, stack, "effort_escalate");
+    // merge gives only one of the table's choices, and they are the mode's tags.
+    return std.meta.stringToEnum(EffortMode, plain_string(merged.value.?).?).?;
+}
+
+comptime {
+    assert(table.EFFORT_ESCALATE_VALUES.len == std.enums.values(EffortMode).len);
+    for (table.EFFORT_ESCALATE_VALUES) |text| assert(std.meta.stringToEnum(EffortMode, text) != null);
+}
+
 /// The trust of the working tree that the shared project file comes from.
 pub const Tree = union(enum) {
     untrusted,
@@ -885,6 +898,22 @@ test "settings merge: codemode stream" {
     stack.set(.session, .{ .members = &.{.{ .key = "codemode_stream", .value = "\"fast\"" }} });
     try testing.expectEqual(StreamMode.reads, try codemode_stream(gpa, &stack, null));
     try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .global, "codemode_stream", "\"fast\""));
+}
+
+test "settings merge: effort escalate is off unless a layer sets a known value" {
+    const gpa = testing.allocator;
+    var stack = empty_stack();
+    try testing.expectEqual(EffortMode.off, try effort_escalate(gpa, &stack));
+    stack.set(.global, .{ .members = &.{.{ .key = "effort_escalate", .value = "\"on\"" }} });
+    try testing.expectEqual(EffortMode.on, try effort_escalate(gpa, &stack));
+    stack.set(.session, .{ .members = &.{.{ .key = "effort_escalate", .value = "\"force\"" }} });
+    try testing.expectEqual(EffortMode.force, try effort_escalate(gpa, &stack));
+    // A value that is not a choice is refused: the layer below holds.
+    for ([_][]const u8{ "\"max\"", "true" }) |value| {
+        stack.set(.session, .{ .members = &.{.{ .key = "effort_escalate", .value = value }} });
+        try testing.expectEqual(EffortMode.on, try effort_escalate(gpa, &stack));
+        try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .session, "effort_escalate", value));
+    }
 }
 
 test "settings merge: codemode preferred" {

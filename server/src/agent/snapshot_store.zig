@@ -56,8 +56,9 @@ const REF_PARTS = 5;
 /// (`before`), the state after its last such batch (`after`) and the blob of its files
 /// (`files`). An undo's group: the state before the undo and after it (`undo_before`,
 /// `undo_after`) and the refs of the turn it undid (`turn_before`, `turn_after`,
-/// `turn_files`), which a redo makes a turn again.
-pub const Kind = enum { before, after, files, undo_before, undo_after, turn_before, turn_after, turn_files };
+/// `turn_files`), which a redo makes a turn again. A checkpoint's group: the state a rewind
+/// with files goes back to (`cp`, the ref name the store's format uses).
+pub const Kind = enum { before, after, files, undo_before, undo_after, turn_before, turn_after, turn_files, cp };
 
 pub const Error = error{
     OutOfMemory,
@@ -119,6 +120,30 @@ pub const RestoredEach = struct {
     now: TreeId,
 };
 
+/// The variables of `parent` that the git calls get (all but `GIT_*` and `LC_ALL`), as
+/// `NAME\x00VALUE\x00` records in one allocation of `gpa`.
+fn inherited_of(gpa: Allocator, parent: *const Environ.Map) error{OutOfMemory}![]u8 {
+    assert(parent.count() < 1 << 20);
+    var bytes: usize = 0;
+    var sizes = parent.iterator();
+    while (sizes.next()) |entry| {
+        if (git_inherits(entry.key_ptr.*)) bytes += entry.key_ptr.len + entry.value_ptr.len + 2;
+    }
+    const out = try gpa.alloc(u8, bytes);
+    var writer: std.Io.Writer = .fixed(out);
+    var entries = parent.iterator();
+    while (entries.next()) |entry| {
+        if (!git_inherits(entry.key_ptr.*)) continue;
+        writer.print("{s}\x00{s}\x00", .{ entry.key_ptr.*, entry.value_ptr.* }) catch unreachable;
+    }
+    assert(writer.end == bytes);
+    return out;
+}
+
+fn git_inherits(name: []const u8) bool {
+    return name.len > 0 and !std.mem.startsWith(u8, name, "GIT_") and !std.mem.eql(u8, name, "LC_ALL");
+}
+
 pub const Store = struct {
     gpa: Allocator,
     io: Io,
@@ -131,9 +156,12 @@ pub const Store = struct {
     index: []u8,
     input: []u8,
     key: []u8,
-    /// The environment of every git call: the caller's without `GIT_*` and `LC_ALL`, then the
-    /// store's own.
-    env: Environ.Map,
+    /// The caller's environment without `GIT_*` and `LC_ALL`, as `NAME\x00VALUE\x00` records;
+    /// owned. A copy of the bytes only: the map of the git calls is made from it later.
+    inherited: []u8,
+    /// The environment of every git call: `inherited`, then the store's own. Made at the
+    /// first git call: a session that never writes makes none.
+    env: ?Environ.Map = null,
     limits: Limits,
     why_buffer: [WHY_BYTES_MAX]u8 = undefined,
     why_len: u16 = 0,
@@ -152,21 +180,7 @@ pub const Store = struct {
         errdefer gpa.free(index);
         const input = try std.fmt.allocPrint(gpa, "{s}.in", .{index});
         errdefer gpa.free(input);
-        var env: Environ.Map = .init(gpa);
-        errdefer env.deinit();
-        var entries = parent.iterator();
-        var copied: u32 = 0;
-        while (entries.next()) |entry| : (copied += 1) {
-            assert(copied < 1 << 20);
-            const name = entry.key_ptr.*;
-            if (std.mem.startsWith(u8, name, "GIT_") or std.mem.eql(u8, name, "LC_ALL")) continue;
-            try env.put(name, entry.value_ptr.*);
-        }
-        try env.put("GIT_DIR", git_dir);
-        try env.put("GIT_WORK_TREE", owned_root);
-        try env.put("GIT_INDEX_FILE", index);
-        try env.put("GIT_TERMINAL_PROMPT", "0");
-        try env.put("LC_ALL", "C");
+        const inherited = try inherited_of(gpa, parent);
         return .{
             .gpa = gpa,
             .io = io,
@@ -176,14 +190,15 @@ pub const Store = struct {
             .index = index,
             .input = input,
             .key = owned_key,
-            .env = env,
+            .inherited = inherited,
             .limits = limits,
         };
     }
 
     pub fn deinit(store: *Store) void {
         const gpa = store.gpa;
-        store.env.deinit();
+        if (store.env) |*env| env.deinit();
+        gpa.free(store.inherited);
         gpa.free(store.root);
         gpa.free(store.dir);
         gpa.free(store.git_dir);
@@ -595,6 +610,25 @@ pub const Store = struct {
         failed: []u8,
     };
 
+    /// The environment of the git calls, made on first use.
+    fn environment(store: *Store) error{OutOfMemory}!*const Environ.Map {
+        if (store.env) |*env| return env;
+        var env: Environ.Map = .init(store.gpa);
+        errdefer env.deinit();
+        var fields = std.mem.splitScalar(u8, store.inherited, 0);
+        while (fields.next()) |name| {
+            if (name.len == 0) break;
+            try env.put(name, fields.next().?);
+        }
+        try env.put("GIT_DIR", store.git_dir);
+        try env.put("GIT_WORK_TREE", store.root);
+        try env.put("GIT_INDEX_FILE", store.index);
+        try env.put("GIT_TERMINAL_PROMPT", "0");
+        try env.put("LC_ALL", "C");
+        store.env = env;
+        return &store.env.?;
+    }
+
     /// Runs git in the root with the store's environment; stdin from `stdin_path` when set.
     fn git(store: *Store, arena: Allocator, args: []const []const u8, stdin_path: ?[]const u8) Error!Outcome {
         const head = [_][]const u8{
@@ -618,10 +652,11 @@ pub const Store = struct {
             stdin_file = Io.Dir.cwd().openFile(io, path, .{}) catch |err| return store.fail(error.FileSystem, "cannot open {s}: {t}", .{ path, err });
         }
         defer if (stdin_file) |file| file.close(io);
+        const env = try store.environment();
         var child = std.process.spawn(io, .{
             .argv = argv[0 .. head.len + args.len],
             .cwd = .{ .path = store.root },
-            .environ_map = &store.env,
+            .environ_map = env,
             .stdin = if (stdin_file) |file| .{ .file = file } else .ignore,
             .stdout = .pipe,
             .stderr = .pipe,
