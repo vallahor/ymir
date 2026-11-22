@@ -52,8 +52,7 @@ pub const CacheSafe = enum { yes, no, unknown, not_applicable };
 
 pub const CacheMarks = enum { explicit, implicit };
 
-/// Capability flags. The Anthropic adapter refines `effort_cache_safe` by model (adaptive
-/// models against budget models).
+/// Capability flags.
 pub const Flags = struct {
     effort_levels: bool = true,
     thinking_in_history: bool = false,
@@ -89,7 +88,9 @@ pub const BUILT_IN = [_]Descriptor{
         .flags = .{
             .thinking_in_history = true,
             .cache_marks = .explicit,
-            .effort_cache_safe = .yes,
+            // A measured effort change re-wrote the cached messages on adaptive models; on
+            // budget models a budget change invalidates the message breakpoints.
+            .effort_cache_safe = .no,
             .keepwarm = true,
         },
     },

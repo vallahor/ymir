@@ -149,6 +149,8 @@ const TestTools = struct {
     details: []const u8 = "",
     /// The text of each result; "": "ran ARGS".
     text: []const u8 = "",
+    /// Each call fails.
+    failed: bool = false,
 
     const NESTED = [_]tools_module.Nested{
         .{ .name = "read", .args_json = "{}", .text = "", .failed = false },
@@ -198,8 +200,8 @@ const TestTools = struct {
         t.runs.append(testing.allocator, ' ') catch {};
         // A script with 3 nested calls.
         const nested: []const tools_module.Nested = if (std.mem.eql(u8, call.name, "codemode")) &NESTED else &.{};
-        if (t.text.len > 0) return .{ .text = t.text, .details = t.details, .nested = nested };
-        return .{ .text = std.fmt.allocPrint(arena, "ran {s}", .{call.args_json}) catch "ran", .details = t.details, .nested = nested };
+        if (t.text.len > 0) return .{ .text = t.text, .details = t.details, .nested = nested, .is_error = t.failed };
+        return .{ .text = std.fmt.allocPrint(arena, "ran {s}", .{call.args_json}) catch "ran", .details = t.details, .nested = nested, .is_error = t.failed };
     }
 
     fn before_writes(context: *anyopaque, _: []const tools_module.Call) void {
@@ -692,6 +694,37 @@ fn cached_of(body: []const u8) []const u8 {
     const head = head_of(body);
     const at = std.mem.find(u8, head, "\"tools\":") orelse std.mem.find(u8, head, "\"messages\":") orelse return head;
     return head[at..];
+}
+
+/// A recorded chat stream whose answer makes one `edit` call.
+const EDIT_CALL =
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"a.zig\\\"}\"}}]},\"finish_reason\":null}]}\n\n" ++
+    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+    "data: [DONE]\n\n";
+
+test "agent core: effort escalation: a failed edit sends the next request one level up; the cached prefix stays" {
+    const replies = [_]fake.Reply{ .{ .recorded = EDIT_CALL }, .{ .script = .{ .text = "fixed" } } };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    // An effort change keeps this provider's cache: `on` escalates.
+    h.descriptor.flags.effort_cache_safe = .yes;
+    h.native.set_effort_escalate(.on);
+    var t: TestTools = .{ .text = "oldText not found", .failed = true };
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt("fix it");
+    try pull(&h.native, &out, null);
+    try testing.expectEqualStrings("edit ", t.runs.items);
+    try testing.expect(h.native.pin_why == null);
+    try h.finish();
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(@as(usize, 2), bodies.len);
+    try testing.expect(std.mem.find(u8, bodies[0], "reasoning_effort") == null);
+    try testing.expect(std.mem.find(u8, bodies[1], "\"reasoning_effort\":\"high\"") != null);
+    try testing.expectEqualStrings(cached_of(bodies[0]), cached_of(bodies[1]));
 }
 
 test "agent core: N turns keep the cached prefix byte-equal; the policy goes after the pin" {

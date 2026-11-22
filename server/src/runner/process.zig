@@ -578,6 +578,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .keepwarm = std.meta.stringToEnum(EnvSwitch, init.environ_map.get("YMIR_KEEPWARM") orelse "1") != .@"0",
         .pricer = if (price_db != null) db_pricer.pricer() else .none,
         .secrets = &secrets,
+        .effort_escalate = try settings_layers.effort_escalate(arena, &loaded.stack),
     });
     defer models.deinit();
     models.hooks = undo.hooks();
@@ -1051,6 +1052,7 @@ const PolicyFeed = struct {
         defer scratch.deinit();
         const auto_download = try settings_layers.auto_download(scratch.allocator(), stack);
         const preferred = try settings_layers.codemode_preferred(scratch.allocator(), stack);
+        const effort = try settings_layers.effort_escalate(scratch.allocator(), stack);
         var next = try feed.gate.build(stack, mode_written);
         errdefer next.deinit();
         const block = try policy_section.text(feed.models.gpa, &next, feed.section_on);
@@ -1060,6 +1062,7 @@ const PolicyFeed = struct {
         const mode = next.mode;
         feed.gate.put(next, mode_written);
         feed.models.set_policy_block(block);
+        feed.models.set_effort_escalate(effort);
         if (feed.grammars) |grammars| grammars.set_auto_download(auto_download);
         if (feed.catalog) |catalog| catalog.set_preferred(preferred);
         if (feed.claude) |claude| {
@@ -1136,6 +1139,12 @@ const Models = struct {
         models.base.policy_block = block;
         models.gpa.free(models.policy_text);
         models.policy_text = block;
+    }
+
+    /// The `effort_escalate` setting in force from now on.
+    fn set_effort_escalate(models: *Models, mode: native_module.effort_escalate.Mode) void {
+        models.base.effort_escalate = mode;
+        if (models.native_ready) models.native.set_effort_escalate(mode);
     }
 
     /// The code tooling block in force from now on (copied).

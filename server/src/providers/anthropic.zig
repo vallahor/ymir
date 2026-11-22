@@ -53,10 +53,16 @@ pub fn current(model: []const u8) bool {
     return adaptive(model) or has_prefix_in(model, &older);
 }
 
-/// Whether an effort change keeps the cache: a budget change invalidates the message
-/// breakpoints; adaptive models are listed as safe until the probe runs.
-pub fn effort_cache_safe(model: []const u8) bool {
-    return adaptive(model);
+/// The effort the API uses when a request sends none: high on adaptive models; a budget
+/// model's default budget is medium's (`BUDGET_DEFAULT`).
+pub fn effort_default(model: []const u8) types.Effort {
+    return if (adaptive(model)) .high else .medium;
+}
+
+/// The highest effort the model takes: the 4.6 models stop at high.
+pub fn effort_highest(model: []const u8) types.Effort {
+    const high_only = [_][]const u8{ "claude-opus-4-6", "claude-sonnet-4-6" };
+    return if (has_prefix_in(model, &high_only)) .high else .xhigh;
 }
 
 fn budget_of(effort: ?types.Effort) u32 {

@@ -32,6 +32,7 @@ const tools_module = @import("tools.zig");
 const catalog = @import("../harness/catalog.zig");
 const keepwarm_module = @import("keepwarm.zig");
 const guide_module = @import("guide.zig");
+pub const effort_escalate = @import("effort_escalate.zig");
 const policy_section = @import("../policy/section.zig");
 const tooling = @import("../codemode/tooling.zig");
 const transcript = @import("transcript.zig");
@@ -102,6 +103,8 @@ pub const Config = struct {
     pricer: prices.Pricer = .none,
     /// The values ymir knows to be secret: masked in each tool result with the key shapes.
     secrets: ?*const secret_mask.Known = null,
+    /// The effort escalation after a structured failure (setting `effort_escalate`).
+    effort_escalate: effort_escalate.Mode = .off,
 };
 
 const Kind = enum { message_start, delta, message_end, tool_start, tool_end, approval, failure, done, notice };
@@ -210,6 +213,7 @@ pub const Native = struct {
     context_tokens: u64 = 0,
     keepwarm: keepwarm_module.Keepwarm = .{},
     guide: guide_module.Guide,
+    effort: effort_escalate.State,
     /// The previous request's one direct call, for the chain hint.
     chain: notes_module.Chain = .{},
     /// The policy block in force: `set_policy_block` changes it (under `mutex`). The caller
@@ -270,6 +274,7 @@ pub const Native = struct {
             .client = .{ .allocator = gpa, .io = io },
             .history = .init(gpa),
             .guide = .init(gpa),
+            .effort = .init(config.effort_escalate),
             .payload_arena = .init(gpa),
         };
         native.keepwarm.enabled = config.keepwarm and config.descriptor.flags.keepwarm;
@@ -471,6 +476,11 @@ pub const Native = struct {
         native.lock();
         defer native.unlock();
         native.policy_now = text;
+    }
+
+    /// The `effort_escalate` setting in force from now on (any thread).
+    pub fn set_effort_escalate(native: *Native, mode: effort_escalate.Mode) void {
+        native.effort.set_mode(mode);
     }
 
     fn policy_current(native: *Native, arena: Allocator) error{OutOfMemory}![]const u8 {
@@ -877,6 +887,7 @@ pub const Native = struct {
             .messages = messages,
             .tools = pin.tools,
             .thinking = .adaptive,
+            .effort = native.effort.request_effort(native.config.descriptor, native.config.model),
             .cache_marks = marks,
             .cache_key = native.config.session,
         };
@@ -1156,7 +1167,9 @@ pub const Native = struct {
         const explored = for (texts) |text| {
             if (std.mem.find(u8, text, explore.HEAD) != null) break true;
         } else false;
-        const guide_line = if (native.stopped()) "" else try native.guide.turn(arena, context, guide_calls[0..count_calls], explored);
+        const batch_stopped = native.stopped();
+        const guide_line = if (batch_stopped) "" else try native.guide.turn(arena, context, guide_calls[0..count_calls], explored);
+        if (!batch_stopped) native.effort.after(native.guide.outcome);
         var note_calls: [CALLS_MAX]notes_module.Call = undefined;
         for (slots[0..count_calls], note_calls[0..count_calls], texts) |slot, *call, text| call.* = .{
             .name = slot.call.name,
