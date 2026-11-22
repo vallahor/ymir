@@ -163,11 +163,14 @@ float ym_fonts_pair(Faces *set, unsigned slot, unsigned px, uint32_t first, uint
     return value * px;
 }
 
-bool ym_fonts_metrics(Faces *set, unsigned slot, unsigned px, float *ascent, float *line) {
+bool ym_fonts_metrics(Faces *set, unsigned slot, unsigned px, float *ascent, float *line,
+                      float *cap, float *x_height) {
     CTFontRef f = set->face[slot];
     if (!f) return false;
     double scale = (double)px / CTFontGetSize(f);
     *ascent = CTFontGetAscent(f) * scale;
+    *cap = CTFontGetCapHeight(f) * scale;
+    *x_height = CTFontGetXHeight(f) * scale;
     *line = (CTFontGetAscent(f) + CTFontGetDescent(f) + CTFontGetLeading(f)) * scale;
     return true;
 }
@@ -179,12 +182,63 @@ float ym_fonts_advance(Faces *set, uint32_t key, unsigned px) {
         * px / CTFontGetSize(f);
 }
 
+// Rasterize the selected optical face, not a new face at the display pixel size.
+// Each translated outline contributes independently; blending the four fills into
+// one context would count partial coverage more than once.
+static bool draw_outline(Faces *set, CTFontRef face, CGGlyph glyph, unsigned px,
+                         unsigned limit, unsigned phase, int16_t box[4]) {
+    if (CTFontGetSymbolicTraits(face) & kCTFontColorGlyphsTrait) return false;
+    CGFloat scale = px / CTFontGetSize(face);
+    CGAffineTransform transform = CGAffineTransformMakeScale(scale, scale);
+    CGPathRef path = CTFontCreatePathForGlyph(face, glyph, &transform);
+    if (!path) return false;
+    CGRect bounds = CGPathGetPathBoundingBox(path);
+    const CGFloat half_growth = 0.225, shift = phase * 0.25;
+    CGFloat x = floor(CGRectGetMinX(bounds) + shift - half_growth) - 1;
+    CGFloat y = floor(CGRectGetMinY(bounds) - half_growth) - 1;
+    CGFloat w = ceil(CGRectGetMaxX(bounds) + shift + half_growth) + 1 - x;
+    CGFloat h = ceil(CGRectGetMaxY(bounds) + half_growth) + 1 - y;
+    CGContextRef ctx = NULL;
+    if (!CGRectIsEmpty(bounds) && w > 0 && h > 0 && w <= limit && h <= limit &&
+        fabs(x) < 32767 && fabs(y+h) < 32767) {
+        ctx = CGBitmapContextCreate(NULL, w, h, 8, 0, NULL, kCGImageAlphaOnly);
+    }
+    if (ctx) {
+        uint8_t *sample = CGBitmapContextGetData(ctx);
+        size_t stride = CGBitmapContextGetBytesPerRow(ctx), width = w, height = h;
+        memset(set->scratch, 0, width * height);
+        for (unsigned i = 0; i < 4; ++i) {
+            CGContextClearRect(ctx, CGRectMake(0, 0, w, h));
+            CGContextSaveGState(ctx);
+            CGContextTranslateCTM(ctx, shift - x + ((i & 1) ? half_growth : -half_growth),
+                                  -y + ((i & 2) ? half_growth : -half_growth));
+            CGContextAddPath(ctx, path);
+            CGContextFillPath(ctx);
+            CGContextRestoreGState(ctx);
+            for (size_t row = 0; row < height; ++row) {
+                uint8_t *dst = set->scratch + row * width;
+                for (size_t col = 0; col < width; ++col) {
+                    uint8_t alpha = sample[row * stride + col];
+                    if (alpha > dst[col]) dst[col] = alpha;
+                }
+            }
+        }
+        box[0] = x; box[1] = -(y+h); box[2] = w; box[3] = h;
+        CGContextRelease(ctx);
+    }
+    CGPathRelease(path);
+    return ctx != NULL;
+}
+
 // The temporary bitmap has tightly packed rows, unlike the atlas subrectangle.
 // Return its top-left offset in the renderer's downward-growing coordinates.
 const uint8_t *ym_fonts_draw(Faces *set, uint32_t key, unsigned px, unsigned limit,
-                   int16_t box[4]) {
+                   unsigned phase, bool *outlined, int16_t box[4]) {
     uint8_t *scratch = set->scratch;
-    if (limit > bitmap_side_max) return NULL;
+    if (limit > bitmap_side_max || phase >= 4) return NULL;
+    *outlined = draw_outline(set, set->face[key >> 16], (CGGlyph)key, px, limit, phase, box);
+    if (*outlined) return scratch;
+    // Bitmap faces (including color emoji) retain their original drawing path.
     CTFontRef f = CTFontCreateCopyWithAttributes(set->face[key >> 16], px, NULL, NULL);
     if (!f) return NULL;
     CGGlyph g = key;

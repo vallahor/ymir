@@ -117,6 +117,9 @@ pub const Sized = struct {
     ascent: f32,
     /// The height of one line.
     line: f32,
+    /// The capital and lowercase ink bands above the baseline, in physical pixels.
+    cap: f32 = 0,
+    x_height: f32 = 0,
 };
 
 pub const Fonts = struct {
@@ -124,6 +127,7 @@ pub const Fonts = struct {
 
     icon_faces: std.EnumArray(IconFace, stb.stbtt_fontinfo) = .initUndefined(),
     faces: std.EnumArray(Face, stb.stbtt_fontinfo),
+    bands: std.EnumArray(Face, struct { cap: f32, x_height: f32 }) = .initUndefined(),
     roles: std.EnumArray(TextRole, RoleFont) = ROLES_DEFAULT,
     /// The advance of a cell of the code face, in its font units: the width of a shape.
     cell_units: f32 = 0,
@@ -149,6 +153,11 @@ pub const Fonts = struct {
             if (offset < 0) return error.BadFont;
             if (stb.stbtt_InitFont(fonts.faces.getPtr(face), data.ptr, offset) == 0)
                 return error.BadFont;
+            const face_info = fonts.info(face);
+            fonts.bands.set(face, .{
+                .cap = outline_top(face_info, 'H'),
+                .x_height = outline_top(face_info, 'x'),
+            });
         }
         for (std.enums.values(IconFace)) |face| {
             const bytes: []const u8 = switch (face) {
@@ -201,6 +210,8 @@ pub const Fonts = struct {
                 pixels,
                 &result.ascent,
                 &result.line,
+                &result.cap,
+                &result.x_height,
             ))
                 return result;
         };
@@ -215,6 +226,8 @@ pub const Fonts = struct {
             .pixels = pixels,
             .ascent = @as(f32, @floatFromInt(ascent)) * scale,
             .line = @as(f32, @floatFromInt(ascent - descent + gap)) * scale,
+            .cap = fonts.bands.get(role_font.face).cap * scale,
+            .x_height = fonts.bands.get(role_font.face).x_height * scale,
         };
     }
 
@@ -309,6 +322,12 @@ fn face_data(face: Face) []const u8 {
         .sans_bold => fonts_data.sans_bold,
         .mono => fonts_data.mono,
     };
+}
+
+fn outline_top(face_info: *const stb.stbtt_fontinfo, scalar: u21) f32 {
+    var top: c_int = 0;
+    if (stb.stbtt_GetCodepointBox(face_info, scalar, null, null, null, &top) == 0) return 0;
+    return @floatFromInt(top);
 }
 
 fn scale_of(face_info: *const stb.stbtt_fontinfo, pixels: u16) f32 {
@@ -525,9 +544,26 @@ pub const Area = struct {
     }
 };
 
+/// Quantize only the image origin. The run keeps its unrounded pen for layout.
+pub const GlyphPen = struct {
+    x: i32,
+    phase: u2,
+    nearest: i32,
+
+    pub fn at(x: f32) GlyphPen {
+        const left = @floor(x);
+        const quarter: u3 = @intFromFloat(@round((x - left) * 4));
+        return .{
+            .x = @as(i32, @intFromFloat(left)) + @intFromBool(quarter == 4),
+            .phase = @truncate(quarter),
+            .nearest = @intFromFloat(@round(x)),
+        };
+    }
+};
+
 pub const Key = union(enum) {
-    icon: struct { face: IconFace, codepoint: u21, pixels: u16 },
-    glyph: struct { glyph: Glyph, pixels: u16 },
+    icon: struct { face: IconFace, codepoint: u21, pixels: u16, phase: u2 },
+    glyph: struct { glyph: Glyph, pixels: u16, phase: u3 },
     /// A filled disc: the four corners of a rounded fill.
     disc: struct { radius: u16 },
     outside_disc: struct { radius: u16 },
@@ -541,6 +577,8 @@ pub const Entry = struct {
     area: Area = .{},
     offset_x: i16 = 0,
     offset_y: i16 = 0,
+    /// The unrounded distance from a thin icon's baseline to the center of its ink.
+    ink_center: f32 = 0,
 };
 
 /// The coverage of a pixel whose center is `distance` from the center of a ring with the
@@ -716,21 +754,63 @@ pub const Atlas = struct {
     /// The entry of `item` at the em size `pixels`; drawn on the first ask. A glyph with no
     /// pixels (a space) has an empty area.
     pub fn glyph(atlas: *Atlas, fonts: *const Fonts, item: Glyph, pixels: u16) Entry {
-        const key: Key = .{ .glyph = .{ .glyph = item, .pixels = pixels } };
-        if (atlas.entries.get(key)) |entry| return entry;
+        return atlas.glyph_at(fonts, item, pixels, .at(0)).entry;
+    }
+
+    const GlyphImage = struct { entry: Entry, x: i32 };
+
+    pub fn glyph_at(
+        atlas: *Atlas,
+        fonts: *const Fonts,
+        item: Glyph,
+        pixels: u16,
+        pen: GlyphPen,
+    ) GlyphImage {
+        // Phase 4 shares a single integer-positioned mask across all fallback requests.
+        var key: Key = .{ .glyph = .{ .glyph = item, .pixels = pixels, .phase = 4 } };
+        if (atlas.entries.get(key)) |entry| return .{ .entry = entry, .x = pen.nearest };
+        if (system.available and item == .font and item.font.index > 0xffff) {
+            key.glyph.phase = pen.phase;
+            if (atlas.entries.get(key)) |entry| return .{ .entry = entry, .x = pen.x };
+        }
+        var outlined = false;
         atlas.room_for_one();
         const entry = switch (item) {
-            .font => |face_glyph| atlas.draw_face_glyph(fonts, face_glyph, pixels),
+            .font => |face_glyph| atlas.draw_face_glyph(
+                fonts,
+                face_glyph,
+                pixels,
+                pen.phase,
+                &outlined,
+            ),
             .braille, .tofu => shape: {
                 const shape = shape_of(item, pixels, fonts.cell(pixels));
                 break :shape atlas.draw_shape(shape);
             },
         };
+        if (!outlined) key.glyph.phase = 4;
         atlas.entries.putAssumeCapacity(key, entry);
-        return entry;
+        return .{ .entry = entry, .x = if (outlined) pen.x else pen.nearest };
     }
 
-    fn draw_face_glyph(atlas: *Atlas, fonts: *const Fonts, item: FaceGlyph, pixels: u16) Entry {
+    const COVERAGE = coverage: {
+        @setEvalBranchQuota(100000);
+        var table: [256]u8 = undefined;
+        for (&table, 0..) |*out, i| {
+            const alpha = @as(f32, @floatFromInt(i)) / 255;
+            out.* = @intFromFloat(@round(255 * std.math.pow(f32, alpha, 0.9)));
+        }
+        break :coverage table;
+    };
+
+    fn draw_face_glyph(
+        atlas: *Atlas,
+        fonts: *const Fonts,
+        item: FaceGlyph,
+        pixels: u16,
+        phase: u2,
+        outlined: *bool,
+    ) Entry {
         if (system.available and item.index > 0xffff) {
             var box: [4]i16 = undefined;
             const bitmap = system.ym_fonts_draw(
@@ -738,23 +818,26 @@ pub const Atlas = struct {
                 item.index,
                 pixels,
                 GLYPH_SIDE_MAX,
+                phase,
+                outlined,
                 &box,
             ) orelse return .{};
             const area = atlas.reserve(@intCast(box[2]), @intCast(box[3]));
             for (0..area.height) |row| {
                 const start = (@as(usize, area.y) + row) * ATLAS_SIDE + area.x;
-                @memcpy(
-                    atlas.pixels[start..][0..area.width],
-                    bitmap[row * area.width ..][0..area.width],
-                );
+                const dst = atlas.pixels[start..][0..area.width];
+                const src = bitmap[row * area.width ..][0..area.width];
+                if (outlined.*) {
+                    for (dst, src) |*out, alpha| out.* = COVERAGE[alpha];
+                } else @memcpy(dst, src);
             }
             atlas.mark_dirty(area);
             return .{ .area = area, .offset_x = box[0], .offset_y = box[1] };
         }
-        return atlas.draw_bitmap(fonts.info(item.face), @intCast(item.index), pixels);
+        return atlas.draw_bitmap(fonts.info(item.face), @intCast(item.index), pixels, 0);
     }
 
-    /// Each badge layer uses the same em square. Its offset is relative to the top left.
+    /// File layers share an em origin. Thin icons instead keep baseline-relative bearings.
     pub fn icon(
         atlas: *Atlas,
         fonts: *const Fonts,
@@ -762,21 +845,51 @@ pub const Atlas = struct {
         codepoint: u21,
         pixels: u16,
     ) Entry {
-        const key: Key = .{ .icon = .{ .face = face, .codepoint = codepoint, .pixels = pixels } };
+        return atlas.icon_at(fonts, face, codepoint, pixels, 0);
+    }
+
+    pub fn icon_at(
+        atlas: *Atlas,
+        fonts: *const Fonts,
+        face: IconFace,
+        codepoint: u21,
+        pixels: u16,
+        phase: u2,
+    ) Entry {
+        const key: Key = .{ .icon = .{
+            .face = face,
+            .codepoint = codepoint,
+            .pixels = pixels,
+            .phase = phase,
+        } };
         if (atlas.entries.get(key)) |entry| return entry;
         atlas.room_for_one();
         const face_info = fonts.icon_faces.getPtrConst(face);
         const index = stb.stbtt_FindGlyphIndex(face_info, codepoint);
         assert(index > 0); // Only the tables for the embedded fonts reach this path.
-        var entry = atlas.draw_bitmap(face_info, index, pixels);
-        var ascent: c_int = 0;
-        var descent: c_int = 0;
-        var gap: c_int = 0;
-        stb.stbtt_GetFontVMetrics(face_info, &ascent, &descent, &gap);
+        var entry = atlas.draw_bitmap(face_info, index, pixels, phase);
         const scale = scale_of(face_info, pixels);
-        const height: f32 = @floatFromInt(ascent + descent);
-        const baseline = (@as(f32, @floatFromInt(pixels)) + height * scale) / 2;
-        entry.offset_y += @intFromFloat(@round(baseline));
+        switch (face) {
+            .lucide => {
+                var low: c_int = 0;
+                var high: c_int = 0;
+                if (stb.stbtt_GetGlyphBox(face_info, index, null, &low, null, &high) != 0) {
+                    entry.ink_center = @as(f32, @floatFromInt(low + high)) * scale / 2;
+                }
+                for (0..entry.area.height) |row| {
+                    const start = (entry.area.y + row) * ATLAS_SIDE + entry.area.x;
+                    for (atlas.pixels[start..][0..entry.area.width]) |*a| a.* = COVERAGE[a.*];
+                }
+            },
+            .files => {
+                var ascent: c_int = 0;
+                var descent: c_int = 0;
+                stb.stbtt_GetFontVMetrics(face_info, &ascent, &descent, null);
+                const height = @as(f32, @floatFromInt(ascent + descent)) * scale;
+                const baseline = (@as(f32, @floatFromInt(pixels)) + height) / 2;
+                entry.offset_y += @intFromFloat(@round(baseline));
+            },
+        }
         atlas.entries.putAssumeCapacity(key, entry);
         return entry;
     }
@@ -786,13 +899,26 @@ pub const Atlas = struct {
         face_info: *const stb.stbtt_fontinfo,
         index: c_int,
         pixels: u16,
+        phase: u2,
     ) Entry {
         const scale = scale_of(face_info, pixels);
+        const shift = @as(f32, @floatFromInt(phase)) / 4;
         var x0: c_int = 0;
         var y0: c_int = 0;
         var x1: c_int = 0;
         var y1: c_int = 0;
-        stb.stbtt_GetGlyphBitmapBox(face_info, index, scale, scale, &x0, &y0, &x1, &y1);
+        stb.stbtt_GetGlyphBitmapBoxSubpixel(
+            face_info,
+            index,
+            scale,
+            scale,
+            shift,
+            0,
+            &x0,
+            &y0,
+            &x1,
+            &y1,
+        );
         var entry: Entry = .{};
         const width = x1 - x0;
         const height = y1 - y0;
@@ -805,7 +931,7 @@ pub const Atlas = struct {
                 .offset_y = std.math.cast(i16, y0) orelse 0,
             };
             const start = @as(usize, entry.area.y) * ATLAS_SIDE + entry.area.x;
-            stb.stbtt_MakeGlyphBitmap(
+            stb.stbtt_MakeGlyphBitmapSubpixel(
                 face_info,
                 atlas.pixels[start..].ptr,
                 width,
@@ -813,6 +939,8 @@ pub const Atlas = struct {
                 ATLAS_SIDE,
                 scale,
                 scale,
+                shift,
+                0,
                 index,
             );
             atlas.mark_dirty(entry.area);
