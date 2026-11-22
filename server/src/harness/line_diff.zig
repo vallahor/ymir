@@ -199,7 +199,10 @@ fn render(
                 .equal, .delete => a[op.line],
                 .insert => b[op.line],
             };
-            if (shown == PATCH_LINES_MAX) {
+            // Each byte of a line gives at least one byte: a line that cannot fit cuts here,
+            // before its copy.
+            const bytes_min = out.items.len + body.items.len + line.len + 2 + RESERVE_BYTES;
+            if (shown == PATCH_LINES_MAX or bytes_min > PATCH_BYTES_MAX) {
                 cut_at = at;
                 break;
             }
@@ -237,7 +240,11 @@ fn render(
 /// Appends `line` with each byte that starts no valid UTF-8 sequence as U+FFFD, in one pass:
 /// the patch goes out in a JSON string, and JSON text is UTF-8. A file that is not binary can
 /// still hold invalid UTF-8.
-fn append_utf8(arena: Allocator, out: *std.ArrayList(u8), line: []const u8) error{OutOfMemory}!void {
+fn append_utf8(
+    arena: Allocator,
+    out: *std.ArrayList(u8),
+    line: []const u8,
+) error{OutOfMemory}!void {
     try out.ensureUnusedCapacity(arena, line.len);
     var index: usize = 0;
     while (index < line.len) {
@@ -332,7 +339,9 @@ test "line diff: lines kept between two changes are context; far changes are two
 
 test "line diff: invalid UTF-8 in a line goes out as U+FFFD; valid text is kept" {
     // A stray byte, a cut sequence at the line end, an encoded surrogate and an overlong form.
-    try expect_patch("@@ -0,0 +1,4 @@\n+a\u{FFFD}b\n+\u{20AC}\u{FFFD}\u{FFFD}\n+\u{FFFD}\u{FFFD}\u{FFFD}\n+\u{FFFD}\u{FFFD}\n", "", "a\xffb\n\xe2\x82\xac\xe2\x82\n\xed\xa0\x80\n\xc0\xaf\n");
+    const replaced = "@@ -0,0 +1,4 @@\n+a\u{FFFD}b\n+\u{20AC}\u{FFFD}\u{FFFD}\n" ++
+        "+\u{FFFD}\u{FFFD}\u{FFFD}\n+\u{FFFD}\u{FFFD}\n";
+    try expect_patch(replaced, "", "a\xffb\n\xe2\x82\xac\xe2\x82\n\xed\xa0\x80\n\xc0\xaf\n");
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const text = (try patch(arena_state.allocator(), "\xff\n", "ok\n")).?;

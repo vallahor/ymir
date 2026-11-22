@@ -1105,7 +1105,9 @@ test "timeline: a tool row's patch: a script's records, a write's or an edit's r
         \\ "complete":false,"omitted":1}}}}
     );
     try testing.expectEqual(BlockKind.script, timeline.row(0).detail.tool.block_kind);
-    try testing.expectEqualStrings("=a.zig\n@@ -1,1 +1,1 @@\n-a\n+b\n=b.zig\n@@ -0,0 +1,1 @@\n+c\n\\ 1 more change not shown\n", timeline.row(0).patch);
+    const script_patch = "=a.zig\n@@ -1,1 +1,1 @@\n-a\n+b\n=b.zig\n@@ -0,0 +1,1 @@\n+c\n" ++
+        "\\ 1 more change not shown\n";
+    try testing.expectEqualStrings(script_patch, timeline.row(0).patch);
 
     // A direct edit's patch shows instead of its arguments' changes; a write has its patch.
     _ = try apply_text(&timeline, arena,
@@ -1153,7 +1155,8 @@ test "timeline: a script's patch counts the records past its byte limit as not s
         \\ "complete":true,"omitted":0}}}}}}}}
     , .{&long});
     _ = try apply_text(&timeline, arena, event);
-    try testing.expectEqualStrings("=a\n+a\n=c\n+c\n\\ 1 more change not shown\n", timeline.row(0).patch);
+    const patch = "=a\n+a\n=c\n+c\n\\ 1 more change not shown\n";
+    try testing.expectEqualStrings(patch, timeline.row(0).patch);
 }
 
 test "timeline: a block keeps whole lines within its byte limit" {

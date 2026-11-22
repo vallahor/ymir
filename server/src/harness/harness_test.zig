@@ -330,12 +330,16 @@ test "harness agent tools: schemas, lanes and calls through the seam" {
         \\{"path":"p.txt","content":"a\nb\n"}
     }, &fixture.no_stop);
     try testing.expect(!wrote.is_error);
-    try testing.expectEqualStrings("{\"path\":\"p.txt\",\"bytes\":4,\"created\":true,\"patch\":\"@@ -0,0 +1,2 @@\\n+a\\n+b\\n\"}", wrote.details);
+    const wrote_details = "{\"path\":\"p.txt\",\"bytes\":4,\"created\":true," ++
+        "\"patch\":\"@@ -0,0 +1,2 @@\\n+a\\n+b\\n\"}";
+    try testing.expectEqualStrings(wrote_details, wrote.details);
     const edited = tools.run(arena, .{ .id = "5", .name = "edit", .args_json =
         \\{"path":"p.txt","oldText":"b","newText":"B"}
     }, &fixture.no_stop);
     try testing.expect(!edited.is_error);
-    try testing.expectEqualStrings("{\"path\":\"p.txt\",\"edits\":1,\"line\":2,\"patch\":\"@@ -1,2 +1,2 @@\\n a\\n-b\\n+B\\n\"}", edited.details);
+    const edited_details = "{\"path\":\"p.txt\",\"edits\":1,\"line\":2," ++
+        "\"patch\":\"@@ -1,2 +1,2 @@\\n a\\n-b\\n+B\\n\"}";
+    try testing.expectEqualStrings(edited_details, edited.details);
     const read = tools.run(arena, .{ .id = "6", .name = "read", .args_json =
         \\{"path":"p.txt"}
     }, &fixture.no_stop);

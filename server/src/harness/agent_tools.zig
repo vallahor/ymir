@@ -32,7 +32,9 @@ fn run(context: *anyopaque, arena: std.mem.Allocator, call: tools_module.Call, s
     };
     const result = harness.run(arena, kind, call.args_json, structured, stop);
     const details = if (structured) result.details_json else "";
-    if (result.nav.len == 0) return .{ .text = result.text, .is_error = result.failed, .details = details };
+    if (result.nav.len == 0) {
+        return .{ .text = result.text, .is_error = result.failed, .details = details };
+    }
     // Without memory for the navigation line, the text goes without it.
     const text = std.mem.concat(arena, u8, &.{ std.mem.trimEnd(u8, result.text, "\n"), "\n", result.nav }) catch result.text;
     return .{ .text = text, .is_error = result.failed, .details = details };

@@ -230,7 +230,13 @@ pub const View = struct {
     /// The block of a tool row under its line: all of it when `open`, else its first
     /// `BLOCK_LINES_COLLAPSED` lines and a line with the count of the others. `covered`: the
     /// parent row shows the patch, so the row shows no diff.
-    fn add_block(view: *View, gpa: Allocator, row: RowView, open: bool, covered: bool) Allocator.Error!bool {
+    fn add_block(
+        view: *View,
+        gpa: Allocator,
+        row: RowView,
+        open: bool,
+        covered: bool,
+    ) Allocator.Error!bool {
         const kind = block_kind_of(row);
         if (covered and kind == .diff) return true;
         if (kind == .none) return true;
@@ -422,7 +428,13 @@ fn keeps_fill(kind: LineKind) bool {
 
 fn draw_line(view: *const View, ctx: *Context, line: Line, row: RowView) Error!void {
     const part = if (line.patch) row.patch[line.start..][0..line.len] else switch (line.kind) {
-        .diff_add, .diff_remove, .diff_context, .diff_meta, .patch_path, .script => block_of(row)[line.start..][0..line.len],
+        .diff_add,
+        .diff_remove,
+        .diff_context,
+        .diff_meta,
+        .patch_path,
+        .script,
+        => block_of(row)[line.start..][0..line.len],
         .failure => row.extra[0..line.len],
         // A count, not a part of a text.
         .more => "",

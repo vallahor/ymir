@@ -6,6 +6,7 @@ const std = @import("std");
 const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
+const timeline_view = @import("timeline_view.zig");
 
 const wire = ymir_client.wire;
 const testing = std.testing;
@@ -361,6 +362,41 @@ test "app timeline: the patches of a script, of a direct edit, and the fallback,
 test "app timeline: the patches of a script, of a direct edit, and the fallback, in pixels" {
     const frame_metrics: Metrics = .pixels(.{ .width = 800, .height = 640 }, 1);
     try patch_frame("timeline_patch_pixels.txt", frame_metrics);
+}
+
+test "app timeline: a closed patch shows its first lines and a count; an open one shows all" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var patch: std.ArrayList(u8) = .empty;
+    try patch.appendSlice(arena, "@@ -0,0 +1,29 @@\\n");
+    for (0..29) |_| try patch.appendSlice(arena, "+x\\n");
+    const json = try std.fmt.allocPrint(arena,
+        \\{{"snapshot_seq":1,"session":{{"id":"s","status":"idle","last_seq":1}},"items":[
+        \\ {{"id":"i_1","kind":"tool_call","status":"completed","data":{{"tool":"write",
+        \\  "args":{{"path":"a"}},"result":{{"patch":"{s}"}}}}}}]}}
+    , .{patch.items});
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena, json, options);
+    var timeline: ymir_client.timeline.Timeline = .init(gpa);
+    defer timeline.deinit();
+    try timeline.load(arena, snapshot);
+    var view: timeline_view.View = .{};
+    defer view.deinit(gpa);
+    for ([_]bool{ false, true }) |open| {
+        view.open.setValue(0, open);
+        try view.build(gpa, &timeline);
+        var shown: u32 = 0;
+        var hidden: u32 = 0;
+        for (view.lines.items) |line| {
+            if (line.patch) shown += 1;
+            if (line.kind == .more) hidden += line.len;
+        }
+        // 30 lines: the hunk header and 29 added lines.
+        const shown_want: u32 = if (open) 30 else timeline_view.PATCH_LINES_COLLAPSED;
+        try testing.expectEqual(shown_want, shown);
+        try testing.expectEqual(30 - shown_want, hidden);
+    }
 }
 
 /// An agent message with each part of the markdown subset.
