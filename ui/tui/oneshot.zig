@@ -228,9 +228,10 @@ pub fn main_run(init: std.process.Init, args: []const []const u8) !u8 {
         return @backingInt(Exit.usage);
     }
     var dir_buffer: [PATH_BYTES_MAX]u8 = undefined;
-    const dir_len = std.Io.Dir.cwd().realPathFile(io, options.dir, &dir_buffer) catch |err|
-        return fail(err_out, "no folder at {s}: {t}\n", .{ options.dir, err });
-    const dir = dir_buffer[0..dir_len];
+    const dir = discover.real_folder(io, options.dir, &dir_buffer) catch |err| {
+        var text_buffer: [PATH_BYTES_MAX + 64]u8 = undefined;
+        return fail(err_out, "{s}\n", .{discover.folder_error_text(&text_buffer, options.dir, err)});
+    };
 
     var socket_buffer: [ymir_client.client.SOCKET_PATH_BYTES_MAX]u8 = undefined;
     const found = discover.default_socket_path(&socket_buffer, init.environ_map);

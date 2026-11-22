@@ -218,7 +218,7 @@ pub fn build(b: *std.Build) void {
     check.dependOn(&check_exe.step);
     check.dependOn(&check_tests.step);
 
-    add_ui(b, target, optimize, test_filters, test_step, check, exe);
+    add_ui(b, target, optimize, test_filters, test_step, check, exe, build_id);
 }
 
 /// The ui layer (`ui/ymui`), the wire client (`ui/client`), the app screens (`ui/app`) and the
@@ -232,6 +232,7 @@ fn add_ui(
     test_step: *std.Build.Step,
     check: *std.Build.Step,
     server_exe: *std.Build.Step.Compile,
+    build_id: []const u8,
 ) void {
     const ymui = b.addModule("ymui", .{
         .root_source_file = b.path("ui/ymui/root.zig"),
@@ -263,6 +264,11 @@ fn add_ui(
     client_no_fixture_options.addOption([]const u8, "ymir_server", "");
     client.addOptions("test_options", client_no_fixture_options);
     client_test.addOptions("test_options", client_fixture_options);
+    // The build id the host of this build reports: a client names a host of another build.
+    const client_build_options = b.addOptions();
+    client_build_options.addOption([]const u8, "build_id", build_id);
+    client.addOptions("build_options", client_build_options);
+    client_test.addOptions("build_options", client_build_options);
     ui_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = client_test, .filters = test_filters })).step);
     check.dependOn(&b.addTest(.{ .root_module = client }).step);
 

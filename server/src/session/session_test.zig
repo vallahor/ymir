@@ -47,6 +47,39 @@ test "session: a second writer is refused while the first holds the lock" {
     second.close();
 }
 
+/// The bytes of the database file and of its WAL file (empty when there is none), in `gpa`.
+fn file_bytes(gpa: std.mem.Allocator, path: []const u8) ![2][]u8 {
+    const limit: std.Io.Limit = .limited(1 << 24);
+    const main = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, gpa, limit);
+    errdefer gpa.free(main);
+    const wal_path = try std.mem.concat(gpa, u8, &.{ path, "-wal" });
+    defer gpa.free(wal_path);
+    const wal = std.Io.Dir.cwd().readFileAlloc(testing.io, wal_path, gpa, limit) catch |err| switch (err) {
+        error.FileNotFound => try gpa.alloc(u8, 0),
+        else => |other| return other,
+    };
+    return .{ main, wal };
+}
+
+test "session: the writer lock refuses a second writer before it writes a byte" {
+    const gpa = testing.allocator;
+    var dir = try TestDir.init();
+    defer dir.deinit();
+    const path = try dir.db("s_1");
+    defer gpa.free(path);
+    var first = try session.Writer.open(gpa, testing.io, path, "s_1", T0);
+    defer first.close();
+    _ = try first.append(T0, raw_event(.@"turn.started", "t_1", "{}"), null);
+    const before = try file_bytes(gpa, path);
+    defer for (before) |bytes| gpa.free(bytes);
+    // A later clock: a write of the second writer would change the meta row.
+    try testing.expectError(error.Busy, session.Writer.open(gpa, testing.io, path, "s_1", T0 + 60_000));
+    const after = try file_bytes(gpa, path);
+    defer for (after) |bytes| gpa.free(bytes);
+    try testing.expectEqualSlices(u8, before[0], after[0]);
+    try testing.expectEqualSlices(u8, before[1], after[1]);
+}
+
 test "session: seq goes on after a reopen; meta keeps its first created" {
     var dir = try TestDir.init();
     defer dir.deinit();

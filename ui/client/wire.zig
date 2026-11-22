@@ -264,15 +264,23 @@ pub const HostInfo = struct {
     projects: []const ProjectRef = &.{},
 };
 
+pub const ServerCapabilities = struct {
+    /// The methods the host answers. A client does not call another one.
+    methods: []const []const u8 = &.{},
+};
+
 pub const InitializeResult = struct {
     protocol_version: i64,
     server_info: ServerInfo,
     client: ClientIdent,
+    capabilities: ServerCapabilities = .{},
     host: ?HostInfo = null,
 };
 
+/// `project` (an id) or `root` (an absolute folder) names the project.
 pub const ProjectSessionsParams = struct {
-    project: []const u8,
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
     limit: ?i64 = null,
     before: ?[]const u8 = null,
 };

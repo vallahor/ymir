@@ -1,5 +1,6 @@
-//! ymir-tui. With no argument, the app screen: the sessions of the working folder's project in
-//! the sidebar and the open session's timeline, from the host of this machine. The checks of
+//! ymir-tui. `ymir-tui [FOLDER]`: the app screen, the sessions of the folder's project (the
+//! working folder by default) in the sidebar and the open session's timeline, from the host of
+//! this machine. The checks of
 //! the renderer: `-p PROMPT` runs one prompt with no screen (`oneshot.zig`);
 //! `--inspect-events` prints each input event on its own line, to check what the terminal sends
 //! and how the parser reads it; `--gallery` draws the ymui gallery on the
@@ -39,7 +40,9 @@ const LOG_LINE_BYTES_MAX = 1024;
 /// The log can hold what the host and its sessions log: the owner reads it, no other user.
 const LOG_PERMISSIONS: std.Io.File.Permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600);
 
-const USAGE = "usage: ymir-tui [--inspect-events | --gallery | --bench | -p PROMPT ...]\n";
+const USAGE = "usage: ymir-tui [FOLDER]\n" ++
+    "       ymir-tui (--inspect-events | --gallery | --bench | -p PROMPT ...)\n" ++
+    "FOLDER: the project folder; the working folder by default.\n";
 const READ_BYTES_MAX = 4096;
 /// The working folder and the server binary's path.
 const PATH_BYTES_MAX = 4096;
@@ -50,8 +53,9 @@ const BENCH_ROWS = 60;
 
 pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len == 1) return app_screen(init);
+    if (args.len == 1) return app_screen(init, ".");
     if (tui.oneshot.wanted(args[1..])) return tui.oneshot.main_run(init, args[1..]);
+    if (args.len == 2 and !std.mem.startsWith(u8, args[1], "-")) return app_screen(init, args[1]);
     if (args.len == 2 and std.mem.eql(u8, args[1], "--inspect-events")) {
         try inspect_events(init.gpa, init.io);
         return 0;
@@ -72,8 +76,8 @@ pub fn main(init: std.process.Init) !u8 {
 }
 
 /// The app screen until Ctrl+C or the end of the terminal. It connects to the host of the state
-/// folder, or starts one that serves the working folder.
-fn app_screen(init: std.process.Init) !u8 {
+/// folder, or starts one that serves `folder`.
+fn app_screen(init: std.process.Init, folder: []const u8) !u8 {
     const gpa = init.gpa;
     const io = init.io;
     var stderr_buffer: [1024]u8 = undefined;
@@ -86,7 +90,11 @@ fn app_screen(init: std.process.Init) !u8 {
         error.NoSpaceLeft => return fail(err_out, "ymir-tui: the host socket path is too long\n", .{}),
     };
     var cwd_buffer: [PATH_BYTES_MAX]u8 = undefined;
-    const cwd = cwd_buffer[0..try std.Io.Dir.cwd().realPath(io, &cwd_buffer)];
+    const cwd = discover.real_folder(io, folder, &cwd_buffer) catch |err| {
+        var text_buffer: [PATH_BYTES_MAX + 64]u8 = undefined;
+        const text = discover.folder_error_text(&text_buffer, folder, err);
+        return fail(err_out, "ymir-tui: {s}\n", .{text});
+    };
     var server_buffer: [PATH_BYTES_MAX]u8 = undefined;
     const server_path = try discover.server_next_to_self(io, &server_buffer);
 
@@ -100,13 +108,17 @@ fn app_screen(init: std.process.Init) !u8 {
     defer arena_state.deinit();
     const hello = try client.handshake(arena_state.allocator());
     const host = hello.host orelse return fail(err_out, "ymir-tui: the server at {s} is not a host\n", .{socket_path});
-    const project_ref = discover.project_of(io, host.projects, cwd) orelse
-        return fail(err_out, "ymir-tui: the host at {s} serves no project at {s}\n", .{ socket_path, cwd });
-    const project = try init.arena.allocator().dupe(u8, project_ref.id);
+    // A host that another client started for another folder: the folder goes as `root`, and
+    // the host registers it.
+    const project: link.Project = if (discover.project_of(io, host.projects, cwd)) |found|
+        .{ .id = try init.arena.allocator().dupe(u8, found.id) }
+    else
+        .{ .root = cwd };
     var app: App = .init(gpa);
     defer app.deinit();
     app.status.host = .terminal;
-    try link.load_sessions(&app, &client, arena_state.allocator(), project);
+    link.host_notice(&app, hello.server_info);
+    try link.start_sessions(&app, &client, arena_state.allocator(), project);
     _ = arena_state.reset(.retain_capacity);
 
     const depth = depth_of(init.environ_map) orelse
@@ -182,7 +194,7 @@ fn app_loop(
     app: *App,
     client: *Client,
     arena_state: *std.heap.ArenaAllocator,
-    project: []const u8,
+    project: link.Project,
 ) !void {
     var schedule: tui.renderer.Schedule = .{ .input = true };
     // A frame is due at once: the host or the last intent changed the app.
@@ -202,7 +214,6 @@ fn app_loop(
             dirty = app.intent != .none;
             link.perform(app, client, arena, project) catch |err| switch (err) {
                 error.Closed, error.NotConnected => try link.relink(app, client, arena, project),
-                else => |other| return other,
             };
         }
         if (try link.read_host(app, client, arena, project)) dirty = true;

@@ -123,6 +123,8 @@ The state folder `<state>` is `~/.ymir`, or the folder of `YMIR_STATE_DIR` or `-
 
 - `<state>/settings.json`: the settings of all projects.
 - `<state>/run/host/server.sock`: the socket of the host.
+- `<state>/run/host/server.lock`: the host holds it while it runs. A second host for the same state folder stops at
+  its start and names the pid of the first one.
 - `<state>/run/host/ymir-tui.log`: the log of `ymir-tui`. Read it when the screen stops or shows an error.
 
 The sessions are in the project, in `.ymir/local/sessions`. The full list of files is in

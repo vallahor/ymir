@@ -42,7 +42,7 @@ test "app: a real host: n makes a session, a turn shows in the timeline" {
     const arena = arena_state.allocator();
     try client.connect(fixture.host.?.socket_path());
     const hello = try client.handshake(arena);
-    const project = hello.host.?.projects[0].id;
+    const project: link.Project = .{ .id = hello.host.?.projects[0].id };
 
     var app: App = .init(gpa);
     defer app.deinit();
@@ -232,4 +232,67 @@ test "app: settings/schema of a real host has every key of the status settings, 
         // The palette writes at the session layer.
         try testing.expect(std.mem.findScalar(wire.SettingLayer, entry.scopes, .session) != null);
     }
+}
+
+test "app: a real host: two clients for two folders; the second folder is registered by its root" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fixture: Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(gpa, io, &.{ "--text", "ok" });
+    var path_buffer: [256]u8 = undefined;
+    const other_git = try std.mem.print(&path_buffer, "{s}/q/.git", .{fixture.root()});
+    try std.Io.Dir.cwd().createDirPath(io, other_git);
+    var folder_buffer: [256]u8 = undefined;
+    const other = try ymir_client.discover.real_folder(io, other_git[0 .. other_git.len - "/.git".len], &folder_buffer);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var first: Client = try .init(gpa, io, .{ .name = "app-test-p", .timeout_ms = TIMEOUT_MS });
+    defer first.deinit();
+    try first.connect(fixture.host.?.socket_path());
+    const first_hello = try first.handshake(arena);
+    try testing.expectEqual(1, first_hello.host.?.projects.len);
+    try testing.expect(ymir_client.discover.project_of(io, first_hello.host.?.projects, other) == null);
+    const first_project: link.Project = .{ .id = first_hello.host.?.projects[0].id };
+
+    var second: Client = try .init(gpa, io, .{ .name = "app-test-q", .timeout_ms = TIMEOUT_MS });
+    defer second.deinit();
+    try second.connect(fixture.host.?.socket_path());
+    _ = try second.handshake(arena);
+    const second_project: link.Project = .{ .root = other };
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try link.start_sessions(&app, &second, arena, second_project);
+    try testing.expectEqualStrings("", app.composer.notice());
+    try testing.expectEqual(0, app.session_count());
+    app.intent = .create;
+    try link.perform(&app, &second, arena, second_project);
+    try testing.expectEqualStrings("", app.composer.notice());
+    try testing.expectEqual(1, app.session_count());
+    try testing.expect(app.is_current(0));
+    const session = try arena.dupe(u8, app.current().?);
+    try link.load_sessions(&app, &second, arena, second_project);
+    try testing.expectEqual(1, app.session_count());
+
+    // The first folder's list does not have the session of the second folder.
+    var first_app: App = .init(gpa);
+    defer first_app.deinit();
+    try link.start_sessions(&first_app, &first, arena, first_project);
+    try testing.expectEqual(0, first_app.session_count());
+
+    // A later client finds the second folder in the host's projects, with the session.
+    var third: Client = try .init(gpa, io, .{ .name = "app-test-r", .timeout_ms = TIMEOUT_MS });
+    defer third.deinit();
+    try third.connect(fixture.host.?.socket_path());
+    const third_hello = try third.handshake(arena);
+    const found = ymir_client.discover.project_of(io, third_hello.host.?.projects, other) orelse
+        return error.TestUnexpectedResult;
+    var third_app: App = .init(gpa);
+    defer third_app.deinit();
+    try link.start_sessions(&third_app, &third, arena, .{ .id = found.id });
+    try testing.expectEqual(1, third_app.session_count());
+    try testing.expectEqualStrings(session, third_app.session_id(0));
 }

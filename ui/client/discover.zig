@@ -41,6 +41,30 @@ pub fn default_socket_path(buffer: []u8, environ_map: *const std.process.Environ
     return std.mem.print(buffer, "{s}/.ymir/run/host/server.sock", .{home});
 }
 
+pub const FolderError = error{ NoSuchFolder, NotAFolder, Unreadable };
+
+/// The real path of the folder at `path`, in `buffer`: the project folder a client names.
+pub fn real_folder(io: Io, path: []const u8, buffer: []u8) FolderError![]const u8 {
+    var dir = std.Io.Dir.cwd().openDir(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return error.NoSuchFolder,
+        error.NotDir => return error.NotAFolder,
+        else => return error.Unreadable,
+    };
+    defer dir.close(io);
+    const length = dir.realPath(io, buffer) catch return error.Unreadable;
+    return buffer[0..length];
+}
+
+/// The line a client prints when `real_folder` fails, with no newline.
+pub fn folder_error_text(buffer: []u8, path: []const u8, err: FolderError) []const u8 {
+    const text = switch (err) {
+        error.NoSuchFolder => std.mem.print(buffer, "no such folder: {s}", .{path}),
+        error.NotAFolder => std.mem.print(buffer, "not a folder: {s}", .{path}),
+        error.Unreadable => std.mem.print(buffer, "the folder {s} cannot be read", .{path}),
+    };
+    return text catch buffer[0..0];
+}
+
 /// The ymir-server binary next to this program's binary.
 pub fn server_next_to_self(io: Io, buffer: []u8) (std.process.ExecutablePathError || error{NoSpaceLeft})![]const u8 {
     const length = try std.process.executableDirPath(io, buffer);
@@ -204,6 +228,27 @@ pub fn wait_line(io: Io, file: Io.File, prefix: []const u8, buffer: []u8, deadli
 pub fn timeout_of(io: Io, timeout_ms: u32) Io.Timeout {
     const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } };
     return timeout.toDeadline(io);
+}
+
+test "discover: a missing folder, a file and a folder" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "p");
+    try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "x" });
+    var base_buffer: [ROOT_BYTES_MAX]u8 = undefined;
+    const base = base_buffer[0..try tmp.dir.realPath(io, &base_buffer)];
+    var path_buffer: [ROOT_BYTES_MAX]u8 = undefined;
+    var buffer: [ROOT_BYTES_MAX]u8 = undefined;
+    const missing = try std.mem.print(&path_buffer, "{s}/missing/folder", .{base});
+    try std.testing.expectError(error.NoSuchFolder, real_folder(io, missing, &buffer));
+    var text_buffer: [ROOT_BYTES_MAX + 32]u8 = undefined;
+    const text = folder_error_text(&text_buffer, "/missing/folder", error.NoSuchFolder);
+    try std.testing.expectEqualStrings("no such folder: /missing/folder", text);
+    const file = try std.mem.print(&path_buffer, "{s}/f", .{base});
+    try std.testing.expectError(error.NotAFolder, real_folder(io, file, &buffer));
+    const folder = try std.mem.print(&path_buffer, "{s}/p", .{base});
+    try std.testing.expect(std.mem.endsWith(u8, try real_folder(io, folder, &buffer), "/p"));
 }
 
 test "discover: the default socket path follows the state folder" {
