@@ -1,5 +1,5 @@
-frame cell 80x32
-rectangle 0,0 80x32 color=background radius=none tag=app
+frame cell 80x40
+rectangle 0,0 80x40 color=background radius=none tag=app
 scissor_start 33,0 13x1
 text 34,0 11x1 role=ui color=strong "New session"
 scissor_end 0,0 0x0
@@ -7,12 +7,12 @@ text 46,0 1x1 role=ui color=muted "⋯" icon=more
 rectangle 77,0 2x1 color=surface radius=round tag=panel_pair
 text 77,0 1x1 role=ui color=muted "◧" icon=panel_left
 text 78,0 1x1 role=ui color=muted "◨" icon=panel_right
-scissor_start 0,1 80x31
+scissor_start 0,1 80x39
 rectangle 0,1 80x1 color=background radius=none tag=center_tabs
 rectangle 0,1 6x1 color=surface radius=round tag=main_tab
 text 1,1 4x1 role=small color=text "Main"
 text 7,1 1x1 role=ui color=muted "+" icon=plus
-scissor_start 1,2 78x25
+scissor_start 1,2 78x33
 rectangle 67,2 12x1 color=raised radius=round tag=user_bubble
 text 67.5,2 11x1 role=ui color=text "Change them"
 text 1,3 1x1 role=ui color=muted ">" icon=terminal
@@ -62,34 +62,44 @@ text 10,23 3x1 role=mono color=text "new" code=function
 text 14,23 3x1 role=mono color=text "();"
 text 4,24 2x1 role=mono color=text " }"
 text 1,25 1x1 role=ui color=muted "‹" icon=chevron_left
-text 3,25 56x1 role=ui color=muted "Show Work · 1 tools · 0 retained calls · 0 running shown"
+text 3,25 56x1 role=ui color=muted "Hide Work · 1 tools · 0 retained calls · 0 running shown"
+text 78,25 1x1 role=ui color=muted "▾" icon=chevron_down
+text 1,26 1x1 role=ui color=muted "✎" icon=square_pen
+text 3,26 6x1 role=ui color=muted "Edited"
+rectangle 10,26 6x1 color=raised radius=round
+text 10,26 1x1 role=ui color=muted "▯" icon=file
+text 11,26 5x1 role=ui color=text "d.zig"
+rectangle 1,27 78x1 color=diff_remove radius=none
+text 4,27 2x1 role=mono color=text "-x"
+rectangle 1,28 78x1 color=diff_add radius=none
+text 4,28 2x1 role=mono color=text "+y"
 scissor_end 0,0 0x0
-scissor_start 1,27 78x4
-rectangle 1,27 78x4 color=background radius=pill tag=prompt_card
-scissor_start 2,28 76x1
+scissor_start 1,35 78x4
+rectangle 1,35 78x4 color=background radius=pill tag=prompt_card
+scissor_start 2,36 76x1
 scissor_end 0,0 0x0
-scissor_start 2,29 76x1
-scissor_start 2,29 1x1
-text 2,29 1x1 role=ui color=muted "&" icon=paperclip
+scissor_start 2,37 76x1
+scissor_start 2,37 1x1
+text 2,37 1x1 role=ui color=muted "&" icon=paperclip
 scissor_end 0,0 0x0
-scissor_start 4,29 12x1
-text 5,29 10x1 role=small color=muted "no model ▾"
+scissor_start 4,37 12x1
+text 5,37 10x1 role=small color=muted "no model ▾"
 scissor_end 0,0 0x0
-scissor_start 64,29 10x1
-text 65,29 8x1 role=small color=muted "Access ▾"
+scissor_start 64,37 10x1
+text 65,37 8x1 role=small color=muted "Access ▾"
 scissor_end 0,0 0x0
-scissor_start 75,29 1x1
-text 75,29 1x1 role=ui color=muted "♪" icon=mic
+scissor_start 75,37 1x1
+text 75,37 1x1 role=ui color=muted "♪" icon=mic
 scissor_end 0,0 0x0
-scissor_start 77,29 1x1
-rectangle 77,29 1x1 color=border radius=pill tag=send
-text 77,29 1x1 role=ui color=surface "↑" icon=arrow_up
-scissor_end 0,0 0x0
-scissor_end 0,0 0x0
-border 1,27 78x4 color=focus kind=focus radius=pill width=1,1,1,1 tag=prompt_card
-scissor_end 0,0 0x0
-scissor_start 0,31 80x1
-text 0,31 1x1 role=small color=muted "…"
+scissor_start 77,37 1x1
+rectangle 77,37 1x1 color=border radius=pill tag=send
+text 77,37 1x1 role=ui color=surface "↑" icon=arrow_up
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-caret 2,28 1x1 shape=bar
+border 1,35 78x4 color=focus kind=focus radius=pill width=1,1,1,1 tag=prompt_card
+scissor_end 0,0 0x0
+scissor_start 0,39 80x1
+text 0,39 1x1 role=small color=muted "…"
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+caret 2,36 1x1 shape=bar

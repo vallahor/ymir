@@ -39,32 +39,33 @@ text 18,768 16x16 role=ui color=muted "⚙" icon=oct_gear
 scissor_end 0,0 0x0
 scissor_start 124,32 634x766
 rectangle 124,32 634x32 color=background radius=none tag=center_tabs
-rectangle 124,34 52x30 color=surface radius=round tag=main_tab
-text 134,41 32x16 role=ui color=strong "Main"
-text 183,38 16x16 role=ui color=muted "+" icon=plus
+rectangle 124,34 48x30 color=surface radius=round tag=main_tab
+text 134,41.5 28x14 role=small color=text "Main"
+text 180,39 14x14 role=ui color=muted "+" icon=plus
 rectangle 124,64 634x734 color=surface radius=card
 scissor_start 148,80 586x580
-rectangle 278,80 456x59 color=raised radius=round tag=user_bubble
-text 290,88 432x16 role=ui color=text "Please explain why the timeline cuts long lines at the"
-text 290,109.5 128x16 role=ui color=text "edge of the pane"
-text 148,171.5 312x16 role=ui color=text "The view gives each line one row, so a "
+rectangle 276,80 458x59 color=raised radius=bubble tag=user_bubble
+text 288,88 432x16 role=ui color=strong "Please explain why the timeline cuts long lines at the"
+text 288,109.5 128x16 role=ui color=strong "edge of the pane"
+border 276,80 458x59 color=border kind=thin radius=bubble width=1,1,1,1 tag=user_bubble
+text 148,171.5 304x16 role=ui color=text "The view gives each line one row, so a"
 text 460,171.5 32x16 role=bold color=strong "long"
-text 492,171.5 88x16 role=ui color=text " line with "
-rectangle 580,171.5 88x20 color=raised radius=round
-text 580,173.5 88x16 role=mono color=text "inline code"
-text 668,171.5 64x16 role=ui color=text " ends at"
+text 492,171.5 80x16 role=ui color=text " line with"
+rectangle 580,173.5 90x17.5 color=text radius=chip
+text 585,174.25 88x16 role=mono color=text "inline code"
+text 670,171.5 64x16 role=ui color=text " ends at"
 text 148,193 376x16 role=ui color=text "the edge of the pane and the last word is lost."
-text 148,224.5 16x16 role=ui color=accent "• "
-text 164,224.5 568x16 role=ui color=text "A list item that is long enough to wrap keeps its later lines under its"
-text 164,246 32x16 role=ui color=text "text"
+text 152,224.5 8x16 role=ui color=muted "•"
+text 172,224.5 536x16 role=ui color=text "A list item that is long enough to wrap keeps its later lines under"
+text 172,246 64x16 role=ui color=text "its text"
 text 148,277.5 560x16 role=ui color=text "supercalifragilisticexpialidocious_and_more_letters_than_a_narrow_pane"
-rectangle 148,309 586x21.5 color=raised radius=none
-text 148,309 16x16 role=ui color=muted "▯" icon=file
-text 168,309 28x14 role=small color=muted "text"
-rectangle 148,330.5 586x21.5 color=raised radius=none
-text 148,330.5 672x16 role=mono color=text "const a_very_long_code_line = call(with, many, arguments, that, do, not, fit, here);"
-text 148,352 568x16 role=ui color=danger "The model stopped: the provider closed the stream before the end of the"
-text 148,373.5 40x16 role=ui color=danger "reply"
+scissor_start 148,309 586x79
+rectangle 148,309 586x79 color=raised radius=card
+text 162,337 536x16 role=mono color=text "const a_very_long_code_line = call(with, many, arguments, that, do,"
+text 162,356.5 128x16 role=mono color=text "not, fit, here);"
+scissor_end 0,0 0x0
+text 148,388 568x16 role=ui color=danger "The model stopped: the provider closed the stream before the end of the"
+text 148,409.5 40x16 role=ui color=danger "reply"
 scissor_end 0,0 0x0
 scissor_start 132,664 618x100
 rectangle 132,664 618x100 color=background radius=pill tag=prompt_card

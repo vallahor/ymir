@@ -178,6 +178,7 @@ pub const Row = struct {
     /// The item id; the request id for a request row.
     id: Span,
     turn: Span = .{},
+    at_s: ?i64 = null,
     kind: wire.ItemKind,
     state: State,
     /// The tool, the command, the path, the sender, the notice code, the reference, the
@@ -230,6 +231,7 @@ pub const RowView = struct {
     index: u32,
     id: []const u8,
     turn: []const u8,
+    at_s: ?i64 = null,
     kind: wire.ItemKind,
     state: State,
     title: []const u8,
@@ -376,6 +378,7 @@ pub const Timeline = struct {
             .index = index,
             .id = timeline.text(data.id),
             .turn = timeline.text(data.turn),
+            .at_s = data.at_s,
             .kind = data.kind,
             .state = data.state,
             .title = timeline.text(data.title),
@@ -490,6 +493,7 @@ pub const Timeline = struct {
         var data = timeline.rows.get(index);
         try timeline.set(&data.turn, item.turn orelse "");
         data.kind = item.kind;
+        data.at_s = @import("time.zig").epoch_seconds(item.at);
         data.state = state_of(item.status);
         const detail_old = data.detail;
         // The code spans of each text; null: none.
@@ -1365,7 +1369,7 @@ test "timeline: a full snapshot loads items, a request item and the open request
         \\{"snapshot_seq":12,"session":{"id":"s","status":"running","last_seq":12},
         \\ "turn":{"id":"t_1","status":"running"},
         \\ "items":[
-        \\  {"id":"i_1","kind":"user_message","status":"completed","data":{"text":"hi","mode":"steer","client":"c"}},
+        \\  {"id":"i_1","kind":"user_message","status":"completed","at":"1970-01-01T01:02:00Z","data":{"text":"hi","mode":"steer","client":"c"}},
         \\  {"id":"t_a","kind":"tool_call","status":"running","data":{"tool":"bash","args":{"command":"ls"},"x-ymir/pending":true}},
         \\  {"id":"i_2","kind":"command","status":"completed","data":{"command":"ls","output":"a","exit":0,"x-ymir/bypass":true}},
         \\  {"id":"i_3","kind":"request","status":"completed","data":{"request":{"request":"r_0","session":"s","kind":"confirm","title":"Go?"},"answer":{"request":"r_0","decision":{"value":true}}}},
@@ -1382,6 +1386,8 @@ test "timeline: a full snapshot loads items, a request item and the open request
     try testing.expectEqual(wire.SessionStatus.running, timeline.session_status);
     try testing.expectEqual(@as(?wire.TurnStatus, .running), timeline.turn_status);
     try testing.expectEqualStrings("hi", timeline.row(0).body);
+    try testing.expectEqual(@as(?i64, 3720), timeline.row(0).at_s);
+    try testing.expectEqual(null, timeline.row(1).at_s);
     try testing.expectEqual(State.pending, timeline.row(1).state);
     try testing.expectEqualStrings("ls", timeline.row(2).title);
     try testing.expectEqual(Command{ .exit = 0, .bypass = true }, timeline.row(2).detail.command);
