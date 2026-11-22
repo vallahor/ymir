@@ -399,20 +399,29 @@ pub const Renderer = struct {
         r.grid.invalidate();
     }
 
-    fn ensure_target(r: *Renderer, width: i32, height: i32) Error!void {
-        if (r.target_texture != null and width == r.target_width and height == r.target_height) return;
-        // Grid.begin already forced the first frame or detected the change of dimensions.
+    /// SDL may accept a window but reject a texture of that size (limit or memory pressure).
+    fn ensure_target(r: *Renderer, width: i32, height: i32) bool {
+        if (r.target_texture != null and width == r.target_width and height == r.target_height)
+            return true;
         if (r.target_texture) |old| c.SDL_DestroyTexture(old);
         r.target_texture = null;
-        const texture = c.SDL_CreateTexture(r.sdl_renderer, c.SDL_PIXELFORMAT_RGBA32, c.SDL_TEXTUREACCESS_TARGET, width, height) orelse return sdl_error("create cached target");
-        errdefer c.SDL_DestroyTexture(texture);
-        if (!c.SDL_SetTextureBlendMode(texture, c.SDL_BLENDMODE_NONE))
-            return sdl_error("cached target blend mode");
-        if (!c.SDL_SetTextureScaleMode(texture, c.SDL_SCALEMODE_NEAREST))
-            return sdl_error("cached target scale mode");
+        const texture = c.SDL_CreateTexture(
+            r.sdl_renderer,
+            c.SDL_PIXELFORMAT_RGBA32,
+            c.SDL_TEXTUREACCESS_TARGET,
+            width,
+            height,
+        ) orelse return false;
+        if (!c.SDL_SetTextureBlendMode(texture, c.SDL_BLENDMODE_NONE) or
+            !c.SDL_SetTextureScaleMode(texture, c.SDL_SCALEMODE_NEAREST))
+        {
+            c.SDL_DestroyTexture(texture);
+            return false;
+        }
         r.target_texture = texture;
         r.target_width = width;
         r.target_height = height;
+        return true;
     }
 
     /// Capture resolved primitives once. Their bounds include the actual ink of fallback fonts,
@@ -434,6 +443,11 @@ pub const Renderer = struct {
             r.last_paint.fallback = true;
             return false;
         }
+        if (!r.ensure_target(width, height)) {
+            r.grid.invalidate();
+            r.last_paint.fallback = true;
+            return false;
+        }
         const view: PixelRect = .{ .x = 0, .y = 0, .width = width, .height = height };
         const resets = r.atlas.resets;
         const missing_before = r.notdef_drawn;
@@ -446,7 +460,6 @@ pub const Renderer = struct {
             r.notdef_drawn = missing_before;
             return false;
         }
-        try r.ensure_target(width, height);
         r.primitives.fingerprint(&r.grid);
         const result = r.grid.finish();
         r.last_paint.total_tiles = result.total_count;

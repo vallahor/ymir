@@ -529,7 +529,7 @@ fn add_gui(
     cache_options.root_source_file = b.path("ui/gui/cache_oracle.zig");
     const cache_module = b.createModule(cache_options);
     cache_module.linkLibrary(sdl_host.artifact("SDL3"));
-    const cache_test = b.addTest(.{ .root_module = cache_module });
+    const cache_test = b.addTest(.{ .root_module = cache_module, .filters = test_filters });
     cache_step.dependOn(&b.addRunArtifact(cache_test).step);
     const main = b.createModule(main_options);
     main.linkLibrary(sdl_host.artifact("SDL3"));
