@@ -22,11 +22,13 @@ Faces *ym_fonts_open(void) {
             [NSFont systemFontOfSize:base_size weight:NSFontWeightRegular],
             [NSFont systemFontOfSize:base_size weight:NSFontWeightSemibold],
             [NSFont monospacedSystemFontOfSize:base_size weight:NSFontWeightRegular],
+            [NSFont systemFontOfSize:base_size weight:NSFontWeightMedium],
         };
-        for (unsigned i = 0; i < 3; ++i) {
+        unsigned count = sizeof fonts / sizeof fonts[0];
+        for (unsigned i = 0; i < count; ++i) {
             if (fonts[i]) set->face[i + 1] = (CTFontRef)CFRetain((CTFontRef)fonts[i]);
         }
-        set->count = 3;
+        set->count = count;
         return set;
     }
 }
@@ -116,13 +118,14 @@ uint32_t ym_fonts_lookup(Faces *set, unsigned slot, uint32_t scalar) {
 // Optical size is a property of the logical face, not of the display density.
 unsigned ym_fonts_slot(Faces *set, unsigned base, float points) {
     if (base == 3 || points == base_size) return base;
+    NSFontWeight weight = base == 4 ? NSFontWeightMedium :
+        base == 2 ? NSFontWeightSemibold : NSFontWeightRegular;
+    NSFont *font = [NSFont systemFontOfSize:points weight:weight];
     for (unsigned i = 1; i <= set->count; ++i) {
         if (CTFontGetSize(set->face[i]) != points) continue;
-        NSFont *font = [NSFont systemFontOfSize:points weight:base == 2 ? NSFontWeightSemibold : NSFontWeightRegular];
         if (CFEqual(set->face[i], (CTFontRef)font)) return i;
     }
     if (set->count == face_limit) return base;
-    NSFont *font = [NSFont systemFontOfSize:points weight:base == 2 ? NSFontWeightSemibold : NSFontWeightRegular];
     set->face[++set->count] = CFRetain((CTFontRef)font);
     return set->count;
 }

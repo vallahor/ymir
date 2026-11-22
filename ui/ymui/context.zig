@@ -370,11 +370,14 @@ pub const Context = struct {
         const span = try ctx.add_text(bytes);
         var with_data = data;
         with_data.id = id;
+        with_data.label = span;
         const index = try ctx.add_data(with_data);
         var text_config = config;
         text_config.user_data = encode(index);
-        // Keep differently sized labels apart in Clay's measurement cache.
+        // Clay does not include the wrap mode in its text measure key. Only no-wrap labels
+        // reserve the complete final device pixel. Keep their measures separate.
         text_config.font_id = (@as(u16, @backingInt(data.icon_size)) << 14) |
+            (@as(u16, @intFromBool(config.wrap_mode == .none)) << 13) |
             (@as(u16, @backingInt(data.icon)) << 4) | @backingInt(data.role);
         clay.Clay__OpenTextElement(.{
             .length = @intCast(span.len),
@@ -713,7 +716,20 @@ fn measure_text(
     const bytes = if (slice.chars) |chars| chars[0..@intCast(slice.length)] else "";
     const measure = ctx.measure.?;
     const size = measure.function(measure.renderer, role, bytes);
-    return .{ .width = size.width, .height = size.height };
+    var width = size.width;
+    // An unwrapped label needs room for the complete last device pixel. Add that
+    // fraction once, at the last word. Rounding each word also rounds every gap.
+    if (index != .none and ctx.metrics.unit == .pixel and config.wrap_mode == .none) {
+        const span = ctx.data.items[@backingInt(index)].label;
+        const full = ctx.event_text(span);
+        if (bytes.len > 0 and bytes.ptr + bytes.len == full.ptr + full.len) {
+            var total = width;
+            if (bytes.len != full.len) total = measure.function(measure.renderer, role, full).width;
+            const density = ctx.metrics.density;
+            width += @ceil(total * density) / density - total;
+        }
+    }
+    return .{ .width = width, .height = size.height };
 }
 
 /// What `tab_stop` answers for this frame.

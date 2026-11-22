@@ -9,26 +9,26 @@ rectangle 651,7 20x20 color=selection radius=inner tag=toggle_side
 text 653,9 16x16 role=ui color=strong "◧" icon=panel_left
 text 675,9 16x16 role=ui color=muted "◨" icon=panel_right
 scissor_start 2,32 60x166
-rectangle 2,34 204x164 color=surface radius=card
-text 18,43 14x14 role=ui color=muted "⌕" icon=oct_search
-text 40,42 48x16 role=ui color=muted "Search"
-text 106,42 16x16 role=ui color=muted "◉" icon=eye
-text 140,42 16x16 role=ui color=muted "⊞" icon=folder_plus
-text 174,42 16x16 role=ui color=muted "✎" icon=square_pen
-scissor_start 10,72 188x82
-rectangle 10,72 188x94 color=surface radius=card
-text 32,80 14x14 role=ui color=accent "△" icon=pyramid
-scissor_start 56,87 96x0
+rectangle 2,34 206x164 color=surface radius=card
+text 19,43 14x14 role=ui color=muted "⌕" icon=oct_search
+text 42,42 48x16 role=ui color=muted "Search"
+text 109,43 14x14 role=ui color=muted "◉" icon=eye
+text 143,43 14x14 role=ui color=muted "⊞" icon=folder_plus
+text 177,43 14x14 role=ui color=muted "✎" icon=square_pen
+scissor_start 10,72 190x82
+rectangle 10,72 190x94 color=surface radius=card
+text 33,80 14x14 role=ui color=accent "△" icon=pyramid
+scissor_start 58,87 96x0
 scissor_end 0,0 0x0
-rectangle 14,102 180x30 color=selection radius=round tag=session_1
-text 32,110 14x14 role=ui color=focus "△" icon=pyramid
-scissor_start 56,117 96x0
+rectangle 14,102 182x30 color=selection radius=round tag=session_1
+text 33,110 14x14 role=ui color=focus "△" icon=pyramid
+scissor_start 58,117 96x0
 scissor_end 0,0 0x0
-text 32,140 14x14 role=ui color=warning "△" icon=pyramid
-scissor_start 56,147 96x0
+text 33,140 14x14 role=ui color=warning "△" icon=pyramid
+scissor_start 58,147 96x0
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-text 18,168 16x16 role=ui color=muted "⚙" icon=oct_gear
+text 19,169 14x14 role=ui color=muted "⚙" icon=oct_gear
 scissor_end 0,0 0x0
 scissor_start 64,32 634x166
 rectangle 64,32 634x32 color=background radius=none tag=center_tabs

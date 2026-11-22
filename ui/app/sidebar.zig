@@ -16,7 +16,6 @@ const markdown = @import("markdown.zig");
 const Context = ymui.Context;
 const ColorToken = ymui.command.ColorToken;
 const Icon = ymui.command.Icon;
-const TextRole = ymui.metrics.TextRole;
 const SourceLocation = std.lang.SourceLocation;
 const App = app_file.App;
 const Error = app_file.Error;
@@ -43,6 +42,7 @@ const PIXEL_LINE: f32 = 20;
 /// The sizes of the sidebar in the unit of the metrics.
 const Sizes = struct {
     search: f32,
+    icon_tile: f32,
     /// A project's header and the Pinned header.
     folder: f32,
     row: f32,
@@ -65,6 +65,7 @@ const Sizes = struct {
     /// In logical pixels at the ui scale 1.
     const PIXELS: Sizes = .{
         .search = 32,
+        .icon_tile = 16,
         .folder = 32,
         .row = 30,
         .more = 30,
@@ -82,6 +83,7 @@ const Sizes = struct {
     /// In cells: one line per row, a line between two open projects.
     const CELLS: Sizes = .{
         .search = 1,
+        .icon_tile = 1,
         .folder = 1,
         .row = 1,
         .more = 1,
@@ -471,12 +473,7 @@ fn draw_search(app: *App, ctx: *Context, sizes: Sizes) Error!void {
         .align_y = .center,
     });
     const color: ColorToken = if (hit.hovered) .strong else .muted;
-    const search: Icon = .oct_search;
-    _ = try ymui.label(ctx, @src(), search.glyph(), .{
-        .color = color,
-        .icon = search,
-        .wrap = .none,
-    });
+    try icon_tile(ctx, @src(), sizes.icon_tile, .oct_search, color);
     _ = try ymui.label(ctx, @src(), "Search", .{ .color = color, .wrap = .none });
     ymui.box_end(ctx);
     const eye: Icon = if (app.side.active_only) .eye_off else .eye;
@@ -664,21 +661,17 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
         .semantic = .button,
         .width = .{ .percent = 1 },
         .height = .{ .fixed = sizes.folder },
-        .gap = .md,
+        .gap = .row_gap,
+        .insets = if (ctx.metrics.unit == .pixel) .{ .left = .row_gap, .right = .md } else .{},
         .fill = if (hit.hovered) .raised else .none,
         .radius = .round,
         .align_y = .center,
     });
-    try space(ctx, @src(), sizes.row_left);
     const folder_color: ColorToken = if (hit.hovered) .text else .muted;
-    _ = try ymui.label(ctx, @src(), Icon.oct_folder.glyph(), .{
-        .icon = .oct_folder,
-        .color = folder_color,
-        .wrap = .none,
-    });
+    try icon_tile(ctx, @src(), sizes.icon_tile, .oct_folder, folder_color);
     _ = try ymui.row_begin(ctx, @src(), .{
         .width = .grow,
-        .gap = .md,
+        .gap = .label_gap,
         .align_y = .center,
         .clip_x = true,
     });
@@ -717,12 +710,7 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
         }
     }
     const chevron: Icon = if (head.folded) .oct_chevron_right else .oct_chevron_down;
-    _ = try ymui.label(ctx, @src(), chevron.glyph(), .{
-        .color = .faint,
-        .icon = chevron,
-        .wrap = .none,
-    });
-    try space(ctx, @src(), sizes.row_right);
+    try icon_tile(ctx, @src(), sizes.icon_tile, chevron, .faint);
     ymui.element.box_end(ctx);
 }
 
@@ -767,17 +755,13 @@ fn draw_session(
     var icon_color = status_color(status);
     if (status == .idle and hit.hovered) icon_color = .muted;
     if (current and status != .interrupted) icon_color = .focus;
-    _ = try ymui.label(ctx, @src(), Icon.pyramid.glyph(), .{
-        .icon = .pyramid,
-        .color = icon_color,
-        .wrap = .none,
-    });
+    try icon_tile(ctx, @src(), sizes.icon_tile, .pyramid, icon_color);
     // The title takes the room the icon, the project and the age leave, with a gap after
     // each box before it and before the age.
     const gap: f32 = @floatFromInt(ctx.metrics.space(.row_gap));
     const inset = if (card and ctx.metrics.unit == .pixel) sizes.card_pad * 2 else 0;
     const cell_gap = if (ctx.metrics.unit == .cell and left > 0) gap else 0;
-    var room = frame.width - inset - cell_gap - left - Icon.pyramid.side(&ctx.metrics) - 2 * gap -
+    var room = frame.width - inset - cell_gap - left - sizes.icon_tile - 2 * gap -
         sizes.age - sizes.row_right;
     var project_buffer: [TEXT_BYTES_MAX]u8 = undefined;
     var project_text: []const u8 = "";
@@ -791,10 +775,11 @@ fn draw_session(
     const title = app.session_title(index);
     var title_buffer: [TEXT_BYTES_MAX]u8 = undefined;
     const title_or_id = if (title.len > 0) title else app.session_id(index);
-    const shown = fit_text(ctx, .ui, title_or_id, room, &title_buffer);
+    const shown = fit_text(ctx, .medium, title_or_id, room, &title_buffer);
     _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
     const strong = cursor or current or status == .unread or hit.hovered;
     _ = try ymui.label(ctx, @src(), shown, .{
+        .role = .medium,
         .color = if (strong) .strong else .text,
         .wrap = .none,
     });
@@ -891,9 +876,37 @@ fn icon_button(
         .align_y = .center,
     });
     const color: ColorToken = if (hit.hovered) .strong else .muted;
-    _ = try ymui.label(ctx, src, icon.glyph(), .{ .icon = icon, .color = color, .wrap = .none });
+    _ = try ymui.label(ctx, src, icon.glyph(), .{
+        .icon = icon,
+        .icon_size = .medium,
+        .color = color,
+        .wrap = .none,
+    });
     ymui.element.box_end(ctx);
     return hit.fired();
+}
+
+/// A fixed column aligns labels independently of the size of the glyph.
+fn icon_tile(
+    ctx: *Context,
+    src: SourceLocation,
+    side: f32,
+    icon: Icon,
+    color: ColorToken,
+) Error!void {
+    _ = try ymui.box_begin(ctx, src, .{
+        .width = .{ .fixed = side },
+        .height = .{ .fixed = side },
+        .align_x = .center,
+        .align_y = .center,
+    });
+    _ = try ymui.label(ctx, @src(), icon.glyph(), .{
+        .icon = icon,
+        .icon_size = .medium,
+        .color = color,
+        .wrap = .none,
+    });
+    ymui.box_end(ctx);
 }
 
 /// An empty place `width` wide; none for a width of 0.
@@ -914,7 +927,7 @@ fn gap_box(ctx: *Context, src: SourceLocation, height: f32) Error!void {
 /// codepoints.
 fn fit_text(
     ctx: *const Context,
-    role: TextRole,
+    role: ymui.metrics.TextRole,
     text: []const u8,
     width: f32,
     buffer: *[TEXT_BYTES_MAX]u8,

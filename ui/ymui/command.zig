@@ -282,6 +282,7 @@ pub const UserData = struct {
     id: Id = .none,
     semantic: Semantic = .none,
     role: metrics.TextRole = .ui,
+    label: Span = .empty,
     mods: metrics.Modifiers = .{},
     /// The text color of a text; the fill of a box.
     color: ColorToken = .none,
