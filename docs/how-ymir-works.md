@@ -288,7 +288,9 @@ code runs before a script. `tools.NAME` of a helper is the same helper, unless a
 set of names is `server/src/codemode/helpers.zig:Helper`; the fields, the usage line and the return text of each helper
 are comptime tables (`server/src/codemode/helpers.zig:SPECS`). `signature(name)` gives the usage line, `contract(name)`
 the same as a table. An error of a helper called from the script names the line of that call
-(`[string "codemode"]:N:`). A named field one edit from a field that is not given is taken as that field (`pth` as
+(`[string "codemode"]:N:`); a coordination helper (all but `transcript`) gives its error with no position
+(`server/src/codemode/helpers.zig:at_caller`). When `read_lines` cannot read its file, or the grep of `around`
+fails, the run fails as that `read` or `grep` call would, with the tool's own text. A named field one edit from a field that is not given is taken as that field (`pth` as
 `path`); another unknown field is an error that lists the fields. A text result of a helper prints as its `text`, and
 its methods are the string functions (`r:match(p)`).
 
