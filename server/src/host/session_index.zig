@@ -4,7 +4,8 @@
 //!
 //! When the host writes a row:
 //! - created: one row when session/create or session/fork made the session (`created` and
-//!   `last_active` are the same time; a fork takes its parent's title and backend);
+//!   `last_active` are the same time; the title of the request, else a fork takes its
+//!   parent's; a fork takes its parent's backend);
 //! - activity: `last_active` and `last_seq` at each turn.started and turn.completed event
 //!   of the session's runner, two writes a turn at most, never per event;
 //! - title: at each session.updated event that carries a title;
@@ -38,12 +39,14 @@ pub const CURSOR_BYTES_MAX: u32 = 20 + 1 + ID_BYTES_MAX;
 /// The longest session id a cursor holds and a list returns: the host's longest id.
 pub const ID_BYTES_MAX: u32 = 128;
 
-/// A new row. `parent` empty: no parent. `backend` null: the parent's, else `ymir`.
+/// A new row. `parent` empty: no parent. `backend` null: the parent's, else `ymir`. `title`
+/// null: the parent's, else empty.
 pub const New = struct {
     id: []const u8,
     kind: Kind = .user,
     parent: []const u8 = "",
     backend: ?Backend = null,
+    title: ?[]const u8 = null,
     at_ms: i64,
 };
 
@@ -52,7 +55,7 @@ pub fn add(db: Db, row: New) Error!void {
     assert(row.id.len > 0);
     var statement = try db.prepare(
         \\INSERT OR IGNORE INTO session (id, kind, title, parent, backend, created, last_active)
-        \\ VALUES (?1, ?2, COALESCE((SELECT title FROM session WHERE id = ?3), ''), ?3,
+        \\ VALUES (?1, ?2, COALESCE(?6, (SELECT title FROM session WHERE id = ?3), ''), ?3,
         \\ COALESCE(?4, (SELECT backend FROM session WHERE id = ?3), 'ymir'), ?5, ?5)
     );
     defer statement.finalize();
@@ -61,6 +64,7 @@ pub fn add(db: Db, row: New) Error!void {
     try statement.bind_text(3, row.parent);
     if (row.backend) |backend| try statement.bind_text(4, @tagName(backend)) else try statement.bind_null(4);
     try statement.bind_int(5, row.at_ms);
+    if (row.title) |title| try statement.bind_text(6, title) else try statement.bind_null(6);
     _ = try statement.step();
 }
 

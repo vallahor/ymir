@@ -90,6 +90,8 @@ pub const ForkJob = struct {
     session: []const u8 = "",
     seed: []const u8 = "",
     cwd: []const u8 = "",
+    /// The request's title; empty: the parent's.
+    title: []const u8 = "",
     dir: []const u8 = "",
     from: [:0]const u8 = "",
     to: [:0]const u8 = "",
@@ -408,7 +410,7 @@ fn publish(h: *Host, job: *SnapshotJob) void {
 
 // Forks.
 
-/// session/fork {session, root?, side?, seed?, cwd?}: a new session from the history of
+/// session/fork {session, root?, side?, seed?, cwd?, title?}: a new session from the history of
 /// `session` (fork, btw), or for side oracle one whose history is the capture with id `seed`
 /// (main's current one), written off the loop before its runner starts. `before_item` "" is the whole history, as no `before_item`; another
 /// value and `through_turn` are not served yet.
@@ -452,6 +454,7 @@ pub fn fork(h: *Host, ref: Ref, id: []const u8, parent: []const u8, params: []co
         .index = index,
         .from_index = from_index,
         .cwd = host.work_dir(h, params, h.projects.items[index].root),
+        .title = host.string_member(h, params, "title") orelse "",
         .generation = capture.generation,
         .row = capture.row,
     });
@@ -465,6 +468,8 @@ const ForkOrder = struct {
     index: u32,
     from_index: u32,
     cwd: []const u8,
+    /// Empty: the parent's title.
+    title: []const u8,
     generation: u32 = 0,
     row: i64 = 0,
 };
@@ -495,7 +500,7 @@ fn fork_submit(h: *Host, ref: Ref, id: []const u8, order: ForkOrder) void {
     defer h.gpa.free(to);
     const dir = std.fs.path.dirname(to) orelse return;
     const cwd = order.cwd;
-    const parts = [_][]const u8{ id, parent, session, seed, cwd, dir, from, to };
+    const parts = [_][]const u8{ id, parent, session, seed, cwd, order.title, dir, from, to };
     var size: usize = 2;
     for (parts) |part| size += part.len;
     const buffer = h.gpa.alloc(u8, size) catch return;
@@ -506,7 +511,7 @@ fn fork_submit(h: *Host, ref: Ref, id: []const u8, order: ForkOrder) void {
         views[position] = buffer[at..][0..part.len];
         at += part.len;
         // `from` and `to` end with a zero byte.
-        if (position >= 6) {
+        if (position >= 7) {
             buffer[at] = 0;
             at += 1;
         }
@@ -527,9 +532,10 @@ fn fork_submit(h: *Host, ref: Ref, id: []const u8, order: ForkOrder) void {
         .session = views[2],
         .seed = views[3],
         .cwd = views[4],
-        .dir = views[5],
-        .from = buffer[views[6].ptr - buffer.ptr ..][0..views[6].len :0],
-        .to = buffer[views[7].ptr - buffer.ptr ..][0..views[7].len :0],
+        .title = views[5],
+        .dir = views[6],
+        .from = buffer[views[7].ptr - buffer.ptr ..][0..views[7].len :0],
+        .to = buffer[views[8].ptr - buffer.ptr ..][0..views[8].len :0],
         .now_ms = h.now_ms(),
     };
     const job_slot: u32 = @intCast((@intFromPtr(job) - @intFromPtr(&h.forks[0])) / @sizeOf(ForkJob));
@@ -560,13 +566,15 @@ fn fork_done(h: *Host, job: *ForkJob) void {
         if (live) host.reply_error(h, job.client, job.id, .invalid_params, "seed: not the current capture of the session");
         return;
     }
-    if (!live or runners.runner_for(h, job.project, job.session, null, job.cwd) == null) {
+    const slot = (if (live) runners.runner_for(h, job.project, job.session, null, job.cwd) else null) orelse {
         // No id went out: nobody can open it.
         drop_dir(h.io, job.dir);
         if (live) host.reply_error(h, job.client, job.id, .internal, "the session runner did not start");
         return;
-    }
-    host.session_index.created(h, job.project, .{ .id = job.session, .parent = job.parent, .at_ms = h.now_ms() });
+    };
+    const title: ?[]const u8 = if (job.title.len > 0) job.title else null;
+    host.session_index.created(h, job.project, .{ .id = job.session, .parent = job.parent, .title = title, .at_ms = h.now_ms() });
+    if (title) |text| runners.send_title(h, slot, text);
     if (job.side == .oracle) runners.oracle_started(h, job.parent, job.session, job.generation);
     host.reply_session(h, job.client, job.id, job.session);
 }

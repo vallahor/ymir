@@ -144,6 +144,45 @@ CHANGES[#CHANGES + 1] = {
 ]=],
 }
 
+CHANGES[#CHANGES + 1] = {
+  file = "hostlink_probe.sh",
+  why = "every case: host_stop sends the host a kill and returns at once. The next check reads project.db while the "
+    .. "host may still close it (its last close writes the WAL back under a lock), and a sqlite3 without a busy "
+    .. "timeout then prints nothing: the oracle mail count failed once that way. The change makes host_stop wait, "
+    .. "at most 10 s, until the host and every process under its home have exited.",
+  old = [=[	for f in "$H"/.ymir/run/host/*.pid "$H"/.ymir/run/host/pid; do
+		[ -f "$f" ] && kill "$(cat "$f")" 2>/dev/null
+	done
+	pkill -f "$H/.ymir" 2>/dev/null
+	true
+}
+]=],
+  new = [=[	hs_pids=
+	for f in "$H"/.ymir/run/host/*.pid "$H"/.ymir/run/host/pid; do
+		[ -f "$f" ] && hs_pids="$hs_pids $(cat "$f")" && kill "$(cat "$f")" 2>/dev/null
+	done
+	pkill -f "$H/.ymir" 2>/dev/null
+	hs_round=0
+	while [ "$hs_round" -lt 100 ]; do
+		hs_alive=
+		for p in $hs_pids; do kill -0 "$p" 2>/dev/null && hs_alive=1; done
+		pgrep -f "$H/.ymir" >/dev/null 2>&1 && hs_alive=1
+		[ -z "$hs_alive" ] && break
+		sleep 0.1
+		hs_round=$((hs_round + 1))
+	done
+	true
+}
+]=],
+}
+CHANGES[#CHANGES + 1] = {
+  file = "hostlink_probe.sh",
+  why = "oracle: the mail count reads project.db with no busy timeout; a locked database gives no count. The change "
+    .. "gives that sqlite3 call the 5 s timeout that the script's other project.db checks have.",
+  old = [=[[ "$(sqlite3 "$db" "SELECT count(*) FROM mail WHERE reply_to]=],
+  new = [=[[ "$(sqlite3 -cmd ".timeout 5000" "$db" "SELECT count(*) FROM mail WHERE reply_to]=],
+}
+
 local function count(text, old)
   local n, at = 0, 1
   while true do

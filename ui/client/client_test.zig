@@ -81,7 +81,7 @@ test "client: a real host: initialize, create a session, start a turn and read i
     try testing.expectEqual(wire.Level.drive, hello.client.level);
     try testing.expect(hello.server_info.wire.len > 0);
 
-    const created = try client.call(arena, .@"session/create", .{ .root = fixture.project() });
+    const created = try client.call(arena, .@"session/create", .{ .root = fixture.project(), .title = "a titled session" });
     const session = created.session.id;
     try testing.expect(std.mem.startsWith(u8, session, "s_"));
 
@@ -115,6 +115,12 @@ test "client: a real host: initialize, create a session, start a turn and read i
     try testing.expectEqual(wire.SessionStatus.idle, listed.sessions[0].status);
     try testing.expect(listed.sessions[0].parent == null);
     try testing.expect(listed.next == null);
+    try testing.expectEqualStrings("a titled session", listed.sessions[0].title);
+
+    // The runner wrote the create's title to session.db before the turn: a new snapshot has it.
+    try client.unsubscribe(arena, session);
+    const again = try client.subscribe(arena, .{ .session = session, .snapshot = .full });
+    try testing.expectEqualStrings("a titled session", again.snapshot.?.session.title);
 }
 
 test "client: a real host: after a link loss the client subscribes after its last seq and reads the turn on with no gap" {

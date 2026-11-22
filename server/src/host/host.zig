@@ -1193,12 +1193,14 @@ test "host: the working folder is the real path of a folder below the root; .. a
     try std.testing.expectEqualStrings("", work_folder(arena, io, try paths.join(arena, .native, &.{ root, "out" }), root));
 }
 
-/// session/create {project | root, backend}: a new session id; its runner starts now and makes
-/// session.db. Title and settings params are not applied here (session/update does that).
+/// session/create {project | root, backend, title}: a new session id; its runner starts now and
+/// makes session.db. A title that is not empty goes to the index row and to the runner as a
+/// session/update. The settings param is not applied here.
 fn create_session(h: *Host, ref: Ref, id: []const u8, params: []const Member, known: ?u32) void {
     var want = string_member(h, params, "project") orelse "";
     if (known) |index| want = h.projects.items[index].id;
     const backend_text = string_member(h, params, "backend") orelse "";
+    const title = string_member(h, params, "title") orelse "";
     var backend: ?Backend = null;
     if (backend_text.len > 0) {
         // The fake backend is for tests only: a client cannot ask for it.
@@ -1214,11 +1216,12 @@ fn create_session(h: *Host, ref: Ref, id: []const u8, params: []const Member, kn
         if (!std.mem.eql(u8, entry.id, want) and !(want.len == 0 and h.projects.items.len == 1)) continue;
         var session_buffer: [18]u8 = undefined;
         const session = new_session_id(h, &session_buffer, "s_");
-        _ = runners.runner_for(h, @intCast(index), session, backend, work_dir(h, params, entry.root)) orelse {
+        const slot = runners.runner_for(h, @intCast(index), session, backend, work_dir(h, params, entry.root)) orelse {
             reply_error(h, ref, id, .internal, "the session runner did not start");
             return;
         };
-        session_index.created(h, @intCast(index), .{ .id = session, .backend = backend, .at_ms = h.now_ms() });
+        session_index.created(h, @intCast(index), .{ .id = session, .backend = backend, .title = title, .at_ms = h.now_ms() });
+        if (title.len > 0) runners.send_title(h, slot, title);
         reply_session(h, ref, id, session);
         return;
     }
