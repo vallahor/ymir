@@ -1,0 +1,18 @@
+# Sidebar: frozen scene oracle
+
+Reference `a0301b53d:docs/design/zig-port/15a-visual-parity.md` §2 lines 24, 29 and 37. Below, `side` means that pin's `src/gui/app_sidebar.odin`; draw rows belong to `../reference/draw.txt`, paired with `../reference/scene.png`. Run on 92cb75c, 817ede2, 975bd5f and 07cebf8 with the frozen inputs. Candidate output is not the oracle.
+
+| Assertion(s) | Reference and interpretation |
+|---|---|
+| `sidebar`, `search.hit`, `eye.hit`, `folder.hit`, `compose.hit` | `side:27–41,1071–1112,1134–1162`, `src/gui/app_layout.odin:116–150,165–189`: 256 pt pane at x=2, y=34..898. Inset 8, three 32 pt squares separated from each other and the growing search field by 2 pt; top aligned. Exact per edge. |
+| `gear.hit` | `side:1114–1131`: 44 pt footer ends at 898; 32 pt target centered vertically, x=10. Exact. |
+| `search.run/face/ink`, `oct_search`, `eye`, `folder_plus`, `square_pen` (`.icon/.ink`) | Draw rows 7,12–15 and `side:1083–1112`. Search is UI dim; four independent muted Icon_Md runs have centers at y=50. Rows 8–11,16 are tabs, not these controls. |
+| `project.row`, `session.row` | `side:27–41,717–745,965–985,1154–1204`: x=2+8+4, width=256−2×(8+4). Project starts at 34+32+6, pitch 32; first session follows immediately, height 30. Exact. |
+| `project`, `branch` (`.run/.face/.ink`); `oct_folder`, `oct_chevron_down` | Draw rows 32–35; `side:643–660,965–1010`. Bold strong project, Small secondary branch, folder and downward disclosure. Project chrome must not pass on a similarly named Diff branch or title breadcrumb. |
+| `session`, `age` (`.run/.face/.ink`); `pyramid`, `session.fill/radius` | Draw rows 44,47,48; `side:136–149,191–201,712–795`. Current session has a selection fill and 6 pt corners; title Medium strong, trailing Small faint age, current status accent (Mocha `focus`). Copy and File at draw rows 45–46 belong to Diff and are outside this test. |
+| `oct_gear.icon/ink` | Draw row 157 and `side:1114–1131`: muted bottom-left gear. |
+| `project.click-hides-session`, contingent `project.click-restores-session` | `side:965–972,1134–1151`: click inside the header, observe the previously drawn session title disappear. Click again only after this transition; the title must return to the same logical rect. No credit for two absent rows. |
+| `eye.click-filters`, contingent `eye.filtered-icon`, `eye.click-restores` | `side:1100–1109`: click reference target center to toggle the real filter. Check the off-eye icon and inverse transition only if the first click enabled it. The open session may remain visible in active-only mode. |
+| `gear.click-settings` | `side:1124–1130`: click reference gear center with navigation closed; require newly shown Settings navigation. Checks routing, not equivalence of Settings screen layout. |
+
+All `.run` and `.icon` comparisons allow 0.5 logical pt per independently rounded edge at density 2. `.run` requires the exact caption; `.icon` requires the named production icon, not a square/Unicode stand-in. Semantic ink and face, selected radius, state and repeat-frame comparisons are exact. Roles map color hierarchy, not Odin RGB. The frozen short title does not exercise ellipsis, pinned rows or workers. Folder picking needs a host; no picker completion is claimed. The glyph metadata does not certify the resolved font or raster contour: inspect `../candidates/<pin>/frame.png` against the reference. The checks do not regenerate captures or establish visual acceptance.
