@@ -327,6 +327,8 @@ pub fn on_pool(h: *Host) void {
                 .fork_job => if (d.slot < FORK_JOBS) fork_done(h, &h.forks[d.slot]),
                 .worker_prep => host.workers.prepared(h, d.slot, token),
                 .worker_clean => host.workers.cleaned(h, d.slot, token),
+                .worker_head => host.workers.head_read(h, d.slot, token),
+                .session_backfill => host.workers.backfilled(h, d.slot),
                 else => {},
             }
         }

@@ -79,7 +79,7 @@ pub const IDLE_CHECK_MAX_NS: u64 = 30 * std.time.ns_per_s;
 pub const IDLE_CHECK_MIN_NS: u64 = 100 * std.time.ns_per_ms;
 
 /// What a loop token names. The token holds the kind, a slot, its generation and a part.
-pub const Kind = enum(u4) {
+pub const Kind = enum(u5) {
     none,
     listener,
     client,
@@ -101,6 +101,10 @@ pub const Kind = enum(u4) {
     worker_child,
     /// A worktree cleanup check; the slot is the project, the part the job.
     worker_clean,
+    /// A git head read of a held risk review; the slot is the project, the part the read.
+    worker_head,
+    /// The session rows backfill of a project; the slot is the project.
+    session_backfill,
 };
 
 const GEN_MASK: u32 = (1 << 28) - 1;
@@ -116,7 +120,7 @@ pub const Decoded = struct { kind: Kind, slot: u32, gen: u32, part: u4 };
 
 pub fn decode(value: Token) Decoded {
     return .{
-        .kind = @fromBackingInt(@intCast(@as(u4, @truncate(value >> 56)))),
+        .kind = @fromBackingInt(@intCast(@as(u5, @truncate(value >> 56)))),
         .slot = @intCast((value >> 32) & SLOT_MASK),
         .gen = @intCast((value >> 4) & GEN_MASK),
         .part = @truncate(value),
@@ -442,6 +446,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
         if (entry.state == .live) runners.gone(&h, @intCast(slot), "the host stopped", false);
     }
     work.cancel_all(&h);
+    workers.backfill_stop(&h);
     const deadline = loop.now_ns() +| CLOSE_DEADLINE_NS;
     var rounds: u32 = 0;
     while (runners.any_process(&h) and rounds < 10_000) : (rounds += 1) {

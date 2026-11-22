@@ -6,6 +6,8 @@
 //! or the review's timeout passes. A failure never holds the end longer than the timeout.
 //! A verdict covers one head: when the checkout's HEAD moved while the reviewer ran, the next
 //! round reviews the new head, at most `ROUNDS_MAX` rounds; the notice names the reviewed head.
+//! The host reads the head with git off its loop (`HeadReads`, on the host's pool): a slow git
+//! holds only its own review, never the loop's replies.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -13,6 +15,8 @@ const Io = std.Io;
 const assert = std.debug.assert;
 const run_module = @import("run.zig");
 const scheduler_module = @import("scheduler.zig");
+const prep_module = @import("prep.zig");
+const Token = @import("../loop/loop.zig").Token;
 
 const Run = run_module.Run;
 const Scheduler = scheduler_module.Scheduler;
@@ -38,6 +42,10 @@ const GIT_TIMEOUT_MS = 10_000;
 const GIT_ARGS_MAX = 8;
 /// Review rounds of one report: a head that moved during a round starts the next one.
 pub const ROUNDS_MAX: u32 = 3;
+/// Head reads at once of one project's held reviews; more reviews wait for a free read.
+pub const HEAD_READS_MAX = 4;
+/// Bytes of a git object name: a SHA-256 name has 64 hex digits.
+const HEAD_MAX = 64;
 
 /// The text a parent's wait{} gets while the review of a done run runs.
 pub const HELD = "Its work is done; its risk review is running. The end comes with the verdict as a message: wait for it before you merge.";
@@ -308,14 +316,160 @@ fn head_moved(reviewed: []const u8, head: ?[]const u8) bool {
     return reviewed.len != 0 and !std.mem.eql(u8, reviewed, now);
 }
 
-/// Moves the review to the checkout's HEAD of now when it moved: the head and the diff stat.
-fn head_follow(arena: Allocator, io: Io, checkout: []const u8, review: *Review) error{OutOfMemory}!void {
-    const head = try head_now(arena, io, checkout);
-    if (!head_moved(review.head, head)) return;
-    review.head = head.?;
-    if (review.fork.len == 0) return;
-    const stat = (try git(arena, io, checkout, &.{ "diff", "--stat", review.fork })) orelse return;
-    review.stat = stat[stat.len - @min(stat.len, STAT_MAX) ..];
+/// The checkout's HEAD of now, and its diff stat against the fork when the head moved past
+/// the reviewed head. Null head: git did not read it; null stat: none was read.
+const HeadNow = struct { head: ?[]const u8 = null, stat: ?[]const u8 = null };
+
+/// Moves the review to the head that `read` gives when it moved: the head and the diff stat.
+fn head_follow(review: *Review, read: HeadNow) void {
+    if (!head_moved(review.head, read.head)) return;
+    review.head = read.head.?;
+    if (read.stat) |stat| review.stat = stat;
+}
+
+/// One head read of a held run. Its fields other than `state` belong to the executor's thread
+/// while it runs; `state` changes on the loop thread only.
+const HeadRead = struct {
+    state: enum { free, running, ready } = .free,
+    gpa: Allocator = undefined,
+    io: Io = undefined,
+    /// The held run.
+    index: u32 = 0,
+    checkout_buffer: [prep_module.PATH_MAX]u8 = undefined,
+    checkout_len: u32 = 0,
+    reviewed_buffer: [HEAD_MAX]u8 = undefined,
+    reviewed_len: u32 = 0,
+    fork_buffer: [HEAD_MAX]u8 = undefined,
+    fork_len: u32 = 0,
+    /// The result: the head (`head_len` 0: not read) and the last `STAT_MAX` bytes of the stat.
+    head_buffer: [HEAD_MAX]u8 = undefined,
+    head_len: u32 = 0,
+    stat_buffer: [STAT_MAX]u8 = undefined,
+    stat_len: u32 = 0,
+    stat_read: bool = false,
+
+    fn checkout(read: *const HeadRead) []const u8 {
+        return read.checkout_buffer[0..read.checkout_len];
+    }
+
+    fn reviewed(read: *const HeadRead) []const u8 {
+        return read.reviewed_buffer[0..read.reviewed_len];
+    }
+
+    fn fork(read: *const HeadRead) []const u8 {
+        return read.fork_buffer[0..read.fork_len];
+    }
+
+    /// The read was made for this checkout and review: the reviewed head and the fork match.
+    fn matches(read: *const HeadRead, path: []const u8, review: *const Review) bool {
+        return std.mem.eql(u8, read.checkout(), path) and std.mem.eql(u8, read.reviewed(), review.head) and
+            std.mem.eql(u8, read.fork(), review.fork);
+    }
+};
+
+/// The git head reads of one project's held reviews, off the loop thread: at most
+/// `HEAD_READS_MAX` run at once on the executor. Each read's token comes back to the owner,
+/// who calls `finish`; the next `step` takes the result.
+pub const HeadReads = struct {
+    gpa: Allocator,
+    io: Io,
+    executor: prep_module.Executor,
+    /// Tokens `token_base + slot` come back from the executor.
+    token_base: Token,
+    reads: [HEAD_READS_MAX]HeadRead = @splat(.{}),
+
+    pub fn init(gpa: Allocator, io: Io, executor: prep_module.Executor, token_base: Token) HeadReads {
+        return .{ .gpa = gpa, .io = io, .executor = executor, .token_base = token_base };
+    }
+
+    /// A read runs on the executor: its slot must stay until its token comes back.
+    pub fn busy(reads: *const HeadReads) bool {
+        for (reads.reads) |read| if (read.state == .running) return true;
+        return false;
+    }
+
+    pub fn owns(reads: *const HeadReads, token: Token) bool {
+        return token >= reads.token_base and token < reads.token_base + HEAD_READS_MAX;
+    }
+
+    /// On the loop thread, after the executor gave `token` back: the result is ready.
+    pub fn finish(reads: *HeadReads, token: Token) void {
+        assert(reads.owns(token));
+        const read = &reads.reads[@intCast(token - reads.token_base)];
+        assert(read.state == .running);
+        read.state = .ready;
+    }
+
+    /// The head of now of held run `index` for `review`, in `arena`; null while its read runs
+    /// or waits for a free slot. A missing result starts a read; a result made for another
+    /// review is dropped and read again.
+    fn take(reads: *HeadReads, arena: Allocator, index: u32, checkout: []const u8, review: *const Review) error{OutOfMemory}!?HeadNow {
+        // Nothing to read, or texts no git name has: as when git does not read the head.
+        if (checkout.len == 0 or checkout.len > prep_module.PATH_MAX) return .{};
+        if (review.head.len > HEAD_MAX or review.fork.len > HEAD_MAX) return .{};
+        for (&reads.reads) |*read| {
+            if (read.state == .free or read.index != index) continue;
+            if (read.state == .running) return null;
+            defer read.* = .{};
+            if (!read.matches(checkout, review)) break;
+            return .{
+                .head = if (read.head_len == 0) null else try arena.dupe(u8, read.head_buffer[0..read.head_len]),
+                .stat = if (read.stat_read) try arena.dupe(u8, read.stat_buffer[0..read.stat_len]) else null,
+            };
+        }
+        reads.begin(index, checkout, review);
+        return null;
+    }
+
+    fn begin(reads: *HeadReads, index: u32, checkout: []const u8, review: *const Review) void {
+        const slot: u32 = for (reads.reads, 0..) |read, s| {
+            if (read.state == .free) break @intCast(s);
+        } else return;
+        const read = &reads.reads[slot];
+        read.* = .{ .state = .running, .gpa = reads.gpa, .io = reads.io, .index = index };
+        read.checkout_len = @intCast(copy_into(&read.checkout_buffer, checkout).len);
+        read.reviewed_len = @intCast(copy_into(&read.reviewed_buffer, review.head).len);
+        read.fork_len = @intCast(copy_into(&read.fork_buffer, review.fork).len);
+        // A full or stopping executor frees the read: the next step tries again.
+        reads.executor.submit(.{ .run = head_read_run, .context = read, .token = reads.token_base + slot }) catch |err| switch (err) {
+            error.QueueFull, error.Stopping => read.* = .{},
+        };
+    }
+
+    /// Frees the results of runs that are no longer held (released, resumed or cancelled).
+    fn drop_stale(reads: *HeadReads, held: []const u32) void {
+        for (&reads.reads) |*read| {
+            if (read.state != .ready) continue;
+            if (std.mem.findScalar(u32, held, read.index) == null) read.* = .{};
+        }
+    }
+};
+
+fn copy_into(buffer: []u8, text: []const u8) []const u8 {
+    @memcpy(buffer[0..text.len], text);
+    return buffer[0..text.len];
+}
+
+/// Runs on the executor's thread: touches only its read, git and the files.
+fn head_read_run(context: *anyopaque) void {
+    const read: *HeadRead = @ptrCast(@alignCast(context));
+    read.head_len = 0;
+    read.stat_len = 0;
+    read.stat_read = false;
+    var arena_state: std.heap.ArenaAllocator = .init(read.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const head = (head_now(arena, read.io, read.checkout()) catch |err| switch (err) {
+        error.OutOfMemory => return,
+    }) orelse return;
+    if (head.len > HEAD_MAX) return;
+    read.head_len = @intCast(copy_into(&read.head_buffer, head).len);
+    if (!head_moved(read.reviewed(), head) or read.fork_len == 0) return;
+    const stat = (git(arena, read.io, read.checkout(), &.{ "diff", "--stat", read.fork() }) catch |err| switch (err) {
+        error.OutOfMemory => return,
+    }) orelse return;
+    read.stat_len = @intCast(copy_into(&read.stat_buffer, stat[stat.len - @min(stat.len, STAT_MAX) ..]).len);
+    read.stat_read = true;
 }
 
 fn trimmed(text: ?[]const u8) ?[]const u8 {
@@ -464,10 +618,12 @@ const Outcome = union(enum) {
 /// its reviewer on the checkout's HEAD of now; a running one takes the reviewer's answer, its
 /// failure or the timeout, and the notice goes with the verdict. An answer whose head moved
 /// meanwhile starts the next round instead, up to `ROUNDS_MAX`. A notice held with no review
-/// to wait for goes at once.
-pub fn step(scheduler: *Scheduler, io: Io) void {
+/// to wait for goes at once. The head comes from `reads`: a review whose read runs waits for
+/// a later step, and the loop never waits for git.
+pub fn step(scheduler: *Scheduler, reads: *HeadReads) void {
     var arena_state: std.heap.ArenaAllocator = .init(scheduler.gpa);
     defer arena_state.deinit();
+    reads.drop_stale(scheduler.held.items);
     // From the end: a release removes its own item only, and a start appends no held item.
     var i: usize = scheduler.held.items.len;
     while (i > 0) {
@@ -475,13 +631,13 @@ pub fn step(scheduler: *Scheduler, io: Io) void {
         if (i >= scheduler.held.items.len) continue;
         _ = arena_state.reset(.retain_capacity);
         const index = scheduler.held.items[i];
-        step_one(scheduler, arena_state.allocator(), io, index) catch |err| {
+        step_one(scheduler, arena_state.allocator(), reads, index) catch |err| {
             std.log.warn("workers: the risk review of run {s} did not move on: {t}", .{ scheduler.actor.get(index).id, err });
         };
     }
 }
 
-fn step_one(scheduler: *Scheduler, arena: Allocator, io: Io, index: u32) Scheduler.Error!void {
+fn step_one(scheduler: *Scheduler, arena: Allocator, reads: *HeadReads, index: u32) Scheduler.Error!void {
     const now = scheduler.clock.wall_ms();
     const run = scheduler.actor.get(index);
     if (run.state != .done) {
@@ -510,7 +666,8 @@ fn step_one(scheduler: *Scheduler, arena: Allocator, io: Io, index: u32) Schedul
     const outcome: Outcome = if (review.reasons.len == 0)
         .{ .failed = "its record did not read" }
     else if (state == .pending) pending: {
-        try head_follow(arena, io, checkout, &review);
+        const read = (try reads.take(arena, index, checkout, &review)) orelse return;
+        head_follow(&review, read);
         break :pending try start_reviewer(scheduler, arena, index, &review);
     } else try check_reviewer(scheduler, arena, &review, now);
     switch (outcome) {
@@ -521,19 +678,19 @@ fn step_one(scheduler: *Scheduler, arena: Allocator, io: Io, index: u32) Schedul
             try save(scheduler, arena, index, &review, .running);
         },
         .done => |verdict| {
+            const read = (try reads.take(arena, index, checkout, &review)) orelse return;
             review.verdict = verdict;
-            const head = try head_now(arena, io, checkout);
-            if (head_moved(review.head, head)) {
+            if (head_moved(review.head, read.head)) {
                 if (review.round < ROUNDS_MAX) {
                     // The verdict covers an older head: the next step starts the next round.
                     review.round += 1;
                     review.run = "";
                     review.verdict = "";
-                    try head_follow(arena, io, checkout, &review);
+                    head_follow(&review, read);
                     try save(scheduler, arena, index, &review, .pending);
                     return;
                 }
-                review.moved = head.?;
+                review.moved = read.head.?;
             }
             try save(scheduler, arena, index, &review, .done);
             _ = try scheduler.release(index);
@@ -638,6 +795,7 @@ const testing = std.testing;
 const db_module = @import("db.zig");
 const requests = @import("requests.zig");
 const clock_module = @import("../clock.zig");
+const pool_module = @import("../loop/pool.zig");
 
 fn has_reason(found: []const []const u8, prefix: []const u8) bool {
     for (found) |reason| if (std.mem.startsWith(u8, reason, prefix)) return true;
@@ -827,6 +985,114 @@ fn reviewer_of(s: *Scheduler, arena: Allocator, index: u32) !u32 {
     return s.actor.find(review.run) orelse error.NoReviewer;
 }
 
+/// An executor that holds each job until the test runs it: a head read as slow as the test
+/// wants.
+const HoldExecutor = struct {
+    jobs: [HEAD_READS_MAX * 2]pool_module.Job = undefined,
+    count: u32 = 0,
+
+    fn reads(hold: *HoldExecutor) HeadReads {
+        return .init(testing.allocator, testing.io, .{ .context = hold, .submit_fn = submit }, 100);
+    }
+
+    fn submit(context: *anyopaque, job: pool_module.Job) error{ QueueFull, Stopping }!void {
+        const hold: *HoldExecutor = @ptrCast(@alignCast(context));
+        if (hold.count >= hold.jobs.len) return error.QueueFull;
+        hold.jobs[hold.count] = job;
+        hold.count += 1;
+    }
+
+    /// Runs the held jobs and gives their tokens back.
+    fn run_all(hold: *HoldExecutor, head_reads: *HeadReads) void {
+        for (hold.jobs[0..hold.count]) |job| {
+            job.run(job.context);
+            head_reads.finish(job.token);
+        }
+        hold.count = 0;
+    }
+};
+
+/// Steps until no head read is held: each held read runs at once.
+fn settle(s: *Scheduler, head_reads: *HeadReads, hold: *HoldExecutor) void {
+    for (0..HEAD_READS_MAX) |_| {
+        step(s, head_reads);
+        if (hold.count == 0) return;
+        hold.run_all(head_reads);
+    }
+}
+
+/// A repository with a worktree `wt` whose branch changes `src/policy.zig`, and its review.
+fn risky_tree(arena: Allocator, io: Io, tmp: *testing.TmpDir) !struct { tree: []const u8, review: Review } {
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try git_test(io, root, &.{ "init", "-q" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "readme.md", .data = "a\n" });
+    try git_test(io, root, &.{ "add", "readme.md" });
+    try git_test(io, root, &.{ "commit", "-q", "-m", "init" });
+    const tree = try std.fs.path.join(arena, &.{ root, "wt" });
+    try git_test(io, root, &.{ "worktree", "add", "-q", "-b", "ymir/w", tree, "HEAD" });
+    try tmp.dir.createDirPath(io, "wt/src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "wt/src/policy.zig", .data = "const x = 0;\n" });
+    try git_test(io, tree, &.{ "add", "src/policy.zig" });
+    try git_test(io, tree, &.{ "commit", "-q", "-m", "policy" });
+    const review = (try classify(arena, io, tree, .{ .on = true, .model = "other", .timeout_ms = 60_000 }, "pass")) orelse return error.NoReview;
+    return .{ .tree = tree, .review = review };
+}
+
+test "risk review: a slow head read holds only its review; the step does not wait, and at most 4 reads run" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fixture = try risky_tree(arena, io, &tmp);
+
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake_clock: clock_module.FakeClock = .{ .wall = 1_000 };
+    var context: u8 = 0;
+    var s = test_scheduler(&t, fake_clock.clock(), &context);
+    defer s.deinit();
+    var hold: HoldExecutor = .{};
+    var reads = hold.reads();
+    var held: [HEAD_READS_MAX + 1]u32 = undefined;
+    for (&held, 0..) |*index, i| {
+        const id = try std.fmt.allocPrint(arena, "yw_c{d}", .{i});
+        var draft = try test_run(id, "sup:s1");
+        draft.set(testing.allocator, "wt_path", fixture.tree) catch |err| {
+            draft.deinit(testing.allocator);
+            return err;
+        };
+        index.* = try s.start(draft);
+        _ = try requests.send(s.db, testing.allocator, id, .{ .kind = .report, .status = .pass, .review = try fixture.review.encode(arena) }, 2);
+        _ = try requests.serve(&s);
+        try s.send(.{ .turn_ended = .{ .run = index.*, .end = .{ .done = "worker answer" } } });
+    }
+    // No read ends while the step runs: the step returns at once all the same.
+    const started = Io.Timestamp.now(io, .awake);
+    step(&s, &reads);
+    try testing.expect(started.untilNow(io, .awake).toMilliseconds() < 1_000);
+    try testing.expectEqual(HEAD_READS_MAX, hold.count);
+    for (held) |index| try testing.expectEqual(run_module.RiskReview.pending, s.actor.get(index).risk_review_state);
+    // A run whose read runs gets no second read.
+    step(&s, &reads);
+    try testing.expectEqual(HEAD_READS_MAX, hold.count);
+    // The reads end: their reviewers start, and the review that waited gets its read.
+    hold.run_all(&reads);
+    step(&s, &reads);
+    try testing.expectEqual(1, hold.count);
+    var running: u32 = 0;
+    for (held) |index| {
+        if (s.actor.get(index).risk_review_state == .running) running += 1;
+    }
+    try testing.expectEqual(HEAD_READS_MAX, running);
+    hold.run_all(&reads);
+    step(&s, &reads);
+    for (held) |index| try testing.expectEqual(run_module.RiskReview.running, s.actor.get(index).risk_review_state);
+    try testing.expectEqualStrings(fixture.review.head, (try Review.decode(arena, s.actor.get(held[0]).risk_review)).head);
+    try testing.expect(!reads.busy());
+}
+
 test "risk review: the host holds the end notice, runs a read-only reviewer and sends the verdict with it" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -837,6 +1103,8 @@ test "risk review: the host holds the end notice, runs a read-only reviewer and 
     var context: u8 = 0;
     var s = test_scheduler(&t, fake_clock.clock(), &context);
     defer s.deinit();
+    var hold: HoldExecutor = .{};
+    var reads = hold.reads();
     const p = try s.start(try test_run("yw_p", "sup:s1"));
     const c = try s.start(try test_run("yw_c", "yw_p"));
     try s.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .worker, .arg = "yw_c" } } } });
@@ -846,7 +1114,7 @@ test "risk review: the host holds the end notice, runs a read-only reviewer and 
     // Held: the parent hears nothing yet.
     try testing.expectEqual(run_module.State.sleeping, s.actor.get(p).state);
     try testing.expectEqual(0, try db_module.mail_unread(t.db, "yw_p"));
-    step(&s, testing.io);
+    step(&s, &reads);
     try testing.expectEqual(run_module.RiskReview.running, s.actor.get(c).risk_review_state);
     const r = try reviewer_of(&s, arena, c);
     const reviewer = s.actor.get(r);
@@ -857,14 +1125,14 @@ test "risk review: the host holds the end notice, runs a read-only reviewer and 
     try testing.expectEqualStrings("other-model", reviewer.model);
     try testing.expect(std.mem.find(u8, reviewer.task, "git diff f0 h1") != null);
     // A step before the reviewer's end keeps the hold.
-    step(&s, testing.io);
+    step(&s, &reads);
     try testing.expectEqual(0, try db_module.mail_unread(t.db, "yw_p"));
     const unread_before = try db_module.mail_unread(t.db, "yw_c");
     try s.send(.{ .turn_ended = .{ .run = r, .end = .{ .done = "  no findings\nVerdict: approve\n" } } });
     // The reviewer's own end mail is its parent's verdict, not news.
     // (The one unread row is the host's reply to the report request.)
     try testing.expectEqual(unread_before, try db_module.mail_unread(t.db, "yw_c"));
-    step(&s, testing.io);
+    step(&s, &reads);
     try testing.expectEqual(run_module.RiskReview.done, s.actor.get(c).risk_review_state);
     try testing.expectEqual(run_module.State.running, s.actor.get(p).state);
     const mails = try db_module.mail_take(t.db, testing.allocator, "yw_p", 10);
@@ -884,6 +1152,8 @@ test "risk review: a reviewer that dies or times out gives review failed, and th
     var context: u8 = 0;
     var s = test_scheduler(&t, fake_clock.clock(), &context);
     defer s.deinit();
+    var hold: HoldExecutor = .{};
+    var reads = hold.reads();
     const p = try s.start(try test_run("yw_p", "sup:s1"));
     const slow = try s.start(try test_run("yw_slow", "yw_p"));
     const dies = try s.start(try test_run("yw_dies", "yw_p"));
@@ -892,15 +1162,15 @@ test "risk review: a reviewer that dies or times out gives review failed, and th
     try report_risky(&s, arena, "yw_dies");
     try s.send(.{ .turn_ended = .{ .run = slow, .end = .{ .done = "slow answer" } } });
     try s.send(.{ .turn_ended = .{ .run = dies, .end = .{ .done = "dies answer" } } });
-    step(&s, testing.io);
+    step(&s, &reads);
     const slow_reviewer = try reviewer_of(&s, arena, slow);
     const dies_reviewer = try reviewer_of(&s, arena, dies);
     try s.send(.{ .exited = .{ .run = dies_reviewer, .why = "signal 9" } });
-    step(&s, testing.io);
+    step(&s, &reads);
     try testing.expectEqual(run_module.RiskReview.failed, s.actor.get(dies).risk_review_state);
     try testing.expectEqual(run_module.RiskReview.running, s.actor.get(slow).risk_review_state);
     fake_clock.wall += 60_000;
-    step(&s, testing.io);
+    step(&s, &reads);
     try testing.expectEqual(run_module.State.cancelled, s.actor.get(slow_reviewer).state);
     try testing.expectEqual(run_module.State.running, s.actor.get(p).state);
     const mails = try db_module.mail_take(t.db, testing.allocator, "yw_p", 10);
@@ -925,12 +1195,14 @@ test "risk review: a cancel of a held worker stops its reviewer and sends the no
     var context: u8 = 0;
     var s = test_scheduler(&t, fake_clock.clock(), &context);
     defer s.deinit();
+    var hold: HoldExecutor = .{};
+    var reads = hold.reads();
     const p = try s.start(try test_run("yw_p", "sup:s1"));
     const c = try s.start(try test_run("yw_c", "yw_p"));
     try s.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .worker, .arg = "yw_c" } } } });
     try report_risky(&s, arena, "yw_c");
     try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "worker answer" } } });
-    step(&s, testing.io);
+    step(&s, &reads);
     const r = try reviewer_of(&s, arena, c);
     try testing.expectEqual(0, try db_module.mail_unread(t.db, "yw_p"));
     _ = try requests.send(s.db, testing.allocator, "yw_p", .{ .kind = .cancel, .id = "yw_c" }, 2);
@@ -950,7 +1222,7 @@ test "risk review: a cancel of a held worker stops its reviewer and sends the no
     }
     try testing.expectEqual(1, notices);
     // A later step sends no second notice.
-    step(&s, testing.io);
+    step(&s, &reads);
     const later = try db_module.mail_take(t.db, testing.allocator, "yw_p", 10);
     defer db_module.Mail.free_all(testing.allocator, later);
     try testing.expectEqual(0, later.len);
@@ -967,18 +1239,22 @@ test "risk review: a held notice survives a host restart; the review goes on and
     {
         var s = test_scheduler(&t, fake_clock.clock(), &context);
         defer s.deinit();
+        var hold: HoldExecutor = .{};
+        var reads = hold.reads();
         const p = try s.start(try test_run("yw_p", "sup:s1"));
         const c = try s.start(try test_run("yw_c", "yw_p"));
         try s.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .worker, .arg = "yw_c" } } } });
         try report_risky(&s, arena, "yw_c");
         try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "worker answer" } } });
-        step(&s, testing.io);
+        step(&s, &reads);
         try testing.expectEqual(run_module.RiskReview.running, s.actor.get(c).risk_review_state);
         try testing.expectEqual(1, s.held.items.len);
     }
     // The host restarts: the done run is held again, its reviewer runs again.
     var s = test_scheduler(&t, fake_clock.clock(), &context);
     defer s.deinit();
+    var hold: HoldExecutor = .{};
+    var reads = hold.reads();
     _ = try s.recover();
     const c = s.actor.find("yw_c") orelse return error.NotRecovered;
     try testing.expectEqualSlices(u32, &.{c}, s.held.items);
@@ -988,7 +1264,7 @@ test "risk review: a held notice survives a host restart; the review goes on and
     const r = try reviewer_of(&s, arena, c);
     try testing.expectEqual(run_module.State.running, s.actor.get(r).state);
     try s.send(.{ .turn_ended = .{ .run = r, .end = .{ .done = "Verdict: approve" } } });
-    step(&s, testing.io);
+    step(&s, &reads);
     try testing.expectEqual(0, s.held.items.len);
     try testing.expect(s.actor.get(c).told);
     const mails = try db_module.mail_take(t.db, testing.allocator, "yw_p", 10);
@@ -1029,18 +1305,9 @@ test "risk review: a head that moves during a round starts the next one; after t
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    try git_test(io, root, &.{ "init", "-q" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "readme.md", .data = "a\n" });
-    try git_test(io, root, &.{ "add", "readme.md" });
-    try git_test(io, root, &.{ "commit", "-q", "-m", "init" });
-    const tree = try std.fs.path.join(arena, &.{ root, "wt" });
-    try git_test(io, root, &.{ "worktree", "add", "-q", "-b", "ymir/w", tree, "HEAD" });
-    try tmp.dir.createDirPath(io, "wt/src");
-    try tmp.dir.writeFile(io, .{ .sub_path = "wt/src/policy.zig", .data = "const x = 0;\n" });
-    try git_test(io, tree, &.{ "add", "src/policy.zig" });
-    try git_test(io, tree, &.{ "commit", "-q", "-m", "policy" });
-    const found = (try classify(arena, io, tree, .{ .on = true, .model = "other", .timeout_ms = 60_000 }, "pass")) orelse return error.NoReview;
+    const fixture = try risky_tree(arena, io, &tmp);
+    const tree = fixture.tree;
+    const found = fixture.review;
 
     var t = try db_module.TestDb.init();
     defer t.deinit();
@@ -1048,6 +1315,8 @@ test "risk review: a head that moves during a round starts the next one; after t
     var context: u8 = 0;
     var s = test_scheduler(&t, fake_clock.clock(), &context);
     defer s.deinit();
+    var hold: HoldExecutor = .{};
+    var reads = hold.reads();
     const p = try s.start(try test_run("yw_p", "sup:s1"));
     var draft = try test_run("yw_c", "yw_p");
     draft.set(testing.allocator, "wt_path", tree) catch |err| {
@@ -1068,7 +1337,7 @@ test "risk review: a head that moves during a round starts the next one; after t
     var heads: [ROUNDS_MAX + 1][]const u8 = undefined;
     heads[0] = found.head;
     for (1..ROUNDS_MAX + 1) |round| {
-        step(&s, io);
+        settle(&s, &reads, &hold);
         const review = try Review.decode(arena, s.actor.get(c).risk_review);
         try testing.expectEqual(run_module.RiskReview.running, s.actor.get(c).risk_review_state);
         try testing.expectEqual(round, review.round);
@@ -1081,7 +1350,7 @@ test "risk review: a head that moves during a round starts the next one; after t
         try git_test(io, tree, &.{ "commit", "-q", "-a", "-m", "more" });
         heads[round] = (try head_now(arena, io, tree)) orelse return error.NoHead;
         try s.send(.{ .turn_ended = .{ .run = r, .end = .{ .done = "Verdict: approve" } } });
-        step(&s, io);
+        settle(&s, &reads, &hold);
         if (round < ROUNDS_MAX) {
             // The verdict covers an older head: the notice stays held for the next round.
             try testing.expectEqual(run_module.RiskReview.pending, s.actor.get(c).risk_review_state);
