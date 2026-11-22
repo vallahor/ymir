@@ -1,8 +1,9 @@
 -- The smoke run: ymir in a project that is not ymir's own, as a new user starts it.
 --
---   ymir-server script tools/smoke.lua BIN [TUI]
+--   ymir-server script tools/smoke.lua BIN [TUI [GUI]]
 --
--- BIN is the ymir-server binary under test; TUI is the ymir-tui binary (default: next to BIN). The script makes a
+-- BIN is the ymir-server binary under test; TUI is the ymir-tui binary and GUI the ymir binary (default: next to
+-- BIN; `zig build gui` installs ymir, the default install does not: with no ymir the GUI checks skip). The script makes a
 -- throwaway project under a short private root in /tmp: not git, no .ymir, no AGENTS.md, a few Python files. It
 -- starts `BIN fake-provider` and a host with a private HOME and state folder, and drives one-shot runs of
 -- `TUI -p` against them. Nothing of the user's ~/.ymir is read or written: the host and the client start with a
@@ -12,13 +13,14 @@
 -- bash command, then answers (exit 0, the file changed on disk, the tool output, the result object); a run whose
 -- provider is gone (exit 1, an error result); ymir-tui in a pseudo terminal of 120 by 40 (`pty.spawn`), driven by keys:
 -- a new session, a prompt, the reply and the edit's diff, Ctrl+B hides the sidebar, Ctrl+C exits 0 and restores the
--- terminal. Prints `ok NAME`, `FAIL NAME: why` or `skip NAME: why` per check
+-- terminal; ymir with SDL's dummy video driver (no display): the gallery and the app screen on the same host draw 3
+-- frames each and exit 0 within 2 s. Prints `ok NAME`, `FAIL NAME: why` or `skip NAME: why` per check
 -- and a summary. Exit 0 when no check failed, 1 when one failed, 2 on a usage error. The root, the host and the
 -- fake provider go away also when a check fails.
 
-local bin, tui = arg[1], arg[2]
+local bin, tui, gui = arg[1], arg[2], arg[3]
 if not bin then
-  io.stderr:write("usage: ymir-server script tools/smoke.lua BIN [TUI]\n")
+  io.stderr:write("usage: ymir-server script tools/smoke.lua BIN [TUI [GUI]]\n")
   os.exit(2)
 end
 local function absolute(p)
@@ -27,6 +29,7 @@ local function absolute(p)
 end
 bin = absolute(bin)
 tui = absolute(tui or path.join(path.dir(bin), "ymir-tui"))
+gui = absolute(gui or path.join(path.dir(bin), "ymir"))
 
 local RUN_SECONDS = 120
 local READY_MS = 10000
@@ -87,7 +90,7 @@ local ANSWER = "SMOKE-DONE"
 local function clean(argv, vars)
   local out = { "env", "-i", "PATH=" .. (env.get("PATH") or "/usr/bin:/bin") }
   for _, name in ipairs({ "HOME", "TMPDIR", "YMIR_STATE_DIR", "YMIR_PROVIDER_FAKE_URL", "YMIR_PROVIDER_FAKE_MODELS",
-    "YMIR_MODEL", "YMIR_TOOLS" }) do
+    "YMIR_MODEL", "YMIR_TOOLS", "SDL_VIDEODRIVER" }) do
     if vars[name] then out[#out + 1] = name .. "=" .. vars[name] end
   end
   for _, a in ipairs(argv) do out[#out + 1] = a end
@@ -183,6 +186,29 @@ local function tui_screen(vars)
   h:kill()
 end
 
+-- The GUI with no display: SDL's dummy video driver has a software renderer and no window on the screen.
+local GUI_MS = 2000
+local function gui_runs(vars)
+  if not fs.exists(gui) then return skip("gui", "no ymir at " .. gui .. ": run `zig build gui` first") end
+  local gui_vars = { SDL_VIDEODRIVER = "dummy" }
+  for name, value in pairs(vars) do gui_vars[name] = value end
+  local usage = proc.run(clean({ gui, "--frames", "0" }, gui_vars), { cwd = project, timeout = RUN_SECONDS })
+  check("gui: --frames 0 exits 2", usage.exit == 2, "exit " .. exit_of(usage))
+  for _, run in ipairs({
+    { name = "the gallery", args = { "--gallery", "--frames", "3" } },
+    { name = "the app screen on the host", args = { "--frames", "3", project } },
+  }) do
+    local argv = { gui }
+    for _, a in ipairs(run.args) do argv[#argv + 1] = a end
+    local started = time.clock()
+    local r = proc.run(clean(argv, gui_vars), { cwd = project, timeout = RUN_SECONDS })
+    local ms = (time.clock() - started) * 1000
+    check("gui: " .. run.name .. " draws 3 frames headless and exits 0", r.exit == 0,
+      ("exit %s: %s"):format(exit_of(r), (r.stderr or ""):sub(1, 400)))
+    check("gui: " .. run.name .. " runs under 2 s", ms < GUI_MS, ("%.0f ms"):format(ms))
+  end
+end
+
 local function body()
   for _, dir in ipairs({ home, state, project, path.join(root, "tmp") }) do assert(fs.mkdir(dir)) end
   for name, text in pairs(FILES) do assert(fs.write(path.join(project, name), text)) end
@@ -236,6 +262,7 @@ local function body()
   print(("run: prompt to result %.0f ms"):format(ms))
 
   tui_screen(vars)
+  gui_runs(vars)
 
   -- The provider goes away: the next turn fails, and the run says so.
   fake:kill()

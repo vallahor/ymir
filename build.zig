@@ -240,7 +240,7 @@ fn add_ui(
         .link_libc = true,
     });
     link_clay(b, ymui, target);
-    const ui_test = b.step("ui_test", "Run the tests of the ui layer and the TUI");
+    const ui_test = b.step("ui_test", "Run the tests of the ui layer, the TUI and the GUI");
     test_step.dependOn(ui_test);
     ui_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = ymui, .filters = test_filters })).step);
     check.dependOn(&b.addTest(.{ .root_module = ymui }).step);
@@ -288,6 +288,8 @@ fn add_ui(
     });
     ui_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = app_test, .filters = test_filters })).step);
     check.dependOn(&b.addTest(.{ .root_module = app }).step);
+
+    add_gui(b, target, optimize, test_filters, ui_test, check, .{ .ymui = ymui, .client = client, .app = app });
 
     // The TUI has a POSIX terminal only: the Windows console comes after the first release.
     if (target.result.os.tag == .windows) return;
@@ -369,6 +371,85 @@ fn add_ui(
     ui_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = tui_test, .filters = test_filters })).step);
     check.dependOn(&b.addExecutable(.{ .name = "ymir-tui", .root_module = exe.root_module }).step);
     check.dependOn(&b.addTest(.{ .root_module = tui }).step);
+}
+
+/// The modules of the ui layer that the GUI imports.
+const UiModules = struct { ymui: *std.Build.Module, client: *std.Build.Module, app: *std.Build.Module };
+
+/// The GUI client (`ui/gui`, binary `ymir`) on SDL3, which its Zig package builds from source
+/// (build.zig.zon). `zig build gui` installs it; the default install does not, until it is
+/// complete. The tests and `check` need the SDL headers only, not the library.
+fn add_gui(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    test_filters: []const []const u8,
+    ui_test: *std.Build.Step,
+    check: *std.Build.Step,
+    modules: UiModules,
+) void {
+    // The headers do not depend on the target, so they come from a configure for the host: a
+    // configure for another target needs more (an SDK path for macOS, the Linux headers package).
+    const sdl_host = b.dependency("sdl", .{ .target = b.graph.host, .optimize = optimize });
+    const sdl_header = b.addTranslateC(.{
+        .root_source_file = b.path("ui/gui/sdl.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    sdl_header.addIncludePath(sdl_host.path("include"));
+    const sdl = sdl_header.createModule();
+    const gui = b.createModule(.{
+        .root_source_file = b.path("ui/gui/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "ymui", .module = modules.ymui },
+            .{ .name = "sdl", .module = sdl },
+        },
+    });
+    // The tests use the SDL types and constants only: no window, and no SDL library to link.
+    ui_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = gui, .filters = test_filters })).step);
+    check.dependOn(&b.addTest(.{ .root_module = gui }).step);
+    const main_options: std.Build.Module.CreateOptions = .{
+        .root_source_file = b.path("ui/gui/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "gui", .module = gui },
+            .{ .name = "ymui", .module = modules.ymui },
+            .{ .name = "ymir_app", .module = modules.app },
+            .{ .name = "ymir_client", .module = modules.client },
+            .{ .name = "sdl", .module = sdl },
+        },
+    };
+    // The check emits no binary, so it links nothing (it does not wait for the SDL build) and
+    // works for every target.
+    check.dependOn(&b.addExecutable(.{ .name = "ymir", .root_module = b.createModule(main_options) }).step);
+
+    const gui_step = b.step("gui", "Build and install ymir, the GUI (the native target only for now)");
+    const run_step = b.step("run_gui", "Run ymir, the GUI (arguments after --)");
+    if (!target.query.isNative()) {
+        const fail = b.addFail("ymir (the GUI) builds for the native target only for now: " ++
+            "drop -Dtarget, or use `zig build check` for a type check");
+        gui_step.dependOn(&fail.step);
+        run_step.dependOn(&fail.step);
+        return;
+    }
+    const main = b.createModule(main_options);
+    main.linkLibrary(sdl_host.artifact("SDL3"));
+    const exe = b.addExecutable(.{ .name = "ymir", .root_module = main });
+    gui_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
+    // The licence of SDL (zlib) goes with the binary.
+    const licence = b.addInstallFile(sdl_host.path("LICENSE.txt"), "share/licenses/ymir/SDL-LICENSE.txt");
+    gui_step.dependOn(&licence.step);
+    const run = b.addRunArtifact(exe);
+    run.addPassthruArgs();
+    // ymir starts the ymir-server next to it.
+    run.step.dependOn(b.getInstallStep());
+    run.step.dependOn(gui_step);
+    run_step.dependOn(&run.step);
 }
 
 /// Clay (layout) from its C source, pinned by its build.zig.zon hash. Its licence (zlib) goes
