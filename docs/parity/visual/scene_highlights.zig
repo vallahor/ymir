@@ -40,7 +40,9 @@ fn file_spans(comptime File: type, arena: Allocator, raw: RawFile, spans: []cons
     if (@hasField(File, "spans")) {
         const list = try arena.alloc(@typeInfo(@FieldType(File, "spans")).pointer.child, spans.len);
         for (list, spans) |*dst, s| dst.* = .{
-            .start = s[0], .len = s[1], .role = @fromBackingInt(@as(u8, @intCast(s[2]))),
+            .start = s[0],
+            .len = s[1],
+            .role = @fromBackingInt(@as(u8, @intCast(s[2]))),
         };
         out.spans = list;
     }
@@ -64,8 +66,7 @@ fn wire_entry(arena: Allocator, spans: []const Triple) !wire.Value {
 
 /// `snapshot` and `files` are decoded from `bytes` by the fixture loader. Bind all targets
 /// before publishing new items; offsets are never recomputed from labels or hunk lines.
-pub fn materialize(comptime File: type, arena: Allocator, bytes: []const u8, sidecar: []const u8,
-    snapshot: *wire.Snapshot, files: []const RawFile) ![]const File {
+pub fn materialize(comptime File: type, arena: Allocator, bytes: []const u8, sidecar: []const u8, snapshot: *wire.Snapshot, files: []const RawFile) ![]const File {
     if (bytes.len > 128 * 1024 or sidecar.len > SIDECAR_BYTES_MAX) return error.InputTooLarge;
     const meta = try std.json.parseFromSliceLeaky(Sidecar, arena, sidecar, .{});
     if (meta.version != 1) return error.BadVersion;
@@ -110,7 +111,10 @@ pub fn materialize(comptime File: type, arena: Allocator, bytes: []const u8, sid
 }
 
 const TestFile = struct {
-    path: []const u8, add: u32, del: u32, patch: []const u8 = "",
+    path: []const u8,
+    add: u32,
+    del: u32,
+    patch: []const u8 = "",
     spans: []const struct { start: u32, len: u32, role: wire.HighlightRole } = &.{},
 };
 const TestInput = struct { snapshot: wire.Snapshot, diff: struct { files: []const RawFile } };
