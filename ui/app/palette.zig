@@ -1,7 +1,7 @@
 //! The lists of the `/` commands and the settings navigation. The top rows (`Level.root`) are
 //! the session's commands and skills (`commands/list`, a skill as `skill:NAME`) and the rows of
-//! this front end: `settings`, `theme` and `grammars`; the slash menu (`slash_menu.zig`) shows
-//! them for the composer's `/` word. The navigation shows the settings (`settings/schema`) and
+//! this front end: `settings`, `theme` and `grammars`. Slash suggestions use a separate catalog
+//! without these navigation actions. The navigation shows the settings (`settings/schema`) and
 //! their levels in a popup that takes every key. Typing filters the list of the level that shows
 //! (a fuzzy match: the matched characters show in the accent color); the better match comes
 //! first, and a tie keeps the list order. Up and Down move and wrap at the ends; a changed
@@ -548,12 +548,6 @@ pub const Palette = struct {
             };
             count += 1;
         }
-        // Front-end navigation stays reachable by typing its name, outside command discovery.
-        if (needle.len > 0) for (OWN) |own| {
-            if (!std.mem.startsWith(u8, own.label, needle)) continue;
-            buffer[count] = own;
-            count += 1;
-        };
         return ranked(buffer, count, needle);
     }
 
