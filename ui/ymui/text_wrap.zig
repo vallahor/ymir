@@ -122,7 +122,9 @@ const Wrapper = struct {
                 if (token_start != null and token_space == space) {
                     token_width += segment_width;
                 } else {
-                    if (token_start) |start| try wrapper.finish(start, token_end, token_space, token_width);
+                    if (token_start) |start| {
+                        try wrapper.finish(start, token_end, token_space, token_width);
+                    }
                     token_start = position;
                     token_space = space;
                     token_width = segment_width;
@@ -134,7 +136,13 @@ const Wrapper = struct {
         if (token_start) |start| try wrapper.finish(start, token_end, token_space, token_width);
     }
 
-    fn finish(wrapper: *Wrapper, start: u32, end: u32, space: bool, token_width: f32) Allocator.Error!void {
+    fn finish(
+        wrapper: *Wrapper,
+        start: u32,
+        end: u32,
+        space: bool,
+        token_width: f32,
+    ) Allocator.Error!void {
         assert(start < end);
         if (space) {
             if (wrapper.started) {
@@ -160,7 +168,8 @@ const Wrapper = struct {
 
     /// Ends the open piece; the next one starts at `start`.
     fn emit(wrapper: *Wrapper, start: u32) Allocator.Error!void {
-        try wrapper.out.append(wrapper.gpa, .{ .start = wrapper.piece_start, .end = wrapper.piece_end });
+        const piece: Piece = .{ .start = wrapper.piece_start, .end = wrapper.piece_end };
+        try wrapper.out.append(wrapper.gpa, piece);
         wrapper.piece_start = start;
         wrapper.piece_end = start;
         wrapper.x = 0;
@@ -244,7 +253,8 @@ const TestMeasure = struct {
         var previous_joiner = false;
         while (codepoints.nextCodepoint()) |codepoint| {
             const zero = (codepoint >= 0x300 and codepoint <= 0x36f) or codepoint == 0x200d or
-                (codepoint >= 0xfe00 and codepoint <= 0xfe0f) or (codepoint >= 0x1f3fb and codepoint <= 0x1f3ff);
+                (codepoint >= 0xfe00 and codepoint <= 0xfe0f) or
+                (codepoint >= 0x1f3fb and codepoint <= 0x1f3ff);
             const wide = (codepoint >= 0x4e00 and codepoint <= 0x9fff) or codepoint >= 0x1f300;
             if (!zero and !previous_joiner) cells += if (wide) 2 else 1;
             previous_joiner = codepoint == 0x200d;
@@ -298,7 +308,8 @@ test "ymui text_wrap: a combining mark and a joined emoji stay with their graphe
     // e and U+0301 make one cell.
     try expect_wrap("e\u{301}e\u{301}|e\u{301}", "e\u{301}e\u{301}e\u{301}", 2);
     // A thumb with a skin tone, then a family joined by U+200D: two cells each.
-    try expect_wrap("\u{1f44d}\u{1f3fd}|\u{1f468}\u{200d}\u{1f469}", "\u{1f44d}\u{1f3fd}\u{1f468}\u{200d}\u{1f469}", 3);
+    const emoji = "\u{1f44d}\u{1f3fd}\u{1f468}\u{200d}\u{1f469}";
+    try expect_wrap("\u{1f44d}\u{1f3fd}|\u{1f468}\u{200d}\u{1f469}", emoji, 3);
 }
 
 test "ymui text_wrap: a word goes on across two runs; bytes between runs do not show" {

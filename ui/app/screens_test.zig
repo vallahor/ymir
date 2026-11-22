@@ -483,11 +483,18 @@ const wrap_snapshot_json =
 ;
 
 /// The body of the reply in `wrap_snapshot_json`, as the model sent it.
-const wrap_reply = "The view gives each line one row, so a **long** line with `inline code` ends at the edge of the pane and the last word is lost.\n- A list item that is long enough to wrap keeps its later lines under its text\nsupercalifragilisticexpialidocious_and_more_letters_than_a_narrow_pane\n```\nconst a_very_long_code_line = call(with, many, arguments, that, do, not, fit, here);\n```";
+const wrap_reply = "The view gives each line one row, so a **long** line with `inline code` " ++
+    "ends at the edge of the pane and the last word is lost.\n" ++
+    "- A list item that is long enough to wrap keeps its later lines under its text\n" ++
+    "supercalifragilisticexpialidocious_and_more_letters_than_a_narrow_pane\n" ++
+    "```\n" ++
+    "const a_very_long_code_line = call(with, many, arguments, that, do, not, fit, here);\n" ++
+    "```";
 
 fn load_wrap_snapshot(app: *App, arena: std.mem.Allocator) !void {
     const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
-    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena, wrap_snapshot_json, options);
+    const snapshot =
+        try std.json.parseFromSliceLeaky(wire.Snapshot, arena, wrap_snapshot_json, options);
     try app.timeline.load(arena, snapshot);
 }
 
@@ -537,7 +544,9 @@ fn wrap_frames(
 }
 
 test "app timeline: long messages wrap at the width and again after a resize, in cells" {
-    try wrap_frames("timeline_wrap_cells.txt", "timeline_wrap_narrow_cells.txt", .cells(80, 40), .cells(44, 40));
+    const wide = "timeline_wrap_cells.txt";
+    const narrow = "timeline_wrap_narrow_cells.txt";
+    try wrap_frames(wide, narrow, .cells(80, 40), .cells(44, 40));
 }
 
 test "app timeline: long messages wrap at the width and again after a resize, in pixels" {
@@ -634,7 +643,11 @@ test "app timeline: a streamed reply wraps again; a width change wraps it again"
 const WideMeasure = struct {
     calls: u32 = 0,
 
-    pub fn measure_text(measure: *WideMeasure, _: ymui.metrics.TextRole, bytes: []const u8) ymui.metrics.Size {
+    pub fn measure_text(
+        measure: *WideMeasure,
+        _: ymui.metrics.TextRole,
+        bytes: []const u8,
+    ) ymui.metrics.Size {
         measure.calls += 1;
         var cells: f32 = 0;
         var view = std.unicode.Utf8View.initUnchecked(bytes);
