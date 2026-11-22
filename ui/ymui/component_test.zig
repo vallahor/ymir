@@ -314,6 +314,39 @@ test "ymui component: a text input with a caret and a selection in pixels" {
     try expect_field(pixels, @embedFile("testdata/field_pixels.txt"));
 }
 
+test "ymui component: a one-line input moves sideways so the caret stays in its box" {
+    var probe: Probe = try .init(.cells(12, 5), .{});
+    defer probe.deinit();
+    var bytes: [64]u8 = undefined;
+    var buffer: text_input.TextBuffer = .init(&bytes);
+    const screen: Field = .{ .buffer = &buffer };
+    _ = try probe.settle(screen);
+    try probe.t.click_tag(probe.ctx, "field");
+    try probe.t.write_text("abcdefghijklmnopqrstuvwxyz");
+    _ = try probe.settle(screen);
+    const box = probe.ctx.box_of(try probe.id_of("field")).?;
+    // The text has the columns 1 to 10 inside the border: the caret is on the last one, after
+    // the end of the text, which shows from "r".
+    var frame = try renderer.run_frame(probe.ctx, &probe.t, screen);
+    try std.testing.expectEqual(box.x + box.width - 2, frame.extras.caret.?.box.x);
+    const tail = "text 1,1 9x1 role=ui color=text \"rstuvwxyz\"";
+    try std.testing.expect(std.mem.indexOf(u8, probe.t.recorded(), tail) != null);
+    // A click on the first column in view places the caret before "r"; the view stays.
+    try probe.t.click(.{ .x = box.x + 1.2, .y = box.y + 1.5 });
+    try probe.t.write_text("X");
+    _ = try probe.settle(screen);
+    try std.testing.expectEqualStrings("abcdefghijklmnopqXrstuvwxyz", buffer.text());
+    frame = try renderer.run_frame(probe.ctx, &probe.t, screen);
+    try std.testing.expectEqual(box.x + 2, frame.extras.caret.?.box.x);
+    // Home brings the view back to the start.
+    try probe.t.press_key(.home, .{});
+    _ = try probe.settle(screen);
+    frame = try renderer.run_frame(probe.ctx, &probe.t, screen);
+    try std.testing.expectEqual(box.x + 1, frame.extras.caret.?.box.x);
+    const whole = "text 1,1 27x1 role=ui color=text \"abcdefghijklmnopqXrstuvwxyz\"";
+    try std.testing.expect(std.mem.indexOf(u8, probe.t.recorded(), whole) != null);
+}
+
 test "ymui component: G4, a drag in a text input keeps the capture outside its box" {
     var probe: Probe = try .init(.cells(20, 5), .{});
     defer probe.deinit();

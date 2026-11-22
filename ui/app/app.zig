@@ -154,6 +154,14 @@ pub const App = struct {
         return app.sessions.items[index].status;
     }
 
+    /// The open session's title (its id when it has none), else the program's name.
+    pub fn window_title(app: *const App) []const u8 {
+        const id = app.current() orelse return "ymir";
+        const index = app.find_session(id) orelse return id;
+        const title = app.session_title(index);
+        return if (title.len > 0) title else id;
+    }
+
     pub fn find_session(app: *const App, id: []const u8) ?u32 {
         for (app.sessions.items, 0..) |entry, index| {
             if (std.mem.eql(u8, app.text(entry.id), id)) return @intCast(index);
@@ -274,6 +282,7 @@ pub const App = struct {
     /// A popup takes the keys before the panes: the card and the palette take them all.
     pub fn run(app: *App, ctx: *Context) Error!void {
         const frame_metrics = &ctx.metrics;
+        try ctx.set_title(app.window_title());
         app.track_focus(ctx);
         const card_row: ?u32 = if (app.current() != null) app.card.sync(&app.timeline) else null;
         if (card_row) |row| {

@@ -249,6 +249,40 @@ test "tui renderer: golden bytes of frames with the caret, no change, and a resi
     try expectEqual(2, r.last.cells);
 }
 
+const Titled = struct {
+    title: []const u8,
+
+    pub fn run(screen: Titled, ctx: *ymui.Context) ymui.context.Error!void {
+        try ctx.set_title(screen.title);
+        _ = try ymui.label(ctx, @src(), "ab", .{});
+    }
+};
+
+test "tui title: a frame writes OSC 2 with the clean title only when it changes" {
+    var r: Renderer = undefined;
+    try r.init(gpa, std.testing.io, 4, 1, .{});
+    defer r.deinit();
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    // The first frame: the screen, then the title without its control bytes.
+    _ = try ymui.renderer.run_frame(ctx, &r, Titled{ .title = "fix\x1b]2;x\x07 it" });
+    const screen = "\x1b[?2026h\x1b[0m\x1b[2J\x1b[H\x1b[38;2;216;220;227mab\x1b[0m";
+    const end = "\x1b[?2026l";
+    const clean = "\x1b]2;fix]2;x it\x1b\\";
+    try std.testing.expectEqualStrings(screen ++ clean ++ end, r.output.written());
+    // The same title and screen: no byte.
+    _ = try ymui.renderer.run_frame(ctx, &r, Titled{ .title = "fix\x1b]2;x\x07 it" });
+    try std.testing.expectEqualStrings("", r.output.written());
+    // A new title alone.
+    _ = try ymui.renderer.run_frame(ctx, &r, Titled{ .title = "next" });
+    const next = "\x1b]2;next\x1b\\";
+    try std.testing.expectEqualStrings("\x1b[?2026h" ++ next ++ end, r.output.written());
+    // A resize draws the screen whole, with the title.
+    try r.resize(5, 1);
+    _ = try ymui.renderer.run_frame(ctx, &r, Titled{ .title = "next" });
+    try std.testing.expectEqualStrings(screen ++ next ++ end, r.output.written());
+}
+
 test "tui renderer: the measure follows the width method" {
     var r: Renderer = undefined;
     try r.init(gpa, std.testing.io, 4, 1, .{});
@@ -349,6 +383,42 @@ test "tui renderer: rule 2, a box with a label keeps its border off the text" {
     try expectEqual(rgb(theme.rgba(.surface)), run.r.front.cell(1, 1).style.bg);
     try expectEqual(rgb(theme.rgba(.text)), run.r.front.cell(1, 1).style.fg);
     try expectEqual(rgb(theme.rgba(.border)), run.r.front.cell(0, 0).style.fg);
+}
+
+const FocusedField = struct {
+    buffer: *ymui.text_input.TextBuffer,
+
+    pub fn run(screen: FocusedField, ctx: *ymui.Context) ymui.context.Error!void {
+        _ = try ymui.text_input.text_input(ctx, @src(), screen.buffer, .{ .focus = true });
+    }
+};
+
+test "tui renderer: the selected range of a focused input has its own fill" {
+    var run: ModelRun = undefined;
+    try run.init(12, 3);
+    defer run.deinit();
+    var bytes: [16]u8 = undefined;
+    var buffer: ymui.text_input.TextBuffer = .init(&bytes);
+    try buffer.set("hello");
+    const screen: FocusedField = .{ .buffer = &buffer };
+    try run.frame(screen);
+    try run.frame(screen);
+    // Shift+Left twice selects "lo".
+    const shift_left: ymui.event.Data = .{ .key = .{ .code = .left, .mods = .{ .shift = true } } };
+    try run.r.event_list.append(gpa, shift_left);
+    try run.r.event_list.append(gpa, shift_left);
+    try run.frame(screen);
+    try expect_row(&run.r.front, 1, "┃hello     ┃");
+    const theme = ymui.command.Theme.default;
+    const selected = rgb(theme.rgba(.text_selection));
+    const surface = rgb(theme.rgba(.surface));
+    for (1..4) |x| try expectEqual(surface, run.r.front.cell(@intCast(x), 1).style.bg);
+    for (4..6) |x| try expectEqual(selected, run.r.front.cell(@intCast(x), 1).style.bg);
+    try expectEqual(rgb(theme.rgba(.text)), run.r.front.cell(4, 1).style.fg);
+    // The fill differs from the fills of a chosen, focused or hovered row around the input.
+    for ([_]ymui.command.ColorToken{ .surface, .selection, .hover, .raised }) |token| {
+        try std.testing.expect(!std.meta.eql(selected, rgb(theme.rgba(token))));
+    }
 }
 
 test "tui renderer: the gallery through the terminal model, then a change" {

@@ -389,6 +389,11 @@ pub const Context = struct {
         ctx.extras.clipboard = try ctx.add_text(bytes);
     }
 
+    /// The window title of this frame (`Extras.title`): a renderer shows it when it changes.
+    pub fn set_title(ctx: *Context, bytes: []const u8) Error!void {
+        ctx.extras.title = try ctx.add_text(bytes);
+    }
+
     /// The caret of the focused input, with its box relative to the box of `owner`: the end of
     /// the frame places it in this frame's layout, so a box that moved takes its caret along.
     pub fn set_caret(ctx: *Context, owner: Id, caret: command.Caret) void {
