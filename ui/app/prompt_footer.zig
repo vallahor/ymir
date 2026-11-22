@@ -6,12 +6,8 @@ const menu = @import("slash_menu.zig");
 const Context = ymui.Context;
 const Error = ymui.context.Error;
 const Icon = ymui.command.Icon;
-const THINKING_SETTING = status_file.setting_index("thinking").?;
-const MODEL_LABEL_BYTES_MAX = status_file.MODEL_BYTES_MAX + " ·  ▾".len + longest: {
-    var longest: usize = 0;
-    for (status_file.SETTINGS[THINKING_SETTING].values) |level| longest = @max(longest, level.len);
-    break :longest longest;
-};
+const MODEL_LABEL_BYTES_MAX = status_file.MODEL_BYTES_MAX + " ·  ▾".len +
+    status_file.THINKING_LABEL_BYTES_MAX;
 
 pub const Action = enum { none, model, access, send, stop };
 const Control = enum { attach, model, access, mic, send, stop };
@@ -95,7 +91,8 @@ pub fn draw(
     const model_name = status.model();
     const name = if (model_name.len == 0) "no model" else model_name;
     var model_buffer: [MODEL_LABEL_BYTES_MAX]u8 = undefined;
-    const model = if (status.value_name(THINKING_SETTING)) |level|
+    var thinking: [status_file.THINKING_LABEL_BYTES_MAX]u8 = undefined;
+    const model = if (status.thinking_label(&thinking)) |level|
         std.mem.print(&model_buffer, "{s} · {s} ▾", .{ name, level }) catch unreachable
     else
         std.mem.print(&model_buffer, "{s} ▾", .{name}) catch unreachable;

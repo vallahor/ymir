@@ -441,7 +441,7 @@ test "app palette: Enter on a boolean asks for one write at its scope; the palet
     try testing.expectEqualStrings("auto_download", write.key);
     try testing.expectEqual(wire.WriteScope.project, write.scope);
     // The written value shows beside the key; Enter on it again turns it off.
-    app.take_setting("auto_download", .{ .bool = true });
+    app.take_setting(.{ .key = "auto_download", .value = .{ .bool = true } });
     try open_settings(&screen);
     try screen.t.write_text("auto");
     try screen.t.press_key(.enter, .{});
@@ -542,7 +542,7 @@ test "app themes: Enter writes the theme; the server's value keeps it" {
     };
     try testing.expectEqual(Intent{ .write_setting = setting }, app.take_intent());
     const theme_setting = &status_file.SETTINGS[status_file.THEME_SETTING];
-    app.take_setting("theme", status_file.value_json(theme_setting, targino));
+    app.take_setting(.{ .key = "theme", .value = status_file.value_json(theme_setting, targino) });
     try screen.settle();
     try testing.expectEqual(ymui.themes.ThemeId.targino, app.status.theme());
     try testing.expectEqual(background_of(.targino), background(&screen));
@@ -572,13 +572,13 @@ test "app themes: a theme this front end does not list shows the default and a n
     try screen.init(cells);
     defer screen.deinit();
     const app = &screen.app;
-    app.take_setting("theme", .{ .string = "nope" });
+    app.take_setting(.{ .key = "theme", .value = .{ .string = "nope" } });
     try screen.settle();
     try testing.expectEqual(ymui.themes.ThemeId.catppuccin_mocha, app.status.theme());
     const unknown = "theme nope is not a theme here: Catppuccin Mocha shows";
     try testing.expectEqualStrings(unknown, app.composer.notice());
     // A window has no terminal colors.
-    app.take_setting("theme", .{ .string = "terminal" });
+    app.take_setting(.{ .key = "theme", .value = .{ .string = "terminal" } });
     try screen.settle();
     try testing.expectEqual(ymui.themes.ThemeId.catppuccin_mocha, app.status.theme());
     const terminal = "theme terminal is not a theme here: Catppuccin Mocha shows";
@@ -587,9 +587,9 @@ test "app themes: a theme this front end does not list shows the default and a n
     // A terminal has them; its default is its own colors.
     app.status.host = .terminal;
     try testing.expectEqual(ymui.themes.ThemeId.terminal, app.status.theme());
-    app.take_setting("theme", .{ .string = "nope" });
+    app.take_setting(.{ .key = "theme", .value = .{ .string = "nope" } });
     try testing.expectEqual(ymui.themes.ThemeId.terminal, app.status.theme());
-    app.take_setting("theme", .{ .string = "targino" });
+    app.take_setting(.{ .key = "theme", .value = .{ .string = "targino" } });
     try testing.expectEqual(ymui.themes.ThemeId.targino, app.status.theme());
 }
 
@@ -807,8 +807,8 @@ fn status_frames(frame_metrics: Metrics, comptime golden: []const u8) !void {
     try screen.init(frame_metrics);
     defer screen.deinit();
     const app = &screen.app;
-    app.status.set_setting("model", .{ .string = "fake/m" });
-    app.status.set_setting("mode", .{ .string = "ask" });
+    app.status.set_setting(.{ .key = "model", .value = .{ .string = "fake/m" } });
+    app.status.set_setting(.{ .key = "mode", .value = .{ .string = "ask" } });
     app.status.update_stats(.{ .context_tokens = 12_345, .context_window = 200_000, .cost = 0.5 });
     app.timeline.turn_status = .running;
     try screen.settle();
@@ -850,9 +850,9 @@ test "app status: the chosen model shows; one the agent cannot run gets a no key
     const arena = arena_state.allocator();
     const no_key = "{\"model\":{\"id\":\"x\",\"provider\":\"anthropic\",\"x-ymir/usable\":false}}";
     const runs = "{\"model\":{\"id\":\"default\",\"provider\":\"claude-code\"}}";
-    app.status.set_setting("model", .{ .string = "anthropic/x" });
+    app.status.set_setting(.{ .key = "model", .value = .{ .string = "anthropic/x" } });
     const no_key_state = try std.json.parseFromSliceLeaky(wire.Value, arena, no_key, .{});
-    app.status.set_setting("x-ymir/state", no_key_state);
+    app.status.set_setting(.{ .key = "x-ymir/state", .value = no_key_state });
     try screen.settle();
     const model = "\"anthropic/x ▾\"";
     try testing.expect(std.mem.indexOf(u8, t.recorded(), model) != null);
@@ -860,9 +860,9 @@ test "app status: the chosen model shows; one the agent cannot run gets a no key
     try testing.expect(std.mem.indexOf(u8, t.recorded(), mark) != null);
 
     // Claude Code before its first turn: its default model, with no mark.
-    app.status.set_setting("model", .{ .string = "claude-code/default" });
+    app.status.set_setting(.{ .key = "model", .value = .{ .string = "claude-code/default" } });
     const runs_state = try std.json.parseFromSliceLeaky(wire.Value, arena, runs, .{});
-    app.status.set_setting("x-ymir/state", runs_state);
+    app.status.set_setting(.{ .key = "x-ymir/state", .value = runs_state });
     try screen.settle();
     const default_model = "\"claude-code/default ▾\"";
     try testing.expect(std.mem.indexOf(u8, t.recorded(), default_model) != null);
