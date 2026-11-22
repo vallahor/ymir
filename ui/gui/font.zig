@@ -175,8 +175,16 @@ pub const Fonts = struct {
 
     /// The font of `role` at `pixels_per_logical` (the ui scale times the density).
     pub fn sized(fonts: *const Fonts, role: TextRole, pixels_per_logical: f32) Sized {
-        const role_font = fonts.roles.get(role);
-        const wanted = @round(role_font.size * pixels_per_logical);
+        return fonts.label_font(.{ .role = role }, pixels_per_logical);
+    }
+
+    pub fn label_font(fonts: *const Fonts, kind: ymui.metrics.LabelType, density_ui: f32) Sized {
+        var role_font = fonts.roles.get(kind.role);
+        if (kind.style == .stat) {
+            role_font = fonts.roles.get(.mono);
+            role_font.size = @max(1, role_font.size - 2);
+        }
+        const wanted = @round(role_font.size * density_ui);
         const pixels: u16 = @intFromFloat(std.math.clamp(wanted, PIXELS_MIN, PIXELS_MAX));
         if (system.available) if (fonts.native) |set| {
             const slot = system.ym_fonts_slot(set, native_slot(role_font.face), role_font.size);

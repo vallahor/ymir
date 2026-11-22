@@ -63,16 +63,26 @@ pub const Options = struct {
 /// context holds it from `begin` to `end` only.
 pub const MeasureText = struct {
     function: *const fn (renderer: *anyopaque, role: TextRole, text: []const u8) Size,
+    label_function: ?*const fn (*anyopaque, metrics_file.LabelType, []const u8) Size = null,
     renderer: *anyopaque,
     /// Changes when the measure of a text changes (a new density, ui scale or font): a cache
     /// of measured text keys on it with the width.
     generation: u32 = 0,
+
+    pub fn label(measure: MeasureText, kind: metrics_file.LabelType, bytes: []const u8) Size {
+        if (measure.label_function) |call| return call(measure.renderer, kind, bytes);
+        return measure.function(measure.renderer, kind.role, bytes);
+    }
 
     /// The measure of a renderer type with `fn measure_text(*R, TextRole, []const u8) Size`,
     /// and `fn measure_generation(*const R) u32` if its measure can change (else 0).
     pub fn of(renderer: anytype) MeasureText {
         const R = @TypeOf(renderer.*);
         const Adapter = struct {
+            fn label(opaque_renderer: *anyopaque, kind: metrics_file.LabelType, bytes: []const u8) Size {
+                const typed: *R = @ptrCast(@alignCast(opaque_renderer));
+                return typed.measure_label(kind, bytes);
+            }
             fn measure(opaque_renderer: *anyopaque, role: TextRole, text: []const u8) Size {
                 const typed: *R = @ptrCast(@alignCast(opaque_renderer));
                 return typed.measure_text(role, text);
@@ -80,7 +90,12 @@ pub const MeasureText = struct {
         };
         const has_generation = @hasDecl(R, "measure_generation");
         const generation = if (has_generation) renderer.measure_generation() else 0;
-        return .{ .function = Adapter.measure, .renderer = renderer, .generation = generation };
+        return .{
+            .function = Adapter.measure,
+            .label_function = if (@hasDecl(R, "measure_label")) Adapter.label else null,
+            .renderer = renderer,
+            .generation = generation,
+        };
     }
 };
 
@@ -376,7 +391,9 @@ pub const Context = struct {
         var text_config = config;
         text_config.user_data = encode(index);
         // Keep differently sized labels apart in Clay's measurement cache.
-        text_config.font_id = (@as(u16, @backingInt(data.icon)) << 4) | @backingInt(data.role);
+        text_config.font_id = (@as(u16, @backingInt(data.icon_size)) << 13) |
+            (@as(u16, @backingInt(data.type_style)) << 11) |
+            (@as(u16, @backingInt(data.icon)) << 4) | @backingInt(data.role);
         if (data.text_width == .advance) text_config.font_id |= 1 << 15;
         clay.Clay__OpenTextElement(.{
             .length = @intCast(span.len),
@@ -415,6 +432,12 @@ pub const Context = struct {
         var size = measure.function(measure.renderer, role, bytes);
         size.width = ctx.metrics.text_width(size.width);
         return size;
+    }
+
+    /// The same type and advances as the corresponding label command.
+    pub fn label_size(ctx: *const Context, kind: metrics_file.LabelType, bytes: []const u8) Size {
+        assert(ctx.in_frame);
+        return ctx.measure.?.label(kind, bytes);
     }
 
     /// Puts `bytes` on the clipboard at the end of the frame (`Extras.clipboard`).
@@ -713,28 +736,25 @@ fn measure_text(
 ) callconv(.c) clay.Dimensions {
     const ctx: *Context = @ptrCast(@alignCast(user_data.?));
     const index = decode(config.user_data);
-    const role: TextRole = if (index == .none) .ui else ctx.data.items[@backingInt(index)].role;
-    if (index != .none and ctx.metrics.unit == .pixel) {
-        const icon = ctx.data.items[@backingInt(index)].icon;
-        if (icon != .none) {
-            const side = icon.side(&ctx.metrics);
-            return .{ .width = side, .height = side };
-        }
+    const data: UserData = if (index == .none) .{} else ctx.data.items[@backingInt(index)];
+    if (data.icon != .none and ctx.metrics.unit == .pixel) {
+        const side = data.icon_size.pixels(data.icon) * ctx.metrics.line / 20;
+        return .{ .width = side, .height = side };
     }
     const bytes = if (slice.chars) |chars| chars[0..@intCast(slice.length)] else "";
     const measure = ctx.measure.?;
-    var size = measure.function(measure.renderer, role, bytes);
+    const kind: metrics_file.LabelType = .{ .role = data.role, .style = data.type_style };
+    var size = measure.label(kind, bytes);
     // Clay asks for one word at a time. Round once per complete label, not once per
     // fragment: rounding the fragments would move the last word of a long line.
     if (ctx.metrics.density > 0 and index != .none and bytes.len > 0) {
-        const data = ctx.data.items[@backingInt(index)];
         if (data.text_width == .advance) return .{ .width = size.width, .height = size.height };
         const all = ctx.event_text(data.contents);
         if (bytes.ptr + bytes.len == all.ptr + all.len) {
             const raw = if (bytes.len == all.len)
                 size.width
             else
-                measure.function(measure.renderer, role, all).width;
+                measure.label(kind, all).width;
             size.width += ctx.metrics.text_width(raw) - raw;
         }
     }

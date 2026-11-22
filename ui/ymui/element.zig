@@ -81,6 +81,7 @@ pub const LabelOptions = struct {
     key: Key = .none,
     tag: []const u8 = "",
     role: metrics.TextRole = .ui,
+    type_style: metrics.TypeStyle = .normal,
     color: ColorToken = .text,
     /// The code role of the text: the theme's code color replaces `color`'s.
     code: command.CodeRole = .none,
@@ -88,6 +89,7 @@ pub const LabelOptions = struct {
     wrap: Wrap = .words,
     text_width: command.TextWidth = .label,
     icon: command.Icon = .none,
+    icon_size: command.IconSize = .normal,
     file_icon: ?command.FileIcon = null,
     /// The target of a link text; empty: not a link. A terminal gets it as OSC 8.
     link: []const u8 = "",
@@ -207,11 +209,13 @@ pub fn label(ctx: *Context, src: SourceLocation, text: []const u8, options: Labe
         },
     }, .{
         .role = options.role,
+        .type_style = options.type_style,
         .mods = options.mods,
         .text_width = options.text_width,
         .color = options.color,
         .code = options.code,
         .icon = options.icon,
+        .icon_size = options.icon_size,
         .file_icon = options.file_icon,
         .link = link,
         .tag = tag,

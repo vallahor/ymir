@@ -366,6 +366,74 @@ test "gui paint: each glyph starts where the measure of the text before it ends"
     try expect_parity(2, .bold, "AVA To Wave");
 }
 
+test "gui paint: Diff label uses its declared icon size inside a larger box" {
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    const commands = [_]Command{.{
+        .box = .{ .x = 1, .y = 2, .width = 40, .height = 40 },
+        .data = @fromBackingInt(0),
+        .kind = .{ .text = .{ .text = .{ .start = 0, .len = 1 }, .color = WHITE } },
+    }};
+    for ([_]ymui.command.IconSize{ .small, .medium }, [_]i32{ 24, 28 }) |size, pixels| {
+        const frame: Frame = .{
+            .metrics = .pixels(.{ .width = 400, .height = 300 }, 1),
+            .commands = &commands,
+            .data = &.{.{ .icon = .close, .icon_size = size }},
+            .text = "x",
+        };
+        var recorder: Recorder = .init();
+        defer recorder.deinit();
+        try paint.paint(&frame, &recorder, fixture.resources(), scale_of(2), RED);
+        const glyph = fixture.atlas.icon(&fixture.fonts, .lucide, @import("icon.zig").codepoint(.close), @intCast(pixels));
+        try std.testing.expectEqual(1, recorder.targets.items.len);
+        try std.testing.expectEqual(PixelRect{
+            .x = 2 + @divFloor(80 - pixels, 2) + glyph.offset_x,
+            .y = 4 + @divFloor(80 - pixels, 2) + glyph.offset_y,
+            .width = glyph.area.width,
+            .height = glyph.area.height,
+        }, recorder.targets.items[0]);
+    }
+}
+
+test "gui paint: Diff label measures and draws the same compact mono run" {
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    const kind: ymui.metrics.LabelType = .{ .role = .mono, .style = .stat };
+    const scale = scale_of(2);
+    const fonts = &fixture.fonts;
+    const size = paint.measure_label(fonts, kind, "+3", scale);
+    const sized = fonts.label_font(kind, 2);
+    try std.testing.expectEqual(font.Face.mono, sized.face);
+    try std.testing.expectEqual(22, sized.pixels);
+    try std.testing.expectEqual(17, size.height);
+    const commands = [_]Command{.{
+        .box = .{ .width = size.width, .height = size.height },
+        .data = @fromBackingInt(0),
+        .kind = .{ .text = .{ .text = .{ .start = 0, .len = 2 }, .color = WHITE } },
+    }};
+    const frame: Frame = .{
+        .metrics = .pixels(.{ .width = 400, .height = 300 }, 1),
+        .commands = &commands,
+        .data = &.{.{ .role = kind.role, .type_style = kind.style }},
+        .text = "+3",
+    };
+    var recorder: Recorder = .init();
+    defer recorder.deinit();
+    try paint.paint(&frame, &recorder, fixture.resources(), scale, RED);
+    try std.testing.expectEqual(2, recorder.targets.items.len);
+    var run: font.Run = .{ .fonts = fonts, .sized = sized, .bytes = "+3" };
+    for (recorder.targets.items) |actual| {
+        const placed = run.next() orelse return error.MissingGlyph;
+        const entry = fixture.atlas.glyph(fonts, placed.glyph, sized.pixels);
+        const origin: i32 = @intFromFloat(@round(placed.x));
+        try std.testing.expectEqual(origin + entry.offset_x, actual.x);
+        try std.testing.expectEqual(@as(i32, entry.area.width), actual.width);
+        try std.testing.expectEqual(@as(i32, entry.area.height), actual.height);
+    }
+    try std.testing.expect(run.next() == null);
+    try std.testing.expectEqual(run.pen / scale.density, size.width);
+}
+
 test "gui paint: kerning narrows the measure, and the measure is the drawn width" {
     var fixture: Fixture = try .init();
     defer fixture.deinit();
