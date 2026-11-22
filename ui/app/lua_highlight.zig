@@ -228,7 +228,10 @@ test "lua highlight: keywords, names, strings, numbers and a line comment" {
 test "lua highlight: a long string and a long comment go on to the next line" {
     const string_2: State = .{ .long = .string, .level = 2 };
     try expect_tokens("s = [==[a", .{}, &.{ .{ .plain, "s = " }, .{ .string, "[==[a" } }, string_2);
-    try expect_tokens("b]=]c]==] x", string_2, &.{ .{ .string, "b]=]c]==]" }, .{ .plain, " x" } }, .{});
+    try expect_tokens("b]=]c]==] x", string_2, &.{
+        .{ .string, "b]=]c]==]" },
+        .{ .plain, " x" },
+    }, .{});
     try expect_tokens("--[[ a", .{}, &.{.{ .comment, "--[[ a" }}, .{ .long = .comment });
     try expect_tokens("b ]]", .{ .long = .comment }, &.{.{ .comment, "b ]]" }}, .{});
     try expect_tokens("--[[x]] y", .{}, &.{ .{ .comment, "--[[x]]" }, .{ .plain, " y" } }, .{});
@@ -239,6 +242,10 @@ test "lua highlight: a long string and a long comment go on to the next line" {
 
 test "lua highlight: an open short string ends at the line end; a lone bracket is plain" {
     try expect_tokens("\"ab", .{}, &.{.{ .string, "\"ab" }}, .{});
-    try expect_tokens("a[1]", .{}, &.{ .{ .plain, "a[" }, .{ .number, "1" }, .{ .plain, "]" } }, .{});
+    try expect_tokens("a[1]", .{}, &.{
+        .{ .plain, "a[" },
+        .{ .number, "1" },
+        .{ .plain, "]" },
+    }, .{});
     try expect_tokens("\"a\\", .{}, &.{.{ .string, "\"a\\" }}, .{});
 }
