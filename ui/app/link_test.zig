@@ -209,7 +209,8 @@ test "worker tabs: snapshot, preview, pin, resync and close follow session ids" 
     try testing.expectEqualStrings("w_b", app.worker_tab_id(app.active_worker_tab().?));
     app.close_worker_tab(0);
     try testing.expectEqual(null, app.active_worker_tab());
-    try testing.expectEqualStrings("w_a", app.worker_tab_label(0));
+    try testing.expectEqualStrings("w_a", app.worker_tab_id(0));
+    try testing.expectEqualStrings("Unnamed worker", app.worker_tab_label(0));
     try app.set_current("s_2");
     try testing.expectEqual(0, app.worker_tab_count());
     try testing.expectEqual(0, app.worker_count());
@@ -221,8 +222,38 @@ test "worker tabs: snapshot, preview, pin, resync and close follow session ids" 
     }
     try testing.expect(app.workers.load(&workers));
     try testing.expectEqual(capacity, app.worker_count());
-    try testing.expectEqualStrings("w_1", app.worker_label(0));
+    try testing.expectEqualStrings("w_1", app.workers.session_id(0));
     try testing.expectEqualStrings("s_2", app.current().?);
+}
+
+test "worker tabs: the bar changes ends without changing content and Back restores Main" {
+    var app: App = .init(testing.allocator);
+    defer app.deinit();
+    try app.set_current("root");
+    try app.workers.update(.{ .session = "worker_1", .state = "running" });
+    app.open_worker(0);
+    const ctx = try Context.create(testing.allocator, .{});
+    defer ctx.destroy(testing.allocator);
+    var t: Testing = .init(testing.allocator, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    var top_y: f32 = 0;
+    for ([_]bool{ false, true }) |bottom| {
+        app.take_setting("worker_bar_bottom", .{ .bool = bottom });
+        _ = try t.settle(ctx, &app);
+        const title = ctx.box_of(ctx.find_tag("worker_bar_title").?).?;
+        const back = ctx.box_of(ctx.find_tag("worker_bar_back").?).?;
+        const card = ctx.box_of(ctx.find_tag("center_card").?).?;
+        try testing.expectApproxEqAbs(card.center().x, title.center().x, 1);
+        try testing.expectApproxEqAbs(back.center().y, title.center().y, 1);
+        try testing.expect(ctx.find_tag("prompt") == null);
+        if (bottom) try testing.expect(title.center().y > card.center().y and title.y > top_y);
+        if (!bottom) top_y = title.y;
+    }
+    try t.click_tag(ctx, "worker_bar_back");
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(null, app.active_worker_tab());
+    try testing.expectEqual(1, app.worker_tab_count());
+    try testing.expect(ctx.find_tag("prompt") != null);
 }
 
 test "worker tabs: only the root's fresh updates change the roster; worker input stays local" {
@@ -251,7 +282,7 @@ test "worker tabs: only the root's fresh updates change the roster; worker input
     , .{});
     try testing.expectEqual(.applied, try link.apply(&app, scratch, .{ .event = event }));
     try testing.expectEqual(1, app.worker_count());
-    try testing.expectEqualStrings("done", app.workers.state(0));
+    try testing.expectEqualStrings("Done", app.workers.status(0));
     // Keyboard, paste and Escape on the read-only worker must not reach Main's draft.
     const ctx = try Context.create(testing.allocator, .{});
     defer ctx.destroy(testing.allocator);

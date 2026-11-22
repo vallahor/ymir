@@ -435,7 +435,7 @@ pub fn main_strip(view: *DiffView, ctx: *Context, sizes: Sizes, app: *App) Error
         const worker: u32 = @intCast(i);
         var buf: [TAG_BYTES_MAX]u8 = undefined;
         const result = try center_tab(view, ctx, sizes, .{
-            .key = .{ .text = app.worker_tab_id(worker) },
+            .key = .{ .number = app.workers.view_keys[app.workers.index_at(worker)] },
             .tag = std.mem.print(&buf, "worker_tab_{d}", .{worker}) catch unreachable,
             .label = app.worker_tab_label(worker),
             .active = active == worker,

@@ -177,6 +177,7 @@ pub const App = struct {
     toasts: toasts_file.Toasts = .{},
     /// The right pane covers the frame (its expand button, Shift+Escape).
     panel_maxed: bool = false,
+    worker_bar_bottom: bool = false,
 
     pub fn init(gpa: Allocator) App {
         return .{ .gpa = gpa, .timeline = .init(gpa) };
@@ -198,7 +199,9 @@ pub const App = struct {
     }
 
     pub fn worker_label(app: *const App, index: u32) []const u8 {
-        return app.workers.label(index);
+        std.debug.assert(index < app.worker_count());
+        // The worker roster has no display title or plan step. Never show a run ID as a title.
+        return "Unnamed worker";
     }
 
     pub fn open_worker(app: *App, index: u32) void {
@@ -213,7 +216,7 @@ pub const App = struct {
 
     /// The wire carries the run id and state, but no separate display name.
     pub fn worker_tab_id(app: *const App, index: u32) []const u8 {
-        return app.worker_label(app.workers.index_at(index));
+        return app.workers.session_id(app.workers.index_at(index));
     }
 
     pub fn worker_tab_label(app: *const App, index: u32) []const u8 {
@@ -420,7 +423,14 @@ pub const App = struct {
     pub fn take_setting(app: *App, key: []const u8, value: wire.Value) void {
         app.status.set_setting(key, value);
         app.palette.schema.take(key, value);
-        if (!std.mem.eql(u8, key, "theme")) return;
+        const Setting = enum { worker_bar_bottom, theme };
+        switch (std.meta.stringToEnum(Setting, key) orelse return) {
+            .worker_bar_bottom => {
+                if (value == .bool) app.worker_bar_bottom = value.bool;
+                return;
+            },
+            .theme => {},
+        }
         const name = switch (value) {
             .string => |name| name,
             else => return,
@@ -738,6 +748,50 @@ pub const App = struct {
         card_row: ?u32,
     };
 
+    fn draw_worker_bar(app: *App, ctx: *Context, tab: u32, width: f32) Error!void {
+        if (app.worker_bar_bottom) {
+            _ = try ymui.box_begin(ctx, @src(), .{ .height = .grow });
+            ymui.box_end(ctx);
+        }
+        _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .padding = .toolbar_pad });
+        defer ymui.column_end(ctx);
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .width = .grow,
+            .align_y = .center,
+            .fill = .raised,
+            .padding = .sm,
+            .radius = .card,
+        });
+        defer ymui.row_end(ctx);
+
+        const back = "Back to main";
+        const title = app.worker_tab_label(tab);
+        const inset: f32 = @floatFromInt(ctx.metrics.space(.sm));
+        const reserve = @min(ctx.text_size(.ui, back).width + 2 * inset, width * 0.24);
+        _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = reserve } });
+        ymui.box_end(ctx);
+        const owner = try ymui.row_begin(ctx, @src(), .{
+            .key = .{ .number = app.workers.view_keys[app.workers.index_at(tab)] },
+            .tag = "worker_bar_title",
+            .width = .grow,
+            .align_x = .center,
+        });
+        _ = try ymui.label(ctx, @src(), title, .{});
+        ymui.row_end(ctx);
+        var buf: [96]u8 = undefined;
+        const tip = std.mem.print(&buf, "{s}\nRuns on its own · {s}", .{
+            title, app.workers.status(app.workers.index_at(tab)),
+        }) catch unreachable;
+        try ymui.tooltip(ctx, owner, tip, .above);
+
+        _ = try ymui.row_begin(ctx, @src(), .{ .width = .{ .fixed = reserve }, .align_x = .end });
+        defer ymui.row_end(ctx);
+        if (try ymui.button(ctx, @src(), back, .{ .tag = "worker_bar_back" })) {
+            app.activate_worker_tab(null);
+            ctx.refresh(@src());
+        }
+    }
+
     /// The center card: the timeline, a popup, the composer and the status row.
     fn draw_center(app: *App, ctx: *Context, center: Center) Error!void {
         const lines_total = center.lines_total;
@@ -760,12 +814,7 @@ pub const App = struct {
         // Main owns the writable connection and draft. A worker shows its real run state,
         // never Main's composer or request card. On return, input resumes next frame.
         if (app.active_worker_tab() != null or before != null) {
-            if (app.active_worker_tab()) |tab| {
-                _ = try ymui.label(ctx, @src(), app.worker_tab_label(tab), .{});
-                _ = try ymui.label(ctx, @src(), "Runs on its own", .{});
-                const state = app.workers.state(app.workers.index_at(tab));
-                _ = try ymui.label(ctx, @src(), state, .{});
-            }
+            if (app.active_worker_tab()) |tab| try app.draw_worker_bar(ctx, tab, center.width);
             if (ctx.metrics.unit == .pixel) ymui.column_end(ctx);
             frame_layout.card_end(ctx);
             return;
