@@ -34,7 +34,10 @@ const PixelRect = paint.PixelRect;
 
 pub const Error = error{SdlFailed};
 pub const InitError = Error || font.Error || error{OutOfMemory};
-pub const WaitError = Error || ymui.event.Error || std.Thread.SpawnError || error{ OutOfMemory, RenderDeviceLost };
+pub const WaitError = Error || ymui.event.Error || std.Thread.SpawnError || error{
+    OutOfMemory,
+    RenderDeviceLost,
+};
 
 pub const Options = struct {
     title: [:0]const u8 = "ymir",
@@ -791,7 +794,12 @@ const Recorder = struct {
     pub fn fill(r: *Recorder, rect: PixelRect, color: Rgba) Recorder.Error!void {
         r.list.add_fill(rect, color);
     }
-    pub fn image(r: *Recorder, source: font.Area, target: PixelRect, color: Rgba) Recorder.Error!void {
+    pub fn image(
+        r: *Recorder,
+        source: font.Area,
+        target: PixelRect,
+        color: Rgba,
+    ) Recorder.Error!void {
         r.list.add_image(source, target, color);
     }
     pub fn upload(r: *Recorder, atlas: *const font.Atlas, area: font.Area) Recorder.Error!void {
@@ -990,7 +998,9 @@ pub fn run(
     // The program's loop: it ends when the window closes, after `frames_max` or on an error.
     while (!r.quit_requested) {
         if (schedule.due(r.now_ms())) {
-            const reason: frame_stats.Reason = if (frames == 0) .initial else if (frames_max != null)
+            const reason: frame_stats.Reason = if (frames == 0)
+                .initial
+            else if (frames_max != null)
                 .forced
             else if (schedule.input) .input else .deadline;
             const frame = try r.draw(ctx, screen, report, reason);

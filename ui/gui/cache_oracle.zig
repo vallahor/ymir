@@ -72,7 +72,8 @@ fn check_work(renderer: *const Renderer, ctx: *const ymui.Context, stage: Stage)
                         if (!renderer.grid.is_dirty(x, y)) continue;
                         std.debug.print("({d},{d})", .{ x, y });
                         const tile = renderer.grid.tile_rect(x, y);
-                        for ([_]Rect{ left, right }, [_]*u32{ &sidebar_tiles, &diff_tiles }) |pane, n| {
+                        const counts = [_]*u32{ &sidebar_tiles, &diff_tiles };
+                        for ([_]Rect{ left, right }, counts) |pane, n| {
                             const x0: f32 = @floatFromInt(tile.x);
                             const y0: f32 = @floatFromInt(tile.y);
                             const x1: f32 = @floatFromInt(tile.x + tile.width);
@@ -82,8 +83,13 @@ fn check_work(renderer: *const Renderer, ctx: *const ymui.Context, stage: Stage)
                         }
                     }
                 }
-                std.debug.print(" sidebar_tiles={d} diff_card_tiles={d} replay_fills={d} replay_images={d} composites={d}\n", .{
-                    sidebar_tiles, diff_tiles, work.replay_fills, work.replay_images, work.composites,
+                std.debug.print(" sidebar_tiles={d} diff_card_tiles={d} replay_fills={d}" ++
+                    " replay_images={d} composites={d}\n", .{
+                    sidebar_tiles,
+                    diff_tiles,
+                    work.replay_fills,
+                    work.replay_images,
+                    work.composites,
                 });
                 try testing.expectEqual(0, sidebar_tiles);
                 try testing.expectEqual(0, diff_tiles);
