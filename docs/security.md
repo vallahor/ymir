@@ -101,9 +101,10 @@ A worker shows no card. Its ask goes to its parent, the holder, which answers in
   the action, the rule and the chain. Only `once` allows a worker's call; `session`, `project` and `deny` refuse it.
 
 Only the holder of an ask answers it, once, and the worker accepts only the answer to its own ask. A message is
-never an answer: `msg` refuses a text that starts with `[ymir approval] ` and a reply to such a mail. An ask with no
-answer after `ask_timeout_s` is a deny. A holder that ended, or a top session that no user watches, is a deny at
-once. The refusal tells the worker who denied the call and why, so it can report the block.
+never an answer: `msg` refuses a text that starts with `[ymir approval` (any case, after white space: a wake
+or an item mail) and a reply to such a mail. An ask with no answer after `ask_timeout_s` is a deny. A holder that
+ended, or a top session that no user watches, is a deny at once. The refusal tells the worker who denied the call
+and why, so it can report the block.
 
 A holder can send an action that its policy allows on to someone else, with the policy key `escalate`:
 
