@@ -147,7 +147,15 @@ fn is_choice(choices: []const []const u8, text: []const u8) bool {
     return false;
 }
 
+/// The most bytes of a model setting.
+pub const MODEL_BYTES_MAX = 256;
+
+/// `provider/id`: both parts not empty, at most MODEL_BYTES_MAX bytes, no space or control byte.
 fn is_model(text: []const u8) bool {
+    if (text.len > MODEL_BYTES_MAX) return false;
+    for (text) |byte| {
+        if (byte <= ' ' or byte == 0x7f) return false;
+    }
     const slash = std.mem.findScalar(u8, text, '/') orelse return false;
     return slash > 0 and slash < text.len - 1;
 }
@@ -974,6 +982,15 @@ test "settings merge: write checks" {
     try testing.expectEqual(WriteCheck.scope, try write_check(gpa, .default, "mode", "\"ask\""));
     try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .global, "model", "\"nope\""));
     try testing.expectEqual(WriteCheck.ok, try write_check(gpa, .session, "model", null));
+    try testing.expectEqual(WriteCheck.ok, try write_check(gpa, .session, "model", "\"a/b\""));
+    // A control byte, a space or a text past MODEL_BYTES_MAX is not a model.
+    const control = "\"a/b\\u0001\"";
+    try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .session, "model", control));
+    const space = "\"a/b c\"";
+    try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .session, "model", space));
+    const id: [MODEL_BYTES_MAX]u8 = @splat('b');
+    const long = "\"a/" ++ id ++ "\"";
+    try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .session, "model", long));
     try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .session, "x", "not json"));
     try testing.expectEqual(WriteCheck.scope, try write_check(gpa, .session, "x-ymir/start", "{}"));
     var buffer: [256]u8 = undefined;

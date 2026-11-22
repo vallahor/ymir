@@ -145,7 +145,12 @@ pub const View = struct {
                     while (lines.next()) |part| {
                         if (part.len == 0) continue;
                         const start: u32 = @intCast(part.ptr - row.extra.ptr);
-                        const failure: Line = .{ .row = index, .kind = .failure, .start = start, .len = @intCast(part.len) };
+                        const failure: Line = .{
+                            .row = index,
+                            .kind = .failure,
+                            .start = start,
+                            .len = @intCast(part.len),
+                        };
                         if (!try view.add(gpa, failure)) break :full false;
                     }
                     break :full true;

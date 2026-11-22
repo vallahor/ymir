@@ -443,11 +443,14 @@ fn hint(level: Level) []const u8 {
 /// The models level with no row: a model of a provider with a key is typed, not listed.
 pub const NO_MODEL_TEXT = "No model listed: type provider/id, such as anthropic/MODEL";
 
-/// `provider/id`: a provider, a slash and an id, with no space.
+/// `provider/id`: a provider, a slash and an id, with no space or control byte.
 fn model_shaped(bytes: []const u8) bool {
     const slash = std.mem.findScalar(u8, bytes, '/') orelse return false;
     if (slash == 0 or slash + 1 == bytes.len) return false;
-    return std.mem.findAny(u8, bytes, " \t") == null;
+    for (bytes) |byte| {
+        if (byte <= ' ' or byte == 0x7f) return false;
+    }
+    return true;
 }
 
 /// `haystack` holds `needle`, with ASCII letters of either case equal.
@@ -532,6 +535,7 @@ test "palette: a typed provider/id that the list does not hold is a row; a liste
         .{ .filter = "/x", .typed_row = false },
         .{ .filter = "a/", .typed_row = false },
         .{ .filter = "a/b c", .typed_row = false },
+        .{ .filter = "a/b\x01", .typed_row = false },
     };
     for (cases) |case| {
         @memcpy(palette.filter_bytes[0..case.filter.len], case.filter);
