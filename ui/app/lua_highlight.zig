@@ -29,14 +29,17 @@ pub const State = packed struct(u8) {
 
 /// The keywords; the ones that change the flow (a branch, a loop, a jump) are `keyword_control`.
 const KEYWORDS = std.StaticStringMap(TokenKind).initComptime(.{
-    .{ "and", .keyword },           .{ "break", .keyword_control },  .{ "do", .keyword },
-    .{ "else", .keyword_control },  .{ "elseif", .keyword_control }, .{ "end", .keyword },
-    .{ "false", .keyword },         .{ "for", .keyword_control },    .{ "function", .keyword },
-    .{ "goto", .keyword_control },  .{ "if", .keyword_control },     .{ "in", .keyword },
-    .{ "local", .keyword },         .{ "nil", .keyword },            .{ "not", .keyword },
-    .{ "or", .keyword },            .{ "repeat", .keyword_control }, .{ "return", .keyword_control },
-    .{ "then", .keyword_control },  .{ "true", .keyword },           .{ "until", .keyword_control },
-    .{ "while", .keyword_control },
+    .{ "and", .keyword },            .{ "break", .keyword_control },
+    .{ "do", .keyword },             .{ "else", .keyword_control },
+    .{ "elseif", .keyword_control }, .{ "end", .keyword },
+    .{ "false", .keyword },          .{ "for", .keyword_control },
+    .{ "function", .keyword },       .{ "goto", .keyword_control },
+    .{ "if", .keyword_control },     .{ "in", .keyword },
+    .{ "local", .keyword },          .{ "nil", .keyword },
+    .{ "not", .keyword },            .{ "or", .keyword },
+    .{ "repeat", .keyword_control }, .{ "return", .keyword_control },
+    .{ "then", .keyword_control },   .{ "true", .keyword },
+    .{ "until", .keyword_control },  .{ "while", .keyword_control },
 });
 
 /// The tokens of one line, one per `next` call. Adjacent plain parts come as one token. Each
