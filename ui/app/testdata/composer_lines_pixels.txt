@@ -13,11 +13,16 @@ text 191,22 32x16 role=ui color=muted "idle"
 scissor_end 0,0 0x0
 border 0,0 224x300 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar
 text 224,0 96x16 role=ui color=muted "No items yet"
-scissor_start 224,248 676x52
-rectangle 224,248 676x52 color=surface radius=none tag=prompt
-text 226,250 56x16 role=ui color=text "Fix the"
-text 226,266 48x16 role=ui color=text "parser"
-text 226,282 24x16 role=ui color=text "now"
-border 224,248 676x52 color=focus kind=focus radius=none width=2,2,2,2 tag=prompt
+scissor_start 224,228 676x52
+rectangle 224,228 676x52 color=surface radius=none tag=prompt
+text 226,230 56x16 role=ui color=text "Fix the"
+text 226,246 48x16 role=ui color=text "parser"
+text 226,262 24x16 role=ui color=text "now"
+border 224,228 676x52 color=focus kind=focus radius=none width=2,2,2,2 tag=prompt
 scissor_end 0,0 0x0
-caret 250,282 1x16 shape=bar
+scissor_start 224,280 676x20
+text 708,282 64x16 role=ui color=muted "no model" tag=status_model
+text 776,282 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
+text 860,282 40x16 role=ui color=muted "$0.00" tag=status_cost
+scissor_end 0,0 0x0
+caret 250,262 1x16 shape=bar

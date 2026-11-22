@@ -1,8 +1,13 @@
 frame cell 120x10
 rectangle 0,0 120x10 color=background radius=none tag=app
 text 0,0 12x1 role=ui color=muted "No items yet"
-scissor_start 0,7 120x3
-rectangle 0,7 120x3 color=surface radius=none tag=prompt
-border 0,7 120x3 color=focus kind=focus radius=none width=1,1,1,1 tag=prompt
+scissor_start 0,6 120x3
+rectangle 0,6 120x3 color=surface radius=none tag=prompt
+border 0,6 120x3 color=focus kind=focus radius=none width=1,1,1,1 tag=prompt
 scissor_end 0,0 0x0
-caret 1,8 1x1 shape=bar
+scissor_start 0,9 120x1
+text 95,9 8x1 role=ui color=muted "no model" tag=status_model
+text 104,9 10x1 role=ui color=muted "-/- tokens" tag=status_tokens
+text 115,9 5x1 role=ui color=muted "$0.00" tag=status_cost
+scissor_end 0,0 0x0
+caret 1,7 1x1 shape=bar

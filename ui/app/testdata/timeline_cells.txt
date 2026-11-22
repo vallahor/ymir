@@ -1,6 +1,6 @@
 frame cell 80x16
 rectangle 0,0 80x16 color=background radius=none tag=app
-scissor_start 0,0 80x13
+scissor_start 0,0 80x12
 text 0,0 1x1 role=ui color=accent "›"
 text 2,0 13x1 role=ui color=strong "Run the tests"
 text 2,1 12x1 role=ui color=strong "and fix them"
@@ -19,8 +19,13 @@ text 12,7 19x1 role=ui color=muted "{\"command\":\"false\"}"
 text 0,8 6x1 role=ui color=faint "notice"
 text 7,8 14x1 role=ui color=muted "Context folded"
 scissor_end 0,0 0x0
-scissor_start 0,13 80x3
-rectangle 0,13 80x3 color=surface radius=none tag=prompt
-text 1,14 6x1 role=ui color=faint "Prompt"
-border 0,13 80x3 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
+scissor_start 0,12 80x3
+rectangle 0,12 80x3 color=surface radius=none tag=prompt
+text 1,13 6x1 role=ui color=faint "Prompt"
+border 0,12 80x3 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
+scissor_end 0,0 0x0
+scissor_start 0,15 80x1
+text 55,15 8x1 role=ui color=muted "no model" tag=status_model
+text 64,15 10x1 role=ui color=muted "-/- tokens" tag=status_tokens
+text 75,15 5x1 role=ui color=muted "$0.00" tag=status_cost
 scissor_end 0,0 0x0

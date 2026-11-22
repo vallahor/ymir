@@ -21,8 +21,13 @@ text 135,62 88x16 role=ui color=warning "interrupted"
 scissor_end 0,0 0x0
 border 0,0 224x200 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar
 text 224,0 96x16 role=ui color=muted "No items yet"
+scissor_start 224,160 776x20
+rectangle 224,160 776x20 color=surface radius=none tag=prompt
+text 226,162 48x16 role=ui color=faint "Prompt"
+border 224,160 776x20 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
+scissor_end 0,0 0x0
 scissor_start 224,180 776x20
-rectangle 224,180 776x20 color=surface radius=none tag=prompt
-text 226,182 48x16 role=ui color=faint "Prompt"
-border 224,180 776x20 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
+text 808,182 64x16 role=ui color=muted "no model" tag=status_model
+text 876,182 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
+text 960,182 40x16 role=ui color=muted "$0.00" tag=status_cost
 scissor_end 0,0 0x0
