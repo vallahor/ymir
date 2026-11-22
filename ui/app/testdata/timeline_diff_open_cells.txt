@@ -1,48 +1,56 @@
 frame cell 80x24
 rectangle 0,0 80x24 color=background radius=none tag=app
-scissor_start 0,0 80x20
-text 0,0 1x1 role=ui color=accent "›"
-text 2,0 11x1 role=ui color=strong "Rename them"
-rectangle 0,1 80x1 color=selection radius=none
-text 0,1 1x1 role=ui color=muted "▾" icon=chevron_down
-text 2,1 1x1 role=ui color=success "✓"
-text 4,1 4x1 role=bold color=text "edit"
-text 9,1 234x1 role=ui color=muted "{\"path\":\"a.zig\",\"edits\":[{\"oldText\":\"const a = 1;\\nconst b = 2;\",\"newText\":\"const alpha = 1;\\nconst beta = 2;\"},{\"oldText\":\"fn f() void {}\\nfn g() void {}\\n\",\"newText\":\"fn first() void {}\\nfn second() void {}\\nfn third() void {}\\n\"}]}"
-rectangle 0,2 80x1 color=diff_remove radius=none
-text 3,2 13x1 role=mono color=text "-const a = 1;"
+scissor_start 33,0 13x1
+text 34,0 11x1 role=ui color=strong "New session"
+scissor_end 0,0 0x0
+text 46,0 1x1 role=ui color=muted "⋯" icon=more
+rectangle 77,0 2x1 color=surface radius=round tag=panel_pair
+text 77,0 1x1 role=ui color=muted "◧" icon=panel_left
+text 78,0 1x1 role=ui color=muted "◨" icon=panel_right
+scissor_start 0,1 80x23
+scissor_start 0,1 80x19
+text 0,1 1x1 role=ui color=accent "›"
+text 2,1 11x1 role=ui color=strong "Rename them"
+rectangle 0,2 80x1 color=selection radius=none
+text 0,2 1x1 role=ui color=muted "▾" icon=chevron_down
+text 2,2 1x1 role=ui color=success "✓"
+text 4,2 4x1 role=bold color=text "edit"
+text 9,2 234x1 role=ui color=muted "{\"path\":\"a.zig\",\"edits\":[{\"oldText\":\"const a = 1;\\nconst b = 2;\",\"newText\":\"const alpha = 1;\\nconst beta = 2;\"},{\"oldText\":\"fn f() void {}\\nfn g() void {}\\n\",\"newText\":\"fn first() void {}\\nfn second() void {}\\nfn third() void {}\\n\"}]}"
 rectangle 0,3 80x1 color=diff_remove radius=none
-text 3,3 13x1 role=mono color=text "-const b = 2;"
-rectangle 0,4 80x1 color=diff_add radius=none
-text 3,4 17x1 role=mono color=text "+const alpha = 1;"
+text 3,3 13x1 role=mono color=text "-const a = 1;"
+rectangle 0,4 80x1 color=diff_remove radius=none
+text 3,4 13x1 role=mono color=text "-const b = 2;"
 rectangle 0,5 80x1 color=diff_add radius=none
-text 3,5 16x1 role=mono color=text "+const beta = 2;"
-rectangle 0,6 80x1 color=diff_remove radius=none
-text 3,6 15x1 role=mono color=text "-fn f() void {}"
+text 3,5 17x1 role=mono color=text "+const alpha = 1;"
+rectangle 0,6 80x1 color=diff_add radius=none
+text 3,6 16x1 role=mono color=text "+const beta = 2;"
 rectangle 0,7 80x1 color=diff_remove radius=none
-text 3,7 15x1 role=mono color=text "-fn g() void {}"
-rectangle 0,8 80x1 color=diff_add radius=none
-text 3,8 19x1 role=mono color=text "+fn first() void {}"
+text 3,7 15x1 role=mono color=text "-fn f() void {}"
+rectangle 0,8 80x1 color=diff_remove radius=none
+text 3,8 15x1 role=mono color=text "-fn g() void {}"
 rectangle 0,9 80x1 color=diff_add radius=none
-text 3,9 20x1 role=mono color=text "+fn second() void {}"
+text 3,9 19x1 role=mono color=text "+fn first() void {}"
 rectangle 0,10 80x1 color=diff_add radius=none
-text 3,10 19x1 role=mono color=text "+fn third() void {}"
-rectangle 0,11 80x1 color=selection radius=none
-text 3,11 24x1 role=mono color=muted "Edited a.zig (2 changes)"
-text 0,12 1x1 role=ui color=muted "›" icon=chevron_right
-text 2,12 1x1 role=ui color=danger "✗"
-text 4,12 4x1 role=bold color=text "edit"
-text 9,12 44x1 role=ui color=muted "{\"path\":\"b.zig\",\"oldText\":\"x\",\"newText\":\"y\"}"
+text 3,10 20x1 role=mono color=text "+fn second() void {}"
+rectangle 0,11 80x1 color=diff_add radius=none
+text 3,11 19x1 role=mono color=text "+fn third() void {}"
+rectangle 0,12 80x1 color=selection radius=none
+text 3,12 24x1 role=mono color=muted "Edited a.zig (2 changes)"
 text 0,13 1x1 role=ui color=muted "›" icon=chevron_right
-text 2,13 1x1 role=ui color=success "✓"
-text 4,13 5x1 role=bold color=text "c.zig"
-text 10,13 6x1 role=ui color=muted "modify"
-text 3,14 11x1 role=mono color=text "--- a/c.zig"
-text 3,15 11x1 role=mono color=text "+++ b/c.zig"
-text 3,16 11x1 role=mono color=text "@@ -1 +1 @@"
-rectangle 0,17 80x1 color=diff_remove radius=none
-text 3,17 4x1 role=mono color=text "-old"
-rectangle 0,18 80x1 color=diff_add radius=none
-text 3,18 4x1 role=mono color=text "+new"
+text 2,13 1x1 role=ui color=danger "✗"
+text 4,13 4x1 role=bold color=text "edit"
+text 9,13 44x1 role=ui color=muted "{\"path\":\"b.zig\",\"oldText\":\"x\",\"newText\":\"y\"}"
+text 0,14 1x1 role=ui color=muted "›" icon=chevron_right
+text 2,14 1x1 role=ui color=success "✓"
+text 4,14 5x1 role=bold color=text "c.zig"
+text 10,14 6x1 role=ui color=muted "modify"
+text 3,15 11x1 role=mono color=text "--- a/c.zig"
+text 3,16 11x1 role=mono color=text "+++ b/c.zig"
+text 3,17 11x1 role=mono color=text "@@ -1 +1 @@"
+rectangle 0,18 80x1 color=diff_remove radius=none
+text 3,18 4x1 role=mono color=text "-old"
+rectangle 0,19 80x1 color=diff_add radius=none
+text 3,19 4x1 role=mono color=text "+new"
 scissor_end 0,0 0x0
 scissor_start 0,20 80x3
 rectangle 0,20 80x3 color=surface radius=none tag=prompt
@@ -53,4 +61,5 @@ scissor_start 0,23 80x1
 text 55,23 8x1 role=ui color=muted "no model" tag=status_model
 text 64,23 10x1 role=ui color=muted "-/- tokens" tag=status_tokens
 text 75,23 5x1 role=ui color=muted "$0.00" tag=status_cost
+scissor_end 0,0 0x0
 scissor_end 0,0 0x0

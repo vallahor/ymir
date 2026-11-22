@@ -1,33 +1,45 @@
 frame cell 80x10
 rectangle 0,0 80x10 color=background radius=none tag=app
-rectangle 0,0 28x10 color=surface radius=none tag=sidebar
-text 2,0 8x1 role=bold color=text "Sessions"
-text 22,0 5x1 role=ui color=muted "n new"
-scissor_start 0,1 27x9
-scissor_start 2,1 17x1
-text 2,1 14x1 role=ui color=text "Fix the parser"
+scissor_start 33,0 13x1
+text 34,0 11x1 role=ui color=strong "New session"
 scissor_end 0,0 0x0
-text 20,1 7x1 role=ui color=accent "running"
-rectangle 0,2 27x1 color=selection radius=none tag=session_1
-text 0,2 1x1 role=ui color=accent "●"
-scissor_start 2,2 20x1
-text 2,2 6x1 role=ui color=strong "s_beta"
+text 46,0 1x1 role=ui color=muted "⋯" icon=more
+rectangle 77,0 2x1 color=surface radius=round tag=panel_pair
+rectangle 77,0 1x1 color=selection radius=round tag=toggle_side
+text 77,0 1x1 role=ui color=strong "◧" icon=panel_left
+text 78,0 1x1 role=ui color=muted "◨" icon=panel_right
+scissor_start 0,1 8x9
+rectangle 0,1 8x9 color=surface radius=none tag=sidebar_card
+text 0,1 8x1 role=bold color=text "Sessions"
+text 8,1 5x1 role=ui color=muted "n new"
+scissor_start 0,2 13x8
+scissor_start 2,2 3x1
+text 2,2 14x1 role=ui color=text "Fix the parser"
 scissor_end 0,0 0x0
-text 23,2 4x1 role=ui color=muted "idle"
-scissor_start 2,3 13x1
-text 2,3 14x1 role=ui color=text "Write the docs"
+text 6,2 7x1 role=ui color=accent "running"
+rectangle 0,3 13x1 color=selection radius=none tag=session_1
+text 0,3 1x1 role=ui color=accent "●"
+scissor_start 2,3 6x1
+text 2,3 6x1 role=ui color=strong "s_beta"
 scissor_end 0,0 0x0
-text 16,3 11x1 role=ui color=warning "interrupted"
+text 9,3 4x1 role=ui color=muted "idle"
+scissor_start 2,4 0x1
+text 2,4 14x1 role=ui color=text "Write the docs"
 scissor_end 0,0 0x0
-border 0,0 28x10 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar
-text 30,0 12x1 role=ui color=muted "No items yet"
-scissor_start 28,6 52x3
-rectangle 28,6 52x3 color=surface radius=none tag=prompt
-text 29,7 6x1 role=ui color=faint "Prompt"
-border 28,6 52x3 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
+text 3,4 11x1 role=ui color=warning "interrupted"
 scissor_end 0,0 0x0
-scissor_start 28,9 52x1
+border 0,1 8x9 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar_card
+scissor_end 0,0 0x0
+scissor_start 8,1 72x9
+text 8,1 12x1 role=ui color=muted "No items yet"
+scissor_start 8,6 72x3
+rectangle 8,6 72x3 color=surface radius=none tag=prompt
+text 9,7 6x1 role=ui color=faint "Prompt"
+border 8,6 72x3 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
+scissor_end 0,0 0x0
+scissor_start 8,9 72x1
 text 55,9 8x1 role=ui color=muted "no model" tag=status_model
 text 64,9 10x1 role=ui color=muted "-/- tokens" tag=status_tokens
 text 75,9 5x1 role=ui color=muted "$0.00" tag=status_cost
+scissor_end 0,0 0x0
 scissor_end 0,0 0x0

@@ -32,4 +32,6 @@ test {
     _ = @import("slash_menu.zig");
     _ = @import("grammar_card.zig");
     _ = @import("grammar_card_test.zig");
+    _ = @import("frame_layout.zig");
+    _ = @import("title_strip.zig");
 }

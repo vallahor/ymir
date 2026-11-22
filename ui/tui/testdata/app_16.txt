@@ -1,15 +1,15 @@
 \e[?2026h\e[0m\e[2J
-\e[H\e[1;37;40mPlan\e[0;40m                                                                            
-\e[2H\e[31m• \e[90mRun \e[91mzig build\e[39m \e[1;37mnow\e[0;40m                                                             
-\e[3H\e[31m• \e[90msee \e[4;31m\e]8;id=7630fdfc;https://ziglang.org\e\docs\e[0;40m\e]8;;\e\                                                                      
-\e[4H\e[90m›\e[39m \e[92m✓\e[39m \e[1;90mcodemode\e[0;40m                                                                    
-\e[5H   \e[90m-- edit\e[39m                                                                      
-\e[6H   \e[91mlocal\e[90m n = \e[91m2\e[39m                                                                  
-\e[7H   \e[90mtools.\e[91medit\e[31m{\e[90mpath = \e[91m"a.zig"\e[31m}\e[39m                                                   
-\e[8H   \e[90m›\e[39m \e[92m✓\e[39m \e[1;90medit\e[0;40m \e[90m{"path":"a.zig","oldText":"const a = 1;","newText":"const a = 2;"}\e[39m  
-\e[9H     \e[90m-const a = 1;\e[39m                                                              
-\e[10H     \e[90m+const a = 2;\e[39m                                                              
-\e[11H                                                                                
+\e[H\e[40m                                  \e[37mNew session\e[39m \e[90m⋯\e[39m                              \e[90m◧◨\e[39m 
+\e[2H\e[1;37mPlan\e[0;40m                                                                            
+\e[3H\e[31m• \e[90mRun \e[91mzig build\e[39m \e[1;37mnow\e[0;40m                                                             
+\e[4H\e[31m• \e[90msee \e[4;31m\e]8;id=7630fdfc;https://ziglang.org\e\docs\e[0;40m\e]8;;\e\                                                                      
+\e[5H\e[90m›\e[39m \e[92m✓\e[39m \e[1;90mcodemode\e[0;40m                                                                    
+\e[6H   \e[90m-- edit\e[39m                                                                      
+\e[7H   \e[91mlocal\e[90m n = \e[91m2\e[39m                                                                  
+\e[8H   \e[90mtools.\e[91medit\e[31m{\e[90mpath = \e[91m"a.zig"\e[31m}\e[39m                                                   
+\e[9H   \e[90m›\e[39m \e[92m✓\e[39m \e[1;90medit\e[0;40m \e[90m{"path":"a.zig","oldText":"const a = 1;","newText":"const a = 2;"}\e[39m  
+\e[10H     \e[90m-const a = 1;\e[39m                                                              
+\e[11H     \e[90m+const a = 2;\e[39m                                                              
 \e[12H                                                                                
 \e[13H                                                                                
 \e[14H                                                                                

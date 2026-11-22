@@ -1,6 +1,14 @@
 frame cell 80x10
 rectangle 0,0 80x10 color=background radius=none tag=app
-text 2,0 12x1 role=ui color=muted "No items yet"
+scissor_start 33,0 13x1
+text 34,0 11x1 role=ui color=strong "New session"
+scissor_end 0,0 0x0
+text 46,0 1x1 role=ui color=muted "⋯" icon=more
+rectangle 77,0 2x1 color=surface radius=round tag=panel_pair
+text 77,0 1x1 role=ui color=muted "◧" icon=panel_left
+text 78,0 1x1 role=ui color=muted "◨" icon=panel_right
+scissor_start 0,1 80x9
+text 0,1 12x1 role=ui color=muted "No items yet"
 scissor_start 0,6 80x3
 rectangle 0,6 80x3 color=surface radius=none tag=prompt
 border 0,6 80x3 color=focus kind=focus radius=none width=1,1,1,1 tag=prompt
@@ -9,5 +17,6 @@ scissor_start 0,9 80x1
 text 55,9 8x1 role=ui color=muted "no model" tag=status_model
 text 64,9 10x1 role=ui color=muted "-/- tokens" tag=status_tokens
 text 75,9 5x1 role=ui color=muted "$0.00" tag=status_cost
+scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 caret 1,7 1x1 shape=bar

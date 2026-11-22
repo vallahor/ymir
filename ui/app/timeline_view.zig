@@ -261,7 +261,7 @@ pub const View = struct {
             .copy => view.copy_pending = view.cursor != null,
             .left => view.shift -|= SHIFT_STEP_COLUMNS,
             .right => view.shift = @min(view.shift + SHIFT_STEP_COLUMNS, LINE_BYTES_MAX),
-            .toggle_sidebar, .switch_pane, .new_session => {},
+            .toggle_sidebar, .toggle_right, .switch_pane, .new_session => {},
         }
         if (view.cursor) |row| {
             if (row >= count) view.cursor = null;

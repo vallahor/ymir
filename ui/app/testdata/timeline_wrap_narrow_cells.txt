@@ -1,24 +1,32 @@
 frame cell 44x40
 rectangle 0,0 44x40 color=background radius=none tag=app
-scissor_start 0,0 44x36
-text 0,0 1x1 role=ui color=accent "›"
-text 2,0 41x1 role=ui color=strong "Please explain why the timeline cuts long"
-text 2,1 29x1 role=ui color=strong "lines at the edge of the pane"
-text 0,3 39x1 role=ui color=text "The view gives each line one row, so a "
-text 39,3 4x1 role=bold color=strong "long"
-text 0,4 10x1 role=ui color=text "line with "
-text 10,4 11x1 role=mono color=warning "inline code"
-text 21,4 20x1 role=ui color=text " ends at the edge of"
-text 0,5 35x1 role=ui color=text "the pane and the last word is lost."
-text 0,6 2x1 role=ui color=accent "• "
-text 2,6 39x1 role=ui color=text "A list item that is long enough to wrap"
-text 2,7 36x1 role=ui color=text "keeps its later lines under its text"
-text 0,8 44x1 role=ui color=text "supercalifragilisticexpialidocious_and_more_"
-text 0,9 26x1 role=ui color=text "letters_than_a_narrow_pane"
-rectangle 0,10 44x1 color=surface radius=none
-text 0,10 84x1 role=mono color=text "const a_very_long_code_line = call(with, many, arguments, that, do, not, fit, here);"
-text 0,11 42x1 role=ui color=danger "The model stopped: the provider closed the"
-text 0,12 34x1 role=ui color=danger "stream before the end of the reply"
+scissor_start 15,0 13x1
+text 16,0 11x1 role=ui color=strong "New session"
+scissor_end 0,0 0x0
+text 28,0 1x1 role=ui color=muted "⋯" icon=more
+rectangle 41,0 2x1 color=surface radius=round tag=panel_pair
+text 41,0 1x1 role=ui color=muted "◧" icon=panel_left
+text 42,0 1x1 role=ui color=muted "◨" icon=panel_right
+scissor_start 0,1 44x39
+scissor_start 0,1 44x35
+text 0,1 1x1 role=ui color=accent "›"
+text 2,1 41x1 role=ui color=strong "Please explain why the timeline cuts long"
+text 2,2 29x1 role=ui color=strong "lines at the edge of the pane"
+text 0,4 39x1 role=ui color=text "The view gives each line one row, so a "
+text 39,4 4x1 role=bold color=strong "long"
+text 0,5 10x1 role=ui color=text "line with "
+text 10,5 11x1 role=mono color=warning "inline code"
+text 21,5 20x1 role=ui color=text " ends at the edge of"
+text 0,6 35x1 role=ui color=text "the pane and the last word is lost."
+text 0,7 2x1 role=ui color=accent "• "
+text 2,7 39x1 role=ui color=text "A list item that is long enough to wrap"
+text 2,8 36x1 role=ui color=text "keeps its later lines under its text"
+text 0,9 44x1 role=ui color=text "supercalifragilisticexpialidocious_and_more_"
+text 0,10 26x1 role=ui color=text "letters_than_a_narrow_pane"
+rectangle 0,11 44x1 color=surface radius=none
+text 0,11 84x1 role=mono color=text "const a_very_long_code_line = call(with, many, arguments, that, do, not, fit, here);"
+text 0,12 42x1 role=ui color=danger "The model stopped: the provider closed the"
+text 0,13 34x1 role=ui color=danger "stream before the end of the reply"
 scissor_end 0,0 0x0
 scissor_start 0,36 44x3
 rectangle 0,36 44x3 color=surface radius=none tag=prompt
@@ -28,5 +36,6 @@ scissor_start 0,39 44x1
 text 19,39 8x1 role=ui color=muted "no model" tag=status_model
 text 28,39 10x1 role=ui color=muted "-/- tokens" tag=status_tokens
 text 39,39 5x1 role=ui color=muted "$0.00" tag=status_cost
+scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 caret 1,37 1x1 shape=bar

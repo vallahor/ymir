@@ -116,6 +116,7 @@ fn app_screen(init: std.process.Init, folder: []const u8) !u8 {
         .{ .root = cwd };
     var app: App = .init(gpa);
     defer app.deinit();
+    app.set_project(std.fs.path.basename(cwd));
     app.status.host = .terminal;
     link.host_notice(&app, hello.server_info);
     try link.start_sessions(&app, &client, arena_state.allocator(), project);
