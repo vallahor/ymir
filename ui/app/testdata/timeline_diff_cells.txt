@@ -12,7 +12,7 @@ scissor_start 0,1 80x19
 text 0,1 1x1 role=ui color=accent "›"
 text 2,1 11x1 role=ui color=strong "Rename them"
 text 0,2 1x1 role=ui color=muted "›" icon=chevron_right
-text 2,2 1x1 role=ui color=success "✓"
+text 2,2 1x1 role=ui color=success "✓" icon=check
 text 4,2 4x1 role=bold color=text "edit"
 text 9,2 234x1 role=ui color=muted "{\"path\":\"a.zig\",\"edits\":[{\"oldText\":\"const a = 1;\\nconst b = 2;\",\"newText\":\"const alpha = 1;\\nconst beta = 2;\"},{\"oldText\":\"fn f() void {}\\nfn g() void {}\\n\",\"newText\":\"fn first() void {}\\nfn second() void {}\\nfn third() void {}\\n\"}]}"
 rectangle 0,3 80x1 color=diff_remove radius=none
@@ -33,11 +33,11 @@ rectangle 0,10 80x1 color=diff_add radius=none
 text 3,10 20x1 role=mono color=text "+fn second() void {}"
 text 3,11 13x1 role=mono color=faint "… 1 more line"
 text 0,12 1x1 role=ui color=muted "›" icon=chevron_right
-text 2,12 1x1 role=ui color=danger "✗"
+text 2,12 1x1 role=ui color=danger "✗" icon=circle_x
 text 4,12 4x1 role=bold color=text "edit"
 text 9,12 44x1 role=ui color=muted "{\"path\":\"b.zig\",\"oldText\":\"x\",\"newText\":\"y\"}"
 text 0,13 1x1 role=ui color=muted "›" icon=chevron_right
-text 2,13 1x1 role=ui color=success "✓"
+text 2,13 1x1 role=ui color=success "✓" icon=check
 text 4,13 5x1 role=bold color=text "c.zig"
 text 10,13 6x1 role=ui color=muted "modify"
 text 3,14 11x1 role=mono color=text "--- a/c.zig"

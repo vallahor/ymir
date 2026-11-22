@@ -105,7 +105,8 @@ pub const Renderer = struct {
 
     /// Opens the window. `deinit` closes it.
     pub fn init(r: *Renderer, gpa: std.mem.Allocator, io: std.Io, options: Options) InitError!void {
-        const fonts: font.Fonts = try .init();
+        var fonts = try font.Fonts.init_system();
+        errdefer fonts.deinit();
         var atlas: font.Atlas = try .init(gpa);
         errdefer atlas.deinit(gpa);
         const upload_buffer = try gpa.alloc(u8, font.ATLAS_SIDE * UPLOAD_ROWS * 4);
@@ -196,6 +197,7 @@ pub const Renderer = struct {
         r.event_list.deinit(r.gpa);
         c.SDL_DestroyTexture(r.atlas_texture);
         r.atlas.deinit(r.gpa);
+        r.fonts.deinit();
         r.gpa.free(r.upload_buffer);
         c.SDL_DestroyRenderer(r.sdl_renderer);
         if (r.surface) |surface| c.SDL_DestroySurface(surface);
