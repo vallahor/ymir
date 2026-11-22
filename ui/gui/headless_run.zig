@@ -76,6 +76,17 @@ const SETTLE_POLL_MS = 4;
 const DRAG_STEPS = 8;
 /// The longest failure message.
 const MESSAGE_BYTES_MAX = 1024;
+/// The largest side of the offscreen target in physical pixels: a frame may be taller than a
+/// PNG side (`gui.png.SIDE_MAX`), which a shot checks for its own area.
+const SURFACE_SIDE_MAX = 16384;
+/// The host the scripted link plays: a host of the app's own build.
+const SCRIPTED_HOST: wire.ServerInfo = .{
+    .name = "ymir-server",
+    .version = "scripted",
+    .build = ymir_client.client.BUILD_ID,
+};
+/// The build id `host-build` gives the app.
+const BUILD_ID_BYTES_MAX = 64;
 /// The session the scripted link opens; a new session takes the next number.
 const SESSION_PREFIX = "s_headless_";
 const SESSION_ID_BYTES_MAX = 64;
@@ -125,6 +136,10 @@ const Screen = struct {
     text_bytes: std.ArrayList(u8) = .empty,
     /// The texts top to bottom, then left to right: indices into `texts`.
     order: std.ArrayList(u32) = .empty,
+    /// What `advance` added to the app's clock.
+    skew_ms: u64 = 0,
+    /// `window hide`: the frames draw nothing until `window show`.
+    hidden: bool = false,
 
     pub const support_mouse = true;
     pub const support_hover = true;
@@ -159,14 +174,22 @@ const Screen = struct {
         try screen.inner.begin_frame();
     }
 
+    /// A hidden window draws nothing: no text is on screen.
     pub fn end_frame(screen: *Screen, frame: *const ymui.Frame) !void {
-        try screen.inner.end_frame(frame);
-        try screen.record(frame);
+        if (screen.hidden) {
+            screen.texts.clearRetainingCapacity();
+            screen.text_bytes.clearRetainingCapacity();
+            screen.order.clearRetainingCapacity();
+        } else {
+            try screen.inner.end_frame(frame);
+            try screen.record(frame);
+        }
         screen.event_list.clear();
     }
 
+    /// The app's clock: the real one plus what `advance` added.
     pub fn now_ms(screen: *const Screen) u64 {
-        return screen.inner.now_ms();
+        return screen.inner.now_ms() + screen.skew_ms;
     }
 
     pub fn events(screen: *const Screen) *const ymui.EventList {
@@ -280,6 +303,9 @@ const Runner = struct {
     quit: bool = false,
     /// The real host (`YMIR_HEADLESS_REAL=1`); null: the scripted agent.
     real: ?Real = null,
+    /// The real host's build, for `host-build`.
+    host_build: [BUILD_ID_BYTES_MAX]u8 = undefined,
+    host_build_len: u8 = 0,
 
     fn deinit(runner: *Runner) void {
         const slice = runner.scripted.slice();
@@ -310,8 +336,9 @@ const Runner = struct {
         return runner.script.text(span);
     }
 
+    /// The real time, for the waits: `advance` does not end them.
     fn now_ms(runner: *const Runner) u64 {
-        return runner.screen.now_ms();
+        return runner.screen.inner.now_ms();
     }
 
     fn sleep(runner: *Runner, ms: u32) !void {
@@ -718,6 +745,39 @@ const Runner = struct {
             ));
     }
 
+    /// `fake-model`: the open session runs `provider/model` from now on, as the host's
+    /// `settings.updated` of its model says.
+    fn fake_model(runner: *Runner, provider: headless.Span, model: headless.Span) !void {
+        const index = try runner.agent_session("fake-model", .{});
+        const arena = runner.arena_state.allocator();
+        const name = try arena.print("{s}/{s}", .{ runner.text(provider), runner.text(model) });
+        const data: wire.SettingsUpdatedData = .{
+            .scope = .session,
+            .key = "model",
+            .value = .{ .string = name },
+        };
+        const format = "{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":" ++
+            "{{\"session\":{f},\"type\":\"settings.updated\",\"data\":{f}}}}}\n";
+        const line = try arena.print(format, .{
+            std.json.fmt(runner.scripted_id(index), .{}),
+            std.json.fmt(data, .{}),
+        });
+        try runner.deliver(index, line);
+        try runner.settle();
+    }
+
+    /// `host-build`: the app's build (empty: its real one) against the host's, as a link
+    /// compares them: a host of another build shows its notice. The app links once, at the
+    /// start, so the id holds for this check only.
+    fn set_own_build(runner: *Runner, build: []const u8) !void {
+        const own = if (build.len > 0) build else ymir_client.client.BUILD_ID;
+        var host = SCRIPTED_HOST;
+        if (runner.real != null) host.build = runner.host_build[0..runner.host_build_len];
+        runner.app.composer.clear_notice();
+        link.host_notice(runner.app, host, own);
+        try runner.settle();
+    }
+
     /// Agent event `event` to scripted session `index`, open or off screen; a lazy session
     /// starts, as at its first prompt.
     fn agent_event(runner: *Runner, index: u32, event: u32) !void {
@@ -945,11 +1005,10 @@ const Runner = struct {
 
     /// A new offscreen target at this size and density: the frames lay out again.
     fn resize(runner: *Runner, width: f32, height: f32, density: f32) !void {
-        const side_max: f32 = @floatFromInt(gui.png.SIDE_MAX);
         if (width < headless.SIDE_MIN or height < headless.SIDE_MIN) {
             return runner.fail("size: too small");
         }
-        if (width * density > side_max or height * density > side_max) {
+        if (width * density > SURFACE_SIDE_MAX or height * density > SURFACE_SIDE_MAX) {
             return runner.fail("size: too large");
         }
         if (density < 1 or density > gui.window.DENSITY_MAX) {
@@ -1337,6 +1396,44 @@ const Runner = struct {
                 }
             },
             .clip => try runner.out.print("{s}\n", .{runner.screen.clipboard.items}),
+            .advance => |ms| {
+                runner.screen.skew_ms += ms;
+                try runner.settle();
+            },
+            .fake_model => |model| try runner.fake_model(model.provider, model.model),
+            .drop => |range| {
+                const spans = runner.script.spans.items[range.start..][0..range.len];
+                const center: Point = .{ .x = runner.width / 2, .y = runner.height / 2 };
+                for (spans) |span| {
+                    const list = &runner.screen.event_list;
+                    const path = try list.append_text(runner.gpa, runner.text(span));
+                    try runner.push(.{ .drop = .{ .path = path, .position = center } });
+                }
+                try runner.settle();
+            },
+            .expect_notdef => |most| {
+                const boxes = runner.screen.inner.notdef_drawn;
+                runner.screen.inner.notdef_drawn = 0;
+                if (boxes > most) {
+                    const format = "{d} missing-glyph boxes drawn (at most {d})";
+                    return runner.fail(try runner.scratch().print(format, .{ boxes, most }));
+                }
+            },
+            .host_build => |span| try runner.set_own_build(runner.text(span)),
+            .window => |action| {
+                switch (action) {
+                    .blur => try runner.push(.focus_lost),
+                    .focus => try runner.push(.focus_gained),
+                    .hide => runner.screen.hidden = true,
+                    .show => runner.screen.hidden = false,
+                    // The GUI has no quit dialog: a close ends the app, as `quit`.
+                    .close => {
+                        runner.quit = true;
+                        return;
+                    },
+                }
+                try runner.settle();
+            },
             .unsupported => |word| return runner.fail(try runner.scratch().print(
                 "{t}: this GUI has no such command",
                 .{word},
@@ -1353,6 +1450,8 @@ fn connect_real(
     environ_map: *const std.process.Environ.Map,
     folder: []const u8,
     project_buffer: *[PROJECT_ID_BYTES_MAX]u8,
+    build_buffer: *[BUILD_ID_BYTES_MAX]u8,
+    build_len: *u8,
 ) !link.Project {
     var socket_buffer: [ymir_client.client.SOCKET_PATH_BYTES_MAX]u8 = undefined;
     const socket_path = try discover.default_socket_path(&socket_buffer, environ_map);
@@ -1367,6 +1466,10 @@ fn connect_real(
     });
     const hello = try client.handshake(arena);
     const host = hello.host orelse return error.NotAHost;
+    const build = hello.server_info.build;
+    if (build.len > build_buffer.len) return error.NoSpaceLeft;
+    @memcpy(build_buffer[0..build.len], build);
+    build_len.* = @intCast(build.len);
     const project = discover.project_of(io, host.projects, project_folder) orelse
         return error.NoProject;
     if (project.id.len > project_buffer.len) return error.NoSpaceLeft;
@@ -1458,7 +1561,16 @@ pub fn run(
         client_live = true;
         const arena = runner.arena_state.allocator();
         const folder = options.folder;
-        const connected = connect_real(&client, io, arena, environ_map, folder, &project_buffer);
+        const connected = connect_real(
+            &client,
+            io,
+            arena,
+            environ_map,
+            folder,
+            &project_buffer,
+            &runner.host_build,
+            &runner.host_build_len,
+        );
         const project = connected catch |err| {
             try err_out.print("FAIL {s}: the real host: {t}\n", .{ options.script, err });
             try err_out.flush();

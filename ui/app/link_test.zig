@@ -137,12 +137,16 @@ test "link: a host that does not list project/sessions or settings/read gets nei
 
     var app: App = .init(gpa);
     defer app.deinit();
-    link.host_notice(&app, hello.server_info);
+    link.host_notice(&app, hello.server_info, ymir_client.client.BUILD_ID);
     try testing.expectEqualStrings(
         "host: ymir-server 0.1.0-dev, build ccc640b3188f; this client: build " ++
             ymir_client.client.BUILD_ID,
         app.composer.notice(),
     );
+    // The build the caller names is the client's: the same build gives no notice.
+    app.composer.clear_notice();
+    link.host_notice(&app, hello.server_info, "ccc640b3188f07cb");
+    try testing.expectEqualStrings("", app.composer.notice());
     try link.start_sessions(&app, &client, arena, .{ .id = "p_1" });
     try testing.expectEqual(0, app.session_count());
 

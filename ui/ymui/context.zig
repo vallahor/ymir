@@ -471,6 +471,7 @@ pub const Context = struct {
             .mouse => |mouse| mouse.position,
             .motion => |motion| motion.position,
             .wheel => |wheel| wheel.position,
+            .drop => |drop| drop.position,
         };
         if (ctx.capture != .none) {
             if (ctx.capture != target.id) return .captured;
@@ -762,7 +763,7 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
             .key => |key| {
                 if (key.text.len > 0) ctx.composition_len = 0;
             },
-            .paste, .resize, .focus_gained, .focus_lost, .wake => {},
+            .paste, .drop, .resize, .focus_gained, .focus_lost, .wake => {},
         }
     }
 

@@ -520,7 +520,7 @@ fn app_screen(init: std.process.Init, err_out: *std.Io.Writer, options: Argument
     var app: App = .init(gpa);
     defer app.deinit();
     app.set_project(std.fs.path.basename(project_folder));
-    link.host_notice(&app, hello.server_info);
+    link.host_notice(&app, hello.server_info, ymir_client.client.BUILD_ID);
     // The window starts with the keys in the prompt.
     app.focus = .composer;
     try link.start_sessions(&app, &client, arena_state.allocator(), project);

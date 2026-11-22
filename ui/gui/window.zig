@@ -96,6 +96,8 @@ pub const Renderer = struct {
     watch: ?*HostWatch = null,
     /// The frames of an offscreen target, in physical pixels; null for a window.
     surface: ?*c.SDL_Surface = null,
+    /// The missing-glyph boxes drawn since the start or the last reset (the headless check).
+    notdef_drawn: u32 = 0,
 
     pub const support_mouse = true;
     pub const support_hover = true;
@@ -269,7 +271,11 @@ pub const Renderer = struct {
         };
         try backend.color(r.theme.rgba(.background));
         if (!c.SDL_RenderClear(r.sdl_renderer)) return sdl_error("SDL_RenderClear");
-        const resources: paint.Resources = .{ .fonts = &r.fonts, .atlas = &r.atlas };
+        const resources: paint.Resources = .{
+            .fonts = &r.fonts,
+            .atlas = &r.atlas,
+            .notdef_drawn = &r.notdef_drawn,
+        };
         try paint.paint(frame, &backend, resources, r.scale, r.theme.rgba(.text));
         if (r.surface == null) {
             if (!c.SDL_RenderPresent(r.sdl_renderer)) return sdl_error("SDL_RenderPresent");

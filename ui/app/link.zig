@@ -77,15 +77,16 @@ pub fn start_sessions(
         return report(app, client, "project/sessions", err);
 }
 
-/// One line on the host when it is not the host of this build: its name, version and build.
-pub fn host_notice(app: *App, server_info: wire.ServerInfo) void {
-    if (std.mem.eql(u8, server_info.build, ymir_client.client.BUILD_ID)) return;
+/// One line on the host when it is not of the client's build `own_build` (the app passes
+/// `ymir_client.client.BUILD_ID`): its name, version and build.
+pub fn host_notice(app: *App, server_info: wire.ServerInfo, own_build: []const u8) void {
+    if (std.mem.eql(u8, server_info.build, own_build)) return;
     const build = server_info.build[0..@min(server_info.build.len, HOST_BUILD_SHOWN)];
     app.composer.set_notice(.info, "host: {s} {s}, build {s}; this client: build {s}", .{
         server_info.name,
         server_info.version,
         build,
-        ymir_client.client.BUILD_ID,
+        own_build,
     });
 }
 
