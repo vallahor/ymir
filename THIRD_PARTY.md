@@ -23,7 +23,9 @@ package and its licence, and its table `NOT_LINKED` gives the reason for each pa
 | tree-sitter-php | tree-sitter, pinned commit | ymir-server | MIT | `LICENSE` of the package |
 | tree-sitter-yaml | tree-sitter-grammars, pinned commit | ymir-server | MIT | `LICENSE` of the package |
 | tree-sitter-zig | crate 1.1.2 | ymir-server | MIT | `licenses/tree-sitter-zig-LICENSE` (the crate has no licence file) |
-| highlights.scm of each built-in grammar | `queries/highlights.scm` of the grammar's package above, at its pinned version | ymir-server, embedded (server/src/syntax/grammars.zig) | the licence of its grammar package (MIT) | the licence file of the grammar package, as above |
+| tree-sitter-odin | tree-sitter-grammars, pinned commit | ymir-server | MIT | `LICENSE` of the package |
+| Odin highlight and outline queries | `zed-extensions/odin` v0.3.16, `languages/odin` | ymir-server, embedded | MIT | `server/src/syntax/queries/odin/LICENSE-zed` |
+| highlights.scm of the other built-in grammars | `queries/highlights.scm` of the grammar's package above, at its pinned version | ymir-server, embedded (server/src/syntax/grammars.zig) | the licence of its grammar package (MIT) | the licence file of the grammar package, as above |
 | highlights.scm of the downloadable grammars (tree-sitter-c, -python, -javascript, -json) | the pinned commit and sha256 of each file in `DOWNLOADS` of server/src/syntax/grammars.zig | not shipped: ymir-server downloads it into `~/.ymir/grammars/<id>/<version>/queries/` with its grammar | MIT | `LICENSE` of each tree-sitter repository |
 | SQLite | amalgamation 3.51.0 | ymir-server on Linux and Windows (macOS uses the system library) | public domain | none: the source says the author disclaims copyright |
 | clay | pinned commit | ymir-tui, ymir (the GUI) | zlib | `LICENSE.md` of the package |

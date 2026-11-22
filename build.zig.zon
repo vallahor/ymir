@@ -9,6 +9,10 @@
             .url = "https://sqlite.org/2025/sqlite-amalgamation-3510000.zip",
             .hash = "N-V-__8AALNYqgDpBBECZ3Jn_VpVGjX4xX7uTSZg00tYjmy3",
         },
+        .grammar_odin = .{
+            .url = "https://github.com/tree-sitter-grammars/tree-sitter-odin/archive/d2ca8efb4487e156a60d5bd6db2598b872629403.tar.gz",
+            .hash = "N-V-__8AAO176ACxtMMQ_9Q2figGWNO7rutiJFIpLrsYyWQf",
+        },
         .grammar_lua = .{
             .url = "https://github.com/tree-sitter-grammars/tree-sitter-lua/archive/10fe0054734eec83049514ea2e718b2a56acd0c9.tar.gz",
             .hash = "N-V-__8AAE5ZCQA-BW5BOioWVkGcPTjhC5x1Qv07BH3Xt3dR",
