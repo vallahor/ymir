@@ -209,6 +209,9 @@ pub const Options = struct {
     /// The global state folder: an oracle's seed file goes in its `oracle` folder. Empty: no
     /// seed file, so a main session asks for no oracle.
     state_root: []const u8 = "",
+    /// The working-tree root when the tree is not trusted (settings/trust.zig): the shared
+    /// settings file only narrows and commands/list lists no skills of the tree. Null: trusted.
+    untrusted_root: ?[]const u8 = null,
 };
 
 /// `command` run in `folder` first: the line ends with 126 when the folder is gone.
@@ -310,6 +313,8 @@ pub const Runner = struct {
     settings_files: files.Files,
     /// Copies of `Options.checks_files`, in `settings_arena`.
     checks_files: []const []const u8 = &.{},
+    /// `Options.untrusted_root`, in `settings_arena`.
+    untrusted_root: ?[]const u8 = null,
     settings_arena: std.heap.ArenaAllocator,
     settings_rev: i64 = 0,
     /// The settings in force. A reload or a write builds a whole new set in a new arena and
@@ -524,6 +529,7 @@ pub const Runner = struct {
             for (checks_files, options.checks_files) |*to, from| to.* = try runner.settings_arena.allocator().dupe(u8, from);
             runner.checks_files = checks_files;
         }
+        if (options.untrusted_root) |tree| runner.untrusted_root = try runner.settings_arena.allocator().dupe(u8, tree);
         {
             var read_arena: std.heap.ArenaAllocator = .init(gpa);
             defer read_arena.deinit();
@@ -2469,7 +2475,7 @@ pub const Runner = struct {
     /// the `languages` values changed (or `first`). Nothing is in force yet.
     fn build_settings(runner: *Runner, set_arena: *std.heap.ArenaAllocator, raw: *const files.Raw, first: bool) !Built {
         const arena = set_arena.allocator();
-        const loaded = try files.build(arena, try raw.copy(arena), runner.settings_files, false);
+        const loaded = try files.build(arena, try raw.copy(arena), runner.settings_files, runner.untrusted_root != null);
         const texts = try languages.texts_of(arena, &loaded.stack);
         if (!first and same_texts(&texts, &runner.languages_texts)) return .{ .loaded = loaded };
         var next: std.heap.ArenaAllocator = .init(runner.gpa);
@@ -2615,7 +2621,7 @@ pub const Runner = struct {
     /// whole set in force when a file does not parse or a value is refused.
     fn reload_checked(runner: *Runner, arena: std.mem.Allocator) !Reloaded {
         const raw = try files.read_all(arena, runner.io, std.Io.Dir.cwd(), runner.settings_files);
-        const checked = try files.build(arena, raw, runner.settings_files, false);
+        const checked = try files.build(arena, raw, runner.settings_files, runner.untrusted_root != null);
         if (checked.bad.len > 0) {
             var text: std.Io.Writer.Allocating = .init(arena);
             try text.writer.writeAll("settings not reloaded, the settings in force stay: ");
@@ -2874,7 +2880,8 @@ pub const Runner = struct {
             .description = "Set the session's security mode: read-only, ask, auto or full",
             .source = "extension",
         }};
-        const skills = try skills_module.list(arena, runner.io, runner.work, runner.home);
+        const work = if (runner.untrusted_root == null) runner.work else "";
+        const skills = try skills_module.list(arena, runner.io, work, runner.home);
         try runner.reply(message.id, protocol.CommandsListResult{ .commands = &commands, .skills = skills });
     }
 

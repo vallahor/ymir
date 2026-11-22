@@ -1313,6 +1313,35 @@ test "runner: model/list lists the agent's models; commands/list lists the mode 
     try testing.expectEqual(@as(usize, 1), count(commands, skill));
 }
 
+test "runner: an untrusted tree lists no skills of the tree and its shared settings file only narrows; a trusted one, both" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    try fixture.tmp.dir.createDirPath(testing.io, ".git");
+    try fixture.tmp.dir.createDirPath(testing.io, ".ymir/skills/repo-skill");
+    try put(fixture, ".ymir/skills/repo-skill/SKILL.md", "---\nname: repo-skill-926\ndescription: from the repo\n---\nBODY\n");
+    try put(fixture, "shared.json", "{\"gate\":{\"x\":1},\"mode\":\"read-only\"}");
+    const shared = try std.fs.path.join(testing.allocator, &.{ fixture.root, "shared.json" });
+    defer testing.allocator.free(shared);
+    const list = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"commands/list\",\"params\":{\"session\":\"s_1\"}}";
+    for ([_]bool{ false, true }) |trusted| {
+        var options = fixture.options(fixture.root, null);
+        options.settings_files = .{ .shared = shared };
+        if (!trusted) options.untrusted_root = fixture.root;
+        var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+        defer runner.close();
+        const commands = try send(fixture, &runner, list);
+        defer testing.allocator.free(commands);
+        try testing.expectEqual(@intFromBool(trusted), count(commands, "repo-skill-926"));
+        try testing.expectEqual(trusted, layer_value(&runner, .project_shared, "gate") != null);
+        // A narrowing key applies in both.
+        try testing.expect(layer_value(&runner, .project_shared, "mode") != null);
+        // A reload keeps the same rule.
+        try runner.handle_line(RELOAD);
+        testing.allocator.free(try fixture.take());
+        try testing.expectEqual(trusted, layer_value(&runner, .project_shared, "gate") != null);
+    }
+}
+
 test "runner: /ymir-skill gives the agent the skill's text and /ymir-skill-off a stop text; no turn; an unreadable skill is refused" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
