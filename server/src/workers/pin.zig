@@ -2,13 +2,17 @@
 //! same path: the build renames a new binary over the old path, so a worker that starts or
 //! resumes after a rebuild would else run the new build under the old host.
 //!
-//! The pin is `<workers dir>/bin/<build id>/<binary name>`: a hard link of the host's
-//! binary, or a copy when the link fails (another volume). The folder is made as
+//! The pin is `<workers dir>/bin/<build id>/<binary name>`: on macOS a clone of the host's
+//! binary (APFS copy on write), else a hard link, or a copy when both fail (another volume).
+//! On macOS a new hard link of the host's binary makes the next start of that binary wait
+//! about 200 ms (measured: macOS 26, arm64), and that start is the first session runner of
+//! the project, on the path of its first turn; a clone leaves the binary as it is. The folder is made as
 //! `<build id>.tmp-<tag>` and renamed into place, so a folder that exists is complete and is
 //! reused. Any failure is an error; the caller writes one stderr line and runs the
 //! unpinned path. Session runners are not pinned.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const File = Io.File;
 
@@ -48,7 +52,7 @@ pub fn pin(io: Io, buffer: []u8, workers_dir: []const u8, exe: []const u8, id: [
     drop_tmp(io, tmp);
     cwd.createDirPath(io, tmp) catch return error.PinFailed;
     errdefer drop_tmp(io, tmp);
-    cwd.hardLink(exe, cwd, tmp_file, io, .{}) catch {
+    clone(exe, tmp_file) catch cwd.hardLink(exe, cwd, tmp_file, io, .{}) catch {
         cwd.copyFile(exe, cwd, tmp_file, io, .{}) catch return error.PinFailed;
     };
     cwd.rename(tmp, cwd, dir, io) catch {
@@ -60,6 +64,22 @@ pub fn pin(io: Io, buffer: []u8, workers_dir: []const u8, exe: []const u8, id: [
     };
     return final;
 }
+
+/// A clone of `source` at `target` (paths relative to the working folder); macOS only.
+fn clone(source: []const u8, target: []const u8) error{ NameTooLong, CloneFailed }!void {
+    switch (builtin.os.tag) {
+        .macos => {
+            var source_buffer: [PATH_MAX:0]u8 = undefined;
+            var target_buffer: [PATH_MAX:0]u8 = undefined;
+            const source_z = std.mem.printSentinel(&source_buffer, "{s}", .{source}, 0) catch return error.NameTooLong;
+            const target_z = std.mem.printSentinel(&target_buffer, "{s}", .{target}, 0) catch return error.NameTooLong;
+            if (clonefile(source_z.ptr, target_z.ptr, 0) != 0) return error.CloneFailed;
+        },
+        else => return error.CloneFailed,
+    }
+}
+
+extern "c" fn clonefile(source: [*:0]const u8, target: [*:0]const u8, flags: u32) c_int;
 
 /// Removes a temporary pin folder. A failure leaves a stray folder that a later pin with
 /// the same tag removes; the log names it.
@@ -123,8 +143,17 @@ test "workers pin: the pin is the host's own binary, made once and reused; prune
     try testing.expect(std.mem.endsWith(u8, pinned, std.fs.path.basename(exe)));
     const stat = try Io.Dir.cwd().statFile(io, pinned, .{});
     try testing.expectEqual(source.size, stat.size);
-    // Same volume: a hard link, not a copy.
-    if (@import("builtin").os.tag != .windows) try testing.expect(stat.nlink >= 2);
+    const after = try Io.Dir.cwd().statFile(io, exe, .{});
+    switch (builtin.os.tag) {
+        // A clone: the host's binary gets no new name, so its next start does not wait.
+        .macos => {
+            try testing.expectEqual(source.nlink, after.nlink);
+            try testing.expect(stat.inode != source.inode);
+        },
+        .windows => {},
+        // Same volume: a hard link, not a copy.
+        else => try testing.expect(stat.nlink >= 2),
+    }
 
     // The folder exists, so a second pin reuses it and leaves no temporary folder.
     var again_buffer: [PATH_MAX]u8 = undefined;
