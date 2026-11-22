@@ -4,6 +4,7 @@
 const std = @import("std");
 const ymui = @import("ymui");
 const paint = @import("paint.zig");
+const font = @import("font.zig");
 
 const gpa = std.testing.allocator;
 const Frame = ymui.Frame;
@@ -11,16 +12,23 @@ const Command = ymui.Command;
 const Rgba = ymui.command.Rgba;
 const PixelRect = paint.PixelRect;
 
+/// A line per backend call. With `images` off, the uploads and the images are only counted:
+/// their atlas places depend on the order of the glyphs.
 const Recorder = struct {
     output: std.Io.Writer.Allocating,
+    images: bool = true,
+    image_count: u32 = 0,
+    /// The image targets, in order, for the text tests.
+    targets: std.ArrayList(PixelRect) = .empty,
 
-    pub const Error = std.Io.Writer.Error;
+    pub const Error = std.Io.Writer.Error || error{OutOfMemory};
 
     fn init() Recorder {
         return .{ .output = .init(gpa) };
     }
 
     fn deinit(r: *Recorder) void {
+        r.targets.deinit(gpa);
         r.output.deinit();
     }
 
@@ -36,23 +44,39 @@ const Recorder = struct {
 
     pub fn clip(r: *Recorder, rect: ?PixelRect) Error!void {
         const item = rect orelse return r.output.writer.writeAll("clip none\n");
-        try r.output.writer.print(
-            "clip {d},{d} {d}x{d}\n",
-            .{ item.x, item.y, item.width, item.height },
-        );
+        try r.output.writer.print("clip {d},{d} {d}x{d}\n", .{ item.x, item.y, item.width, item.height });
     }
 
-    pub fn text(
-        r: *Recorder,
-        x: i32,
-        y: i32,
-        glyph_scale: u8,
-        color: Rgba,
-        bytes: []const u8,
-    ) Error!void {
-        try r.output.writer.print("text {d},{d} x{d} #{x:0>2}{x:0>2}{x:0>2}{x:0>2} {s}\n", .{
-            x, y, glyph_scale, color.r, color.g, color.b, color.a, bytes,
+    pub fn upload(r: *Recorder, _: *const font.Atlas, area: font.Area) Error!void {
+        if (!r.images) return;
+        try r.output.writer.print("upload {d},{d} {d}x{d}\n", .{ area.x, area.y, area.width, area.height });
+    }
+
+    pub fn image(r: *Recorder, source: font.Area, target: PixelRect, color: Rgba) Error!void {
+        r.image_count += 1;
+        try r.targets.append(gpa, target);
+        if (!r.images) return;
+        try r.output.writer.print("image {d},{d} {d}x{d} <- {d},{d} #{x:0>2}{x:0>2}{x:0>2}{x:0>2}\n", .{
+            target.x, target.y, target.width, target.height, source.x, source.y, color.r, color.g, color.b, color.a,
         });
+    }
+};
+
+/// The fonts and an empty atlas.
+const Fixture = struct {
+    fonts: font.Fonts,
+    atlas: font.Atlas,
+
+    fn init() !Fixture {
+        return .{ .fonts = try .init(), .atlas = try .init(gpa) };
+    }
+
+    fn deinit(f: *Fixture) void {
+        f.atlas.deinit(gpa);
+    }
+
+    fn resources(f: *Fixture) paint.Resources {
+        return .{ .fonts = &f.fonts, .atlas = &f.atlas };
     }
 };
 
@@ -66,55 +90,26 @@ fn scale_of(density: f32) paint.Scale {
 
 test "gui paint: each command kind at density 2, in the frame's order" {
     const commands = [_]Command{
-        .{
-            .box = .{ .x = 1, .y = 2, .width = 10, .height = 5 },
-            .kind = .{ .rectangle = .{ .color = RED } },
-        },
+        .{ .box = .{ .x = 1, .y = 2, .width = 10, .height = 5 }, .kind = .{ .rectangle = .{ .color = RED } } },
         // A transparent fill draws nothing.
-        .{
-            .box = .{ .x = 0, .y = 0, .width = 10, .height = 5 },
-            .kind = .{ .rectangle = .{ .color = CLEAR } },
-        },
+        .{ .box = .{ .x = 0, .y = 0, .width = 10, .height = 5 }, .kind = .{ .rectangle = .{ .color = CLEAR } } },
         .{ .box = .{ .x = 0, .y = 0, .width = 10, .height = 10 }, .kind = .{ .border = .{
             .color = WHITE,
             .width = .{ .left = 1, .right = 1, .top = 2 },
         } } },
-        .{
-            .box = .{ .x = 0, .y = 0, .width = 50, .height = 50 },
-            .kind = .{ .scissor_start = .{ .horizontal = true, .vertical = true } },
-        },
+        .{ .box = .{ .x = 0, .y = 0, .width = 50, .height = 50 }, .kind = .{ .scissor_start = .{ .horizontal = true, .vertical = true } } },
         // The inner clip is cut to the outer one.
-        .{
-            .box = .{ .x = 40, .y = 40, .width = 20, .height = 20 },
-            .kind = .{ .scissor_start = .{ .horizontal = true, .vertical = true } },
-        },
-        .{
-            .box = .{ .x = 0, .y = 0, .width = 20, .height = 10 },
-            .kind = .{ .text = .{ .text = .{ .start = 0, .len = 2 }, .color = WHITE } },
-        },
-        .{
-            .box = .{ .x = 0, .y = 20, .width = 20, .height = 10 },
-            .data = @fromBackingInt(0),
-            .kind = .{ .text = .{ .text = .{ .start = 2, .len = 1 }, .color = WHITE } },
-        },
-        .{
-            .box = .{ .x = 30, .y = 20, .width = 10, .height = 10 },
-            .data = @fromBackingInt(1),
-            .kind = .{ .text = .{ .text = .{ .start = 2, .len = 1 }, .color = WHITE } },
-        },
+        .{ .box = .{ .x = 40, .y = 40, .width = 20, .height = 20 }, .kind = .{ .scissor_start = .{ .horizontal = true, .vertical = true } } },
+        .{ .box = .{ .x = 0, .y = 0, .width = 20, .height = 10 }, .kind = .{ .text = .{ .text = .{ .start = 0, .len = 2 }, .color = WHITE } } },
+        .{ .box = .{ .x = 0, .y = 20, .width = 20, .height = 10 }, .data = @fromBackingInt(0), .kind = .{ .text = .{ .text = .{ .start = 2, .len = 1 }, .color = WHITE } } },
+        .{ .box = .{ .x = 30, .y = 20, .width = 10, .height = 10 }, .data = @fromBackingInt(1), .kind = .{ .text = .{ .text = .{ .start = 2, .len = 1 }, .color = WHITE } } },
         .{ .box = .{ .x = 0, .y = 0, .width = 50, .height = 50 }, .kind = .scissor_end },
-        .{
-            .box = .{ .x = 0, .y = 0, .width = 50, .height = 50 },
-            .kind = .{ .overlay_start = .{ .color = RED } },
-        },
+        .{ .box = .{ .x = 0, .y = 0, .width = 50, .height = 50 }, .kind = .{ .overlay_start = .{ .color = RED } } },
         .{ .box = .{ .x = 0, .y = 0, .width = 50, .height = 50 }, .kind = .overlay_end },
         .{ .box = .{ .x = 0, .y = 0, .width = 50, .height = 50 }, .kind = .scissor_end },
-        .{
-            .box = .{ .x = 2, .y = 2, .width = 3, .height = 3 },
-            .kind = .{ .image = .{ .color = RED } },
-        },
+        .{ .box = .{ .x = 2, .y = 2, .width = 3, .height = 3 }, .kind = .{ .image = .{ .color = RED } } },
     };
-    const data = [_]ymui.command.UserData{ .{ .role = .bold }, .{ .icon = .close } };
+    const data = [_]ymui.command.UserData{ .{ .mods = .{ .bold = true } }, .{ .icon = .close } };
     const frame: Frame = .{
         .metrics = .pixels(.{ .width = 400, .height = 300 }, 1),
         .commands = &commands,
@@ -122,11 +117,14 @@ test "gui paint: each command kind at density 2, in the frame's order" {
         .text = "hib",
         .extras = .{ .caret = .{ .box = .{ .x = 5, .y = 5, .width = 1, .height = 10 } } },
     };
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
     var recorder: Recorder = .init();
     defer recorder.deinit();
-    try paint.paint(&frame, &recorder, scale_of(2), RED);
-    // The text roles at density 2: the ui and bold font at scale 3 (24 pixels high), centered
-    // in a 20-pixel box. Bold draws twice, one pixel apart; an icon draws its ASCII text.
+    recorder.images = false;
+    try paint.paint(&frame, &recorder, fixture.resources(), scale_of(2), RED);
+    // The texts are images, counted here: "hi", the bold-marked "b" twice (one pixel apart)
+    // and the icon's "b".
     try std.testing.expectEqualStrings(
         \\fill 2,4 20x10 #ff0000ff
         \\fill 0,0 20x4 #ffffffff
@@ -134,67 +132,43 @@ test "gui paint: each command kind at density 2, in the frame's order" {
         \\fill 18,4 2x16 #ffffffff
         \\clip 0,0 100x100
         \\clip 80,80 20x20
-        \\text 0,-2 x3 #ffffffff hi
-        \\text 0,38 x3 #ffffffff b
-        \\text 1,38 x3 #ffffffff b
-        \\text 60,38 x3 #ffffffff x
         \\clip 0,0 100x100
         \\clip none
         \\fill 4,4 6x6 #ff0000ff
         \\fill 10,10 4x20 #ff0000ff
         \\
     , recorder.written());
+    try std.testing.expectEqual(5, recorder.image_count);
+    const bold = recorder.targets.items[2];
+    const bold_again = recorder.targets.items[3];
+    try std.testing.expectEqual(bold.x + 1, bold_again.x);
+    try std.testing.expectEqual(bold.y, bold_again.y);
 }
 
 test "gui paint: a scissor end with no start and a clip past the depth limit are errors" {
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
     var recorder: Recorder = .init();
     defer recorder.deinit();
     const box: ymui.metrics.Rect = .{ .x = 0, .y = 0, .width = 10, .height = 10 };
     const unbalanced = [_]Command{.{ .box = box, .kind = .scissor_end }};
-    const frame: Frame = .{
-        .metrics = .pixels(.{ .width = 10, .height = 10 }, 1),
-        .commands = &unbalanced,
-        .data = &.{},
-        .text = "",
-    };
-    try std.testing.expectError(
-        error.ClipUnbalanced,
-        paint.paint(&frame, &recorder, scale_of(1), RED),
-    );
+    const frame: Frame = .{ .metrics = .pixels(.{ .width = 10, .height = 10 }, 1), .commands = &unbalanced, .data = &.{}, .text = "" };
+    try std.testing.expectError(error.ClipUnbalanced, paint.paint(&frame, &recorder, fixture.resources(), scale_of(1), RED));
 
-    const start: Command = .{
-        .box = box,
-        .kind = .{ .scissor_start = .{ .horizontal = true, .vertical = true } },
-    };
+    const start: Command = .{ .box = box, .kind = .{ .scissor_start = .{ .horizontal = true, .vertical = true } } };
     const deep: [paint.CLIP_DEPTH_MAX + 1]Command = @splat(start);
-    const deep_frame: Frame = .{
-        .metrics = frame.metrics,
-        .commands = &deep,
-        .data = &.{},
-        .text = "",
-    };
-    try std.testing.expectError(
-        error.ClipTooDeep,
-        paint.paint(&deep_frame, &recorder, scale_of(1), RED),
-    );
+    const deep_frame: Frame = .{ .metrics = frame.metrics, .commands = &deep, .data = &.{}, .text = "" };
+    try std.testing.expectError(error.ClipTooDeep, paint.paint(&deep_frame, &recorder, fixture.resources(), scale_of(1), RED));
 }
 
 test "gui paint: an open clip is closed at the end of the frame" {
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
     var recorder: Recorder = .init();
     defer recorder.deinit();
-    const commands = [_]Command{
-        .{
-            .box = .{ .x = 1, .y = 1, .width = 4, .height = 4 },
-            .kind = .{ .scissor_start = .{ .horizontal = true, .vertical = true } },
-        },
-    };
-    const frame: Frame = .{
-        .metrics = .pixels(.{ .width = 10, .height = 10 }, 1),
-        .commands = &commands,
-        .data = &.{},
-        .text = "",
-    };
-    try paint.paint(&frame, &recorder, scale_of(1), RED);
+    const commands = [_]Command{.{ .box = .{ .x = 1, .y = 1, .width = 4, .height = 4 }, .kind = .{ .scissor_start = .{ .horizontal = true, .vertical = true } } }};
+    const frame: Frame = .{ .metrics = .pixels(.{ .width = 10, .height = 10 }, 1), .commands = &commands, .data = &.{}, .text = "" };
+    try paint.paint(&frame, &recorder, fixture.resources(), scale_of(1), RED);
     try std.testing.expectEqualStrings("clip 1,1 4x4\nclip none\n", recorder.written());
 }
 
@@ -203,9 +177,7 @@ test "gui paint: boxes that touch in logical pixels touch in physical pixels at 
     const right = paint.pixel_rect(.{ .x = 3.8, .y = 0, .width = 2, .height = 1 }, 1.5);
     try std.testing.expectEqual(left.x + left.width, right.x);
     try std.testing.expect(!left.is_empty());
-    try std.testing.expect(
-        paint.pixel_rect(.{ .x = 0, .y = 0, .width = 0.2, .height = 1 }, 1).is_empty(),
-    );
+    try std.testing.expect(paint.pixel_rect(.{ .x = 0, .y = 0, .width = 0.2, .height = 1 }, 1).is_empty());
 }
 
 test "gui paint: the scales of a Retina window, a scaled display and an unknown size" {
@@ -222,18 +194,139 @@ test "gui paint: the scales of a Retina window, a scaled display and an unknown 
     try std.testing.expectEqual(1, unknown.ui);
 }
 
-test "gui paint: the measure counts one cell per codepoint at the role's scale" {
+test "gui paint: the measure follows the role's font at the physical size" {
+    const fonts: font.Fonts = try .init();
     const scale = scale_of(2);
-    const ascii = paint.measure(.ui, "hello", scale);
-    const accented = paint.measure(.ui, "héllo", scale);
-    try std.testing.expectEqual(ascii.width, accented.width);
-    // Scale 3 at density 2: 24 physical pixels, 12 logical pixels per cell.
-    try std.testing.expectEqual(60, ascii.width);
-    try std.testing.expect(ascii.height >= 12);
-    try std.testing.expect(
-        paint.measure(.h1, "a", scale).width > paint.measure(.small, "a", scale).width,
-    );
-    try std.testing.expectEqual(0, paint.measure(.ui, "", scale).width);
+    const hello = paint.measure(&fonts, .ui, "hello", scale);
+    try std.testing.expect(hello.width > 0);
+    // The line of the metrics is the least height.
+    try std.testing.expect(hello.height >= 20);
+    try std.testing.expect(paint.measure(&fonts, .h1, "a", scale).width > paint.measure(&fonts, .small, "a", scale).width);
+    try std.testing.expectEqual(0, paint.measure(&fonts, .ui, "", scale).width);
+    // A control character has no width; a byte that is not UTF-8 is the fallback glyph.
+    try std.testing.expectEqual(0, paint.measure(&fonts, .ui, "\x07", scale).width);
+    try std.testing.expect(paint.measure(&fonts, .ui, "\xff", scale).width > 0);
+    // Code is monospaced: each glyph has the same advance.
+    const one = paint.measure(&fonts, .mono, "i", scale).width;
+    try std.testing.expectApproxEqAbs(4 * one, paint.measure(&fonts, .mono, "iWm.", scale).width, 0.01);
+    // At density 1 the text is half as wide in physical pixels, the same in logical ones up
+    // to the rounding of the em size.
+    const low = paint.measure(&fonts, .ui, "hello", scale_of(1));
+    try std.testing.expectApproxEqAbs(hello.width, low.width, hello.width * 0.08);
+}
+
+/// Each glyph's image starts where the measure of the text before it ends: the layout, the
+/// caret and the drawn text agree.
+fn expect_parity(density: f32, role: ymui.metrics.TextRole, text: []const u8) !void {
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    const box: ymui.metrics.Rect = .{ .x = 3, .y = 5, .width = 300, .height = 24 };
+    const commands = [_]Command{.{ .box = box, .data = @fromBackingInt(0), .kind = .{ .text = .{ .text = .{ .start = 0, .len = @intCast(text.len) }, .color = WHITE } } }};
+    const data = [_]ymui.command.UserData{.{ .role = role }};
+    const frame: Frame = .{ .metrics = .pixels(.{ .width = 400, .height = 300 }, 1), .commands = &commands, .data = &data, .text = text };
+    var recorder: Recorder = .init();
+    defer recorder.deinit();
+    const scale = scale_of(density);
+    try paint.paint(&frame, &recorder, fixture.resources(), scale, RED);
+
+    const fonts = &fixture.fonts;
+    const sized = fonts.sized(role, density);
+    const left = paint.pixel_rect(box, density).x;
+    var image_index: usize = 0;
+    var index: usize = 0;
+    for (0..text.len) |_| {
+        if (index >= text.len) break;
+        const codepoint, const len = font.decode(text[index..]);
+        const before = paint.measure(fonts, role, text[0..index], scale).width * density;
+        index += len;
+        const entry = fixture.atlas.glyph(fonts, fonts.glyph(sized.face, codepoint), sized.pixels);
+        if (entry.area.is_empty()) continue;
+        const target = recorder.targets.items[image_index];
+        image_index += 1;
+        try std.testing.expectEqual(left + @as(i32, @intFromFloat(@round(before))), target.x - entry.offset_x);
+        try std.testing.expectEqual(@as(i32, entry.area.width), target.width);
+    }
+    try std.testing.expectEqual(recorder.targets.items.len, image_index);
+}
+
+test "gui paint: each glyph starts where the measure of the text before it ends" {
+    try expect_parity(2, .ui, "Hello, wörld ✓ — 日");
+    try expect_parity(1, .ui, "Hello, wörld ✓ — 日");
+    try expect_parity(2, .mono, "fn main() { return 0; }");
+    try expect_parity(2, .h1, "Heading");
+}
+
+test "gui paint: a fill with a radius takes its corners from a disc mask" {
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    const commands = [_]Command{
+        .{ .box = .{ .x = 0, .y = 0, .width = 40, .height = 20 }, .kind = .{ .rectangle = .{ .color = RED, .radius = 6 } } },
+        // The radius is cut to half of the shorter side: 2 pixels.
+        .{ .box = .{ .x = 0, .y = 30, .width = 10, .height = 2 }, .kind = .{ .rectangle = .{ .color = RED, .radius = 6 } } },
+    };
+    const frame: Frame = .{ .metrics = .pixels(.{ .width = 400, .height = 300 }, 1), .commands = &commands, .data = &.{}, .text = "" };
+    var recorder: Recorder = .init();
+    defer recorder.deinit();
+    try paint.paint(&frame, &recorder, fixture.resources(), scale_of(2), RED);
+    // A radius of 6 at density 2: a 24-pixel disc, its quarters at the corners, three fills.
+    try std.testing.expectEqualStrings(
+        \\upload 0,0 24x24
+        \\image 0,0 12x12 <- 0,0 #ff0000ff
+        \\image 68,0 12x12 <- 12,0 #ff0000ff
+        \\image 0,28 12x12 <- 0,12 #ff0000ff
+        \\image 68,28 12x12 <- 12,12 #ff0000ff
+        \\fill 12,0 56x12 #ff0000ff
+        \\fill 0,12 80x16 #ff0000ff
+        \\fill 12,28 56x12 #ff0000ff
+        \\upload 25,0 4x4
+        \\image 0,60 2x2 <- 25,0 #ff0000ff
+        \\image 18,60 2x2 <- 27,0 #ff0000ff
+        \\image 0,62 2x2 <- 25,2 #ff0000ff
+        \\image 18,62 2x2 <- 27,2 #ff0000ff
+        \\fill 2,60 16x2 #ff0000ff
+        \\fill 2,62 16x2 #ff0000ff
+        \\
+    , recorder.written());
+    // The disc: clear at the far corner, full near the center, antialiased on the edge.
+    const pixels = fixture.atlas.pixels;
+    try std.testing.expectEqual(0, pixels[0]);
+    try std.testing.expectEqual(255, pixels[11 * font.ATLAS_SIDE + 11]);
+    const edge = pixels[3 * font.ATLAS_SIDE + 3];
+    try std.testing.expect(edge > 0 and edge < 255);
+}
+
+test "gui paint: a border with a radius takes its corners from a ring mask" {
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    const even: ymui.command.Sides = .{ .left = 1, .right = 1, .top = 1, .bottom = 1 };
+    const commands = [_]Command{
+        .{ .box = .{ .x = 0, .y = 0, .width = 40, .height = 20 }, .kind = .{ .border = .{ .color = WHITE, .width = even, .radius = 6 } } },
+        // Sides of more than one width keep square corners.
+        .{ .box = .{ .x = 0, .y = 0, .width = 10, .height = 10 }, .kind = .{ .border = .{ .color = WHITE, .width = .{ .top = 2, .left = 1 }, .radius = 6 } } },
+    };
+    const frame: Frame = .{ .metrics = .pixels(.{ .width = 400, .height = 300 }, 1), .commands = &commands, .data = &.{}, .text = "" };
+    var recorder: Recorder = .init();
+    defer recorder.deinit();
+    try paint.paint(&frame, &recorder, fixture.resources(), scale_of(2), RED);
+    try std.testing.expectEqualStrings(
+        \\upload 0,0 24x24
+        \\image 0,0 12x12 <- 0,0 #ffffffff
+        \\image 68,0 12x12 <- 12,0 #ffffffff
+        \\image 0,28 12x12 <- 0,12 #ffffffff
+        \\image 68,28 12x12 <- 12,12 #ffffffff
+        \\fill 12,0 56x2 #ffffffff
+        \\fill 12,38 56x2 #ffffffff
+        \\fill 0,12 2x16 #ffffffff
+        \\fill 78,12 2x16 #ffffffff
+        \\fill 0,0 20x4 #ffffffff
+        \\fill 0,4 2x16 #ffffffff
+        \\
+    , recorder.written());
+    // The ring: clear at the center and at the far corner, nearly full on its line.
+    const pixels = fixture.atlas.pixels;
+    try std.testing.expectEqual(0, pixels[11 * font.ATLAS_SIDE + 11]);
+    try std.testing.expectEqual(0, pixels[0]);
+    try std.testing.expect(pixels[12 * font.ATLAS_SIDE + 0] > 240);
 }
 
 test "gui paint: a prefix never cuts a codepoint and stops at a NUL" {
@@ -250,11 +343,16 @@ test "gui paint: the gallery frame paints with balanced clips" {
     defer t.deinit();
     var screen: ymui.gallery.Gallery = .{};
     const frame = try ymui.renderer.run_frame(ctx, &t, &screen);
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
     var recorder: Recorder = .init();
     defer recorder.deinit();
-    try paint.paint(&frame, &recorder, scale_of(1), RED);
+    try paint.paint(&frame, &recorder, fixture.resources(), scale_of(1), RED);
     const written = recorder.written();
-    try std.testing.expect(std.mem.count(u8, written, "\ntext ") > 10);
+    try std.testing.expect(std.mem.count(u8, written, "\nimage ") > 10);
+    try std.testing.expect(std.mem.count(u8, written, "upload ") > 0);
+    // Each image comes after an upload of its atlas area.
+    try std.testing.expect(std.mem.find(u8, written, "upload ").? < std.mem.find(u8, written, "image ").?);
     try std.testing.expect(std.mem.count(u8, written, "fill ") > 10);
     try std.testing.expect(std.mem.count(u8, written, "clip none\n") > 0);
 }

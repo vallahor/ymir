@@ -26,6 +26,9 @@ that goes into a binary into the `licenses/` folder of the release.
 | ghostty (the `ghostty-vt` module) | 1.4.1-dev, pinned commit | ymir-tui | MIT | `LICENSE` of the package |
 | uucode | 0.2.0, the copy Ghostty pins | ymir-tui | MIT | `LICENSE.md` of the package |
 | fff (`libfff_c`) | 0.11.0 | beside ymir-server in a release | MIT | `licenses/fff-LICENSE` |
+| stb_truetype | nothings/stb, pinned commit | ymir (the GUI) | MIT or public domain | `LICENSE` of the package (installed as `share/licenses/ymir/stb-LICENSE.txt`) |
+| Source Sans 3 (Regular, Semibold) | 3.052R | ymir (the GUI), embedded | SIL OFL 1.1 | `ui/gui/fonts/SourceSans3-LICENSE.md` |
+| Source Code Pro (Regular) | 2.042R | ymir (the GUI), embedded | SIL OFL 1.1 | `ui/gui/fonts/SourceCodePro-LICENSE.md` |
 
 ## Used by the build only
 
@@ -52,6 +55,8 @@ Each of these is not MIT, BSD, Apache, zlib or ISC, or misses a file. Read the i
   in `ucd/`, under the Unicode terms of use) and `licenses/LICENSE_Bjoern_Hoehrmann` (the UTF-8 decoder in
   `src/utf8.zig`, MIT). The package holds neither file, so the release does not ship them yet. Add them from the
   uucode repository before a public release.
+- **SIL OFL 1.1** of Source Sans 3 and Source Code Pro: the fonts may be bundled with software; the licence text
+  must ship with them, and the fonts must not be sold alone. `zig build gui` installs both licence files.
 - **SQLite** is public domain. It asks for nothing; no file ships.
 - **tree-sitter-zig** has no licence file in its crate. `licenses/tree-sitter-zig-LICENSE` is the `LICENSE` of the
   grammar repository (github.com/tree-sitter-grammars/tree-sitter-zig).
