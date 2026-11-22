@@ -35,48 +35,76 @@ const snapshot_json =
     \\   "data":{"level":"info","text":"Context folded"}}
     \\ ]}
 ;
-fn pass(mode: Mode, reference: *Captures) !void {
+const Scene = enum { narrow, window_warm };
+
+fn pass(scene: Scene, mode: Mode, reference: *Captures) !void {
     var renderer: Renderer = undefined;
     try renderer.init(gpa, testing.io, .{
         .target = .offscreen,
         .paint_mode = mode,
         .width = 1200,
-        .height = 380,
-        .density = 2,
-        .display = .{ .reduce_motion = true },
+        .height = if (scene == .narrow) 380 else 680,
+        .density = if (scene == .narrow) 2 else 1,
+        .display = .{
+            .reduce_motion = true,
+            .font_scale_percent = if (scene == .narrow) 100 else 200,
+        },
     });
     defer renderer.deinit();
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var app: ymir_app.App = .init(gpa);
     defer app.deinit();
-    try app.set_sessions(&sessions);
-    try app.set_current("s_beta");
-    const snapshot = try std.json.parseFromSliceLeaky(
-        wire.Snapshot,
-        arena.allocator(),
-        snapshot_json,
-        .{ .ignore_unknown_fields = true },
-    );
-    try app.timeline.load(arena.allocator(), snapshot);
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const alloc = arena.allocator();
+    switch (scene) {
+        .narrow => {
+            try app.set_sessions(&sessions);
+            try app.set_current("s_beta");
+            const snapshot = try std.json.parseFromSliceLeaky(
+                wire.Snapshot,
+                alloc,
+                snapshot_json,
+                options,
+            );
+            try app.timeline.load(alloc, snapshot);
+        },
+        .window_warm => {
+            const Fixture = struct {
+                sessions: []const wire.SessionSummary,
+                current: []const u8,
+                snapshot: wire.Snapshot,
+            };
+            const bytes = @embedFile("testdata/app_fixture.json");
+            const fixture = try std.json.parseFromSliceLeaky(Fixture, alloc, bytes, options);
+            try app.set_sessions(fixture.sessions);
+            try app.set_current(fixture.current);
+            try app.timeline.load(alloc, fixture.snapshot);
+            app.focus = .composer;
+        },
+    }
+    renderer.observing = true;
     const ctx = try ymui.Context.create(gpa, renderer.display.context_options());
     defer ctx.destroy(gpa);
 
-    const Stage = enum { initial, settle, select_top, ready, wheel };
+    const Stage = enum { initial, settle, select_top, warm_down, warm_up, ready, wheel };
     var previous_y: f32 = 0;
     var previous_offset: f32 = 0;
     for (std.enums.values(Stage)) |stage| {
         if (stage == .select_top) app.view.cursor = 0;
-        if (stage == .wheel) {
+        const warm = stage == .warm_down or stage == .warm_up;
+        if (warm and scene == .narrow) continue;
+        if (stage == .wheel or warm) {
             const id = ctx.find_tag("timeline") orelse return error.MissingTimeline;
             const list = ctx.box_of(id) orelse return error.MissingTimeline;
             // Hit exposed list content, not the floating scroll-to-end button.
             try renderer.event_list.append(gpa, .{ .wheel = .{
                 .position = .{ .x = list.x + 2, .y = list.y + 2 },
-                .delta = .{ .x = 0, .y = 1 },
+                .delta = .{ .x = 0, .y = if (stage == .warm_up) -1 else 1 },
             } });
         }
         try renderer.begin_frame();
+        renderer.sample = .{};
         const frame = try ymir_app.frame(&app, ctx, .{
             .metrics = renderer.metrics(),
             .measure = .of(&renderer),
@@ -90,14 +118,29 @@ fn pass(mode: Mode, reference: *Captures) !void {
             else => continue,
         };
         const hint = frame.scroll_hint orelse return error.MissingTimelineHint;
+        const anchor = if (scene == .narrow) "I run them:" else "and fix them";
         const label_y = for (frame.commands) |cmd| {
-            if (cmd.kind == .text and std.mem.eql(u8, frame.bytes(cmd.kind.text.text), "I run them:"))
+            if (cmd.kind == .text and std.mem.eql(u8, frame.bytes(cmd.kind.text.text), anchor))
                 break cmd.box.y;
         } else return error.MissingAnchor;
         if (stage == .ready) {
             previous_y = label_y;
             previous_offset = hint.offset_y;
         } else {
+            const sample = renderer.sample;
+            std.debug.print("wheel {t} {t}: commands={d} measure_calls={d} measure_bytes={d} " ++
+                "sdl_fill={d} texture={d} flush={d} atlas_rgba_bytes={d} movement={d}\n", .{
+                scene,
+                mode,
+                frame.commands.len,
+                sample.measure_calls,
+                sample.measure_bytes,
+                sample.calls.fill,
+                sample.calls.texture,
+                sample.calls.flush,
+                sample.calls.upload_rgba_bytes,
+                previous_y - label_y,
+            });
             try testing.expect(label_y < previous_y);
             try testing.expectEqual(previous_y - label_y, hint.offset_y - previous_offset);
         }
@@ -155,12 +198,20 @@ fn check_reuse(renderer: *const Renderer) !void {
     try testing.expect(work.repaint_pixels < dirty_pixels);
 }
 
-test "cached SDL timeline wheel matches full paint and reuses dirty pixels" {
+fn compare(scene: Scene) !void {
     var reference: Captures = @splat(null);
     defer for (&reference) |*slot| {
         if (slot.*) |*image| image.deinit(gpa);
     };
-    try pass(.full, &reference);
+    try pass(scene, .full, &reference);
     try testing.expect(!std.mem.eql(u8, reference[0].?.pixels, reference[1].?.pixels));
-    try pass(.cached, &reference);
+    try pass(scene, .cached, &reference);
+}
+
+test "cached SDL timeline wheel matches full paint and reuses dirty pixels" {
+    try compare(.narrow);
+}
+
+test "cached SDL timeline wheel matches full paint at the warm window probe positions" {
+    try compare(.window_warm);
 }
