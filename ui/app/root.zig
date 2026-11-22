@@ -26,5 +26,6 @@ test {
     _ = @import("status.zig");
     _ = @import("card.zig");
     _ = @import("palette.zig");
+    _ = @import("schema.zig");
     _ = @import("finder.zig");
 }
