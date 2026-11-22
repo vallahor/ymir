@@ -152,6 +152,8 @@ const OpenLayer = struct {
 
 /// Layers open inside layers (a menu in a modal) at most this deep.
 pub const layer_depth_max = 4;
+/// The bytes of an IME composition that the context keeps; a longer one shows its start.
+pub const composition_bytes_max = 512;
 
 pub const Context = struct {
     options: Options,
@@ -199,6 +201,15 @@ pub const Context = struct {
     caret_owner: Id = .none,
     refresh_source: ?SourceLocation = null,
     wake_at_ms: ?u64 = null,
+    /// The IME composition after the frame's events (`Compose`); the focused text input shows
+    /// it at its caret. A commit (a key with text), a focus change and an empty compose end it.
+    composition_bytes: [composition_bytes_max]u8 = undefined,
+    composition_len: u16 = 0,
+    composition_cursor: u16 = 0,
+    /// A composition ran before the frame's events: the input's keys until the commit are the
+    /// IME's.
+    composing_at_begin: bool = false,
+    focus_at_begin: Id = .none,
 
     pub fn create(gpa: std.mem.Allocator, options: Options) error{OutOfMemory}!*Context {
         assert(options.elements_max <= 8192);
@@ -417,6 +428,25 @@ pub const Context = struct {
         return ctx.events.items;
     }
 
+    /// The IME composition now, and its cursor in bytes.
+    pub fn composition(ctx: *const Context) struct { []const u8, u32 } {
+        return .{ ctx.composition_bytes[0..ctx.composition_len], ctx.composition_cursor };
+    }
+
+    /// Keeps the start of `bytes` that fits, cut at a codepoint edge.
+    fn set_composition(ctx: *Context, bytes: []const u8, cursor: u32) void {
+        var len: usize = @min(bytes.len, composition_bytes_max);
+        // A codepoint has at most 3 continuation bytes to step back over.
+        for (0..3) |_| {
+            if (len == 0 or len == bytes.len) break;
+            if (bytes[len] & 0xc0 != 0x80) break;
+            len -= 1;
+        }
+        @memcpy(ctx.composition_bytes[0..len], bytes[0..len]);
+        ctx.composition_len = @intCast(len);
+        ctx.composition_cursor = @intCast(@min(cursor, len));
+    }
+
     /// Text of an event (a key's text, a paste).
     pub fn event_text(ctx: *const Context, span: Span) []const u8 {
         assert(span.start + span.len <= ctx.text.items.len);
@@ -428,7 +458,7 @@ pub const Context = struct {
     pub fn match(ctx: *const Context, event: *const Event, target: Target) Match {
         if (event.handled) return .handled;
         const position: Point = switch (event.data) {
-            .key, .paste => return if (ctx.focus == target.id) .yes else .not_focused,
+            .key, .paste, .compose => return if (ctx.focus == target.id) .yes else .not_focused,
             .resize, .focus_gained, .focus_lost, .wake => return .yes,
             .mouse => |mouse| mouse.position,
             .motion => |motion| motion.position,
@@ -688,6 +718,8 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
     ctx.events.appendSliceAssumeCapacity(events);
     // The events' spans index the frame's text from its start.
     ctx.text.appendSliceBounded(input.events.bytes.items) catch return error.TextFull;
+    ctx.composing_at_begin = ctx.composition_len > 0;
+    ctx.focus_at_begin = ctx.focus;
     for (events) |event| {
         switch (event.data) {
             .mouse => |mouse| {
@@ -700,7 +732,11 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
             },
             .motion => |motion| ctx.pointer = motion.position,
             .wheel => |wheel| ctx.pointer = wheel.position,
-            .key, .paste, .resize, .focus_gained, .focus_lost, .wake => {},
+            .compose => |compose| ctx.set_composition(input.events.text(compose.text), compose.cursor),
+            .key => |key| {
+                if (key.text.len > 0) ctx.composition_len = 0;
+            },
+            .paste, .resize, .focus_gained, .focus_lost, .wake => {},
         }
     }
 
@@ -801,6 +837,8 @@ fn end_focus(ctx: *Context) void {
     if (ctx.capture != .none and !ctx.ids.contains(ctx.capture)) ctx.capture = .none;
     // The new focus look shows in the next frame.
     if (ctx.focus != before) ctx.refresh(@src());
+    // A composition belongs to the input that had the focus.
+    if (ctx.focus != ctx.focus_at_begin) ctx.composition_len = 0;
 }
 
 /// Ends a frame that an element call left with an error: closes the open elements and drops

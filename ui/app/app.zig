@@ -81,7 +81,8 @@ pub const KeyCommand = enum(u8) {
     new_session,
     /// The timeline follows its end again.
     follow,
-    /// Copy the text of the timeline's cursor row (OSC 52 in a terminal).
+    /// Copy the text of the timeline's cursor row (OSC 52 in a terminal, the system clipboard
+    /// in a window).
     copy,
 };
 
@@ -120,6 +121,9 @@ pub const App = struct {
     shell_item_bytes: [ITEM_ID_BYTES_MAX]u8 = undefined,
     shell_item_len: u8 = 0,
     intent: Intent = .none,
+    /// The box of each pane in the last frame (`.none`: not drawn): a left press on a pane
+    /// gives it the keys.
+    pane_ids: std.EnumArray(Pane, ymui.Id) = .initFill(.none),
 
     pub fn init(gpa: Allocator) App {
         return .{ .gpa = gpa, .timeline = .init(gpa) };
@@ -286,6 +290,7 @@ pub const App = struct {
         const frame_metrics = &ctx.metrics;
         try ctx.set_title(app.window_title());
         app.track_focus(ctx);
+        app.pointer_focus(ctx);
         const card_row: ?u32 = if (app.current() != null) app.card.sync(&app.timeline) else null;
         if (card_row) |row| {
             const view = app.timeline.row(row);
@@ -349,6 +354,9 @@ pub const App = struct {
         if (status_lines > 0) try app.status.draw(ctx, app.turn_running());
         ymui.column_end(ctx);
         ymui.row_end(ctx);
+        for (std.enums.values(Pane)) |pane| {
+            app.pane_ids.set(pane, ctx.find_tag(@tagName(pane)) orelse .none);
+        }
         switch (popup) {
             .card => app.card.swallow_keys(ctx),
             .palette => {},
@@ -405,6 +413,28 @@ pub const App = struct {
                 .focus_gained => app.status.terminal_focused = true,
                 .focus_lost => app.status.terminal_focused = false,
                 else => {},
+            }
+        }
+    }
+
+    /// A left press on a pane of the last frame gives it the keys. The press stays in the list:
+    /// the pane's elements take it too (a sidebar row, a timeline row, the composer's caret).
+    /// A layer over the pane (a popup) keeps it.
+    fn pointer_focus(app: *App, ctx: *Context) void {
+        for (ctx.frame_events()) |event| {
+            if (event.handled) continue;
+            const mouse = switch (event.data) {
+                .mouse => |mouse| mouse,
+                else => continue,
+            };
+            if (mouse.button != .left or mouse.action != .press) continue;
+            for (std.enums.values(Pane)) |pane| {
+                const id = app.pane_ids.get(pane);
+                if (id == .none) continue;
+                const target = ctx.target_of(id) orelse continue;
+                if (ctx.match_point(mouse.position, target) != .yes) continue;
+                app.focus = pane;
+                break;
             }
         }
     }
@@ -530,12 +560,14 @@ fn next_pane(pane: Pane, show_sidebar: bool) Pane {
     };
 }
 
-/// The key map: Ctrl+B and Tab in every pane, `n` in the sidebar, End and `c` in the
-/// timeline; the composer's other keys go to its text input.
+/// The key map: Ctrl+B and Tab in every pane, `n` in the sidebar, End, `c` and Ctrl+C or
+/// Cmd+C in the timeline; the composer's other keys go to its text input.
 pub fn command_of(key: ymui.event.Key, pane: Pane) ?KeyCommand {
     const ctrl_only: ymui.event.Modifiers = .{ .ctrl = true };
     const ctrl_b = key.code == .codepoint and key.codepoint == 'b' and key.mods.eql(ctrl_only);
     if (ctrl_b) return .toggle_sidebar;
+    const letter_c = key.code == .codepoint and key.codepoint == 'c';
+    if (pane == .timeline and letter_c and key.mods.is_command()) return .copy;
     if (!key.mods.is_none()) return null;
     if (key.code == .tab) return .switch_pane;
     if (pane == .composer) return null;

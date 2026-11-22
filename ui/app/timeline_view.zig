@@ -18,6 +18,9 @@
 //! timeline is cut at its edge, so columns stay in place and a line stays one line. The wrapped
 //! lines of a message are cached per row and width; a change of its text or of the width wraps
 //! it again. `c` copies the text of the cursor's row, without the breaks of the wrap.
+//!
+//! The pointer: a press on a line puts the cursor on its row; a double press, or a press on a
+//! tool row's chevron, opens or closes the row's output. The wheel scrolls the list.
 
 const std = @import("std");
 const ymui = @import("ymui");
@@ -692,6 +695,55 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         ymui.row_end(ctx);
     }
     ymui.scroll.scroll_list_end(ctx);
+    if (ctx.target_of(window.id)) |target| list_press(view, ctx, timeline, target, window.first);
+}
+
+/// A left press on a line of the list (in the last layout) puts the cursor on its row; the
+/// second press of a double click opens or closes an openable row.
+fn list_press(
+    view: *View,
+    ctx: *Context,
+    timeline: *const Timeline,
+    target: ymui.context.Target,
+    first: u32,
+) void {
+    const line_height = ctx.metrics.line;
+    for (ctx.frame_events()) |*event| {
+        const mouse = switch (event.data) {
+            .mouse => |mouse| mouse,
+            else => continue,
+        };
+        if (mouse.button != .left or mouse.action != .press) continue;
+        if (ctx.match(event, target) != .yes) continue;
+        const offset = @floor((mouse.position.y - target.box.y) / line_height);
+        if (offset < 0) continue;
+        const index = @as(u64, first) + @as(u64, @intFromFloat(@min(offset, LINES_MAX)));
+        if (index >= view.lines.items.len) continue;
+        ctx.handle(event, @src());
+        const line = view.lines.items[@intCast(index)];
+        if (line.kind == .blank) continue;
+        view.cursor = line.row;
+        if (mouse.clicks == 2 and openable(timeline.row(line.row).kind)) view.open.toggle(line.row);
+        ctx.refresh(@src());
+    }
+}
+
+/// Left presses on the chevron of `row` (in the last layout) open or close the row's output;
+/// the second press of a double click on it does nothing more.
+fn chevron_press(view: *View, ctx: *Context, chevron: ymui.Id, row: u32) void {
+    const target = ctx.target_of(chevron) orelse return;
+    for (ctx.frame_events()) |*event| {
+        const mouse = switch (event.data) {
+            .mouse => |mouse| mouse,
+            else => continue,
+        };
+        if (mouse.button != .left or mouse.action != .press) continue;
+        if (ctx.match(event, target) != .yes) continue;
+        ctx.handle(event, @src());
+        view.cursor = row;
+        if (mouse.clicks == 1) view.open.toggle(row);
+        ctx.refresh(@src());
+    }
 }
 
 fn fill_of(kind: LineKind) ColorToken {
@@ -711,7 +763,7 @@ fn keeps_fill(kind: LineKind) bool {
     };
 }
 
-fn draw_line(view: *const View, ctx: *Context, line: Line, row: RowView) Error!void {
+fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView) Error!void {
     const part = if (line.patch) row.patch[line.start..][0..line.len] else switch (line.kind) {
         .diff_add,
         .diff_remove,
@@ -771,7 +823,15 @@ fn draw_line(view: *const View, ctx: *Context, line: Line, row: RowView) Error!v
         .tool => {
             if (depth_of(row) > 0) try app_file.blank(ctx, @src(), indent(depth_of(row)));
             const chevron: ymui.command.Icon = if (view.open.isSet(row.index)) .chevron_down else .chevron_right;
-            _ = try ymui.label(ctx, @src(), chevron.glyph(), .{ .color = .muted, .icon = chevron, .wrap = .none });
+            // A box around the chevron: a text has no box of its own to press on.
+            const chevron_id = try ymui.box_begin(ctx, @src(), .{});
+            _ = try ymui.label(ctx, @src(), chevron.glyph(), .{
+                .color = .muted,
+                .icon = chevron,
+                .wrap = .none,
+            });
+            ymui.box_end(ctx);
+            chevron_press(view, ctx, chevron_id, row.index);
             _ = try ymui.label(ctx, @src(), state_glyph(row.state), .{ .color = state_color(row.state), .wrap = .none });
             _ = try ymui.label(ctx, @src(), clip(row.title), .{ .role = .bold, .wrap = .none });
             const summary = summary_of(row);
