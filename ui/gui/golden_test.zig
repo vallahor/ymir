@@ -40,9 +40,13 @@ const app = [_]Golden{
 /// The goldens stay small: they are in the repository.
 const GOLDEN_BYTES_MAX = 128 << 10;
 
-/// The pixels with another color than the top left one (the background).
-fn drawn(image: png.Image) u64 {
-    const background = image.pixel(0, 0).*;
+/// A point, in pixels at scale 1, whose color is the screen's ground: the window's background
+/// for the gallery, a card's surface for the app screen, whose cards fill the window.
+const Ground = struct { x: u32, y_from_bottom: u32 };
+
+/// The pixels with another color than the ground's.
+fn drawn(image: png.Image, ground: Ground, density: u32) u64 {
+    const background = image.pixel(ground.x * density, image.height - 1 - ground.y_from_bottom * density).*;
     var count: u64 = 0;
     for (0..image.height) |y| {
         for (0..image.width) |x| {
@@ -53,7 +57,7 @@ fn drawn(image: png.Image) u64 {
     return count;
 }
 
-fn check_screen(goldens: []const Golden) ![2]u64 {
+fn check_screen(goldens: []const Golden, ground: Ground) ![2]u64 {
     var counts: [2]u64 = undefined;
     for (goldens, &counts) |golden, *count| {
         try testing.expect(golden.bytes.len <= GOLDEN_BYTES_MAX);
@@ -61,7 +65,7 @@ fn check_screen(goldens: []const Golden) ![2]u64 {
         defer image.deinit(gpa);
         try testing.expectEqual(1280 * golden.density, image.width);
         try testing.expectEqual(800 * golden.density, image.height);
-        count.* = drawn(image);
+        count.* = drawn(image, ground, golden.density);
         const total = @as(u64, image.width) * image.height;
         // A drawn screen: more than 1 % and less than 90 % of the pixels are not background.
         try testing.expect(count.* * 100 > total);
@@ -74,11 +78,12 @@ fn check_screen(goldens: []const Golden) ![2]u64 {
 }
 
 test "gui goldens: the gallery at 1280x800 is a drawn screen at scale 1 and scale 2" {
-    _ = try check_screen(&gallery);
+    _ = try check_screen(&gallery, .{ .x = 0, .y_from_bottom = 799 });
 }
 
 test "gui goldens: the app screen at 1280x800 is a drawn screen at scale 1 and scale 2" {
-    _ = try check_screen(&app);
+    // The bottom left of the sidebar card, under its list.
+    _ = try check_screen(&app, .{ .x = 20, .y_from_bottom = 20 });
 }
 
 test "gui goldens: the gallery and the app screen differ" {

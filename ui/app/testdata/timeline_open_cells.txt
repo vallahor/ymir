@@ -1,28 +1,36 @@
 frame cell 80x16
 rectangle 0,0 80x16 color=background radius=none tag=app
-scissor_start 0,0 80x12
-text 0,0 1x1 role=ui color=accent "›"
-text 2,0 13x1 role=ui color=strong "Run the tests"
-text 2,1 12x1 role=ui color=strong "and fix them"
-text 0,3 11x1 role=ui color=text "I run them:"
-rectangle 0,4 80x1 color=surface radius=none
-text 0,4 14x1 role=mono color=text "zig build test"
-text 0,5 5x1 role=ui color=text "Done."
-rectangle 0,6 80x1 color=selection radius=none
-text 0,6 1x1 role=ui color=muted "▾" icon=chevron_down
-text 2,6 1x1 role=ui color=success "✓"
-text 4,6 6x1 role=bold color=text "script"
-text 11,6 12x1 role=ui color=muted "{\"code\":\"x\"}"
+scissor_start 33,0 13x1
+text 34,0 11x1 role=ui color=strong "New session"
+scissor_end 0,0 0x0
+text 46,0 1x1 role=ui color=muted "⋯" icon=more
+rectangle 77,0 2x1 color=surface radius=round tag=panel_pair
+text 77,0 1x1 role=ui color=muted "◧" icon=panel_left
+text 78,0 1x1 role=ui color=muted "◨" icon=panel_right
+scissor_start 0,1 80x15
+scissor_start 0,1 80x11
+text 0,1 1x1 role=ui color=accent "›"
+text 2,1 13x1 role=ui color=strong "Run the tests"
+text 2,2 12x1 role=ui color=strong "and fix them"
+text 0,4 11x1 role=ui color=text "I run them:"
+rectangle 0,5 80x1 color=surface radius=none
+text 0,5 14x1 role=mono color=text "zig build test"
+text 0,6 5x1 role=ui color=text "Done."
 rectangle 0,7 80x1 color=selection radius=none
-text 3,7 3x1 role=mono color=muted "two"
+text 0,7 1x1 role=ui color=muted "▾" icon=chevron_down
+text 2,7 1x1 role=ui color=success "✓"
+text 4,7 6x1 role=bold color=text "script"
+text 11,7 12x1 role=ui color=muted "{\"code\":\"x\"}"
 rectangle 0,8 80x1 color=selection radius=none
-text 3,8 5x1 role=mono color=muted "lines"
-text 3,9 1x1 role=ui color=muted "›" icon=chevron_right
-text 5,9 1x1 role=ui color=danger "✗"
-text 7,9 4x1 role=bold color=text "bash"
-text 12,9 19x1 role=ui color=muted "{\"command\":\"false\"}"
-text 0,10 6x1 role=ui color=faint "notice"
-text 7,10 14x1 role=ui color=muted "Context folded"
+text 3,8 3x1 role=mono color=muted "two"
+rectangle 0,9 80x1 color=selection radius=none
+text 3,9 5x1 role=mono color=muted "lines"
+text 3,10 1x1 role=ui color=muted "›" icon=chevron_right
+text 5,10 1x1 role=ui color=danger "✗"
+text 7,10 4x1 role=bold color=text "bash"
+text 12,10 19x1 role=ui color=muted "{\"command\":\"false\"}"
+text 0,11 6x1 role=ui color=faint "notice"
+text 7,11 14x1 role=ui color=muted "Context folded"
 scissor_end 0,0 0x0
 scissor_start 0,12 80x3
 rectangle 0,12 80x3 color=surface radius=none tag=prompt
@@ -33,4 +41,5 @@ scissor_start 0,15 80x1
 text 55,15 8x1 role=ui color=muted "no model" tag=status_model
 text 64,15 10x1 role=ui color=muted "-/- tokens" tag=status_tokens
 text 75,15 5x1 role=ui color=muted "$0.00" tag=status_cost
+scissor_end 0,0 0x0
 scissor_end 0,0 0x0

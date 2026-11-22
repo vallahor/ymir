@@ -1,33 +1,43 @@
 frame pixel 400x800
 rectangle 0,0 400x800 color=background radius=none tag=app
-scissor_start 0,0 400x760
-text 0,0 8x16 role=ui color=accent "›"
-text 12,0 376x16 role=ui color=strong "Please explain why the timeline cuts long lines"
-text 12,20 184x16 role=ui color=strong "at the edge of the pane"
-text 0,60 312x16 role=ui color=text "The view gives each line one row, so a "
-text 312,60 32x16 role=bold color=strong "long"
-text 344,60 40x16 role=ui color=text " line"
-text 0,80 40x16 role=ui color=text "with "
-text 40,80 88x16 role=mono color=warning "inline code"
-text 128,80 264x16 role=ui color=text " ends at the edge of the pane and"
-text 0,100 176x16 role=ui color=text "the last word is lost."
-text 0,120 16x16 role=ui color=accent "• "
-text 16,120 360x16 role=ui color=text "A list item that is long enough to wrap keeps"
-text 16,140 240x16 role=ui color=text "its later lines under its text"
-text 0,160 400x16 role=ui color=text "supercalifragilisticexpialidocious_and_more_letter"
-text 0,180 160x16 role=ui color=text "s_than_a_narrow_pane"
-rectangle 0,200 400x20 color=surface radius=none
-text 0,200 672x16 role=mono color=text "const a_very_long_code_line = call(with, many, arguments, that, do, not, fit, here);"
-text 0,220 392x16 role=ui color=danger "The model stopped: the provider closed the stream"
-text 0,240 216x16 role=ui color=danger "before the end of the reply"
+scissor_start 140.5,5 98x24
+text 144.5,9 88x16 role=ui color=strong "New session"
 scissor_end 0,0 0x0
-scissor_start 0,760 400x20
-rectangle 0,760 400x20 color=surface radius=none tag=prompt
-border 0,760 400x20 color=focus kind=focus radius=none width=2,2,2,2 tag=prompt
+text 248.5,9 8x16 role=ui color=muted "⋯" icon=more
+rectangle 349,5 46x24 color=surface radius=round tag=panel_pair
+text 357,9 8x16 role=ui color=muted "◧" icon=panel_left
+text 379,9 8x16 role=ui color=muted "◨" icon=panel_right
+scissor_start 2,32 396x766
+rectangle 2,32 396x766 color=surface radius=round tag=center_card
+scissor_start 2,32 396x720
+text 2,32 8x16 role=ui color=accent "›"
+text 14,32 376x16 role=ui color=strong "Please explain why the timeline cuts long lines"
+text 14,52 184x16 role=ui color=strong "at the edge of the pane"
+text 2,92 312x16 role=ui color=text "The view gives each line one row, so a "
+text 314,92 32x16 role=bold color=strong "long"
+text 346,92 40x16 role=ui color=text " line"
+text 2,112 40x16 role=ui color=text "with "
+text 42,112 88x16 role=mono color=warning "inline code"
+text 130,112 264x16 role=ui color=text " ends at the edge of the pane and"
+text 2,132 176x16 role=ui color=text "the last word is lost."
+text 2,152 16x16 role=ui color=accent "• "
+text 18,152 360x16 role=ui color=text "A list item that is long enough to wrap keeps"
+text 18,172 240x16 role=ui color=text "its later lines under its text"
+text 2,192 392x16 role=ui color=text "supercalifragilisticexpialidocious_and_more_lette"
+text 2,212 168x16 role=ui color=text "rs_than_a_narrow_pane"
+rectangle 2,232 396x20 color=surface radius=none
+text 2,232 672x16 role=mono color=text "const a_very_long_code_line = call(with, many, arguments, that, do, not, fit, here);"
+text 2,252 392x16 role=ui color=danger "The model stopped: the provider closed the stream"
+text 2,272 216x16 role=ui color=danger "before the end of the reply"
 scissor_end 0,0 0x0
-scissor_start 0,780 400x20
-text 208,782 64x16 role=ui color=muted "no model" tag=status_model
-text 276,782 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
-text 360,782 40x16 role=ui color=muted "$0.00" tag=status_cost
+scissor_start 2,752 396x20
+rectangle 2,752 396x20 color=surface radius=none tag=prompt
+border 2,752 396x20 color=focus kind=focus radius=none width=2,2,2,2 tag=prompt
 scissor_end 0,0 0x0
-caret 2,762 1x16 shape=bar
+scissor_start 2,772 396x20
+text 206,774 64x16 role=ui color=muted "no model" tag=status_model
+text 274,774 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
+text 358,774 40x16 role=ui color=muted "$0.00" tag=status_cost
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+caret 4,754 1x16 shape=bar

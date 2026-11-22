@@ -18,11 +18,8 @@ pub fn draw(app: *App, ctx: *Context, lines: u16, focused: bool) Error!void {
     const line = ctx.metrics.line;
     _ = try ymui.column_begin(ctx, @src(), .{
         .tag = "sidebar",
-        .width = .{ .fixed = ctx.metrics.side_panel_width },
+        .width = .grow,
         .height = .grow,
-        .fill = .surface,
-        .border = .thin,
-        .border_sides = .{ .left = false, .top = false, .bottom = false },
     });
     _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .{ .fixed = line }, .align_y = .center });
     _ = try ymui.label(ctx, @src(), "Sessions", .{ .role = .bold, .wrap = .none });
