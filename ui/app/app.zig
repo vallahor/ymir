@@ -178,7 +178,11 @@ pub const App = struct {
         for (summaries) |summary| {
             const id = app.put(summary.id);
             const title = app.put(markdown.clip_utf8(summary.title, TITLE_BYTES_MAX));
-            app.sessions.appendAssumeCapacity(.{ .id = id, .title = title, .status = summary.status });
+            app.sessions.appendAssumeCapacity(.{
+                .id = id,
+                .title = title,
+                .status = summary.status,
+            });
         }
         const count = app.session_count();
         app.selected = if (app.current()) |id| app.find_session(id) orelse 0 else 0;
@@ -301,7 +305,12 @@ pub const App = struct {
             .modal => 0,
             .flow => app.popup_lines(popup, card_row),
         };
-        _ = try ymui.row_begin(ctx, @src(), .{ .tag = "app", .width = .grow, .height = .grow, .fill = .background });
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .tag = "app",
+            .width = .grow,
+            .height = .grow,
+            .fill = .background,
+        });
         if (show_sidebar) try sidebar.draw(app, ctx, lines_total, app.focus == .sidebar);
         _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
         const below = prompt_lines + status_lines + flow_lines;
@@ -508,7 +517,8 @@ fn next_pane(pane: Pane, show_sidebar: bool) Pane {
 /// composer's other keys go to its text input.
 pub fn command_of(key: ymui.event.Key, pane: Pane) ?KeyCommand {
     const ctrl_only: ymui.event.Modifiers = .{ .ctrl = true };
-    if (key.code == .codepoint and key.codepoint == 'b' and key.mods.eql(ctrl_only)) return .toggle_sidebar;
+    const ctrl_b = key.code == .codepoint and key.codepoint == 'b' and key.mods.eql(ctrl_only);
+    if (ctrl_b) return .toggle_sidebar;
     if (!key.mods.is_none()) return null;
     if (key.code == .tab) return .switch_pane;
     if (pane == .composer) return null;

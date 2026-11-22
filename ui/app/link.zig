@@ -24,8 +24,8 @@ pub const SESSIONS_PAGE: i64 = 200;
 /// The paths one `x-ymir/files/find` asks for.
 const FIND_LIMIT: i64 = finder_file.PATHS_MAX;
 
-pub const Error = ymir_client.client.Error || ymir_client.timeline.Error || app_file.SessionsError ||
-    error{NoSnapshot};
+pub const Error = ymir_client.client.Error || ymir_client.timeline.Error ||
+    app_file.SessionsError || error{NoSnapshot};
 
 comptime {
     std.debug.assert(SESSIONS_PAGE <= app_file.SESSIONS_MAX);
@@ -33,7 +33,8 @@ comptime {
 
 /// The first page of the project's sessions, newest first.
 pub fn load_sessions(app: *App, client: *Client, arena: Allocator, project: []const u8) Error!void {
-    const listed = try client.call(arena, .@"project/sessions", .{ .project = project, .limit = SESSIONS_PAGE });
+    const params: wire.ProjectSessionsParams = .{ .project = project, .limit = SESSIONS_PAGE };
+    const listed = try client.call(arena, .@"project/sessions", params);
     try app.set_sessions(listed.sessions);
 }
 
