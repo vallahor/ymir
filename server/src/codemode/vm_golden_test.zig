@@ -229,16 +229,25 @@ const CHECKS: checks_config.Config = .{
     .gate = &.{ "./build.sh", "tests", "sh tools/names_check.sh" },
 };
 
-/// Both kinds resolve to the same command in the recorded host, regardless of arguments.
+/// The test command takes no filters. The headless runner selects a script.
 const PROCESS_CHECKS: checks_config.Config = .{
     .runners = &.{
-        .{ .id = "tests", .run = &.{ "./test.sh", "pkg" }, .timeout_s = 60 },
-        .{ .id = "headless", .run = &.{ "./test.sh", "pkg" }, .timeout_s = 60 },
+        .{ .id = "tests", .run = &.{ "./test.sh", "pkg" }, .format = "zig", .timeout_s = 60 },
+        .{ .id = "headless", .run = &.{ "./headless.sh", "{args}" }, .timeout_s = 60 },
     },
     .gate = CHECKS.gate,
 };
 
-/// The process recording uses these exact bytes as both the spill name and its contents.
+const RUNNER_LOG =
+    \\error: 'pkg.test.t1' failed:
+    \\    FAIL t1
+    \\error: 'pkg.test.t2' failed:
+    \\    mismatch
+    \\    a.zig:7:1: 0x1000 in test.t2 (test)
+    \\3 passed; 0 skipped; 2 failed.
+;
+
+/// The whole-job spill name from the recording, independent of the runner's own log.
 const PROCESS_SPILL =
     \\@@ymir-gate 1 command - build
     \\building
@@ -273,6 +282,24 @@ fn process_answer(arena: Allocator, args: []const u8) Allocator.Error!Result {
             .details_json = try std.json.Stringify.valueAlloc(arena, details, .{}),
         };
     }
+    if (has(args, "\"command\":\"./test.sh pkg\"")) {
+        const details = .{ .exit = @as(u8, 1), .ms = @as(u32, 40), .output = RUNNER_LOG };
+        return .{
+            .text = RUNNER_LOG,
+            .details_json = try std.json.Stringify.valueAlloc(arena, details, .{}),
+            .failed = true,
+        };
+    }
+    if (has(args, "./headless.sh noparse")) return .{
+        .text = "no log at /tmp/t.log",
+        .failed = true,
+    };
+    if (has(args, "./headless.sh ")) return .{
+        .text = "FAIL testdata/headless/a.txt\nok   0 of 1 scripts",
+        .details_json = "{\"exit\":1,\"ms\":40,\"output\":\"FAIL testdata/headless/a.txt\\n" ++
+            "ok   0 of 1 scripts\"}",
+        .failed = true,
+    };
     if (has(args, "make test")) return .{
         .text = "err1\nerr2",
         .details_json = "{\"exit\":2,\"ms\":1200,\"lines\":2,\"tail\":\"err1\\nerr2\"}",
@@ -396,7 +423,9 @@ fn refs_grep(arena: Allocator, args: []const u8) Allocator.Error!Result {
 
 /// The exact bytes a raw read (`raw=true`) gives, by path.
 const FILES = [_]struct { []const u8, []const u8 }{
-    .{ PROCESS_SPILL, PROCESS_SPILL },
+    .{ PROCESS_SPILL, "@@ymir-gate 1 command - build\nbuilding\n\n@@ymir-gate-end 1 0 3\n" ++
+        "@@ymir-gate 2 tests - tests\n" ++ RUNNER_LOG ++ "\n\n@@ymir-gate-end 2 1 4\n" ++
+        "@@ymir-gate 3 command - names\nchecking" },
     .{ "a.txt", "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n" },
     .{ "l.txt", "x\r\ny\nz" },
     .{ "k.jsonl", "\"x\"\n\n" },

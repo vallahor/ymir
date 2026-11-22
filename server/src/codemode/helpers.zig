@@ -2583,7 +2583,8 @@ fn gate_name(word: []const u8) []const u8 {
 
 /// The job's script: per step a start line, the step, an end line; it stops at a failure. A
 /// runner step writes its output to its own log file in `log_dir` (the session's spill folder)
-/// and its exit to LOG.rc. Its start line hides the path; tee copies output to the job. The script makes every log before the first step: when one does not open it prints
+/// and its exit to LOG.rc. Its start line hides the path; tee copies output to the job.
+/// The script makes every log before the first step: when one does not open it prints
 /// NO_LOG_FOLDER and no step runs. A runner step whose exit file is missing ends with 127. A
 /// command step has no log: its start line has `-`.
 fn gate_script(arena: Allocator, list: []const GateStep, log_dir: []const u8) Allocator.Error![]const u8 {
@@ -2788,7 +2789,11 @@ fn gate_start(s: []const u8) ?GateStart {
     for (parts[0]) |ch| {
         if (!std.ascii.isDigit(ch)) return null;
     }
-    return .{ .n = std.fmt.parseUnsigned(usize, parts[0], 10) catch return null, .kind = parts[1], .name = w };
+    return .{
+        .n = std.fmt.parseUnsigned(usize, parts[0], 10) catch return null,
+        .kind = parts[1],
+        .name = w,
+    };
 }
 
 /// Parse a runner's report from its lines of job output, never from a path in a marker.
