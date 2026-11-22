@@ -85,7 +85,9 @@ const Screen = struct {
 
     /// The index of the first timeline line of `row` with `kind`.
     fn line_of(screen: *const Screen, row: u32, kind: @import("timeline_view.zig").LineKind) !u32 {
-        for (screen.app.view.lines.items, 0..) |line, index| {
+        const view = &screen.app.view;
+        for (0..view.line_count()) |index| {
+            const line = view.line_at(@intCast(index));
             if (line.row == row and line.kind == kind) return @intCast(index);
         }
         return error.LineNotFound;
@@ -196,7 +198,7 @@ test "app pointer: the wheel scrolls the timeline under it, not over the sidebar
     defer screen.deinit();
     const list = try screen.box("timeline");
     const rows: u32 = @intFromFloat(list.height / screen.ctx.metrics.line);
-    const count: u32 = @intCast(screen.app.view.lines.items.len);
+    const count = screen.app.view.line_count();
     try testing.expect(count > rows + 2);
     // The view follows the end: its first line is `count - rows`.
     const end_first = count - rows;
@@ -207,7 +209,7 @@ test "app pointer: the wheel scrolls the timeline under it, not over the sidebar
     try screen.settle();
     try screen.press(try screen.timeline_point(end_first, end_first, 4), 1);
     try screen.settle();
-    try testing.expectEqual(screen.app.view.lines.items[end_first].row, screen.app.view.cursor.?);
+    try testing.expectEqual(screen.app.view.line_at(end_first).row, screen.app.view.cursor.?);
 
     // Up by 2 over the timeline: its top line is 2 lines earlier, also in the next frames.
     screen.app.view.key(&screen.app.timeline, .follow);
@@ -221,10 +223,10 @@ test "app pointer: the wheel scrolls the timeline under it, not over the sidebar
     const first = end_first - 2;
     var top = first;
     // A blank line has no row to select: the line under it.
-    if (screen.app.view.lines.items[top].kind == .blank) top += 1;
+    if (screen.app.view.line_at(top).kind == .blank) top += 1;
     try screen.press(try screen.timeline_point(top, first, 4), 1);
     try screen.settle();
-    try testing.expectEqual(screen.app.view.lines.items[top].row, screen.app.view.cursor.?);
+    try testing.expectEqual(screen.app.view.line_at(top).row, screen.app.view.cursor.?);
 }
 
 test "app pointer: a press places the composer's caret; a drag selects and Cmd+C copies" {

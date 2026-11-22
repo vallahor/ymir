@@ -43,7 +43,8 @@ fn load_big(timeline: *Timeline, arena: std.mem.Allocator, rows: u32) !void {
     }
     try out.writeAll("]}");
     const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
-    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena, json.written(), options);
+    const snapshot =
+        try std.json.parseFromSliceLeaky(wire.Snapshot, arena, json.written(), options);
     try timeline.load(arena, snapshot);
 }
 

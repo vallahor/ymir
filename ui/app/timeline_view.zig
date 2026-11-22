@@ -316,6 +316,11 @@ pub const View = struct {
         return low;
     }
 
+    /// A line that shows, `line` below `line_count()`.
+    pub fn line_at(view: *const View, line: u32) Line {
+        const row = view.row_of_line(line);
+        return view.row_lines(row)[line - view.line_starts.items[row]];
+    }
 
     /// Lays `row` out again when its cache does not match it: its revision, its open state
     /// and whether its parent shows the patch.
@@ -390,7 +395,15 @@ pub const View = struct {
                 if (!entry.open or row.kind == .file_change) return;
                 _ = try view.add_lines(gpa, row, .output, false);
             },
-            .reasoning, .request, .notice, .mail, .compaction, .reference, .worker, .@"x-ymir/custom" => _ = try view.add(gpa, .{
+            .reasoning,
+            .request,
+            .notice,
+            .mail,
+            .compaction,
+            .reference,
+            .worker,
+            .@"x-ymir/custom",
+            => _ = try view.add(gpa, .{
                 .row = row.index,
                 .kind = .note,
                 .len = first_line_len(row.body),
@@ -862,12 +875,14 @@ fn list_press(
         const offset = @floor((mouse.position.y - target.box.y) / line_height);
         if (offset < 0) continue;
         const index = @as(u64, first) + @as(u64, @intFromFloat(@min(offset, LINES_MAX)));
-        if (index >= view.lines.items.len) continue;
+        if (index >= view.line_count()) continue;
         ctx.handle(event, @src());
-        const line = view.lines.items[@intCast(index)];
+        const line = view.line_at(@intCast(index));
         if (line.kind == .blank) continue;
         view.cursor = line.row;
-        if (mouse.clicks == 2 and openable(timeline.row(line.row).kind)) view.open.toggle(line.row);
+        if (mouse.clicks == 2 and openable(timeline.row(line.row).kind)) {
+            view.set_open(line.row, !view.open.isSet(line.row));
+        }
         ctx.refresh(@src());
     }
 }
@@ -885,7 +900,7 @@ fn chevron_press(view: *View, ctx: *Context, chevron: ymui.Id, row: u32) void {
         if (ctx.match(event, target) != .yes) continue;
         ctx.handle(event, @src());
         view.cursor = row;
-        if (mouse.clicks == 1) view.open.toggle(row);
+        if (mouse.clicks == 1) view.set_open(row, !view.open.isSet(row));
         ctx.refresh(@src());
     }
 }
