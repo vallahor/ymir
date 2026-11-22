@@ -74,7 +74,8 @@ test "claude settings: attribution inherit: the file has no attribution keys" {
 test "claude settings: attribution off: empty commit and pr texts, no co-author line" {
     var settings = try attribution_text(.off);
     defer settings.deinit(testing.allocator);
-    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, settings.text, .{});
+    const parsed =
+        try std.json.parseFromSlice(std.json.Value, testing.allocator, settings.text, .{});
     defer parsed.deinit();
     const attribution = parsed.value.object.get("attribution").?.object;
     try testing.expectEqual(2, attribution.count());

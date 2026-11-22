@@ -41,7 +41,11 @@ pub const Attribution = enum { inherit, off, on };
 /// `"disableBypassPermissionsMode":"disable"` when an ask entry exists. With `attribution` off,
 /// also `"attribution":{"commit":"","pr":""}` and `"includeCoAuthoredBy":false` (the older key,
 /// for Claude versions that do not read `attribution`).
-pub fn build(gpa: std.mem.Allocator, policy: *const Policy, attribution: Attribution) std.mem.Allocator.Error!Settings {
+pub fn build(
+    gpa: std.mem.Allocator,
+    policy: *const Policy,
+    attribution: Attribution,
+) std.mem.Allocator.Error!Settings {
     var scratch_state: std.heap.ArenaAllocator = .init(gpa);
     defer scratch_state.deinit();
     const scratch = scratch_state.allocator();
@@ -68,11 +72,19 @@ pub fn build(gpa: std.mem.Allocator, policy: *const Policy, attribution: Attribu
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
     const writer = &out.writer;
-    write_settings(writer, lists.get(.deny).items, lists.get(.ask).items, bypass_off, attribution) catch return error.OutOfMemory;
+    const deny = lists.get(.deny).items;
+    const ask = lists.get(.ask).items;
+    write_settings(writer, deny, ask, bypass_off, attribution) catch return error.OutOfMemory;
     return .{ .text = try out.toOwnedSlice(), .bypass_off = bypass_off };
 }
 
-fn write_settings(writer: *std.Io.Writer, deny: []const []const u8, ask: []const []const u8, bypass_off: bool, attribution: Attribution) std.Io.Writer.Error!void {
+fn write_settings(
+    writer: *std.Io.Writer,
+    deny: []const []const u8,
+    ask: []const []const u8,
+    bypass_off: bool,
+    attribution: Attribution,
+) std.Io.Writer.Error!void {
     try writer.writeAll("{\"permissions\":{\"deny\":");
     try write_list(writer, deny);
     try writer.writeAll(",\"ask\":");
@@ -81,7 +93,9 @@ fn write_settings(writer: *std.Io.Writer, deny: []const []const u8, ask: []const
     try writer.writeByte('}');
     switch (attribution) {
         .inherit, .on => {},
-        .off => try writer.writeAll(",\"attribution\":{\"commit\":\"\",\"pr\":\"\"},\"includeCoAuthoredBy\":false"),
+        .off => try writer.writeAll(
+            ",\"attribution\":{\"commit\":\"\",\"pr\":\"\"},\"includeCoAuthoredBy\":false",
+        ),
     }
     try writer.writeAll("}\n");
 }

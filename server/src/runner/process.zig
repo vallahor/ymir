@@ -1336,7 +1336,10 @@ const PolicyFeed = struct {
         errdefer next.deinit();
         const block = try policy_section.text(feed.models.gpa, &next, feed.section_on);
         errdefer feed.models.gpa.free(block);
-        const settings: ?claude_settings.Settings = if (feed.claude != null) try claude_settings.build(feed.models.gpa, &next, attribution) else null;
+        const settings: ?claude_settings.Settings = if (feed.claude != null)
+            try claude_settings.build(feed.models.gpa, &next, attribution)
+        else
+            null;
         errdefer comptime unreachable;
         const mode = next.mode;
         feed.gate.put(next, mode_written);

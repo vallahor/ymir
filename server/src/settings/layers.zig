@@ -728,7 +728,10 @@ comptime {
 }
 
 /// The `claude_attribution` setting as the Claude Code backend's attribution.
-pub fn claude_attribution(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocator.Error!ClaudeAttribution {
+pub fn claude_attribution(
+    gpa: std.mem.Allocator,
+    stack: *const Stack,
+) std.mem.Allocator.Error!ClaudeAttribution {
     const merged = try merge(gpa, stack, "claude_attribution");
     // merge gives only one of the table's choices, and they are the attribution's tags.
     return std.meta.stringToEnum(ClaudeAttribution, plain_string(merged.value.?).?).?;
@@ -736,7 +739,9 @@ pub fn claude_attribution(gpa: std.mem.Allocator, stack: *const Stack) std.mem.A
 
 comptime {
     assert(table.CLAUDE_ATTRIBUTION_VALUES.len == std.enums.values(ClaudeAttribution).len);
-    for (table.CLAUDE_ATTRIBUTION_VALUES) |text| assert(std.meta.stringToEnum(ClaudeAttribution, text) != null);
+    for (table.CLAUDE_ATTRIBUTION_VALUES) |text| {
+        assert(std.meta.stringToEnum(ClaudeAttribution, text) != null);
+    }
 }
 
 /// The trust of the working tree that the shared project file comes from.
@@ -1095,8 +1100,10 @@ test "settings merge: claude attribution is inherit unless global or project loc
     // The session layer may not set it: project local holds.
     stack.set(.session, .{ .members = &.{.{ .key = "claude_attribution", .value = "\"off\"" }} });
     try testing.expectEqual(ClaudeAttribution.on, try claude_attribution(gpa, &stack));
-    try testing.expect(table.layers_of("claude_attribution").eql(.initMany(&.{ .global, .project })));
-    try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .global, "claude_attribution", "\"yes\""));
+    const layers = table.layers_of("claude_attribution");
+    try testing.expect(layers.eql(.initMany(&.{ .global, .project })));
+    const check = try write_check(gpa, .global, "claude_attribution", "\"yes\"");
+    try testing.expectEqual(WriteCheck.bad_value, check);
 }
 
 test "settings merge: codemode preferred" {
