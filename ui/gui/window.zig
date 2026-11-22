@@ -331,6 +331,9 @@ pub const Renderer = struct {
             r.paint_mode,       work.dirty_tiles, work.total_tiles,            work.replay_fills,
             work.replay_images, work.composites,  @intFromBool(work.fallback),
         });
+        try item.out.print(" scroll_pixels={d} scroll_copies={d} repaint_pixels={d}", .{
+            work.scroll_pixels, work.scroll_copies, work.repaint_pixels,
+        });
         if (r.last_paint.replay_bounds) |box| try item.out.print(" bounds={d},{d},{d},{d}", .{
             box.x, box.y, box.width, box.height,
         });

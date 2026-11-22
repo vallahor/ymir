@@ -77,10 +77,22 @@ fn pass(case: Case, mode: Mode, reference: *[2]?Image) !void {
         try testing.expectEqual(expected.width, image.width);
         try testing.expectEqual(expected.height, image.height);
         try testing.expectEqualSlices(u8, expected.pixels, image.pixels);
-        if (step == 1) switch (case) {
-            .wrong_hint, .jump => try testing.expectEqual(0, renderer.last_paint.scroll_pixels),
-            else => try testing.expect(renderer.last_paint.scroll_pixels > 0),
-        };
+        if (step == 1) {
+            const work = renderer.last_paint;
+            std.debug.print("scroll {t}: dirty={d}/{d} copied_px={d} repaint_px={d} copies={d}\n", .{
+                case, work.dirty_tiles, work.total_tiles, work.scroll_pixels, work.repaint_pixels, work.scroll_copies,
+            });
+            try testing.expect(!work.fallback);
+            try testing.expect(work.repaint_pixels > 0);
+            try testing.expectEqual(1, work.composites);
+            switch (case) {
+                .wrong_hint, .jump => try testing.expectEqual(0, work.scroll_pixels),
+                else => {
+                    try testing.expect(work.scroll_pixels > 0);
+                    try testing.expect(work.repaint_pixels < 512 * 384);
+                },
+            }
+        }
     }
 }
 
