@@ -562,7 +562,10 @@ fn expect_upload_retry(failure: LateBackend.Failure) !void {
         .text = "",
     };
     backend.fail = failure;
-    try std.testing.expectError(error.InjectedFailure, paint.paint(&frame, &backend, fixture.resources(), scale_of(1), RED));
+    try std.testing.expectError(
+        error.InjectedFailure,
+        paint.paint(&frame, &backend, fixture.resources(), scale_of(1), RED),
+    );
     try std.testing.expectEqual(0, backend.images);
     backend.fail = null;
     try paint.paint(&frame, &backend, fixture.resources(), scale_of(1), RED);
