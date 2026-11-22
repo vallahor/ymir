@@ -247,6 +247,10 @@ const Wrapper = struct {
     /// The open piece: its start and the end of its last word.
     piece_start: u32 = 0,
     piece_end: u32 = 0,
+    /// The start of the open piece's last word or grapheme (else of the piece), and the
+    /// piece's width up to `piece_end`.
+    anchor: u32 = 0,
+    x: f32 = 0,
     /// The open piece has a word or the indent.
     filled: bool = false,
     /// A word came: later spaces are not the indent.
@@ -256,18 +260,42 @@ const Wrapper = struct {
         return measure_width(wrapper.measure, role, bytes);
     }
 
-    /// The width of the open piece up to `end` as it draws: the measure of each run's part,
-    /// so the kerning across a space or a grapheme boundary counts.
-    fn piece_width(wrapper: *const Wrapper, end: u32) f32 {
+    /// The width of the bytes from `start` to `end` as they draw: the measure of each run's
+    /// part, so the kerning across a space or a grapheme boundary counts.
+    fn span_width(wrapper: *const Wrapper, start: u32, end: u32) f32 {
+        const first = std.sort.partitionPoint(Run, wrapper.runs, start, run_ends_before);
         var total: f32 = 0;
-        for (wrapper.runs) |run| {
-            if (run.end() <= wrapper.piece_start) continue;
+        for (wrapper.runs[first..]) |run| {
             if (run.start >= end) break;
-            const from = @max(run.start, wrapper.piece_start);
+            const from = @max(run.start, start);
             const to = @min(run.end(), end);
             total += wrapper.width_of(run.role, wrapper.text[from..to]);
         }
         return total;
+    }
+
+    fn run_ends_before(start: u32, run: Run) bool {
+        return run.end() <= start;
+    }
+
+    /// Puts the word or grapheme from `start` to `end` on the open piece, or on a new piece
+    /// when it does not fit. The piece's new width is its width less the measure from
+    /// `anchor` to its end, plus the measure from `anchor` to `end`: the kerning across the
+    /// spaces counts, and each word is measured a bounded number of times, so the cost stays
+    /// linear in the line.
+    fn place(wrapper: *Wrapper, start: u32, end: u32) Allocator.Error!void {
+        assert(wrapper.anchor <= wrapper.piece_end and wrapper.piece_end <= start);
+        const width = wrapper.x + wrapper.span_width(wrapper.anchor, end) -
+            wrapper.span_width(wrapper.anchor, wrapper.piece_end);
+        if (wrapper.filled and width > wrapper.width) {
+            try wrapper.emit(start);
+            wrapper.x = wrapper.span_width(start, end);
+        } else {
+            wrapper.x = width;
+        }
+        wrapper.anchor = start;
+        wrapper.piece_end = end;
+        wrapper.filled = true;
     }
 
     /// Reads the runs as words and spaces; a word or a space goes on across two runs.
@@ -315,6 +343,7 @@ const Wrapper = struct {
             // The spaces after a word show only before the next word, in its piece's width.
             // The indent stays on the first line.
             if (!wrapper.started) {
+                wrapper.x = wrapper.span_width(wrapper.piece_start, end);
                 wrapper.piece_end = end;
                 wrapper.filled = true;
             }
@@ -322,11 +351,7 @@ const Wrapper = struct {
         }
         wrapper.started = true;
         if (token_width > wrapper.width) return wrapper.split(start, end);
-        if (wrapper.filled and wrapper.piece_width(end) > wrapper.width) {
-            try wrapper.emit(start);
-        }
-        wrapper.piece_end = end;
-        wrapper.filled = true;
+        try wrapper.place(start, end);
     }
 
     /// Ends the open piece; the next one starts at `start`.
@@ -335,40 +360,25 @@ const Wrapper = struct {
         try wrapper.out.append(wrapper.gpa, piece);
         wrapper.piece_start = start;
         wrapper.piece_end = start;
+        wrapper.anchor = start;
+        wrapper.x = 0;
         wrapper.filled = false;
     }
 
     /// A word wider than the width fills the open piece and the next ones grapheme by
-    /// grapheme; a piece takes at least one grapheme. The width a grapheme adds is the
-    /// measure of it with the grapheme before it, less that grapheme: the pair's kerning
-    /// counts, and the cost stays linear in the word.
+    /// grapheme; a piece takes at least one grapheme. `place` measures a grapheme with the
+    /// one before it: the pair's kerning counts, and the cost stays linear in the word.
     fn split(wrapper: *Wrapper, start: u32, end: u32) Allocator.Error!void {
-        const text = wrapper.text;
         for (wrapper.runs) |run| {
             if (run.end() <= start) continue;
             if (run.start >= end) break;
             var position = @max(start, run.start);
             const stop = @min(end, run.end());
-            // The open piece's width up to `position`, and the grapheme before it in this run.
-            var x = wrapper.piece_width(position);
-            var previous: ?u32 = null;
             // Each round moves on at least one byte.
             while (position < stop) {
-                const unit_end = grapheme_end(wrapper.measure, run.role, text, position, stop);
-                const added = if (previous) |before|
-                    wrapper.width_of(run.role, text[before..unit_end]) -
-                        wrapper.width_of(run.role, text[before..position])
-                else
-                    wrapper.piece_width(unit_end) - x;
-                if (wrapper.filled and x + added > wrapper.width) {
-                    try wrapper.emit(position);
-                    x = wrapper.width_of(run.role, text[position..unit_end]);
-                } else {
-                    x += added;
-                }
-                previous = position;
-                wrapper.piece_end = unit_end;
-                wrapper.filled = true;
+                const unit_end =
+                    grapheme_end(wrapper.measure, run.role, wrapper.text, position, stop);
+                try wrapper.place(position, unit_end);
                 position = unit_end;
             }
         }
