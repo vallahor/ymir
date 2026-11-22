@@ -107,6 +107,7 @@ pub const agent = struct {
     pub const guide_phase = @import("agent/guide_phase.zig");
     pub const guide_composite = @import("agent/guide_composite.zig");
     pub const effort_escalate = @import("agent/effort_escalate.zig");
+    pub const thinking = @import("agent/thinking.zig");
     pub const rewind = @import("agent/rewind.zig");
     pub const tree_print = @import("agent/tree_print.zig");
     pub const transcript = @import("agent/transcript.zig");

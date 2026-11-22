@@ -23,6 +23,11 @@ pub const Observer = @import("../codemode/catalog.zig").Observer;
 /// The most calls of one batch.
 pub const CALLS_MAX: u32 = 64;
 
+/// The tool set the provider gets (setting `tools_mode`, environment `YMIR_TOOLS`): `all`
+/// sends every tool and codemode; `codemode` sends codemode alone, and a direct call of
+/// another tool is refused (every tool stays callable in a script).
+pub const Mode = enum(u8) { all, codemode };
+
 pub const Lane = enum {
     /// Reads nothing changes: they run in parallel, after the tree-changing calls.
     read,

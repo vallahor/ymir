@@ -33,6 +33,7 @@ const catalog = @import("../harness/catalog.zig");
 const keepwarm_module = @import("keepwarm.zig");
 const guide_module = @import("guide.zig");
 pub const effort_escalate = @import("effort_escalate.zig");
+pub const thinking_module = @import("thinking.zig");
 const policy_section = @import("../policy/section.zig");
 const tooling = @import("../codemode/tooling.zig");
 const transcript = @import("transcript.zig");
@@ -68,6 +69,25 @@ pub const MASK_OUT_OF_MEMORY = "the result is not shown: its secret masking ran 
 /// default outcome pieces.
 pub const TOOL_PAYLOAD_CEILING: usize = 3748;
 pub const TOOL_PAYLOAD_DEFAULT_CEILING: usize = 3942;
+
+/// The result of a direct call while the tools mode is `codemode` (model-facing: it names no
+/// setting the model cannot change).
+/// The name of the codemode tool.
+const CODEMODE_NAME = @import("../codemode/agent_tool.zig").NAME;
+
+pub const CODEMODE_ONLY_REFUSAL = "Direct tool calls are off for this model: {s} did not run. Call codemode and run it in the script: tools.{s}{{...}}.";
+
+/// The schemas the provider gets in `mode`: in `codemode`, the codemode schema alone; all of
+/// them when the set has no codemode.
+pub fn schemas_for(schemas: []const types.ToolSchema, mode: tools_module.Mode) []const types.ToolSchema {
+    switch (mode) {
+        .all => return schemas,
+        .codemode => for (schemas, 0..) |schema, index| {
+            if (std.mem.eql(u8, schema.name, CODEMODE_NAME)) return schemas[index .. index + 1];
+        },
+    }
+    return schemas;
+}
 
 /// The estimated tokens of a tool set: (name + description + schema) / 4 per tool.
 pub fn tool_payload(schemas: []const types.ToolSchema) usize {
@@ -112,6 +132,10 @@ pub const Config = struct {
     /// `YMIR_RUN_STATS`: a `call_stats` line per request and a `run_stats` line per turn go to
     /// this file. Empty: off.
     run_stats: []const u8 = "",
+    /// The `thinking` setting: what each request sends, in its provider's form.
+    thinking: thinking_module.Level = .adaptive,
+    /// The tools mode of the model (`tools_mode`, `tools_mode_models`, `YMIR_TOOLS`).
+    tools_mode: tools_module.Mode = .all,
 };
 
 const Kind = enum { message_start, delta, message_end, tool_start, tool_end, approval, failure, done, notice };
@@ -221,6 +245,13 @@ pub const Native = struct {
     keepwarm: keepwarm_module.Keepwarm = .{},
     guide: guide_module.Guide,
     effort: effort_escalate.State,
+    /// The thinking level and the tools mode in force: a settings change sets them from the
+    /// runner's thread; the next request reads them.
+    thinking_level: std.atomic.Value(thinking_module.Level),
+    tools_mode: std.atomic.Value(tools_module.Mode),
+    /// The tools mode of the last request's tool set (task thread): its answer's direct calls
+    /// are refused in `codemode`.
+    sent_tools_mode: tools_module.Mode = .all,
     /// The checkpoint and the rewind the last batch asked for (rewind.zig).
     rewind: rewind_module.State = .{},
     /// The previous request's one direct call, for the chain hint.
@@ -290,6 +321,8 @@ pub const Native = struct {
             .history = .init(gpa),
             .guide = .init(gpa),
             .effort = .init(config.effort_escalate),
+            .thinking_level = .init(config.thinking),
+            .tools_mode = .init(config.tools_mode),
             .payload_arena = .init(gpa),
         };
         native.keepwarm.enabled = config.keepwarm and config.descriptor.flags.keepwarm;
@@ -497,6 +530,17 @@ pub const Native = struct {
     /// The `effort_escalate` setting in force from now on (any thread).
     pub fn set_effort_escalate(native: *Native, mode: effort_escalate.Mode) void {
         native.effort.set_mode(mode);
+    }
+
+    /// The `thinking` setting in force from the next request (any thread).
+    pub fn set_thinking(native: *Native, level: thinking_module.Level) void {
+        native.thinking_level.store(level, .release);
+    }
+
+    /// The tools mode in force from the next request (any thread). A change sends a fresh
+    /// prefix: the pin's tools differ.
+    pub fn set_tools_mode(native: *Native, mode: tools_module.Mode) void {
+        native.tools_mode.store(mode, .release);
     }
 
     fn policy_current(native: *Native, arena: Allocator) error{OutOfMemory}![]const u8 {
@@ -865,7 +909,13 @@ pub const Native = struct {
         prompt.write_tail(&tail.writer, native.config.parts) catch return error.OutOfMemory;
         // The tools give their descriptions of now: the preference and the tooling in force.
         // Checkpoint and rewind go last: the agent runs them itself.
-        const schemas = try std.mem.concat(arena, types.ToolSchema, &.{ native.tools.schemas(), &rewind_module.SCHEMAS });
+        // In codemode the agent's own checkpoint and rewind stay: no script can call them.
+        const offered = native.tools.schemas();
+        const mode = native.tools_mode.load(.acquire);
+        const own = schemas_for(offered, mode);
+        // A set with no codemode goes out whole, and its direct calls run.
+        native.sent_tools_mode = if (own.len == 1 and std.mem.eql(u8, own[0].name, CODEMODE_NAME)) mode else .all;
+        const schemas = try std.mem.concat(arena, types.ToolSchema, &.{ own, &rewind_module.SCHEMAS });
         const fresh: prompt.Prefix = .{
             .model = native.config.model,
             .user = prompt.user_digest(native.config.parts),
@@ -913,13 +963,15 @@ pub const Native = struct {
             mark[0] = @intCast(messages.len - 1);
             marks = mark;
         }
+        const sent = thinking_module.sent(native.config.descriptor, native.config.model, native.thinking_level.load(.acquire));
+        const effort = native.effort.request_effort(native.config.descriptor, native.config.model, sent.effort);
         return .{
             .model = native.config.model,
             .system = try native.system_of(arena, pin),
             .messages = messages,
             .tools = pin.tools,
-            .thinking = .adaptive,
-            .effort = native.effort.request_effort(native.config.descriptor, native.config.model),
+            .thinking = sent.thinking,
+            .effort = if (sent.thinking == .off) null else effort,
             .cache_marks = marks,
             .cache_key = native.config.session,
         };
@@ -1447,6 +1499,11 @@ pub const Native = struct {
     /// and its result says why.
     fn admit(native: *Native, slot: *Slot) TurnError!bool {
         const arena = slot.arena.allocator();
+        if (native.sent_tools_mode == .codemode and direct_refused(slot.call.name)) {
+            slot.result = .{ .text = try std.fmt.allocPrint(arena, CODEMODE_ONLY_REFUSAL, .{ slot.call.name, slot.call.name }), .is_error = true };
+            slot.refused = true;
+            return false;
+        }
         switch (native.gate.check(.{ .id = slot.call.id, .name = slot.call.name, .args = slot.call.args_json })) {
             .allow => return true,
             .deny => |why| {
@@ -1756,6 +1813,13 @@ fn copy_approval(gpa: Allocator) !void {
     const approval = item.output().approval;
     try std.testing.expectEqualStrings("out.txt", approval.what);
     try std.testing.expectEqualStrings("file.write out.txt\x00", approval.asked);
+}
+
+/// A direct call that the `codemode` tools mode refuses: any tool but codemode and the agent's
+/// own checkpoint and rewind.
+fn direct_refused(name: []const u8) bool {
+    if (std.mem.eql(u8, name, CODEMODE_NAME)) return false;
+    return rewind_module.name_of(name) == null;
 }
 
 /// The tools offer codemode, whose scripts have mark{} and revert(m): the guide's C1 and C4

@@ -1,0 +1,93 @@
+//! The `thinking` setting on each provider: adaptive (the model decides), off, or an effort
+//! level. A request carries it as its thinking mode and its effort; each wire writes them in
+//! its own form (Anthropic's adaptive block with `output_config.effort` or a thinking budget,
+//! the Responses `reasoning.effort`, the chat `reasoning_effort`, GLM's enabled or disabled).
+//! A level the model does not offer goes out as adaptive.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const types = @import("../providers/types.zig");
+const descriptor_module = @import("../providers/descriptor.zig");
+const anthropic = @import("../providers/anthropic.zig");
+
+const Effort = types.Effort;
+const Descriptor = descriptor_module.Descriptor;
+
+/// The setting's values; text becomes a level only in the settings layer.
+pub const Level = enum(u8) { adaptive, off, low, medium, high, xhigh };
+
+/// The request's part of a level.
+pub const Sent = struct {
+    thinking: types.ThinkingMode = .adaptive,
+    /// Null: the provider's default effort.
+    effort: ?Effort = null,
+};
+
+/// The effort the provider uses when a request sends none, and the model's highest.
+pub const Range = struct { default: Effort, highest: Effort };
+
+/// The effort levels of this model; null when it takes none.
+pub fn effort_range(descriptor: *const Descriptor, model: []const u8) ?Range {
+    if (!descriptor.flags.effort_levels) return null;
+    return switch (descriptor.wire) {
+        .anthropic => .{ .default = anthropic.effort_default(model), .highest = anthropic.effort_highest(model) },
+        .responses => .{ .default = .medium, .highest = .xhigh },
+        .chat => .{ .default = .medium, .highest = .high },
+        // A plugin's wire: its effort levels are not known.
+        .custom => null,
+    };
+}
+
+/// Only Anthropic and GLM turn thinking off; another provider's reasoning models always think.
+fn takes_off(descriptor: *const Descriptor) bool {
+    return descriptor.wire == .anthropic or descriptor.quirks.glm;
+}
+
+/// What a request sends for `level` on this model.
+pub fn sent(descriptor: *const Descriptor, model: []const u8, level: Level) Sent {
+    const effort: Effort = switch (level) {
+        .adaptive => return .{},
+        .off => return if (takes_off(descriptor)) .{ .thinking = .off } else .{},
+        .low => .low,
+        .medium => .medium,
+        .high => .high,
+        .xhigh => .xhigh,
+    };
+    const range = effort_range(descriptor, model) orelse return .{};
+    if (@backingInt(effort) > @backingInt(range.highest)) return .{};
+    const out: Sent = .{ .effort = effort };
+    assert(out.thinking == .adaptive);
+    return out;
+}
+
+const testing = std.testing;
+
+fn sent_by(id: []const u8, model: []const u8, level: Level) Sent {
+    const found = descriptor_module.find(id) orelse unreachable;
+    return sent(found, model, level);
+}
+
+test "thinking: each provider gets the level in the form it takes" {
+    // Adaptive: the model decides, no effort.
+    try testing.expectEqual(Sent{}, sent_by("anthropic", "claude-opus-5-5", .adaptive));
+    // Anthropic: off, and every level up to the model's highest; a 4.6 model stops at high.
+    try testing.expectEqual(Sent{ .thinking = .off }, sent_by("anthropic", "claude-opus-5-5", .off));
+    try testing.expectEqual(Sent{ .effort = .xhigh }, sent_by("anthropic", "claude-opus-5-5", .xhigh));
+    try testing.expectEqual(Sent{ .effort = .low }, sent_by("anthropic", "claude-haiku-4-5", .low));
+    try testing.expectEqual(Sent{}, sent_by("anthropic", "claude-opus-4-6", .xhigh));
+    try testing.expectEqual(Sent{ .effort = .high }, sent_by("anthropic", "claude-opus-4-6", .high));
+    // Responses: every level; off is not offered.
+    try testing.expectEqual(Sent{ .effort = .xhigh }, sent_by("openai-chatgpt", "gpt-6", .xhigh));
+    try testing.expectEqual(Sent{}, sent_by("openai-chatgpt", "gpt-6", .off));
+    // Chat: up to high.
+    try testing.expectEqual(Sent{ .effort = .high }, sent_by("openai", "gpt-4.1", .high));
+    try testing.expectEqual(Sent{}, sent_by("openai", "gpt-4.1", .xhigh));
+    // GLM: off or on, no effort levels.
+    try testing.expectEqual(Sent{ .thinking = .off }, sent_by("zai", "glm-5", .off));
+    try testing.expectEqual(Sent{}, sent_by("zai", "glm-5", .high));
+    // A plugin's custom wire: adaptive only.
+    var custom = descriptor_module.find("openai-chatgpt").?.*;
+    custom.wire = .custom;
+    try testing.expectEqual(Sent{}, sent(&custom, "m", .low));
+    try testing.expectEqual(Sent{}, sent(&custom, "m", .off));
+}

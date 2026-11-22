@@ -15,6 +15,8 @@ const Index = document_module.Index;
 const codec = @import("../wire/codec.zig");
 const StreamMode = @import("../codemode/stream.zig").Mode;
 const EffortMode = @import("../agent/effort_escalate.zig").Mode;
+const ToolsMode = @import("../agent/tools.zig").Mode;
+const ThinkingLevel = @import("../agent/thinking.zig").Level;
 const SearchOrder = @import("../search/backends.zig").Order;
 
 pub const Layer = table.Layer;
@@ -490,11 +492,11 @@ pub fn grants_of(arena: std.mem.Allocator, stack: *const Stack, key: []const u8)
     return out.toOwnedSlice(arena);
 }
 
-/// Codemode only for `model`? The environment value (YMIR_TOOLS) `all` or `codemode` decides
+/// The tools mode of `model`: the environment value (YMIR_TOOLS) `all` or `codemode` decides
 /// first; else the model's row of the effective `tools_mode_models`; else `tools_mode`.
-pub fn tools_codemode(gpa: std.mem.Allocator, stack: *const Stack, model: []const u8, env_value: ?[]const u8) std.mem.Allocator.Error!bool {
+pub fn tools_mode_of(gpa: std.mem.Allocator, stack: *const Stack, model: []const u8, env_value: ?[]const u8) std.mem.Allocator.Error!ToolsMode {
     if (env_value) |value| {
-        if (std.meta.stringToEnum(ToolsMode, value)) |mode| return mode == .codemode;
+        if (std.meta.stringToEnum(ToolsMode, value)) |mode| return mode;
     }
     const rows = try merge(gpa, stack, "tools_mode_models");
     if (rows.value) |text| {
@@ -503,15 +505,42 @@ pub fn tools_codemode(gpa: std.mem.Allocator, stack: *const Stack, model: []cons
             else => unreachable, // merge gives only valid values
         };
         defer document.deinit(gpa);
-        if (document.find(.root, model)) |row| return std.meta.stringToEnum(ToolsMode, document.string(row)) == .codemode;
+        // merge gives only valid rows, and their values are the mode's tags.
+        if (document.find(.root, model)) |row| return std.meta.stringToEnum(ToolsMode, document.string(row)).?;
     }
     const mode = try merge(gpa, stack, "tools_mode");
     // merge gives only one of the table's choices, and they are the mode's tags.
-    return std.meta.stringToEnum(ToolsMode, plain_string(mode.value.?).?).? == .codemode;
+    return std.meta.stringToEnum(ToolsMode, plain_string(mode.value.?).?).?;
 }
 
-/// The values of `tools_mode` and of the rows of `tools_mode_models`.
-const ToolsMode = enum { all, codemode };
+/// The members of `keys` in each layer of `stack`, copied into `arena`.
+pub fn keep_keys(arena: std.mem.Allocator, stack: *const Stack, keys: []const []const u8) std.mem.Allocator.Error!Stack {
+    var out = empty_stack();
+    for (std.enums.values(Layer)) |layer| {
+        var kept: std.ArrayList(Member) = .empty;
+        for (stack.get(layer).members) |member| {
+            for (keys) |key| {
+                if (!std.mem.eql(u8, member.key, key)) continue;
+                try kept.append(arena, .{ .key = try arena.dupe(u8, member.key), .value = try arena.dupe(u8, member.value) });
+                break;
+            }
+        }
+        out.set(layer, .{ .members = kept.items });
+    }
+    return out;
+}
+
+/// The `thinking` setting as the requests' level.
+pub fn thinking_level(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocator.Error!ThinkingLevel {
+    const merged = try merge(gpa, stack, "thinking");
+    // merge gives only one of the table's choices, and they are the level's tags.
+    return std.meta.stringToEnum(ThinkingLevel, plain_string(merged.value.?).?).?;
+}
+
+comptime {
+    assert(table.THINKING_VALUES.len == std.enums.values(ThinkingLevel).len);
+    for (table.THINKING_VALUES) |text| assert(std.meta.stringToEnum(ThinkingLevel, text) != null);
+}
 
 comptime {
     assert(table.TOOLS_MODES.len == std.enums.values(ToolsMode).len);
@@ -983,28 +1012,28 @@ test "settings merge: codemode preferred" {
 test "settings merge: tools mode" {
     const gpa = testing.allocator;
     var stack = empty_stack();
-    try testing.expect(!try tools_codemode(gpa, &stack, "p/m", null));
+    try testing.expectEqual(ToolsMode.all, try tools_mode_of(gpa, &stack, "p/m", null));
     stack.set(.global, .{ .members = &.{
         .{ .key = "tools_mode", .value = "\"codemode\"" },
         .{ .key = "tools_mode_models", .value = "{\"zai/glm-5.3\":\"all\"}" },
     } });
-    try testing.expect(try tools_codemode(gpa, &stack, "p/m", null));
-    try testing.expect(!try tools_codemode(gpa, &stack, "zai/glm-5.3", null));
-    try testing.expect(!try tools_codemode(gpa, &stack, "p/m", "all"));
-    try testing.expect(try tools_codemode(gpa, &stack, "zai/glm-5.3", "codemode"));
-    try testing.expect(try tools_codemode(gpa, &stack, "p/m", "1"));
+    try testing.expectEqual(ToolsMode.codemode, try tools_mode_of(gpa, &stack, "p/m", null));
+    try testing.expectEqual(ToolsMode.all, try tools_mode_of(gpa, &stack, "zai/glm-5.3", null));
+    try testing.expectEqual(ToolsMode.all, try tools_mode_of(gpa, &stack, "p/m", "all"));
+    try testing.expectEqual(ToolsMode.codemode, try tools_mode_of(gpa, &stack, "zai/glm-5.3", "codemode"));
+    try testing.expectEqual(ToolsMode.codemode, try tools_mode_of(gpa, &stack, "p/m", "1"));
     stack.set(.project, .{ .members = &.{
         .{ .key = "tools_mode", .value = "\"all\"" },
         .{ .key = "tools_mode_models", .value = "{\"p/m\":\"codemode\"}" },
     } });
-    try testing.expect(try tools_codemode(gpa, &stack, "p/m", null));
+    try testing.expectEqual(ToolsMode.codemode, try tools_mode_of(gpa, &stack, "p/m", null));
     // The project's rows replace the global rows whole: the project's mode applies.
-    try testing.expect(!try tools_codemode(gpa, &stack, "zai/glm-5.3", null));
+    try testing.expectEqual(ToolsMode.all, try tools_mode_of(gpa, &stack, "zai/glm-5.3", null));
     stack.set(.session, .{ .members = &.{
         .{ .key = "tools_mode", .value = "\"some\"" },
         .{ .key = "tools_mode_models", .value = "{\"p/m\":\"never\"}" },
     } });
-    try testing.expect(try tools_codemode(gpa, &stack, "p/m", null));
+    try testing.expectEqual(ToolsMode.codemode, try tools_mode_of(gpa, &stack, "p/m", null));
     try testing.expect((try merge(gpa, &stack, "tools_mode")).refused.eql(.initOne(.session)));
     try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .global, "tools_mode", "\"tools\""));
     try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .project, "tools_mode_models", "{\"nope\":\"all\"}"));
@@ -1024,7 +1053,9 @@ test "settings merge: thinking" {
     const default = try merge(gpa, &stack, "thinking");
     try testing.expectEqualStrings("\"adaptive\"", default.value.?);
     try testing.expectEqual(Layer.default, default.from);
+    try testing.expectEqual(ThinkingLevel.adaptive, try thinking_level(gpa, &stack));
     stack.set(.global, .{ .members = &.{.{ .key = "thinking", .value = "\"low\"" }} });
+    try testing.expectEqual(ThinkingLevel.low, try thinking_level(gpa, &stack));
     const global = try merge(gpa, &stack, "thinking");
     try testing.expectEqualStrings("\"low\"", global.value.?);
     try testing.expectEqual(Layer.global, global.from);

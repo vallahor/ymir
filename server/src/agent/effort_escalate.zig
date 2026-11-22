@@ -1,9 +1,9 @@
 //! The effort escalation (setting `effort_escalate`, off by default). After a structured failure
 //! (a check not ok, a tests, headless or gate run that failed, a failed edit or write), the
-//! next request sends one effort level above the provider's default, capped at the model's
-//! highest. After the next pass of such a verification it sends no effort again: the
-//! provider's default. Thinking stays adaptive, so the session has no level of its own to
-//! change, and the effort is not part of the pinned prefix.
+//! next request sends one effort level above the base, capped at the model's highest. The
+//! base is the `thinking` level's effort (thinking.zig), or the provider's default when the
+//! level sends none. After the next pass of such a verification it sends the base again. The
+//! effort is not part of the pinned prefix.
 //!
 //! `on` escalates only where an effort change keeps the provider's prompt cache
 //! (`Flags.effort_cache_safe` is `yes`); `force` escalates wherever the model takes effort
@@ -13,7 +13,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const types = @import("../providers/types.zig");
 const descriptor_module = @import("../providers/descriptor.zig");
-const anthropic = @import("../providers/anthropic.zig");
+const thinking = @import("thinking.zig");
 const phase_module = @import("guide_phase.zig");
 
 const Effort = types.Effort;
@@ -69,39 +69,34 @@ pub const State = struct {
         }
     }
 
-    /// The effort of the next request; null sends none (the provider's default). The setting
-    /// turned off clears a pending escalation.
-    pub fn request_effort(state: *State, descriptor: *const Descriptor, model: []const u8) ?Effort {
+    /// The effort of the next request: `base` (null sends none: the provider's default), or
+    /// one level above it after a structured failure. The setting turned off clears a pending
+    /// escalation.
+    pub fn request_effort(state: *State, descriptor: *const Descriptor, model: []const u8, base: ?Effort) ?Effort {
         const mode = state.mode.load(.acquire);
         switch (mode) {
             .off => {
                 state.up = false;
-                return null;
+                return base;
             },
             .on, .force => {
-                if (!state.up) return null;
-                return effort_up(descriptor, model, mode == .force);
+                if (!state.up) return base;
+                return effort_up(descriptor, model, base, mode == .force) orelse base;
             },
         }
     }
 };
 
-/// The level above the provider's default for this model; null when the model takes no
-/// effort levels, its default is already its highest, or the change breaks the provider's
+/// The level above `from` (null: the provider's default) for this model; null when the model
+/// takes no effort levels, `from` is already its highest, or the change breaks the provider's
 /// prompt cache and `force` is false.
-pub fn effort_up(descriptor: *const Descriptor, model: []const u8, force: bool) ?Effort {
-    if (!descriptor.flags.effort_levels) return null;
+pub fn effort_up(descriptor: *const Descriptor, model: []const u8, from: ?Effort, force: bool) ?Effort {
+    const range = thinking.effort_range(descriptor, model) orelse return null;
     if (!force and descriptor.flags.effort_cache_safe != .yes) return null;
-    const default: Effort, const highest: Effort = switch (descriptor.wire) {
-        .anthropic => .{ anthropic.effort_default(model), anthropic.effort_highest(model) },
-        .responses => .{ .medium, .xhigh },
-        .chat => .{ .medium, .high },
-        // A plugin's wire: its effort levels are not known.
-        .custom => return null,
-    };
-    if (default == highest) return null;
-    const next = above(default);
-    assert(@backingInt(next) <= @backingInt(highest));
+    const start = from orelse range.default;
+    if (@backingInt(start) >= @backingInt(range.highest)) return null;
+    const next = above(start);
+    assert(@backingInt(next) <= @backingInt(range.highest));
     return next;
 }
 
@@ -161,7 +156,7 @@ const Fixture = struct {
     }
 
     fn next(fixture: *Fixture) ?Effort {
-        return fixture.state.request_effort(&fixture.descriptor, fixture.model);
+        return fixture.state.request_effort(&fixture.descriptor, fixture.model, null);
     }
 };
 
@@ -234,7 +229,19 @@ test "effort escalation: one level above the default, capped at the model's high
     // A plugin's custom wire: unknown levels.
     var custom: Descriptor = responses.descriptor;
     custom.wire = .custom;
-    try testing.expectEqual(null, effort_up(&custom, "m", true));
+    try testing.expectEqual(null, effort_up(&custom, "m", null, true));
+}
+
+test "effort escalation: a thinking level is the base: the request sends it, a failure one above it" {
+    var f: Fixture = .init("openai-chatgpt", "gpt-6", .on);
+    defer f.deinit();
+    try testing.expectEqual(.low, f.state.request_effort(&f.descriptor, f.model, .low));
+    _ = try f.script(&.{CHECK_FAIL});
+    try testing.expectEqual(.medium, f.state.request_effort(&f.descriptor, f.model, .low));
+    // At the model's highest there is no level above: the base stays.
+    try testing.expectEqual(.xhigh, f.state.request_effort(&f.descriptor, f.model, .xhigh));
+    _ = try f.script(&.{CHECK_PASS});
+    try testing.expectEqual(.low, f.state.request_effort(&f.descriptor, f.model, .low));
 }
 
 test "effort escalation: off keeps nothing and clears a pending escalation" {
