@@ -104,7 +104,22 @@ const icon_table = table: {
     const names = @typeInfo(headless.IconId).@"enum".field_names;
     var result: [names.len]Icon = undefined;
     for (names, 0..) |name, index| {
-        result[index] = if (@hasField(Icon, name)) @field(Icon, name) else .none;
+        const id: headless.IconId = @field(headless.IconId, name);
+        result[index] = switch (id) {
+            .x => .close,
+            .list => .menu,
+            .ellipsis => .more,
+            .maximize_2 => .expand,
+            .refresh_cw => .refresh,
+            .chevrons_down_up => .collapse_all,
+            .chevrons_up_down => .expand_all,
+            .rows_3 => .stacked,
+            .columns_2 => .split,
+            .text_wrap => .wrap,
+            .pilcrow => .whitespace,
+            .folder_tree => .tree,
+            else => if (@hasField(Icon, name)) @field(Icon, name) else .none,
+        };
     }
     break :table result;
 };
