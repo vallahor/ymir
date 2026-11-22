@@ -169,8 +169,9 @@ pub fn build(b: *std.Build) void {
     add_ui(b, target, optimize, test_filters, test_step, check);
 }
 
-/// The ui layer (`ui/ymui`). It never imports server code: a client talks to the server only
-/// through the wire. `zig build ui_test` runs its tests, and `zig build test` runs them too.
+/// The ui layer (`ui/ymui`) and the TUI client (`ui/tui`, binary `ymir-tui`). They never import
+/// server code: a client talks to the server only through the wire. `zig build ui_test` runs
+/// their tests, and `zig build test` runs them too.
 fn add_ui(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
@@ -186,10 +187,78 @@ fn add_ui(
         .link_libc = true,
     });
     link_clay(b, ymui, target);
-    const ui_test = b.step("ui_test", "Run the tests of the ui layer");
+    const ui_test = b.step("ui_test", "Run the tests of the ui layer and the TUI");
     test_step.dependOn(ui_test);
     ui_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = ymui, .filters = test_filters })).step);
     check.dependOn(&b.addTest(.{ .root_module = ymui }).step);
+
+    // The TUI has a POSIX terminal only: the Windows console comes after the first release.
+    if (target.result.os.tag == .windows) return;
+    // The terminal core of Ghostty: its VT parser, its Unicode width and its terminal model.
+    // Without SIMD it has no C++ dependencies; the TUI parses a few bytes per key.
+    const ghostty = b.dependency("ghostty", .{ .target = target, .optimize = optimize, .simd = false });
+    const tui_imports: []const std.Build.Module.Import = &.{
+        .{ .name = "ymui", .module = ymui },
+        .{ .name = "ghostty-vt", .module = ghostty.module("ghostty-vt") },
+    };
+    // Two modules on the same sources, as for the server: only their `test_options` differ.
+    const tui = b.createModule(.{
+        .root_source_file = b.path("ui/tui/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = tui_imports,
+    });
+    const tui_test = b.createModule(.{
+        .root_source_file = b.path("ui/tui/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = tui_imports,
+    });
+    // The restore tests start this program in a pseudo terminal and end it on each exit path.
+    const restore_fixture = b.addExecutable(.{
+        .name = "tui-restore-fixture",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("ui/tui/tests/restore_fixture.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "tui", .module = tui }},
+        }),
+    });
+    const fixture_options = b.addOptions();
+    fixture_options.addOptionPath("restore_fixture", restore_fixture.getEmittedBin());
+    const no_fixture_options = b.addOptions();
+    no_fixture_options.addOption([]const u8, "restore_fixture", "");
+    tui.addOptions("test_options", no_fixture_options);
+    tui_test.addOptions("test_options", fixture_options);
+
+    const exe = b.addExecutable(.{
+        .name = "ymir-tui",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("ui/tui/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "tui", .module = tui },
+                .{ .name = "ymui", .module = ymui },
+            },
+        }),
+    });
+    b.installArtifact(exe);
+    // The licences of the code that goes into the binary: Ghostty (MIT) and the Unicode data
+    // library it builds its tables from (MIT and Unicode-3.0).
+    b.getInstallStep().dependOn(&b.addInstallFile(ghostty.path("LICENSE"), "share/licenses/ymir-tui/ghostty-LICENSE").step);
+    const uucode = ghostty.builder.dependency("uucode", .{});
+    b.getInstallStep().dependOn(&b.addInstallFile(uucode.path("LICENSE.md"), "share/licenses/ymir-tui/uucode-LICENSE.md").step);
+
+    const run_tui = b.addRunArtifact(exe);
+    run_tui.addPassthruArgs();
+    b.step("run_tui", "Run ymir-tui").dependOn(&run_tui.step);
+
+    ui_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = tui_test, .filters = test_filters })).step);
+    check.dependOn(&b.addExecutable(.{ .name = "ymir-tui", .root_module = exe.root_module }).step);
+    check.dependOn(&b.addTest(.{ .root_module = tui }).step);
 }
 
 /// Clay (layout) from its C source, pinned by its build.zig.zon hash. Its licence (zlib) goes
