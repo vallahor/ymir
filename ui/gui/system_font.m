@@ -7,11 +7,14 @@
 enum { point_min = 6, point_max = 160, kinds = 3,
        base_slots = kinds * (point_max - point_min + 1), face_limit = base_slots + 64,
        bitmap_side_max = 512, lookup_count = 4096 };
+_Static_assert(lookup_count == (1 << 12), "hash indexes use the top 12 bits");
 _Static_assert(face_limit < (1 << 11), "slot and Unicode scalar must fit the lookup key");
 typedef struct {
     CTFontRef face[face_limit + 1];
     unsigned count;
     uint32_t code[lookup_count], glyph[lookup_count];
+    uint64_t pair_code[lookup_count];
+    float pair_em[lookup_count];
     uint8_t scratch[bitmap_side_max * bitmap_side_max];
 } Faces;
 
@@ -138,6 +141,59 @@ float ym_fonts_advance(Faces *set, uint32_t key, unsigned px) {
     CGGlyph g = key;
     return CTFontGetAdvancesForGlyphs(f, kCTFontOrientationHorizontal, &g, NULL, 1)
         * px / CTFontGetSize(f);
+}
+
+// Measure only positioning that this two-glyph run can actually draw. Substitutions,
+// reordering, marks with offsets and changes of face need a shaper, not a pen adjustment.
+static float pair_em(CTFontRef face, CGGlyph left, CGGlyph right, const uint32_t chars[2]) {
+    @autoreleasepool {
+        NSString *text = [[NSString alloc] initWithBytes:chars length:2 * sizeof(*chars)
+            encoding:NSUTF32LittleEndianStringEncoding];
+        if (!text) return 0;
+        NSAttributedString *attr = [[NSAttributedString alloc] initWithString:text
+            attributes:@{NSFontAttributeName: (NSFont *)face, NSLigatureAttributeName: @0}];
+        CTLineRef line = CTLineCreateWithAttributedString((CFAttributedStringRef)attr);
+        [attr release];
+        [text release];
+        if (!line) return 0;
+        float adjustment = 0;
+        CFArrayRef runs = CTLineGetGlyphRuns(line);
+        if (CFArrayGetCount(runs) == 1 && CTLineGetGlyphCount(line) == 2) {
+            CTRunRef run = CFArrayGetValueAtIndex(runs, 0);
+            CTFontRef owner = CFDictionaryGetValue(CTRunGetAttributes(run), kCTFontAttributeName);
+            CGGlyph glyphs[2];
+            CGPoint positions[2];
+            CTRunGetGlyphs(run, CFRangeMake(0, 2), glyphs);
+            CTRunGetPositions(run, CFRangeMake(0, 2), positions);
+            if (owner && CFEqual(face, owner) && !(CTRunGetStatus(run) & kCTRunStatusRightToLeft)
+                && glyphs[0] == left && glyphs[1] == right && positions[0].x == 0
+                && positions[0].y == 0 && positions[1].y == 0) {
+                double advance = CTFontGetAdvancesForGlyphs(face, kCTFontOrientationHorizontal,
+                    &left, NULL, 1);
+                CGSize advances[2];
+                CTRunGetAdvances(run, CFRangeMake(0, 2), advances);
+                // An offset mark moves its origin, not the pen. Accept only a simple pair.
+                if (fabs(positions[1].x - advances[0].width) < 0.0001)
+                    adjustment = (advances[0].width - advance) / CTFontGetSize(face);
+            }
+        }
+        CFRelease(line);
+        return adjustment;
+    }
+}
+
+// The immutable face and two single scalars determine the glyphs. Cache even zeroes.
+float ym_fonts_pair(Faces *set, uint32_t left, uint32_t right, uint32_t a, uint32_t b, unsigned px) {
+    unsigned slot = left >> 16;
+    if (!slot || slot != (right >> 16)) return 0;
+    uint64_t key = (uint64_t)slot << 42 | (uint64_t)a << 21 | b;
+    unsigned i = (key * UINT64_C(11400714819323198485)) >> 52;
+    if (set->pair_code[i] != key) {
+        set->pair_em[i] = pair_em(set->face[slot], (CGGlyph)left, (CGGlyph)right,
+            (const uint32_t[]){a, b});
+        set->pair_code[i] = key;
+    }
+    return set->pair_em[i] * px;
 }
 
 // The temporary bitmap has tightly packed rows, unlike the atlas subrectangle.
