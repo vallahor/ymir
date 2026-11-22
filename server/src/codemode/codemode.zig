@@ -840,7 +840,7 @@ fn setup(ev: *Eval) LuaFailure!void {
     const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, mt, "__index", alias);
     ev.o.tables.items(.mt)[@backingInt(table)] = mt;
-    try helpers.setup(ev, table, runner.tools, read_file, read_page, amend_record, runner.catalog_global, runner.options.checks, runner.options.log_dir, runner.options.coordination, runner.options.stop);
+    try helpers.setup(ev, table, runner.tools, read_file, read_page, tool_error, amend_record, runner.catalog_global, runner.options.checks, runner.options.log_dir, runner.options.coordination, runner.options.stop);
     if (runner.trace != null) try trace_helpers(ev, table);
 }
 
@@ -1440,6 +1440,14 @@ fn revert_value(ev: *Eval, runner: *Runner, undone: *const revert_module.Report)
     return lib.ret1(ev, helpers.text_result(ev, t));
 }
 
+/// A failed call of the tool `name` ends the run as its tool error, unless pcall catches it.
+fn tool_error(ev: *Eval, name: []const u8, text: []const u8) LuaFailure {
+    const runner = runner_of(ev);
+    runner.failed_tool = try runner.arena.dupe(u8, name);
+    runner.failed_err = try runner.arena.dupe(u8, text);
+    return eval.throw(ev, text);
+}
+
 /// The exact bytes of a file for the helpers, as read_all reads them.
 fn read_file(ev: *Eval, path: []const u8) LuaFailure!file_helpers.Read {
     var link: Link = .{ .ev = ev, .runner = runner_of(ev) };
@@ -1847,11 +1855,7 @@ fn give_result(ev: *Eval, runner: *Runner, name: []const u8, result: Result, for
     const text = if (form.note.len > 0) try std.fmt.allocPrint(ev.arena, "{s}\n{s}", .{ result.text, form.note }) else result.text;
     const v = if (form.structured) try structured_value(ev, result) else try value.str_copy(&ev.o, ev.arena, text);
     if (form.structured and form.note.len > 0) try value.raw_set_str(&ev.o, ev.arena, v.u.t, "note", try value.str_copy(&ev.o, ev.arena, form.note));
-    if (result.failed and form.expect == .ok and !form.structured) {
-        runner.failed_tool = try runner.arena.dupe(u8, name);
-        runner.failed_err = try runner.arena.dupe(u8, result.text);
-        return eval.throw(ev, result.text);
-    }
+    if (result.failed and form.expect == .ok and !form.structured) return tool_error(ev, name, result.text);
     const missed = (form.expect == .ok and result.failed) or (form.expect == .fail and !result.failed);
     if (missed and !runner.miss.set) {
         runner.miss = .{

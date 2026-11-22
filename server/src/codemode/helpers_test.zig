@@ -48,6 +48,7 @@ const RULES = [_]Rule{
     .{ .name = "read", .has = "\"q.txt\"", .text = "q.txt: read failed", .failed = true },
     .{ .name = "read", .has = "\"b.json\"", .details = "{\"path\":\"b.json\",\"content\":\"{\\\"k\\\":[1,2]}\"}" },
     .{ .name = "read", .has = "\"c.jsonl\"", .details = "{\"path\":\"c.jsonl\",\"content\":\"{\\\"a\\\":1}\\n\\n[2]\\nnot json\\n\"}" },
+    .{ .name = "grep", .has = "\"path\":\"gone\"", .text = "gone: no such file or folder", .failed = true },
     .{ .name = "grep", .has = "near", .text = "2 hits", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":5,\"text\":\"x\"},{\"path\":\"a.zig\",\"line\":30,\"text\":\"y\"}]}" },
     .{ .name = "grep", .has = "none", .text = "No matches", .details = "{\"items\":[]}" },
     .{ .name = "read", .has = "\"region\":6", .text = "function alpha · a.zig:5-7 · 3 lines", .details = "{\"path\":\"a.zig\",\"items\":[{\"path\":\"a.zig\",\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"depth\":0}]}" },
@@ -309,6 +310,13 @@ test "codemode helpers: read_lines gives the numbered lines and the lines past t
         .{ .source = "return select(2, pcall(read_lines, {path='', lines=1}))", .text = "read_lines{path=\"src/a.c\", lines={12, \"40-45\"}}: path is a file" },
         .{ .source = "return select(2, pcall(read_lines, {path='a.txt'}))", .text = "read_lines: lines is required; fields: path, lines" },
         .{ .source = "return select(2, pcall(read_lines, 'a.txt'))", .text = "read_lines{...}: give a table with fields path, lines" },
+        // a failed read is the read's own error: pcall gives its text, uncaught it ends the run
+        // as the read's tool error
+        .{ .source = "return select(2, pcall(read_lines, {path='missing', lines=1}))", .text = "missing: no such file" },
+        .{ .source = "return read_lines{path='missing', lines=1}", .text = "[tool error: read]\nmissing: no such file\nsummary: call 1 failed (line 1): read missing; 0 ok; 0 not run" },
+        // the statements not run are the ones after the failed one, also on its line
+        .{ .source = "local r = read_lines{path='missing', lines=1} text(r) text(r)", .text = "[tool error: read]\nmissing: no such file\nsummary: call 1 failed (line 1): read missing; 0 ok; 0 not run" },
+        .{ .source = "text(read_lines{path='missing', lines=1}) text(read_lines{path='a.txt', lines=1})", .text = "[tool error: read]\nmissing: no such file\nsummary: call 1 failed (line 1): read missing; 0 ok; 1 not run (1 read-only)" },
         .{ .source = "local t = {path='a.txt', lines=1, zz=1} return select(2, pcall(read_lines, t))", .text = "read_lines: unknown field zz; fields: path, lines" },
         .{ .source = "local t = {path='a.txt', 1} return select(2, pcall(read_lines, t))", .text = "read_lines: every argument needs a name, as in {path=...}; fields: path, lines" },
     });
@@ -322,6 +330,9 @@ test "codemode helpers: around reads a window around each match" {
             .calls = "grep {\"limit\":20,\"path\":\"a.zig\",\"pattern\":\"near\"}\nread {\"limit\":4,\"offset\":4,\"path\":\"a.zig\"}\nread {\"limit\":4,\"offset\":29,\"path\":\"a.zig\"}\n",
         },
         .{ .source = "return around{path='a.zig', pattern='none'}", .text = "No matches" },
+        // a failed grep is the grep's own error, as read_lines gives a failed read
+        .{ .source = "return select(2, pcall(around, {path='gone', pattern='x'}))", .text = "gone: no such file or folder" },
+        .{ .source = "return around{path='gone', pattern='x'}", .text = "[tool error: grep]\ngone: no such file or folder\nsummary: call 1 failed (line 1): grep gone; 0 ok; 0 not run" },
         .{ .source = "return select(2, pcall(around, 5))", .text = "around{path=\"src/a.odin\", pattern=[=[name]=], before=3, after=12, max=20}" },
         .{ .source = "return select(2, pcall(around, {path='a.zig', pattern='near', before={}}))", .text = "around: before is a count of lines (3)" },
         // called from Lua code, a helper's error names the line of the call

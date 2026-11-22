@@ -277,6 +277,9 @@ pub const ReadPage = *const fn (ev: *Eval, path: []const u8, first: i64, byte: i
 /// it made: the guide reads a tests{} or gate{} call with its report, not the bash calls that
 /// ran its command and looked at its job.
 pub const Amend = *const fn (ev: *Eval, replaced: u32, name: []const u8, args_json: []const u8, text: []const u8, failed: bool) LuaFailure!void;
+/// Raises the failure of a catalog call a helper made as the script's tool error: the report
+/// names the tool and the call, as for a plain tools.NAME call that failed.
+pub const ToolError = *const fn (ev: *Eval, name: []const u8, text: []const u8) LuaFailure;
 
 /// What the native helpers reach: the script's tools table, the catalog's tools, the read of a
 /// file's exact bytes and re.find. One per run, in the run arena; each helper holds it as its
@@ -286,6 +289,7 @@ const Context = struct {
     catalog: []const catalog_module.Tool,
     read_file: ReadFile,
     read_page: ReadPage,
+    tool_error: ToolError,
     re_find: Value,
     /// The checks config of the last tests{}, headless{}, steps{} or gate{} call: each one reads
     /// the checks.json files again.
@@ -361,7 +365,7 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
 /// Binds the native helpers as globals over `tools` (the script's tools table), then sets
 /// `tools.NAME` to the global helper of each helper name that no catalog tool has. Call it after
 /// the other helpers are bound.
-pub fn setup(ev: *Eval, tools: TableId, catalog_tools: []const catalog_module.Tool, read_file: ReadFile, read_page: ReadPage, amend: ?Amend, with_catalog: bool, checks: checks_config.Config, log_dir: []const u8, coordination: ?Coordination, stop: *const std.atomic.Value(bool)) LuaFailure!void {
+pub fn setup(ev: *Eval, tools: TableId, catalog_tools: []const catalog_module.Tool, read_file: ReadFile, read_page: ReadPage, tool_error: ToolError, amend: ?Amend, with_catalog: bool, checks: checks_config.Config, log_dir: []const u8, coordination: ?Coordination, stop: *const std.atomic.Value(bool)) LuaFailure!void {
     const context = try ev.arena.create(Context);
     const re = value.raw_get_str(&ev.o, ev.globals, "re");
     context.* = .{
@@ -369,6 +373,7 @@ pub fn setup(ev: *Eval, tools: TableId, catalog_tools: []const catalog_module.To
         .catalog = catalog_tools,
         .read_file = read_file,
         .read_page = read_page,
+        .tool_error = tool_error,
         .re_find = if (re.kind == .table) value.raw_get_str(&ev.o, re.u.t, "find") else NIL,
         .checks = checks,
         .log_dir = log_dir,
@@ -1218,9 +1223,13 @@ fn lua_read_lines(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const 
     var count: i64 = 0;
     for (merged.items) |r| count += r[1] - r[0] + 1;
     if (count > READ_LINES_MAX) return c.failf("read_lines: more than {d} lines; ask for fewer", .{READ_LINES_MAX});
-    // The exact bytes once: the raw read gives the whole file.
+    // The exact bytes once: the raw read gives the whole file. A failed read is the read's
+    // own tool error.
+    const read = try c.context.read_file(ev, try c.path_of(path));
+    if (read.binary) return c.failf("read_lines({s}): is a binary file", .{value.as_str(&ev.o, path)});
+    if (read.err.len > 0) return c.context.tool_error(ev, "read", read.err);
     var all: std.ArrayList([]const u8) = .empty;
-    var it: LineIter = .{ .s = try c.whole(path) };
+    var it: LineIter = .{ .s = read.content };
     while (it.next()) |line| try all.append(ev.arena, line);
     const total: i64 = @intCast(all.items.len);
     const items = try new_list(ev);
@@ -1297,7 +1306,7 @@ fn lua_around(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
     try put(ev, grep_args, "path", get(ev, t, "path"));
     try put(ev, grep_args, "limit", value.int_value(max));
     const found = try c.call_tool("grep", value.table_value(grep_args), true);
-    if (!value.truthy(try get_field(ev, found, "ok"))) return c.failf("around: {s}", .{try tostring(ev, try get_field(ev, found, "text"))});
+    if (!value.truthy(try get_field(ev, found, "ok"))) return c.context.tool_error(ev, "grep", try tostring(ev, try get_field(ev, found, "text")));
     const hits = try get_field(ev, found, "items");
     const count: i64 = if (hits.kind == .table) value.raw_len(&ev.o, hits.u.t) else 0;
     if (count == 0) return lib.ret1(ev, try get_field(ev, found, "text"));
