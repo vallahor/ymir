@@ -40,6 +40,7 @@ const queue_module = @import("queue.zig");
 const agent_module = @import("agent.zig");
 const folders_module = @import("folders.zig");
 const audit = @import("../policy/audit.zig");
+const approval_module = @import("../policy/approval.zig");
 const GRANTS_MAX = @import("../policy/check.zig").GRANTS_MAX;
 const plugin_host = @import("../plugin/host.zig");
 const limit_module = @import("../workers/limit.zig");
@@ -209,6 +210,8 @@ pub const Options = struct {
     /// The global state folder: an oracle's seed file goes in its `oracle` folder. Empty: no
     /// seed file, so a main session asks for no oracle.
     state_root: []const u8 = "",
+    /// Serves the worker approvals this session holds; null: none.
+    approvals: ?approval_module.Server = null,
 };
 
 /// `command` run in `folder` first: the line ends with 126 when the folder is gone.
@@ -348,6 +351,11 @@ pub const Runner = struct {
     /// The open request is a policy rule's card (`request/dialog`, a select), not the mode's
     /// `request/approval`.
     approval_dialog: bool = false,
+    /// Serves the worker approvals this session holds; null: none.
+    approvals: ?approval_module.Server = null,
+    /// The worker's approval row that the open card answers; 0: the card is the agent's own.
+    approval_row: i64 = 0,
+    approval_checked_ms: i64 = 0,
     /// The last resolved request: a later answer to it gets conflict.
     resolved_request: std.ArrayList(u8) = .empty,
     /// The ids of the runner's calls to the host.
@@ -505,6 +513,7 @@ pub const Runner = struct {
             .session_id = session_id,
             .root = root,
             .state_root = state_root,
+            .approvals = options.approvals,
             .work = &.{},
             .home = &.{},
             .project_id = project_id,
@@ -1538,6 +1547,10 @@ pub const Runner = struct {
         runner.approval_audit = 0;
         if (decision == .session or decision == .project) try runner.store_grants(decision, author);
         runner.approval_asked.clearRetainingCapacity();
+        if (runner.approval_row != 0) {
+            runner.answer_row(decision);
+            return seq;
+        }
         const allow = decision == .once or decision == .session or decision == .project;
         // A user's shell line waits for this card: it runs, or it ends denied.
         if (runner.user_command) |command| if (command.slot == null) {
@@ -1604,6 +1617,56 @@ pub const Runner = struct {
             if (known == decision) return item;
         }
         unreachable;
+    }
+
+    /// The user's answer to the worker's row of the open card: once allows the call, deny
+    /// denies it; a cancel gives the row back, so the next watch opens a new card.
+    fn answer_row(runner: *Runner, decision: protocol.ApprovalDecision) void {
+        const id = runner.approval_row;
+        assert(id != 0);
+        runner.approval_row = 0;
+        var holder_buffer: [RECIPIENT_BYTES]u8 = undefined;
+        const holder = recipient_of(&holder_buffer, runner.session_id);
+        const done = switch (decision) {
+            .cancel => approval_module.release(runner.project_db, id, holder),
+            .once => approval_module.answer(runner.project_db, runner.clock.wall_ms(), id, holder, .allow_once, "", .user),
+            .deny, .session, .project => approval_module.answer(runner.project_db, runner.clock.wall_ms(), id, holder, .deny, "", .user),
+        };
+        if (done) |_| {} else |err| std.log.warn("runner: the answer to approval {d} was not written: {t}", .{ id, err });
+    }
+
+    /// Serves the worker approvals this session holds, at most once per `ORACLE_CHECK_MS`:
+    /// its policy answers them, an ask goes on up the chain, and at the top a row only the
+    /// user can answer opens the card (one at a time). A failed read changes nothing.
+    pub fn approval_watch(runner: *Runner) !void {
+        const server = runner.approvals orelse return;
+        if (runner.oracle_source.len > 0 or runner.approval_request.items.len > 0) return;
+        const now = runner.clock.wall_ms();
+        if (runner.approval_checked_ms != 0 and now - runner.approval_checked_ms < ORACLE_CHECK_MS) return;
+        runner.approval_checked_ms = now;
+        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        // A worker holds as its run id under its parent; a session as `sup:<id>`, at the top.
+        var parent_buffer: [approval_module.ID_BYTES_MAX]u8 = undefined;
+        const parent = approval_module.parent_of(runner.project_db, &parent_buffer, runner.session_id) catch return;
+        var holder_buffer: [RECIPIENT_BYTES]u8 = undefined;
+        const holder = if (parent != null) runner.session_id else recipient_of(&holder_buffer, runner.session_id);
+        const for_user = server.serve_rows(runner.project_db, arena, now, holder, parent orelse "") catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+        if (for_user.len == 0) return;
+        for (for_user[1..]) |item| {
+            if (approval_module.release(runner.project_db, item.row.id, holder)) |_| {} else |err| std.log.warn("runner: approval {d} was not given back: {t}", .{ item.row.id, err });
+        }
+        const first = for_user[0];
+        try runner.open_approval(.{
+            .call_id = first.body.call,
+            .tool = first.body.tool,
+            .what = try approval_module.card_text(arena, first.row.origin, first.body, first.rule),
+        });
+        runner.approval_row = first.row.id;
     }
 
     /// The turn ends while its approval is open: the request resolves as cancelled. The

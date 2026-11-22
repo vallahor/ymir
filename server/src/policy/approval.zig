@@ -225,7 +225,28 @@ pub fn take(db: Db, arena: std.mem.Allocator, holder: []const u8) Error![]Row {
         mine.taken = .code;
         try taken.append(arena, mine);
     }
+    try quiet(db, holder);
     return taken.items;
+}
+
+/// The holder's wake mails are read once it looks: they only wake it.
+fn quiet(db: Db, holder: []const u8) Error!void {
+    var statement = try db.prepare("UPDATE mail SET read = 1, delivered = 1 WHERE recipient = ?1 AND read = 0 AND " ++ db_module.WAKE_SQL ++ " = 1");
+    defer statement.finalize();
+    try statement.bind_text(1, holder);
+    _ = try statement.step();
+}
+
+/// `holder` gives back a row it took and did not answer: its next take gets it again. False:
+/// `holder` does not hold the row, or it has its answer.
+pub fn release(db: Db, id: i64, holder: []const u8) Error!bool {
+    try ensure(db);
+    var statement = try db.prepare("UPDATE approval SET taken = 0 WHERE id = ?1 AND holder = ?2 AND answer = ''");
+    defer statement.finalize();
+    try statement.bind_int(1, id);
+    try statement.bind_text(2, holder);
+    _ = try statement.step();
+    return db.changes() == 1;
 }
 
 /// `holder`'s answer to row `id`. `by`: `holder` (its code or its model), `user` (its user's
@@ -481,6 +502,17 @@ pub fn serve(db: Db, arena: std.mem.Allocator, now_ms: i64, holder: Holder) Erro
     return for_user.items;
 }
 
+/// The seam a holder's runner serves its rows through: the holder's own policy and grants
+/// answer them (`serve`). `parent` is empty for a top session.
+pub const Server = struct {
+    context: ?*anyopaque,
+    serve_fn: *const fn (context: ?*anyopaque, db: Db, arena: std.mem.Allocator, now_ms: i64, holder: []const u8, parent: []const u8) Error![]ForUser,
+
+    pub fn serve_rows(server: Server, db: Db, arena: std.mem.Allocator, now_ms: i64, holder: []const u8, parent: []const u8) Error![]ForUser {
+        return server.serve_fn(server.context, db, arena, now_ms, holder, parent);
+    }
+};
+
 /// The top card's text: the worker, the exact actions an allow grants, what the call does,
 /// the top's own rule (not the asker's words) and the chain.
 pub fn card_text(arena: std.mem.Allocator, origin: []const u8, body: Body, rule: ?layers.Verdict) error{OutOfMemory}![]const u8 {
@@ -552,14 +584,19 @@ test "approval: post, take once, the wake mail names the row and is no model mai
     try testing.expectEqual(Answer.none, row.answer);
     const body = (try Body.decode(tree.arena(), row.body)).?;
     try testing.expectEqualStrings("builder", body.chain[0]);
-    // one taker only
+    // The wake waits unread, but no model mail read gets it.
+    try testing.expectEqual(1, try db_module.mail_unread(tree.t.db, "mid"));
+    try testing.expectEqual(0, (try db_module.mail_take(tree.t.db, tree.arena(), "mid", 8)).len);
+    try testing.expectEqual(db_module.MailKind.approval, db_module.mail_kind("builder", false, 0, APPROVAL_PREFIX ++ "#1"));
+    // one taker only; the take reads the wake
     try testing.expectEqual(1, (try take(tree.t.db, tree.arena(), "mid")).len);
+    try testing.expectEqual(0, try db_module.mail_unread(tree.t.db, "mid"));
     try testing.expectEqual(0, (try take(tree.t.db, tree.arena(), "mid")).len);
     try testing.expectEqual(0, (try take(tree.t.db, tree.arena(), "builder")).len);
-    const mails = try db_module.mail_take(tree.t.db, tree.arena(), "mid", 8);
-    try testing.expectEqual(1, mails.len);
-    try testing.expectEqual(db_module.MailKind.approval, mails[0].kind());
-    try testing.expect(std.mem.startsWith(u8, mails[0].text, APPROVAL_PREFIX));
+    // A row given back is taken again, once.
+    try testing.expect(try release(tree.t.db, id, "mid"));
+    try testing.expect(!try release(tree.t.db, id, "builder"));
+    try testing.expectEqual(1, (try take(tree.t.db, tree.arena(), "mid")).len);
 }
 
 test "approval: only the holder answers, once; the asker accepts only its nonce" {

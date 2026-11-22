@@ -141,6 +141,8 @@ pub const DECISION_PREFIX = "[ymir decision] ";
 pub const COPY_PREFIX = "[ymir copy] ";
 /// The prefix of an approval's wake mail; `msg` refuses it (policy/approval.zig).
 pub const APPROVAL_PREFIX = "[ymir approval] ";
+/// SQL that is 1 for an approval's wake mail (`text` column): no model mail read takes it.
+pub const WAKE_SQL = "(substr(text, 1, " ++ std.fmt.comptimePrint("{d}", .{APPROVAL_PREFIX.len}) ++ ") = '" ++ APPROVAL_PREFIX ++ "')";
 
 /// The one derivation of a mail row's kind.
 pub fn mail_kind(sender: []const u8, call: bool, reply_to: i64, text: []const u8) MailKind {
@@ -258,7 +260,7 @@ pub fn mail_take(db: Db, gpa: std.mem.Allocator, recipient: []const u8, limit: u
         mails.deinit(gpa);
     }
     {
-        var statement = try db.prepare("SELECT " ++ MAIL_COLUMNS ++ " FROM mail WHERE recipient = ?1 AND read = 0 AND reply_to = 0 ORDER BY urgent DESC, id LIMIT ?2");
+        var statement = try db.prepare("SELECT " ++ MAIL_COLUMNS ++ " FROM mail WHERE recipient = ?1 AND read = 0 AND reply_to = 0 AND " ++ WAKE_SQL ++ " = 0 ORDER BY urgent DESC, id LIMIT ?2");
         defer statement.finalize();
         try statement.bind_text(1, recipient);
         try statement.bind_int(2, max);
