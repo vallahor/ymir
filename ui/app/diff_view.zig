@@ -178,6 +178,7 @@ pub const DiffView = struct {
     /// The toolbar's toggles.
     split: bool = false,
     wrap: bool = true,
+    /// Show whitespace-only changes. Pilcrow selects the inverse (ignore whitespace).
     whitespace: bool = false,
     tree: bool = false,
     /// The file whose path was copied last, and when.
@@ -651,7 +652,7 @@ fn draw_toolbar(view: *DiffView, ctx: *Context, sizes: Sizes, pane_width: f32) E
         .padding = .xs,
         .gap = .xs,
         .fill = .background,
-        .radius = .round,
+        .radius = .card,
         .align_y = .center,
     });
     if (try square(ctx, @src(), .stacked, sizes.segment, !view.split, false, "stacked")) {
@@ -664,7 +665,7 @@ fn draw_toolbar(view: *DiffView, ctx: *Context, sizes: Sizes, pane_width: f32) E
     if (try square(ctx, @src(), .wrap, sizes.tool_button, view.wrap, false, "wrap")) {
         view.wrap = !view.wrap;
     }
-    if (try square(ctx, @src(), .whitespace, sizes.tool_button, view.whitespace, false, "ws")) {
+    if (try square(ctx, @src(), .whitespace, sizes.tool_button, !view.whitespace, false, "ws")) {
         view.whitespace = !view.whitespace;
     }
     if (try square(ctx, @src(), .tree, sizes.tool_button, view.tree, false, "tree")) {
@@ -784,6 +785,7 @@ fn file_row(view: *DiffView, ctx: *Context, sizes: Sizes, index: u32) Error!bool
         .insets = .{ .right = if (ctx.metrics.unit == .pixel) .lg else null },
         .gap = .none,
         .fill = .raised,
+        .snap_fill_origin = ctx.metrics.unit == .pixel,
         .align_y = .center,
         .clip_x = true,
     });
@@ -1041,7 +1043,13 @@ fn square_with(
     assert(icon != .none);
     const id = try ctx.make_id(src, key);
     const hit = try ymui.element.interact(ctx, src, id, .{ .tab = null, .disabled = disabled });
-    const resolved = ymui.element.resolve(ctx, .icon, .none, hit.states(on, disabled));
+    const row_action = key == .number;
+    var resolved = ymui.element.resolve(ctx, .icon, .none, hit.states(on and !row_action, disabled));
+    if (row_action) {
+        resolved.radius = .chip;
+        resolved.look.fill = if (hit.hovered) .hover else .none;
+        resolved.look.text = if (on) .success else if (hit.hovered) .text else .faint;
+    }
     try ymui.element.styled_open(ctx, id, resolved, .{
         .tag = tag,
         .semantic = .button,

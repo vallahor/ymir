@@ -79,6 +79,7 @@ pub const BoxOptions = struct {
     reserve_border: bool = true,
     radius: metrics.Radius = .none,
     square_bottom: bool = false,
+    snap_fill_origin: bool = false,
     join: command.BottomJoin = .none,
     align_x: Align = .start,
     align_y: Align = .start,
@@ -203,6 +204,7 @@ pub fn box_open(ctx: *Context, id: Id, options: BoxOptions) Error!void {
         .border = options.border,
         .radius = options.radius,
         .join = options.join,
+        .snap_fill_origin = options.snap_fill_origin,
         .tag = tag,
     });
 }
