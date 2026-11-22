@@ -151,6 +151,20 @@ pub const Tty = struct {
         t.out_len += @intCast(bytes.len);
     }
 
+    /// Set mode 2027 (grapheme clusters) now and after a resume; reset it at the restore.
+    pub fn grapheme_clusters_on(t: *Tty) Error!void {
+        const on = "\x1b[?2027h";
+        const off = "\x1b[?2027l";
+        if (saved.enter_len + on.len > MODES_BYTES_MAX) return error.SetupFailed;
+        if (saved.leave_len + off.len > MODES_BYTES_MAX) return error.SetupFailed;
+        @memcpy(saved.enter[saved.enter_len..][0..on.len], on);
+        saved.enter_len += on.len;
+        // The bytes first, then the length: a signal sees the old or the new sequence.
+        @memcpy(saved.leave[saved.leave_len..][0..off.len], off);
+        saved.leave_len += off.len;
+        try t.write(on);
+    }
+
     /// Write the queued bytes in one write (more only after a partial write).
     pub fn flush(t: *Tty) Error!void {
         const len = t.out_len;
@@ -195,7 +209,8 @@ fn modes(buffer: *[MODES_BYTES_MAX]u8, len: *u8, options: Options, direction: Di
     var w: std.Io.Writer = .fixed(buffer);
     const parts = [_]struct { on: bool, enter: []const u8, leave: []const u8 }{
         .{ .on = true, .enter = "\x1b[?1049h", .leave = "\x1b[?1049l" },
-        .{ .on = true, .enter = "\x1b[?25l", .leave = "\x1b[?25h" },
+        // The leave also sets the cursor shape back to the terminal's default (DECSCUSR 0).
+        .{ .on = true, .enter = "\x1b[?25l", .leave = "\x1b[0 q\x1b[?25h" },
         .{ .on = true, .enter = "\x1b[?2004h", .leave = "\x1b[?2004l" },
         .{
             .on = options.mouse,
@@ -438,7 +453,7 @@ test "the mode sequences: the order to enter and the reverse order to leave" {
     modes(&buffer, &len, .{}, .leave);
     try std.testing.expectEqualStrings(
         "\x1b[<u\x1b[23;0t\x1b[?1004l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?2004l" ++
-            "\x1b[?25h\x1b[?1049l",
+            "\x1b[0 q\x1b[?25h\x1b[?1049l",
         buffer[0..len],
     );
     modes(&buffer, &len, .{ .mouse = false, .focus = false, .kitty_keyboard = false }, .enter);

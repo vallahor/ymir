@@ -33,6 +33,9 @@ pub const Options = struct {
     method: cells.WidthMethod = .grapheme_cluster,
     /// Reset SGR and erase the screen first; the front buffer must be blank.
     clear: bool = false,
+    /// Put the frame in `CSI ?2026h` … `CSI ?2026l`. Off when the caller adds bytes (the
+    /// caret) inside its own pair.
+    sync: bool = true,
 };
 
 pub const Stats = struct {
@@ -334,7 +337,8 @@ pub fn diff(front: *const Buffer, back: *const Buffer, w: *Writer, options: Opti
     var pen: Pen = .{};
     var started = false;
     if (options.clear) {
-        try w.writeAll(SYNC_BEGIN ++ CLEAR);
+        if (options.sync) try w.writeAll(SYNC_BEGIN);
+        try w.writeAll(CLEAR);
         started = true;
     }
     const back_cells = back.cells.slice();
@@ -352,7 +356,7 @@ pub fn diff(front: *const Buffer, back: *const Buffer, w: *Writer, options: Opti
             if (width == 0) continue;
             if (Buffer.same_cell(front, position, back, position)) continue;
             if (!started) {
-                try w.writeAll(SYNC_BEGIN);
+                if (options.sync) try w.writeAll(SYNC_BEGIN);
                 started = true;
             }
             try move(w, &pen, x, y, &stats);
@@ -388,6 +392,6 @@ pub fn diff(front: *const Buffer, back: *const Buffer, w: *Writer, options: Opti
     if (!started) return stats;
     if (pen.link != null) try w.writeAll(LINK_CLOSE);
     if (!pen.style.eql(.{})) try w.writeAll(SGR_RESET);
-    try w.writeAll(SYNC_END);
+    if (options.sync) try w.writeAll(SYNC_END);
     return stats;
 }

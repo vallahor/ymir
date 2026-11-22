@@ -16,7 +16,7 @@ extern "c" fn ptsname(fd: c_int) ?[*:0]const u8;
 const ENTER = "\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h" ++
     "\x1b[?1004h\x1b[22;0t\x1b[>1u\x1b[?u";
 const LEAVE = "\x18\x1b[<u\x1b[23;0t\x1b[?1004l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l" ++
-    "\x1b[?2004l\x1b[?25h\x1b[?1049l";
+    "\x1b[?2004l\x1b[0 q\x1b[?25h\x1b[?1049l";
 /// The fixture output in raw mode: no CR before the LF.
 const RUN = ENTER ++ "frame\n" ++ LEAVE;
 

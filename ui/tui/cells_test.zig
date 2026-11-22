@@ -133,7 +133,7 @@ fn row_text(buffer: *const Buffer, y: u16, out: []u8) []const u8 {
     return out[0..len];
 }
 
-fn expect_row(buffer: *const Buffer, y: u16, expected: []const u8) !void {
+pub fn expect_row(buffer: *const Buffer, y: u16, expected: []const u8) !void {
     var out: [256]u8 = undefined;
     try std.testing.expectEqualStrings(expected, row_text(buffer, y, &out));
 }
@@ -307,7 +307,7 @@ test "tui diff: golden bytes, the palette depths" {
 
 // The terminal model.
 
-fn feed(terminal: *vt.Terminal, bytes: []const u8) void {
+pub fn feed(terminal: *vt.Terminal, bytes: []const u8) void {
     var stream = terminal.vtStream();
     defer stream.deinit();
     stream.nextSlice(bytes);
@@ -344,7 +344,7 @@ fn decode_all(bytes: []const u8, out: []u21) ![]const u21 {
 }
 
 /// The grid of the terminal equals the buffer: width, codepoints, style and link per cell.
-fn expect_model(terminal: *vt.Terminal, buffer: *const Buffer, depth: Depth) !void {
+pub fn expect_model(terminal: *vt.Terminal, buffer: *const Buffer, depth: Depth) !void {
     const pages = &terminal.screens.active.pages;
     for (0..buffer.rows) |row| {
         for (0..buffer.cols) |column| {
@@ -484,10 +484,14 @@ test "tui model: the model sees a cell that the bytes did not draw" {
     var model: Model = undefined;
     try model.init(4, 1, .{});
     defer model.deinit();
+    // Read the grid without `expect_model`, so the passing test prints nothing.
+    const got = model.terminal.screens.active.pages.getCell(.{ .active = .{ .x = 0, .y = 0 } }).?;
     _ = model.back.write_text(0, 0, "a", .{}, .grapheme_cluster);
-    try std.testing.expectError(error.TestExpectedEqual, expect_model(&model.terminal, &model.back, .truecolor));
+    try std.testing.expect(got.cell.content.codepoint.data != model.back.cell(0, 0).text.as_codepoint());
     _ = model.back.write_text(0, 0, " ", .{ .mods = .{ .bold = true } }, .grapheme_cluster);
-    try std.testing.expectError(error.TestExpectedEqual, expect_model(&model.terminal, &model.back, .truecolor));
+    try std.testing.expect(got.style().flags.bold != model.back.cell(0, 0).style.mods.bold);
+    // The same grid passes once the bytes draw the buffer.
+    try model.frame();
 }
 
 test "tui model: every SGR change, at each color depth" {
