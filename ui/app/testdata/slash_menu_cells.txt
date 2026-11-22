@@ -1,18 +1,29 @@
 frame cell 100x20
 rectangle 0,0 100x20 color=background radius=none tag=app
-rectangle 0,0 28x20 color=surface radius=none tag=sidebar
-text 2,0 8x1 role=bold color=text "Sessions"
-text 22,0 5x1 role=ui color=muted "n new"
-scissor_start 0,1 27x19
-rectangle 0,1 27x1 color=raised radius=none tag=session_0
-text 0,1 1x1 role=ui color=accent "●"
-scissor_start 2,1 20x1
-text 2,1 14x1 role=ui color=strong "Fix the parser"
+scissor_start 41.5,0 16x1
+text 42.5,0 14x1 role=ui color=strong "Fix the parser"
 scissor_end 0,0 0x0
-text 23,1 4x1 role=ui color=muted "idle"
+text 57.5,0 1x1 role=ui color=muted "⋯" icon=more
+rectangle 97,0 2x1 color=surface radius=round tag=panel_pair
+rectangle 97,0 1x1 color=selection radius=round tag=toggle_side
+text 97,0 1x1 role=ui color=strong "◧" icon=panel_left
+text 98,0 1x1 role=ui color=muted "◨" icon=panel_right
+scissor_start 0,1 28x19
+rectangle 0,1 28x19 color=surface radius=none tag=sidebar_card
+text 2,1 8x1 role=bold color=text "Sessions"
+text 22,1 5x1 role=ui color=muted "n new"
+scissor_start 0,2 27x18
+rectangle 0,2 27x1 color=raised radius=none tag=session_0
+text 0,2 1x1 role=ui color=accent "●"
+scissor_start 2,2 20x1
+text 2,2 14x1 role=ui color=strong "Fix the parser"
 scissor_end 0,0 0x0
-border 0,0 28x20 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar
-text 30,0 12x1 role=ui color=muted "No items yet"
+text 23,2 4x1 role=ui color=muted "idle"
+scissor_end 0,0 0x0
+border 0,1 28x19 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar_card
+scissor_end 0,0 0x0
+scissor_start 28,1 72x19
+text 30,1 12x1 role=ui color=muted "No items yet"
 scissor_start 28,16 72x3
 rectangle 28,16 72x3 color=surface radius=none tag=prompt
 text 29,17 1x1 role=ui color=text "/"
@@ -22,6 +33,7 @@ scissor_start 28,19 72x1
 text 75,19 8x1 role=ui color=muted "no model" tag=status_model
 text 84,19 10x1 role=ui color=muted "-/- tokens" tag=status_tokens
 text 95,19 5x1 role=ui color=muted "$0.00" tag=status_cost
+scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 rectangle 28,9 72x7 z=10 color=raised radius=round tag=menu
 scissor_start 29,10 70x1 z=10

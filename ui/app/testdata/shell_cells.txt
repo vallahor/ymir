@@ -10,7 +10,7 @@ text 97,0 1x1 role=ui color=strong "◧" icon=panel_left
 text 98,0 1x1 role=ui color=muted "◨" icon=panel_right
 scissor_start 0,1 28x19
 rectangle 0,1 28x19 color=surface radius=none tag=sidebar_card
-text 0,1 8x1 role=bold color=text "Sessions"
+text 2,1 8x1 role=bold color=text "Sessions"
 text 22,1 5x1 role=ui color=muted "n new"
 scissor_start 0,2 27x18
 rectangle 0,2 27x1 color=raised radius=none tag=session_0
@@ -23,7 +23,7 @@ scissor_end 0,0 0x0
 border 0,1 28x19 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar_card
 scissor_end 0,0 0x0
 scissor_start 28,1 72x19
-text 28,1 12x1 role=ui color=muted "No items yet"
+text 30,1 12x1 role=ui color=muted "No items yet"
 scissor_start 28,15 72x1
 text 28,15 42x1 role=ui color=danger "!! shell line: no policy check, no sandbox" tag=shell_tag
 scissor_end 0,0 0x0

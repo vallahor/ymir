@@ -15,7 +15,7 @@ rectangle 148,0 1x1 color=selection radius=round tag=toggle_diff
 text 148,0 1x1 role=ui color=strong "◨" icon=panel_right
 scissor_start 0,1 28x15
 rectangle 0,1 28x15 color=surface radius=none tag=sidebar_card
-text 0,1 8x1 role=bold color=text "Sessions"
+text 2,1 8x1 role=bold color=text "Sessions"
 text 22,1 5x1 role=ui color=muted "n new"
 scissor_start 0,2 27x14
 scissor_start 2,2 17x1
@@ -36,7 +36,7 @@ scissor_end 0,0 0x0
 border 0,1 28x15 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar_card
 scissor_end 0,0 0x0
 scissor_start 28,1 77x15
-text 28,1 12x1 role=ui color=muted "No items yet"
+text 30,1 12x1 role=ui color=muted "No items yet"
 scissor_start 28,12 77x3
 rectangle 28,12 77x3 color=surface radius=none tag=prompt
 text 29,13 6x1 role=ui color=faint "Prompt"

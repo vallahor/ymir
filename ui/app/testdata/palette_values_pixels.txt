@@ -10,7 +10,7 @@ text 857,9 8x16 role=ui color=strong "◧" icon=panel_left
 text 879,9 8x16 role=ui color=muted "◨" icon=panel_right
 scissor_start 2,32 256x466
 rectangle 2,32 256x466 color=surface radius=round tag=sidebar_card
-text 2,34 64x16 role=bold color=text "Sessions"
+text 14,34 64x16 role=bold color=text "Sessions"
 text 218,34 40x16 role=ui color=muted "n new"
 scissor_start 2,52 256x440
 rectangle 2,52 256x20 color=raised radius=none tag=session_0
@@ -23,7 +23,7 @@ scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 scissor_start 260,32 638x466
 rectangle 260,32 638x466 color=surface radius=round tag=center_card
-text 260,32 96x16 role=ui color=muted "No items yet"
+text 272,34 96x16 role=ui color=muted "No items yet"
 scissor_start 260,452 638x20
 rectangle 260,452 638x20 color=surface radius=none tag=prompt
 text 262,454 48x16 role=ui color=faint "Prompt"

@@ -412,7 +412,10 @@ test "app pointer: a press on an open popup stays in the popup, not in the pane 
     const palette = try screen.box("palette");
     const timeline = try screen.box("timeline");
     // The palette starts over the title strip: a point of it under the strip.
-    const position: Point = .{ .x = palette.x + palette.width / 2, .y = @max(palette.y, timeline.y) + 0.5 };
+    const position: Point = .{
+        .x = palette.x + palette.width / 2,
+        .y = @max(palette.y, timeline.y) + 0.5,
+    };
     try testing.expect(palette.contains(position));
     try testing.expect(timeline.contains(position));
     try screen.press(position, 1);
@@ -433,7 +436,10 @@ test "app pointer: a press after the key that opens a popup, in one frame, stays
     try screen.settle();
     const palette = try screen.box("palette");
     const timeline = try screen.box("timeline");
-    const position: Point = .{ .x = palette.x + palette.width / 2, .y = @max(palette.y, timeline.y) + 0.5 };
+    const position: Point = .{
+        .x = palette.x + palette.width / 2,
+        .y = @max(palette.y, timeline.y) + 0.5,
+    };
     try testing.expect(palette.contains(position));
     try testing.expect(timeline.contains(position));
     try screen.t.press_key(.escape, .{});

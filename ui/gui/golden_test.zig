@@ -46,7 +46,8 @@ const Ground = struct { x: u32, y_from_bottom: u32 };
 
 /// The pixels with another color than the ground's.
 fn drawn(image: png.Image, ground: Ground, density: u32) u64 {
-    const background = image.pixel(ground.x * density, image.height - 1 - ground.y_from_bottom * density).*;
+    const ground_y = image.height - 1 - ground.y_from_bottom * density;
+    const background = image.pixel(ground.x * density, ground_y).*;
     var count: u64 = 0;
     for (0..image.height) |y| {
         for (0..image.width) |x| {
