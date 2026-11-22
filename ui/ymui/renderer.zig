@@ -93,6 +93,7 @@ pub fn run_frame(ctx: *context.Context, renderer: anytype, build: anytype) !comm
     try context.begin(ctx, .{
         .metrics = renderer.metrics(),
         .events = renderer.events(),
+        .support_hover = comptime support(@TypeOf(renderer.*)).hover,
         .measure = .of(renderer),
         .now_ms = if (@hasDecl(@TypeOf(renderer.*), "now_ms")) renderer.now_ms() else 0,
     });
