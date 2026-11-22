@@ -105,6 +105,7 @@ pub const Method = enum {
     @"model/list",
     @"settings/read",
     @"settings/write",
+    @"settings/schema",
     @"x-ymir/files/find",
     @"workers/list",
     @"workers/cancel",
@@ -486,6 +487,21 @@ pub const SettingsWriteParams = struct {
     client_request_id: ?[]const u8 = null,
 };
 
+pub const SettingType = enum { string, integer, number, boolean, array, object };
+pub const SettingLayer = enum { default, global, project_shared, project, session };
+
+/// A key the server knows: its JSON type, the layers that may set it and its default.
+pub const SettingSchema = struct {
+    key: []const u8,
+    type: SettingType,
+    scopes: []const SettingLayer = &.{},
+    default: Value = .null,
+};
+
+pub const SettingsSchemaResult = struct {
+    settings: []const SettingSchema = &.{},
+};
+
 pub const SettingsWriteResult = struct {
     rev: i64,
     seq: i64,
@@ -506,6 +522,7 @@ pub fn Params(comptime method: Method) type {
         .@"model/list",
         .@"workers/list",
         .@"workers/cancel",
+        .@"settings/schema",
         => SessionParams,
         .@"turn/start" => TurnStartParams,
         .@"turn/interrupt" => TurnInterruptParams,
@@ -538,6 +555,7 @@ pub fn Result(comptime method: Method) type {
         .@"model/list" => ModelListResult,
         .@"settings/read" => SettingsReadResult,
         .@"settings/write" => SettingsWriteResult,
+        .@"settings/schema" => SettingsSchemaResult,
         .@"x-ymir/files/find" => FilesFindResult,
     };
 }

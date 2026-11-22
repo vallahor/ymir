@@ -44,6 +44,7 @@ const resume_module = @import("resume.zig");
 const project_notes = @import("../harness/project_notes.zig");
 const explore_module = @import("../harness/explore.zig");
 const harness_files = @import("../harness/files.zig");
+const harness_catalog = @import("../harness/catalog.zig");
 const finder_module = @import("../scout/finder.zig");
 
 const Eval = eval.Eval;
@@ -1016,7 +1017,12 @@ fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const 
     runner.observed += 1;
     const number = runner.observed;
     if (runner.options.observer) |observer| observer.started(observer.context, number, name, args_json);
-    var result = try call_catalog(ev, runner, name, args_json, structured);
+    // A write and an edit always make their details: the record keeps their patch.
+    const patched = if (harness_catalog.kind_of(name)) |kind| switch (kind) {
+        .write, .edit => true,
+        .read, .bash, .grep, .find, .ls => false,
+    } else false;
+    var result = try call_catalog(ev, runner, name, args_json, structured or patched);
     if (runner.options.observer) |observer| observer.ended(observer.context, number, result.text, result.details_json, result.failed);
     const result_bytes = result.text.len + result.details_json.len;
     if (runner.stop == null and result_bytes > runner.options.job_bytes) {
@@ -1051,10 +1057,22 @@ fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const 
     });
     const searched = std.mem.eql(u8, name, "grep") or std.mem.eql(u8, name, "scout");
     if (searched and !result.failed) try explore_first(runner, name, args_json);
-    try nested_record(runner, owned_name, args_json, if (result.failed or searched) result.text else "", result.failed);
+    const patch = if (patched and !result.failed) try details_patch(ev.arena, result.details_json) else "";
+    try nested_record(runner, owned_name, args_json, if (result.failed or searched) result.text else "", result.failed, patch);
     // A refused result stops the script here: it never takes it.
     try eval.check_stop(ev, 0);
     return result;
+}
+
+/// The `patch` field of a write's or an edit's details; "" when it has none.
+fn details_patch(arena: Allocator, details_json: []const u8) Allocator.Error![]const u8 {
+    if (details_json.len == 0) return "";
+    const Patched = struct { patch: []const u8 = "" };
+    const parsed = std.json.parseFromSliceLeaky(Patched, arena, details_json, .{ .ignore_unknown_fields = true }) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return "",
+    };
+    return parsed.patch;
 }
 
 /// The JSON bytes of one argument field the guide's record keeps past JOB_BYTES.
@@ -1064,13 +1082,15 @@ const NESTED_TEXT_HEAD: usize = 4096;
 
 /// Adds a call to the guide's record. Its arguments and text are kept whole while the record
 /// holds less than JOB_BYTES; past it the call keeps the argument fields of at most
-/// NESTED_FIELD_MAX bytes and the head of its text, so a loop of large writes does not grow the
-/// record with each one.
-fn nested_record(runner: *Runner, name: []const u8, args_json: []const u8, text: []const u8, failed: bool) Allocator.Error!void {
+/// NESTED_FIELD_MAX bytes and the head of its text, and no patch, so a loop of large writes does
+/// not grow the record with each one.
+fn nested_record(runner: *Runner, name: []const u8, args_json: []const u8, text: []const u8, failed: bool, patch: []const u8) Allocator.Error!void {
     const arena = runner.arena;
     var args = args_json;
     var kept_text = text;
-    if (runner.nested_bytes + args.len + text.len > JOB_BYTES) {
+    var kept_patch = patch;
+    if (runner.nested_bytes + args.len + text.len + patch.len > JOB_BYTES) {
+        kept_patch = "";
         args = try short_fields(arena, args_json);
         if (kept_text.len > NESTED_TEXT_HEAD) {
             var end = NESTED_TEXT_HEAD;
@@ -1079,13 +1099,16 @@ fn nested_record(runner: *Runner, name: []const u8, args_json: []const u8, text:
             kept_text = kept_text[0..end];
         }
     }
-    runner.nested_bytes += args.len + kept_text.len;
+    runner.nested_bytes += args.len + kept_text.len + kept_patch.len;
     try runner.nested.append(arena, .{
         .name = name,
         .args_json = try arena.dupe(u8, args),
         .text = try arena.dupe(u8, kept_text),
         .failed = failed,
         .refused = runner.gate_refused,
+        .number = runner.observed,
+        .patch = try arena.dupe(u8, kept_patch),
+        .patch_omitted = kept_patch.len < patch.len,
     });
 }
 
@@ -1097,9 +1120,9 @@ fn amend_record(ev: *Eval, replaced: u32, name: []const u8, args_json: []const u
     while (left > 0 and runner.nested.items.len > 0) : (left -= 1) {
         if (!std.mem.eql(u8, runner.nested.items[runner.nested.items.len - 1].name, "bash")) break;
         const last = runner.nested.pop().?;
-        runner.nested_bytes -|= last.args_json.len + last.text.len;
+        runner.nested_bytes -|= last.args_json.len + last.text.len + last.patch.len;
     }
-    try nested_record(runner, name, args_json, text, failed);
+    try nested_record(runner, name, args_json, text, failed, "");
 }
 
 /// The fields of a JSON object whose values have at most NESTED_FIELD_MAX bytes of JSON.

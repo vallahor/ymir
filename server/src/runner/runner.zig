@@ -1234,7 +1234,7 @@ pub const Runner = struct {
         _ = try runner.publish(event_type, runner.turn.items, runner.message_id.items, null, item, item);
     }
 
-    fn publish_tool_item(runner: *Runner, comptime event_type: protocol.EventType, tool: *const OpenTool, status: protocol.ItemStatus, output: []const u8, error_text: ?[]const u8, details: []const u8) !void {
+    fn publish_tool_item(runner: *Runner, comptime event_type: protocol.EventType, tool: *const OpenTool, status: protocol.ItemStatus, output: []const u8, error_text: ?[]const u8, details: []const u8, nested: []const u8) !void {
         var time_buffer: [24]u8 = undefined;
         const Item = protocol.ItemOf(protocol.ToolCallData);
         const item: Item = .{
@@ -1252,6 +1252,7 @@ pub const Runner = struct {
                 .parent = if (tool.parent.len > 0) tool.parent else null,
                 .@"x-ymir/pending" = event_type == .@"item.started" and tool.pending,
                 .@"x-ymir/call_id" = tool.call_id,
+                .@"x-ymir/nested" = .{ .json = nested },
             },
         };
         _ = try runner.publish(event_type, runner.turn.items, tool.item, null, item, item);
@@ -1263,7 +1264,7 @@ pub const Runner = struct {
                 if (!open_tool.pending or !std.mem.eql(u8, open_tool.call_id, start.call_id)) continue;
                 // The call the model asked for runs now: its item starts.
                 open_tool.pending = false;
-                return runner.publish_tool_item(.@"item.started", open_tool, .running, "", null, "");
+                return runner.publish_tool_item(.@"item.started", open_tool, .running, "", null, "", "");
             }
         }
         if (runner.open_tools.items.len >= OPEN_TOOLS_MAX) return;
@@ -1280,7 +1281,7 @@ pub const Runner = struct {
             if (runner.open_tool_item(start.parent)) |parent| tool.parent = try gpa.dupe(u8, parent);
         }
         try runner.open_tools.append(gpa, tool);
-        try runner.publish_tool_item(.@"item.started", &runner.open_tools.items[runner.open_tools.items.len - 1], .running, "", null, "");
+        try runner.publish_tool_item(.@"item.started", &runner.open_tools.items[runner.open_tools.items.len - 1], .running, "", null, "", "");
     }
 
     /// The item id of the open tool call `call_id`; null: no such call runs.
@@ -1297,7 +1298,7 @@ pub const Runner = struct {
             var taken = runner.open_tools.orderedRemove(index);
             defer taken.free(runner.gpa);
             const status: protocol.ItemStatus = if (end.is_error) .failed else .completed;
-            return runner.publish_tool_item(.@"item.completed", &taken, status, end.output, if (end.is_error) end.output else null, end.details);
+            return runner.publish_tool_item(.@"item.completed", &taken, status, end.output, if (end.is_error) end.output else null, end.details, end.nested);
         }
     }
 
@@ -1306,7 +1307,7 @@ pub const Runner = struct {
         while (runner.open_tools.items.len > 0) {
             var taken = runner.open_tools.orderedRemove(0);
             defer taken.free(runner.gpa);
-            try runner.publish_tool_item(.@"item.completed", &taken, .failed, "", TOOL_INTERRUPTED, "");
+            try runner.publish_tool_item(.@"item.completed", &taken, .failed, "", TOOL_INTERRUPTED, "", "");
         }
     }
 
@@ -2085,6 +2086,7 @@ pub const Runner = struct {
             .@"request/respond" => runner.request_respond(arena, message, caller),
             .@"settings/read" => runner.settings_read(arena, message),
             .@"settings/write" => runner.settings_write(arena, message, caller),
+            .@"settings/schema" => runner.settings_schema(arena, message),
             .@"x-ymir/settings/reload" => runner.settings_reload(arena, message),
             .@"x-ymir/plugin/inspect" => runner.plugin_inspect(arena, message),
             .@"x-ymir/plugin/reload" => runner.plugin_reload(arena, message),
@@ -3014,6 +3016,38 @@ pub const Runner = struct {
         };
     }
 
+    /// The JSON type of a setting kind on the wire. The wire has no type for any JSON value:
+    /// those keys (`secrets`, `checks`, `gate`, `claim_policy`, `share_policy`) take objects.
+    fn api_type(kind: table.Kind) protocol.SettingType {
+        return switch (kind) {
+            .choice, .model, .file => .string,
+            .object, .tools_models, .policy, .test_parsers, .any => .object,
+            .paths, .grants, .languages, .hosts => .array,
+            .positive_integer => .integer,
+            .boolean => .boolean,
+        };
+    }
+
+    /// The `settings/schema` entries, in the order of the settings table.
+    const SETTINGS_SCHEMA: [table.SETTINGS.len]protocol.SettingSchema = schema: {
+        @setEvalBranchQuota(20_000);
+        var entries: [table.SETTINGS.len]protocol.SettingSchema = undefined;
+        for (table.SETTINGS, &entries) |setting, *entry| {
+            var scopes: []const protocol.SettingLayer = &.{};
+            for (std.enums.values(table.Layer)) |layer| {
+                if (setting.layers.contains(layer)) scopes = scopes ++ &[_]protocol.SettingLayer{api_layer(layer)};
+            }
+            entry.* = .{
+                .key = setting.name,
+                .type = api_type(setting.kind),
+                .scopes = scopes,
+                .default = .{ .json = setting.default },
+            };
+        }
+        const final = entries;
+        break :schema final;
+    };
+
     fn write_layer(scope: protocol.WriteScope) table.Layer {
         return switch (scope) {
             .session => .session,
@@ -3330,6 +3364,13 @@ pub const Runner = struct {
             }
         }
         try runner.reply(message.id, protocol.SettingsReadResult{ .settings = out.items });
+    }
+
+    /// `settings/schema`: each key of the settings table with its JSON type, the layers that may
+    /// set it and its default.
+    fn settings_schema(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
+        try runner.reply(message.id, protocol.SettingsSchemaResult{ .settings = &SETTINGS_SCHEMA });
     }
 
     fn settings_write(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller) !void {
