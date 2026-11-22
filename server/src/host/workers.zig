@@ -172,10 +172,20 @@ pub fn open(h: *Host, index: u32, create: bool) bool {
         unused.close();
         return false;
     };
-    const heads: risk_review.HeadReads = .init(h.gpa, h.io, .of_pool(h.pool), host.token(.worker_head, index, 0, 0));
-    project.* = .{ .open = true, .h = h, .index = index, .db = db, .prep = prep, .cleaner = cleaner, .heads = heads };
+    const head_token = host.token(.worker_head, index, 0, 0);
+    const heads: risk_review.HeadReads = .init(h.gpa, h.io, .of_pool(h.pool), head_token);
+    project.* = .{
+        .open = true,
+        .h = h,
+        .index = index,
+        .db = db,
+        .prep = prep,
+        .cleaner = cleaner,
+        .heads = heads,
+    };
     // The sessions of older servers get their rows for project/sessions, off the loop.
-    if (!project.backfill.begin(h.gpa, h.io, .of_pool(h.pool), root, host.token(.session_backfill, index, 0, 0))) {
+    const backfill_token = host.token(.session_backfill, index, 0, 0);
+    if (!project.backfill.begin(h.gpa, h.io, .of_pool(h.pool), root, backfill_token)) {
         std.log.warn("workers: the session rows backfill did not start", .{});
     }
     open_plugins(h, project, root);

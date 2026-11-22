@@ -1336,7 +1336,10 @@ const TestHost = struct {
     fn begin(_: *anyopaque, _: u32, _: *const run_module.Run) void {}
 
     /// Its runs have no checkout: no head read is ever submitted.
-    fn no_reads(_: *anyopaque, _: @import("../loop/pool.zig").Job) error{ QueueFull, Stopping }!void {
+    fn no_reads(
+        _: *anyopaque,
+        _: @import("../loop/pool.zig").Job,
+    ) error{ QueueFull, Stopping }!void {
         return error.Stopping;
     }
 
@@ -1523,7 +1526,11 @@ fn review_later(host: *TestHost, run: u32) void {
 
 fn review_later_steps(host: *TestHost, run: u32) !void {
     try testing.io.sleep(.fromMilliseconds(100), .awake);
-    var reads: risk_review.HeadReads = .init(testing.allocator, testing.io, .{ .context = host, .submit_fn = TestHost.no_reads }, 0);
+    const executor: @import("../workers/prep.zig").Executor = .{
+        .context = host,
+        .submit_fn = TestHost.no_reads,
+    };
+    var reads: risk_review.HeadReads = .init(testing.allocator, testing.io, executor, 0);
     risk_review.step(&host.scheduler, &reads);
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

@@ -199,7 +199,8 @@ test "oneshot: past --max-cost the run interrupts its turn and exits 3" {
     try testing.expectEqualStrings("cost_cap", result.get("status").?.string);
     try testing.expect(result.get("is_error").?.bool);
     try testing.expect(result.get("cost").?.float >= 1.0);
-    try testing.expect(std.mem.startsWith(u8, result.get("error").?.string, "the one-shot run reached its cost cap (--max-cost)"));
+    const cap_note = "the one-shot run reached its cost cap (--max-cost)";
+    try testing.expect(std.mem.startsWith(u8, result.get("error").?.string, cap_note));
     // The interrupt ended the turn: one turn, not a run to the end of the clock.
     try testing.expectEqual(1, result.get("turns").?.integer);
 }

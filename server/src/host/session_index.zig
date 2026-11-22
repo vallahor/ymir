@@ -184,7 +184,13 @@ pub const BackfillError = Error || store.OpenError || paths.Error;
 /// BACKFILL_MAX folders; a folder that does not read is skipped. Each row is written at once,
 /// so a list on another connection sees the rows written so far. `stop` set: it ends before
 /// the next folder. Returns the rows added.
-pub fn backfill(gpa: std.mem.Allocator, io: std.Io, db: Db, root: []const u8, stop: *const std.atomic.Value(bool)) u32 {
+pub fn backfill(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    db: Db,
+    root: []const u8,
+    stop: *const std.atomic.Value(bool),
+) u32 {
     const state = paths.project_file(gpa, .native, root, .state) catch return 0;
     defer gpa.free(state);
     const folder_path = paths.join(gpa, .native, &.{ state, "sessions" }) catch return 0;
@@ -269,12 +275,20 @@ pub const BackfillJob = struct {
 
     /// Submits the backfill of `root` on the loop thread. False: it did not start (a root
     /// over BACKFILL_ROOT_MAX, a full or stopping executor).
-    pub fn begin(job: *BackfillJob, gpa: std.mem.Allocator, io: std.Io, executor: Executor, root: []const u8, token: host.Token) bool {
+    pub fn begin(
+        job: *BackfillJob,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        executor: Executor,
+        root: []const u8,
+        token: host.Token,
+    ) bool {
         assert(job.state != .running);
         if (root.len > BACKFILL_ROOT_MAX) return false;
         job.* = .{ .state = .running, .gpa = gpa, .io = io, .root_len = @intCast(root.len) };
         @memcpy(job.root_buffer[0..root.len], root);
-        executor.submit(.{ .run = backfill_run, .context = job, .token = token }) catch |err| switch (err) {
+        const submitted = executor.submit(.{ .run = backfill_run, .context = job, .token = token });
+        submitted catch |err| switch (err) {
             error.QueueFull, error.Stopping => {
                 job.state = .idle;
                 return false;
@@ -299,14 +313,17 @@ fn backfill_run(context: *anyopaque) void {
     const job: *BackfillJob = @ptrCast(@alignCast(context));
     job.added = 0;
     var db = backfill_open(job.gpa, job.root_path()) catch |err| {
-        std.log.warn("host: the session rows were not filled: project.db did not open: {t}", .{err});
+        const text = "host: the session rows were not filled: project.db did not open: {t}";
+        std.log.warn(text, .{err});
         return;
     };
     defer db.close();
     job.added = backfill(job.gpa, job.io, db, job.root_path(), &job.stop);
 }
 
-fn backfill_open(gpa: std.mem.Allocator, root: []const u8) (paths.Error || store.OpenError || error{OutOfMemory})!Db {
+const BackfillOpenError = paths.Error || store.OpenError || error{OutOfMemory};
+
+fn backfill_open(gpa: std.mem.Allocator, root: []const u8) BackfillOpenError!Db {
     const path = try paths.project_file(gpa, .native, root, .project_db);
     defer gpa.free(path);
     const path_z = try gpa.dupeSentinel(u8, path, 0);
@@ -610,7 +627,8 @@ test "session index: a backfill adds the rows of older session folders once" {
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const root = path_buffer[0..try tmp.dir.realPathFile(io, ".", &path_buffer)];
     var db_path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const db_path = try std.mem.printSentinel(&db_path_buffer, "{s}/.ymir/local/project.db", .{root}, 0);
+    const db_file = "{s}/.ymir/local/project.db";
+    const db_path = try std.mem.printSentinel(&db_path_buffer, db_file, .{root}, 0);
     // Folders: two older sessions, one with a row, a side session and one with no session.db.
     const Folder = struct { id: []const u8, sql: [:0]const u8 };
     const folders = [_]Folder{
@@ -688,16 +706,20 @@ const pool_module = @import("../loop/pool.zig");
 fn backfill_fixture(io: std.Io, tmp: *testing.TmpDir, root: []const u8, count: u32) !Db {
     for (0..count) |n| {
         var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-        try tmp.dir.createDirPath(io, try std.mem.print(&path_buffer, ".ymir/local/sessions/s_b{d}", .{n}));
-        const session_path = try std.mem.printSentinel(&path_buffer, "{s}/.ymir/local/sessions/s_b{d}/session.db", .{ root, n }, 0);
+        const folder = try std.mem.print(&path_buffer, ".ymir/local/sessions/s_b{d}", .{n});
+        try tmp.dir.createDirPath(io, folder);
+        const session_file = "{s}/.ymir/local/sessions/s_b{d}/session.db";
+        const session_path = try std.mem.printSentinel(&path_buffer, session_file, .{ root, n }, 0);
         var refusal: store.Refusal = undefined;
         var session_db = try store.open(.session, session_path, .read_write, &refusal);
         defer session_db.close();
         var sql_buffer: [128]u8 = undefined;
-        try session_db.exec(try std.mem.printSentinel(&sql_buffer, "INSERT INTO meta (k, id, created) VALUES (0, 's_b{d}', {d})", .{ n, 100 + n }, 0));
+        const insert = "INSERT INTO meta (k, id, created) VALUES (0, 's_b{d}', {d})";
+        try session_db.exec(try std.mem.printSentinel(&sql_buffer, insert, .{ n, 100 + n }, 0));
     }
     var db_path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const db_path = try std.mem.printSentinel(&db_path_buffer, "{s}/.ymir/local/project.db", .{root}, 0);
+    const db_file = "{s}/.ymir/local/project.db";
+    const db_path = try std.mem.printSentinel(&db_path_buffer, db_file, .{root}, 0);
     var refusal: store.Refusal = undefined;
     return store.open(.project, db_path, .read_write, &refusal);
 }
@@ -741,7 +763,8 @@ test "session index: the backfill job runs off the loop on its own connection; t
     job.finish();
     try testing.expectEqual(folders, job.added);
     _ = arena_state.reset(.retain_capacity);
-    try testing.expectEqual(folders + 1, (try list(db, arena_state.allocator(), null, LIMIT_MAX)).rows.len);
+    const all = try list(db, arena_state.allocator(), null, LIMIT_MAX);
+    try testing.expectEqual(folders + 1, all.rows.len);
 }
 
 test "session index: a stopped backfill job ends before its next folder" {

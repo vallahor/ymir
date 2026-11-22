@@ -362,7 +362,8 @@ const HeadRead = struct {
 
     /// The read was made for this checkout and review: the reviewed head and the fork match.
     fn matches(read: *const HeadRead, path: []const u8, review: *const Review) bool {
-        return std.mem.eql(u8, read.checkout(), path) and std.mem.eql(u8, read.reviewed(), review.head) and
+        return std.mem.eql(u8, read.checkout(), path) and
+            std.mem.eql(u8, read.reviewed(), review.head) and
             std.mem.eql(u8, read.fork(), review.fork);
     }
 };
@@ -378,7 +379,12 @@ pub const HeadReads = struct {
     token_base: Token,
     reads: [HEAD_READS_MAX]HeadRead = @splat(.{}),
 
-    pub fn init(gpa: Allocator, io: Io, executor: prep_module.Executor, token_base: Token) HeadReads {
+    pub fn init(
+        gpa: Allocator,
+        io: Io,
+        executor: prep_module.Executor,
+        token_base: Token,
+    ) HeadReads {
         return .{ .gpa = gpa, .io = io, .executor = executor, .token_base = token_base };
     }
 
@@ -403,7 +409,13 @@ pub const HeadReads = struct {
     /// The head of now of held run `index` for `review`, in `arena`; null while its read runs
     /// or waits for a free slot. A missing result starts a read; a result made for another
     /// review is dropped and read again.
-    fn take(reads: *HeadReads, arena: Allocator, index: u32, checkout: []const u8, review: *const Review) error{OutOfMemory}!?HeadNow {
+    fn take(
+        reads: *HeadReads,
+        arena: Allocator,
+        index: u32,
+        checkout: []const u8,
+        review: *const Review,
+    ) error{OutOfMemory}!?HeadNow {
         // Nothing to read, or texts no git name has: as when git does not read the head.
         if (checkout.len == 0 or checkout.len > prep_module.PATH_MAX) return .{};
         if (review.head.len > HEAD_MAX or review.fork.len > HEAD_MAX) return .{};
@@ -412,9 +424,11 @@ pub const HeadReads = struct {
             if (read.state == .running) return null;
             defer read.* = .{};
             if (!read.matches(checkout, review)) break;
+            const head = read.head_buffer[0..read.head_len];
+            const stat = read.stat_buffer[0..read.stat_len];
             return .{
-                .head = if (read.head_len == 0) null else try arena.dupe(u8, read.head_buffer[0..read.head_len]),
-                .stat = if (read.stat_read) try arena.dupe(u8, read.stat_buffer[0..read.stat_len]) else null,
+                .head = if (read.head_len == 0) null else try arena.dupe(u8, head),
+                .stat = if (read.stat_read) try arena.dupe(u8, stat) else null,
             };
         }
         reads.begin(index, checkout, review);
@@ -431,7 +445,11 @@ pub const HeadReads = struct {
         read.reviewed_len = @intCast(copy_into(&read.reviewed_buffer, review.head).len);
         read.fork_len = @intCast(copy_into(&read.fork_buffer, review.fork).len);
         // A full or stopping executor frees the read: the next step tries again.
-        reads.executor.submit(.{ .run = head_read_run, .context = read, .token = reads.token_base + slot }) catch |err| switch (err) {
+        reads.executor.submit(.{
+            .run = head_read_run,
+            .context = read,
+            .token = reads.token_base + slot,
+        }) catch |err| switch (err) {
             error.QueueFull, error.Stopping => read.* = .{},
         };
     }
@@ -465,10 +483,12 @@ fn head_read_run(context: *anyopaque) void {
     if (head.len > HEAD_MAX) return;
     read.head_len = @intCast(copy_into(&read.head_buffer, head).len);
     if (!head_moved(read.reviewed(), head) or read.fork_len == 0) return;
-    const stat = (git(arena, read.io, read.checkout(), &.{ "diff", "--stat", read.fork() }) catch |err| switch (err) {
+    const diff = git(arena, read.io, read.checkout(), &.{ "diff", "--stat", read.fork() });
+    const stat = (diff catch |err| switch (err) {
         error.OutOfMemory => return,
     }) orelse return;
-    read.stat_len = @intCast(copy_into(&read.stat_buffer, stat[stat.len - @min(stat.len, STAT_MAX) ..]).len);
+    const tail = stat[stat.len - @min(stat.len, STAT_MAX) ..];
+    read.stat_len = @intCast(copy_into(&read.stat_buffer, tail).len);
     read.stat_read = true;
 }
 
@@ -637,7 +657,12 @@ pub fn step(scheduler: *Scheduler, reads: *HeadReads) void {
     }
 }
 
-fn step_one(scheduler: *Scheduler, arena: Allocator, reads: *HeadReads, index: u32) Scheduler.Error!void {
+fn step_one(
+    scheduler: *Scheduler,
+    arena: Allocator,
+    reads: *HeadReads,
+    index: u32,
+) Scheduler.Error!void {
     const now = scheduler.clock.wall_ms();
     const run = scheduler.actor.get(index);
     if (run.state != .done) {
@@ -1022,7 +1047,9 @@ fn settle(s: *Scheduler, head_reads: *HeadReads, hold: *HoldExecutor) void {
 }
 
 /// A repository with a worktree `wt` whose branch changes `src/policy.zig`, and its review.
-fn risky_tree(arena: Allocator, io: Io, tmp: *testing.TmpDir) !struct { tree: []const u8, review: Review } {
+const RiskyTree = struct { tree: []const u8, review: Review };
+
+fn risky_tree(arena: Allocator, io: Io, tmp: *testing.TmpDir) !RiskyTree {
     const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
     try git_test(io, root, &.{ "init", "-q" });
     try tmp.dir.writeFile(io, .{ .sub_path = "readme.md", .data = "a\n" });
@@ -1034,7 +1061,8 @@ fn risky_tree(arena: Allocator, io: Io, tmp: *testing.TmpDir) !struct { tree: []
     try tmp.dir.writeFile(io, .{ .sub_path = "wt/src/policy.zig", .data = "const x = 0;\n" });
     try git_test(io, tree, &.{ "add", "src/policy.zig" });
     try git_test(io, tree, &.{ "commit", "-q", "-m", "policy" });
-    const review = (try classify(arena, io, tree, .{ .on = true, .model = "other", .timeout_ms = 60_000 }, "pass")) orelse return error.NoReview;
+    const config: Settings = .{ .on = true, .model = "other", .timeout_ms = 60_000 };
+    const review = (try classify(arena, io, tree, config, "pass")) orelse return error.NoReview;
     return .{ .tree = tree, .review = review };
 }
 
@@ -1064,7 +1092,12 @@ test "risk review: a slow head read holds only its review; the step does not wai
             return err;
         };
         index.* = try s.start(draft);
-        _ = try requests.send(s.db, testing.allocator, id, .{ .kind = .report, .status = .pass, .review = try fixture.review.encode(arena) }, 2);
+        const report: requests.Request = .{
+            .kind = .report,
+            .status = .pass,
+            .review = try fixture.review.encode(arena),
+        };
+        _ = try requests.send(s.db, testing.allocator, id, report, 2);
         _ = try requests.serve(&s);
         try s.send(.{ .turn_ended = .{ .run = index.*, .end = .{ .done = "worker answer" } } });
     }
@@ -1073,7 +1106,10 @@ test "risk review: a slow head read holds only its review; the step does not wai
     step(&s, &reads);
     try testing.expect(started.untilNow(io, .awake).toMilliseconds() < 1_000);
     try testing.expectEqual(HEAD_READS_MAX, hold.count);
-    for (held) |index| try testing.expectEqual(run_module.RiskReview.pending, s.actor.get(index).risk_review_state);
+    for (held) |index| {
+        const state = s.actor.get(index).risk_review_state;
+        try testing.expectEqual(run_module.RiskReview.pending, state);
+    }
     // A run whose read runs gets no second read.
     step(&s, &reads);
     try testing.expectEqual(HEAD_READS_MAX, hold.count);
@@ -1088,8 +1124,12 @@ test "risk review: a slow head read holds only its review; the step does not wai
     try testing.expectEqual(HEAD_READS_MAX, running);
     hold.run_all(&reads);
     step(&s, &reads);
-    for (held) |index| try testing.expectEqual(run_module.RiskReview.running, s.actor.get(index).risk_review_state);
-    try testing.expectEqualStrings(fixture.review.head, (try Review.decode(arena, s.actor.get(held[0]).risk_review)).head);
+    for (held) |index| {
+        const state = s.actor.get(index).risk_review_state;
+        try testing.expectEqual(run_module.RiskReview.running, state);
+    }
+    const first = try Review.decode(arena, s.actor.get(held[0]).risk_review);
+    try testing.expectEqualStrings(fixture.review.head, first.head);
     try testing.expect(!reads.busy());
 }
 
