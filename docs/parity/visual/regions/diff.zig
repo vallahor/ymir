@@ -105,6 +105,35 @@ fn toggle(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context, comptime id:
 }
 
 pub fn run(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context) !void {
+    const surfaces = @import("surfaces.zig");
+    const gpa = std.testing.allocator;
+    var frame = try d.inner.capture(gpa);
+    defer frame.deinit(gpa);
+    const label = text_box(ctx, "Diff");
+    const target = a.bounds(ctx, "panel_tab");
+    const identified = label != null and target != null and target.?.contains(label.?.center()) and
+        @abs(target.?.x - 858) <= 0.5 and target.?.y == 34 and target.?.height == 30 and
+        target.?.width >= 12 and target.?.x + target.?.width < 1398;
+    var top_curve = false;
+    var square_base = false;
+    if (identified) {
+        const t = target.?;
+        const tab = [4]usize{ @intFromFloat(@round(t.x * 2)), 68, @intFromFloat(@round((t.x + t.width) * 2)), 128 };
+        top_curve = surfaces.corners(frame, tab, 6, false, false);
+        square_base = surfaces.corners(frame, tab, 6, true, true);
+    }
+    r.flag("diff-tab-top-r6", top_curve);
+    r.flag("diff-tab-square-base", square_base);
+    r.number("diff-views-well", 8, surfaces.radius(ctx, a.box(1262, 69, 46, 24), .lower), 0);
+    inline for (.{ "stacked", "wrap", "ws" }, .{ 1264, 1312, 1340 }, .{ 71, 69, 69 }, .{ 20, 24, 24 }) |key, x, y, size| {
+        r.number("diff-on-" ++ key, 6, surfaces.radius(ctx, a.box(x, y, size, size), .lower), 0);
+    }
+    inline for (.{ "source", "base", "refresh", "all", "split", "tree", "copy_0", "open_0", "copy_1", "open_1" }) |key| {
+        r.flag("diff-rest-clear-" ++ key, surfaces.unfilled(ctx, key));
+    }
+    inline for (.{ "notes", "main" }, .{ 98, 150 }) |name, y| {
+        r.number("diff-square-head-" ++ name, 0, surfaces.radius(ctx, a.box(858, y, 540, 32), .upper), 0);
+    }
     const bar = text_box(ctx, "Changes");
     compare(r, ctx, "diff-tab", "Diff", a.box(887, 39, 20, 18), "small", null, null);
     compare(r, ctx, "diff-source", "Changes", a.box(871, 70, 57, 22), "ui", null, null);
@@ -142,6 +171,14 @@ pub fn run(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context) !void {
     }
     try d.script.press_key(.escape, .{});
     _ = try d.settle(ctx, app);
+    inline for (.{ "copy_0", "open_0", "copy_1", "open_1" }) |key| {
+        if (a.bounds(ctx, key) != null) {
+            try d.script.move_to(ctx, key);
+            _ = try d.settle(ctx, app);
+        }
+        const b = a.bounds(ctx, key);
+        r.number("diff-hover-r4-" ++ key, 4, if (b) |box| surfaces.radius(ctx, box, .lower) else null, 0);
+    }
     try toggle(r, d, app, ctx, "diff-notes", "notes.txt", note, "\"world\"");
     try toggle(r, d, app, ctx, "diff-main", "main.odin", "\"world\"", note);
     if (text_box(ctx, note)) |b| {

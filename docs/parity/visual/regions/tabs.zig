@@ -34,6 +34,7 @@ pub fn run(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context) !void {
     };
     r.string("tabs.active-surface", "surface", fill);
     r.number("tabs.active-radius", 6, radius, 0);
+    try @import("tab_pixels.zig").inspect(r, d, ctx, "tabs.frozen-main-active", if (main != null and tab != null and tab.?.contains(main.?.rect.center())) tab else null, .active, true);
     const plus = mark(ctx, center, "", true);
     r.flag("tabs.plus-after-Main", if (plus != null and tab != null) plus.?.rect.x >= tab.?.x + tab.?.width and plus.?.rect.x <= tab.?.x + tab.?.width + 32 else false);
     r.string("tabs.plus-ink", "muted", if (plus) |p| p.color else "missing");
@@ -56,4 +57,5 @@ pub fn run(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context) !void {
         _ = try d.settle(ctx, app);
         r.flag("tabs.escape-closes-view-menu", mark(ctx, pane, "Files", false) == null and mark(ctx, pane, "Plan", false) == null);
     }
+    try @import("tab_states.zig").run(r, d, app, ctx);
 }

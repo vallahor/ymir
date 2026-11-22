@@ -109,6 +109,59 @@ fn composer(r: *Report, ctx: *const ymui.Context) void {
     r.rect("send-hit", box(812, 850, 28, 28), bounds(ctx, .send), 0);
 }
 
+const Paint = struct {
+    fill_radius: ?f32 = null,
+    border_radius: ?f32 = null,
+};
+
+// Match the control's own draw command, not a same-sized child or a nearby popup.
+fn control_paint(ctx: *const ymui.Context, tag: Tag) Paint {
+    var paint: Paint = .{};
+    const id = ctx.find_tag(@tagName(tag)) orelse return paint;
+    const b = ctx.box_of(id) orelse return paint;
+    if (b.width <= 0 or b.height <= 0) return paint;
+    for (ctx.commands.items) |cmd| {
+        if (cmd.data == .none or ctx.data.items[@backingInt(cmd.data)].id != id) continue;
+        if (!std.meta.eql(b, cmd.box)) continue;
+        switch (cmd.kind) {
+            .rectangle => |fill| {
+                if (fill.color.a == 0) continue;
+                const square = @hasField(@TypeOf(fill), "square_bottom") and fill.square_bottom;
+                paint.fill_radius = if (square) 0 else fill.radius;
+            },
+            .border => |edge| {
+                if (edge.color.a == 0) continue;
+                const w = edge.width;
+                // The GUI draws a ring only for a uniform nonzero border; other widths draw bands.
+                if (w.top == 0 and w.left == 0 and w.right == 0 and w.bottom == 0) continue;
+                paint.border_radius = if (w.top == w.left and w.top == w.right and w.top == w.bottom) edge.radius else 0;
+            },
+            else => {},
+        }
+    }
+    return paint;
+}
+
+fn composer_radii(r: *Report, d: *Driver, app: *App, ctx: *ymui.Context) !void {
+    const card = control_paint(ctx, .prompt_card);
+    r.number("card-fill-radius", 16, card.fill_radius, 0);
+    r.number("card-focus-border-radius", 16, card.border_radius, 0);
+    r.number("send-fill-radius", 14, control_paint(ctx, .send).fill_radius, 0);
+    const ghosts = [_]Tag{ .attach, .model, .access, .mic };
+    inline for (ghosts) |tag| {
+        r.flag(@tagName(tag) ++ "-idle-clear", bounds(ctx, tag) != null and control_paint(ctx, tag).fill_radius == null);
+    }
+    inline for (ghosts) |tag| {
+        if (bounds(ctx, tag) != null) {
+            try d.script.move_to(ctx, @tagName(tag));
+            _ = try d.settle(ctx, app);
+        }
+        r.number(@tagName(tag) ++ "-hover-radius", if (tag == .attach) 14 else 7, control_paint(ctx, tag).fill_radius, 0);
+    }
+    try d.script.move_to(ctx, "prompt");
+    _ = try d.settle(ctx, app);
+}
+
 // Join the displayed pieces of a command name, not its internal palette action. A renderer
 // may split the slash from the name. Labels and descriptions must both be visible.
 const Suggestion = enum { @"/compact", @"/btw", @"/plan" };
@@ -221,6 +274,7 @@ fn exercise(r: *Report, d: *Driver, app: *App, ctx: *ymui.Context) !void {
     composer(r, ctx);
     popup(r, ctx, &rows);
     r.rect("opening-keeps-card", before, card_box(ctx), 0);
+    try composer_radii(r, d, app, ctx);
     const anchor = timeline_anchor(ctx);
     const cursor = app.view.cursor;
     try key(d, app, ctx, .down);

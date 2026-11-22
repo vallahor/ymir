@@ -11,7 +11,13 @@ Oracle: `d064efb:docs/parity/visual/reference/{draw.txt,scene.png,scene.txt,READ
 
 Frozen input has no long user message. Long wrap/80% cap under load, focus-within/Tab reveal, resolved face and raster comparison are separate obligations; no pass for them here. A missing `user_bubble` bounds export prevents the box-dependent checks, not the independent text/hover checks. No candidate results asserted by this document.
 
-## Step 2 results
+## Paint audit
+
+`bubble.radius` and `bubble.outline-radius` each expect **10 pt**, tolerance 0. `bubble.outline` checks the top width (1 pt); `bubble.outline-all-sides` requires the other widths to match. Use the page rectangle and border with the `user_bubble` owner's ID and bounds; count neither a transparent command nor a zero-width outline. The tag is not itself evidence of paint. See `a0301b53d:src/gui/app_layout.odin:594–602,1090–1102`. The existing dump/raster tolerances do not loosen radius checks.
+
+`bubble.plain-prompt-chip-paints` expects **zero** nested fills/outlines behind the plain user text, once the card fill and caption exist. This is an absence check, not a successful check of a token's radius. A token-bearing prompt would paint a separate **5 pt** rounded fill and 1 pt outline inside the text line (`src/gui/app_tokens.odin:331–354`); standalone image attachments can also have an **8 pt** chip (`app_layout.odin:583–586,1135–1148`). Neither is exercised by `explain the main file`. `src/gui/app_worker_bubble_test.odin:6–25` and `app_mention_chips_test.odin:8–28` check token construction and offsets, not this frame's paint. `testdata/headless/select_bubble.txt:20–32` tests selection in a padded card; it is not a corner measurement.
+
+## Step 2 results (before the paint audit)
 
 | Production pin / receipt | Pass | Fail | Blocked interaction | Outside this scene |
 |---|---:|---:|---:|---:|

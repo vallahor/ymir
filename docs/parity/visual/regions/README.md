@@ -1,5 +1,31 @@
 # First-screen region checks
 
+## Current GUI method
+
+1. At reference commit `a0301b53d`, read the component, the code that places it, and its tests. Cite those paths when defining the region checks. Use captures to verify the result, not to infer the layout rules.
+2. Use the same frozen scene in the reference app and the Zig app. On the working branch, run only the affected region oracle on your own `HEAD`. Do not run a revision matrix.
+3. Make the acceptance decision on the **merged Zig app**. Capture the scene and measure the component in its actual layout against the reference. A branch result or a gallery widget alone does not establish acceptance.
+
+## Radius audit: own-branch result
+
+The [tabs](tabs.md) check now reads the final 2× surface for both Main and a running worker. The positive control passed on the pinned Odin PNG. The other radius checks are in [bubble](bubble.md), [work](work.md), [rich](rich.md), [sidebar](sidebar.md), [Diff](diff.md) and the [composer oracle](../oracle.md).
+
+With the oracle changes applied to `63cc6d0`, the filtered `visual_regions` and `visual_test` compiled and ran in Debug with `-Dgui -j1`. Results below count assertions, not test functions:
+
+| Region | Pass | Fail |
+|---|---:|---:|
+| Tabs | 0 | 19 |
+| Bubble | 5 | 15 |
+| Work | 1 | 24 |
+| Rich | 19 | 46 |
+| Sidebar | 20 | 33 |
+| Diff | 30 | 96 |
+| Composer/slash | 16 | 34 |
+
+The own-branch app has no tagged center Main tab and does not apply the worker event. The worker paint states failed **before** sampling; they did not measure square corners. The run also lacked a matching bubble outline and separate composer card. The selected sidebar session returned 6 pt. A uniform patch is not proof of a square Diff tab base: the final check requires a resolved tab, a Diff label inside it and contrast above it. Only Sidebar and Diff were rerun after that guard changed. Full output: run `yw_50d9e32b38ebf42d`, `radius/both.log` and `radius/shape-targets.log`. These results do not revise the historical receipts or accept the merged app.
+
+## Historical Step 2 evidence
+
 Step 2 extends the [composer and slash record](../README.md). It uses the same session, real Git patch, reference PNG, logical coordinates and approved differences. The first four pins are fixed at the start of this pass. A fifth pin adds the timeline owner's final spacing changes; it does not replace the initial timeline measurement. No result describes a moving branch tip.
 
 | Role | Production SHA |
@@ -12,7 +38,7 @@ Step 2 extends the [composer and slash record](../README.md). It uses the same s
 
 `region_test.zig` in the parent directory runs one Zig test per region. Each test loads a fresh production app, expands the work header if drawn, clicks the editor, types `/`, and checks the focused open menu. Each region then measures this frame and runs its own input cases. Results are independent; a collapse, resize or focus change in one test cannot affect another. A reported `missing` box is not a zero-sized shape. Tagged draw commands and actual input outcomes serve different purposes. Neither establishes pixel-level approval of a complete region.
 
-**Replay:** In a disposable source clone at a listed SHA, copy `region_test.zig`, `scene.zig`, `scene_highlights.zig`, `regions/*.zig`, `inputs/snapshot.json`, `inputs/highlights.json` and `inputs/highlights.sha256` from the same audit revision, preserving their paths. Record the hash of the sidecar used in the assertion receipt. Server span offsets address the original message or individual file patch, not a crop or a rendered line. Original executable captures and older matched frames do not establish which spans an assertion run consumed. Insert only the `var region_options = main_options;` through `dependOn(&b.addRunArtifact(region_tests).step);` stanza of the audit's `build.zig` immediately before `const main = b.createModule(main_options);`. Do not replace any production module. Use the pin's dependencies, direct Zig 0.17.1, private HOME/state/caches, native macOS arm64, Debug, `LC_ALL=C`, `TZ=UTC`, and one builder:
+**Historical replay recipe (provenance only):** The archived runs used the following procedure. In a disposable source clone at a listed SHA, copy `region_test.zig`, `scene.zig`, `scene_highlights.zig`, `regions/*.zig`, `inputs/snapshot.json`, `inputs/highlights.json` and `inputs/highlights.sha256` from the same audit revision, preserving their paths. Record the hash of the sidecar used in the assertion receipt. Server span offsets address the original message or individual file patch, not a crop or a rendered line. Original executable captures and older matched frames do not establish which spans an assertion run consumed. Insert only the `var region_options = main_options;` through `dependOn(&b.addRunArtifact(region_tests).step);` stanza of the audit's `build.zig` immediately before `const main = b.createModule(main_options);`. Do not replace any production module. Use the pin's dependencies, direct Zig 0.17.1, private HOME/state/caches, native macOS arm64, Debug, `LC_ALL=C`, `TZ=UTC`, and one builder:
 
 ```
 /Users/vallahor/.asdf/installs/zig/0.17.1/bin/zig build visual_regions -Dgui -Dfilter='visual regions:' -j1
