@@ -84,6 +84,10 @@ pub const LineKind = enum(u8) {
     /// A markdown heading or list item of an agent message.
     heading,
     list,
+    language,
+    quote,
+    table_head,
+    table_body,
     /// The one line of a tool call, a command or a file change.
     tool,
     /// A line of an open call's output.
@@ -124,6 +128,7 @@ pub const Line = struct {
     piece_end: u32 = 0,
     /// A wrapped line after the first piece of its line.
     continued: bool = false,
+    cell_width: f32 = 0,
 };
 
 /// What the wrap of a message needs.
@@ -304,7 +309,7 @@ pub const View = struct {
             .patch_path,
             .script,
             => true,
-            .blank, .user, .text, .heading, .list, .tool, .note, .failure, .more => false,
+            .blank, .user, .text, .heading, .list, .tool, .note, .failure, .more, .language, .quote, .table_head, .table_body => false,
         };
     }
 
@@ -544,6 +549,7 @@ pub const View = struct {
         const kind: LineKind = if (user) .user else .text;
         const before = view.cached.items.len;
         var runs_buffer: [INLINE_SPANS_MAX]text_wrap.Run = undefined;
+        var cell_width: f32 = 0;
         var lines: markdown.Lines = .init(row.body, !user);
         while (lines.next()) |line| {
             if (view.cached.items.len - before >= LINES_MAX) break;
@@ -557,7 +563,41 @@ pub const View = struct {
             var content = part;
             var width = layout.width;
             const runs: []const text_wrap.Run = switch (line.kind) {
-                .fence => continue,
+                .fence => {
+                    if (!lines.in_code) continue;
+                    const language = std.mem.trim(u8, part, " `\t");
+                    base.kind = .language;
+                    base.start += @intCast(language.ptr - part.ptr);
+                    base.len = @intCast(language.len);
+                    try view.cached.append(gpa, base);
+                    continue;
+                },
+                .quote => runs: {
+                    base.kind = .quote;
+                    base.start += 2;
+                    base.len -= 2;
+                    content = part[2..];
+                    width -= measure_width(layout.measure, "│ ");
+                    break :runs inline_runs(content, &runs_buffer);
+                },
+                .table_head, .table_body => {
+                    if (line.kind == .table_head) {
+                        base.kind = .table_head;
+                        const cells = markdown.table_cells(part);
+                        var widest = widest_cell(&cells, layout.measure);
+                        var scan = lines;
+                        for (0..LINES_MAX) |_| {
+                            const next = scan.next() orelse break;
+                            if (next.kind != .table_body) break;
+                            const values = markdown.table_cells(scan.bytes(next));
+                            widest = @max(widest, widest_cell(&values, layout.measure));
+                        }
+                        cell_width = @min(widest + measure_width(layout.measure, "    "), width / @as(f32, @floatFromInt(cells.count)));
+                    } else base.kind = .table_body;
+                    base.cell_width = cell_width;
+                    try view.cached.append(gpa, base);
+                    continue;
+                },
                 .code => {
                     base.kind = .code;
                     try view.cached.append(gpa, base);
@@ -638,7 +678,7 @@ pub const View = struct {
                 .code => .code,
                 .heading => .heading,
                 .list => .list,
-                .text => kind,
+                .text, .quote, .table_head, .table_body => kind,
             };
             if (!try view.add(gpa, .{ .row = row.index, .kind = line_kind, .start = line.start, .len = line.len })) return false;
         }
@@ -800,6 +840,12 @@ fn parent_shows_patch(timeline: *const Timeline, row: RowView) bool {
     return timeline.row(parent).patch.len > 0;
 }
 
+fn widest_cell(cells: *const markdown.TableCells, measure: MeasureText) f32 {
+    var width: f32 = 0;
+    for (cells.values[0..cells.count]) |value| width = @max(width, measure_width(measure, clip(value)));
+    return width;
+}
+
 fn measure_width(measure: MeasureText, bytes: []const u8) f32 {
     if (bytes.len == 0) return 0;
     return measure.function(measure.renderer, .ui, bytes).width;
@@ -829,7 +875,7 @@ fn inline_runs(bytes: []const u8, buffer: *[INLINE_SPANS_MAX]text_wrap.Run) []co
         const role: ymui.metrics.TextRole = switch (span.kind) {
             .code => .mono,
             .bold => .bold,
-            .text, .link => .ui,
+            .text, .link, .italic, .path => .ui,
         };
         buffer[count] = .{ .start = span.start, .len = span.len, .role = role };
         count += 1;
@@ -973,7 +1019,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             .height = .{ .fixed = ctx.metrics.line },
             // A script line and a markdown line are their parts side by side.
             .gap = switch (line.kind) {
-                .script, .text, .heading, .list => .none,
+                .script, .text, .heading, .list, .quote, .table_head, .table_body, .code => .none,
                 else => .sm,
             },
             .fill = if (selected and !keeps_fill(line.kind)) .selection else fill_of(line.kind),
@@ -1054,7 +1100,7 @@ fn chevron_press(view: *View, ctx: *Context, chevron: ymui.Id, row: u32) void {
 
 fn fill_of(kind: LineKind) ColorToken {
     return switch (kind) {
-        .code => .surface,
+        .code, .language => .raised,
         .diff_add => .diff_add,
         .diff_remove => .diff_remove,
         else => .none,
@@ -1139,6 +1185,25 @@ fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, offset: f32) 
     switch (line.kind) {
         .blank => {},
         .user => unreachable, // A bubble holds all its visible lines.
+        .quote => {
+            _ = try ymui.label(ctx, @src(), "│ ", .{ .color = .faint, .wrap = .none });
+            try draw_inline(ctx, part, line.piece_start, line.piece_end);
+        },
+        .language => {
+            try icon_label(ctx, @src(), .file);
+            _ = try ymui.label(ctx, @src(), if (part.len == 0) "text" else clip(part), .{ .role = .small, .color = .muted, .wrap = .none });
+        },
+        .table_head, .table_body => {
+            const cells = markdown.table_cells(part);
+            for (cells.values[0..cells.count], 0..) |cell, i| {
+                _ = try ymui.row_begin(ctx, @src(), .{ .key = .{ .number = i }, .width = .{ .fixed = line.cell_width }, .height = .grow, .clip_x = true, .align_y = .center, .fill = if (line.kind == .table_head) .raised else .none });
+                try app_file.blank(ctx, @src(), " ");
+                if (line.kind == .table_head) {
+                    _ = try ymui.label(ctx, @src(), clip(cell), .{ .role = .bold, .wrap = .none });
+                } else try draw_inline(ctx, clip(cell), 0, @intCast(clip(cell).len));
+                ymui.row_end(ctx);
+            }
+        },
         .text => try draw_inline(ctx, part, line.piece_start, line.piece_end),
         .heading => {
             const heading = markdown.heading_of(part).?;
@@ -1277,6 +1342,10 @@ fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, offset: f32) 
     }
 }
 
+fn icon_label(ctx: *Context, src: std.lang.SourceLocation, icon: ymui.command.Icon) Error!void {
+    _ = try ymui.label(ctx, src, icon.glyph(), .{ .icon = icon, .color = .muted, .wrap = .none });
+}
+
 /// The inline parts of a markdown line in `[from, to)` (a piece of its wrap) as labels side by
 /// side: code in mono, bold text in bold, a link underlined with its target.
 fn draw_inline(ctx: *Context, bytes: []const u8, from: u32, to: u32) Error!void {
@@ -1313,10 +1382,16 @@ fn draw_inline(ctx: *Context, bytes: []const u8, from: u32, to: u32) Error!void 
                 ymui.box_end(ctx);
                 continue;
             },
-            .code => {
-                options.role = .mono;
-                options.color = .warning;
+            .code, .path => {
+                _ = try ymui.row_begin(ctx, @src(), .{ .key = .{ .number = count }, .fill = .raised, .radius = .round, .align_y = .center, .height = .{ .fixed = ctx.metrics.line } });
+                const file = span.kind == .path and span.start >= from and span_end <= to;
+                if (file) try icon_label(ctx, @src(), .file);
+                options.role = if (file) .ui else .mono;
+                _ = try ymui.label(ctx, @src(), if (file) std.fs.path.basenamePosix(shown) else shown, options);
+                ymui.row_end(ctx);
+                continue;
             },
+            .italic => options.mods.italic = true,
             .bold => {
                 options.role = .bold;
                 options.color = .strong;
