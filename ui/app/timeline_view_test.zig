@@ -356,7 +356,8 @@ const MarkdownFrame = struct {
         errdefer f.deinit();
         const arena = f.arena.allocator();
         const json = try arena.print(
-            "{{\"snapshot_seq\":1,\"session\":{{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}}," ++
+            "{{\"snapshot_seq\":1," ++
+                "\"session\":{{\"id\":\"s\",\"status\":\"idle\",\"last_seq\":1}}," ++
                 "\"items\":[{{\"id\":\"a\",\"kind\":\"agent_message\",\"status\":\"completed\"," ++
                 "\"data\":{{\"text\":{f}}}}}]}}",
             .{std.json.fmt(body, .{})},
@@ -405,4 +406,92 @@ test "markdown: paint a rule between paragraphs but not inside a fence" {
     try testing.expect(std.mem.find(u8, output, "\"- - -\"") == null);
     try testing.expect(std.mem.find(u8, output, "\"--\"") != null);
     try testing.expect(std.mem.find(u8, output, "\"___\"") != null);
+}
+test "markdown: a known fence has its file icon and an unknown fence keeps its language" {
+    var f = try MarkdownFrame.init("```TS\nfirst\n```\n```novel\nsecond\n```\n```\nthird\n```");
+    defer f.deinit();
+    const result = try ymui.renderer.run_frame(f.ctx, &f.renderer, &f);
+    var icons: u32 = 0;
+    for (result.commands) |*cmd| {
+        if (cmd.kind != .text) continue;
+        const data = result.user_data(cmd) orelse continue;
+        if (data.file_icon) |icon| {
+            try testing.expectEqual(.typescript, icon);
+            try testing.expectEqual(.file, data.icon);
+            try testing.expect(cmd.box.width > 0 and cmd.box.height > 0);
+            icons += 1;
+        }
+    }
+    try testing.expectEqual(1, icons);
+    const output = f.renderer.recorded();
+    try testing.expect(std.mem.find(u8, output, "\"TS\"") == null);
+    for ([_][]const u8{ "first", "novel", "second", "third" }) |shown| {
+        try testing.expect(std.mem.find(u8, output, shown) != null);
+    }
+}
+
+test "markdown: copy the fence source and show a timed check for that fence" {
+    const source = "\tfirst\r\n  second";
+    var f = try MarkdownFrame.init("```zig\r\n" ++ source ++ "\r\n```\nafter");
+    defer f.deinit();
+    _ = try f.record();
+    try testing.expect(f.ctx.find_tag("copy_fence") == null);
+    try f.renderer.move_to(f.ctx, "markdown_fence");
+    const hovered = try f.record();
+    try testing.expect(std.mem.find(u8, hovered, "icon=copy") != null);
+    try testing.expectEqualStrings("", f.renderer.clipboard_text());
+    const point = try Testing.center_of(f.ctx, "copy_fence");
+    try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = point } });
+    _ = try f.record();
+    try testing.expectEqualStrings("", f.renderer.clipboard_text());
+    try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .release, .position = point } });
+    const clicked_at = f.renderer.clock_ms;
+    _ = try f.record();
+    try testing.expectEqualStrings(source, f.renderer.clipboard_text());
+    const copied = try f.record();
+    try testing.expect(std.mem.find(u8, copied, "icon=check") != null);
+    try testing.expect(std.mem.find(u8, copied, "\"Copied\"") != null);
+    try testing.expect(std.mem.find(u8, copied, "\"after\"") != null);
+    const deadline = f.ctx.wake_at_ms orelse return error.MissingCopyDeadline;
+    try testing.expectEqual(clicked_at + 1200, deadline);
+    f.renderer.clock_ms = deadline;
+    const expired = try f.record();
+    try testing.expect(std.mem.find(u8, expired, "icon=check") == null);
+    try testing.expect(std.mem.find(u8, expired, "\"Copied\"") == null);
+    try testing.expect(std.mem.find(u8, expired, "icon=copy") != null);
+}
+
+test "markdown: task boxes replace list markers and dim only completed items" {
+    var f = try MarkdownFrame.init("- [ ] todo\n- [X] done\n- [q] ordinary\n- [x]literal");
+    defer f.deinit();
+    const output = try f.record();
+    try testing.expect(std.mem.find(u8, output, "16x16 color=muted kind=thin") != null);
+    try testing.expect(std.mem.find(u8, output, "16x16 color=accent") != null);
+    try testing.expectEqual(1, std.mem.count(u8, output, "icon=check"));
+    try testing.expect(std.mem.find(u8, output, "color=text \"todo\"") != null);
+    try testing.expect(std.mem.find(u8, output, "color=muted \"done\"") != null);
+    try testing.expect(std.mem.find(u8, output, "color=text \"[q] ordinary\"") != null);
+    try testing.expect(std.mem.find(u8, output, "color=text \"[x]literal\"") != null);
+    try testing.expectEqual(2, std.mem.count(u8, output, "\"•\""));
+}
+
+test "markdown: strike decorates only the closed inline span outside code" {
+    var f = try MarkdownFrame.init("keep ~~old~~ and `~~code~~`\n~~open\nafter");
+    defer f.deinit();
+    const result = try ymui.renderer.run_frame(f.ctx, &f.renderer, &f);
+    var struck: u32 = 0;
+    for (result.commands) |*cmd| {
+        if (cmd.kind != .text) continue;
+        const data = result.user_data(cmd) orelse return error.MissingTextData;
+        if (data.mods.strike) {
+            try testing.expectEqualStrings("old", result.bytes(cmd.kind.text.text));
+            try testing.expect(cmd.box.width > 0 and cmd.box.height > 0);
+            struck += 1;
+        }
+    }
+    try testing.expectEqual(1, struck);
+    const output = f.renderer.recorded();
+    for ([_][]const u8{ "keep", "~~code~~", "~~open", "after" }) |shown| {
+        try testing.expect(std.mem.find(u8, output, shown) != null);
+    }
 }

@@ -1,10 +1,5 @@
-//! The markdown subset of the timeline: headings, list items, fenced code blocks, and in a line
-//! inline code, bold text and links. A fence is a line of three or more backticks after at most
-//! three spaces; the lines between two fences are code. A block with no closing fence runs to
-//! the end of the text. A heading is one to six `#` and a space after at most three spaces. A
-//! list item is `-`, `*` or `+`, or a number with `.` or `)`, then a space, after any indent.
-//! Inline: `` `code` ``, `**bold**` and `[text](url)`; an open one with no end is plain text.
-//! Other markdown (emphasis, tables, quotes, nesting inside bold or links) shows as plain text.
+//! Markdown blocks and inline spans in timeline replies. Block lines keep offsets into the
+//! original source. Unclosed fences run to the end; unmatched inline marks stay visible.
 
 const std = @import("std");
 
@@ -127,7 +122,10 @@ pub fn heading_of(line: []const u8) ?Heading {
     return .{ .level = @intCast(level), .content = std.mem.trim(u8, line[index + 1 ..], " #") };
 }
 
+pub const Task = enum { none, open, done };
+
 pub const ListItem = struct {
+    task: Task,
     /// The spaces before the marker.
     indent: []const u8,
     /// `-`, `*`, `+`, or a number with `.` or `)`.
@@ -162,10 +160,18 @@ pub fn list_item_of(line: []const u8) ?ListItem {
         else => return null,
     }
     if (index >= line.len or line[index] != ' ') return null;
+    const tail = line[index + 1 ..];
+    const task: Task = if (tail.len >= 3 and tail[0] == '[' and tail[2] == ']' and
+        (tail.len == 3 or std.ascii.isWhitespace(tail[3]))) switch (tail[1]) {
+        ' ' => .open,
+        'x', 'X' => .done,
+        else => .none,
+    } else .none;
     return .{
+        .task = task,
         .indent = indent,
         .marker = line[marker_start..index],
-        .content = line[index + 1 ..],
+        .content = if (task == .none) tail else std.mem.trimStart(u8, tail[3..], " \t"),
     };
 }
 
@@ -197,7 +203,7 @@ pub fn table_cells(bytes: []const u8) TableCells {
     return cells;
 }
 
-pub const SpanKind = enum(u8) { text, code, path, bold, italic, link };
+pub const SpanKind = enum(u8) { text, code, path, bold, italic, strike, link };
 
 /// A part of a line's text: its shown bytes and, for a link, its target.
 pub const Span = struct {
@@ -209,7 +215,7 @@ pub const Span = struct {
 };
 
 /// The ends an inline part looks ahead for.
-const Closer = enum(u8) { backtick, stars, star, underscore, bracket, paren };
+const Closer = enum(u8) { backtick, stars, star, underscore, tildes, bracket, paren };
 
 /// The first match of a closer at or after a search start. The searches of one line move
 /// forward, so a later search that starts inside [from, at] gets `at` again and reads no byte
@@ -272,6 +278,7 @@ pub const Inline = struct {
             const hit = switch (closer) {
                 .backtick => text[at] == '`',
                 .stars => text[at] == '*' and at + 1 < text.len and text[at + 1] == '*',
+                .tildes => std.mem.startsWith(u8, text[at..], "~~"),
                 .star => text[at] == '*',
                 .underscore => text[at] == '_',
                 .bracket => text[at] == ']',
@@ -319,6 +326,16 @@ pub const Inline = struct {
                     {
                         parts.position = end + 1;
                         return .{ .kind = .italic, .start = start + 1, .len = end - start - 1 };
+                    }
+                }
+            },
+            '~' => if (std.mem.startsWith(u8, text[start..], "~~")) {
+                if (parts.find(.tildes, start + 2)) |end| {
+                    if (end > start + 2 and !std.ascii.isWhitespace(text[start + 2]) and
+                        !std.ascii.isWhitespace(text[end - 1]))
+                    {
+                        parts.position = end + 2;
+                        return .{ .kind = .strike, .start = start + 2, .len = end - start - 2 };
                     }
                 }
             },
