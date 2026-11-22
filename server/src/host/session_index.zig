@@ -627,7 +627,7 @@ test "session index: a backfill adds the rows of older session folders once" {
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const root = path_buffer[0..try tmp.dir.realPathFile(io, ".", &path_buffer)];
     var db_path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const db_file = "{s}/.ymir/local/project.db";
+    const db_file = "{s}/.ymir/local-zig/project.db";
     const db_path = try std.mem.printSentinel(&db_path_buffer, db_file, .{root}, 0);
     // Folders: two older sessions, one with a row, a side session and one with no session.db.
     const Folder = struct { id: []const u8, sql: [:0]const u8 };
@@ -640,14 +640,14 @@ test "session index: a backfill adds the rows of older session folders once" {
     };
     for (folders) |folder| {
         var session_path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-        try tmp.dir.createDirPath(io, try std.mem.print(&session_path_buffer, ".ymir/local/sessions/{s}", .{folder.id}));
-        const session_path = try std.mem.printSentinel(&session_path_buffer, "{s}/.ymir/local/sessions/{s}/session.db", .{ root, folder.id }, 0);
+        try tmp.dir.createDirPath(io, try std.mem.print(&session_path_buffer, ".ymir/local-zig/sessions/{s}", .{folder.id}));
+        const session_path = try std.mem.printSentinel(&session_path_buffer, "{s}/.ymir/local-zig/sessions/{s}/session.db", .{ root, folder.id }, 0);
         var refusal: store.Refusal = undefined;
         var session_db = try store.open(.session, session_path, .read_write, &refusal);
         defer session_db.close();
         try session_db.exec(folder.sql);
     }
-    try tmp.dir.createDirPath(io, ".ymir/local/sessions/s_new");
+    try tmp.dir.createDirPath(io, ".ymir/local-zig/sessions/s_new");
     var refusal: store.Refusal = undefined;
     var db = try store.open(.project, db_path, .read_write, &refusal);
     defer db.close();
@@ -706,9 +706,9 @@ const pool_module = @import("../loop/pool.zig");
 fn backfill_fixture(io: std.Io, tmp: *testing.TmpDir, root: []const u8, count: u32) !Db {
     for (0..count) |n| {
         var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const folder = try std.mem.print(&path_buffer, ".ymir/local/sessions/s_b{d}", .{n});
+        const folder = try std.mem.print(&path_buffer, ".ymir/local-zig/sessions/s_b{d}", .{n});
         try tmp.dir.createDirPath(io, folder);
-        const session_file = "{s}/.ymir/local/sessions/s_b{d}/session.db";
+        const session_file = "{s}/.ymir/local-zig/sessions/s_b{d}/session.db";
         const session_path = try std.mem.printSentinel(&path_buffer, session_file, .{ root, n }, 0);
         var refusal: store.Refusal = undefined;
         var session_db = try store.open(.session, session_path, .read_write, &refusal);
@@ -718,7 +718,7 @@ fn backfill_fixture(io: std.Io, tmp: *testing.TmpDir, root: []const u8, count: u
         try session_db.exec(try std.mem.printSentinel(&sql_buffer, insert, .{ n, 100 + n }, 0));
     }
     var db_path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const db_file = "{s}/.ymir/local/project.db";
+    const db_file = "{s}/.ymir/local-zig/project.db";
     const db_path = try std.mem.printSentinel(&db_path_buffer, db_file, .{root}, 0);
     var refusal: store.Refusal = undefined;
     return store.open(.project, db_path, .read_write, &refusal);

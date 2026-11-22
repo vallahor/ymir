@@ -230,7 +230,7 @@ fn open_db(h: *Host, root: []const u8, create: bool) OpenDbError!?db_module.Db {
     return try store.open(.project, path_z, .read_write, &refusal);
 }
 
-/// Pins the worker runner binary in `<root>/.ymir/local/bin/<build id>/`, so a worker that
+/// Pins the worker runner binary in `<root>/.ymir/local-zig/bin/<build id>/`, so a worker that
 /// starts after a rebuild still runs this host's build. A failure writes one stderr line and
 /// leaves the unpinned path. With no other host on project.db, the older pins are removed.
 fn pin_exe(h: *Host, project: *Project, root: []const u8) void {

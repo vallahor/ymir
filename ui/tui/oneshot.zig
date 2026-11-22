@@ -251,8 +251,14 @@ pub fn main_run(init: std.process.Init, args: []const []const u8) !u8 {
     }) catch |err| return fail(err_out, "no host at {s}: {t}\n", .{ socket_path, err });
     var arena_state: std.heap.ArenaAllocator = .init(init.gpa);
     defer arena_state.deinit();
-    _ = client.handshake(arena_state.allocator()) catch |err|
-        return @backingInt(try call_failed(&client, err_out, "initialize", err));
+    _ = client.handshake(arena_state.allocator()) catch |err| switch (err) {
+        error.ForeignHost => return fail(
+            err_out,
+            "the host on {s} is not the Zig ymir-server ({s})\n",
+            .{ socket_path, client.foreign_host() },
+        ),
+        else => |other| return @backingInt(try call_failed(&client, err_out, "initialize", other)),
+    };
     const exit = try run(init.gpa, &client, options, dir, out, err_out);
     try out.flush();
     try err_out.flush();

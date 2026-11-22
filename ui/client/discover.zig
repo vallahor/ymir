@@ -5,6 +5,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const client_module = @import("client.zig");
 const wire = @import("wire.zig");
+const build_options = @import("build_options");
 
 const Io = std.Io;
 const Client = client_module.Client;
@@ -19,13 +20,15 @@ pub const LINES_MAX: u32 = 256;
 pub const HOST_ARGS_MAX: u32 = 16;
 pub const SERVER_NAME = if (builtin.os.tag == .windows) "ymir-server.exe" else "ymir-server";
 pub const STATE_ENV = "YMIR_STATE_DIR";
+/// The global state folder's name, shared with the server (build.zig).
+pub const STATE_NAME: []const u8 = build_options.state_name;
 /// The longest real path of a project root that `project_of` resolves.
 const ROOT_BYTES_MAX = 4096;
 
 pub const WaitLineError = error{ Timeout, Closed, LineTooLong, TooManyLines, ConcurrencyUnavailable, Canceled };
 
 /// The host socket of the state layout: `STATE/run/host/server.sock`. STATE is YMIR_STATE_DIR,
-/// else `~/.ymir` (macOS, Linux) or `%LOCALAPPDATA%\ymir` (Windows).
+/// else `~/.STATE_NAME` (macOS, Linux) or `%LOCALAPPDATA%\STATE_NAME` (Windows).
 pub fn default_socket_path(buffer: []u8, environ_map: *const std.process.Environ.Map) error{ NoStateFolder, NoSpaceLeft }![]const u8 {
     const separator: u8 = if (builtin.os.tag == .windows) '\\' else '/';
     if (environ_map.get(STATE_ENV)) |state| {
@@ -34,11 +37,11 @@ pub fn default_socket_path(buffer: []u8, environ_map: *const std.process.Environ
     if (builtin.os.tag == .windows) {
         const local = environ_map.get("LOCALAPPDATA") orelse return error.NoStateFolder;
         if (local.len == 0) return error.NoStateFolder;
-        return std.mem.print(buffer, "{s}\\ymir\\run\\host\\server.sock", .{local});
+        return std.mem.print(buffer, "{s}\\{s}\\run\\host\\server.sock", .{ local, STATE_NAME });
     }
     const home = environ_map.get("HOME") orelse return error.NoStateFolder;
     if (home.len == 0) return error.NoStateFolder;
-    return std.mem.print(buffer, "{s}/.ymir/run/host/server.sock", .{home});
+    return std.mem.print(buffer, "{s}/.{s}/run/host/server.sock", .{ home, STATE_NAME });
 }
 
 /// The ymir-server binary next to this program's binary.
@@ -213,13 +216,13 @@ test "discover: the default socket path follows the state folder" {
     try std.testing.expectError(error.NoStateFolder, default_socket_path(&buffer, &environ_map));
     if (builtin.os.tag == .windows) {
         try environ_map.put("LOCALAPPDATA", "C:\\Users\\u\\AppData\\Local");
-        try std.testing.expectEqualStrings("C:\\Users\\u\\AppData\\Local\\ymir\\run\\host\\server.sock", try default_socket_path(&buffer, &environ_map));
+        try std.testing.expectEqualStrings("C:\\Users\\u\\AppData\\Local\\ymir-zig\\run\\host\\server.sock", try default_socket_path(&buffer, &environ_map));
     } else {
         try environ_map.put("HOME", "/home/u");
-        try std.testing.expectEqualStrings("/home/u/.ymir/run/host/server.sock", try default_socket_path(&buffer, &environ_map));
+        try std.testing.expectEqualStrings("/home/u/.ymir-zig/run/host/server.sock", try default_socket_path(&buffer, &environ_map));
         try environ_map.put(STATE_ENV, "/s");
         try std.testing.expectEqualStrings("/s/run/host/server.sock", try default_socket_path(&buffer, &environ_map));
         try environ_map.put(STATE_ENV, "");
-        try std.testing.expectEqualStrings("/home/u/.ymir/run/host/server.sock", try default_socket_path(&buffer, &environ_map));
+        try std.testing.expectEqualStrings("/home/u/.ymir-zig/run/host/server.sock", try default_socket_path(&buffer, &environ_map));
     }
 }

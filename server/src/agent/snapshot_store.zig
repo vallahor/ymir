@@ -1,10 +1,10 @@
 //! The file snapshot store of a project: a git object store of its own under
-//! `<root>/.ymir/local/snapshots`. Every git call gets the store's `GIT_DIR`, `GIT_INDEX_FILE`
+//! `<root>/.ymir/local-zig/snapshots`. Every git call gets the store's `GIT_DIR`, `GIT_INDEX_FILE`
 //! and refs, with `GIT_WORK_TREE` = root: the user's `.git`, index, stash, refs and branches
 //! are never read or written, and a root without git works the same.
 //!
 //! A snapshot holds the files of the work tree that git does not ignore (`.gitignore`, the
-//! global excludes, and the store's own `info/exclude`, which leaves out `.ymir/local/`). A
+//! global excludes, and the store's own `info/exclude`, which leaves out `.ymir/local-zig/`). A
 //! text file over `TEXT_BYTES_MAX` and a binary file over `BINARY_BYTES_MAX` are left out: a
 //! restore does not touch them. A snapshot is a tree object; the ref
 //! `refs/ymir/<key>/<group ns>/<kind>` keeps it until a prune drops it. The key is the session
@@ -16,9 +16,10 @@ const assert = std.debug.assert;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Environ = std.process.Environ;
+const platform_paths = @import("../platform/paths.zig");
 
 /// The store's folder below the root.
-pub const FOLDER = [_][]const u8{ ".ymir", "local", "snapshots" };
+pub const FOLDER = [_][]const u8{ platform_paths.PROJECT_FOLDER, platform_paths.LOCAL_FOLDER, "snapshots" };
 /// A text file over this size is left out of a snapshot.
 pub const TEXT_BYTES_MAX: u64 = 2 << 20;
 /// A binary file (a NUL byte in its first `BINARY_PROBE_BYTES`) over this size is left out.
@@ -149,7 +150,7 @@ pub const Store = struct {
     io: Io,
     /// The work tree; owned.
     root: []u8,
-    /// `<root>/.ymir/local/snapshots`, its `git` folder, the key's index and the key's input
+    /// `<root>/.ymir/local-zig/snapshots`, its `git` folder, the key's index and the key's input
     /// file (path lists for git); owned.
     dir: []u8,
     git_dir: []u8,
@@ -538,7 +539,7 @@ pub const Store = struct {
         const info = try std.fs.path.join(scratch, &.{ store.git_dir, "info" });
         Io.Dir.cwd().createDirPath(io, info) catch |err| return store.fail(error.FileSystem, "cannot make {s}: {t}", .{ info, err });
         // Its own folder is no part of a snapshot: the user's .gitignore may not list it.
-        try store.write(scratch, &.{ info, "exclude" }, "/.ymir/local/\n");
+        try store.write(scratch, &.{ info, "exclude" }, "/" ++ platform_paths.PROJECT_FOLDER ++ "/" ++ platform_paths.LOCAL_FOLDER ++ "/\n");
     }
 
     fn write(store: *Store, scratch: Allocator, parts: []const []const u8, data: []const u8) Error!void {
@@ -875,7 +876,7 @@ test "snapshot store: a file made after the snapshot is removed; an ignored one 
     try testing.expect(!f.exists("new.txt"));
     try testing.expectEqualStrings("kept\n", try f.get("run.log"));
     // The store's own folder is in no snapshot.
-    try testing.expect(f.exists(".ymir/local/snapshots/git/HEAD"));
+    try testing.expect(f.exists(".ymir/local-zig/snapshots/git/HEAD"));
 }
 
 test "snapshot store: the user's HEAD, index, refs, stash and status do not change" {
@@ -1008,13 +1009,13 @@ test "snapshot store: prune drops old groups, then the oldest over the byte boun
     try store.pin(f.arena(), 1000, .before, tree);
     try store.pin(f.arena(), 1000, .after, tree);
     try store.pin(f.arena(), now - 1, .before, tree);
-    try testing.expect(f.exists(".ymir/local/snapshots/index-s_1"));
+    try testing.expect(f.exists(".ymir/local-zig/snapshots/index-s_1"));
     const no_stop: std.atomic.Value(bool) = .init(false);
     try testing.expectEqual(1, try store.prune(f.arena(), now, KEEP_AGE_NS, KEEP_BYTES_MAX, &no_stop));
     const left = try store.list(f.arena(), .all);
     try testing.expectEqual(1, left.len);
     try testing.expectEqual(now - 1, left[0].group_ns);
-    try testing.expect(!f.exists(".ymir/local/snapshots/index-s_1"));
+    try testing.expect(!f.exists(".ymir/local-zig/snapshots/index-s_1"));
     // Over the byte bound every group goes, in bounded rounds.
     try testing.expectEqual(1, try store.prune(f.arena(), now, KEEP_AGE_NS, 0, &no_stop));
     try testing.expectEqual(0, (try store.list(f.arena(), .all)).len);
@@ -1039,7 +1040,7 @@ test "snapshot store: a stop ends the prune after its first round" {
     try testing.expectEqual(0, try store.prune(f.arena(), now, KEEP_AGE_NS, 0, &stop));
     try testing.expectEqual(2, (try store.list(f.arena(), .all)).len);
     // The first round's gc ran: every index went.
-    try testing.expect(!f.exists(".ymir/local/snapshots/index-s_1"));
+    try testing.expect(!f.exists(".ymir/local-zig/snapshots/index-s_1"));
 }
 
 test "snapshot store: prune_due prunes at most once a day and not before the store exists" {

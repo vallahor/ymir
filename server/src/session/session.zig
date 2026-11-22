@@ -42,7 +42,7 @@ pub const SKILLS_MAX: u32 = 1024;
 pub const SKILLS_BYTES: u32 = 48 << 10;
 const SKILL_OVERHEAD: u32 = "{\"name\":,\"off\":false,\"drop\":false}".len;
 
-/// `<root>/.ymir/local/sessions/<id>/session.db`. Owned by the caller.
+/// `<root>/.ymir/local-zig/sessions/<id>/session.db`. Owned by the caller.
 pub fn db_path(gpa: std.mem.Allocator, root: []const u8, session: []const u8) paths.Error![:0]u8 {
     const folder = try paths.run_file(gpa, paths.Os.native, root, .session, session);
     defer gpa.free(folder);

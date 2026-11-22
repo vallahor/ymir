@@ -128,7 +128,7 @@ fn all_words_in(words: []const u8, fields: []const []const u8) bool {
 
 const testing = std.testing;
 
-/// A private HOME with its state layout; the real `~/.ymir` is never touched.
+/// A private HOME with its state layout; the real `~/.ymir-zig` is never touched.
 pub const TestHome = struct {
     tmp: testing.TmpDir,
     home: []u8,

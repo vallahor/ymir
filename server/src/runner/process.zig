@@ -85,7 +85,7 @@ const outcome_pieces = @import("../harness/outcome_pieces.zig");
 
 pub const USAGE = "usage: ymir-server --run --root DIR --session ID [--backend ymir|claude-code|fake] [--cwd DIR] [--state DIR]\n";
 pub const WORKER_USAGE = "usage: ymir-server --run --worker --session RUN --cwd DIR --session-db FILE [--model M]\n";
-/// The worker runner's project state folder (`<root>/.ymir/local`), set by the host.
+/// The worker runner's project state folder (`<root>/.ymir/local-zig`), set by the host.
 pub const WORKERS_DIR_ENV = "YMIR_WORKERS_DIR";
 const IS_WINDOWS = builtin.os.tag == .windows;
 const STDIN_TOKEN: loop_module.Token = 1;
@@ -384,7 +384,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     };
 
     const current = paths.real_path(arena, io, ".") catch return fail.send(out, session_id, "the session runner did not open: no working folder");
-    // A worker's project is the one of the host's workers folder (`<root>/.ymir/local`).
+    // A worker's project is the one of the host's workers folder (`<root>/.ymir/local-zig`).
     const root_text = if (parsed.worker) worker_root: {
         const dir = init.environ_map.get(WORKERS_DIR_ENV) orelse return fail.send(out, session_id, "the worker runner did not open: " ++ WORKERS_DIR_ENV ++ " is not set");
         const state = std.fs.path.dirname(dir) orelse break :worker_root dir;
@@ -1110,7 +1110,7 @@ fn no_model_text(
         },
         .claude_code => {
             const claude = "{s} runs in a Claude Code session (the Claude subscription).\n" ++
-                "Set \"model\": \"{s}\" in ~/.ymir/settings.json or YMIR_MODEL,\n" ++
+                "Set \"model\": \"{s}\" in ~/" ++ paths.HOME_STATE_FOLDER ++ "/settings.json or YMIR_MODEL,\n" ++
                 "then start a new session. claude must be on PATH and logged in.";
             w.print(claude, .{ full, full }) catch return error.OutOfMemory;
         },
@@ -2311,7 +2311,7 @@ test "runner process: the coordination caller has the role of the run's agent; a
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "p/.ymir/local");
+    try tmp.dir.createDirPath(io, "p/.ymir/local-zig");
     try tmp.dir.createDirPath(io, "state");
     const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const root = try std.fs.path.join(arena, &.{ base, "p" });
@@ -2587,7 +2587,7 @@ test "runner process: a turn with no usable model fails with the next step, and 
     const runs = "claude-code/sonnet runs in a Claude Code session (the Claude subscription).\n";
     try testing.expect(std.mem.startsWith(u8, claude, runs));
     try testing.expect(std.mem.find(u8, claude, "start a new session") != null);
-    const setting = "\"model\": \"claude-code/sonnet\" in ~/.ymir/settings.json";
+    const setting = "\"model\": \"claude-code/sonnet\" in ~/.ymir-zig/settings.json";
     try testing.expect(std.mem.find(u8, claude, setting) != null);
     try testing.expect(std.mem.find(u8, claude, "claude must be on PATH") != null);
 
@@ -3104,7 +3104,7 @@ test "runner process: a worker's first prompt carries the start evidence; its fi
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "root/.ymir/local");
+    try tmp.dir.createDirPath(io, "root/.ymir/local-zig");
     try tmp.dir.createDirPath(io, "home");
     try tmp.dir.writeFile(io, .{ .sub_path = "root/a.zig", .data = "fn alpha_two() void {}\n" });
     const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
@@ -3224,7 +3224,7 @@ const CoordinationRig = struct {
         errdefer rig.arena_state.deinit();
         rig.system_clock = .init(io);
         const arena = rig.arena_state.allocator();
-        try rig.tmp.dir.createDirPath(io, "root/.ymir/local");
+        try rig.tmp.dir.createDirPath(io, "root/.ymir/local-zig");
         try rig.tmp.dir.createDirPath(io, "home");
         try rig.tmp.dir.createDirPath(io, "state");
         rig.base = try paths.real_path(arena, io, try rig.tmp.dir.realPathFileAlloc(io, ".", arena));
@@ -3818,9 +3818,9 @@ test "runner process: an untrusted tree loads no instructions, project checks or
 
     // A worker's linked worktree is its own root, which the store never saw: the worker takes
     // its project's trust; another session in that worktree does not.
-    try tmp.dir.createDirPath(testing.io, "repo/.ymir/local/worktrees/w1");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/.ymir/local/worktrees/w1/.git", .data = "gitdir: x\n" });
-    const worktree = try std.fs.path.join(arena, &.{ root, ".ymir", "local", "worktrees", "w1" });
+    try tmp.dir.createDirPath(testing.io, "repo/.ymir/local-zig/worktrees/w1");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/.ymir/local-zig/worktrees/w1/.git", .data = "gitdir: x\n" });
+    const worktree = try std.fs.path.join(arena, &.{ root, ".ymir", "local-zig", "worktrees", "w1" });
     try testing.expect((try trust.check(arena, testing.io, store_path, trust_folder(true, root, worktree), "")).trusted);
     try testing.expect(!(try trust.check(arena, testing.io, store_path, trust_folder(false, root, worktree), "")).trusted);
 }

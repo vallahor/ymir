@@ -42,7 +42,7 @@ You can set the model in three places. The first that has a value wins:
 1. The palette, for one session: type `/` in an empty prompt, choose `model`, type `provider/id` and press Enter.
    When the provider gives no list, the palette shows "No model listed: type provider/id". Your typed model shows as
    a row with "use this model".
-2. The `model` key in `~/.ymir/settings.json`, for all sessions: `{"model": "anthropic/MODEL"}`. With
+2. The `model` key in `~/.ymir-zig/settings.json`, for all sessions: `{"model": "anthropic/MODEL"}`. With
    `YMIR_STATE_DIR` or `--state DIR`, the file is `settings.json` in that folder.
 3. The `YMIR_MODEL` environment variable of the host.
 
@@ -73,7 +73,7 @@ Claude subscription. ymir starts the `claude` program for each session.
    ymir-tui
    ```
 
-   Or set `{"model": "claude-code/sonnet"}` in `~/.ymir/settings.json`.
+   Or set `{"model": "claude-code/sonnet"}` in `~/.ymir-zig/settings.json`.
 4. Press `n` for a new session. A new session with a `claude-code` model opens in Claude Code.
 
 A session keeps the agent of its start. A `claude-code` model that you choose in a session of ymir's own agent does
@@ -95,7 +95,7 @@ The last line names the provider keys that the host has, or tells you to set one
 |---|---|
 | `The model anthropic/MODEL needs ANTHROPIC_API_KEY.` | Set the key, stop the host and start `ymir-tui` again. Or choose a model of a provider that has a key. |
 | `The model X has no known provider.` | Write the model as `provider/id`. Use a provider of the table in [README.md](../README.md#providers). |
-| `claude-code/sonnet runs in a Claude Code session` | Set the model in `~/.ymir/settings.json` or in `YMIR_MODEL`, then make a new session. |
+| `claude-code/sonnet runs in a Claude Code session` | Set the model in `~/.ymir-zig/settings.json` or in `YMIR_MODEL`, then make a new session. |
 | `Claude Code (claude) is not on PATH.` | Install Claude Code, log in, then send the prompt again. |
 | `HTTP 404: ...` or another provider error | The provider refused the request. Make sure that the model id is correct. |
 
@@ -119,13 +119,14 @@ The last line names the provider keys that the host has, or tells you to set one
 
 ## The state and the log
 
-The state folder `<state>` is `~/.ymir`, or the folder of `YMIR_STATE_DIR` or `--state DIR`. It holds:
+The state folder `<state>` is `~/.ymir-zig`, or the folder of `YMIR_STATE_DIR` or `--state DIR`. It holds:
 
 - `<state>/settings.json`: the settings of all projects.
 - `<state>/run/host/server.sock`: the socket of the host.
 - `<state>/run/host/ymir-tui.log`: the log of `ymir-tui`. Read it when the screen stops or shows an error.
 
-The sessions are in the project, in `.ymir/local/sessions`. The full list of files is in
+The sessions are in the project, in `.ymir/local-zig/sessions`. Until the cut-over, `~/.ymir-zig` and
+`.ymir/local-zig` keep this server's state apart from the reference server's `~/.ymir` and `.ymir/local`. The full list of files is in
 [privacy.md](privacy.md#what-is-stored-where).
 
 ## Stop the host

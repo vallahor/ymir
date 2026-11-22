@@ -18,7 +18,7 @@ ymir-server --host [--listen unix:DIR] [--project DIR]... [--state DIR]
 ```
 
 - The socket is `DIR/server.sock`. Without `--listen` it is `STATE/run/host/server.sock`, where STATE is the state
-  root: `--state DIR`, else `YMIR_STATE_DIR`, else `~/.ymir` (macOS and Linux) or `%LOCALAPPDATA%\ymir` (Windows).
+  root: `--state DIR`, else `YMIR_STATE_DIR`, else `~/.ymir-zig` (macOS and Linux) or `%LOCALAPPDATA%\ymir-zig` (Windows).
 - A Unix socket path holds at most 103 bytes on macOS and 107 on Linux. A longer socket path stops the host before it
   listens, with the path and its length in the message. There is no fallback path, because clients find the host only
   there: pass a shorter `--state` or `--listen`.
@@ -74,14 +74,16 @@ The reply:
 | Member | Value |
 |---|---|
 | `protocol_version` | 1 |
-| `server_info` | `name` "ymir-server", `version`, `backend` "ymir", `build` (the build id), `wire` (the wire id), `pid`, `started` (unix ms) |
+| `server_info` | `name` "ymir-server-zig", `version`, `backend` "ymir", `build` (the build id), `wire` (the wire id), `pid`, `started` (unix ms) |
 | `client` | `id` (`c_N`, never reused), `author` (`{id, name, via: "local"}`, from USER), `level` |
 | `capabilities` | `methods` (the methods someone serves), `events` (empty today), `limits.message_bytes` (4194304), `limits.queue` (64) |
 | `host` | `id` (`h_` and 16 hex digits, new per start), `projects` (`{id, name, root}` per known project) |
 
 A client compares `server_info.wire` with the wire id it was built for (see
 [The schema file and the wire id](#the-schema-file-and-the-wire-id)). Another value means another wire: the client
-tells the user that the host is stale. `server_info.build` names the binary.
+tells the user that the host is stale. `server_info.build` names the binary. The clients of this build (`ymir`,
+`ymir-tui`) refuse a host whose `name` is not "ymir-server-zig": the reference server speaks the same wire as
+"ymir-server" until the cut-over (`SERVER_INFO_NAME` in `build.zig`).
 
 ## Methods
 
@@ -251,7 +253,7 @@ Notes on the served methods:
   project root by extension when the session opens (at most 20000 files, 5 s, 32 languages; `truncated` says a
   limit stopped it). Each language has `name` (the grammar id; for an unknown extension, the extension),
   `status` (`builtin`: compiled into the server; `installed`: in the global grammar store
-  `~/.ymir/grammars/<id>/`, a pinned grammar or the user's `local/` one; `missing`: pinned, not installed;
+  `~/.ymir-zig/grammars/<id>/`, a pinned grammar or the user's `local/` one; `missing`: pinned, not installed;
   `unknown`: no grammar), `files`, and for a pinned grammar `version` and `bytes` (the download size). A
   request before the census ends waits for it; more than 8 waiting get `overloaded`. Test:
   `server/src/syntax/syntax_test.zig` "syntax census: the status of each language: built in, installed, a user grammar, missing, unknown".
@@ -443,7 +445,7 @@ its text.
 
 - Spans come only from a tree-sitter grammar and its `highlights.scm`. A text with no grammar, or a grammar with
   no highlight query, has no spans and shows plain. Built-in grammars embed their query; installed grammars read
-  `~/.ymir/grammars/<id>/<version>/queries/highlights.scm` (or `<id>/local/queries/`), never a file of the
+  `~/.ymir-zig/grammars/<id>/<version>/queries/highlights.scm` (or `<id>/local/queries/`), never a file of the
   project.
 - Caps: the server highlights at most 256 KiB of text per item (a text past it gets no spans) and sends at most
   16384 spans per item; after the last span the text shows plain. A client keeps at most 16384 spans per text.

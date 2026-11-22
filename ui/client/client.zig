@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const wire = @import("wire.zig");
+const build_options = @import("build_options");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -27,6 +28,11 @@ pub const SESSION_ID_BYTES_MAX: u32 = 64;
 /// A Unix socket path is at most about 100 bytes on every system.
 pub const SOCKET_PATH_BYTES_MAX: u32 = 108;
 pub const ERROR_MESSAGE_BYTES_MAX: u32 = 256;
+/// `server_info.name` of the host this client speaks to (build.zig). Another host on the same
+/// wire, as the reference server, is refused at the handshake.
+pub const SERVER_INFO_NAME: []const u8 = build_options.server_info_name;
+/// The bytes of the name and of the version of a refused host that `foreign_host` keeps.
+pub const FOREIGN_PART_BYTES_MAX: u32 = 64;
 
 pub const Config = struct {
     /// `client_info` of `initialize`; the slices outlive the client.
@@ -58,6 +64,8 @@ pub const Error = error{
 };
 
 pub const ConnectError = std.Io.net.UnixAddress.ConnectError || error{SocketPathTooLong};
+/// `ForeignHost`: the host's `server_info.name` is not `SERVER_INFO_NAME`; `foreign_host` names it.
+pub const HandshakeError = Error || error{ForeignHost};
 
 /// The error reply of the last call that failed with `error.Remote`.
 pub const RemoteError = struct {
@@ -153,6 +161,9 @@ pub const Client = struct {
     subscriptions: [SUBSCRIPTIONS_MAX]Subscription = undefined,
     subscription_count: u32 = 0,
     last_error: RemoteError = .{},
+    /// "<name> <version>" of the host the last handshake refused.
+    foreign_buffer: [2 * FOREIGN_PART_BYTES_MAX + 1]u8 = undefined,
+    foreign_len: u8 = 0,
 
     pub fn init(gpa: Allocator, io: Io, config: Config) error{OutOfMemory}!Client {
         const read_buffer = try gpa.alloc(u8, READ_BYTES_MAX);
@@ -195,6 +206,11 @@ pub const Client = struct {
         client.pending_head = 0;
     }
 
+    /// "<name> <version>" of the host the last handshake refused with `error.ForeignHost`.
+    pub fn foreign_host(client: *const Client) []const u8 {
+        return client.foreign_buffer[0..client.foreign_len];
+    }
+
     pub fn socket_path(client: *const Client) []const u8 {
         return client.socket_path_buffer[0..client.socket_path_len];
     }
@@ -213,12 +229,22 @@ pub const Client = struct {
         client.stream = null;
     }
 
-    /// `initialize`, then `initialized`.
-    pub fn handshake(client: *Client, arena: Allocator) Error!wire.InitializeResult {
+    /// `initialize`, then `initialized`. A host whose `server_info.name` is not
+    /// `SERVER_INFO_NAME` gets no `initialized`: `error.ForeignHost`.
+    pub fn handshake(client: *Client, arena: Allocator) HandshakeError!wire.InitializeResult {
         const result = try client.call(arena, .initialize, .{
             .client_info = .{ .name = client.config.name, .version = client.config.version },
             .capabilities = .{ .requests = &.{ "approval", "dialog" } },
         });
+        const info = result.server_info;
+        if (!std.mem.eql(u8, info.name, SERVER_INFO_NAME)) {
+            const name = info.name[0..@min(info.name.len, FOREIGN_PART_BYTES_MAX)];
+            const version = info.version[0..@min(info.version.len, FOREIGN_PART_BYTES_MAX)];
+            // The buffer holds both parts at their limits and the space.
+            const text = std.mem.print(&client.foreign_buffer, "{s} {s}", .{ name, version }) catch unreachable;
+            client.foreign_len = @intCast(text.len);
+            return error.ForeignHost;
+        }
         try client.send_line("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}\n");
         return result;
     }
@@ -226,7 +252,7 @@ pub const Client = struct {
     /// After a link loss: connects again to the same socket, initializes, and subscribes each
     /// session again after the last seq given to the caller, with no snapshot. The lines that
     /// waited are dropped: the replay sends their durable events again.
-    pub fn reconnect(client: *Client, arena: Allocator) (Error || ConnectError)!wire.InitializeResult {
+    pub fn reconnect(client: *Client, arena: Allocator) (HandshakeError || ConnectError)!wire.InitializeResult {
         var path_buffer: [SOCKET_PATH_BYTES_MAX]u8 = undefined;
         const path = path_buffer[0..client.socket_path_len];
         @memcpy(path, client.socket_path());

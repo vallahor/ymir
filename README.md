@@ -85,9 +85,9 @@ A local model server that speaks the OpenAI chat API is one more descriptor. See
 
 The settings are JSON files in layers; the last one that sets a key wins:
 
-1. global: `~/.ymir/settings.json`;
+1. global: `~/.ymir-zig/settings.json`;
 2. project shared: `<root>/.ymir/settings.json`, committed (it can only make security stricter);
-3. project local: `<root>/.ymir/local/settings.json`;
+3. project local: `<root>/.ymir/local-zig/settings.json`;
 4. session: `settings.json` in the session's folder.
 
 Every key is in [docs/configuration.md](docs/configuration.md).

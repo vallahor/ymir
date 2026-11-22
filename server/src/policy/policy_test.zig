@@ -88,6 +88,13 @@ test "policy_floor: nothing overrides the floor, full mode keeps it" {
     try testing.expectEqual(policy_module.Decision.deny, decide(&policy, .signal, "ymir").decision);
     // A worktree under the project's state folder is not state.
     try testing.expectEqual(policy_module.Decision.allow, decide(&policy, .file_write, "/p/.ymir/local/worktrees/w/a.zig").decision);
+    // This build's state folders are state too.
+    try testing.expectEqual(policy_module.Decision.deny, decide(&policy, .file_write, "/h/.ymir-zig/planner.db").decision);
+    try testing.expectEqual(policy_module.Decision.deny, decide(&policy, .file_write, "/p/.ymir/local-zig/settings.json").decision);
+    try testing.expectEqual(policy_module.Decision.deny, decide(&policy, .file_write, "/p/.ymir/local-zig/project.db").decision);
+    try testing.expectEqual(policy_module.Decision.deny, decide(&policy, .file_write, "/p/.ymir/local-zig/sessions/s_1/settings.json").decision);
+    try testing.expectEqual(policy_module.Decision.deny, decide(&policy, .file_write, "/p/.ymir/local-zig/runs/yw_1/settings.json").decision);
+    try testing.expectEqual(policy_module.Decision.allow, decide(&policy, .file_write, "/p/.ymir/local-zig/worktrees/w/a.zig").decision);
 }
 
 test "policy_shared_file: the shared file only narrows" {

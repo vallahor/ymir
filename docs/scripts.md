@@ -160,7 +160,7 @@ for _ = 1, 16 do
   if message.id == 1 then reply = message break end
 end
 assert(reply and reply.result, "no initialize reply")
-assert(reply.result.protocol_version == 1 and reply.result.server_info.name == "ymir-server")
+assert(reply.result.protocol_version == 1 and reply.result.server_info.name == "ymir-server-zig")
 c:close()
 assert(host:kill())
 assert(host:wait(0) == nil)

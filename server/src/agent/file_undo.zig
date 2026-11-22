@@ -1,5 +1,5 @@
 //! File undo of the main session. Before each batch of a turn that may write, and after it, the
-//! work tree goes into the project's snapshot store under `<root>/.ymir/local/snapshots`
+//! work tree goes into the project's snapshot store under `<root>/.ymir/local-zig/snapshots`
 //! (snapshot_store.zig). The three conditions: which batch may write, which agent takes
 //! snapshots, and which folder is the root of the store. `Undo` holds them on the turn loop's
 //! hooks, and puts the files of the newest turn back (`undo_files`, `history`).
@@ -1048,7 +1048,7 @@ test "file undo: the prune runs after the turn's end, not in a turn's hooks" {
     defer f.deinit();
     var undo = try f.undo(f.agent());
     defer undo.deinit();
-    const stamp = ".ymir/local/snapshots/pruned";
+    const stamp = ".ymir/local-zig/snapshots/pruned";
     try write_batch(&f, &undo, &.{.{ "a.txt", "1\n" }});
     end_turn(&undo);
     try testing.expectEqual(2, undo.taken);
@@ -1376,7 +1376,7 @@ test "file undo: a store failure restores nothing and gives the reason" {
     try f.put("a.txt", "1\n");
     try write_batch(&f, &undo, &.{.{ "a.txt", "2\n" }});
     end_turn(&undo);
-    try f.tmp.dir.deleteTree(testing.io, ".ymir/local/snapshots/git/objects");
+    try f.tmp.dir.deleteTree(testing.io, ".ymir/local-zig/snapshots/git/objects");
     const outcome = try undo.undo_files(f.arena(), .{});
     try testing.expect(outcome == .failed);
     try testing.expect(std.mem.startsWith(u8, try outcome.refusal(f.arena()), "Files not restored: git "));

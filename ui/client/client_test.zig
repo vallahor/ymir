@@ -80,6 +80,7 @@ test "client: a real host: initialize, create a session, start a turn and read i
     try testing.expectEqual(1, hello.protocol_version);
     try testing.expectEqual(wire.Level.drive, hello.client.level);
     try testing.expect(hello.server_info.wire.len > 0);
+    try testing.expectEqualStrings("ymir-server-zig", hello.server_info.name);
 
     const created = try client.call(arena, .@"session/create", .{ .root = fixture.project(), .title = "a titled session" });
     const session = created.session.id;
@@ -163,6 +164,45 @@ test "client: a real host: after a link loss the client subscribes after its las
     try testing.expect(seen.last_seq > before);
     // The deltas of the link loss are gone; the completed item brings the whole text.
     try expect_answered(&timeline);
+}
+
+test "client: a host with another server name is refused at the handshake, with no initialized" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var random: [4]u8 = undefined;
+    io.random(&random);
+    var path_buffer: [64]u8 = undefined;
+    const path = try std.mem.print(&path_buffer, "/tmp/yc_host_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
+    const address: std.Io.net.UnixAddress = try .init(path);
+    var server = try address.listen(io, .{});
+    defer server.deinit(io);
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch |err| std.log.warn("client test: {s} stays: {t}", .{ path, err });
+
+    var client: Client = try .init(gpa, io, .{ .name = "client-test", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    try client.connect(path);
+    var peer = try server.accept(io);
+    defer peer.close(io);
+    // The reply to the first request (id 1) waits in the socket before the client asks.
+    const reply = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocol_version\":1," ++
+        "\"server_info\":{\"name\":\"ymir-server\",\"version\":\"0.1.0-dev\",\"backend\":\"ymir\"}," ++
+        "\"client\":{\"id\":\"c_1\",\"level\":\"drive\"},\"host\":{\"id\":\"h_1\",\"projects\":[]}}}\n";
+    var writer = peer.writer(io, &.{});
+    try writer.interface.writeAll(reply);
+    try testing.expectError(error.ForeignHost, client.handshake(arena_state.allocator()));
+    try testing.expectEqualStrings("ymir-server 0.1.0-dev", client.foreign_host());
+
+    // The host got the initialize request only.
+    client.close_link();
+    var read_buffer: [4096]u8 = undefined;
+    var reader = peer.reader(io, &read_buffer);
+    const sent = try reader.interface.allocRemaining(gpa, .limited(4096));
+    defer gpa.free(sent);
+    try testing.expect(std.mem.find(u8, sent, "\"initialize\"") != null);
+    try testing.expect(std.mem.find(u8, sent, "\"initialized\"") == null);
 }
 
 test "client: poll_message never waits, keeps a partial line, skips a reply, and ends with Closed" {

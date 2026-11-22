@@ -123,7 +123,7 @@ itself.
 ## Uninstall
 
 1. Delete the binaries and `libfff_c.*` from your PATH folder.
-2. Delete the state root: `~/.ymir` on macOS and Linux, `%LOCALAPPDATA%\ymir` on Windows.
-3. Delete `<root>/.ymir/local/` in each project. Keep `<root>/.ymir/settings.json` if your repository commits it.
+2. Delete the state root: `~/.ymir-zig` on macOS and Linux, `%LOCALAPPDATA%\ymir-zig` on Windows.
+3. Delete `<root>/.ymir/local-zig/` in each project. Keep `<root>/.ymir/settings.json` if your repository commits it.
 
 [docs/privacy.md](privacy.md) lists each file that ymir writes.

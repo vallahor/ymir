@@ -9,13 +9,13 @@ const Mode = @import("../policy/layers.zig").Mode;
 pub const Layer = enum(u8) {
     /// The table's defaults.
     default,
-    /// The user's file: `~/.ymir/settings.json` (or `<state>/settings.json`).
+    /// The user's file: `~/.ymir-zig/settings.json` (or `<state>/settings.json`).
     global,
     /// The repository's file, `<root>/.ymir/settings.json`: it only narrows security.
     project_shared,
-    /// The project's local file, `<root>/.ymir/local/settings.json`.
+    /// The project's local file, `<root>/.ymir/local-zig/settings.json`.
     project,
-    /// One session's file, `<root>/.ymir/local/sessions/<id>/settings.json`.
+    /// One session's file, `<root>/.ymir/local-zig/sessions/<id>/settings.json`.
     session,
 
     pub fn name(layer: Layer) []const u8 {

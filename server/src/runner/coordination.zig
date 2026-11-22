@@ -1850,7 +1850,7 @@ test "runner coordination: consult{} with context=full seeds the consultant with
     try testing.expect(std.mem.find(u8, run.task, " Your context above is the caller's own context up to this question.\n\nQuestion:\nhow do runners wake?") != null);
     // Its session.db in its run folder holds the caller's paired history: the consult call's
     // own assistant message is left out.
-    const seeded = try std.fmt.allocPrintSentinel(arena, "{s}/.ymir/local/runs/{s}/session.db", .{ root, run.id }, 0);
+    const seeded = try std.fmt.allocPrintSentinel(arena, "{s}/.ymir/local-zig/runs/{s}/session.db", .{ root, run.id }, 0);
     var db = try sqlite.Db.open(seeded, .read_only);
     defer db.close();
     var message_log: MessageLog = .{ .db = db };
