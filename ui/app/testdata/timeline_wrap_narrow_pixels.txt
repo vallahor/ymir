@@ -8,11 +8,11 @@ rectangle 349,5 46x24 color=surface radius=group tag=panel_pair
 text 353,9 16x16 role=ui color=muted "◧" icon=panel_left
 text 375,9 16x16 role=ui color=muted "◨" icon=panel_right
 scissor_start 2,32 396x766
-rectangle 2,32 396x766 color=surface radius=round tag=center_card
 rectangle 2,32 396x32 color=background radius=none tag=center_tabs
-rectangle 2,35.5 48x25 color=surface radius=round tag=main_tab
-text 12,41 28x14 role=small color=text "Main"
-text 54,40 8x16 role=ui color=muted "+" icon=plus
+rectangle 2,34 52x30 color=surface radius=round tag=main_tab
+text 12,41 32x16 role=ui color=strong "Main"
+text 61,38 16x16 role=ui color=muted "+" icon=plus
+rectangle 2,64 396x734 color=surface radius=card
 scissor_start 26,80 348x660
 rectangle 102,80 272x60 color=raised radius=round tag=user_bubble
 text 114,82 248x16 role=ui color=text "Please explain why the timeline"
@@ -31,8 +31,8 @@ text 42,240 288x16 role=ui color=text "keeps its later lines under its text"
 text 26,260 344x16 role=ui color=text "supercalifragilisticexpialidocious_and_more"
 text 26,280 216x16 role=ui color=text "_letters_than_a_narrow_pane"
 rectangle 26,300 348x20 color=raised radius=none
-text 26,300 8x16 role=ui color=muted "▯" icon=file
-text 38,300 32x16 role=small color=muted "text"
+text 26,300 16x16 role=ui color=muted "▯" icon=file
+text 46,300 28x14 role=small color=muted "text"
 rectangle 26,320 348x20 color=raised radius=none
 text 26,320 672x16 role=mono color=text "const a_very_long_code_line = call(with, many, arguments, that, do, not, fit, here);"
 text 26,340 336x16 role=ui color=danger "The model stopped: the provider closed the"

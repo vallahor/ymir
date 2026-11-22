@@ -38,11 +38,11 @@ scissor_end 0,0 0x0
 text 18,768 16x16 role=ui color=muted "⚙" icon=oct_gear
 scissor_end 0,0 0x0
 scissor_start 124,32 634x766
-rectangle 124,32 634x766 color=surface radius=round tag=center_card
 rectangle 124,32 634x32 color=background radius=none tag=center_tabs
-rectangle 124,35.5 48x25 color=surface radius=round tag=main_tab
-text 134,41 28x14 role=small color=text "Main"
-text 176,40 8x16 role=ui color=muted "+" icon=plus
+rectangle 124,34 52x30 color=surface radius=round tag=main_tab
+text 134,41 32x16 role=ui color=strong "Main"
+text 183,38 16x16 role=ui color=muted "+" icon=plus
+rectangle 124,64 634x734 color=surface radius=card
 scissor_start 148,80 586x660
 rectangle 278,80 456x40 color=raised radius=round tag=user_bubble
 text 290,82 432x16 role=ui color=text "Please explain why the timeline cuts long lines at the"
@@ -59,8 +59,8 @@ text 164,180 568x16 role=ui color=text "A list item that is long enough to wrap 
 text 164,200 32x16 role=ui color=text "text"
 text 148,220 560x16 role=ui color=text "supercalifragilisticexpialidocious_and_more_letters_than_a_narrow_pane"
 rectangle 148,240 586x20 color=raised radius=none
-text 148,240 8x16 role=ui color=muted "▯" icon=file
-text 160,240 32x16 role=small color=muted "text"
+text 148,240 16x16 role=ui color=muted "▯" icon=file
+text 168,240 28x14 role=small color=muted "text"
 rectangle 148,260 586x20 color=raised radius=none
 text 148,260 672x16 role=mono color=text "const a_very_long_code_line = call(with, many, arguments, that, do, not, fit, here);"
 text 148,280 568x16 role=ui color=danger "The model stopped: the provider closed the stream before the end of the"
