@@ -114,13 +114,8 @@ fn app_screen(init: std.process.Init) !u8 {
     try link.load_sessions(&app, &client, arena_state.allocator(), project);
     _ = arena_state.reset(.retain_capacity);
 
-    const environ = init.environ_map;
-    const depth = tui.diff.depth_from_environment(
-        environ.get("NO_COLOR"),
-        environ.get("COLORTERM"),
-        environ.get("TERM"),
-        environ.get("TERM_PROGRAM"),
-    );
+    const depth = depth_of(init.environ_map) orelse
+        return fail(err_out, "ymir-tui: " ++ DEPTH_SETTING_HELP, .{});
     var renderer: Renderer = undefined;
     try renderer.init(gpa, io, 1, 1, .{ .depth = depth });
     defer renderer.deinit();
@@ -228,6 +223,7 @@ fn app_loop(
             if (tui.renderer.is_quit(item.data)) return;
         }
         if (renderer.input_ended) return;
+        if (renderer.take_stop()) renderer.stop();
         defer _ = arena_state.reset(.retain_capacity);
         const arena = arena_state.allocator();
         if (dirty or schedule.due(renderer.now_ms())) {
@@ -295,14 +291,23 @@ fn relink(app: *App, client: *Client, arena: Allocator, project: []const u8) !vo
     return error.HostGone;
 }
 
-/// Draw the gallery until Ctrl+C.
-fn gallery(gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map) !void {
-    const depth = tui.diff.depth_from_environment(
+const DEPTH_SETTING_HELP = tui.diff.DEPTH_SETTING ++ " must be truecolor, 256, 16 or none\n";
+
+/// The color depth: the setting when it is set, else from the environment. Null: the setting
+/// has an unknown value.
+fn depth_of(environ: *const std.process.Environ.Map) ?tui.diff.Depth {
+    if (environ.get(tui.diff.DEPTH_SETTING)) |value| return tui.diff.depth_from_setting(value);
+    return tui.diff.depth_from_environment(
         environ.get("NO_COLOR"),
         environ.get("COLORTERM"),
         environ.get("TERM"),
         environ.get("TERM_PROGRAM"),
     );
+}
+
+/// Draw the gallery until Ctrl+C.
+fn gallery(gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map) !void {
+    const depth = depth_of(environ) orelse return error.BadColorSetting;
     var renderer: tui.renderer.Renderer = undefined;
     try renderer.init(gpa, io, 1, 1, .{ .depth = depth });
     defer renderer.deinit();

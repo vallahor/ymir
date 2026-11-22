@@ -9,6 +9,9 @@ const assert = std.debug.assert;
 const posix = std.posix;
 const c = std.c;
 
+extern "c" fn getpgrp() c.pid_t;
+extern "c" fn tcgetpgrp(fd: c_int) c.pid_t;
+
 /// The output buffer; a frame larger than this goes out in more than one write.
 pub const OUTPUT_BYTES_MAX = 64 << 10;
 /// The enter and the leave sequences fit in this.
@@ -200,10 +203,29 @@ pub fn panic(message: []const u8, first_trace_address: ?usize) noreturn {
     std.debug.defaultPanic(message, first_trace_address);
 }
 
+/// Ctrl+Z: restore the terminal and stop as SIGTSTP does (its handler restores). The process
+/// goes on here after SIGCONT; the continue handler has entered the terminal again, unless the
+/// process goes on as a background job.
+pub fn stop_process() void {
+    _ = c.raise(.TSTP);
+}
+
+/// True while the terminal is in raw mode on the alternate screen.
+pub fn active() bool {
+    return entered.load(.acquire);
+}
+
 /// Leave the alternate screen and set the old termios. Idempotent and safe in a signal
 /// handler: no allocation and no locks.
 pub fn restore() void {
     if (!entered.swap(false, .acq_rel)) return;
+    // A background job restores too (an end signal, the exit): with SIGTTOU blocked, the
+    // writes and tcsetattr go through and do not stop the process.
+    var ttou = posix.sigemptyset();
+    posix.sigaddset(&ttou, .TTOU);
+    var mask_before: posix.sigset_t = undefined;
+    posix.sigprocmask(posix.SIG.BLOCK, &ttou, &mask_before);
+    defer posix.sigprocmask(posix.SIG.SETMASK, &mask_before, null);
     _ = c.write(saved.fd, CANCEL, CANCEL.len);
     _ = c.write(saved.fd, &saved.leave, saved.leave_len);
     _ = c.tcsetattr(saved.fd, .FLUSH, &saved.original);
@@ -458,9 +480,20 @@ fn on_continue(_: posix.SIG) callconv(.c) void {
     defer errno_load(errno_before);
     install(.TSTP);
     if (entered.load(.acquire)) return;
+    // A background job (`bg`) must not take the terminal: tcsetattr would stop it with
+    // SIGTTOU, and raw mode would break the shell. It enters at the SIGCONT of `fg`.
+    if (!is_foreground()) return;
     if (!enter()) return;
     // The screen is new: the resize event makes the app draw all of it.
     wake_resize();
+}
+
+/// The process group of the terminal is ours. A terminal that is not the controlling one has
+/// no foreground group: it sends no SIGTTOU, so it counts as ours.
+fn is_foreground() bool {
+    const group = tcgetpgrp(saved.fd);
+    if (group < 0) return true;
+    return group == getpgrp();
 }
 
 fn on_resize(_: posix.SIG) callconv(.c) void {

@@ -28,6 +28,9 @@ const PROBE_WAITS_MAX = 32;
 pub const FRAME_INTERVAL_MS: u64 = 16;
 /// The longest window title, in bytes.
 pub const TITLE_BYTES_MAX = 256;
+/// The longest text one OSC 52 copy takes: 87 384 bytes in base64. A longer copy does not go
+/// out, because a cut copy would paste a part of the text with no sign.
+pub const CLIPBOARD_BYTES_MAX = 64 << 10;
 
 pub const Options = struct {
     depth: diff.Depth = .truecolor,
@@ -123,6 +126,24 @@ pub fn is_quit(data: ymui.event.Data) bool {
     };
     if (key.code != .codepoint) return false;
     return key.codepoint == 'c' and key.mods.ctrl and !key.mods.alt and !key.mods.super;
+}
+
+/// Ctrl+Z stops the process (14-tui section 5.2); the app does not get it.
+pub fn is_stop(data: ymui.event.Data) bool {
+    const key = switch (data) {
+        .key => |key| key,
+        else => return false,
+    };
+    if (key.code != .codepoint) return false;
+    return key.codepoint == 'z' and key.mods.ctrl and !key.mods.alt and !key.mods.super;
+}
+
+/// OSC 52: the clipboard (`c`) gets `text` in base64, and ST ends the sequence.
+pub fn clipboard_sequence(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+    assert(text.len <= CLIPBOARD_BYTES_MAX);
+    try w.writeAll("\x1b]52;c;");
+    try std.base64.standard.Encoder.encodeWriter(w, text);
+    try w.writeAll("\x1b\\");
 }
 
 pub const Renderer = struct {
@@ -271,6 +292,14 @@ pub const Renderer = struct {
         const diffed = std.Io.Timestamp.now(r.io, .awake);
         std.mem.swap(Buffer, &r.front, &r.back);
         r.clear_next = false;
+        if (r.terminal != null and !tty.active()) {
+            // A background job after Ctrl+Z: the shell has the terminal. The frame after
+            // `fg` draws the whole screen.
+            r.clear_next = true;
+            r.cursor = null;
+            r.shape = null;
+            w.end = 0;
+        }
         r.event_list.clear();
         r.last = .{
             .bytes = @intCast(w.end),
@@ -364,8 +393,41 @@ pub const Renderer = struct {
         return .timeout;
     }
 
-    /// OSC 52 comes in C3; until then a copy does not reach the terminal.
-    pub fn clipboard_set(_: *Renderer, _: []const u8) void {}
+    /// Ctrl+Z: give the terminal back to the shell and stop. After SIGCONT the next frame
+    /// draws the whole screen.
+    pub fn stop(r: *Renderer) void {
+        if (r.terminal == null) return;
+        tty.stop_process();
+        r.clear_next = true;
+        r.cursor = null;
+        r.shape = null;
+    }
+
+    /// Remove the Ctrl+Z keys from the events; true when there was one.
+    pub fn take_stop(r: *Renderer) bool {
+        const list = &r.event_list.events;
+        var kept: usize = 0;
+        for (list.items) |item| {
+            if (is_stop(item.data)) continue;
+            list.items[kept] = item;
+            kept += 1;
+        }
+        const found = kept < list.items.len;
+        list.shrinkRetainingCapacity(kept);
+        return found;
+    }
+
+    /// OSC 52 to the terminal, at once: the frame may write nothing. A text over
+    /// `CLIPBOARD_BYTES_MAX` bytes does not go out.
+    pub fn clipboard_set(r: *Renderer, text: []const u8) void {
+        const terminal = &(r.terminal orelse return);
+        if (text.len > CLIPBOARD_BYTES_MAX) return;
+        // `end_frame` empties the output next, so the copy may use it.
+        r.output.clearRetainingCapacity();
+        clipboard_sequence(&r.output.writer, text) catch return;
+        terminal.write(r.output.written()) catch return;
+        terminal.flush() catch return;
+    }
 
     /// OSC 2 with the text of `title_text`; the terminal pops the old title at the end.
     pub fn title_set(r: *Renderer, text: []const u8) void {
@@ -422,6 +484,7 @@ pub fn run(r: *Renderer, ctx: *ymui.Context, app: anytype) !void {
             if (is_quit(item.data)) return;
         }
         if (r.input_ended) return;
+        if (r.take_stop()) r.stop();
         if (schedule.due(r.now_ms())) {
             const frame = try ymui.renderer.run_frame(ctx, r, app);
             schedule = .after_frame(&frame, r.now_ms());
@@ -429,4 +492,39 @@ pub fn run(r: *Renderer, ctx: *ymui.Context, app: anytype) !void {
         const wake = try r.wait(schedule.timeout_ms(r.now_ms()), &.{});
         schedule.input = wake == .input;
     }
+}
+
+test "tui clipboard: golden bytes of OSC 52, in base64 with ST" {
+    var buffer: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buffer);
+    try clipboard_sequence(&w, "hello");
+    try std.testing.expectEqualStrings("\x1b]52;c;aGVsbG8=\x1b\\", w.buffered());
+    w = .fixed(&buffer);
+    try clipboard_sequence(&w, "é\n\x1b");
+    try std.testing.expectEqualStrings("\x1b]52;c;w6kKGw==\x1b\\", w.buffered());
+    w = .fixed(&buffer);
+    try clipboard_sequence(&w, "");
+    try std.testing.expectEqualStrings("\x1b]52;c;\x1b\\", w.buffered());
+}
+
+test "tui stop: Ctrl+Z leaves the events, the other keys stay" {
+    const gpa = std.testing.allocator;
+    var r: Renderer = undefined;
+    try r.init(gpa, std.testing.io, 10, 2, .{});
+    defer r.deinit();
+    const ctrl: ymui.event.Modifiers = .{ .ctrl = true };
+    const ctrl_alt: ymui.event.Modifiers = .{ .ctrl = true, .alt = true };
+    const ctrl_z: ymui.event.Data = .{ .key = .{ .code = .codepoint, .codepoint = 'z', .mods = ctrl } };
+    const z: ymui.event.Data = .{ .key = .{ .code = .codepoint, .codepoint = 'z' } };
+    try std.testing.expect(!r.take_stop());
+    try r.event_list.append(gpa, z);
+    try r.event_list.append(gpa, ctrl_z);
+    try r.event_list.append(gpa, z);
+    try std.testing.expect(r.take_stop());
+    try std.testing.expectEqual(2, r.event_list.events.items.len);
+    try std.testing.expect(!is_stop(r.event_list.events.items[0].data));
+    try std.testing.expect(!is_stop(r.event_list.events.items[1].data));
+    // Ctrl+Alt+Z is not a stop. Off screen, stop does nothing.
+    try std.testing.expect(!is_stop(.{ .key = .{ .code = .codepoint, .codepoint = 'z', .mods = ctrl_alt } }));
+    r.stop();
 }
