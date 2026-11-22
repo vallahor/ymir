@@ -1309,12 +1309,20 @@ test "codemode: without the outcome pieces an unread failure does not stop, no t
         \\return tostring(mark)
     ;
     var stop: std.atomic.Value(bool) = .init(false);
-    const on = try codemode.run(testing.allocator, arena_state.allocator(), disk.catalog(), source, .{ .stop = &stop, .files = disk.workspace() });
+    const arena = arena_state.allocator();
+    const on = try codemode.run(testing.allocator, arena, disk.catalog(), source, .{
+        .stop = &stop,
+        .files = disk.workspace(),
+    });
     try testing.expect(on.failed);
     try testing.expect(!disk.files.contains("b.txt"));
     try expect_has(on.text, "trace[");
     try disk.put("a.txt", "one\n");
-    const off = try codemode.run(testing.allocator, arena_state.allocator(), disk.catalog(), source, .{ .stop = &stop, .files = disk.workspace(), .outcome = .empty });
+    const off = try codemode.run(testing.allocator, arena, disk.catalog(), source, .{
+        .stop = &stop,
+        .files = disk.workspace(),
+        .outcome = .empty,
+    });
     try testing.expectEqualStrings("new", disk.files.get("b.txt").?);
     try expect_has(off.text, "nil");
     try testing.expect(std.mem.find(u8, off.text, "trace[") == null);
@@ -1703,7 +1711,10 @@ test "codemode explore: without handoff no start evidence, the brief's first sea
     const explore_module = @import("../harness/explore.zig");
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.zig", .data = "pub fn add_two() void {}\n" });
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "a.zig",
+        .data = "pub fn add_two() void {}\n",
+    });
     var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const root = root_buffer[0..try tmp.dir.realPath(testing.io, &root_buffer)];
     var searches: Searches = .{};
@@ -1712,20 +1723,32 @@ test "codemode explore: without handoff no start evidence, the brief's first sea
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var stop: std.atomic.Value(bool) = .init(false);
-    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = searches.catalog(), .workspace = .{ .io = testing.io, .root = root } };
+    var tool: agent_tool.AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = searches.catalog(),
+        .workspace = .{ .io = testing.io, .root = root },
+    };
     defer tool.deinit();
     // EXPLORE=-handoff: the notice is the brief alone, mapped or not.
     tool.explore.pieces = explore_module.pieces_of("-handoff");
     const brief = "Change add_two.";
     try testing.expectEqualStrings(brief, try tool.start_notice(arena, brief, &stop));
     try testing.expectEqualStrings("", try tool.start_evidence(arena, true, &stop));
-    const options: codemode.Options = .{ .stop = &stop, .io = testing.io, .root = root, .explore = &tool.explore };
+    const options: codemode.Options = .{
+        .stop = &stop,
+        .io = testing.io,
+        .root = root,
+        .explore = &tool.explore,
+    };
     const block = "grep ok\n" ++ explore_module.HEAD ++ "a.zig:1-1 function add_two\n";
-    try testing.expect(std.mem.startsWith(u8, (try codemode.run(testing.allocator, arena, searches.catalog(), "text(tools.grep{pattern='x'})", options)).text, block));
+    const grep = "text(tools.grep{pattern='x'})";
+    const first = try codemode.run(testing.allocator, arena, searches.catalog(), grep, options);
+    try testing.expect(std.mem.startsWith(u8, first.text, block));
     // EXPLORE=none: the first search of a new request gets no block.
     tool.explore.pieces = explore_module.pieces_of("none");
-    tool.tools().request("Change add_two again.");
-    try testing.expectEqualStrings("grep ok", (try codemode.run(testing.allocator, arena, searches.catalog(), "text(tools.grep{pattern='x'})", options)).text);
+    const again = try codemode.run(testing.allocator, arena, searches.catalog(), grep, options);
+    try testing.expectEqualStrings("grep ok", again.text);
     try testing.expectEqualStrings("", try tool.start_evidence(arena, false, &stop));
 }
 

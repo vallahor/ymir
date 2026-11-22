@@ -941,8 +941,8 @@ fn tool_call(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     const result = try nested_call(ev, runner, tool.name, args_json, form.structured, tool.effect, form.expect);
     const change = runner.last_change;
     const out = try give_result(ev, runner, tool.name, result, form);
-    if (form.structured) {
-        if (change) |change_index| if (outcome_pieces.revert_on(runner.options.outcome)) try attach_revert(ev, out[0], change_index);
+    if (form.structured and outcome_pieces.revert_on(runner.options.outcome)) {
+        if (change) |change_index| try attach_revert(ev, out[0], change_index);
     }
     return out;
 }

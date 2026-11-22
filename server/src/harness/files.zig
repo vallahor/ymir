@@ -555,7 +555,10 @@ fn edit_batch(arena: std.mem.Allocator, context: *const Context, args: Args, str
                     return .{ .text = try edit_match.repeated(arena, content, replacement.old, number, shown_path, number > 1), .failed = true };
             }
         } else {
-            const staged = if (number > 1 and staging) edit_match.staged_at(original, replacement.old, replacement.near, spans.items) else null;
+            const staged = if (number > 1 and staging)
+                edit_match.staged_at(original, replacement.old, replacement.near, spans.items)
+            else
+                null;
             at = staged orelse
                 return .{ .text = try edit_match.missing(arena, original, replacement.old, replacement.new, number, shown_path, path, single), .failed = true };
             from_original = true;
@@ -1614,16 +1617,22 @@ test "harness edit: without the near and staged pieces near is not read and no i
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    fixture.context.outcome = outcome_pieces.DEFAULT.differenceWith(.initMany(&.{ .near, .staged }));
+    const off: outcome_pieces.Pieces = .initMany(&.{ .near, .staged });
+    fixture.context.outcome = outcome_pieces.DEFAULT.differenceWith(off);
     const arena = fixture.arena_state.allocator();
     const two = try near_lines(arena, 30, &.{ 2, 20 });
     try fixture.put("f.txt", two);
-    const near = try fixture.call(edit, "{\"path\":\"f.txt\",\"oldText\":\"x = 1\",\"newText\":\"x = 2\",\"near\":3}", false);
-    try testing.expect(std.mem.startsWith(u8, near.text, "edit 1: oldText is found more than once in f.txt."));
+    const near_args = "{\"path\":\"f.txt\",\"oldText\":\"x = 1\",\"newText\":\"x = 2\",\"near\":3}";
+    const near = try fixture.call(edit, near_args, false);
+    const repeated = ": oldText is found more than once in f.txt.";
+    try testing.expectStringStartsWith(near.text, "edit 1" ++ repeated);
     try testing.expectEqualStrings(two, try disk(&fixture, "f.txt"));
     try fixture.put("f.txt", "a\nx = 1\nb\nc\n");
-    const staged = try fixture.call(edit, "{\"path\":\"f.txt\",\"edits\":[{\"oldText\":\"b\\n\",\"newText\":\"b\\nx = 1\\n\"},{\"oldText\":\"x = 1\\n\",\"newText\":\"x = 2\\n\"}]}", false);
-    try testing.expect(std.mem.startsWith(u8, staged.text, "edit 2: oldText is found more than once in f.txt."));
+    const staged_args = "{\"path\":\"f.txt\",\"edits\":[" ++
+        "{\"oldText\":\"b\\n\",\"newText\":\"b\\nx = 1\\n\"}," ++
+        "{\"oldText\":\"x = 1\\n\",\"newText\":\"x = 2\\n\"}]}";
+    const staged = try fixture.call(edit, staged_args, false);
+    try testing.expectStringStartsWith(staged.text, "edit 2" ++ repeated);
     try testing.expectEqualStrings("a\nx = 1\nb\nc\n", try disk(&fixture, "f.txt"));
 }
 

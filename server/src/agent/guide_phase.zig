@@ -289,15 +289,32 @@ pub const State = struct {
             .changed => {
                 try w.writeAll(TEXT.get(.changed));
                 try state.write_files(w);
-                if (composite.len > 0) return w.print(". {s}\n{s}{s}.", .{ composite, WHY, why_expect });
+                if (composite.len > 0) return w.print(". {s}\n{s}{s}.", .{
+                    composite,
+                    WHY,
+                    why_expect,
+                });
                 try w.print(". Next, one call that verifies and reads a failure in the same script:\nlocal r = {s}\nif not r.ok then text(r); text(tools.read{{path=", .{verify});
                 try quote(w, read);
-                try w.print(", offset=<first failing line - 5>, limit=11}}) end\n{s}{s}.", .{ WHY, why_expect });
+                try w.print(", offset=<first failing line - 5>, limit=11}}) end\n{s}{s}.", .{
+                    WHY,
+                    why_expect,
+                });
             },
             .failed => {
                 try state.write_failed_head(w);
-                if (composite.len > 0) return w.print(". {s}\n{s}{s}.", .{ composite, WHY, why_expect });
-                try w.print(". Next, one call: fix from this output, then rerun the same verification and the wider one only if it passes:\n<the fix>\nlocal r = {s}\nif not r.ok then text(r) return end\n{s}{s}.", .{ verify, WHY, why_expect });
+                if (composite.len > 0) return w.print(". {s}\n{s}{s}.", .{
+                    composite,
+                    WHY,
+                    why_expect,
+                });
+                try w.print(". Next, one call: fix from this output, then rerun the same " ++
+                    "verification and the wider one only if it passes:\n<the fix>\n" ++
+                    "local r = {s}\nif not r.ok then text(r) return end\n{s}{s}.", .{
+                    verify,
+                    WHY,
+                    why_expect,
+                });
             },
             .checked => {
                 try w.print("{s} of ", .{TEXT.get(.checked)});

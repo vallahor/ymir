@@ -225,10 +225,17 @@ pub const Guide = struct {
         }
         const pair = try guide.lines(arena, context, ran_buffer[0..ran_count], explored);
         if (pair.hint.len > 0) return join(arena, pair.hint, pair.edits);
-        const options: composite_module.Options = .{ .io = context.io, .cwd = context.cwd, .revert = context.revert, .expect = state.expect };
+        const options: composite_module.Options = .{
+            .io = context.io,
+            .cwd = context.cwd,
+            .revert = context.revert,
+            .expect = state.expect,
+        };
         const composites = guide.pieces.contains(.composite);
         var line: []const u8 = undefined;
-        if (composites and state.phase == .failed and try composite_module.c1_resume(state, arena, options, context.results)) {
+        const resumed = composites and state.phase == .failed and
+            try composite_module.c1_resume(state, arena, options, context.results);
+        if (resumed) {
             // The failed check stopped a kept run: its resume line holds the C1 fix; the head alone here.
             var head: Writer.Allocating = .init(arena);
             head.writer.writeAll(PREFIX) catch return error.OutOfMemory;
@@ -236,7 +243,10 @@ pub const Guide = struct {
             head.writer.writeByte('.') catch return error.OutOfMemory;
             line = head.written();
         } else {
-            const composite = if (composites) try composite_module.composite(state, arena, options) else "";
+            const composite = if (composites)
+                try composite_module.composite(state, arena, options)
+            else
+                "";
             line = try std.fmt.allocPrint(arena, "{s}{s}", .{ PREFIX, try state.line(arena, composite) });
         }
         // The line the last result ended with is still in the context: not again.
@@ -1559,18 +1569,57 @@ test "guide: a failed check that stopped a kept run keeps the line's head; the r
     try testing.expect(std.mem.endsWith(u8, texts[0], "\nresume{run=\"r1\", code=[[do\nlocal m = mark{}\ntools.edit{path=\"src/a.zig\", oldText=[=[const b = x;]=], newText=[=[<the fix>]=]}\nlocal ok, rep = check{paths={\"src\"}}\nif not ok then text(rep); text(tools.read{path=\"src/a.zig\", offset=1, limit=11}); revert(m); return end\nend]]}"));
 }
 
+test "guide: without the composite piece alone the loose line keeps the why clause; the resume line stays" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/a.zig", .data = "const a = 1;\nconst b = x;\n" });
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", arena.allocator());
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    guide.pieces = outcome_pieces.DEFAULT.differenceWith(.initOne(.composite));
+    const edit = [_]Call{.{ .name = "edit", .args = "{\"path\":\"src/a.zig\"}" }};
+    _ = try guide.turn(arena.allocator(), .{ .io = io, .cwd = cwd }, &edit, false);
+    const stop = "src/a.zig:2:1: error: x\n" ++
+        "resume: run r1 kept (s2's outcome stopped it before s3).";
+    const check = [_]Call{.{
+        .name = "check",
+        .args = "{\"paths\":[\"src\"]}",
+        .text = stop,
+        .failed = true,
+    }};
+    var texts = [_][]const u8{stop};
+    const context: Context = .{ .io = io, .cwd = cwd, .revert = true, .results = &texts };
+    const line = try guide.turn(arena.allocator(), context, &check, false);
+    const head = PREFIX ++ "The verification failed at src/a.zig:2 " ++
+        "after the edits of src/a.zig. Next, one call: fix";
+    try testing.expectStringStartsWith(line, head);
+    try testing.expectStringEndsWith(line, phase_module.WHY ++ phase_module.WHY_EXPECT ++ ".");
+    try testing.expectEqualStrings(stop, texts[0]);
+}
+
 test "guide: without the composite and expect pieces the loose line without the why clause; without guide no text" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const edit = [_]Call{.{ .name = "edit", .args = "{\"path\":\"/p/src/a.zig\"}" }};
-    const check = [_]Call{.{ .name = "check", .args = "{\"paths\":[\"src\"]}", .text = "src/a.zig:2:1: error: x", .failed = true }};
+    const check = [_]Call{.{
+        .name = "check",
+        .args = "{\"paths\":[\"src\"]}",
+        .text = "src/a.zig:2:1: error: x",
+        .failed = true,
+    }};
     const context: Context = .{ .io = testing.io, .cwd = "/p", .revert = true };
     var loose: Guide = .init(testing.allocator);
     defer loose.deinit();
     loose.pieces = outcome_pieces.DEFAULT.differenceWith(.initMany(&.{ .composite, .expect }));
     _ = try loose.turn(arena.allocator(), context, &edit, false);
     const line = try loose.turn(arena.allocator(), context, &check, false);
-    try testing.expectStringStartsWith(line, PREFIX ++ "The verification failed after the edits of src/a.zig. Next, one call: fix from this output,");
+    const head = PREFIX ++ "The verification failed after the edits of src/a.zig. " ++
+        "Next, one call: fix from this output,";
+    try testing.expectStringStartsWith(line, head);
     try testing.expectStringEndsWith(line, phase_module.WHY ++ ".");
     var off: Guide = .init(testing.allocator);
     defer off.deinit();

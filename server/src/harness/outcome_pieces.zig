@@ -17,7 +17,21 @@
 //!   composite: with guide, the filled snippets in place of the line's "Next ..." part
 const std = @import("std");
 
-pub const Piece = enum { expect, ctx, pass, tpl, dedupe, revert, trace, near, guide, staged, order, @"resume", composite };
+pub const Piece = enum {
+    expect,
+    ctx,
+    pass,
+    tpl,
+    dedupe,
+    revert,
+    trace,
+    near,
+    guide,
+    staged,
+    order,
+    @"resume",
+    composite,
+};
 pub const Pieces = std.EnumSet(Piece);
 
 /// The bench's switch of the pieces: a comma list of words in order. A piece name turns it on,
@@ -29,7 +43,11 @@ pub const ENV = "YMIR_OUTCOME";
 pub const WORDS_MAX: u32 = 32;
 
 /// The pieces a session runs with when `YMIR_OUTCOME` is unset; dedupe and revert are opt-in.
-pub const DEFAULT: Pieces = .initMany(&.{ .expect, .ctx, .pass, .tpl, .trace, .near, .guide, .staged, .order, .@"resume", .composite });
+pub const DEFAULT: Pieces = .initMany(&.{
+    .expect,    .ctx,   .pass,   .tpl,   .trace,
+    .near,      .guide, .staged, .order, .@"resume",
+    .composite,
+});
 
 /// The words of a `YMIR_OUTCOME` value besides the piece names.
 const Word = enum { none, default, all };
@@ -47,7 +65,10 @@ pub fn pieces_of(value: ?[]const u8) Pieces {
         const off = std.mem.startsWith(u8, word, "-");
         if (off) word = word[1..];
         if (off and count == 0) on = DEFAULT;
-        const set: Pieces = if (std.meta.stringToEnum(Piece, word)) |piece| .initOne(piece) else switch (std.meta.stringToEnum(Word, word) orelse continue) {
+        const piece = std.meta.stringToEnum(Piece, word);
+        const kind = std.meta.stringToEnum(Word, word);
+        if (piece == null and kind == null) continue;
+        const set: Pieces = if (piece) |one| .initOne(one) else switch (kind.?) {
             .none => {
                 on = .empty;
                 continue;
@@ -75,7 +96,8 @@ test "outcome pieces: the words of YMIR_OUTCOME in order" {
     try testing.expect(pieces_of("none").eql(.empty));
     try testing.expect(pieces_of("all").eql(.full));
     try testing.expect(pieces_of("default,resume").eql(DEFAULT));
-    try testing.expect(pieces_of("default,-resume,-composite").eql(DEFAULT.differenceWith(.initMany(&.{ .@"resume", .composite }))));
+    const no_resume = DEFAULT.differenceWith(.initMany(&.{ .@"resume", .composite }));
+    try testing.expect(pieces_of("default,-resume,-composite").eql(no_resume));
     try testing.expect(pieces_of("-guide").eql(DEFAULT.differenceWith(.initOne(.guide))));
     try testing.expect(pieces_of("expect, order").eql(.initMany(&.{ .expect, .order })));
     try testing.expect(pieces_of("all,none,trace").eql(.initOne(.trace)));

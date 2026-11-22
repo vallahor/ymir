@@ -1092,7 +1092,8 @@ test "settings merge: context at merges field by field; a bad value gives nothin
     const gpa = testing.allocator;
     var stack = empty_stack();
     try testing.expectEqual(@as(u64, 0), try context_at(gpa, &stack));
-    stack.set(.global, .{ .members = &.{.{ .key = "context", .value = "{\"at\":90000,\"keep\":6000}" }} });
+    const global = "{\"at\":90000,\"keep\":6000}";
+    stack.set(.global, .{ .members = &.{.{ .key = "context", .value = global }} });
     try testing.expectEqual(@as(u64, 90_000), try context_at(gpa, &stack));
     // A layer above without `at` keeps the one below; one with `at` wins.
     stack.set(.project, .{ .members = &.{.{ .key = "context", .value = "{\"keep\":8000}" }} });

@@ -179,7 +179,14 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
         .model = .{ .kind = .model, .layers = ALL, .effect = "The model a session runs." },
         .fallback = .{ .kind = .model, .layers = ALL, .effect = "The model to use when model is not usable here." },
         .thinking = .{ .kind = .choice, .choices = &THINKING_VALUES, .default = "\"adaptive\"", .layers = ALL, .effect = "The thinking level of requests." },
-        .context = .{ .kind = .object, .layers = ALL, .effect = "Context window limits; each layer's object merges field by field into the fold policy. at: the context size in tokens past which the agent summarizes its older steps, at most 85% of the model's window. The environment variable CTX_AT (the bench's) overrides at in a main session." },
+        .context = .{
+            .kind = .object,
+            .layers = ALL,
+            .effect = "Context window limits; each layer's object merges field by field into " ++
+                "the fold policy. at: the context size in tokens past which the agent " ++
+                "summarizes its older steps, at most 85% of the model's window. The environment " ++
+                "variable CTX_AT (the bench's) overrides at in a main session.",
+        },
         .tools_mode = .{ .kind = .choice, .choices = &TOOLS_MODES, .default = "\"all\"", .layers = ALL, .effect = "The tools the provider gets: all sends every tool and codemode, codemode sends codemode alone. The environment variable YMIR_TOOLS overrides it." },
         .tools_mode_models = .{ .kind = .tools_models, .layers = ALL, .effect = "A model's own tools mode, over tools_mode. A layer replaces the object of the layers below whole." },
         .sandbox = .{ .kind = .choice, .choices = &SANDBOX_VALUES, .default = "\"on\"", .layers = ALL, .effect = "The OS sandbox around the agent's shells, in every mode. The shared project file may only set it to on." },

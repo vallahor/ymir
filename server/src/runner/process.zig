@@ -590,7 +590,8 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     }) catch return fail.send(out, session_id, "the session runner did not open: the tools did not start");
     defer session_catalog.deinit();
     session_catalog.codemode.notes = loads.notes;
-    session_catalog.codemode.explore.pieces = explore_module.pieces_of(init.environ_map.get(explore_module.ENV));
+    const explore_env = init.environ_map.get(explore_module.ENV);
+    session_catalog.codemode.explore.pieces = explore_module.pieces_of(explore_env);
     // The bench's outcome arm: one set for the codemode runs, the edit tool, the codemode
     // description and the guide.
     const outcome = outcome_pieces.pieces_of(init.environ_map.get(outcome_pieces.ENV));

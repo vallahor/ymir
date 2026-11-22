@@ -80,7 +80,8 @@ pub fn composite(state: *State, arena: Allocator, options: Options) error{OutOfM
         .changed, .done => {
             if (state.signal == .compile_pass and std.mem.startsWith(u8, state.verify_call, "check")) return c7(state, arena);
             // The red run uses the expect outcome rule.
-            if (state.phase == .changed and state.signal == .edit and !state.tested and options.expect) return c9(state, arena);
+            const red = state.phase == .changed and state.signal == .edit and !state.tested;
+            if (red and options.expect) return c9(state, arena);
         },
         .none, .explore, .hard, .checked => {},
     }

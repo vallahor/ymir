@@ -1226,7 +1226,8 @@ pub const Native = struct {
     /// When the last context passed the trigger: one summary call over the span before the
     /// newest step, then the history is the `[ymir summary]` note and that step.
     fn fold_if_due(native: *Native) TurnError!void {
-        if (!fold.due(native.context_tokens, native.config.window, native.fold_at.load(.acquire))) return;
+        const at = native.fold_at.load(.acquire);
+        if (!fold.due(native.context_tokens, native.config.window, at)) return;
         const messages = native.history.items();
         const keep = fold.keep_from(messages);
         if (keep == 0) return;
