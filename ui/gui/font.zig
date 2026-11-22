@@ -110,6 +110,7 @@ pub const Glyph = union(enum) {
 
 /// A face at an em size in physical pixels, with its line in the same pixels.
 pub const Sized = struct {
+    slot: u32 = 0,
     face: Face,
     pixels: u16,
     /// The baseline below the top of the line.
@@ -178,7 +179,9 @@ pub const Fonts = struct {
         const wanted = @round(role_font.size * pixels_per_logical);
         const pixels: u16 = @intFromFloat(std.math.clamp(wanted, PIXELS_MIN, PIXELS_MAX));
         if (system.available) if (fonts.native) |set| {
+            const slot = system.ym_fonts_slot(set, native_slot(role_font.face), role_font.size);
             var result: Sized = .{
+                .slot = slot,
                 .face = role_font.face,
                 .pixels = pixels,
                 .ascent = 0,
@@ -186,7 +189,7 @@ pub const Fonts = struct {
             };
             if (system.ym_fonts_metrics(
                 set,
-                native_slot(role_font.face),
+                slot,
                 pixels,
                 &result.ascent,
                 &result.line,
@@ -421,6 +424,7 @@ pub const Run = struct {
     pen: f32 = 0,
     /// The last glyph, for the kerning of the next one.
     previous: ?Glyph = null,
+    previous_scalar: u21 = 0,
 
     pub fn next(run: *Run) ?Placed {
         while (run.index < run.bytes.len and run.count < RUN_CODEPOINTS_MAX) {
@@ -428,14 +432,34 @@ pub const Run = struct {
             run.index += len;
             run.count += 1;
             if (is_invisible(codepoint)) continue;
-            const single = run.fonts.glyph(run.sized.face, codepoint);
+            const key = if (system.available and run.sized.slot != 0)
+                system.ym_fonts_lookup(run.fonts.native.?, run.sized.slot, codepoint)
+            else
+                0;
+            const single: Glyph = if (key != 0)
+                .{ .font = .{ .face = run.sized.face, .index = key } }
+            else
+                run.fonts.glyph(run.sized.face, codepoint);
             const item = run.join_emoji(run.index - len, codepoint, single);
             if (run.previous) |previous| {
-                run.pen += run.fonts.kern(previous, item, run.sized.pixels);
+                if (system.available and run.sized.slot != 0 and run.sized.face.kerns() and
+                    previous == .font and item == .font and
+                    previous.font.index >> 16 == run.sized.slot and
+                    item.font.index >> 16 == run.sized.slot)
+                {
+                    run.pen += system.ym_fonts_pair(
+                        run.fonts.native.?,
+                        run.sized.slot,
+                        run.sized.pixels,
+                        run.previous_scalar,
+                        codepoint,
+                    );
+                } else run.pen += run.fonts.kern(previous, item, run.sized.pixels);
             }
             const x = run.pen;
             run.pen += run.fonts.advance(item, run.sized.pixels);
             run.previous = item;
+            run.previous_scalar = codepoint;
             return .{ .glyph = item, .x = x };
         }
         return null;
@@ -498,6 +522,7 @@ pub const Key = union(enum) {
     glyph: struct { glyph: Glyph, pixels: u16 },
     /// A filled disc: the four corners of a rounded fill.
     disc: struct { radius: u16 },
+    outside_disc: struct { radius: u16 },
     /// A ring: the four corners of a rounded border.
     ring: struct { radius: u16, width: u16 },
 };
@@ -829,6 +854,11 @@ pub const Atlas = struct {
         return atlas.mask(.{ .disc = .{ .radius = radius } }, radius, null);
     }
 
+    /// The outside of a disc. Its lower quarters join a box to a wider surface.
+    pub fn outside_disc(atlas: *Atlas, radius: u16) Entry {
+        return atlas.mask(.{ .outside_disc = .{ .radius = radius } }, radius, null);
+    }
+
     /// A ring of `radius` with the line `width` (at most the radius) in a 2 × radius square.
     pub fn ring(atlas: *Atlas, radius: u16, width: u16) Entry {
         assert(width <= radius);
@@ -849,7 +879,8 @@ pub const Atlas = struct {
             const dy = @as(f32, @floatFromInt(row)) + 0.5 - center;
             for (atlas.pixels[start..][0..side], 0..) |*pixel, column| {
                 const dx = @as(f32, @floatFromInt(column)) + 0.5 - center;
-                pixel.* = ring_coverage(center, line, @sqrt(dx * dx + dy * dy));
+                const alpha = ring_coverage(center, line, @sqrt(dx * dx + dy * dy));
+                pixel.* = if (key == .outside_disc) 255 - alpha else alpha;
             }
         }
         atlas.mark_dirty(entry.area);

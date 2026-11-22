@@ -41,18 +41,19 @@ rectangle 1,11 78x1 color=diff_add radius=none
 text 4,11 19x1 role=mono color=text "+fn first() void {}"
 rectangle 1,12 78x1 color=diff_add radius=none
 text 4,12 20x1 role=mono color=text "+fn second() void {}"
-rectangle 1,13 78x1 color=selection radius=none
-text 4,13 13x1 role=mono color=faint "… 1 more line"
-text 1,14 1x1 role=ui color=danger "✗" icon=circle_x
-text 3,14 6x1 role=ui color=muted "Edited"
-rectangle 10,14 6x1 color=raised radius=round
-text 10,14 1x1 role=ui color=muted "▯" icon=file
-text 11,14 5x1 role=ui color=text "b.zig"
-text 1,15 1x1 role=ui color=muted "±" icon=file_diff
-text 3,15 5x1 role=bold color=text "c.zig"
-text 4,16 11x1 role=mono color=text "--- a/c.zig"
-text 4,17 11x1 role=mono color=text "+++ b/c.zig"
-text 4,18 11x1 role=mono color=text "@@ -1 +1 @@"
+rectangle 1,13 78x1 color=diff_add radius=none
+text 4,13 19x1 role=mono color=text "+fn third() void {}"
+rectangle 1,14 78x1 color=selection radius=none
+text 4,14 24x1 role=mono color=muted "Edited a.zig (2 changes)"
+text 1,15 1x1 role=ui color=danger "✗" icon=circle_x
+text 3,15 6x1 role=ui color=muted "Edited"
+rectangle 10,15 6x1 color=raised radius=round
+text 10,15 1x1 role=ui color=muted "▯" icon=file
+text 11,15 5x1 role=ui color=text "b.zig"
+text 1,16 1x1 role=ui color=muted "±" icon=file_diff
+text 3,16 5x1 role=bold color=text "c.zig"
+text 4,17 11x1 role=mono color=text "--- a/c.zig"
+text 4,18 11x1 role=mono color=text "+++ b/c.zig"
 scissor_end 0,0 0x0
 scissor_start 1,19 78x4
 rectangle 1,19 78x4 color=background radius=pill tag=prompt_card

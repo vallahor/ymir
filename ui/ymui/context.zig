@@ -370,11 +370,13 @@ pub const Context = struct {
         const span = try ctx.add_text(bytes);
         var with_data = data;
         with_data.id = id;
+        with_data.contents = span;
         const index = try ctx.add_data(with_data);
         var text_config = config;
         text_config.user_data = encode(index);
         // Keep differently sized labels apart in Clay's measurement cache.
         text_config.font_id = (@as(u16, @backingInt(data.icon)) << 4) | @backingInt(data.role);
+        if (data.text_width == .advance) text_config.font_id |= 1 << 15;
         clay.Clay__OpenTextElement(.{
             .length = @intCast(span.len),
             .chars = ctx.text.items.ptr + span.start,
@@ -398,11 +400,20 @@ pub const Context = struct {
         };
     }
 
+    /// Exact pen distance, without reserving a whole device pixel at a span boundary.
+    pub fn text_advance(ctx: *const Context, role: TextRole, bytes: []const u8) f32 {
+        assert(ctx.in_frame);
+        const measure = ctx.measure.?;
+        return measure.function(measure.renderer, role, bytes).width;
+    }
+
     /// The size of a text with the renderer's measure; in a frame only.
     pub fn text_size(ctx: *const Context, role: TextRole, bytes: []const u8) Size {
         assert(ctx.in_frame);
         const measure = ctx.measure.?;
-        return measure.function(measure.renderer, role, bytes);
+        var size = measure.function(measure.renderer, role, bytes);
+        size.width = ctx.metrics.text_width(size.width);
+        return size;
     }
 
     /// Puts `bytes` on the clipboard at the end of the frame (`Extras.clipboard`).
@@ -711,7 +722,21 @@ fn measure_text(
     }
     const bytes = if (slice.chars) |chars| chars[0..@intCast(slice.length)] else "";
     const measure = ctx.measure.?;
-    const size = measure.function(measure.renderer, role, bytes);
+    var size = measure.function(measure.renderer, role, bytes);
+    // Clay asks for one word at a time. Round once per complete label, not once per
+    // fragment: rounding the fragments would move the last word of a long line.
+    if (ctx.metrics.density > 0 and index != .none and bytes.len > 0) {
+        const data = ctx.data.items[@backingInt(index)];
+        if (data.text_width == .advance) return .{ .width = size.width, .height = size.height };
+        const all = ctx.event_text(data.contents);
+        if (bytes.ptr + bytes.len == all.ptr + all.len) {
+            const raw = if (bytes.len == all.len)
+                size.width
+            else
+                measure.function(measure.renderer, role, all).width;
+            size.width += ctx.metrics.text_width(raw) - raw;
+        }
+    }
     return .{ .width = size.width, .height = size.height };
 }
 
@@ -919,10 +944,16 @@ fn convert(ctx: *const Context, source: *const clay.RenderCommand) ?Command {
     const kind: Command.Kind = switch (source.command_type) {
         .none => return null,
         .rectangle => .{ .rectangle = .{
-            .color = theme.rgba(data.color),
+            .color = color: {
+                var fill = theme.rgba(data.color);
+                fill.a = @min(fill.a, data.fill_alpha_max);
+                break :color fill;
+            },
             .radius = render.rectangle.corner_radius.top_left,
             .square_bottom = render.rectangle.corner_radius.top_left >
                 render.rectangle.corner_radius.bottom_left,
+            .join_radius = if (data.join == .none) 0 else ctx.metrics.radius(.inner),
+            .flush_left = if (data.join == .flush_left) ctx.metrics.radius(.card) else 0,
         } },
         .border => .{ .border = .{
             .color = theme.rgba(data.border_color),
@@ -948,7 +979,12 @@ fn convert(ctx: *const Context, source: *const clay.RenderCommand) ?Command {
         .overlay_color_end => .overlay_end,
         .custom => .{ .custom = .{ .color = rgba(render.custom.background_color) } },
     };
-    const box = source.bounding_box;
+    var box = source.bounding_box;
+    if (kind == .rectangle or kind == .border) {
+        const inset = @min(data.paint_inset_y, box.height / 2);
+        box.y += inset;
+        box.height -= 2 * inset;
+    }
     return .{
         .box = .{ .x = box.x, .y = box.y, .width = box.width, .height = box.height },
         .z = source.z_index,

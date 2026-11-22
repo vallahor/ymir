@@ -36,9 +36,9 @@ text 18,168 16x16 role=ui color=muted "⚙" icon=oct_gear
 scissor_end 0,0 0x0
 scissor_start 260,32 300x166
 rectangle 260,32 300x32 color=background radius=none tag=center_tabs
-rectangle 260,34 52x30 color=surface radius=round tag=main_tab
-text 270,41 32x16 role=ui color=strong "Main"
-text 319,38 16x16 role=ui color=muted "+" icon=plus
+rectangle 260,34 48x30 color=surface radius=round tag=main_tab
+text 270,41.5 28x14 role=small color=text "Main"
+text 316,39 14x14 role=ui color=muted "+" icon=plus
 rectangle 260,64 300x134 color=surface radius=card
 scissor_start 268,64 284x100
 rectangle 268,64 284x100 color=background radius=pill tag=prompt_card
@@ -74,8 +74,8 @@ rectangle 562,34 91x30 color=surface radius=round tag=panel_tab
 text 572,41 16x16 role=ui color=strong "±" icon=file_diff
 text 595,41 32x16 role=ui color=strong "Diff"
 text 634,41 16x16 role=ui color=muted "×" icon=close
-text 660,38 16x16 role=ui color=muted "+" icon=plus
-text 978,38 16x16 role=ui color=muted "⤢" icon=expand
+text 952,39 14x14 role=ui color=muted "+" icon=plus
+text 979,39 14x14 role=ui color=muted "⤢" icon=expand
 rectangle 562,64 436x134 color=surface radius=card
 scissor_start 562,64 436x34
 text 572,72.5 56x16 role=ui color=text "Changes"

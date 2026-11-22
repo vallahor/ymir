@@ -179,3 +179,96 @@ test "link: a host that does not list project/sessions or settings/read gets nei
     }
     try testing.expectEqual(null, try reader.interface.takeDelimiter('\n'));
 }
+
+test "worker tabs: snapshot, preview, pin, resync and close follow session ids" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const snap = try std.json.parseFromSliceLeaky(ymir_client.wire.Snapshot, arena.allocator(),
+        \\{"session":{"id":"s_1","status":"idle","last_seq":5},"snapshot_seq":5,
+        \\ "workers":[{"session":"w_a","state":"running"},{"session":"w_b","state":"queued"}]}
+    , .{});
+    var app: App = .init(testing.allocator);
+    defer app.deinit();
+    try app.set_current(snap.session.id);
+    try testing.expect(!app.workers.load(snap.workers));
+    try testing.expectEqual(2, app.worker_count());
+    try testing.expectEqual(0, app.worker_tab_count());
+    app.open_worker(0);
+    app.open_worker(1);
+    try testing.expectEqual(1, app.worker_tab_count());
+    try testing.expectEqualStrings("w_b", app.worker_tab_id(0));
+    app.toggle_worker_tab_pin(0);
+    app.open_worker(0);
+    try testing.expectEqual(2, app.worker_tab_count());
+    try testing.expectEqual(1, app.active_worker_tab());
+    app.activate_worker_tab(null);
+    try testing.expectEqual(null, app.active_worker_tab());
+    app.activate_worker_tab(0);
+    try testing.expect(!app.workers.load(&.{ snap.workers[1], snap.workers[0] }));
+    try testing.expect(app.worker_tab_pinned(0));
+    try testing.expectEqualStrings("w_b", app.worker_tab_id(app.active_worker_tab().?));
+    app.close_worker_tab(0);
+    try testing.expectEqual(null, app.active_worker_tab());
+    try testing.expectEqualStrings("w_a", app.worker_tab_label(0));
+    try app.set_current("s_2");
+    try testing.expectEqual(0, app.worker_tab_count());
+    try testing.expectEqual(0, app.worker_count());
+    const capacity = @import("worker_tabs.zig").WORKERS_MAX;
+    var workers: [capacity + 1]ymir_client.wire.WorkerInfo = undefined;
+    var ids: [workers.len][16]u8 = undefined;
+    for (&workers, &ids, 0..) |*worker, *bytes, i| {
+        worker.* = .{ .session = try std.mem.print(bytes, "w_{d}", .{i}), .state = "done" };
+    }
+    try testing.expect(app.workers.load(&workers));
+    try testing.expectEqual(capacity, app.worker_count());
+    try testing.expectEqualStrings("w_1", app.worker_label(0));
+    try testing.expectEqualStrings("s_2", app.current().?);
+}
+
+test "worker tabs: only the root's fresh updates change the roster; worker input stays local" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var app: App = .init(testing.allocator);
+    defer app.deinit();
+    try app.set_current("s_1");
+    var event = try std.json.parseFromSliceLeaky(ymir_client.wire.Event, scratch,
+        \\{"session":"s_2","seq":5,"type":"worker.updated","data":{"session":"w","state":"running"}}
+    , .{});
+    try testing.expectEqual(.ignored, try link.apply(&app, scratch, .{ .event = event }));
+    try testing.expectEqual(0, app.worker_count());
+    event.session = "s_1";
+    try testing.expectEqual(.applied, try link.apply(&app, scratch, .{ .event = event }));
+    try testing.expectEqual(.ignored, try link.apply(&app, scratch, .{ .event = event }));
+    app.intent = .submit;
+    app.open_worker(0);
+    try testing.expectEqual(.none, app.take_intent());
+    app.intent = .interrupt;
+    try testing.expectEqual(.none, app.take_intent());
+    event.seq = null;
+    event.data = try std.json.parseFromSliceLeaky(ymir_client.wire.Value, scratch,
+        \\{"session":"w","state":"done"}
+    , .{});
+    try testing.expectEqual(.applied, try link.apply(&app, scratch, .{ .event = event }));
+    try testing.expectEqual(1, app.worker_count());
+    try testing.expectEqualStrings("done", app.workers.state(0));
+    // Keyboard, paste and Escape on the read-only worker must not reach Main's draft.
+    const ctx = try Context.create(testing.allocator, .{});
+    defer ctx.destroy(testing.allocator);
+    var t: Testing = .init(testing.allocator, .cells(100, 16));
+    defer t.deinit();
+    app.focus = .composer;
+    _ = try t.settle(ctx, &app);
+    try t.paste("worker-only");
+    try t.press_key(.enter, .{});
+    try t.press_key(.escape, .{});
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqualStrings("", app.composer.text());
+    try testing.expectEqual(.none, app.take_intent());
+    app.close_worker_tab(0);
+    _ = try link.apply(&app, scratch, .{ .event = event });
+    try testing.expectEqual(0, app.worker_tab_count());
+    try testing.expectEqualStrings("s_1", app.current().?);
+    app.intent = .submit;
+    try testing.expectEqual(.submit, app.take_intent());
+}

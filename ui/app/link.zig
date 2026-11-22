@@ -121,6 +121,14 @@ pub fn open(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!
     app.offer_grammars();
     const before = before_bytes[0..before_len];
     if (before.len > 0 and !std.mem.eql(u8, before, id)) try client.unsubscribe(arena, before);
+    // The roster is optional. A refused list does not prevent the root session from opening.
+    var workers = snapshot.workers;
+    if (workers.len == 0 and client.serves(.@"workers/list")) {
+        const list = client.call(arena, .@"workers/list", .{ .session = id }) catch |err|
+            return report(app, client, "workers/list", err);
+        workers = list.workers;
+    }
+    if (app.workers.load(workers)) app.composer.set_notice(.info, "Worker list is partial", .{});
 }
 
 /// The model, the settings and the stats of the open session, for the status row and the
@@ -474,6 +482,14 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
     };
     const id = app.current() orelse return .ignored;
     if (!std.mem.eql(u8, event.session, id)) return .ignored;
+    if (event.type == .@"worker.updated") {
+        if (event.seq) |seq| if (seq <= app.timeline.last_seq) return .ignored;
+        const data = decode(wire.WorkerUpdatedData, scratch, event.data) orelse return .ignored;
+        app.workers.update(.{ .session = data.session, .state = data.state }) catch
+            app.composer.set_notice(.info, "Worker list is partial", .{});
+        _ = try app.timeline.apply(scratch, event);
+        return .applied;
+    }
     const change = try app.timeline.apply(scratch, event);
     if (change == .applied) app.set_status(id, app.timeline.session_status);
     switch (event.type) {

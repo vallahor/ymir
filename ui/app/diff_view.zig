@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const ymui = @import("ymui");
+const App = @import("app.zig").App;
 const frame_layout = @import("frame_layout.zig");
 
 const Context = ymui.Context;
@@ -67,6 +68,8 @@ pub const Action = enum(u8) {
     restore,
 };
 
+pub const Launcher = enum { closed, center, right, worker };
+
 /// The sizes of the pane in the unit of its metrics.
 pub const Sizes = struct {
     /// The tab strip, its active tab, the space before a tab's icon, its close button and
@@ -77,6 +80,9 @@ pub const Sizes = struct {
     tab_gap: f32,
     tab_close: f32,
     strip_button: f32,
+    hover_top: f32,
+    hover_height: f32,
+    launcher_width: f32,
     /// The toolbar's row, its labelled buttons and its square icon buttons.
     toolbar: f32,
     label_button: f32,
@@ -100,6 +106,9 @@ pub const Sizes = struct {
         .tab_gap = 7,
         .tab_close = 14,
         .strip_button = 24,
+        .hover_top = 2,
+        .hover_height = 25,
+        .launcher_width = 236,
         .toolbar = 34,
         .label_button = 26,
         .tool_button = 24,
@@ -119,6 +128,9 @@ pub const Sizes = struct {
         .tab_gap = 1,
         .tab_close = 1,
         .strip_button = 2,
+        .hover_top = 0,
+        .hover_height = 1,
+        .launcher_width = 28,
         .toolbar = 1,
         .label_button = 1,
         .tool_button = 2,
@@ -150,6 +162,8 @@ pub const Sizes = struct {
 
 /// The Changes view: the files, the branches and the toolbar's toggles.
 pub const DiffView = struct {
+    launcher: Launcher = .closed,
+    worker_menu_owner: ymui.Id = .none,
     files: [FILES_MAX]File = undefined,
     count: u32 = 0,
     paths: [PATH_BYTES_MAX]u8 = undefined,
@@ -248,7 +262,7 @@ pub fn draw(view: *DiffView, ctx: *Context, maxed: bool) Error!Action {
         .height = .grow,
     });
     const pane_width = if (ctx.box_of(pane)) |box| box.width else sizes.narrow + 1;
-    const action = try draw_strip(ctx, sizes, maxed);
+    const action = try draw_strip(view, ctx, sizes, maxed);
     if (ctx.metrics.unit == .pixel) try frame_layout.body_begin(ctx, @src());
     if (try draw_toolbar(view, ctx, sizes, pane_width)) ctx.refresh(@src());
     _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
@@ -280,32 +294,176 @@ fn strip_end(ctx: *Context) void {
     ymui.row_end(ctx);
 }
 
-fn tab_begin(ctx: *Context, sizes: Sizes, tag: []const u8) Error!void {
+fn tab_begin(
+    ctx: *Context,
+    sizes: Sizes,
+    tag: []const u8,
+    alignment: ymui.element.Align,
+) Error!void {
     _ = try ymui.row_begin(ctx, @src(), .{
         .tag = tag,
         .height = .{ .fixed = sizes.tab_height },
         .square_bottom = ctx.metrics.unit == .pixel,
+        .join = if (ctx.metrics.unit == .pixel) .flush_left else .none,
         .fill = if (ctx.metrics.unit == .pixel) .surface else .raised,
         .radius = .round,
-        .align_y = .center,
+        .align_y = alignment,
     });
     try space(ctx, @src(), sizes.tab_pad);
 }
 
-pub fn main_strip(ctx: *Context, sizes: Sizes) Error!void {
-    try strip_begin(ctx, sizes, "center_tabs");
-    try tab_begin(ctx, sizes, "main_tab");
-    _ = try ymui.label(ctx, @src(), "Main", .{ .color = .strong, .wrap = .none });
+const TabAction = enum { none, select, close, pin };
+const CenterTab = struct {
+    key: Key = .none,
+    tag: []const u8,
+    label: []const u8,
+    worker: bool = false,
+    pinned: bool = false,
+    icon_color: ColorToken = .muted,
+    active: bool,
+};
+
+/// The hit box stays the full height, even when its background is the shorter hover pill.
+fn center_tab(view: *DiffView, ctx: *Context, sizes: Sizes, tab: CenterTab) Error!TabAction {
+    const id = try ctx.make_id(@src(), tab.key);
+    const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null, .click = false });
+    try ymui.element.box_open(ctx, id, .{
+        .tag = tab.tag,
+        .height = .{ .fixed = sizes.tab_height },
+        .direction = .column,
+        .fill = if (tab.active) .surface else .none,
+        .radius = .round,
+        .square_bottom = true,
+        .join = if (!tab.active) .none else if (!tab.worker) .flush_left else .curved,
+    });
+    _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = sizes.hover_top } });
+    ymui.box_end(ctx);
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .height = .{ .fixed = sizes.hover_height },
+        .fill = if (!tab.active and hit.hovered) .hover else .none,
+        .radius = .inner,
+        .align_y = .center,
+    });
     try space(ctx, @src(), sizes.tab_pad);
+    if (tab.worker) {
+        _ = try ymui.label(ctx, @src(), Icon.square.glyph(), .{
+            .icon = .square,
+            .color = tab.icon_color,
+        });
+        try space(ctx, @src(), sizes.tab_gap);
+    }
+    if (tab.pinned) {
+        _ = try ymui.label(ctx, @src(), Icon.oct_pin.glyph(), .{
+            .icon = .oct_pin,
+            .color = .muted,
+        });
+        try space(ctx, @src(), sizes.tab_gap);
+    }
+    _ = try ymui.label(ctx, @src(), tab.label, .{
+        .role = .small,
+        .color = if (tab.active) .text else .muted,
+        .wrap = .none,
+    });
+    var closed = false;
+    if (tab.worker) {
+        try space(ctx, @src(), sizes.tab_gap);
+        closed = try square(ctx, @src(), .close, sizes.tab_close, false, false, "worker_close");
+    }
+    try space(ctx, @src(), if (tab.worker) sizes.tab_pad / 2 else sizes.tab_pad);
     ymui.row_end(ctx);
-    _ = try square(ctx, @src(), .plus, sizes.strip_button, false, false, "center_plus");
-    strip_end(ctx);
+    const pin = if (tab.worker) try worker_menu(view, ctx, id, hit, tab.pinned) else false;
+    ymui.box_end(ctx);
+    if (pin) return .pin;
+    // Dispatch the close first so its events do not also select the tab.
+    if (closed) return .close;
+    if (hit.target) |target| if (ymui.element.clicked(ctx, @src(), target)) return .select;
+    return .none;
 }
 
-fn draw_strip(ctx: *Context, sizes: Sizes, maxed: bool) Error!Action {
+fn worker_menu(
+    view: *DiffView,
+    ctx: *Context,
+    id: ymui.Id,
+    hit: ymui.element.Interaction,
+    pinned: bool,
+) Error!bool {
+    if (hit.target) |target| for (ctx.frame_events()) |*event| {
+        if (event.data != .mouse or ctx.match(event, target) != .yes) continue;
+        const mouse = event.data.mouse;
+        if (mouse.button != .right or mouse.action != .press) continue;
+        ctx.handle(event, @src());
+        view.worker_menu_owner = id;
+        view.launcher = .worker;
+        ctx.refresh(@src());
+    };
+    if (view.launcher != .worker or view.worker_menu_owner != id) return false;
+    _ = try ymui.layer_begin(ctx, @src(), .{ .placement = .below, .trap = true, .card = .{
+        .tag = "view_menu",
+        .direction = .column,
+        .padding = .sm,
+        .fill = .surface,
+        .border = .thin,
+        .radius = .round,
+    } });
+    defer ymui.layer_end(ctx);
+    if (try ymui.list_item(ctx, @src(), if (pinned) "Unpin tab" else "Pin tab", .{
+        .tag = "worker_pin",
+        .icon = .oct_pin,
+    })) {
+        view.launcher = .closed;
+        return true;
+    }
+    return false;
+}
+
+pub fn main_strip(view: *DiffView, ctx: *Context, sizes: Sizes, app: *App) Error!bool {
+    try strip_begin(ctx, sizes, "center_tabs");
+    const active = app.active_worker_tab();
+    const main = try center_tab(view, ctx, sizes, .{
+        .tag = "main_tab",
+        .label = "Main",
+        .active = active == null,
+    });
+    if (main == .select and active != null) {
+        app.activate_worker_tab(null);
+        ctx.refresh(@src());
+    }
+    const picked = try view_launcher(view, ctx, sizes, .center, app);
+    var act: TabAction = .none;
+    var index: u32 = 0;
+    for (0..app.worker_tab_count()) |i| {
+        const worker: u32 = @intCast(i);
+        var buf: [TAG_BYTES_MAX]u8 = undefined;
+        const result = try center_tab(view, ctx, sizes, .{
+            .key = .{ .text = app.worker_tab_id(worker) },
+            .tag = std.mem.print(&buf, "worker_tab_{d}", .{worker}) catch unreachable,
+            .label = app.worker_tab_label(worker),
+            .active = active == worker,
+            .worker = true,
+            .icon_color = app.workers.icon_color(worker),
+            .pinned = app.worker_tab_pinned(worker),
+        });
+        if (result != .none) {
+            act = result;
+            index = worker;
+        }
+    }
+    strip_end(ctx);
+    // The tab list must stay valid until all its elements close.
+    switch (act) {
+        .none => return picked,
+        .select => app.activate_worker_tab(index),
+        .close => app.close_worker_tab(index),
+        .pin => app.toggle_worker_tab_pin(index),
+    }
+    ctx.refresh(@src());
+    return picked;
+}
+
+fn draw_strip(view: *DiffView, ctx: *Context, sizes: Sizes, maxed: bool) Error!Action {
     var action: Action = .none;
     try strip_begin(ctx, sizes, "panel_tabs");
-    try tab_begin(ctx, sizes, "panel_tab");
+    try tab_begin(ctx, sizes, "panel_tab", .center);
     const icon: Icon = .file_diff;
     _ = try ymui.label(ctx, @src(), icon.glyph(), .{
         .color = .strong,
@@ -320,9 +478,8 @@ fn draw_strip(ctx: *Context, sizes: Sizes, maxed: bool) Error!Action {
     }
     try space(ctx, @src(), if (ctx.metrics.unit == .cell) sizes.tab_gap else sizes.tab_pad / 2);
     ymui.row_end(ctx);
-    // The `+` menu of the other surfaces comes with them.
-    _ = try square(ctx, @src(), .plus, sizes.strip_button, false, false, "surf_plus");
     try ymui.spacer(ctx, @src(), .none);
+    _ = try view_launcher(view, ctx, sizes, .right, null);
     if (maxed) {
         if (try ymui.button(ctx, @src(), "Restore layout", .{
             .tag = "panel_restore",
@@ -336,6 +493,70 @@ fn draw_strip(ctx: *Context, sizes: Sizes, maxed: bool) Error!Action {
     }
     strip_end(ctx);
     return action;
+}
+
+/// Both strips open the same choices. Keep rows disabled until their views exist.
+fn view_launcher(
+    view: *DiffView,
+    ctx: *Context,
+    sizes: Sizes,
+    owner: Launcher,
+    app: ?*App,
+) Error!bool {
+    assert(owner != .closed);
+    const tag = if (owner == .center) "center_plus" else "surf_plus";
+    _ = try ymui.row_begin(ctx, @src(), .{ .key = .{ .text = tag } });
+    defer ymui.row_end(ctx);
+    if (try square(ctx, @src(), .plus, sizes.strip_button, view.launcher == owner, false, tag)) {
+        view.launcher = if (view.launcher == owner) .closed else owner;
+        ctx.refresh(@src());
+    }
+    if (view.launcher != owner) return false;
+    _ = try ymui.layer_begin(ctx, @src(), .{
+        .placement = if (owner == .center) .below else .below_right,
+        .trap = true,
+        .card = .{
+            .tag = "view_menu",
+            .direction = .column,
+            .width = .{ .fixed = sizes.launcher_width },
+            .padding = .sm,
+            .fill = .surface,
+            .border = .thin,
+            .radius = .round,
+        },
+    });
+    defer ymui.layer_end(ctx);
+    const picked = try ymui.list_item(ctx, @src(), "Diff", .{
+        .tag = "view_diff",
+        .icon = .file_diff,
+    });
+    const names = .{ "Files", "Plan", "Terminal", "Image", "/btw" };
+    const icons = .{ .folder, .file, .terminal, .file, .message_square };
+    inline for (names, icons) |name, icon| {
+        _ = try ymui.list_item(ctx, @src(), name, .{
+            .key = .{ .text = name },
+            .icon = icon,
+            .disabled = true,
+        });
+    }
+    if (app) |current| for (0..current.worker_count()) |i| {
+        const worker: u32 = @intCast(i);
+        var buf: [TAG_BYTES_MAX]u8 = undefined;
+        if (try ymui.list_item(ctx, @src(), current.worker_label(worker), .{
+            .key = .{ .number = worker },
+            .tag = std.mem.print(&buf, "worker_open_{d}", .{worker}) catch unreachable,
+            .icon = .square,
+        })) {
+            current.open_worker(worker);
+            view.launcher = .closed;
+            ctx.refresh(@src());
+        }
+    };
+    if (picked) {
+        view.launcher = .closed;
+        ctx.refresh(@src());
+    }
+    return picked;
 }
 
 /// Draws the toolbar; true when a toggle changed the view.

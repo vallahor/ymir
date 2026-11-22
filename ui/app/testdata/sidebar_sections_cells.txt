@@ -120,7 +120,7 @@ rectangle 106,1 10x1 color=raised radius=round tag=panel_tab
 text 107,1 1x1 role=ui color=strong "±" icon=file_diff
 text 109,1 4x1 role=ui color=strong "Diff"
 text 114,1 1x1 role=ui color=muted "×" icon=close
-text 116,1 1x1 role=ui color=muted "+" icon=plus
+text 146,1 1x1 role=ui color=muted "+" icon=plus
 text 148,1 1x1 role=ui color=muted "⤢" icon=expand
 scissor_start 106,2 44x1
 text 108,2 7x1 role=ui color=text "Changes"
