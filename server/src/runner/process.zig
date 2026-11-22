@@ -456,6 +456,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .values = init.environ_map.values(),
         .env_file = try layout.file(arena, os, ENV_FILE),
         .files = settings_files,
+        .tree_trusted = .init(workspace_trust.trusted),
         .known = .{ .io = io },
     };
     defer secrets.known.deinit(gpa);
@@ -475,6 +476,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .bash = try procs_module.find_bash(arena, io, shell_env) orelse "",
         .settings_files = settings_files,
         .stamps = loaded.stamps,
+        .tree_trusted = workspace_trust.trusted,
     }) catch return fail.send(out, session_id, "the session runner did not open: the tools did not start");
     defer session_tools.deinit(gpa, io);
     // The MCP servers the user trusted for this project. They outlive the agent, which calls
@@ -650,6 +652,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     });
     defer claude_agent.deinit();
     claude_agent.gate = gate.agent_gate();
+    claude_agent.tree_trusted = workspace_trust.trusted;
     // A claude-code session runs on ymir's agent when an enabled provider plugin has the
     // claude-subscription strategy, else in the claude child. A plugin reload settles the
     // route again at the next turn.
@@ -662,7 +665,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     // A session asks its limit plugins after each model call; a worker run's usage goes to the
     // host, whose limit route decides on it.
     var limit_route: limit_module.PluginsRoute = .{ .plugins = &plugins };
-    var trust_feed: TrustFeed = .{ .arena = arena, .io = io, .user_checks = user_checks, .root = root, .launch = launch, .models = &models, .harness = &session_tools.harness, .codemode = &session_catalog.codemode, .note_sources = &note_sources };
+    var trust_feed: TrustFeed = .{ .arena = arena, .io = io, .user_checks = user_checks, .root = root, .launch = launch, .models = &models, .harness = &session_tools.harness, .codemode = &session_catalog.codemode, .note_sources = &note_sources, .secrets = &secrets, .sandbox = &session_tools.sandbox, .claude = &claude_agent };
     var runner = Runner.open(gpa, io, runner_out, .{
         .root = root,
         .session = session_id,
@@ -1089,6 +1092,11 @@ const TrustFeed = struct {
     harness: *Harness,
     codemode: *AgentTool,
     note_sources: *NoteSources,
+    /// The readers of the local settings file outside the runner: they read it whole from now.
+    secrets: *SecretSources,
+    sandbox: *SandboxSetting,
+    /// The Claude Code agent: its idle child ends, the next one reads all setting sources.
+    claude: *claude_module.ClaudeAgent,
 
     fn sink(feed: *TrustFeed) agent_module.TrustSink {
         return .{ .context = feed, .trusted_fn = trusted };
@@ -1110,6 +1118,9 @@ const TrustFeed = struct {
         feed.codemode.notes = loads.notes;
         feed.note_sources.project_hints.root = feed.launch;
         if (feed.note_sources.focus) |*worker_focus_state| worker_focus_state.notes = loads.notes;
+        feed.secrets.tree_trusted.store(true, .release);
+        feed.sandbox.tree_trusted.store(true, .release);
+        feed.claude.trust_tree();
         return loads.checks_files;
     }
 };
@@ -1526,6 +1537,8 @@ const SessionTools = struct {
         /// stamps when `stack` was read.
         settings_files: files.Files = .{},
         stamps: files.Stamps = .initFill(.{}),
+        /// The working tree was trusted when `stack` was read.
+        tree_trusted: bool,
     };
 
     /// The profile and the list live in `arena` and `gpa`; `arena` must outlive the tools.
@@ -1572,6 +1585,8 @@ const SessionTools = struct {
             .files = inputs.settings_files,
             .stamps = inputs.stamps,
             .on_now = guard_module.sandbox_on(sandbox),
+            .tree_trusted = .init(inputs.tree_trusted),
+            .read_trusted = inputs.tree_trusted,
         };
         session_tools.guard = inputs.guard;
         try session_tools.harness.init(.{
@@ -1645,6 +1660,11 @@ const SandboxSetting = struct {
     files: files.Files,
     stamps: files.Stamps,
     on_now: bool,
+    /// The working tree is trusted, so its local settings file applies whole; `/ymir-trust`
+    /// sets it from the runner's thread.
+    tree_trusted: std.atomic.Value(bool),
+    /// The trust that `on_now` was read with: a new trust reads the files again.
+    read_trusted: bool,
     /// The shells of the tools and the runner ask from their own threads.
     mutex: std.Io.Mutex = .init,
 
@@ -1660,20 +1680,28 @@ const SandboxSetting = struct {
     fn on(setting: *SandboxSetting) bool {
         setting.mutex.lockUncancelable(setting.io);
         defer setting.mutex.unlock(setting.io);
+        const trusted = setting.tree_trusted.load(.acquire);
         const now = files.stamps_of(setting.io, std.Io.Dir.cwd(), setting.files) catch return setting.on_now;
-        if (files.stamps_equal(&now, &setting.stamps)) return setting.on_now;
+        if (trusted == setting.read_trusted and files.stamps_equal(&now, &setting.stamps)) return setting.on_now;
         var scratch: std.heap.ArenaAllocator = .init(setting.gpa);
         defer scratch.deinit();
-        // The shared file's `sandbox` only narrows, trusted or not: read it as untrusted.
-        const loaded = files.load(scratch.allocator(), setting.io, std.Io.Dir.cwd(), setting.files, .untrusted) catch return setting.on_now;
+        const loaded = files.load(scratch.allocator(), setting.io, std.Io.Dir.cwd(), setting.files, reader_tree(trusted)) catch return setting.on_now;
         // The stamps of a bad file too: it is read again only after its next change.
         setting.stamps = loaded.stamps;
+        setting.read_trusted = trusted;
         if (loaded.bad.len > 0) return setting.on_now;
         const value = settings_layers.merge(scratch.allocator(), &loaded.stack, "sandbox") catch return setting.on_now;
         setting.on_now = guard_module.sandbox_on(value.value orelse "\"on\"");
         return setting.on_now;
     }
 };
+
+/// The trust that the settings readers of the shells' sandbox switch and of the secrets pass.
+/// They read no `net_allow`, so a trusted tree accepts no hosts here; the shared file narrows
+/// `sandbox` and drops the secret keys either way.
+fn reader_tree(trusted: bool) settings_layers.Tree {
+    return if (trusted) .{ .trusted = &.{} } else .untrusted;
+}
 
 /// ymir's env file in the state root: `NAME=value` lines that only the user reads.
 const ENV_FILE = "env";
@@ -1694,6 +1722,9 @@ const SecretSources = struct {
     values: []const []const u8,
     env_file: []const u8,
     files: files.Files,
+    /// The working tree is trusted, so its local settings file gives secrets; `/ymir-trust`
+    /// sets it from the runner's thread.
+    tree_trusted: std.atomic.Value(bool),
     known: secret_mask.Known,
 
     fn refresher(sources: *SecretSources) secret_mask.Refresh {
@@ -1725,8 +1756,9 @@ const SecretSources = struct {
         if (cwd.readFileAlloc(sources.io, sources.env_file, scratch, .limited(ENV_FILE_BYTES_MAX))) |text| {
             try fresh.add_env_text(gpa, text);
         } else |_| {}
-        // The secret keys are the user's: the shared file never gives them, trusted or not.
-        const loaded = files.load(scratch, sources.io, cwd, sources.files, .untrusted) catch |err| switch (err) {
+        // The secret keys are the user's: the shared file never gives them, trusted or not, and
+        // the local file only in a trusted tree.
+        const loaded = files.load(scratch, sources.io, cwd, sources.files, reader_tree(sources.tree_trusted.load(.acquire))) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => {
                 fresh.sort();
@@ -2295,6 +2327,8 @@ test "runner process: the sandbox switch reads the settings files again after ea
         .files = .{ .session = try std.fs.path.join(arena, &.{ base, "settings.json" }) },
         .stamps = .initFill(.{}),
         .on_now = true,
+        .tree_trusted = .init(true),
+        .read_trusted = true,
     };
     // No file: the switch in force holds.
     try testing.expect(setting.on());
@@ -2305,6 +2339,31 @@ test "runner process: the sandbox switch reads the settings files again after ea
     try testing.expect(!setting.on());
     try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{\"sandbox\":\"on\"}" });
     try testing.expect(setting.on());
+}
+
+test "runner process: the sandbox switch of an untrusted tree skips the local file's sandbox off until the trust" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var setting: SandboxSetting = .{
+        .gpa = testing.allocator,
+        .io = io,
+        .files = .{ .local = try std.fs.path.join(arena, &.{ base, "local.json" }) },
+        .stamps = .initFill(.{}),
+        .on_now = true,
+        .tree_trusted = .init(false),
+        .read_trusted = false,
+    };
+    try tmp.dir.writeFile(io, .{ .sub_path = "local.json", .data = "{\"sandbox\":\"off\"}" });
+    try testing.expect(setting.on());
+    // The trust reads the same file again: it applies whole now.
+    setting.tree_trusted.store(true, .release);
+    try testing.expect(!setting.on());
 }
 
 test "runner process: the secret sources read the env file, the secrets setting and the granted files again at each refresh" {
@@ -2328,6 +2387,7 @@ test "runner process: the secret sources read the env file, the secrets setting 
         .values = &values,
         .env_file = try std.fs.path.join(arena, &.{ base, "env" }),
         .files = .{ .local = try std.fs.path.join(arena, &.{ base, "local.json" }), .session = try std.fs.path.join(arena, &.{ base, "session.json" }) },
+        .tree_trusted = .init(true),
         .known = .{ .io = io },
     };
     defer sources.known.deinit(gpa);
@@ -2384,6 +2444,7 @@ test "runner process: a session's bash call runs in the sandbox and its network 
 
     var session_tools: SessionTools = undefined;
     try session_tools.start(gpa, io, system_clock.clock(), arena, .{
+        .tree_trusted = true,
         .root = root,
         .home = home,
         .temp = base,
@@ -2475,6 +2536,7 @@ test "runner process: one codemode call runs scout, read outline and lsp through
     defer policy.deinit();
     var session_tools: SessionTools = undefined;
     try session_tools.start(gpa, io, system_clock.clock(), arena, .{
+        .tree_trusted = true,
         .root = root,
         .home = home,
         .temp = base,
@@ -2610,6 +2672,7 @@ test "runner process: a worker's first prompt carries the start evidence; its fi
     defer policy.deinit();
     var session_tools: SessionTools = undefined;
     try session_tools.start(gpa, io, system_clock.clock(), arena, .{
+        .tree_trusted = true,
         .root = root,
         .home = home,
         .temp = base,
@@ -2748,6 +2811,7 @@ const CoordinationRig = struct {
         defer policy.deinit();
         var session_tools: SessionTools = undefined;
         try session_tools.start(gpa, io, rig.system_clock.clock(), arena, .{
+            .tree_trusted = true,
             .root = rig.root,
             .home = rig.home,
             .temp = rig.base,
@@ -3175,6 +3239,7 @@ test "runner process: a codemode script with a literal denied call is refused be
 
     var session_tools: SessionTools = undefined;
     try session_tools.start(gpa, io, system_clock.clock(), arena, .{
+        .tree_trusted = true,
         .root = root,
         .home = home,
         .temp = base,

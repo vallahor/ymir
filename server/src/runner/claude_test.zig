@@ -339,6 +339,41 @@ test "runner claude: lever bypass on: without an ask the full mode is bypassPerm
     try testing.expect(count(argv, "--allow-dangerously-skip-permissions") == 1 and count(argv, "--permission-mode bypassPermissions") == 1);
 }
 
+test "runner claude: tree trust args: an untrusted tree's child reads only the user's settings and no MCP config; a trusted tree's child reads all" {
+    var buffer: [claude_module.ARGV_MAX][]const u8 = undefined;
+    const common = [_][]const u8{ "claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-prompt-tool", "stdio" };
+    const untrusted = claude_module.claude_argv(&buffer, "claude", "s.json", true, .plan, "", "", false);
+    const untrusted_want = common ++ [_][]const u8{ "--setting-sources", "user", "--strict-mcp-config", "--settings", "s.json", "--permission-mode", "plan" };
+    try testing.expectEqual(untrusted_want.len, untrusted.len);
+    for (untrusted_want, untrusted) |want, got| try testing.expectEqualStrings(want, got);
+    const trusted = claude_module.claude_argv(&buffer, "claude", "s.json", true, .plan, "", "", true);
+    const trusted_want = common ++ [_][]const u8{ "--settings", "s.json", "--permission-mode", "plan" };
+    try testing.expectEqual(trusted_want.len, trusted.len);
+    for (trusted_want, trusted) |want, got| try testing.expectEqualStrings(want, got);
+    // Every flag at once fits the buffer.
+    const widest = claude_module.claude_argv(&buffer, "claude", "s.json", false, .plan, "opus", "id", false);
+    try testing.expectEqual(@as(usize, 22), widest.len);
+}
+
+test "runner claude: trust restart: the trust ends the idle child, and the next child reads all setting sources" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=args", null);
+    defer fixture.deinit();
+    fixture.claude.tree_trusted = false;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const before = try agent_turn(&fixture.claude, arena_state.allocator(), "hi");
+    try testing.expectEqual(@as(usize, 1), count(before, "--setting-sources user --strict-mcp-config"));
+    try testing.expect(fixture.claude.live);
+    fixture.claude.trust_tree();
+    try testing.expect(!fixture.claude.live);
+    const after = try agent_turn(&fixture.claude, arena_state.allocator(), "hi");
+    try testing.expectEqual(@as(usize, 0), count(after, "--setting-sources"));
+    try testing.expectEqual(@as(usize, 0), count(after, "--strict-mcp-config"));
+    try testing.expectEqual(@as(usize, 2), starts(&fixture));
+}
+
 /// Publishes one plugin with the one provider `provider`.
 fn publish_provider(registry: *plugin_registry.Registry, provider: plugin_descriptor.Provider) !void {
     var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
