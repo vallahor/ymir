@@ -250,7 +250,12 @@ pub const Status = struct {
 
     /// The row, one line high. `running`: a turn of the open session runs. `skills`: the
     /// "Skills (N)" button at the right end; true on its click.
-    pub fn draw(status: *const Status, ctx: *Context, running: bool, skills: ?SkillsButton) Error!bool {
+    pub fn draw(
+        status: *const Status,
+        ctx: *Context,
+        running: bool,
+        skills: ?SkillsButton,
+    ) Error!bool {
         const line = ctx.metrics.line;
         _ = try ymui.row_begin(ctx, @src(), .{
             .tag = "status",
@@ -315,7 +320,11 @@ pub const Status = struct {
         var clicked = false;
         if (skills) |button| {
             var skills_buffer: [PART_BYTES_MAX]u8 = undefined;
-            const skills_text = std.mem.print(&skills_buffer, "Skills ({d})", .{button.loaded}) catch "Skills";
+            const skills_text = std.mem.print(
+                &skills_buffer,
+                "Skills ({d})",
+                .{button.loaded},
+            ) catch "Skills";
             clicked = try ymui.button(ctx, @src(), skills_text, .{
                 .tag = "status_skills",
                 .style = .subtle,

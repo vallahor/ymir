@@ -615,7 +615,9 @@ fn mention_frames(frame_metrics: Metrics, comptime golden: []const u8) !void {
     try testing.expectEqualStrings("see @src/app.zig", app.composer.text());
     try testing.expectEqual(app_file.Pane.composer, app.focus);
     try testing.expect(!app.mention.visible());
-    try screen.t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'z', .mods = .{ .ctrl = true } } });
+    try screen.t.push(
+        .{ .key = .{ .code = .codepoint, .codepoint = 'z', .mods = .{ .ctrl = true } } },
+    );
     try screen.settle();
     try testing.expectEqualStrings("see @sr", app.composer.text());
 }
@@ -636,7 +638,10 @@ test "app mention: a big paste is a chip that Backspace takes whole; the send ex
     try screen.t.write_text("see ");
     const line = "line\n";
     var body: [mention_file.PASTE_LINES_MIN * line.len]u8 = undefined;
-    for (0..mention_file.PASTE_LINES_MIN) |index| @memcpy(body[index * line.len ..][0..line.len], line);
+    for (0..mention_file.PASTE_LINES_MIN) |index| @memcpy(
+        body[index * line.len ..][0..line.len],
+        line,
+    );
     try screen.t.paste(&body);
     try screen.settle();
     const typed = app.composer.text();
@@ -644,7 +649,9 @@ test "app mention: a big paste is a chip that Backspace takes whole; the send ex
     try testing.expect(std.mem.endsWith(u8, typed, mention_file.TOK_END ++ " "));
     try testing.expect(screen.ctx.find_tag("chip") != null);
     const sent = try app.composer.send_text(screen.arena.allocator());
-    try testing.expect(std.mem.startsWith(u8, sent, "see [Context #1] " ++ mention_file.CONTEXT_HEADER));
+    try testing.expect(
+        std.mem.startsWith(u8, sent, "see [Context #1] " ++ mention_file.CONTEXT_HEADER),
+    );
     try testing.expect(std.mem.endsWith(u8, sent, "ref 1 text:\n" ++ body ++ "\n"));
     try screen.t.press_key(.backspace, .{});
     try screen.t.press_key(.backspace, .{});
@@ -680,7 +687,13 @@ test "app mention: a name after a colon asks for the declarations; Enter puts on
     try screen.settle();
     try testing.expectEqual(Intent.find_symbols, app.take_intent());
     app.mention.asked = true;
-    const symbols = [_]wire.Symbol{.{ .path = "src/a.zig", .name = "Parser.next", .kind = .method, .signature = "fn next() void {}", .line = 2 }};
+    const symbols = [_]wire.Symbol{.{
+        .path = "src/a.zig",
+        .name = "Parser.next",
+        .kind = .method,
+        .signature = "fn next() void {}",
+        .line = 2,
+    }};
     try app.mention.set_symbols(gpa, "src/a.zig", "ne", .{ .symbols = &symbols, .state = .ready });
     try screen.settle();
     try testing.expect(screen.ctx.find_tag("mention_selected") != null);
@@ -691,7 +704,7 @@ test "app mention: a name after a colon asks for the declarations; Enter puts on
     try testing.expectEqual(Intent.none, app.take_intent());
 }
 
-test "app skills menu: the Skills (N) button opens it in the window; Available opens the others; Enter puts /skill:NAME" {
+test "app skills menu: Skills (N) opens it; Available opens the others; Enter puts /skill:NAME" {
     var screen: Screen = .{};
     try screen.init(cells);
     defer screen.deinit();
@@ -735,7 +748,10 @@ test "app skills menu: the Skills (N) button opens it in the window; Available o
         try testing.expect(!std.mem.startsWith(u8, row.label, palette_file.SKILL_PREFIX));
     }
     app.palette.skill_rows = true;
-    try testing.expectEqualStrings("skill:pdf", app.palette.top_rows("pdf", &app.status, &buffer)[0].label);
+    try testing.expectEqualStrings(
+        "skill:pdf",
+        app.palette.top_rows("pdf", &app.status, &buffer)[0].label,
+    );
     // The terminal has no button; a second click closes the window's menu.
     try screen.settle();
     try testing.expect(screen.ctx.find_tag("status_skills") == null);

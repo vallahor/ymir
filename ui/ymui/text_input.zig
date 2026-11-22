@@ -409,7 +409,17 @@ fn draw_lines(
                     });
                 }
                 const chips = if (caret_here) null else options.chips;
-                try draw_part(ctx, src, text, starts[index], part, index, color, options.role, chips);
+                try draw_part(
+                    ctx,
+                    src,
+                    text,
+                    starts[index],
+                    part,
+                    index,
+                    color,
+                    options.role,
+                    chips,
+                );
                 if (chosen) element.box_end(ctx);
             }
             element.box_end(ctx);
@@ -583,7 +593,10 @@ fn keys(
             },
             .paste => |paste| {
                 const raw = ctx.event_text(paste.text);
-                const hooked = if (options.paste_hook) |hook| hook.function(hook.context, raw) else null;
+                const hooked = if (options.paste_hook) |hook| hook.function(
+                    hook.context,
+                    raw,
+                ) else null;
                 const pasted = hooked orelse raw;
                 record(ctx, buffer, edit, options, .step, true);
                 if (options.multiline) {
@@ -761,7 +774,13 @@ const BINDINGS = [_]Binding{
     .{ .code = .end, .held = .none, .command = .line_end },
     .{ .code = .up, .held = .super, .command = .text_start },
     .{ .code = .down, .held = .super, .command = .text_end },
-    .{ .code = .codepoint, .codepoint = 'k', .held = .ctrl, .shift = .without, .command = .kill_line },
+    .{
+        .code = .codepoint,
+        .codepoint = 'k',
+        .held = .ctrl,
+        .shift = .without,
+        .command = .kill_line,
+    },
     .{ .code = .codepoint, .codepoint = 'a', .held = .ctrl, .command = .select_all },
     .{ .code = .codepoint, .codepoint = 'a', .held = .super, .command = .select_all },
     .{ .code = .codepoint, .codepoint = 'c', .held = .ctrl, .command = .copy },
@@ -775,7 +794,10 @@ const BINDINGS = [_]Binding{
 };
 
 fn held_of(mods: event_file.Modifiers) ?Held {
-    const count = @as(u8, @intFromBool(mods.alt)) + @intFromBool(mods.ctrl) + @intFromBool(mods.super);
+    const count = @as(
+        u8,
+        @intFromBool(mods.alt),
+    ) + @intFromBool(mods.ctrl) + @intFromBool(mods.super);
     if (count > 1) return null;
     if (mods.alt) return .alt;
     if (mods.ctrl) return .ctrl;
@@ -907,7 +929,10 @@ fn run_command(
             const at = if (scoped != null and scoped.? != caret) scoped.? else switch (unit) {
                 .word => text_edit.word_left(text, caret),
                 .line => line_start(text, caret),
-                .grapheme => if (edit.selected() and !extend) start else previous_boundary(text, caret),
+                .grapheme => if (edit.selected() and !extend) start else previous_boundary(
+                    text,
+                    caret,
+                ),
             };
             edit.move(at, extend);
             moved(options);

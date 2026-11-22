@@ -116,7 +116,10 @@ pub fn next(text: []const u8, from: u32) ?Mention {
                     fence = byte;
                     fence_width = width;
                 } else if (fence == byte and (fence_width == width or
-                    (fence_width >= FENCE_MIN and width >= fence_width and fence_line_start(text, at))))
+                    (fence_width >= FENCE_MIN and width >= fence_width and fence_line_start(
+                        text,
+                        at,
+                    ))))
                 {
                     fence = 0;
                     fence_width = 0;
@@ -260,7 +263,9 @@ fn selector_valid(selector: []const u8) bool {
             continue;
         }
         const later = !first and (is_digit(code_point) or text_edit.is_mark(code_point));
-        if (!(is_letter(code_point) or code_point == '_' or code_point == '$' or later)) return false;
+        if (!(is_letter(
+            code_point,
+        ) or code_point == '_' or code_point == '$' or later)) return false;
         first = false;
         at = text_edit.next_boundary(selector, at);
     }
@@ -351,7 +356,11 @@ pub fn active_at(text: []const u8, caret: u32) ?Active {
         from = mention.end;
         if (caret > mention.end) continue;
         if (caret - mention.start > SCAN_MAX) return null;
-        var active: Active = .{ .mention = mention, .caret = caret, .query_start = mention.path_start };
+        var active: Active = .{
+            .mention = mention,
+            .caret = caret,
+            .query_start = mention.path_start,
+        };
         if (mention.selectors_start > 0 and caret >= mention.selectors_start) {
             if (caret > mention.selectors_end) return null;
             var start = caret;
@@ -415,7 +424,13 @@ pub fn file_edit(text: []const u8, active: Active, path: []const u8) ?Edit {
 
 /// A selector row: `name` in place of the selector at the caret. With `bind`, or when the
 /// mention has no path, `path` also takes the mention's path.
-pub fn selector_edit(text: []const u8, active: Active, name: []const u8, path: []const u8, bind: bool) ?Edit {
+pub fn selector_edit(
+    text: []const u8,
+    active: Active,
+    name: []const u8,
+    path: []const u8,
+    bind: bool,
+) ?Edit {
     assert(active.in_selector());
     if (name.len > INSERT_BYTES_MAX) return null;
     const mention = active.mention;
@@ -630,7 +645,10 @@ pub const Menu = struct {
             !std.mem.eql(u8, typed, menu.query()) or
             (in_selector and !std.mem.eql(u8, mention_path_now, menu.mention_path()));
         menu.path_len = @intCast(mention_path_now.len);
-        if (mention_path_now.len <= PATH_BYTES_MAX) @memcpy(menu.path_bytes[0..mention_path_now.len], mention_path_now);
+        if (mention_path_now.len <= PATH_BYTES_MAX) @memcpy(
+            menu.path_bytes[0..mention_path_now.len],
+            mention_path_now,
+        );
         if (changed) {
             @memcpy(menu.query_bytes[0..typed.len], typed);
             menu.query_len = @intCast(typed.len);
@@ -700,11 +718,16 @@ pub const Menu = struct {
         menu.symbols_state = found.state;
         menu.bind_path = found.bind_path;
         for (found.symbols[0..@min(found.symbols.len, SYMBOLS_MAX)]) |symbol| {
-            if (!selector_representable(symbol.name) or symbol.name.len > INSERT_BYTES_MAX) continue;
+            if (!selector_representable(
+                symbol.name,
+            ) or symbol.name.len > INSERT_BYTES_MAX) continue;
             if (symbol.path.len > PATH_BYTES_MAX or !path_representable(symbol.path)) continue;
             const signature = symbol.signature[0..@min(symbol.signature.len, 160)];
             try menu.symbols.ensureUnusedCapacity(gpa, 1);
-            try menu.store.ensureUnusedCapacity(gpa, symbol.name.len + symbol.path.len + signature.len);
+            try menu.store.ensureUnusedCapacity(
+                gpa,
+                symbol.name.len + symbol.path.len + signature.len,
+            );
             menu.symbols.appendAssumeCapacity(.{
                 .name = menu.keep(symbol.name),
                 .path = menu.keep(symbol.path),
@@ -726,7 +749,11 @@ pub const Menu = struct {
         if (!menu.answered or !menu.answered_selector) return false;
         if (menu.path_len > PATH_BYTES_MAX) return false;
         if (!std.mem.eql(u8, menu.answered_bytes[0..menu.answered_len], menu.query())) return false;
-        return std.mem.eql(u8, menu.answered_path_bytes[0..menu.answered_path_len], menu.mention_path());
+        return std.mem.eql(
+            u8,
+            menu.answered_path_bytes[0..menu.answered_path_len],
+            menu.mention_path(),
+        );
     }
 
     /// The server has not answered the query yet.
@@ -764,7 +791,10 @@ pub const Menu = struct {
         if (menu.kind_selector()) return menu.kind_rows(buffer);
         if (menu.in_selector) {
             if (!menu.symbols_current()) return buffer[0..0];
-            for (0..menu.symbols.items.len) |index| buffer[index] = .{ .kind = .symbol, .index = @intCast(index) };
+            for (0..menu.symbols.items.len) |index| buffer[index] = .{
+                .kind = .symbol,
+                .index = @intCast(index),
+            };
             return buffer[0..menu.symbols.items.len];
         }
         const typed = menu.query();
@@ -772,7 +802,11 @@ pub const Menu = struct {
         for (0..menu.paths.items.len) |index| {
             if (typed.len <= palette_file.FILTER_BYTES_MAX) {
                 var runs: [palette_file.FILTER_BYTES_MAX]palette_file.Span = undefined;
-                if (palette_file.fuzzy_match(menu.path(@intCast(index)), typed, &runs) == null) continue;
+                if (palette_file.fuzzy_match(
+                    menu.path(@intCast(index)),
+                    typed,
+                    &runs,
+                ) == null) continue;
             }
             buffer[count] = .{ .kind = .file, .index = @intCast(index) };
             count += 1;
@@ -908,7 +942,13 @@ pub const Menu = struct {
                 null,
             .symbol => if (active.in_selector()) symbol: {
                 const symbol = menu.symbols.items[row.index];
-                break :symbol selector_edit(text, active, menu.stored(symbol.name), menu.stored(symbol.path), menu.bind_path);
+                break :symbol selector_edit(
+                    text,
+                    active,
+                    menu.stored(symbol.name),
+                    menu.stored(symbol.path),
+                    menu.bind_path,
+                );
             } else null,
         };
     }
@@ -963,7 +1003,10 @@ pub const Menu = struct {
             var symbol_detail: [SYMBOL_DETAIL_BYTES_MAX]u8 = undefined;
             const label, const detail = switch (row.kind) {
                 .file => .{ menu.path(row.index), "" },
-                .kind => .{ KIND_LABELS.get(kind_at(row.index)), KIND_MEANINGS.get(kind_at(row.index)) },
+                .kind => .{
+                    KIND_LABELS.get(kind_at(row.index)),
+                    KIND_MEANINGS.get(kind_at(row.index)),
+                },
                 .symbol => symbol: {
                     const symbol = menu.symbols.items[row.index];
                     const described = std.mem.print(&symbol_detail, "{t} · {s} · {s}", .{
@@ -1041,7 +1084,9 @@ pub fn chip_next(text: []const u8, from: u32) ?Range {
             start += NBSP.len;
         }
         at = label;
-        const label_end: u32 = @intCast(std.mem.findPos(u8, text, label, TOK_END) orelse return null);
+        const label_end: u32 = @intCast(
+            std.mem.findPos(u8, text, label, TOK_END) orelse return null,
+        );
         const name = text[label..label_end];
         if (name.len == 0 or name.len > LABEL_BYTES_MAX) continue;
         if (std.mem.findScalar(u8, name, '\n') != null) continue;
@@ -1073,7 +1118,11 @@ pub const Tokens = struct {
 
     /// The chip of a pasted text: the known one for the same text, or a new one. The slice lives
     /// until the next add. Null: a limit is reached.
-    pub fn add_paste(tokens: *Tokens, gpa: Allocator, body: []const u8) Allocator.Error!?[]const u8 {
+    pub fn add_paste(
+        tokens: *Tokens,
+        gpa: Allocator,
+        body: []const u8,
+    ) Allocator.Error!?[]const u8 {
         const lines = std.mem.count(u8, body, "\n") + 1;
         var label_buffer: [64]u8 = undefined;
         const label = std.mem.print(&label_buffer, "Pasted" ++ NBSP ++ "text" ++ NBSP ++ "·" ++
@@ -1083,7 +1132,12 @@ pub const Tokens = struct {
 
     /// The chip of `body`: the known one, or a new one; a label that another chip has takes a
     /// number (" 2", " 3").
-    fn add(tokens: *Tokens, gpa: Allocator, label: []const u8, body: []const u8) Allocator.Error!?[]const u8 {
+    fn add(
+        tokens: *Tokens,
+        gpa: Allocator,
+        label: []const u8,
+        body: []const u8,
+    ) Allocator.Error!?[]const u8 {
         assert(label.len <= LABEL_BYTES_MAX - 8);
         for (tokens.entries.items) |entry| {
             if (std.mem.eql(u8, tokens.slice(entry.body), body)) return tokens.slice(entry.text);
@@ -1107,7 +1161,10 @@ pub const Tokens = struct {
             tokens.bytes.appendSliceAssumeCapacity(body);
             tokens.entries.appendAssumeCapacity(.{
                 .text = .{ .start = text_start, .len = @intCast(text.len) },
-                .body = .{ .start = text_start + @as(u32, @intCast(text.len)), .len = @intCast(body.len) },
+                .body = .{
+                    .start = text_start + @as(u32, @intCast(text.len)),
+                    .len = @intCast(body.len),
+                },
             });
             return tokens.slice(tokens.entries.getLast().text);
         }
@@ -1126,7 +1183,11 @@ pub const Tokens = struct {
     /// chips in their first order), then the block: a table of the chips (ref, label, bytes and
     /// the byte offsets of their markers in the prose), then each chip's text after its
     /// "ref n text:" line. A text with no known chip stays as it is.
-    pub fn expand(tokens: *const Tokens, arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    pub fn expand(
+        tokens: *const Tokens,
+        arena: Allocator,
+        text: []const u8,
+    ) Allocator.Error![]const u8 {
         var out: std.ArrayList(u8) = .empty;
         var used: std.ArrayList(u32) = .empty;
         var starts: std.ArrayList(std.ArrayList(u32)) = .empty;
@@ -1182,7 +1243,12 @@ fn chip_label(text: []const u8) []const u8 {
     return text[TOK_PAD.len .. text.len - TOK_END.len];
 }
 
-fn put_print(out: *std.ArrayList(u8), arena: Allocator, comptime format: []const u8, args: anytype) Allocator.Error!void {
+fn put_print(
+    out: *std.ArrayList(u8),
+    arena: Allocator,
+    comptime format: []const u8,
+    args: anytype,
+) Allocator.Error!void {
     var buffer: [64]u8 = undefined;
     const printed = std.mem.print(&buffer, format, args) catch unreachable;
     try out.appendSlice(arena, printed);
@@ -1205,7 +1271,12 @@ fn put_cell(out: *std.ArrayList(u8), arena: Allocator, cell: []const u8) Allocat
             '\n' => try out.appendSlice(arena, "\\n"),
             '\r' => try out.appendSlice(arena, "\\r"),
             '\t' => try out.appendSlice(arena, "\\t"),
-            0...0x08, 0x0b, 0x0c, 0x0e...0x1f, 0x7f => try put_print(out, arena, "\\u{x:0>4}", .{byte}),
+            0...0x08, 0x0b, 0x0c, 0x0e...0x1f, 0x7f => try put_print(
+                out,
+                arena,
+                "\\u{x:0>4}",
+                .{byte},
+            ),
             else => try out.append(arena, byte),
         }
     }
@@ -1359,10 +1430,21 @@ test "mention: in a selector the popup asks for the declarations; a row binds a 
     try testing.expectEqualStrings(SEARCHING_TEXT, menu.status(0).?);
     try testing.expectEqualStrings("src", menu.mention_path());
     const symbols = [_]wire.Symbol{
-        .{ .path = "src/a.zig", .name = "Parser.parse", .kind = .method, .signature = "fn parse() void {", .line = 4 },
+        .{
+            .path = "src/a.zig",
+            .name = "Parser.parse",
+            .kind = .method,
+            .signature = "fn parse() void {",
+            .line = 4,
+        },
         .{ .path = "src/b.zig", .name = "impl A for B", .kind = .section },
     };
-    try menu.set_symbols(gpa, "src", "pa", .{ .symbols = &symbols, .state = .ready, .bind_path = true });
+    try menu.set_symbols(
+        gpa,
+        "src",
+        "pa",
+        .{ .symbols = &symbols, .state = .ready, .bind_path = true },
+    );
     try testing.expect(!menu.searching());
     var buffer: [ROWS_MAX]Row = undefined;
     const listed = menu.rows(&buffer);

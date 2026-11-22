@@ -75,7 +75,11 @@ pub const SkillsMenu = struct {
         if (menu.sub_shown) {
             assert(available > 0);
             switch (menu_key) {
-                .up, .down => menu.sub_cursor = palette_file.step_cursor(menu.sub_cursor, available, menu_key == .up),
+                .up, .down => menu.sub_cursor = palette_file.step_cursor(
+                    menu.sub_cursor,
+                    available,
+                    menu_key == .up,
+                ),
                 .home => menu.sub_cursor = 0,
                 .end => menu.sub_cursor = available - 1,
                 .left, .escape => menu.sub_shown = false,
@@ -86,14 +90,20 @@ pub const SkillsMenu = struct {
         }
         const count = loaded + 2;
         switch (menu_key) {
-            .up, .down => menu.cursor = palette_file.step_cursor(menu.cursor, count, menu_key == .up),
+            .up, .down => menu.cursor = palette_file.step_cursor(
+                menu.cursor,
+                count,
+                menu_key == .up,
+            ),
             .home => menu.cursor = 0,
             .end => menu.cursor = count - 1,
             .left => {},
             .escape => menu.close(),
             .right, .enter => {
                 if (menu.cursor < loaded) {
-                    if (menu_key == .enter) return .{ .insert = nth_skill(palette, true, menu.cursor).? };
+                    if (menu_key == .enter) return .{
+                        .insert = nth_skill(palette, true, menu.cursor).?,
+                    };
                 } else if (menu.cursor == loaded) {
                     if (available > 0) {
                         menu.sub_shown = true;
@@ -117,14 +127,33 @@ pub const SkillsMenu = struct {
         const width = ctx.text_size(.ui, "x").width * WIDTH_CHARS;
         var choice: ?Choice = null;
         _ = try ymui.row_begin(ctx, @src(), .{ .tag = "skills_body", .gap = .sm });
-        _ = try ymui.column_begin(ctx, @src(), .{ .tag = "skills_main", .width = .{ .fixed = width } });
+        _ = try ymui.column_begin(
+            ctx,
+            @src(),
+            .{ .tag = "skills_main", .width = .{ .fixed = width } },
+        );
         if (loaded == 0) {
-            _ = try ymui.label(ctx, @src(), LOADED_NONE_TEXT, .{ .role = .small, .color = .faint, .wrap = .none });
+            _ = try ymui.label(
+                ctx,
+                @src(),
+                LOADED_NONE_TEXT,
+                .{ .role = .small, .color = .faint, .wrap = .none },
+            );
         }
-        if (try skill_rows(ctx, palette, true, menu.cursor, !menu.sub_shown)) |entry| choice = .{ .insert = entry };
+        if (try skill_rows(
+            ctx,
+            palette,
+            true,
+            menu.cursor,
+            !menu.sub_shown,
+        )) |entry| choice = .{ .insert = entry };
         var available_buffer: [48]u8 = undefined;
         const available_text = if (available > 0)
-            std.mem.print(&available_buffer, "Available skills ({d})  ›", .{available}) catch "Available skills"
+            std.mem.print(
+                &available_buffer,
+                "Available skills ({d})  ›",
+                .{available},
+            ) catch "Available skills"
         else
             AVAILABLE_NONE_TEXT;
         const available_lit = menu.cursor == loaded or menu.sub_shown;
@@ -144,8 +173,18 @@ pub const SkillsMenu = struct {
         })) choice = .manage;
         ymui.column_end(ctx);
         if (menu.sub_shown) {
-            _ = try ymui.column_begin(ctx, @src(), .{ .tag = "skills_sub", .width = .{ .fixed = width } });
-            if (try skill_rows(ctx, palette, false, menu.sub_cursor, true)) |entry| choice = .{ .insert = entry };
+            _ = try ymui.column_begin(
+                ctx,
+                @src(),
+                .{ .tag = "skills_sub", .width = .{ .fixed = width } },
+            );
+            if (try skill_rows(
+                ctx,
+                palette,
+                false,
+                menu.sub_cursor,
+                true,
+            )) |entry| choice = .{ .insert = entry };
             ymui.column_end(ctx);
         }
         ymui.row_end(ctx);
@@ -186,7 +225,11 @@ fn skill_rows(ctx: *Context, palette: *const Palette, on: bool, cursor: u32, lit
 
 /// A skill's name without its `skill:` prefix.
 pub fn skill_name(label: []const u8) []const u8 {
-    if (std.mem.startsWith(u8, label, palette_file.SKILL_PREFIX)) return label[palette_file.SKILL_PREFIX.len..];
+    if (std.mem.startsWith(
+        u8,
+        label,
+        palette_file.SKILL_PREFIX,
+    )) return label[palette_file.SKILL_PREFIX.len..];
     return label;
 }
 
@@ -255,7 +298,10 @@ test "skills menu: the loaded skills, Available opens the others, Left closes, E
     try testing.expect(!menu.sub_shown);
     try testing.expectEqual(null, menu.press(.right, &palette));
     const picked = menu.press(.enter, &palette).?;
-    try testing.expectEqualStrings("pdf", skill_name(palette.text(palette.entries.items[picked.insert].name)));
+    try testing.expectEqualStrings(
+        "pdf",
+        skill_name(palette.text(palette.entries.items[picked.insert].name)),
+    );
 }
 
 test "skills menu: Enter on a loaded skill, End and Enter manage, Escape closes the submenu first" {
@@ -265,7 +311,10 @@ test "skills menu: Enter on a loaded skill, End and Enter manage, Escape closes 
     var menu: SkillsMenu = .{};
     menu.open();
     const loaded = menu.press(.enter, &palette).?;
-    try testing.expectEqualStrings("odin", skill_name(palette.text(palette.entries.items[loaded.insert].name)));
+    try testing.expectEqualStrings(
+        "odin",
+        skill_name(palette.text(palette.entries.items[loaded.insert].name)),
+    );
     try testing.expectEqual(null, menu.press(.end, &palette));
     try testing.expectEqual(Choice.manage, menu.press(.enter, &palette).?);
     menu.open();

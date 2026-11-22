@@ -107,16 +107,20 @@ fn is_digit(code_point: u21) bool {
 }
 
 fn is_lower(code_point: u21) bool {
-    return (code_point >= 'a' and code_point <= 'z') or (code_point >= 0xdf and code_point <= 0xff and code_point != 0xf7);
+    if (code_point >= 'a' and code_point <= 'z') return true;
+    return code_point >= 0xdf and code_point <= 0xff and code_point != 0xf7;
 }
 
 fn is_upper(code_point: u21) bool {
-    return (code_point >= 'A' and code_point <= 'Z') or (code_point >= 0xc0 and code_point <= 0xde and code_point != 0xd7);
+    if (code_point >= 'A' and code_point <= 'Z') return true;
+    return code_point >= 0xc0 and code_point <= 0xde and code_point != 0xd7;
 }
 
 /// A letter or a digit: not a space, a mark or punctuation.
 pub fn is_alphanumeric(code_point: u21) bool {
-    return !is_space(code_point) and !is_mark(code_point) and !is_punctuation(code_point) and code_point >= 0x30;
+    return !is_space(
+        code_point,
+    ) and !is_mark(code_point) and !is_punctuation(code_point) and code_point >= 0x30;
 }
 
 /// A code point of a word: a letter, a digit or '_'.
@@ -244,9 +248,15 @@ pub fn word_left(text: []const u8, at: u32) u32 {
         end = before;
     }
     if (end == 0) return 0;
-    const floor = code_point_start_after(text, @max(line_start(text, end), end -| WORD_WINDOW), end);
+    const floor = code_point_start_after(
+        text,
+        @max(line_start(text, end), end -| WORD_WINDOW),
+        end,
+    );
     var base = previous_boundary(text, end);
-    while (base > floor and is_mark(code_point_at(text, base))) base = previous_boundary(text, base);
+    while (base > floor and is_mark(
+        code_point_at(text, base),
+    )) base = previous_boundary(text, base);
     if (is_word(code_point_at(text, base))) return word_start(text, end, floor);
     // A run of punctuation is one word.
     var start = end;

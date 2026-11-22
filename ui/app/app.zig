@@ -303,7 +303,10 @@ pub const App = struct {
     }
 
     /// Marks `id` as the open session and selects it; the timeline view starts again.
-    pub fn set_current(app: *App, id: []const u8) (Allocator.Error || error{SessionIdTooLong})!void {
+    pub fn set_current(
+        app: *App,
+        id: []const u8,
+    ) (Allocator.Error || error{SessionIdTooLong})!void {
         if (id.len == 0 or id.len > SESSION_ID_BYTES_MAX) return error.SessionIdTooLong;
         // The composer keeps a draft per session.
         const same = if (app.current()) |old| std.mem.eql(u8, old, id) else false;
@@ -446,7 +449,10 @@ pub const App = struct {
             if (app.palette.take_keys(ctx, &app.status)) |action| app.palette_action(action);
         } else {
             if (app.skills.shown) {
-                if (app.skills.take_keys(ctx, &app.palette)) |choice| try app.skills_choice(ctx, choice);
+                if (app.skills.take_keys(
+                    ctx,
+                    &app.palette,
+                )) |choice| try app.skills_choice(ctx, choice);
             } else if (app.focus == .composer) {
                 app.menu_keys(ctx);
                 try app.mention_keys(ctx);
@@ -533,7 +539,11 @@ pub const App = struct {
         app.follow_menu(ctx);
         try app.follow_mention(ctx);
         if (status_lines > 0) {
-            if (try app.status.draw(ctx, app.turn_running(), app.skills_button())) app.toggle_skills(ctx);
+            if (try app.status.draw(
+                ctx,
+                app.turn_running(),
+                app.skills_button(),
+            )) app.toggle_skills(ctx);
         }
         frame_layout.card_end(ctx);
         if (cards.right > 0) {
@@ -589,7 +599,11 @@ pub const App = struct {
 
     /// A skill row puts `/skill:NAME ` at the start of the prompt as one undo step; "Manage
     /// skills…" opens the settings navigation.
-    fn skills_choice(app: *App, ctx: *Context, choice: skills_menu_file.Choice) Allocator.Error!void {
+    fn skills_choice(
+        app: *App,
+        ctx: *Context,
+        choice: skills_menu_file.Choice,
+    ) Allocator.Error!void {
         ctx.refresh(@src());
         app.skills.close();
         switch (choice) {
@@ -729,7 +743,10 @@ pub const App = struct {
             .menu => try app.menu.draw(ctx, &app.palette, &app.status),
             .mention => try app.mention.draw(ctx),
             .skills => {
-                if (try app.skills.draw(ctx, &app.palette)) |choice| try app.skills_choice(ctx, choice);
+                if (try app.skills.draw(
+                    ctx,
+                    &app.palette,
+                )) |choice| try app.skills_choice(ctx, choice);
             },
         }
         switch (app.popup_style) {
