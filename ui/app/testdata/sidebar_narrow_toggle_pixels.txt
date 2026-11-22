@@ -3,25 +3,39 @@ rectangle 0,0 700x200 color=background radius=none tag=app
 scissor_start 290.5,5 98x24
 text 294.5,9 88x16 role=ui color=strong "New session"
 scissor_end 0,0 0x0
-text 394.5,9 16x16 role=ui color=muted "⋯" icon=more
-rectangle 649,5 46x24 color=surface radius=group tag=panel_pair
-text 653,9 16x16 role=ui color=muted "◧" icon=panel_left
-text 675,9 16x16 role=ui color=muted "◨" icon=panel_right
+text 398.5,9 8x16 role=ui color=muted "⋯" icon=more
+rectangle 649,5 46x24 color=surface radius=round tag=panel_pair
+text 657,9 8x16 role=ui color=muted "◧" icon=panel_left
+text 679,9 8x16 role=ui color=muted "◨" icon=panel_right
 scissor_start 2,32 696x166
-rectangle 2,32 696x32 color=background radius=none tag=center_tabs
-rectangle 2,34 52x30 color=surface radius=round tag=main_tab
-text 12,41 32x16 role=ui color=strong "Main"
-text 61,38 16x16 role=ui color=muted "+" icon=plus
-rectangle 2,64 696x134 color=surface radius=card
-text 14,66 176x16 role=ui color=muted "Send a prompt to start"
-scissor_start 2,144 696x20
-rectangle 2,144 696x20 color=surface radius=none tag=prompt
-border 2,144 696x20 color=focus kind=focus radius=none width=2,2,2,2 tag=prompt
+rectangle 2,32 696x166 color=surface radius=round tag=center_card
+text 14,34 176x16 role=ui color=muted "Send a prompt to start"
+scissor_start 10,72 680x100
+rectangle 10,72 680x100 color=background radius=pill tag=prompt_card
+scissor_start 18,80 664x16
 scissor_end 0,0 0x0
-scissor_start 2,164 696x20
-text 506,166 64x16 role=ui color=muted "no model" tag=status_model
-text 574,166 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
-text 658,166 40x16 role=ui color=muted "$0.00" tag=status_cost
+scissor_start 18,136 664x28
+scissor_start 18,136 28x28
+text 28,142 8x16 role=ui color=muted "⌕" icon=paperclip
+scissor_end 0,0 0x0
+scissor_start 50,136 78x28
+text 54,143 70x14 role=small color=muted "no model ▾"
+scissor_end 0,0 0x0
+scissor_start 554,136 64x28
+text 558,143 56x14 role=small color=muted "Access ▾"
+scissor_end 0,0 0x0
+scissor_start 622,136 28x28
+text 632,142 8x16 role=ui color=muted "♩" icon=mic
+scissor_end 0,0 0x0
+scissor_start 654,136 28x28
+rectangle 654,136 28x28 color=border radius=pill tag=send
+text 664,142 8x16 role=ui color=surface "↑" icon=arrow_up
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-caret 4,146 1x16 shape=bar
+border 10,72 680x100 color=focus kind=focus radius=pill width=2,2,2,2 tag=prompt_card
+scissor_end 0,0 0x0
+scissor_start 2,172 696x20
+text 2,175 7x14 role=small color=muted "…"
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+caret 18,80 1x16 shape=bar

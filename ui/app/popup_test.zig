@@ -812,7 +812,7 @@ fn status_frames(frame_metrics: Metrics, comptime golden: []const u8) !void {
     app.timeline.turn_status = .running;
     try screen.settle();
     try testing.expect(screen.ctx.find_tag("spinner") != null);
-    try testing.expect(screen.ctx.find_tag("status_mode") != null);
+    try testing.expect(screen.ctx.find_tag("access") != null);
     try expect_golden(golden, screen.t.recorded());
     try screen.t.push(.focus_lost);
     try screen.settle();
@@ -841,7 +841,7 @@ test "app status: the chosen model shows; one the agent cannot run gets a no key
     // No model: the row says so, with no mark.
     try screen.settle();
     const t = &screen.t;
-    try testing.expect(std.mem.indexOf(u8, t.recorded(), "\"no model\" tag=status_model") != null);
+    try testing.expect(std.mem.indexOf(u8, t.recorded(), "\"no model ▾\"") != null);
     try testing.expect(screen.ctx.find_tag("status_no_key") == null);
 
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -853,7 +853,7 @@ test "app status: the chosen model shows; one the agent cannot run gets a no key
     const no_key_state = try std.json.parseFromSliceLeaky(wire.Value, arena, no_key, .{});
     app.status.set_setting("x-ymir/state", no_key_state);
     try screen.settle();
-    const model = "\"anthropic/x\" tag=status_model";
+    const model = "\"anthropic/x ▾\"";
     try testing.expect(std.mem.indexOf(u8, t.recorded(), model) != null);
     const mark = "color=warning \"no key\" tag=status_no_key";
     try testing.expect(std.mem.indexOf(u8, t.recorded(), mark) != null);
@@ -863,7 +863,7 @@ test "app status: the chosen model shows; one the agent cannot run gets a no key
     const runs_state = try std.json.parseFromSliceLeaky(wire.Value, arena, runs, .{});
     app.status.set_setting("x-ymir/state", runs_state);
     try screen.settle();
-    const default_model = "\"claude-code/default\" tag=status_model";
+    const default_model = "\"claude-code/default ▾\"";
     try testing.expect(std.mem.indexOf(u8, t.recorded(), default_model) != null);
     try testing.expect(screen.ctx.find_tag("status_no_key") == null);
 }

@@ -499,7 +499,8 @@ pub const App = struct {
         else
             .none;
         // The popups that float above the composer leave it the keys.
-        const above = popup == .menu or popup == .mention or popup == .skills or
+        const footer_menu = popup == .palette and app.palette.from_footer;
+        const above = footer_menu or popup == .menu or popup == .mention or popup == .skills or
             (popup == .grammars and notice);
         const modal = app.popup_style == .modal and
             (popup == .card or popup == .grammars or popup == .palette) and !above;
@@ -683,14 +684,34 @@ pub const App = struct {
         if (popup != .none and !above) try app.draw_popup(ctx, popup, card_row);
         // The menu, the file list and the grammar notice float above the composer: its box is
         // their parent.
-        _ = try ymui.column_begin(ctx, @src(), .{ .tag = "composer_area", .width = .grow });
+        const inset: f32 = @floatFromInt(ctx.metrics.space(.md));
+        const width = @max(0, center.width - 2 * inset);
+        _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_x = .center });
+        _ = try ymui.column_begin(ctx, @src(), .{
+            .tag = "composer_area",
+            .width = .{ .fixed = width },
+        });
         if (above) try app.draw_popup(ctx, popup, card_row);
         const typed = try app.composer.draw(app.gpa, ctx, .{
-            .focused = app.focus == .composer and (popup == .none or above),
+            .focused = app.focus == .composer and (popup == .none or (above and popup != .palette)),
             .timeline = &app.timeline,
             .lines_max = center.prompt_lines,
+            .status = &app.status,
+            .width = width,
+            .running = app.turn_running(),
         });
         ymui.column_end(ctx);
+        ymui.row_end(ctx);
+        switch (typed.action) {
+            .none => {},
+            .model, .access => if (app.current() != null) {
+                app.palette.open_footer(if (typed.action == .model) .model else .access);
+                if (!app.palette.loaded) app.ask(.palette_load);
+                ctx.refresh(@src());
+            },
+            .send => app.ask(.submit),
+            .stop => app.ask(.interrupt),
+        }
         if (typed.focused) app.focus = .composer;
         if (typed.submitted) app.ask(.submit);
         app.follow_menu(ctx);
@@ -786,7 +807,10 @@ pub const App = struct {
             else
                 .{ .layer = .modal, .placement = .center },
             .card => .{ .layer = .modal, .placement = .center },
-            .palette => .{ .layer = .modal, .placement = .top },
+            .palette => if (app.palette.from_footer)
+                .{ .layer = .menu, .placement = .above, .trap = true }
+            else
+                .{ .layer = .modal, .placement = .top },
             .menu, .mention, .skills => .{ .layer = .menu, .placement = .above },
         };
         options.card.tag = @tagName(popup);
@@ -807,7 +831,9 @@ pub const App = struct {
             .grammars => {
                 if (try app.grammars.draw(ctx)) |answer| app.grammar_answer(answer);
             },
-            .palette => try app.palette.draw(ctx, &app.status),
+            .palette => {
+                if (try app.palette.draw(ctx, &app.status)) |action| app.palette_action(action);
+            },
             .menu => try app.menu.draw(ctx, &app.palette, &app.status),
             .mention => try app.mention.draw(ctx),
             .skills => {
