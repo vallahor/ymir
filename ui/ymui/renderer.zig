@@ -62,12 +62,14 @@ pub fn run_frame(ctx: *context.Context, renderer: anytype, build: anytype) !comm
         .metrics = renderer.metrics(),
         .events = renderer.events(),
         .measure = .of(renderer),
+        .now_ms = if (@hasDecl(@TypeOf(renderer.*), "now_ms")) renderer.now_ms() else 0,
     });
     build.run(ctx) catch |err| {
         context.cancel(ctx);
         return err;
     };
     const frame = try context.end(ctx);
+    if (frame.extras.clipboard) |span| renderer.clipboard_set(frame.bytes(span));
     try renderer.end_frame(&frame);
     return frame;
 }
