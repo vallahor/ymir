@@ -15,6 +15,11 @@ const Stage = enum { initial, settle, ready, edit, show, move, dismiss, invalida
 const stages = std.enums.values(Stage);
 const Captures = [stages.len]?gui.png.Image;
 
+test {
+    _ = @import("cache_target_test.zig");
+    _ = @import("cache_mutations.zig");
+}
+
 fn rect(x: f32, y: f32, width: f32, height: f32) Rect {
     return .{ .x = x, .y = y, .width = width, .height = height };
 }
