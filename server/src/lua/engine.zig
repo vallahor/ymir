@@ -299,6 +299,8 @@ pub const StreamGate = struct {
         ev: *const Eval,
         /// The statements not run yet were parsed into the nodes from this one.
         first_node: u32,
+        /// The main chunk's statements so far, the batch's last: valid during the check.
+        statements: []const ast.NodeId,
         /// No statement comes after these.
         last: bool,
     };
@@ -378,7 +380,13 @@ fn stream_main(ev: *Eval, p: *Parser, source: lexer.Source, options: Options, ga
         const last = step == .done;
         // After a `return` ran, the rest is parsed for its syntax only.
         if (returned == null) {
-            const batch: StreamGate.Batch = .{ .tree = &p.ast, .ev = ev, .first_node = first_node, .last = last };
+            const batch: StreamGate.Batch = .{
+                .tree = &p.ast,
+                .ev = ev,
+                .first_node = first_node,
+                .statements = p.stream_statements(),
+                .last = last,
+            };
             const verdict: StreamGate.Verdict = if (gate) |g| try g.check(g.context, batch) else .run;
             switch (verdict) {
                 .hold => assert(!last),

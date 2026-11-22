@@ -688,6 +688,62 @@ test "agent core: the gate denies, asks and the answer lets the call run" {
     try h.finish();
 }
 
+test "agent core: a direct special tool meets the gate; a refused one never runs" {
+    const Gate = struct {
+        count: usize = 0,
+        fn check(context: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
+            const gate: *@This() = @ptrCast(@alignCast(context.?));
+            _ = call;
+            gate.count += 1;
+            return .{ .deny = "Blocked by the test probe." };
+        }
+    };
+    const names = [_][]const u8{
+        "test_run", "skill", "git_state", "worker", "msg", "read_link", "plan", "consult",
+    };
+    var record: std.ArrayList(u8) = .empty;
+    defer record.deinit(testing.allocator);
+    try record.appendSlice(testing.allocator, "data: {\"choices\":[{\"index\":0,\"delta\":" ++
+        "{\"role\":\"assistant\",\"tool_calls\":[");
+    for (names, 0..) |name, index| {
+        if (index > 0) try record.append(testing.allocator, ',');
+        const call = "{{\"index\":{d},\"id\":\"{s}\",\"type\":\"function\"," ++
+            "\"function\":{{\"name\":\"{s}\",\"arguments\":\"{{}}\"}}}}";
+        try record.print(testing.allocator, call, .{ index, name, name });
+    }
+    try record.appendSlice(testing.allocator, "]},\"finish_reason\":null}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+        "data: [DONE]\n\n");
+    const replies = [_]fake.Reply{
+        .{ .recorded = record.items },
+        .{ .script = .{ .text = "ok" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{};
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    var gate: Gate = .{};
+    h.native.gate = .{ .context = &gate, .check_fn = Gate.check };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt("go");
+    try pull(&h.native, &out, null);
+    const results = h.native.history.items()[2].blocks;
+    try testing.expectEqual(names.len, results.len);
+    for (results, names) |block, name| {
+        try testing.expectEqualStrings(name, block.tool_result.call_id);
+        try testing.expect(block.tool_result.is_error);
+        const text = block.tool_result.parts[0].text;
+        try testing.expect(std.mem.startsWith(u8, text, "Blocked by the test probe."));
+    }
+    try testing.expectEqual(names.len, gate.count);
+    // No handler ran.
+    try testing.expectEqualStrings("", t.runs.items);
+    try h.finish();
+}
+
 test "agent core: an answer to another call id leaves the ask open" {
     const Gate = struct {
         fn check(_: ?*anyopaque, call: seam.ToolCall) seam.GateResult {

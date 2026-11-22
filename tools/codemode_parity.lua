@@ -18,18 +18,30 @@
 -- Both texts are normalized as in server/src/runner/codemode_text_golden_test.zig: the repository folder becomes
 -- ROOT, a duration " DIGITS ms" becomes " N ms" and a word that holds "/ymir-out/" becomes SPILL. Prints per case
 -- `same`, `differs` with the first different byte and a window of each text, or `not run` with the reason; then the
--- counts per set. --out DIR keeps both texts of each case that is not the same. A case in EXPECTED differs on
--- purpose: it prints `expected` with the reason and does not fail the run. Exit 0 when every other case is the same,
+-- counts per set. --out DIR keeps both texts of each case that is not the same. An exact approved pair
+-- prints `expected` with the reason and does not fail the run. Exit 0 when every other case is the same,
 -- 1 when one differs or did not run, 2 on a usage error.
 
--- The cases whose texts differ by design, with the reason.
-local EXPECTED = {
-  ["vm/17"] = "codemode has no parallel helper: a call to it is an unknown name",
-  -- The reference keeps its project state in the checkout (.ymir/local) and its find lists the
-  -- hidden and ignored files a glob matches, so its list holds that state; this server keeps
-  -- the state in --state. The tree of the case gives both servers the same 4 files.
-  ["golden/find_limit"] = "the reference lists its own state folder .ymir/local in the checkout",
-}
+-- B5 removes parallel. No other result on this script has that exemption.
+local function expected_difference(id, ref, zig, vm_text, guide)
+  if id == "vm/57" and ref.is_error and zig.is_error then
+    -- B4 deletes the internal runner lookup, not the failed step or its later statements.
+    local old = "summary: call 2 failed (line 14): bash; 1 ok; 9 not run\n" ..
+      "calls[1]{n,status,tool,arg:raw}:\n  1,ok,test_run,runners\n"
+    local new = "summary: call 1 failed (line 14): bash; 0 ok; 9 not run\n"
+    local i, j = ref.text:find(old, 1, true)
+    if i and ref.text:sub(1, i - 1) .. new .. ref.text:sub(j + 1) == zig.text then
+      return "B4: only the internal runner lookup and its call number differ"
+    end
+  end
+  if id ~= "vm/17" or ref.is_error or not zig.is_error then return nil end
+  local ref_text = "function\n[]\n" .. ("parallel requires a dense callback list\n"):rep(6) ..
+    "parallel callback must return a distinct live tool handle\n" ..
+    "cannot read a.txt: Not_Exist\nNearest folder that exists: .. It has: data/, docs/, src/."
+  if ref.text == ref_text .. guide and zig.text == vm_text .. guide then
+    return "B5: parallel is absent; the name check rejects the call before any effect"
+  end
+end
 
 local USAGE = "usage: ymir-server script tools/codemode_parity.lua REF ZIG [--fake FILE] [--out DIR] [FILTER...]\n"
 
@@ -62,10 +74,6 @@ while arg[at] do
     at = at + 1
   end
 end
-if path.sep == "\\" then
-  print("skip all: the host does not run on Windows")
-  os.exit(0)
-end
 for _, file in ipairs({ ref, zig, fake_bin }) do
   if not fs.exists(file) then
     io.stderr:write("codemode_parity: no file " .. file .. "\n")
@@ -90,10 +98,17 @@ local ENV_PATH = "PATH=/usr/bin:/bin:/usr/sbin:/sbin"
 -- The cases: { set, name, code }.
 local cases = {}
 local tree = {}
+-- The cases each filter selects: a filter that selects none stops the run.
+local selected = {}
 local function add(set, name, code)
   local id = set .. "/" .. name
   local keep = #filters == 0
-  for _, f in ipairs(filters) do keep = keep or id:find(f, 1, true) ~= nil end
+  for i, f in ipairs(filters) do
+    if id:find(f, 1, true) ~= nil then
+      keep = true
+      selected[i] = (selected[i] or 0) + 1
+    end
+  end
   if keep then
     assert(#cases < CASES_MAX, "more than " .. CASES_MAX .. " cases")
     cases[#cases + 1] = { set = set, name = name, code = code }
@@ -105,14 +120,36 @@ local function lines_of(file)
   for line in text:gmatch("[^\n]+") do out[#out + 1] = line end
   return out
 end
+local vm_text, guide
 for i, line in ipairs(lines_of(GOLDEN)) do
   local v = json.decode(line)
+  if v.name == "empty" then guide = v.text:match("^%(no output%)(\n.*)$") end
   if i == 1 then tree = v.tree else add("golden", v.name, v.code) end
 end
-for i, line in ipairs(lines_of(VM_GOLDEN)) do add("vm", ("%02d"):format(i), json.decode(line).code) end
+for i, line in ipairs(lines_of(VM_GOLDEN)) do
+  local row = json.decode(line)
+  if i == 17 then vm_text = row.text end
+  add("vm", ("%02d"):format(i), row.code)
+end
+assert(vm_text and guide, "missing case 17 or the empty-result guide")
 -- The bench chunks: `{ name = "N", code = [[...]] }`; a newline right after `[[` is not part of the string.
 for name, code in assert(fs.read(BENCH)):gmatch('{ name = "([%w_]+)", code = %[%[\n?(.-)%]%] }') do
   add("bench", name, code)
+end
+for i, f in ipairs(filters) do
+  if not selected[i] then
+    io.stderr:write("codemode_parity: the filter " .. f .. " selects no case\n")
+    os.exit(2)
+  end
+end
+if #cases == 0 then
+  io.stderr:write("codemode_parity: no case\n")
+  os.exit(2)
+end
+
+if path.sep == "\\" then
+  print("blocked: the host does not run on Windows")
+  os.exit(1)
 end
 
 -- The short root: the host socket path has about 100 bytes at most. Its real path, because /tmp is a link on macOS.
@@ -160,7 +197,9 @@ local function normal(text, roots)
 end
 
 local function git(home, repo, ...)
-  local argv = { "env", "-i", ENV_PATH, "HOME=" .. home, "git", "-C", repo, "-c", "user.name=ymir", "-c",
+  local date = "2000-01-01T00:00:00Z"
+  local argv = { "env", "-i", ENV_PATH, "HOME=" .. home, "GIT_AUTHOR_DATE=" .. date,
+    "GIT_COMMITTER_DATE=" .. date, "git", "-C", repo, "-c", "user.name=ymir", "-c",
     "user.email=ymir@example.com", "-c", "commit.gpgsign=false" }
   for _, a in ipairs({ ... }) do argv[#argv + 1] = a end
   local r = proc.run(argv, { timeout = 60 })
@@ -343,12 +382,13 @@ for index, case in ipairs(cases) do
     if got.zig then keep(case, "zig", got.zig.text) end
   else
     local at = first_difference(got.ref.text, got.zig.text)
+    local reason = expected_difference(id, got.ref, got.zig, vm_text, guide)
     if not at and got.ref.is_error == got.zig.is_error then
       count.same = count.same + 1
       print("same     " .. id)
-    elseif EXPECTED[id] then
+    elseif reason then
       count.expected = count.expected + 1
-      print(("expected %s: %s"):format(id, EXPECTED[id]))
+      print(("expected %s: %s"):format(id, reason))
       keep(case, "ref", got.ref.text)
       keep(case, "zig", got.zig.text)
     else

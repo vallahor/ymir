@@ -59,10 +59,6 @@ const ReFunction = enum {
     }
 };
 
-/// The names `tools.NAME` gives through its __index, not its table: the wait helper of the
-/// script (codemode.zig: lua_wait_any).
-pub const WAIT_ALIASES = [_][]const u8{ "wait", "read_mail" };
-
 /// The prefixes a client puts before a tool name: `tools.mcp__ymir__read` is `tools.read`.
 const TOOL_PREFIXES = [_][]const u8{ "mcp__ymir__", "ymir__" };
 
@@ -204,7 +200,6 @@ fn call_problem(arena: Allocator, tree: *const Ast, id: NodeId, defined: *const 
         const tools = value.raw_get_str(reach.objects, reach.globals, "tools");
         if (tools.kind != .table) return null;
         if (value.raw_get_str(reach.objects, tools.u.t, name).kind != .nil) return null;
-        if (is_tool(name, &WAIT_ALIASES)) return null;
         if (unprefixed(name)) |base| {
             if (is_tool(base, reach.tool_names)) return null;
         }

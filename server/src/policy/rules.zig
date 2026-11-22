@@ -28,6 +28,8 @@ pub const Rule = struct {
     /// How specific the pattern is: its length, or for a file rule its longest glob's length.
     weight: u32 = 0,
     why: []const u8 = "",
+    /// A floor hard lock: the name its deny text gives ("": not a hard lock).
+    lock: []const u8 = "",
     layer: Layer,
     /// The file kinds: the expanded globs, a range of `Policy.globs`.
     glob_start: u32 = 0,
@@ -135,10 +137,13 @@ pub const Glob = struct {
     }
 
     pub fn match(glob: Glob, path: []const u8) bool {
-        if (path.len < glob.head) return false;
+        // `dir/**` covers `dir` itself: the head's last separator may be the path's end.
+        const folder = path.len + 1 == glob.head and glob.head < glob.text.len;
+        const head = if (folder) glob.head - 1 else glob.head;
+        if (path.len < head) return false;
         // `\` and `/` are the same separator.
         var at: usize = 0;
-        while (at < glob.head) : (at += 1) {
+        while (at < head) : (at += 1) {
             const a = glob.text[at];
             const b = path[at];
             if (a != b and !(is_separator(a) and is_separator(b))) return false;
@@ -331,6 +336,15 @@ pub fn rule_match(rule: *const Rule, globs: []const Glob, words: []const Word, s
 }
 
 const testing = std.testing;
+
+test "glob: dir/** covers the folder itself and what is in it, not a longer name" {
+    const glob: Glob = .init("/h/.aws/**");
+    try testing.expect(glob.match("/h/.aws"));
+    try testing.expect(glob.match("/h/.aws/credentials"));
+    try testing.expect(!glob.match("/h/.awsx"));
+    try testing.expect(!glob.match("/h/.aw"));
+    try testing.expect(!Glob.init("/h/a*/x").match("/h"));
+}
 
 test "policy_match_exec: words in order, a final star, alternatives" {
     try testing.expect(exec_match("git push *", "git push origin main"));

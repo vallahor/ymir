@@ -172,7 +172,8 @@ fn write_hits(text: *std.Io.Writer, details: *std.Io.Writer, hits: []const searc
         try text.print("{s} {s}:{d} {s} ({d:.2})\n  {s}\n", .{ hit.source.name(), hit.path, hit.line, hit.title, hit.score, hit.snippet });
     }
     if (hits.len == 0) try text.print("No hit for {f}.\n", .{std.json.fmt(query, .{})});
-    try details.print("],\"text\":{f}}}", .{std.json.fmt(text.buffered(), .{})});
+    // The index cannot open without FTS5. Every successful search used it.
+    try details.print("],\"fts\":true,\"text\":{f}}}", .{std.json.fmt(text.buffered(), .{})});
 }
 
 // ---- lessons{} and lesson{} ---------------------------------------------------------------
@@ -349,6 +350,10 @@ test "lesson calls: search{} without a hit says so" {
     defer fixture.deinit();
     const answer = try search_answer(fixture.arena(), fixture.place(), "{\"query\":\"zebrafish\"}");
     try testing.expectEqualStrings("No hit for \"zebrafish\".\n", answer.text);
+    try testing.expectEqualStrings(
+        "{\"items\":[],\"fts\":true,\"text\":\"No hit for \\\"zebrafish\\\".\\n\"}",
+        answer.details_json,
+    );
 }
 
 test "lesson calls: search{} refuses an unknown source" {
