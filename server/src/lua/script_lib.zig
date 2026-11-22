@@ -14,6 +14,8 @@
 //! - `time`: wall and monotonic clocks, sleep.
 //! - `sock.connect`: a line connection to a local socket (a Unix socket on POSIX, a named pipe
 //!   on Windows), for example the host's (loop/line_socket.zig).
+//! - `pty.spawn`: a program in a new pseudo terminal (script_pty.zig), its screen read as text
+//!   through the terminal model of libghostty-vt; macOS and Linux only.
 //! - `arg`: the script's path at index 0 and its arguments from 1.
 //! `json` and `re` come with the base libraries.
 const std = @import("std");
@@ -28,6 +30,7 @@ const child = @import("../process/child.zig");
 const clock = @import("../clock.zig");
 const sqlite = @import("../store/sqlite.zig");
 const line_socket = @import("../loop/line_socket.zig");
+const script_pty = @import("script_pty.zig");
 const loop_module = @import("../loop/loop.zig");
 const Loop = loop_module.Loop;
 const Event = loop_module.Event;
@@ -74,6 +77,11 @@ pub const SPAWN_STDERR_MAX: u32 = 64 << 10;
 pub const SPAWN_TIMEOUT_MS_MAX: u32 = 3_600_000;
 /// How long kill waits for the end of the killed program before it releases the handle.
 const KILL_WAIT_NS: u64 = 5 * std.time.ns_per_s;
+/// The most pty.spawn terminals live at once.
+pub const PTYS_MAX: usize = 4;
+/// The terminal size of a pty.spawn without cols or rows.
+const PTY_COLUMNS_DEFAULT: u16 = 80;
+const PTY_ROWS_DEFAULT: u16 = 24;
 /// Loop rounds of one wait; each round waits for at least one event or the deadline.
 const PUMP_ROUNDS_MAX: u32 = 10_000_000;
 
@@ -100,6 +108,9 @@ pub const Context = struct {
     run_live: bool = false,
     run_timeout_token: Token = 0,
     run_timeout_fired: bool = false,
+    /// The pty.spawn terminals. A started process does not move (its terminal model holds a
+    /// pointer into it), and the context does not move while the script runs.
+    ptys: [PTYS_MAX]PtySlot = @splat(.{}),
 
     /// Closes the connections the script left open, and kills every live proc.spawn child
     /// with its process group or job.
@@ -115,8 +126,17 @@ pub const Context = struct {
         }
         if (ctx.loop) |*loop| loop.deinit();
         ctx.loop = null;
+        if (script_pty.supported) {
+            for (&ctx.ptys) |*slot| {
+                if (slot.live) slot.process.deinit(ctx.gpa);
+                slot.live = false;
+            }
+        }
     }
 };
+
+/// One pty.spawn handle: its table and its process.
+pub const PtySlot = struct { live: bool = false, table: TableId = undefined, process: script_pty.Process = undefined };
 
 /// One proc.spawn handle: its table and its child.
 pub const SpawnSlot = struct { live: bool = false, table: TableId = undefined, child: child.Child = undefined };
@@ -155,6 +175,7 @@ pub fn setup(ev: *Eval) Error!void {
     _ = try add_table(ev, "env", &.{.{ "get", env_get }});
     _ = try add_table(ev, "time", &.{ .{ "now", time_now }, .{ "clock", time_clock }, .{ "sleep", time_sleep } });
     _ = try add_table(ev, "sock", &.{.{ "connect", sock_connect }});
+    _ = try add_table(ev, "pty", &.{.{ "spawn", pty_spawn }});
 }
 
 fn add_table(ev: *Eval, name: []const u8, fns: []const struct { []const u8, value.Builtin }) Error!TableId {
@@ -391,19 +412,7 @@ const ProcOptions = struct {
 /// option adds NAME = value pairs to the script's environment; a name that is there already
 /// gets the new value.
 fn proc_options(ev: *Eval, args: []const Value, name: []const u8) Error!ProcOptions {
-    const t = try lib.check_table(ev, args, 0, name);
-    const n = value.raw_len(&ev.o, t);
-    if (n < 1) return lib.arg_error(ev, 0, name, "argv is empty");
-    if (n > ARGV_MAX) return lib.arg_error(ev, 0, name, "argv has too many items");
-    const argv = try ev.arena.alloc([]const u8, @intCast(n));
-    for (argv, 1..) |*a, i| {
-        const v = value.raw_get(&ev.o, t, value.int_value(@intCast(i)));
-        var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
-        a.* = switch (v.kind) {
-            .string, .int, .float => try ev.arena.dupe(u8, value.basic_tostring(&ev.o, &buf, v)),
-            else => return lib.arg_error(ev, 0, name, try std.fmt.allocPrint(ev.arena, "argv[{d}] is a {s}, not a string", .{ i, value.type_name(v) })),
-        };
-    }
+    const argv = try argv_of(ev, args, name);
     var result: ProcOptions = .{ .argv = argv, .env = &.{} };
     var extra: []const [2][]const u8 = &.{};
     const opts = lib.arg(args, 1);
@@ -429,6 +438,24 @@ fn proc_options(ev: *Eval, args: []const Value, name: []const u8) Error!ProcOpti
     if (env.items.len > child.ENV_MAX) return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "{s}: the environment has too many variables", .{name}));
     result.env = env.items;
     return result;
+}
+
+/// Reads the argv of `name` (argument 1): its items as text, in the run arena.
+fn argv_of(ev: *Eval, args: []const Value, name: []const u8) Error![]const []const u8 {
+    const t = try lib.check_table(ev, args, 0, name);
+    const n = value.raw_len(&ev.o, t);
+    if (n < 1) return lib.arg_error(ev, 0, name, "argv is empty");
+    if (n > ARGV_MAX) return lib.arg_error(ev, 0, name, "argv has too many items");
+    const argv = try ev.arena.alloc([]const u8, @intCast(n));
+    for (argv, 1..) |*a, i| {
+        const v = value.raw_get(&ev.o, t, value.int_value(@intCast(i)));
+        var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
+        a.* = switch (v.kind) {
+            .string, .int, .float => try ev.arena.dupe(u8, value.basic_tostring(&ev.o, &buf, v)),
+            else => return lib.arg_error(ev, 0, name, try std.fmt.allocPrint(ev.arena, "argv[{d}] is a {s}, not a string", .{ i, value.type_name(v) })),
+        };
+    }
+    return argv;
 }
 
 /// The errors of the event loop that runs the script's children.
@@ -781,6 +808,182 @@ fn spawn_stderr(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     return lib.ret1(ev, try str(ev, ctx_of(ev).spawns[index].child.stderr.data.items));
 }
 
+// ---- pty ----
+
+/// pty.spawn(argv [, options]): starts argv[1] (a path: no PATH search) with the other items as
+/// its arguments in a new pseudo terminal, in its own session with that terminal as its
+/// controlling terminal. options: cols and rows (1 to 1000; default 80 × 24), cwd, env (a table
+/// of NAME = value: the program's whole environment; without it the environment is empty).
+/// Returns a handle, or nil and a message when it cannot start; on Windows nil and
+/// "pty.spawn: not supported on Windows". The handle has `pid`, `send(keys)`, `screen()`,
+/// `wait_for(text, timeout_ms)`, `wait_gone(text, timeout_ms)`, `wait(timeout_ms)`,
+/// `restored()` and `kill()`. At most `PTYS_MAX` handles are live at once; kill releases one,
+/// and Context.deinit kills every live one with its session at the script's end.
+fn pty_spawn(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
+    if (!script_pty.supported) return lib.ret2(ev, NIL, try str(ev, "pty.spawn: not supported on Windows"));
+    const argv = try argv_of(ev, args, "spawn");
+    if (std.mem.findScalar(u8, argv[0], '/') == null) return lib.arg_error(ev, 0, "spawn", "argv[1] is not a path (pty.spawn does not search PATH)");
+    var options: script_pty.Options = .{ .argv = argv, .env = &.{}, .columns = PTY_COLUMNS_DEFAULT, .rows = PTY_ROWS_DEFAULT };
+    const opts = lib.arg(args, 1);
+    if (opts.kind == .table) {
+        options.columns = try pty_size_option(ev, opts.u.t, "cols", script_pty.COLUMNS_MAX) orelse options.columns;
+        options.rows = try pty_size_option(ev, opts.u.t, "rows", script_pty.ROWS_MAX) orelse options.rows;
+        const e = value.raw_get_str(&ev.o, opts.u.t, "env");
+        if (e.kind == .table) {
+            const pairs = try env_extra(ev, e.u.t, "spawn");
+            const env = try ev.arena.alloc([]const u8, pairs.len);
+            for (env, pairs) |*item, kv| item.* = try std.fmt.allocPrint(ev.arena, "{s}={s}", .{ kv[0], kv[1] });
+            options.env = env;
+        } else if (e.kind != .nil) return lib.arg_error(ev, 1, "spawn", "env is not a table");
+        const d = value.raw_get_str(&ev.o, opts.u.t, "cwd");
+        if (d.kind == .string) options.cwd = try ev.arena.dupe(u8, value.as_str(&ev.o, d)) else if (d.kind != .nil) return lib.arg_error(ev, 1, "spawn", "cwd is not a string");
+    } else if (opts.kind != .nil) return lib.type_error(ev, args, 1, "spawn", "table");
+
+    const c = ctx_of(ev);
+    const index = for (&c.ptys, 0..) |*slot, i| {
+        if (!slot.live) break i;
+    } else {
+        return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "pty.spawn: {d} terminals are live; kill one first", .{PTYS_MAX}));
+    };
+    const slot = &c.ptys[index];
+    slot.process.start(c.gpa, c.io, ev.arena, options) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NoPseudoTerminal, error.ForkFailed, error.TerminalModel => {
+            return lib.ret2(ev, NIL, try str(ev, try std.fmt.allocPrint(ev.arena, "pty.spawn: {s}", .{@errorName(e)})));
+        },
+    };
+    slot.live = true;
+    const t = try value.new_table(&ev.o, ev.arena, 0, .none);
+    slot.table = t;
+    try lib.set_fn(ev, t, "send", pty_send);
+    try lib.set_fn(ev, t, "screen", pty_screen);
+    try lib.set_fn(ev, t, "wait_for", pty_wait_for);
+    try lib.set_fn(ev, t, "wait_gone", pty_wait_gone);
+    try lib.set_fn(ev, t, "wait", pty_wait);
+    try lib.set_fn(ev, t, "restored", pty_restored);
+    try lib.set_fn(ev, t, "kill", pty_kill);
+    try value.raw_set_str(&ev.o, ev.arena, t, "pid", value.int_value(@intCast(slot.process.pid)));
+    return lib.ret1(ev, value.table_value(t));
+}
+
+/// The terminal size option `key`: 1 to `max`, or null when absent.
+fn pty_size_option(ev: *Eval, t: TableId, key: []const u8, max: u16) Error!?u16 {
+    const v = value.raw_get_str(&ev.o, t, key);
+    if (v.kind == .nil) return null;
+    const n = number(ev, v) orelse return lib.arg_error(ev, 1, "spawn", try std.fmt.allocPrint(ev.arena, "{s} is not a number", .{key}));
+    if (!(n >= 1) or n > @as(f64, @floatFromInt(max))) {
+        return lib.arg_error(ev, 1, "spawn", try std.fmt.allocPrint(ev.arena, "{s} out of range (1 to {d})", .{ key, max }));
+    }
+    return @intFromFloat(n);
+}
+
+/// The live process of the handle in argument 1, or null when it was killed.
+fn pty_process(ev: *Eval, args: []const Value, name: []const u8) Error!?*script_pty.Process {
+    const v = lib.arg(args, 0);
+    if (v.kind != .table) return lib.type_error(ev, args, 0, name, "handle");
+    for (&ctx_of(ev).ptys) |*slot| {
+        if (slot.live and slot.table == v.u.t) return &slot.process;
+    }
+    return null;
+}
+
+fn closed(ev: *Eval) Error![]const Value {
+    return lib.ret2(ev, NIL, try str(ev, "closed"));
+}
+
+/// A timeout argument of a handle method: 0 to `SPAWN_TIMEOUT_MS_MAX` ms.
+fn timeout_ms_arg(ev: *Eval, args: []const Value, i: usize, name: []const u8) Error!u32 {
+    const ms = number(ev, lib.arg(args, i)) orelse return lib.type_error(ev, args, i, name, "number");
+    if (!(ms >= 0) or ms > SPAWN_TIMEOUT_MS_MAX) {
+        return lib.arg_error(ev, i, name, try std.fmt.allocPrint(ev.arena, "timeout out of range (0 to {d} ms)", .{SPAWN_TIMEOUT_MS_MAX}));
+    }
+    return @intFromFloat(ms);
+}
+
+/// h:send(keys): writes the bytes to the program as typed keys ("\r" is Enter, "\x03" is
+/// Ctrl+C); true, or nil and a message. At most `script_pty.SEND_BYTES_MAX` bytes.
+fn pty_send(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
+    const process = try pty_process(ev, args, "send") orelse return closed(ev);
+    var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
+    const keys = try lib.check_str(ev, args, 1, "send", &buf);
+    if (keys.len > script_pty.SEND_BYTES_MAX) return lib.arg_error(ev, 1, "send", try std.fmt.allocPrint(ev.arena, "over {d} bytes", .{script_pty.SEND_BYTES_MAX}));
+    process.send(keys) catch return lib.ret2(ev, NIL, try str(ev, "the terminal takes no more keys"));
+    return lib.ret1(ev, value.TRUE);
+}
+
+/// h:screen(): the screen as text, its rows joined by "\n", after the output that is there.
+fn pty_screen(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
+    const process = try pty_process(ev, args, "screen") orelse return closed(ev);
+    process.pump(0);
+    const gpa = ctx_of(ev).gpa;
+    const text = try process.screen_text(gpa);
+    defer gpa.free(text);
+    return lib.ret1(ev, try str(ev, text));
+}
+
+/// h:wait_for(text, timeout_ms): true once the screen shows text; nil and "timeout", or nil and
+/// "ended" when the program ended without it.
+fn pty_wait_for(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
+    return pty_wait_text(ev, args, "wait_for", .shown);
+}
+
+/// h:wait_gone(text, timeout_ms): true once the screen does not show text; nil and "timeout",
+/// or nil and "ended".
+fn pty_wait_gone(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
+    return pty_wait_text(ev, args, "wait_gone", .gone);
+}
+
+fn pty_wait_text(ev: *Eval, args: []const Value, name: []const u8, presence: script_pty.Presence) Error![]const Value {
+    const process = try pty_process(ev, args, name) orelse return closed(ev);
+    var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
+    const needle = try ev.arena.dupe(u8, try lib.check_str(ev, args, 1, name, &buf));
+    const timeout_ms = try timeout_ms_arg(ev, args, 2, name);
+    const c = ctx_of(ev);
+    return switch (try process.wait_text(c.gpa, c.io, needle, presence, timeout_ms)) {
+        .done => lib.ret1(ev, value.TRUE),
+        .timeout => lib.ret2(ev, NIL, try str(ev, "timeout")),
+        .ended => lib.ret2(ev, NIL, try str(ev, "ended")),
+    };
+}
+
+/// h:wait(timeout_ms): the exit code once the program ended (its output read to then); nil and
+/// "timeout" while it runs; nil and "ended by signal N" when a signal ended it.
+fn pty_wait(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
+    const process = try pty_process(ev, args, "wait") orelse return closed(ev);
+    const timeout_ms = try timeout_ms_arg(ev, args, 1, "wait");
+    const end = process.wait_end(ctx_of(ev).io, timeout_ms) orelse return lib.ret2(ev, NIL, try str(ev, "timeout"));
+    return switch (end) {
+        .exited => |code| lib.ret1(ev, value.int_value(code)),
+        .signaled => |sig| lib.ret2(ev, NIL, try str(ev, try std.fmt.allocPrint(ev.arena, "ended by signal {d}", .{sig}))),
+    };
+}
+
+/// h:restored(): after the program's end, true when it left the terminal as it found it (the
+/// termios of the start, the main screen, a visible cursor, no mouse, focus or paste mode);
+/// else false and what it left. False and "the program still runs" before its end.
+fn pty_restored(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
+    const process = try pty_process(ev, args, "restored") orelse return closed(ev);
+    process.pump(0);
+    if (process.end == null) return lib.ret2(ev, value.FALSE, try str(ev, "the program still runs"));
+    const why = process.leftover() orelse return lib.ret1(ev, value.TRUE);
+    return lib.ret2(ev, value.FALSE, try str(ev, why));
+}
+
+/// h:kill(): kills the program with its session if it still runs, frees the terminal and
+/// releases the handle; true. A released handle gives true too.
+fn pty_kill(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
+    const v = lib.arg(args, 0);
+    if (v.kind != .table) return lib.type_error(ev, args, 0, "kill", "handle");
+    const c = ctx_of(ev);
+    for (&c.ptys) |*slot| {
+        if (slot.live and slot.table == v.u.t) {
+            slot.process.deinit(c.gpa);
+            slot.live = false;
+        }
+    }
+    return lib.ret1(ev, value.TRUE);
+}
+
 /// The NAME = value pairs of the env option of proc.run and proc.spawn (`name_of_call`). A name is a non-empty string without
 /// "=" or a zero byte; a value is a string or a number.
 fn env_extra(ev: *Eval, t: TableId, name_of_call: []const u8) Error![]const [2][]const u8 {
@@ -1128,4 +1331,79 @@ test "script library: spawn reads long lines in parts and kills every live group
     ctx.deinit();
     try expect_process_gone(pid);
     try expect_process_gone(background);
+}
+/// Runs `source` with the script library; the caller frees the output.
+fn run_script(ctx: *Context, source: []const u8, out: *Io.Writer.Allocating) !void {
+    const gpa = testing.allocator;
+    var err: Io.Writer.Allocating = .init(gpa);
+    defer err.deinit();
+    var w: @import("host.zig").WriterHost = .{ .text = &out.writer, .console = &err.writer, .err = &err.writer };
+    const end = try @import("engine.zig").run(gpa, w.host(), source, .{ .chunk = "@t.lua", .setup = setup, .lib_ctx = ctx });
+    try testing.expectEqualStrings("", err.written());
+    try testing.expectEqual(@import("engine.zig").End.done, end);
+}
+
+test "script library: pty runs a program in a terminal, reads its screen, takes keys and checks the restore" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    // The shell prints the terminal's size, reads a typed line and exits 3. A second program
+    // enters the alternate screen and exits without its leave.
+    const source =
+        \\local env = { PATH = "/usr/bin:/bin", TERM = "xterm" }
+        \\local h = assert(pty.spawn({ "/bin/sh", "-c", "printf 'ready %sx%s\\n' $(stty size); read line; printf 'got [%s]\\n' \"$line\"; exit 3" }, { cols = 50, rows = 10, env = env }))
+        \\print(h:wait_for("ready 10x50", 5000))
+        \\print(h:send("hello\r"))
+        \\print(h:wait_for("got [hello]", 5000))
+        \\print(h:wait(5000))
+        \\print(h:restored())
+        \\print(h:wait_for("not there", 5000))
+        \\print(h:kill(), h:send("x"))
+        \\local alt = assert(pty.spawn({ "/bin/sh", "-c", "printf '\\033[?1049h'" }, { env = env }))
+        \\print(alt:wait(5000))
+        \\print(alt:restored())
+        \\print(pcall(pty.spawn, { "sh" }))
+        \\print(pcall(pty.spawn, { "/bin/sh" }, { cols = 0 }))
+        \\local left = assert(pty.spawn({ "/bin/sleep", "100" }))
+        \\print(left:wait(10))
+        \\print(left:restored())
+        \\print(left.pid)
+    ;
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var ctx: Context = .{ .gpa = gpa, .io = testing.io, .env = &env, .args = &.{"t.lua"} };
+    defer ctx.deinit();
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try run_script(&ctx, source, &out);
+    const written = out.written();
+    const last_line = std.mem.findLast(u8, written[0 .. written.len - 1], "\n").? + 1;
+    try testing.expectEqualStrings("true\n" ++
+        "true\n" ++
+        "true\n" ++
+        "3\n" ++
+        "true\n" ++
+        "nil ended\n" ++
+        "true nil closed\n" ++
+        "0\n" ++
+        "false the alternate screen is on\n" ++
+        "false t.lua:13: bad argument #1 to 'spawn' (argv[1] is not a path (pty.spawn does not search PATH))\n" ++
+        "false t.lua:14: bad argument #2 to 'spawn' (cols out of range (1 to 1000))\n" ++
+        "nil timeout\n" ++
+        "false the program still runs\n", written[0..last_line]);
+    // The script's end: the live terminal's program is killed with its session and reaped.
+    const pid = try std.fmt.parseInt(std.c.pid_t, written[last_line .. written.len - 1], 10);
+    // The first handle's kill freed slot 0: the last program took it.
+    try testing.expectEqual(true, ctx.ptys[0].live);
+    try testing.expectEqual(true, ctx.ptys[1].live);
+    ctx.deinit();
+    try expect_process_gone(pid);
+}
+
+test "script library: only the script entry installs it; a run without its setup has no pty, proc or fs" {
+    const gpa = testing.allocator;
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var w: @import("host.zig").WriterHost = .{ .text = &out.writer, .console = &out.writer, .err = &out.writer };
+    _ = try @import("engine.zig").run(gpa, w.host(), "print(pty, proc, fs, sock)", .{ .chunk = "@t.lua" });
+    try testing.expectEqualStrings("nil nil nil nil\n", out.written());
 }

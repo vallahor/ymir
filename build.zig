@@ -97,6 +97,12 @@ pub fn build(b: *std.Build) void {
         module.addAnonymousImport("custom_wire_lua_manifest", .{ .root_source_file = b.path("examples/plugins/custom_wire_lua/plugin.json") });
         module.addImport("ymir_plugin_h", plugin_header);
     }
+    // The terminal model of the script library's pty.spawn (server/src/lua/script_pty.zig): the
+    // terminal core of Ghostty, as the TUI uses it. POSIX only, as the TUI.
+    if (target.result.os.tag != .windows) {
+        const ghostty = b.dependency("ghostty", .{ .target = target, .optimize = optimize, .simd = false });
+        for (modules) |module| module.addImport("ghostty-vt", ghostty.module("ghostty-vt"));
+    }
     server.addOptions("test_options", no_fixture_options);
     server_test.addOptions("test_options", fixture_options);
     link_sqlite(b, &modules, target);
