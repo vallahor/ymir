@@ -664,7 +664,7 @@ test "tui app: two ymir-tui for two folders on one host; FOLDER that the host do
     defer second.stop();
     try second.wait_for("No sessions");
     try second.write("n");
-    try second.wait_for("No items yet");
+    try second.wait_for("Send a prompt to start");
     try testing.expect(!try second.shows("No sessions"));
     try testing.expect(!try second.shows("failed"));
     // The new session is open and the composer has the keys.
@@ -679,7 +679,7 @@ test "tui app: two ymir-tui for two folders on one host; FOLDER that the host do
     defer first.stop();
     try first.wait_for("No sessions");
     try first.write("n");
-    try first.wait_for("No items yet");
+    try first.wait_for("Send a prompt to start");
 
     // The host lists the second folder now, with its one session.
     var client: Client = try .init(gpa, io, .{

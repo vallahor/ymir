@@ -29,7 +29,6 @@ text 320,32 144x16 role=ui color=muted "bash: rm -rf build"
 scissor_end 0,0 0x0
 scissor_start 260,452 638x20
 rectangle 260,452 638x20 color=surface radius=none tag=prompt
-text 262,454 48x16 role=ui color=faint "Prompt"
 border 260,452 638x20 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
 scissor_end 0,0 0x0
 scissor_start 260,472 638x20

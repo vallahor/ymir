@@ -23,7 +23,7 @@ scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 scissor_start 260,32 638x466
 rectangle 260,32 638x466 color=surface radius=round tag=center_card
-text 272,34 96x16 role=ui color=muted "No items yet"
+text 272,34 176x16 role=ui color=muted "Send a prompt to start"
 scissor_start 260,432 638x20
 text 260,432 336x16 role=ui color=danger "!! shell line: no policy check, no sandbox" tag=shell_tag
 scissor_end 0,0 0x0
