@@ -244,8 +244,7 @@ pub fn card_begin(
         .direction = .column,
         .width = if (region == .center) .grow else .{ .fixed = width },
         .height = .grow,
-        .fill = .surface,
-        .radius = if (cells) .none else .round,
+        .fill = if (cells) .surface else .none,
         .clip_x = true,
     };
     if (cells) switch (region) {
@@ -261,6 +260,16 @@ pub fn card_begin(
         },
     };
     _ = try ymui.box_begin(ctx, src, options);
+}
+
+/// The painted body starts below the tab strip, or just below the title for the sidebar.
+pub fn body_begin(ctx: *Context, src: std.lang.SourceLocation) Error!void {
+    _ = try ymui.column_begin(ctx, src, .{
+        .width = .grow,
+        .height = .grow,
+        .fill = .surface,
+        .radius = .card,
+    });
 }
 
 pub fn card_end(ctx: *Context) void {

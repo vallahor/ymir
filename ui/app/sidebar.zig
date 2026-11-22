@@ -37,17 +37,6 @@ const TEXT_BYTES_MAX = app_file.TITLE_BYTES_MAX + "…".len;
 /// The bytes of a test tag (`session_N`, `project_N`) or of a short number text.
 const TAG_BYTES_MAX = 24;
 
-/// The icons of the sidebar. The window draws them as shapes; a terminal shows the characters.
-const GLYPH_STATUS = "△";
-const GLYPH_EYE = "◉";
-const GLYPH_EYE_OFF = "⊘";
-const GLYPH_OPEN_FOLDER = "⊞";
-const GLYPH_COMPOSE = "✎";
-const GLYPH_PIN = "⌖";
-const GLYPH_FOLDER = "▱";
-const GLYPH_GEAR = "⚙";
-const GLYPH_DOT = "●";
-
 /// The line height of the pixel metrics at the ui scale 1: the metrics give the scale by it.
 const PIXEL_LINE: f32 = 20;
 
@@ -441,10 +430,12 @@ pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
         .tag = "sidebar",
         .width = .grow,
         .height = .grow,
-        .padding = padding,
+        .padding_x = padding,
     });
     try draw_search(app, ctx, sizes);
-    const list_height = frame.height - 2 * pad - sizes.search - sizes.foot;
+    const search_gap: f32 = if (cells) 0 else @floatFromInt(ctx.metrics.space(.toolbar_pad));
+    try gap_box(ctx, @src(), search_gap);
+    const list_height = frame.height - search_gap - sizes.search - sizes.foot;
     if (list_height > 0) {
         try draw_list(app, ctx, sizes, .{
             .width = frame.width - 2 * pad - border,
@@ -471,6 +462,7 @@ fn draw_search(app: *App, ctx: *Context, sizes: Sizes) Error!void {
     try ymui.element.box_open(ctx, id, .{
         .tag = "side_search",
         .semantic = .button,
+        .padding_x = if (ctx.metrics.unit == .pixel) .md else .none,
         .width = .grow,
         .height = .{ .fixed = sizes.search },
         .gap = .md,
@@ -478,9 +470,8 @@ fn draw_search(app: *App, ctx: *Context, sizes: Sizes) Error!void {
         .radius = .round,
         .align_y = .center,
     });
-    try space(ctx, @src(), sizes.row_left);
     const color: ColorToken = if (hit.hovered) .strong else .muted;
-    const search: Icon = .search;
+    const search: Icon = .oct_search;
     _ = try ymui.label(ctx, @src(), search.glyph(), .{
         .color = color,
         .icon = search,
@@ -488,15 +479,15 @@ fn draw_search(app: *App, ctx: *Context, sizes: Sizes) Error!void {
     });
     _ = try ymui.label(ctx, @src(), "Search", .{ .color = color, .wrap = .none });
     ymui.box_end(ctx);
-    const eye = if (app.side.active_only) GLYPH_EYE_OFF else GLYPH_EYE;
+    const eye: Icon = if (app.side.active_only) .eye_off else .eye;
     if (try icon_button(ctx, @src(), eye, sizes.search, "side_active_only")) {
         app.side.active_only = !app.side.active_only;
         app.side.first = 0;
         ctx.refresh(@src());
     }
     // Opening another folder needs a host call that does not exist yet: the button only shows.
-    _ = try icon_button(ctx, @src(), GLYPH_OPEN_FOLDER, sizes.search, "side_open_folder");
-    if (try icon_button(ctx, @src(), GLYPH_COMPOSE, sizes.search, "side_new_session")) {
+    _ = try icon_button(ctx, @src(), .folder_plus, sizes.search, "side_open_folder");
+    if (try icon_button(ctx, @src(), .square_pen, sizes.search, "side_new_session")) {
         app.intent = .create;
         app.focus = .composer;
     }
@@ -512,7 +503,7 @@ fn draw_foot(app: *App, ctx: *Context, sizes: Sizes) Error!void {
         .align_y = .center,
     });
     const button = @min(sizes.foot, sizes.search);
-    if (try icon_button(ctx, @src(), GLYPH_GEAR, button, "side_settings")) {
+    if (try icon_button(ctx, @src(), .oct_gear, button, "side_settings")) {
         app.palette.open_settings();
         ctx.refresh(@src());
     }
@@ -609,8 +600,9 @@ fn draw_list(app: *App, ctx: *Context, sizes: Sizes, frame: Frame) Error!void {
             _ = try ymui.column_begin(ctx, @src(), .{
                 .key = .{ .number = @intCast(at) },
                 .width = .{ .percent = 1 },
-                .fill = .hover,
-                .radius = .round,
+                .padding_x = if (ctx.metrics.unit == .pixel) .sm else .none,
+                .fill = if (ctx.metrics.unit == .pixel) .surface else .hover,
+                .radius = if (ctx.metrics.unit == .pixel) .card else .round,
             });
             in_card = true;
         }
@@ -636,7 +628,7 @@ fn draw_line(app: *App, ctx: *Context, sizes: Sizes, item: Item, frame: Frame) E
                 .align_y = .center,
             });
             try space(ctx, @src(), sizes.row_left);
-            _ = try ymui.label(ctx, @src(), GLYPH_PIN, .{ .color = .faint, .wrap = .none });
+            _ = try ymui.label(ctx, @src(), Icon.oct_pin.glyph(), .{ .icon = .oct_pin, .color = .faint, .wrap = .none });
             _ = try ymui.label(ctx, @src(), "Pinned", .{
                 .role = .small,
                 .color = .muted,
@@ -675,7 +667,7 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
     });
     try space(ctx, @src(), sizes.row_left);
     const folder_color: ColorToken = if (hit.hovered) .text else .muted;
-    _ = try ymui.label(ctx, @src(), GLYPH_FOLDER, .{ .color = folder_color, .wrap = .none });
+    _ = try ymui.label(ctx, @src(), Icon.oct_folder.glyph(), .{ .icon = .oct_folder, .color = folder_color, .wrap = .none });
     _ = try ymui.row_begin(ctx, @src(), .{
         .width = .grow,
         .gap = .md,
@@ -699,7 +691,8 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
     ymui.row_end(ctx);
     if (head.folded) {
         if (head.status != .idle) {
-            _ = try ymui.label(ctx, @src(), GLYPH_DOT, .{
+            _ = try ymui.label(ctx, @src(), Icon.circle_dot.glyph(), .{
+                .icon = .circle_dot,
                 .role = .small,
                 .color = status_color(head.status),
                 .wrap = .none,
@@ -715,7 +708,7 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
             });
         }
     }
-    const chevron: Icon = if (head.folded) .chevron_right else .chevron_down;
+    const chevron: Icon = if (head.folded) .oct_chevron_right else .oct_chevron_down;
     _ = try ymui.label(ctx, @src(), chevron.glyph(), .{
         .color = .faint,
         .icon = chevron,
@@ -748,31 +741,31 @@ fn draw_session(
     var tag_buffer: [TAG_BYTES_MAX]u8 = undefined;
     const tag = std.mem.print(&tag_buffer, "session_{d}", .{index}) catch unreachable;
     var fill: ColorToken = if (hit.hovered) .hover else .none;
-    if (cursor) fill = .raised;
+    if (cursor and ctx.metrics.unit == .cell) fill = .raised;
     if (current) fill = .selection;
     try ymui.element.box_open(ctx, id, .{
         .tag = tag,
         .width = .{ .percent = 1 },
         .height = .{ .fixed = sizes.row },
-        .gap = .md,
+        .gap = if (ctx.metrics.unit == .pixel) .none else .md,
         .fill = fill,
         .radius = .round,
         .align_y = .center,
     });
     const left = sizes.row_left + if (card) sizes.card_indent else 0;
     try space(ctx, @src(), left);
+    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .row_gap, .align_y = .center });
     const status = row_status(app, index);
     var icon_color = status_color(status);
     if (status == .idle and hit.hovered) icon_color = .muted;
     if (current and status != .interrupted) icon_color = .focus;
-    _ = try ymui.label(ctx, @src(), GLYPH_STATUS, .{ .color = icon_color, .wrap = .none });
+    _ = try ymui.label(ctx, @src(), Icon.pyramid.glyph(), .{ .icon = .pyramid, .color = icon_color, .wrap = .none });
     // The title takes the room the icon, the project and the age leave, with a gap after
     // each box before it and before the age.
-    const gap: f32 = @floatFromInt(ctx.metrics.space(.md));
-    var gaps: f32 = 2;
-    if (left > 0) gaps += 1;
-    if (sizes.row_right > 0) gaps += 1;
-    var room = frame.width - left - ctx.text_size(.ui, GLYPH_STATUS).width - gaps * gap -
+    const gap: f32 = @floatFromInt(ctx.metrics.space(.row_gap));
+    const inset = if (card and ctx.metrics.unit == .pixel) sizes.card_pad * 2 else 0;
+    const cell_gap = if (ctx.metrics.unit == .cell and left > 0) gap else 0;
+    var room = frame.width - inset - cell_gap - left - Icon.pyramid.side(&ctx.metrics) - 2 * gap -
         sizes.age - sizes.row_right;
     var project_buffer: [TEXT_BYTES_MAX]u8 = undefined;
     var project_text: []const u8 = "";
@@ -788,7 +781,7 @@ fn draw_session(
     const title_or_id = if (title.len > 0) title else app.session_id(index);
     const shown = fit_text(ctx, .ui, title_or_id, room, &title_buffer);
     _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
-    const strong = current or status == .unread or hit.hovered;
+    const strong = cursor or current or status == .unread or hit.hovered;
     _ = try ymui.label(ctx, @src(), shown, .{
         .color = if (strong) .strong else .text,
         .wrap = .none,
@@ -813,6 +806,7 @@ fn draw_session(
         _ = try ymui.label(ctx, @src(), age, .{ .role = .small, .color = .faint, .wrap = .none });
     }
     ymui.box_end(ctx);
+    ymui.row_end(ctx);
     try space(ctx, @src(), sizes.row_right);
     ymui.element.box_end(ctx);
 }
@@ -867,11 +861,11 @@ fn link(ctx: *Context, src: SourceLocation, text: []const u8, tag: []const u8) E
 fn icon_button(
     ctx: *Context,
     src: SourceLocation,
-    glyph: []const u8,
+    icon: Icon,
     size: f32,
     tag: []const u8,
 ) Error!bool {
-    assert(glyph.len > 0);
+    assert(icon != .none);
     const id = try ctx.make_id(src, .none);
     const hit = try ymui.element.interact(ctx, src, id, .{ .tab = null });
     try ymui.element.box_open(ctx, id, .{
@@ -885,7 +879,7 @@ fn icon_button(
         .align_y = .center,
     });
     const color: ColorToken = if (hit.hovered) .strong else .muted;
-    _ = try ymui.label(ctx, src, glyph, .{ .color = color, .wrap = .none });
+    _ = try ymui.label(ctx, src, icon.glyph(), .{ .icon = icon, .color = color, .wrap = .none });
     ymui.element.box_end(ctx);
     return hit.fired();
 }
