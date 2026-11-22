@@ -36,6 +36,8 @@ const prices = @import("../spend/prices.zig");
 const tooling = @import("../codemode/tooling.zig");
 const notes = @import("notes.zig");
 const rewind = @import("rewind.zig");
+const file_undo = @import("file_undo.zig");
+const paths = @import("../platform/paths.zig");
 
 const Native = native_module.Native;
 const ServeFuture = std.Io.Future(@typeInfo(@TypeOf(fake.Server.serve)).@"fn".return_type.?);
@@ -805,6 +807,80 @@ test "agent core: rewind with files and no file snapshots says so; a rewind with
     try testing.expectEqual(@as(usize, 4), bodies.len);
     try testing.expect(std.mem.find(u8, bodies[1], "rewind: no checkpoint (call checkpoint first)") != null);
     try testing.expect(std.mem.find(u8, bodies[3], "the 2 messages since the checkpoint left the context):\\nit failed\\n" ++ rewind.FILES_OFF) != null);
+}
+
+/// Tools whose `bash` call changes the files of `dir` as the shell command
+/// `printf two > f.txt; printf new > made.txt; rm gone.txt` does.
+const WritingTools = struct {
+    dir: std.Io.Dir,
+
+    fn tools(w: *WritingTools) tools_module.Tools {
+        return .{ .context = w, .vtable = &.{ .schemas = TestTools.schemas, .lane = TestTools.lane, .run = run } };
+    }
+
+    fn run(context: *anyopaque, _: std.mem.Allocator, call: tools_module.Call, _: *const std.atomic.Value(bool)) tools_module.Result {
+        const w: *WritingTools = @ptrCast(@alignCast(context));
+        if (!std.mem.eql(u8, call.name, "bash")) return .{ .text = "no such tool", .is_error = true };
+        w.dir.writeFile(testing.io, .{ .sub_path = "f.txt", .data = "two" }) catch return .{ .text = "write failed", .is_error = true };
+        w.dir.writeFile(testing.io, .{ .sub_path = "made.txt", .data = "new" }) catch return .{ .text = "write failed", .is_error = true };
+        w.dir.deleteFile(testing.io, "gone.txt") catch return .{ .text = "rm failed", .is_error = true };
+        return .{ .text = "" };
+    }
+};
+
+const WRITING_BASH = one_call("c1", "bash", "{\\\"command\\\":\\\"printf two > f.txt; printf new > made.txt; rm gone.txt\\\"}");
+
+/// A work tree with f.txt and gone.txt, and its file undo. No git: the test skips.
+fn start_undo(tmp: *testing.TmpDir, arena: std.mem.Allocator, env: *const std.process.Environ.Map) !file_undo.Undo {
+    const version = std.process.run(testing.allocator, testing.io, .{ .argv = &.{ "git", "--version" } }) catch return error.SkipZigTest;
+    testing.allocator.free(version.stdout);
+    testing.allocator.free(version.stderr);
+    // A `.git` entry makes the temporary folder the store's root.
+    try tmp.dir.createDir(testing.io, ".git", .default_dir);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "f.txt", .data = "fruit\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "gone.txt", .data = "gone\n" });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var file_system: paths.FileSystemProbe = .{ .io = testing.io };
+    return file_undo.Undo.init(testing.allocator, testing.io, .{ .worker = false, .oracle = false, .cwd = root, .home = null, .snapshots = null }, file_system.probe(), "s_test", env);
+}
+
+fn read_or_none(dir: std.Io.Dir, arena: std.mem.Allocator, name: []const u8) []const u8 {
+    return dir.readFileAlloc(testing.io, name, arena, .limited(1 << 16)) catch "<none>";
+}
+
+test "agent core: rewind with files puts back the files the exploration changed and says so in the note" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = try testing.environ.createMap(testing.allocator);
+    defer env.deinit();
+    var undo = try start_undo(&tmp, arena, &env);
+    defer undo.deinit();
+    const replies = [_]fake.Reply{
+        .{ .recorded = one_call("k1", "checkpoint", "{\\\"goal\\\":\\\"try a change\\\"}") },
+        .{ .recorded = WRITING_BASH },
+        .{ .recorded = one_call("r3", "rewind", "{\\\"report\\\":\\\"it did not work\\\",\\\"files\\\":true}") },
+        .{ .script = .{ .text = "done" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var w: WritingTools = .{ .dir = tmp.dir };
+    h.native.tools = w.tools();
+    h.native.hooks = undo.hooks();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt("try it");
+    try pull(&h.native, &out, null);
+    try h.finish();
+    try testing.expectEqualStrings("fruit\n", read_or_none(tmp.dir, arena, "f.txt"));
+    try testing.expectEqualStrings("gone\n", read_or_none(tmp.dir, arena, "gone.txt"));
+    try testing.expectEqualStrings("<none>", read_or_none(tmp.dir, arena, "made.txt"));
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(@as(usize, 4), bodies.len);
+    try testing.expect(std.mem.find(u8, bodies[3], "it did not work\\nFiles restored (3): f.txt, gone.txt, made.txt\\n") != null);
 }
 
 test "agent core: N turns keep the cached prefix byte-equal; the policy goes after the pin" {

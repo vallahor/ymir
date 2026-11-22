@@ -10,6 +10,7 @@ const tools = @import("tools.zig");
 const catalog = @import("../harness/catalog.zig");
 const paths = @import("../platform/paths.zig");
 const store_module = @import("snapshot_store.zig");
+const rewind = @import("rewind.zig");
 
 /// A batch with a call that may change files: a catalog tool outside the read lane (write,
 /// edit, bash), or `codemode`. Another tool outside the catalog (an MCP tool) does not count.
@@ -58,6 +59,7 @@ pub fn snap_root(gpa: std.mem.Allocator, os: paths.Os, cwd: []const u8, probe: p
 const TURN_FILES_MAX: u32 = store_module.TAKE_FILES_MAX;
 /// The first record of a turn's files blob.
 const FILES_HEADER = "ymir-files 1";
+const CHECKPOINT_NONE = "Files: the checkpoint has no snapshot; nothing was restored.";
 const LEFT_TEXT = "Left as they are (uncertain: a background job ran while the turn changed them, or a change outside ymir mixed in): {s}. /ymir-undo FILE puts one back too.";
 
 const TreeId = store_module.TreeId;
@@ -184,6 +186,11 @@ pub const Undo = struct {
     pre: ?TreeId = null,
     /// A background job ran when the open batch began.
     background: bool = false,
+    /// The state of the last checkpoint: a rewind with files goes back to it.
+    checkpoint_tree: ?TreeId = null,
+    /// The state ymir knows last: after its last writing batch, checkpoint or rewind. What
+    /// changed since changed outside ymir. It outlives the turn.
+    known: ?TreeId = null,
     /// The files the turn changed; the keys are owned.
     turn: std.StringArrayHashMapUnmanaged(TurnFile) = .empty,
     taken: u32 = 0,
@@ -224,7 +231,13 @@ pub const Undo = struct {
         return undo.store != null;
     }
 
-    const hooks_vtable: tools.Hooks.VTable = .{ .before_writes = before_writes, .after_writes = after_writes, .turn_end = turn_end };
+    const hooks_vtable: tools.Hooks.VTable = .{
+        .before_writes = before_writes,
+        .after_writes = after_writes,
+        .turn_end = turn_end,
+        .checkpoint = checkpoint,
+        .rewind_files = rewind_files,
+    };
 
     fn from(context: *anyopaque) *Undo {
         return @ptrCast(@alignCast(context));
@@ -277,8 +290,58 @@ pub const Undo = struct {
             const background = undo.background or undo.jobs.running();
             undo.add_batch(arena, group, base, tree, background) catch |err| undo.note_failure(err);
         }
+        undo.known = tree;
         undo.store.?.pin(arena, group, .after, tree) catch |err| return undo.note_failure(err);
         undo.after = tree;
+    }
+
+    /// A checkpoint: the state now, pinned in a group of its own, is the one a rewind with
+    /// files goes back to. A failed snapshot leaves no checkpoint state.
+    fn checkpoint(context: *anyopaque) void {
+        const undo = from(context);
+        if (undo.store == null) return;
+        undo.mutex.lockUncancelable(undo.io);
+        defer undo.mutex.unlock(undo.io);
+        undo.checkpoint_tree = null;
+        var scratch: std.heap.ArenaAllocator = .init(undo.gpa);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        const tree = undo.take(arena) orelse return;
+        const group = undo.next_group_ns(0);
+        undo.store.?.pin(arena, group, .cp, tree) catch |err| return undo.note_failure(err);
+        undo.last_group_ns = group;
+        undo.checkpoint_tree = tree;
+        undo.known = tree;
+    }
+
+    /// A rewind with files: each path that ymir changed since the checkpoint goes back to its
+    /// state then. Unless `force`, a path that changed outside ymir since its last known state
+    /// stops all of it. Returns the line for the rewind's note, in `arena`.
+    fn rewind_files(context: *anyopaque, arena: std.mem.Allocator, force: bool) []const u8 {
+        const undo = from(context);
+        if (undo.store == null) return rewind.FILES_OFF;
+        undo.mutex.lockUncancelable(undo.io);
+        defer undo.mutex.unlock(undo.io);
+        const base = undo.checkpoint_tree orelse return CHECKPOINT_NONE;
+        const store = &undo.store.?;
+        const result = store.restore(arena, base, undo.known, force) catch |err| switch (err) {
+            error.OutOfMemory => return "Files not restored: out of memory",
+            else => return std.fmt.allocPrint(arena, "Files not restored: {s}", .{store.why()}) catch "Files not restored",
+        };
+        if (result.conflicts.len > 0) {
+            const names = join(arena, result.conflicts) catch return "Files not restored: changed outside ymir after its last write";
+            return std.fmt.allocPrint(arena, "Files not restored: changed outside ymir after its last write: {s}. rewind with force: true puts them back anyway.", .{names}) catch "Files not restored: changed outside ymir after its last write";
+        }
+        if (result.restored.len == 0) return report(arena, result.restored) catch unreachable;
+        // The tree after the rewind is ymir's own: the next batch sees no change outside.
+        if (undo.take(arena)) |tree| {
+            undo.known = tree;
+            if (undo.after != null) {
+                undo.after = tree;
+                if (undo.group_ns) |group| store.pin(arena, group, .after, tree) catch |err| undo.note_failure(err);
+            }
+        }
+        return report(arena, result.restored) catch "Files restored.";
     }
 
     fn turn_end(context: *anyopaque) void {
@@ -507,7 +570,7 @@ pub const Undo = struct {
         var dropped: std.ArrayList(store_module.Snapshot) = .empty;
         for (try group.snapshots(arena)) |snapshot| {
             switch (snapshot.kind) {
-                .before, .after, .files => {},
+                .before, .after, .files, .cp => {},
                 .undo_before, .undo_after, .turn_before, .turn_after, .turn_files => try dropped.append(arena, snapshot),
             }
         }
@@ -1134,6 +1197,75 @@ test "file undo: a file changed outside after the turn stops the undo unless for
     const done = (try undo.undo_files(f.arena(), .{ .force = true })).done;
     try expect_names(&.{ "a.txt", "b.txt" }, done.restored);
     try testing.expectEqualStrings("1\n", try f.get("a.txt"));
+}
+
+fn checkpoint_now(undo: *Undo) void {
+    const hooks = undo.hooks();
+    hooks.vtable.checkpoint.?(hooks.context);
+}
+
+fn rewind_now(undo: *Undo, arena: std.mem.Allocator, force: bool) []const u8 {
+    const hooks = undo.hooks();
+    return hooks.vtable.rewind_files.?(hooks.context, arena, force);
+}
+
+test "file undo: a rewind with files puts back what changed since the checkpoint, not before" {
+    var f: UndoFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var undo = try f.undo(f.agent());
+    defer undo.deinit();
+    try f.put("a.txt", "1\n");
+    try f.put("b.txt", "1\n");
+    try write_batch(&f, &undo, &.{.{ "a.txt", "2\n" }});
+    checkpoint_now(&undo);
+    try write_batch(&f, &undo, &.{ .{ "a.txt", "3\n" }, .{ "c.txt", "new\n" } });
+    try testing.expectEqualStrings("Files restored (2): a.txt, c.txt", rewind_now(&undo, f.arena(), false));
+    try testing.expectEqualStrings("2\n", try f.get("a.txt"));
+    try testing.expectEqualStrings("1\n", try f.get("b.txt"));
+    try testing.expect(!f.exists("c.txt"));
+    // The restored tree is ymir's: the next batch marks no file of the turn uncertain.
+    try write_batch(&f, &undo, &.{.{ "b.txt", "2\n" }});
+    for (undo.turn.values()) |file| try testing.expect(!file.uncertain);
+    // Nothing changed since: a second rewind restores nothing new but b.
+    end_turn(&undo);
+    try testing.expectEqualStrings("Files restored (1): b.txt", rewind_now(&undo, f.arena(), false));
+    try testing.expectEqualStrings("Files: nothing to restore.", rewind_now(&undo, f.arena(), false));
+}
+
+test "file undo: a change outside since the checkpoint stops a rewind with files unless forced" {
+    var f: UndoFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var undo = try f.undo(f.agent());
+    defer undo.deinit();
+    try f.put("a.txt", "1\n");
+    checkpoint_now(&undo);
+    try write_batch(&f, &undo, &.{.{ "a.txt", "2\n" }});
+    end_turn(&undo);
+    try f.put("a.txt", "outside\n");
+    try testing.expectEqualStrings("Files not restored: changed outside ymir after its last write: a.txt. rewind with force: true puts them back anyway.", rewind_now(&undo, f.arena(), false));
+    try testing.expectEqualStrings("outside\n", try f.get("a.txt"));
+    try testing.expectEqualStrings("Files restored (1): a.txt", rewind_now(&undo, f.arena(), true));
+    try testing.expectEqualStrings("1\n", try f.get("a.txt"));
+}
+
+test "file undo: a rewind with files and no checkpoint, or with snapshots off, restores nothing" {
+    var f: UndoFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var undo = try f.undo(f.agent());
+    defer undo.deinit();
+    try f.put("a.txt", "1\n");
+    try write_batch(&f, &undo, &.{.{ "a.txt", "2\n" }});
+    try testing.expectEqualStrings(CHECKPOINT_NONE, rewind_now(&undo, f.arena(), false));
+    try testing.expectEqualStrings("2\n", try f.get("a.txt"));
+    var off_agent = f.agent();
+    off_agent.snapshots = "0";
+    var off = try f.undo(off_agent);
+    defer off.deinit();
+    checkpoint_now(&off);
+    try testing.expectEqualStrings(rewind.FILES_OFF, rewind_now(&off, f.arena(), false));
 }
 
 test "file undo: snapshots off: undo and history are off" {
