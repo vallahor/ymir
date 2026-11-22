@@ -5,7 +5,7 @@ const paint = @import("paint.zig");
 const Rgba = @import("ymui").command.Rgba;
 const assert = std.debug.assert;
 
-pub const tile_size: u32 = 64;
+pub const TILE_SIZE: u32 = 64;
 // 256 KiB for both frames. This includes an 8K display in either orientation.
 const TILE_COUNT_MAX: u32 = 16 * 1024;
 
@@ -57,8 +57,8 @@ pub const Grid = struct {
 
     /// False requests a full-render fallback. No add or finish is valid for that frame.
     pub fn begin(self: *Grid, width: u32, height: u32, background: Rgba, force: bool) bool {
-        const columns = @divCeil(width, tile_size);
-        const rows = @divCeil(height, tile_size);
+        const columns = @divCeil(width, TILE_SIZE);
+        const rows = @divCeil(height, TILE_SIZE);
         if (@as(u64, columns) * rows > TILE_COUNT_MAX or
             columns > TILE_COUNT_MAX or rows > TILE_COUNT_MAX)
         {
@@ -116,9 +116,9 @@ pub const Grid = struct {
         const x1 = @min(@as(i32, @intCast(self.width)), bounds.x +| bounds.width);
         const y1 = @min(@as(i32, @intCast(self.height)), bounds.y +| bounds.height);
         if (x1 <= x0 or y1 <= y0) return;
-        const first = @as(u32, @intCast(x0)) / tile_size;
-        const last = @divCeil(@as(u32, @intCast(x1)), tile_size);
-        for (@as(u32, @intCast(y0)) / tile_size..@divCeil(@as(u32, @intCast(y1)), tile_size)) |y| {
+        const first = @as(u32, @intCast(x0)) / TILE_SIZE;
+        const last = @divCeil(@as(u32, @intCast(x1)), TILE_SIZE);
+        for (@as(u32, @intCast(y0)) / TILE_SIZE..@divCeil(@as(u32, @intCast(y1)), TILE_SIZE)) |y| {
             const row = y * self.columns;
             for (row + first..row + last) |i| {
                 const hash = &self.hashes[self.current + i];
@@ -172,13 +172,13 @@ pub const Grid = struct {
 
     pub fn tile_rect(self: *const Grid, x: u32, y: u32) paint.PixelRect {
         assert(x < self.columns and y < self.rows);
-        const left = x * tile_size;
-        const top = y * tile_size;
+        const left = x * TILE_SIZE;
+        const top = y * TILE_SIZE;
         return .{
             .x = @intCast(left),
             .y = @intCast(top),
-            .width = @intCast(@min(tile_size, self.width - left)),
-            .height = @intCast(@min(tile_size, self.height - top)),
+            .width = @intCast(@min(TILE_SIZE, self.width - left)),
+            .height = @intCast(@min(TILE_SIZE, self.height - top)),
         };
     }
 };
@@ -238,7 +238,7 @@ test "damage handles resize, background, force and explicit invalidation" {
 test "damage bounds capacity and invalidates after fallback" {
     var grid = try Grid.init(std.testing.allocator);
     defer grid.deinit(std.testing.allocator);
-    const width = TILE_COUNT_MAX * tile_size;
+    const width = TILE_COUNT_MAX * TILE_SIZE;
     try std.testing.expect(grid.begin(width, 1, .{}, false));
     try std.testing.expectEqual(TILE_COUNT_MAX, grid.finish().dirty_count);
     try std.testing.expect(!grid.begin(width + 1, 1, .{}, false));

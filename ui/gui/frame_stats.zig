@@ -9,7 +9,7 @@ const Kind = std.meta.Tag(ymui.Command.Kind);
 
 pub const WINDOW_FRAMES = 120;
 pub const Reason = enum { initial, input, host, intent, deadline, forced };
-pub const Zone = enum { frame, app, clay, measure, paint, present };
+pub const Zone = enum { frame, app, clay, measure, paint, composite, present };
 pub const Clock = ?std.Io.Timestamp;
 
 pub const AtlasUse = struct { entries: u32 = 0, rows: u32 = 0, resets: u32 = 0, misses: u64 = 0 };

@@ -310,8 +310,12 @@ pub const Renderer = struct {
         try item.out.print("metrics_target window logical={d}x{d} drawable={d}x{d} vsync={d}\n", .{
             r.scale.logical.width, r.scale.logical.height, w, h, vsync,
         });
+        const work = r.last_paint;
         try item.out.print("metrics_paint mode={t} dirty={d} tiles={d} replay_fills={d}" ++
-            " replay_images={d} composites={d} fallback={d}", .{ r.paint_mode, r.last_paint.dirty_tiles, r.last_paint.total_tiles, r.last_paint.replay_fills, r.last_paint.replay_images, r.last_paint.composites, @intFromBool(r.last_paint.fallback) });
+            " replay_images={d} composites={d} fallback={d}", .{
+            r.paint_mode,       work.dirty_tiles, work.total_tiles,            work.replay_fills,
+            work.replay_images, work.composites,  @intFromBool(work.fallback),
+        });
         if (r.last_paint.replay_bounds) |box| try item.out.print(" bounds={d},{d},{d},{d}", .{
             box.x, box.y, box.width, box.height,
         });
@@ -391,6 +395,12 @@ pub const Renderer = struct {
             try paint.paint(frame, &backend, resources, r.scale, r.theme.rgba(.text));
         }
         r.zone_end(.paint, paint_start);
+        if (cached) {
+            const start = r.zone_start();
+            // The backbuffer does not survive present. Copy the complete retained target.
+            try r.composite(r.target_texture.?);
+            r.zone_end(.composite, start);
+        }
         if (r.surface == null) {
             const start = r.zone_start();
             if (!c.SDL_RenderPresent(r.sdl_renderer)) return sdl_error("SDL_RenderPresent");
@@ -441,7 +451,12 @@ pub const Renderer = struct {
     /// Capture resolved primitives once. Their bounds include the actual ink of fallback fonts,
     /// which need not stay in the Clay text box. Changes to unrelated atlas entries do not affect
     /// a recorded image. A reset, however, makes its source coordinates unsafe for replay.
-    fn repaint(r: *Renderer, frame: *const Frame, b: *Backend, resources: paint.Resources) (Error || paint.Painter(Backend).Error)!bool {
+    fn repaint(
+        r: *Renderer,
+        frame: *const Frame,
+        b: *Backend,
+        resources: paint.Resources,
+    ) (Error || paint.Painter(Backend).Error)!bool {
         var width: i32 = 0;
         var height: i32 = 0;
         if (!c.SDL_GetCurrentRenderOutputSize(r.sdl_renderer, &width, &height))
@@ -510,9 +525,7 @@ pub const Renderer = struct {
             }
             if (!c.SDL_SetRenderTarget(r.sdl_renderer, null)) return sdl_error("restore window target");
         }
-        // The window backbuffer has unspecified contents after a present. Always replace it.
         try b.clip(null);
-        try r.composite(texture);
         return true;
     }
 
@@ -623,6 +636,7 @@ pub const Renderer = struct {
         if (exposed and r.surface == null) {
             const texture = r.target_texture orelse return .input;
             if (r.paint_mode != .cached or r.grid.phase != .finished or
+                r.cached_coverage_generation != r.atlas.coverage_generation or
                 r.cached_generation != r.measure_generation()) return .input;
             var width: c_int = 0;
             var height: c_int = 0;
