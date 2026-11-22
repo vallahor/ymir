@@ -263,15 +263,15 @@ pub fn read_all(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, files: Fi
 }
 
 /// Reads every layer's file. The shared layer is narrowed against the default and global
-/// layers; `untrusted`: the working tree is not trusted, so the shared file gives only its
-/// security keys. Strings live in `arena`.
-pub fn load(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, files: Files, untrusted: bool) Error!Loaded {
-    return build(arena, try read_all(arena, io, dir, files), files, untrusted);
+/// layers and by the trust of its working tree (`layers.shared_narrow`). Strings live in
+/// `arena`.
+pub fn load(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, files: Files, tree: layers.Tree) Error!Loaded {
+    return build(arena, try read_all(arena, io, dir, files), files, tree);
 }
 
 /// The layers as they apply from the layers as read: the same rules as `load`, with no file
 /// read. Strings live in `arena` or in `raw`.
-pub fn build(arena: std.mem.Allocator, raw: Raw, files: Files, untrusted: bool) std.mem.Allocator.Error!Loaded {
+pub fn build(arena: std.mem.Allocator, raw: Raw, files: Files, tree: layers.Tree) std.mem.Allocator.Error!Loaded {
     var stack = layers.empty_stack();
     var errors: std.ArrayList([]const u8) = .empty;
     var rejected: std.ArrayList([]const u8) = .empty;
@@ -287,7 +287,7 @@ pub fn build(arena: std.mem.Allocator, raw: Raw, files: Files, untrusted: bool) 
         var values = raw.values.get(layer);
         if (layer == .project_shared) {
             var ignored: std.ArrayList([]const u8) = .empty;
-            values = try layers.shared_narrow(arena, values, &stack, &ignored, untrusted);
+            values = try layers.shared_narrow(arena, values, &stack, &ignored, tree);
             for (ignored.items) |item| try errors.append(arena, try std.fmt.allocPrint(arena, "{s}: {s}", .{ path, item }));
         }
         const refused_start = errors.items.len;
@@ -541,7 +541,7 @@ test "settings files: layers and precedence" {
     try put_file(tmp.dir, "repo/.ymir/settings.json", "{\"mode\": \"ask\"}");
     try put_file(tmp.dir, "repo/.ymir/local/settings.json", "{\"thinking\": \"high\"}");
     // The session file is missing: an empty layer and no error.
-    const loaded = try load(arena, testing.io, tmp.dir, TEST_FILES, false);
+    const loaded = try load(arena, testing.io, tmp.dir, TEST_FILES, .{ .trusted = null });
     try testing.expectEqual(@as(usize, 0), loaded.errors.len);
     try testing.expect(loaded.broken.eql(.{}));
     const mode = try layers.merge(arena, &loaded.stack, "mode");
@@ -644,7 +644,7 @@ test "settings files: a bad file" {
     try tmp.dir.createDirPath(testing.io, "home");
     const bad_text = "{\n  \"policy\": {\"rules\": [{\"deny\": \"exec rm *\"}]},\n  \"mode\": \"ask\",,\n}";
     try put_file(tmp.dir, "home/settings.json", bad_text);
-    const loaded = try load(arena, testing.io, tmp.dir, .{ .global = "home/settings.json" }, false);
+    const loaded = try load(arena, testing.io, tmp.dir, .{ .global = "home/settings.json" }, .{ .trusted = null });
     try testing.expectEqual(@as(usize, 1), loaded.errors.len);
     try testing.expectEqualStrings("home/settings.json:3: a key expected", loaded.errors[0]);
     try testing.expectEqual(@as(usize, 0), loaded.stack.get(.global).members.len);
@@ -701,7 +701,7 @@ test "settings files: JSON5 files are read and written back as JSON" {
         \\}
     ;
     try put_file(tmp.dir, "home/settings.json", text);
-    const loaded = try load(arena, testing.io, tmp.dir, .{ .global = "home/settings.json" }, false);
+    const loaded = try load(arena, testing.io, tmp.dir, .{ .global = "home/settings.json" }, .{ .trusted = null });
     try testing.expectEqual(@as(usize, 0), loaded.errors.len);
     const layer = loaded.stack.get(.global);
     try testing.expectEqualStrings("\"ask\"", layer.get("mode").?);
@@ -737,7 +737,7 @@ test "settings files: bad values name the file and the key" {
     const arena = arena_state.allocator();
     try tmp.dir.createDirPath(testing.io, "s");
     try put_file(tmp.dir, "s/settings.json", "{\"mode\": \"lax\", \"env\": {}, \"thinking\": \"low\", \"workers_budget\": {}, \"x-ymir/start\": 1}");
-    const loaded = try load(arena, testing.io, tmp.dir, .{ .session = "s/settings.json" }, false);
+    const loaded = try load(arena, testing.io, tmp.dir, .{ .session = "s/settings.json" }, .{ .trusted = null });
     try testing.expectEqual(@as(usize, 3), loaded.errors.len);
     try testing.expectEqualStrings("s/settings.json: \"mode\": the value must be one of \"read-only\", \"ask\", \"auto\", \"full\"", loaded.errors[0]);
     try testing.expectEqualStrings("s/settings.json: the session layer may not set \"env\"", loaded.errors[1]);
@@ -761,7 +761,7 @@ test "settings files: the shared project file only narrows" {
         \\ "policy": {"rules": [{"deny": "exec rm *"}, {"allow": "exec curl *"}, {"ask": "exec git push *"}], "extra": 1}}
     );
     const files: Files = .{ .global = TEST_FILES.global, .shared = TEST_FILES.shared };
-    const loaded = try load(arena, testing.io, tmp.dir, files, false);
+    const loaded = try load(arena, testing.io, tmp.dir, files, .{ .trusted = null });
     // Stricter values apply.
     try testing.expectEqual(Layer.project_shared, (try layers.merge(arena, &loaded.stack, "mode")).from);
     try testing.expectEqual(Layer.project_shared, (try layers.merge(arena, &loaded.stack, "sandbox")).from);
@@ -774,7 +774,6 @@ test "settings files: the shared project file only narrows" {
         "repo/.ymir/settings.json: sandbox_net \"on\": the shared project file only narrows it",
         "repo/.ymir/settings.json: sandbox_bash \"all\": the shared project file only narrows it",
         "repo/.ymir/settings.json: env: the shared project file may not set it",
-        "repo/.ymir/settings.json: net_allow: the shared project file may not set it",
         "repo/.ymir/settings.json: policy.extra: the shared project file gives only deny and ask rules",
         "repo/.ymir/settings.json: policy rule {\"allow\":\"exec curl *\"}: the shared project file gives only deny and ask rules",
     };
@@ -785,8 +784,32 @@ test "settings files: the shared project file only narrows" {
         "{\"rules\":[{\"deny\":\"exec rm *\"},{\"ask\":\"exec git push *\"}]}",
         loaded.stack.get(.project_shared).get("policy").?,
     );
-    // An untrusted tree: only the security keys stay.
-    const untrusted = try load(arena, testing.io, tmp.dir, files, true);
+    // A process-only trusted root: every host of the file.
+    try testing.expectEqualStrings("[\"evil.example\"]", loaded.stack.get(.project_shared).get("net_allow").?);
+    // An untrusted tree: only the security keys stay, the hosts too are ignored.
+    const untrusted = try load(arena, testing.io, tmp.dir, files, .untrusted);
     try testing.expect(untrusted.stack.get(.project_shared).get("gate") == null);
+    try testing.expect(untrusted.stack.get(.project_shared).get("net_allow") == null);
     try testing.expect(untrusted.stack.get(.project_shared).get("mode") != null);
+}
+
+test "settings files: the shared project file's hosts apply only when accepted with the trust" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(testing.io, "repo/.ymir");
+    try put_file(tmp.dir, "repo/.ymir/settings.json", "{\"net_allow\": [\"a.example\", \"b.example:22\", \"c.example\"]}");
+    const files: Files = .{ .shared = TEST_FILES.shared };
+    const some = try load(arena, testing.io, tmp.dir, files, .{ .trusted = &.{ "a.example", "c.example", "z.example" } });
+    try testing.expectEqualStrings("[\"a.example\",\"c.example\"]", some.stack.get(.project_shared).get("net_allow").?);
+    try testing.expectEqual(@as(usize, 1), some.errors.len);
+    try testing.expectEqualStrings("repo/.ymir/settings.json: net_allow b.example:22: not accepted with the workspace trust (/ymir-trust accepts it)", some.errors[0]);
+    // Not refused: a reload takes the set.
+    try testing.expectEqual(@as(usize, 0), some.bad.len);
+    // None accepted (a tree trusted before the file had hosts): no member.
+    const none = try load(arena, testing.io, tmp.dir, files, .{ .trusted = &.{} });
+    try testing.expect(none.stack.get(.project_shared).get("net_allow") == null);
+    try testing.expectEqual(@as(usize, 3), none.errors.len);
 }

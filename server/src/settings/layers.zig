@@ -596,16 +596,28 @@ comptime {
     for (table.CODEMODE_STREAM_VALUES) |text| assert(std.meta.stringToEnum(StreamMode, text) != null);
 }
 
+/// The trust of the working tree that the shared project file comes from.
+pub const Tree = union(enum) {
+    untrusted,
+    /// The hosts of the file's `net_allow` that the user accepted with the trust; null: every
+    /// host (a process-only trusted root).
+    trusted: ?[]const []const u8,
+};
+
+/// The most `net_allow` hosts of the shared project file that are read.
+pub const SHARED_HOSTS_MAX = 256;
+
 /// The shared project file's layer as it applies. User-owned keys are dropped; `mode` and the
 /// sandbox keys apply only when not wider than the effective value below (`sandbox`: only
-/// "on"); `policy` keeps only its deny and ask rules. With an untrusted working tree only those
-/// security keys stay. Each dropped item goes to `ignored` as a text. Results live in `arena`.
+/// "on"); `policy` keeps only its deny and ask rules; `net_allow` keeps only the hosts accepted
+/// with the trust. With an untrusted working tree only those security keys stay. Each dropped
+/// item goes to `ignored` as a text. Results live in `arena`.
 pub fn shared_narrow(
     arena: std.mem.Allocator,
     shared: Values,
     below: *const Stack,
     ignored: *std.ArrayList([]const u8),
-    untrusted: bool,
+    tree: Tree,
 ) std.mem.Allocator.Error!Values {
     var out: std.ArrayList(Member) = .empty;
     for (shared.members) |entry| {
@@ -614,13 +626,18 @@ pub fn shared_narrow(
             .mode, .sandbox, .sandbox_net, .sandbox_bash, .policy => true,
             else => false,
         } else false;
-        if (untrusted and !security) {
+        if (tree == .untrusted and !security) {
             try ignored.append(arena, try std.fmt.allocPrint(arena, "{s}: the working tree is not trusted", .{entry.key}));
             continue;
         }
         if (key) |known| switch (known) {
+            .net_allow => {
+                const kept = try hosts_accepted(arena, entry.value, tree.trusted, ignored) orelse continue;
+                try out.append(arena, .{ .key = entry.key, .value = kept });
+                continue;
+            },
             // They belong to the user.
-            .env, .secrets, .secret_grants, .policy_grants, .roots_file, .net_allow => {
+            .env, .secrets, .secret_grants, .policy_grants, .roots_file => {
                 try ignored.append(arena, try std.fmt.allocPrint(arena, "{s}: the shared project file may not set it", .{entry.key}));
                 continue;
             },
@@ -641,6 +658,39 @@ pub fn shared_narrow(
         try out.append(arena, entry);
     }
     return .{ .members = try out.toOwnedSlice(arena) };
+}
+
+/// The hosts of a shared `net_allow` value (`text`, a JSON array of strings) that `accepted`
+/// holds, as a JSON array; null: none. Each other host goes to `ignored`. A value that is not
+/// an array of strings is left whole for the value check.
+fn hosts_accepted(
+    arena: std.mem.Allocator,
+    text: []const u8,
+    accepted: ?[]const []const u8,
+    ignored: *std.ArrayList([]const u8),
+) std.mem.Allocator.Error!?[]const u8 {
+    const all = accepted orelse return text;
+    const hosts = std.json.parseFromSliceLeaky([]const []const u8, arena, text, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return text,
+    };
+    var kept: std.ArrayList([]const u8) = .empty;
+    for (hosts[0..@min(hosts.len, SHARED_HOSTS_MAX)]) |host| {
+        if (listed(all, host)) {
+            try kept.append(arena, host);
+        } else {
+            try ignored.append(arena, try std.fmt.allocPrint(arena, "net_allow {s}: not accepted with the workspace trust (/ymir-trust accepts it)", .{host}));
+        }
+    }
+    if (kept.items.len == 0) return null;
+    return try std.json.Stringify.valueAlloc(arena, kept.items, .{});
+}
+
+fn listed(list: []const []const u8, item: []const u8) bool {
+    for (list) |entry| {
+        if (std.mem.eql(u8, entry, item)) return true;
+    }
+    return false;
 }
 
 /// The keys the shared project file applies only when not wider than the layers below.
@@ -1133,7 +1183,7 @@ test "settings merge: a value that fails its check is skipped and the value belo
 
 /// The shared layer `members` narrowed over `below`; the ignored texts go to `ignored`.
 fn narrow_test(arena: std.mem.Allocator, members: []const Member, below: *const Stack, ignored: *std.ArrayList([]const u8)) !Values {
-    return shared_narrow(arena, .{ .members = members }, below, ignored, false);
+    return shared_narrow(arena, .{ .members = members }, below, ignored, .{ .trusted = null });
 }
 
 test "settings shared file: drops env, secrets, both grant lists and roots_file" {

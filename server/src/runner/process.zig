@@ -402,7 +402,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
 
     var system_clock: SystemClock = .init(io);
     // The policy: each settings layer's rules, and YMIR_SECURITY before the `mode` setting.
-    const loaded = files.load(arena, io, std.Io.Dir.cwd(), settings_files, !workspace_trust.trusted) catch return fail.send(out, session_id, "the session runner did not open: the settings did not load");
+    const loaded = files.load(arena, io, std.Io.Dir.cwd(), settings_files, workspace_trust.tree()) catch return fail.send(out, session_id, "the session runner did not open: the settings did not load");
     const tmp = paths.temp_folder(arena, os, init.environ_map, folders) catch return fail.send(out, session_id, "the session runner did not open: no temporary folder");
     // A worker writes only in its own folder (its worktree): that is its workspace.
     const roots: policy_gate.Roots = .{ .home = folders.home, .project = root, .workspace = if (worker_run != null) launch else root, .tmp = tmp };
@@ -656,6 +656,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .undo = &undo,
         .state_root = layout.root,
         .untrusted_root = if (workspace_trust.trusted) null else loads.untrusted_root,
+        .trust_hosts = workspace_trust.hosts,
     }) catch |err| {
         var holder: u32 = 0;
         if (err == error.Busy) {

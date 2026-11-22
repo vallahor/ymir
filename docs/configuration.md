@@ -17,9 +17,9 @@ A setting comes from the most specific layer that sets it, in this order (the la
 3. **project shared**: `<root>/.ymir/settings.json`, committed with the repository. It only
    narrows security: `mode`, `sandbox_net` and `sandbox_bash` apply only when they are not wider
    than the layers below, `sandbox` applies only as `"on"`, and `policy` keeps only its deny and
-   ask rules. It may not set `env`, `secrets`, `secret_grants`, `policy_grants`, `roots_file` or
-   `net_allow`. In a working tree that is not trusted, it gives only `mode`, the sandbox keys and
-   `policy`.
+   ask rules. It may not set `env`, `secrets`, `secret_grants`, `policy_grants` or `roots_file`.
+   Its `net_allow` adds only the hosts that the user accepted when they trusted the working tree.
+   In a working tree that is not trusted, it gives only `mode`, the sandbox keys and `policy`.
 4. **project local**: `<root>/.ymir/local/settings.json`, ignored by git.
 5. **session**: `settings.json` in the session's folder.
 
@@ -83,7 +83,7 @@ table.
 | `tools_mode_models` | an object of "provider/id" to "all" or "codemode" | none | global, project shared, project local, session | A model's own tools mode, over tools_mode. A layer replaces the object of the layers below whole. |
 | `sandbox` | one of "on", "off" | `"on"` | global, project shared, project local, session | The OS sandbox around the agent's shells, in every mode. The shared project file may only set it to on. |
 | `sandbox_net` | one of "off", "localhost", "allowlist", "on" | `"allowlist"` | global, project shared, project local, session | The network of sandboxed shells: off, localhost only, the hosts of net_allow, or open. The shared project file may only narrow it (off < localhost < allowlist < on). |
-| `net_allow` | an array of "host" or "host:port" strings | none | global, project local | The hosts sandboxed shells may reach when sandbox_net is allowlist. A leading *. matches every subdomain; no port means ports 80 and 443; :* means every port. |
+| `net_allow` | an array of "host" or "host:port" strings | none | global, project shared, project local | The hosts sandboxed shells may reach when sandbox_net is allowlist. A leading *. matches every subdomain; no port means ports 80 and 443; :* means every port. The shared project file adds hosts only in a trusted working tree, and only those the user accepted with the trust. |
 | `sandbox_bash` | one of "ask", "read", "all" | `"all"` | global, project shared, project local, session | In ask mode, which sandboxed bash calls run without a card: none, read-only commands, or all. The shared project file may only narrow it (ask < read < all). |
 | `policy` | an object whose "rules" is an array of objects | none | global, project shared, project local, session | The security policy rules. Every layer keeps its own rules; the shared project file gives only its deny and ask rules. A bad value fails closed. |
 | `secret_grants` | an array of absolute paths | none | project local, session | Hidden paths the user allowed. The project local and session lists add up. |

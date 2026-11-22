@@ -16,6 +16,8 @@ const std = @import("std");
 const store = @import("../store/store.zig");
 const private = @import("../store/private.zig");
 const paths = @import("../platform/paths.zig");
+const files = @import("files.zig");
+const layers = @import("layers.zig");
 const SystemClock = @import("../clock.zig").SystemClock;
 
 const assert = std.debug.assert;
@@ -53,6 +55,14 @@ pub const Answer = struct {
     root: []const u8,
     /// Why the store gave no answer (then `trusted` is false); null: it answered.
     failure: ?Failure = null,
+    /// The `net_allow` hosts of the tree's shared settings file that the user accepted with
+    /// the trust; null: every host (a process-only root).
+    hosts: ?[]const []const u8 = &.{},
+
+    /// The trust that narrows the tree's shared settings file.
+    pub fn tree(answer: Answer) layers.Tree {
+        return if (answer.trusted) .{ .trusted = answer.hosts } else .untrusted;
+    }
 };
 
 pub const TreeRootError = error{ OutOfMemory, NoTreeRoot };
@@ -85,26 +95,27 @@ pub fn check(arena: std.mem.Allocator, io: std.Io, store_path: []const u8, folde
         error.OutOfMemory => return error.OutOfMemory,
         error.NoTreeRoot => return .{ .trusted = false, .root = "", .failure = .no_tree_root },
     };
-    if (listed(process_roots, root)) return .{ .trusted = true, .root = root };
+    if (listed(process_roots, root)) return .{ .trusted = true, .root = root, .hosts = null };
     std.Io.Dir.cwd().access(io, store_path, .{}) catch |err| switch (err) {
         error.FileNotFound => return .{ .trusted = false, .root = root },
         else => return .{ .trusted = false, .root = root, .failure = .store_unreadable },
     };
-    const found = stored(arena, store_path, root) catch |err| switch (err) {
+    return stored(arena, store_path, root) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Unsafe => return .{ .trusted = false, .root = root, .failure = .store_unsafe },
         else => return .{ .trusted = false, .root = root, .failure = .store_unreadable },
     };
-    return .{ .trusted = found, .root = root };
 }
 
 pub const TrustError = private.OpenError || TreeRootError;
 
 /// Records the working tree of `folder` as trusted by the user at `now_ns` (unix
-/// nanoseconds). Returns its canonical root, in `arena`. The store and its folder are made
-/// when missing.
-pub fn trust(arena: std.mem.Allocator, io: std.Io, store_path: []const u8, folder: []const u8, now_ns: i64) TrustError![]const u8 {
+/// nanoseconds), with the `net_allow` hosts its shared settings file has now: they replace the
+/// hosts accepted before. Returns the trusted answer, in `arena`. The store and its folder
+/// are made when missing.
+pub fn trust(arena: std.mem.Allocator, io: std.Io, store_path: []const u8, folder: []const u8, now_ns: i64) TrustError!Answer {
     const root = try tree_root(arena, io, folder);
+    const hosts = try shared_hosts(arena, io, root);
     if (std.fs.path.dirname(store_path)) |state| std.Io.Dir.cwd().createDirPath(io, state) catch return error.Unsafe;
     const path_z = try arena.dupeSentinel(u8, store_path, 0);
     var refusal: store.Refusal = .{};
@@ -122,11 +133,40 @@ pub fn trust(arena: std.mem.Allocator, io: std.Io, store_path: []const u8, folde
     try row.bind_text(1, root);
     try row.bind_int(2, now_ns);
     _ = try row.step();
+    var clear = try db.prepare("DELETE FROM trusted_host WHERE root = ?1");
+    defer clear.finalize();
+    try clear.bind_text(1, root);
+    _ = try clear.step();
+    var host_row = try db.prepare("INSERT OR IGNORE INTO trusted_host(root, host) VALUES(?1, ?2)");
+    defer host_row.finalize();
+    for (hosts) |host| {
+        host_row.reset();
+        try host_row.bind_text(1, root);
+        try host_row.bind_text(2, host);
+        _ = try host_row.step();
+    }
     try db.commit();
-    return root;
+    return .{ .trusted = true, .root = root, .hosts = hosts };
 }
 
-fn stored(arena: std.mem.Allocator, store_path: []const u8, root: []const u8) (private.OpenError || error{OutOfMemory})!bool {
+/// The `net_allow` hosts of the shared settings file of the tree at `root`, at most
+/// `layers.SHARED_HOSTS_MAX`; none when the file is missing, does not parse or has no list.
+pub fn shared_hosts(arena: std.mem.Allocator, io: std.Io, root: []const u8) error{OutOfMemory}![]const []const u8 {
+    const path = paths.project_file(arena, .native, root, .shared_settings) catch return &.{};
+    const read = files.read_layer(arena, io, std.Io.Dir.cwd(), path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return &.{},
+    };
+    const text = read.values.get("net_allow") orelse return &.{};
+    const hosts = std.json.parseFromSliceLeaky([]const []const u8, arena, text, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return &.{},
+    };
+    return hosts[0..@min(hosts.len, layers.SHARED_HOSTS_MAX)];
+}
+
+/// The store's answer for `root`, with its accepted hosts.
+fn stored(arena: std.mem.Allocator, store_path: []const u8, root: []const u8) (private.OpenError || error{OutOfMemory})!Answer {
     assert(root.len > 0);
     const path_z = try arena.dupeSentinel(u8, store_path, 0);
     var refusal: store.Refusal = .{};
@@ -135,7 +175,15 @@ fn stored(arena: std.mem.Allocator, store_path: []const u8, root: []const u8) (p
     var statement = try db.prepare("SELECT 1 FROM trusted_root WHERE root = ?1");
     defer statement.finalize();
     try statement.bind_text(1, root);
-    return statement.step();
+    if (!try statement.step()) return .{ .trusted = false, .root = root };
+    var hosts: std.ArrayList([]const u8) = .empty;
+    var rows = try db.prepare("SELECT host FROM trusted_host WHERE root = ?1 ORDER BY host");
+    defer rows.finalize();
+    try rows.bind_text(1, root);
+    while (hosts.items.len < layers.SHARED_HOSTS_MAX and try rows.step()) {
+        try hosts.append(arena, try arena.dupe(u8, rows.column_text(0)));
+    }
+    return .{ .trusted = true, .root = root, .hosts = hosts.items };
 }
 
 /// `root` is one of the roots of `list` (an `ENV` value), at most `ENV_ROOTS_MAX` read.
@@ -170,14 +218,14 @@ fn run_in(arena: std.mem.Allocator, io: std.Io, environ_map: *const std.process.
     const folders = try paths.native_folders(arena, environ_map);
     const layout = try paths.state_layout(arena, .native, folders, paths.state_override(state_flag(args[1..]), environ_map), current);
     const store_path = try layout.file(arena, .native, STORE_FILE);
-    const root = trust(arena, io, store_path, args[0], now_ns) catch |failure| switch (failure) {
+    const recorded = trust(arena, io, store_path, args[0], now_ns) catch |failure| switch (failure) {
         error.OutOfMemory => return error.OutOfMemory,
         else => |refusal| {
             try err.print("ymir-server --trust: {s}: {t}\n", .{ args[0], refusal });
             return 1;
         },
     };
-    try err.print("ymir-server: trusted {s}\n", .{root});
+    try err.print("ymir-server: trusted {s}\n", .{recorded.root});
     return 0;
 }
 
@@ -226,7 +274,7 @@ test "workspace trust: a new tree is untrusted until trust; trust is per working
     try testing.expectEqualStrings(try fixture.path(arena, "repo"), first.root);
     // A check makes no store.
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, store_path, .{}));
-    const root = try trust(arena, testing.io, store_path, sub, 1);
+    const root = (try trust(arena, testing.io, store_path, sub, 1)).root;
     try testing.expectEqualStrings(first.root, root);
     // Trusted at its root and below.
     for ([_][]const u8{ "repo", "repo/sub" }) |name| {
@@ -366,4 +414,38 @@ test "workspace trust: --trust DIR records the tree in the command's state root,
 
     // A folder that does not resolve: exit 1, nothing recorded.
     try testing.expectEqual(@as(u8, 1), try run_in(arena, testing.io, &env, &.{try fixture.path(arena, "missing")}, 1, &err.writer));
+}
+
+test "workspace trust: trust records the shared file's hosts; a new trust replaces them; a process-only root accepts every host" {
+    if (IS_WINDOWS) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = try .init(arena);
+    defer fixture.tmp.cleanup();
+    const store_path = try fixture.path(arena, "state/" ++ STORE_FILE);
+    const repo = try fixture.path(arena, "repo");
+    try fixture.tmp.dir.createDirPath(testing.io, "repo/.ymir");
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/.ymir/settings.json", .data = "{net_allow: [\"b.example\", \"a.example:22\"]}" });
+    const first = try trust(arena, testing.io, store_path, try fixture.path(arena, "repo/sub"), 1);
+    try testing.expectEqual(@as(usize, 2), first.hosts.?.len);
+    const answer = try check(arena, testing.io, store_path, repo, "");
+    try testing.expect(answer.trusted);
+    try testing.expectEqual(@as(usize, 2), answer.hosts.?.len);
+    try testing.expectEqualStrings("a.example:22", answer.hosts.?[0]);
+    try testing.expectEqualStrings("b.example", answer.hosts.?[1]);
+    try testing.expectEqualStrings("a.example:22", answer.tree().trusted.?[0]);
+    // The repository changes its list: the trust in force keeps the old one until a new trust.
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/.ymir/settings.json", .data = "{\"net_allow\": [\"c.example\"]}" });
+    try testing.expectEqual(@as(usize, 2), (try check(arena, testing.io, store_path, repo, "")).hosts.?.len);
+    _ = try trust(arena, testing.io, store_path, repo, 2);
+    const again = try check(arena, testing.io, store_path, repo, "");
+    try testing.expectEqual(@as(usize, 1), again.hosts.?.len);
+    try testing.expectEqualStrings("c.example", again.hosts.?[0]);
+    // No file: no hosts. A process-only root: every host. Untrusted: the shared file narrows.
+    const other = try trust(arena, testing.io, store_path, try fixture.path(arena, "other"), 3);
+    try testing.expectEqual(@as(usize, 0), other.hosts.?.len);
+    try testing.expect((try check(arena, testing.io, store_path, repo, repo)).hosts == null);
+    const fresh = try check(arena, testing.io, try fixture.path(arena, "state/none.db"), repo, "");
+    try testing.expect(fresh.tree() == .untrusted);
 }
