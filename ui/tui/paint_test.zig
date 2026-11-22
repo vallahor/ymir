@@ -9,6 +9,7 @@ const cells = @import("cells.zig");
 const paint = @import("paint.zig");
 const renderer_file = @import("renderer.zig");
 const cells_test = @import("cells_test.zig");
+const diff = @import("diff.zig");
 
 const Buffer = cells.Buffer;
 const Color = cells.Color;
@@ -419,6 +420,56 @@ test "tui renderer: the selected range of a focused input has its own fill" {
     for ([_]ymui.command.ColorToken{ .surface, .selection, .hover, .raised }) |token| {
         try std.testing.expect(!std.meta.eql(selected, rgb(theme.rgba(token))));
     }
+}
+
+test "tui paint: the selection fill differs from the focus fill at every depth" {
+    // A row on the selection fill with a text over it, then a row on each fill around it: the
+    // focus look (`hover`), the selected row of a pane without focus (`raised`), the selected
+    // text of an input, a pane, and the plain background.
+    const theme = ymui.command.Theme.default;
+    const tokens = [_]ymui.command.ColorToken{
+        .selection,
+        .hover,
+        .raised,
+        .text_selection,
+        .surface,
+        .background,
+    };
+    var commands: [tokens.len + 1]Command = undefined;
+    var data: [tokens.len + 1]UserData = undefined;
+    for (tokens, 0..) |token, y| {
+        const box: ymui.metrics.Rect = .{ .y = @floatFromInt(y), .width = 4, .height = 1 };
+        commands[y] = .{ .box = box, .data = data_at(@intCast(y)), .kind = .{ .rectangle = .{ .color = theme.rgba(token) } } };
+        data[y] = .{ .color = token };
+    }
+    const text_box: ymui.metrics.Rect = .{ .x = 2, .width = 1, .height = 1 };
+    commands[tokens.len] = .{ .box = text_box, .data = data_at(tokens.len), .kind = .{ .text = .{ .text = .{ .start = 0, .len = 1 }, .color = theme.rgba(.text) } } };
+    data[tokens.len] = .{ .color = .text };
+    var buffer: Buffer = try .init(gpa, 4, tokens.len);
+    defer buffer.deinit(gpa);
+    paint.paint(&frame_of(&commands, &data, "x"), &buffer, .{});
+    // The text keeps the fill under it.
+    try std.testing.expect(buffer.cell(2, 0).style.mods.selection);
+    try std.testing.expect(!buffer.cell(0, 1).style.mods.selection);
+    for ([_]diff.Depth{ .truecolor, .palette_256, .palette_16 }) |depth| {
+        const selection = diff.resolve(buffer.cell(0, 0).style, depth);
+        const under_text = diff.resolve(buffer.cell(2, 0).style, depth);
+        try expectEqual(selection.bg, under_text.bg);
+        try expectEqual(selection.mods.reverse, under_text.mods.reverse);
+        for (1..tokens.len) |y| {
+            const other = diff.resolve(buffer.cell(0, @intCast(y)).style, depth);
+            errdefer std.debug.print("{t} against {t}\n", .{ depth, tokens[y] });
+            try std.testing.expect(!selection.eql(other));
+        }
+    }
+    // 16 colors: reverse video in the terminal's own colors; truecolor keeps the fill.
+    const sixteen = diff.resolve(buffer.cell(0, 0).style, .palette_16);
+    try std.testing.expect(sixteen.mods.reverse);
+    try expectEqual(Color.default, sixteen.bg);
+    try expectEqual(Color.default, diff.resolve(buffer.cell(2, 0).style, .palette_16).fg);
+    const truecolor = diff.resolve(buffer.cell(0, 0).style, .truecolor);
+    try std.testing.expect(!truecolor.mods.reverse);
+    try expectEqual(rgb(theme.rgba(.selection)), truecolor.bg);
 }
 
 test "tui renderer: the gallery through the terminal model, then a change" {
