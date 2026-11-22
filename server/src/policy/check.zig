@@ -142,7 +142,7 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
     .{ "git_state", .git },       .{ "msg", .msg },            .{ "plan", .plan },             .{ "close", .plan_verb },
     .{ "review", .plan_verb },    .{ "decide", .plan_verb },   .{ "done", .plan_verb },        .{ "report", .plan_verb },
     .{ "step_done", .plan_verb }, .{ "decision", .plan_verb }, .{ "plan_create", .plan_verb }, .{ "worker", .spawn },
-    .{ "start", .spawn },         .{ "worker_start", .spawn }, .{ "consult", .consult },
+    .{ "start", .spawn },         .{ "worker_start", .spawn }, .{ "consult", .consult },       .{ "approval", .free },
 });
 
 /// The actions of a call; or why the call is refused before any rule (an unknown tool,

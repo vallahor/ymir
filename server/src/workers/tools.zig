@@ -17,6 +17,7 @@ const requests = @import("requests.zig");
 const scheduler_module = @import("scheduler.zig");
 const store = @import("../store/store.zig");
 const paths = @import("../platform/paths.zig");
+const approval_module = @import("../policy/approval.zig");
 
 const Catalog = catalog_module.Catalog;
 const Tool = catalog_module.Tool;
@@ -24,7 +25,7 @@ const Result = catalog_module.Result;
 const CallId = catalog_module.CallId;
 const Run = run_module.Run;
 
-pub const Name = enum { start, worker_start, plan, close, review, msg, wait, consult, query };
+pub const Name = enum { start, worker_start, plan, close, review, msg, wait, consult, query, approval };
 
 const START_FIELDS = [_][]const u8{ "task", "name", "step", "of", "policy", "model", "worktree", "group", "scout", "scout_skip", "lessons" };
 
@@ -41,6 +42,7 @@ pub const TOOLS = [_]Tool{
     .{ .name = "wait", .description = "End the turn and wait for workers or mail.", .schema_json = schema_of(Coordinator.WaitArgs), .effect = .agents, .fields = &.{ "ids", "mail", "seconds" }, .strict = true },
     .{ .name = "consult", .description = "Ask a read-only consultant one question; its answer is this call's result. Blocks until it ends or you are stopped. No recursion.", .schema_json = schema_of(Coordinator.ConsultArgs), .effect = .agents, .fields = &.{ "question", "handoff", "context", "model" }, .strict = true },
     .{ .name = "query", .description = "Read runs, mail or plans.", .schema_json = schema_of(Coordinator.QueryArgs), .effect = .read, .fields = &.{ "from", "limit" }, .strict = true },
+    .{ .name = "approval", .description = "Answer a worker's ask that ymir handed to you ([ymir approval item] #id): allow or deny, with a note.", .schema_json = schema_of(Coordinator.ApprovalArgs), .effect = .agents, .fields = &.{ "id", "answer", "note" }, .strict = true },
 };
 
 /// The JSON schema of the arguments struct `T`: one property per field, and a field with no
@@ -177,6 +179,7 @@ pub const Coordinator = struct {
             .wait => coordinator.wait(arena, try parse(WaitArgs, arena, args_json)),
             .query => coordinator.query(arena, try parse(QueryArgs, arena, args_json)),
             .consult => coordinator.consult(arena, try parse(ConsultArgs, arena, args_json)),
+            .approval => coordinator.approval(arena, try parse(ApprovalArgs, arena, args_json)),
         };
     }
 
@@ -457,6 +460,22 @@ pub const Coordinator = struct {
             .text = try std.fmt.allocPrint(arena, "waiting: {t}", .{kind}),
             .details_json = try std.json.Stringify.valueAlloc(arena, .{ .wait = .{ .kind = kind, .arg = arg, .until_ms = until } }, .{}),
         };
+    }
+
+    const ApprovalArgs = struct { id: i64, answer: []const u8, note: []const u8 = "" };
+
+    /// approval{id, answer, note?}: the caller's answer to a row that its `escalate` entry
+    /// handed to it. Only the row's holder answers, once.
+    fn approval(coordinator: *Coordinator, arena: Allocator, args: ApprovalArgs) CallError!Result {
+        const given = std.meta.stringToEnum(approval_module.ModelAnswer, args.answer) orelse
+            return coordinator.refuse(arena, "approval refused: answer is allow or deny, not \"{s}\"", .{args.answer});
+        const now = coordinator.clock.wall_ms();
+        const answered = approval_module.answer_held(coordinator.db, now, args.id, coordinator.caller.id, given, args.note) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return coordinator.refuse(arena, "approval failed: {t}", .{err}),
+        };
+        if (!answered) return coordinator.refuse(arena, "approval refused: #{d} is no open item of yours", .{args.id});
+        return .{ .text = try std.fmt.allocPrint(arena, "approval #{d}: {t}", .{ args.id, given }) };
     }
 
     const From = enum { runs, mail, plans };

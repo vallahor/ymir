@@ -344,3 +344,25 @@ test "workers tools: approval: msg refuses the wake prefix and a reply to a wake
     const replied = try rig.go(script);
     try testing.expect(std.mem.find(u8, replied.text, tools.MSG_APPROVAL_REFUSED) != null);
 }
+
+test "workers tools: approval: only the holder answers an item handed to its model, once" {
+    const approval_module = @import("../policy/approval.zig");
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const id = try approval_module.post(rig.db, 1, "yw_x", "sup:s1", "n1", "{\"actions\":[\"exec make all\"]}");
+    // Not handed to the model yet: no answer.
+    const early = try rig.go("return tools.approval({id=1, answer=\"allow\"}, {expect=\"fail\"})");
+    try testing.expect(std.mem.find(u8, early.text, "#1 is no open item of yours") != null);
+    try rig.db.exec("UPDATE approval SET taken = 2");
+    const bad = try rig.go("return tools.approval({id=1, answer=\"yes\"}, {expect=\"fail\"})");
+    try testing.expect(std.mem.find(u8, bad.text, "answer is allow or deny") != null);
+    const ok = try rig.go("return tools.approval({id=1, answer=\"deny\", note=\"not now\"})");
+    try testing.expect(std.mem.find(u8, ok.text, "approval #1: deny") != null);
+    const again = try rig.go("return tools.approval({id=1, answer=\"allow\"}, {expect=\"fail\"})");
+    try testing.expect(std.mem.find(u8, again.text, "no open item") != null);
+    const got = (try approval_module.reply(rig.db, rig.arena.allocator(), id, "yw_x", "n1", .deny)).?;
+    try testing.expectEqual(approval_module.Answer.deny, got.answer);
+    try testing.expectEqualStrings("sup:s1", got.by);
+    try testing.expectEqualStrings("not now", got.note);
+}

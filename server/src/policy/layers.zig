@@ -103,6 +103,12 @@ pub const FloorPath = struct {
 
 const Range = struct { start: u32 = 0, count: u32 = 0 };
 
+/// Where a holder sends a worker's ask that its own policy allows (`escalate` entries).
+pub const EscalateTo = enum { user, parent_model };
+
+/// One `escalate` entry: `rule` holds its `match` pattern and its `why`.
+pub const Escalation = struct { rule: Rule, to: EscalateTo };
+
 pub const Policy = struct {
     arena_state: std.heap.ArenaAllocator,
     rules: []const Rule,
@@ -123,6 +129,8 @@ pub const Policy = struct {
     role: Role = .main,
     /// The most local `ask_timeout_s`.
     ask_timeout_s: u32 = ASK_TIMEOUT_S_DEFAULT,
+    /// The `escalate` entries of every layer that parses, in layer order.
+    escalations: []const Escalation = &.{},
 
     /// Reads the policy of each layer. `layers_json[i]` is the `policy` JSON text of
     /// `action.TEXT_LAYERS[i]` (global, project shared, project local, session, worker
@@ -155,7 +163,27 @@ pub const Policy = struct {
             .workspace_glob = workspace_glob,
             .tmp_glob = tmp_glob,
             .ask_timeout_s = builder.ask_timeout_s,
+            .escalations = builder.escalations.items,
         };
+    }
+
+    /// The `escalate` entry of any layer that matches `action_in`: a `user` entry before a
+    /// `parent_model` one, else the first. Null: none.
+    pub fn escalation(policy: *const Policy, action_in: Action) ?Escalation {
+        var buffer: [rules.TARGET_WORDS_MAX][]const u8 = undefined;
+        const prepared: rules.Subject = .init(action_in, &buffer);
+        var found: ?Escalation = null;
+        for (policy.escalations) |entry| {
+            if (entry.rule.kind != action_in.kind) continue;
+            if (!rules.rule_match(&entry.rule, policy.globs, policy.words, &prepared)) continue;
+            switch (entry.to) {
+                .user => return entry,
+                .parent_model => if (found == null) {
+                    found = entry;
+                },
+            }
+        }
+        return found;
     }
 
     pub fn deinit(policy: *Policy) void {
@@ -344,12 +372,13 @@ const ParseError = std.mem.Allocator.Error || error{
     DecisionNotString,
     NoDecision,
     UnparsableRule,
+    BadEscalate,
 };
 
 /// The rule text of `UnparsableRule`.
 const ParseDiagnostics = struct { rule: []const u8 = "" };
 
-fn parse_failure_text(err: error{ TooLong, NotJson, NotObject, RulesNotArray, TooManyRules, RuleNotObject, DecisionNotString, NoDecision }) []const u8 {
+fn parse_failure_text(err: error{ TooLong, NotJson, NotObject, RulesNotArray, TooManyRules, RuleNotObject, DecisionNotString, NoDecision, BadEscalate }) []const u8 {
     return switch (err) {
         error.TooLong => "the policy is too long",
         error.NotJson => "not JSON",
@@ -359,6 +388,7 @@ fn parse_failure_text(err: error{ TooLong, NotJson, NotObject, RulesNotArray, To
         error.RuleNotObject => "a rule is not an object",
         error.DecisionNotString => "a rule's decision is not a string",
         error.NoDecision => "a rule without deny, ask or allow",
+        error.BadEscalate => "an escalate entry needs match and to (user or parent_model)",
     };
 }
 
@@ -455,6 +485,7 @@ const Builder = struct {
     closed: std.EnumSet(Layer) = .empty,
     errors: std.ArrayList([]const u8) = .empty,
     ask_timeout_s: u32 = ASK_TIMEOUT_S_DEFAULT,
+    escalations: std.ArrayList(Escalation) = .empty,
 
     fn floor(builder: *Builder) std.mem.Allocator.Error!void {
         const start: u32 = @intCast(builder.rules.items.len);
@@ -489,8 +520,10 @@ const Builder = struct {
 
     fn layer(builder: *Builder, layer_id: Layer, text: []const u8) std.mem.Allocator.Error!void {
         const start: u32 = @intCast(builder.rules.items.len);
+        const escalations_start = builder.escalations.items.len;
         var diagnostics: ParseDiagnostics = .{};
         if (builder.parse(layer_id, text, &diagnostics)) |_| {} else |err| {
+            builder.escalations.shrinkRetainingCapacity(escalations_start);
             const why = switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.UnparsableRule => try std.fmt.allocPrint(builder.arena, "unparsable rule: {s}", .{diagnostics.rule}),
@@ -523,6 +556,7 @@ const Builder = struct {
                 builder.ask_timeout_s = @intCast(@min(document.integer(value), 24 * 3600));
             }
         }
+        if (document.find(root, "escalate")) |entries| try builder.parse_escalate(layer_id, &document, entries, diagnostics);
         const list = document.find(root, "rules") orelse return;
         if (document.tag(list) != .array) return error.RulesNotArray;
         const count = document.len(list);
@@ -552,7 +586,38 @@ const Builder = struct {
         }
     }
 
+    /// Reads one layer's `escalate` list: each entry a `match` pattern, a `to` and an
+    /// optional `why`.
+    fn parse_escalate(builder: *Builder, layer_id: Layer, document: *const Document, entries: Index, diagnostics: *ParseDiagnostics) ParseError!void {
+        if (document.tag(entries) != .array) return error.BadEscalate;
+        const count = document.len(entries);
+        if (count > LAYER_RULES_MAX) return error.TooManyRules;
+        for (0..count) |position| {
+            const entry = document.element(entries, @intCast(position));
+            if (document.tag(entry) != .object) return error.BadEscalate;
+            const match = string_of(document, entry, "match") orelse return error.BadEscalate;
+            const to = std.meta.stringToEnum(EscalateTo, string_of(document, entry, "to") orelse "") orelse return error.BadEscalate;
+            const target = rules.parse_target(match) orelse {
+                diagnostics.rule = match;
+                return error.UnparsableRule;
+            };
+            const rule = try builder.rule_of(layer_id, .ask, target, string_of(document, entry, "why") orelse "");
+            try builder.escalations.append(builder.arena, .{ .rule = rule, .to = to });
+        }
+    }
+
+    fn string_of(document: *const Document, object: Index, name: []const u8) ?[]const u8 {
+        const value = document.find(object, name) orelse return null;
+        if (document.tag(value) != .string) return null;
+        return document.string(value);
+    }
+
     fn add(builder: *Builder, layer_id: Layer, decision: Decision, target: rules.Target, why: []const u8) std.mem.Allocator.Error!void {
+        try builder.rules.append(builder.arena, try builder.rule_of(layer_id, decision, target, why));
+    }
+
+    /// A rule with its words and globs added to the shared lists.
+    fn rule_of(builder: *Builder, layer_id: Layer, decision: Decision, target: rules.Target, why: []const u8) std.mem.Allocator.Error!Rule {
         const arena = builder.arena;
         var rule: Rule = .{
             .decision = decision,
@@ -584,7 +649,7 @@ const Builder = struct {
                 rule.weight = @max(rule.weight, @as(u32, @intCast(glob.text.len)));
             }
         }
-        try builder.rules.append(arena, rule);
+        return rule;
     }
 
     /// The globs of a file rule's pattern: a named set, `~/`, an absolute path, or a path
