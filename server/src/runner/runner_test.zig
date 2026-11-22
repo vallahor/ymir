@@ -7,6 +7,7 @@ const testing = std.testing;
 const runner_module = @import("runner.zig");
 const Runner = runner_module.Runner;
 const agent_seam = @import("agent.zig");
+const trust_module = @import("../settings/trust.zig");
 const FakeAgent = agent_seam.FakeAgent;
 const Agent = agent_seam.Agent;
 const session = @import("../session/session.zig");
@@ -1340,6 +1341,91 @@ test "runner: an untrusted tree lists no skills of the tree and its shared setti
         testing.allocator.free(try fixture.take());
         try testing.expectEqual(trusted, layer_value(&runner, .project_shared, "gate") != null);
     }
+}
+
+/// Counts the trust sink's calls and gives one checks.json file.
+const TrustProbe = struct {
+    calls: u32 = 0,
+
+    fn sink(probe: *TrustProbe) agent_seam.TrustSink {
+        return .{ .context = probe, .trusted_fn = trusted };
+    }
+
+    fn trusted(context: ?*anyopaque) error{OutOfMemory}![]const []const u8 {
+        const probe: *TrustProbe = @ptrCast(@alignCast(context.?));
+        probe.calls += 1;
+        return &.{"/nowhere/checks.json"};
+    }
+};
+
+test "runner: /ymir-trust records the tree, starts no turn and loads the tree's files; get_state shows the trust; a trusted tree changes nothing" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    try fixture.tmp.dir.createDirPath(testing.io, ".git");
+    try fixture.tmp.dir.createDirPath(testing.io, ".ymir/skills/repo-skill");
+    try put(fixture, ".ymir/skills/repo-skill/SKILL.md", "---\nname: repo-skill-926\ndescription: from the repo\n---\nBODY\n");
+    try put(fixture, "shared.json", "{\"gate\":{\"x\":1}}");
+    const shared = try std.fs.path.join(testing.allocator, &.{ fixture.root, "shared.json" });
+    defer testing.allocator.free(shared);
+    const state = try std.fs.path.join(testing.allocator, &.{ fixture.root, "state" });
+    defer testing.allocator.free(state);
+    fixture.fake.totals.model = "fake/m";
+    var probe: TrustProbe = .{};
+    var options = fixture.options(fixture.root, null);
+    options.settings_files = .{ .shared = shared };
+    options.untrusted_root = fixture.root;
+    options.state_root = state;
+    options.trust = probe.sink();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    const list = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"commands/list\",\"params\":{\"session\":\"s_1\"}}";
+    const read = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/read\",\"params\":{\"session\":\"s_1\"}}";
+    const trust_line = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-trust\"}}}";
+
+    const before = try send(fixture, &runner, read);
+    defer testing.allocator.free(before);
+    const untrusted_state = try std.fmt.allocPrint(testing.allocator, "\"workspaceTrust\":{{\"root\":\"{s}\",\"trusted\":false}}", .{fixture.root});
+    defer testing.allocator.free(untrusted_state);
+    try testing.expectEqual(@as(usize, 1), count(before, untrusted_state));
+    const listed_before = try send(fixture, &runner, list);
+    defer testing.allocator.free(listed_before);
+    try testing.expectEqual(@as(usize, 1), count(listed_before, "\"name\":\"ymir-trust\""));
+    try testing.expectEqual(@as(usize, 0), count(listed_before, "repo-skill-926"));
+    try testing.expect(layer_value(&runner, .project_shared, "gate") == null);
+    const rev = runner.settings_rev;
+
+    // The command: item "", no turn, the store has the tree, the files load once.
+    try runner.handle_line(trust_line);
+    try testing.expect(!runner.busy());
+    const reply = try fixture.take();
+    defer testing.allocator.free(reply);
+    try testing.expectEqual(@as(usize, 1), count(reply, "\"id\":4,\"result\":{\"item\":\"\",\"queued\":false,\"seq\":"));
+    try testing.expectEqual(@as(usize, 0), count(reply, "\"type\":\"turn.started\""));
+    try testing.expectEqual(@as(u32, 1), probe.calls);
+    try testing.expectEqual(@as(usize, 1), runner.checks_files.len);
+    try testing.expectEqualStrings("/nowhere/checks.json", runner.checks_files[0]);
+    try testing.expect(layer_value(&runner, .project_shared, "gate") != null);
+    try testing.expectEqual(rev + 1, runner.settings_rev);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const store_path = try std.fs.path.join(arena_state.allocator(), &.{ state, trust_module.STORE_FILE });
+    try testing.expect((try trust_module.check(arena_state.allocator(), testing.io, store_path, fixture.root, "")).trusted);
+
+    const after = try send(fixture, &runner, read);
+    defer testing.allocator.free(after);
+    try testing.expectEqual(@as(usize, 1), count(after, "\"workspaceTrust\":{\"root\":\"\",\"trusted\":true}"));
+    const listed_after = try send(fixture, &runner, list);
+    defer testing.allocator.free(listed_after);
+    try testing.expectEqual(@as(usize, 0), count(listed_after, "\"name\":\"ymir-trust\""));
+    try testing.expectEqual(@as(usize, 1), count(listed_after, "repo-skill-926"));
+
+    // Again: the same reply, nothing loads again.
+    const again = try send(fixture, &runner, trust_line);
+    defer testing.allocator.free(again);
+    try testing.expectEqual(@as(usize, 1), count(again, "\"id\":4,\"result\":{\"item\":\"\",\"queued\":false,\"seq\":"));
+    try testing.expectEqual(@as(u32, 1), probe.calls);
+    try testing.expectEqual(rev + 1, runner.settings_rev);
 }
 
 test "runner: /ymir-skill gives the agent the skill's text and /ymir-skill-off a stop text; no turn; an unreadable skill is refused" {

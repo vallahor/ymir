@@ -48,6 +48,7 @@ const worker_db = @import("../workers/db.zig");
 const oracle_module = @import("../workers/oracle.zig");
 const oracle_seed = @import("oracle_seed.zig");
 const skills_module = @import("skills.zig");
+const trust_module = @import("../settings/trust.zig");
 const checks_config = @import("../codemode/checks_config.zig");
 const procs_module = @import("../harness/procs.zig");
 const bash_tool = @import("../harness/bash.zig");
@@ -113,6 +114,9 @@ const UNDO_NOTE_CODE = "file_undo";
 const SKILL_COMMAND = "/ymir-skill ";
 /// `/ymir-skill-off {"name","path"}`: a hidden text that tells the model to stop using the skill.
 const SKILL_OFF_COMMAND = "/ymir-skill-off ";
+/// `/ymir-trust` as a whole `turn/start` text: the user trusts the session's working tree
+/// (settings/trust.zig). No turn and no user item; the reply has item "".
+const TRUST_COMMAND = "/ymir-trust";
 const SKILL_OFF_TEXT = "Stop using the {s} skill: disregard its instructions from now on, unless it is loaded again.";
 const SKILL_AGAIN_TEXT = "Use the {s} skill again: its instructions above apply again.";
 /// A skill's place in the agent's context: `active` is in use; `pending` was taken out with a
@@ -183,6 +187,8 @@ pub const Options = struct {
     grants: agent_module.GrantSink = .none,
     /// Where each new set of settings in force goes (the policy gate); none: the policy stays.
     policy: agent_module.PolicySink = .none,
+    /// Where `/ymir-trust` goes after the store recorded the tree; none: no file loads more.
+    trust: agent_module.TrustSink = .none,
     /// session.db in another place than the session folder (a worker run's); null: the
     /// session folder's.
     db_path: ?[]const u8 = null,
@@ -300,6 +306,7 @@ pub const Runner = struct {
     agent: Agent,
     grants: agent_module.GrantSink,
     policy: agent_module.PolicySink,
+    trust: agent_module.TrustSink,
     writer: session.Writer,
     project_db: store.Db,
     session_id: []u8,
@@ -505,6 +512,7 @@ pub const Runner = struct {
             .agent = options.agent,
             .grants = options.grants,
             .policy = options.policy,
+            .trust = options.trust,
             .writer = writer,
             .project_db = project_db,
             .session_id = session_id,
@@ -1843,7 +1851,9 @@ pub const Runner = struct {
         try codec.write_string(w, runner.session_id);
         try w.writeAll(",\"sessionId\":");
         try codec.write_string(w, runner.session_id);
-        try w.writeAll(",\"thinkingLevel\":\"adaptive\",\"thinkingSource\":\"default\",\"workspaceTrust\":{\"root\":\"\",\"trusted\":true}}");
+        try w.writeAll(",\"thinkingLevel\":\"adaptive\",\"thinkingSource\":\"default\",\"workspaceTrust\":{\"root\":");
+        try codec.write_string(w, runner.untrusted_root orelse "");
+        try w.print(",\"trusted\":{}}}}}", .{runner.untrusted_root == null});
         return .{ .model = model.written(), .state = state.written() };
     }
 
@@ -1946,6 +1956,9 @@ pub const Runner = struct {
         if (std.mem.startsWith(u8, params.input.text, SKILL_OFF_COMMAND)) {
             return runner.skill_command(arena, message, true, params.input.text[SKILL_OFF_COMMAND.len..]);
         }
+        if (std.mem.eql(u8, std.mem.trim(u8, params.input.text, " \t\r\n"), TRUST_COMMAND)) {
+            return runner.trust_command(arena, message);
+        }
         if (std.mem.startsWith(u8, params.input.text, CLIENT_COMMAND)) {
             return runner.reply(message.id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = runner.writer.last_seq });
         }
@@ -1982,6 +1995,42 @@ pub const Runner = struct {
             .refused => |refused| return runner.reply_kind(message.id, refused.kind, refused.text),
             .seq => |seq| return runner.reply(message.id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = seq }),
         }
+    }
+
+    /// `/ymir-trust`, idle only: the trust store records the session's working tree. The shared
+    /// settings file then applies whole, commands/list lists the tree's skills and the next
+    /// request has its instruction files (the trust sink). A trusted tree changes nothing.
+    fn trust_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        const handled: protocol.TurnStartResult = .{ .item = "", .queued = false, .seq = runner.writer.last_seq };
+        const tree = runner.untrusted_root orelse return runner.reply(message.id, handled);
+        if (runner.busy() or runner.user_command != null) return runner.reply_kind(message.id, .conflict, "busy: trust the working tree when the agent is idle");
+        if (runner.state_root.len == 0) return runner.reply_kind(message.id, .unsupported, "workspace trust: the session has no state folder");
+        const store_path = try std.fs.path.join(arena, &.{ runner.state_root, trust_module.STORE_FILE });
+        _ = trust_module.trust(arena, runner.io, store_path, tree, runner.clock.wall_ms() * std.time.ns_per_ms) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |other| return runner.reply_kind(message.id, .internal, try std.fmt.allocPrint(arena, "workspace trust: the store did not record the tree: {t}", .{other})),
+        };
+        runner.untrusted_root = null;
+        const checks_files = try runner.trust.trusted();
+        if (checks_files.len > 0) {
+            const kept = try runner.settings_arena.allocator().alloc([]const u8, checks_files.len);
+            for (kept, checks_files) |*to, from| to.* = try runner.settings_arena.allocator().dupe(u8, from);
+            runner.checks_files = kept;
+        }
+        // The shared settings file applies whole from now on; a bad file keeps the set in force.
+        switch (try runner.reload_checked(arena)) {
+            // The files are the same, the set in force is not: a new revision.
+            .changed => |changed| if (!changed) {
+                runner.settings_rev += 1;
+            },
+            .refused => |text| _ = try runner.publish(.@"status.updated", null, null, null, protocol.StatusUpdatedData{
+                .busy = false,
+                .status_line = text,
+                .@"x-ymir/status_key" = "settings",
+                .@"x-ymir/level" = .warning,
+            }, null),
+        }
+        try runner.reply(message.id, handled);
     }
 
     // File undo
@@ -2875,14 +2924,20 @@ pub const Runner = struct {
     /// commands/list: the runner's own commands and the skills that the session sees.
     fn commands_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
         _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
-        const commands = [_]protocol.CommandInfo{.{
+        const commands = [_]protocol.CommandInfo{ .{
             .name = MODE_COMMAND[1 .. MODE_COMMAND.len - 1],
             .description = "Set the session's security mode: read-only, ask, auto or full",
             .source = "extension",
-        }};
+        }, .{
+            .name = TRUST_COMMAND[1..],
+            .description = "Trust this working tree: its instruction files, skills, checks and settings reach the agent",
+            .source = "extension",
+        } };
+        // The trust command only while the tree is not trusted.
+        const shown: usize = if (runner.untrusted_root == null) 1 else 2;
         const work = if (runner.untrusted_root == null) runner.work else "";
         const skills = try skills_module.list(arena, runner.io, work, runner.home);
-        try runner.reply(message.id, protocol.CommandsListResult{ .commands = &commands, .skills = skills });
+        try runner.reply(message.id, protocol.CommandsListResult{ .commands = commands[0..shown], .skills = skills });
     }
 
     const Stored = union(enum) {

@@ -502,6 +502,15 @@ pub const Native = struct {
         try native.tooling.set(native.gpa, text);
     }
 
+    /// The per-session parts of the system text from now on: the user trusted the working
+    /// tree, so its instruction files join. The next request sends the new tail. The slices
+    /// must live as long as the agent.
+    pub fn set_parts(native: *Native, parts: prompt.Parts) void {
+        native.lock();
+        defer native.unlock();
+        native.config.parts = parts;
+    }
+
     /// The source of the tooling recheck; the block set now counts as checked now.
     pub fn set_tooling_source(native: *Native, source: tooling.Source) void {
         native.tooling_source = source;

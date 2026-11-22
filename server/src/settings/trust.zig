@@ -8,13 +8,15 @@
 //!   else the working folder itself.
 //! - Every failure of the store is an untrusted answer: the check fails closed.
 //! - There is no "known before" rule: only a row that a user's act wrote trusts a tree.
-//! - The host's `--trust DIR` trusts a tree for its process only: its runners get the root in
-//!   `YMIR_TRUST_ROOTS` (`ENV`), and nothing is written to the store.
+//! - `ymir-server --trust DIR [COMMAND...]` and the `/ymir-trust` command record a root.
+//! - `YMIR_TRUST_ROOTS` (`ENV`) trusts roots for one process and the processes it starts;
+//!   nothing is written to the store.
 
 const std = @import("std");
 const store = @import("../store/store.zig");
 const private = @import("../store/private.zig");
 const paths = @import("../platform/paths.zig");
+const SystemClock = @import("../clock.zig").SystemClock;
 
 const assert = std.debug.assert;
 
@@ -145,6 +147,46 @@ pub fn listed(list: []const u8, root: []const u8) bool {
         if (std.mem.eql(u8, entry, root)) return true;
     }
     return false;
+}
+
+/// `ymir-server --trust DIR [COMMAND...]`, `args` after `--trust`: records DIR's working tree
+/// as trusted by the user in the store of the state root that COMMAND uses (its `--state`,
+/// else YMIR_STATE_DIR, else the user's). Exit 0 when recorded, 1 when not, 2 without a DIR.
+pub fn run(init: std.process.Init, args: []const []const u8, err: *std.Io.Writer) !u8 {
+    var system: SystemClock = .init(init.io);
+    const now_ns = system.clock().wall_ms() * std.time.ns_per_ms;
+    return run_in(init.arena.allocator(), init.io, init.environ_map, args, now_ns, err);
+}
+
+fn run_in(arena: std.mem.Allocator, io: std.Io, environ_map: *const std.process.Environ.Map, args: []const []const u8, now_ns: i64, err: *std.Io.Writer) !u8 {
+    if (args.len == 0 or args[0].len == 0 or args[0][0] == '-') {
+        try err.writeAll("usage: ymir-server --trust DIR [COMMAND...]\n");
+        return 2;
+    }
+    const current = paths.real_path(arena, io, ".") catch {
+        try err.writeAll("ymir-server --trust: the current folder does not resolve\n");
+        return 1;
+    };
+    const folders = try paths.native_folders(arena, environ_map);
+    const layout = try paths.state_layout(arena, .native, folders, paths.state_override(state_flag(args[1..]), environ_map), current);
+    const store_path = try layout.file(arena, .native, STORE_FILE);
+    const root = trust(arena, io, store_path, args[0], now_ns) catch |failure| switch (failure) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => |refusal| {
+            try err.print("ymir-server --trust: {s}: {t}\n", .{ args[0], refusal });
+            return 1;
+        },
+    };
+    try err.print("ymir-server: trusted {s}\n", .{root});
+    return 0;
+}
+
+/// The value of the command's `--state` flag; null when it has none.
+fn state_flag(command: []const []const u8) ?[]const u8 {
+    for (command, 0..) |arg, at| {
+        if (std.mem.eql(u8, arg, "--state") and at + 1 < command.len) return command[at + 1];
+    }
+    return null;
 }
 
 const testing = std.testing;
@@ -288,4 +330,40 @@ test "workspace trust: a process-only root trusts its tree and writes nothing" {
     // A prefix is not the root; an empty root is never listed.
     try testing.expect(!listed(repo[0 .. repo.len - 1], repo));
     try testing.expect(!listed("", ""));
+}
+
+test "workspace trust: --trust DIR records the tree in the command's state root, else in YMIR_STATE_DIR; no DIR is a usage error" {
+    if (IS_WINDOWS) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = try .init(arena);
+    defer fixture.tmp.cleanup();
+    try fixture.tmp.dir.createDirPath(testing.io, "flagged");
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("HOME", fixture.base);
+    try env.put(paths.STATE_ENV, try fixture.path(arena, "state"));
+    var err: std.Io.Writer.Allocating = .init(arena);
+    const repo = try fixture.path(arena, "repo");
+    const other = try fixture.path(arena, "other");
+    const env_store = try fixture.path(arena, "state/" ++ STORE_FILE);
+    const flag_store = try fixture.path(arena, "flagged/" ++ STORE_FILE);
+
+    try testing.expectEqual(@as(u8, 2), try run_in(arena, testing.io, &env, &.{}, 1, &err.writer));
+    try testing.expectEqual(@as(u8, 2), try run_in(arena, testing.io, &env, &.{"--host"}, 1, &err.writer));
+    try testing.expectEqual(@as(u8, 2), try run_in(arena, testing.io, &env, &.{""}, 1, &err.writer));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, env_store, .{}));
+
+    try testing.expectEqual(@as(u8, 0), try run_in(arena, testing.io, &env, &.{try fixture.path(arena, "repo/sub")}, 1, &err.writer));
+    try testing.expect((try check(arena, testing.io, env_store, repo, "")).trusted);
+    try testing.expect(std.mem.find(u8, err.written(), repo) != null);
+
+    // The command's --state wins over YMIR_STATE_DIR.
+    try testing.expectEqual(@as(u8, 0), try run_in(arena, testing.io, &env, &.{ other, "--host", "--state", try fixture.path(arena, "flagged") }, 1, &err.writer));
+    try testing.expect((try check(arena, testing.io, flag_store, other, "")).trusted);
+    try testing.expect(!(try check(arena, testing.io, env_store, other, "")).trusted);
+
+    // A folder that does not resolve: exit 1, nothing recorded.
+    try testing.expectEqual(@as(u8, 1), try run_in(arena, testing.io, &env, &.{try fixture.path(arena, "missing")}, 1, &err.writer));
 }
