@@ -130,6 +130,32 @@ pub const Icon = enum(u8) {
     panel_right,
     /// Three dots: a menu of more actions.
     more,
+    /// Two arrows out to opposite corners: a pane takes more room.
+    expand,
+    /// A turning arrow: load again.
+    refresh,
+    /// A box with a minus: close every section.
+    collapse_all,
+    /// A box with a plus: open every section.
+    expand_all,
+    /// A box of three rows: one column of lines.
+    stacked,
+    /// A box of two columns: the old side and the new side.
+    split,
+    /// An arrow that turns back to the line start: long lines wrap.
+    wrap,
+    /// The paragraph sign: the whitespace changes.
+    whitespace,
+    /// A stem with branches: the file tree.
+    tree,
+    /// Two boxes, one over the other: copy.
+    copy,
+    /// A page: a file.
+    file,
+    /// Plus and minus: a file's changes.
+    file_diff,
+    /// An arrow to the right: from one side to the other.
+    arrow_right,
 
     /// One cell wide in a terminal.
     pub fn glyph(icon: Icon) []const u8 {
@@ -148,6 +174,19 @@ pub const Icon = enum(u8) {
             .panel_left => "◧",
             .panel_right => "◨",
             .more => "⋯",
+            .expand => "⤢",
+            .refresh => "↻",
+            .collapse_all => "⊟",
+            .expand_all => "⊞",
+            .stacked => "☰",
+            .split => "◫",
+            .wrap => "↩",
+            .whitespace => "¶",
+            .tree => "⊢",
+            .copy => "⧉",
+            .file => "▯",
+            .file_diff => "±",
+            .arrow_right => "→",
         };
     }
 };
