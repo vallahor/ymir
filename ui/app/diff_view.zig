@@ -345,6 +345,8 @@ fn draw_toolbar(view: *DiffView, ctx: *Context, sizes: Sizes, pane_width: f32) E
         .tag = "diff_toolbar",
         .width = .grow,
         .height = .{ .fixed = sizes.toolbar },
+        // The bottom border must not move the single terminal row above its clip.
+        .padding = if (ctx.metrics.unit == .cell) .sm else .none,
         .padding_x = .toolbar_pad,
         .gap = if (ctx.metrics.unit == .pixel) .sm else .xs,
         .align_y = .center,
