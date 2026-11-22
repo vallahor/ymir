@@ -78,6 +78,8 @@ pub const Intent = union(enum) {
     write_setting: palette_file.Chosen,
     /// The files for the composer's `@` word: `x-ymir/files/find`.
     find_files,
+    /// The declarations for the selector of the `@` mention: `x-ymir/symbols/find`.
+    find_symbols,
     /// The project's languages for the grammar card: `x-ymir/grammars/status`.
     grammars_status: grammar_card_file.Reason,
     /// The grammar card's queued grammars: `x-ymir/grammars/install`.
@@ -721,12 +723,14 @@ pub const App = struct {
     }
 
     /// The popup follows the composer's new text and caret; the keys that waited for it act. A
-    /// new path asks the server for the files.
+    /// new path asks the server for the files, a new selector for the declarations.
     fn follow_mention(app: *App, ctx: *Context) Error!void {
         const was_visible = app.mention.visible();
         const text_now = app.composer.text();
         const caret = app.composer.caret;
-        if (app.mention.follow(text_now, caret) and app.current() != null) app.ask(.find_files);
+        if (app.mention.follow(text_now, caret) and app.current() != null) {
+            app.ask(if (app.mention.in_selector) .find_symbols else .find_files);
+        }
         if (app.mention.visible() != was_visible) ctx.refresh(@src());
         const choice = app.mention.take_pending(text_now, caret) orelse return;
         try app.mention_choice(ctx, choice);

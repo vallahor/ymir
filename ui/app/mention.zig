@@ -23,6 +23,7 @@ const std = @import("std");
 const ymui = @import("ymui");
 const palette_file = @import("palette.zig");
 const slash_menu_file = @import("slash_menu.zig");
+const wire = @import("ymir_client").wire;
 
 const Context = ymui.Context;
 const Allocator = std.mem.Allocator;
@@ -38,6 +39,10 @@ pub const SCAN_MAX: u32 = 4096;
 pub const QUERY_BYTES_MAX = 256;
 /// The paths one search asks for.
 pub const PATHS_MAX = 32;
+/// The declarations of one answer that are kept.
+pub const SYMBOLS_MAX = 8;
+/// The bytes of a declaration row's detail: kind, path and signature.
+const SYMBOL_DETAIL_BYTES_MAX = 16 + PATH_BYTES_MAX + 160 + 8;
 /// A longer path is not kept.
 pub const PATH_BYTES_MAX = 1024;
 /// The rows in view.
@@ -504,15 +509,15 @@ pub fn kind_of(word: []const u8) ?Kind {
     return null;
 }
 
-pub const RowKind = enum(u8) { file, kind };
+pub const RowKind = enum(u8) { file, kind, symbol };
 
-/// A row of the popup: a path of the answer, or a kind.
+/// A row of the popup: a path of the answer, a kind, or a declaration of the answer.
 pub const Row = struct {
     kind: RowKind,
     index: u16,
 };
 
-pub const ROWS_MAX = @max(PATHS_MAX, std.enums.values(Kind).len);
+pub const ROWS_MAX = @max(PATHS_MAX, SYMBOLS_MAX, std.enums.values(Kind).len);
 
 fn kind_at(index: u16) Kind {
     return @fromBackingInt(@as(u8, @intCast(index)));
@@ -529,6 +534,14 @@ pub const Choice = union(enum) {
 pub const Span = struct {
     start: u32 = 0,
     len: u32 = 0,
+};
+
+/// A declaration of `x-ymir/symbols/find`: its texts in the menu's store.
+const Symbol = struct {
+    name: Span,
+    path: Span,
+    signature: Span,
+    kind: wire.SymbolKind,
 };
 
 pub const Menu = struct {
@@ -550,11 +563,21 @@ pub const Menu = struct {
     query_len: u16 = 0,
     /// The server was asked for the paths of the query.
     asked: bool = false,
-    /// The query the paths answer; `answered` false: no answer yet.
+    /// The mention's path; `path_len` past PATH_BYTES_MAX: too long to ask for.
+    path_bytes: [PATH_BYTES_MAX]u8 = undefined,
+    path_len: u32 = 0,
+    /// The query the paths or the declarations answer; `answered` false: no answer yet.
     answered_bytes: [QUERY_BYTES_MAX]u8 = undefined,
     answered_len: u16 = 0,
     answered: bool = false,
+    /// The answer is declarations, for the mention path `answered_path_bytes`.
+    answered_selector: bool = false,
+    answered_path_bytes: [PATH_BYTES_MAX]u8 = undefined,
+    answered_path_len: u16 = 0,
     paths: std.ArrayList(Span) = .empty,
+    symbols: std.ArrayList(Symbol) = .empty,
+    symbols_state: wire.SymbolsState = .hint,
+    bind_path: bool = false,
     store: std.ArrayList(u8) = .empty,
     /// The keys of this frame after a typed character, for `take_pending`.
     pending: [PENDING_MAX]MenuKey = undefined,
@@ -562,6 +585,7 @@ pub const Menu = struct {
 
     pub fn deinit(menu: *Menu, gpa: Allocator) void {
         menu.paths.deinit(gpa);
+        menu.symbols.deinit(gpa);
         menu.store.deinit(gpa);
         menu.* = undefined;
     }
@@ -575,20 +599,38 @@ pub const Menu = struct {
     }
 
     pub fn path(menu: *const Menu, index: u32) []const u8 {
-        const span = menu.paths.items[index];
+        return menu.stored(menu.paths.items[index]);
+    }
+
+    fn stored(menu: *const Menu, span: Span) []const u8 {
         return menu.store.items[span.start..][0..span.len];
     }
 
+    /// The path of the mention at the caret.
+    pub fn mention_path(menu: *const Menu) []const u8 {
+        return menu.path_bytes[0..@min(menu.path_len, PATH_BYTES_MAX)];
+    }
+
+    /// The selector is a kind (`$`): the rows are local, no server is asked.
+    fn kind_selector(menu: *const Menu) bool {
+        const typed = menu.query();
+        return menu.in_selector and typed.len > 0 and typed[0] == '$';
+    }
+
     /// Follows the composer's text and caret. True when the server must be asked for the paths
-    /// of a new query.
+    /// or the declarations of a new query.
     pub fn follow(menu: *Menu, text: []const u8, caret: u32) bool {
         const active = active_at(text, caret) orelse return menu.close();
         const typed = active.query(text);
         if (typed.len > QUERY_BYTES_MAX) return menu.close();
         const same_mention = menu.active and menu.start == active.mention.start;
         const in_selector = active.in_selector();
+        const mention_path_now = active.mention.path(text);
         const changed = !same_mention or in_selector != menu.in_selector or
-            !std.mem.eql(u8, typed, menu.query());
+            !std.mem.eql(u8, typed, menu.query()) or
+            (in_selector and !std.mem.eql(u8, mention_path_now, menu.mention_path()));
+        menu.path_len = @intCast(mention_path_now.len);
+        if (mention_path_now.len <= PATH_BYTES_MAX) @memcpy(menu.path_bytes[0..mention_path_now.len], mention_path_now);
         if (changed) {
             @memcpy(menu.query_bytes[0..typed.len], typed);
             menu.query_len = @intCast(typed.len);
@@ -600,8 +642,9 @@ pub const Menu = struct {
         menu.active = true;
         menu.start = active.mention.start;
         menu.in_selector = in_selector;
-        menu.has_path = active.mention.path(text).len > 0;
-        if (in_selector or menu.dismissed) return false;
+        menu.has_path = mention_path_now.len > 0;
+        if (menu.dismissed or menu.kind_selector()) return false;
+        if (in_selector and mention_path_now.len > PATH_BYTES_MAX) return false;
         return !menu.asked;
     }
 
@@ -625,6 +668,7 @@ pub const Menu = struct {
         @memcpy(menu.answered_bytes[0..asked_query.len], asked_query);
         menu.answered_len = @intCast(asked_query.len);
         menu.answered = true;
+        menu.answered_selector = false;
         for (paths[0..@min(paths.len, PATHS_MAX)]) |item| {
             if (item.len > PATH_BYTES_MAX or !path_representable(item)) continue;
             try menu.paths.ensureUnusedCapacity(gpa, 1);
@@ -635,17 +679,94 @@ pub const Menu = struct {
         }
     }
 
+    /// Keeps the declarations of a search for `asked_path` and `asked_query`, best first. The
+    /// paths of the file rows stay.
+    pub fn set_symbols(
+        menu: *Menu,
+        gpa: Allocator,
+        asked_path: []const u8,
+        asked_query: []const u8,
+        found: wire.SymbolsFindResult,
+    ) Allocator.Error!void {
+        assert(asked_query.len <= QUERY_BYTES_MAX);
+        assert(asked_path.len <= PATH_BYTES_MAX);
+        menu.symbols.clearRetainingCapacity();
+        @memcpy(menu.answered_bytes[0..asked_query.len], asked_query);
+        menu.answered_len = @intCast(asked_query.len);
+        @memcpy(menu.answered_path_bytes[0..asked_path.len], asked_path);
+        menu.answered_path_len = @intCast(asked_path.len);
+        menu.answered = true;
+        menu.answered_selector = true;
+        menu.symbols_state = found.state;
+        menu.bind_path = found.bind_path;
+        for (found.symbols[0..@min(found.symbols.len, SYMBOLS_MAX)]) |symbol| {
+            if (!selector_representable(symbol.name) or symbol.name.len > INSERT_BYTES_MAX) continue;
+            if (symbol.path.len > PATH_BYTES_MAX or !path_representable(symbol.path)) continue;
+            const signature = symbol.signature[0..@min(symbol.signature.len, 160)];
+            try menu.symbols.ensureUnusedCapacity(gpa, 1);
+            try menu.store.ensureUnusedCapacity(gpa, symbol.name.len + symbol.path.len + signature.len);
+            menu.symbols.appendAssumeCapacity(.{
+                .name = menu.keep(symbol.name),
+                .path = menu.keep(symbol.path),
+                .signature = menu.keep(signature),
+                .kind = symbol.kind,
+            });
+        }
+    }
+
+    /// Appends `bytes` to the store, whose room the caller reserved.
+    fn keep(menu: *Menu, bytes: []const u8) Span {
+        const start: u32 = @intCast(menu.store.items.len);
+        menu.store.appendSliceAssumeCapacity(bytes);
+        return .{ .start = start, .len = @intCast(bytes.len) };
+    }
+
+    /// The declarations answer the selector and the path at the caret.
+    fn symbols_current(menu: *const Menu) bool {
+        if (!menu.answered or !menu.answered_selector) return false;
+        if (menu.path_len > PATH_BYTES_MAX) return false;
+        if (!std.mem.eql(u8, menu.answered_bytes[0..menu.answered_len], menu.query())) return false;
+        return std.mem.eql(u8, menu.answered_path_bytes[0..menu.answered_path_len], menu.mention_path());
+    }
+
     /// The server has not answered the query yet.
     pub fn searching(menu: *const Menu) bool {
-        if (menu.in_selector) return false;
-        if (!menu.answered) return true;
+        if (menu.kind_selector()) return false;
+        if (menu.in_selector) return !menu.symbols_current();
+        if (!menu.answered or menu.answered_selector) return true;
         return !std.mem.eql(u8, menu.answered_bytes[0..menu.answered_len], menu.query());
+    }
+
+    /// The line the popup shows with no row, or over the declarations of a cut answer; null:
+    /// none.
+    pub fn status(menu: *const Menu, row_count: usize) ?[]const u8 {
+        if (menu.kind_selector()) {
+            if (!menu.has_path) return "Kind selectors require a file or directory path";
+            if (row_count == 0) return "No matching structural kinds";
+            return null;
+        }
+        if (menu.in_selector) {
+            if (!menu.has_path and menu.query().len == 0) return "Type to search symbols";
+            if (!menu.symbols_current()) return SEARCHING_TEXT;
+            return switch (menu.symbols_state) {
+                .hint => "Type to search symbols",
+                .partial => "Partial structural symbol search",
+                .unavailable => "Structural outline unavailable",
+                .ready => if (row_count == 0) "No matching structural symbols" else null,
+            };
+        }
+        return if (row_count == 0) SEARCHING_TEXT else null;
     }
 
     /// The paths of the newest answer that the query keeps (in the server's order: an answer
     /// for an older query beats an empty popup), or the kinds after `$`.
     pub fn rows(menu: *const Menu, buffer: *[ROWS_MAX]Row) []const Row {
-        if (menu.in_selector) return menu.kind_rows(buffer);
+        if (menu.kind_selector()) return menu.kind_rows(buffer);
+        if (menu.in_selector) {
+            if (!menu.symbols_current()) return buffer[0..0];
+            for (0..menu.symbols.items.len) |index| buffer[index] = .{ .kind = .symbol, .index = @intCast(index) };
+            return buffer[0..menu.symbols.items.len];
+        }
         const typed = menu.query();
         var count: u32 = 0;
         for (0..menu.paths.items.len) |index| {
@@ -662,7 +783,8 @@ pub const Menu = struct {
     /// The kinds that the word after `$` matches, best first; none without a path.
     fn kind_rows(menu: *const Menu, buffer: *[ROWS_MAX]Row) []const Row {
         const typed = menu.query();
-        if (!menu.has_path or typed.len == 0 or typed[0] != '$') return buffer[0..0];
+        assert(menu.kind_selector());
+        if (!menu.has_path) return buffer[0..0];
         const filter = kind_filter(typed);
         var scores: [ROWS_MAX]i32 = undefined;
         var count: u32 = 0;
@@ -784,6 +906,10 @@ pub const Menu = struct {
                 selector_edit(text, active, KIND_LABELS.get(kind_at(row.index)), "", false)
             else
                 null,
+            .symbol => if (active.in_selector()) symbol: {
+                const symbol = menu.symbols.items[row.index];
+                break :symbol selector_edit(text, active, menu.stored(symbol.name), menu.stored(symbol.path), menu.bind_path);
+            } else null,
         };
     }
 
@@ -791,7 +917,8 @@ pub const Menu = struct {
     pub fn frame_lines(menu: *const Menu) u16 {
         var buffer: [ROWS_MAX]Row = undefined;
         const count = menu.rows(&buffer).len;
-        return @intCast(@max(1, @min(count, ROWS_SHOWN)) + 2);
+        const status_line: usize = if (count > 0 and menu.status(count) != null) 1 else 0;
+        return @intCast(@max(1, @min(count, ROWS_SHOWN) + status_line) + 2);
     }
 
     /// The rows in view, as the slash menu draws them: the label with the matched characters in
@@ -807,9 +934,9 @@ pub const Menu = struct {
             .tag = "mention_body",
             .width = .{ .fixed = width },
         });
-        if (listed.len == 0) {
+        if (menu.status(listed.len)) |status_text| {
             _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .{ .fixed = line } });
-            _ = try ymui.label(ctx, @src(), SEARCHING_TEXT, .{
+            _ = try ymui.label(ctx, @src(), status_text, .{
                 .tag = "mention_status",
                 .role = .small,
                 .color = .faint,
@@ -817,7 +944,7 @@ pub const Menu = struct {
             });
             ymui.row_end(ctx);
         }
-        const filter = if (menu.in_selector) kind_filter(menu.query()) else menu.query();
+        const filter = if (menu.kind_selector()) kind_filter(menu.query()) else menu.query();
         const shown_filter = if (filter.len <= palette_file.FILTER_BYTES_MAX) filter else "";
         const first = if (menu.cursor >= ROWS_SHOWN) menu.cursor + 1 - ROWS_SHOWN else 0;
         const end = @min(listed.len, first + ROWS_SHOWN);
@@ -833,9 +960,19 @@ pub const Menu = struct {
                 .clip_x = true,
                 .fill = if (selected) .selection else .none,
             });
+            var symbol_detail: [SYMBOL_DETAIL_BYTES_MAX]u8 = undefined;
             const label, const detail = switch (row.kind) {
                 .file => .{ menu.path(row.index), "" },
                 .kind => .{ KIND_LABELS.get(kind_at(row.index)), KIND_MEANINGS.get(kind_at(row.index)) },
+                .symbol => symbol: {
+                    const symbol = menu.symbols.items[row.index];
+                    const described = std.mem.print(&symbol_detail, "{t} · {s} · {s}", .{
+                        symbol.kind,
+                        menu.stored(symbol.path),
+                        menu.stored(symbol.signature),
+                    }) catch "";
+                    break :symbol .{ menu.stored(symbol.name), described };
+                },
             };
             try palette_file.draw_matched(ctx, label, shown_filter, color, .mono);
             if (detail.len > 0) {
@@ -1209,6 +1346,52 @@ test "mention: the popup follows the path, asks once per query and keeps matchin
     try testing.expectEqual(1, menu.rows(&buffer).len);
     try testing.expect(!menu.follow("see @mak ", 9));
     try testing.expect(!menu.active);
+}
+
+test "mention: in a selector the popup asks for the declarations; a row binds a folder's file" {
+    const gpa = testing.allocator;
+    var menu: Menu = .{};
+    defer menu.deinit(gpa);
+    const text = "see @src:pa";
+    try testing.expect(menu.follow(text, text.len));
+    menu.asked = true;
+    try testing.expect(menu.searching());
+    try testing.expectEqualStrings(SEARCHING_TEXT, menu.status(0).?);
+    try testing.expectEqualStrings("src", menu.mention_path());
+    const symbols = [_]wire.Symbol{
+        .{ .path = "src/a.zig", .name = "Parser.parse", .kind = .method, .signature = "fn parse() void {", .line = 4 },
+        .{ .path = "src/b.zig", .name = "impl A for B", .kind = .section },
+    };
+    try menu.set_symbols(gpa, "src", "pa", .{ .symbols = &symbols, .state = .ready, .bind_path = true });
+    try testing.expect(!menu.searching());
+    var buffer: [ROWS_MAX]Row = undefined;
+    const listed = menu.rows(&buffer);
+    // A name that no selector can hold is no row.
+    try testing.expectEqual(1, listed.len);
+    try testing.expectEqual(RowKind.symbol, listed[0].kind);
+    try testing.expectEqual(null, menu.status(listed.len));
+    const edit = menu.edit_of(text, text.len, listed[0]).?;
+    var bytes: [64]u8 = undefined;
+    @memcpy(bytes[0..text.len], text);
+    var len: usize = text.len;
+    var index = edit.count;
+    while (index > 0) {
+        index -= 1;
+        const part = edit.parts[index];
+        const replaced = part.text();
+        const tail = bytes[part.end..len];
+        @memmove(bytes[part.start + replaced.len ..][0..tail.len], tail);
+        @memcpy(bytes[part.start..][0..replaced.len], replaced);
+        len = part.start + replaced.len + tail.len;
+    }
+    try testing.expectEqualStrings("see @src/a.zig:Parser.parse", bytes[0..len]);
+    // A new selector is a new question; the old answer is no row.
+    try testing.expect(menu.follow("see @src:par", 12));
+    try testing.expectEqual(0, menu.rows(&buffer).len);
+    try menu.set_symbols(gpa, "src", "par", .{ .state = .partial });
+    try testing.expectEqualStrings("Partial structural symbol search", menu.status(0).?);
+    // A kind selector asks nothing.
+    try testing.expect(!menu.follow("see @src:$f", 11));
 }
 
 test "mention: in a selector the popup lists the kinds after $, only with a path" {

@@ -671,6 +671,26 @@ test "app mention: after a colon the popup lists the kinds and Enter puts one" {
     try testing.expect(!app.mention.visible());
 }
 
+test "app mention: a name after a colon asks for the declarations; Enter puts one" {
+    var screen: Screen = .{};
+    try screen.init(cells);
+    defer screen.deinit();
+    const app = &screen.app;
+    try screen.t.write_text("@src/a.zig:ne");
+    try screen.settle();
+    try testing.expectEqual(Intent.find_symbols, app.take_intent());
+    app.mention.asked = true;
+    const symbols = [_]wire.Symbol{.{ .path = "src/a.zig", .name = "Parser.next", .kind = .method, .signature = "fn next() void {}", .line = 2 }};
+    try app.mention.set_symbols(gpa, "src/a.zig", "ne", .{ .symbols = &symbols, .state = .ready });
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("mention_selected") != null);
+    try testing.expect(screen.ctx.find_tag("mention_detail") != null);
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("@src/a.zig:Parser.next", app.composer.text());
+    try testing.expectEqual(Intent.none, app.take_intent());
+}
+
 /// `!!cmd` shows its tag before Enter; Enter asks for the send.
 fn shell_frames(frame_metrics: Metrics, comptime golden: []const u8) !void {
     var screen: Screen = .{};
