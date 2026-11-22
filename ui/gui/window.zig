@@ -241,7 +241,7 @@ pub const Renderer = struct {
     }
 
     pub fn metrics(r: *const Renderer) ymui.Metrics {
-        return .pixels(r.scale.logical, r.scale.ui);
+        return ymui.Metrics.pixels(r.scale.logical, r.scale.ui).with_density(r.scale.density);
     }
 
     pub fn measure_text(
