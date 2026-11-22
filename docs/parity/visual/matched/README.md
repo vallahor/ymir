@@ -1,0 +1,23 @@
+# Matched app frames
+
+These are **scene-driver captures, not original `ymir` binary captures**. Each directory names the production revision. The driver uses that revision's `App`, SDL offscreen target, font measurement and paint code. Only the executable entry point and its build step are added. No host, live session, provider, native window or desktop input is involved. A matching event state is not visual acceptance.
+
+## Replay
+
+Use a private source export (`git archive REV`) under `$YMIR_SCRATCH`. Do not build in a candidate worktree. Copy `scene.zig`, `visual_scene.zig` and `inputs/snapshot.json` into `docs/parity/visual/` with the same relative paths. Apply **only** the `visual_scene` build-step insertion before `const main = b.createModule(main_options);` in the exported `build.zig`. This retains each revision's own GUI dependencies, including native font linkage. Use the dependencies pinned in its `build.zig.zon`.
+
+Set `HOME`, `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `ZIG_LOCAL_CACHE_DIR` and `ZIG_GLOBAL_CACHE_DIR` to private directories under `$YMIR_SCRATCH`; set `LC_ALL=C`. From each export, one at a time, with existing output directories and the direct Zig 0.17.1 binary:
+
+```
+/Users/vallahor/.asdf/installs/zig/0.17.1/bin/zig build visual_scene -Dgui -Doptimize=Debug -j1 -- "$OUT"
+zig-out/bin/visual-scene "$OUT/1x" 1
+```
+
+`driver.sha256` identifies the actual installed **visual-scene** executable for both runs. Debug binary hashes can depend on build paths. `frame.png` is the physical raster. `boxes.json` contains `Context.find_tag` → `Context.box_of` outer boxes in **logical points**, relative to the window, top left origin. Multiply edges by density to place them on the PNG. `null` means no resolved public box, not zero size or a guess from neighboring pixels. Content, clipping, baseline, resolved glyph face and inset fields are not available through this lookup. `trace.txt` records the input state and the final draw commands from the frame that was captured.
+
+## Controls and limitations
+
+- Input: `30416e4:docs/parity/visual/inputs/snapshot.json`, SHA-256 `ada96e28d0cb16ccd53b4af51dc3d9136ca078fe916fdbc2551fd7a54d48aa8b`. Session `scene`; sidebar time from input; reduced motion, fixed 1000 ms frame clock. No wheel events. Native 1400 × 900 logical window at density 2; `1x/` repeats at density 1, not a change in UI zoom or font scale.
+- Load the project, selected session, timeline, sidebar, palette commands, settings and disk free through production methods. `DiffView.load` opens both files. Its `FileInput` has path and counts but **no patch field** on these pins. The JSON contains both patches; the right pane cannot render their hunk lines. The driver does not simulate them.
+- Do not load `draft`. After initial layout, click the center of the rendered `Show Work` caption if present and check that it becomes `Hide Work`. Click the rendered prompt and type `/` without submitting. Check focus, draft, open menu, selection index 0, both files open and no toast before capture. `work_press=null` means no rendered `Show Work` caption was available. It does not mean that work was expanded.
+- Environment: macOS 26.6.2 (25G83), arm64. Use the production window theme (Catppuccin Mocha), default font and UI scales. Bundled faces are Source Sans 3 regular/semibold and Source Code Pro regular. On `6d74454` the renderer requests macOS system regular, semibold and monospaced faces with CoreText fallback. No grammar was installed or changed for this capture. The trace records what the app actually drew, not an independently verified tree-sitter grammar or per-glyph font identity.

@@ -524,6 +524,19 @@ fn add_gui(
     const visual_tests = b.addTest(.{ .root_module = visual_module, .filters = test_filters });
     b.step("visual_test", "Compare the production composer with the pinned visual scene")
         .dependOn(&b.addRunArtifact(visual_tests).step);
+
+    // Run only on request. Use the same modules and SDL library as the GUI.
+    var scene_options = main_options;
+    scene_options.root_source_file = b.path("docs/parity/visual/visual_scene.zig");
+    const scene_module = b.createModule(scene_options);
+    scene_module.linkLibrary(sdl_host.artifact("SDL3"));
+    const scene = b.addExecutable(.{ .name = "visual-scene", .root_module = scene_module });
+    const scene_run = b.addRunArtifact(scene);
+    scene_run.addPassthruArgs();
+    scene_run.has_side_effects = true;
+    scene_run.step.dependOn(&b.addInstallArtifact(scene, .{}).step);
+    b.step("visual_scene", "Capture the real GUI scene (-Dgui -- OUTPUT_DIR)").dependOn(&scene_run.step);
+
     const main = b.createModule(main_options);
     main.linkLibrary(sdl_host.artifact("SDL3"));
     const exe = b.addExecutable(.{ .name = "ymir", .root_module = main });
