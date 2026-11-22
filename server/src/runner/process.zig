@@ -3715,7 +3715,8 @@ const PolicyScriptRun = struct {
 const PolicyCall = struct {
     name: []const u8 = "codemode",
     arg: []const u8 = "code",
-    value: []const u8,
+    value: []const u8 = "",
+    args_json: []const u8 = "",
     mode: ?policy_layers.Mode = null,
     /// Dispatch a complete call with the stop flag already set, without a model thread.
     stopped: bool = false,
@@ -3820,6 +3821,7 @@ fn run_policy_call(
             .tool = call.value,
             .tool_name = call.name,
             .tool_arg = call.arg,
+            .tool_args = call.args_json,
             .text = "done",
         } },
         .{ .script = .{ .text = "done" } },
@@ -4010,6 +4012,13 @@ test "runner process: a computed inline-code call is refused at dispatch and sta
             .command = command,
             .timeout = 2,
         }, .{});
+        const direct = try run_policy_call(arena, base, policy, .{
+            .name = "bash",
+            .args_json = args,
+        });
+        try testing.expect(direct.is_error);
+        try testing.expect(std.mem.startsWith(u8, direct.output, inline_code.REFUSAL_HEAD));
+        try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/marker", .{}));
         const code = try std.mem.concat(arena, u8, &.{
             "text(tools.bash(json.decode([==[", args, "]==])))",
         });
