@@ -198,7 +198,7 @@ fn palette_frames(
         .commands = &.{.{ .name = "review", .description = "Review the diff" }},
     }, .{
         .models = &.{.{ .provider = "fake", .id = "m", .name = "Fake" }},
-    });
+    }, &.{});
     try screen.settle();
     try expect_golden(root_golden, t.recorded());
 
@@ -213,12 +213,13 @@ fn palette_frames(
     try testing.expect(screen.ctx.find_tag("palette_selected") != null);
     try expect_golden(values_golden, t.recorded());
 
-    // Escape: the values, then the settings with the cursor on the setting, then the top.
+    // Escape: the values, then the settings with their filter and row, then the top.
     const search = status_file.setting_index("search").?;
     try t.press_key(.escape, .{});
     try screen.settle();
     try testing.expectEqual(.settings, app.palette.level);
-    try testing.expectEqual(@as(u32, search), app.palette.cursor);
+    try testing.expectEqualStrings("search", app.palette.filter());
+    try testing.expectEqual(0, app.palette.cursor);
     try t.press_key(.escape, .{});
     try screen.settle();
     try testing.expectEqual(.root, app.palette.level);
@@ -228,9 +229,8 @@ fn palette_frames(
     try testing.expect(!app.palette.shown);
     try testing.expectEqual(Intent.none, app.take_intent());
 
-    // Again, down to a value: Enter writes it.
+    // Again, down to the settings row and to a value: Enter writes it, and the settings show.
     try t.type_char('/');
-    try t.press_key(.down, .{});
     try t.press_key(.down, .{});
     try t.press_key(.enter, .{});
     try t.write_text("sea");
@@ -238,7 +238,8 @@ fn palette_frames(
     try t.press_key(.down, .{});
     try t.press_key(.enter, .{});
     try screen.settle();
-    try testing.expect(!app.palette.shown);
+    try testing.expect(app.palette.shown);
+    try testing.expectEqual(.settings, app.palette.level);
     const chosen: Intent = .{ .write_setting = .{ .setting = .{ .setting = search, .value = 1 } } };
     try testing.expectEqual(chosen, app.take_intent());
 }
@@ -256,7 +257,7 @@ test "app palette: a command goes into the composer; / in a typed text is text" 
     try screen.init(cells);
     defer screen.deinit();
     const app = &screen.app;
-    try app.palette.fill(gpa, .{ .commands = &.{.{ .name = "review" }} }, .{});
+    try app.palette.fill(gpa, .{ .commands = &.{.{ .name = "review" }} }, .{}, &.{});
     try screen.t.type_char('/');
     try screen.t.write_text("rev");
     try screen.t.press_key(.enter, .{});
@@ -275,7 +276,7 @@ test "app palette: with no model listed the models level says to type provider/i
     try screen.init(cells);
     defer screen.deinit();
     const app = &screen.app;
-    try app.palette.fill(gpa, .{}, .{});
+    try app.palette.fill(gpa, .{}, .{}, &.{});
     try screen.t.type_char('/');
     try screen.t.write_text("model");
     try screen.t.press_key(.enter, .{});
@@ -286,9 +287,37 @@ test "app palette: with no model listed the models level says to type provider/i
     try screen.t.write_text("anthropic/claude-x");
     try screen.t.press_key(.enter, .{});
     try screen.settle();
-    try testing.expect(!app.palette.shown);
+    try testing.expectEqual(.root, app.palette.level);
     try testing.expectEqual(Intent{ .write_setting = .typed }, app.take_intent());
-    try testing.expectEqualStrings("anthropic/claude-x", app.palette.typed_model());
+    try testing.expectEqualStrings("anthropic/claude-x", app.palette.typed());
+}
+
+test "app palette: Enter on a boolean asks for one write at its scope; the palette stays" {
+    var screen: Screen = .{};
+    try screen.init(cells);
+    defer screen.deinit();
+    const app = &screen.app;
+    const settings = [_]wire.SettingSchema{
+        .{ .key = "auto_download", .type = .boolean, .scopes = &.{ .global, .project } },
+    };
+    try app.palette.fill(gpa, .{}, .{}, &settings);
+    try screen.t.type_char('/');
+    try screen.t.write_text("auto");
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expect(app.palette.shown);
+    const toggle: palette_file.Chosen = .{ .toggle = .{ .entry = 0, .on = true } };
+    try testing.expectEqual(Intent{ .write_setting = toggle }, app.take_intent());
+    try testing.expectEqual(Intent.none, app.take_intent());
+    const write = app.palette.write_of(toggle).?;
+    try testing.expectEqualStrings("auto_download", write.key);
+    try testing.expectEqual(wire.WriteScope.project, write.scope);
+    // The written value shows beside the key; Enter again turns it off.
+    app.take_setting("auto_download", .{ .bool = true });
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    const off: palette_file.Chosen = .{ .toggle = .{ .entry = 0, .on = false } };
+    try testing.expectEqual(Intent{ .write_setting = off }, app.take_intent());
 }
 
 /// `/theme` and Enter: the themes, with the cursor on the theme in force. The palette asks for
@@ -376,7 +405,9 @@ test "app themes: Enter writes the theme; the server's value keeps it" {
     try screen.t.press_key(.up, .{});
     try screen.t.press_key(.enter, .{});
     try screen.settle();
-    try testing.expect(!app.palette.shown);
+    // Back to the level that opened the themes; its row shows the new theme.
+    try testing.expect(app.palette.shown);
+    try testing.expectEqual(.root, app.palette.level);
     const targino = @backingInt(ymui.themes.ThemeId.targino);
     const setting: palette_file.Chosen = .{
         .setting = .{ .setting = status_file.THEME_SETTING, .value = targino },
@@ -405,7 +436,8 @@ test "app themes: the settings open the picker; Escape goes back to the theme se
     try screen.t.press_key(.escape, .{});
     try screen.settle();
     try testing.expectEqual(.settings, app.palette.level);
-    try testing.expectEqual(@as(u32, status_file.THEME_SETTING), app.palette.cursor);
+    try testing.expectEqualStrings("theme", app.palette.filter());
+    try testing.expectEqual(0, app.palette.cursor);
 }
 
 test "app themes: a theme this front end does not list shows the default and a notice" {
