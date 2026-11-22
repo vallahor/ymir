@@ -441,6 +441,20 @@ in commands are masked first.
 (`server/src/policy/section.zig:write`). A change during the session reaches the model as one notice. The rules,
 the floor and the user's choices are in [security.md](security.md#policy).
 
+**Checkpoint and rewind.** Before an exploration whose details will not matter later, the model calls `checkpoint`;
+when it is done, it calls `rewind` with a short report (`server/src/agent/rewind.zig:State`). The agent runs both
+calls itself, after the batch (`server/src/agent/agent.zig:rewind_after`): the messages since the checkpoint leave
+the context, one `[ymir rewind]` note with the report takes their place, the next request adopts a fresh prefix and
+the client gets the notice "Rewound N messages (~K tokens) into a report". The session log keeps every row, so a
+session read again has the exploration and the report. A fold after the checkpoint keeps the messages and adds the
+report only. The policy classes both tools as free: they make no action and meet no rule. A rewind with
+`files: true` puts back the files that ymir changed since the checkpoint, from the file undo snapshots
+(`server/src/agent/file_undo.zig:rewind_files`); a file changed outside ymir stops it unless `force: true`. The
+limits are in [security.md](security.md#file-undo-and-rewind). Tests: `server/src/agent/agent_test.zig` "agent core:
+rewind: the messages since the checkpoint leave the context and the report takes their place" and
+`server/src/agent/agent_test.zig` "agent core: rewind with files puts back the files the exploration changed and says
+so in the note".
+
 # 7. Workers and the planner
 
 A worker is a run of the agent that another agent started. Each project has one scheduler in the host
