@@ -212,7 +212,7 @@ fn perform_intent(
             }
         },
         .create => try create(app, client, arena, project),
-        .submit => try submit(app, client, arena, project),
+        .submit => |mode| try submit(app, client, arena, project, mode),
         .interrupt => try interrupt(app, client, arena),
         .respond => |answer| try respond(app, client, arena, answer),
         .load_diff => try load_diff(app, client, arena),
@@ -254,7 +254,13 @@ fn create(app: *App, client: *Client, arena: Allocator, project: Project) Error!
 
 /// `turn/start` with the composer's text; while a turn runs the server queues it. With no open
 /// session one is made first. A refusal keeps the text and shows the reason.
-fn submit(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
+fn submit(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    project: Project,
+    mode: wire.TurnMode,
+) Error!void {
     const typed = app.composer.text();
     if (std.mem.trim(u8, typed, " \t\r\n").len == 0) return;
     // Opening the first session clears draft options. Capture this submission first.
@@ -263,7 +269,11 @@ fn submit(app: *App, client: *Client, arena: Allocator, project: Project) Error!
     if (app.current() == null) try create(app, client, arena, project);
     if (app.composer.shell()) |kind| return exec(app, client, arena, kind, exclude);
     const session = try arena.dupe(u8, app.current().?);
-    const params: wire.Params(.@"turn/start") = .{ .session = session, .input = .{ .text = text } };
+    const params: wire.Params(.@"turn/start") = .{
+        .session = session,
+        .input = .{ .text = text },
+        .mode = mode,
+    };
     const started = client.call(arena, .@"turn/start", params) catch |err| switch (err) {
         error.Remote => return app.composer.refused(&client.last_error),
         else => |other| return other,

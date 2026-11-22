@@ -85,7 +85,7 @@ fn composer_frames(
     // Enter asks for the send; the text stays until the server takes it.
     try t.press_key(.enter, .{});
     try screen.settle();
-    try testing.expectEqual(app_file.Intent.submit, screen.app.take_intent());
+    try testing.expectEqual(app_file.Intent{ .submit = .queue }, screen.app.take_intent());
     try testing.expectEqualStrings("Fix the\nparser\nnow", screen.app.composer.text());
     var remote: ymir_client.client.RemoteError = .{ .kind = .conflict };
     const message = "a command runs";
@@ -207,7 +207,7 @@ test "status row and prompt footer: chips open their lists; send and stop use th
     try screen.settle();
     try screen.t.click_tag(screen.ctx, "send");
     try screen.settle();
-    try testing.expectEqual(app_file.Intent.submit, app.take_intent());
+    try testing.expectEqual(app_file.Intent{ .submit = .queue }, app.take_intent());
     app.composer.sent(false);
     app.timeline.turn_status = .running;
     try screen.settle();

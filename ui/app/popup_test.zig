@@ -853,7 +853,7 @@ fn shell_frames(frame_metrics: Metrics, comptime golden: []const u8) !void {
     try expect_golden(golden, screen.t.recorded());
     try screen.t.press_key(.enter, .{});
     try screen.settle();
-    try testing.expectEqual(Intent.submit, app.take_intent());
+    try testing.expectEqual(Intent{ .submit = .queue }, app.take_intent());
 }
 
 test "app shell line: !! shows its tag before Enter, in cells" {

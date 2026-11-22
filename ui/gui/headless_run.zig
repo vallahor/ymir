@@ -683,7 +683,7 @@ const Runner = struct {
                     try runner.log_sent(.bash, line);
                     return .{ .command = .bash };
                 }
-                const steer = app.turn_running();
+                const steer = app.turn_running() and app.intent.submit == .steer;
                 const line = try arena.print("{{\"type\":\"prompt\",\"message\":{f}{s}}}", .{
                     std.json.fmt(try app.composer.send_text(arena), .{}),
                     if (steer) ",\"streamingBehavior\":\"steer\"" else "",

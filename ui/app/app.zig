@@ -82,7 +82,7 @@ pub const Intent = union(enum) {
     /// Make a session in the project, then open it.
     create,
     /// Send the composer's text: `turn/start` (with no open session, make one first).
-    submit,
+    submit: wire.TurnMode,
     /// Interrupt the running shell line, else the running turn.
     interrupt,
     /// Answer the request of the card: `request/respond`.
@@ -1122,11 +1122,12 @@ pub const App = struct {
                 if (!app.palette.loaded) app.ask(.palette_load);
                 ctx.refresh(@src());
             },
-            .send => app.ask(.submit),
+            .send => app.ask(.{ .submit = .queue }),
+            .steer => app.ask(.{ .submit = .steer }),
             .stop => app.ask(.interrupt),
         }
         if (typed.focused) app.focus = .composer;
-        if (typed.submitted) app.ask(.submit);
+        if (typed.submitted) |mode| app.ask(.{ .submit = mode });
         try app.follow_menu(ctx);
         try app.follow_mention(ctx);
         if (!pixels and center.status_lines > 0) try app.draw_status(ctx);
@@ -1170,7 +1171,7 @@ pub const App = struct {
     fn menu_choice(app: *App, ctx: *Context, choice: slash_menu_file.Choice) Error!void {
         ctx.refresh(@src());
         const action = switch (choice) {
-            .submit => return app.ask(.submit),
+            .submit => return app.ask(.{ .submit = .queue }),
             .row => |action| action,
         };
         switch (action) {
@@ -1336,7 +1337,7 @@ pub const App = struct {
     fn mention_choice(app: *App, ctx: *Context, choice: mention_file.Choice) Error!void {
         ctx.refresh(@src());
         switch (choice) {
-            .submit => app.ask(.submit),
+            .submit => app.ask(.{ .submit = .queue }),
             .edit => |edit| try app.composer.apply(app.gpa, edit, ctx.now_ms),
         }
     }
