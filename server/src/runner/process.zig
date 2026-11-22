@@ -461,6 +461,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .values = init.environ_map.values(),
         .env_file = try layout.file(arena, os, ENV_FILE),
         .files = settings_files,
+        .home = folders.home,
         .tree_trusted = .init(workspace_trust.trusted),
         .known = .{ .io = io },
     };
@@ -1837,6 +1838,8 @@ const SecretSources = struct {
     values: []const []const u8,
     env_file: []const u8,
     files: files.Files,
+    /// The home folder of the process: a granted path that starts with `~/` is under it.
+    home: []const u8,
     /// The working tree is trusted, so its local settings file gives secrets; `/ymir-trust`
     /// sets it from the runner's thread.
     tree_trusted: std.atomic.Value(bool),
@@ -1882,7 +1885,7 @@ const SecretSources = struct {
         };
         const setting = try settings_layers.merge(scratch, &loaded.stack, "secrets");
         if (setting.value) |json| try fresh.add_setting(gpa, scratch, json);
-        const grants = try settings_layers.grants_of(scratch, &loaded.stack, "secret_grants");
+        const grants = try settings_layers.secret_grants_of(scratch, &loaded.stack, sources.home);
         for (grants[0..@min(grants.len, GRANTED_FILES_MAX)]) |path| {
             const bytes = cwd.readFileAlloc(sources.io, path, scratch, .limited(secret_mask.GRANTED_FILE_MAX)) catch continue;
             try fresh.add_file_tokens(gpa, bytes);
@@ -2540,6 +2543,7 @@ test "runner process: the secret sources read the env file, the secrets setting 
         .values = &values,
         .env_file = try std.fs.path.join(arena, &.{ base, "env" }),
         .files = .{ .local = try std.fs.path.join(arena, &.{ base, "local.json" }), .session = try std.fs.path.join(arena, &.{ base, "session.json" }) },
+        .home = base,
         .tree_trusted = .init(true),
         .known = .{ .io = io },
     };
@@ -2552,6 +2556,10 @@ test "runner process: the secret sources read the env file, the secrets setting 
     try tmp.dir.writeFile(io, .{ .sub_path = "local.json", .data = "{\"secrets\":{\"Deploy\":\"settingvalue3x\"}}" });
     const grants = try std.json.Stringify.valueAlloc(arena, .{ .secret_grants = &[_][]const u8{granted} }, .{});
     try tmp.dir.writeFile(io, .{ .sub_path = "session.json", .data = grants });
+    sources.refresh();
+    try testing.expectEqualStrings("[secret: gh_token] [secret: api_key] [secret: deploy] [secret: granted_secret]", (try secret_mask.replace(arena, text, &sources.known)).text);
+    // A grant written under the home folder as ~/ reads the same file.
+    try tmp.dir.writeFile(io, .{ .sub_path = "session.json", .data = "{\"secret_grants\":[\"~/granted.txt\"]}" });
     sources.refresh();
     try testing.expectEqualStrings("[secret: gh_token] [secret: api_key] [secret: deploy] [secret: granted_secret]", (try secret_mask.replace(arena, text, &sources.known)).text);
     // A removed grant stops counting at the next refresh.

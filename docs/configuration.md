@@ -86,7 +86,7 @@ table.
 | `net_allow` | an array of "host" or "host:port" strings | none | global, project shared, project local | The hosts sandboxed shells may reach when sandbox_net is allowlist. A leading *. matches every subdomain; no port means ports 80 and 443; :* means every port. The shared project file adds hosts only in a trusted working tree, and only those the user accepted with the trust. |
 | `sandbox_bash` | one of "ask", "read", "all" | `"all"` | global, project shared, project local, session | In ask mode, which sandboxed bash calls run without a card: none, read-only commands, or all. The shared project file may only narrow it (ask < read < all). |
 | `policy` | an object whose "rules" is an array of objects | none | global, project shared, project local, session | The security policy rules. Every layer keeps its own rules; the shared project file gives only its deny and ask rules. A bad value fails closed. |
-| `secret_grants` | an array of absolute paths | none | project local, session | Hidden paths the user allowed. The project local and session lists add up. |
+| `secret_grants` | an array of paths, each absolute or starting with "~/" | none | project local, session | Hidden paths the user allowed. The project local and session lists add up. |
 | `policy_grants` | an array of non-empty strings | none | project local, session | Asked actions the user allowed ("<kind> <target>"). The project local and session lists add up. |
 | `env` | a JSON object | none | global, project local | Environment variables for the agent's processes. |
 | `secrets` | any JSON value | none | global, project local | Secret values the server masks in tool results and spill files; tools do not get them. |
