@@ -60,7 +60,7 @@ scissor_start 105,1 45x15
 rectangle 105,1 45x15 color=surface radius=none tag=right_card
 rectangle 106,1 10x1 color=raised radius=round tag=panel_tab
 text 107,1 1x1 role=ui color=strong "±" icon=file_diff
-text 109,1 4x1 role=ui color=strong "Diff"
+text 109,1 4x1 role=small color=text "Diff"
 text 114,1 1x1 role=ui color=muted "×" icon=close
 text 116,1 1x1 role=ui color=muted "+" icon=plus
 text 148,1 1x1 role=ui color=muted "⤢" icon=expand
@@ -73,7 +73,7 @@ scissor_end 0,0 0x0
 text 121,2 1x1 role=small color=faint "→" icon=arrow_right
 text 123,2 4x1 role=small color=text "main"
 text 127,2 1x1 role=small color=faint "▾" icon=chevron_down
-text 131,2 2x1 role=mono color=success "+2"
+text 130,2 2x1 role=mono color=success "+2"
 text 133,2 2x1 role=mono color=danger "-1"
 text 135,2 1x1 role=ui color=muted "↻" icon=refresh
 text 137,2 1x1 role=ui color=muted "⊟" icon=collapse_all
