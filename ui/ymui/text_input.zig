@@ -1,9 +1,9 @@
 //! The text input, on one line or on many: a caret, a selection, keys, a paste as one edit, and
 //! the pointer (a press places the caret, a drag selects, Shift+press extends), and the IME
-//! (its composition shows at the caret, underlined, and goes in only when it commits). The text lives
-//! in a buffer that the caller owns, with a fixed capacity; the caret and the selection live in
-//! the retained store. The caret goes to the renderer in the frame's extras (a terminal moves its
-//! cursor there), so the text of the frame is the same in cells and in pixels.
+//! (its composition shows at the caret, underlined, and goes in only when it commits). The text
+//! lives in a buffer that the caller owns, with a fixed capacity; the caret and the selection
+//! live in the retained store. The caret goes to the renderer in the frame's extras (a terminal
+//! moves its cursor there), so the text of the frame is the same in cells and in pixels.
 
 const std = @import("std");
 const metrics = @import("metrics.zig");

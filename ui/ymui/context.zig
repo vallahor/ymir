@@ -732,7 +732,9 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
             },
             .motion => |motion| ctx.pointer = motion.position,
             .wheel => |wheel| ctx.pointer = wheel.position,
-            .compose => |compose| ctx.set_composition(input.events.text(compose.text), compose.cursor),
+            .compose => |compose| {
+                ctx.set_composition(input.events.text(compose.text), compose.cursor);
+            },
             .key => |key| {
                 if (key.text.len > 0) ctx.composition_len = 0;
             },

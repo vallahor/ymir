@@ -57,7 +57,8 @@ const Screen = struct {
         try screen.app.set_sessions(&sessions);
         try screen.app.set_current("s_beta");
         const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
-        const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena, snapshot_json, options);
+        const snapshot =
+            try std.json.parseFromSliceLeaky(wire.Snapshot, arena, snapshot_json, options);
         try screen.app.timeline.load(arena, snapshot);
         screen.ctx = try Context.create(gpa, .{});
         errdefer screen.ctx.destroy(gpa);
@@ -114,7 +115,11 @@ const Screen = struct {
     }
 
     fn command_key(screen: *Screen, codepoint: u21, mods: ymui.event.Modifiers) !void {
-        try screen.t.push(.{ .key = .{ .code = .codepoint, .codepoint = codepoint, .mods = mods } });
+        try screen.t.push(.{ .key = .{
+            .code = .codepoint,
+            .codepoint = codepoint,
+            .mods = mods,
+        } });
     }
 };
 
@@ -240,9 +245,11 @@ test "app pointer: a press places the composer's caret; a drag selects and Cmd+C
     try testing.expectEqualStrings("helloX world", screen.app.composer.text());
 
     // A drag from the start over "hello" selects it; Cmd+C copies it and changes nothing.
-    try screen.t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = .{ .x = x, .y = y } } });
-    try screen.t.push(.{ .motion = .{ .position = .{ .x = x + 5.2, .y = y }, .button = .left } });
-    try screen.t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = .{ .x = x + 5.2, .y = y } } });
+    const from: Point = .{ .x = x, .y = y };
+    const to: Point = .{ .x = x + 5.2, .y = y };
+    try screen.t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = from } });
+    try screen.t.push(.{ .motion = .{ .position = to, .button = .left } });
+    try screen.t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = to } });
     try screen.settle();
     try screen.command_key('c', .{ .super = true });
     try screen.settle();
@@ -314,7 +321,8 @@ test "app pointer: an IME composition shows at the caret and goes in only when i
     screen.app.focus = .composer;
     screen.app.composer.set_text("ab");
     try screen.settle();
-    const span = try screen.t.script.append_text(gpa, "にほ");
+    const events = &screen.t.script.events;
+    const span = try events.append_text(gpa, "にほ");
     try screen.t.push(.{ .compose = .{ .text = span, .cursor = 3 } });
     try screen.settle();
     try testing.expectEqualStrings("ab", screen.app.composer.text());
@@ -329,7 +337,7 @@ test "app pointer: an IME composition shows at the caret and goes in only when i
     try testing.expectEqualStrings("ab", screen.app.composer.text());
 
     // The commit: the composition ends and its text goes in at the caret.
-    const empty = try screen.t.script.append_text(gpa, "");
+    const empty = try events.append_text(gpa, "");
     try screen.t.push(.{ .compose = .{ .text = empty } });
     try screen.t.write_text("日本");
     try screen.settle();
@@ -338,10 +346,31 @@ test "app pointer: an IME composition shows at the caret and goes in only when i
     try testing.expect(std.mem.find(u8, screen.t.recorded(), "にほ") == null);
 
     // A press on another pane drops a composition.
-    try screen.t.push(.{ .compose = .{ .text = try screen.t.script.append_text(gpa, "x") } });
+    try screen.t.push(.{ .compose = .{ .text = try events.append_text(gpa, "x") } });
     try screen.settle();
     try screen.t.click(try Testing.center_of(screen.ctx, "timeline"));
     try screen.settle();
     try testing.expectEqualStrings("", screen.ctx.composition()[0]);
     try testing.expectEqualStrings("ab日本", screen.app.composer.text());
+}
+
+test "app pointer: a press on an open popup stays in the popup, not in the pane under it" {
+    var screen: Screen = undefined;
+    try screen.init(wide);
+    defer screen.deinit();
+    try testing.expectEqual(.modal, screen.app.popup_style);
+    screen.app.focus = .composer;
+    try screen.t.type_char('/');
+    try screen.settle();
+    try testing.expect(screen.app.palette.shown);
+    const cursor = screen.app.view.cursor;
+    // A point of the palette's layer over the timeline pane.
+    const palette = try screen.box("palette");
+    const timeline = try screen.box("timeline");
+    const position: Point = .{ .x = palette.x + palette.width / 2, .y = palette.y + 0.5 };
+    try testing.expect(timeline.contains(position));
+    try screen.press(position, 1);
+    try screen.settle();
+    try testing.expectEqual(.composer, screen.app.focus);
+    try testing.expectEqual(cursor, screen.app.view.cursor);
 }
