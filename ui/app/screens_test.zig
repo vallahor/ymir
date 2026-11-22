@@ -1020,7 +1020,7 @@ test "app timeline: wide characters, combining marks and a long word wrap at a c
 /// The app frame with the right pane's files: four files, 238 added lines.
 fn diff_app(app: *App) !void {
     try frame_app(app);
-    try app.diff.load(&.{
+    try app.diff.load_ordered(&.{
         .{ .path = "ui/app/diff_view.zig", .add = 142 },
         .{ .path = "ui/app/toasts.zig", .add = 61 },
         .{ .path = "docs/gui-parity.md", .add = 23 },
@@ -1031,7 +1031,7 @@ fn diff_app(app: *App) !void {
 const sample_patch = "@@ -1,2 +1,2 @@\n top\n-\told\n+\tnew\n";
 
 fn with_hunks(app: *App) !void {
-    try app.diff.load(&.{
+    try app.diff.load_ordered(&.{
         .{ .path = "src/x.lua", .add = 1, .del = 1, .patch = sample_patch, .spans = &.{.{
             .start = sample_patch.len - 4,
             .len = 3,
@@ -1055,8 +1055,8 @@ test "app right pane: mono geometry, semantic colors and stable disclosure" {
     const row = try box_of(ctx, "diff_line_0");
     // One mono line, then the next. The text follows the bar, number cell and rule.
     try testing.expectEqual(head.y + 32, row.y);
-    try testing.expectEqual(16, row.height);
-    try testing.expectEqual(row.y + 16, (try box_of(ctx, "diff_line_1")).y);
+    try testing.expectEqual(19.5, row.height);
+    try testing.expectEqual(row.y + 19.5, (try box_of(ctx, "diff_line_1")).y);
     try testing.expectEqual(3 + 8 + 8 + 8 + 2 + 8, app.diff.body.hits[0].text_x);
     const record = t.recorded();
     for ([_][]const u8{
@@ -1069,7 +1069,7 @@ test "app right pane: mono geometry, semantic colors and stable disclosure" {
         "role=mono color=danger \"-1\"",
     }) |part| try testing.expect(std.mem.find(u8, record, part) != null);
     const next = try box_of(ctx, "file_1");
-    try testing.expectEqual(row.y + 3 * 16, next.y);
+    try testing.expectEqual(row.y + 3 * 19.5, next.y);
     try t.click_tag(ctx, "file_0");
     _ = try t.settle(ctx, &app);
     try testing.expect(ctx.find_tag("diff_line_0") == null);
@@ -1079,8 +1079,8 @@ test "app right pane: mono geometry, semantic colors and stable disclosure" {
     _ = try t.settle(ctx, &app);
     try testing.expectEqual(next, try box_of(ctx, "file_1"));
     // Start in the gutter. Copy source bytes, including the tab, but no sign or number.
-    const from = ymui.event.Point{ .x = row.x + 3, .y = row.y + 17 };
-    const to = ymui.event.Point{ .x = from.x, .y = from.y + 16 };
+    const from = ymui.event.Point{ .x = row.x + 3, .y = row.y + 20 };
+    const to = ymui.event.Point{ .x = from.x, .y = from.y + 19.5 };
     try t.push(.{ .mouse = .{ .action = .press, .button = .left, .position = from } });
     try t.push(.{ .motion = .{ .position = to, .button = .left } });
     try t.push(.{ .mouse = .{ .action = .release, .button = .left, .position = to } });

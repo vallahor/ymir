@@ -10,6 +10,8 @@ const Error = ymui.context.Error;
 const Color = ymui.command.ColorToken;
 const Context = ymui.Context;
 const VISIBLE_MAX = 256;
+/// Logical mono line advance, including leading. Keep the fractional part across rows.
+const HUNK_LINE_PT = 19.5;
 
 pub const Geometry = struct {
     pitch: f32,
@@ -25,7 +27,7 @@ pub const Geometry = struct {
         const scale = ctx.metrics.line / 20;
         const pixel = ctx.metrics.unit == .pixel;
         return .{
-            .pitch = @max(1, mono.height),
+            .pitch = if (pixel) HUNK_LINE_PT * scale else 1,
             .advance = @max(1, mono.width),
             .bar = if (pixel) 3 * scale else 1,
             .number_pad = if (pixel) 8 * scale else 0,
