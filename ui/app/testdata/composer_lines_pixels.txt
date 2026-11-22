@@ -31,9 +31,9 @@ text 18,268 16x16 role=ui color=muted "⚙" icon=oct_gear
 scissor_end 0,0 0x0
 scissor_start 260,32 638x266
 rectangle 260,32 638x32 color=background radius=none tag=center_tabs
-rectangle 260,34 52x30 color=surface radius=round tag=main_tab
-text 270,41 32x16 role=ui color=strong "Main"
-text 319,38 16x16 role=ui color=muted "+" icon=plus
+rectangle 260,34 48x30 color=surface radius=round tag=main_tab
+text 270,41 28x14 role=small color=strong "Main"
+text 316,39 14x14 role=ui color=muted "+" icon=plus
 rectangle 260,64 638x234 color=surface radius=card
 text 272,66 176x16 role=ui color=muted "Send a prompt to start"
 scissor_start 268,164 622x100

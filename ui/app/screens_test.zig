@@ -566,7 +566,9 @@ test "timeline: pixel rhythm between messages, work rows and headings" {
     const header = try text_y(t.recorded(), "\"Show Work");
     try testing.expectEqual(8, try text_y(t.recorded(), "\"Check both files\"") - bubble.y);
     try testing.expectEqual(32.5, intro - (bubble.y + bubble.height)); // action line + footer
-    try testing.expectEqual(46, header - intro); // paragraph + action line + reply + run lead
+    // Work icons and labels share a centered row. The recorder uses a 16-point UI face.
+    const leading = (ctx.metrics.chat.body_line - t.measure_text(.ui, "Read").height) / 2;
+    try testing.expectEqual(46, header - leading - intro); // paragraph + action line + reply + run lead
     try t.click(.{ .x = (try box_of(ctx, "timeline")).x + 32, .y = header + 10 });
     _ = try t.settle(ctx, &app);
     const open = try text_y(t.recorded(), "\"Hide Work");
@@ -577,10 +579,10 @@ test "timeline: pixel rhythm between messages, work rows and headings" {
     try testing.expectEqual(header, open);
     try testing.expectEqual(23.5, read - open);
     try testing.expectEqual(23.5, listed - read);
-    try testing.expectEqual(31.5, heading - listed); // run end; no margin above first block
+    try testing.expectEqual(31.5, heading - (listed - leading)); // run end; no margin above first block
     try testing.expectEqual(37.5, prose - heading); // H2 + block margin
     try testing.expectEqual(37.5, try text_y(t.recorded(), "\"Details\"") - prose); // body + 10 + 6
-    try testing.expectApproxEqAbs(@as(f32, 196), open, 0.5);
+    try testing.expectApproxEqAbs(@as(f32, 196), open - leading, 0.5);
     try testing.expectApproxEqAbs(@as(f32, 274), heading, 0.5);
 }
 
@@ -713,12 +715,17 @@ fn diff_frames(
     var t: Testing = .init(gpa, frame_metrics);
     defer t.deinit();
     _ = try t.settle(ctx, &app);
-    try expect_golden(closed_name, t.recorded());
-
+    // Expand the work group first. Both frames must show the edit, not its group caption.
     for (0..3) |_| try t.press_key(.up, .{});
     try t.press_key(.enter, .{});
     _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "… 1 more line") != null);
+    try expect_golden(closed_name, t.recorded());
+
+    try t.press_key(.enter, .{});
+    _ = try t.settle(ctx, &app);
     try testing.expectEqual(@as(?u32, 1), app.view.cursor);
+    try testing.expect(std.mem.find(u8, t.recorded(), "+fn third() void {}") != null);
     try expect_golden(open_name, t.recorded());
 }
 
@@ -727,7 +734,7 @@ test "app timeline: an edit's diff block shows 8 lines and Enter shows all, in c
 }
 
 test "app timeline: an edit's diff block shows 8 lines and Enter shows all, in pixels" {
-    const frame_metrics: Metrics = .pixels(.{ .width = 800, .height = 480 }, 1);
+    const frame_metrics: Metrics = .pixels(.{ .width = 800, .height = 800 }, 1);
     try diff_frames("timeline_diff_pixels.txt", "timeline_diff_open_pixels.txt", frame_metrics);
 }
 
@@ -777,7 +784,7 @@ test "app timeline: a codemode call shows its script in the colors of its code s
 }
 
 test "app timeline: a codemode call shows its script in the colors of its code spans and its edit's diff, in pixels" {
-    const frame_metrics: Metrics = .pixels(.{ .width = 800, .height = 480 }, 1);
+    const frame_metrics: Metrics = .pixels(.{ .width = 800, .height = 720 }, 1);
     try script_frame("timeline_script_pixels.txt", frame_metrics);
 }
 
@@ -825,15 +832,20 @@ fn patch_frame(comptime name: []const u8, frame_metrics: Metrics) !void {
     var t: Testing = .init(gpa, frame_metrics);
     defer t.deinit();
     _ = try t.settle(ctx, &app);
+    // The final call uses the argument fallback, so the work group folds it by default.
+    app.view.toggle_group(4);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"-x\"") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "\"+y\"") != null);
     try expect_golden(name, t.recorded());
 }
 
 test "app timeline: the patches of a script, of a direct edit, and the fallback, in cells" {
-    try patch_frame("timeline_patch_cells.txt", .cells(80, 32));
+    try patch_frame("timeline_patch_cells.txt", .cells(80, 40));
 }
 
 test "app timeline: the patches of a script, of a direct edit, and the fallback, in pixels" {
-    const frame_metrics: Metrics = .pixels(.{ .width = 800, .height = 640 }, 1);
+    const frame_metrics: Metrics = .pixels(.{ .width = 800, .height = 880 }, 1);
     try patch_frame("timeline_patch_pixels.txt", frame_metrics);
 }
 
@@ -939,7 +951,7 @@ test "app timeline: an agent message shows the markdown subset, in cells" {
 }
 
 test "app timeline: an agent message shows the markdown subset, in pixels" {
-    const frame_metrics: Metrics = .pixels(.{ .width = 800, .height = 400 }, 1);
+    const frame_metrics: Metrics = .pixels(.{ .width = 800, .height = 720 }, 1);
     try markdown_frame("timeline_markdown_pixels.txt", frame_metrics);
 }
 
@@ -981,7 +993,7 @@ fn count_lines(view: *const timeline_view.View, row: u32, kind: timeline_view.Li
 }
 
 /// The frame of the wrap snapshot at `wide`, then at `narrow` after a resize: the messages
-/// wrap again, the code line stays one cut line.
+/// wrap again. Only the cell renderer keeps the code on one line.
 fn wrap_frames(
     comptime wide_name: []const u8,
     comptime narrow_name: []const u8,
@@ -1001,6 +1013,7 @@ fn wrap_frames(
     _ = try t.settle(ctx, &app);
     try expect_golden(wide_name, t.recorded());
     const wide_text = count_lines(&app.view, 1, .text);
+    const wide_code = count_lines(&app.view, 1, .code);
     const wide_user = count_lines(&app.view, 0, .user);
 
     t.frame_metrics = narrow;
@@ -1010,8 +1023,11 @@ fn wrap_frames(
     try testing.expect(count_lines(&app.view, 0, .user) > wide_user);
     try testing.expect(count_lines(&app.view, 1, .list) > 1);
     try testing.expect(count_lines(&app.view, 1, .failure) > 1);
-    // Code does not wrap: its line is cut at the edge.
-    try testing.expectEqual(1, count_lines(&app.view, 1, .code));
+    const narrow_code = count_lines(&app.view, 1, .code);
+    switch (narrow.unit) {
+        .cell => try testing.expectEqual(1, narrow_code),
+        .pixel => try testing.expect(narrow_code > wide_code),
+    }
     // The last word of the paragraph shows.
     try testing.expect(std.mem.find(u8, t.recorded(), "lost.") != null);
 }
