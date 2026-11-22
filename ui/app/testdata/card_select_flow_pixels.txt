@@ -1,0 +1,38 @@
+frame pixel 900x500
+rectangle 0,0 900x500 color=background radius=none tag=app
+rectangle 0,0 224x500 color=surface radius=none tag=sidebar
+text 0,2 64x16 role=bold color=text "Sessions"
+text 183,2 40x16 role=ui color=muted "n new"
+scissor_start 0,20 223x480
+rectangle 0,20 223x20 color=raised radius=none tag=session_0
+text 0,22 8x16 role=ui color=accent "●"
+scissor_start 12,22 175x16
+text 12,22 112x16 role=ui color=strong "Fix the parser"
+scissor_end 0,0 0x0
+text 191,22 32x16 role=ui color=muted "idle"
+scissor_end 0,0 0x0
+border 0,0 224x500 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar
+scissor_start 224,0 676x320
+text 224,0 56x16 role=ui color=faint "request"
+text 284,0 104x16 role=ui color=muted "Pick a branch"
+scissor_end 0,0 0x0
+rectangle 224,320 676x96 color=raised radius=round tag=card
+scissor_start 228,324 576x88
+text 228,324 80x16 role=bold color=warning "Choose one"
+text 228,340 104x16 role=ui color=text "Pick a branch" tag=card_reason
+rectangle 228,356 576x20 color=selection radius=round
+text 230,358 56x16 role=ui color=strong "1  main"
+text 230,378 48x16 role=ui color=text "2  dev"
+text 228,396 224x16 role=ui color=faint "↑↓ Enter choose · Esc cancel"
+scissor_end 0,0 0x0
+border 224,320 676x96 color=border kind=thin radius=round width=1,1,1,1 tag=card
+scissor_start 224,416 676x20
+rectangle 224,416 676x20 color=surface radius=none tag=prompt
+text 226,418 48x16 role=ui color=faint "Prompt"
+border 224,416 676x20 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
+scissor_end 0,0 0x0
+scissor_start 224,436 676x20
+text 708,438 64x16 role=ui color=muted "no model" tag=status_model
+text 776,438 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
+text 860,438 40x16 role=ui color=muted "$0.00" tag=status_cost
+scissor_end 0,0 0x0

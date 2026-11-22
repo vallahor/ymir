@@ -1,0 +1,310 @@
+//! The open session's settings and stats as the app knows them, and the status row under the
+//! composer: a spinner while a turn runs and the terminal has the focus, then the model, the
+//! security mode, the context tokens and the cost.
+
+const std = @import("std");
+const ymui = @import("ymui");
+const ymir_client = @import("ymir_client");
+const markdown = @import("markdown.zig");
+
+const wire = ymir_client.wire;
+const Context = ymui.Context;
+const Error = ymui.context.Error;
+const assert = std.debug.assert;
+
+/// A longer model name shows its start.
+pub const MODEL_BYTES_MAX = 128;
+/// The bytes of one text of the row.
+const PART_BYTES_MAX = 64;
+/// One spinner glyph per SPIN_MS.
+pub const SPIN_MS = 100;
+const SPINNER = [_][]const u8{
+    "⠋",
+    "⠙",
+    "⠹",
+    "⠸",
+    "⠼",
+    "⠴",
+    "⠦",
+    "⠧",
+    "⠇",
+    "⠏",
+};
+
+/// A value's JSON type on the wire.
+pub const ValueType = enum(u8) { string, boolean };
+
+/// A setting the palette sets at the session layer, with its closed set of values.
+pub const Setting = struct {
+    key: []const u8,
+    about: []const u8,
+    type: ValueType = .string,
+    values: []const []const u8,
+};
+
+/// The settings of the session layer that take one of a closed set of values (the settings
+/// table of docs/configuration.md). The wire gives no list of a setting's values
+/// (`settings/schema` gives the type alone), so the client keeps it. `model` is not here: its
+/// values come from `model/list`.
+pub const SETTINGS = [_]Setting{
+    .{
+        .key = "mode",
+        .about = "the security mode: what asks",
+        .values = &.{ "read-only", "ask", "auto", "full" },
+    },
+    .{
+        .key = "thinking",
+        .about = "the thinking level of requests",
+        .values = &.{ "adaptive", "off", "low", "medium", "high", "xhigh" },
+    },
+    .{
+        .key = "tools_mode",
+        .about = "the tools the provider gets",
+        .values = &.{ "all", "codemode" },
+    },
+    .{
+        .key = "sandbox",
+        .about = "the OS sandbox around the agent's shells",
+        .values = &.{ "on", "off" },
+    },
+    .{
+        .key = "sandbox_net",
+        .about = "the network of sandboxed shells",
+        .values = &.{ "off", "localhost", "allowlist", "on" },
+    },
+    .{
+        .key = "sandbox_bash",
+        .about = "in ask mode, the bash calls that run with no card",
+        .values = &.{ "ask", "read", "all" },
+    },
+    .{
+        .key = "codemode_stream",
+        .about = "what a codemode call runs while the model writes it",
+        .values = &.{ "on", "reads", "off" },
+    },
+    .{
+        .key = "codemode_preferred",
+        .about = "the tool texts prefer codemode",
+        .type = .boolean,
+        .values = &.{ "true", "false" },
+    },
+    .{
+        .key = "effort_escalate",
+        .about = "one effort level up after a failure",
+        .values = &.{ "off", "on", "force" },
+    },
+    .{
+        .key = "review_risky",
+        .about = "a risky worker diff gets a review",
+        .values = &.{ "off", "on" },
+    },
+    .{
+        .key = "search",
+        .about = "where grep and find look for files first",
+        .values = &.{ "fff", "rg", "builtin" },
+    },
+};
+
+/// The keys of SETTINGS, for `settings/read`.
+pub const SETTING_KEYS: [SETTINGS.len][]const u8 = keys: {
+    var keys: [SETTINGS.len][]const u8 = undefined;
+    for (SETTINGS, &keys) |setting, *key| key.* = setting.key;
+    break :keys keys;
+};
+
+/// The index of `mode` in SETTINGS.
+pub const MODE_SETTING: u8 = 0;
+
+comptime {
+    assert(std.mem.eql(u8, SETTINGS[MODE_SETTING].key, "mode"));
+    assert(SETTINGS.len < std.math.maxInt(u8));
+    for (SETTINGS) |setting| assert(setting.values.len < std.math.maxInt(u8));
+}
+
+/// The index of `key` in SETTINGS.
+pub fn setting_index(key: []const u8) ?u8 {
+    for (SETTINGS, 0..) |setting, index| {
+        if (std.mem.eql(u8, setting.key, key)) return @intCast(index);
+    }
+    return null;
+}
+
+/// The index of `value` in the values of `setting`; null: not one of them.
+pub fn value_index(setting: *const Setting, value: wire.Value) ?u8 {
+    const name = switch (value) {
+        .string => |text| text,
+        .bool => |on| if (on) "true" else "false",
+        else => return null,
+    };
+    for (setting.values, 0..) |candidate, index| {
+        if (std.mem.eql(u8, candidate, name)) return @intCast(index);
+    }
+    return null;
+}
+
+/// The JSON value of the value at `index` of `setting`.
+pub fn value_json(setting: *const Setting, index: u8) wire.Value {
+    const name = setting.values[index];
+    return switch (setting.type) {
+        .string => .{ .string = name },
+        .boolean => .{ .bool = std.mem.eql(u8, name, "true") },
+    };
+}
+
+pub const Status = struct {
+    model_bytes: [MODEL_BYTES_MAX]u8 = undefined,
+    model_len: u8 = 0,
+    /// The value in force of each of SETTINGS, as an index in its values; null: unknown.
+    current: [SETTINGS.len]?u8 = @splat(null),
+    context_tokens: ?i64 = null,
+    context_window: i64 = 0,
+    cost: f64 = 0,
+    /// The terminal has the focus: the spinner turns only then.
+    terminal_focused: bool = true,
+
+    /// Forgets the session's values; the terminal's focus stays.
+    pub fn clear(status: *Status) void {
+        status.* = .{ .terminal_focused = status.terminal_focused };
+    }
+
+    pub fn model(status: *const Status) []const u8 {
+        return status.model_bytes[0..status.model_len];
+    }
+
+    /// The value in force of the setting at `index`, or null.
+    pub fn value_name(status: *const Status, index: u8) ?[]const u8 {
+        const value = status.current[index] orelse return null;
+        return SETTINGS[index].values[value];
+    }
+
+    /// A value of `session/read` or of `settings.updated`. A key the status does not show is
+    /// left out.
+    pub fn set_setting(status: *Status, key: []const u8, value: wire.Value) void {
+        if (std.mem.eql(u8, key, "model")) {
+            const name = switch (value) {
+                .string => |text| markdown.clip_utf8(text, MODEL_BYTES_MAX),
+                else => "",
+            };
+            @memcpy(status.model_bytes[0..name.len], name);
+            status.model_len = @intCast(name.len);
+            return;
+        }
+        const index = setting_index(key) orelse return;
+        status.current[index] = value_index(&SETTINGS[index], value);
+    }
+
+    pub fn set_stats(status: *Status, stats: wire.SessionStats) void {
+        status.context_tokens = stats.context_tokens;
+        status.context_window = stats.context_window;
+        status.cost = stats.cost;
+    }
+
+    pub fn update_stats(status: *Status, stats: wire.StatsUpdatedData) void {
+        status.context_tokens = stats.context_tokens;
+        status.context_window = stats.context_window;
+        status.cost = stats.cost;
+    }
+
+    /// The row, one line high. `running`: a turn of the open session runs.
+    pub fn draw(status: *const Status, ctx: *Context, running: bool) Error!void {
+        const line = ctx.metrics.line;
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .tag = "status",
+            .width = .grow,
+            .height = .{ .fixed = line },
+            .gap = .sm,
+            .align_y = .center,
+            .clip_x = true,
+        });
+        if (running and status.terminal_focused) {
+            const glyph = SPINNER[@intCast((ctx.now_ms / SPIN_MS) % SPINNER.len)];
+            const spinner: ymui.element.LabelOptions = .{
+                .tag = "spinner",
+                .color = .accent,
+                .wrap = .none,
+            };
+            _ = try ymui.label(ctx, @src(), glyph, spinner);
+            ctx.wake_at((ctx.now_ms / SPIN_MS + 1) * SPIN_MS, @src());
+        }
+        if (running) {
+            _ = try ymui.label(ctx, @src(), "running", .{ .color = .muted, .wrap = .none });
+        }
+        try ymui.spacer(ctx, @src(), .none);
+        const model_name = status.model();
+        _ = try ymui.label(ctx, @src(), if (model_name.len > 0) model_name else "no model", .{
+            .tag = "status_model",
+            .color = if (model_name.len > 0) .text else .muted,
+            .wrap = .none,
+        });
+        if (status.value_name(MODE_SETTING)) |mode| {
+            const options: ymui.element.LabelOptions = .{
+                .tag = "status_mode",
+                .color = .accent,
+                .wrap = .none,
+            };
+            _ = try ymui.label(ctx, @src(), mode, options);
+        }
+        var tokens_buffer: [PART_BYTES_MAX]u8 = undefined;
+        const tokens = format_tokens(&tokens_buffer, status.context_tokens, status.context_window);
+        const tokens_options: ymui.element.LabelOptions = .{
+            .tag = "status_tokens",
+            .color = .muted,
+            .wrap = .none,
+        };
+        _ = try ymui.label(ctx, @src(), tokens, tokens_options);
+        var cost_buffer: [PART_BYTES_MAX]u8 = undefined;
+        const cost = std.mem.print(&cost_buffer, "${d:.2}", .{status.cost}) catch "$?";
+        const cost_options: ymui.element.LabelOptions = .{
+            .tag = "status_cost",
+            .color = .muted,
+            .wrap = .none,
+        };
+        _ = try ymui.label(ctx, @src(), cost, cost_options);
+        ymui.row_end(ctx);
+    }
+};
+
+/// `12.3k/200k tokens`; with no measure, `-/200k tokens`.
+fn format_tokens(buffer: *[PART_BYTES_MAX]u8, used: ?i64, window: i64) []const u8 {
+    var w: std.Io.Writer = .fixed(buffer);
+    write_count(&w, used) catch return "";
+    w.writeByte('/') catch return "";
+    write_count(&w, if (window > 0) window else null) catch return "";
+    w.writeAll(" tokens") catch return "";
+    return w.buffered();
+}
+
+/// 950, 12.3k, 1.2M; null: `-`.
+fn write_count(w: *std.Io.Writer, count: ?i64) std.Io.Writer.Error!void {
+    const value = count orelse return w.writeByte('-');
+    const real: f64 = @floatFromInt(value);
+    if (value < 1000) return w.print("{d}", .{value});
+    if (value < 1_000_000) return w.print("{d:.1}k", .{real / 1000});
+    return w.print("{d:.1}M", .{real / 1_000_000});
+}
+
+const testing = std.testing;
+
+test "status: a setting value maps to its index; the model and the stats are kept" {
+    var status: Status = .{};
+    status.set_setting("mode", .{ .string = "ask" });
+    try testing.expectEqualStrings("ask", status.value_name(MODE_SETTING).?);
+    status.set_setting("mode", .{ .string = "nothing" });
+    try testing.expectEqual(null, status.value_name(MODE_SETTING));
+    const preferred = setting_index("codemode_preferred").?;
+    status.set_setting("codemode_preferred", .{ .bool = false });
+    try testing.expectEqualStrings("false", status.value_name(preferred).?);
+    try testing.expectEqual(wire.Value{ .bool = true }, value_json(&SETTINGS[preferred], 0));
+    status.set_setting("model", .{ .string = "fake/one" });
+    try testing.expectEqualStrings("fake/one", status.model());
+    status.set_setting("other", .{ .string = "x" });
+    status.update_stats(.{ .context_tokens = 12_345, .context_window = 200_000, .cost = 0.5 });
+    var buffer: [PART_BYTES_MAX]u8 = undefined;
+    const tokens = format_tokens(&buffer, status.context_tokens, status.context_window);
+    try testing.expectEqualStrings("12.3k/200.0k tokens", tokens);
+    try testing.expectEqualStrings("-/- tokens", format_tokens(&buffer, null, 0));
+    status.terminal_focused = false;
+    status.clear();
+    try testing.expectEqual(0, status.model().len);
+    try testing.expect(!status.terminal_focused);
+}

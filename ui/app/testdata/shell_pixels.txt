@@ -1,0 +1,29 @@
+frame pixel 900x500
+rectangle 0,0 900x500 color=background radius=none tag=app
+rectangle 0,0 224x500 color=surface radius=none tag=sidebar
+text 0,2 64x16 role=bold color=text "Sessions"
+text 183,2 40x16 role=ui color=muted "n new"
+scissor_start 0,20 223x480
+rectangle 0,20 223x20 color=raised radius=none tag=session_0
+text 0,22 8x16 role=ui color=accent "●"
+scissor_start 12,22 175x16
+text 12,22 112x16 role=ui color=strong "Fix the parser"
+scissor_end 0,0 0x0
+text 191,22 32x16 role=ui color=muted "idle"
+scissor_end 0,0 0x0
+border 0,0 224x500 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar
+text 224,0 96x16 role=ui color=muted "No items yet"
+scissor_start 224,440 676x20
+text 224,440 336x16 role=ui color=danger "!! shell line: no policy check, no sandbox" tag=shell_tag
+scissor_end 0,0 0x0
+scissor_start 224,460 676x20
+rectangle 224,460 676x20 color=surface radius=none tag=prompt
+text 226,462 64x16 role=ui color=text "!!ls -la"
+border 224,460 676x20 color=focus kind=focus radius=none width=2,2,2,2 tag=prompt
+scissor_end 0,0 0x0
+scissor_start 224,480 676x20
+text 708,482 64x16 role=ui color=muted "no model" tag=status_model
+text 776,482 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
+text 860,482 40x16 role=ui color=muted "$0.00" tag=status_cost
+scissor_end 0,0 0x0
+caret 290,462 1x16 shape=bar

@@ -1,0 +1,38 @@
+frame cell 100x20
+rectangle 0,0 102x20 color=background radius=none tag=app
+rectangle 0,0 28x20 color=surface radius=none tag=sidebar
+text 0,0 8x1 role=bold color=text "Sessions"
+text 22,0 5x1 role=ui color=muted "n new"
+scissor_start 0,1 27x19
+rectangle 0,1 27x1 color=raised radius=none tag=session_0
+text 0,1 1x1 role=ui color=accent "●"
+scissor_start 2,1 20x1
+text 2,1 14x1 role=ui color=strong "Fix the parser"
+scissor_end 0,0 0x0
+text 23,1 4x1 role=ui color=muted "idle"
+scissor_end 0,0 0x0
+border 0,0 28x20 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar
+scissor_start 28,0 74x9
+text 28,0 7x1 role=ui color=faint "request"
+text 36,0 13x1 role=ui color=muted "Pick a branch"
+scissor_end 0,0 0x0
+rectangle 28,9 74x7 color=raised radius=round tag=card
+scissor_start 29,10 72x5
+text 29,10 10x1 role=bold color=warning "Choose one"
+text 29,11 13x1 role=ui color=text "Pick a branch" tag=card_reason
+rectangle 29,12 72x1 color=selection radius=round
+text 29,12 7x1 role=ui color=strong "1  main"
+text 29,13 6x1 role=ui color=text "2  dev"
+text 29,14 28x1 role=ui color=faint "↑↓ Enter choose · Esc cancel"
+scissor_end 0,0 0x0
+border 28,9 74x7 color=border kind=thin radius=round width=1,1,1,1 tag=card
+scissor_start 28,16 74x3
+rectangle 28,16 74x3 color=surface radius=none tag=prompt
+text 29,17 6x1 role=ui color=faint "Prompt"
+border 28,16 74x3 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
+scissor_end 0,0 0x0
+scissor_start 28,19 74x1
+text 77,19 8x1 role=ui color=muted "no model" tag=status_model
+text 86,19 10x1 role=ui color=muted "-/- tokens" tag=status_tokens
+text 97,19 5x1 role=ui color=muted "$0.00" tag=status_cost
+scissor_end 0,0 0x0
