@@ -548,20 +548,34 @@ the end (`server/src/workers/risk_review.zig`).
   pending.
 - The scheduler's `NoticeHook` holds the end notice of a done run whose review is pending or running. The host's
   loop then starts the reviewer: a read-only, temporary `reviewer` child of the worker in its checkout, on
-  `review_model` (unset: the host's default model). Its brief names the reasons and the reviewed range
-  `git diff FORK HEAD`. Its usage counts in the worker's subtree; its own end mail is marked read.
+  `review_model`. Unset, the reviewer takes the next model of the worker's provider after the worker's own in the
+  agent's model list, wrapping around; when the provider lists no other model it takes the worker's own, and the
+  notice says so. Its brief names the reasons and the reviewed range `git diff FORK HEAD`, with HEAD read again
+  when the reviewer starts. Its usage counts in the worker's subtree; its own end mail is marked read.
 - The reviewer's answer, trimmed and cut at 6000 bytes on a character, is the verdict. A reviewer that ends with no
   answer gives `review failed: the reviewer ended (...)`; one that runs past `review_timeout` minutes (default 15)
   is cancelled and gives `review failed: timed out after N min`. In each case the held notice goes, with
-  "Risk review (reasons) by model:" and the verdict before the answer.
+  "Risk review (reasons) by model, round N of 3:" and the verdict before the answer, then "Reviewed head: HASH.
+  Merge this commit, not a later head of its branch." The cleanup ask names the same reviewed head.
+- When the head of the checkout moved while the reviewer ran, the verdict covers an older head: the review is
+  pending again and the next round starts on the new head, at most 3 rounds (`ROUNDS_MAX`). A head that moved after
+  the last round adds "Review again: the head moved to NEW after the last of 3 rounds; this verdict covers OLD
+  only."
 - While the review runs, the parent's `wait{}` on the worker says "Its work is done; its risk review is running."
-  A resume of the worker clears the review: its next `done{}` classifies again.
+  A `wait{}` with ids ends only when the held notice goes, and returns the verdict with the end notice. A resume
+  of the worker clears the review: its next `done{}` classifies again.
+- The held notice survives a host restart: the run row keeps the review and `told`. At `recover()`, a done run
+  whose review notice was not told is held again, and the review goes on.
 
 A reviewer never stops the end: every outcome releases the notice. Tests:
 `server/src/workers/risk_review.zig` "risk review: a safe diff gives no reasons; each risky path gives its kind",
 `server/src/workers/risk_review.zig` "risk review: classify reads a worktree's diff since the main checkout's HEAD; off or safe gives none",
 `server/src/workers/risk_review.zig` "risk review: the host holds the end notice, runs a read-only reviewer and sends the verdict with it",
-`server/src/workers/risk_review.zig` "risk review: a reviewer that dies or times out gives review failed, and the end still goes" and
+`server/src/workers/risk_review.zig` "risk review: a reviewer that dies or times out gives review failed, and the end still goes",
+`server/src/workers/risk_review.zig` "risk review: a held notice survives a host restart; the review goes on and releases it",
+`server/src/workers/risk_review.zig` "risk review: the reviewer's model is the next listed model of the worker's provider, else the worker's own",
+`server/src/workers/risk_review.zig` "risk review: a head that moves during a round starts the next one; after the last the notice says review again",
+`server/src/runner/coordination.zig` "risk review: wait{} on a held worker ends only at the release and gives the verdict" and
 `server/src/runner/coordination.zig` "risk review: wait{} on a done worker says its review runs; a finished review follows its answer".
 
 ### Process hardening

@@ -269,7 +269,7 @@ fn serve(project: *Project) void {
         break :none 0;
     };
     project.scheduler.check_mail() catch |err| std.log.warn("workers: the mail check failed: {t}", .{err});
-    risk_review.step(&project.scheduler);
+    risk_review.step(&project.scheduler, project.h.io);
     if (served > 0) project.cleaner.kick();
     project.cleaner.sweep(&project.scheduler, project.scheduler.clock.wall_ms());
 }

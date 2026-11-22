@@ -69,6 +69,25 @@ pub fn run_load(db: Db, gpa: std.mem.Allocator, live_only: bool) Error![]Run {
     defer statement.finalize();
     try statement.bind_int(1, @intFromBool(live_only));
     try statement.bind_int(2, ROWS_MAX);
+    return runs_read(&statement, gpa);
+}
+
+/// The ended runs whose end notice a risk review holds: done, not told, with a review that
+/// runs or that ended before the host stopped (it had not released the notice yet). In
+/// creation order, at most `ROWS_MAX`; owned by `gpa`, as the runs of `run_load`.
+pub fn run_load_held(db: Db, gpa: std.mem.Allocator) Error![]Run {
+    var statement = try db.prepare(
+        \\SELECT data FROM run WHERE state = 'done' AND json_extract(data, '$.told') = 0
+        \\ AND json_extract(data, '$.risk_review_state') IN ('pending', 'running', 'done', 'failed')
+        \\ ORDER BY created, id LIMIT ?1
+    );
+    defer statement.finalize();
+    try statement.bind_int(1, ROWS_MAX);
+    return runs_read(&statement, gpa);
+}
+
+/// The runs of the `data` column of each row of `statement`.
+fn runs_read(statement: *sqlite.Statement, gpa: std.mem.Allocator) Error![]Run {
     var runs: std.ArrayList(Run) = .empty;
     errdefer {
         for (runs.items) |*run| run.deinit(gpa);

@@ -100,7 +100,7 @@ table.
 | `gate` | any JSON value | none | global, project shared, project local | The gate a worker's result passes before a merge. |
 | `share_policy` | any JSON value | none | global, project shared, project local | What a shared session may show. |
 | `review_risky` | one of "off", "on" | `"off"` | global, project shared, project local, session | A risky diff in a worker's report gets an independent review. |
-| `review_model` | a string "provider/id" | none | global, project shared, project local, session | The model of that review; unset: the reviewer of the workers' settings. |
+| `review_model` | a string "provider/id" | none | global, project shared, project local, session | The model of that review; unset: the next model of the worker's provider after its own in the agent's model list, else the worker's own model (the notice says so). |
 | `review_timeout` | an integer of 1 or more | `15` | global, project shared, project local, session | Minutes before a review counts as failed. |
 | `languages` | an array of language entries, each an object with a non-empty "id" | none | global, project shared, project local, session | What the server knows per language, merged over the built-in list: an entry with a known id replaces the fields it gives, "remove": true removes the id, a new id goes first. |
 | `test_parsers` | an object of format name to Lua source, a .lua file or null | none | global, project shared, project local, session | Test-output parsers in Lua by format name, over the bundled ones; null removes a name. Only the global layer may name a .lua file. |

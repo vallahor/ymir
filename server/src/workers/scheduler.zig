@@ -511,10 +511,12 @@ pub const Scheduler = struct {
     /// Mails the parent that the run's cleanup waits for its approval, and rings it.
     fn ask_cleanup(scheduler: *Scheduler, index: u32) Error!void {
         const run = scheduler.actor.get(index);
-        const text = try std.fmt.allocPrint(scheduler.gpa, CLEANUP_ASK_PREFIX ++ "{s} ({d} of {d}): {s}. Merge its branch {s}, or approve the removal of {s}: a request of kind cleanup, how approve. Then a person decides.", .{
-            run.id, run.cleanup_asks, run_module.CLEANUP_ASKS, run.cleanup_why, run.wt_branch, run.wt_path,
+        var arena_state: std.heap.ArenaAllocator = .init(scheduler.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const text = try std.fmt.allocPrint(arena, CLEANUP_ASK_PREFIX ++ "{s} ({d} of {d}): {s}. Merge {s}, or approve the removal of {s}: a request of kind cleanup, how approve. Then a person decides.", .{
+            run.id, run.cleanup_asks, run_module.CLEANUP_ASKS, run.cleanup_why, try risk_review.merge_text(arena, run), run.wt_path,
         });
-        defer scheduler.gpa.free(text);
         _ = try db_module.mail_send(scheduler.db, .{ .sender = db_module.SENDER_YMIR, .recipient = run.parent, .text = text }, scheduler.clock.wall_ms());
         if (scheduler.options.ring) |r| r.ring(run.parent);
     }
@@ -683,25 +685,44 @@ pub const Scheduler = struct {
 
     /// Loads the live runs after a restart. A run that was running lost its process with
     /// the old host: it is queued again with the cause `host_restart`. Sleeping runs keep
-    /// sleeping (they have no process); queued runs take slots again.
+    /// sleeping (they have no process); queued runs take slots again. A done run whose end
+    /// notice a risk review held is held again: the review's step goes on and releases it.
     pub fn recover(scheduler: *Scheduler) Error!u32 {
-        const runs = try db_module.run_load(scheduler.db, scheduler.gpa, true);
-        defer scheduler.gpa.free(runs);
-        var taken: usize = 0;
-        errdefer for (runs[taken..]) |*run| run.deinit(scheduler.gpa);
-        var effects: Effects = .{};
-        for (runs) |run| {
+        const gpa = scheduler.gpa;
+        const live = try db_module.run_load(scheduler.db, gpa, true);
+        defer gpa.free(live);
+        var live_taken: usize = 0;
+        errdefer for (live[live_taken..]) |*run| run.deinit(gpa);
+        const held = try db_module.run_load_held(scheduler.db, gpa);
+        defer gpa.free(held);
+        var held_taken: usize = 0;
+        errdefer for (held[held_taken..]) |*run| run.deinit(gpa);
+        for (live) |run| {
             var moved = run;
             if (moved.state == .running) {
                 moved.state = .queued;
                 moved.cause = .host_restart;
             }
-            try scheduler.actor.entries.append(scheduler.gpa, .{ .run = moved });
-            taken += 1;
+            try scheduler.actor.entries.append(gpa, .{ .run = moved });
+            live_taken += 1;
         }
+        for (held) |*run| {
+            // A run whose cleanup waits is live too: it is loaded once.
+            if (scheduler.actor.find(run.id)) |index| {
+                run.deinit(gpa);
+                held_taken += 1;
+                try scheduler.held.append(gpa, index);
+                continue;
+            }
+            if (scheduler.actor.entries.items.len >= actor_module.RUNS_MAX) return error.RunsFull;
+            try scheduler.actor.entries.append(gpa, .{ .run = run.* });
+            held_taken += 1;
+            try scheduler.held.append(gpa, @intCast(scheduler.actor.entries.items.len - 1));
+        }
+        var effects: Effects = .{};
         try scheduler.actor.receive(.tick, scheduler.clock.wall_ms(), &effects);
         try scheduler.run_effects(&effects);
-        return @intCast(runs.len);
+        return @intCast(live.len + held.len);
     }
 };
 

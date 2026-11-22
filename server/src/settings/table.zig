@@ -201,7 +201,7 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
         .gate = .{ .kind = .any, .layers = PROJECT_TOO, .effect = "The gate a worker's result passes before a merge." },
         .share_policy = .{ .kind = .any, .layers = PROJECT_TOO, .effect = "What a shared session may show." },
         .review_risky = .{ .kind = .choice, .choices = &OFF_ON, .default = "\"off\"", .layers = ALL, .effect = "A risky diff in a worker's report gets an independent review." },
-        .review_model = .{ .kind = .model, .layers = ALL, .effect = "The model of that review; unset: the reviewer of the workers' settings." },
+        .review_model = .{ .kind = .model, .layers = ALL, .effect = "The model of that review; unset: the next model of the worker's provider after its own in the agent's model list, else the worker's own model (the notice says so)." },
         .review_timeout = .{ .kind = .positive_integer, .default = "15", .layers = ALL, .effect = "Minutes before a review counts as failed." },
         .languages = .{ .kind = .languages, .layers = ALL, .effect = "What the server knows per language, merged over the built-in list: an entry with a known id replaces the fields it gives, \"remove\": true removes the id, a new id goes first." },
         .test_parsers = .{ .kind = .test_parsers, .layers = ALL, .effect = "Test-output parsers in Lua by format name, over the bundled ones; null removes a name. Only the global layer may name a .lua file." },
