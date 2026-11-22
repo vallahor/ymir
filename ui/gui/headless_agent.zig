@@ -182,6 +182,25 @@ pub const Event = union(enum) {
     oracle_end,
 };
 
+/// The `type` of a content part.
+const PartKind = enum { text, thinking, image, toolCall };
+
+/// The `type` of an `assistantMessageEvent`.
+const DeltaKind = enum {
+    start,
+    text_start,
+    text_delta,
+    text_end,
+    thinking_start,
+    thinking_delta,
+    thinking_end,
+    toolcall_start,
+    toolcall_delta,
+    toolcall_end,
+    done,
+    @"error",
+};
+
 pub const EventType = enum {
     agent_start,
     agent_end,
@@ -314,10 +333,13 @@ pub fn decode_line(list: *EventList, gpa: Allocator, line: []const u8) DecodeErr
         },
         .message_update => update: {
             const inner = object_of(object.get("assistantMessageEvent")) orelse return error.BadAgentLine;
-            const delta_kind = string_of(inner.get("type"));
+            const delta_kind = std.meta.stringToEnum(DeltaKind, string_of(inner.get("type"))) orelse
+                return error.BadAgentLine;
             const delta = try decoder.add(string_of(inner.get("delta")));
-            if (std.mem.eql(u8, delta_kind, "thinking_delta")) break :update .{ .message_thinking = delta };
-            break :update .{ .message_text = delta };
+            break :update switch (delta_kind) {
+                .thinking_start, .thinking_delta, .thinking_end => .{ .message_thinking = delta },
+                else => .{ .message_text = delta },
+            };
         },
         .tool_execution_start => .{ .tool_start = try decoder.tool(object, "args") },
         .tool_execution_update => .{ .tool_update = try decoder.tool(object, "partialResult") },
@@ -416,20 +438,23 @@ const Decoder = struct {
         return .{ .start = start, .len = @intCast(array.items.len) };
     }
 
-    /// The text parts of a content (a string, or an array of parts) of `part_kind`, joined.
-    fn content_text(decoder: Decoder, content: ?Value, part_kind: []const u8, field: []const u8) DecodeError!Span {
+    /// The parts of a content (a string, or an array of parts) of `part_kind`, joined; the text
+    /// of a part is in the field of its kind's name.
+    fn content_text(decoder: Decoder, content: ?Value, part_kind: PartKind) DecodeError!Span {
         const value = content orelse return .empty;
         switch (value) {
-            .string => |text| {
-                if (std.mem.eql(u8, part_kind, "text")) return decoder.add(text);
-                return .empty;
+            .string => |text| switch (part_kind) {
+                .text => return decoder.add(text),
+                else => return .empty,
             },
             .array => |array| {
                 var out: std.ArrayList(u8) = .empty;
                 for (array.items) |part| {
                     const object = object_of(part) orelse continue;
-                    if (!std.mem.eql(u8, string_of(object.get("type")), part_kind)) continue;
-                    try out.appendSlice(decoder.arena, string_of(object.get(field)));
+                    const kind = std.meta.stringToEnum(PartKind, string_of(object.get("type"))) orelse
+                        return error.BadAgentLine;
+                    if (kind != part_kind) continue;
+                    try out.appendSlice(decoder.arena, string_of(object.get(@tagName(part_kind))));
                 }
                 return decoder.add(out.items);
             },
@@ -443,8 +468,8 @@ const Decoder = struct {
         const content = object.get("content");
         return .{
             .role = role,
-            .text = try decoder.content_text(content, "text", "text"),
-            .thinking = try decoder.content_text(content, "thinking", "thinking"),
+            .text = try decoder.content_text(content, .text),
+            .thinking = try decoder.content_text(content, .thinking),
             .stop = std.meta.stringToEnum(StopReason, string_of(object.get("stopReason"))) orelse .none,
             .error_message = try decoder.add(string_of(object.get("errorMessage"))),
             .custom_type = try decoder.add(string_of(object.get("customType"))),
@@ -470,7 +495,7 @@ const Decoder = struct {
         } else {
             const holder = object_of(object.get(field));
             result.text = if (holder) |item|
-                try decoder.content_text(item.get("content"), "text", "text")
+                try decoder.content_text(item.get("content"), .text)
             else
                 .empty;
         }
@@ -996,5 +1021,18 @@ test "headless agent: an unknown type, role or method is an error at the edge" {
         \\{"type":"response","command":"launch","success":true}
     ));
     try std.testing.expectError(error.BadAgentLine, decode_line(&list, gpa, "not json"));
+    // Reference events the Zig wire has no type for: an error, not a skipped line.
+    try std.testing.expectError(error.UnknownEventType, decode_line(&list, gpa,
+        \\{"type": "held", "count": 3}
+    ));
+    try std.testing.expectError(error.UnknownCommandType, decode_line(&list, gpa,
+        \\{"type":"response","command":"get_payload","success":true}
+    ));
+    try std.testing.expectError(error.BadAgentLine, decode_line(&list, gpa,
+        \\{"type":"message_update","assistantMessageEvent":{"type":"sparkle","delta":"x"}}
+    ));
+    try std.testing.expectError(error.BadAgentLine, decode_line(&list, gpa,
+        \\{"type":"message_end","message":{"role":"assistant","content":[{"type":"audio"}]}}
+    ));
     try std.testing.expectEqual(0, list.len());
 }

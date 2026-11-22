@@ -1,7 +1,6 @@
-# The composer: a click gives it the keys; typed text, Backspace, the arrows and a selection edit it.
+# The composer has the keys at start; typed text, Backspace, the arrows and a selection edit it.
 size 1400 900
-wait "Prompt"
-click "Prompt"
+wait "Send a prompt to start"
 type "alpha beta"
 wait "alpha beta"
 key backspace
@@ -15,6 +14,5 @@ wait "=et"
 key cmd+a
 key backspace
 wait-gone "=et"
-# The focused empty composer draws its caret, not the placeholder.
-expect-not "Prompt"
+expect "Send a prompt to start"
 quit

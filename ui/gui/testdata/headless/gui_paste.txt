@@ -1,7 +1,6 @@
 # A paste goes into the focused composer; Cmd+A and a paste replace the text.
 size 1400 900
-wait "Prompt"
-click "Prompt"
+wait "Send a prompt to start"
 paste "one two"
 wait "one two"
 key cmd+a
