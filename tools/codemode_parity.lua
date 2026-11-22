@@ -153,8 +153,9 @@ if path.sep == "\\" then
 end
 
 -- The short root: the host socket path has about 100 bytes at most. Its real path, because /tmp is a link on macOS.
-local base = ("/tmp/ycp-%d"):format(math.floor(time.now() * 1000) % 1000000000)
-assert(fs.mkdir(base))
+local temp = proc.run({ "mktemp", "-d", "/tmp/ycp.XXXXXX" }, { timeout = 10 })
+assert(temp.ok, "cannot create a private parity root: " .. tostring(temp.stderr))
+local base = assert(temp.stdout:match("^(/tmp/ycp%.%w+)%s*$"))
 local real_base = proc.run({ "/bin/pwd", "-P" }, { cwd = base }).stdout:gsub("%s+$", "")
 
 local function replace_plain(text, from, to)
