@@ -12,3 +12,14 @@ Expected values are independent of the candidate: `85cf67b:docs/parity/visual/re
 | copy-code-only | `a0301b53d:testdata/headless/diff_copy.txt:1–3,23–24`: drag across displayed note text and issue Cmd+C. Read the driver clipboard; do not inspect a selection index. Requires the note text to be drawn. |
 
 Logical geometry allows 0.5 pt per edge/coordinate (the dump rounds to integral points); same-candidate restoration requires zero drift. Exact text, icon identities, mono-vs-UI roles and semantic colors; not exact RGB across palettes. Mono_Sm uses the `mono` family check plus the reference dimensions. Reference `src/gui/app_diff.odin:1053–1063` distinguishes the number ink from the background tint. Mocha (`ui/ymui/themes.zig:421–427` on `975bd5f`) maps green/red **ink** on the counts, filename and gutters to `success`/`danger`; reserve `diff_add`/`diff_remove` for the low-contrast **fills** behind the changed lines. The row-fill checks require the same visible rectangle behind the code and in the unused right side of its row (24 pt inside the pane). Grey context numbers map to `faint`, and dim paths to `muted`. Measured commands must sit in the actual diff pane. Glyph shape and the full-row tint need raster comparison; command identities and semantic gutter colors alone do not prove them. This short fixture fits without overflow; independent scrolling requires another fixture and is **not verified** here. Missing material fails its expanded-frame checks; it cannot earn a hide/restore/copy pass. The oracle makes no candidate verdict without a driver run.
+
+## Step 2 results
+
+| Production pin / receipt | Pass | Fail | Blocked interaction | Outside this scene |
+|---|---:|---:|---:|---:|
+| [`92cb75c`](../observations/regions/diff-92cb75c.txt) | 20 | 84 | 7 | 1 |
+| [`817ede2`](../observations/regions/diff-817ede2.txt) | 20 | 84 | 7 | 1 |
+| [`975bd5f`](../observations/regions/diff-975bd5f.txt) | 20 | 84 | 7 | 1 |
+| [`07cebf8`](../observations/regions/07cebf8.txt) | 20 | 84 | 7 | 1 |
+
+Each pin drew file headers and supported their collapse and reopen actions. None drew the hunk material. The changed-row fills, source text, gutters and syntax runs therefore failed; selection/copy and material hide/restore did not earn credit. The known sidecar contained 23 Odin patch spans: this is not a no-grammar result. These results do not describe a later Diff tip.

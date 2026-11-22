@@ -997,3 +997,451 @@ repo-feat@07cebf8	sidebar	interaction after dismissing slash	visual/regions/side
 repo-feat@07cebf8	sidebar	interaction after dismissing slash	visual/regions/sidebar.md	"true"	0	visual/regions/sidebar.zig::gear.click-settings	"true"	pass	Measured; not acceptance.
 repo-feat@07cebf8	sidebar	interaction after dismissing slash	visual/regions/sidebar.md	Dependent observation; see reference.	n/a	visual/regions/sidebar.zig::project.click-restores-session	The click must first hide the session.	blocked	No measurement or acceptance credit.
 repo-feat@07cebf8	sidebar	outside frozen scene	visual/regions/sidebar.md	Separate fixture required.	n/a	visual/regions/sidebar.zig::host-folder-picker	The headless driver has no host folder picker.	unexercised	No measurement or acceptance credit.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"887.000,39.000,20.000,18.000"	0.5	visual/regions/diff.zig::diff-tab	"881.958,38.000,20.230,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"small"	0	visual/regions/diff.zig::diff-tab-face	"ui"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"871.000,70.000,57.000,22.000"	0.5	visual/regions/diff.zig::diff-source	"866.000,71.000,49.994,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"ui"	0	visual/regions/diff.zig::diff-source-face	"ui"	pass	Measured; not acceptance.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"953.000,72.000,22.000,18.000"	0.5	visual/regions/diff.zig::diff-head	"928.250,71.000,19.104,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"small"	0	visual/regions/diff.zig::diff-head-face	"small"	pass	Measured; not acceptance.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"1003.000,72.000,28.000,18.000"	0.5	visual/regions/diff.zig::diff-base	"962.782,71.000,31.200,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"small"	0	visual/regions/diff.zig::diff-base-face	"small"	pass	Measured; not acceptance.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"1164.000,72.000,14.000,17.000"	0.5	visual/regions/diff.zig::diff-total-add	"1182.800,71.000,15.600,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"mono"	0	visual/regions/diff.zig::diff-total-add-face	"mono"	pass	Measured; not acceptance.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"success"	0	visual/regions/diff.zig::diff-total-add-color	"diff_add"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"1182.000,72.000,14.000,17.000"	0.5	visual/regions/diff.zig::diff-total-del	"1200.400,71.000,15.600,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"mono"	0	visual/regions/diff.zig::diff-total-del-face	"mono"	pass	Measured; not acceptance.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"danger"	0	visual/regions/diff.zig::diff-total-del-color	"diff_remove"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"1239.000,74.000,14.000,14.000"	0.5	visual/regions/diff.zig::diff-toolbar-collapse_all	"1251.800,71.000,8.400,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"1267.000,74.000,14.000,14.000"	0.5	visual/regions/diff.zig::diff-toolbar-stacked	"1277.800,71.000,8.400,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"1289.000,74.000,14.000,14.000"	0.5	visual/regions/diff.zig::diff-toolbar-split	"1299.800,71.000,8.400,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"1317.000,74.000,14.000,14.000"	0.5	visual/regions/diff.zig::diff-toolbar-wrap	"1325.800,71.000,8.400,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"1345.000,74.000,14.000,14.000"	0.5	visual/regions/diff.zig::diff-toolbar-whitespace	"1352.080,71.000,7.840,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"1373.000,74.000,14.000,14.000"	0.5	visual/regions/diff.zig::diff-toolbar-tree	"1377.800,71.000,8.400,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"904.000,103.000,57.000,22.000"	0.5	visual/regions/diff.zig::diff-added-file	"894.000,136.000,50.344,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"ui"	0	visual/regions/diff.zig::diff-added-file-face	"ui"	pass	Measured; not acceptance.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"success"	0	visual/regions/diff.zig::diff-added-file-color	"strong"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"904.000,155.000,24.000,22.000"	0.5	visual/regions/diff.zig::diff-folder	"894.000,104.000,21.868,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"ui"	0	visual/regions/diff.zig::diff-folder-face	"ui"	pass	Measured; not acceptance.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"muted"	0	visual/regions/diff.zig::diff-folder-color	"muted"	pass	Measured; not acceptance.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"928.000,155.000,63.000,22.000"	0.5	visual/regions/diff.zig::diff-name	"915.868,104.000,59.556,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"ui"	0	visual/regions/diff.zig::diff-name-face	"ui"	pass	Measured; not acceptance.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"1371.000,106.000,14.000,17.000"	0.5	visual/regions/diff.zig::diff-notes-add	"1378.400,136.000,15.600,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"mono"	0	visual/regions/diff.zig::diff-notes-add-face	"mono"	pass	Measured; not acceptance.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"success"	0	visual/regions/diff.zig::diff-notes-add-color	"diff_add"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"1350.000,157.000,14.000,17.000"	0.5	visual/regions/diff.zig::diff-main-add	"1362.800,104.000,15.600,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"mono"	0	visual/regions/diff.zig::diff-main-add-face	"mono"	pass	Measured; not acceptance.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"success"	0	visual/regions/diff.zig::diff-main-add-color	"diff_add"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"1371.000,157.000,14.000,17.000"	0.5	visual/regions/diff.zig::diff-main-del	"1378.400,104.000,15.600,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"mono"	0	visual/regions/diff.zig::diff-main-del-face	"mono"	pass	Measured; not acceptance.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"danger"	0	visual/regions/diff.zig::diff-main-del-color	"diff_remove"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"866.000,106.000,16.000,16.000"	0.5	visual/regions/diff.zig::diff-notes-arrow	"867.872,136.000,4.256,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"882.000,106.000,16.000,16.000"	0.5	visual/regions/diff.zig::diff-notes-file-icon	"881.800,136.000,8.400,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"970.000,108.000,12.000,12.000"	0.5	visual/regions/diff.zig::diff-notes-copy	"950.144,136.000,8.400,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"866.000,158.000,16.000,16.000"	0.5	visual/regions/diff.zig::diff-main-arrow	"867.872,104.000,4.256,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"882.000,158.000,16.000,16.000"	0.5	visual/regions/diff.zig::diff-main-file-icon	"881.800,104.000,8.400,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"1000.000,160.000,12.000,12.000"	0.5	visual/regions/diff.zig::diff-main-copy	"981.224,104.000,8.400,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"869.000,130.000,8.000,20.000"	0.5	visual/regions/diff.zig::diff-note-gutter	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"success"	0	visual/regions/diff.zig::diff-note-gutter-color	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"Review the main procedure."	0	visual/regions/diff.zig::diff-note-line	""	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"895.000"	0.5	visual/regions/diff.zig::diff-note-code-x	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"130.000"	0.5	visual/regions/diff.zig::diff-note-code-y	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-note-mono	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-note-row-fill	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"869.000,182.000,8.000,20.000"	0.5	visual/regions/diff.zig::diff-context-gutter	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"faint"	0	visual/regions/diff.zig::diff-context-gutter-color	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"package main"	0	visual/regions/diff.zig::diff-context-line	""	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"895.000"	0.5	visual/regions/diff.zig::diff-context-code-x	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"182.000"	0.5	visual/regions/diff.zig::diff-context-code-y	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-context-mono	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md; reference/draw.txt:70-78; Odin query:31; syntax_tree.odin:218,232-234	"869.000,220.000,8.000,20.000"	0.5	visual/regions/diff.zig::diff-declaration-gutter	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md; reference/draw.txt:70-78; Odin query:31; syntax_tree.odin:218,232-234	"faint"	0	visual/regions/diff.zig::diff-declaration-gutter-color	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md; reference/draw.txt:70-78; Odin query:31; syntax_tree.odin:218,232-234	"main :: proc() {"	0	visual/regions/diff.zig::diff-declaration-line	""	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md; reference/draw.txt:70-78; Odin query:31; syntax_tree.odin:218,232-234	"895.000"	0.5	visual/regions/diff.zig::diff-declaration-code-x	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md; reference/draw.txt:70-78; Odin query:31; syntax_tree.odin:218,232-234	"220.000"	0.5	visual/regions/diff.zig::diff-declaration-code-y	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md; reference/draw.txt:70-78; Odin query:31; syntax_tree.odin:218,232-234	"true"	0	visual/regions/diff.zig::diff-declaration-mono	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"869.000,240.000,8.000,20.000"	0.5	visual/regions/diff.zig::diff-removed-gutter	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"danger"	0	visual/regions/diff.zig::diff-removed-gutter-color	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"    println(\"hi\")"	0	visual/regions/diff.zig::diff-removed-line	""	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"895.000"	0.5	visual/regions/diff.zig::diff-removed-code-x	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"240.000"	0.5	visual/regions/diff.zig::diff-removed-code-y	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-removed-mono	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-removed-row-fill	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"869.000,260.000,8.000,20.000"	0.5	visual/regions/diff.zig::diff-added-hello-gutter	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"success"	0	visual/regions/diff.zig::diff-added-hello-gutter-color	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"    println(\"hello\")"	0	visual/regions/diff.zig::diff-added-hello-line	""	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"895.000"	0.5	visual/regions/diff.zig::diff-added-hello-code-x	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"260.000"	0.5	visual/regions/diff.zig::diff-added-hello-code-y	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-added-hello-mono	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-added-hello-row-fill	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"869.000,279.000,8.000,20.000"	0.5	visual/regions/diff.zig::diff-added-world-gutter	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"success"	0	visual/regions/diff.zig::diff-added-world-gutter-color	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"    println(\"world\")"	0	visual/regions/diff.zig::diff-added-world-line	""	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"895.000"	0.5	visual/regions/diff.zig::diff-added-world-code-x	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"279.000"	0.5	visual/regions/diff.zig::diff-added-world-code-y	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-added-world-mono	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-added-world-row-fill	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"869.000,298.000,8.000,20.000"	0.5	visual/regions/diff.zig::diff-end-gutter	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"faint"	0	visual/regions/diff.zig::diff-end-gutter-color	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"}"	0	visual/regions/diff.zig::diff-end-line	""	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"895.000"	0.5	visual/regions/diff.zig::diff-end-code-x	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"298.000"	0.5	visual/regions/diff.zig::diff-end-code-y	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-end-mono	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"869.000,201.000,8.000,20.000"	0.5	visual/regions/diff.zig::diff-blank-gutter	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"mono"	0	visual/regions/diff.zig::diff-blank-gutter-face	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md	"faint"	0	visual/regions/diff.zig::diff-blank-gutter-color	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md; a0301b53d:src/syntax_tree/queries/odin/highlights.scm:11-12; syntax_tree.odin:217; presets.odin:59	"keyword_import"	0	visual/regions/diff.zig::diff-syntax-package	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md; Odin query:274; syntax_tree.odin:225; presets.odin:49	"string"	0	visual/regions/diff.zig::diff-syntax-hi	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md; Odin query:274; syntax_tree.odin:225; presets.odin:49	"string"	0	visual/regions/diff.zig::diff-syntax-hello	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	first screen; focused /	visual/regions/diff.md; Odin query:274; syntax_tree.odin:225; presets.odin:49	"string"	0	visual/regions/diff.zig::diff-syntax-world	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@92cb75c	diff	interaction after dismissing slash	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-notes-click-target	"true"	pass	Measured; not acceptance.
+repo-feat@92cb75c	diff	interaction after dismissing slash	visual/regions/diff.md	"894.000,136.000,50.344,20.000"	0	visual/regions/diff.zig::diff-notes-stable-header	"894.000,136.000,50.344,20.000"	pass	Measured; not acceptance.
+repo-feat@92cb75c	diff	interaction after dismissing slash	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-notes-closed-chevron	"true"	pass	Measured; not acceptance.
+repo-feat@92cb75c	diff	interaction after dismissing slash	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-notes-restores-chevron	"true"	pass	Measured; not acceptance.
+repo-feat@92cb75c	diff	interaction after dismissing slash	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-main-click-target	"true"	pass	Measured; not acceptance.
+repo-feat@92cb75c	diff	interaction after dismissing slash	visual/regions/diff.md	"915.868,104.000,59.556,20.000"	0	visual/regions/diff.zig::diff-main-stable-header	"915.868,104.000,59.556,20.000"	pass	Measured; not acceptance.
+repo-feat@92cb75c	diff	interaction after dismissing slash	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-main-closed-chevron	"true"	pass	Measured; not acceptance.
+repo-feat@92cb75c	diff	interaction after dismissing slash	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-main-restores-chevron	"true"	pass	Measured; not acceptance.
+repo-feat@92cb75c	diff	interaction after dismissing slash	visual/regions/diff.md	Dependent observation; see reference.	n/a	visual/regions/diff.zig::diff-copy-code-only	Note text must be drawn before selection and copy.	blocked	No measurement or acceptance credit.
+repo-feat@92cb75c	diff	interaction after dismissing slash	visual/regions/diff.md	Dependent observation; see reference.	n/a	visual/regions/diff.zig::diff-main-hides-material	The hunk must be drawn before collapse.	blocked	No measurement or acceptance credit.
+repo-feat@92cb75c	diff	interaction after dismissing slash	visual/regions/diff.md	Dependent observation; see reference.	n/a	visual/regions/diff.zig::diff-main-keeps-sibling	The other hunk must be drawn before collapse.	blocked	No measurement or acceptance credit.
+repo-feat@92cb75c	diff	interaction after dismissing slash	visual/regions/diff.md	Dependent observation; see reference.	n/a	visual/regions/diff.zig::diff-main-restores-material	The hunk before collapse and a reopen target are required.	blocked	No measurement or acceptance credit.
+repo-feat@92cb75c	diff	interaction after dismissing slash	visual/regions/diff.md	Dependent observation; see reference.	n/a	visual/regions/diff.zig::diff-notes-hides-material	The hunk must be drawn before collapse.	blocked	No measurement or acceptance credit.
+repo-feat@92cb75c	diff	interaction after dismissing slash	visual/regions/diff.md	Dependent observation; see reference.	n/a	visual/regions/diff.zig::diff-notes-keeps-sibling	The other hunk must be drawn before collapse.	blocked	No measurement or acceptance credit.
+repo-feat@92cb75c	diff	interaction after dismissing slash	visual/regions/diff.md	Dependent observation; see reference.	n/a	visual/regions/diff.zig::diff-notes-restores-material	The hunk before collapse and a reopen target are required.	blocked	No measurement or acceptance credit.
+repo-feat@92cb75c	diff	outside frozen scene	visual/regions/diff.md	Separate fixture required.	n/a	visual/regions/diff.zig::independent-scroll	No overflowing hunk in this frozen viewport.	unexercised	No measurement or acceptance credit.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"887.000,39.000,20.000,18.000"	0.5	visual/regions/diff.zig::diff-tab	"891.000,39.000,23.160,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"small"	0	visual/regions/diff.zig::diff-tab-face	"ui"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"871.000,70.000,57.000,22.000"	0.5	visual/regions/diff.zig::diff-source	"868.000,70.500,56.957,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"ui"	0	visual/regions/diff.zig::diff-source-face	"ui"	pass	Measured; not acceptance.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"953.000,72.000,22.000,18.000"	0.5	visual/regions/diff.zig::diff-head	"950.957,70.500,21.662,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"small"	0	visual/regions/diff.zig::diff-head-face	"small"	pass	Measured; not acceptance.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"1003.000,72.000,28.000,18.000"	0.5	visual/regions/diff.zig::diff-base	"1000.619,70.500,26.514,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"small"	0	visual/regions/diff.zig::diff-base-face	"small"	pass	Measured; not acceptance.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"1164.000,72.000,14.000,17.000"	0.5	visual/regions/diff.zig::diff-total-add	"1167.856,70.500,16.072,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"mono"	0	visual/regions/diff.zig::diff-total-add-face	"mono"	pass	Measured; not acceptance.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"success"	0	visual/regions/diff.zig::diff-total-add-color	"diff_add"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"1182.000,72.000,14.000,17.000"	0.5	visual/regions/diff.zig::diff-total-del	"1185.928,70.500,16.072,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"mono"	0	visual/regions/diff.zig::diff-total-del-face	"mono"	pass	Measured; not acceptance.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"danger"	0	visual/regions/diff.zig::diff-total-del-color	"diff_remove"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"1239.000,74.000,14.000,14.000"	0.5	visual/regions/diff.zig::diff-toolbar-collapse_all	"1238.000,72.500,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"1267.000,74.000,14.000,14.000"	0.5	visual/regions/diff.zig::diff-toolbar-stacked	"1266.000,72.500,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"1289.000,74.000,14.000,14.000"	0.5	visual/regions/diff.zig::diff-toolbar-split	"1288.000,72.500,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"1317.000,74.000,14.000,14.000"	0.5	visual/regions/diff.zig::diff-toolbar-wrap	"1316.000,72.500,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"1345.000,74.000,14.000,14.000"	0.5	visual/regions/diff.zig::diff-toolbar-whitespace	"1344.000,72.500,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"1373.000,74.000,14.000,14.000"	0.5	visual/regions/diff.zig::diff-toolbar-tree	"1372.000,72.500,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"904.000,103.000,57.000,22.000"	0.5	visual/regions/diff.zig::diff-added-file	"894.000,136.000,57.169,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"ui"	0	visual/regions/diff.zig::diff-added-file-face	"ui"	pass	Measured; not acceptance.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"success"	0	visual/regions/diff.zig::diff-added-file-color	"strong"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"904.000,155.000,24.000,22.000"	0.5	visual/regions/diff.zig::diff-folder	"894.000,104.000,24.158,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"ui"	0	visual/regions/diff.zig::diff-folder-face	"ui"	pass	Measured; not acceptance.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"muted"	0	visual/regions/diff.zig::diff-folder-color	"muted"	pass	Measured; not acceptance.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"928.000,155.000,63.000,22.000"	0.5	visual/regions/diff.zig::diff-name	"918.158,104.000,62.836,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"ui"	0	visual/regions/diff.zig::diff-name-face	"ui"	pass	Measured; not acceptance.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"1371.000,106.000,14.000,17.000"	0.5	visual/regions/diff.zig::diff-notes-add	"1377.928,136.000,16.072,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"mono"	0	visual/regions/diff.zig::diff-notes-add-face	"mono"	pass	Measured; not acceptance.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"success"	0	visual/regions/diff.zig::diff-notes-add-color	"diff_add"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"1350.000,157.000,14.000,17.000"	0.5	visual/regions/diff.zig::diff-main-add	"1361.856,104.000,16.072,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"mono"	0	visual/regions/diff.zig::diff-main-add-face	"mono"	pass	Measured; not acceptance.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"success"	0	visual/regions/diff.zig::diff-main-add-color	"diff_add"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"1371.000,157.000,14.000,17.000"	0.5	visual/regions/diff.zig::diff-main-del	"1377.928,104.000,16.072,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"mono"	0	visual/regions/diff.zig::diff-main-del-face	"mono"	pass	Measured; not acceptance.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"danger"	0	visual/regions/diff.zig::diff-main-del-color	"diff_remove"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"866.000,106.000,16.000,16.000"	0.5	visual/regions/diff.zig::diff-notes-arrow	"862.000,138.000,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"882.000,106.000,16.000,16.000"	0.5	visual/regions/diff.zig::diff-notes-file-icon	"878.000,138.000,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"970.000,108.000,12.000,12.000"	0.5	visual/regions/diff.zig::diff-notes-copy	"953.169,138.000,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"866.000,158.000,16.000,16.000"	0.5	visual/regions/diff.zig::diff-main-arrow	"862.000,106.000,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"882.000,158.000,16.000,16.000"	0.5	visual/regions/diff.zig::diff-main-file-icon	"878.000,106.000,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"1000.000,160.000,12.000,12.000"	0.5	visual/regions/diff.zig::diff-main-copy	"982.994,106.000,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"869.000,130.000,8.000,20.000"	0.5	visual/regions/diff.zig::diff-note-gutter	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"success"	0	visual/regions/diff.zig::diff-note-gutter-color	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"Review the main procedure."	0	visual/regions/diff.zig::diff-note-line	""	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"895.000"	0.5	visual/regions/diff.zig::diff-note-code-x	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"130.000"	0.5	visual/regions/diff.zig::diff-note-code-y	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-note-mono	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-note-row-fill	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"869.000,182.000,8.000,20.000"	0.5	visual/regions/diff.zig::diff-context-gutter	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"faint"	0	visual/regions/diff.zig::diff-context-gutter-color	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"package main"	0	visual/regions/diff.zig::diff-context-line	""	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"895.000"	0.5	visual/regions/diff.zig::diff-context-code-x	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"182.000"	0.5	visual/regions/diff.zig::diff-context-code-y	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-context-mono	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md; reference/draw.txt:70-78; Odin query:31; syntax_tree.odin:218,232-234	"869.000,220.000,8.000,20.000"	0.5	visual/regions/diff.zig::diff-declaration-gutter	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md; reference/draw.txt:70-78; Odin query:31; syntax_tree.odin:218,232-234	"faint"	0	visual/regions/diff.zig::diff-declaration-gutter-color	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md; reference/draw.txt:70-78; Odin query:31; syntax_tree.odin:218,232-234	"main :: proc() {"	0	visual/regions/diff.zig::diff-declaration-line	""	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md; reference/draw.txt:70-78; Odin query:31; syntax_tree.odin:218,232-234	"895.000"	0.5	visual/regions/diff.zig::diff-declaration-code-x	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md; reference/draw.txt:70-78; Odin query:31; syntax_tree.odin:218,232-234	"220.000"	0.5	visual/regions/diff.zig::diff-declaration-code-y	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md; reference/draw.txt:70-78; Odin query:31; syntax_tree.odin:218,232-234	"true"	0	visual/regions/diff.zig::diff-declaration-mono	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"869.000,240.000,8.000,20.000"	0.5	visual/regions/diff.zig::diff-removed-gutter	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"danger"	0	visual/regions/diff.zig::diff-removed-gutter-color	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"    println(\"hi\")"	0	visual/regions/diff.zig::diff-removed-line	""	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"895.000"	0.5	visual/regions/diff.zig::diff-removed-code-x	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"240.000"	0.5	visual/regions/diff.zig::diff-removed-code-y	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-removed-mono	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-removed-row-fill	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"869.000,260.000,8.000,20.000"	0.5	visual/regions/diff.zig::diff-added-hello-gutter	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"success"	0	visual/regions/diff.zig::diff-added-hello-gutter-color	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"    println(\"hello\")"	0	visual/regions/diff.zig::diff-added-hello-line	""	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"895.000"	0.5	visual/regions/diff.zig::diff-added-hello-code-x	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"260.000"	0.5	visual/regions/diff.zig::diff-added-hello-code-y	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-added-hello-mono	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-added-hello-row-fill	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"869.000,279.000,8.000,20.000"	0.5	visual/regions/diff.zig::diff-added-world-gutter	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"success"	0	visual/regions/diff.zig::diff-added-world-gutter-color	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"    println(\"world\")"	0	visual/regions/diff.zig::diff-added-world-line	""	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"895.000"	0.5	visual/regions/diff.zig::diff-added-world-code-x	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"279.000"	0.5	visual/regions/diff.zig::diff-added-world-code-y	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-added-world-mono	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-added-world-row-fill	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"869.000,298.000,8.000,20.000"	0.5	visual/regions/diff.zig::diff-end-gutter	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"faint"	0	visual/regions/diff.zig::diff-end-gutter-color	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"}"	0	visual/regions/diff.zig::diff-end-line	""	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"895.000"	0.5	visual/regions/diff.zig::diff-end-code-x	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"298.000"	0.5	visual/regions/diff.zig::diff-end-code-y	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-end-mono	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"869.000,201.000,8.000,20.000"	0.5	visual/regions/diff.zig::diff-blank-gutter	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"mono"	0	visual/regions/diff.zig::diff-blank-gutter-face	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md	"faint"	0	visual/regions/diff.zig::diff-blank-gutter-color	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md; a0301b53d:src/syntax_tree/queries/odin/highlights.scm:11-12; syntax_tree.odin:217; presets.odin:59	"keyword_import"	0	visual/regions/diff.zig::diff-syntax-package	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md; Odin query:274; syntax_tree.odin:225; presets.odin:49	"string"	0	visual/regions/diff.zig::diff-syntax-hi	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md; Odin query:274; syntax_tree.odin:225; presets.odin:49	"string"	0	visual/regions/diff.zig::diff-syntax-hello	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	first screen; focused /	visual/regions/diff.md; Odin query:274; syntax_tree.odin:225; presets.odin:49	"string"	0	visual/regions/diff.zig::diff-syntax-world	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@817ede2	diff	interaction after dismissing slash	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-notes-click-target	"true"	pass	Measured; not acceptance.
+repo-feat@817ede2	diff	interaction after dismissing slash	visual/regions/diff.md	"894.000,136.000,57.169,20.000"	0	visual/regions/diff.zig::diff-notes-stable-header	"894.000,136.000,57.169,20.000"	pass	Measured; not acceptance.
+repo-feat@817ede2	diff	interaction after dismissing slash	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-notes-closed-chevron	"true"	pass	Measured; not acceptance.
+repo-feat@817ede2	diff	interaction after dismissing slash	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-notes-restores-chevron	"true"	pass	Measured; not acceptance.
+repo-feat@817ede2	diff	interaction after dismissing slash	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-main-click-target	"true"	pass	Measured; not acceptance.
+repo-feat@817ede2	diff	interaction after dismissing slash	visual/regions/diff.md	"918.158,104.000,62.836,20.000"	0	visual/regions/diff.zig::diff-main-stable-header	"918.158,104.000,62.836,20.000"	pass	Measured; not acceptance.
+repo-feat@817ede2	diff	interaction after dismissing slash	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-main-closed-chevron	"true"	pass	Measured; not acceptance.
+repo-feat@817ede2	diff	interaction after dismissing slash	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-main-restores-chevron	"true"	pass	Measured; not acceptance.
+repo-feat@817ede2	diff	interaction after dismissing slash	visual/regions/diff.md	Dependent observation; see reference.	n/a	visual/regions/diff.zig::diff-copy-code-only	Note text must be drawn before selection and copy.	blocked	No measurement or acceptance credit.
+repo-feat@817ede2	diff	interaction after dismissing slash	visual/regions/diff.md	Dependent observation; see reference.	n/a	visual/regions/diff.zig::diff-main-hides-material	The hunk must be drawn before collapse.	blocked	No measurement or acceptance credit.
+repo-feat@817ede2	diff	interaction after dismissing slash	visual/regions/diff.md	Dependent observation; see reference.	n/a	visual/regions/diff.zig::diff-main-keeps-sibling	The other hunk must be drawn before collapse.	blocked	No measurement or acceptance credit.
+repo-feat@817ede2	diff	interaction after dismissing slash	visual/regions/diff.md	Dependent observation; see reference.	n/a	visual/regions/diff.zig::diff-main-restores-material	The hunk before collapse and a reopen target are required.	blocked	No measurement or acceptance credit.
+repo-feat@817ede2	diff	interaction after dismissing slash	visual/regions/diff.md	Dependent observation; see reference.	n/a	visual/regions/diff.zig::diff-notes-hides-material	The hunk must be drawn before collapse.	blocked	No measurement or acceptance credit.
+repo-feat@817ede2	diff	interaction after dismissing slash	visual/regions/diff.md	Dependent observation; see reference.	n/a	visual/regions/diff.zig::diff-notes-keeps-sibling	The other hunk must be drawn before collapse.	blocked	No measurement or acceptance credit.
+repo-feat@817ede2	diff	interaction after dismissing slash	visual/regions/diff.md	Dependent observation; see reference.	n/a	visual/regions/diff.zig::diff-notes-restores-material	The hunk before collapse and a reopen target are required.	blocked	No measurement or acceptance credit.
+repo-feat@817ede2	diff	outside frozen scene	visual/regions/diff.md	Separate fixture required.	n/a	visual/regions/diff.zig::independent-scroll	No overflowing hunk in this frozen viewport.	unexercised	No measurement or acceptance credit.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"887.000,39.000,20.000,18.000"	0.5	visual/regions/diff.zig::diff-tab	"891.000,39.000,23.160,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"small"	0	visual/regions/diff.zig::diff-tab-face	"ui"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"871.000,70.000,57.000,22.000"	0.5	visual/regions/diff.zig::diff-source	"868.000,70.500,56.957,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"ui"	0	visual/regions/diff.zig::diff-source-face	"ui"	pass	Measured; not acceptance.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"953.000,72.000,22.000,18.000"	0.5	visual/regions/diff.zig::diff-head	"950.957,70.500,21.662,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"small"	0	visual/regions/diff.zig::diff-head-face	"small"	pass	Measured; not acceptance.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"1003.000,72.000,28.000,18.000"	0.5	visual/regions/diff.zig::diff-base	"1000.619,70.500,26.514,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"small"	0	visual/regions/diff.zig::diff-base-face	"small"	pass	Measured; not acceptance.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"1164.000,72.000,14.000,17.000"	0.5	visual/regions/diff.zig::diff-total-add	"1167.856,70.500,16.072,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"mono"	0	visual/regions/diff.zig::diff-total-add-face	"mono"	pass	Measured; not acceptance.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"success"	0	visual/regions/diff.zig::diff-total-add-color	"diff_add"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"1182.000,72.000,14.000,17.000"	0.5	visual/regions/diff.zig::diff-total-del	"1185.928,70.500,16.072,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"mono"	0	visual/regions/diff.zig::diff-total-del-face	"mono"	pass	Measured; not acceptance.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"danger"	0	visual/regions/diff.zig::diff-total-del-color	"diff_remove"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"1239.000,74.000,14.000,14.000"	0.5	visual/regions/diff.zig::diff-toolbar-collapse_all	"1238.000,72.500,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"1267.000,74.000,14.000,14.000"	0.5	visual/regions/diff.zig::diff-toolbar-stacked	"1266.000,72.500,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"1289.000,74.000,14.000,14.000"	0.5	visual/regions/diff.zig::diff-toolbar-split	"1288.000,72.500,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"1317.000,74.000,14.000,14.000"	0.5	visual/regions/diff.zig::diff-toolbar-wrap	"1316.000,72.500,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"1345.000,74.000,14.000,14.000"	0.5	visual/regions/diff.zig::diff-toolbar-whitespace	"1344.000,72.500,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"1373.000,74.000,14.000,14.000"	0.5	visual/regions/diff.zig::diff-toolbar-tree	"1372.000,72.500,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"904.000,103.000,57.000,22.000"	0.5	visual/regions/diff.zig::diff-added-file	"894.000,136.000,57.169,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"ui"	0	visual/regions/diff.zig::diff-added-file-face	"ui"	pass	Measured; not acceptance.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"success"	0	visual/regions/diff.zig::diff-added-file-color	"strong"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"904.000,155.000,24.000,22.000"	0.5	visual/regions/diff.zig::diff-folder	"894.000,104.000,24.158,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"ui"	0	visual/regions/diff.zig::diff-folder-face	"ui"	pass	Measured; not acceptance.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"muted"	0	visual/regions/diff.zig::diff-folder-color	"muted"	pass	Measured; not acceptance.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"928.000,155.000,63.000,22.000"	0.5	visual/regions/diff.zig::diff-name	"918.158,104.000,62.836,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"ui"	0	visual/regions/diff.zig::diff-name-face	"ui"	pass	Measured; not acceptance.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"1371.000,106.000,14.000,17.000"	0.5	visual/regions/diff.zig::diff-notes-add	"1377.928,136.000,16.072,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"mono"	0	visual/regions/diff.zig::diff-notes-add-face	"mono"	pass	Measured; not acceptance.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"success"	0	visual/regions/diff.zig::diff-notes-add-color	"diff_add"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"1350.000,157.000,14.000,17.000"	0.5	visual/regions/diff.zig::diff-main-add	"1361.856,104.000,16.072,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"mono"	0	visual/regions/diff.zig::diff-main-add-face	"mono"	pass	Measured; not acceptance.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"success"	0	visual/regions/diff.zig::diff-main-add-color	"diff_add"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"1371.000,157.000,14.000,17.000"	0.5	visual/regions/diff.zig::diff-main-del	"1377.928,104.000,16.072,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"mono"	0	visual/regions/diff.zig::diff-main-del-face	"mono"	pass	Measured; not acceptance.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"danger"	0	visual/regions/diff.zig::diff-main-del-color	"diff_remove"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"866.000,106.000,16.000,16.000"	0.5	visual/regions/diff.zig::diff-notes-arrow	"862.000,138.000,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"882.000,106.000,16.000,16.000"	0.5	visual/regions/diff.zig::diff-notes-file-icon	"878.000,138.000,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"970.000,108.000,12.000,12.000"	0.5	visual/regions/diff.zig::diff-notes-copy	"953.169,138.000,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"866.000,158.000,16.000,16.000"	0.5	visual/regions/diff.zig::diff-main-arrow	"862.000,106.000,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"882.000,158.000,16.000,16.000"	0.5	visual/regions/diff.zig::diff-main-file-icon	"878.000,106.000,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"1000.000,160.000,12.000,12.000"	0.5	visual/regions/diff.zig::diff-main-copy	"982.994,106.000,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"869.000,130.000,8.000,20.000"	0.5	visual/regions/diff.zig::diff-note-gutter	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"success"	0	visual/regions/diff.zig::diff-note-gutter-color	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"Review the main procedure."	0	visual/regions/diff.zig::diff-note-line	""	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"895.000"	0.5	visual/regions/diff.zig::diff-note-code-x	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"130.000"	0.5	visual/regions/diff.zig::diff-note-code-y	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-note-mono	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-note-row-fill	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"869.000,182.000,8.000,20.000"	0.5	visual/regions/diff.zig::diff-context-gutter	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"faint"	0	visual/regions/diff.zig::diff-context-gutter-color	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"package main"	0	visual/regions/diff.zig::diff-context-line	""	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"895.000"	0.5	visual/regions/diff.zig::diff-context-code-x	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"182.000"	0.5	visual/regions/diff.zig::diff-context-code-y	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-context-mono	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md; reference/draw.txt:70-78; Odin query:31; syntax_tree.odin:218,232-234	"869.000,220.000,8.000,20.000"	0.5	visual/regions/diff.zig::diff-declaration-gutter	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md; reference/draw.txt:70-78; Odin query:31; syntax_tree.odin:218,232-234	"faint"	0	visual/regions/diff.zig::diff-declaration-gutter-color	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md; reference/draw.txt:70-78; Odin query:31; syntax_tree.odin:218,232-234	"main :: proc() {"	0	visual/regions/diff.zig::diff-declaration-line	""	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md; reference/draw.txt:70-78; Odin query:31; syntax_tree.odin:218,232-234	"895.000"	0.5	visual/regions/diff.zig::diff-declaration-code-x	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md; reference/draw.txt:70-78; Odin query:31; syntax_tree.odin:218,232-234	"220.000"	0.5	visual/regions/diff.zig::diff-declaration-code-y	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md; reference/draw.txt:70-78; Odin query:31; syntax_tree.odin:218,232-234	"true"	0	visual/regions/diff.zig::diff-declaration-mono	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"869.000,240.000,8.000,20.000"	0.5	visual/regions/diff.zig::diff-removed-gutter	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"danger"	0	visual/regions/diff.zig::diff-removed-gutter-color	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"    println(\"hi\")"	0	visual/regions/diff.zig::diff-removed-line	""	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"895.000"	0.5	visual/regions/diff.zig::diff-removed-code-x	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"240.000"	0.5	visual/regions/diff.zig::diff-removed-code-y	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-removed-mono	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-removed-row-fill	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"869.000,260.000,8.000,20.000"	0.5	visual/regions/diff.zig::diff-added-hello-gutter	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"success"	0	visual/regions/diff.zig::diff-added-hello-gutter-color	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"    println(\"hello\")"	0	visual/regions/diff.zig::diff-added-hello-line	""	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"895.000"	0.5	visual/regions/diff.zig::diff-added-hello-code-x	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"260.000"	0.5	visual/regions/diff.zig::diff-added-hello-code-y	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-added-hello-mono	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-added-hello-row-fill	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"869.000,279.000,8.000,20.000"	0.5	visual/regions/diff.zig::diff-added-world-gutter	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"success"	0	visual/regions/diff.zig::diff-added-world-gutter-color	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"    println(\"world\")"	0	visual/regions/diff.zig::diff-added-world-line	""	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"895.000"	0.5	visual/regions/diff.zig::diff-added-world-code-x	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"279.000"	0.5	visual/regions/diff.zig::diff-added-world-code-y	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-added-world-mono	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-added-world-row-fill	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"869.000,298.000,8.000,20.000"	0.5	visual/regions/diff.zig::diff-end-gutter	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"faint"	0	visual/regions/diff.zig::diff-end-gutter-color	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"}"	0	visual/regions/diff.zig::diff-end-line	""	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"895.000"	0.5	visual/regions/diff.zig::diff-end-code-x	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"298.000"	0.5	visual/regions/diff.zig::diff-end-code-y	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-end-mono	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"869.000,201.000,8.000,20.000"	0.5	visual/regions/diff.zig::diff-blank-gutter	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"mono"	0	visual/regions/diff.zig::diff-blank-gutter-face	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md	"faint"	0	visual/regions/diff.zig::diff-blank-gutter-color	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md; a0301b53d:src/syntax_tree/queries/odin/highlights.scm:11-12; syntax_tree.odin:217; presets.odin:59	"keyword_import"	0	visual/regions/diff.zig::diff-syntax-package	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md; Odin query:274; syntax_tree.odin:225; presets.odin:49	"string"	0	visual/regions/diff.zig::diff-syntax-hi	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md; Odin query:274; syntax_tree.odin:225; presets.odin:49	"string"	0	visual/regions/diff.zig::diff-syntax-hello	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	first screen; focused /	visual/regions/diff.md; Odin query:274; syntax_tree.odin:225; presets.odin:49	"string"	0	visual/regions/diff.zig::diff-syntax-world	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@975bd5f	diff	interaction after dismissing slash	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-notes-click-target	"true"	pass	Measured; not acceptance.
+repo-feat@975bd5f	diff	interaction after dismissing slash	visual/regions/diff.md	"894.000,136.000,57.169,20.000"	0	visual/regions/diff.zig::diff-notes-stable-header	"894.000,136.000,57.169,20.000"	pass	Measured; not acceptance.
+repo-feat@975bd5f	diff	interaction after dismissing slash	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-notes-closed-chevron	"true"	pass	Measured; not acceptance.
+repo-feat@975bd5f	diff	interaction after dismissing slash	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-notes-restores-chevron	"true"	pass	Measured; not acceptance.
+repo-feat@975bd5f	diff	interaction after dismissing slash	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-main-click-target	"true"	pass	Measured; not acceptance.
+repo-feat@975bd5f	diff	interaction after dismissing slash	visual/regions/diff.md	"918.158,104.000,62.836,20.000"	0	visual/regions/diff.zig::diff-main-stable-header	"918.158,104.000,62.836,20.000"	pass	Measured; not acceptance.
+repo-feat@975bd5f	diff	interaction after dismissing slash	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-main-closed-chevron	"true"	pass	Measured; not acceptance.
+repo-feat@975bd5f	diff	interaction after dismissing slash	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-main-restores-chevron	"true"	pass	Measured; not acceptance.
+repo-feat@975bd5f	diff	interaction after dismissing slash	visual/regions/diff.md	Dependent observation; see reference.	n/a	visual/regions/diff.zig::diff-copy-code-only	Note text must be drawn before selection and copy.	blocked	No measurement or acceptance credit.
+repo-feat@975bd5f	diff	interaction after dismissing slash	visual/regions/diff.md	Dependent observation; see reference.	n/a	visual/regions/diff.zig::diff-main-hides-material	The hunk must be drawn before collapse.	blocked	No measurement or acceptance credit.
+repo-feat@975bd5f	diff	interaction after dismissing slash	visual/regions/diff.md	Dependent observation; see reference.	n/a	visual/regions/diff.zig::diff-main-keeps-sibling	The other hunk must be drawn before collapse.	blocked	No measurement or acceptance credit.
+repo-feat@975bd5f	diff	interaction after dismissing slash	visual/regions/diff.md	Dependent observation; see reference.	n/a	visual/regions/diff.zig::diff-main-restores-material	The hunk before collapse and a reopen target are required.	blocked	No measurement or acceptance credit.
+repo-feat@975bd5f	diff	interaction after dismissing slash	visual/regions/diff.md	Dependent observation; see reference.	n/a	visual/regions/diff.zig::diff-notes-hides-material	The hunk must be drawn before collapse.	blocked	No measurement or acceptance credit.
+repo-feat@975bd5f	diff	interaction after dismissing slash	visual/regions/diff.md	Dependent observation; see reference.	n/a	visual/regions/diff.zig::diff-notes-keeps-sibling	The other hunk must be drawn before collapse.	blocked	No measurement or acceptance credit.
+repo-feat@975bd5f	diff	interaction after dismissing slash	visual/regions/diff.md	Dependent observation; see reference.	n/a	visual/regions/diff.zig::diff-notes-restores-material	The hunk before collapse and a reopen target are required.	blocked	No measurement or acceptance credit.
+repo-feat@975bd5f	diff	outside frozen scene	visual/regions/diff.md	Separate fixture required.	n/a	visual/regions/diff.zig::independent-scroll	No overflowing hunk in this frozen viewport.	unexercised	No measurement or acceptance credit.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"887.000,39.000,20.000,18.000"	0.5	visual/regions/diff.zig::diff-tab	"891.000,39.000,23.160,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"small"	0	visual/regions/diff.zig::diff-tab-face	"ui"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"871.000,70.000,57.000,22.000"	0.5	visual/regions/diff.zig::diff-source	"868.000,70.500,56.957,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"ui"	0	visual/regions/diff.zig::diff-source-face	"ui"	pass	Measured; not acceptance.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"953.000,72.000,22.000,18.000"	0.5	visual/regions/diff.zig::diff-head	"950.957,70.500,21.662,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"small"	0	visual/regions/diff.zig::diff-head-face	"small"	pass	Measured; not acceptance.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"1003.000,72.000,28.000,18.000"	0.5	visual/regions/diff.zig::diff-base	"1000.619,70.500,26.514,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"small"	0	visual/regions/diff.zig::diff-base-face	"small"	pass	Measured; not acceptance.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"1164.000,72.000,14.000,17.000"	0.5	visual/regions/diff.zig::diff-total-add	"1167.856,70.500,16.072,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"mono"	0	visual/regions/diff.zig::diff-total-add-face	"mono"	pass	Measured; not acceptance.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"success"	0	visual/regions/diff.zig::diff-total-add-color	"diff_add"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"1182.000,72.000,14.000,17.000"	0.5	visual/regions/diff.zig::diff-total-del	"1185.928,70.500,16.072,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"mono"	0	visual/regions/diff.zig::diff-total-del-face	"mono"	pass	Measured; not acceptance.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"danger"	0	visual/regions/diff.zig::diff-total-del-color	"diff_remove"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"1239.000,74.000,14.000,14.000"	0.5	visual/regions/diff.zig::diff-toolbar-collapse_all	"1238.000,72.500,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"1267.000,74.000,14.000,14.000"	0.5	visual/regions/diff.zig::diff-toolbar-stacked	"1266.000,72.500,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"1289.000,74.000,14.000,14.000"	0.5	visual/regions/diff.zig::diff-toolbar-split	"1288.000,72.500,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"1317.000,74.000,14.000,14.000"	0.5	visual/regions/diff.zig::diff-toolbar-wrap	"1316.000,72.500,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"1345.000,74.000,14.000,14.000"	0.5	visual/regions/diff.zig::diff-toolbar-whitespace	"1344.000,72.500,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"1373.000,74.000,14.000,14.000"	0.5	visual/regions/diff.zig::diff-toolbar-tree	"1372.000,72.500,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"904.000,103.000,57.000,22.000"	0.5	visual/regions/diff.zig::diff-added-file	"894.000,136.000,57.169,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"ui"	0	visual/regions/diff.zig::diff-added-file-face	"ui"	pass	Measured; not acceptance.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"success"	0	visual/regions/diff.zig::diff-added-file-color	"strong"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"904.000,155.000,24.000,22.000"	0.5	visual/regions/diff.zig::diff-folder	"894.000,104.000,24.158,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"ui"	0	visual/regions/diff.zig::diff-folder-face	"ui"	pass	Measured; not acceptance.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"muted"	0	visual/regions/diff.zig::diff-folder-color	"muted"	pass	Measured; not acceptance.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"928.000,155.000,63.000,22.000"	0.5	visual/regions/diff.zig::diff-name	"918.158,104.000,62.836,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"ui"	0	visual/regions/diff.zig::diff-name-face	"ui"	pass	Measured; not acceptance.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"1371.000,106.000,14.000,17.000"	0.5	visual/regions/diff.zig::diff-notes-add	"1377.928,136.000,16.072,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"mono"	0	visual/regions/diff.zig::diff-notes-add-face	"mono"	pass	Measured; not acceptance.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"success"	0	visual/regions/diff.zig::diff-notes-add-color	"diff_add"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"1350.000,157.000,14.000,17.000"	0.5	visual/regions/diff.zig::diff-main-add	"1361.856,104.000,16.072,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"mono"	0	visual/regions/diff.zig::diff-main-add-face	"mono"	pass	Measured; not acceptance.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"success"	0	visual/regions/diff.zig::diff-main-add-color	"diff_add"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"1371.000,157.000,14.000,17.000"	0.5	visual/regions/diff.zig::diff-main-del	"1377.928,104.000,16.072,20.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"mono"	0	visual/regions/diff.zig::diff-main-del-face	"mono"	pass	Measured; not acceptance.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"danger"	0	visual/regions/diff.zig::diff-main-del-color	"diff_remove"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"866.000,106.000,16.000,16.000"	0.5	visual/regions/diff.zig::diff-notes-arrow	"862.000,138.000,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"882.000,106.000,16.000,16.000"	0.5	visual/regions/diff.zig::diff-notes-file-icon	"878.000,138.000,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"970.000,108.000,12.000,12.000"	0.5	visual/regions/diff.zig::diff-notes-copy	"953.169,138.000,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"866.000,158.000,16.000,16.000"	0.5	visual/regions/diff.zig::diff-main-arrow	"862.000,106.000,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"882.000,158.000,16.000,16.000"	0.5	visual/regions/diff.zig::diff-main-file-icon	"878.000,106.000,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"1000.000,160.000,12.000,12.000"	0.5	visual/regions/diff.zig::diff-main-copy	"982.994,106.000,16.000,16.000"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"869.000,130.000,8.000,20.000"	0.5	visual/regions/diff.zig::diff-note-gutter	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"success"	0	visual/regions/diff.zig::diff-note-gutter-color	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"Review the main procedure."	0	visual/regions/diff.zig::diff-note-line	""	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"895.000"	0.5	visual/regions/diff.zig::diff-note-code-x	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"130.000"	0.5	visual/regions/diff.zig::diff-note-code-y	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-note-mono	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-note-row-fill	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"869.000,182.000,8.000,20.000"	0.5	visual/regions/diff.zig::diff-context-gutter	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"faint"	0	visual/regions/diff.zig::diff-context-gutter-color	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"package main"	0	visual/regions/diff.zig::diff-context-line	""	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"895.000"	0.5	visual/regions/diff.zig::diff-context-code-x	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"182.000"	0.5	visual/regions/diff.zig::diff-context-code-y	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-context-mono	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md; reference/draw.txt:70-78; Odin query:31; syntax_tree.odin:218,232-234	"869.000,220.000,8.000,20.000"	0.5	visual/regions/diff.zig::diff-declaration-gutter	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md; reference/draw.txt:70-78; Odin query:31; syntax_tree.odin:218,232-234	"faint"	0	visual/regions/diff.zig::diff-declaration-gutter-color	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md; reference/draw.txt:70-78; Odin query:31; syntax_tree.odin:218,232-234	"main :: proc() {"	0	visual/regions/diff.zig::diff-declaration-line	""	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md; reference/draw.txt:70-78; Odin query:31; syntax_tree.odin:218,232-234	"895.000"	0.5	visual/regions/diff.zig::diff-declaration-code-x	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md; reference/draw.txt:70-78; Odin query:31; syntax_tree.odin:218,232-234	"220.000"	0.5	visual/regions/diff.zig::diff-declaration-code-y	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md; reference/draw.txt:70-78; Odin query:31; syntax_tree.odin:218,232-234	"true"	0	visual/regions/diff.zig::diff-declaration-mono	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"869.000,240.000,8.000,20.000"	0.5	visual/regions/diff.zig::diff-removed-gutter	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"danger"	0	visual/regions/diff.zig::diff-removed-gutter-color	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"    println(\"hi\")"	0	visual/regions/diff.zig::diff-removed-line	""	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"895.000"	0.5	visual/regions/diff.zig::diff-removed-code-x	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"240.000"	0.5	visual/regions/diff.zig::diff-removed-code-y	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-removed-mono	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-removed-row-fill	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"869.000,260.000,8.000,20.000"	0.5	visual/regions/diff.zig::diff-added-hello-gutter	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"success"	0	visual/regions/diff.zig::diff-added-hello-gutter-color	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"    println(\"hello\")"	0	visual/regions/diff.zig::diff-added-hello-line	""	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"895.000"	0.5	visual/regions/diff.zig::diff-added-hello-code-x	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"260.000"	0.5	visual/regions/diff.zig::diff-added-hello-code-y	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-added-hello-mono	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-added-hello-row-fill	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"869.000,279.000,8.000,20.000"	0.5	visual/regions/diff.zig::diff-added-world-gutter	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"success"	0	visual/regions/diff.zig::diff-added-world-gutter-color	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"    println(\"world\")"	0	visual/regions/diff.zig::diff-added-world-line	""	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"895.000"	0.5	visual/regions/diff.zig::diff-added-world-code-x	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"279.000"	0.5	visual/regions/diff.zig::diff-added-world-code-y	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-added-world-mono	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-added-world-row-fill	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"869.000,298.000,8.000,20.000"	0.5	visual/regions/diff.zig::diff-end-gutter	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"faint"	0	visual/regions/diff.zig::diff-end-gutter-color	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"}"	0	visual/regions/diff.zig::diff-end-line	""	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"895.000"	0.5	visual/regions/diff.zig::diff-end-code-x	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"298.000"	0.5	visual/regions/diff.zig::diff-end-code-y	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-end-mono	"false"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"869.000,201.000,8.000,20.000"	0.5	visual/regions/diff.zig::diff-blank-gutter	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"mono"	0	visual/regions/diff.zig::diff-blank-gutter-face	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md	"faint"	0	visual/regions/diff.zig::diff-blank-gutter-color	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md; a0301b53d:src/syntax_tree/queries/odin/highlights.scm:11-12; syntax_tree.odin:217; presets.odin:59	"keyword_import"	0	visual/regions/diff.zig::diff-syntax-package	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md; Odin query:274; syntax_tree.odin:225; presets.odin:49	"string"	0	visual/regions/diff.zig::diff-syntax-hi	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md; Odin query:274; syntax_tree.odin:225; presets.odin:49	"string"	0	visual/regions/diff.zig::diff-syntax-hello	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	first screen; focused /	visual/regions/diff.md; Odin query:274; syntax_tree.odin:225; presets.odin:49	"string"	0	visual/regions/diff.zig::diff-syntax-world	"missing"	fail	Diff: yw_9767ae69f7a95b70.
+repo-feat@07cebf8	diff	interaction after dismissing slash	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-notes-click-target	"true"	pass	Measured; not acceptance.
+repo-feat@07cebf8	diff	interaction after dismissing slash	visual/regions/diff.md	"894.000,136.000,57.169,20.000"	0	visual/regions/diff.zig::diff-notes-stable-header	"894.000,136.000,57.169,20.000"	pass	Measured; not acceptance.
+repo-feat@07cebf8	diff	interaction after dismissing slash	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-notes-closed-chevron	"true"	pass	Measured; not acceptance.
+repo-feat@07cebf8	diff	interaction after dismissing slash	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-notes-restores-chevron	"true"	pass	Measured; not acceptance.
+repo-feat@07cebf8	diff	interaction after dismissing slash	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-main-click-target	"true"	pass	Measured; not acceptance.
+repo-feat@07cebf8	diff	interaction after dismissing slash	visual/regions/diff.md	"918.158,104.000,62.836,20.000"	0	visual/regions/diff.zig::diff-main-stable-header	"918.158,104.000,62.836,20.000"	pass	Measured; not acceptance.
+repo-feat@07cebf8	diff	interaction after dismissing slash	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-main-closed-chevron	"true"	pass	Measured; not acceptance.
+repo-feat@07cebf8	diff	interaction after dismissing slash	visual/regions/diff.md	"true"	0	visual/regions/diff.zig::diff-main-restores-chevron	"true"	pass	Measured; not acceptance.
+repo-feat@07cebf8	diff	interaction after dismissing slash	visual/regions/diff.md	Dependent observation; see reference.	n/a	visual/regions/diff.zig::diff-copy-code-only	Note text must be drawn before selection and copy.	blocked	No measurement or acceptance credit.
+repo-feat@07cebf8	diff	interaction after dismissing slash	visual/regions/diff.md	Dependent observation; see reference.	n/a	visual/regions/diff.zig::diff-main-hides-material	The hunk must be drawn before collapse.	blocked	No measurement or acceptance credit.
+repo-feat@07cebf8	diff	interaction after dismissing slash	visual/regions/diff.md	Dependent observation; see reference.	n/a	visual/regions/diff.zig::diff-main-keeps-sibling	The other hunk must be drawn before collapse.	blocked	No measurement or acceptance credit.
+repo-feat@07cebf8	diff	interaction after dismissing slash	visual/regions/diff.md	Dependent observation; see reference.	n/a	visual/regions/diff.zig::diff-main-restores-material	The hunk before collapse and a reopen target are required.	blocked	No measurement or acceptance credit.
+repo-feat@07cebf8	diff	interaction after dismissing slash	visual/regions/diff.md	Dependent observation; see reference.	n/a	visual/regions/diff.zig::diff-notes-hides-material	The hunk must be drawn before collapse.	blocked	No measurement or acceptance credit.
+repo-feat@07cebf8	diff	interaction after dismissing slash	visual/regions/diff.md	Dependent observation; see reference.	n/a	visual/regions/diff.zig::diff-notes-keeps-sibling	The other hunk must be drawn before collapse.	blocked	No measurement or acceptance credit.
+repo-feat@07cebf8	diff	interaction after dismissing slash	visual/regions/diff.md	Dependent observation; see reference.	n/a	visual/regions/diff.zig::diff-notes-restores-material	The hunk before collapse and a reopen target are required.	blocked	No measurement or acceptance credit.
+repo-feat@07cebf8	diff	outside frozen scene	visual/regions/diff.md	Separate fixture required.	n/a	visual/regions/diff.zig::independent-scroll	No overflowing hunk in this frozen viewport.	unexercised	No measurement or acceptance credit.
