@@ -31,6 +31,37 @@ each error.
   .init(.{ .read = v })` (lang 6). A lookup table indexed by the enum value:
   `std.enums.directEnumArray`.
 
+### Text only at the edges
+
+The edges are where text enters or leaves the program: the wire, argv, settings, a db row, a
+file format, a script line, a key or text event, the screen and the log. Between them the
+program holds typed values only. Text inside the core costs a compare at every decision,
+lets a misspelt word pass the build, and hides the set of cases from `switch`.
+
+- **Structured input parses whole, once.** A line or message with a verb and arguments (a
+  script command, an RPC event, a key binding, a menu action) becomes one `union(enum)` at the
+  edge, every argument typed: an enum, a number, a flag set as a `packed struct`, a nested
+  union for "text or point". The runner switches on the union and never splits the text again.
+  A bad word is a parse error, with its place in a `Diagnostics`, before any command runs
+  (ct 13). Parse a whole script or message before the first effect.
+- **Open sets become typed ids.** A value whose set is known only at run time (a session or
+  worker id, a file path seen many times, a grammar or font name) gets a typed id where it
+  enters: a fixed format parses into an integer (`s_7fb283802be627bb` is a `u64`, ct 13); other
+  names are interned into one byte buffer and held as `enum(u32) { _ }` (performance-memory.md,
+  "Strings by offset"). Ids compare with `==`, key maps as integers, and become text again
+  only to be shown or sent.
+- **Shown text is a function of the value.** A label, a menu row, a hint, a status word: an
+  `EnumArray(E, []const u8)` or a `fn label(value) []const u8` with one `switch`. Text with data
+  is formatted where it is drawn or written, into a frame arena or a caller buffer, never kept
+  as state. A view keeps the typed value and a cache keyed by it, not the formatted text.
+- **Events in, actions out.** Input events (keys, clicks, wire events) decode into a union at
+  the platform edge; widgets return a typed action (`union(enum)`), and the caller switches on
+  it. A command palette, a slash menu or a keymap is a table of `{ enum, label, keys }` rows: the
+  label is for display and the match; the choice is the enum.
+- **Where text stays text.** User content: a prompt, file text, a message body, a search query
+  and the match over it (a fuzzy filter compares text, that is its job). A foreign map whose
+  keys the program does not know, passed through. The edge functions themselves.
+
 Why `StaticStringMap` is fast: `initComptime` sorts the keys by length at compile time and
 records where each length starts. `get` compares only the keys of the input's length, and the
 whole map is constant data (`static_string_map.zig`). The Zig tokenizer finds its keywords
@@ -128,6 +159,13 @@ this way (`zig/tokenizer.zig`, `keywords`).
 ## Review checklist
 
 - Past the edge, a closed set of names is an enum value and every compare is a `switch`.
+- Search outside the edge modules: `rg -n 'mem\.(eql|startsWith|endsWith)\(u8' src/`. Each hit
+  is an edge, a compare over user content, or a missing enum. A chain of `if (eql(...)) ...
+  else if (eql(...))` is a missing enum.
+- A struct field such as `kind`, `state`, `mode`, `status`, `type`, `action` or an `id` typed
+  `[]const u8` is a missing enum or typed id. So is a map keyed by such a string.
+- A structured line or event is parsed into a union once, before the first effect; nothing
+  splits it again later.
 - Two lists that must stay in step (names and handlers, enum and strings): one derives from
   the other, or the compiler checks that they match.
 - An `inline` arm is a call; a long body lives in the function that the arm calls.

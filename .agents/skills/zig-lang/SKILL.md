@@ -23,7 +23,8 @@ read the std source, not memory: `$(zig env | grep lib_dir)`/std. The examples a
   function, design error paths, choose a dispatch form or name things.
 - [simd-parsing.md](references/simd-parsing.md): when you write a byte scanner, tokenizer,
   decoder or state machine, use `@Vector`, or build a table at compile time.
-- [comptime.md](references/comptime.md): when you turn text into an enum, switch over many
+- [comptime.md](references/comptime.md): when you decode any text input (wire, settings, a
+  script, input events, menus), turn text into an enum, switch over many
   names, write a generic type or function, read `@typeInfo`, or build a table or type at
   compile time.
 - [async-io.md](references/async-io.md): when you use `io.async`, `io.concurrent`, `Io.Group`,
@@ -151,6 +152,13 @@ get an explicit exception from the user and record it with the reason.
    methods on the union: `|*payload|` changes it in place, `u == .tag` tests the variant,
    `std.meta.Tag(U)` is the tag enum, and `inline else => |payload, tag|` serves variants of
    one shape (lang 1).
+6. Text lives only at the edges (wire, argv, settings, db, file formats, script lines, input
+   events, screen, log). Decode it once where it enters: a closed set is an enum, structured
+   input (a command, an event, a binding) is a `union(enum)` with typed arguments, an open set
+   (ids, names) is a typed id, and an unknown word is an error there. Inside, pass and `switch`
+   on those values: no `mem.eql` decisions, no string kinds, states or ids in fields or map keys.
+   Text is made again only where it leaves, from the value. User content (a prompt, file text,
+   a search query) stays text (comptime.md section 1, ct 13).
 
 Exception: a field may cache a pointer into storage that never moves, for a measured hot path,
 with one owner, one refresh function and an assert against the index. The conditions and the

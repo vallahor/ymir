@@ -473,3 +473,178 @@ test "comptime text from fields and defaults" {
         \\
     , usage(Limits));
 }
+
+// 13. Text only at the edges. A script line parses whole into a tagged union before anything
+// runs: the verb is an enum, each argument has its type (a key enum, a modifier set, a target
+// that is text or a point, a number). The runner switches on the union and never reads the line
+// again. A drawn text to find is user content, so it stays text. An id with a fixed format
+// becomes an integer at the edge: ids then compare with `==` and hash as integers.
+const Key = enum(u8) { enter, escape, tab, backspace, left, right };
+const Modifier = enum(u8) { shift, alt, cmd, ctrl };
+const Modifiers = packed struct(u8) {
+    shift: bool = false,
+    alt: bool = false,
+    cmd: bool = false,
+    ctrl: bool = false,
+    reserved: u4 = 0,
+};
+const Target = union(enum) {
+    text: []const u8, // points into the script buffer, which outlives the commands
+    point: struct { x: f32, y: f32 },
+};
+const Command = union(enum) {
+    click: struct { target: Target, modifiers: Modifiers },
+    key: struct { key: Key, modifiers: Modifiers },
+    wait: struct { target: Target, timeout_ms: u32 },
+};
+const Verb = std.meta.Tag(Command);
+const CommandError = error{
+    Empty,
+    UnknownVerb,
+    UnknownKey,
+    UnknownModifier,
+    MissingArgument,
+    ExtraArgument,
+    BadNumber,
+};
+const command_words_max = 8;
+
+fn command_parse(line: []const u8) CommandError!Command {
+    var words: [command_words_max][]const u8 = undefined;
+    var count: u32 = 0;
+    var it = std.mem.tokenizeScalar(u8, line, ' ');
+    while (it.next()) |word| {
+        if (count == command_words_max) return error.ExtraArgument;
+        words[count] = word;
+        count += 1;
+    }
+    if (count == 0) return error.Empty;
+    const verb = std.meta.stringToEnum(Verb, words[0]) orelse return error.UnknownVerb;
+    const args = words[1..count];
+    switch (verb) {
+        .click => {
+            var used: u32 = 0;
+            const target = try target_parse(args, &used);
+            return .{ .click = .{ .target = target, .modifiers = try modifiers_parse(args[used..]) } };
+        },
+        .key => {
+            if (args.len == 0) return error.MissingArgument;
+            const key = std.meta.stringToEnum(Key, args[0]) orelse return error.UnknownKey;
+            return .{ .key = .{ .key = key, .modifiers = try modifiers_parse(args[1..]) } };
+        },
+        .wait => {
+            var used: u32 = 0;
+            const target = try target_parse(args, &used);
+            if (args.len - used > 1) return error.ExtraArgument;
+            const timeout_ms: u32 = if (args.len == used) 1000 else try number_parse(u32, args[used]);
+            return .{ .wait = .{ .target = target, .timeout_ms = timeout_ms } };
+        },
+    }
+}
+
+// A target is a quoted text ("Send", no spaces in this example) or two numbers: x y.
+fn target_parse(args: []const []const u8, used: *u32) CommandError!Target {
+    if (args.len == 0) return error.MissingArgument;
+    const first = args[0];
+    if (first.len >= 2 and first[0] == '"' and first[first.len - 1] == '"') {
+        used.* = 1;
+        return .{ .text = first[1 .. first.len - 1] };
+    }
+    if (args.len < 2) return error.MissingArgument;
+    used.* = 2;
+    return .{ .point = .{ .x = try number_parse(f32, args[0]), .y = try number_parse(f32, args[1]) } };
+}
+
+fn modifiers_parse(args: []const []const u8) CommandError!Modifiers {
+    var modifiers: Modifiers = .{};
+    for (args) |word| {
+        const modifier = std.meta.stringToEnum(Modifier, word) orelse return error.UnknownModifier;
+        switch (modifier) {
+            .shift => modifiers.shift = true,
+            .alt => modifiers.alt = true,
+            .cmd => modifiers.cmd = true,
+            .ctrl => modifiers.ctrl = true,
+        }
+    }
+    return modifiers;
+}
+
+fn number_parse(comptime T: type, word: []const u8) error{BadNumber}!T {
+    return switch (@typeInfo(T)) {
+        .float => std.fmt.parseFloat(T, word) catch error.BadNumber,
+        .int => std.fmt.parseInt(T, word, 10) catch error.BadNumber,
+        else => @compileError("number_parse: an int or a float"),
+    };
+}
+
+// Past the edge: a switch on the union, with no text compare. A new verb fails this switch.
+fn command_cost_ms(command: Command) u32 {
+    return switch (command) {
+        .click => |click| if (click.modifiers.cmd) 20 else 10,
+        .key => |key| switch (key.key) {
+            .enter => 50,
+            .escape, .tab, .backspace, .left, .right => 5,
+        },
+        .wait => |wait| wait.timeout_ms,
+    };
+}
+
+// An open set with a fixed format: "s_" and 16 hex digits is a u64. Text again only to show it.
+const SessionId = enum(u64) { _ };
+const session_id_prefix = "s_";
+const session_id_text_size = session_id_prefix.len + 16;
+
+fn session_id_parse(text: []const u8) error{BadSessionId}!SessionId {
+    if (text.len != session_id_text_size) return error.BadSessionId;
+    if (!std.mem.eql(u8, text[0..session_id_prefix.len], session_id_prefix)) {
+        return error.BadSessionId; // the one text compare, at the edge
+    }
+    const raw = std.fmt.parseInt(u64, text[session_id_prefix.len..], 16) catch {
+        return error.BadSessionId;
+    };
+    return @fromBackingInt(raw);
+}
+
+fn session_id_text(id: SessionId, buffer: *[session_id_text_size]u8) []const u8 {
+    // The size is exact: a u64 has 16 hex digits with the zero padding.
+    return std.fmt.bufPrint(buffer, session_id_prefix ++ "{x:0>16}", .{@backingInt(id)}) catch unreachable;
+}
+
+test "edge parse: a line becomes a typed command, bad words fail before anything runs" {
+    const click = try command_parse("click \"Send\" cmd shift");
+    try std.testing.expectEqualStrings("Send", click.click.target.text);
+    try std.testing.expect(click.click.modifiers.cmd and click.click.modifiers.shift);
+    try std.testing.expect(!click.click.modifiers.alt);
+
+    const at = try command_parse("click 10 20.5");
+    try std.testing.expectEqual(@as(f32, 20.5), at.click.target.point.y);
+
+    const key = try command_parse("key enter ctrl");
+    try std.testing.expectEqual(Key.enter, key.key.key);
+    try std.testing.expectEqual(@as(u32, 50), command_cost_ms(key));
+
+    const wait = try command_parse("wait \"Ready\" 3000");
+    try std.testing.expectEqual(@as(u32, 3000), command_cost_ms(wait));
+    try std.testing.expectEqual(@as(u32, 1000), (try command_parse("wait \"Ready\"")).wait.timeout_ms);
+
+    try std.testing.expectError(error.Empty, command_parse("   "));
+    try std.testing.expectError(error.UnknownVerb, command_parse("klick 1 2"));
+    try std.testing.expectError(error.UnknownKey, command_parse("key enterr"));
+    try std.testing.expectError(error.UnknownModifier, command_parse("key enter hyper"));
+    try std.testing.expectError(error.MissingArgument, command_parse("click 10"));
+    try std.testing.expectError(error.BadNumber, command_parse("click 10 high"));
+    try std.testing.expectError(error.ExtraArgument, command_parse("wait \"Ready\" 1 2"));
+    try std.testing.expectError(error.ExtraArgument, command_parse("key a b c d e f g h i"));
+}
+
+test "edge parse: an id with a fixed format is an integer inside" {
+    const id = try session_id_parse("s_7fb283802be627bb");
+    try std.testing.expectEqual(@as(u64, 0x7fb283802be627bb), @backingInt(id));
+    try std.testing.expect(id == try session_id_parse("s_7fb283802be627bb"));
+    var buffer: [session_id_text_size]u8 = undefined;
+    try std.testing.expectEqualStrings("s_7fb283802be627bb", session_id_text(id, &buffer));
+    try std.testing.expectEqualStrings("s_000000000000000a", session_id_text(@fromBackingInt(10), &buffer));
+    try std.testing.expectError(error.BadSessionId, session_id_parse("x_7fb283802be627bb"));
+    try std.testing.expectError(error.BadSessionId, session_id_parse("s_7fb283802be627b"));
+    try std.testing.expectError(error.BadSessionId, session_id_parse("s_7fb283802be627bz"));
+}
