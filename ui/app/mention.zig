@@ -573,6 +573,12 @@ pub const Menu = struct {
     /// The mention has a path.
     has_path: bool = false,
     cursor: u32 = 0,
+    /// Last layout's file rows. A hover moves the highlight, not the rows under the pointer.
+    file_ids: [ROWS_SHOWN]ymui.Id = undefined,
+    file_count: u32 = 0,
+    shown_first: u32 = 0,
+    row_layer: ymui.layer.Layer = .page,
+    keep_first: bool = false,
     /// The typed part of the path or of the selector.
     query_bytes: [QUERY_BYTES_MAX]u8 = undefined,
     query_len: u16 = 0,
@@ -650,6 +656,8 @@ pub const Menu = struct {
             mention_path_now,
         );
         if (changed) {
+            menu.file_count = 0;
+            menu.keep_first = false;
             @memcpy(menu.query_bytes[0..typed.len], typed);
             menu.query_len = @intCast(typed.len);
             menu.cursor = 0;
@@ -681,6 +689,8 @@ pub const Menu = struct {
         paths: []const []const u8,
     ) Allocator.Error!void {
         assert(asked_query.len <= QUERY_BYTES_MAX);
+        menu.file_count = 0;
+        menu.keep_first = false;
         menu.paths.clearRetainingCapacity();
         menu.store.clearRetainingCapacity();
         @memcpy(menu.answered_bytes[0..asked_query.len], asked_query);
@@ -848,7 +858,18 @@ pub const Menu = struct {
         return menu.rows(&buffer).len > 0 or menu.searching();
     }
 
-    /// The popup's keys, before the composer sees them. A key before any typed character of
+    fn pointer_row(menu: *const Menu, ctx: *Context, event: *const ymui.Event) ?u32 {
+        if (!menu.active or menu.dismissed) return null;
+        for (menu.file_ids[0..menu.file_count], 0..) |id, offset| {
+            const box = ctx.box_of(id) orelse continue;
+            if (ctx.match(event, .{ .id = id, .box = box, .layer = menu.row_layer }) == .yes) {
+                return menu.shown_first + @as(u32, @intCast(offset));
+            }
+        }
+        return null;
+    }
+
+    /// The popup's input, before the composer sees it. A key before any typed character of
     /// the frame acts at once; a later one waits in `pending` for the composer's new text.
     pub fn take_keys(menu: *Menu, ctx: *Context, text: []const u8, caret: u32) ?Choice {
         menu.pending_len = 0;
@@ -858,6 +879,23 @@ pub const Menu = struct {
         for (ctx.frame_events()) |*event| {
             if (event.handled) continue;
             const key = switch (event.data) {
+                .motion, .mouse => {
+                    if (typed) continue; // The displayed rows precede the new query.
+                    const click = switch (event.data) {
+                        .mouse => |mouse| click: {
+                            if (mouse.button != .left or mouse.action != .press) continue;
+                            break :click true;
+                        },
+                        .motion => |m| if (m.button == null) false else continue,
+                        else => unreachable,
+                    };
+                    const index = menu.pointer_row(ctx, event) orelse continue;
+                    ctx.handle(event, @src());
+                    menu.cursor = index;
+                    menu.keep_first = true;
+                    if (click) return menu.press(.enter, text, caret);
+                    continue;
+                },
                 .key => |key| key,
                 .paste => return null,
                 else => continue,
@@ -916,6 +954,7 @@ pub const Menu = struct {
         const listed = menu.rows(&buffer);
         switch (menu_key) {
             .up, .down => if (listed.len > 0) {
+                menu.keep_first = false;
                 menu.cursor = palette_file.step_cursor(menu.cursor, listed.len, menu_key == .up);
             },
             .escape => menu.dismissed = true,
@@ -924,6 +963,7 @@ pub const Menu = struct {
                 const row = listed[@min(menu.cursor, listed.len - 1)];
                 const edit = menu.edit_of(text, caret, row) orelse return null;
                 menu.cursor = 0;
+                menu.keep_first = false;
                 menu.accepted = true;
                 return .{ .edit = edit };
             },
@@ -986,12 +1026,15 @@ pub const Menu = struct {
         }
         const filter = if (menu.kind_selector()) kind_filter(menu.query()) else menu.query();
         const shown_filter = if (filter.len <= palette_file.FILTER_BYTES_MAX) filter else "";
-        const first = if (menu.cursor >= ROWS_SHOWN) menu.cursor + 1 - ROWS_SHOWN else 0;
+        const first = if (menu.keep_first) menu.shown_first else menu.cursor + 1 -| ROWS_SHOWN;
+        menu.shown_first = first;
+        menu.row_layer = ctx.layer;
+        menu.file_count = 0;
         const end = @min(listed.len, first + ROWS_SHOWN);
         for (listed[first..end], first..) |row, index| {
             const selected = index == menu.cursor;
             const color: ymui.command.ColorToken = if (selected) .strong else .text;
-            _ = try ymui.row_begin(ctx, @src(), .{
+            const id = try ymui.row_begin(ctx, @src(), .{
                 .key = .{ .number = @intCast(index) },
                 .tag = if (selected) "mention_selected" else "",
                 .width = .grow,
@@ -1000,6 +1043,10 @@ pub const Menu = struct {
                 .clip_x = true,
                 .fill = if (selected) .selection else .none,
             });
+            if (row.kind == .file) {
+                menu.file_ids[menu.file_count] = id;
+                menu.file_count += 1;
+            }
             var symbol_detail: [SYMBOL_DETAIL_BYTES_MAX]u8 = undefined;
             const label, const detail = switch (row.kind) {
                 .file => .{ menu.path(row.index), "" },
@@ -1284,6 +1331,10 @@ fn put_cell(out: *std.ArrayList(u8), arena: Allocator, cell: []const u8) Allocat
 }
 
 const testing = std.testing;
+
+test {
+    _ = @import("mention_pointer_test.zig");
+}
 
 fn expect_mention(text: []const u8, path: []const u8, selectors: []const u8, status: Status) !void {
     const mention = next(text, 0) orelse return error.TestExpectedMention;
