@@ -1,7 +1,7 @@
 //! The `/` palette: a list over the session's commands and skills (`commands/list`), the models
 //! (`model/list`), the themes and the settings of the session layer. Typing filters the list of
 //! the level that shows; Up and Down move; Enter opens a level (the models, the themes, the
-//! settings, a setting's values) or chooses; Escape goes back one level and closes the palette
+//! settings, a setting's values) or chooses; the `grammars` row shows the grammar card; Escape goes back one level and closes the palette
 //! at the top. A command goes into the composer; a model, a theme or a setting's value waits in
 //! `chosen` for `settings/write`. The theme under the cursor shows at once (`preview`); Escape
 //! from the themes ends the preview, so the theme in force shows again. The palette is a trap:
@@ -34,7 +34,7 @@ const TEXT_BYTES_MAX = 160;
 /// The rows of a level in view.
 pub const ROWS_SHOWN = 10;
 /// The rows of the top level that are not entries: the models, the themes and the settings.
-const ROOT_FIXED = 3;
+const ROOT_FIXED = 4;
 pub const ROWS_MAX = ENTRIES_MAX + ROOT_FIXED + SETTINGS.len;
 
 comptime {
@@ -78,6 +78,8 @@ pub const Action = union(enum) {
     /// The command or the skill at this entry goes into the composer.
     insert: u32,
     chosen: Chosen,
+    /// The grammar card of the project's languages.
+    grammars,
 };
 
 pub const Row = struct {
@@ -179,7 +181,7 @@ pub const Palette = struct {
                 .setting => |setting| @fromBackingInt(setting.value),
                 .model, .typed => null,
             },
-            .level, .values, .insert => null,
+            .level, .values, .insert, .grammars => null,
         };
     }
 
@@ -264,6 +266,12 @@ pub const Palette = struct {
                     .label = "settings",
                     .detail = "the settings of this session",
                     .action = .{ .level = .settings },
+                };
+                count += 1;
+                buffer[count] = .{
+                    .label = "grammars",
+                    .detail = "the tree-sitter grammars of the project's languages",
+                    .action = .grammars,
                 };
                 count += 1;
                 for (palette.entries.items, 0..) |entry, index| {
@@ -396,7 +404,7 @@ pub const Palette = struct {
                         palette.setting = setting;
                         palette.cursor = status.current[setting] orelse 0;
                     },
-                    .insert, .chosen => {
+                    .insert, .chosen, .grammars => {
                         if (action == .chosen and action.chosen == .typed) {
                             @memcpy(palette.typed_bytes[0..palette.filter_len], palette.filter());
                             palette.typed_len = palette.filter_len;
@@ -579,7 +587,7 @@ test "palette: the filter keeps rows by label; Escape goes back one level, then 
     try palette.fill(gpa, commands, models);
     palette.open();
     var buffer: [ROWS_MAX]Row = undefined;
-    try testing.expectEqual(5, palette.rows(&status, &buffer).len);
+    try testing.expectEqual(6, palette.rows(&status, &buffer).len);
     palette.go(.settings);
     @memcpy(palette.filter_bytes[0..3], "SEA");
     palette.filter_len = 3;
