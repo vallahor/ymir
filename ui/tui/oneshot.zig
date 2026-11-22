@@ -73,9 +73,29 @@ pub const Options = struct {
     help: bool = false,
 };
 
-pub const ParseError = error{ MissingValue, TwoPrompts, BadFormat, BadMode, BadModel, BadCost, UnknownFlag, TwoDirs, NoPrompt };
+pub const ParseError = error{
+    MissingValue,
+    TwoPrompts,
+    BadFormat,
+    BadMode,
+    BadModel,
+    BadCost,
+    UnknownFlag,
+    TwoDirs,
+    NoPrompt,
+};
 
-const Flag = enum { @"-p", @"--print", @"--output-format", @"--mode", @"--model", @"--max-cost", @"-h", @"--help", @"--" };
+const Flag = enum {
+    @"-p",
+    @"--print",
+    @"--output-format",
+    @"--mode",
+    @"--model",
+    @"--max-cost",
+    @"-h",
+    @"--help",
+    @"--",
+};
 
 /// The command line (without the program name) asks for a one-shot run: `-p` or `--print`
 /// before `--`.
@@ -127,8 +147,13 @@ pub fn parse(args: []const []const u8) ParseError!Options {
                 options.prompt = value;
                 have_prompt = true;
             },
-            .@"--output-format" => options.format = std.meta.stringToEnum(OutputFormat, value) orelse return error.BadFormat,
-            .@"--mode" => options.mode = std.meta.stringToEnum(Mode, value) orelse return error.BadMode,
+            .@"--output-format" => {
+                options.format = std.meta.stringToEnum(OutputFormat, value) orelse
+                    return error.BadFormat;
+            },
+            .@"--mode" => {
+                options.mode = std.meta.stringToEnum(Mode, value) orelse return error.BadMode;
+            },
             .@"--model" => {
                 const slash = std.mem.findScalar(u8, value, '/') orelse return error.BadModel;
                 if (slash == 0 or slash + 1 == value.len) return error.BadModel;
@@ -185,9 +210,14 @@ pub fn main_run(init: std.process.Init, args: []const []const u8) !u8 {
     if (std.mem.eql(u8, options.prompt, "-")) {
         var stdin_buffer: [4096]u8 = undefined;
         var stdin = std.Io.File.stdin().reader(io, &stdin_buffer);
-        options.prompt = stdin.interface.allocRemaining(init.arena.allocator(), .limited(PROMPT_BYTES_MAX)) catch |err| switch (err) {
+        const limit: std.Io.Limit = .limited(PROMPT_BYTES_MAX);
+        const read = stdin.interface.allocRemaining(init.arena.allocator(), limit);
+        options.prompt = read catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.StreamTooLong => return fail(err_out, "the prompt on stdin is longer than {d} bytes\n", .{PROMPT_BYTES_MAX}),
+            error.StreamTooLong => {
+                const too_long = "the prompt on stdin is longer than {d} bytes\n";
+                return fail(err_out, too_long, .{PROMPT_BYTES_MAX});
+            },
             error.ReadFailed => return fail(err_out, "cannot read the prompt from stdin\n", .{}),
         };
     }
@@ -202,8 +232,11 @@ pub fn main_run(init: std.process.Init, args: []const []const u8) !u8 {
     const dir = dir_buffer[0..dir_len];
 
     var socket_buffer: [ymir_client.client.SOCKET_PATH_BYTES_MAX]u8 = undefined;
-    const socket_path = discover.default_socket_path(&socket_buffer, init.environ_map) catch |err| switch (err) {
-        error.NoStateFolder => return fail(err_out, "no state folder: set HOME or YMIR_STATE_DIR\n", .{}),
+    const found = discover.default_socket_path(&socket_buffer, init.environ_map);
+    const socket_path = found catch |err| switch (err) {
+        error.NoStateFolder => {
+            return fail(err_out, "no state folder: set HOME or YMIR_STATE_DIR\n", .{});
+        },
         error.NoSpaceLeft => return fail(err_out, "the host socket path is too long\n", .{}),
     };
     var server_buffer: [PATH_BYTES_MAX]u8 = undefined;
@@ -322,34 +355,45 @@ const Run = struct {
 
     /// One event of the session into the run. A `request.opened` returns its request: the
     /// caller answers it with no.
-    fn apply(state: *Run, arena: Allocator, event: wire.Event) error{ OutOfMemory, TooManyWorkers }!?wire.Request {
+    fn apply(
+        state: *Run,
+        arena: Allocator,
+        event: wire.Event,
+    ) error{ OutOfMemory, TooManyWorkers }!?wire.Request {
         switch (event.type) {
             .@"turn.started" => {
                 state.busy = true;
                 if (state.capped) state.interrupt_wanted = true;
             },
             .@"turn.completed" => {
-                const data = try decode(wire.TurnCompletedData, arena, event.data) orelse return null;
+                const data = try decode(wire.TurnCompletedData, arena, event.data) orelse
+                    return null;
                 state.busy = false;
                 state.turns_done += 1;
                 state.status = data.status;
                 state.turn_cost += data.usage.cost;
-                state.turn_tokens += data.usage.input + data.usage.output + data.usage.cache_read + data.usage.cache_write;
+                const usage = data.usage;
+                const sum = usage.input + usage.output + usage.cache_read + usage.cache_write;
+                state.turn_tokens += sum;
             },
             .@"status.updated" => {
-                const data = try decode(wire.StatusUpdatedData, arena, event.data) orelse return null;
+                const data = try decode(wire.StatusUpdatedData, arena, event.data) orelse
+                    return null;
                 state.busy = data.busy;
             },
             .@"item.completed" => {
                 const item = try decode(wire.Item, arena, event.data) orelse return null;
                 switch (item.kind) {
                     .agent_message => {
-                        const data = try decode(wire.AgentMessageData, arena, item.data) orelse return null;
+                        const data = try decode(wire.AgentMessageData, arena, item.data) orelse
+                            return null;
                         try state.set(&state.answer, data.text);
-                        if (data.@"x-ymir/error".len > 0) try state.set(&state.failure, data.@"x-ymir/error");
+                        const failure = data.@"x-ymir/error";
+                        if (failure.len > 0) try state.set(&state.failure, failure);
                     },
                     .notice => {
-                        const data = try decode(wire.NoticeData, arena, item.data) orelse return null;
+                        const data = try decode(wire.NoticeData, arena, item.data) orelse
+                            return null;
                         if (data.level == .@"error") try state.set(&state.failure, data.text);
                     },
                     else => {},
@@ -357,14 +401,17 @@ const Run = struct {
             },
             .@"request.opened" => return try decode(wire.Request, arena, event.data),
             .@"worker.updated" => {
-                const data = try decode(wire.WorkerUpdatedData, arena, event.data) orelse return null;
-                try state.set_worker(data.session, std.meta.stringToEnum(LiveState, data.state) != null);
+                const data = try decode(wire.WorkerUpdatedData, arena, event.data) orelse
+                    return null;
+                const live = std.meta.stringToEnum(LiveState, data.state) != null;
+                try state.set_worker(data.session, live);
             },
             .@"x-ymir/usage" => {
                 const data = try decode(wire.UsageData, arena, event.data) orelse return null;
                 const total = data.tree_total;
                 state.usage_cost = @max(state.usage_cost, total.cost orelse 0);
-                state.usage_tokens = @max(state.usage_tokens, total.input + total.output + total.cache_read + total.cache_write);
+                const sum = total.input + total.output + total.cache_read + total.cache_write;
+                state.usage_tokens = @max(state.usage_tokens, sum);
             },
             else => {},
         }
@@ -390,7 +437,8 @@ const Run = struct {
 
 /// The data of an event or an item as `T`; null when it is not one.
 fn decode(comptime T: type, arena: Allocator, value: wire.Value) error{OutOfMemory}!?T {
-    return std.json.parseFromValueLeaky(T, arena, value, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    return std.json.parseFromValueLeaky(T, arena, value, options) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => null,
     };
@@ -418,7 +466,14 @@ const ENCODE: std.json.Stringify.Options = .{ .emit_null_optional_fields = false
 
 /// Runs `options.prompt` in a new session under `root` on the host of `client` (connected and
 /// initialized) and writes the output. The exit code says how the run ended.
-pub fn run(gpa: Allocator, client: *Client, options: Options, root: []const u8, out: *Writer, err_out: *Writer) !Exit {
+pub fn run(
+    gpa: Allocator,
+    client: *Client,
+    options: Options,
+    root: []const u8,
+    out: *Writer,
+    err_out: *Writer,
+) !Exit {
     const io = client.io;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -447,7 +502,11 @@ pub fn run(gpa: Allocator, client: *Client, options: Options, root: []const u8, 
             .value = .{ .string = model },
         }) catch |err| return call_failed(client, err_out, "settings/write", err);
     }
-    _ = client.call(arena, .@"turn/start", .{ .session = session, .input = .{ .text = options.prompt } }) catch |err|
+    const turn: wire.TurnStartParams = .{
+        .session = session,
+        .input = .{ .text = options.prompt },
+    };
+    _ = client.call(arena, .@"turn/start", turn) catch |err|
         return call_failed(client, err_out, "turn/start", err);
 
     var state: Run = .{ .gpa = gpa, .session = session, .max_cost = options.max_cost };
@@ -459,7 +518,8 @@ pub fn run(gpa: Allocator, client: *Client, options: Options, root: []const u8, 
     for (0..PASSES_MAX) |_| {
         _ = pass_state.reset(.retain_capacity);
         const pass = pass_state.allocator();
-        const read = read_messages(&state, client, pass, options.format, out) catch |err| switch (err) {
+        const messages = read_messages(&state, client, pass, options.format, out);
+        const read = messages catch |err| switch (err) {
             error.Closed, error.NotConnected => {
                 host_closed = true;
                 break;
@@ -510,7 +570,13 @@ pub fn run(gpa: Allocator, client: *Client, options: Options, root: []const u8, 
 /// Reads what the host sent, with no wait: at most MESSAGES_PER_PASS_MAX messages. Each event
 /// of the session goes into the run (and to `out` for stream-json); each opened request is
 /// answered with no. Returns the messages read.
-fn read_messages(state: *Run, client: *Client, arena: Allocator, format: OutputFormat, out: *Writer) !u32 {
+fn read_messages(
+    state: *Run,
+    client: *Client,
+    arena: Allocator,
+    format: OutputFormat,
+    out: *Writer,
+) !u32 {
     var count: u32 = 0;
     for (0..MESSAGES_PER_PASS_MAX) |_| {
         const message = (try client.poll_message(arena)) orelse return count;
@@ -585,12 +651,13 @@ fn write_result(state: *const Run, format: OutputFormat, out: *Writer, err_out: 
             if (!state.ok()) try err_out.print(NAME ++ ": {s}\n", .{note(state, &note_buffer)});
         },
         .json, .@"stream-json" => {
-            const status: ResultStatus = if (state.capped) .cost_cap else if (state.status) |status| switch (status) {
+            const last: ResultStatus = if (state.status) |status| switch (status) {
                 .running => .running,
                 .completed => .completed,
                 .interrupted => .interrupted,
                 .failed => .failed,
             } else .none;
+            const status: ResultStatus = if (state.capped) .cost_cap else last;
             const line: ResultLine = .{
                 .result = state.answer.items,
                 .session_id = state.session,
@@ -612,7 +679,8 @@ fn write_result(state: *const Run, format: OutputFormat, out: *Writer, err_out: 
 /// Why the run did not go well.
 fn note(state: *const Run, buffer: []u8) []const u8 {
     if (state.capped) {
-        return std.mem.print(buffer, CAP_NOTE ++ ": ${d:.4} of ${d:.4}", .{ state.cost(), state.max_cost orelse 0 }) catch CAP_NOTE;
+        const costs = .{ state.cost(), state.max_cost orelse 0 };
+        return std.mem.print(buffer, CAP_NOTE ++ ": ${d:.4} of ${d:.4}", costs) catch CAP_NOTE;
     }
     if (state.failure.items.len > 0) return state.failure.items;
     const status = state.status orelse return "the turn did not end";
@@ -620,10 +688,17 @@ fn note(state: *const Run, buffer: []u8) []const u8 {
 }
 
 /// A call before the turn failed: its method and why on `err_out`.
-fn call_failed(client: *const Client, err_out: *Writer, method: []const u8, err: ymir_client.client.Error) !Exit {
+fn call_failed(
+    client: *const Client,
+    err_out: *Writer,
+    method: []const u8,
+    err: ymir_client.client.Error,
+) !Exit {
     switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.Remote => try err_out.print(NAME ++ ": {s}: {s}\n", .{ method, client.last_error.message() }),
+        error.Remote => {
+            try err_out.print(NAME ++ ": {s}: {s}\n", .{ method, client.last_error.message() });
+        },
         else => try err_out.print(NAME ++ ": {s}: {t}\n", .{ method, err }),
     }
     try err_out.flush();
