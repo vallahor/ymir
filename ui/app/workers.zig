@@ -92,7 +92,12 @@ const WorkersFile = struct {
 pub fn load(workers: *Workers, io: std.Io, dir: Dir, path: []const u8) Allocator.Error!void {
     var scratch: std.heap.ArenaAllocator = .init(workers.arena.child_allocator);
     defer scratch.deinit();
-    const data = dir.readFileAlloc(io, path, scratch.allocator(), .limited(MAX_BYTES)) catch |err| switch (err) {
+    const data = dir.readFileAlloc(
+        io,
+        path,
+        scratch.allocator(),
+        .limited(MAX_BYTES),
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => "",
     };
@@ -106,8 +111,16 @@ pub fn parse(workers: *Workers, data: []const u8) Allocator.Error!void {
     _ = workers.arena.reset(.retain_capacity);
     workers.* = .{ .arena = workers.arena };
     const arena = workers.arena.allocator();
-    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
-    const file = std.json.parseFromSliceLeaky(WorkersFile, arena, data, options) catch |err| switch (err) {
+    const options: std.json.ParseOptions = .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    };
+    const file = std.json.parseFromSliceLeaky(
+        WorkersFile,
+        arena,
+        data,
+        options,
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return defaults(workers),
     };
@@ -125,8 +138,12 @@ pub fn parse(workers: *Workers, data: []const u8) Allocator.Error!void {
     workers.global = file.global;
     workers.manual = file.manual;
     workers.thinking = file.thinking;
-    for (file.project.map.keys(), file.project.map.values()) |key, value| try workers.project.put(arena, key, value);
-    for (file.session.map.keys(), file.session.map.values()) |key, value| try workers.session.put(arena, key, value);
+    for (file.project.map.keys(), file.project.map.values()) |key, value| {
+        try workers.project.put(arena, key, value);
+    }
+    for (file.session.map.keys(), file.session.map.values()) |key, value| {
+        try workers.session.put(arena, key, value);
+    }
 }
 
 /// Writes the file: a temp file, then a rename. False: not written.
@@ -261,7 +278,12 @@ pub fn index_of(workers: *const Workers, name: []const u8) ?u32 {
 
 /// The profile in force for a session of cwd (session may be ""; own_pick: the session's own
 /// choice, not saved yet): the narrowest scope that names a profile wins. Null without profiles.
-pub fn pick(workers: *const Workers, cwd: []const u8, session: []const u8, own_pick: []const u8) ?Pick {
+pub fn pick(
+    workers: *const Workers,
+    cwd: []const u8,
+    session: []const u8,
+    own_pick: []const u8,
+) ?Pick {
     if (workers.profiles.items.len == 0) return null;
     if (own_pick.len > 0) {
         if (index_of(workers, own_pick)) |index| return .{ .index = index, .scope = .session };
@@ -280,7 +302,12 @@ pub fn pick(workers: *const Workers, cwd: []const u8, session: []const u8, own_p
 
 /// Names the profile of a scope ("": the scope follows the wider one; global "": the first
 /// profile).
-pub fn set_scope(workers: *Workers, scope: Scope, key: []const u8, name: []const u8) Allocator.Error!void {
+pub fn set_scope(
+    workers: *Workers,
+    scope: Scope,
+    key: []const u8,
+    name: []const u8,
+) Allocator.Error!void {
     const arena = workers.arena.allocator();
     const map = switch (scope) {
         .global => {
@@ -375,7 +402,8 @@ pub fn resolve(profile: *const Profile, near: []const []const u8) Resolution {
     return out;
 }
 
-/// The JSON the agent gets (`/ymir-workers` or YMIR_WORKERS): {"worker":{"model":…,"thinking":…},…}
+/// The JSON the agent gets (`/ymir-workers` or YMIR_WORKERS):
+/// {"worker":{"model":…,"thinking":…},…}
 /// for the workers with a model or a thinking value (main is not a worker; thinking is the same
 /// for each role). The caller frees it.
 pub fn to_json(gpa: Allocator, resolution: Resolution, thinking: []const u8) Allocator.Error![]u8 {
@@ -387,7 +415,11 @@ pub fn to_json(gpa: Allocator, resolution: Resolution, thinking: []const u8) All
     return out.toOwnedSlice();
 }
 
-fn write_json(writer: *std.Io.Writer, resolution: Resolution, thinking: []const u8) std.Io.Writer.Error!void {
+fn write_json(
+    writer: *std.Io.Writer,
+    resolution: Resolution,
+    thinking: []const u8,
+) std.Io.Writer.Error!void {
     var w: std.json.Stringify = .{ .writer = writer };
     try w.beginObject();
     for (std.enums.values(Role)) |role| {

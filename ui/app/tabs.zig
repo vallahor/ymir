@@ -25,7 +25,11 @@ pub const Tab = struct {
 
 /// ids (a strip's tabs in their own order) as the user left them in saved (a tab_orders list).
 /// The ids are slices of ids; the caller frees the result.
-pub fn sorted(gpa: Allocator, ids: []const []const u8, saved: []const []const u8) Allocator.Error![]Tab {
+pub fn sorted(
+    gpa: Allocator,
+    ids: []const []const u8,
+    saved: []const []const u8,
+) Allocator.Error![]Tab {
     var out: std.ArrayList(Tab) = try .initCapacity(gpa, ids.len);
     errdefer out.deinit(gpa);
     // The pinned ones, then the others.
@@ -98,14 +102,23 @@ pub fn pin(tabs: []Tab, index: u32, on: bool) void {
     // the others.
     var at: usize = index;
     if (on) {
-        while (at > 0 and !tabs[at - 1].pinned) : (at -= 1) std.mem.swap(Tab, &tabs[at], &tabs[at - 1]);
+        while (at > 0 and !tabs[at - 1].pinned) : (at -= 1) {
+            std.mem.swap(Tab, &tabs[at], &tabs[at - 1]);
+        }
     } else {
-        while (at + 1 < tabs.len and tabs[at + 1].pinned) : (at += 1) std.mem.swap(Tab, &tabs[at], &tabs[at + 1]);
+        while (at + 1 < tabs.len and tabs[at + 1].pinned) : (at += 1) {
+            std.mem.swap(Tab, &tabs[at], &tabs[at + 1]);
+        }
     }
 }
 
 /// Records tabs as the order of strip key ("<strip>|<session file>"). False: it was that already.
-pub fn order_set(gpa: Allocator, state: *State, key: []const u8, tabs: []const Tab) Allocator.Error!bool {
+pub fn order_set(
+    gpa: Allocator,
+    state: *State,
+    key: []const u8,
+    tabs: []const Tab,
+) Allocator.Error!bool {
     if (state.tab_orders.getPtr(key)) |old| {
         if (same(old.items, tabs)) return false;
     }

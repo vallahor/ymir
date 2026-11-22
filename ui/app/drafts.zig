@@ -68,7 +68,14 @@ pub fn remove(gpa: Allocator, state: *State, key: []const u8) bool {
 
 /// Stores the draft: text cut to DRAFT_MAX_BYTES on a code point, the caret clamped to it; blank
 /// text removes it. True when what is saved changed (a new age alone is no change).
-pub fn put(gpa: Allocator, state: *State, key: []const u8, text_in: []const u8, caret_in: i64, at: i64) Allocator.Error!bool {
+pub fn put(
+    gpa: Allocator,
+    state: *State,
+    key: []const u8,
+    text_in: []const u8,
+    caret_in: i64,
+    at: i64,
+) Allocator.Error!bool {
     if (key.len == 0) return false;
     if (std.mem.trim(u8, text_in, &std.ascii.whitespace).len == 0) return remove(gpa, state, key);
     var length: usize = @min(text_in.len, DRAFT_MAX_BYTES);
@@ -94,7 +101,12 @@ pub fn put(gpa: Allocator, state: *State, key: []const u8, text_in: []const u8, 
     const owned_key = try gpa.dupe(u8, key);
     errdefer gpa.free(owned_key);
     const owned_text = try gpa.dupe(u8, text);
-    state.drafts.appendAssumeCapacity(.{ .key = owned_key, .text = owned_text, .caret = caret_u32, .at = at });
+    state.drafts.appendAssumeCapacity(.{
+        .key = owned_key,
+        .text = owned_text,
+        .caret = caret_u32,
+        .at = at,
+    });
     _ = trim(gpa, state, key);
     return true;
 }
@@ -128,7 +140,14 @@ pub fn total_cost(state: *const State) u64 {
 pub fn cost(text: []const u8) u64 {
     var sum: u64 = 0;
     for (text) |byte| {
-        sum += if (byte < 0x20) 6 else if (byte == '"' or byte == '\\') 2 else if (byte >= 0x80) 3 else 1;
+        sum += if (byte < 0x20)
+            6
+        else if (byte == '"' or byte == '\\')
+            2
+        else if (byte >= 0x80)
+            3
+        else
+            1;
     }
     return sum;
 }
@@ -140,7 +159,11 @@ fn oldest(state: *const State, keep: []const u8) ?u32 {
         if (std.mem.eql(u8, draft.key, keep)) continue;
         if (found) |best_index| {
             const best = state.drafts.items[best_index];
-            const older = draft.at < best.at or (draft.at == best.at and std.mem.lessThan(u8, draft.key, best.key));
+            const older = draft.at < best.at or (draft.at == best.at and std.mem.lessThan(
+                u8,
+                draft.key,
+                best.key,
+            ));
             if (!older) continue;
         }
         found = @intCast(index);

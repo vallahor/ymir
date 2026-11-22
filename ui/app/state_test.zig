@@ -81,11 +81,20 @@ test "state: last_visited is bounded" {
     defer s.deinit(gpa);
     var buffer: [32]u8 = undefined;
     for (0..state_file.LAST_VISITED_KEEP + 1) |i| {
-        try state_file.mark_visited(gpa, &s, try std.mem.print(&buffer, "/s/{d}.jsonl", .{i}), @intCast(i));
+        try state_file.mark_visited(
+            gpa,
+            &s,
+            try std.mem.print(&buffer, "/s/{d}.jsonl", .{i}),
+            @intCast(i),
+        );
     }
     try testing.expectEqual(state_file.LAST_VISITED_KEEP * 4 / 5, s.last_visited.count());
     try testing.expect(!s.last_visited.contains("/s/0.jsonl"));
-    try testing.expect(s.last_visited.contains(try std.mem.print(&buffer, "/s/{d}.jsonl", .{state_file.LAST_VISITED_KEEP})));
+    try testing.expect(
+        s.last_visited.contains(
+            try std.mem.print(&buffer, "/s/{d}.jsonl", .{state_file.LAST_VISITED_KEEP}),
+        ),
+    );
 }
 
 test "state: a round trip keeps pins, visits and layout" {
@@ -347,7 +356,10 @@ test "state: a file over the size cap is not read" {
     @memset(big, ' ');
     try testing.expect(rejected(big));
     // A valid file padded past the cap is not read either: kept as .bad, the defaults used.
-    const padded = try std.mem.concat(gpa, u8, &.{ "{\"version\":1,\"pinned_projects\":[\"/a\"]}", big });
+    const padded = try std.mem.concat(gpa, u8, &.{
+        "{\"version\":1,\"pinned_projects\":[\"/a\"]}",
+        big,
+    });
     defer gpa.free(padded);
     try write_file(tmp.dir, "state.json", padded);
     var s = try state_file.load(gpa, io, tmp.dir, ".", .{});
@@ -374,7 +386,10 @@ test "state: a failed save leaves nothing behind and reports" {
     } else {
         if (std.c.getuid() == 0) return; // Root can write to a read-only directory.
         try ro.setPermissions(io, .fromMode(0o500));
-        defer ro.setPermissions(io, .fromMode(0o700)) catch |err| std.log.err("restore ro: {t}", .{err});
+        defer ro.setPermissions(io, .fromMode(0o700)) catch |err| std.log.err(
+            "restore ro: {t}",
+            .{err},
+        );
         try testing.expectError(error.CannotSave, state_file.save(gpa, io, tmp.dir, "ro", &s));
     }
     try testing.expectEqual(0, try tmp_files(ro));
@@ -418,7 +433,10 @@ test "state: the retry delay doubles up to its cap" {
     try testing.expectEqual(2 * state_file.SAVE_DELAY_MS, state_file.retry_delay(0));
     try testing.expectEqual(2000, state_file.retry_delay(1000));
     // Capped: no spinning on a folder that stays read-only.
-    try testing.expectEqual(state_file.RETRY_MAX_MS, state_file.retry_delay(state_file.RETRY_MAX_MS));
+    try testing.expectEqual(
+        state_file.RETRY_MAX_MS,
+        state_file.retry_delay(state_file.RETRY_MAX_MS),
+    );
 }
 
 test "state: the settings round trip" {
@@ -449,7 +467,17 @@ test "state: the settings round trip" {
         .worker_bar_bottom = false,
         .reduce_motion = true,
         .vsync_off = true,
-        .spacing = .{ .scale = 150, .message = 4, .footer = 10, .reply = 2, .run = 6, .tool_row = 1, .notice = 0, .queue = 8, .worker_row = 22 },
+        .spacing = .{
+            .scale = 150,
+            .message = 4,
+            .footer = 10,
+            .reply = 2,
+            .run = 6,
+            .tool_row = 1,
+            .notice = 0,
+            .queue = 8,
+            .worker_row = 22,
+        },
         .workers_max = 6,
         .workers_max_session = 3,
         .workers_extra = 2,
@@ -467,7 +495,11 @@ test "state: the settings round trip" {
     try state_file.set_font_name(gpa, &s.settings.status_format, "{ctx} | {skills}");
     try state_file.set_font_name(gpa, &s.settings.mic_model, "whisper-turbo");
     try state_file.set_font_name(gpa, &s.settings.mic_language, "pt");
-    try state_file.set_font_name(gpa, &s.settings.last_model, "claude-subscription/claude-opus-5-5");
+    try state_file.set_font_name(
+        gpa,
+        &s.settings.last_model,
+        "claude-subscription/claude-opus-5-5",
+    );
     try state_file.set_font_name(gpa, &s.settings.update_url, "https://example.com/version.json");
     s.settings.triggers[0] = .{ .symbol = '%', .action = .files };
     s.settings.triggers[4] = .{ .symbol = '#', .action = .bash };
@@ -530,7 +562,17 @@ test "state: keys of removed features load and are not saved again" {
     try testing.expectEqual(110, s.settings.ui_scale);
     const data = try state_file.marshal(gpa, &s);
     defer gpa.free(data);
-    for ([_][]const u8{ "\"pi\"", "\"extensions\"", "\"proxy\"", "\"compact_at\"", "\"vault_on\"", "\"vault_summary\"", "\"vault_model\"", "\"vault_url\"", "\"vault_at\"" }) |key| {
+    for ([_][]const u8{
+        "\"pi\"",
+        "\"extensions\"",
+        "\"proxy\"",
+        "\"compact_at\"",
+        "\"vault_on\"",
+        "\"vault_summary\"",
+        "\"vault_model\"",
+        "\"vault_url\"",
+        "\"vault_at\"",
+    }) |key| {
         errdefer std.debug.print("{s} saved again\n", .{key});
         try testing.expect(!contains(data, key));
     }
@@ -616,7 +658,11 @@ test "state: hidden projects" {
         \\"hidden_projects":["/a",1,null,{"x":1}]
         ,
     }) |bad| {
-        const text = try std.mem.concat(gpa, u8, &.{ "{\"version\":1,\"pinned_projects\":[\"/p\"],", bad, "}" });
+        const text = try std.mem.concat(gpa, u8, &.{
+            "{\"version\":1,\"pinned_projects\":[\"/p\"],",
+            bad,
+            "}",
+        });
         defer gpa.free(text);
         var b = try parse_text(text);
         defer b.deinit(gpa);
@@ -637,9 +683,18 @@ test "state: trigger settings" {
         \\{"version":1,"settings":{"triggers":[{"symbol":37,"action":"files"},{"symbol":47,"action":"commands"},{"symbol":36,"action":"skills"},{"symbol":33,"action":"off"},{"symbol":35,"action":"bash"}]}}
     );
     defer good.deinit(gpa);
-    try testing.expectEqual(state_file.Trigger{ .symbol = '%', .action = .files }, good.settings.triggers[0]);
-    try testing.expectEqual(state_file.Trigger{ .symbol = '!', .action = .off }, good.settings.triggers[3]);
-    try testing.expectEqual(state_file.Trigger{ .symbol = '#', .action = .bash }, good.settings.triggers[4]);
+    try testing.expectEqual(
+        state_file.Trigger{ .symbol = '%', .action = .files },
+        good.settings.triggers[0],
+    );
+    try testing.expectEqual(
+        state_file.Trigger{ .symbol = '!', .action = .off },
+        good.settings.triggers[3],
+    );
+    try testing.expectEqual(
+        state_file.Trigger{ .symbol = '#', .action = .bash },
+        good.settings.triggers[4],
+    );
     // An unknown action name, a wrong length, a mistyped symbol: the defaults; the rest stays.
     for ([_][]const u8{
         \\{"version":1,"settings":{"ui_scale":110,"triggers":[{"symbol":64,"action":"teleport"},{"symbol":47,"action":"commands"},{"symbol":36,"action":"skills"},{"symbol":33,"action":"bash"},{"symbol":35,"action":"off"}]}}
@@ -1050,7 +1105,19 @@ test "state: the server's settings in a state file are ignored and not saved" {
     try testing.expectEqual(110, s.settings.ui_scale);
     const data = try state_file.marshal(gpa, &s);
     defer gpa.free(data);
-    for ([_][]const u8{ "tools_mode", "codemode_preferred", "default_mode", "\"ctx\"", "\"search\"", "start_at", "workers_budget", "default_model", "zai/glm-5", "fallback_model", "openai-chatgpt/gpt-6" }) |key| {
+    for ([_][]const u8{
+        "tools_mode",
+        "codemode_preferred",
+        "default_mode",
+        "\"ctx\"",
+        "\"search\"",
+        "start_at",
+        "workers_budget",
+        "default_model",
+        "zai/glm-5",
+        "fallback_model",
+        "openai-chatgpt/gpt-6",
+    }) |key| {
         errdefer std.debug.print("{s} saved\n", .{key});
         try testing.expect(!contains(data, key));
     }
