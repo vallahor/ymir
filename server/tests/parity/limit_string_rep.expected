@@ -1,4 +1,4 @@
 false argument limit
 2000 19
-true
---exit 0
+error: not enough memory
+--exit 1
