@@ -25,6 +25,10 @@
 -- The cases whose texts differ by design, with the reason.
 local EXPECTED = {
   ["vm/17"] = "codemode has no parallel helper: a call to it is an unknown name",
+  -- The reference keeps its project state in the checkout (.ymir/local) and its find lists the
+  -- hidden and ignored files a glob matches, so its list holds that state; this server keeps
+  -- the state in --state. The tree of the case gives both servers the same 4 files.
+  ["golden/find_limit"] = "the reference lists its own state folder .ymir/local in the checkout",
 }
 
 local USAGE = "usage: ymir-server script tools/codemode_parity.lua REF ZIG [--fake FILE] [--out DIR] [FILTER...]\n"
