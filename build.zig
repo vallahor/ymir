@@ -597,6 +597,10 @@ fn script_step(b: *std.Build, exe: *std.Build.Step.Compile, file: []const u8) *s
 /// `parser.c` and whether it has a `scanner.c`. server/src/syntax/grammars.zig lists the same ids.
 const BuiltinGrammar = struct { dependency: []const u8, src: []const u8, scanner: bool };
 
+/// The highlight query of each built-in grammar: `queries/highlights.scm` of its package,
+/// embedded as `<dependency>_highlights` (server/src/syntax/grammars.zig).
+const HIGHLIGHTS_PATH = "queries/highlights.scm";
+
 const BUILTIN_GRAMMARS = [_]BuiltinGrammar{
     .{ .dependency = "grammar_lua", .src = "src", .scanner = true },
     .{ .dependency = "grammar_go", .src = "src", .scanner = false },
@@ -636,7 +640,12 @@ fn link_tree_sitter(b: *std.Build, modules: []const *std.Build.Module, target: s
             .file = source.path(b.fmt("{s}/scanner.c", .{grammar.src})),
             .flags = &.{"-std=c11"},
         });
-        for (modules) |module| module.linkLibrary(grammar_library);
+        for (modules) |module| {
+            module.linkLibrary(grammar_library);
+            module.addAnonymousImport(b.fmt("{s}_highlights", .{grammar.dependency}), .{
+                .root_source_file = source.path(HIGHLIGHTS_PATH),
+            });
+        }
     }
 }
 

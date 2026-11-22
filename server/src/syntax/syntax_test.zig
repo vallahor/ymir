@@ -10,6 +10,7 @@ const grammars = @import("grammars.zig");
 const ts = @import("ts.zig");
 const tree_finder = @import("tree_finder.zig");
 const installer = @import("installer.zig");
+const highlight = @import("highlight.zig");
 const finder_module = @import("../scout/finder.zig");
 const line_finder = @import("../scout/line_finder.zig");
 
@@ -178,6 +179,7 @@ const FakeNetwork = struct {
             .{ "/src/tree_sitter/parser.h", @embedFile("testdata/json/src/tree_sitter/parser.h") },
             .{ "/src/tree_sitter/alloc.h", @embedFile("testdata/json/src/tree_sitter/alloc.h") },
             .{ "/src/tree_sitter/array.h", @embedFile("testdata/json/src/tree_sitter/array.h") },
+            .{ "/queries/highlights.scm", @embedFile("testdata/json/queries/highlights.scm") },
             .{ "/LICENSE", @embedFile("testdata/json/LICENSE") },
         };
         for (files) |file| {
@@ -495,6 +497,20 @@ test "syntax store: a pinned grammar downloads, compiles with zig cc and loads" 
     // The previous version stays; the older one is pruned.
     try testing.expect(try fixture.exists(arena, &.{ "json", "prev" }));
     try testing.expect(!try fixture.exists(arena, &.{ "json", "older" }));
+    // The checked highlight query is in <rev>/queries; an installed grammar gets spans.
+    try testing.expect(try fixture.exists(arena, &.{ "json", rev, "queries", "highlights.scm" }));
+    var highlighter: highlight.Highlighter = .init(testing.allocator, testing.io, &fixture.store);
+    defer highlighter.deinit();
+    const source = "{\n  \"name\": 1\n}\n";
+    var budget: highlight.Budget = .{};
+    const spans = try highlighter.spans(arena, highlighter.grammar_of_path("a.json").?, source, &budget);
+    try testing.expect(spans.len > 0);
+    const number = std.mem.findScalar(u8, source, '1').?;
+    var number_role: highlight.Role = .plain;
+    for (spans) |span| {
+        if (span.start == number) number_role = span.role;
+    }
+    try testing.expectEqual(highlight.Role.number, number_role);
 }
 
 test "syntax store: a user grammar of the same id wins over the pinned download" {
@@ -515,6 +531,7 @@ test "syntax store: a user grammar of the same id wins over the pinned download"
         .{ "src/parser.c", @embedFile("testdata/json/src/parser.c") },
         .{ "src/tree_sitter/parser.h", @embedFile("testdata/json/src/tree_sitter/parser.h") },
         .{ "queries/outline.scm", "(pair value: (number) @name) @item\n" },
+        .{ "queries/highlights.scm", "(number) @keyword\n" },
     };
     for (files) |file| {
         const path = try std.fs.path.join(arena, &.{ local, file[0] });
@@ -528,6 +545,13 @@ test "syntax store: a user grammar of the same id wins over the pinned download"
     defer finder_state.deinit();
     const found = (try finder_state.finder().defs(arena, "a.json", "{\n  \"name\": 42\n}\n")).?;
     try testing.expectEqualDeep(@as([]const Def, &.{.{ .name = "42", .kind = .variable, .first = 2, .last = 2 }}), found);
+    // The highlight query comes from the user's <id>/local/queries folder.
+    var highlighter: highlight.Highlighter = .init(testing.allocator, testing.io, &store);
+    defer highlighter.deinit();
+    var budget: highlight.Budget = .{};
+    const spans = try highlighter.spans(arena, highlighter.grammar_of_path("a.json").?, "{\n  \"name\": 42\n}\n", &budget);
+    try testing.expectEqual(1, spans.len);
+    try testing.expectEqual(highlight.Role.keyword, spans[0].role);
 }
 
 test "syntax metric: defs time on a 10k-line file, tree-sitter against the line finder" {

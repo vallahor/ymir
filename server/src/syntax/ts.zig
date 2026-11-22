@@ -84,6 +84,8 @@ pub extern fn ts_tree_cursor_goto_first_child(self: *TreeCursor) bool;
 pub extern fn ts_query_new(language: *const Language, source: [*]const u8, source_len: u32, error_offset: *u32, error_type: *QueryError) ?*Query;
 pub extern fn ts_query_delete(self: *Query) void;
 pub extern fn ts_query_capture_count(self: *const Query) u32;
+pub extern fn ts_query_pattern_count(self: *const Query) u32;
+pub extern fn ts_query_string_count(self: *const Query) u32;
 pub extern fn ts_query_capture_name_for_id(self: *const Query, index: u32, length: *u32) [*]const u8;
 pub extern fn ts_query_string_value_for_id(self: *const Query, index: u32, length: *u32) [*]const u8;
 pub extern fn ts_query_predicates_for_pattern(self: *const Query, pattern_index: u32, step_count: *u32) [*]const PredicateStep;

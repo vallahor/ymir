@@ -1,0 +1,299 @@
+const std = @import("std");
+const testing = std.testing;
+const Allocator = std.mem.Allocator;
+const highlight = @import("highlight.zig");
+const grammars = @import("grammars.zig");
+
+const Highlighter = highlight.Highlighter;
+const Role = highlight.Role;
+const Span = highlight.Span;
+
+/// The role of the first byte of `needle`'s first place in `source` (plain: no span).
+fn role_at(found: []const Span, source: []const u8, needle: []const u8) Role {
+    const at = std.mem.find(u8, source, needle) orelse unreachable;
+    for (found) |span| {
+        if (span.start <= at and at < span.start + span.len) return span.role;
+    }
+    return .plain;
+}
+
+fn spans_of(arena: Allocator, highlighter: *Highlighter, path: []const u8, source: []const u8) ![]const Span {
+    const grammar = highlighter.grammar_of_path(path) orelse return error.NoGrammar;
+    var budget: highlight.Budget = .{};
+    return highlighter.spans(arena, grammar, source, &budget);
+}
+
+fn expect_sorted(found: []const Span) !void {
+    for (found[0..found.len -| 1], found[@min(found.len, 1)..]) |a, b| {
+        try testing.expect(a.start + a.len <= b.start);
+    }
+}
+
+test "highlight lua: keywords, a string, a number, a comment and a builtin" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var highlighter: Highlighter = .init(testing.allocator, testing.io, null);
+    defer highlighter.deinit();
+    const source = "local name = \"hi\\n\" -- note\nif name then return 42 end\nlocal ok = true\nprint(self)\n";
+    const found = try spans_of(arena, &highlighter, "a.lua", source);
+    try expect_sorted(found);
+    try testing.expectEqual(Role.keyword, role_at(found, source, "local"));
+    try testing.expectEqual(Role.string, role_at(found, source, "\"hi"));
+    try testing.expectEqual(Role.string_escape, role_at(found, source, "\\n"));
+    try testing.expectEqual(Role.comment, role_at(found, source, "-- note"));
+    try testing.expectEqual(Role.keyword_control, role_at(found, source, "if"));
+    try testing.expectEqual(Role.number, role_at(found, source, "42"));
+    try testing.expectEqual(Role.boolean, role_at(found, source, "true"));
+    try testing.expectEqual(Role.plain, role_at(found, source, "name ="));
+}
+
+test "highlight zig: a declaration, a builtin call, a function and a type" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var highlighter: Highlighter = .init(testing.allocator, testing.io, null);
+    defer highlighter.deinit();
+    const source = "const std = @import(\"std\");\n/// Doc.\npub fn main() void {\n    const LIMIT: u32 = 7;\n    _ = LIMIT;\n}\n";
+    const found = try spans_of(arena, &highlighter, "a.zig", source);
+    try expect_sorted(found);
+    try testing.expectEqual(Role.keyword, role_at(found, source, "const"));
+    // `#any-of? "@import" "@cImport"` makes it an import, not a builtin function.
+    try testing.expectEqual(Role.keyword_import, role_at(found, source, "@import"));
+    try testing.expectEqual(Role.string, role_at(found, source, "\"std\""));
+    try testing.expectEqual(Role.comment, role_at(found, source, "/// Doc."));
+    try testing.expectEqual(Role.function, role_at(found, source, "main"));
+    try testing.expectEqual(Role.type, role_at(found, source, "u32"));
+    try testing.expectEqual(Role.number, role_at(found, source, "7"));
+    try testing.expectEqual(Role.punct_bracket, role_at(found, source, "{"));
+}
+
+test "highlight rust: a match predicate, the first pattern wins for one node, and a macro" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var highlighter: Highlighter = .init(testing.allocator, testing.io, null);
+    defer highlighter.deinit();
+    const source = "// note\nfn main() {\n    let total: u64 = 42;\n    let v = Some(total);\n    println!(\"{}\", v);\n}\n";
+    const found = try spans_of(arena, &highlighter, "a.rs", source);
+    try expect_sorted(found);
+    try testing.expectEqual(Role.comment, role_at(found, source, "// note"));
+    try testing.expectEqual(Role.keyword, role_at(found, source, "fn"));
+    try testing.expectEqual(Role.function, role_at(found, source, "main"));
+    try testing.expectEqual(Role.keyword, role_at(found, source, "let"));
+    try testing.expectEqual(Role.type, role_at(found, source, "u64"));
+    // The grammar's query captures integer literals as `@constant.builtin`.
+    try testing.expectEqual(Role.constant_builtin, role_at(found, source, "42"));
+    // `^[A-Z]` makes a capitalised call a constructor (a type), not a function.
+    try testing.expectEqual(Role.type, role_at(found, source, "Some"));
+    try testing.expectEqual(Role.string, role_at(found, source, "\"{}\""));
+    try testing.expectEqual(Role.plain, role_at(found, source, "total)"));
+}
+
+test "highlight caps: input past INPUT_BYTES_MAX gets no span; the spans stop at the budget" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var highlighter: Highlighter = .init(testing.allocator, testing.io, null);
+    defer highlighter.deinit();
+    const line = "local x = 1\n";
+    var source: std.ArrayList(u8) = .empty;
+    while (source.items.len <= highlight.INPUT_BYTES_MAX + line.len) try source.appendSlice(arena, line);
+    const grammar = highlighter.grammar_of_path("a.lua").?;
+    var budget: highlight.Budget = .{};
+    const found = try highlighter.spans(arena, grammar, source.items, &budget);
+    try testing.expect(found.len > 0);
+    const last = found[found.len - 1];
+    try testing.expect(last.start + last.len <= highlight.INPUT_BYTES_MAX);
+    // The read prefix ends at a line end.
+    try testing.expect(budget.bytes < line.len);
+    // A second text of the item gets nothing: the budget is spent.
+    try testing.expectEqual(0, (try highlighter.spans(arena, grammar, "local y = 2\n", &budget)).len);
+    // A span budget of 3: three spans, the first three.
+    var small: highlight.Budget = .{ .spans = 3 };
+    const three = try highlighter.spans(arena, grammar, "local a = 1\nlocal b = 2\n", &small);
+    try testing.expectEqual(3, three.len);
+    try testing.expectEqual(0, small.spans);
+    try testing.expectEqual(0, three[0].start);
+}
+
+test "highlight: no grammar, or a grammar with no highlight query, gives no span" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var highlighter: Highlighter = .init(testing.allocator, testing.io, null);
+    defer highlighter.deinit();
+    try testing.expectEqual(null, highlighter.grammar_of_path("a.odin"));
+    try testing.expectEqual(null, highlighter.grammar_of_path("Makefile"));
+    // A pinned download with no store: the server does not have it.
+    try testing.expectEqual(null, highlighter.grammar_of_path("a.py"));
+    var grammar = highlighter.grammar_of_path("a.lua").?;
+    grammar.highlights = "";
+    var budget: highlight.Budget = .{};
+    try testing.expectEqual(0, (try highlighter.spans(arena, grammar, "local x = 1\n", &budget)).len);
+    // A query that does not compile gives no span, and it is not compiled again.
+    grammar.highlights = "(no_such_node) @keyword";
+    try testing.expectEqual(0, (try highlighter.spans(arena, grammar, "local x = 1\n", &budget)).len);
+    try testing.expectEqual(0, (try highlighter.spans(arena, grammar, "local x = 1\n", &budget)).len);
+    try testing.expectEqual(1, highlighter.compiled_count);
+}
+
+test "highlight capture names: the table, a shorter name, and plain for the rest" {
+    try testing.expectEqual(Role.keyword_control, highlight.role_of_capture("keyword.conditional"));
+    try testing.expectEqual(Role.keyword_control, highlight.role_of_capture("repeat"));
+    try testing.expectEqual(Role.keyword, highlight.role_of_capture("keyword.function"));
+    try testing.expectEqual(Role.function, highlight.role_of_capture("function.method.builtin"));
+    try testing.expectEqual(Role.constant_builtin, highlight.role_of_capture("constant.builtin"));
+    try testing.expectEqual(Role.string_escape, highlight.role_of_capture("escape"));
+    try testing.expectEqual(Role.property, highlight.role_of_capture("string.special.key"));
+    try testing.expectEqual(Role.string, highlight.role_of_capture("string.special.regex"));
+    try testing.expectEqual(Role.punct_bracket, highlight.role_of_capture("punctuation.bracket"));
+    try testing.expectEqual(Role.punctuation, highlight.role_of_capture("punctuation.delimiter"));
+    try testing.expectEqual(Role.plain, highlight.role_of_capture("variable"));
+    try testing.expectEqual(Role.plain, highlight.role_of_capture("variable.parameter"));
+    try testing.expectEqual(Role.plain, highlight.role_of_capture("operator"));
+    try testing.expectEqual(Role.plain, highlight.role_of_capture("label"));
+    try testing.expectEqual(Role.plain, highlight.role_of_capture("module"));
+    try testing.expectEqual(Role.plain, highlight.role_of_capture(""));
+}
+
+test "highlight pieces: spans map back to each piece and none crosses a piece's end" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var highlighter: Highlighter = .init(testing.allocator, testing.io, null);
+    defer highlighter.deinit();
+    // A patch: the pieces are the lines after their mark.
+    const patch = "@@ -1 +1 @@\n-local a = 1\n+local a = \"x\"\n";
+    const first = std.mem.find(u8, patch, "-local").? + 1;
+    const second = std.mem.find(u8, patch, "+local").? + 1;
+    const pieces = [_]highlight.Piece{
+        .{ .start = @intCast(first), .len = 11 },
+        .{ .start = @intCast(second), .len = 13 },
+    };
+    var budget: highlight.Budget = .{};
+    const found = try highlighter.piece_spans(arena, highlighter.grammar_of_path("a.lua").?, patch, &pieces, &budget);
+    try expect_sorted(found);
+    try testing.expectEqual(Role.keyword, role_at(found, patch, "local a = 1"));
+    try testing.expectEqual(Role.number, role_at(found, patch, "1\n"));
+    try testing.expectEqual(Role.string, role_at(found, patch, "\"x\""));
+    try testing.expectEqual(Role.plain, role_at(found, patch, "@@"));
+    for (found) |span| try testing.expect(std.mem.findScalar(u8, patch[span.start..][0..span.len], '\n') == null);
+}
+
+test "highlight markdown: a fenced block with a known language gets spans; the prose and other blocks do not" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var highlighter: Highlighter = .init(testing.allocator, testing.io, null);
+    defer highlighter.deinit();
+    const text = "Use local here.\n```rust\nfn main() {}\n```\n```odin\nmain :: proc() {}\n```\n~~~\nlocal x\n~~~\n";
+    var budget: highlight.Budget = .{};
+    const found = try highlighter.markdown_spans(arena, text, &budget);
+    try expect_sorted(found);
+    try testing.expectEqual(Role.plain, role_at(found, text, "local here"));
+    try testing.expectEqual(Role.keyword, role_at(found, text, "fn main"));
+    try testing.expectEqual(Role.plain, role_at(found, text, "proc"));
+    try testing.expectEqual(Role.plain, role_at(found, text, "local x"));
+    // A block with no closing fence (a message that streams) runs to the end of the text.
+    const open = "```lua\nlocal x = 1\n";
+    var open_budget: highlight.Budget = .{};
+    try testing.expectEqual(Role.keyword, role_at(try highlighter.markdown_spans(arena, open, &open_budget), open, "local"));
+    try testing.expect(highlighter.grammar_of_language("C++") != null);
+    try testing.expect(highlighter.grammar_of_language("py") == null);
+}
+
+/// The role of the first byte of `needle` in the text of `found`'s spans.
+fn wire_role_at(found: []const @import("../wire/protocol.zig").HighlightSpan, source: []const u8, needle: []const u8) Role {
+    const at = std.mem.find(u8, source, needle) orelse unreachable;
+    for (found) |span| {
+        if (span[0] <= at and at < span[0] + span[1]) return @fromBackingInt(@as(u8, @intCast(span[2])));
+    }
+    return .plain;
+}
+
+test "highlight items: a script's code, a read's rows, an edit's patch and a script's nested patches" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var highlighter: Highlighter = .init(testing.allocator, testing.io, null);
+    defer highlighter.deinit();
+
+    const script = try highlight.tool_highlights(&highlighter, arena, .{ .tool = "codemode", .args = "{\"code\":\"local x = 1\"}" });
+    try testing.expectEqual(1, script.len);
+    try testing.expectEqual(.@"args.code", script[0].field);
+    try testing.expectEqual(Role.keyword, wire_role_at(script[0].spans, "local x = 1", "local"));
+
+    const read_output = "path: a.rs\nlines: 1-2 of 2\ntext[2\t]{line\ttext:raw}:\n  1\tfn main() {\n  2\t}\n";
+    const read = try highlight.tool_highlights(&highlighter, arena, .{ .tool = "read", .args = "{\"path\":\"src/a.rs\"}", .output = read_output });
+    try testing.expectEqual(1, read.len);
+    try testing.expectEqual(.output, read[0].field);
+    try testing.expectEqual(Role.keyword, wire_role_at(read[0].spans, read_output, "fn"));
+    // The header and the line numbers stay plain.
+    try testing.expectEqual(Role.plain, wire_role_at(read[0].spans, read_output, "path:"));
+    try testing.expectEqual(Role.plain, wire_role_at(read[0].spans, read_output, "1\tfn"));
+
+    const details = "{\"patch\":\"@@ -1 +1 @@\\n-local a = 1\\n+local a = 2\\n\"}";
+    const edit = try highlight.tool_highlights(&highlighter, arena, .{ .tool = "edit", .args = "{\"path\":\"a.lua\"}", .details = details });
+    try testing.expectEqual(1, edit.len);
+    try testing.expectEqual(.@"result.patch", edit[0].field);
+    const patch = "@@ -1 +1 @@\n-local a = 1\n+local a = 2\n";
+    try testing.expectEqual(Role.keyword, wire_role_at(edit[0].spans, patch, "local a = 2"));
+    try testing.expectEqual(Role.plain, wire_role_at(edit[0].spans, patch, "+local"));
+
+    // Record 0 has no grammar (.odin), record 1 failed; record 2 gets index 2.
+    const nested =
+        \\{"calls":[
+        \\{"status":"ok","arguments":{"path":"a.odin"},"details":{"patch":"+x\n"}},
+        \\{"status":"error","arguments":{"path":"a.lua"},"details":{"patch":"+local a\n"}},
+        \\{"status":"ok","arguments":{"path":"b.lua"},"details":{"patch":"+local b\n"}}]}
+    ;
+    const script_end = try highlight.tool_highlights(&highlighter, arena, .{ .tool = "codemode", .args = "{\"code\":\"\"}", .nested = nested });
+    try testing.expectEqual(1, script_end.len);
+    try testing.expectEqual(.@"x-ymir/nested", script_end[0].field);
+    try testing.expectEqual(2, script_end[0].index);
+
+    // No grammar, no tool with code, or bad JSON: no highlight.
+    try testing.expectEqual(0, (try highlight.tool_highlights(&highlighter, arena, .{ .tool = "read", .args = "{\"path\":\"a.odin\"}", .output = read_output })).len);
+    try testing.expectEqual(0, (try highlight.tool_highlights(&highlighter, arena, .{ .tool = "bash", .args = "{\"code\":\"local x\"}" })).len);
+    try testing.expectEqual(0, (try highlight.tool_highlights(&highlighter, arena, .{ .tool = "codemode", .args = "{\"code\":" })).len);
+
+    const message = try highlight.message_highlights(&highlighter, arena, "x\n```lua\nlocal y\n```\n");
+    try testing.expectEqual(1, message.len);
+    try testing.expectEqual(.text, message[0].field);
+    try testing.expectEqual(0, (try highlight.message_highlights(&highlighter, arena, "no code here")).len);
+}
+
+test "highlight throttle: a streaming script is highlighted at most every 100 ms" {
+    var throttle: highlight.Throttle = .{};
+    const ms = std.time.ns_per_ms;
+    try testing.expect(throttle.due(1000 * ms));
+    try testing.expect(!throttle.due(1000 * ms + 1));
+    try testing.expect(!throttle.due(1099 * ms));
+    try testing.expect(throttle.due(1100 * ms));
+    try testing.expect(!throttle.due(1150 * ms));
+    try testing.expect(throttle.due(1300 * ms));
+}
+
+test "highlight metric: the time of one highlight of a 2000-line Zig file (Debug)" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var highlighter: Highlighter = .init(testing.allocator, testing.io, null);
+    defer highlighter.deinit();
+    var source: std.ArrayList(u8) = .empty;
+    var line: u32 = 0;
+    while (line < 2000) : (line += 4) {
+        try source.print(arena, "/// Item {d}.\npub fn item_{d}(value: u32) u32 {{\n    return value + {d}; // add\n}}\n", .{ line, line, line });
+    }
+    const grammar = highlighter.grammar_of_path("a.zig").?;
+    // The first run compiles the query; the second is the cost of one item.
+    var budget: highlight.Budget = .{};
+    _ = try highlighter.spans(arena, grammar, "const a = 1;\n", &budget);
+    budget = .{};
+    const start = std.Io.Timestamp.now(testing.io, .awake);
+    const found = try highlighter.spans(arena, grammar, source.items, &budget);
+    const elapsed = start.untilNow(testing.io, .awake);
+    try testing.expect(found.len > 2000);
+    std.debug.print("highlight metric: 2000 lines, {d} bytes, {d} spans, {d} us\n", .{ source.items.len, found.len, @divTrunc(elapsed.nanoseconds, std.time.ns_per_us) });
+}
