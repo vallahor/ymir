@@ -62,7 +62,41 @@ pub const Support = packed struct(u8) {
     _padding: u1 = 0,
 };
 
+/// Logical pixel defaults for conversation rows. Device density is applied by the renderer,
+/// not here. Keep fractional line boxes: rounding each tool pitch makes a long run drift.
+pub const ChatSpacing = struct {
+    message: f32 = 8,
+    footer: f32 = 14,
+    reply: f32 = 4,
+    run: f32 = 8,
+    tool_row: f32 = 2,
+    notice: f32 = 3,
+    queue: f32 = 12,
+    worker_row: f32 = 24,
+    bubble_inner: f32 = 8,
+    own_neighbor: f32 = 4,
+    block: f32 = 10,
+    heading_lead: f32 = 6,
+    item: f32 = 4,
+    // Body and action rows include their leading. The H2 line includes six points of leading.
+    body_line: f32 = 21.5,
+    action_line: f32 = 18.5,
+    heading_line: [3]f32 = .{ 31, 27.5, 24 },
+
+    fn pixels(scale: f32) ChatSpacing {
+        var result: ChatSpacing = .{};
+        inline for (@typeInfo(ChatSpacing).@"struct".field_names) |name| {
+            const field = &@field(result, name);
+            if (@TypeOf(field.*) == f32) field.* *= scale else for (field) |*height| {
+                height.* *= scale;
+            }
+        }
+        return result;
+    }
+};
+
 pub const Metrics = struct {
+    chat: ChatSpacing = .{},
     unit: Unit,
     /// The layout area of the frame, in the unit.
     size: Size,
@@ -118,6 +152,7 @@ pub const Metrics = struct {
         }
         return .{
             .unit = .pixel,
+            .chat = .pixels(scale),
             .size = size,
             .spacing = spacing,
             .borders = .init(.{ .none = 0, .thin = 1, .focus = 2 }),
