@@ -1263,6 +1263,31 @@ fn expect_has(text: []const u8, part: []const u8) !void {
     }
 }
 
+test "codemode: without the outcome pieces an unread failure does not stop, no trace and no mark" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var disk: Disk = .{ .gpa = testing.allocator };
+    defer disk.deinit();
+    try disk.put("a.txt", "one\n");
+    const source =
+        \\tools.edit{path="a.txt", oldText="one", newText="two"}
+        \\tools.bash({command="fail"}, {structured=true})
+        \\tools.write{path="b.txt", content="new"}
+        \\return tostring(mark)
+    ;
+    var stop: std.atomic.Value(bool) = .init(false);
+    const on = try codemode.run(testing.allocator, arena_state.allocator(), disk.catalog(), source, .{ .stop = &stop, .files = disk.workspace() });
+    try testing.expect(on.failed);
+    try testing.expect(!disk.files.contains("b.txt"));
+    try expect_has(on.text, "trace[");
+    try disk.put("a.txt", "one\n");
+    const off = try codemode.run(testing.allocator, arena_state.allocator(), disk.catalog(), source, .{ .stop = &stop, .files = disk.workspace(), .outcome = .empty });
+    try testing.expectEqualStrings("new", disk.files.get("b.txt").?);
+    try expect_has(off.text, "nil");
+    try testing.expect(std.mem.find(u8, off.text, "trace[") == null);
+    try testing.expect(std.mem.find(u8, off.text, "net: ") == null);
+}
+
 test "codemode revert: e:revert() restores the file one edit changed; a second call reverts nothing" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

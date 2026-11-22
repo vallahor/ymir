@@ -32,6 +32,7 @@ const tools_module = @import("tools.zig");
 const catalog = @import("../harness/catalog.zig");
 const keepwarm_module = @import("keepwarm.zig");
 const guide_module = @import("guide.zig");
+const outcome_pieces = @import("../harness/outcome_pieces.zig");
 pub const effort_escalate = @import("effort_escalate.zig");
 pub const thinking_module = @import("thinking.zig");
 const policy_section = @import("../policy/section.zig");
@@ -121,6 +122,8 @@ pub const Config = struct {
     /// The fold trigger in tokens (the `context` setting's `at`, or `CTX_AT`); 0: the default
     /// (`fold.trigger`).
     fold_at: u64 = 0,
+    /// The outcome pieces on (`YMIR_OUTCOME`): the guide reads them.
+    outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
     transport: transport.Options = .{},
     /// Cache keepwarm (the descriptor must offer it too).
     keepwarm: bool = true,
@@ -415,6 +418,7 @@ pub const Native = struct {
             .payload_arena = .init(gpa),
         };
         native.keepwarm.enabled = config.keepwarm and config.descriptor.flags.keepwarm;
+        native.guide.pieces = config.outcome;
         native.totals.model = config.model;
         native.totals.provider = config.descriptor.id;
         native.totals.context_window = @intCast(config.window);

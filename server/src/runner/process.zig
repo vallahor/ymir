@@ -80,6 +80,7 @@ const worker_tools = @import("../workers/tools.zig");
 const planner = @import("../workers/planner.zig");
 const focus = @import("../agent/focus.zig");
 const explore_module = @import("../harness/explore.zig");
+const outcome_pieces = @import("../harness/outcome_pieces.zig");
 
 pub const USAGE = "usage: ymir-server --run --root DIR --session ID [--backend ymir|claude-code|fake] [--cwd DIR] [--state DIR]\n";
 pub const WORKER_USAGE = "usage: ymir-server --run --worker --session RUN --cwd DIR --session-db FILE [--model M]\n";
@@ -589,6 +590,11 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     defer session_catalog.deinit();
     session_catalog.codemode.notes = loads.notes;
     session_catalog.codemode.explore.pieces = explore_module.pieces_of(init.environ_map.get(explore_module.ENV));
+    // The bench's outcome arm: one set for the codemode runs, the edit tool, the codemode
+    // description and the guide.
+    const outcome = outcome_pieces.pieces_of(init.environ_map.get(outcome_pieces.ENV));
+    session_catalog.codemode.outcome = outcome;
+    session_tools.harness.context.outcome = outcome;
     {
         var scratch: std.heap.ArenaAllocator = .init(gpa);
         defer scratch.deinit();
@@ -645,6 +651,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .transport = .{ .call_body = bench_files.call_body, .http_log = bench_files.http_log },
         .run_stats = bench_files.run_stats,
         .thinking = try settings_layers.thinking_level(arena, &loaded.stack),
+        .outcome = outcome,
     });
     defer models.deinit();
     models.put_tools_settings(try models.tools_settings_of(&loaded.stack));
@@ -774,6 +781,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
             .report = if (worker_run) |run_row| worker_status.report_expected(&run_row) else false,
             .preferred = try settings_layers.codemode_preferred(scratch.allocator(), &loaded.stack),
             .project_lines = if (loads.notes) try description.project_lines(scratch.allocator(), io, launch) else &.{},
+            .outcome = outcome,
         });
     }
     var pin_kv: PinKv = .{ .db = runner.writer.db };

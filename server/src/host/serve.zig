@@ -21,12 +21,13 @@ const OUT_LIMIT_ENV = "YMIR_HOST_OUT_LIMIT";
 const ENV_MAX = 4096;
 
 /// The bench's variables: each changes what every session of this host does (tools mode,
-/// codemode stream, explore pieces, fold trigger) or writes bench files. A shell that keeps one
+/// codemode stream, explore and outcome pieces, fold trigger) or writes bench files. A shell that keeps one
 /// set passes it to every server it starts, so the host names them at its start.
 const BENCH_ENV = [_][]const u8{
     "YMIR_TOOLS",
     "YMIR_CODEMODE_STREAM",
     "YMIR_EXPLORE",
+    "YMIR_OUTCOME",
     "CTX_AT",
     "YMIR_RUN_STATS",
     "YMIR_CALL_BODY",

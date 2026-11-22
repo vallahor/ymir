@@ -40,7 +40,7 @@ pub const TEXT = std.enums.EnumArray(Phase, []const u8).init(.{
     .done = "Done: ",
 });
 pub const WHY = "Why one call: each extra round trip re-reads the whole context. Safe: the edits are already applied; reads run first; effects run in script order and do not run after a failure";
-/// The `expect` outcome rule is on in this server: the why line names it.
+/// The why line's clause of the `expect` outcome piece.
 pub const WHY_EXPECT = "; a failure the script does not read stops what comes after it";
 pub const DONE_MARK = "Done when:";
 /// The changed files a line names; past it, a count.
@@ -111,6 +111,8 @@ pub const State = struct {
     mutated: bool = false,
     /// The project declares its checks (.ymir/checks.json).
     declared: bool = false,
+    /// The `expect` outcome piece is on: the why line names its rule.
+    expect: bool = true,
     /// The done call as the model wrote it, and its key without white space.
     done_call: []u8 = &.{},
     done_key: []u8 = &.{},
@@ -281,20 +283,21 @@ pub const State = struct {
     fn write_line(state: *const State, w: *Writer, composite: []const u8) Writer.Error!void {
         const verify = if (state.done_call.len > 0) state.done_call else state.tests_default();
         const read = if (state.changed.items.len > 0) state.changed.items[0] else "<the failing file>";
+        const why_expect = if (state.expect) WHY_EXPECT else "";
         switch (state.phase) {
             .none, .explore, .hard => try w.writeAll(TEXT.get(state.phase)),
             .changed => {
                 try w.writeAll(TEXT.get(.changed));
                 try state.write_files(w);
-                if (composite.len > 0) return w.print(". {s}\n{s}{s}.", .{ composite, WHY, WHY_EXPECT });
+                if (composite.len > 0) return w.print(". {s}\n{s}{s}.", .{ composite, WHY, why_expect });
                 try w.print(". Next, one call that verifies and reads a failure in the same script:\nlocal r = {s}\nif not r.ok then text(r); text(tools.read{{path=", .{verify});
                 try quote(w, read);
-                try w.print(", offset=<first failing line - 5>, limit=11}}) end\n{s}{s}.", .{ WHY, WHY_EXPECT });
+                try w.print(", offset=<first failing line - 5>, limit=11}}) end\n{s}{s}.", .{ WHY, why_expect });
             },
             .failed => {
                 try state.write_failed_head(w);
-                if (composite.len > 0) return w.print(". {s}\n{s}{s}.", .{ composite, WHY, WHY_EXPECT });
-                try w.print(". Next, one call: fix from this output, then rerun the same verification and the wider one only if it passes:\n<the fix>\nlocal r = {s}\nif not r.ok then text(r) return end\n{s}{s}.", .{ verify, WHY, WHY_EXPECT });
+                if (composite.len > 0) return w.print(". {s}\n{s}{s}.", .{ composite, WHY, why_expect });
+                try w.print(". Next, one call: fix from this output, then rerun the same verification and the wider one only if it passes:\n<the fix>\nlocal r = {s}\nif not r.ok then text(r) return end\n{s}{s}.", .{ verify, WHY, why_expect });
             },
             .checked => {
                 try w.print("{s} of ", .{TEXT.get(.checked)});

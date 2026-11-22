@@ -6,6 +6,7 @@ pub const model_text = @import("model_text.zig");
 pub const files = @import("files.zig");
 pub const read_defs = @import("read_defs.zig");
 pub const outcome = @import("outcome.zig");
+pub const outcome_pieces = @import("outcome_pieces.zig");
 pub const cap = @import("cap.zig");
 pub const spill = @import("spill.zig");
 pub const procs = @import("procs.zig");
@@ -21,6 +22,7 @@ test {
     _ = files;
     _ = read_defs;
     _ = outcome;
+    _ = outcome_pieces;
     _ = cap;
     _ = spill;
     _ = procs;

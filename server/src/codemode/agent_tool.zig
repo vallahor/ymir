@@ -19,6 +19,7 @@ const secret_mask = @import("../agent/secret_mask.zig");
 const resume_module = @import("resume.zig");
 const explore = @import("../harness/explore.zig");
 const harness_files = @import("../harness/files.zig");
+const outcome_pieces = @import("../harness/outcome_pieces.zig");
 
 pub const NAME = "codemode";
 
@@ -91,6 +92,8 @@ pub const AgentTool = struct {
     /// The session's kept run for a resume{} call (resume.zig). The agent runs one codemode
     /// call at a time and folds between batches: no lock.
     kept: resume_module.Slot = .{},
+    /// The outcome pieces on (`YMIR_OUTCOME`); without `resume` no run is kept.
+    outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
 
     const Streaming = struct {
         stream: ?*stream_module.Stream = null,
@@ -208,6 +211,7 @@ pub const AgentTool = struct {
             .notes = tool.notes,
             .rewrite_noted = &tool.rewrite_noted,
             .explore = &tool.explore,
+            .outcome = tool.outcome,
         };
         // No memory for the early reads: the call still runs whole at its end.
         pick.stream = stream_module.Stream.create(tool.gpa, tool.io, tool.catalog, config) catch |err| switch (err) {
@@ -281,8 +285,9 @@ pub const AgentTool = struct {
             .root = tool.root(),
             .notes = tool.notes,
             .rewrite_noted = &tool.rewrite_noted,
-            .kept = &tool.kept,
+            .kept = if (tool.outcome.contains(.@"resume")) &tool.kept else null,
             .explore = &tool.explore,
+            .outcome = tool.outcome,
         }) catch return .{ .text = OUT_OF_MEMORY, .is_error = true };
         const text = tool.capped(arena, call.id, result.text) catch return .{ .text = OUT_OF_MEMORY, .is_error = true };
         return .{ .text = text, .is_error = result.failed, .details = result.details_json, .nested = result.nested };
