@@ -62,7 +62,7 @@ text 3,11 11x1 role=small color=muted "Show 2 more"
 rectangle 0,13 27x2 color=hover radius=round
 text 0,13 1x1 role=ui color=muted "▱"
 scissor_start 2,13 23x1
-text 2,13 4x1 role=bold color=strong "odin"
+text 2,13 4x1 role=bold color=strong "draw"
 text 7,13 3x1 role=small color=faint "dev"
 scissor_end 0,0 0x0
 text 26,13 1x1 role=ui color=faint "▾" icon=chevron_down
