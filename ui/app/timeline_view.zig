@@ -1133,7 +1133,12 @@ fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, offset: f32) 
             });
             ymui.box_end(ctx);
             chevron_press(view, ctx, chevron_id, row.index);
-            _ = try ymui.label(ctx, @src(), state_glyph(row.state), .{ .color = state_color(row.state), .wrap = .none });
+            const icon = state_icon(row.state);
+            _ = try ymui.label(ctx, @src(), icon.glyph(), .{
+                .icon = icon,
+                .color = state_color(row.state),
+                .wrap = .none,
+            });
             _ = try ymui.label(ctx, @src(), clip(row.title), .{ .role = .bold, .wrap = .none });
             const summary = summary_of(row);
             if (summary.len > 0) _ = try ymui.label(ctx, @src(), clip(summary), .{ .color = .muted, .wrap = .none });
@@ -1379,12 +1384,12 @@ fn first_line(text: []const u8) []const u8 {
     return text[0..first_line_len(text)];
 }
 
-fn state_glyph(state: timeline_file.State) []const u8 {
+fn state_icon(state: timeline_file.State) ymui.command.Icon {
     return switch (state) {
-        .pending => "○",
-        .running => "◐",
-        .completed => "✓",
-        .failed => "✗",
+        .pending => .circle,
+        .running => .loader_circle,
+        .completed => .check,
+        .failed => .circle_x,
     };
 }
 
