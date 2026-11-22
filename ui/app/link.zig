@@ -35,16 +35,66 @@ pub const GRAMMAR_OFFER_KEY = "grammar_offer";
 
 pub const Error = ymir_client.client.Error || ymir_client.timeline.Error ||
     app_file.SessionsError || error{NoSnapshot};
+/// The errors of a user action that end the loop's pass: the link is gone, and `relink` follows.
+/// Every other failure of an action is a notice, and the app goes on.
+pub const LinkError = error{ Closed, NotConnected };
+
+/// The project of the app. `id`: the host listed the folder at `initialize`. `root`: an absolute
+/// folder the host did not list; the host registers it on its first use in a call.
+pub const Project = union(enum) {
+    id: []const u8,
+    root: []const u8,
+};
+
+/// The hex digits of a host's build id that its notice shows.
+const HOST_BUILD_SHOWN = 12;
 
 comptime {
     std.debug.assert(SESSIONS_PAGE <= app_file.SESSIONS_MAX);
 }
 
 /// The first page of the project's sessions, newest first.
-pub fn load_sessions(app: *App, client: *Client, arena: Allocator, project: []const u8) Error!void {
-    const params: wire.ProjectSessionsParams = .{ .project = project, .limit = SESSIONS_PAGE };
+pub fn load_sessions(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
+    // A host that does not list sessions: the list keeps the sessions made here.
+    if (!client.serves(.@"project/sessions")) return;
+    const params: wire.ProjectSessionsParams = switch (project) {
+        .id => |id| .{ .project = id, .limit = SESSIONS_PAGE },
+        .root => |root| .{ .root = root, .limit = SESSIONS_PAGE },
+    };
     const listed = try client.call(arena, .@"project/sessions", params);
     try app.set_sessions(listed.sessions);
+}
+
+/// The first page of the sessions when the app starts. A failure shows as a notice and the
+/// list stays empty: a host that does not serve `project/sessions` still gets a screen.
+pub fn start_sessions(app: *App, client: *Client, arena: Allocator, project: Project) LinkError!void {
+    load_sessions(app, client, arena, project) catch |err| return report(app, client, "project/sessions", err);
+}
+
+/// One line on the host when it is not the host of this build: its name, version and build.
+pub fn host_notice(app: *App, server_info: wire.ServerInfo) void {
+    if (std.mem.eql(u8, server_info.build, ymir_client.client.BUILD_ID)) return;
+    const build = server_info.build[0..@min(server_info.build.len, HOST_BUILD_SHOWN)];
+    app.composer.set_notice(.info, "host: {s} {s}, build {s}; this client: build {s}", .{
+        server_info.name,
+        server_info.version,
+        build,
+        ymir_client.client.BUILD_ID,
+    });
+}
+
+/// Shows the failure of `action` in the composer's notice: an error reply with its method and
+/// message, another error with its name. A lost link passes to the caller.
+fn report(app: *App, client: *const Client, action: []const u8, err: Error) LinkError!void {
+    switch (err) {
+        error.Closed, error.NotConnected => |lost| return lost,
+        error.Remote => {
+            const remote = &client.last_error;
+            const method = if (remote.method) |called| @tagName(called) else action;
+            app.composer.set_notice(.failure, "{s} failed: {s}", .{ method, remote.message() });
+        },
+        else => |other| app.composer.set_notice(.failure, "{s} failed: {t}", .{ action, other }),
+    }
 }
 
 /// Subscribes to `id` with a full snapshot and shows it; the session open before is left.
@@ -72,14 +122,20 @@ fn read_session(app: *App, client: *Client, arena: Allocator, id: []const u8) Er
     const read = try client.call(arena, .@"session/read", .{ .session = id });
     for (read.settings) |setting| app.take_setting(setting.key, setting.value);
     app.status.set_stats(read.stats);
+    if (!client.serves(.@"settings/read")) return;
     const keys = &status_file.SETTING_KEYS;
     const values = try client.call(arena, .@"settings/read", .{ .session = id, .keys = keys });
     for (values.settings) |setting| app.take_setting(setting.key, setting.value);
 }
 
-/// Does what the last frame asked.
-pub fn perform(app: *App, client: *Client, arena: Allocator, project: []const u8) Error!void {
-    switch (app.take_intent()) {
+/// Does what the last frame asked. A failure is a notice; only a lost link is an error.
+pub fn perform(app: *App, client: *Client, arena: Allocator, project: Project) LinkError!void {
+    const intent = app.take_intent();
+    perform_intent(app, client, arena, project, intent) catch |err| return report(app, client, @tagName(intent), err);
+}
+
+fn perform_intent(app: *App, client: *Client, arena: Allocator, project: Project, intent: app_file.Intent) Error!void {
+    switch (intent) {
         .none => {},
         .open => |index| {
             if (index >= app.session_count()) return;
@@ -100,15 +156,20 @@ pub fn perform(app: *App, client: *Client, arena: Allocator, project: []const u8
     if (app.grammars.take_census_wanted()) try grammars_status(app, client, arena, .open);
 }
 
-fn create(app: *App, client: *Client, arena: Allocator, project: []const u8) Error!void {
-    const created = try client.call(arena, .@"session/create", .{ .project = project });
+fn create(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
+    const params: wire.SessionCreateParams = switch (project) {
+        .id => |id| .{ .project = id },
+        .root => |root| .{ .root = root },
+    };
+    const created = try client.call(arena, .@"session/create", params);
+    try app.add_session(created.session.id);
     try load_sessions(app, client, arena, project);
     try open(app, client, arena, created.session.id);
 }
 
 /// `turn/start` with the composer's text; while a turn runs the server queues it. With no open
 /// session one is made first. A refusal keeps the text and shows the reason.
-fn submit(app: *App, client: *Client, arena: Allocator, project: []const u8) Error!void {
+fn submit(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
     const typed = app.composer.text();
     if (std.mem.trim(u8, typed, " \t\r\n").len == 0) return;
     const text = try arena.dupe(u8, typed);
@@ -409,7 +470,7 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
 
 /// Reads what the host sent, with no wait, into the app: at most MESSAGES_PER_PASS_MAX
 /// messages. True when the app changed or more may wait.
-pub fn read_host(app: *App, client: *Client, arena: Allocator, project: []const u8) !bool {
+pub fn read_host(app: *App, client: *Client, arena: Allocator, project: Project) !bool {
     var changed = false;
     for (0..MESSAGES_PER_PASS_MAX) |_| {
         const polled = client.poll_message(arena) catch |err| switch (err) {
@@ -425,7 +486,8 @@ pub fn read_host(app: *App, client: *Client, arena: Allocator, project: []const 
             .applied => changed = true,
             // The host lost events for this client: a new snapshot of the open session.
             .resync => if (app.current()) |current| {
-                try open(app, client, arena, try arena.dupe(u8, current));
+                const id = try arena.dupe(u8, current);
+                open(app, client, arena, id) catch |err| try report(app, client, "open", err);
                 changed = true;
             },
         }
@@ -436,10 +498,10 @@ pub fn read_host(app: *App, client: *Client, arena: Allocator, project: []const 
 /// After a link loss: connect to the same socket again and subscribe after the last seq the
 /// app got (the client's reconnect), then load the list again. The screen does not draw while
 /// it tries.
-pub fn relink(app: *App, client: *Client, arena: Allocator, project: []const u8) !void {
+pub fn relink(app: *App, client: *Client, arena: Allocator, project: Project) !void {
     for (0..RECONNECT_TRIES_MAX) |_| {
         if (client.reconnect(arena)) |_| {
-            try load_sessions(app, client, arena, project);
+            try start_sessions(app, client, arena, project);
             return;
         } else |err| switch (err) {
             error.FileNotFound, error.ConnectionRefused, error.Closed, error.NotConnected => {},

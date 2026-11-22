@@ -227,6 +227,20 @@ pub const App = struct {
         if (app.selected >= count) app.selected = if (count == 0) 0 else count - 1;
     }
 
+    /// Puts a new session with no title first in the list, for a host that does not list its
+    /// sessions. A session already in the list stays where it is.
+    pub fn add_session(app: *App, id: []const u8) SessionsError!void {
+        if (app.find_session(id) != null) return;
+        if (app.session_count() == SESSIONS_MAX) return error.TooManySessions;
+        if (id.len > SESSION_ID_BYTES_MAX) return error.SessionIdTooLong;
+        try app.sessions.ensureUnusedCapacity(app.gpa, 1);
+        try app.store.ensureUnusedCapacity(app.gpa, id.len);
+        errdefer comptime unreachable;
+        const span = app.put(id);
+        app.sessions.insertAssumeCapacity(0, .{ .id = span, .title = .{ .start = span.start, .len = 0 }, .status = .idle });
+        if (app.current() != null) app.selected = app.find_session(app.current().?) orelse 0;
+    }
+
     fn put(app: *App, bytes: []const u8) Span {
         const start: u32 = @intCast(app.store.items.len);
         app.store.appendSliceAssumeCapacity(bytes);
@@ -759,6 +773,11 @@ pub fn command_of(key: ymui.event.Key, pane: Pane) ?KeyCommand {
         else => null,
     };
 }
+
+/// The mark of the open session in the sidebar. The sidebar's header and the empty timeline's
+/// hint start after a blank place as wide, with the gap of a row: a session row's title starts
+/// there too.
+pub const OPEN_MARK = "●";
 
 /// An empty place as wide as `sample` in the text role `.ui`, one line high. A label of only
 /// spaces has no height, so a blank place is a box, not a text.

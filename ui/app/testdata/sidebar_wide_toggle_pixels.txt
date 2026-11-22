@@ -1,6 +1,6 @@
 frame pixel 1000x200
 rectangle 0,0 1000x200 color=background radius=none tag=app
-text 0,0 96x16 role=ui color=muted "No items yet"
+text 12,2 96x16 role=ui color=muted "No items yet"
 scissor_start 0,160 1000x20
 rectangle 0,160 1000x20 color=surface radius=none tag=prompt
 border 0,160 1000x20 color=focus kind=focus radius=none width=2,2,2,2 tag=prompt
