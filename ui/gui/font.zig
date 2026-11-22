@@ -642,6 +642,7 @@ pub const Atlas = struct {
     dirty: ?Area = null,
     /// How many times the atlas started empty again.
     resets: u32 = 0,
+    misses: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator) error{OutOfMemory}!Atlas {
         const pixels = try gpa.alloc(u8, ATLAS_SIDE * ATLAS_SIDE);
@@ -850,6 +851,7 @@ pub const Atlas = struct {
 
     /// Room in the entry table for one more entry: a full table starts the atlas empty.
     fn room_for_one(atlas: *Atlas) void {
+        atlas.misses += 1;
         if (atlas.entries.count() >= ENTRIES_MAX) atlas.reset();
     }
 

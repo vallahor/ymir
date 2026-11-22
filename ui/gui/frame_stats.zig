@@ -1,6 +1,4 @@
-//! The numbers of `ymir --metrics`: the time of each frame, the draw commands of each kind and
-//! the use of the glyph atlas. The frames of one window (`WINDOW_FRAMES`) add up to one line on
-//! the standard error, so the output stays bounded. Nothing leaves the machine.
+//! Opt-in per-frame counters and fixed windows of timing samples.
 
 const std = @import("std");
 const ymui = @import("ymui");
@@ -9,96 +7,155 @@ const font = @import("font.zig");
 const Frame = ymui.Frame;
 const Kind = std.meta.Tag(ymui.Command.Kind);
 
-/// The frames that one line sums.
 pub const WINDOW_FRAMES = 120;
+pub const Reason = enum { initial, input, host, intent, deadline, forced };
+pub const Zone = enum { frame, app, clay, measure, paint, present };
+pub const Clock = ?std.Io.Timestamp;
 
-/// The atlas after a frame: its entries, the rows its shelves take and its resets.
-pub const AtlasUse = struct {
-    entries: u32 = 0,
-    rows: u32 = 0,
-    resets: u32 = 0,
+pub const AtlasUse = struct { entries: u32 = 0, rows: u32 = 0, resets: u32 = 0, misses: u64 = 0 };
+
+/// Successful SDL renderer API calls. The driver can merge or split them into hardware draws.
+pub const Calls = struct {
+    clear: u32 = 0,
+    draw_color: u32 = 0,
+    fill: u32 = 0,
+    clip: u32 = 0,
+    flush: u32 = 0,
+    texture: u32 = 0,
+    tint: u32 = 0,
+    upload: u32 = 0,
+    upload_rgba_bytes: u64 = 0,
 };
 
-pub const Stats = struct {
-    frames: u32 = 0,
-    /// The time from the start of a frame's build to the end of its present.
-    time_us_total: u64 = 0,
-    time_us_max: u64 = 0,
-    draws: std.EnumArray(Kind, u64) = .initFill(0),
-    /// The atlas after the last frame.
-    atlas: AtlasUse = .{},
-
-    /// Adds one frame that took `time_us`.
-    pub fn add(stats: *Stats, frame: *const Frame, time_us: u64, atlas: AtlasUse) void {
-        std.debug.assert(stats.frames < WINDOW_FRAMES);
-        stats.frames += 1;
-        stats.time_us_total += time_us;
-        stats.time_us_max = @max(stats.time_us_max, time_us);
-        for (frame.commands) |command| {
-            const kind = std.meta.activeTag(command.kind);
-            stats.draws.set(kind, stats.draws.get(kind) + 1);
-        }
-        stats.atlas = atlas;
-    }
-
-    /// The window holds `WINDOW_FRAMES` frames: write it.
-    pub fn full(stats: *const Stats) bool {
-        return stats.frames >= WINDOW_FRAMES;
-    }
-
-    /// Writes one line for the frames since the last write, then starts a new window. With no
-    /// frame it writes nothing.
-    pub fn write(stats: *Stats, out: *std.Io.Writer) std.Io.Writer.Error!void {
-        if (stats.frames == 0) return;
-        const frames: u64 = stats.frames;
-        const average_ms = @as(f64, @floatFromInt(stats.time_us_total / frames)) / 1000;
-        const max_ms = @as(f64, @floatFromInt(stats.time_us_max)) / 1000;
-        try out.print("metrics: {d} frames, frame ms avg {d:.2} max {d:.2}, draws per frame", .{
-            frames,
-            average_ms,
-            max_ms,
-        });
-        for (std.enums.values(Kind)) |kind| {
-            try out.print(" {t} {d}", .{ kind, @divFloor(stats.draws.get(kind), frames) });
-        }
-        const atlas = stats.atlas;
-        try out.print(", atlas {d}/{d} entries {d}/{d} rows {d} resets\n", .{
-            atlas.entries,
-            font.ENTRIES_MAX,
-            atlas.rows,
-            font.ATLAS_SIDE,
-            atlas.resets,
-        });
-        try out.flush();
-        stats.* = .{};
-    }
+pub const Sample = struct {
+    ns: std.EnumArray(Zone, u64) = .initFill(0),
+    measure_calls: u32 = 0,
+    measure_bytes: u64 = 0,
+    calls: Calls = .{},
 };
 
-/// The stats of a frame loop and the writer of their lines.
+pub const CountingAllocator = @import("allocation_stats.zig").CountingAllocator;
+
 pub const Report = struct {
-    stats: Stats = .{},
     out: *std.Io.Writer,
+    memory: *CountingAllocator,
+    builds: u64 = 0,
+    wakes: u64 = 0,
+    first_allocation: u64 = 0,
+    count: u8 = 0,
+    windows: std.EnumArray(Zone, [WINDOW_FRAMES]u64) = undefined,
 
-    /// Adds a frame; a full window goes out as one line.
+    pub fn wait(report: *Report, timeout_ms: ?u32) std.Io.Writer.Error!void {
+        try report.out.print("metrics_wait indefinite={d} timeout_ms={?d}\n", .{
+            @intFromBool(timeout_ms == null), timeout_ms,
+        });
+        try report.out.flush();
+    }
+
+    pub fn wake(report: *Report, result: ymui.renderer.Wake, sdl_events: u32) std.Io.Writer.Error!void {
+        if (sdl_events != 0) report.wakes += 1;
+        try report.out.print("metrics_wake result={t} event_wakes={d} sdl_events={d}\n", .{
+            std.meta.activeTag(result), report.wakes, sdl_events,
+        });
+        try report.out.flush();
+    }
+
+    pub fn begin(report: *Report) void {
+        report.first_allocation = report.memory.snapshot().allocations;
+        report.builds += 1;
+    }
+
     pub fn add(
         report: *Report,
         frame: *const Frame,
-        time_us: u64,
+        sample: *const Sample,
+        reason: Reason,
+        presents: u64,
         atlas: AtlasUse,
     ) std.Io.Writer.Error!void {
-        report.stats.add(frame, time_us, atlas);
-        if (report.stats.full()) try report.stats.write(report.out);
+        const out = report.out;
+        const mem = report.memory.snapshot();
+        try out.print("metrics_frame build={d} present={d} reason={t} ymui_commands={d}", .{
+            report.builds, presents, reason, frame.commands.len,
+        });
+        var kinds: std.EnumArray(Kind, u32) = .initFill(0);
+        for (frame.commands) |cmd| {
+            const kind = std.meta.activeTag(cmd.kind);
+            kinds.set(kind, kinds.get(kind) + 1);
+        }
+        for (std.enums.values(Kind)) |kind| try out.print(" cmd_{t}={d}", .{ kind, kinds.get(kind) });
+        for (std.enums.values(Zone)) |zone| {
+            report.windows.getPtr(zone)[report.count] = sample.ns.get(zone);
+            try out.print(" {t}_ns={d}", .{ zone, sample.ns.get(zone) });
+        }
+        inline for (@typeInfo(Calls).@"struct".field_names) |field| {
+            try out.print(" sdl_" ++ field ++ "={d}", .{@field(sample.calls, field)});
+        }
+        try out.print(" measure_calls={d} measure_bytes={d} atlas_entries={d} atlas_rows={d}" ++
+            " atlas_resets_total={d} atlas_misses_total={d} allocations={d} live_bytes={d}" ++
+            " peak_bytes={d} gpu_ns=na hardware_draws=na", .{
+            sample.measure_calls, sample.measure_bytes,                      atlas.entries,  atlas.rows,     atlas.resets,
+            atlas.misses,         mem.allocations - report.first_allocation, mem.live_bytes, mem.peak_bytes,
+        });
+        if (frame.refresh) |source| try out.print(" refresh={s}:{d}", .{ source.file, source.line });
+        try out.print(" wake_at_ms={?d}\n", .{frame.wake_at_ms});
+        try out.flush();
+        report.count += 1;
+        if (report.count == WINDOW_FRAMES) try report.finish();
     }
 
-    /// Writes the frames of the last window that is not full.
     pub fn finish(report: *Report) std.Io.Writer.Error!void {
-        try report.stats.write(report.out);
+        const n: usize = report.count;
+        if (n == 0) return;
+        try report.out.print("metrics_summary samples={d}", .{n});
+        for (std.enums.values(Zone)) |zone| {
+            const sorted = report.windows.getPtr(zone)[0..n];
+            std.mem.sort(u64, sorted, {}, std.sort.asc(u64));
+            try report.out.print(" {t}_ns_p50={d} {t}_ns_p95={d} {t}_ns_max={d}", .{
+                zone, sorted[rank(n, 50)], zone, sorted[rank(n, 95)], zone, sorted[n - 1],
+            });
+        }
+        try report.out.writeByte('\n');
+        try report.out.flush();
+        report.count = 0;
     }
 };
 
-/// The microseconds from `start` until now, on the awake clock.
-pub fn elapsed_us(io: std.Io, start: std.Io.Timestamp) u64 {
-    return @intCast(@max(start.untilNow(io, .awake).toMicroseconds(), 0));
+/// Nearest rank, converted to a zero-based index.
+fn rank(n: usize, percentile: u8) usize {
+    std.debug.assert(n > 0 and n <= WINDOW_FRAMES);
+    return @divFloor(n * percentile + 99, 100) - 1;
+}
+
+test "gui frame stats: percentiles include the last sample in a short window" {
+    try std.testing.expectEqual(0, rank(1, 95));
+    try std.testing.expectEqual(1, rank(3, 50));
+    try std.testing.expectEqual(2, rank(3, 95));
+    try std.testing.expectEqual(113, rank(120, 95));
+}
+
+test "gui frame stats: idle wakes are not builds or presents" {
+    const frame: Frame = .{ .metrics = .cells(1, 1), .commands = &.{}, .data = &.{}, .text = "" };
+    var memory = CountingAllocator.init(std.testing.io, std.testing.allocator);
+    var buffer: [4096]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buffer);
+    var report: Report = .{ .memory = &memory, .out = &out };
+    try report.wait(null);
+    try report.wake(.timeout, 0);
+    try report.wake(.input, 2);
+    try std.testing.expectEqual(1, report.wakes);
+    try std.testing.expectEqual(0, report.builds);
+    report.begin();
+    var sample: Sample = .{};
+    sample.ns.set(.frame, 1000);
+    try report.add(&frame, &sample, .initial, 1, .{});
+    report.begin();
+    sample.ns.set(.frame, 100);
+    try report.add(&frame, &sample, .input, 2, .{});
+    try report.finish();
+    try std.testing.expectEqual(0, report.count);
+    try std.testing.expect(std.mem.find(u8, out.buffered(), "build=2 present=2 reason=input ymui_commands=0") != null);
+    try std.testing.expect(std.mem.find(u8, out.buffered(), "samples=2 frame_ns_p50=100 frame_ns_p95=1000 frame_ns_max=1000") != null);
 }
 
 /// The atlas use of `atlas` now.
@@ -107,47 +164,8 @@ pub fn atlas_use(atlas: *const font.Atlas) AtlasUse {
         .entries = atlas.entries.count(),
         .rows = @as(u32, atlas.shelf_y) + atlas.shelf_height,
         .resets = atlas.resets,
+        .misses = atlas.misses,
     };
-}
-
-test "gui frame stats: a window of frames is one bounded line, and the next starts empty" {
-    const color: ymui.command.Rgba = .{ .a = 0xff };
-    const commands = [_]ymui.Command{
-        .{ .box = .{}, .kind = .{ .rectangle = .{ .color = color } } },
-        .{ .box = .{}, .kind = .{ .rectangle = .{ .color = color } } },
-        .{
-            .box = .{},
-            .kind = .{ .text = .{ .text = .{ .start = 0, .len = 2 }, .color = color } },
-        },
-    };
-    const frame: Frame = .{
-        .metrics = .cells(10, 2),
-        .commands = &commands,
-        .data = &.{},
-        .text = "hi",
-    };
-    var stats: Stats = .{};
-    var buffer: [512]u8 = undefined;
-    var out: std.Io.Writer = .fixed(&buffer);
-    // No frame: no line.
-    try stats.write(&out);
-    try std.testing.expectEqual(0, out.buffered().len);
-
-    stats.add(&frame, 2000, .{ .entries = 10, .rows = 40, .resets = 0 });
-    stats.add(&frame, 3500, .{ .entries = 12, .rows = 48, .resets = 1 });
-    try std.testing.expect(!stats.full());
-    try stats.write(&out);
-    try std.testing.expectEqualStrings(
-        "metrics: 2 frames, frame ms avg 2.75 max 3.50, draws per frame rectangle 2 border 0 " ++
-            "text 1 image 0 scissor_start 0 scissor_end 0 overlay_start 0 overlay_end 0 " ++
-            "custom 0, atlas 12/4096 entries 48/1024 rows 1 resets\n",
-        out.buffered(),
-    );
-    try std.testing.expectEqual(0, stats.frames);
-    try std.testing.expectEqual(0, stats.draws.get(.rectangle));
-
-    for (0..WINDOW_FRAMES) |_| stats.add(&frame, 1000, .{});
-    try std.testing.expect(stats.full());
 }
 
 test "gui frame stats: the atlas use of an empty atlas" {

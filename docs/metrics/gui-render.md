@@ -79,3 +79,41 @@ below refer to that separate repository revision.
 Main has neither this retained screen target nor a scroll-blit equivalence check on its
 GUI paint path. For G-R2, keep shape correctness, pixels reused, work submitted and final
 present as separate claims; a static gallery comparison can establish only the first.
+
+## Reading a window trace
+
+`--metrics` writes local, flushed records on stderr. It does not turn on continuous drawing.
+Use `--size WxH` for the *requested logical* size. Record `metrics_target` for the **actual**
+logical and drawable sizes and VSync interval; at 2× density request `960x540` to target
+1920 × 1080 drawable pixels. A window manager may give another size.
+
+* `metrics_wait` gives the requested wait, not a render. `metrics_wake` counts batches in which
+  SDL actually returned at least one event. It records the scheduler's result separately. A
+  timeout with zero SDL events is not an event wake. The watch's socket poll is not a build.
+* `metrics_frame` is emitted after a successful build. `build` increments on entry to frame
+  construction, `present` after `SDL_RenderPresent` succeeds. `reason` records the cause that
+  won the frame check. Dirty app state takes precedence over an input or a scheduled deadline.
+  `refresh` (if present) and `wake_at_ms` are requests made by the newly built frame.
+* Durations are monotonic wall-clock nanoseconds on the GUI thread, **not GPU timings**.
+  `frame` contains `app` (`screen.run`), `clay` (`Clay_EndLayout`), `paint` (clear and encode,
+  including uploads/explicit flushes) and `present` (time inside `SDL_RenderPresent`, including
+  any wait). These four subzones do not overlap; setup, command conversion and frame extras
+  also take time. **Do not add `measure` to these**: the renderer's measure callbacks run
+  inside their callers. Measurement counters exclude Clay cache hits. GPU work can run
+  concurrently with all CPU zones. Present duration is not isolated VSync wait or scanout.
+* `ymui_commands` and `cmd_*` count emitted commands. `sdl_*` counts successful painter API
+  calls; `sdl_tint` counts the two mod calls separately. `sdl_upload_rgba_bytes` sums pitch
+  times rows for successful `SDL_UpdateTexture` calls (including full uploads). Atlas misses
+  include glyphs, icons and shape masks, even entries with no pixels. Misses and resets are
+  lifetime totals; subtract successive values to get per-frame counts. A reset of the device
+  requires a texture upload but is not an eviction of the CPU atlas.
+* `metrics_summary` uses exact nearest-rank p50/p95 and max over the stated number of frames
+  (at most 120). The final short window is emitted on normal exit. Per-frame `allocations`
+  counts successful new allocations and moved remaps at the GUI's Zig allocator boundary
+  during frame construction and drawing. Live and peak bytes are requested lengths since
+  startup, not RSS; these exclude native fonts, SDL/driver, OS and process startup allocations.
+  The trace writer and percentile sort run **outside** `frame`. Clocks and allocation accounting
+  still add overhead when enabled.
+* This SDL renderer API exposes neither GPU timestamps nor hardware draw counters. Both are
+  `na`, not zero. SDL can batch a series of texture calls or flush them during an upload.
+  No backend name or offscreen trace identifies the hardware draw count.
