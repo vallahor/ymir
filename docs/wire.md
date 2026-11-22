@@ -163,7 +163,7 @@ later `initialize` replies.
 | `share/create` | admin | unsupported | `session`, `level`, `label`, `expires_in` | `{link, url, token}` |
 | `share/list` | admin | unsupported | `session` | `{links}` |
 | `share/revoke` | admin | unsupported | `session`, `id` | `{}` |
-| `settings/schema` | view | unsupported | `session` | `{settings}` |
+| `settings/schema` | view | runner | `session` | `{settings}` |
 | `fs/list` | view | unsupported | `session`, `path`, `glob`, `limit` | `{entries}` |
 | `fs/read` | view | unsupported | `session`, `path`, `range` | `{text or base64, size}` |
 | `fs/write` | drive | unsupported | `session`, `path`, `base64` | `{}` |

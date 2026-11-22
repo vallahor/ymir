@@ -1092,6 +1092,27 @@ fn send(fixture: *Fixture, runner: *Runner, line: []const u8) ![]u8 {
     return fixture.take();
 }
 
+test "runner: settings/schema lists every key of the table with its type, scopes and default" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try fixture.open();
+    defer runner.close();
+    const out = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"settings/schema\",\"params\":{\"session\":\"s_1\"}}");
+    defer testing.allocator.free(out);
+    try testing.expect(count(out, "\"id\":4,\"result\":{\"settings\":[") == 1);
+    try testing.expectEqual(@as(usize, std.enums.values(@import("../settings/table.zig").Key).len), count(out, "{\"key\":"));
+    // A choice with a default, at every layer that may set a value.
+    try testing.expect(count(out, "{\"key\":\"mode\",\"type\":\"string\",\"scopes\":[\"global\",\"project_shared\",\"project\",\"session\"],\"default\":\"auto\"}") == 1);
+    // No default: the field is left out.
+    try testing.expect(count(out, "{\"key\":\"model\",\"type\":\"string\",\"scopes\":[\"global\",\"project_shared\",\"project\",\"session\"]}") == 1);
+    try testing.expect(count(out, "{\"key\":\"secret_grants\",\"type\":\"array\",\"scopes\":[\"project\",\"session\"]}") == 1);
+    try testing.expect(count(out, "{\"key\":\"env\",\"type\":\"object\",\"scopes\":[\"global\",\"project\"]}") == 1);
+    // Any JSON value goes out as an object.
+    try testing.expect(count(out, "{\"key\":\"secrets\",\"type\":\"object\",\"scopes\":[\"global\",\"project\"]}") == 1);
+    try testing.expect(count(out, "{\"key\":\"review_timeout\",\"type\":\"integer\",") == 1);
+    try testing.expect(count(out, "{\"key\":\"codemode_preferred\",\"type\":\"boolean\",") == 1);
+}
+
 test "runner: a hand edit with a new mtime or size is seen by the next settings/read without a reload" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
