@@ -99,7 +99,7 @@ pub fn utf8_prefix(text: []const u8, bytes_max: usize) []const u8 {
 /// The text measure in logical pixels: one line of the role's font at the physical size, and
 /// the role's leading. Keep the fractional pen for adjacent styled spans.
 pub fn measure(fonts: *const font.Fonts, role: TextRole, text: []const u8, scale: Scale) Size {
-    const sized = fonts.sized(role, scale.ui * scale.density);
+    const sized = fonts.sized_scaled(role, scale.ui, scale.density);
     var run: font.Run = .{ .fonts = fonts, .sized = sized, .bytes = text };
     // The run ends at the text's end or at RUN_CODEPOINTS_MAX.
     while (run.next()) |_| {}
@@ -457,7 +457,7 @@ pub fn Painter(comptime Backend: type) type {
                 );
                 return;
             };
-            const sized = fonts.sized(role, p.scale.ui * p.scale.density);
+            const sized = fonts.sized_scaled(role, p.scale.ui, p.scale.density);
             const box_height: f32 = @floatFromInt(box.height);
             const top = @as(f32, @floatFromInt(box.y)) + (box_height - sized.line) / 2;
             const baseline: i32 = @intFromFloat(@round(top + sized.ascent));

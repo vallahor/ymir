@@ -406,7 +406,7 @@ fn load_fixture(app: *App, io: std.Io, arena: std.mem.Allocator, path: []const u
     if (fixture.snapshot) |snapshot| try app.timeline.load(arena, snapshot);
     app.composer.set_text(fixture.draft);
     if (fixture.settings.len > app.palette.schema.entries.len) return error.TooManySettings;
-    for (fixture.settings) |setting| app.take_setting(setting.key, setting.value);
+    for (fixture.settings) |setting| app.take_setting(setting);
     if (fixture.stats) |stats| app.status.set_stats(stats);
     if (fixture.weekly_percent) |pct| {
         if (pct > 100) return error.InvalidQuota;

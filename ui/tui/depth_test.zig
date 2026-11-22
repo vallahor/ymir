@@ -48,7 +48,7 @@ fn frame_text(arena: std.mem.Allocator, depth: diff.Depth) ![]const u8 {
     const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena, snapshot_json, options);
     try app.timeline.load(arena, snapshot);
     // The colors of one preset, whatever the default.
-    app.take_setting("theme", .{ .string = "targino" });
+    app.take_setting(.{ .key = "theme", .value = .{ .string = "targino" } });
     var r: Renderer = undefined;
     try r.init(gpa, testing.io, COLS, ROWS, .{ .depth = depth });
     defer r.deinit();
@@ -126,7 +126,7 @@ test "tui theme: the picker's preview changes the canvas color of the cells at o
     const sessions = [_]wire.SessionSummary{.{ .id = "s_a", .status = .idle }};
     try app.set_sessions(&sessions);
     try app.set_current("s_a");
-    app.take_setting("theme", .{ .string = "catppuccin_mocha" });
+    app.take_setting(.{ .key = "theme", .value = .{ .string = "catppuccin_mocha" } });
     var r: Renderer = undefined;
     try r.init(gpa, testing.io, COLS, ROWS, .{ .depth = .truecolor });
     defer r.deinit();

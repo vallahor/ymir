@@ -63,8 +63,9 @@ pub const DrawOptions = struct {
     focused: bool,
     /// The open session's timeline: its user messages are the history of Up and Down.
     timeline: *const Timeline,
-    /// The frame lines the composer may take.
-    lines_max: u16,
+    /// The height available to the editor, footer and notice.
+    height: f32,
+    visible_lines: u16,
 };
 
 pub const DrawResult = struct {
@@ -97,6 +98,9 @@ const PasteChip = struct {
 };
 
 pub const Composer = struct {
+    /// Session drafts and history store text alone.
+    exclude: bool = false,
+    exclude_id: ymui.Id = .none,
     bytes: [TEXT_BYTES_MAX]u8 = undefined,
     len: u32 = 0,
     /// Where the caret goes in the next frame, after a change from outside the box.
@@ -125,7 +129,7 @@ pub const Composer = struct {
     notice_level: NoticeLevel = .info,
     /// The frame lines of the last frame's layout: a change moves the box, and the next frame
     /// places the caret in the new box.
-    lines_drawn: u16 = 0,
+    height_drawn: f32 = 0,
 
     pub fn deinit(composer: *Composer, gpa: Allocator) void {
         composer.history.deinit(gpa);
@@ -144,6 +148,7 @@ pub const Composer = struct {
 
     /// Puts `value` in the box with the caret at its end; a longer text keeps its start.
     pub fn set_text(composer: *Composer, value: []const u8) void {
+        composer.exclude = false;
         const kept = markdown.clip_utf8(value, TEXT_BYTES_MAX);
         @memcpy(composer.bytes[0..kept.len], kept);
         composer.len = @intCast(kept.len);
@@ -368,6 +373,7 @@ pub const Composer = struct {
     /// The box comes to the session `key`: its draft comes back, unless the box got a text
     /// meanwhile; that text belongs to the session now.
     pub fn arrive(composer: *Composer, key: []const u8) void {
+        composer.exclude = false;
         composer.history_cursor = null;
         composer.draft.clearRetainingCapacity();
         const index = composer.find_draft(key) orelse return;
@@ -443,20 +449,74 @@ pub const Composer = struct {
         return @intCast(@min(breaks + 1, LINES_MAX));
     }
 
-    /// The frame lines of the composer: the notice line and the box with its border.
-    pub fn frame_lines(composer: *const Composer, ctx: *const Context) u16 {
+    /// The card stays centered when the timeline reaches its comfortable reading width.
+    pub fn card_width(metrics: *const ymui.Metrics, pane: f32) f32 {
+        const inset: f32 = @floatFromInt(metrics.space(.md));
+        const available = @max(0, pane - 2 * inset);
+        const comfortable_width = 736 * metrics.line / 20;
+        return if (metrics.unit == .pixel) @min(available, comfortable_width) else available;
+    }
+
+    pub const Extent = struct { height: f32, visible_lines: u16 };
+
+    fn wrap_width(metrics: *const ymui.Metrics, width: f32) f32 {
+        const sides: f32 = @floatFromInt(metrics.space(.toolbar_pad) + metrics.space(.text_pad));
+        const caret: f32 = @floatFromInt(metrics.border(.thin));
+        return @max(1, width - 2 * sides - caret);
+    }
+
+    pub fn extent(
+        composer: *const Composer,
+        ctx: *const Context,
+        pane_height: f32,
+        width: f32,
+    ) Extent {
+        const metrics = &ctx.metrics;
+        if (metrics.unit == .cell) return .{
+            .height = @floatFromInt(composer.frame_lines(ctx)),
+            .visible_lines = composer.text_lines(),
+        };
+        const pitch = ctx.text_size(.ui, " ").height;
+        const top: f32 = @floatFromInt(metrics.space(.sm));
+        const inner: f32 = @floatFromInt(metrics.space(.text_pad));
+        const minimum = 3 * metrics.line;
+        const cap = @max(minimum, pane_height * 0.30);
+        const lines_max: u16 = @intFromFloat(@min(@ceil(cap / pitch), std.math.maxInt(u16)));
+        const lines = ymui.text_input.desired_line_count(
+            ctx,
+            composer.text(),
+            .ui,
+            wrap_width(metrics, width),
+            lines_max,
+        );
+        const wanted = pitch * @as(f32, @floatFromInt(lines)) + 2 * inner + top;
+        const editor = std.math.clamp(wanted, minimum, cap);
+        const footer_height = footer.height(metrics);
+        return .{
+            .height = editor + footer_height + composer.notice_lines() * metrics.line,
+            .visible_lines = @intFromFloat(@max(1, @floor((editor - top - 2 * inner) / pitch))),
+        };
+    }
+
+    /// Cells reserve complete rows for the field and its controls.
+    fn frame_lines(composer: *const Composer, ctx: *const Context) u16 {
         const frame_metrics = &ctx.metrics;
         const line_height = ctx.text_size(.ui, " ").height;
         const padding: f32 = @floatFromInt(frame_metrics.space(.md));
         const text_height = line_height * @as(f32, @floatFromInt(composer.text_lines()));
-        const minimum: f32 = switch (frame_metrics.unit) {
-            .cell => line_height,
-            .pixel => frame_metrics.line * 3 - padding,
-        };
-        const box = @max(minimum, text_height) + 2 * padding + footer.diameter(frame_metrics);
-        const tagged = composer.notice_len > 0 or composer.shell() != null;
-        const notice_height: f32 = if (tagged) frame_metrics.line else 0;
+        assert(frame_metrics.unit == .cell);
+        const box = text_height + 2 * padding + footer.diameter(frame_metrics);
+        const notice_height = composer.notice_lines() * frame_metrics.line;
         return @intFromFloat(@ceil((box + notice_height) / frame_metrics.line));
+    }
+
+    fn notice_lines(composer: *const Composer) f32 {
+        return @floatFromInt(@as(u8, @intFromBool(composer.notice_len > 0)) +
+            @intFromBool(composer.shell() != null));
+    }
+
+    pub fn exclude_focused(composer: *const Composer, ctx: *const Context) bool {
+        return composer.exclude_id != .none and ctx.focus == composer.exclude_id;
     }
 
     /// The notice line and the box. Up and Down that the box leaves step the history.
@@ -467,13 +527,13 @@ pub const Composer = struct {
         options: DrawOptions,
     ) (ymui.context.Error || Allocator.Error)!DrawResult {
         const frame_metrics = &ctx.metrics;
-        const lines = @min(composer.frame_lines(ctx), options.lines_max);
-        if (lines != composer.lines_drawn) ctx.refresh(@src());
-        composer.lines_drawn = lines;
+        const pixels = frame_metrics.unit == .pixel;
+        if (options.height != composer.height_drawn) ctx.refresh(@src());
+        composer.height_drawn = options.height;
         _ = try ymui.column_begin(ctx, @src(), .{
             .tag = "composer",
             .width = .grow,
-            .height = .{ .fixed = @as(f32, @floatFromInt(lines)) * frame_metrics.line },
+            .height = .{ .fixed = options.height },
             .align_y = .end,
         });
         if (composer.notice_len > 0) {
@@ -491,16 +551,35 @@ pub const Composer = struct {
                 .wrap = .none,
             });
             ymui.row_end(ctx);
-        } else if (composer.shell()) |kind| {
+        }
+        composer.exclude_id = .none;
+        if (composer.shell()) |kind| {
             // The tag says what Enter does before the line goes.
             _ = try ymui.row_begin(ctx, @src(), .{
                 .width = .grow,
                 .height = .{ .fixed = frame_metrics.line },
                 .clip_x = true,
+                .align_y = .center,
+                .gap = .sm,
             });
+            composer.exclude_id = try ctx.make_id(@src(), .none);
+            const hit = try ymui.element.interact(ctx, @src(), composer.exclude_id, .{
+                .disabled = !options.focused,
+            });
+            if (hit.fired()) composer.exclude = !composer.exclude;
+            try ymui.element.box_open(ctx, composer.exclude_id, .{
+                .tag = "shell_exclude",
+                .semantic = .toggle,
+                .padding_x = .xs,
+                .fill = if (hit.focused) .selection else if (hit.hovered) .hover else .surface,
+            });
+            const label = " Exclude from model context (F6)";
+            const state = if (composer.exclude) "[x]" ++ label else "[ ]" ++ label;
+            _ = try ymui.label(ctx, @src(), state, .{ .role = .small, .wrap = .none });
+            ymui.box_end(ctx);
             _ = try ymui.label(ctx, @src(), switch (kind) {
-                .sandboxed => "! shell line: the policy check and the sandbox",
-                .bypass => "!! shell line: no policy check, no sandbox",
+                .sandboxed => "! policy and sandbox",
+                .bypass => "!! no policy check, no sandbox",
             }, .{
                 .tag = "shell_tag",
                 .color = switch (kind) {
@@ -515,13 +594,22 @@ pub const Composer = struct {
             .tag = "prompt_card",
             .width = .grow,
             .height = .grow,
-            .padding = .md,
+            .padding = if (pixels) .none else .md,
+            .overlay_border = pixels,
             .border = if (options.focused) .focus else .thin,
             .border_color = if (options.focused) .focus else .border,
             .fill = .background,
             .radius = .pill,
             .clip_y = true,
         });
+        if (pixels) {
+            _ = try ymui.column_begin(ctx, @src(), .{
+                .width = .grow,
+                .height = .grow,
+                .padding_x = .toolbar_pad,
+                .padding_top = .sm,
+            });
+        }
         try composer.undo.reserve(gpa);
         var paste_chip: PasteChip = .{ .tokens = &composer.tokens, .gpa = gpa };
         var buffer: TextBuffer = .{
@@ -533,17 +621,20 @@ pub const Composer = struct {
         const input = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
             .tag = "prompt",
             .embedded = true,
+            .embedded_padding = if (pixels) .text_pad else .none,
+            .height = if (pixels) .grow else null,
             .multiline = true,
+            .wrap_width = if (pixels) wrap_width(frame_metrics, options.width) else null,
             .enter = .submit,
             .history_keys = true,
-            .focus = options.focused,
-            .lines = composer.text_lines(),
+            .focus = options.focused and !composer.exclude_focused(ctx),
+            .lines = options.visible_lines,
             .undo = &composer.undo,
             .word_scope = mention_file.word_scope,
             .chips = mention_file.chip_next,
             .paste_hook = .{ .context = &paste_chip, .function = PasteChip.hook },
         });
-        try ymui.spacer(ctx, @src(), .none);
+        if (pixels) ymui.column_end(ctx) else try ymui.spacer(ctx, @src(), .none);
         const action = try footer.draw(
             ctx,
             options.status,
@@ -558,11 +649,22 @@ pub const Composer = struct {
         composer.undo_kept = buffer.undo_kept;
         composer.caret = input.caret;
         if (input.changed) composer.own_text();
+        if (input.prefix_since != 0 or composer.shell() == null) composer.exclude = false;
         ymui.column_end(ctx);
         // The frame placed the box for the text before the keys: the next frame fits the new
         // text.
-        if (composer.frame_lines(ctx) != composer.lines_drawn) ctx.refresh(@src());
+        if (input.changed) ctx.refresh(@src());
         if (input.changed and composer.notice_level == .info) composer.clear_notice();
+        if (options.focused and composer.shell() != null) {
+            for (ctx.frame_events()[input.prefix_since..]) |*event| {
+                if (event.handled or event.data != .key) continue;
+                const key = event.data.key;
+                if (key.code != .f6 or !key.mods.is_none()) continue;
+                ctx.handle(event, @src());
+                if (key.action == .press) composer.exclude = !composer.exclude;
+                ctx.refresh(@src());
+            }
+        }
         if (input.focused) try composer.history_keys(gpa, ctx, options.timeline);
         return .{ .action = action, .submitted = input.submitted, .focused = input.focused };
     }

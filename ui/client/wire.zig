@@ -20,7 +20,17 @@ pub const ItemStatus = enum { running, completed, failed };
 pub const TurnMode = enum { steer, queue };
 /// `session/subscribe` `snapshot`: `auto` sends a snapshot only to a client with no state.
 pub const SnapshotMode = enum { auto, full, none };
-pub const WriteScope = enum { session, project, global };
+pub const WriteScope = enum {
+    session,
+    project,
+    global,
+
+    pub fn layer(scope: WriteScope) SettingLayer {
+        return switch (scope) {
+            inline else => |which| @field(SettingLayer, @tagName(which)),
+        };
+    }
+};
 /// Who found the paths of `x-ymir/files/find`.
 pub const SearchBackend = enum { fff, rg, builtin };
 pub const Level = enum { view, mail, drive, admin };
@@ -94,6 +104,7 @@ pub const Method = enum {
     @"session/create",
     @"session/fork",
     @"session/subscribe",
+    @"session/policy_log",
     @"session/unsubscribe",
     @"session/stats",
     @"session/read",
@@ -347,6 +358,22 @@ pub const SessionParams = struct {
     session: []const u8,
 };
 
+pub const PolicyLogParams = struct {
+    session: []const u8,
+    limit: ?i64 = null,
+};
+
+pub const PolicyLogResult = struct {
+    events: []const Row = &.{},
+
+    pub const Decision = enum { deny, ask, sandbox_deny, user_bypass };
+    pub const Row = struct {
+        call_id: []const u8,
+        action: []const u8,
+        decision: Decision,
+    };
+};
+
 pub const SessionStats = struct {
     tokens: i64 = 0,
     cost: f64 = 0,
@@ -455,8 +482,9 @@ pub const ModelListResult = struct {
     models: []const ModelInfo = &.{},
 };
 
-/// A setting in force. The layer that gives it is not read here.
+/// A setting in force. A snapshot without its source leaves the layer unknown.
 pub const SettingValue = struct {
+    scope: ?SettingLayer = null,
     key: []const u8,
     value: Value = .null,
 };
@@ -628,6 +656,7 @@ pub fn Params(comptime method: Method) type {
         .@"session/create" => SessionCreateParams,
         .@"session/fork" => ForkParams,
         .@"session/subscribe" => SubscribeParams,
+        .@"session/policy_log" => PolicyLogParams,
         .@"session/unsubscribe",
         .@"session/stats",
         .@"session/read",
@@ -659,6 +688,7 @@ pub fn Result(comptime method: Method) type {
         .@"project/sessions" => ProjectSessionsResult,
         .@"session/create", .@"session/fork" => SessionResult,
         .@"session/subscribe" => SubscribeResult,
+        .@"session/policy_log" => PolicyLogResult,
         .@"session/unsubscribe", .@"workers/cancel" => Empty,
         .@"workers/list" => WorkersListResult,
         .@"session/stats" => SessionStats,

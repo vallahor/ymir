@@ -110,6 +110,7 @@ pub const Glyph = union(enum) {
 
 /// A face at an em size in physical pixels, with its line in the same pixels.
 pub const Sized = struct {
+    /// Zero for bundled fonts. A native slot includes its optical point size.
     slot: u32 = 0,
     face: Face,
     pixels: u16,
@@ -173,13 +174,19 @@ pub const Fonts = struct {
         return fonts.faces.getPtrConst(face);
     }
 
-    /// The font of `role` at `pixels_per_logical` (the ui scale times the density).
-    pub fn sized(fonts: *const Fonts, role: TextRole, pixels_per_logical: f32) Sized {
+    /// The role at its default logical size and the given display density.
+    pub fn sized(fonts: *const Fonts, role: TextRole, density: f32) Sized {
+        return fonts.sized_scaled(role, 1, density);
+    }
+
+    pub fn sized_scaled(fonts: *const Fonts, role: TextRole, ui: f32, density: f32) Sized {
         const role_font = fonts.roles.get(role);
-        const wanted = @round(role_font.size * pixels_per_logical);
+        const wanted = @round(role_font.size * (ui * density));
         const pixels: u16 = @intFromFloat(std.math.clamp(wanted, PIXELS_MIN, PIXELS_MAX));
         if (system.available) if (fonts.native) |set| {
-            const slot = system.ym_fonts_slot(set, native_slot(role_font.face), role_font.size);
+            const logical_size = @round(role_font.size * ui);
+            const points: u32 = @intFromFloat(std.math.clamp(logical_size, PIXELS_MIN, PIXELS_MAX));
+            const slot = system.ym_fonts_face(set, native_kind(role_font.face), points);
             var result: Sized = .{
                 .slot = slot,
                 .face = role_font.face,
@@ -187,14 +194,10 @@ pub const Fonts = struct {
                 .ascent = 0,
                 .line = 0,
             };
-            if (system.ym_fonts_metrics(
-                set,
-                slot,
-                pixels,
-                &result.ascent,
-                &result.line,
-            ))
-                return result;
+            if (slot != 0) {
+                if (system.ym_fonts_metrics(set, slot, pixels, &result.ascent, &result.line))
+                    return result;
+            }
         };
         const face_info = fonts.info(role_font.face);
         const scale = scale_of(face_info, pixels);
@@ -213,10 +216,27 @@ pub const Fonts = struct {
     /// The glyph of `codepoint`: from `face`, else from the first other face that has it, else
     /// its shape (a UI symbol), else a tofu box.
     pub fn glyph(fonts: *const Fonts, face: Face, codepoint: u21) Glyph {
-        if (system.available) if (fonts.native) |set| {
-            const key = system.ym_fonts_lookup(set, native_slot(face), codepoint);
-            if (key != 0) return .{ .font = .{ .face = face, .index = key } };
+        return fonts.glyph_at(face, fonts.default_slot(face), codepoint);
+    }
+
+    fn default_slot(fonts: *const Fonts, face: Face) u32 {
+        const role: TextRole = switch (face) {
+            .sans => .ui,
+            .sans_bold => .bold,
+            .mono => .mono,
         };
+        if (system.available) if (fonts.native) |set| {
+            const size: u32 = @intFromFloat(ROLES_DEFAULT.get(role).size);
+            return system.ym_fonts_face(set, native_kind(face), size);
+        };
+        return 0;
+    }
+
+    fn glyph_at(fonts: *const Fonts, face: Face, slot: u32, codepoint: u21) Glyph {
+        if (system.available and slot != 0) {
+            const key = system.ym_fonts_lookup(fonts.native.?, slot, codepoint);
+            if (key != 0) return .{ .font = .{ .face = face, .index = key } };
+        }
         if (fonts.find(face, codepoint)) |index| {
             return .{ .font = .{ .face = face, .index = index } };
         }
@@ -280,14 +300,14 @@ pub const Fonts = struct {
     /// The width of a cell of the code face at the em size `pixels`, in physical pixels.
     pub fn cell(fonts: *const Fonts, pixels: u16) f32 {
         if (system.available) if (fonts.native) |set| {
-            const space = system.ym_fonts_lookup(set, native_slot(.mono), ' ');
+            const space = system.ym_fonts_lookup(set, fonts.default_slot(.mono), ' ');
             if (space != 0) return system.ym_fonts_advance(set, space, pixels);
         };
         return fonts.cell_units * scale_of(fonts.info(.mono), pixels);
     }
 };
 
-fn native_slot(face: Face) u32 {
+fn native_kind(face: Face) u32 {
     return switch (face) {
         .sans => 1,
         .sans_bold => 2,
@@ -424,42 +444,43 @@ pub const Run = struct {
     pen: f32 = 0,
     /// The last glyph, for the kerning of the next one.
     previous: ?Glyph = null,
-    previous_scalar: u21 = 0,
+    /// Only single scalars participate in native pair positioning.
+    previous_scalar: ?u21 = null,
 
     pub fn next(run: *Run) ?Placed {
         while (run.index < run.bytes.len and run.count < RUN_CODEPOINTS_MAX) {
             const codepoint, const len = decode(run.bytes[run.index..]);
             run.index += len;
             run.count += 1;
-            if (is_invisible(codepoint)) continue;
-            const key = if (system.available and run.sized.slot != 0)
-                system.ym_fonts_lookup(run.fonts.native.?, run.sized.slot, codepoint)
-            else
-                0;
-            const single: Glyph = if (key != 0)
-                .{ .font = .{ .face = run.sized.face, .index = key } }
-            else
-                run.fonts.glyph(run.sized.face, codepoint);
-            const item = run.join_emoji(run.index - len, codepoint, single);
+            if (is_invisible(codepoint)) {
+                run.previous_scalar = null;
+                continue;
+            }
+            const glyph = run.fonts.glyph_at(run.sized.face, run.sized.slot, codepoint);
+            const end = run.index;
+            const item = run.join_emoji(end - len, codepoint, glyph);
+            const single = end == run.index;
             if (run.previous) |previous| {
                 if (system.available and run.sized.slot != 0 and run.sized.face.kerns() and
-                    previous == .font and item == .font and
-                    previous.font.index >> 16 == run.sized.slot and
-                    item.font.index >> 16 == run.sized.slot)
+                    previous == .font and item == .font and previous.font.index > 0xffff and
+                    item.font.index > 0xffff and single and run.previous_scalar != null)
                 {
                     run.pen += system.ym_fonts_pair(
                         run.fonts.native.?,
-                        run.sized.slot,
-                        run.sized.pixels,
-                        run.previous_scalar,
+                        previous.font.index,
+                        item.font.index,
+                        run.previous_scalar.?,
                         codepoint,
+                        run.sized.pixels,
                     );
-                } else run.pen += run.fonts.kern(previous, item, run.sized.pixels);
+                } else {
+                    run.pen += run.fonts.kern(previous, item, run.sized.pixels);
+                }
             }
+            run.previous_scalar = if (single) codepoint else null;
             const x = run.pen;
             run.pen += run.fonts.advance(item, run.sized.pixels);
             run.previous = item;
-            run.previous_scalar = codepoint;
             return .{ .glyph = item, .x = x };
         }
         return null;
@@ -482,12 +503,8 @@ pub const Run = struct {
             if (system.available) if (run.fonts.native) |set| {
                 const face = run.sized.face;
                 const bytes = run.bytes[start..run.index];
-                const key = system.ym_fonts_sequence(
-                    set,
-                    native_slot(face),
-                    bytes.ptr,
-                    @intCast(bytes.len),
-                );
+                const count: c_uint = @intCast(bytes.len);
+                const key = system.ym_fonts_sequence(set, run.sized.slot, bytes.ptr, count);
                 if (key != 0) return .{ .font = .{ .face = face, .index = key } };
             };
             return .{ .tofu = .two };
@@ -714,20 +731,11 @@ pub const Atlas = struct {
     fn draw_face_glyph(atlas: *Atlas, fonts: *const Fonts, item: FaceGlyph, pixels: u16) Entry {
         if (system.available and item.index > 0xffff) {
             var box: [4]i16 = undefined;
-            const bitmap = system.ym_fonts_draw(
-                fonts.native.?,
-                item.index,
-                pixels,
-                GLYPH_SIDE_MAX,
-                &box,
-            ) orelse return .{};
+            const bitmap = system.ym_fonts_draw(fonts.native.?, item.index, pixels, GLYPH_SIDE_MAX, &box) orelse return .{};
             const area = atlas.reserve(@intCast(box[2]), @intCast(box[3]));
             for (0..area.height) |row| {
                 const start = (@as(usize, area.y) + row) * ATLAS_SIDE + area.x;
-                @memcpy(
-                    atlas.pixels[start..][0..area.width],
-                    bitmap[row * area.width ..][0..area.width],
-                );
+                @memcpy(atlas.pixels[start..][0..area.width], bitmap[row * area.width ..][0..area.width]);
             }
             atlas.mark_dirty(area);
             return .{ .area = area, .offset_x = box[0], .offset_y = box[1] };
@@ -736,13 +744,7 @@ pub const Atlas = struct {
     }
 
     /// Each badge layer uses the same em square. Its offset is relative to the top left.
-    pub fn icon(
-        atlas: *Atlas,
-        fonts: *const Fonts,
-        face: IconFace,
-        codepoint: u21,
-        pixels: u16,
-    ) Entry {
+    pub fn icon(atlas: *Atlas, fonts: *const Fonts, face: IconFace, codepoint: u21, pixels: u16) Entry {
         const key: Key = .{ .icon = .{ .face = face, .codepoint = codepoint, .pixels = pixels } };
         if (atlas.entries.get(key)) |entry| return entry;
         atlas.room_for_one();
@@ -755,19 +757,13 @@ pub const Atlas = struct {
         var gap: c_int = 0;
         stb.stbtt_GetFontVMetrics(face_info, &ascent, &descent, &gap);
         const scale = scale_of(face_info, pixels);
-        const height: f32 = @floatFromInt(ascent + descent);
-        const baseline = (@as(f32, @floatFromInt(pixels)) + height * scale) / 2;
+        const baseline = (@as(f32, @floatFromInt(pixels)) + @as(f32, @floatFromInt(ascent + descent)) * scale) / 2;
         entry.offset_y += @intFromFloat(@round(baseline));
         atlas.entries.putAssumeCapacity(key, entry);
         return entry;
     }
 
-    fn draw_bitmap(
-        atlas: *Atlas,
-        face_info: *const stb.stbtt_fontinfo,
-        index: c_int,
-        pixels: u16,
-    ) Entry {
+    fn draw_bitmap(atlas: *Atlas, face_info: *const stb.stbtt_fontinfo, index: c_int, pixels: u16) Entry {
         const scale = scale_of(face_info, pixels);
         var x0: c_int = 0;
         var y0: c_int = 0;

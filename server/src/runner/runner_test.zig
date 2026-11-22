@@ -2501,6 +2501,126 @@ test "runner: the next turn's prompt has each ended shell line first, but not on
     try testing.expectEqual(@as(usize, 0), count(next, "echo seen"));
 }
 
+test "runner: excluded shell commands stay in history but not in the provider request" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fake = @import("../providers/fake.zig");
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var system: @import("../clock.zig").SystemClock = .init(io);
+    var procs: procs_module.Procs = undefined;
+    try start_shells(fixture, &procs, &system);
+    defer procs.deinit();
+    var gate = try mode_gate(fixture, .ask);
+    defer gate.deinit();
+
+    var provider = try fake.Server.init(io, 0, &.{.{ .script = .{} }});
+    defer provider.deinit(io, gpa);
+    var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
+    defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
+    var url: [64]u8 = undefined;
+    const descriptor: @import("../providers/descriptor.zig").Descriptor = .{
+        .id = "fake",
+        .base_url = provider.url(&url),
+        .auth = .bearer,
+        .wire = .chat,
+    };
+    var native: @import("../agent/agent.zig").Native = .init(gpa, io, system.clock(), .{
+        .descriptor = &descriptor,
+        .credential = .{ .secret = "test" },
+        .model = "m",
+        .session = "s_1",
+        .parts = .{ .cwd = fixture.root, .date = "2026-11-21" },
+        .keepwarm = false,
+    });
+    defer native.deinit();
+    var options = fixture.options(fixture.root, null);
+    options.agent = native.agent();
+    options.shells = &procs;
+    options.gate = gate.user_gate();
+    var runner = try Runner.open(gpa, io, &fixture.out.writer, options);
+    defer runner.close();
+    gate.db = runner.writer.db;
+
+    const Case = struct { file: []const u8, output: []const u8, exclude: bool, bypass: bool };
+    const cases = [_]Case{
+        .{ .file = "private_checked", .output = "OUT_CHECKED_PRIVATE", .exclude = true, .bypass = false },
+        .{ .file = "public_checked", .output = "OUT_CHECKED_PUBLIC", .exclude = false, .bypass = false },
+        .{ .file = "private_plain", .output = "OUT_PLAIN_PRIVATE", .exclude = true, .bypass = true },
+        .{ .file = "public_plain", .output = "OUT_PLAIN_PUBLIC", .exclude = false, .bypass = true },
+    };
+    for (cases) |case| {
+        // The command names the file, but does not contain its output marker.
+        try fixture.tmp.dir.writeFile(io, .{ .sub_path = case.file, .data = case.output });
+        var command_buf: [128]u8 = undefined;
+        const command = try std.mem.print(&command_buf, "touch stamp; cat {s}", .{case.file});
+        const line = try std.json.Stringify.valueAlloc(gpa, .{
+            .jsonrpc = "2.0",
+            .id = 1,
+            .method = "command/exec",
+            .params = .{
+                .session = "s_1",
+                .command = command,
+                .exclude = case.exclude,
+                .@"x-ymir/bypass" = case.bypass,
+                .author = .{ .id = "u_a", .name = "A", .via = "local" },
+            },
+        }, .{});
+        defer gpa.free(line);
+        try runner.handle_line(line);
+        if (!case.bypass) {
+            try testing.expect(runner.open_request().len > 0);
+            try testing.expect(!runner.command_runs());
+            try respond(&runner, 2, "once");
+        }
+        try testing.expect(runner.command_runs());
+        try wait_command(&runner);
+        var row = try runner.writer.db.prepare("SELECT data FROM item WHERE kind = 'command' ORDER BY seq DESC LIMIT 1");
+        defer row.finalize();
+        try testing.expect(try row.step());
+        const history = row.column_text(0);
+        try testing.expect(count(history, command) == 1);
+        try testing.expect(count(history, case.output) == 1);
+        if (case.bypass) {
+            var audit = try runner.writer.db.prepare("SELECT command FROM user_bypass WHERE client = 'local' AND exit = 0 ORDER BY id DESC LIMIT 1");
+            defer audit.finalize();
+            try testing.expect(try audit.step());
+            try testing.expectEqualStrings(command, audit.column_text(0));
+        }
+    }
+    try runner.handle_line(
+        \\{"jsonrpc":"2.0","id":3,"method":"command/exec","params":{"session":"s_1","command":"touch denied_marker","exclude":true}}
+    );
+    try respond(&runner, 4, "deny");
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(io, "denied_marker", .{}));
+    // A normal shell line after an excluded one still uses the default (included).
+    gpa.free(try exec(fixture, &runner, 5, "touch ordinary_line"));
+    try respond(&runner, 6, "once");
+    try testing.expect(runner.command_runs());
+    try wait_command(&runner);
+    try runner.handle_line(
+        \\{"jsonrpc":"2.0","id":6,"method":"turn/start","params":{"session":"s_1","input":{"text":"ordinary_question"}}}
+    );
+    for (0..5000) |_| {
+        if (!runner.busy()) break;
+        try runner.step();
+        try io.sleep(.fromMilliseconds(2), .awake);
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("ok", runner.last_text.items);
+    try serving.await(io);
+    try testing.expectEqual(1, provider.bodies.items.len);
+    const body = provider.bodies.items[0];
+    try testing.expect(count(body, "ordinary_question") > 0);
+    try testing.expect(count(body, "ordinary_line") > 0);
+    try testing.expect(count(body, "denied_marker") == 0);
+    try testing.expect(count(body, runner_module.Runner.COMMAND_DENIED) == 0);
+    for (cases) |case| {
+        try testing.expectEqual(!case.exclude, count(body, case.file) != 0);
+        try testing.expectEqual(!case.exclude, count(body, case.output) != 0);
+    }
+}
+
 test "runner: a !! shell line from a shared client gets forbidden; nothing runs" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();

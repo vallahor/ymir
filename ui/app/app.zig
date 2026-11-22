@@ -417,8 +417,10 @@ pub const App = struct {
 
     /// A setting's value from the server. A theme that this front end does not list shows
     /// its default theme and a notice.
-    pub fn take_setting(app: *App, key: []const u8, value: wire.Value) void {
-        app.status.set_setting(key, value);
+    pub fn take_setting(app: *App, setting: wire.SettingValue) void {
+        const key = setting.key;
+        const value = setting.value;
+        app.status.set_setting(setting);
         app.palette.schema.take(key, value);
         if (!std.mem.eql(u8, key, "theme")) return;
         const name = switch (value) {
@@ -535,7 +537,7 @@ pub const App = struct {
                     &app.palette,
                 )) |choice| try app.skills_choice(ctx, choice);
             } else if (app.focus == .composer) {
-                app.menu_keys(ctx);
+                try app.menu_keys(ctx);
                 try app.mention_keys(ctx);
             }
             app.take_keys(ctx);
@@ -587,13 +589,18 @@ pub const App = struct {
             };
         }
         const cards_height = frame_metrics.size.height - sizes.title - 2 * sizes.gap;
-        const tab_height = if (frame_metrics.unit == .pixel)
-            diff_view.Sizes.of(frame_metrics).strip
-        else
-            0;
-        const lines_total = frame_metrics.lines_in(@max(0, cards_height - tab_height));
+        const pixels = frame_metrics.unit == .pixel;
+        const cell_tab = !pixels and cards_height > 1;
+        const tab_height: f32 = if (pixels) diff_view.Sizes.of(frame_metrics).strip else @floatFromInt(@intFromBool(cell_tab));
+        const bottom: f32 = if (pixels) @floatFromInt(frame_metrics.space(.lg)) else 0;
+        const pane_height = @max(0, cards_height - tab_height);
+        const available = @max(0, pane_height - bottom);
+        const lines_total = frame_metrics.lines_in(available);
         const status_lines: u16 = @min(1, lines_total);
-        const prompt_lines = @min(app.composer.frame_lines(ctx), lines_total - status_lines);
+        const status_height = @as(f32, @floatFromInt(status_lines)) * frame_metrics.line;
+        const width = composer_file.Composer.card_width(frame_metrics, cards.center);
+        const prompt = app.composer.extent(ctx, pane_height, width);
+        const prompt_height = @min(prompt.height, available - status_height);
         const flow_lines: u16 = switch (app.popup_style) {
             .modal => 0,
             .flow => app.popup_lines(popup, card_row),
@@ -621,8 +628,10 @@ pub const App = struct {
         }
         if (cards.center > 0) try app.draw_center(ctx, .{
             .width = cards.center,
-            .lines_total = lines_total,
-            .prompt_lines = prompt_lines,
+            .cell_tab = cell_tab,
+            .timeline_lines = frame_metrics.lines_in(available - prompt_height - status_height),
+            .prompt_height = prompt_height,
+            .visible_lines = prompt.visible_lines,
             .status_lines = status_lines,
             .flow_lines = flow_lines,
             .popup = popup,
@@ -729,8 +738,10 @@ pub const App = struct {
 
     const Center = struct {
         width: f32,
-        lines_total: u16,
-        prompt_lines: u16,
+        cell_tab: bool,
+        timeline_lines: u16,
+        prompt_height: f32,
+        visible_lines: u16,
         status_lines: u16,
         flow_lines: u16,
         popup: Popup,
@@ -740,22 +751,21 @@ pub const App = struct {
 
     /// The center card: the timeline, a popup, the composer and the status row.
     fn draw_center(app: *App, ctx: *Context, center: Center) Error!void {
-        const lines_total = center.lines_total;
+        const pixels = ctx.metrics.unit == .pixel;
         const popup = center.popup;
         const above = center.above;
         const card_row = center.card_row;
         try frame_layout.card_begin(ctx, @src(), .center, center.width);
         const sizes: diff_view.Sizes = .of(&ctx.metrics);
-        var below = center.prompt_lines + center.status_lines + center.flow_lines;
         const before = app.active_worker_tab();
-        if (ctx.metrics.unit == .pixel) {
+        if (pixels) {
             if (try diff_view.main_strip(&app.diff, ctx, sizes, app)) {
                 if (!app.panels.shown(.right)) app.toggle_side(.right);
             }
             try frame_layout.body_begin(ctx, @src());
-        } else if (lines_total > 1) {
+            _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
+        } else if (center.cell_tab) {
             try tabs.draw(ctx, sizes);
-            below += 1;
         }
         // Main owns the writable connection and draft. A worker shows its real run state,
         // never Main's composer or request card. On return, input resumes next frame.
@@ -766,38 +776,52 @@ pub const App = struct {
                 const state = app.workers.state(app.workers.index_at(tab));
                 _ = try ymui.label(ctx, @src(), state, .{});
             }
-            if (ctx.metrics.unit == .pixel) ymui.column_end(ctx);
+            if (pixels) {
+                ymui.column_end(ctx);
+                ymui.column_end(ctx);
+            }
             frame_layout.card_end(ctx);
             return;
         }
-        if (lines_total > below) {
+        if (center.timeline_lines > center.flow_lines) {
             try timeline_view.draw(&app.view, app.gpa, &app.timeline, ctx, .{
-                .lines = lines_total - below,
+                .lines = center.timeline_lines - center.flow_lines,
                 .diff = &app.diff,
                 .focused = app.focus == .timeline,
                 .open = app.current() != null,
                 .width = center.width,
             });
         }
+        if (pixels) {
+            ymui.column_end(ctx);
+            if (center.status_lines > 0) try app.draw_status(ctx);
+        }
         if (popup != .none and !above) try app.draw_popup(ctx, popup, card_row);
         // The menu, the file list and the grammar notice float above the composer: its box is
         // their parent.
-        const inset: f32 = @floatFromInt(ctx.metrics.space(.md));
-        const width = @max(0, center.width - 2 * inset);
-        _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_x = .center });
+        const width = composer_file.Composer.card_width(&ctx.metrics, center.width);
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .width = .grow,
+            .align_x = .center,
+            .padding_bottom = if (pixels) .lg else .none,
+        });
         _ = try ymui.column_begin(ctx, @src(), .{
             .tag = "composer_area",
             .width = .{ .fixed = width },
         });
-        if (above) try app.draw_popup(ctx, popup, card_row);
+        const caret_menu = above and popup == .menu and app.popup_style == .modal and
+            ctx.metrics.unit == .pixel;
+        if (above and !caret_menu) try app.draw_popup(ctx, popup, card_row);
         const typed = try app.composer.draw(app.gpa, ctx, .{
             .focused = app.focus == .composer and (popup == .none or (above and popup != .palette)),
             .timeline = &app.timeline,
-            .lines_max = center.prompt_lines,
+            .height = center.prompt_height,
+            .visible_lines = center.visible_lines,
             .status = &app.status,
             .width = width,
             .running = app.turn_running(),
         });
+        if (caret_menu and typed.focused) try app.draw_popup(ctx, popup, card_row);
         ymui.column_end(ctx);
         ymui.row_end(ctx);
         switch (typed.action) {
@@ -812,17 +836,17 @@ pub const App = struct {
         }
         if (typed.focused) app.focus = .composer;
         if (typed.submitted) app.ask(.submit);
-        app.follow_menu(ctx);
+        try app.follow_menu(ctx);
         try app.follow_mention(ctx);
-        if (center.status_lines > 0) {
-            if (try app.status.draw(
-                ctx,
-                app.turn_running(),
-                app.skills_button(),
-            )) app.toggle_skills(ctx);
-        }
-        if (ctx.metrics.unit == .pixel) ymui.column_end(ctx);
+        if (!pixels and center.status_lines > 0) try app.draw_status(ctx);
+        if (pixels) ymui.column_end(ctx);
         frame_layout.card_end(ctx);
+    }
+
+    fn draw_status(app: *App, ctx: *Context) Error!void {
+        if (try app.status.draw(ctx, app.turn_running(), app.skills_button())) {
+            app.toggle_skills(ctx);
+        }
     }
 
     /// The `/` menu shows over the composer of an open session.
@@ -832,53 +856,49 @@ pub const App = struct {
     }
 
     /// The `/` menu's keys, before the composer's.
-    fn menu_keys(app: *App, ctx: *Context) void {
+    fn menu_keys(app: *App, ctx: *Context) Error!void {
         if (app.current() == null) return;
         const text_now = app.composer.text();
         const choice = app.menu.take_keys(ctx, &app.palette, &app.status, text_now) orelse return;
-        app.menu_choice(ctx, choice);
+        try app.menu_choice(ctx, choice);
     }
 
     /// The menu follows the composer's new text; the keys that waited for it act. A `/` word
     /// asks for the lists of the session once.
-    fn follow_menu(app: *App, ctx: *Context) void {
+    fn follow_menu(app: *App, ctx: *Context) Error!void {
         const was_active = app.menu.active;
         if (app.menu.follow(app.composer.text())) ctx.refresh(@src());
         if (app.current() == null) return;
         if (!was_active and app.menu.active and !app.palette.loaded) app.ask(.palette_load);
-        if (app.menu.take_pending(&app.palette, &app.status)) |choice| app.menu_choice(ctx, choice);
+        if (app.menu.take_pending(&app.palette, &app.status)) |choice| {
+            try app.menu_choice(ctx, choice);
+        }
     }
 
-    /// A menu row: a command or a skill goes into the composer; `settings` and `theme` open the
-    /// navigation and `grammars` asks for the grammar card, with the `/` word gone.
-    fn menu_choice(app: *App, ctx: *Context, choice: slash_menu_file.Choice) void {
+    /// Slash completion puts a command or skill in the composer as one undo step.
+    fn menu_choice(app: *App, ctx: *Context, choice: slash_menu_file.Choice) Error!void {
         ctx.refresh(@src());
         const action = switch (choice) {
             .submit => return app.ask(.submit),
             .row => |action| action,
         };
         switch (action) {
-            .insert => |index| {
-                const entry = app.palette.entries.items[index];
-                const name = app.palette.text(entry.name);
-                var buffer: [palette_file.STORE_BYTES_MAX / 1024]u8 = undefined;
-                const value = std.mem.print(&buffer, "/{s} ", .{name}) catch name;
-                app.composer.set_text(value);
+            .builtin, .insert => {
+                const name = switch (action) {
+                    .builtin => |builtin| @tagName(builtin),
+                    .insert => |index| app.palette.text(app.palette.entries.items[index].name),
+                    else => unreachable,
+                };
+                var edit: mention_file.Edit = .{ .count = 1 };
+                const part = &edit.parts[0];
+                part.* = .{ .start = 0, .end = app.composer.len };
+                const value = std.mem.print(&part.bytes, "/{s} ", .{name}) catch unreachable;
+                part.len = @intCast(value.len);
+                edit.caret = part.len;
+                try app.composer.apply(app.gpa, edit, ctx.now_ms);
+                app.focus = .composer;
             },
-            .settings => {
-                app.composer.set_text("");
-                app.palette.open_settings();
-            },
-            .themes => {
-                app.composer.set_text("");
-                app.palette.open_themes(&app.status);
-            },
-            .grammars => {
-                app.composer.set_text("");
-                app.ask(.{ .grammars_status = .asked });
-            },
-            // The menu's rows are the top rows only.
-            .open, .chosen => unreachable,
+            .settings, .themes, .grammars, .open, .chosen => unreachable,
         }
         _ = app.menu.follow(app.composer.text());
     }
@@ -911,6 +931,9 @@ pub const App = struct {
                 .{ .layer = .modal, .placement = .top },
             .menu, .mention, .skills => .{ .layer = .menu, .placement = .above },
         };
+        if (popup == .menu and ctx.metrics.unit == .pixel and app.popup_style == .modal) {
+            app.menu.place(ctx, &app.palette, &app.status, &options);
+        }
         options.card.tag = @tagName(popup);
         switch (app.popup_style) {
             .modal => _ = try ymui.layer_begin(ctx, @src(), options),
@@ -932,7 +955,9 @@ pub const App = struct {
             .palette => {
                 if (try app.palette.draw(ctx, &app.status)) |action| app.palette_action(action);
             },
-            .menu => try app.menu.draw(ctx, &app.palette, &app.status),
+            .menu => if (try app.menu.draw(ctx, &app.palette, &app.status)) |choice| {
+                try app.menu_choice(ctx, choice);
+            },
             .mention => try app.mention.draw(ctx),
             .skills => {
                 if (try app.skills.draw(
@@ -1030,7 +1055,7 @@ pub const App = struct {
         switch (action) {
             .chosen => |chosen| app.ask(.{ .write_setting = chosen }),
             // The navigation opens its own levels; the top rows are the menu's.
-            .settings, .themes, .open, .insert, .grammars => {},
+            .settings, .themes, .open, .builtin, .insert, .grammars => {},
         }
     }
 
@@ -1127,7 +1152,16 @@ pub const App = struct {
                     show_sidebar = app.panels.shown(.left);
                 },
                 .toggle_right => app.toggle_side(.right),
-                .switch_pane => app.focus = next_pane(app.focus, show_sidebar),
+                .switch_pane => {
+                    if (pane == .composer and app.composer.shell() != null and
+                        app.composer.exclude_id != .none and !app.composer.exclude_focused(ctx))
+                    {
+                        ctx.focus_from_keyboard(app.composer.exclude_id, @src());
+                    } else {
+                        if (app.composer.exclude_focused(ctx)) ctx.focus = .none;
+                        app.focus = next_pane(pane, show_sidebar);
+                    }
+                },
                 .up, .down, .enter, .new_session, .follow, .copy, .left, .right => switch (pane) {
                     .sidebar => app.sidebar_key(key_command),
                     .timeline => app.view.key(&app.timeline, key_command),
