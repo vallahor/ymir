@@ -372,7 +372,18 @@ pub const Renderer = struct {
             .atlas = &r.atlas,
             .notdef_drawn = &r.notdef_drawn,
         };
-        if (r.paint_mode == .full or !try r.repaint(frame, &backend, resources)) {
+        const cached = if (r.paint_mode == .full) false else r.repaint(frame, &backend, resources) catch |err| {
+            // Do not commit a partially painted target. Restore the output and blend mode
+            // before another frame; a failed replacement clear may have disabled blending.
+            r.grid.invalidate();
+            if (!c.SDL_SetRenderTarget(r.sdl_renderer, null)) return sdl_error("restore output");
+            r.invalidate_target();
+            if (!c.SDL_SetRenderDrawBlendMode(r.sdl_renderer, c.SDL_BLENDMODE_BLEND))
+                return sdl_error("restore blending");
+            try backend.clip(null);
+            return err;
+        };
+        if (!cached) {
             try backend.clear(r.theme.rgba(.background));
             try paint.paint(frame, &backend, resources, r.scale, r.theme.rgba(.text));
         }
@@ -851,8 +862,11 @@ const Backend = struct {
             .w = @floatFromInt(source.width),
             .h = @floatFromInt(source.height),
         };
-        if (!c.SDL_RenderTexture(b.renderer, b.atlas, &from, &frect(target)))
-            return sdl_error("SDL_RenderTexture");
+        if (!c.SDL_RenderTexture(b.renderer, b.atlas, &from, &frect(target))) {
+            // The caller can discard the failed frame and retry on a valid device.
+            log.warn("SDL_RenderTexture: {s}", .{std.mem.span(c.SDL_GetError())});
+            return error.SdlFailed;
+        }
         if (b.calls) |calls| calls.texture += 1;
     }
 };
