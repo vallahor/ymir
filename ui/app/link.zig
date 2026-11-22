@@ -12,7 +12,7 @@ const composer_file = @import("composer.zig");
 const card_file = @import("card.zig");
 const palette_file = @import("palette.zig");
 const status_file = @import("status.zig");
-const finder_file = @import("finder.zig");
+const mention_file = @import("mention.zig");
 const grammar_card_file = @import("grammar_card.zig");
 
 const wire = ymir_client.wire;
@@ -29,7 +29,7 @@ const MESSAGES_PER_PASS_MAX = 256;
 const RECONNECT_TRIES_MAX = 50;
 const RECONNECT_DELAY_MS = 100;
 /// The paths one `x-ymir/files/find` asks for.
-const FIND_LIMIT: i64 = finder_file.PATHS_MAX;
+const FIND_LIMIT: i64 = mention_file.PATHS_MAX;
 /// The project setting that hides the grammar card on open (`ask` or `never`).
 pub const GRAMMAR_OFFER_KEY = "grammar_offer";
 
@@ -163,6 +163,7 @@ fn perform_intent(
         .palette_load => try load_palette(app, client, arena),
         .write_setting => |chosen| try write_setting(app, client, arena, chosen),
         .find_files => try find_files(app, client, arena),
+        .find_symbols => try find_symbols(app, client, arena),
         .grammars_status => |reason| try grammars_status(app, client, arena, reason),
         .grammars_install => try grammars_install(app, client, arena),
         .grammars_never => try grammars_never(app, client, arena),
@@ -186,7 +187,7 @@ fn create(app: *App, client: *Client, arena: Allocator, project: Project) Error!
 fn submit(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
     const typed = app.composer.text();
     if (std.mem.trim(u8, typed, " \t\r\n").len == 0) return;
-    const text = try arena.dupe(u8, typed);
+    const text = try app.composer.send_text(arena);
     if (app.current() == null) try create(app, client, arena, project);
     if (app.composer.shell()) |kind| return exec(app, client, arena, kind);
     const session = try arena.dupe(u8, app.current().?);
@@ -195,7 +196,7 @@ fn submit(app: *App, client: *Client, arena: Allocator, project: Project) Error!
         error.Remote => return app.composer.refused(&client.last_error),
         else => |other| return other,
     };
-    try app.composer.sent(app.gpa, started.queued);
+    app.composer.sent(started.queued);
 }
 
 /// `command/exec` of a `!cmd` or `!!cmd` line; the item is kept for Escape.
@@ -213,7 +214,7 @@ fn exec(app: *App, client: *Client, arena: Allocator, kind: composer_file.ShellL
         else => |other| return other,
     };
     app.set_shell_item(started.item);
-    try app.composer.sent(app.gpa, false);
+    app.composer.sent(false);
 }
 
 /// `command/interrupt` of the running shell line, else `turn/interrupt` of the open session;
@@ -334,22 +335,43 @@ fn write_setting(
     app.composer.set_notice(.info, "{s}: {s} {s}", .{ key, shown, place });
 }
 
-/// `x-ymir/files/find` for the composer's `@` word. A refusal (a busy search) shows its
-/// reason; the list asks again when the word changes.
+/// `x-ymir/files/find` for the path of the composer's `@` mention. A refusal (a busy search)
+/// shows its reason; the popup asks again when the path changes.
 fn find_files(app: *App, client: *Client, arena: Allocator) Error!void {
     const session = try arena.dupe(u8, app.current() orelse return);
-    if (!app.finder.active) return;
-    app.finder.asked = true;
+    if (!app.mention.active or app.mention.in_selector) return;
+    app.mention.asked = true;
+    const query = try arena.dupe(u8, app.mention.query());
     const params: wire.Params(.@"x-ymir/files/find") = .{
         .session = session,
-        .query = try arena.dupe(u8, app.finder.query()),
+        .query = query,
         .limit = FIND_LIMIT,
     };
     const found = client.call(arena, .@"x-ymir/files/find", params) catch |err| switch (err) {
         error.Remote => return app.composer.refused(&client.last_error),
         else => |other| return other,
     };
-    try app.finder.set_paths(app.gpa, found.paths);
+    try app.mention.set_paths(app.gpa, query, found.paths);
+}
+
+/// `x-ymir/symbols/find` for the selector of the composer's `@` mention. A refusal shows its
+/// reason; the popup asks again when the selector or the path changes.
+fn find_symbols(app: *App, client: *Client, arena: Allocator) Error!void {
+    const session = try arena.dupe(u8, app.current() orelse return);
+    if (!app.mention.active or !app.mention.in_selector) return;
+    app.mention.asked = true;
+    const query = try arena.dupe(u8, app.mention.query());
+    const path = try arena.dupe(u8, app.mention.mention_path());
+    const params: wire.Params(.@"x-ymir/symbols/find") = .{
+        .session = session,
+        .path = path,
+        .query = query,
+    };
+    const found = client.call(arena, .@"x-ymir/symbols/find", params) catch |err| switch (err) {
+        error.Remote => return app.composer.refused(&client.last_error),
+        else => |other| return other,
+    };
+    try app.mention.set_symbols(app.gpa, path, query, found);
 }
 
 /// `x-ymir/grammars/status` for the grammar card. On the first open the card shows only when a

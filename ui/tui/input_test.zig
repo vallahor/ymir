@@ -61,7 +61,7 @@ test "controls are Enter, Tab, Backspace and Ctrl keys" {
     try expect_events("\r", "key enter");
     try expect_events("\t", "key tab");
     try expect_events("\x7f", "key backspace");
-    try expect_events("\x08", "key backspace");
+    try expect_events("\x08", "key ctrl+backspace");
     try expect_events("\x01", "key ctrl+'a'");
     try expect_events("\x1a", "key ctrl+'z'");
     try expect_events("\n", "key ctrl+'j'");

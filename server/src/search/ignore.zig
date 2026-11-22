@@ -13,6 +13,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const Stop = @import("stop.zig").Stop;
 
 /// The ignore files one walk reads at most.
 pub const IGNORE_FILES_MAX: u32 = 1_000;
@@ -22,6 +23,8 @@ pub const FILE_BYTES_MAX: usize = 1 << 20;
 pub const LINES_MAX: u32 = 10_000;
 /// The longest pattern kept.
 pub const PATTERN_BYTES_MAX: usize = 1_024;
+/// The lines parsed, and the rules matched, between two stop checks.
+const STOP_CHECK_ITEMS: u32 = 256;
 /// The largest `.git` file and `commondir` file read.
 const GIT_LINK_BYTES_MAX: usize = 4_096;
 
@@ -260,11 +263,62 @@ pub const Ignore = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return parent,
         };
+        return ignore.add_rules(arena, text, base, parent, null) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // No stop is given: the parse never ends early.
+            error.Canceled, error.Timeout => unreachable,
+        };
+    }
+
+    /// Takes one of the IGNORE_FILES_MAX slots before an ignore file opens, so the limit bounds
+    /// the opens and the reads; false: no slot is left.
+    pub fn reserve(ignore: *Ignore) bool {
+        if (ignore.files_read >= IGNORE_FILES_MAX) return false;
+        ignore.files_read += 1;
+        return true;
+    }
+
+    /// Gives back the slot of an ignore file that is missing.
+    pub fn release(ignore: *Ignore) void {
+        assert(ignore.files_read > 0);
+        ignore.files_read -= 1;
+    }
+
+    /// The level of the folder `base` from the whole `text` of its ignore file, which the caller
+    /// read from a folder handle in a slot from `reserve`. null: the text has more than
+    /// LINES_MAX lines, so its rules are not used (a part of them would keep a path that a
+    /// later line hides). `stop` is checked every STOP_CHECK_ITEMS lines.
+    pub fn enter_text(
+        ignore: *Ignore,
+        arena: Allocator,
+        text: []const u8,
+        base: []const u8,
+        parent: Level,
+        stop: Stop,
+    ) (Allocator.Error || Stop.Error)!?Level {
+        assert(ignore.files_read > 0);
+        // n lines hold n - 1 separators past a last newline.
+        const body = if (std.mem.endsWith(u8, text, "\n")) text[0 .. text.len - 1] else text;
+        if (std.mem.countScalar(u8, body, '\n') >= LINES_MAX) return null;
+        return try ignore.add_rules(arena, text, base, parent, stop);
+    }
+
+    fn add_rules(
+        ignore: *Ignore,
+        arena: Allocator,
+        text: []const u8,
+        base: []const u8,
+        parent: Level,
+        stop: ?Stop,
+    ) (Allocator.Error || Stop.Error)!Level {
         const first: u32 = @intCast(ignore.rules.items.len);
         var lines = std.mem.splitScalar(u8, text, '\n');
         var count: u32 = 0;
         while (lines.next()) |line| : (count += 1) {
             if (count >= LINES_MAX) break;
+            if (stop) |held| {
+                if (count % STOP_CHECK_ITEMS == 0) try held.check();
+            }
             if (parse_line(line)) |rule| try ignore.rules.append(arena, rule);
         }
         const added: u32 = @as(u32, @intCast(ignore.rules.items.len)) - first;
@@ -276,15 +330,43 @@ pub const Ignore = struct {
     /// `path` (from the top) is ignored at `level`: the deepest file's last matching rule
     /// decides; a `!` rule keeps the path.
     pub fn ignored(ignore: *const Ignore, level: Level, path: []const u8, folder: bool) bool {
+        return ignore.matched(level, path, folder, null) catch |err| switch (err) {
+            // No stop is given: the match never ends early.
+            error.Canceled, error.Timeout => unreachable,
+        };
+    }
+
+    /// `ignored` with `stop` checked every STOP_CHECK_ITEMS rules.
+    pub fn ignored_until(
+        ignore: *const Ignore,
+        level: Level,
+        path: []const u8,
+        folder: bool,
+        stop: Stop,
+    ) Stop.Error!bool {
+        return ignore.matched(level, path, folder, stop);
+    }
+
+    fn matched(
+        ignore: *const Ignore,
+        level: Level,
+        path: []const u8,
+        folder: bool,
+        stop: ?Stop,
+    ) Stop.Error!bool {
         var current = level;
         var hops: usize = 0;
+        var checked: u32 = 0;
         while (current != .none) : (hops += 1) {
             assert(hops < ignore.levels.items.len);
             const data = ignore.levels.items[@backingInt(current)];
             const relative = if (data.base.len == 0) path else path[data.base.len + 1 ..];
             assert(data.base.len == 0 or (std.mem.startsWith(u8, path, data.base) and path[data.base.len] == '/'));
             var index = data.count;
-            while (index > 0) {
+            while (index > 0) : (checked += 1) {
+                if (stop) |held| {
+                    if (checked % STOP_CHECK_ITEMS == 0) try held.check();
+                }
                 index -= 1;
                 const rule = ignore.rules.items[data.first + index];
                 if (rule_matches(rule, relative, folder)) return !rule.negate;
@@ -462,4 +544,35 @@ test "ignore: the files past IGNORE_FILES_MAX are not read" {
     const level = try ignore.enter(arena, testing.io, try std.fs.path.join(arena, &.{ top, FILE_NAME }), "", .none);
     try testing.expectEqual(Level.none, level);
     try testing.expect(!ignore.ignored(level, "a.log", false));
+    // A slot is taken before an open: at the limit there is none, and a missing file gives one
+    // back.
+    try testing.expect(!ignore.reserve());
+    ignore.files_read = IGNORE_FILES_MAX - 1;
+    try testing.expect(ignore.reserve());
+    ignore.release();
+    try testing.expectEqual(IGNORE_FILES_MAX - 1, ignore.files_read);
+}
+
+test "ignore: a text over LINES_MAX lines adds no rule; a passed stop ends parse and match" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const open: Stop = .{ .io = testing.io };
+    const passed: Stop = .{
+        .io = testing.io,
+        .deadline = .fromNow(testing.io, .{ .raw = .fromMilliseconds(-1), .clock = .awake }),
+    };
+    var ignore: Ignore = .{};
+    try testing.expect(ignore.reserve());
+    // The lines past the limit would hold the rule: a cut text must not be read as a whole one.
+    const long = try arena.alloc(u8, 2 * LINES_MAX + 6);
+    @memset(long, '\n');
+    @memcpy(long[2 * LINES_MAX ..], "*.log\n");
+    try testing.expectEqual(null, try ignore.enter_text(arena, long, "", .none, open));
+    try testing.expectEqual(0, ignore.rules.items.len);
+    const level = (try ignore.enter_text(arena, "*.log\n", "", .none, open)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(try ignore.ignored_until(level, "a.log", false, open));
+    try testing.expectError(error.Timeout, ignore.ignored_until(level, "a.log", false, passed));
+    try testing.expectError(error.Timeout, ignore.enter_text(arena, "*.tmp\n", "", .none, passed));
 }
