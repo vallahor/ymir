@@ -14,6 +14,7 @@ const std = @import("std");
 const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const sidebar = @import("sidebar.zig");
+const tabs = @import("tabs.zig");
 const timeline_view = @import("timeline_view.zig");
 const markdown = @import("markdown.zig");
 const composer_file = @import("composer.zig");
@@ -522,8 +523,9 @@ pub const App = struct {
             };
         }
         const cards_height = frame_metrics.size.height - sizes.title - 2 * sizes.gap;
-        const tab_height = if (frame_metrics.unit == .pixel) diff_view.Sizes.of(frame_metrics).strip else 0;
         const pixels = frame_metrics.unit == .pixel;
+        const cell_tab = !pixels and cards_height > 1;
+        const tab_height: f32 = if (pixels) diff_view.Sizes.of(frame_metrics).strip else @floatFromInt(@intFromBool(cell_tab));
         const bottom: f32 = if (pixels) @floatFromInt(frame_metrics.space(.lg)) else 0;
         const pane_height = @max(0, cards_height - tab_height);
         const available = @max(0, pane_height - bottom);
@@ -560,6 +562,7 @@ pub const App = struct {
         }
         if (cards.center > 0) try app.draw_center(ctx, .{
             .width = cards.center,
+            .cell_tab = cell_tab,
             .timeline_lines = frame_metrics.lines_in(available - prompt_height - status_height),
             .prompt_height = prompt_height,
             .visible_lines = prompt.visible_lines,
@@ -659,6 +662,7 @@ pub const App = struct {
 
     const Center = struct {
         width: f32,
+        cell_tab: bool,
         timeline_lines: u16,
         prompt_height: f32,
         visible_lines: u16,
@@ -676,11 +680,14 @@ pub const App = struct {
         const above = center.above;
         const card_row = center.card_row;
         try frame_layout.card_begin(ctx, @src(), .center, center.width);
-        if (ctx.metrics.unit == .pixel) {
-            try diff_view.main_strip(ctx, .of(&ctx.metrics));
+        const sizes: diff_view.Sizes = .of(&ctx.metrics);
+        if (pixels) {
+            try diff_view.main_strip(ctx, sizes);
             try frame_layout.body_begin(ctx, @src());
+            _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
+        } else if (center.cell_tab) {
+            try tabs.draw(ctx, sizes);
         }
-        if (pixels) _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
         if (center.timeline_lines > center.flow_lines) {
             try timeline_view.draw(&app.view, app.gpa, &app.timeline, ctx, .{
                 .lines = center.timeline_lines - center.flow_lines,

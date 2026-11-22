@@ -253,7 +253,7 @@ test "tui app: the sidebar lists a session, a turn shows in the timeline, Ctrl+C
     _ = try client.call(arena, .@"turn/start", .{ .session = created.session.id, .input = .{ .text = "hello" } });
     try screen.wait_for_text(&stream, &pty, &tui, "Done:");
     try screen.wait_for_text(&stream, &pty, &tui, "hello");
-    try screen.wait_for_text(&stream, &pty, &tui, "echo hi");
+    try screen.wait_for_text(&stream, &pty, &tui, "Show Work · 1 tools");
 
     try write_all(pty.master, "\x03");
     try screen.wait_end(&stream, &pty, &tui);

@@ -35,36 +35,38 @@ rectangle 260,34 52x30 color=surface radius=round tag=main_tab
 text 270,41 32x16 role=ui color=strong "Main"
 text 319,38 16x16 role=ui color=muted "+" icon=plus
 rectangle 260,64 638x434 color=surface radius=card
-text 272,66 176x16 role=ui color=muted "Send a prompt to start"
-scissor_start 260,370 638x20
-text 260,372 8x16 role=ui color=accent "⠋" tag=spinner
-text 272,373 119x14 role=small color=muted "◔ 6% · 12.3k/200k"
-text 395,373 35x14 role=small color=muted "$0.50"
-text 434,373 7x14 role=small color=muted "…"
+scissor_start 284,80 590x280
+text 284,80 112x16 role=ui color=muted "Working for 0s"
 scissor_end 0,0 0x0
-scissor_start 268,390 622x96
-rectangle 268,390 622x96 color=background radius=pill tag=prompt_card
-scissor_start 274,394 610x56
+scissor_start 268,364 622x100
+rectangle 268,364 622x100 color=background radius=pill tag=prompt_card
+scissor_start 276,372 606x16
 scissor_end 0,0 0x0
-scissor_start 268,450 622x36
-scissor_start 276,450 28x28
-text 282,456 16x16 role=ui color=muted "&" icon=paperclip
+scissor_start 276,428 606x28
+scissor_start 276,428 28x28
+text 282,434 16x16 role=ui color=muted "&" icon=paperclip
 scissor_end 0,0 0x0
-scissor_start 309,450 74x28
-text 317,457 56x14 role=small color=muted "fake/m ▾"
+scissor_start 308,428 64x28
+text 312,435 56x14 role=small color=muted "fake/m ▾"
 scissor_end 0,0 0x0
-scissor_start 761,450 53x28
-text 769,457 35x14 role=small color=muted "Ask ▾"
+scissor_start 775,428 43x28
+text 779,435 35x14 role=small color=muted "Ask ▾"
 scissor_end 0,0 0x0
-scissor_start 815,450 28x28
-text 821,456 16x16 role=ui color=muted "♪" icon=mic
+scissor_start 822,428 28x28
+text 828,434 16x16 role=ui color=muted "♪" icon=mic
 scissor_end 0,0 0x0
-scissor_start 854,450 28x28
-rectangle 854,450 28x28 color=text radius=pill tag=stop
-text 860,456 16x16 role=ui color=danger "■" icon=square
+scissor_start 854,428 28x28
+rectangle 854,428 28x28 color=text radius=pill tag=stop
+text 860,434 16x16 role=ui color=danger "■" icon=square
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-border 268,390 622x96 color=focus kind=focus radius=pill width=2,2,2,2 tag=prompt_card
+border 268,364 622x100 color=focus kind=focus radius=pill width=2,2,2,2 tag=prompt_card
+scissor_end 0,0 0x0
+scissor_start 260,464 638x20
+text 260,466 8x16 role=ui color=accent "⠋" tag=spinner
+text 272,467 119x14 role=small color=muted "◔ 6% · 12.3k/200k"
+text 395,467 35x14 role=small color=muted "$0.50"
+text 434,467 7x14 role=small color=muted "…"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-caret 280,400 1x16 shape=bar
+caret 276,372 1x16 shape=bar

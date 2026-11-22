@@ -43,35 +43,25 @@ rectangle 164,34 52x30 color=surface radius=round tag=main_tab
 text 174,41 32x16 role=ui color=strong "Main"
 text 223,38 16x16 role=ui color=muted "+" icon=plus
 rectangle 164,64 634x414 color=surface radius=card
-scissor_start 164,64 634x280
-rectangle 164,64 634x20 color=diff_add radius=none
-text 184,64 136x16 role=mono color=text "+const alpha = 1;"
-rectangle 164,84 634x20 color=diff_add radius=none
-text 184,84 128x16 role=mono color=text "+const beta = 2;"
-rectangle 164,104 634x20 color=diff_remove radius=none
-text 184,104 120x16 role=mono color=text "-fn f() void {}"
-rectangle 164,124 634x20 color=diff_remove radius=none
-text 184,124 120x16 role=mono color=text "-fn g() void {}"
-rectangle 164,144 634x20 color=diff_add radius=none
-text 184,144 152x16 role=mono color=text "+fn first() void {}"
-rectangle 164,164 634x20 color=diff_add radius=none
-text 184,164 160x16 role=mono color=text "+fn second() void {}"
-text 184,184 104x16 role=mono color=faint "… 1 more line"
-text 164,204 16x16 role=ui color=muted "›" icon=chevron_right
-text 184,204 16x16 role=ui color=danger "✗" icon=circle_x
-text 204,204 32x16 role=bold color=text "edit"
-text 240,204 352x16 role=ui color=muted "{\"path\":\"b.zig\",\"oldText\":\"x\",\"newText\":\"y\"}"
-text 164,224 16x16 role=ui color=muted "›" icon=chevron_right
-text 184,224 16x16 role=ui color=success "✓" icon=check
-text 204,224 40x16 role=bold color=text "c.zig"
-text 248,224 48x16 role=ui color=muted "modify"
-text 184,244 88x16 role=mono color=text "--- a/c.zig"
-text 184,264 88x16 role=mono color=text "+++ b/c.zig"
-text 184,284 88x16 role=mono color=text "@@ -1 +1 @@"
-rectangle 164,304 634x20 color=diff_remove radius=none
-text 184,304 32x16 role=mono color=text "-old"
-rectangle 164,324 634x20 color=diff_add radius=none
-text 184,324 32x16 role=mono color=text "+new"
+scissor_start 188,80 586x260
+rectangle 662,80 112x37.5 color=raised radius=round tag=user_bubble
+text 674,88 88x16 role=ui color=text "Rename them"
+text 192,154.75 16x16 role=ui color=muted "‹" icon=chevron_left
+text 216,152 448x16 role=ui color=muted "Show Work · 1 tools · 0 retained calls · 0 running shown"
+text 192,178.25 16x16 role=ui color=danger "✗" icon=circle_x
+text 216,175.5 48x16 role=ui color=muted "Edited"
+rectangle 268,175.5 56x16 color=raised radius=round
+text 268,175.5 16x16 role=ui color=muted "▯" icon=file
+text 284,175.5 40x16 role=ui color=text "b.zig"
+text 192,201.75 16x16 role=ui color=muted "±" icon=file_diff
+text 216,199 40x16 role=bold color=text "c.zig"
+text 208,222.5 88x16 role=mono color=text "--- a/c.zig"
+text 208,244 88x16 role=mono color=text "+++ b/c.zig"
+text 208,265.5 88x16 role=mono color=text "@@ -1 +1 @@"
+rectangle 188,287 586x21.5 color=diff_remove radius=none
+text 208,287 32x16 role=mono color=text "-old"
+rectangle 188,308.5 586x21.5 color=diff_add radius=none
+text 208,308.5 32x16 role=mono color=text "+new"
 scissor_end 0,0 0x0
 scissor_start 164,350 634x20
 text 164,353 7x14 role=small color=muted "…"
