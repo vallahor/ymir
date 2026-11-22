@@ -165,7 +165,11 @@ static float pair_em(CTFontRef face, CGGlyph left, CGGlyph right, const uint32_t
             CGPoint positions[2];
             CTRunGetGlyphs(run, CFRangeMake(0, 2), glyphs);
             CTRunGetPositions(run, CFRangeMake(0, 2), positions);
-            if (owner && CFEqual(face, owner) && !(CTRunGetStatus(run) & kCTRunStatusRightToLeft)
+            // CoreText can copy a descriptor when it disables ligatures. Compare the
+            // resolved face and point size rather than attributes unrelated to the glyphs.
+            bool same = owner && CTFontGetSize(face) == CTFontGetSize(owner) &&
+                [[(NSFont *)face fontName] isEqualToString:[(NSFont *)owner fontName]];
+            if (same && !(CTRunGetStatus(run) & kCTRunStatusRightToLeft)
                 && glyphs[0] == left && glyphs[1] == right && positions[0].x == 0
                 && positions[0].y == 0 && positions[1].y == 0) {
                 double advance = CTFontGetAdvancesForGlyphs(face, kCTFontOrientationHorizontal,
@@ -183,7 +187,8 @@ static float pair_em(CTFontRef face, CGGlyph left, CGGlyph right, const uint32_t
 }
 
 // The immutable face and two single scalars determine the glyphs. Cache even zeroes.
-float ym_fonts_pair(Faces *set, uint32_t left, uint32_t right, uint32_t a, uint32_t b, unsigned px) {
+float ym_fonts_pair(Faces *set, uint32_t left, uint32_t right,
+                    uint32_t a, uint32_t b, unsigned px) {
     unsigned slot = left >> 16;
     if (!slot || slot != (right >> 16)) return 0;
     uint64_t key = (uint64_t)slot << 42 | (uint64_t)a << 21 | b;
