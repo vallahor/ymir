@@ -277,7 +277,11 @@ pub const Inline = struct {
                     const base = std.fs.path.basenamePosix(value);
                     const path = base.len > 0 and base.len < value.len and
                         std.mem.findAny(u8, value, " \t") == null;
-                    return .{ .kind = if (path) .path else .code, .start = start + 1, .len = @intCast(value.len) };
+                    return .{
+                        .kind = if (path) .path else .code,
+                        .start = start + 1,
+                        .len = @intCast(value.len),
+                    };
                 }
             },
             '*', '_' => if (std.mem.startsWith(u8, text[start..], "**")) {
@@ -442,7 +446,13 @@ test "markdown: inline code, bold and links; an open one is text" {
 }
 
 test "markdown: lists, chips, tables, quotes" {
-    try expect_lines("1. item\n> text\n| a | b |\n|---|:---:|\n| c | d |\n|not a table|", true, &.{ .{ .list, "1. item" }, .{ .quote, "> text" }, .{ .table_head, "| a | b |" }, .{ .table_body, "| c | d |" }, .{ .text, "|not a table|" } });
+    try expect_lines("1. item\n> text\n| a | b |\n|---|:---:|\n| c | d |\n|not a table|", true, &.{
+        .{ .list, "1. item" },
+        .{ .quote, "> text" },
+        .{ .table_head, "| a | b |" },
+        .{ .table_body, "| c | d |" },
+        .{ .text, "|not a table|" },
+    });
     try expect_spans("*one* `src/main.zig` _two_", &.{
         .{ .italic, "one", "" }, .{ .text, " ", "" },     .{ .path, "src/main.zig", "" },
         .{ .text, " ", "" },     .{ .italic, "two", "" },

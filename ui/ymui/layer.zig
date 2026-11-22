@@ -42,7 +42,16 @@ pub const Layer = enum(u8) {
 
 /// Where a layer's card goes: on the frame (the first five), or next to its opener (the box
 /// open around `layer_begin`).
-pub const Placement = enum(u8) { center, top, bottom, top_right, bottom_right, below, above, parent_bottom };
+pub const Placement = enum(u8) {
+    center,
+    top,
+    bottom,
+    top_right,
+    bottom_right,
+    below,
+    above,
+    parent_bottom,
+};
 
 pub const LayerOptions = struct {
     layer: Layer = .menu,

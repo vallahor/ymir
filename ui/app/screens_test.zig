@@ -507,7 +507,12 @@ test "center: tabs, bubble and working line" {
     var app: App = undefined;
     try fixed_app(&app);
     defer app.deinit();
-    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena.allocator(), snapshot_json, .{});
+    const snapshot = try std.json.parseFromSliceLeaky(
+        wire.Snapshot,
+        arena.allocator(),
+        snapshot_json,
+        .{},
+    );
     try app.timeline.load(arena.allocator(), snapshot);
     app.timeline.turn_status = .running;
     const ctx = try Context.create(gpa, .{});
@@ -605,7 +610,8 @@ test "timeline: show work fold and script rows" {
     var t: Testing = .init(gpa, .cells(80, 24));
     defer t.deinit();
     _ = try t.settle(ctx, &app);
-    try testing.expect(std.mem.find(u8, t.recorded(), "Show Work · 3 tools · 0 retained calls") != null);
+    const caption = "Show Work · 3 tools · 0 retained calls";
+    try testing.expect(std.mem.find(u8, t.recorded(), caption) != null);
     try testing.expect(std.mem.find(u8, t.recorded(), "main.zig") == null);
     const list = try box_of(ctx, "timeline");
     const click: ymui.metrics.Point = .{ .x = list.x + 3, .y = list.y + 1.5 };
@@ -630,7 +636,8 @@ test "timeline: show work fold and script rows" {
         while (lines.next()) |line| {
             if (!std.mem.startsWith(u8, line, "text ")) continue;
             if (std.mem.find(u8, line, needle) == null) continue;
-            const x, _ = std.mem.cutScalar(u8, line[5..], ',') orelse return error.MissingCoordinate;
+            const x, _ = std.mem.cutScalar(u8, line[5..], ',') orelse
+                return error.MissingCoordinate;
             try testing.expectEqual(edge + 28, try std.fmt.parseFloat(f32, x));
             break;
         } else return error.MissingLabel;
