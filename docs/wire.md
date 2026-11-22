@@ -139,6 +139,8 @@ later `initialize` replies.
 | `x-ymir/backlog/set` | drive | runner | `session`, `op`, `id`, `kind`, `text`, `ref`, `need` | `{item}` |
 | `x-ymir/backlog/clear` | drive | runner | `session`, `state`, `id`, `confirm` | `{removed}` |
 | `x-ymir/files/find` | view | runner | `session`, `query`, `limit` | `{paths, backend}` |
+| `x-ymir/grammars/status` | view | runner | `session` | `{languages, files, truncated}` |
+| `x-ymir/grammars/install` | drive | runner | `session`, `ids` | `{ids}` |
 | `session/policy_log` | view | runner | `session`, `limit` | `{events}` |
 | `session/items` | view | unsupported | `session`, `before`, `limit`, `kinds` | `{items, next}` |
 | `session/end` | admin | unsupported | `session` | `{}` |
@@ -245,6 +247,21 @@ Notes on the served methods:
   does not end in 2 s (the first fff scan of a large project) gets `overloaded` with `retry_after_ms` 500; the scan
   goes on. A bad `query` or `limit` gets `invalid_params` with `path`. Test:
   `server/src/runner/runner_test.zig` "runner: x-ymir/files/find ranks the project's files for a query and checks its params".
+- `x-ymir/grammars/status` gives the census of the project's languages: the runner counts the files of the
+  project root by extension when the session opens (at most 20000 files, 5 s, 32 languages; `truncated` says a
+  limit stopped it). Each language has `name` (the grammar id; for an unknown extension, the extension),
+  `status` (`builtin`: compiled into the server; `installed`: in the global grammar store
+  `~/.ymir/grammars/<id>/`, a pinned grammar or the user's `local/` one; `missing`: pinned, not installed;
+  `unknown`: no grammar), `files`, and for a pinned grammar `version` and `bytes` (the download size). A
+  request before the census ends waits for it; more than 8 waiting get `overloaded`. Test:
+  `server/src/syntax/syntax_test.zig` "syntax census: the status of each language: built in, installed, a user grammar, missing, unknown".
+- `x-ymir/grammars/install` installs pinned grammars (`ids`, each at most once) into the global store, with their
+  query files; each file has a pinned sha256. The user asked, so `auto_download` does not apply; the network
+  policy, the allowlist and the sandbox of the compiler do. The reply names the ids taken; then
+  `x-ymir/grammar.progress` gives each grammar's steps and `x-ymir/grammars.installed` the end. One install runs
+  at a time: another gets `overloaded`. An id that is not pinned gets `invalid_params` with `path` `ids`; a
+  session with no grammar store gets `unsupported`. Test:
+  `server/src/syntax/syntax_test.zig` "syntax install_now: a user install with a good file, a bad sha and no compiler".
 
 The method table is tested in `server/src/wire/methods.zig` "methods: table lookups and the advertised list".
 
@@ -290,9 +307,12 @@ and is not stored: a client that misses it gets the state from the next snapshot
 | `x-ymir/oracle` | no | XOracleData |
 | `x-ymir/grammar.notice` | no | XGrammarNoticeData: `id`, `version`, `extensions` of a pinned grammar that is not installed while `auto_download` is off (the Install notice) |
 | `x-ymir/backlog.changed` | no | XBacklogChangedData: `change` (`added`, `answered`, `set`, `cleared`), `id` of the item, or `removed` of a clear |
+| `x-ymir/grammar.progress` | no | XGrammarProgressData: `id`, `state` (`running`, `installed`, `failed`), `note` (why it failed) of one grammar of an `x-ymir/grammars/install` |
+| `x-ymir/grammars.installed` | no | XGrammarsInstalledData: `installed` (ids), `failed` (`id`, `note` each) at the end of an `x-ymir/grammars/install` |
 
-`x-ymir/usage`, `files/history`, `files/undo`, the `x-ymir/backlog/*` methods, `x-ymir/files/find` and
-`x-ymir/backlog.changed` are not in the schema file: until the extensions join the schema, the schema file
+`x-ymir/usage`, `files/history`, `files/undo`, the `x-ymir/backlog/*` methods, `x-ymir/files/find`,
+`x-ymir/backlog.changed`, the `x-ymir/grammars/*` methods, `x-ymir/grammar.progress` and
+`x-ymir/grammars.installed` are not in the schema file: until the extensions join the schema, the schema file
 and its wire id stay the ones of the app (`server/src/host/host_test.zig` "host: the wire id is the app's wire id").
 
 Order rules:
@@ -397,7 +417,7 @@ Names that start with `x-ymir/` are extensions of this server. A client that doe
 | `x-ymir/nested` | script tool call item data | the writes and edits of the script: `{calls: [{id, name, status: "ok"\|"error", arguments: {path}, details?: {patch}}], complete, omitted}`. `patch` is a unified line diff; a long one ends with a `\ patch cut` line. The field holds whole records up to 64 KiB; `omitted` counts the others. The details of a write or edit tool call carry `patch_coarse: true` only when the patch is coarse (the diff search stopped at its budget and the patch removes and adds the changed middle whole); `x-ymir/nested` does not copy it |
 | `x-ymir/custom` | item kind | an item of an extension |
 | `x-ymir/highlight` | item data (`item.started`, `item.completed`, snapshot items), `item.updated` data | the code spans of the item's texts, from the server's tree-sitter grammars (see "Code spans") |
-| `x-ymir/pty.output`, `x-ymir/oracle`, `x-ymir/usage`, `x-ymir/grammar.notice` | event types | terminal output, oracle progress, the usage of model calls and the grammar Install notice |
+| `x-ymir/pty.output`, `x-ymir/oracle`, `x-ymir/usage`, `x-ymir/grammar.notice`, `x-ymir/grammar.progress`, `x-ymir/grammars.installed` | event types | terminal output, oracle progress, the usage of model calls, the grammar Install notice and the steps and end of a grammar install |
 | `x-ymir/...` methods | method table | experimental methods; their shapes are not fixed in version 1. The table marks them for `capabilities.experimental`; the host does not check that flag yet |
 
 ### Code spans

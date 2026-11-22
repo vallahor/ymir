@@ -758,7 +758,8 @@ pub const ProjectFile = enum {
 /// `mode` and the sandbox keys apply only when not wider than the effective value below
 /// (`sandbox`: only "on"); `policy` keeps only its deny and ask rules; `net_allow` keeps only
 /// the hosts accepted with the trust. With an untrusted working tree only those security keys
-/// stay. Each dropped item goes to `ignored` as a text. Results live in `arena`.
+/// stay, and `grammar_offer` as "never": it only hides an offer. Each dropped item goes to
+/// `ignored` as a text. Results live in `arena`.
 pub fn shared_narrow(
     arena: std.mem.Allocator,
     shared: Values,
@@ -771,7 +772,7 @@ pub fn shared_narrow(
     for (shared.members) |entry| {
         const key = table.key_of(entry.key);
         const security = if (key) |known| switch (known) {
-            .mode, .sandbox, .sandbox_net, .sandbox_bash, .policy => true,
+            .mode, .sandbox, .sandbox_net, .sandbox_bash, .policy, .grammar_offer => true,
             else => false,
         } else false;
         if (tree == .untrusted and !security) {
@@ -793,7 +794,7 @@ pub fn shared_narrow(
                 try out.append(arena, .{ .key = entry.key, .value = try policy_narrow(arena, entry.value, ignored, file) });
                 continue;
             },
-            .mode, .sandbox, .sandbox_net, .sandbox_bash => {
+            .mode, .sandbox, .sandbox_net, .sandbox_bash, .grammar_offer => {
                 const base = try merge(arena, below, entry.key);
                 // The arm holds only narrowable keys.
                 if (!not_wider(narrowable(known).?, entry.value, base.value orelse "")) {
@@ -842,7 +843,14 @@ fn listed(list: []const []const u8, item: []const u8) bool {
 }
 
 /// The keys the shared project file applies only when not wider than the layers below.
-const Narrowable = enum { mode, sandbox, sandbox_net, sandbox_bash };
+const Narrowable = enum { mode, sandbox, sandbox_net, sandbox_bash, grammar_offer };
+
+/// The grammar offer from the strictest: `never` shows less.
+const GRAMMAR_OFFER_ORDER = [_][]const u8{ "never", "ask" };
+
+comptime {
+    assert(GRAMMAR_OFFER_ORDER.len == table.GRAMMAR_OFFER_VALUES.len);
+}
 
 /// The narrowable form of `key`; null: a key that does not narrow by an order. A new key
 /// needs its arm here.
@@ -852,6 +860,7 @@ fn narrowable(key: table.Key) ?Narrowable {
         .sandbox => .sandbox,
         .sandbox_net => .sandbox_net,
         .sandbox_bash => .sandbox_bash,
+        .grammar_offer => .grammar_offer,
         .model, .fallback, .thinking, .context, .tools_mode, .tools_mode_models, .net_allow, .policy => null,
         .secret_grants, .policy_grants, .env, .secrets, .roots_file, .codemode_stream, .codemode_preferred => null,
         .effort_escalate => null,
@@ -868,6 +877,7 @@ fn not_wider(key: Narrowable, value: []const u8, base: []const u8) bool {
         .mode => &table.MODES,
         .sandbox_net => &table.SANDBOX_NET_VALUES,
         .sandbox_bash => &table.SANDBOX_BASH_VALUES,
+        .grammar_offer => &GRAMMAR_OFFER_ORDER,
     };
     const b = plain_string(base) orelse "";
     var value_at: usize = order.len;
@@ -1458,6 +1468,23 @@ test "settings shared file: mode, sandbox, sandbox_net and sandbox_bash only nar
         try testing.expectEqual(@as(usize, 1), ignored.items.len);
         try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{s} {s}: the shared project file only narrows it", .{ case.key, case.wider }), ignored.items[0]);
     }
+}
+
+test "settings local file of an untrusted tree: grammar_offer applies only as never" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var below = empty_stack();
+    var ignored: std.ArrayList([]const u8) = .empty;
+    const never = try shared_narrow(arena, .{ .members = &.{.{ .key = "grammar_offer", .value = "\"never\"" }} }, &below, &ignored, .untrusted, .local);
+    try testing.expectEqual(@as(usize, 1), never.members.len);
+    try testing.expectEqual(@as(usize, 0), ignored.items.len);
+    // `ask` over a global `never` is wider: the user's `never` stays.
+    below.set(.global, .{ .members = &.{.{ .key = "grammar_offer", .value = "\"never\"" }} });
+    const ask = try shared_narrow(arena, .{ .members = &.{.{ .key = "grammar_offer", .value = "\"ask\"" }} }, &below, &ignored, .untrusted, .local);
+    try testing.expectEqual(@as(usize, 0), ask.members.len);
+    try testing.expectEqual(@as(usize, 1), ignored.items.len);
+    try testing.expectEqualStrings("grammar_offer \"ask\": the local project file of an untrusted working tree only narrows it", ignored.items[0]);
 }
 
 test "settings shared file: the policy keeps only its deny and ask rules" {

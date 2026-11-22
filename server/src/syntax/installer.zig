@@ -206,7 +206,7 @@ const State = enum { unknown, ready, failed, missing };
 
 /// install: a grammar may download and compile (as `auto_download` allows); present: only a
 /// library already in the store loads.
-const LoadMode = enum { install, present };
+const LoadMode = enum { install, present, asked };
 
 const Slot = struct {
     /// The folder name under the store root; for a download, its tag name.
@@ -374,6 +374,29 @@ pub const Store = struct {
         return store.ready(index, .install);
     }
 
+    pub const InstallOutcome = union(enum) {
+        installed,
+        /// Its one line; it lives as long as the store.
+        failed: []const u8,
+    };
+
+    /// The user's install of a pinned grammar: it runs whatever `auto_download` says, and an
+    /// earlier failure is tried again. The network and the compiler keep their own checks.
+    pub fn install_now(store: *Store, download: Download) InstallOutcome {
+        store.mutex.lockUncancelable(store.io);
+        defer store.mutex.unlock(store.io);
+        const index = store.find_download(download) orelse
+            return .{ .failed = "the grammar store is full" };
+        const slot = &store.slots[index];
+        if (slot.state != .ready) {
+            slot.state = .unknown;
+            slot.note = null;
+            slot.announced = false;
+        }
+        if (store.ready(index, .asked) != null) return .installed;
+        return .{ .failed = slot.note orelse "the install failed" };
+    }
+
     /// The one line about the failed grammar of `extension`, or null.
     pub fn note_of(store: *Store, extension: []const u8) ?[]const u8 {
         if (extension.len == 0) return null;
@@ -413,20 +436,22 @@ pub const Store = struct {
 
     /// The grammar of a slot, loaded on its first use. A failure is kept: the next call gets
     /// null at once. `present`: only a library already in the store loads (no download, no
-    /// compile, no state change when it is not there).
+    /// compile, no state change when it is not there). `asked`: the user asked for the install,
+    /// so `auto_download` does not apply.
     fn ready(store: *Store, index: u32, mode: LoadMode) ?Grammar {
         const slot = &store.slots[index];
+        const may_install = store.install_allowed(mode);
         switch (slot.state) {
             .ready => return grammar_of_slot(slot),
             .failed => return null,
-            .missing => if (mode == .present or !store.auto_download.load(.monotonic)) return null,
+            .missing => if (!may_install) return null,
             .unknown => {},
         }
         var scratch: std.heap.ArenaAllocator = .init(store.gpa);
         defer scratch.deinit();
         if (mode == .present and !store.library_built(scratch.allocator(), slot)) return null;
         if (!slot.user) {
-            if (store.auto_download.load(.monotonic)) {
+            if (may_install) {
                 if (slot.state == .missing) slot.note = null;
             } else if (!store.library_present(scratch.allocator(), slot)) {
                 // Nothing downloads or compiles: no process starts and no folder is made.
@@ -459,6 +484,15 @@ pub const Store = struct {
         };
         slot.state = .ready;
         return grammar_of_slot(slot);
+    }
+
+    /// A missing grammar may download and compile: the user asked, or `auto_download` is on.
+    fn install_allowed(store: *Store, mode: LoadMode) bool {
+        return switch (mode) {
+            .asked => true,
+            .install => store.auto_download.load(.monotonic),
+            .present => false,
+        };
     }
 
     fn grammar_of_slot(slot: *const Slot) Grammar {
@@ -503,7 +537,7 @@ pub const Store = struct {
         entry: grammars.DownloadEntry,
         folder: []const u8,
     ) Allocator.Error!void {
-        const sha256 = for (entry.files) |file| {
+        const sha256 = for (entry.queries) |file| {
             if (std.mem.eql(u8, file.path, grammars.HIGHLIGHTS_PATH)) break file.sha256;
         } else return;
         const download = try std.mem.concat(scratch, u8, &.{ folder, ".download" });
@@ -637,8 +671,9 @@ pub const Store = struct {
         return store.open(scratch, slot, library_path, diagnostics);
     }
 
-    /// A pinned grammar: `<root>/<id>/<rev>/` holds its files and its library. A missing library
-    /// is installed in five steps: 1. every file is fetched into `<rev>.download`; 2. each file
+    /// A pinned grammar: `<root>/<id>/<rev>/` holds its files, its queries (`queries/*.scm`) and
+    /// its library. A missing library is installed in five steps: 1. every file and query is
+    /// fetched into `<rev>.download`; 2. each file
     /// is checked against its sha256 and only then copied into `<rev>.tmp`; 3. the compiler
     /// builds the library in `<rev>.tmp`, the one folder it may write; 4. the outline query is
     /// checked against the built parser; 5. `<rev>.tmp` is renamed to `<rev>`, the store index
@@ -659,8 +694,7 @@ pub const Store = struct {
         const highlights_path =
             try std.fs.path.join(scratch, &.{ folder, grammars.HIGHLIGHTS_PATH });
         if (store.exists(library_path)) {
-            const may_fetch = mode == .install and store.auto_download.load(.monotonic);
-            if (may_fetch and !store.exists(highlights_path)) {
+            if (store.install_allowed(mode) and !store.exists(highlights_path)) {
                 try store.fetch_highlights(scratch, entry, folder);
             }
             slot.highlights = try store.read_highlights(highlights_path);
@@ -674,8 +708,9 @@ pub const Store = struct {
         store.remove_tree(temporary);
         defer store.remove_tree(download);
         defer store.remove_tree(temporary);
-        // 1. Fetch.
-        for (entry.files) |file| {
+        const lists = [_][]const grammars.PinnedFile{ entry.files, entry.queries };
+        // 1. Fetch the sources and the queries.
+        for (lists) |list| for (list) |file| {
             const url = try std.fmt.allocPrint(scratch, "https://raw.githubusercontent.com/{s}/{s}/{s}", .{ entry.repo, entry.rev, file.path });
             const path = try std.fs.path.join(scratch, &.{ download, file.path });
             if (std.fs.path.dirname(path)) |parent| cwd.createDirPath(store.io, parent) catch |err|
@@ -685,9 +720,9 @@ pub const Store = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Refused, error.NotRun, error.Failed => return failure(diagnostics, file.path, tool.line, error.DownloadFailed),
             };
-        }
+        };
         // 2. Check the sha256 of each file.
-        for (entry.files) |file| {
+        for (lists) |list| for (list) |file| {
             const from = try std.fs.path.join(scratch, &.{ download, file.path });
             const data = cwd.readFileAlloc(store.io, from, scratch, .limited(FILE_BYTES_MAX)) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -696,7 +731,7 @@ pub const Store = struct {
             if (!sha256_matches(data, file.sha256)) return failure(diagnostics, file.path, "", error.HashMismatch);
             const path = try std.fs.path.join(scratch, &.{ temporary, file.path });
             store.write(path, data) catch |err| return failure(diagnostics, path, @errorName(err), error.WriteFailed);
-        }
+        };
         // 3. Compile.
         const source = try std.fs.path.join(scratch, &.{ temporary, "src" });
         const temporary_library = try std.fs.path.join(scratch, &.{ temporary, library_name(store.os) });

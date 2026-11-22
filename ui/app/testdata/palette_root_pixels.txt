@@ -39,43 +39,43 @@ text 242,44 232x16 z=20 role=ui color=muted "the settings and their values"
 scissor_end 0,0 0x0
 scissor_start 162,64 576x20 z=20
 text 162,64 8x0 z=20 role=ui color=accent " "
-text 174,64 40x16 z=20 role=ui color=text "model"
-text 218,64 40x16 z=20 role=ui color=muted "unset"
+text 174,64 64x16 z=20 role=ui color=text "grammars"
+text 242,64 408x16 z=20 role=ui color=muted "the tree-sitter grammars of the project's languages"
 scissor_end 0,0 0x0
 scissor_start 162,84 576x20 z=20
 text 162,84 8x0 z=20 role=ui color=accent " "
-text 174,84 32x16 z=20 role=ui color=text "mode"
-text 210,84 40x16 z=20 role=ui color=muted "unset"
+text 174,84 40x16 z=20 role=ui color=text "model"
+text 218,84 40x16 z=20 role=ui color=muted "unset"
 scissor_end 0,0 0x0
 scissor_start 162,104 576x20 z=20
 text 162,104 8x0 z=20 role=ui color=accent " "
-text 174,104 64x16 z=20 role=ui color=text "thinking"
-text 242,104 40x16 z=20 role=ui color=muted "unset"
+text 174,104 32x16 z=20 role=ui color=text "mode"
+text 210,104 40x16 z=20 role=ui color=muted "unset"
 scissor_end 0,0 0x0
 scissor_start 162,124 576x20 z=20
 text 162,124 8x0 z=20 role=ui color=accent " "
-text 174,124 80x16 z=20 role=ui color=text "tools_mode"
-text 258,124 40x16 z=20 role=ui color=muted "unset"
+text 174,124 64x16 z=20 role=ui color=text "thinking"
+text 242,124 40x16 z=20 role=ui color=muted "unset"
 scissor_end 0,0 0x0
 scissor_start 162,144 576x20 z=20
 text 162,144 8x0 z=20 role=ui color=accent " "
-text 174,144 56x16 z=20 role=ui color=text "sandbox"
-text 234,144 40x16 z=20 role=ui color=muted "unset"
+text 174,144 80x16 z=20 role=ui color=text "tools_mode"
+text 258,144 40x16 z=20 role=ui color=muted "unset"
 scissor_end 0,0 0x0
 scissor_start 162,164 576x20 z=20
 text 162,164 8x0 z=20 role=ui color=accent " "
-text 174,164 88x16 z=20 role=ui color=text "sandbox_net"
-text 266,164 40x16 z=20 role=ui color=muted "unset"
+text 174,164 56x16 z=20 role=ui color=text "sandbox"
+text 234,164 40x16 z=20 role=ui color=muted "unset"
 scissor_end 0,0 0x0
 scissor_start 162,184 576x20 z=20
 text 162,184 8x0 z=20 role=ui color=accent " "
-text 174,184 96x16 z=20 role=ui color=text "sandbox_bash"
-text 274,184 40x16 z=20 role=ui color=muted "unset"
+text 174,184 88x16 z=20 role=ui color=text "sandbox_net"
+text 266,184 40x16 z=20 role=ui color=muted "unset"
 scissor_end 0,0 0x0
 scissor_start 162,204 576x20 z=20
 text 162,204 8x0 z=20 role=ui color=accent " "
-text 174,204 120x16 z=20 role=ui color=text "codemode_stream"
-text 298,204 40x16 z=20 role=ui color=muted "unset"
+text 174,204 96x16 z=20 role=ui color=text "sandbox_bash"
+text 274,204 40x16 z=20 role=ui color=muted "unset"
 scissor_end 0,0 0x0
 text 162,224 344x16 z=20 role=ui color=faint "type to filter · ↑↓ · Enter run · Esc close"
 border 158,0 584x244 color=border kind=thin radius=round width=1,1,1,1 tag=palette

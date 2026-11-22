@@ -10,6 +10,7 @@ pub const timeline_view = @import("timeline_view.zig");
 pub const markdown = @import("markdown.zig");
 pub const link = @import("link.zig");
 pub const composer = @import("composer.zig");
+pub const grammar_card = @import("grammar_card.zig");
 
 pub const App = app.App;
 pub const frame = app.frame;
@@ -27,4 +28,6 @@ test {
     _ = @import("palette.zig");
     _ = @import("schema.zig");
     _ = @import("finder.zig");
+    _ = @import("grammar_card.zig");
+    _ = @import("grammar_card_test.zig");
 }

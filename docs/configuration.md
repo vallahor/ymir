@@ -20,7 +20,9 @@ A setting comes from the most specific layer that sets it, in this order (the la
    ask rules. It may not set `env`, `secrets`, `secret_grants`, `policy_grants` or `roots_file`.
    Its `net_allow` adds only the hosts that the user accepted when they trusted the working tree.
    In a working tree that is not trusted, it gives only `mode`, the sandbox keys and `policy`.
-4. **project local**: `<root>/.ymir/local/settings.json`, ignored by git.
+4. **project local**: `<root>/.ymir/local/settings.json`, ignored by git. In a working tree that
+   is not trusted, it narrows as the shared file does, and it also gives `grammar_offer` when it
+   is not wider than the layers below (never < ask).
 5. **session**: `settings.json` in the session's folder.
 
 The project root is the first folder at or above the working folder that has a `.git` entry (a
@@ -105,6 +107,7 @@ table.
 | `languages` | an array of language entries, each an object with a non-empty "id" | none | global, project shared, project local, session | What the server knows per language, merged over the built-in list: an entry with a known id replaces the fields it gives, "remove": true removes the id, a new id goes first. |
 | `test_parsers` | an object of format name to Lua source, a .lua file or null | none | global, project shared, project local, session | Test-output parsers in Lua by format name, over the bundled ones; null removes a name. Only the global layer may name a .lua file. |
 | `auto_download` | one of "off", "on" | `"off"` | global, project local | Install a pinned tree-sitter grammar the first time a file needs it: the server downloads its files and compiles them. Off, nothing downloads or compiles by itself; the grammar stays not installed and its files get the line finder. |
+| `grammar_offer` | one of "ask", "never" | `"ask"` | global, project local | Whether a client offers the missing tree-sitter grammars of the project's languages when it opens the project. never: no offer card; the grammars command still shows it. |
 | `search` | one of "fff", "rg", "builtin" | `"fff"` | global, project shared, project local, session | Where grep and find look for files first: fff, then rg, then the server's own walk. rg starts at rg, builtin uses the walk alone. A backend that is missing or cannot take a search gives way to the next one. Every backend skips the files that .gitignore (in each folder from the project root down) or .git/info/exclude ignores; read and edit still take them by path. |
 | `theme` | one of "terminal", "targino", "catppuccin_mocha", "catppuccin_macchiato", "catppuccin_frappe", "catppuccin_latte", "rose_pine", "rose_pine_moon", "rose_pine_dawn", "nord", "dracula", "kanagawa_wave", "everforest_dark", "one_dark", "solarized_dark", "solarized_light", "github_dark", "github_light", "tokyo_night", "tokyo_night_storm", "tokyo_night_day", "gruvbox_dark", "gruvbox_light" | none | global, project shared, project local, session | The color theme of the clients. Unset, the terminal client uses terminal (the terminal's own colors) and the window client catppuccin_mocha; the window client does not list terminal and shows its default for it. |
 <!-- end of settings table -->

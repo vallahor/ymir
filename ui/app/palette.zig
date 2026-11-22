@@ -9,7 +9,7 @@
 //! waits in `chosen` for `settings/write` at the setting's scope, and the palette goes back to
 //! the level that opened the choice. The theme under the cursor shows at once (`preview`);
 //! Escape from the themes ends the preview. The palette is a trap: while it shows it takes
-//! every key.
+//! every key. The `grammars` row shows the grammar card of the project's languages.
 
 const std = @import("std");
 const ymui = @import("ymui");
@@ -41,8 +41,8 @@ const TEXT_BYTES_MAX = 160;
 pub const ROWS_SHOWN = 10;
 /// The levels under the top one: the settings, then a setting's level.
 pub const DEPTH_MAX = 2;
-/// The rows of the top level: the entries, the settings row and the settings.
-pub const ROWS_MAX = ENTRIES_MAX + 1 + schema_file.ENTRIES_MAX;
+/// The rows of the top level: the entries, the settings row, the grammars row and the settings.
+pub const ROWS_MAX = ENTRIES_MAX + 2 + schema_file.ENTRIES_MAX;
 pub const BREADCRUMB_BYTES_MAX = 16 + schema_file.KEY_BYTES_MAX;
 pub const NOTE_BYTES_MAX = 128;
 
@@ -98,6 +98,8 @@ pub const Action = union(enum) {
     /// The command or the skill at this entry goes into the composer.
     insert: u32,
     chosen: Chosen,
+    /// The grammar card of the project's languages.
+    grammars,
 };
 
 pub const Row = struct {
@@ -333,7 +335,7 @@ pub const Palette = struct {
                 .setting => |setting| @fromBackingInt(setting.value),
                 .model, .typed, .toggle, .number, .text => null,
             },
-            .settings, .open, .insert => null,
+            .settings, .open, .insert, .grammars => null,
         };
     }
 
@@ -457,6 +459,12 @@ pub const Palette = struct {
                     .action = .settings,
                 };
                 count += 1;
+                buffer[count] = .{
+                    .label = "grammars",
+                    .detail = "the tree-sitter grammars of the project's languages",
+                    .action = .grammars,
+                };
+                count += 1;
                 count += palette.setting_rows(status, buffer[count..]);
             },
             .settings => count = palette.setting_rows(status, buffer),
@@ -574,7 +582,7 @@ pub const Palette = struct {
                 switch (action) {
                     .settings => palette.push(.settings, 0),
                     .open => |index| return palette.open_setting(index, status),
-                    .insert => {
+                    .insert, .grammars => {
                         palette.close();
                         return action;
                     },
@@ -923,7 +931,7 @@ fn labels_equal(wanted: []const []const u8, listed: []const Row) !void {
     for (wanted, listed) |label, row| try testing.expectEqualStrings(label, row.label);
 }
 
-test "palette: no filter lists the commands, the settings row, then every setting with its value" {
+test "palette: no filter lists the commands, the settings and grammars rows, then every setting with its value" {
     const gpa = testing.allocator;
     var palette: Palette = .{};
     defer palette.deinit(gpa);
@@ -938,13 +946,14 @@ test "palette: no filter lists the commands, the settings row, then every settin
     status.set_setting("model", .{ .string = "fake/one" });
     var buffer: [ROWS_MAX]Row = undefined;
     const listed = palette.rows(&status, &buffer);
-    try testing.expectEqual(3 + schema_file.KNOWN.len, listed.len);
+    try testing.expectEqual(4 + schema_file.KNOWN.len, listed.len);
     try testing.expectEqualStrings("ymir-mode", listed[0].label);
     try testing.expectEqualStrings("zig-lang", listed[1].label);
     try testing.expectEqualStrings("settings", listed[2].label);
-    try testing.expectEqualStrings("model", listed[3].label);
-    try testing.expectEqualStrings("fake/one", listed[3].detail);
-    const search = 3 + palette.schema.find("search").?;
+    try testing.expectEqualStrings("grammars", listed[3].label);
+    try testing.expectEqualStrings("model", listed[4].label);
+    try testing.expectEqualStrings("fake/one", listed[4].detail);
+    const search = 4 + palette.schema.find("search").?;
     try testing.expectEqualStrings("rg", listed[search].detail);
 }
 
