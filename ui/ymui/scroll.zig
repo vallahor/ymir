@@ -4,12 +4,15 @@
 //! retained store; the wheel over the list moves it, and `reveal` keeps a row in view (a
 //! selection that moves with the keys). After the wheel moved the list, `reveal` waits until
 //! its row or the rows in view change: the wheel can take the view away from the row.
+//! The list does not move sideways: it returns the sideways wheel over it (a horizontal wheel,
+//! a trackpad swipe, or the vertical wheel with Shift) and the caller moves its rows.
 
 const std = @import("std");
 const metrics = @import("metrics.zig");
 const id_file = @import("id.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
+const event_file = @import("event.zig");
 
 const Context = context.Context;
 const Error = context.Error;
@@ -64,7 +67,16 @@ pub const Window = struct {
     id: Id,
     first: u32,
     end: u32,
+    /// The sideways wheel over the list in this frame, in wheel units, positive to the right.
+    sideways: f32 = 0,
 };
+
+/// The vertical and the sideways part of a wheel event: with Shift the vertical wheel goes
+/// sideways, as a wheel with no horizontal axis does in most programs.
+pub fn wheel_axes(wheel: event_file.Wheel) struct { f32, f32 } {
+    if (wheel.mods.shift) return .{ 0, wheel.delta.x + wheel.delta.y };
+    return .{ wheel.delta.y, wheel.delta.x };
+}
 
 /// The offset of a list with `count` rows and `rows` in view, from `offset` moved by `delta`
 /// rows and kept so that `reveal` is in view.
@@ -88,6 +100,7 @@ pub fn scroll_list_begin(ctx: *Context, src: SourceLocation, count: u32, options
     if (options.reveal != scroll.revealed or options.rows != scroll.rows) scroll.wheeled = false;
     scroll.revealed = options.reveal;
     scroll.rows = options.rows;
+    var sideways: f32 = 0;
     if (ctx.target_of(id)) |target| {
         const events = ctx.frame_events();
         assert(events.len <= ctx.options.events_max);
@@ -98,8 +111,12 @@ pub fn scroll_list_begin(ctx: *Context, src: SourceLocation, count: u32, options
             };
             if (ctx.match(event, target) != .yes) continue;
             ctx.handle(event, src);
+            const down, const right = wheel_axes(wheel);
+            // A NaN or an infinite delta moves nothing sideways; `wheel_rows` clamps it.
+            if (std.math.isFinite(right)) sideways += right;
+            if (down == 0) continue;
             // At most maxInt(u32) events of WHEEL_ROWS_MAX + 1 rows each: far inside i64.
-            moved += wheel_rows(&scroll.remainder, wheel.delta.y);
+            moved += wheel_rows(&scroll.remainder, down);
             scroll.wheeled = true;
         }
     }
@@ -119,7 +136,12 @@ pub fn scroll_list_begin(ctx: *Context, src: SourceLocation, count: u32, options
         .clip_x = true,
         .clip_y = true,
     });
-    return .{ .id = id, .first = scroll.offset, .end = @min(count, scroll.offset + options.rows) };
+    return .{
+        .id = id,
+        .first = scroll.offset,
+        .end = @min(count, scroll.offset + options.rows),
+        .sideways = sideways,
+    };
 }
 
 pub fn scroll_list_end(ctx: *Context) void {
