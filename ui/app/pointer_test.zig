@@ -233,6 +233,30 @@ test "app pointer: the wheel scrolls the timeline under it, not over the sidebar
     try testing.expectEqual(screen.app.view.line_at(top).row, screen.app.view.cursor.?);
 }
 
+test "app pointer: the pixel timeline hint follows the measured wheel displacement" {
+    var screen: Screen = undefined;
+    try screen.init(.pixels(.{ .width = 1200, .height = 260 }, 1));
+    defer screen.deinit();
+    screen.app.view.cursor = 0;
+    try screen.settle();
+    const list = try screen.box("timeline");
+    const before = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    try testing.expectEqual(list, before.scroll_hint.?.box);
+    try testing.expectEqual(0, before.scroll_hint.?.offset_y);
+    try screen.t.push(.{ .wheel = .{
+        .position = try Testing.center_of(screen.ctx, "timeline"),
+        .delta = .{ .x = 0, .y = 1 },
+    } });
+    const after = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    const chat = screen.ctx.metrics.chat;
+    // The first of the two user lines includes the bubble's top padding.
+    try testing.expectEqual(chat.bubble_inner + chat.body_line, after.scroll_hint.?.offset_y);
+    try testing.expectEqual(list, after.scroll_hint.?.box);
+    for (after.commands) |item| {
+        if (item.kind == .scissor_start and std.meta.eql(list, item.box)) break;
+    } else return error.MissingTimelineScissor;
+}
+
 test "app pointer: the sideways wheel and Shift with the wheel move the selected row's code" {
     var screen: Screen = undefined;
     // A narrow frame: the code line "zig build test" is wider than the timeline.

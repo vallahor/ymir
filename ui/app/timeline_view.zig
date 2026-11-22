@@ -225,6 +225,10 @@ pub const View = struct {
     follow_requested: bool = false,
     last_list: ymui.Id = .none,
     last_first: u32 = 0,
+    // Sum of measured band heights before pixel_first. A wheel visits only crossed bands.
+    pixel_first: u32 = 0,
+    pixel_offset: f64 = 0,
+    pixel_chat: ymui.metrics.ChatSpacing = .{},
     /// The columns the cursor row's code, output, diff and script lines start to the right of
     /// their start. The frame clamps it to the longest of those lines in view.
     unwrapped: std.AutoHashMapUnmanaged(BlockKey, void) = .empty,
@@ -258,6 +262,8 @@ pub const View = struct {
     /// Drops the cached lines: each row lays out again.
     fn forget(view: *View) void {
         view.last_list = .none;
+        view.pixel_first = 0;
+        view.pixel_offset = 0;
         view.rows.clearRetainingCapacity();
         view.line_starts.clearRetainingCapacity();
         view.starts_valid = 0;
@@ -512,6 +518,7 @@ pub const View = struct {
         if (old.laid and !old.fence_changed and old.revision == fresh_key.revision and
             old.open == fresh_key.open and
             old.covered == fresh_key.covered) return;
+        if (index < view.starts_valid) view.invalidate_offset(view.line_starts.items[index]);
         view.stats.rows_laid_out += 1;
         view.rows.items[index] = .{};
         if (old.laid) {
@@ -594,6 +601,29 @@ pub const View = struct {
         }
     }
 
+    fn invalidate_offset(view: *View, line: u32) void {
+        // A band can inspect up to two lines ahead to choose its trailing gap.
+        if (view.pixel_first > line -| 2) {
+            view.pixel_first = 0;
+            view.pixel_offset = 0;
+        }
+    }
+
+    fn content_offset(view: *View, ctx: *const Context, first: u32) f32 {
+        if (ctx.metrics.unit == .cell) return @as(f32, @floatFromInt(first)) * ctx.metrics.line;
+        if (!std.meta.eql(view.pixel_chat, ctx.metrics.chat)) {
+            view.invalidate_offset(0);
+            view.pixel_chat = ctx.metrics.chat;
+        }
+        while (view.pixel_first < first) : (view.pixel_first += 1)
+            view.pixel_offset += band(view, ctx, view.pixel_first).height();
+        while (view.pixel_first > first) {
+            view.pixel_first -= 1;
+            view.pixel_offset -= band(view, ctx, view.pixel_first).height();
+        }
+        return @floatCast(view.pixel_offset);
+    }
+
     /// Sums the line counts from the first row whose count changed.
     fn sum_starts(view: *View, timeline: *const Timeline) void {
         const starts = view.line_starts.items;
@@ -603,6 +633,7 @@ pub const View = struct {
         // A new or changed member can split a group or extend the previous one.
         var i = view.starts_valid;
         if (i > 0) i = view.rows.items[i - 1].group.get() orelse i;
+        view.invalidate_offset(starts[i]);
         while (i < count) {
             const first = i;
             const entry = &view.rows.items[first];
@@ -1234,6 +1265,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     }
     const message_count = view.line_count();
     const running = timeline.turn_status == .running;
+    if (running != (view.working_since_ms != null)) view.invalidate_offset(message_count);
     if (running) {
         if (view.working_since_ms == null) view.working_since_ms = ctx.now_ms;
     } else view.working_since_ms = null;
@@ -1278,6 +1310,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             .reveal_first = if (reveal) |r| first_ending_at(view, ctx, r, height) else 0,
         },
     });
+    ctx.scroll_viewport = .{ .id = window.id, .offset_y = view.content_offset(ctx, window.first) };
     view.follow_requested = false;
     if (!cells) {
         window.end = window.first;
