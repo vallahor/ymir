@@ -155,10 +155,6 @@ pub const Icon = enum(u8) {
     file_diff,
     /// An arrow to the right: from one side to the other.
     arrow_right,
-    paperclip,
-    mic,
-    arrow_up,
-    square,
 
     arrow_up,
     circle,
@@ -250,10 +246,6 @@ pub const Icon = enum(u8) {
             .file => "▯",
             .file_diff => "±",
             .arrow_right => "→",
-            .paperclip => "⌕",
-            .mic => "♩",
-            .arrow_up => "↑",
-            .square => "■",
         };
     }
 };
