@@ -98,6 +98,20 @@ width, and showed a copy action. The “Scroll to end” button stayed fixed. Lo
 57 px (the reply went from `y=343` to `286`); the old 59 px hint counted the retained top
 border as removed. A correct result from this test did **not** imply near-total scroll reuse.
 
+### Clipped scroll cells at `ad109bd`
+
+The same [software pixel oracle](scroll-clipped.txt) matched full paint in all 27 tests.
+For a pure 13 px translation in either direction, the overlap is 445 × (264 − 13) = 111,695 px.
+The renderer copied 109,915 px (98.4%). Four rows were in a cell whose new visible interval
+extended past its old clip. The renderer repainted them instead of reading unavailable pixels.
+The 31-frame sequence matched full paint on every frame; 26 frames copied some pixels.
+
+On the 2× app wheel the corrected hint was 57 px. Of 183,048 overlap px, 60,160 were already
+clean. The renderer copied 71,800 of the 122,888 dirty overlap px (58.4%; 39.2% of the whole
+overlap). It repainted 141,192 px in dirty tiles, including the newly exposed band and parts of
+tiles outside the viewport. A cell that intersects stationary ink at either endpoint cannot move.
+This pass proves identical pixels, not a GPU speedup. It still walks the frame's paint commands.
+
 ### Region checks on the same production head
 
 The frozen composer/slash, tabs and Diff oracles from `ce8b674` ran on `c6ce173`, once cached and
