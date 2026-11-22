@@ -105,6 +105,19 @@ test "gui input: a Ctrl key keeps no text, and a repeat is a repeat" {
     try std.testing.expectEqual(.repeat, list.events.items[2].data.key.action);
 }
 
+test "shell exclusion: SDL sends F6 without text in the Mac composer" {
+    var list: EventList = .empty;
+    defer list.deinit(gpa);
+    _ = try feed(&list, key(c.SDLK_F6, c.SDL_KMOD_NONE), .{
+        .emacs_keys = true,
+        .paste_with_super = true,
+    });
+    try std.testing.expectEqual(1, list.events.items.len);
+    const got = list.events.items[0].data.key;
+    try std.testing.expectEqual(.f6, got.code);
+    try std.testing.expectEqual(0, got.text.len);
+}
+
 test "gui input: with the emacs keys, Ctrl and a letter is the key it stands for" {
     var list: EventList = .empty;
     defer list.deinit(gpa);

@@ -1014,7 +1014,16 @@ pub const App = struct {
                     show_sidebar = app.panels.shown(.left);
                 },
                 .toggle_right => app.toggle_side(.right),
-                .switch_pane => app.focus = next_pane(app.focus, show_sidebar),
+                .switch_pane => {
+                    if (pane == .composer and app.composer.shell() != null and
+                        app.composer.exclude_id != .none and !app.composer.exclude_focused(ctx))
+                    {
+                        ctx.focus_from_keyboard(app.composer.exclude_id, @src());
+                    } else {
+                        if (app.composer.exclude_focused(ctx)) ctx.focus = .none;
+                        app.focus = next_pane(pane, show_sidebar);
+                    }
+                },
                 .up, .down, .enter, .new_session, .follow, .copy, .left, .right => switch (pane) {
                     .sidebar => app.sidebar_key(key_command),
                     .timeline => app.view.key(&app.timeline, key_command),
