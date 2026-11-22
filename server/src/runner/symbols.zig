@@ -125,18 +125,9 @@ pub fn search(
             },
         };
         if (kind == .directory) {
-            // The folder opens again with no link followed, and discovery walks from this handle.
-            var scope = confine.open_dir(io, root, request.path) catch |err| switch (err) {
-                error.Canceled => return error.Canceled,
-                else => {
-                    found.state = .partial;
-                    return found;
-                },
-            };
-            defer scope.close(io);
             found.bind_path = true;
             complete = false;
-            candidates = try discover(arena, io, scope, request.path, request.query, cancel);
+            candidates = try discover(arena, io, root, request.path, request.query, cancel);
         } else {
             candidates = try arena.dupe([]const u8, &.{request.path});
         }
@@ -317,17 +308,12 @@ const Folder = struct {
     level: ignore_module.Level,
 };
 
-/// The candidate files under the folder `scope` (named `prefix` from the root), relative to the
-/// root: the files whose text holds the query's last dotted part, or every file for an empty
-/// query in a folder. A walk from the `scope` handle, nearest folders first: each subfolder
-/// opens part by part from it with no link followed, and only regular files are read, without
-/// a block. A link, a FIFO or a device entry is never followed or read. Hidden entries, the
-/// skipped folders and the paths of the `.gitignore` files under the scope are left out. The
-/// walk ends at CANDIDATES_MAX files, at a limit or at DISCOVERY_MS_MAX.
+/// Walk the requested folder from the project handle. Keep paths relative to the project so
+/// an anchored rule in a parent ignore file still matches when the search starts in a child.
 fn discover(
     arena: Allocator,
     io: Io,
-    scope: Io.Dir,
+    root: Io.Dir,
     prefix: []const u8,
     query: []const u8,
     cancel: ?*const std.atomic.Value(bool),
@@ -335,18 +321,51 @@ fn discover(
     const needle = if (std.mem.findScalarLast(u8, query, '.')) |cut| query[cut + 1 ..] else query;
     if (needle.len == 0 and prefix.len == 0) return &.{};
     const stop: Stop = .after_ms(io, cancel, DISCOVERY_MS_MAX);
-    const top = std.mem.trimEnd(u8, prefix, "/");
     var paths: std.ArrayList([]const u8) = try .initCapacity(arena, CANDIDATES_MAX);
     var folders: std.ArrayList(Folder) = .empty;
-    try folders.append(arena, .{ .path = "", .depth = 0, .level = .none });
     var rules: ignore_module.Ignore = .{};
     var bytes: u64 = 0;
     const buffer = try arena.alloc(u8, FILE_BYTES_MAX);
+    // Do not follow a .git link or consult metadata outside the project.
+    var inherited: ignore_module.Level = .none;
+    if (confine.open_dir(io, root, ".git/info")) |info| {
+        defer info.close(io);
+        if (try read_part(io, info, "exclude", buffer, &bytes)) |length| {
+            const body = try arena.dupe(u8, buffer[0..length]);
+            inherited = try rules.enter_text(arena, body, "", inherited);
+        }
+    } else |err| if (err == error.Canceled) return error.Canceled;
+    var part_buffer: [confine.PARTS_MAX][]const u8 = undefined;
+    const parts = confine.parts_of(prefix, confine.NATIVE, &part_buffer) catch return &.{};
+    var base: []const u8 = "";
+    for (parts) |part| {
+        stop.check() catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            error.Timeout => return &.{},
+        };
+        const parent = confine.open_dir(io, root, base) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return &.{},
+        };
+        defer parent.close(io);
+        inherited = try enter_ignore(arena, io, parent, &rules, .{
+            .path = base,
+            .level = inherited,
+            .depth = 0,
+        }, buffer, &bytes);
+        base = try join(arena, base, part);
+    }
+    try folders.append(arena, .{ .path = base, .depth = 0, .level = inherited });
     var entries: u32 = 0;
     var head: usize = 0;
     walk: while (head < folders.items.len) : (head += 1) {
         const folder = folders.items[head];
-        var dir = confine.open_dir(io, scope, folder.path) catch |err| switch (err) {
+        if (entries >= DISCOVERY_ENTRIES_MAX) break;
+        stop.check() catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            error.Timeout => break,
+        };
+        var dir = confine.open_dir(io, root, folder.path) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => continue,
         };
@@ -379,7 +398,7 @@ fn discover(
                     if (needle.len > 0) {
                         if (!try holds(io, dir, entry.name, needle, buffer, &bytes)) continue;
                     }
-                    paths.appendAssumeCapacity(try join(arena, top, path));
+                    paths.appendAssumeCapacity(path);
                 },
                 // A link, a FIFO, a device or a socket: never followed or read.
                 else => {},
@@ -735,6 +754,33 @@ test "symbols: discovery walks no linked folder, linked file or FIFO under the s
     }, null);
     try testing.expectEqual(State.partial, pipe.state);
     try testing.expectEqual(0, pipe.entries.len);
+}
+
+test "symbols: a nested search inherits project, parent and repository ignores" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".git/info");
+    try tmp.dir.createDirPath(io, "src/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".git/info/exclude", .data = "from_info.zig\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".gitignore", .data = "/src/sub/from_root.zig\n" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/.gitignore",
+        .data = "/sub/from_parent.zig\n/sub/kept.zig\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/sub/.gitignore", .data = "!kept.zig\n" });
+    var dir = try tmp.dir.openDir(io, "src/sub", .{});
+    defer dir.close(io);
+    for ([_][]const u8{ "from_info.zig", "from_root.zig", "from_parent.zig", "kept.zig" }) |name| {
+        try dir.writeFile(io, .{ .sub_path = name, .data = "fn answer() void {}\n" });
+    }
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    for ([_][]const u8{ "", "answer" }) |query| {
+        const paths = try discover(arena_state.allocator(), io, tmp.dir, "src/./sub", query, null);
+        try testing.expectEqual(1, paths.len);
+        try testing.expectEqualStrings("src/sub/kept.zig", paths[0]);
+    }
 }
 
 test "symbols: the budget counts the bytes read, not the size of an earlier stat" {
