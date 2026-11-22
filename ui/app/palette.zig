@@ -52,6 +52,9 @@ pub const Entry = struct {
 pub const Chosen = union(enum) {
     /// `model` takes the model at this entry.
     model: u32,
+    /// `model` takes the `provider/id` that the filter held (`Palette.typed_model`): a model
+    /// that the list does not hold, such as a model of a provider whose key is set.
+    typed,
     /// The setting at this index of SETTINGS takes its value at `value`.
     setting: struct { setting: u8, value: u8 },
 };
@@ -86,6 +89,9 @@ pub const Palette = struct {
     loaded: bool = false,
     entries: std.ArrayList(Entry) = .empty,
     store: std.ArrayList(u8) = .empty,
+    /// The filter of the last `typed` choice.
+    typed_bytes: [FILTER_BYTES_MAX]u8 = undefined,
+    typed_len: u8 = 0,
 
     pub fn deinit(palette: *Palette, gpa: Allocator) void {
         palette.entries.deinit(gpa);
@@ -95,6 +101,10 @@ pub const Palette = struct {
 
     pub fn filter(palette: *const Palette) []const u8 {
         return palette.filter_bytes[0..palette.filter_len];
+    }
+
+    pub fn typed_model(palette: *const Palette) []const u8 {
+        return palette.typed_bytes[0..palette.typed_len];
     }
 
     pub fn text(palette: *const Palette, span: Span) []const u8 {
@@ -217,16 +227,29 @@ pub const Palette = struct {
                     count += 1;
                 }
             },
-            .models => for (palette.entries.items, 0..) |entry, index| {
-                if (entry.kind != .model) continue;
-                const name = palette.text(entry.name);
-                buffer[count] = .{
-                    .label = name,
-                    .detail = palette.text(entry.detail),
-                    .marked = std.mem.eql(u8, name, status.model()),
-                    .action = .{ .chosen = .{ .model = @intCast(index) } },
-                };
-                count += 1;
+            .models => {
+                var listed = false;
+                for (palette.entries.items, 0..) |entry, index| {
+                    if (entry.kind != .model) continue;
+                    const name = palette.text(entry.name);
+                    if (std.mem.eql(u8, name, palette.filter())) listed = true;
+                    buffer[count] = .{
+                        .label = name,
+                        .detail = palette.text(entry.detail),
+                        .marked = std.mem.eql(u8, name, status.model()),
+                        .action = .{ .chosen = .{ .model = @intCast(index) } },
+                    };
+                    count += 1;
+                }
+                // A typed `provider/id` that the list does not hold is a row too.
+                if (!listed and model_shaped(palette.filter())) {
+                    buffer[count] = .{
+                        .label = palette.filter(),
+                        .detail = "use this model",
+                        .action = .{ .chosen = .typed },
+                    };
+                    count += 1;
+                }
             },
             .settings => for (SETTINGS, 0..) |setting, index| {
                 buffer[count] = .{
@@ -304,6 +327,10 @@ pub const Palette = struct {
                         palette.cursor = status.current[setting] orelse 0;
                     },
                     .insert, .chosen => {
+                        if (action == .chosen and action.chosen == .typed) {
+                            @memcpy(palette.typed_bytes[0..palette.filter_len], palette.filter());
+                            palette.typed_len = palette.filter_len;
+                        }
                         palette.close();
                         return action;
                     },
@@ -359,7 +386,10 @@ pub const Palette = struct {
         _ = try ymui.label(ctx, @src(), "▏", .{ .color = .focus, .wrap = .none });
         ymui.row_end(ctx);
         if (listed.len == 0) {
-            const empty = if (palette.loaded or palette.level != .models) "No match" else "Loading";
+            const empty = switch (palette.level) {
+                .models => if (palette.loaded) NO_MODEL_TEXT else "Loading",
+                .root, .settings, .values => "No match",
+            };
             _ = try ymui.label(ctx, @src(), empty, .{ .color = .muted, .wrap = .none });
         }
         const first = if (palette.cursor >= ROWS_SHOWN) palette.cursor + 1 - ROWS_SHOWN else 0;
@@ -408,6 +438,16 @@ fn hint(level: Level) []const u8 {
         .models, .values => "type to filter · ↑↓ · Enter choose · Esc back",
         .settings => "type to filter · ↑↓ · Enter open · Esc back",
     };
+}
+
+/// The models level with no row: a model of a provider with a key is typed, not listed.
+pub const NO_MODEL_TEXT = "No model listed: type provider/id, such as anthropic/MODEL";
+
+/// `provider/id`: a provider, a slash and an id, with no space.
+fn model_shaped(bytes: []const u8) bool {
+    const slash = std.mem.findScalar(u8, bytes, '/') orelse return false;
+    if (slash == 0 or slash + 1 == bytes.len) return false;
+    return std.mem.findAny(u8, bytes, " \t") == null;
 }
 
 /// `haystack` holds `needle`, with ASCII letters of either case equal.
@@ -470,4 +510,40 @@ test "palette: the filter keeps rows by label; Escape goes back one level, then 
     palette.back();
     try testing.expect(!palette.shown);
     try testing.expectEqual(1, drop_last_codepoint("aé"));
+}
+
+test "palette: a typed provider/id that the list does not hold is a row; a listed one or a word is not" {
+    const gpa = testing.allocator;
+    var palette: Palette = .{};
+    defer palette.deinit(gpa);
+    var status: Status = .{};
+    const models: wire.ModelListResult = .{
+        .models = &.{.{ .provider = "fake", .id = "one", .name = "Fake One" }},
+    };
+    try palette.fill(gpa, .{}, models);
+    palette.open();
+    palette.go(.models);
+    var buffer: [ROWS_MAX]Row = undefined;
+    const cases = [_]struct { filter: []const u8, typed_row: bool }{
+        .{ .filter = "anthropic/claude-x", .typed_row = true },
+        // The listed model is its own row only.
+        .{ .filter = "fake/one", .typed_row = false },
+        .{ .filter = "anthropic", .typed_row = false },
+        .{ .filter = "/x", .typed_row = false },
+        .{ .filter = "a/", .typed_row = false },
+        .{ .filter = "a/b c", .typed_row = false },
+    };
+    for (cases) |case| {
+        @memcpy(palette.filter_bytes[0..case.filter.len], case.filter);
+        palette.filter_len = @intCast(case.filter.len);
+        const listed = palette.rows(&status, &buffer);
+        var found = false;
+        for (listed) |row| {
+            if (row.action == .chosen and row.action.chosen == .typed) {
+                try testing.expectEqualStrings(case.filter, row.label);
+                found = true;
+            }
+        }
+        try testing.expectEqual(case.typed_row, found);
+    }
 }
