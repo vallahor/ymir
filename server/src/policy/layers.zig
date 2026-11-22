@@ -467,6 +467,10 @@ pub fn floor_paths(arena: std.mem.Allocator, roots: Roots) std.mem.Allocator.Err
             "/.config/gh/hosts.yml",
             "/.ymir/credentials*",
             "/.ymir/*.env",
+            "/.ymir/env*",
+            "/.claude/.credentials.json",
+            "/.codex/auth.json",
+            "/.kube/config",
         }) |suffix| {
             try out.append(arena, .{ .set = .secrets, .glob = try std.mem.concat(arena, u8, &.{ home, suffix }) });
         }

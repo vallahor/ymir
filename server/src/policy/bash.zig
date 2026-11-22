@@ -28,10 +28,12 @@ pub const Parsed = struct {
     hard_lock: ?[]const u8 = null,
 };
 
-/// Where relative paths start and what `~` is.
+/// Where relative paths start and what `~` is. With `io`, a path is its real path: symlinks
+/// resolved, so a link cannot lead out of a check; without, the lexical path.
 pub const Context = struct {
     cwd: []const u8,
     home: []const u8 = "",
+    io: ?std.Io = null,
 };
 
 pub const Error = std.mem.Allocator.Error;
@@ -68,10 +70,16 @@ const Parser = struct {
 
 /// Parses `command`. The actions and their targets live in `arena`.
 pub fn parse(arena: std.mem.Allocator, command: []const u8, context: Context) Error!Parsed {
-    var parser: Parser = .{ .arena = arena, .context = context };
+    var real = context;
+    if (context.io) |io| {
+        real.cwd = try real_path(arena, io, context.cwd);
+        real.home = try real_path(arena, io, context.home);
+    }
+    var parser: Parser = .{ .arena = arena, .context = real };
     if (command.len > COMMAND_BYTES_MAX) {
         return .{ .actions = &.{}, .hard_lock = "command too long to check" };
     }
+    if (try shell_runs_fetch(arena, command)) parser.lock(FETCH_LOCK);
     try parser.push_source(command, 0);
     var done: u32 = 0;
     while (parser.sources.items.len > 0) : (done += 1) {
@@ -98,8 +106,12 @@ const Lexer = struct {
     text: []const u8,
     depth: u32,
     at: usize = 0,
-    /// The here-doc delimiters whose bodies start after the next newline.
-    heredocs: std.ArrayList([]const u8) = .empty,
+    /// Where the current line starts: a here-doc's header line ends at the next newline.
+    line_start: usize = 0,
+    /// Where the last word starts in `text`: a here-doc delimiter as written.
+    word_start: usize = 0,
+    /// The here-docs whose bodies start after the next newline.
+    heredocs: std.ArrayList(Heredoc) = .empty,
 
     fn next(lexer: *Lexer) Error!Token {
         const text = lexer.text;
@@ -114,7 +126,10 @@ const Lexer = struct {
                 continue;
             }
             if (byte == '#') {
+                // A comment runs nothing, but its `$(...)` is still read: the stricter rule.
+                const start = lexer.at;
                 while (lexer.at < text.len and text[lexer.at] != '\n') lexer.at += 1;
+                try lexer.scan(text[start..lexer.at]);
                 continue;
             }
             break;
@@ -124,8 +139,10 @@ const Lexer = struct {
         const rest = text[lexer.at..];
         switch (byte) {
             '\n' => {
+                const header = text[lexer.line_start..lexer.at];
                 lexer.at += 1;
-                lexer.skip_heredocs();
+                try lexer.heredoc_bodies(header);
+                lexer.line_start = lexer.at;
                 return .{ .separator = .sequence };
             },
             ';', '(', ')', '{', '}' => {
@@ -189,6 +206,7 @@ const Lexer = struct {
     fn word(lexer: *Lexer) Error!Token {
         const arena = lexer.parser.arena;
         const text = lexer.text;
+        lexer.word_start = lexer.at;
         var out: std.ArrayList(u8) = .empty;
         while (lexer.at < text.len) {
             const byte = text[lexer.at];
@@ -257,20 +275,172 @@ const Lexer = struct {
         return true;
     }
 
-    /// After a newline: the bodies of the pending here-docs are text, not commands.
-    fn skip_heredocs(lexer: *Lexer) void {
+    /// After a newline: the bodies of the pending here-docs. A body is text, and its `$(...)`
+    /// and backtick bodies are read when the delimiter is not quoted (the shell expands
+    /// them). It is read as commands when its header line names a shell, its delimiter is odd
+    /// (`<<1`, `<<$(x)`) or no terminator line follows.
+    fn heredoc_bodies(lexer: *Lexer, header: []const u8) Error!void {
         const text = lexer.text;
-        for (lexer.heredocs.items) |delimiter| {
+        const commands_line = shell_line(header);
+        for (lexer.heredocs.items) |heredoc| {
+            const start = lexer.at;
+            var end = text.len;
+            var terminated = false;
             while (lexer.at < text.len) {
-                const end = std.mem.findScalarPos(u8, text, lexer.at, '\n') orelse text.len;
-                const line = std.mem.trim(u8, text[lexer.at..end], " \t\r");
-                lexer.at = @min(end + 1, text.len);
-                if (std.mem.eql(u8, line, delimiter)) break;
+                const line_end = std.mem.findScalarPos(u8, text, lexer.at, '\n') orelse text.len;
+                const line = std.mem.trim(u8, text[lexer.at..line_end], " \t\r");
+                const line_at = lexer.at;
+                lexer.at = @min(line_end + 1, text.len);
+                if (std.mem.eql(u8, line, heredoc.delimiter)) {
+                    end = line_at;
+                    terminated = true;
+                    break;
+                }
+            }
+            const body = text[start..end];
+            if (!terminated or heredoc.odd or commands_line) {
+                try lexer.parser.push_source(body, lexer.depth + 1);
+            } else if (!heredoc.quoted) {
+                try lexer.scan(body);
             }
         }
         lexer.heredocs.clearRetainingCapacity();
     }
+
+    /// Queues the `$(...)` and backtick bodies of `raw` (a comment or a here-doc body) as
+    /// sources. Outside single quotes, `\$` stays literal.
+    fn scan(lexer: *Lexer, raw: []const u8) Error!void {
+        if (std.mem.findAny(u8, raw, "$`") == null) return;
+        var quote: u8 = 0;
+        var at: usize = 0;
+        while (at < raw.len) : (at += 1) {
+            const byte = raw[at];
+            if (quote == '\'') {
+                if (byte == '\'') quote = 0;
+            } else if (byte == '\\') {
+                at += 1;
+            } else if (byte == '\'' and quote == 0) {
+                quote = byte;
+            } else if (byte == '"') {
+                quote = if (quote == '"') 0 else '"';
+            } else if (byte == '$' and at + 1 < raw.len and raw[at + 1] == '(') {
+                const end = substitution_end(raw, at);
+                const body_end = if (raw[end - 1] == ')') @max(end - 1, at + 2) else end;
+                try lexer.parser.push_source(raw[at + 2 .. body_end], lexer.depth + 1);
+                at = end - 1;
+            } else if (byte == '`') {
+                var end = at + 1;
+                while (end < raw.len and raw[end] != '`') end += if (raw[end] == '\\') 2 else 1;
+                try lexer.parser.push_source(raw[at + 1 .. @min(end, raw.len)], lexer.depth + 1);
+                at = end;
+            }
+        }
+    }
 };
+
+/// A here-doc of a command line: its delimiter without quotes, whether it was quoted (no
+/// expansion in the body) and whether it is odd (not a name or a quoted word).
+const Heredoc = struct { delimiter: []const u8, quoted: bool, odd: bool };
+
+/// The end of the `$(...)` at `text[start]`: the index after its closing parenthesis, or
+/// the text's end.
+fn substitution_end(text: []const u8, start: usize) usize {
+    assert(text[start] == '$');
+    var depth: u32 = 1;
+    var at = start + 2;
+    while (at < text.len) : (at += 1) {
+        if (text[at] == '(') depth += 1;
+        if (text[at] == ')') {
+            depth -= 1;
+            if (depth == 0) return at + 1;
+        }
+    }
+    return text.len;
+}
+
+fn is_word_byte(byte: u8) bool {
+    return byte == '_' or std.ascii.isAlphanumeric(byte);
+}
+
+/// The delimiter that a here-doc word gives: a quoted word, or a name; empty: none.
+fn heredoc_tag(raw: []const u8) []const u8 {
+    if (raw.len == 0) return "";
+    if (raw[0] == '\'' or raw[0] == '"') {
+        const end = std.mem.findScalarPos(u8, raw, 1, raw[0]) orelse return "";
+        return raw[1..end];
+    }
+    const name = if (raw[0] == '\\') raw[1..] else raw;
+    if (name.len == 0 or !is_word_byte(name[0]) or std.ascii.isDigit(name[0])) return "";
+    var end: usize = 0;
+    while (end < name.len and is_word_byte(name[end])) end += 1;
+    return name[0..end];
+}
+
+/// The words of a here-doc header line that feed its bodies to a shell.
+const ShellWord = enum { sh, bash, zsh, dash, ksh, eval, source };
+
+/// Does `line` hold a shell word (`cat <<EOF | sh`)?
+fn shell_line(line: []const u8) bool {
+    var at: usize = 0;
+    while (at < line.len) {
+        const start = at;
+        while (at < line.len and is_word_byte(line[at])) at += 1;
+        if (at == start) {
+            at += 1;
+            continue;
+        }
+        if (std.meta.stringToEnum(ShellWord, line[start..at]) != null) return true;
+    }
+    return false;
+}
+
+const FETCH_LOCK = "downloads and runs a script (curl|wget … | sh)";
+
+/// `sh -c "$(curl ...)"` and `bash <(curl ...)`, on the command without quotes and
+/// backslashes: a shell runs what the download gives.
+fn shell_runs_fetch(arena: std.mem.Allocator, command: []const u8) Error!bool {
+    if (std.mem.find(u8, command, "curl") == null and std.mem.find(u8, command, "wget") == null) {
+        return false;
+    }
+    var flat: std.ArrayList(u8) = .empty;
+    for (command) |byte| {
+        if (byte != '"' and byte != '\'' and byte != '\\') try flat.append(arena, byte);
+    }
+    const text = flat.items;
+    for (0..text.len) |at| {
+        const shell = word_at(text, at, "sh") or word_at(text, at, "bash") or
+            word_at(text, at, "zsh");
+        if (!shell) continue;
+        var end = at;
+        while (end < text.len and is_word_byte(text[end])) end += 1;
+        var next = skip_space(text, end);
+        if (next == end) continue;
+        if (std.mem.startsWith(u8, text[next..], "-c")) {
+            const value = skip_space(text, next + 2);
+            if (value == next + 2 or !std.mem.startsWith(u8, text[value..], "$(")) continue;
+            next = value + 2;
+        } else if (std.mem.startsWith(u8, text[next..], "<(")) {
+            next += 2;
+        } else continue;
+        const fetch = skip_space(text, next);
+        if (word_at(text, fetch, "curl") or word_at(text, fetch, "wget")) return true;
+    }
+    return false;
+}
+
+/// Does `text` hold the whole word `word` at `at`?
+fn word_at(text: []const u8, at: usize, word: []const u8) bool {
+    if (!std.mem.startsWith(u8, text[at..], word)) return false;
+    if (at > 0 and is_word_byte(text[at - 1])) return false;
+    const end = at + word.len;
+    return end == text.len or !is_word_byte(text[end]);
+}
+
+fn skip_space(text: []const u8, start: usize) usize {
+    var at = start;
+    while (at < text.len and std.mem.findScalar(u8, " \t\n\r\x0b\x0c", text[at]) != null) at += 1;
+    return at;
+}
 
 fn is_break(byte: u8) bool {
     return switch (byte) {
@@ -295,6 +465,7 @@ fn parse_source(parser: *Parser, source: Source) Error!void {
         const token = try lexer.next();
         switch (token) {
             .word => |text| {
+                if (secret_text(text)) parser.lock("touches ~/.ssh or ~/.aws");
                 if (pending) |kind| {
                     pending = null;
                     try redirect_action(parser, &lexer, kind, text);
@@ -320,6 +491,21 @@ fn parse_source(parser: *Parser, source: Source) Error!void {
     parser.lock("command too long to check");
 }
 
+/// A path under `.ssh/` or `.aws/` written out, on a path boundary (not
+/// `docs.aws.amazon.com/`).
+fn secret_text(word: []const u8) bool {
+    for ([_][]const u8{ ".ssh/", ".aws/" }) |needle| {
+        var from: usize = 0;
+        while (from < word.len) {
+            const at = std.ascii.findIgnoreCasePos(word, from, needle) orelse break;
+            if (at == 0) return true;
+            if (std.mem.findScalar(u8, " \t\n\r\x0b\x0c=:~/", word[at - 1]) != null) return true;
+            from = at + 1;
+        }
+    }
+    return false;
+}
+
 fn redirect_action(parser: *Parser, lexer: *Lexer, kind: Redirect, target: []const u8) Error!void {
     switch (kind) {
         .write => {
@@ -328,7 +514,15 @@ fn redirect_action(parser: *Parser, lexer: *Lexer, kind: Redirect, target: []con
             try parser.add(.file_write, try resolve(parser, target));
         },
         .read => try parser.add(.file_read, try resolve(parser, target)),
-        .heredoc => try lexer.heredocs.append(parser.arena, target),
+        .heredoc => {
+            const raw = lexer.text[lexer.word_start..lexer.at];
+            const tag = heredoc_tag(raw);
+            try lexer.heredocs.append(parser.arena, .{
+                .delimiter = target,
+                .quoted = std.mem.findAny(u8, raw, "'\"\\") != null,
+                .odd = tag.len == 0 or !std.mem.eql(u8, tag, target),
+            });
+        },
         .herestring, .dup => {},
     }
 }
@@ -381,6 +575,7 @@ pub const Program = enum {
     perl,
     sqlite3,
     sqlite,
+    find,
     // Readers: their plain arguments are files that they read.
     cat,
     head,
@@ -416,7 +611,7 @@ pub const Program = enum {
 };
 
 /// The git sub-commands whose arguments name the action.
-const GitCommand = enum { push, reset, worktree, remote, stash, branch, clean };
+const GitCommand = enum { push, reset, worktree, remote, stash, branch, clean, checkout, restore };
 
 /// The options that the parse reads: of the wrappers, git and its sub-commands, curl and wget,
 /// rm.
@@ -439,6 +634,11 @@ const Option = enum {
     @"--output",
     @"--output-document",
     @"--recursive",
+    @"--force",
+    @"--staged",
+    @"--worktree",
+    @"-W",
+    @"--",
 };
 
 fn option_of(word: []const u8) ?Option {
@@ -473,10 +673,16 @@ fn finish(parser: *Parser, command: *Command, depth: u32) Error!?Program {
             at += 1;
             continue;
         }
+        if (std.meta.stringToEnum(Keyword, word)) |keyword| {
+            at += if (keyword == .function) 2 else 1;
+            continue;
+        }
         const wrapper = Program.of(basename(word)) orelse break;
         if (!wrapper.is_wrapper()) break;
         at += 1;
-        // The wrapper's options and their values.
+        // The wrapper's options and their values. `env -S` runs its string and the words after
+        // it as one line; the word after the string stays the command word (the stricter rule).
+        var split = false;
         while (at < words.len and steps < WORDS_MAX) : (steps += 1) {
             const option = words[at];
             if (wrapper == .env and is_assignment(option)) {
@@ -491,14 +697,21 @@ fn finish(parser: *Parser, command: *Command, depth: u32) Error!?Program {
                 }
                 break;
             }
+            if (wrapper == .env and !split) {
+                if (try split_line(parser.arena, option, words[at + 1 ..])) |line| {
+                    try parser.push_source(line, depth + 1);
+                    split = true;
+                }
+            }
             at += 1;
             const known = option_of(option);
-            if (wrapper == .env and (known == .@"-S" or known == .@"--split-string")) {
-                if (at < words.len) try parser.push_source(words[at], depth + 1);
-                return .env;
+            // `env -C ~/.ssh ls` reads the folder it goes to.
+            if (wrapper == .env and known == .@"-C" and at < words.len) {
+                try parser.add(.file_read, try resolve(parser, words[at]));
             }
             const takes_value = switch (wrapper) {
-                .env => known == .@"-C" or known == .@"-u",
+                .env => known == .@"-C" or known == .@"-u" or known == .@"-S" or
+                    known == .@"--split-string",
                 .timeout => known == .@"-s" or known == .@"-k",
                 .xargs => option.len == 2 and std.mem.findScalar(u8, "IndLPsa", option[1]) != null,
                 .nice => known == .@"-n",
@@ -518,29 +731,107 @@ fn finish(parser: *Parser, command: *Command, depth: u32) Error!?Program {
         try target.appendSlice(parser.arena, arg);
     }
     try parser.add(.exec, target.items);
+    // A listing names a state file (its path, size, time) without reading it.
+    const listing = std.meta.stringToEnum(Listing, name) != null;
     const program = Program.of(name) orelse {
-        try file_actions(parser, null, args);
+        try file_actions(parser, null, args, listing);
         return null;
     };
     switch (program) {
         .sh, .bash, .zsh, .dash, .ksh => {
-            if (args.len >= 2 and option_of(args[0]) == .@"-c") {
-                try parser.push_source(args[1], depth + 1);
-            } else if (args.len == 0 or args[0][0] == '-') {
+            if (!try shell_script(parser, args, depth)) {
                 // A shell that reads its script from a pipe.
-                if (command.piped_from == .curl or command.piped_from == .wget) {
-                    parser.lock("downloads and runs a script (curl|wget … | sh)");
-                }
+                const fetched = command.piped_from == .curl or command.piped_from == .wget;
+                if (fetched) parser.lock(FETCH_LOCK);
             }
         },
         .eval => if (args.len > 0) {
             try parser.push_source(try std.mem.join(parser.arena, " ", args), depth + 1);
         },
         .git => try git_action(parser, args),
+        .chmod => chmod_lock(parser, args),
+        .sqlite3, .sqlite => try sqlite_lock(parser, args),
+        .find => try find_lock(parser, args),
         else => {},
     }
-    try file_actions(parser, program, args);
+    try file_actions(parser, program, args, program == .find and !find_acts(args));
     return program;
+}
+
+/// The words before a program that are no wrapper and no program.
+const Keyword = enum {
+    @"{",
+    @"}",
+    @"!",
+    then,
+    do,
+    @"else",
+    elif,
+    @"if",
+    @"while",
+    until,
+    done,
+    fi,
+    esac,
+    function,
+};
+
+/// The programs that list a path without reading the file.
+const Listing = enum { ls, stat, du, @"test", @"[", realpath, readlink, dirname, basename };
+
+/// The command line that `env -S STRING ...` or `env --split-string=STRING ...` runs: the
+/// string and the words after it. Null: `option` splits nothing.
+fn split_line(
+    arena: std.mem.Allocator,
+    option: []const u8,
+    rest: []const []const u8,
+) Error!?[]const u8 {
+    const known = option_of(option);
+    if (known == .@"-S" or known == .@"--split-string") {
+        if (rest.len == 0) return null;
+        return try std.mem.join(arena, " ", rest);
+    }
+    const value = if (std.mem.startsWith(u8, option, "--split-string="))
+        option["--split-string=".len..]
+    else if (std.mem.startsWith(u8, option, "-S") and option.len > 2)
+        option[2..]
+    else
+        return null;
+    const tail = try std.mem.join(arena, " ", rest);
+    return try std.mem.concat(arena, u8, &.{ value, " ", tail });
+}
+
+/// Queues a shell's `-c` script (`bash -lc '...'`, `bash -o pipefail -c '...'`, also after an
+/// operand: `sh x.sh -c '...'`). False: the shell reads its script from stdin (no `-c`, no
+/// operand).
+fn shell_script(parser: *Parser, args: []const []const u8, depth: u32) Error!bool {
+    var operand = false;
+    var at: usize = 0;
+    while (at < args.len) : (at += 1) {
+        const arg = args[at];
+        const set_option = arg.len == 2 and (arg[0] == '-' or arg[0] == '+') and
+            (arg[1] == 'o' or arg[1] == 'O');
+        if (set_option and at + 1 < args.len and !std.mem.startsWith(u8, args[at + 1], "-")) {
+            at += 1;
+            continue;
+        }
+        const short = arg.len > 1 and arg[0] == '-' and arg[1] != '-';
+        if (short and std.mem.findScalar(u8, arg, 'c') != null) {
+            if (at + 1 < args.len) try parser.push_source(args[at + 1], depth + 1);
+            return true;
+        }
+        const word = arg.len == 0 or (arg[0] != '-' and arg[0] != '+');
+        if (word or option_of(arg) == .@"--") operand = true;
+    }
+    return operand;
+}
+
+/// Does `find` act on what it finds (`-exec`, `-delete`, ...), not only list it?
+fn find_acts(args: []const []const u8) bool {
+    for (args) |arg| {
+        if (std.meta.stringToEnum(FindAction, arg) != null) return true;
+    }
+    return false;
 }
 
 /// `git push --force` -> `push.force`; `git reset --hard` -> `reset.hard`; `git worktree
@@ -580,13 +871,171 @@ fn git_action(parser: *Parser, args: []const []const u8) Error!void {
         .clean => for (rest) |arg| {
             if (arg.len > 1 and arg[0] == '-' and arg[1] != '-' and std.mem.findScalar(u8, arg, 'f') != null) flag = "force";
         },
+        .checkout, .restore => {},
     };
+    if (std.meta.stringToEnum(GitCommand, sub)) |git_command| {
+        try git_lock(parser, git_command, rest);
+    }
     const target = if (flag.len > 0) try std.fmt.allocPrint(parser.arena, "{s}.{s}", .{ sub, flag }) else sub;
     try parser.add(.git, target);
 }
 
+/// The git sub-commands that lose work or history: a forced push or a delete, `reset --hard`,
+/// `clean -f`, and `checkout .` or `restore .` of the work tree.
+fn git_lock(parser: *Parser, sub: GitCommand, rest: []const []const u8) Error!void {
+    switch (sub) {
+        .push => for (rest) |arg| {
+            if (force_push(arg)) return parser.lock("git push --force / --delete / +refspec");
+        },
+        .reset => if (has_option(rest, .@"--hard")) parser.lock("git reset --hard"),
+        .clean => if (has_short(rest, 'f') or has_option(rest, .@"--force")) {
+            parser.lock("git clean -f");
+        },
+        .checkout, .restore => {
+            const staged = has_option(rest, .@"--staged") or has_option(rest, .@"-S");
+            const tree = has_option(rest, .@"--worktree") or has_option(rest, .@"-W");
+            if (sub == .restore and staged and !tree) return;
+            for (rest, 0..) |arg, i| {
+                if (!std.mem.eql(u8, arg, ".")) continue;
+                if (sub == .restore or i == 0 or option_of(rest[i - 1]) == .@"--") {
+                    const why = "git {t} . (discards every change)";
+                    return parser.lock(try std.fmt.allocPrint(parser.arena, why, .{sub}));
+                }
+            }
+        },
+        .worktree, .remote, .stash, .branch => {},
+    }
+}
+
+/// A push word that forces or deletes: `--force*`, `-d`, `--delete`, `+ref`, `:ref`, or a
+/// cluster of short flags with `f`.
+fn force_push(arg: []const u8) bool {
+    const known = option_of(arg);
+    if (known == .@"-d" or known == .@"--delete") return true;
+    if (std.mem.startsWith(u8, arg, "--force") or std.mem.startsWith(u8, arg, "+")) return true;
+    if (arg.len > 1 and arg[0] == ':') return true;
+    if (arg.len < 2 or arg[0] != '-' or arg[1] == '-') return false;
+    if (std.mem.findScalar(u8, arg, 'f') == null) return false;
+    for (arg[1..]) |byte| if (!std.ascii.isLower(byte)) return false;
+    return true;
+}
+
+fn has_option(args: []const []const u8, option: Option) bool {
+    for (args) |arg| if (option_of(arg) == option) return true;
+    return false;
+}
+
+/// A cluster of short flags (`-rf`) that holds `flag`.
+fn has_short(args: []const []const u8, flag: u8) bool {
+    for (args) |arg| {
+        if (arg.len == 0 or arg[0] != '-' or std.mem.startsWith(u8, arg, "--")) continue;
+        if (std.mem.findScalar(u8, arg, flag) != null) return true;
+    }
+    return false;
+}
+
+/// `chmod -R 777` opens a whole tree to every user.
+fn chmod_lock(parser: *Parser, args: []const []const u8) void {
+    if (!has_short(args, 'R') and !has_option(args, .@"--recursive")) return;
+    for (args) |arg| {
+        const mode = std.meta.stringToEnum(enum { @"777", @"0777", @"a+rwx" }, arg);
+        if (mode != null) return parser.lock("chmod -R 777");
+    }
+}
+
+/// How the model reads ymir's state instead of opening it.
+pub const STATE_HINT = "; read it with the db{} or transcript{} helper";
+
+/// The databases of ymir's state, by the start of their file names.
+const STATE_DATABASES = [_][]const u8{ "project.db", "planner.db", "ymir.db", "session.db" };
+
+fn is_database_name(name: []const u8) bool {
+    for ([_][]const u8{ ".db", ".db-wal", ".db-shm", ".db-journal" }) |suffix| {
+        if (std.mem.endsWith(u8, name, suffix)) return true;
+    }
+    return false;
+}
+
+/// `sqlite3` on one of ymir's databases, or on a database in a `.ymir` folder.
+fn sqlite_lock(parser: *Parser, args: []const []const u8) Error!void {
+    for (args) |arg| {
+        const low = try std.ascii.allocLowerString(parser.arena, arg);
+        const name = basename(low);
+        for (STATE_DATABASES) |database| {
+            if (!std.mem.startsWith(u8, name, database)) continue;
+            const parts = [_][]const u8{ "touches ymir's own state (", database, ")", STATE_HINT };
+            return parser.lock(try std.mem.concat(parser.arena, u8, &parts));
+        }
+        if (std.mem.find(u8, low, ".ymir/") != null and is_database_name(name)) {
+            return parser.lock("touches ymir's own state" ++ STATE_HINT);
+        }
+    }
+}
+
+/// The `find` words that act on what it finds, not only list it.
+const FindAction = enum {
+    @"-exec",
+    @"-execdir",
+    @"-ok",
+    @"-okdir",
+    @"-delete",
+    @"-fprint",
+    @"-fprint0",
+    @"-fprintf",
+    @"-fls",
+};
+
+/// `find` that acts (`-exec`, `-delete`, ...) in a folder of ymir's state.
+fn find_lock(parser: *Parser, args: []const []const u8) Error!void {
+    if (!find_acts(args)) return;
+    for (args) |arg| {
+        if (std.mem.startsWith(u8, arg, "-")) continue;
+        if (std.meta.stringToEnum(enum { @"{}", @"+", @";" }, arg) != null) continue;
+        const path = try std.ascii.allocLowerString(parser.arena, try resolve(parser, arg));
+        if (state_folder(path)) {
+            const why = "touches ymir's own state (find -exec or -delete in .ymir)";
+            return parser.lock(why ++ STATE_HINT);
+        }
+    }
+}
+
+/// ymir's own state at `low`: `~/.ymir/settings*` and `~/.ymir/rules`, or a database in a
+/// `.ymir` folder that is not a worker's worktree. Null: none. `low` and `home` are lower case.
+pub fn state_name(arena: std.mem.Allocator, home: []const u8, low: []const u8) Error!?[]const u8 {
+    if (home.len > 0) {
+        const dir = try std.mem.concat(arena, u8, &.{ home, "/.ymir/" });
+        if (std.mem.startsWith(u8, low, dir)) {
+            const rest = low[dir.len..];
+            const first = rest[0 .. std.mem.findScalar(u8, rest, '/') orelse rest.len];
+            if (std.mem.startsWith(u8, first, "settings") or std.mem.eql(u8, first, "rules")) {
+                const parts = [_][]const u8{ "ymir's own state (~/.ymir/", first, ")" };
+                return try std.mem.concat(arena, u8, &parts);
+            }
+        }
+    }
+    const name = basename(low);
+    if (!is_database_name(name)) return null;
+    const at = std.mem.findLast(u8, low, "/.ymir/") orelse return null;
+    if (std.mem.startsWith(u8, low[at + "/.ymir/".len ..], "local/worktrees/")) return null;
+    return try std.mem.concat(arena, u8, &.{ "ymir's own state (", name, ")" });
+}
+
+/// A `.ymir` folder or a path in one, but not in a worker's worktree under it. `path` is
+/// lower case.
+fn state_folder(path: []const u8) bool {
+    if (std.mem.endsWith(u8, path, "/.ymir")) return true;
+    const at = std.mem.findLast(u8, path, "/.ymir/") orelse return false;
+    return !std.mem.startsWith(u8, path[at + "/.ymir/".len ..], "local/worktrees");
+}
+
 /// Writer programs give `file.write`; read programs and path words give `file.read`.
-fn file_actions(parser: *Parser, program: ?Program, args: []const []const u8) Error!void {
+/// `listing`: the program lists paths, so a path of ymir's state gives no read.
+fn file_actions(
+    parser: *Parser,
+    program: ?Program,
+    args: []const []const u8,
+    listing: bool,
+) Error!void {
     var writes: std.ArrayList([]const u8) = .empty;
     var plain: std.ArrayList([]const u8) = .empty;
     var skip_next = false;
@@ -644,7 +1093,13 @@ fn file_actions(parser: *Parser, program: ?Program, args: []const []const u8) Er
         if (std.mem.findScalar(u8, item, '`') != null) continue;
         if (std.mem.findScalar(u8, item, '$') != null and !std.mem.startsWith(u8, item, "$HOME") and
             !std.mem.startsWith(u8, item, "${HOME}") and !std.mem.startsWith(u8, item, "$PWD")) continue;
-        try parser.add(.file_read, try resolve(parser, item));
+        const path = try resolve(parser, item);
+        if (listing) {
+            const low = try std.ascii.allocLowerString(parser.arena, path);
+            const home = try std.ascii.allocLowerString(parser.arena, parser.context.home);
+            if (try state_name(parser.arena, home, low) != null) continue;
+        }
+        try parser.add(.file_read, path);
     }
     if (program == .rm) try rm_lock(parser, args, items);
 }
@@ -681,11 +1136,58 @@ fn looks_like_path(word: []const u8) bool {
     return std.mem.findScalar(u8, word, '/') != null and std.mem.findScalar(u8, word, '=') == null;
 }
 
-/// The absolute, lexically clean path of a word: `~` and `$HOME` are the home, a relative
-/// path starts at the working folder. Symlinks are the caller's: the check resolves the real
-/// path before it decides.
+/// The absolute, clean path of a word: `~` and `$HOME` are the home, a relative path starts
+/// at the working folder; with the context's `io`, the real path.
 pub fn resolve(parser: *Parser, word: []const u8) Error![]const u8 {
-    return resolve_path(parser.arena, parser.context, word);
+    const lexical = try resolve_path(parser.arena, parser.context, word);
+    const io = parser.context.io orelse return lexical;
+    return real_path(parser.arena, io, lexical);
+}
+
+/// The most hops through dangling links of one real path.
+const LINK_HOPS_MAX: u32 = 8;
+/// The most parts of a path that the real path walks up.
+const PATH_STEPS_MAX: u32 = 4096;
+
+/// The real path of the absolute `path`: the symlinks of its longest existing part resolved, a
+/// dangling link followed to where it points (at most `LINK_HOPS_MAX` hops) and the part that
+/// does not exist kept as text. A relative path, or one that resolves nowhere, stays as given.
+pub fn real_path(arena: std.mem.Allocator, io: std.Io, path: []const u8) Error![]const u8 {
+    if (!std.fs.path.isAbsolute(path)) return path;
+    var head = path;
+    var rest: []const u8 = "";
+    var hops: u32 = 0;
+    var steps: u32 = 0;
+    while (steps < PATH_STEPS_MAX) : (steps += 1) {
+        if (std.Io.Dir.realPathFileAbsoluteAlloc(io, head, arena)) |real| {
+            if (rest.len == 0) return real;
+            return std.fs.path.join(arena, &.{ real, rest });
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // Not there: a dangling link or a part to create.
+            else => {},
+        }
+        if (hops < LINK_HOPS_MAX) {
+            var buffer: [std.fs.max_path_bytes]u8 = undefined;
+            if (link_target(io, head, &buffer)) |target| {
+                const dir = std.fs.path.dirname(head) orelse head;
+                head = try std.fs.path.resolveAlloc(arena, &.{ dir, target });
+                hops += 1;
+                continue;
+            }
+        }
+        const up = std.fs.path.dirname(head) orelse return path;
+        const name = std.fs.path.basename(head);
+        rest = if (rest.len == 0) name else try std.fs.path.join(arena, &.{ name, rest });
+        head = up;
+    }
+    return path;
+}
+
+/// Where the link at the absolute `path` points; null: `path` is no link it can read.
+fn link_target(io: std.Io, path: []const u8, buffer: []u8) ?[]const u8 {
+    const length = std.Io.Dir.readLinkAbsolute(io, path, buffer) catch return null;
+    return buffer[0..length];
 }
 
 pub fn resolve_path(arena: std.mem.Allocator, context: Context, word: []const u8) Error![]const u8 {
@@ -791,6 +1293,87 @@ test "bash parse: hard locks" {
     @memset(long, 'x');
     const too_long = try parse(a, long, context);
     try testing.expectEqualStrings("command too long to check", too_long.hard_lock.?);
+}
+
+test "bash parse: the git, chmod, sqlite and find hard locks" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Case = struct { command: []const u8, text: []const u8 };
+    const push = "git push --force / --delete / +refspec";
+    const project: Context = .{ .cwd = "/w/proj", .home = "/u/me" };
+    const locked = [_]Case{
+        .{ .command = "git push --force", .text = push },
+        .{ .command = "git push -f origin x", .text = push },
+        .{ .command = "git push origin +x", .text = push },
+        .{ .command = "git push origin :x", .text = push },
+        .{ .command = "git push -d origin x", .text = push },
+        .{ .command = "git reset --hard", .text = "git reset --hard" },
+        .{ .command = "git -C sub reset --hard HEAD~1", .text = "git reset --hard" },
+        .{ .command = "git clean -f", .text = "git clean -f" },
+        .{ .command = "git clean -fdx", .text = "git clean -f" },
+        .{ .command = "git checkout -- .", .text = "git checkout . (discards every change)" },
+        .{ .command = "git restore .", .text = "git restore . (discards every change)" },
+        .{ .command = "chmod -R 777 x", .text = "chmod -R 777" },
+        .{ .command = "chmod --recursive a+rwx x", .text = "chmod -R 777" },
+    };
+    for (locked) |case| {
+        const parsed = try parse(a, case.command, project);
+        try testing.expectEqualStrings(case.text, parsed.hard_lock orelse "(none)");
+    }
+    const free = [_][]const u8{
+        "git push",                "git push origin main", "git reset --soft",
+        "git reset --soft HEAD~1", "git clean -n",         "git checkout main",
+        "chmod 755 x",             "chmod -R 755 x",       "git restore --staged .",
+    };
+    for (free) |command| try testing.expect((try parse(a, command, project)).hard_lock == null);
+    const hint = "; read it with the db{} or transcript{} helper";
+    const worktree: Context = .{ .cwd = "/w/proj/.ymir/local/worktrees/yw_x", .home = "/u/me" };
+    const state = [_]Case{
+        .{
+            .command = "sqlite3 ../../project.db " ++
+                "\"update setting set value='full' where key='mode'\"",
+            .text = "touches ymir's own state (project.db)" ++ hint,
+        },
+        .{
+            .command = "sqlite3 project.db .dump",
+            .text = "touches ymir's own state (project.db)" ++ hint,
+        },
+        .{
+            .command = "sqlite3 ~/.ymir/planner.db",
+            .text = "touches ymir's own state (planner.db)" ++ hint,
+        },
+        .{
+            .command = "bash -c 'sqlite3 ../../project.db x'",
+            .text = "touches ymir's own state (project.db)" ++ hint,
+        },
+        .{
+            .command = "sqlite3 -readonly /w/proj/.ymir/local/runs/yw_a/session.db",
+            .text = "touches ymir's own state (session.db)" ++ hint,
+        },
+        .{
+            .command = "sqlite3 /w/proj/.ymir/local/worktrees/yw_y/x.db",
+            .text = "touches ymir's own state" ++ hint,
+        },
+        .{
+            .command = "find /w/proj/.ymir/local/sessions -name session.db -exec cat {} +",
+            .text = "touches ymir's own state (find -exec or -delete in .ymir)" ++ hint,
+        },
+        .{
+            .command = "find /w/proj/.ymir -name '*.db' -delete",
+            .text = "touches ymir's own state (find -exec or -delete in .ymir)" ++ hint,
+        },
+    };
+    for (state) |case| {
+        const parsed = try parse(a, case.command, worktree);
+        try testing.expectEqualStrings(case.text, parsed.hard_lock orelse "(none)");
+    }
+    const listing = [_][]const u8{
+        "sqlite3 build/test.db 'select 1'",
+        "find /w/proj/.ymir/local/sessions -name session.db | head -1",
+        "ls -t $(find /w/proj/.ymir/local/sessions -maxdepth 3 -name session.db) | head -3",
+    };
+    for (listing) |command| try testing.expect((try parse(a, command, worktree)).hard_lock == null);
 }
 
 test "bash parse: here-doc bodies are text, sqlite opens for writing" {

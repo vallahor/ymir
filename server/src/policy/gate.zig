@@ -66,7 +66,16 @@ pub const PolicyGate = struct {
 
     /// Takes `policy`; `deinit` frees it.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, policy: Policy, session: check_module.Session, clock: Clock) PolicyGate {
-        return .{ .gpa = gpa, .io = io, .policy = policy, .session = session, .clock = clock, .grant_arena = .init(gpa), .arena = .init(gpa) };
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .policy = policy,
+            .session = session,
+            .clock = clock,
+            .resolver = .{ .io = io },
+            .grant_arena = .init(gpa),
+            .arena = .init(gpa),
+        };
     }
 
     pub fn deinit(gate: *PolicyGate) void {

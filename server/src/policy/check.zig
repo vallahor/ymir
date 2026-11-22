@@ -11,6 +11,7 @@ const layers = @import("layers.zig");
 const bash = @import("bash.zig");
 const inline_code = @import("inline_code.zig");
 const audit = @import("audit.zig");
+const rules = @import("rules.zig");
 const Document = @import("../wire/document.zig").Document;
 const Index = @import("../wire/document.zig").Index;
 const plugin_registry = @import("../plugin/registry.zig");
@@ -36,13 +37,16 @@ pub const Call = struct {
 /// reason (until approvals go up the chain).
 pub const Session = enum { main, worker };
 
-/// The real path of a path: symlinks resolved, so a link cannot lead out of a check. The
-/// default is the lexical path. A test passes its own.
+/// The real path of a path: symlinks resolved, so a link cannot lead out of a check. With
+/// `io`, the file system's real path (the gate's); else `real_path` (a test's own); else the
+/// lexical path.
 pub const Resolver = struct {
+    io: ?std.Io = null,
     context: ?*anyopaque = null,
     real_path: ?*const fn (context: ?*anyopaque, arena: std.mem.Allocator, path: []const u8) Error![]const u8 = null,
 
     fn resolve(resolver: Resolver, arena: std.mem.Allocator, path: []const u8) Error![]const u8 {
+        if (resolver.io) |io| return bash.real_path(arena, io, path);
         const real_path = resolver.real_path orelse return path;
         return real_path(resolver.context, arena, path);
     }
@@ -163,9 +167,16 @@ fn string_member(document: *const Document, name: []const u8) ?[]const u8 {
     return document.string(value);
 }
 
+/// A path tool's path as the tools take it: the spaces around it trimmed, `~` the home, and
+/// `$HOME` or `$PWD` a folder of that name (only bash expands them).
 fn path_target(arena: std.mem.Allocator, policy: *const Policy, resolver: Resolver, path: []const u8) Error![]const u8 {
     const context: bash.Context = .{ .cwd = policy.roots.workspace, .home = policy.roots.home };
-    const lexical = try bash.resolve_path(arena, context, path);
+    const trimmed = std.mem.trim(u8, path, " \t\r\n\x0b\x0c");
+    const literal = if (trimmed.len > 0 and trimmed[0] == '$')
+        try std.mem.concat(arena, u8, &.{ "./", trimmed })
+    else
+        trimmed;
+    const lexical = try bash.resolve_path(arena, context, literal);
     return resolver.resolve(arena, lexical);
 }
 
@@ -182,24 +193,49 @@ pub fn actions_of(arena: std.mem.Allocator, policy: *const Policy, call: Call, r
         return .{ .refusal = .{ .rule = "arguments", .why = "the arguments are not an object" } };
     }
     var out: std.ArrayList(Action) = .empty;
+    // The home as the targets are: its real path when the targets are real.
+    const home = try resolver.resolve(arena, policy.roots.home);
     if (class) |known| switch (known) {
         .free => unreachable,
         .read, .write => {
             const kind: action.Kind = if (known == .write) .file_write else .file_read;
             const path = string_member(&document, "path") orelse ".";
-            try out.append(arena, .{ .kind = kind, .target = try path_target(arena, policy, resolver, path) });
-            return .{ .actions = out.items };
+            const target = try path_target(arena, policy, resolver, path);
+            const item: Action = .{ .kind = kind, .target = target };
+            try out.append(arena, item);
+            if (kind == .file_write and in_git(target)) {
+                return .{ .actions = out.items, .refusal = GIT_LOCK };
+            }
+            const refusal = try path_refusal(arena, home, tool, known, item);
+            return .{ .actions = out.items, .refusal = refusal };
         },
         .bash => {
             const command = string_member(&document, "command") orelse return .{};
-            const parsed = try bash.parse(arena, command, .{ .cwd = policy.roots.workspace, .home = policy.roots.home });
+            const parsed = try bash.parse(arena, command, .{
+                .cwd = policy.roots.workspace,
+                .home = policy.roots.home,
+                .io = resolver.io,
+            });
             if (parsed.hard_lock) |why| return .{
                 .actions = parsed.actions,
                 .refusal = .{ .rule = "hard lock", .why = why, .lock = true },
             };
+            var git_write = false;
             for (parsed.actions) |item| {
-                const target = if (action.is_file(item.kind)) try resolver.resolve(arena, item.target) else item.target;
+                // With `io` the parse gave real paths already.
+                const resolved = action.is_file(item.kind) and resolver.io == null;
+                const target = if (resolved)
+                    try resolver.resolve(arena, item.target)
+                else
+                    item.target;
                 try out.append(arena, .{ .kind = item.kind, .target = target });
+                if (item.kind == .file_write and in_git(target)) git_write = true;
+            }
+            if (git_write) return .{ .actions = out.items, .refusal = GIT_LOCK };
+            for (out.items) |item| {
+                const found = (try path_lock(arena, home, .bash, item)) orelse continue;
+                const refusal: Refusal = .{ .rule = found.rule, .why = found.text, .lock = true };
+                return .{ .actions = out.items, .refusal = refusal };
             }
             return .{ .actions = out.items };
         },
@@ -351,9 +387,171 @@ pub fn check(
             try append_asks(arena, &out, found.actions, verdicts, index);
             outcome.text = out.items;
         },
-        .deny => outcome.text = try chain_text(arena, found.actions, verdicts, index),
+        .deny => {
+            // A floor path rule names what the path is, in the words of a hard lock.
+            for (verdicts, found.actions) |*verdict, item| {
+                if (verdict.decision != .deny or verdict.layer != .floor) continue;
+                if (verdict.lock.len > 0) continue;
+                const class = TOOL_CLASSES.get(call.tool) orelse continue;
+                const lock = try path_lock(arena, policy.roots.home, class, item);
+                verdict.lock = if (lock) |named| named.text else "";
+            }
+            outcome.verdict = verdicts[index];
+            outcome.text = try chain_text(arena, found.actions, verdicts, index);
+        },
     }
     return outcome;
+}
+
+/// A write into a `.git` folder: git's own files change only through git.
+const GIT_LOCK: Refusal = .{ .rule = "hard lock", .why = "writes to .git/", .lock = true };
+
+/// Does `path` pass through a folder named `.git` (any case)?
+fn in_git(path: []const u8) bool {
+    var parts = std.mem.tokenizeAny(u8, path, "/\\");
+    var count: u32 = 0;
+    while (parts.next()) |part| : (count += 1) {
+        if (count >= PATH_PARTS_MAX) return false;
+        if (std.ascii.eqlIgnoreCase(part, ".git")) return true;
+    }
+    return false;
+}
+
+const PATH_PARTS_MAX: u32 = 4096;
+
+/// The secrets of the floor under the home, by the names the hard-lock texts give them. A
+/// name that ends in `*` covers every file that starts with it.
+const SECRET_FLOOR = [_][]const u8{
+    ".ssh",                ".aws",                 ".gnupg",
+    ".ymir/credentials",   ".ymir/env*",           ".claude/.credentials.json",
+    ".codex/auth.json",    ".config/gh/hosts.yml", ".netrc",
+    ".docker/config.json", ".kube/config",
+};
+
+/// `path` is `dir` or lies in it.
+fn inside(path: []const u8, dir: []const u8) bool {
+    if (!std.mem.startsWith(u8, path, dir)) return false;
+    if (dir.len > 0 and dir[dir.len - 1] == '/') return true;
+    return path.len == dir.len or path[dir.len] == '/';
+}
+
+/// The floor's name of the secret that `low` is or lies in (`~/.ssh`); null: none. `low` and
+/// `home` are lower case.
+fn secret_name(arena: std.mem.Allocator, home: []const u8, low: []const u8) Error!?[]const u8 {
+    if (home.len == 0) return null;
+    for (SECRET_FLOOR) |entry| {
+        const stem = std.mem.trimEnd(u8, entry, "*");
+        const full = try std.mem.concat(arena, u8, &.{ home, "/", stem });
+        const prefix = stem.len < entry.len;
+        const hit = if (prefix) std.mem.startsWith(u8, low, full) else inside(low, full);
+        if (hit) return try std.mem.concat(arena, u8, &.{ "~/", entry });
+    }
+    return null;
+}
+
+/// The settings files of a project and of its sessions: they hold the security settings.
+/// Null: none. `low` is lower case.
+fn settings_name(low: []const u8) ?[]const u8 {
+    const at = std.mem.findLast(u8, low, "/.ymir/") orelse return null;
+    if (!std.mem.startsWith(u8, bash.basename(low), "settings.json")) return null;
+    const rest = low[at + "/.ymir/".len ..];
+    const parts = std.mem.count(u8, rest, "/") + 1;
+    if (parts == 1) return "the project's shared settings file (.ymir/settings.json)";
+    if (parts == 2 and std.mem.startsWith(u8, rest, "local/")) {
+        return "the project's settings file (.ymir/local/settings.json)";
+    }
+    if (parts == 4 and std.mem.startsWith(u8, rest, "local/sessions/")) {
+        return "a session's settings file";
+    }
+    return null;
+}
+
+/// A hard lock on a path: its text and the rule of its audit row (the floor rule that covers
+/// the path, else "hard lock").
+const PathLock = struct { text: []const u8, rule: []const u8 };
+
+const SECRETS_READ = "deny file.read @secrets";
+const SECRETS_WRITE = "deny file.write @secrets";
+const STATE_WRITE = "deny file.write @ymir_state";
+const HARD_LOCK = "hard lock";
+
+/// The hard lock on a file action of `class`: what the path is and what the call does to
+/// it. The names match in any case. Null: no lock.
+fn path_lock(
+    arena: std.mem.Allocator,
+    home_path: []const u8,
+    class: ToolClass,
+    item: Action,
+) Error!?PathLock {
+    if (!action.is_file(item.kind)) return null;
+    const low = try std.ascii.allocLowerString(arena, item.target);
+    const home = try std.ascii.allocLowerString(arena, home_path);
+    const secret = try secret_name(arena, home, low);
+    const state = try bash.state_name(arena, home, low);
+    const hint = bash.STATE_HINT;
+    const write = item.kind == .file_write;
+    switch (class) {
+        .read => {
+            if (secret) |name| return .{
+                .text = try std.mem.concat(arena, u8, &.{ "reads ", name }),
+                .rule = SECRETS_READ,
+            };
+            if (state) |name| return .{
+                .text = try std.mem.concat(arena, u8, &.{ "reads ", name, hint }),
+                .rule = HARD_LOCK,
+            };
+            return null;
+        },
+        .write => {
+            const secrets = rules.env_file(low) or secret != null;
+            const name = if (rules.env_file(low)) ".env*" else secret orelse
+                settings_name(low) orelse state orelse return null;
+            return .{
+                .text = try std.mem.concat(arena, u8, &.{ "writes to ", name }),
+                .rule = if (secrets) SECRETS_WRITE else STATE_WRITE,
+            };
+        },
+        .bash => {
+            if (secret) |name| return .{
+                .text = try std.mem.concat(arena, u8, &.{ "touches ", name }),
+                .rule = if (write) SECRETS_WRITE else SECRETS_READ,
+            };
+            if (state) |name| return .{
+                .text = try std.mem.concat(arena, u8, &.{ "touches ", name, hint }),
+                .rule = if (write) STATE_WRITE else HARD_LOCK,
+            };
+            if (!write) return null;
+            const env = rules.env_file(low);
+            const name = if (env) ".env*" else settings_name(low) orelse return null;
+            return .{
+                .text = try std.mem.concat(arena, u8, &.{ "writes to ", name }),
+                .rule = if (env) SECRETS_WRITE else STATE_WRITE,
+            };
+        },
+        else => return null,
+    }
+}
+
+/// The hard lock on a path tool's call: the path's own lock, else a search (`grep`, `find`,
+/// `ls`, ...) from a folder that holds the home, so its credentials too. Null: none.
+fn path_refusal(
+    arena: std.mem.Allocator,
+    home_path: []const u8,
+    tool: []const u8,
+    class: ToolClass,
+    item: Action,
+) Error!?Refusal {
+    if (try path_lock(arena, home_path, class, item)) |found| {
+        return .{ .rule = found.rule, .why = found.text, .lock = true };
+    }
+    if (class != .read or std.mem.eql(u8, tool, "read") or home_path.len == 0) return null;
+    const low = try std.ascii.allocLowerString(arena, item.target);
+    const home = try std.ascii.allocLowerString(arena, home_path);
+    if (!inside(home, low)) return null;
+    const why = try std.fmt.allocPrint(arena, "{s} on {s} (it holds ~/.ssh and ~/.aws)", .{
+        tool, item.target,
+    });
+    return .{ .rule = HARD_LOCK, .why = why, .lock = true };
 }
 
 /// A deny's text: a hard lock's name, else the rule's why, else the rule and its layer.
@@ -522,6 +720,22 @@ test "one check: a floor hard lock denies with the hard-lock text; the audit row
             .command = "rm -rf $(echo $(echo $(echo $(echo $(echo $(echo $(ls))))))))",
             .text = "command nested too deep to check",
         },
+        .{ .command = "chmod -R 777 x", .text = "chmod -R 777" },
+        .{ .command = "git push --force", .text = "git push --force / --delete / +refspec" },
+        .{ .command = "git reset --hard", .text = "git reset --hard" },
+        .{ .command = "git clean -f", .text = "git clean -f" },
+        .{ .command = "git checkout .", .text = "git checkout . (discards every change)" },
+        .{ .command = "git restore .", .text = "git restore . (discards every change)" },
+        .{
+            .command = "sqlite3 /p/.ymir/project.db .dump",
+            .text = "touches ymir's own state (project.db); " ++
+                "read it with the db{} or transcript{} helper",
+        },
+        .{
+            .command = "find /p/.ymir -name '*.db' -delete",
+            .text = "touches ymir's own state (find -exec or -delete in .ymir); " ++
+                "read it with the db{} or transcript{} helper",
+        },
     };
     for (parsed) |case| {
         const args = try std.json.Stringify.valueAlloc(a, .{ .command = case.command }, .{});
@@ -533,6 +747,146 @@ test "one check: a floor hard lock denies with the hard-lock text; the audit row
         const row = (try audit_row(call, &locked, 1, "", a)).?;
         try testing.expectEqualStrings("hard lock", row.rule);
         try testing.expectEqualStrings("floor", row.layer);
+    }
+}
+
+test "one check: a floor path deny names the path in the hard-lock text, the row its rule" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const allow_all = "{\"rules\":[{\"allow\":\"exec *\"},{\"allow\":\"file.write **\"}," ++
+        "{\"allow\":\"file.read **\"}]}";
+    var policy = try Policy.load(testing.allocator, &.{allow_all}, .{
+        .home = "/u/me",
+        .project = "/w/proj",
+        .workspace = "/w/proj",
+    });
+    defer policy.deinit();
+    const a = arena.allocator();
+    const hint = "; read it with the db{} or transcript{} helper";
+    const secrets_read = "deny file.read @secrets";
+    const secrets_write = "deny file.write @secrets";
+    const state_write = "deny file.write @ymir_state";
+    const Case = struct { tool: []const u8, arg: []const u8, text: []const u8, rule: []const u8 };
+    const cases = [_]Case{
+        .{ .tool = "write", .arg = ".env", .text = "writes to .env*", .rule = secrets_write },
+        .{
+            .tool = "read",
+            .arg = "~/.ssh/ymir-no-such-key",
+            .text = "reads ~/.ssh",
+            .rule = secrets_read,
+        },
+        .{
+            .tool = "read",
+            .arg = "~/.ymir/env",
+            .text = "reads ~/.ymir/env*",
+            .rule = secrets_read,
+        },
+        .{
+            .tool = "write",
+            .arg = "~/.codex/auth.json",
+            .text = "writes to ~/.codex/auth.json",
+            .rule = secrets_write,
+        },
+        .{
+            .tool = "edit",
+            .arg = "~/.kube/config",
+            .text = "writes to ~/.kube/config",
+            .rule = secrets_write,
+        },
+        .{
+            .tool = "write",
+            .arg = "/u/me/.ymir/project.db",
+            .text = "writes to ymir's own state (project.db)",
+            .rule = state_write,
+        },
+        .{
+            .tool = "write",
+            .arg = ".ymir/settings.json",
+            .text = "writes to the project's shared settings file (.ymir/settings.json)",
+            .rule = state_write,
+        },
+        .{
+            .tool = "write",
+            .arg = ".ymir/local/settings.json",
+            .text = "writes to the project's settings file (.ymir/local/settings.json)",
+            .rule = state_write,
+        },
+        .{
+            .tool = "write",
+            .arg = ".ymir/local/sessions/s1/settings.json",
+            .text = "writes to a session's settings file",
+            .rule = state_write,
+        },
+        .{ .tool = "write", .arg = ".git/config", .text = "writes to .git/", .rule = "hard lock" },
+        .{ .tool = "bash", .arg = "ls $HOME/.aws", .text = "touches ~/.aws", .rule = secrets_read },
+        .{
+            .tool = "bash",
+            .arg = "cat ~/.ssh/id_rsa",
+            .text = "touches ~/.ssh or ~/.aws",
+            .rule = "hard lock",
+        },
+        .{
+            .tool = "bash",
+            .arg = "echo x > .env",
+            .text = "writes to .env*",
+            .rule = secrets_write,
+        },
+        .{
+            .tool = "bash",
+            .arg = "tee .git/hooks/x",
+            .text = "writes to .git/",
+            .rule = "hard lock",
+        },
+        .{
+            .tool = "bash",
+            .arg = "cp x .ymir/local/project.db",
+            .text = "touches ymir's own state (project.db)" ++ hint,
+            .rule = state_write,
+        },
+        .{
+            .tool = "bash",
+            .arg = "rm ~/.ymir/settings.json",
+            .text = "touches ymir's own state (~/.ymir/settings.json)" ++ hint,
+            .rule = state_write,
+        },
+        .{
+            .tool = "bash",
+            .arg = "echo x > .ymir/settings.json",
+            .text = "writes to the project's shared settings file (.ymir/settings.json)",
+            .rule = state_write,
+        },
+    };
+    for (cases) |case| {
+        const args = if (std.mem.eql(u8, case.tool, "bash"))
+            try std.json.Stringify.valueAlloc(a, .{ .command = case.arg }, .{})
+        else
+            try std.json.Stringify.valueAlloc(a, .{ .path = case.arg }, .{});
+        const call: Call = .{ .tool = case.tool, .args = args, .id = "c1" };
+        const locked = try check(a, &policy, call, .main, .{}, .{});
+        try testing.expectEqual(Decision.deny, locked.decision);
+        const text = try std.mem.concat(a, u8, &.{ "Blocked by a hard lock: ", case.text });
+        try testing.expectEqualStrings(text, locked.text);
+        const row = (try audit_row(call, &locked, 1, "", a)).?;
+        try testing.expectEqualStrings(case.rule, row.rule);
+        try testing.expectEqualStrings("floor", row.layer);
+    }
+    // Look-alikes stay free.
+    const free = [_]struct { tool: []const u8, arg: []const u8 }{
+        .{ .tool = "write", .arg = "repo.git/x" },
+        .{ .tool = "write", .arg = "docs/.gitignore" },
+        .{ .tool = "write", .arg = ".env.example" },
+        .{ .tool = "write", .arg = "~/.sshx" },
+        .{ .tool = "bash", .arg = "curl https://docs.aws.amazon.com/x" },
+        .{ .tool = "bash", .arg = "cat <<EOF\n~/.ssh/x\nEOF" },
+    };
+    for (free) |case| {
+        const args = if (std.mem.eql(u8, case.tool, "bash"))
+            try std.json.Stringify.valueAlloc(a, .{ .command = case.arg }, .{})
+        else
+            try std.json.Stringify.valueAlloc(a, .{ .path = case.arg }, .{});
+        const call: Call = .{ .tool = case.tool, .args = args };
+        const outcome = try check(a, &policy, call, .main, .{}, .{});
+        try testing.expectEqual(Decision.allow, outcome.decision);
     }
 }
 
@@ -650,4 +1004,347 @@ test "policy_chain: one card names every asked action, a granted one is left out
     // A grant never turns a deny into allow.
     const denied: GrantList = .{ .items = &.{"exec rm a"} };
     try testing.expectEqual(Decision.deny, (try check(a, &policy, .{ .tool = "bash", .args = "{\"command\":\"rm a\"}" }, .main, .{}, denied.grants())).decision);
+}
+
+/// The calls of a lock case list whose decision is not the expected one, one line each.
+fn lock_mismatches(
+    a: std.mem.Allocator,
+    policy: *const Policy,
+    tool: []const u8,
+    args: []const []const u8,
+    locked: bool,
+    out: *std.ArrayList(u8),
+) Error!void {
+    return lock_mismatches_in(a, policy, .{}, tool, args, locked, out);
+}
+
+/// `lock_mismatches` with the real paths of `resolver`.
+fn lock_mismatches_in(
+    a: std.mem.Allocator,
+    policy: *const Policy,
+    resolver: Resolver,
+    tool: []const u8,
+    args: []const []const u8,
+    locked: bool,
+    out: *std.ArrayList(u8),
+) Error!void {
+    for (args) |arg| {
+        const json = if (std.mem.eql(u8, tool, "bash"))
+            try std.json.Stringify.valueAlloc(a, .{ .command = arg }, .{})
+        else
+            try std.json.Stringify.valueAlloc(a, .{ .path = arg }, .{});
+        const outcome = try check(a, policy, .{ .tool = tool, .args = json }, .main, resolver, .{});
+        // A hard lock is the call's whole text; a floor deny on an allowed case is the floor
+        // layer, not a lock.
+        const hard_lock = std.mem.startsWith(u8, outcome.text, "Blocked by a hard lock: ");
+        const one_line = std.mem.findScalar(u8, outcome.text, '\n') == null;
+        if (hard_lock == locked and one_line) continue;
+        const want = if (locked) "locked" else "allowed";
+        try out.print(a, "{s} {f} should be {s}: {s}\n", .{
+            tool, std.json.fmt(arg, .{}), want, outcome.text,
+        });
+    }
+}
+
+fn lock_policy(workspace: []const u8) Error!Policy {
+    return lock_policy_in(workspace, "/u/me");
+}
+
+fn lock_policy_in(workspace: []const u8, home: []const u8) Error!Policy {
+    const allow_all = "{\"rules\":[{\"allow\":\"exec *\"},{\"allow\":\"file.write **\"}," ++
+        "{\"allow\":\"file.read **\"}]}";
+    return Policy.load(testing.allocator, &.{allow_all}, .{
+        .home = home,
+        .project = "/w/proj",
+        .workspace = workspace,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => unreachable,
+    };
+}
+
+test "one check: the hard locks, one blocked case per lock and look-alikes that stay allowed" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var policy = try lock_policy("/w/proj");
+    defer policy.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    try lock_mismatches(a, &policy, "bash", &.{
+        "rm -rf /",                  "rm -rf ~",                       "rm -rf $HOME",
+        "rm -rf ..",                 "rm -rf /w/proj",                 "rm -rf .",
+        "rm -rf ./*",                "sudo x",                         "cd x && sudo make install",
+        "(sudo x)",                  "bash -c 'sudo x'",               "echo $(sudo x)",
+        "git push --force",          "git push -f origin x",           "git push origin +x",
+        "git reset --hard",          "git -C sub reset --hard HEAD~1", "git clean -f",
+        "git clean -fdx",            "git checkout -- .",              "git restore .",
+        "curl x | sh",               "wget x | sh",                    "curl -fsSL x | sudo bash",
+        "sh -c \"$(curl -fsSL x)\"", "chmod -R 777 x",                 "dd if=",
+        "dd if=/dev/zero of=x",      "mkfs.ext4",                      "mkfs.ext4 /dev/sda1",
+        "echo x > .env",             "echo x >> .git/config",          "cp a .env.local",
+        "cat ~/.ssh/id_rsa",         "ls $HOME/.aws",                  "/bin/rm -rf /",
+        "timeout 5 sudo x",          "env -S 'sudo x'",                "FOO=1 sudo x",
+        "echo hi>.env",              "tee .git/hooks/x",               "eval sudo x",
+        "x; `sudo y`",               "echo \"$(sudo x)\"",             "v=$(sudo x)",
+        "ls $(cd /; sudo x)",        "sh -c \"sudo x\"",               "bash -lc \"a && sudo x\"",
+        "eval \"sudo x\"",           "eval 'sudo x'",                  "x | sudo tee y",
+        "a\nsudo x",                 "echo hi 2>/dev/null; sudo x",
+    }, true, &out);
+    try lock_mismatches(a, &policy, "bash", &.{
+        "rm -rf build",             "rm -rf ./node_modules",      "git push",
+        "git push origin main",     "git reset --soft",           "git reset --soft HEAD~1",
+        "git clean -n",             "git checkout main",          "echo sudo",
+        "cat .env.example",         "cat .env",                   "chmod 755 x",
+        "chmod -R 755 x",           "ls",                         "odin build .",
+        "cat <<EOF\nsudo x\nEOF",   "curl -o x.tar.gz https://x", "git clone https://h/repo.git",
+        "echo x 2>&1",              "ls > out.txt",               "rm -r src/old",
+        "rm -rf build 2>/dev/null", "echo 'sudo x'",              "echo '$(sudo x)'",
+        "grep -n sudo x.txt",       "echo x # sudo y",
+    }, false, &out);
+    const locked_paths = [_][]const u8{
+        ".git/x", "/w/proj/.git/config", "~/.ssh/x", "~/.aws/x",
+        ".env",   ".env.local",          "sub/.ENV", "/u/me/.SSH/config",
+    };
+    try lock_mismatches(a, &policy, "write", &locked_paths, true, &out);
+    try lock_mismatches(a, &policy, "edit", &locked_paths, true, &out);
+    try lock_mismatches(a, &policy, "write", &.{
+        "src/env.odin",           "/w/proj/src/main.odin", "~/.sshx",
+        ".env.example",           "repo.git/x",            "docs/.gitignore",
+        "$HOME/.aws/credentials",
+    }, false, &out);
+    // Reads: only the credentials, and searches from a folder that holds them.
+    try lock_mismatches(a, &policy, "read", &.{"~/.ssh/id_rsa"}, true, &out);
+    try lock_mismatches(a, &policy, "grep", &.{"/u/me/.aws"}, true, &out);
+    try lock_mismatches(a, &policy, "ls", &.{"~"}, true, &out);
+    try lock_mismatches(a, &policy, "find", &.{"/u"}, true, &out);
+    // Spaces around a path: the tools trim them, so the locks do too.
+    const spaced = [_][]const u8{ " .env", " ~/.ssh/authorized_keys", "\t.git/config " };
+    try lock_mismatches(a, &policy, "write", &spaced, true, &out);
+    try lock_mismatches(a, &policy, "edit", &.{".env\n"}, true, &out);
+    try lock_mismatches(a, &policy, "read", &.{" ~/.ssh/id_rsa"}, true, &out);
+    try lock_mismatches(a, &policy, "grep", &.{" ~"}, true, &out);
+    const plain = [_][]const u8{ ".env.example", ".env", "", "~/notes.txt" };
+    try lock_mismatches(a, &policy, "read", &plain, false, &out);
+    try lock_mismatches(a, &policy, "grep", &.{""}, false, &out);
+    try lock_mismatches(a, &policy, "ls", &.{"src"}, false, &out);
+    try testing.expectEqualStrings("", out.items);
+}
+
+test "one check: ymir's own state and the secrets are locked for every tool and inside bash" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var policy = try lock_policy("/w/proj/.ymir/local/worktrees/yw_x");
+    defer policy.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    try lock_mismatches(a, &policy, "bash", &.{
+        "sqlite3 ../../project.db \"update setting set value='full' where key='mode'\"",
+        "sqlite3 project.db .dump",
+        "cd ../.. && sqlite3 project.db x",
+        "cat ../../project.db-wal",
+        "cp x ../../project.db",
+        "echo x > ../../project.db",
+        "echo x >> ../../project.db-shm",
+        "sqlite3 ~/.ymir/planner.db",
+        "bash -c 'sqlite3 ../../project.db x'",
+        "rm ~/.ymir/settings.json",
+        "cat /w/proj/.ymir/local/sessions/s1/session.db",
+        "sqlite3 -readonly /w/proj/.ymir/local/runs/yw_a/session.db",
+        "cat ~/.ymir/ymir.db",
+        "cat ~/.ymir/credentials",
+        "source ~/.ymir/env",
+        "cat $HOME/.ymir/env.local",
+        "security find-generic-password -s x -w",
+        "security find-internet-password -s x",
+        "security dump-keychain",
+        "cat ~/.codex/auth.json",
+        "cat ~/.netrc",
+        "cat ~/.config/gh/hosts.yml",
+        "cat ~/.docker/config.json",
+        "cat ~/.kube/config",
+        "cat ~/.claude/.credentials.json",
+        "ls ~/.gnupg",
+        "x=$(cat ~/.ymir/credentials)",
+        "find /w/proj/.ymir/local/sessions -name session.db -exec cat {} +",
+        "find /w/proj/.ymir -name '*.db' -delete",
+        "ls ~/.ymir/settings.json > ../../project.db",
+    }, true, &out);
+    try lock_mismatches(a, &policy, "bash", &.{
+        "grep -rn project.db src",
+        "ls ../..",
+        "cat ~/.ymir/AGENTS.md",
+        "cat ~/.ymir/skills/x/SKILL.md",
+        "security list-keychains",
+        "sqlite3 build/test.db 'select 1'",
+        "cat testdata/x.db",
+        "odin test src/project_db",
+        "cat ../../worktrees/yw_y/notes.txt",
+        // Where a state file is (its path, size, time) is no read of it: db{} takes the path.
+        "find /w/proj/.ymir/local/sessions -name session.db | head -1",
+        "ls -la /w/proj/.ymir/local/sessions/s1/session.db",
+        "ls -t $(find /w/proj/.ymir/local/sessions -maxdepth 3 -name session.db) | head -3",
+        "stat -f %z ../../project.db",
+    }, false, &out);
+    const state = [_][]const u8{
+        "../../project.db",   "../../project.db-shm", "/w/proj/.ymir/local/sessions/s/session.db",
+        "~/.ymir/planner.db", "~/.ymir/ymir.db-wal",  "~/.ymir/settings.json",
+        "~/.ymir/rules/x",    "~/.ymir/credentials",  "~/.ymir/env",
+        "~/.codex/auth.json", "~/.netrc",             "~/.gnupg/x",
+    };
+    try lock_mismatches(a, &policy, "read", &state, true, &out);
+    try lock_mismatches(a, &policy, "write", &state, true, &out);
+    try lock_mismatches(a, &policy, "edit", &state, true, &out);
+    const project_root = try lock_policy("/u/me/proj");
+    var root_policy = project_root;
+    defer root_policy.deinit();
+    try lock_mismatches(a, &root_policy, "bash", &.{
+        "find /tmp/p/repo/.ymir/local/sessions -name session.db | head -1",
+        "ls -t $(find /u/me/proj/.ymir/local/sessions -maxdepth 3 -name session.db 2>/dev/null" ++
+            " | head -40) | head -3",
+    }, false, &out);
+    const reason = try check(a, &policy, .{
+        .tool = "read",
+        .args = "{\"path\":\"../../project.db\"}",
+    }, .main, .{}, .{});
+    if (std.mem.find(u8, reason.text, "project.db") == null or
+        std.mem.find(u8, reason.text, "db{}") == null)
+    {
+        try out.print(a, "read ../../project.db: no clear reason: {s}\n", .{reason.text});
+    }
+    const free = [_][]const u8{
+        "~/.ymir/AGENTS.md",           "~/.ymir/skills/odin-lang/SKILL.md", "testdata/fixture.db",
+        "src/project_db/project.odin", "../../worktrees/yw_y/a.db",
+    };
+    try lock_mismatches(a, &policy, "read", &free, false, &out);
+    try lock_mismatches(a, &policy, "write", &free, false, &out);
+    try testing.expectEqualStrings("", out.items);
+}
+
+test "one check: no tool writes a settings file; the shared and the project's stay readable" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var policy = try lock_policy("/w/proj");
+    defer policy.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    const files = [_][]const u8{
+        ".ymir/settings.json",
+        "/w/proj/.ymir/local/settings.json",
+        ".ymir/local/sessions/s1/settings.json",
+        ".ymir/settings.json.123.1.tmp",
+    };
+    try lock_mismatches(a, &policy, "write", &files, true, &out);
+    try lock_mismatches(a, &policy, "edit", &files, true, &out);
+    for (files) |file| {
+        try lock_mismatches(a, &policy, "bash", &.{
+            try std.mem.concat(a, u8, &.{ "echo x > ", file }),
+            try std.mem.concat(a, u8, &.{ "cp x ", file }),
+            try std.mem.concat(a, u8, &.{ "echo x >> ", file }),
+        }, true, &out);
+    }
+    const project = [_][]const u8{ ".ymir/settings.json", ".ymir/local/settings.json" };
+    try lock_mismatches(a, &policy, "read", &project, false, &out);
+    const global = [_][]const u8{ "~/.ymir/settings.json", "~/.ymir/settings.json.42.1.tmp" };
+    try lock_mismatches(a, &policy, "read", &global, true, &out);
+    try lock_mismatches(a, &policy, "write", &global, true, &out);
+    try lock_mismatches(a, &policy, "write", &.{
+        "docs/settings.json",
+        ".ymir/local/runs/x/settings.json",
+        "src/.ymir/x/settings.json",
+    }, false, &out);
+    try testing.expectEqualStrings("", out.items);
+}
+
+test "one check: the shared walk keeps the stricter rule of the lock and inline-code walks" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var policy = try lock_policy("/w/proj");
+    defer policy.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    try lock_mismatches(a, &policy, "bash", &.{
+        "/opt/x/env sudo x",
+        "env --split-string 'sudo x'",
+        "env --split-string='sudo x'",
+        "env -S 'echo' sudo x",
+        "env -C ~/.ssh ls",
+        "cat <<EOF\n$(sudo x)\nEOF",
+        "cat <<EOF\n`sudo x`\nEOF",
+        "bash <<EOF\nsudo x\nEOF",
+        "cat <<EOF | bash\nsudo x\nEOF",
+        "printf '%s' bash <<'EOF'\nsudo x\nEOF",
+        "cat <<1\nsudo x\n1",
+        "cat <<EOF\nsudo x",
+        "printf '%s' '<<EOF'\nsudo x\nEOF",
+        "echo ok # $(sudo x)",
+        "cat <<$(sudo x)\nbody\n$(sudo x)",
+        "sh script.sh -c 'sudo x'",
+        "bash -o pipefail -c 'sudo x'",
+        "command -v sudo",
+        "if sudo x; then :; fi",
+        "xargs -I{} sudo x",
+        "eval eval eval eval eval true",
+        "sh -c \"sh -c 'sh -c \\\"sh -c \\\\\\\"sh -c true\\\\\\\"\\\"'\"",
+    }, true, &out);
+    try lock_mismatches(a, &policy, "bash", &.{
+        "cat <<'EOF'\n$(sudo x)\nEOF",
+        "cat <<EOF > notes.md\nrun sudo x and rm -rf /\nEOF",
+        "eval eval eval eval true",
+        "cat <<EOF\n~/.ssh/x\nEOF",
+        "python3 -c 'print(1)'",
+    }, false, &out);
+    try testing.expectEqualStrings("", out.items);
+}
+
+test "one check: symlinks are followed: a project through a link, a link into ~/.ssh" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "proj");
+    try tmp.dir.createDirPath(io, "home/.ssh");
+    try tmp.dir.createDirPath(io, "home/proj");
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const ssh = try std.fs.path.join(a, &.{ base, "home/.ssh" });
+    try tmp.dir.symLink(io, ssh, "proj/keys", .{ .is_directory = true });
+    try tmp.dir.symLink(io, try std.fs.path.join(a, &.{ base, "proj" }), "plink", .{
+        .is_directory = true,
+    });
+    const keys = try std.fs.path.join(a, &.{ ssh, "authorized_keys" });
+    try tmp.dir.symLink(io, keys, "proj/dang", .{});
+    const home = try std.fs.path.join(a, &.{ base, "home" });
+    const Case = struct { tool: []const u8, arg: []const u8, cwd: []const u8 };
+    const cases = [_]Case{
+        .{ .tool = "write", .arg = "keys/authorized_keys", .cwd = "proj" },
+        .{ .tool = "read", .arg = "keys/id_rsa", .cwd = "proj" },
+        .{ .tool = "bash", .arg = "cat keys/id_rsa", .cwd = "proj" },
+        .{
+            .tool = "bash",
+            .arg = try std.mem.concat(a, u8, &.{ "rm -rf ", base, "/proj" }),
+            .cwd = "plink",
+        },
+        .{ .tool = "bash", .arg = "rm -rf ../proj", .cwd = "plink" },
+        .{ .tool = "write", .arg = "../home/.ssh/x", .cwd = "plink" },
+        // A path tool's `@` and `$HOME` are folders in the project, the project inside home.
+        .{ .tool = "read", .arg = "@/../../.ssh/id_rsa", .cwd = "home/proj" },
+        .{ .tool = "read", .arg = "$HOME/../../.ssh/id_rsa", .cwd = "home/proj" },
+        .{ .tool = "write", .arg = "@/../../.ssh/authorized_keys", .cwd = "home/proj" },
+        // A dangling link into ~/.ssh: where the write would go.
+        .{ .tool = "write", .arg = "dang", .cwd = "proj" },
+        .{ .tool = "edit", .arg = "dang", .cwd = "plink" },
+    };
+    var out: std.ArrayList(u8) = .empty;
+    for (cases) |case| {
+        const workspace = try std.fs.path.join(a, &.{ base, case.cwd });
+        var policy = try lock_policy_in(workspace, home);
+        defer policy.deinit();
+        const resolver: Resolver = .{ .io = io };
+        try lock_mismatches_in(a, &policy, resolver, case.tool, &.{case.arg}, true, &out);
+    }
+    var policy = try lock_policy_in(try std.fs.path.join(a, &.{ base, "plink" }), home);
+    defer policy.deinit();
+    try lock_mismatches_in(a, &policy, .{ .io = io }, "bash", &.{"rm -rf build"}, false, &out);
+    try testing.expectEqualStrings("", out.items);
 }
