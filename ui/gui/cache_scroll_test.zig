@@ -10,7 +10,7 @@ const Image = gui.png.Image;
 const Command = ymui.command.Command;
 const Rect = ymui.metrics.Rect;
 const Mode = @FieldType(gui.window.Options, "paint_mode");
-const Case = enum { upward, downward, changed_row, popup, jump, wrong_hint };
+const Case = enum { upward, downward, changed_row, popup, jump, wrong_hint, unrelated_damage };
 // The old viewport contains only four pixels of each end row. On a 13-pixel
 // scroll the entering row cannot be reused, but the other clipped row can.
 const VIEW: Rect = .{ .x = 31, .y = 60, .width = 445, .height = 264 };
@@ -32,6 +32,7 @@ fn draw(renderer: *Renderer, case: Case, moved: bool) !void {
         .vertical = true,
     } } });
     for (0..ROWS) |i| {
+        if (case == .unrelated_damage) break; // Only the uniform viewport underlay is visible.
         // Keep rows beyond both clip edges so a jump exposes different content, not a blank.
         const y = VIEW.y - 32 + @as(f32, @floatFromInt(i * 32)) + offset;
         scene.appendAssumeCapacity(.{
@@ -49,6 +50,10 @@ fn draw(renderer: *Renderer, case: Case, moved: bool) !void {
         .box = .{ .x = 165, .y = 140, .width = 90, .height = 42 },
         .kind = .{ .rectangle = .{ .color = .{ .g = 230, .a = 155 } } },
     });
+    if (case == .unrelated_damage and moved) scene.appendAssumeCapacity(.{
+        .box = .{ .x = 8, .y = 400, .width = 2, .height = 12 },
+        .kind = .{ .rectangle = .{ .color = .{ .g = 255, .a = 255 } } },
+    });
     var hint_box = VIEW;
     if (case == .wrong_hint) hint_box.x += 8;
     try renderer.begin_frame();
@@ -65,7 +70,7 @@ fn pass(case: Case, mode: Mode, reference: *[2]?Image) !void {
     var renderer: Renderer = undefined;
     try renderer.init(gpa, testing.io, .{
         .width = 512,
-        .height = 384,
+        .height = if (case == .unrelated_damage) 448 else 384,
         .target = .offscreen,
         .paint_mode = mode,
     });
@@ -104,6 +109,11 @@ fn pass(case: Case, mode: Mode, reference: *[2]?Image) !void {
                     445 * (264 - 13 - 4),
                     work.scroll_pixels,
                 ),
+                .unrelated_damage => {
+                    try testing.expectEqual(1, work.dirty_tiles);
+                    try testing.expectEqual(0, work.scroll_copies);
+                    try testing.expectEqual(0, work.scroll_pixels);
+                },
                 .wrong_hint, .jump => try testing.expectEqual(0, work.scroll_pixels),
                 else => {
                     try testing.expect(work.scroll_pixels > 0);
@@ -146,4 +156,8 @@ test "cached SDL scroll: reuse no pixels on a viewport-height jump" {
 
 test "cached SDL scroll: reuse no pixels for a hint without a matching scissor" {
     try run(.wrong_hint);
+}
+
+test "cached SDL scroll: skip the snapshot when only a tile outside the viewport is dirty" {
+    try run(.unrelated_damage);
 }
