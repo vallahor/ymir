@@ -3248,7 +3248,7 @@ test "runner: files/undo with a broken store is internal and restores nothing" {
     defer setup.deinit();
     try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "1\n" });
     try setup.turn(fixture, "a.txt", "2\n");
-    try fixture.tmp.dir.deleteTree(testing.io, ".ymir/local-zig/snapshots/git/objects");
+    try fixture.tmp.dir.deleteTree(testing.io, ".ymir/local/snapshots/git/objects");
     const failed = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"files/undo\",\"params\":{\"session\":\"s_1\"}}");
     defer testing.allocator.free(failed);
     try testing.expectEqual(@as(usize, 1), count(failed, "\"message\":\"Files not restored: git "));

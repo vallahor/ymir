@@ -380,7 +380,7 @@ pub const Runner = struct {
     home: []u8,
     /// `Options.state_root`.
     state_root: []u8,
-    /// The project id from `<root>/.ymir/local-zig/project.json`; empty when the project has none.
+    /// The project id from `<root>/.ymir/local/project.json`; empty when the project has none.
     project_id: []u8,
     settings_files: files.Files,
     /// Copies of `Options.checks_files`, in `settings_arena`.

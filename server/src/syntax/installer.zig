@@ -1,4 +1,4 @@
-//! The grammar store (`~/.ymir-zig/grammars`): the grammars that are not built in. A pinned grammar
+//! The grammar store (`~/.ymir/grammars`): the grammars that are not built in. A pinned grammar
 //! (grammars.DOWNLOADS) is downloaded file by file, each file checked against its sha256, and
 //! compiled into a shared library with the first C compiler found; the library is loaded at run
 //! time. A user's own grammar (`<id>/local/`) needs no download and no hash, and it wins over
@@ -240,7 +240,7 @@ pub const Missing = struct {
 pub const Options = struct {
     gpa: Allocator,
     io: Io,
-    /// The store root (`<home>/.ymir-zig/grammars`); it outlives the store.
+    /// The store root (`<home>/.ymir/grammars`); it outlives the store.
     root: []const u8,
     network: Network,
     compiler: Compiler,

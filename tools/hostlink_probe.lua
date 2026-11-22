@@ -268,7 +268,7 @@ end
 
 -- The rows of `sql` in project.db of `project` (nil while it does not exist).
 local function project_rows(project, sql)
-  local rows = sqlite.read(path.join(project, ".ymir", "local-zig", "project.db"), sql)
+  local rows = sqlite.read(path.join(project, ".ymir", "local", "project.db"), sql)
   return rows
 end
 
@@ -317,7 +317,7 @@ local function run_end(project, run)
   end
 end
 
--- pin: the host runs from a copy of BIN. Its first worker pins the binary in the project's .ymir/local-zig/bin/<build
+-- pin: the host runs from a copy of BIN. Its first worker pins the binary in the project's .ymir/local/bin/<build
 -- id>/; the copy is then removed, and the next worker still starts, from the pin.
 local function case_pin(home, project)
   local exe = path.join(home, "ymir-server")
@@ -330,7 +330,7 @@ local function case_pin(home, project)
   local first = c:call("workers/start", { session = session, task = "one" }).session
   local first_state, first_data = run_end(project, first)
   local pins = {}
-  local bin_dir = path.join(project, ".ymir", "local-zig", "bin")
+  local bin_dir = path.join(project, ".ymir", "local", "bin")
   for _, id in ipairs(fs.list(bin_dir) or {}) do
     if fs.exists(path.join(bin_dir, id, "ymir-server")) then pins[#pins + 1] = id end
   end
@@ -367,7 +367,7 @@ local function case_policy(home, project)
     task = "remove the file", cwd = project, policy = json.encode({ rules = { { deny = "exec rm *" } } }) } })
   local sql = ("INSERT INTO mail (at, sender, recipient, text, call) VALUES (%d, 'sup:%s', 'host', '%s', 1)")
     :format(math.floor(time.now() * 1000), session, request:gsub("'", "''"))
-  local inserted = proc.run({ "sqlite3", "-cmd", ".timeout 5000", path.join(project, ".ymir", "local-zig", "project.db"), sql })
+  local inserted = proc.run({ "sqlite3", "-cmd", ".timeout 5000", path.join(project, ".ymir", "local", "project.db"), sql })
   local state, data
   if inserted.ok then state, data = run_end(project, run) end
   local kept = fs.exists(victim)
@@ -404,7 +404,7 @@ local function case_consult(home, project)
     cwd = project, agent = "consultant", security = "read-only", restart = "temporary" } })
   local sql = ("INSERT INTO mail (at, sender, recipient, text, call) VALUES (%d, 'sup:%s', 'host', '%s', 1)")
     :format(math.floor(time.now() * 1000), session, request:gsub("'", "''"))
-  local inserted = proc.run({ "sqlite3", "-cmd", ".timeout 5000", path.join(project, ".ymir", "local-zig", "project.db"), sql })
+  local inserted = proc.run({ "sqlite3", "-cmd", ".timeout 5000", path.join(project, ".ymir", "local", "project.db"), sql })
   local state, data
   if inserted.ok then state, data = run_end(project, run) end
   local kept = fs.exists(victim)
@@ -566,7 +566,7 @@ local function case_restart(home, project)
   local first = run_end(project, run)
   c.conn:close()
   host:kill()
-  local db = path.join(project, ".ymir", "local-zig", "project.db")
+  local db = path.join(project, ".ymir", "local", "project.db")
   local slept = proc.run({ "sqlite3", "-cmd", ".timeout 5000", db, ("UPDATE run SET state = 'sleeping', ended = 0, data = json_set(data, " ..
     "'$.state', 'sleeping', '$.wait_kind', 'message', '$.wait_arg', '', '$.ended_ms', 0) WHERE id = '%s'"):format(run) })
 
@@ -617,7 +617,7 @@ local function case_cleanup(home, project)
   local host, socket = host_start(home, url)
   local c = connect(socket)
   local session = session_of(c:call("session/create", { root = project }))
-  local db = path.join(project, ".ymir", "local-zig", "project.db")
+  local db = path.join(project, ".ymir", "local", "project.db")
   local insert = function(id, request)
     local sql = ("INSERT INTO mail (at, sender, recipient, text, call) VALUES (%d, 'sup:%s', 'host', '%s', 1)")
       :format(math.floor(time.now() * 1000), session, json.encode(request):gsub("'", "''"))
@@ -629,7 +629,7 @@ local function case_cleanup(home, project)
   local started = insert(run, { kind = "start", run = { id = run, parent = "sup:" .. session, task = "make a file",
     cwd = project, worktree = true } })
   local state, data = run_end(project, run)
-  local tree = path.join(project, ".ymir", "local-zig", "worktrees", run)
+  local tree = path.join(project, ".ymir", "local", "worktrees", run)
   local function cleanup_of()
     local rows = project_rows(project, ("SELECT json_extract(data, '$.cleanup'), json_extract(data, '$.cleanup_why')" ..
       " FROM run WHERE id = '%s'"):format(run))
@@ -647,7 +647,7 @@ local function case_cleanup(home, project)
   local waiting, waiting_why = cleanup_of()
   local kept = fs.exists(path.join(tree, "made.txt"))
   local copied = fs.exists(path.join(tree, "local.env"))
-  local session_db = path.join(project, ".ymir", "local-zig", "runs", run, "session.db")
+  local session_db = path.join(project, ".ymir", "local", "runs", run, "session.db")
   local dumped = proc.run({ "sqlite3", session_db, ".dump" })
   git(tree, "add", "made.txt")
   local committed = git(tree, "commit", "-qm", "work")
@@ -749,7 +749,7 @@ local function case_oracle(home, project)
   local question = "which db holds the runs?"
   local sql = ("INSERT INTO mail (at, sender, recipient, text, call) VALUES (%d, '%s', 'sup:%s', '%s', 1)")
     :format(math.floor(time.now() * 1000), run, session, question)
-  local inserted = proc.run({ "sqlite3", "-cmd", ".timeout 5000", path.join(project, ".ymir", "local-zig", "project.db"), sql })
+  local inserted = proc.run({ "sqlite3", "-cmd", ".timeout 5000", path.join(project, ".ymir", "local", "project.db"), sql })
   local started = time.now()
   local ask = inserted.ok and c:wait(function(e) return e.type == "x-ymir/oracle" and e.data["end"] == false end, 45000)
   local ask_s = time.now() - started

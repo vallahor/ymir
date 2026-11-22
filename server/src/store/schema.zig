@@ -13,11 +13,11 @@ pub const Object = struct {
 };
 
 pub const Kind = enum {
-    /// `<root>/.ymir/local-zig/project.db`
+    /// `<root>/.ymir/local/project.db`
     project,
-    /// `<root>/.ymir/local-zig/sessions/<id>/session.db`
+    /// `<root>/.ymir/local/sessions/<id>/session.db`
     session,
-    /// `<root>/.ymir/local-zig/runs/<id>/session.db`: a worker run's conversation, no version.
+    /// `<root>/.ymir/local/runs/<id>/session.db`: a worker run's conversation, no version.
     run_session,
     /// `<state>/planner.db`
     planner,

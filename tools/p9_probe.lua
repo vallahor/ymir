@@ -124,7 +124,7 @@ CHANGES[#CHANGES + 1] = {
 CHANGES[#CHANGES + 1] = {
   file = "hostlink_probe.sh",
   why = "parity: the check \"start settings in no file but the trace\" greps every file under the home, binaries "
-    .. "too (grep -a). The host pins its runner binary in <project>/.ymir/local-zig/bin/<build id>/, and that binary holds "
+    .. "too (grep -a). The host pins its runner binary in <project>/.ymir/local/bin/<build id>/, and that binary holds "
     .. "the text x-ymir/start, so the check finds it (the Odin baseline fails the same check). The change "
     .. "leaves the bin folders out of that grep.",
   old = [=[grep -rlaE "x-ymir/start|\"YMIR_SECURITY\":" "$H"]=],

@@ -106,14 +106,7 @@ fn app_screen(init: std.process.Init, folder: []const u8) !u8 {
     });
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    const hello = client.handshake(arena_state.allocator()) catch |err| switch (err) {
-        error.ForeignHost => return fail(
-            err_out,
-            "ymir-tui: the host on {s} is not the Zig ymir-server ({s})\n",
-            .{ socket_path, client.foreign_host() },
-        ),
-        else => |other| return other,
-    };
+    const hello = try client.handshake(arena_state.allocator());
     const host = hello.host orelse return fail(err_out, "ymir-tui: the server at {s} is not a host\n", .{socket_path});
     const project_ref = discover.project_of(io, host.projects, cwd) orelse
         return fail(err_out, "ymir-tui: the host at {s} serves no project at {s}\n", .{ socket_path, cwd });

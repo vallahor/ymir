@@ -1,5 +1,5 @@
 //! The test runners and the gate of `checks.json`, for the tests{}, headless{}, steps{} and
-//! gate{} helpers. The files apply in order (the user's `~/.ymir-zig/checks.json`, then the
+//! gate{} helpers. The files apply in order (the user's `~/.ymir/checks.json`, then the
 //! project's `.ymir/checks.json`), each key by key over the earlier ones: a runner with the same
 //! id takes only the fields the later file gives. The built-in defaults have no runner and no
 //! gate. The text is JSON5 (settings/json5.zig).

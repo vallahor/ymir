@@ -1,15 +1,5 @@
 const std = @import("std");
 
-/// The state folders of this build, apart from the reference server's (`~/.ymir`,
-/// `<root>/.ymir/local`) until the cut-over: the global state root `~/.<STATE_NAME>`
-/// (`%LOCALAPPDATA%\<STATE_NAME>` on Windows) and the project's private state
-/// `<root>/.ymir/<LOCAL_STATE_FOLDER>`. The server and the clients take them from here.
-const STATE_NAME = "ymir-zig";
-const LOCAL_STATE_FOLDER = "local-zig";
-/// `server_info.name` of this build's host. The clients refuse a host with another name: the
-/// reference server answers "ymir-server" on the same wire until the cut-over.
-const SERVER_INFO_NAME = "ymir-server-zig";
-
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     // Debug is the default because it compiles fastest. Use -Doptimize=ReleaseFast for
@@ -24,9 +14,6 @@ pub fn build(b: *std.Build) void {
 
     const options = b.addOptions();
     options.addOption([]const u8, "build_id", build_id);
-    options.addOption([]const u8, "state_name", STATE_NAME);
-    options.addOption([]const u8, "local_state_folder", LOCAL_STATE_FOLDER);
-    options.addOption([]const u8, "server_info_name", SERVER_INFO_NAME);
     options.addOption([]const u8, "release_repo", release_repo);
     // The zig that runs this build: the grammar compile test runs it (a zig found on PATH can be a
     // version manager's shim that needs more than PATH).
@@ -276,11 +263,6 @@ fn add_ui(
     client_no_fixture_options.addOption([]const u8, "ymir_server", "");
     client.addOptions("test_options", client_no_fixture_options);
     client_test.addOptions("test_options", client_fixture_options);
-    const client_build_options = b.addOptions();
-    client_build_options.addOption([]const u8, "state_name", STATE_NAME);
-    client_build_options.addOption([]const u8, "server_info_name", SERVER_INFO_NAME);
-    client.addOptions("build_options", client_build_options);
-    client_test.addOptions("build_options", client_build_options);
     ui_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = client_test, .filters = test_filters })).step);
     check.dependOn(&b.addTest(.{ .root_module = client }).step);
 

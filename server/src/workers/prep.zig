@@ -3,7 +3,7 @@
 //! slot, and the start reply does not wait for git. The outcome goes back to the scheduler
 //! as `prepared` on the scheduler's own thread (`finish`).
 //!
-//! The tree of run `<id>` is `<root>/.ymir/local-zig/worktrees/<id>` on the branch `ymir/<id>`.
+//! The tree of run `<id>` is `<root>/.ymir/local/worktrees/<id>` on the branch `ymir/<id>`.
 //!
 //! Files git does not track come into a new tree from two lists, no start field: the
 //! repository list `<root>/.ymir/worktree-include`, then the private list
@@ -16,7 +16,6 @@ const scheduler_module = @import("scheduler.zig");
 const actor_module = @import("actor.zig");
 const pool_module = @import("../loop/pool.zig");
 const Token = @import("../loop/loop.zig").Token;
-const paths = @import("../platform/paths.zig");
 
 const Run = run_module.Run;
 const Scheduler = scheduler_module.Scheduler;
@@ -32,7 +31,7 @@ pub const OUTPUT_MAX = 4096;
 pub const ERROR_MAX = 300;
 /// The time one `git` child may take, for the whole run; a hung git then frees its pool thread.
 pub const GIT_TIMEOUT_MS = 10 * std.time.ms_per_min;
-pub const TREES_DIR = paths.PROJECT_FOLDER ++ "/" ++ paths.LOCAL_FOLDER ++ "/worktrees";
+pub const TREES_DIR = ".ymir/local/worktrees";
 /// The repository's copy list, relative to the project root.
 pub const INCLUDE_FILE = ".ymir/worktree-include";
 /// The bytes of one list read at most, the lines of both lists, the paths one glob gives,
@@ -104,7 +103,7 @@ pub const Prep = struct {
     /// Run indices that wait for a free job, oldest first.
     waiting: std.ArrayList(u32) = .empty,
 
-    /// `state_root`: the global state folder (`~/.ymir-zig`); empty: no private list.
+    /// `state_root`: the global state folder (`~/.ymir`); empty: no private list.
     pub fn init(gpa: std.mem.Allocator, io: Io, executor: Executor, root: []const u8, state_root: []const u8, token_base: Token) error{OutOfMemory}!Prep {
         const private_list = try private_list_path(gpa, state_root, root);
         errdefer gpa.free(private_list);
@@ -571,7 +570,7 @@ test "workers prep: git worktree add runs off the request path, then the run tak
     const run = scheduler.actor.get(a);
     try testing.expectEqual(run_module.State.running, run.state);
     try testing.expectEqualStrings("ymir/yw_a", run.wt_branch);
-    try testing.expect(std.mem.endsWith(u8, run.wt_path, ".ymir/local-zig/worktrees/yw_a"));
+    try testing.expect(std.mem.endsWith(u8, run.wt_path, ".ymir/local/worktrees/yw_a"));
     _ = try Io.Dir.cwd().statFile(io, run.wt_path, .{});
 
     // The same branch again: git refuses and the run fails with the cause `start`.

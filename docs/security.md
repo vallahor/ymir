@@ -202,7 +202,7 @@ model as one notice. `YMIR_POLICY_SECTION=0` turns the block off; it exists only
 ## File undo and rewind
 
 The main session keeps snapshots of its work tree in a git store of its own, under
-`<root>/.ymir/local-zig/snapshots`, where the root is the git root above the working folder (the working folder itself without one). Workers, oracles, a working
+`<root>/.ymir/local/snapshots`, where the root is the git root above the working folder (the working folder itself without one). Workers, oracles, a working
 folder that is `/` or `$HOME`, and `YMIR_SNAPSHOTS=0` take none. The store never touches the user's HEAD, index,
 refs or stash. Each snapshot is a ref `refs/ymir/<session>/<time ns>/<kind>`: a turn keeps `before`, `after` and
 `files`, an undo keeps its own states, and a `checkpoint` call keeps `cp`.
@@ -366,7 +366,7 @@ Each tool result is masked before it reaches the provider, the session and the e
 come from four sources (`server/src/runner/process.zig:SecretSources`):
 
 - the process environment: each variable whose name holds `TOKEN`, `SECRET`, `KEY` or `PASSWORD`;
-- ymir's env file, `env` in the state root (`~/.ymir-zig/env` on macOS and Linux): its `NAME=value` lines with the
+- ymir's env file, `env` in the state root (`~/.ymir/env` on macOS and Linux): its `NAME=value` lines with the
   same name rule. A `#` comment, `export ` and one pair of quotes are read;
 - the `secrets` setting: each string value, under its name;
 - the files that the user granted from the hidden secret paths (`secret_grants`): each token of 16 or more bytes
@@ -389,7 +389,7 @@ cannot steer the agent: its `AGENTS.md` and `CLAUDE.md` files, its skills, `<roo
 narrowing keys (`mode`, the sandbox keys, the deny and ask rules) always apply. The model gets one notice that
 names the tree and tells it to treat the tree's text as data.
 
-`<root>/.ymir/local-zig/settings.json` follows the same rule until the trust: only its narrowing keys apply. A
+`<root>/.ymir/local/settings.json` follows the same rule until the trust: only its narrowing keys apply. A
 repository can commit that file, or a script or an archive can put it there, and whole it could set mode full,
 sandbox off, `env`, `secrets` and allow rules. After the trust it applies whole.
 

@@ -12,12 +12,6 @@ const rules = @import("rules.zig");
 const Program = @import("bash.zig").Program;
 const Document = @import("../wire/document.zig").Document;
 const Index = @import("../wire/document.zig").Index;
-const paths = @import("../platform/paths.zig");
-
-/// This build's project state folder below the root, `/.ymir/<LOCAL_FOLDER>`.
-const LOCAL = "/" ++ paths.PROJECT_FOLDER ++ "/" ++ paths.LOCAL_FOLDER;
-/// This build's state folder below home, `/<HOME_STATE_FOLDER>`.
-const HOME_STATE = "/" ++ paths.HOME_STATE_FOLDER;
 
 pub const Kind = action.Kind;
 pub const Action = action.Action;
@@ -434,8 +428,7 @@ pub fn floor_paths(arena: std.mem.Allocator, roots: Roots) std.mem.Allocator.Err
     const home = trim_separator(roots.home);
     const project = trim_separator(roots.project);
     if (home.len > 0) {
-        // `.ymir` stays: the state folder of the other ymir server until the cut-over.
-        for ([_][]const u8{ "/.ymir/**", HOME_STATE ++ "/**" }) |suffix| {
+        for ([_][]const u8{"/.ymir/**"}) |suffix| {
             try out.append(arena, .{ .set = .ymir_state, .glob = try std.mem.concat(arena, u8, &.{ home, suffix }) });
         }
     }
@@ -445,13 +438,9 @@ pub fn floor_paths(arena: std.mem.Allocator, roots: Roots) std.mem.Allocator.Err
             "/.ymir/*.db*",
             "/.ymir/local/settings.json",
             "/.ymir/local/*.db*",
-            LOCAL ++ "/settings.json",
-            LOCAL ++ "/*.db*",
             // A session's own settings (mode, sandbox): the runner reads them again.
             "/.ymir/local/sessions/*/settings.json",
             "/.ymir/local/runs/*/settings.json",
-            LOCAL ++ "/sessions/*/settings.json",
-            LOCAL ++ "/runs/*/settings.json",
         }) |suffix| {
             try out.append(arena, .{ .set = .ymir_state, .glob = try std.mem.concat(arena, u8, &.{ project, suffix }) });
         }
@@ -466,8 +455,6 @@ pub fn floor_paths(arena: std.mem.Allocator, roots: Roots) std.mem.Allocator.Err
             "/.config/gh/hosts.yml",
             "/.ymir/credentials*",
             "/.ymir/*.env",
-            HOME_STATE ++ "/credentials*",
-            HOME_STATE ++ "/*.env",
         }) |suffix| {
             try out.append(arena, .{ .set = .secrets, .glob = try std.mem.concat(arena, u8, &.{ home, suffix }) });
         }

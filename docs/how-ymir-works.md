@@ -60,7 +60,7 @@ cleanly (`server/src/host/records.zig`).
 ## 2. Sessions and events
 
 A session is one conversation in one project. Its history is a list of events in its own SQLite file,
-`ROOT/.ymir/local-zig/sessions/ID/session.db`.
+`ROOT/.ymir/local/sessions/ID/session.db`.
 
 **Life cycle.** `session/create` makes an id and starts the session's runner. The runner opens the session
 (`server/src/runner/runner.zig:open`):
@@ -162,7 +162,7 @@ turn(prompt):
 One hook runs before and one after each write batch and each bash call, and one runs at the end of the turn
 (`server/src/agent/tools.zig:Hooks`). File undo and secret masking attach to these hooks, so the loop does not change
 for them. File undo (`server/src/agent/file_undo.zig:Undo`) takes a snapshot of the main session's work tree before
-and after each batch of a turn that may write, into the store under `<root>/.ymir/local-zig/snapshots`
+and after each batch of a turn that may write, into the store under `<root>/.ymir/local/snapshots`
 (`server/src/agent/snapshot_store.zig:Store`). A worker and an oracle take none, and `YMIR_SNAPSHOTS=0` turns it off.
 A failed snapshot does not stop the turn: the first failure is logged. A file that changed between two batches, or in
 a batch while a background job ran, is uncertain: `files/undo` puts the turn's other files back and leaves it, unless
@@ -643,7 +643,7 @@ Each tool result is masked before it reaches the provider, the session and the e
 come from four sources (`server/src/runner/process.zig:SecretSources`):
 
 - the process environment: each variable whose name holds `TOKEN`, `SECRET`, `KEY` or `PASSWORD`;
-- ymir's env file, `env` in the state root (`~/.ymir-zig/env` on macOS and Linux): its `NAME=value` lines with the
+- ymir's env file, `env` in the state root (`~/.ymir/env` on macOS and Linux): its `NAME=value` lines with the
   same name rule. A `#` comment, `export ` and one pair of quotes are read;
 - the `secrets` setting: each string value, under its name;
 - the files that the user granted from the hidden secret paths (`secret_grants`): each token of 16 or more bytes
@@ -671,7 +671,7 @@ In an untrusted tree, nothing that steers the agent loads from the tree (`server
 - no `<root>/.ymir/checks.json` and no `<root>/.ymir/notes.json`;
 - from `<root>/.ymir/settings.json` only the keys that narrow security: `mode`, the sandbox keys and the deny
   and ask rules of `policy`;
-- from `<root>/.ymir/local-zig/settings.json` the same keys by the same rule (`server/src/settings/files.zig:build`).
+- from `<root>/.ymir/local/settings.json` the same keys by the same rule (`server/src/settings/files.zig:build`).
   A repository can commit that file, or a script can put it there; whole, it could give mode full, sandbox off,
   `env`, `secrets` and allow rules. So the user's own local settings wait for the trust in a new tree.
 
@@ -726,7 +726,7 @@ resume would answer "no such run" (`server/src/workers/scheduler.zig:Scheduler`)
 dies with the cause `crash` and the error "no scheduler held it (its record was lost); its agent is gone", and its
 parent gets the end notice. A queued or sleeping one goes on. Each adoption writes an `adopted` event.
 
-A runner is `<binary> --run --worker --session ID --cwd DIR --session-db <root>/.ymir/local-zig/runs/ID/session.db`,
+A runner is `<binary> --run --worker --session ID --cwd DIR --session-db <root>/.ymir/local/runs/ID/session.db`,
 started in the run's folder (its worktree, if it has one). Its first prompt is the task. A woken run's prompt says
 why it woke (`[ymir wake] ...`: a message, an answer, a timer, a worker or the children ended), then its unread mail,
 at most 32 rows (`server/src/runner/process.zig:worker_prompt`).
@@ -760,7 +760,7 @@ since the base and no uncommitted file has no changes: a pass needs no checks, t
 `server/src/workers/git_facts.zig` "git facts: a worktree with 2 commits and one uncommitted file; the main checkout; no repository",
 `server/src/runner/coordination.zig` "runner coordination: done{} of a worker with 2 commits and one dirty file gives its git facts to the line, the run row and the end notice".
 
-**Worktrees.** A run that asks for a worktree gets `<root>/.ymir/local-zig/worktrees/<id>` on the branch `ymir/<id>`.
+**Worktrees.** A run that asks for a worktree gets `<root>/.ymir/local/worktrees/<id>` on the branch `ymir/<id>`.
 `git worktree add` runs on a pool thread (`server/src/workers/prep.zig:Prep`): the run stays queued and holds no
 slot, and the start reply does not wait for git. The start's `copy` list names files that git does not track (a
 local config, for example); the preparation copies them into the new tree from the project. A path outside the project or a
@@ -854,9 +854,9 @@ version is refused before any write, with a message that names the path and both
 
 | File | Holds | Version |
 |---|---|---|
-| `ROOT/.ymir/local-zig/project.db` | the project: sessions list, settings, shares, plans and steps, runs, mail, search index, task context | 6 |
-| `ROOT/.ymir/local-zig/sessions/ID/session.db` | one session: meta, events, items, queue, inbox, settings, peers, policy events | 4 |
-| `ROOT/.ymir/local-zig/runs/ID/session.db` | one worker run's conversation | none |
+| `ROOT/.ymir/local/project.db` | the project: sessions list, settings, shares, plans and steps, runs, mail, search index, task context | 6 |
+| `ROOT/.ymir/local/sessions/ID/session.db` | one session: meta, events, items, queue, inbox, settings, peers, policy events | 4 |
+| `ROOT/.ymir/local/runs/ID/session.db` | one worker run's conversation | none |
 | `STATE/planner.db` | the planner's plans, steps, criteria and entries | 3 |
 | `STATE/host.db` | made with its schema; no code reads or writes it yet | 1 |
 | `STATE/trust.db`, `STATE/mcp.db`, `STATE/plugins.db` | consent rows | none |
@@ -874,13 +874,10 @@ runner never takes a `seq` that another one owns. Readers (the host's subscribe 
 lock. A reader opens the file read-only and query-only, and creates nothing; it sees the last committed state while
 the writer goes on.
 
-**The state root.** Global files live in the state root: `~/.ymir-zig` on macOS and Linux, `%LOCALAPPDATA%\ymir-zig` on
+**The state root.** Global files live in the state root: `~/.ymir` on macOS and Linux, `%LOCALAPPDATA%\ymir` on
 Windows, or the folder of `--state DIR` or `YMIR_STATE_DIR` (`server/src/platform/paths.zig:state_layout`). The
 host's socket folder is `STATE/run/host` unless `--listen` names another one. Project state lives in the project:
-`ROOT/.ymir/local-zig/`, where ROOT is the first folder at or above the working folder that has a `.git` entry.
-Until the cut-over these names keep this server's state apart from the reference server's (`~/.ymir`,
-`ROOT/.ymir/local/`). `STATE_NAME` and `LOCAL_STATE_FOLDER` in `build.zig` set them for the server and the clients.
-The committed project files stay in `ROOT/.ymir/`: `settings.json`, `checks.json`, `notes.json` and `skills/`.
+`ROOT/.ymir/local/`, where ROOT is the first folder at or above the working folder that has a `.git` entry.
 
 **Retention.** The server deletes no session history. A long session stays whole on disk; snapshots and the replay
 limits keep what one client reads at a time bounded.

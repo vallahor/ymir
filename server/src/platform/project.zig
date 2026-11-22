@@ -1,6 +1,6 @@
 //! Project identity: the root of the project a folder belongs to and its id.
 //!
-//! The root follows `paths.project_root`. The id is not a path hash: `<root>/.ymir/local-zig/project.json`
+//! The root follows `paths.project_root`. The id is not a path hash: `<root>/.ymir/local/project.json`
 //! holds `{"id": "<128 random bits, hex>", "version": 1}`, made once, so the id survives a move or
 //! a rename of the project. The file is written under a temporary name and linked into place; a
 //! link never replaces a file that another process made first.
@@ -84,7 +84,7 @@ pub fn check_root(root: []const u8, home: []const u8, state: []const u8) RootErr
 }
 
 fn file_path(gpa: std.mem.Allocator, root: []const u8) Error![]u8 {
-    return paths.join(gpa, .native, &.{ root, paths.PROJECT_FOLDER, paths.LOCAL_FOLDER, FILE }) catch |err| switch (err) {
+    return paths.join(gpa, .native, &.{ root, paths.STATE_FOLDER, "local", FILE }) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.NotFound,
     };
@@ -115,7 +115,7 @@ fn make_id(gpa: std.mem.Allocator, io: std.Io, root: []const u8, out: *[ID_LEN]u
     var raw: [ID_LEN / 2]u8 = undefined;
     io.random(&raw);
     out.* = std.fmt.bytesToHex(raw, .lower);
-    const dir_path = paths.join(gpa, .native, &.{ root, paths.PROJECT_FOLDER, paths.LOCAL_FOLDER }) catch return error.Io;
+    const dir_path = paths.join(gpa, .native, &.{ root, paths.STATE_FOLDER, "local" }) catch return error.Io;
     defer gpa.free(dir_path);
     const cwd = std.Io.Dir.cwd();
     cwd.createDirPath(io, dir_path) catch return error.Io;
@@ -156,7 +156,7 @@ test "project: the id is made once and read again" {
     defer second.deinit(testing.allocator);
     try testing.expectEqualStrings(&first.id, &second.id);
     try testing.expectEqualStrings(first.root, second.root);
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".ymir/local-zig/project.json", .data = "{\"id\":\"x\",\"version\":1}" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".ymir/local/project.json", .data = "{\"id\":\"x\",\"version\":1}" });
     try testing.expectError(error.BadFile, resolve(testing.allocator, testing.io, folder, true));
     try testing.expectError(error.NotFound, resolve(testing.allocator, testing.io, "relative", true));
 }

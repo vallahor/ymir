@@ -46,8 +46,6 @@ pub const ErrorKind = errors.ErrorKind;
 pub const Level = methods.Level;
 
 pub const VERSION = "0.1.0-dev";
-/// `server_info.name`: the clients of this build refuse a host with another name (build.zig).
-pub const SERVER_INFO_NAME: []const u8 = @import("build_options").server_info_name;
 pub const PROTOCOL_VERSION: i64 = 1;
 /// `capabilities.limits.queue`: the prompts a session queues.
 pub const QUEUE: u32 = 64;
@@ -1056,7 +1054,7 @@ fn reply_initialize(h: *Host, ref: Ref, id: []const u8, version: i64) void {
 }
 
 fn write_initialize(h: *Host, w: *std.Io.Writer, entry: *const Client, id: []const u8, version: i64) std.Io.Writer.Error!void {
-    try w.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"protocol_version\":{d},\"server_info\":{{\"name\":\"" ++ SERVER_INFO_NAME ++ "\",\"version\":", .{ id, version });
+    try w.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"protocol_version\":{d},\"server_info\":{{\"name\":\"ymir-server\",\"version\":", .{ id, version });
     try quote(w, h.config.version);
     try w.writeAll(",\"backend\":\"ymir\",\"build\":");
     try quote(w, h.config.build);

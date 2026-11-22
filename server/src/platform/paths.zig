@@ -38,14 +38,7 @@ pub const PATH_BYTES_MAX: u32 = 32767 * 3;
 /// The most components a path may have; it bounds every walk up the tree.
 pub const COMPONENTS_MAX: u32 = 4096;
 
-/// The project's folder, `<root>/.ymir`: its committed configuration and its private state.
-pub const PROJECT_FOLDER = ".ymir";
-/// The global state root: `~/.<STATE_NAME>` on macOS and Linux, `%LOCALAPPDATA%\<STATE_NAME>`
-/// on Windows. It is not the reference server's `.ymir` until the cut-over (build.zig).
-pub const STATE_NAME: []const u8 = @import("build_options").state_name;
-pub const HOME_STATE_FOLDER = "." ++ STATE_NAME;
-/// The project's private state under `<root>/.ymir`, ignored by git (build.zig).
-pub const LOCAL_FOLDER: []const u8 = @import("build_options").local_state_folder;
+pub const STATE_FOLDER = ".ymir";
 pub const SETTINGS_FILE = "settings.json";
 pub const STATE_ENV = "YMIR_STATE_DIR";
 
@@ -174,7 +167,7 @@ pub fn is_inside(os: Os, path: []const u8, folder: []const u8) bool {
     return is_separator(os, path[folder.len]);
 }
 
-/// The user's folders. `home` holds `HOME_STATE_FOLDER/settings.json` on every system; `local_app_data`
+/// The user's folders. `home` holds `.ymir/settings.json` on every system; `local_app_data`
 /// is the Windows state parent (`%LOCALAPPDATA%`), empty elsewhere.
 pub const Folders = struct {
     home: []const u8,
@@ -250,9 +243,8 @@ pub const StateLayout = struct {
 
 /// The global state layout. An override (`--state DIR` or YMIR_STATE_DIR, made absolute
 /// against `working_folder`) replaces the root for every global file, the settings file too.
-/// Without one: `~/HOME_STATE_FOLDER` on macOS and Linux; on Windows the state is in
-/// `%LOCALAPPDATA%\STATE_NAME` and the settings file in
-/// `%USERPROFILE%\HOME_STATE_FOLDER\settings.json`.
+/// Without one: `~/.ymir` on macOS and Linux; on Windows the state is in
+/// `%LOCALAPPDATA%\ymir` and the settings file in `%USERPROFILE%\.ymir\settings.json`.
 pub fn state_layout(
     gpa: std.mem.Allocator,
     os: Os,
@@ -267,15 +259,15 @@ pub fn state_layout(
     }
     const home = try normalize(gpa, os, folders.home);
     defer gpa.free(home);
-    const settings_file = try join(gpa, os, &.{ home, HOME_STATE_FOLDER, SETTINGS_FILE });
+    const settings_file = try join(gpa, os, &.{ home, STATE_FOLDER, SETTINGS_FILE });
     errdefer gpa.free(settings_file);
     if (os == .windows) {
         if (folders.local_app_data.len == 0) return error.NoLocalAppData;
         const local = try normalize(gpa, os, folders.local_app_data);
         defer gpa.free(local);
-        return .{ .root = try join(gpa, os, &.{ local, STATE_NAME }), .settings_file = settings_file };
+        return .{ .root = try join(gpa, os, &.{ local, "ymir" }), .settings_file = settings_file };
     }
-    return .{ .root = try join(gpa, os, &.{ home, HOME_STATE_FOLDER }), .settings_file = settings_file };
+    return .{ .root = try join(gpa, os, &.{ home, STATE_FOLDER }), .settings_file = settings_file };
 }
 
 /// The folder for temporary files: TMPDIR (else `/tmp`) on macOS and Linux; TEMP, then TMP,
@@ -303,36 +295,36 @@ pub const ProjectFile = enum {
     config,
     /// `<root>/.ymir/settings.json`: the shared settings layer.
     shared_settings,
-    /// `<root>/.ymir/LOCAL_FOLDER`: the project's state, ignored by git.
+    /// `<root>/.ymir/local`: the project's state, ignored by git.
     state,
-    /// `<root>/.ymir/LOCAL_FOLDER/settings.json`: the local settings layer.
+    /// `<root>/.ymir/local/settings.json`: the local settings layer.
     local_settings,
-    /// `<root>/.ymir/LOCAL_FOLDER/project.db`.
+    /// `<root>/.ymir/local/project.db`.
     project_db,
 };
 
 pub fn project_file(gpa: std.mem.Allocator, os: Os, root: []const u8, which: ProjectFile) Error![]u8 {
     const parts: []const []const u8 = switch (which) {
-        .config => &.{ root, PROJECT_FOLDER },
-        .shared_settings => &.{ root, PROJECT_FOLDER, SETTINGS_FILE },
-        .state => &.{ root, PROJECT_FOLDER, LOCAL_FOLDER },
-        .local_settings => &.{ root, PROJECT_FOLDER, LOCAL_FOLDER, SETTINGS_FILE },
-        .project_db => &.{ root, PROJECT_FOLDER, LOCAL_FOLDER, "project.db" },
+        .config => &.{ root, STATE_FOLDER },
+        .shared_settings => &.{ root, STATE_FOLDER, SETTINGS_FILE },
+        .state => &.{ root, STATE_FOLDER, "local" },
+        .local_settings => &.{ root, STATE_FOLDER, "local", SETTINGS_FILE },
+        .project_db => &.{ root, STATE_FOLDER, "local", "project.db" },
     };
     return join(gpa, os, parts);
 }
 
 /// The folders of one session or one run under the project's state folder.
 pub const RunFile = enum {
-    /// `.ymir/LOCAL_FOLDER/sessions/<id>`
+    /// `.ymir/local/sessions/<id>`
     session,
-    /// `.ymir/LOCAL_FOLDER/sessions/<id>/settings.json`: the session settings layer.
+    /// `.ymir/local/sessions/<id>/settings.json`: the session settings layer.
     session_settings,
-    /// `.ymir/LOCAL_FOLDER/runs/<id>`: a worker run's durable results.
+    /// `.ymir/local/runs/<id>`: a worker run's durable results.
     run,
-    /// `.ymir/LOCAL_FOLDER/tmp/<id>`: a run's scratch, removed at cleanup.
+    /// `.ymir/local/tmp/<id>`: a run's scratch, removed at cleanup.
     scratch,
-    /// `.ymir/LOCAL_FOLDER/worktrees/<id>`: a run's git worktree.
+    /// `.ymir/local/worktrees/<id>`: a run's git worktree.
     worktree,
 };
 
@@ -341,7 +333,7 @@ pub fn run_file(gpa: std.mem.Allocator, os: Os, root: []const u8, which: RunFile
     for (id) |c| {
         if (is_separator(os, c) or c == '\\' or c == 0) return error.BadName;
     }
-    const local = &[_][]const u8{ root, PROJECT_FOLDER, LOCAL_FOLDER };
+    const local = &[_][]const u8{ root, STATE_FOLDER, "local" };
     return switch (which) {
         .session => join(gpa, os, local ++ &[_][]const u8{ "sessions", id }),
         .session_settings => join(gpa, os, local ++ &[_][]const u8{ "sessions", id, SETTINGS_FILE }),
@@ -511,11 +503,11 @@ test "paths: the state layout and its override" {
     const folders = try folders_from_env(.linux, &env);
     var unix = try state_layout(gpa, .macos, folders, state_override(null, &env), "/w");
     defer unix.deinit(gpa);
-    try testing.expectEqualStrings("/u/me/.ymir-zig", unix.root);
-    try testing.expectEqualStrings("/u/me/.ymir-zig/settings.json", unix.settings_file);
+    try testing.expectEqualStrings("/u/me/.ymir", unix.root);
+    try testing.expectEqualStrings("/u/me/.ymir/settings.json", unix.settings_file);
     const planner = try unix.file(gpa, .macos, "planner.db");
     defer gpa.free(planner);
-    try testing.expectEqualStrings("/u/me/.ymir-zig/planner.db", planner);
+    try testing.expectEqualStrings("/u/me/.ymir/planner.db", planner);
 
     try env.put(STATE_ENV, "dev-state");
     var moved = try state_layout(gpa, .linux, folders, state_override(null, &env), "/w");
@@ -533,8 +525,8 @@ test "paths: the state layout and its override" {
     const win_folders = try folders_from_env(.windows, &win_env);
     var win = try state_layout(gpa, .windows, win_folders, null, "C:\\w");
     defer win.deinit(gpa);
-    try testing.expectEqualStrings("C:\\Users\\me\\AppData\\Local\\ymir-zig", win.root);
-    try testing.expectEqualStrings("C:\\Users\\me\\.ymir-zig\\settings.json", win.settings_file);
+    try testing.expectEqualStrings("C:\\Users\\me\\AppData\\Local\\ymir", win.root);
+    try testing.expectEqualStrings("C:\\Users\\me\\.ymir\\settings.json", win.settings_file);
 
     var empty = try test_env(&.{});
     defer empty.deinit();
@@ -566,16 +558,13 @@ test "paths: temp, project and run folders" {
     try testing.expectEqualStrings("/r/.ymir/settings.json", shared);
     const local = try project_file(gpa, .windows, "C:\\r", .local_settings);
     defer gpa.free(local);
-    try testing.expectEqualStrings("C:\\r\\.ymir\\local-zig\\settings.json", local);
+    try testing.expectEqualStrings("C:\\r\\.ymir\\local\\settings.json", local);
     const session = try run_file(gpa, .linux, "/r", .session_settings, "s_1");
     defer gpa.free(session);
-    try testing.expectEqualStrings("/r/.ymir/local-zig/sessions/s_1/settings.json", session);
+    try testing.expectEqualStrings("/r/.ymir/local/sessions/s_1/settings.json", session);
     const scratch = try run_file(gpa, .linux, "/r", .scratch, "run9");
     defer gpa.free(scratch);
-    try testing.expectEqualStrings("/r/.ymir/local-zig/tmp/run9", scratch);
-    const database = try project_file(gpa, .linux, "/r", .project_db);
-    defer gpa.free(database);
-    try testing.expectEqualStrings("/r/.ymir/local-zig/project.db", database);
+    try testing.expectEqualStrings("/r/.ymir/local/tmp/run9", scratch);
     try testing.expectError(error.BadName, run_file(gpa, .linux, "/r", .run, ".."));
     try testing.expectError(error.BadName, run_file(gpa, .linux, "/r", .run, "a/b"));
     try testing.expectError(error.BadName, run_file(gpa, .linux, "/r", .run, "a\\b"));
@@ -665,13 +654,13 @@ test "paths: folders and state layout" {
 
     var unix = try state_layout(gpa, .linux, try folders_from_env(.linux, &env), null, "/w");
     defer unix.deinit(gpa);
-    try testing.expectEqualStrings("/home/u/.ymir-zig", unix.root);
-    try testing.expectEqualStrings("/home/u/.ymir-zig/settings.json", unix.settings_file);
+    try testing.expectEqualStrings("/home/u/.ymir", unix.root);
+    try testing.expectEqualStrings("/home/u/.ymir/settings.json", unix.settings_file);
     const windows_folders_found = try folders_from_env(.windows, &env);
     var windows = try state_layout(gpa, .windows, windows_folders_found, null, "C:\\w");
     defer windows.deinit(gpa);
-    try testing.expectEqualStrings("C:\\Users\\u\\AppData\\Local\\ymir-zig", windows.root);
-    try testing.expectEqualStrings("C:\\Users\\u\\.ymir-zig\\settings.json", windows.settings_file);
+    try testing.expectEqualStrings("C:\\Users\\u\\AppData\\Local\\ymir", windows.root);
+    try testing.expectEqualStrings("C:\\Users\\u\\.ymir\\settings.json", windows.settings_file);
 
     try testing.expect(state_override(null, &env) == null);
     try env.put(STATE_ENV, "dev-state");

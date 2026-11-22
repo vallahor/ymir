@@ -179,7 +179,7 @@ local function tui_screen(vars)
   if not wait_for("tui: n opens the composer, the typed prompt shows", prompt) then return h:kill() end
   h:send("\r")
   wait_for("tui: the reply shows", "SMOKE-DONE")
-  local local_settings = fs.read(path.join(project, ".ymir", "local-zig", "settings.json")) or ""
+  local local_settings = fs.read(path.join(project, ".ymir", "local", "settings.json")) or ""
   check("tui: n writes grammar_offer never for this project",
     local_settings:find('"grammar_offer"%s*:%s*"never"'), local_settings .. shot())
   wait_for("tui: the long reply wraps: its last word shows", "SMOKE-END")

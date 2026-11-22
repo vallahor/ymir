@@ -224,7 +224,7 @@ test "host: handshake, forwarding, an ask and raw fan-out through the socket" {
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const file_path = try paths.join(arena, .native, &.{ root, ".ymir", "local-zig", project.FILE });
+        const file_path = try paths.join(arena, .native, &.{ root, ".ymir", "local", project.FILE });
         const file_text = try std.Io.Dir.cwd().readFileAlloc(io, file_path, arena, .limited(4096));
         const file = try codec.decode(struct { id: []const u8, version: i64 }, arena, file_text, null);
         const Reply = struct { result: struct { snapshot: struct { session: struct { project: []const u8 } } } };

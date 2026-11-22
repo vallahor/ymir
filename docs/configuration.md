@@ -12,7 +12,7 @@ strings are allowed. `Infinity` and `NaN` are refused. ymir writes plain JSON.
 A setting comes from the most specific layer that sets it, in this order (the last wins):
 
 1. **default**: the value in the table below.
-2. **global**: `~/.ymir-zig/settings.json`. On Windows: `%USERPROFILE%\.ymir-zig\settings.json`. With
+2. **global**: `~/.ymir/settings.json`. On Windows: `%USERPROFILE%\.ymir\settings.json`. With
    `--state DIR` or `YMIR_STATE_DIR`: `DIR/settings.json`.
 3. **project shared**: `<root>/.ymir/settings.json`, committed with the repository. It only
    narrows security: `mode`, `sandbox_net` and `sandbox_bash` apply only when they are not wider
@@ -20,7 +20,7 @@ A setting comes from the most specific layer that sets it, in this order (the la
    ask rules. It may not set `env`, `secrets`, `secret_grants`, `policy_grants` or `roots_file`.
    Its `net_allow` adds only the hosts that the user accepted when they trusted the working tree.
    In a working tree that is not trusted, it gives only `mode`, the sandbox keys and `policy`.
-4. **project local**: `<root>/.ymir/local-zig/settings.json`, ignored by git. In a working tree that
+4. **project local**: `<root>/.ymir/local/settings.json`, ignored by git. In a working tree that
    is not trusted, it narrows as the shared file does, and it also gives `grammar_offer` when it
    is not wider than the layers below (never < ask).
 5. **session**: `settings.json` in the session's folder.

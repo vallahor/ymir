@@ -78,7 +78,7 @@ local function run_runner(bin, root, requests, log)
 end
 
 local function db_file(root, which)
-  local state = path.join(root, "proj", ".ymir", "local-zig")
+  local state = path.join(root, "proj", ".ymir", "local")
   if which == "project" then return path.join(state, "project.db") end
   return path.join(state, "sessions", SESSION, "session.db")
 end
