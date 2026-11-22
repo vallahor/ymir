@@ -382,6 +382,97 @@ test "gui paint: kerning narrows the measure, and the measure is the drawn width
     try std.testing.expectApproxEqAbs(code_apart, code_pair, 0.001);
 }
 
+/// The emoji sequences and the cells a terminal gives each (the grapheme cluster width of the
+/// TUI's cells test): the GUI draws each sequence as one tofu that wide.
+const EMOJI_CELLS = [_]struct { []const u8, u8 }{
+    .{ "\u{1f469}\u{200d}\u{1f4bb}", 2 },
+    .{ "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", 2 },
+    .{ "\u{1f468}\u{1f3fb}\u{200d}\u{2764}\u{fe0f}\u{200d}\u{1f48b}\u{200d}\u{1f468}\u{1f3fc}", 2 },
+    .{ "\u{1f1ef}\u{1f1f5}", 2 },
+    .{ "\u{1f1ef}\u{1f1f5}\u{1f1fa}\u{1f1f8}", 4 },
+    .{ "1\u{fe0f}\u{20e3}", 2 },
+    .{ "\u{1f44d}\u{1f3fd}", 2 },
+    .{ "\u{2764}\u{fe0f}", 2 },
+    .{ "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}", 2 },
+};
+
+test "gui paint: an emoji sequence draws as one tofu of the terminal's cells" {
+    const fonts: font.Fonts = try .init();
+    for ([_]f32{ 1, 2 }) |density| {
+        const scale = scale_of(density);
+        const sized = fonts.sized(.ui, density);
+        const cell = fonts.cell(sized.pixels) / density;
+        for (EMOJI_CELLS) |entry| {
+            const text, const cells = entry;
+            const width = paint.measure(&fonts, .ui, text, scale).width;
+            try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(cells)) * cell, width, 0.01);
+            // One glyph per two cells, each a tofu of two cells.
+            var run: font.Run = .{ .fonts = &fonts, .sized = sized, .bytes = text };
+            var glyphs: u32 = 0;
+            while (run.next()) |placed| {
+                try std.testing.expectEqual(font.Glyph{ .tofu = .two }, placed.glyph);
+                glyphs += 1;
+            }
+            try std.testing.expectEqual(cells / 2, glyphs);
+        }
+    }
+    // U+200D between two letters joins nothing: two glyphs of the face.
+    const sized = fonts.sized(.ui, 1);
+    var run: font.Run = .{ .fonts = &fonts, .sized = sized, .bytes = "a\u{200d}b" };
+    try std.testing.expect(run.next().?.glyph == .font);
+    try std.testing.expect(run.next().?.glyph == .font);
+    try std.testing.expectEqual(null, run.next());
+}
+
+/// The GUI text measure at a scale, for the wrap.
+const WrapMeasure = struct {
+    fonts: *const font.Fonts,
+    scale: paint.Scale,
+
+    pub fn measure_text(
+        m: *WrapMeasure,
+        role: ymui.metrics.TextRole,
+        text: []const u8,
+    ) ymui.metrics.Size {
+        return paint.measure(m.fonts, role, text, m.scale);
+    }
+};
+
+test "gui paint: each wrapped line measures at most the width as drawn; the next word does not fit" {
+    const fonts: font.Fonts = try .init();
+    const text_wrap = ymui.text_wrap;
+    const text = "AVA To Wave, Ty. Yo AWAY! LTA Pa Va We Yo To Av. Tw Ty Fa Po Te " ++
+        "Wo Yu Ke Ry Vo AT TA LY. Ta Ve Wa Yo P. V. W. Y. \u{1f469}\u{200d}\u{1f4bb} 1\u{fe0f}\u{20e3} " ++
+        "AVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAV To.";
+    for ([_]f32{ 1, 2 }) |density| {
+        var measure_state: WrapMeasure = .{ .fonts = &fonts, .scale = scale_of(density) };
+        const measure: ymui.context.MeasureText = .of(&measure_state);
+        var pieces: std.ArrayList(text_wrap.Piece) = .empty;
+        defer pieces.deinit(gpa);
+        var width: f32 = 40;
+        while (width < 500) : (width += 7) {
+            pieces.clearRetainingCapacity();
+            try text_wrap.wrap_plain(gpa, measure, text, width, &pieces);
+            for (pieces.items, 0..) |piece, index| {
+                const line = text[piece.start..piece.end];
+                const drawn = paint.measure(&fonts, .ui, line, measure_state.scale).width;
+                // A piece of one grapheme may be wider than the width; any other fits.
+                if (std.mem.findScalar(u8, line, ' ') != null or drawn > width) {
+                    const one = text_wrap.cut_start(measure, .ui, line, 0.001) == line.len;
+                    if (!one) try std.testing.expect(drawn <= width + 0.001);
+                }
+                if (index + 1 == pieces.items.len) continue;
+                // A break at a space: the line with the next word is wider than the width.
+                const next = pieces.items[index + 1];
+                if (next.start == piece.end) continue;
+                const word_end = std.mem.findScalarPos(u8, text, next.start, ' ') orelse text.len;
+                const longer = paint.measure(&fonts, .ui, text[piece.start..word_end], measure_state.scale);
+                try std.testing.expect(longer.width > width);
+            }
+        }
+    }
+}
+
 /// A backend that draws late, as a GPU does: an image reads the texture when the queued draws
 /// run (at `flush` or at the end of the frame), not when it is sent. An upload writes the
 /// texture at once. An image whose texture pixels changed between its send and its draw counts
