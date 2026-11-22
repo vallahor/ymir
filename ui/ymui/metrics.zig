@@ -147,6 +147,12 @@ pub const Metrics = struct {
     /// the whole frame.
     side_panel_frame_min: f32,
 
+    /// Pixel padding in layout points. Without a device scale, one point is one pixel.
+    pub fn pixel_padding(m: *const Metrics, pixels_wide: f32) f32 {
+        std.debug.assert(m.unit == .pixel);
+        return if (m.density > 0) pixels_wide / m.density else pixels_wide;
+    }
+
     pub fn text_width(m: Metrics, width: f32) f32 {
         return if (m.density > 0) @ceil(width * m.density - 0.01) / m.density else width;
     }
