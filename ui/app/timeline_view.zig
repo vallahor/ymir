@@ -140,8 +140,20 @@ pub const View = struct {
                 .user_message => try view.add_text(gpa, row, .user, false),
                 .agent_message => full: {
                     if (!try view.add_text(gpa, row, .text, true)) break :full false;
-                    if (row.extra.len == 0) break :full true;
-                    break :full try view.add(gpa, .{ .row = index, .kind = .failure, .len = first_line_len(row.extra) });
+                    // Each line of the error: its later lines say what to do next.
+                    var lines = std.mem.splitScalar(u8, row.extra, '\n');
+                    while (lines.next()) |part| {
+                        if (part.len == 0) continue;
+                        const start: u32 = @intCast(part.ptr - row.extra.ptr);
+                        const failure: Line = .{
+                            .row = index,
+                            .kind = .failure,
+                            .start = start,
+                            .len = @intCast(part.len),
+                        };
+                        if (!try view.add(gpa, failure)) break :full false;
+                    }
+                    break :full true;
                 },
                 .tool_call, .command, .file_change => full: {
                     if (!try view.add(gpa, .{ .row = index, .kind = .tool, .first = true })) break :full false;
@@ -435,7 +447,7 @@ fn draw_line(view: *const View, ctx: *Context, line: Line, row: RowView) Error!v
         .patch_path,
         .script,
         => block_of(row)[line.start..][0..line.len],
-        .failure => row.extra[0..line.len],
+        .failure => row.extra[line.start..][0..line.len],
         // A count, not a part of a text.
         .more => "",
         else => row.body[line.start..][0..line.len],

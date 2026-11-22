@@ -75,6 +75,11 @@ local docs = {
     headings = { "Systems", "The release folder", "Verify the download", "Unsigned binaries", "Put it on PATH",
       "Build from source", "Updates", "Uninstall" },
   },
+  {
+    path = "docs/quickstart.md",
+    headings = { "Build", "Start ymir-tui", "Choose a provider and a model", "A provider key", "The Claude subscription",
+      "No model", "The keys", "The state and the log", "Stop the host" },
+  },
   { path = "docs/privacy.md", headings = { "What is stored where", "What leaves your machine", "How to delete it" } },
   { path = "CONTRIBUTING.md", headings = { "Before you start", "Build and test", "Rules", "Commits and pull requests", "Security problems" } },
   { path = "SECURITY.md", headings = { "Supported versions", "Report a problem", "What ymir protects", "What ymir does not protect" } },

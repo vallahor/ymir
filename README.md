@@ -53,6 +53,9 @@ ymir-tui -p "List the files of this project" --model anthropic/MODEL
 Without `-p`, `ymir-tui` opens the screen with the sessions of the current folder's project. The client starts the
 host (`ymir-server` beside the client's binary) when no host runs.
 
+The first run, step by step (the build, each route to a model, the keys, the log and how to stop the host):
+[docs/quickstart.md](docs/quickstart.md).
+
 ## Providers
 
 Each built-in provider reads its key from one environment variable (`server/src/providers/descriptor.zig:BUILT_IN`).

@@ -330,7 +330,9 @@ pub fn listed(list: []const Model, model: []const u8) bool {
 
 /// An agent with no model: each user text gets one reply message, "fake reply: <text>", sent
 /// in one delta. With a scripted `tool`, each prompt first makes that call through `gate`: the
-/// reply then says whether it ran or why it was refused, and an ask waits for `answer`.
+/// reply then says whether it ran or why it was refused, and an ask waits for `answer`. With a
+/// `guide` (no model can run the session), each prompt ends failed with the guide's text: the
+/// user reads what to set up, not an echo.
 pub const FakeAgent = struct {
     gpa: std.mem.Allocator,
     /// The tool call that each prompt makes first; null: none.
@@ -349,6 +351,8 @@ pub const FakeAgent = struct {
     totals: Stats = .{},
     /// The capture row that the agent reports (0: none); the fake agent writes no history rows.
     capture_row: i64 = 0,
+    /// The failure text of each prompt (owned); empty: the reply echoes the prompt.
+    guide: []u8 = &.{},
 
     pub const REPLY_PREFIX = "fake reply: ";
     pub const RAN_PREFIX = "fake tool ran: ";
@@ -357,7 +361,7 @@ pub const FakeAgent = struct {
     /// The most steers waiting in one turn: the runner's queue limit.
     pub const STEERS_MAX = 64;
 
-    const State = enum { idle, tool, waiting, start, deltas, ended, finish };
+    const State = enum { idle, tool, waiting, start, deltas, ended, finish, guide };
 
     pub fn init(gpa: std.mem.Allocator) FakeAgent {
         return .{ .gpa = gpa };
@@ -368,7 +372,16 @@ pub const FakeAgent = struct {
         fake.steers.deinit(fake.gpa);
         fake.reply.deinit(fake.gpa);
         fake.model.deinit(fake.gpa);
+        fake.gpa.free(fake.guide);
         fake.* = undefined;
+    }
+
+    /// Takes `text` (owned by `gpa`; empty: no guide) as the failure text of the next prompts.
+    /// The agent is idle.
+    pub fn put_guide(fake: *FakeAgent, text: []u8) void {
+        assert(fake.state == .idle);
+        fake.gpa.free(fake.guide);
+        fake.guide = text;
     }
 
     pub fn agent(fake: *FakeAgent) Agent {
@@ -437,6 +450,10 @@ pub const FakeAgent = struct {
         const fake = from(context);
         assert(fake.state == .idle);
         try fake.set_reply(text);
+        if (fake.guide.len > 0) {
+            fake.state = .guide;
+            return;
+        }
         fake.state = if (fake.tool != null) .tool else .start;
     }
 
@@ -520,6 +537,12 @@ pub const FakeAgent = struct {
                 return fake.finish_turn();
             },
             .finish => return fake.finish_turn(),
+            // The turn ends failed: a steer of it gets no reply either.
+            .guide => {
+                fake.clear_steers();
+                fake.state = .idle;
+                return .{ .failure = fake.guide };
+            },
         }
     }
 
@@ -547,6 +570,26 @@ test "fake agent: one reply in one delta, then a steer's reply, then done" {
     try testing.expectEqualStrings("fake reply: more", agent.next().?.message_end);
     try testing.expect(agent.next().? == .done);
     try testing.expect(agent.next() == null);
+}
+
+test "fake agent: with a guide each prompt ends failed with its text and no reply; without, the echo" {
+    var fake = FakeAgent.init(testing.allocator);
+    defer fake.deinit();
+    const agent = fake.agent();
+    fake.put_guide(try testing.allocator.dupe(u8, "No model is set."));
+    try agent.prompt("hello");
+    try agent.steer("more");
+    try testing.expectEqualStrings("No model is set.", agent.next().?.failure);
+    try testing.expect(agent.next() == null);
+    try testing.expect(!agent.abort());
+    // A second prompt fails again: the agent is idle after each failure.
+    try agent.prompt("again");
+    try testing.expectEqualStrings("No model is set.", agent.next().?.failure);
+    // No guide: the echo comes back.
+    fake.put_guide(&.{});
+    try agent.prompt("hi");
+    try testing.expect(agent.next().? == .message_start);
+    try testing.expectEqualStrings("fake reply: hi", agent.next().?.delta);
 }
 
 const TestGate = struct {

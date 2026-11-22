@@ -211,6 +211,10 @@ fn write_setting(
             key = "model";
             value = .{ .string = try arena.dupe(u8, name) };
         },
+        .typed => {
+            key = "model";
+            value = .{ .string = try arena.dupe(u8, app.palette.typed_model()) };
+        },
         .setting => |setting| {
             const entry = &status_file.SETTINGS[setting.setting];
             key = entry.key;
