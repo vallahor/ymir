@@ -124,6 +124,12 @@ pub const Icon = enum(u8) {
     chevron_right,
     chevron_up,
     chevron_down,
+    /// A panel with its left part marked: the sidebar's toggle.
+    panel_left,
+    /// A panel with its right part marked: the right pane's toggle.
+    panel_right,
+    /// Three dots: a menu of more actions.
+    more,
 
     /// One cell wide in a terminal.
     pub fn glyph(icon: Icon) []const u8 {
@@ -139,6 +145,9 @@ pub const Icon = enum(u8) {
             .chevron_right => "›",
             .chevron_up => "▴",
             .chevron_down => "▾",
+            .panel_left => "◧",
+            .panel_right => "◨",
+            .more => "⋯",
         };
     }
 };

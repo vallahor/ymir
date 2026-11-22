@@ -100,6 +100,12 @@ pub const Symbol = enum(u8) {
     search,
     /// ◐ (U+25D0), the state of a running call.
     half_disc,
+    /// ◧ (U+25E7), the sidebar's toggle: a panel with a line near its left side.
+    panel_left,
+    /// ◨ (U+25E8), the right pane's toggle: a panel with a line near its right side.
+    panel_right,
+    /// ⋯ (U+22EF), a menu of more actions: three dots on the middle line.
+    ellipsis,
 };
 
 /// A glyph of a bundled face, by its index in the font.
@@ -261,6 +267,9 @@ fn shape_glyph(codepoint: u21) ?Glyph {
     return switch (codepoint) {
         0x2315 => .{ .symbol = .search },
         0x25d0 => .{ .symbol = .half_disc },
+        0x25e7 => .{ .symbol = .panel_left },
+        0x25e8 => .{ .symbol = .panel_right },
+        0x22ef => .{ .symbol = .ellipsis },
         0x2800...0x28ff => .{ .braille = @intCast(codepoint - 0x2800) },
         else => null,
     };
@@ -602,6 +611,29 @@ fn shape_of(item: Glyph, pixels: u16, cell: f32) Shape {
                     .y1 = middle_y + 0.3 * em,
                     .width = line,
                 } });
+            },
+            .panel_left, .panel_right => {
+                const half = @min(0.3 * em, cell / 2 - 0.5);
+                const x0 = middle_x - half;
+                const x1 = middle_x + half;
+                const y0 = middle_y - half;
+                const y1 = middle_y + half;
+                shape.add(.{ .frame = .{ .x0 = x0, .y0 = y0, .x1 = x1, .y1 = y1, .width = line } });
+                const part = 0.38 * (x1 - x0);
+                const x = if (symbol == .panel_left) x0 + part else x1 - part;
+                shape.add(.{ .segment = .{ .x0 = x, .y0 = y0, .x1 = x, .y1 = y1, .width = line } });
+            },
+            .ellipsis => {
+                const radius = @max(0.75, 0.06 * em);
+                const step = @min(0.22 * em, cell / 2 - radius - 0.5);
+                for ([3]f32{ -1, 0, 1 }) |place| {
+                    shape.add(.{ .ring = .{
+                        .x = middle_x + place * step,
+                        .y = middle_y,
+                        .radius = radius,
+                        .width = null,
+                    } });
+                }
             },
         },
         .braille => |dots| {
