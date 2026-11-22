@@ -20,6 +20,7 @@ pub const Space = enum(u8) {
     toolbar_pad,
     row_gap,
     file_icon_gap,
+    text_pad,
 };
 
 /// A border: none, a thin line, or the focus ring.
@@ -146,6 +147,12 @@ pub const Metrics = struct {
     /// the whole frame.
     side_panel_frame_min: f32,
 
+    /// Pixel padding in layout points. Without a device scale, one point is one pixel.
+    pub fn pixel_padding(m: *const Metrics, pixels_wide: f32) f32 {
+        std.debug.assert(m.unit == .pixel);
+        return if (m.density > 0) pixels_wide / m.density else pixels_wide;
+    }
+
     pub fn text_width(m: Metrics, width: f32) f32 {
         return if (m.density > 0) @ceil(width * m.density - 0.01) / m.density else width;
     }
@@ -166,6 +173,7 @@ pub const Metrics = struct {
                 .toolbar_pad = 1,
                 .row_gap = 1,
                 .file_icon_gap = 0,
+                .text_pad = 0,
             }),
             .borders = .init(.{ .none = 0, .thin = 1, .focus = 1 }),
             .radii = .init(.{
@@ -187,7 +195,7 @@ pub const Metrics = struct {
     /// A window of `size` logical pixels at the UI `scale`.
     pub fn pixels(size: Size, scale: f32) Metrics {
         std.debug.assert(scale > 0);
-        const base = [_]f32{ 0, 2, 4, 8, 12, 16, 3, 6, 10, 6 };
+        const base = [_]f32{ 0, 2, 4, 8, 12, 16, 3, 6, 10, 6, 6 };
         var spacing: std.EnumArray(Space, u16) = .initFill(0);
         for (std.enums.values(Space), base) |token, value| {
             spacing.set(token, @intFromFloat(@round(value * scale)));
@@ -212,6 +220,14 @@ pub const Metrics = struct {
             .side_panel_width = 224 * scale,
             .side_panel_frame_min = 800 * scale,
         };
+    }
+
+    pub fn with_density(frame: Metrics, density: f32) Metrics {
+        std.debug.assert(density > 0);
+        var result = frame;
+        result.density = density;
+        result.spacing.set(.text_pad, @intFromFloat(@round(6 / density)));
+        return result;
     }
 
     pub fn space(metrics: *const Metrics, token: Space) u16 {
@@ -252,8 +268,8 @@ test "ymui metrics: the cell and pixel scales" {
     const cells = Metrics.cells(80, 24);
     try std.testing.expectEqual(Unit.cell, cells.unit);
     try std.testing.expectEqual(80, cells.size.width);
-    const cell_steps = [_]u16{ 0, 0, 1, 1, 2, 3, 0, 1, 1, 0 };
-    const pixel_steps = [_]u16{ 0, 2, 4, 8, 12, 16, 3, 6, 10, 6 };
+    const cell_steps = [_]u16{ 0, 0, 1, 1, 2, 3, 0, 1, 1, 0, 0 };
+    const pixel_steps = [_]u16{ 0, 2, 4, 8, 12, 16, 3, 6, 10, 6, 6 };
     const pixels = Metrics.pixels(.{ .width = 800, .height = 600 }, 1);
     const doubled = Metrics.pixels(.{ .width = 800, .height = 600 }, 2);
     for (std.enums.values(Space), cell_steps, pixel_steps) |token, cell_step, pixel_step| {

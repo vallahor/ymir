@@ -13,8 +13,7 @@
 -- Checks: the usage exit code (2); a run whose fake model calls codemode once to read a file, edit a file and run a
 -- bash command, then answers (exit 0, the file changed on disk, the tool output, the result object); a run whose
 -- provider is gone (exit 1, an error result); ymir-tui in a pseudo terminal of 120 by 40 (`pty.spawn`), driven by keys:
--- the grammar notice of the project's Python files, the `/grammars` card, whose `n` writes `never` to the project's
--- local settings,
+-- the grammar notice of the project's Python files, whose Never button writes `never` to the local settings,
 -- a new session, a prompt, the reply (wrapped: its last word shows) and the edit's diff, Ctrl+B hides the sidebar,
 -- Ctrl+C exits 0 and restores the terminal; ymir with SDL's dummy video driver (no display): the gallery and the app
 -- screen on the same host draw 3 frames each and exit 0 within 2 s; offscreen captures of the gallery and the app
@@ -168,28 +167,37 @@ local function tui_screen(vars)
   local started = time.clock()
   if not wait_for("tui: the sidebar shows", "Search") then return h:kill() end
   h:send("n")
-  -- The new session's project has Python files and no Python grammar: the card of the first open is a notice above
-  -- the prompt, and the prompt keeps the keys. `/grammars` opens the menu above the prompt; Enter asks for the card
-  -- that takes the keys.
+  -- The first session shows an actionable grammar notice. Use its button, not the prompt.
   if not wait_for("tui: the grammar card offers the missing grammars", "Install the missing grammars?") then
     return h:kill()
   end
-  h:send("/grammars")
-  if not wait_for("tui: / opens the menu above the prompt", "the tree-sitter grammars") then return h:kill() end
-  h:send("\r")
-  if not wait_for("tui: /grammars opens the card with its keys", "n never for this project") then
-    return h:kill()
+  local never = "Never for this project"
+  if not wait_for("tui: the notice offers the project opt-out", never) then return h:kill() end
+  local screen = h:screen()
+  local y = 0
+  for line in (screen .. "\n"):gmatch("([^\n]*)\n") do
+    y = y + 1
+    local at = line:find(never, 1, true)
+    if at then
+      -- The controls and border before the button use one cell per character, not per byte.
+      local x = 1
+      for i = 1, at - 1 do
+        local byte = line:byte(i)
+        if byte < 128 or byte >= 192 then x = x + 1 end
+      end
+      h:send(("\x1b[<0;%d;%dM\x1b[<0;%d;%dm"):format(x, y, x, y))
+      break
+    end
   end
-  h:send("n")
   local hidden, hidden_why = h:wait_gone("Install the missing grammars?", SCREEN_MS)
-  check("tui: n hides the grammar card", hidden, tostring(hidden_why) .. shot())
+  check("tui: Never hides the grammar card", hidden, tostring(hidden_why) .. shot())
   local prompt = "Change the greeting from the screen."
   h:send(prompt)
-  if not wait_for("tui: n opens the composer, the typed prompt shows", prompt) then return h:kill() end
+  if not wait_for("tui: the composer accepts the next prompt", prompt) then return h:kill() end
   h:send("\r")
   wait_for("tui: the reply shows", "SMOKE-DONE")
   local local_settings = fs.read(path.join(project, ".ymir", "local", "settings.json")) or ""
-  check("tui: n writes grammar_offer never for this project",
+  check("tui: the notice writes grammar_offer never for this project",
     local_settings:find('"grammar_offer"%s*:%s*"never"'), local_settings .. shot())
   wait_for("tui: the long reply wraps: its last word shows", "SMOKE-END")
   wait_for("tui: the edit diff shows under the tool row", "+GREETING = 'hello, smoke'")

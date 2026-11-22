@@ -12,6 +12,7 @@ const event_file = @import("event.zig");
 const id_file = @import("id.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
+const text_wrap = @import("text_wrap.zig");
 const text_edit = @import("text_edit.zig");
 
 const Context = context.Context;
@@ -90,6 +91,124 @@ fn line_index(bytes: []const u8, at: u32) u32 {
     return @intCast(std.mem.count(u8, bytes[0..at], "\n"));
 }
 
+/// A view of the original bytes. Soft breaks never enter the edit or undo buffer.
+const Rows = struct {
+    start: u32 = 0,
+    hard_end: u32 = 0,
+    finished: bool = false,
+
+    fn init(text: []const u8) Rows {
+        return .{ .hard_end = line_end(text, 0) };
+    }
+
+    fn next(
+        rows: *Rows,
+        ctx: *const Context,
+        text: []const u8,
+        role: metrics.TextRole,
+        width: ?f32,
+    ) ?text_wrap.Piece {
+        if (rows.finished) return null;
+        const start = rows.start;
+        const end = if (width) |w|
+            soft_end(ctx, text, role, start, rows.hard_end, w)
+        else
+            rows.hard_end;
+        if (end < rows.hard_end) {
+            rows.start = end;
+        } else if (end < text.len) {
+            rows.start = end + 1;
+            rows.hard_end = line_end(text, rows.start);
+        } else rows.finished = true;
+        return .{ .start = start, .end = end };
+    }
+};
+
+/// A positive subpixel cut advances past one measured grapheme, including its zero-width
+/// suffix. ASCII before ASCII cannot join; it needs no renderer call.
+fn grapheme_after(
+    ctx: *const Context,
+    role: metrics.TextRole,
+    text: []const u8,
+    at: u32,
+    end: u32,
+) u32 {
+    assert(at < end);
+    if (text[at] < 0x80 and (at + 1 == end or text[at + 1] < 0x80)) return at + 1;
+    return at + text_wrap.cut_start(ctx.measure.?, role, text[at..end], 1e-9);
+}
+
+/// Keep whitespace editable (unlike display-only wrapping). Break after the last fitting
+/// separator, or between renderer graphemes in a word wider than the field.
+fn soft_end(
+    ctx: *const Context,
+    text: []const u8,
+    role: metrics.TextRole,
+    start: u32,
+    end: u32,
+    width: f32,
+) u32 {
+    var at = start;
+    var word = start;
+    while (at < end) {
+        const next = grapheme_after(ctx, role, text, at, end);
+        if (ctx.text_size(role, text[start..next]).width > width) {
+            if (at == start) return next;
+            return if (word > start) word else at;
+        }
+        if (text[at] == ' ' or text[at] == '\t') word = next;
+        at = next;
+    }
+    return end;
+}
+
+/// Counts at most `lines_max` visual rows without allocating or changing the input state.
+pub fn desired_line_count(
+    ctx: *const Context,
+    text: []const u8,
+    role: metrics.TextRole,
+    wrap_width: f32,
+    lines_max: u16,
+) u16 {
+    if (lines_max <= 1) return lines_max;
+    var rows = Rows.init(text);
+    var count: u16 = 1;
+    while (count < lines_max) : (count += 1) {
+        _ = rows.next(ctx, text, role, wrap_width);
+        if (rows.finished) break;
+    }
+    return count;
+}
+
+const Located = struct {
+    index: u32,
+    piece: text_wrap.Piece,
+    remaining: Rows,
+};
+
+fn locate(ctx: *Context, text: []const u8, edit: Edit, options: InputOptions) Located {
+    var rows = Rows.init(text);
+    var index: u32 = 0;
+    while (rows.next(ctx, text, options.role, options.wrap_width)) |piece| : (index += 1) {
+        if (rows.finished or edit.caret < rows.start or
+            (edit.trailing and edit.caret == piece.end)) return .{
+            .index = index,
+            .piece = piece,
+            .remaining = rows,
+        };
+    }
+    unreachable;
+}
+
+fn row_at(ctx: *Context, text: []const u8, options: InputOptions, wanted: u32) text_wrap.Piece {
+    var rows = Rows.init(text);
+    var index: u32 = 0;
+    while (rows.next(ctx, text, options.role, options.wrap_width)) |piece| : (index += 1) {
+        if (index == wanted or rows.finished) return piece;
+    }
+    unreachable;
+}
+
 fn codepoints(bytes: []const u8) u32 {
     return @intCast(std.unicode.utf8CountCodepoints(bytes) catch bytes.len);
 }
@@ -107,6 +226,10 @@ fn at_column(bytes: []const u8, start: u32, column: u32) u32 {
 const Edit = struct {
     caret: u32 = 0,
     anchor: u32 = 0,
+    /// At a soft break, show the caret on the preceding row after a pointer hit.
+    trailing: bool = false,
+    /// Pointer events refer to the layout from the preceding frame.
+    previous_wrap_width: ?f32 = null,
     /// The first line in view (many lines).
     top_line: u32 = 0,
     /// One line: the first byte in view, on a codepoint edge of the caret's line.
@@ -125,6 +248,7 @@ const Edit = struct {
 
     fn move(edit: *Edit, at: u32, extend: bool) void {
         edit.caret = at;
+        edit.trailing = false;
         if (!extend) edit.anchor = at;
     }
 };
@@ -145,6 +269,8 @@ pub const InputOptions = struct {
     /// Many lines: Enter types a new line. One line: Enter submits, and a paste puts spaces for
     /// its new lines.
     multiline: bool = false,
+    /// Available text width after insets and the caret. Null keeps hard lines.
+    wrap_width: ?f32 = null,
     enter: EnterKey = .new_line,
     /// Many lines: Up on the first line and Down on the last line stay for the caller, which
     /// steps a history with them.
@@ -155,7 +281,10 @@ pub const InputOptions = struct {
     /// The lines in view (many lines); the view follows the caret.
     lines: u16 = 1,
     width: element.Sizing = .grow,
-    /// The parent draws the border and owns the inset.
+    /// Null sizes the field from its visible lines; a container can supply the height.
+    height: ?element.Sizing = null,
+    embedded_padding: metrics.Space = .none,
+    /// The parent draws the border.
     embedded: bool = false,
     placeholder: []const u8 = "",
     disabled: bool = false,
@@ -179,6 +308,9 @@ pub const PasteHook = struct {
 };
 
 pub const InputResult = struct {
+    /// Events before this index belonged to a different draft. Replacing the full selection
+    /// or changing the leading byte starts a new prefixed draft, even within one input batch.
+    prefix_since: u32 = 0,
     /// The text changed in this frame.
     changed: bool = false,
     /// Enter on one line, or Enter with `enter = .submit`.
@@ -198,6 +330,7 @@ pub fn text_input(
 ) Error!InputResult {
     assert(options.lines > 0);
     if (!options.multiline) assert(options.lines == 1);
+    if (options.wrap_width != null) assert(options.multiline);
     const id = try ctx.make_id(src, options.key);
     if (options.focus) |wanted| {
         if (wanted) {
@@ -226,25 +359,41 @@ pub fn text_input(
     var result: InputResult = .{};
     const line_height = ctx.text_size(options.role, " ").height;
     const padding: f32 = if (options.embedded)
-        0
+        @floatFromInt(ctx.metrics.space(options.embedded_padding))
     else
         @floatFromInt(element.box_padding(&ctx.metrics, .xs, .thin));
     const caret_width: f32 = @floatFromInt(ctx.metrics.border(.thin));
     if (hit.target) |target| {
         const origin: Point = .{ .x = target.box.x + padding, .y = target.box.y + padding };
-        pointer(ctx, src, target, buffer.text(), edit, origin, line_height, options.role);
+        var previous = options;
+        previous.wrap_width = edit.previous_wrap_width;
+        pointer(ctx, src, target, buffer.text(), edit, origin, line_height, previous);
     }
+    edit.previous_wrap_width = options.wrap_width;
     if (hit.focused) {
         result = keys(ctx, src, buffer, edit, options);
     }
     result.focused = hit.focused;
     result.caret = edit.caret;
     // The view follows the caret.
-    const caret_line = line_index(buffer.text(), edit.caret);
+    const visual = if (options.wrap_width != null)
+        locate(ctx, buffer.text(), edit.*, options)
+    else
+        null;
+    const caret_line = if (visual) |v| v.index else line_index(buffer.text(), edit.caret);
     if (caret_line < edit.top_line) edit.top_line = caret_line;
     if (caret_line >= edit.top_line + options.lines) edit.top_line = caret_line + 1 - options.lines;
     // A view that grew shows the lines above it again.
-    const last_line = line_index(buffer.text(), buffer.len);
+    const last_line = if (visual) |v| last: {
+        // Only count rows below the caret until the current viewport is full.
+        var remaining = v.remaining;
+        var last = v.index;
+        while (edit.top_line > 0 and last + 1 < edit.top_line + options.lines) {
+            _ = remaining.next(ctx, buffer.text(), options.role, options.wrap_width) orelse break;
+            last += 1;
+        }
+        break :last last;
+    } else line_index(buffer.text(), buffer.len);
     if (last_line + 1 < edit.top_line + options.lines) {
         edit.top_line = (last_line + 1) -| options.lines;
     }
@@ -280,9 +429,9 @@ pub fn text_input(
         .tag = options.tag,
         .semantic = .text_field,
         .direction = .column,
-        .padding = if (options.embedded) .none else .xs,
+        .padding = if (options.embedded) options.embedded_padding else .xs,
         .width = options.width,
-        .height = .{ .fixed = height },
+        .height = options.height orelse .{ .fixed = height },
         .clip_x = true,
         .clip_y = true,
     };
@@ -299,13 +448,14 @@ pub fn text_input(
             .focused = hit.focused,
             .color = resolved.text(),
             .composition = composition,
+            .caret_line = caret_line,
         }, options);
     }
     ctx.close();
 
     if (hit.focused) {
         const text = buffer.text();
-        const start = line_start(text, edit.caret);
+        const start = if (visual) |v| v.piece.start else line_start(text, edit.caret);
         const composition, const composition_cursor = ctx.composition();
         // The caret stands at the IME's cursor in the composition.
         const prefix = ctx.text_size(options.role, text[start..edit.caret]).width +
@@ -363,6 +513,7 @@ const LinesLook = struct {
     color: command.ColorToken,
     /// The IME's text that has not committed: it shows at the caret, underlined.
     composition: []const u8,
+    caret_line: u32,
 };
 
 /// The lines in view; the selection on each line is a box with the text selection fill. A
@@ -380,17 +531,22 @@ fn draw_lines(
     const composing = look.focused and look.composition.len > 0;
     const show_selection = look.focused and edit.selected() and !composing;
     const color = look.color;
-    var start: u32 = 0;
+    var rows = Rows.init(text);
     var line: u32 = 0;
-    // A line per new line, at most one per byte and one more.
-    while (line <= text.len) : (line += 1) {
-        const end = line_end(text, start);
+    while (rows.next(ctx, text, options.role, options.wrap_width)) |piece| : (line += 1) {
+        const start = piece.start;
+        const end = piece.end;
         if (line >= edit.top_line + options.lines) break;
         if (line >= edit.top_line) {
-            _ = try element.box_begin(ctx, src, .{ .key = .{ .number = line } });
+            _ = try element.box_begin(ctx, src, .{
+                .key = .{ .number = line },
+                .height = if (options.wrap_width != null) .{
+                    .fixed = ctx.text_size(options.role, " ").height,
+                } else .fit,
+            });
             // One line moved sideways starts at its first byte in view.
             const from = if (edit.first > start and edit.first <= end) edit.first else start;
-            const caret_here = composing and edit.caret >= from and edit.caret <= end;
+            const caret_here = composing and line == look.caret_line;
             // With no selection the line is one text.
             const a = if (show_selection) std.math.clamp(selection_start, from, end) else end;
             const b = if (show_selection) std.math.clamp(selection_end, from, end) else end;
@@ -434,8 +590,6 @@ fn draw_lines(
             }
             element.box_end(ctx);
         }
-        if (end >= text.len) break;
-        start = end + 1;
     }
 }
 
@@ -514,26 +668,38 @@ fn plain_part(
 fn byte_at(
     ctx: *Context,
     text: []const u8,
-    edit: Edit,
+    edit: *Edit,
     origin: Point,
     line_height: f32,
-    role: metrics.TextRole,
+    options: InputOptions,
     position: Point,
-) u32 {
+    extend: bool,
+) void {
     const rows = @max(0, @floor((position.y - origin.y) / line_height));
-    const wanted = edit.top_line + @as(u32, @intFromFloat(@min(rows, @as(f32, @floatFromInt(text.len)))));
-    var start: u32 = 0;
-    var line: u32 = 0;
-    while (line < wanted) : (line += 1) {
-        const end = line_end(text, start);
-        if (end >= text.len) break;
-        start = end + 1;
-    }
-    const end = line_end(text, start);
-    const x = position.x - origin.x + edit.scroll_x;
+    const limit: f32 = @floatFromInt(text.len);
+    const wanted = edit.top_line +| @as(u32, @intFromFloat(@min(rows, limit)));
+    const piece = row_at(ctx, text, options, wanted);
+    const at = nearest(ctx, text, options, piece, position.x - origin.x + edit.scroll_x);
+    edit.move(at, extend);
+    edit.trailing = options.wrap_width != null and at == piece.end;
+}
+
+fn nearest(
+    ctx: *Context,
+    text: []const u8,
+    options: InputOptions,
+    piece: text_wrap.Piece,
+    x: f32,
+) u32 {
+    const role = options.role;
+    const start = piece.start;
+    const end = piece.end;
     var at = start;
     while (at < end) {
-        const next = next_boundary(text, at);
+        const next = if (options.wrap_width != null)
+            grapheme_after(ctx, role, text, at, end)
+        else
+            next_boundary(text, at);
         const left = ctx.text_size(role, text[start..at]).width;
         const right = ctx.text_size(role, text[start..next]).width;
         if (x < (left + right) / 2) break;
@@ -552,7 +718,7 @@ fn pointer(
     edit: *Edit,
     origin: Point,
     line_height: f32,
-    role: metrics.TextRole,
+    options: InputOptions,
 ) void {
     for (ctx.frame_events()) |*event| {
         switch (event.data) {
@@ -562,8 +728,16 @@ fn pointer(
                 ctx.handle(event, src);
                 switch (mouse.action) {
                     .press => {
-                        const at = byte_at(ctx, text, edit.*, origin, line_height, role, mouse.position);
-                        edit.move(at, mouse.mods.shift);
+                        byte_at(
+                            ctx,
+                            text,
+                            edit,
+                            origin,
+                            line_height,
+                            options,
+                            mouse.position,
+                            mouse.mods.shift,
+                        );
                         ctx.capture_set(target.id);
                     },
                     .release => ctx.capture_release(target.id),
@@ -573,7 +747,7 @@ fn pointer(
                 if (ctx.capture != target.id) continue;
                 if (ctx.match(event, target) != .yes) continue;
                 ctx.handle(event, src);
-                edit.caret = byte_at(ctx, text, edit.*, origin, line_height, role, motion.position);
+                byte_at(ctx, text, edit, origin, line_height, options, motion.position, true);
             },
             else => {},
         }
@@ -594,8 +768,23 @@ fn keys(
     var composing = ctx.composing_at_begin;
     const caret_before = edit.caret;
     const len_before = buffer.len;
-    for (ctx.frame_events()) |*event| {
+    for (ctx.frame_events(), 0..) |*event, index| {
         if (event.handled) continue;
+        const first: ?u8 = if (buffer.len > 0) buffer.bytes[0] else null;
+        const from, const to = edit.selection();
+        const replaces_selection = buffer.len > 0 and from == 0 and to == buffer.len;
+        const inserts_text = switch (event.data) {
+            .paste => true,
+            .key => |key| key.code == .codepoint and key.text.len > 0 and
+                !key.mods.ctrl and !key.mods.super and !key.mods.alt,
+            else => false,
+        };
+        defer {
+            const next: ?u8 = if (buffer.len > 0) buffer.bytes[0] else null;
+            if (first != next or (replaces_selection and inserts_text and event.handled)) {
+                result.prefix_since = @intCast(index + 1);
+            }
+        }
         switch (event.data) {
             .compose => |compose| {
                 composing = compose.text.len > 0;
@@ -877,6 +1066,23 @@ fn key_edit(
         },
         .up, .down => {
             if (!multiline) return false;
+            if (options.wrap_width != null) {
+                const here = locate(ctx, text, edit.*, options);
+                const up = key.code == .up;
+                if ((up and here.index == 0) or (!up and here.piece.end == text.len)) {
+                    if (options.history_keys and !extend and !edit.selected()) return false;
+                    edit.move(if (up) 0 else buffer.len, extend);
+                } else {
+                    const index = if (up) here.index - 1 else here.index + 1;
+                    const to = row_at(ctx, text, options, index);
+                    const x = ctx.text_size(options.role, text[here.piece.start..edit.caret]).width;
+                    const at = nearest(ctx, text, options, to, x);
+                    edit.move(at, extend);
+                    edit.trailing = at == to.end;
+                }
+                moved(options);
+                return true;
+            }
             const start = line_start(text, edit.caret);
             const column = codepoints(text[start..edit.caret]);
             if (options.history_keys and !extend and !edit.selected()) {
@@ -990,11 +1196,20 @@ fn run_command(
             if (delete_to(ctx, buffer, edit, options, to)) result.changed = true;
         },
         .line_start => {
-            edit.move(line_start(text, caret), extend);
+            const at = if (options.wrap_width != null)
+                locate(ctx, text, edit.*, options).piece.start
+            else
+                line_start(text, caret);
+            edit.move(at, extend);
             moved(options);
         },
         .line_end => {
-            edit.move(line_end(text, caret), extend);
+            const at = if (options.wrap_width != null)
+                locate(ctx, text, edit.*, options).piece.end
+            else
+                line_end(text, caret);
+            edit.move(at, extend);
+            edit.trailing = options.wrap_width != null;
             moved(options);
         },
         .text_start, .text_end => {
@@ -1025,7 +1240,7 @@ fn run_command(
                 undo.redo_step(text, edit.caret, edit.anchor);
             const step = restore orelse return true;
             _ = buffer.replace(0, buffer.len, step.text);
-            edit.caret = @min(step.caret, buffer.len);
+            edit.move(@min(step.caret, buffer.len), false);
             edit.anchor = @min(step.anchor, buffer.len);
             result.changed = true;
         },

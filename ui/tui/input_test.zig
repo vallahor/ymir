@@ -88,6 +88,10 @@ test "ESC alone is Esc after the wait; ESC and a key is Alt" {
     try expect_events("\x1bOx", "key alt+shift+'o'\nkey 'x' text=\"x\"");
 }
 
+test "shell exclusion: F6 is a terminal key with no text" {
+    try expect_events("\x1b[17~", "key f6");
+}
+
 test "CSI and SS3 keys with modifiers" {
     try expect_events("\x1b[A\x1b[B\x1b[C\x1b[D", "key up\nkey down\nkey right\nkey left");
     try expect_events("\x1b[1;5A", "key ctrl+up");

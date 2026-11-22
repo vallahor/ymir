@@ -97,6 +97,42 @@ fn composer_frames(
     try expect_golden(refused_golden, t.recorded());
 }
 
+test "app composer: a growing editor leaves the footer and the bottom edge in place" {
+    var screen: Screen = .{};
+    try screen.init(pixels);
+    defer screen.deinit();
+    const ctx = screen.ctx;
+    const card = ctx.box_of(ctx.find_tag("prompt_card").?).?;
+    const footer = ctx.box_of(ctx.find_tag("composer_footer").?).?;
+    const editor = ctx.box_of(ctx.find_tag("prompt").?).?;
+    try screen.t.paste("one\ntwo\nthree\nfour\nfive");
+    try screen.settle();
+    const grown = ctx.box_of(ctx.find_tag("prompt_card").?).?;
+    const input = ctx.box_of(ctx.find_tag("prompt").?).?;
+    try testing.expect(grown.y < card.y);
+    try testing.expect(input.height > editor.height);
+    try testing.expectEqual(card.y + card.height, grown.y + grown.height);
+    try testing.expectEqual(footer, ctx.box_of(ctx.find_tag("composer_footer").?).?);
+    try testing.expectEqual(footer.y, input.y + input.height);
+}
+
+test "app composer: a soft wrap grows the editor up to the pane limit" {
+    var screen: Screen = .{};
+    try screen.init(pixels);
+    defer screen.deinit();
+    const ctx = screen.ctx;
+    const first = ctx.box_of(ctx.find_tag("prompt").?).?;
+    const footer = ctx.box_of(ctx.find_tag("composer_footer").?).?;
+    const words: [500]u8 = @splat('w');
+    try screen.t.paste(&words);
+    try screen.settle();
+    try testing.expectEqualStrings(&words, screen.app.composer.text());
+    const grown = ctx.box_of(ctx.find_tag("prompt").?).?;
+    try testing.expect(grown.height > first.height);
+    try testing.expect(grown.height <= pixels.size.height * 0.30);
+    try testing.expectEqual(footer, ctx.box_of(ctx.find_tag("composer_footer").?).?);
+}
+
 test "app composer: new lines and a refused send, in cells" {
     try composer_frames(cells, "composer_lines_cells.txt", "composer_refused_cells.txt");
 }
@@ -110,9 +146,9 @@ test "status row and prompt footer: chips open their lists; send and stop use th
     try screen.init(cells);
     defer screen.deinit();
     const app = &screen.app;
-    app.take_setting("model", .{ .string = "claude-sonnet-4-5" });
-    app.take_setting("mode", .{ .string = "auto" });
-    app.take_setting("sandbox", .{ .string = "on" });
+    app.take_setting(.{ .key = "model", .value = .{ .string = "claude-sonnet-4-5" } });
+    app.take_setting(.{ .key = "mode", .value = .{ .string = "auto" } });
+    app.take_setting(.{ .key = "sandbox", .value = .{ .string = "on" } });
     app.status.set_stats(.{
         .context_tokens = 132_000,
         .context_window = 1_000_000,
@@ -126,7 +162,7 @@ test "status row and prompt footer: chips open their lists; send and stop use th
     try expect_golden("prompt_footer_cells.txt", screen.t.recorded());
     const model_only = "claude-sonnet-4-5 ▾";
     try testing.expect(std.mem.find(u8, screen.t.recorded(), model_only) != null);
-    app.take_setting("thinking", .{ .string = "high" });
+    app.take_setting(.{ .key = "thinking", .value = .{ .string = "high" } });
     try screen.settle();
     const model_with_thinking = "claude-sonnet-4-5 · high ▾";
     try testing.expect(std.mem.find(u8, screen.t.recorded(), model_with_thinking) != null);
@@ -147,7 +183,7 @@ test "status row and prompt footer: chips open their lists; send and stop use th
     const sandbox = app.palette.write_of(app.take_intent().write_setting).?;
     try testing.expectEqualStrings("sandbox", sandbox.key);
     try testing.expectEqualStrings("off", sandbox.value.string);
-    app.take_setting("sandbox", sandbox.value);
+    app.take_setting(.{ .key = "sandbox", .value = sandbox.value });
     try testing.expectEqualStrings("Auto", app.status.access_label());
     try screen.t.click_tag(screen.ctx, "send");
     try screen.settle();
@@ -283,6 +319,70 @@ test "app composer: Escape interrupts only a running turn, after a selection is 
     try screen.t.press_key(.escape, .{});
     try screen.settle();
     try testing.expectEqual(app_file.Intent.interrupt, app.take_intent());
+}
+
+test "shell exclusion: draft discard, switch, Tab, click and F6 in both clients" {
+    for ([_]Metrics{ cells, pixels }) |metrics| {
+        var screen: Screen = .{};
+        try screen.init(metrics);
+        defer screen.deinit();
+        const app = &screen.app;
+        const t = &screen.t;
+        try testing.expect(screen.ctx.find_tag("shell_exclude") == null);
+        try t.press_key(.f6, .{});
+        try screen.settle();
+        try testing.expectEqualStrings("", app.composer.text());
+        try testing.expectEqual(app_file.Intent.none, app.take_intent());
+
+        try t.write_text("!draft");
+        try screen.settle();
+        try testing.expect(!app.composer.exclude);
+        try t.press_key(.f6, .{});
+        try screen.settle();
+        try testing.expect(app.composer.exclude);
+        try testing.expectEqualStrings("!draft", app.composer.text());
+        try testing.expectEqual(app_file.Intent.none, app.take_intent());
+        try t.press_key(.tab, .{});
+        try screen.settle();
+        try testing.expectEqual(screen.ctx.find_tag("shell_exclude").?, screen.ctx.focus);
+        try t.press_key(.enter, .{});
+        try screen.settle();
+        try testing.expect(!app.composer.exclude);
+        try testing.expectEqual(app_file.Intent.none, app.take_intent());
+        try t.click_tag(screen.ctx, "shell_exclude");
+        try screen.settle();
+        try testing.expect(app.composer.exclude);
+        try app.set_current("s_beta");
+        try screen.settle();
+        try testing.expect(!app.composer.exclude);
+        try app.set_current("s_alpha");
+        try screen.settle();
+        try testing.expectEqualStrings("!draft", app.composer.text());
+        try testing.expect(!app.composer.exclude);
+
+        // Replace the whole selection with another shell line in a single input batch.
+        try t.click_tag(screen.ctx, "prompt");
+        try t.press_key(.f6, .{});
+        try screen.settle();
+        try testing.expect(app.composer.exclude);
+        try t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'a', .mods = .{
+            .ctrl = true,
+        } } });
+        try t.paste("!!another");
+        try screen.settle();
+        try testing.expectEqualStrings("!!another", app.composer.text());
+        try testing.expect(!app.composer.exclude);
+        try t.press_key(.f6, .{});
+        try screen.settle();
+        try testing.expect(app.composer.exclude);
+        try t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'a', .mods = .{
+            .ctrl = true,
+        } } });
+        try t.press_key(.backspace, .{});
+        try screen.settle();
+        try testing.expect(!app.composer.exclude);
+        try testing.expect(screen.ctx.find_tag("shell_exclude") == null);
+    }
 }
 
 test "app composer: Tab goes from the sidebar to the timeline, to the composer, and back" {

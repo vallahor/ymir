@@ -22,8 +22,12 @@ pub const Fixture = struct {
     /// The server binary's absolute path: the host starts in the project folder.
     server_buffer: [1024]u8 = undefined,
     server_len: usize = 0,
+    /// Keep the serialized provider request under the private root for context tests.
+    capture_body: bool = false,
     fake: ?std.process.Child = null,
     host: ?discover.Host = null,
+
+    pub const BODY_FILE = "call-body.json";
 
     pub fn root(fixture: *const Fixture) []const u8 {
         return fixture.root_buffer[0..fixture.root_len];
@@ -75,6 +79,10 @@ pub const Fixture = struct {
         try environ_map.put("YMIR_PROVIDER_FAKE_URL", fixture.url_buffer[0..url.len]);
         try environ_map.put("YMIR_PROVIDER_FAKE_MODELS", "m");
         try environ_map.put("YMIR_MODEL", "fake/m");
+        if (fixture.capture_body) {
+            const path = try std.mem.print(&path_buffer, "{s}/" ++ BODY_FILE, .{root_path});
+            try environ_map.put("YMIR_CALL_BODY", path);
+        }
         var listen_buffer: [PATH_BYTES_MAX]u8 = undefined;
         const listen = try std.mem.print(&listen_buffer, "unix:{s}/run/host", .{root_path});
         fixture.host = try discover.start_host(io, .{

@@ -27,7 +27,8 @@ scissor_start 56,111 148x16
 text 56,111 112x16 role=ui color=strong "Fix the parser"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-text 18,468 16x16 role=ui color=muted "⚙" icon=oct_gear
+rectangle 10,460 32x32 color=hover radius=round tag=side_settings
+text 18,468 16x16 role=ui color=strong "⚙" icon=oct_gear
 scissor_end 0,0 0x0
 scissor_start 260,32 638x466
 rectangle 260,32 638x32 color=background radius=none tag=center_tabs
@@ -36,32 +37,32 @@ text 270,41.5 28x14 role=small color=text "Main"
 text 316,39 14x14 role=ui color=muted "+" icon=plus
 rectangle 260,64 638x434 color=surface radius=card
 text 272,66 176x16 role=ui color=muted "Send a prompt to start"
-scissor_start 268,364 622x100
-rectangle 268,364 622x100 color=background radius=pill tag=prompt_card
-scissor_start 276,372 606x16
+scissor_start 260,370 638x20
+text 260,373 7x14 role=small color=muted "…"
 scissor_end 0,0 0x0
-scissor_start 276,428 606x28
-scissor_start 276,428 28x28
-text 282,434 16x16 role=ui color=muted "&" icon=paperclip
+scissor_start 268,390 622x96
+rectangle 268,390 622x96 color=background radius=pill tag=prompt_card
+scissor_start 274,394 610x56
 scissor_end 0,0 0x0
-scissor_start 308,428 78x28
-text 312,435 70x14 role=small color=muted "no model ▾"
+scissor_start 268,450 622x36
+scissor_start 276,450 28x28
+text 282,456 16x16 role=ui color=muted "&" icon=paperclip
 scissor_end 0,0 0x0
-scissor_start 754,428 64x28
-text 758,435 56x14 role=small color=muted "Access ▾"
+scissor_start 309,450 88x28
+text 317,457 70x14 role=small color=muted "no model ▾"
 scissor_end 0,0 0x0
-scissor_start 822,428 28x28
-text 828,434 16x16 role=ui color=muted "♪" icon=mic
+scissor_start 740,450 74x28
+text 748,457 56x14 role=small color=muted "Access ▾"
 scissor_end 0,0 0x0
-scissor_start 854,428 28x28
-rectangle 854,428 28x28 color=border radius=pill tag=send
-text 860,434 16x16 role=ui color=surface "↑" icon=arrow_up
+scissor_start 815,450 28x28
+text 821,456 16x16 role=ui color=muted "♪" icon=mic
+scissor_end 0,0 0x0
+scissor_start 854,450 28x28
+rectangle 854,450 28x28 color=border radius=pill tag=send
+text 860,456 16x16 role=ui color=surface "↑" icon=arrow_up
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-border 268,364 622x100 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
-scissor_end 0,0 0x0
-scissor_start 260,464 638x20
-text 260,467 7x14 role=small color=muted "…"
+border 268,390 622x96 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 rectangle 158,0 584x104 z=20 color=raised radius=round tag=palette

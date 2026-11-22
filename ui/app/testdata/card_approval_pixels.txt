@@ -39,32 +39,32 @@ scissor_start 284,80 590x280
 text 284,80 56x16 role=ui color=faint "request"
 text 344,80 144x16 role=ui color=muted "bash: rm -rf build"
 scissor_end 0,0 0x0
-scissor_start 268,364 622x100
-rectangle 268,364 622x100 color=background radius=pill tag=prompt_card
-scissor_start 276,372 606x16
+scissor_start 260,370 638x20
+text 260,373 7x14 role=small color=muted "…"
 scissor_end 0,0 0x0
-scissor_start 276,428 606x28
-scissor_start 276,428 28x28
-text 282,434 16x16 role=ui color=muted "&" icon=paperclip
+scissor_start 268,390 622x96
+rectangle 268,390 622x96 color=background radius=pill tag=prompt_card
+scissor_start 274,394 610x56
 scissor_end 0,0 0x0
-scissor_start 308,428 78x28
-text 312,435 70x14 role=small color=muted "no model ▾"
+scissor_start 268,450 622x36
+scissor_start 276,450 28x28
+text 282,456 16x16 role=ui color=muted "&" icon=paperclip
 scissor_end 0,0 0x0
-scissor_start 754,428 64x28
-text 758,435 56x14 role=small color=muted "Access ▾"
+scissor_start 309,450 88x28
+text 317,457 70x14 role=small color=muted "no model ▾"
 scissor_end 0,0 0x0
-scissor_start 822,428 28x28
-text 828,434 16x16 role=ui color=muted "♪" icon=mic
+scissor_start 740,450 74x28
+text 748,457 56x14 role=small color=muted "Access ▾"
 scissor_end 0,0 0x0
-scissor_start 854,428 28x28
-rectangle 854,428 28x28 color=border radius=pill tag=send
-text 860,434 16x16 role=ui color=surface "↑" icon=arrow_up
+scissor_start 815,450 28x28
+text 821,456 16x16 role=ui color=muted "♪" icon=mic
+scissor_end 0,0 0x0
+scissor_start 854,450 28x28
+rectangle 854,450 28x28 color=border radius=pill tag=send
+text 860,456 16x16 role=ui color=surface "↑" icon=arrow_up
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-border 268,364 622x100 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
-scissor_end 0,0 0x0
-scissor_start 260,464 638x20
-text 260,467 7x14 role=small color=muted "…"
+border 268,390 622x96 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 rectangle 158,192 584x116 z=20 color=raised radius=round tag=card
