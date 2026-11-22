@@ -12,10 +12,9 @@ scissor_end 0,0 0x0
 text 23,1 4x1 role=ui color=muted "idle"
 scissor_end 0,0 0x0
 border 0,0 28x20 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar
-text 28,0 12x1 role=ui color=muted "No items yet"
+text 28,0 22x1 role=ui color=muted "Send a prompt to start"
 scissor_start 28,16 72x3
 rectangle 28,16 72x3 color=surface radius=none tag=prompt
-text 29,17 6x1 role=ui color=faint "Prompt"
 border 28,16 72x3 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
 scissor_end 0,0 0x0
 scissor_start 28,19 72x1
