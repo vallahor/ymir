@@ -366,6 +366,74 @@ test "gui paint: each glyph starts where the measure of the text before it ends"
     try expect_parity(2, .bold, "AVA To Wave");
 }
 
+test "gui paint: Diff label uses its declared icon size inside a larger box" {
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    const commands = [_]Command{.{
+        .box = .{ .x = 1, .y = 2, .width = 40, .height = 40 },
+        .data = @fromBackingInt(0),
+        .kind = .{ .text = .{ .text = .{ .start = 0, .len = 1 }, .color = WHITE } },
+    }};
+    for ([_]ymui.command.IconSize{ .small, .medium }, [_]i32{ 24, 28 }) |size, pixels| {
+        const frame: Frame = .{
+            .metrics = .pixels(.{ .width = 400, .height = 300 }, 1),
+            .commands = &commands,
+            .data = &.{.{ .icon = .close, .icon_size = size }},
+            .text = "x",
+        };
+        var recorder: Recorder = .init();
+        defer recorder.deinit();
+        try paint.paint(&frame, &recorder, fixture.resources(), scale_of(2), RED);
+        const glyph = fixture.atlas.icon(&fixture.fonts, .lucide, @import("icon.zig").codepoint(.close), @intCast(pixels));
+        try std.testing.expectEqual(1, recorder.targets.items.len);
+        try std.testing.expectEqual(PixelRect{
+            .x = 2 + @divFloor(80 - pixels, 2) + glyph.offset_x,
+            .y = 4 + @divFloor(80 - pixels, 2) + glyph.offset_y,
+            .width = glyph.area.width,
+            .height = glyph.area.height,
+        }, recorder.targets.items[0]);
+    }
+}
+
+test "gui paint: Diff label measures and draws the same compact mono run" {
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    const kind: ymui.metrics.LabelType = .{ .role = .mono, .style = .stat };
+    const scale = scale_of(2);
+    const fonts = &fixture.fonts;
+    const size = paint.measure_label(fonts, kind, "+3", scale);
+    const sized = fonts.label_font(kind, 2);
+    try std.testing.expectEqual(font.Face.mono, sized.face);
+    try std.testing.expectEqual(22, sized.pixels);
+    try std.testing.expectEqual(17, size.height);
+    const commands = [_]Command{.{
+        .box = .{ .width = size.width, .height = size.height },
+        .data = @fromBackingInt(0),
+        .kind = .{ .text = .{ .text = .{ .start = 0, .len = 2 }, .color = WHITE } },
+    }};
+    const frame: Frame = .{
+        .metrics = .pixels(.{ .width = 400, .height = 300 }, 1),
+        .commands = &commands,
+        .data = &.{.{ .role = kind.role, .type_style = kind.style }},
+        .text = "+3",
+    };
+    var recorder: Recorder = .init();
+    defer recorder.deinit();
+    try paint.paint(&frame, &recorder, fixture.resources(), scale, RED);
+    try std.testing.expectEqual(2, recorder.targets.items.len);
+    var run: font.Run = .{ .fonts = fonts, .sized = sized, .bytes = "+3" };
+    for (recorder.targets.items) |actual| {
+        const placed = run.next() orelse return error.MissingGlyph;
+        const entry = fixture.atlas.glyph(fonts, placed.glyph, sized.pixels);
+        const origin: i32 = @intFromFloat(@round(placed.x));
+        try std.testing.expectEqual(origin + entry.offset_x, actual.x);
+        try std.testing.expectEqual(@as(i32, entry.area.width), actual.width);
+        try std.testing.expectEqual(@as(i32, entry.area.height), actual.height);
+    }
+    try std.testing.expect(run.next() == null);
+    try std.testing.expectEqual(run.pen / scale.density, size.width);
+}
+
 test "gui paint: kerning narrows the measure, and the measure is the drawn width" {
     var fixture: Fixture = try .init();
     defer fixture.deinit();
@@ -485,10 +553,14 @@ const LateBackend = struct {
     images: u32 = 0,
     flushes: u32 = 0,
     wrong: u32 = 0,
+    fail: ?Failure = null,
+    last_upload: ?font.Area = null,
+
+    const Failure = enum { flush, upload };
 
     const Queued = struct { area: font.Area, sum: u64 };
 
-    pub const Error = error{OutOfMemory};
+    pub const Error = error{ OutOfMemory, InjectedFailure };
 
     fn init() !LateBackend {
         const texture = try gpa.alloc(u8, font.ATLAS_SIDE * font.ATLAS_SIDE);
@@ -514,6 +586,8 @@ const LateBackend = struct {
     pub fn clip(_: *LateBackend, _: ?PixelRect) Error!void {}
 
     pub fn upload(b: *LateBackend, atlas: *const font.Atlas, area: font.Area) Error!void {
+        if (b.fail == .upload) return error.InjectedFailure;
+        b.last_upload = area;
         for (0..area.height) |row| {
             const start = (@as(usize, area.y) + row) * font.ATLAS_SIDE + area.x;
             @memcpy(b.texture[start..][0..area.width], atlas.pixels[start..][0..area.width]);
@@ -527,10 +601,57 @@ const LateBackend = struct {
 
     pub fn flush(b: *LateBackend) Error!void {
         b.flushes += 1;
+        if (b.fail == .flush) return error.InjectedFailure;
         for (b.queued.items) |item| b.wrong += @intFromBool(b.sum_of(item.area) != item.sum);
         b.queued.clearRetainingCapacity();
     }
 };
+
+fn expect_upload_retry(failure: LateBackend.Failure) !void {
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    var backend: LateBackend = try .init();
+    defer backend.deinit();
+    const radius = font.RADIUS_PIXELS_MAX;
+    if (failure == .flush) {
+        // Fill the shelves with rings: the disc below will reset the atlas during paint.
+        const slots = font.ATLAS_SIDE / (2 * radius + 1);
+        for (0..slots * slots) |i| _ = fixture.atlas.ring(radius, @intCast(i + 1));
+        @memset(backend.texture, 99); // Even unused texture pixels must be cleared on retry.
+    }
+    const commands = [_]Command{.{
+        .box = .{ .width = 2 * radius, .height = 2 * radius },
+        .kind = .{ .rectangle = .{ .color = RED, .radius = radius } },
+    }};
+    const frame: Frame = .{
+        .metrics = .pixels(.{ .width = 300, .height = 300 }, 1),
+        .commands = &commands,
+        .data = &.{},
+        .text = "",
+    };
+    backend.fail = failure;
+    try std.testing.expectError(
+        error.InjectedFailure,
+        paint.paint(&frame, &backend, fixture.resources(), scale_of(1), RED),
+    );
+    try std.testing.expectEqual(0, backend.images);
+    backend.fail = null;
+    try paint.paint(&frame, &backend, fixture.resources(), scale_of(1), RED);
+    const side = if (failure == .flush) @as(u16, font.ATLAS_SIDE) else 2 * radius;
+    const expected: font.Area = .{ .width = side, .height = side };
+    try std.testing.expectEqual(@as(?font.Area, expected), backend.last_upload);
+    try std.testing.expectEqualSlices(u8, fixture.atlas.pixels, backend.texture);
+    try std.testing.expectEqual(null, fixture.atlas.dirty);
+    if (failure == .flush) try std.testing.expectEqual(2, backend.flushes);
+}
+
+test "gui paint: retry atlas transfer after failed flush" {
+    try expect_upload_retry(.flush);
+}
+
+test "gui paint: retry atlas transfer after failed upload" {
+    try expect_upload_retry(.upload);
+}
 
 test "gui paint: a frame with more glyphs than the atlas holds draws each one from its pixels" {
     var fixture: Fixture = try .init();

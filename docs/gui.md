@@ -42,7 +42,9 @@ timeline of the open session. When no host runs, `ymir` starts the `ymir-server`
 | `--gallery` | draws the ymui gallery, not the app screen |
 | `--fixture FILE` | draws the app screen of a fixture file: sessions and a snapshot as wire JSON, with no host |
 | `--frames N` | draws N frames and exits 0: a smoke run with no person at the window |
-| `--metrics` | writes the frame time, the draw commands of each kind and the glyph atlas use on the standard error, one line per 120 frames and one at the end (a window only) |
+| `--metrics` | logs window waits, wakes, builds, SDL work and presents to stderr; see [GUI render metrics](metrics/gui-render.md#reading-a-window-trace) |
+| `--full-paint` | bypasses the cached target and paints all commands; use it as a reference on the same renderer |
+| `--size WxH` | requests the initial window size in logical pixels (default 1200x800); the OS can constrain it |
 | `--font-scale PERCENT` | scales the text, from 50 to 300 |
 | `--reduce-motion` | ends every animation at once |
 

@@ -840,11 +840,18 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
 /// Ends a frame: Clay computes the layout, and the frame holds its commands. The frame stays
 /// valid until the next `begin`.
 pub fn end(ctx: *Context) (Error || error{LayoutFailed})!Frame {
+    return end_observed(ctx, {});
+}
+
+/// The optional observer measures the solver call, not the conversion of its commands.
+pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFailed})!Frame {
     assert(ctx.in_frame);
     assert(ctx.scope.items.len == 0);
     assert(ctx.layer_stack.items.len == 0);
     end_focus(ctx);
+    const start = if (@TypeOf(observer) != void) observer.zone_start() else {};
     const clay_commands = clay.Clay_EndLayout(0);
+    if (@TypeOf(observer) != void) observer.zone_end(.clay, start);
     ctx.in_frame = false;
     ctx.measure = null;
     ctx.store.sweep();
