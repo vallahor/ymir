@@ -556,7 +556,7 @@ test "timeline: show work fold and script rows" {
     try t.click(click);
     _ = try t.settle(ctx, &app);
     try testing.expect(std.mem.find(u8, t.recorded(), "Hide Work · 3 tools") != null);
-    try testing.expect(std.mem.find(u8, t.recorded(), "main.zig") != null);
+    try testing.expect(std.mem.find(u8, t.recorded(), "src/main.zig") != null);
     try testing.expect(std.mem.find(u8, t.recorded(), "Listed") != null);
     try testing.expect(std.mem.find(u8, t.recorded(), "icon=eye") != null);
     try testing.expect(std.mem.find(u8, t.recorded(), "icon=terminal") != null);

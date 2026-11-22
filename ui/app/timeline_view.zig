@@ -1347,7 +1347,8 @@ fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, offset: f32) 
             const icon: ymui.command.Icon = if (row.state == .failed) .circle_x else switch (row.detail) {
                 .tool => |tool| switch (tool.verb) {
                     .read => .eye,
-                    .bash, .list => .terminal,
+                    .bash, .shell_list => .terminal,
+                    .list => .search,
                     .edit, .write => .square_pen,
                     .codemode => .terminal,
                     .other => state_icon(row.state),
@@ -1363,7 +1364,7 @@ fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, offset: f32) 
                 const active = row.state == .running or row.state == .pending;
                 const caption = switch (verb) {
                     .read => if (active) "Reading" else "Read",
-                    .list => if (active) "Listing" else "Listed",
+                    .list, .shell_list => if (active) "Listing" else "Listed",
                     .bash => if (active) "Running" else "Ran",
                     .edit => if (active) "Editing" else "Edited",
                     .write => if (active) "Writing" else "Wrote",
@@ -1376,7 +1377,7 @@ fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, offset: f32) 
                 if (subject.len > 0) {
                     _ = try ymui.row_begin(ctx, @src(), .{ .align_y = .center, .fill = if (file) .raised else .none, .radius = .round });
                     if (file) try file_badge(ctx, @src(), subject);
-                    _ = try ymui.label(ctx, @src(), clip(if (file) std.fs.path.basenamePosix(subject) else subject), .{ .role = if (file) .ui else .mono, .wrap = .none });
+                    _ = try ymui.label(ctx, @src(), clip(subject), .{ .role = if (file or verb == .list) .ui else .mono, .wrap = .none });
                     ymui.row_end(ctx);
                 }
             } else {
