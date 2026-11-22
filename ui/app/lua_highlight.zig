@@ -7,7 +7,7 @@ const std = @import("std");
 
 const assert = std.debug.assert;
 
-pub const TokenKind = enum(u8) { plain, keyword, string, comment, number };
+pub const TokenKind = enum(u8) { plain, keyword, keyword_control, string, comment, number };
 
 /// A part of a line.
 pub const Token = struct {
@@ -27,11 +27,16 @@ pub const State = packed struct(u8) {
     level: u6 = 0,
 };
 
-const KEYWORDS = std.StaticStringMap(void).initComptime(.{
-    .{"and"},   .{"break"}, .{"do"},       .{"else"},  .{"elseif"}, .{"end"},
-    .{"false"}, .{"for"},   .{"function"}, .{"goto"},  .{"if"},     .{"in"},
-    .{"local"}, .{"nil"},   .{"not"},      .{"or"},    .{"repeat"}, .{"return"},
-    .{"then"},  .{"true"},  .{"until"},    .{"while"},
+/// The keywords; the ones that change the flow (a branch, a loop, a jump) are `keyword_control`.
+const KEYWORDS = std.StaticStringMap(TokenKind).initComptime(.{
+    .{ "and", .keyword },           .{ "break", .keyword_control },  .{ "do", .keyword },
+    .{ "else", .keyword_control },  .{ "elseif", .keyword_control }, .{ "end", .keyword },
+    .{ "false", .keyword },         .{ "for", .keyword_control },    .{ "function", .keyword },
+    .{ "goto", .keyword_control },  .{ "if", .keyword_control },     .{ "in", .keyword },
+    .{ "local", .keyword },         .{ "nil", .keyword },            .{ "not", .keyword },
+    .{ "or", .keyword },            .{ "repeat", .keyword_control }, .{ "return", .keyword_control },
+    .{ "then", .keyword_control },  .{ "true", .keyword },           .{ "until", .keyword_control },
+    .{ "while", .keyword_control },
 });
 
 /// The tokens of one line, one per `next` call. Adjacent plain parts come as one token. Each
@@ -127,7 +132,7 @@ pub const Lexer = struct {
             var index = start + 1;
             while (index < line.len and is_name(line[index])) index += 1;
             lexer.position = index;
-            const kind: TokenKind = if (KEYWORDS.has(line[start..index])) .keyword else .plain;
+            const kind: TokenKind = KEYWORDS.get(line[start..index]) orelse .plain;
             return .{ .kind = kind, .start = start, .len = index - start };
         }
         lexer.position = start + 1;
@@ -220,6 +225,15 @@ test "lua highlight: keywords, names, strings, numbers and a line comment" {
         .{ .number, "2.5e-3" },
         .{ .plain, "-" },
         .{ .number, ".5" },
+    }, .{});
+    try expect_tokens("if x then return end", .{}, &.{
+        .{ .keyword_control, "if" },
+        .{ .plain, " x " },
+        .{ .keyword_control, "then" },
+        .{ .plain, " " },
+        .{ .keyword_control, "return" },
+        .{ .plain, " " },
+        .{ .keyword, "end" },
     }, .{});
     // A keyword inside a longer name is a name.
     try expect_tokens("ends_with if_x", .{}, &.{.{ .plain, "ends_with if_x" }}, .{});

@@ -65,11 +65,11 @@ pub fn open(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!
 /// palette's marks. `session/read` gives the agent's model; `settings/read` the other values.
 fn read_session(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void {
     const read = try client.call(arena, .@"session/read", .{ .session = id });
-    for (read.settings) |setting| app.status.set_setting(setting.key, setting.value);
+    for (read.settings) |setting| app.take_setting(setting.key, setting.value);
     app.status.set_stats(read.stats);
     const keys = &status_file.SETTING_KEYS;
     const values = try client.call(arena, .@"settings/read", .{ .session = id, .keys = keys });
-    for (values.settings) |setting| app.status.set_setting(setting.key, setting.value);
+    for (values.settings) |setting| app.take_setting(setting.key, setting.value);
 }
 
 /// Does what the last frame asked.
@@ -231,6 +231,8 @@ fn write_setting(
         error.Remote => return app.composer.refused(&client.last_error),
         else => |other| return other,
     };
+    // The value counts at once: a chosen theme stays, with no frame of the one before it.
+    app.take_setting(key, value);
     const shown = switch (value) {
         .string => |name| name,
         .bool => |on| if (on) "on" else "off",
@@ -271,7 +273,7 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
     switch (event.type) {
         .@"settings.updated" => {
             const data = decode(wire.SettingsUpdatedData, scratch, event.data) orelse return change;
-            app.status.set_setting(data.key, data.value);
+            app.take_setting(data.key, data.value);
             return .applied;
         },
         .@"stats.updated" => {

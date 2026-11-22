@@ -1245,11 +1245,13 @@ fn draw_script(ctx: *Context, bytes: []const u8, from: u32, state: lua_highlight
             .key = .{ .number = count },
             .role = .mono,
             .color = token_color(token.kind),
+            .code = code_role(token.kind),
             .wrap = .none,
         };
         count += 1;
         if (count == SCRIPT_TOKENS_MAX) {
             options.color = .text;
+            options.code = .plain;
             _ = try ymui.label(ctx, @src(), bytes[@max(start, from)..], options);
             return;
         }
@@ -1261,10 +1263,22 @@ fn draw_script(ctx: *Context, bytes: []const u8, from: u32, state: lua_highlight
 fn token_color(kind: lua_highlight.TokenKind) ColorToken {
     return switch (kind) {
         .plain => .text,
-        .keyword => .accent,
+        .keyword, .keyword_control => .accent,
         .string => .success,
         .comment => .faint,
         .number => .warning,
+    };
+}
+
+/// The theme's code color of a token kind.
+fn code_role(kind: lua_highlight.TokenKind) ymui.command.CodeRole {
+    return switch (kind) {
+        .plain => .plain,
+        .keyword => .keyword,
+        .keyword_control => .keyword_control,
+        .string => .string,
+        .comment => .comment,
+        .number => .number,
     };
 }
 
