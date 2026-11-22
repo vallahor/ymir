@@ -13,13 +13,11 @@ const ymui = @import("ymui");
 const ymir_app = @import("ymir_app");
 const ymir_client = @import("ymir_client");
 
-const Allocator = std.mem.Allocator;
 const App = ymir_app.App;
 const Client = ymir_client.Client;
 const Renderer = tui.renderer.Renderer;
 const discover = ymir_client.discover;
 const link = ymir_app.link;
-const wire = ymir_client.wire;
 
 pub const panic = std.debug.FullPanic(tui.tty.panic);
 /// stderr is the terminal the screen draws on: the debug log of a Debug build (ymui logs each
@@ -43,12 +41,6 @@ const LOG_PERMISSIONS: std.Io.File.Permissions = if (builtin.os.tag == .windows)
 
 const USAGE = "usage: ymir-tui [--inspect-events | --gallery | --bench | -p PROMPT ...]\n";
 const READ_BYTES_MAX = 4096;
-/// The host's messages one pass of the app screen reads; the rest wait for the next pass,
-/// after a frame.
-const MESSAGES_PER_PASS_MAX = 256;
-/// After a link loss the app screen tries this often to connect again, this far apart.
-const RECONNECT_TRIES_MAX = 50;
-const RECONNECT_DELAY_MS = 100;
 /// The working folder and the server binary's path.
 const PATH_BYTES_MAX = 4096;
 /// The frames of the bench after the first one.
@@ -108,7 +100,7 @@ fn app_screen(init: std.process.Init) !u8 {
     defer arena_state.deinit();
     const hello = try client.handshake(arena_state.allocator());
     const host = hello.host orelse return fail(err_out, "ymir-tui: the server at {s} is not a host\n", .{socket_path});
-    const project_ref = project_of(io, host.projects, cwd) orelse
+    const project_ref = discover.project_of(io, host.projects, cwd) orelse
         return fail(err_out, "ymir-tui: the host at {s} serves no project at {s}\n", .{ socket_path, cwd });
     const project = try init.arena.allocator().dupe(u8, project_ref.id);
     var app: App = .init(gpa);
@@ -179,31 +171,6 @@ fn fail(err_out: *std.Io.Writer, comptime format: []const u8, args: anytype) std
     return 1;
 }
 
-/// The project of `folder` (a real path): the one whose root holds it, the deepest when roots
-/// nest. A root compares by its real path (macOS: `/tmp` is `/private/tmp`).
-fn project_of(io: std.Io, projects: []const wire.ProjectRef, folder: []const u8) ?wire.ProjectRef {
-    var found: ?wire.ProjectRef = null;
-    var found_len: usize = 0;
-    for (projects) |project| {
-        var root_buffer: [PATH_BYTES_MAX]u8 = undefined;
-        // A root the client cannot resolve (gone, no access) compares as the host wrote it.
-        const root_len = std.Io.Dir.cwd().realPathFile(io, project.root, &root_buffer) catch 0;
-        const root = if (root_len > 0) root_buffer[0..root_len] else project.root;
-        if (!is_within(folder, root)) continue;
-        if (found != null and found_len >= root.len) continue;
-        found = project;
-        found_len = root.len;
-    }
-    return found;
-}
-
-fn is_within(folder: []const u8, root: []const u8) bool {
-    if (root.len == 0) return false;
-    if (!std.mem.startsWith(u8, folder, root)) return false;
-    if (folder.len == root.len) return true;
-    return folder[root.len] == '/' or root[root.len - 1] == '/';
-}
-
 /// The frame loop of the app screen. It draws when an event came, a timer is due or the host
 /// changed the app; after each frame it does what the frame asked (`link.perform`); before each
 /// wait it reads what the host sent, with no wait. The wait watches the terminal and the host
@@ -233,11 +200,11 @@ fn app_loop(
             schedule = .after_frame(&frame, renderer.now_ms());
             dirty = app.intent != .none;
             link.perform(app, client, arena, project) catch |err| switch (err) {
-                error.Closed, error.NotConnected => try relink(app, client, arena, project),
+                error.Closed, error.NotConnected => try link.relink(app, client, arena, project),
                 else => |other| return other,
             };
         }
-        if (try read_host(app, client, arena, project)) dirty = true;
+        if (try link.read_host(app, client, arena, project)) dirty = true;
         var handles: [1]u32 = undefined;
         var handle_count: usize = 0;
         if (client.socket_handle()) |handle| {
@@ -248,49 +215,6 @@ fn app_loop(
         const wake = try renderer.wait(timeout_ms, handles[0..handle_count]);
         if (wake == .input) schedule.input = true;
     }
-}
-
-/// Reads what the host sent, with no wait, into the app: at most MESSAGES_PER_PASS_MAX
-/// messages. True when the app changed or more may wait.
-fn read_host(app: *App, client: *Client, arena: Allocator, project: []const u8) !bool {
-    var changed = false;
-    for (0..MESSAGES_PER_PASS_MAX) |_| {
-        const polled = client.poll_message(arena) catch |err| switch (err) {
-            error.Closed, error.NotConnected => {
-                try relink(app, client, arena, project);
-                return true;
-            },
-            else => |other| return other,
-        };
-        const message = polled orelse return changed;
-        switch (try link.apply(app, arena, message)) {
-            .ignored => {},
-            .applied => changed = true,
-            // The host lost events for this client: a new snapshot of the open session.
-            .resync => if (app.current()) |current| {
-                try link.open(app, client, arena, try arena.dupe(u8, current));
-                changed = true;
-            },
-        }
-    }
-    return true;
-}
-
-/// After a link loss: connect to the same socket again and subscribe after the last seq the
-/// app got (the client's reconnect), then load the list again. The screen does not draw while
-/// it tries.
-fn relink(app: *App, client: *Client, arena: Allocator, project: []const u8) !void {
-    for (0..RECONNECT_TRIES_MAX) |_| {
-        if (client.reconnect(arena)) |_| {
-            try link.load_sessions(app, client, arena, project);
-            return;
-        } else |err| switch (err) {
-            error.FileNotFound, error.ConnectionRefused, error.Closed, error.NotConnected => {},
-            else => |other| return other,
-        }
-        try client.io.sleep(.fromMilliseconds(RECONNECT_DELAY_MS), .awake);
-    }
-    return error.HostGone;
 }
 
 const DEPTH_SETTING_HELP = tui.diff.DEPTH_SETTING ++ " must be truecolor, 256, 16 or none\n";

@@ -24,8 +24,7 @@ const READ_BYTES_MAX = 4096;
 /// The capability probe waits this long for the DA1 reply.
 pub const PROBE_WAIT_MS: i64 = 100;
 const PROBE_WAITS_MAX = 32;
-/// A frame that asks for the next one gets it after this interval: at most 60 frames a second.
-pub const FRAME_INTERVAL_MS: u64 = 16;
+pub const FRAME_INTERVAL_MS = ymui.renderer.FRAME_INTERVAL_MS;
 /// The longest window title, in bytes.
 pub const TITLE_BYTES_MAX = 256;
 /// The longest text one OSC 52 copy takes: 87 384 bytes in base64. A longer copy does not go
@@ -89,34 +88,8 @@ pub const ProbeReport = struct {
     }
 };
 
-/// When the loop draws: after an event, when the frame's timer is due, or after the frame
-/// interval when the frame asked for the next one. Else it waits with no limit.
-pub const Schedule = struct {
-    wake_at_ms: ?u64 = null,
-    input: bool = false,
-
-    pub fn after_frame(frame: *const Frame, now_ms: u64) Schedule {
-        var wake_at_ms = frame.wake_at_ms;
-        if (frame.refresh != null) {
-            const next = now_ms + FRAME_INTERVAL_MS;
-            wake_at_ms = if (wake_at_ms) |at| @min(at, next) else next;
-        }
-        return .{ .wake_at_ms = wake_at_ms };
-    }
-
-    pub fn due(schedule: Schedule, now_ms: u64) bool {
-        if (schedule.input) return true;
-        const at = schedule.wake_at_ms orelse return false;
-        return now_ms >= at;
-    }
-
-    /// The wait before the next check; null: until an event.
-    pub fn timeout_ms(schedule: Schedule, now_ms: u64) ?u32 {
-        const at = schedule.wake_at_ms orelse return null;
-        if (at <= now_ms) return 0;
-        return @intCast(@min(at - now_ms, std.math.maxInt(u32)));
-    }
-};
+/// The frame loop's schedule, shared with the GUI.
+pub const Schedule = ymui.renderer.Schedule;
 
 /// Ctrl+C ends the frame loop; the app does not get it.
 pub fn is_quit(data: ymui.event.Data) bool {

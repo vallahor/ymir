@@ -402,6 +402,37 @@ test "app timeline: a closed patch shows its first lines and a count; an open on
     }
 }
 
+test "app timeline: each line of a failed message's error shows, in its order" {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const json =
+        \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":1},"items":[
+        \\ {"id":"i_1","kind":"agent_message","status":"failed","data":{"text":"",
+        \\  "x-ymir/error":"No model is set.\nType /, choose model.\n\nSet YMIR_MODEL."}}]}
+    ;
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena, json, options);
+    var timeline: ymir_client.timeline.Timeline = .init(gpa);
+    defer timeline.deinit();
+    try timeline.load(arena, snapshot);
+    var view: timeline_view.View = .{};
+    defer view.deinit(gpa);
+    var t: Testing = .init(gpa, .cells(80, 24));
+    defer t.deinit();
+    try view.build(gpa, &timeline, .{ .measure = .of(&t), .width = 80, .user_mark = 2 });
+    const extra = timeline.row(0).extra;
+    var shown: std.ArrayList([]const u8) = .empty;
+    for (view.lines.items) |line| {
+        if (line.kind == .failure) try shown.append(arena, extra[line.start..][0..line.len]);
+    }
+    // The empty line between two parts does not show.
+    try testing.expectEqual(@as(usize, 3), shown.items.len);
+    try testing.expectEqualStrings("No model is set.", shown.items[0]);
+    try testing.expectEqualStrings("Type /, choose model.", shown.items[1]);
+    try testing.expectEqualStrings("Set YMIR_MODEL.", shown.items[2]);
+}
+
 /// An agent message with each part of the markdown subset.
 const markdown_snapshot_json =
     \\{"snapshot_seq":1,"session":{"id":"s_beta","status":"idle","last_seq":1},

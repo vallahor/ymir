@@ -61,7 +61,8 @@ pub const MODELS = [_]agent_module.Model{
 /// The model id that a claude-code session shows before Claude names its own: Claude's
 /// `--model` alias of its default.
 pub const DEFAULT_MODEL = "default";
-pub const MISSING_TEXT = "Claude Code did not start: Claude Code (claude) is not on PATH; install it and log in (claude auth login)";
+pub const MISSING_TEXT = "Claude Code did not start: Claude Code (claude) is not on PATH.\n" ++
+    "Install it and log in (claude auth login), then send the prompt again.";
 const START_FAILED_TEXT = "Claude Code did not start";
 const UNSUPPORTED_TEXT = "Claude Code did not start: this system cannot run the claude child yet";
 const SETTINGS_FAILED_TEXT = "Claude Code did not start: ymir's policy settings file was not written";
@@ -298,6 +299,9 @@ pub const Config = struct {
     secrets: ?*secret_mask.Known = null,
     /// Builds `secrets` again before each line of tool results.
     secrets_refresh: secret_mask.Refresh = .none,
+    /// The model when the `model` setting names none: the host's `YMIR_MODEL`, as for ymir's
+    /// own agent.
+    default_model: []const u8 = "",
 };
 
 /// The line types of Claude's stream-json output that the backend reads; others are skipped.
@@ -452,10 +456,11 @@ pub const ClaudeAgent = struct {
 
     fn select_model(context: *anyopaque, model: []const u8) error{OutOfMemory}!void {
         const claude = from(context);
+        const named = if (model.len > 0) model else claude.config.default_model;
         // `claude-code/<id>` names one of Claude's models; another provider's model is not
         // Claude's, so Claude keeps its own.
         const prefix = PROVIDER ++ "/";
-        const id = if (std.mem.startsWith(u8, model, prefix)) model[prefix.len..] else "";
+        const id = if (std.mem.startsWith(u8, named, prefix)) named[prefix.len..] else "";
         if (std.mem.eql(u8, id, claude.model.items)) return;
         claude.model.clearRetainingCapacity();
         try claude.model.appendSlice(claude.gpa, id);
@@ -1144,6 +1149,26 @@ test "runner claude: tool map: Read, Write, Edit, MultiEdit, Bash, Grep, Glob an
     try std.testing.expectEqualStrings("grep {\"path\":\".\"} true", try mapped_test(arena, "Grep", "{\"pattern\":\"x\"}"));
     try std.testing.expectEqualStrings("find {\"path\":\"/p\"} true", try mapped_test(arena, "Glob", "{\"path\":\"/p\"}"));
     try std.testing.expectEqualStrings("ls {\"path\":\"/p\"} true", try mapped_test(arena, "LS", "{\"path\":\"/p\"}"));
+}
+
+test "runner claude: model: no setting takes the default model (YMIR_MODEL); a setting comes first" {
+    const testing = std.testing;
+    var fake_clock: @import("../clock.zig").FakeClock = .{};
+    var claude: ClaudeAgent = .init(testing.allocator, testing.io, fake_clock.clock(), .{
+        .env = &.{},
+        .path_env = "",
+        .default_model = "claude-code/opus",
+    });
+    defer claude.deinit();
+    const agent = claude.agent();
+    try agent.select_model("");
+    try testing.expectEqualStrings("opus", agent.stats().model);
+    try agent.select_model("claude-code/haiku");
+    try testing.expectEqualStrings("haiku", agent.stats().model);
+    // Another provider's model: Claude keeps its own default.
+    claude.config.default_model = "anthropic/claude-x";
+    try agent.select_model("");
+    try testing.expectEqualStrings("", agent.stats().model);
 }
 
 test "runner claude: interrupt wait: a cancel waits 2 s for Claude's turn to end" {
