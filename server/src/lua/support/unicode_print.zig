@@ -1,8 +1,8 @@
 //! The code points the JSON encoder writes as \u escapes, as sorted inclusive ranges: the
-//! surrogates and the code points that are not printable. The set is the one of the Odin
-//! language's core:unicode `is_print`
-//! (Unicode categories L, M, N, P, S and the ASCII space), because the codemode surface's JSON
-//! texts are defined by it. Generated data: do not edit by hand.
+//! surrogates and the code points that are not printable. A printable code point has the
+//! general category L, M, N, P or S in the Unicode Character Database, or is the ASCII space.
+//! The codemode surface's JSON texts are defined by this set. Generated data: do not edit by
+//! hand.
 
 pub const NOT_PRINT = [_][2]u21{
     .{ 0x0, 0x1F },

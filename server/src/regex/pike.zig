@@ -41,7 +41,8 @@ const Decoded = struct { r: i32, size: u32 };
 fn decode(s: []const u8) Decoded {
     if (s.len == 0) return .{ .r = CODE_POINT_ERROR, .size = 0 };
     if (s[0] < 0x80) return .{ .r = s[0], .size = 1 };
-    const n = std.unicode.utf8ByteSequenceLength(s[0]) catch return .{ .r = CODE_POINT_ERROR, .size = 1 };
+    const n = std.unicode.utf8ByteSequenceLength(s[0]) catch
+        return .{ .r = CODE_POINT_ERROR, .size = 1 };
     if (n > s.len) return .{ .r = CODE_POINT_ERROR, .size = 1 };
     const c = std.unicode.utf8Decode(s[0..n]) catch return .{ .r = CODE_POINT_ERROR, .size = 1 };
     return .{ .r = @intCast(c), .size = n };
@@ -477,7 +478,10 @@ fn class_load(b: *Builder, n: u32) Allocator.Error!void {
 fn class_store(b: *Builder, n: u32, e: *const ClassEdit) Allocator.Error!void {
     const s = b.nodes.slice();
     if (e.code_points.items.len <= s.items(.b)[n]) {
-        @memcpy(b.code_points.items[s.items(.a)[n]..][0..e.code_points.items.len], e.code_points.items);
+        @memcpy(
+            b.code_points.items[s.items(.a)[n]..][0..e.code_points.items.len],
+            e.code_points.items,
+        );
     } else {
         s.items(.a)[n] = @intCast(b.code_points.items.len);
         try b.code_points.appendSlice(b.arena, e.code_points.items);
@@ -985,8 +989,12 @@ fn optimize_alternation(b: *Builder, tree: u32) Allocator.Error!Opt {
         return .{ .node = right, .changes = 1 };
     }
     // Wildcard Reduction: `a|.`, `.|a`, `[ab]|.`, `.|[ab]` => `.`
-    if ((lt == .code_point or lt == .class) and rt == .wildcard) return .{ .node = right, .changes = 1 };
-    if (lt == .wildcard and (rt == .code_point or rt == .class)) return .{ .node = left, .changes = 1 };
+    if ((lt == .code_point or lt == .class) and rt == .wildcard) {
+        return .{ .node = right, .changes = 1 };
+    }
+    if (lt == .wildcard and (rt == .code_point or rt == .class)) {
+        return .{ .node = left, .changes = 1 };
+    }
     if (lt == .concat and rt == .concat) {
         if (try common_suffix(b, tree, left, right)) |n| return .{ .node = n, .changes = 1 };
         if (try common_prefix(b, tree, left, right)) |n| return .{ .node = n, .changes = 1 };
@@ -1008,7 +1016,8 @@ fn common_suffix(b: *Builder, alt: u32, left: u32, right: u32) Allocator.Error!?
     var same: usize = 0;
     for (1..least + 1) |i| {
         // one of the nodes is not a code point, or no more similarities: stop
-        if (tag_of(b, ll[ll.len - i]) != .code_point or tag_of(b, rl[rl.len - i]) != .code_point) break;
+        if (tag_of(b, ll[ll.len - i]) != .code_point) break;
+        if (tag_of(b, rl[rl.len - i]) != .code_point) break;
         if (!same_code_point(b, ll[ll.len - i], rl[rl.len - i])) break;
         same += 1;
     }
@@ -1160,12 +1169,12 @@ const SKIP_BYTES_MAX = 192;
 pub const Facts = struct {
     /// The mode the program was compiled for (the literal's encoding depends on it).
     unicode: bool = true,
-    /// A pure literal program (wait, Save 0, byte or code_point opcodes, Save 1, Match): its text
+    /// A pure literal program (wait, Save 0, Byte or code_point opcodes, Save 1, Match): its text
     /// as the subject holds it (UTF-8 in unicode mode); empty: not one.
     literal: []const u8 = "",
     /// The bytes of the literal's first code point in the subject.
     literal_first_len: u8 = 0,
-    /// The text of the byte or code_point opcodes right after Save 0, when it has two bytes or more
+    /// The text of the Byte or code_point opcodes right after Save 0, when it has two bytes or more
     /// and its first code point is the one the opening wait opcode waits for: every match starts
     /// with it. Empty: NONE.
     prefix: []const u8 = "",
@@ -1406,7 +1415,10 @@ fn compile(b: *Builder, tree: u32) Error!Program {
     const spans = try a.alloc(ClassSpan, classes.items.len);
     for (classes.items, spans) |c, *s| {
         s.* = .{ .code_points_start = @intCast(code_points.items.len), .code_points_len = c.code_points_len, .ranges_start = @intCast(ranges.items.len), .ranges_len = c.ranges_len };
-        try code_points.appendSlice(a, b.code_points.items[c.code_points_start..][0..c.code_points_len]);
+        try code_points.appendSlice(
+            a,
+            b.code_points.items[c.code_points_start..][0..c.code_points_len],
+        );
         try ranges.appendSlice(a, b.ranges.items[c.ranges_start..][0..c.ranges_len]);
     }
     var program: Program = .{ .code = code.items, .class_code_points = code_points.items, .class_ranges = ranges.items, .classes = spans, .ops = ops, .save_top = save_top };
@@ -1420,7 +1432,11 @@ fn facts_of(arena: Allocator, p: *const Program, unicode: bool) Allocator.Error!
     const code = p.code;
     const op0: Opcode = @fromBackingInt(code[0]);
     switch (op0) {
-        .wait_for_byte, .wait_for_code_point, .wait_for_code_point_class, .wait_for_code_point_class_negated => {},
+        .wait_for_byte,
+        .wait_for_code_point,
+        .wait_for_code_point_class,
+        .wait_for_code_point_class_negated,
+        => {},
         else => return facts,
     }
     facts.skip = skip_of(p, op0, unicode);
@@ -1438,7 +1454,8 @@ fn facts_of(arena: Allocator, p: *const Program, unicode: bool) Allocator.Error!
             else => break,
         };
         // the code point the run reads at the subject's end (byte mode 0, unicode
-        // CODE_POINT_ERROR) and inside a broken code point (CODE_POINT_ERROR) would match there: no fast path
+        // CODE_POINT_ERROR) and inside a broken code point (CODE_POINT_ERROR) would match
+        // there: no fast path
         if (unicode) {
             if (r == CODE_POINT_ERROR or r < 0) return facts;
             var buf: [4]u8 = undefined;
@@ -1451,7 +1468,9 @@ fn facts_of(arena: Allocator, p: *const Program, unicode: bool) Allocator.Error!
         if (first_len == 0) first_len = text.items.len;
         pc += op_size(op);
     }
-    if (text.items.len >= 2 and wait_code_point(code, op0) == first_code_point(code, op_size(op0) + 2)) {
+    if (text.items.len >= 2 and
+        wait_code_point(code, op0) == first_code_point(code, op_size(op0) + 2))
+    {
         facts.prefix = text.items;
         facts.prefix_first_len = @intCast(first_len);
     }
@@ -1472,7 +1491,7 @@ fn wait_code_point(code: []const u8, op0: Opcode) ?i32 {
     };
 }
 
-/// The code point of the byte or code_point opcode at pc.
+/// The code point of the Byte or code_point opcode at pc.
 fn first_code_point(code: []const u8, pc: usize) i32 {
     const op: Opcode = @fromBackingInt(code[pc]);
     return switch (op) {

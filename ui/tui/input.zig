@@ -511,13 +511,23 @@ pub const Parser = struct {
         return p.emit_key(gpa, key, "", events);
     }
 
-    fn emit_code_point(p: *Parser, gpa: std.mem.Allocator, code_point: u21, events: *ev.EventList) Error!void {
+    fn emit_code_point(
+        p: *Parser,
+        gpa: std.mem.Allocator,
+        code_point: u21,
+        events: *ev.EventList,
+    ) Error!void {
         const alt = p.alt_next;
         p.alt_next = false;
         if (alt) return p.emit_key(gpa, .{ .code = .codepoint, .codepoint = code_point, .mods = .{ .alt = true } }, "", events);
         var buffer: [4]u8 = undefined;
         const len = std.unicode.utf8Encode(code_point, &buffer) catch unreachable;
-        return p.emit_key(gpa, .{ .code = .codepoint, .codepoint = code_point }, buffer[0..len], events);
+        return p.emit_key(
+            gpa,
+            .{ .code = .codepoint, .codepoint = code_point },
+            buffer[0..len],
+            events,
+        );
     }
 };
 
