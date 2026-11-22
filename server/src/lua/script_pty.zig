@@ -82,14 +82,23 @@ const PosixProcess = struct {
 
     /// Starts `options.argv` in a new pseudo terminal of `options.columns` × `options.rows`.
     /// `scratch` holds the C strings of the start only.
-    pub fn start(p: *PosixProcess, gpa: Allocator, io: Io, scratch: Allocator, options: Options) StartError!void {
+    pub fn start(
+        p: *PosixProcess,
+        gpa: Allocator,
+        io: Io,
+        scratch: Allocator,
+        options: Options,
+    ) StartError!void {
         assert(options.argv.len > 0);
         assert(options.columns > 0 and options.rows > 0);
         // Everything the child needs is ready before the fork: after it, the child calls only
         // async-signal-safe functions, then exec.
         const argv = try c_strings(scratch, options.argv);
         const envp = try c_strings(scratch, options.env);
-        const cwd: ?[*:0]const u8 = if (options.cwd) |dir| (try scratch.dupeSentinel(u8, dir, 0)).ptr else null;
+        const cwd: ?[*:0]const u8 = if (options.cwd) |dir|
+            (try scratch.dupeSentinel(u8, dir, 0)).ptr
+        else
+            null;
 
         const master = posix_openpt(open_flags(.{ .ACCMODE = .RDWR, .NOCTTY = true }));
         if (master < 0) return error.NoPseudoTerminal;
@@ -104,15 +113,25 @@ const PosixProcess = struct {
         const slave = c.open(p.path(), .{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true });
         if (slave < 0) return error.NoPseudoTerminal;
         errdefer _ = c.close(slave);
-        const window: posix.winsize = .{ .row = options.rows, .col = options.columns, .xpixel = 0, .ypixel = 0 };
+        const window: posix.winsize = .{
+            .row = options.rows,
+            .col = options.columns,
+            .xpixel = 0,
+            .ypixel = 0,
+        };
         if (c.ioctl(slave, @bitCast(SET_WINDOW_SIZE), &window) != 0) return error.NoPseudoTerminal;
         // Other children of the script do not get the master side; its reads never block.
-        if (c.fcntl(master, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) != 0) return error.NoPseudoTerminal;
+        const close_on_exec: c_int = c.FD_CLOEXEC;
+        if (c.fcntl(master, c.F.SETFD, close_on_exec) != 0) return error.NoPseudoTerminal;
         const status_flags = c.fcntl(master, c.F.GETFL);
         if (status_flags < 0) return error.NoPseudoTerminal;
-        if (c.fcntl(master, c.F.SETFL, status_flags | open_flags(.{ .NONBLOCK = true })) != 0) return error.NoPseudoTerminal;
+        const nonblocking = status_flags | open_flags(.{ .NONBLOCK = true });
+        if (c.fcntl(master, c.F.SETFL, nonblocking) != 0) return error.NoPseudoTerminal;
         p.before = posix.tcgetattr(slave) catch return error.NoPseudoTerminal;
-        p.terminal = vt.Terminal.init(io, gpa, .{ .cols = options.columns, .rows = options.rows }) catch |e| {
+        p.terminal = vt.Terminal.init(io, gpa, .{
+            .cols = options.columns,
+            .rows = options.rows,
+        }) catch |e| {
             return if (e == error.OutOfMemory) error.OutOfMemory else error.TerminalModel;
         };
         errdefer p.terminal.deinit(gpa);
@@ -210,14 +229,20 @@ const PosixProcess = struct {
 
     /// The screen as text, its rows joined by "\n"; the caller frees it.
     pub fn screen_text(p: *PosixProcess, gpa: Allocator) Allocator.Error![]const u8 {
-        return p.terminal.plainString(gpa) catch |e| {
-            return if (e == error.OutOfMemory) error.OutOfMemory else unreachable;
-        };
+        // The text goes through an allocating writer: its only failure is a failed allocation.
+        return p.terminal.plainString(gpa) catch return error.OutOfMemory;
     }
 
     /// Waits up to `timeout_ms` until `needle` is on the screen (`.shown`) or not (`.gone`).
     /// `.ended` when the program ended before.
-    pub fn wait_text(p: *PosixProcess, gpa: Allocator, io: Io, needle: []const u8, presence: Presence, timeout_ms: u32) Allocator.Error!Wait {
+    pub fn wait_text(
+        p: *PosixProcess,
+        gpa: Allocator,
+        io: Io,
+        needle: []const u8,
+        presence: Presence,
+        timeout_ms: u32,
+    ) Allocator.Error!Wait {
         const started = Io.Timestamp.now(io, .awake);
         for (0..WAIT_ROUNDS_MAX) |round| {
             const elapsed_ms = elapsed_of(io, started);
@@ -258,19 +283,26 @@ const PosixProcess = struct {
         defer if (fd >= 0) {
             _ = c.close(fd);
         };
-        const after = posix.tcgetattr(if (fd >= 0) fd else p.slave) catch return "the termios cannot be read";
+        const after = posix.tcgetattr(if (fd >= 0) fd else p.slave) catch {
+            return "the termios cannot be read";
+        };
         if (!std.meta.eql(p.before.iflag, after.iflag)) return "the termios input flags changed";
         if (!std.meta.eql(p.before.oflag, after.oflag)) return "the termios output flags changed";
         if (!std.meta.eql(p.before.cflag, after.cflag)) return "the termios control flags changed";
-        if (!std.meta.eql(p.before.lflag, after.lflag)) return "the termios local flags changed (raw mode left on)";
-        if (!std.mem.eql(u8, &p.before.cc, &after.cc)) return "the termios control characters changed";
+        if (!std.meta.eql(p.before.lflag, after.lflag)) {
+            return "the termios local flags changed (raw mode left on)";
+        }
+        if (!std.mem.eql(u8, &p.before.cc, &after.cc)) {
+            return "the termios control characters changed";
+        }
         if (p.terminal.screens.active_key != .primary) return "the alternate screen is on";
         const modes = &p.terminal.modes;
         if (!modes.get(.cursor_visible)) return "the cursor is hidden";
         if (modes.get(.bracketed_paste)) return "bracketed paste is on";
         if (modes.get(.focus_event)) return "focus events are on";
-        if (modes.get(.mouse_event_x10) or modes.get(.mouse_event_normal) or
-            modes.get(.mouse_event_button) or modes.get(.mouse_event_any)) return "mouse tracking is on";
+        const mouse = modes.get(.mouse_event_x10) or modes.get(.mouse_event_normal) or
+            modes.get(.mouse_event_button) or modes.get(.mouse_event_any);
+        if (mouse) return "mouse tracking is on";
         return null;
     }
 };
@@ -286,7 +318,10 @@ fn open_flags(flags: c.O) c_int {
 }
 
 /// `items` as a null-terminated array of C strings in `scratch`.
-fn c_strings(scratch: Allocator, items: []const []const u8) Allocator.Error![*:null]const ?[*:0]const u8 {
+fn c_strings(
+    scratch: Allocator,
+    items: []const []const u8,
+) Allocator.Error![*:null]const ?[*:0]const u8 {
     const out = try scratch.allocSentinel(?[*:0]const u8, items.len, null);
     for (out, items) |*slot, item| slot.* = (try scratch.dupeSentinel(u8, item, 0)).ptr;
     return out.ptr;
@@ -306,7 +341,8 @@ fn exec_in_child(
     if (c.setsid() < 0) c._exit(EXIT_START_FAILED);
     const fd = c.open(terminal, .{ .ACCMODE = .RDWR });
     if (fd < 0) c._exit(EXIT_START_FAILED);
-    if (c.ioctl(fd, @bitCast(SET_CONTROLLING_TERMINAL), @as(c_int, 0)) != 0) c._exit(EXIT_START_FAILED);
+    const no_steal: c_int = 0;
+    if (c.ioctl(fd, @bitCast(SET_CONTROLLING_TERMINAL), no_steal) != 0) c._exit(EXIT_START_FAILED);
     for (0..3) |target| {
         if (c.dup2(fd, @intCast(target)) < 0) c._exit(EXIT_START_FAILED);
     }
@@ -320,7 +356,11 @@ fn exec_in_child(
         .mask = std.mem.zeroes(posix.sigset_t),
         .flags = 0,
     };
-    for ([_]posix.SIG{ .HUP, .INT, .QUIT, .PIPE, .TERM, .CHLD, .WINCH, .TSTP, .TTIN, .TTOU }) |sig| {
+    const defaults = [_]posix.SIG{
+        .HUP,  .INT,   .QUIT, .PIPE, .TERM,
+        .CHLD, .WINCH, .TSTP, .TTIN, .TTOU,
+    };
+    for (defaults) |sig| {
         posix.sigaction(sig, &default_action, null);
     }
     const empty = std.mem.zeroes(c.sigset_t);

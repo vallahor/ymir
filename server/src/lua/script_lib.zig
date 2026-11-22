@@ -136,7 +136,11 @@ pub const Context = struct {
 };
 
 /// One pty.spawn handle: its table and its process.
-pub const PtySlot = struct { live: bool = false, table: TableId = undefined, process: script_pty.Process = undefined };
+pub const PtySlot = struct {
+    live: bool = false,
+    table: TableId = undefined,
+    process: script_pty.Process = undefined,
+};
 
 /// One proc.spawn handle: its table and its child.
 pub const SpawnSlot = struct { live: bool = false, table: TableId = undefined, child: child.Child = undefined };
@@ -452,7 +456,11 @@ fn argv_of(ev: *Eval, args: []const Value, name: []const u8) Error![]const []con
         var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
         a.* = switch (v.kind) {
             .string, .int, .float => try ev.arena.dupe(u8, value.basic_tostring(&ev.o, &buf, v)),
-            else => return lib.arg_error(ev, 0, name, try std.fmt.allocPrint(ev.arena, "argv[{d}] is a {s}, not a string", .{ i, value.type_name(v) })),
+            else => return lib.arg_error(ev, 0, name, try std.fmt.allocPrint(
+                ev.arena,
+                "argv[{d}] is a {s}, not a string",
+                .{ i, value.type_name(v) },
+            )),
         };
     }
     return argv;
@@ -820,36 +828,56 @@ fn spawn_stderr(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
 /// `restored()` and `kill()`. At most `PTYS_MAX` handles are live at once; kill releases one,
 /// and Context.deinit kills every live one with its session at the script's end.
 fn pty_spawn(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
-    if (!script_pty.supported) return lib.ret2(ev, NIL, try str(ev, "pty.spawn: not supported on Windows"));
+    if (!script_pty.supported) {
+        return lib.ret2(ev, NIL, try str(ev, "pty.spawn: not supported on Windows"));
+    }
     const argv = try argv_of(ev, args, "spawn");
-    if (std.mem.findScalar(u8, argv[0], '/') == null) return lib.arg_error(ev, 0, "spawn", "argv[1] is not a path (pty.spawn does not search PATH)");
-    var options: script_pty.Options = .{ .argv = argv, .env = &.{}, .columns = PTY_COLUMNS_DEFAULT, .rows = PTY_ROWS_DEFAULT };
+    if (std.mem.findScalar(u8, argv[0], '/') == null) {
+        const why = "argv[1] is not a path (pty.spawn does not search PATH)";
+        return lib.arg_error(ev, 0, "spawn", why);
+    }
+    var options: script_pty.Options = .{
+        .argv = argv,
+        .env = &.{},
+        .columns = PTY_COLUMNS_DEFAULT,
+        .rows = PTY_ROWS_DEFAULT,
+    };
     const opts = lib.arg(args, 1);
     if (opts.kind == .table) {
-        options.columns = try pty_size_option(ev, opts.u.t, "cols", script_pty.COLUMNS_MAX) orelse options.columns;
-        options.rows = try pty_size_option(ev, opts.u.t, "rows", script_pty.ROWS_MAX) orelse options.rows;
+        const columns = try pty_size_option(ev, opts.u.t, "cols", script_pty.COLUMNS_MAX);
+        const rows = try pty_size_option(ev, opts.u.t, "rows", script_pty.ROWS_MAX);
+        options.columns = columns orelse options.columns;
+        options.rows = rows orelse options.rows;
         const e = value.raw_get_str(&ev.o, opts.u.t, "env");
         if (e.kind == .table) {
             const pairs = try env_extra(ev, e.u.t, "spawn");
             const env = try ev.arena.alloc([]const u8, pairs.len);
-            for (env, pairs) |*item, kv| item.* = try std.fmt.allocPrint(ev.arena, "{s}={s}", .{ kv[0], kv[1] });
+            for (env, pairs) |*item, kv| {
+                item.* = try std.fmt.allocPrint(ev.arena, "{s}={s}", .{ kv[0], kv[1] });
+            }
             options.env = env;
         } else if (e.kind != .nil) return lib.arg_error(ev, 1, "spawn", "env is not a table");
         const d = value.raw_get_str(&ev.o, opts.u.t, "cwd");
-        if (d.kind == .string) options.cwd = try ev.arena.dupe(u8, value.as_str(&ev.o, d)) else if (d.kind != .nil) return lib.arg_error(ev, 1, "spawn", "cwd is not a string");
+        if (d.kind == .string) {
+            options.cwd = try ev.arena.dupe(u8, value.as_str(&ev.o, d));
+        } else if (d.kind != .nil) {
+            return lib.arg_error(ev, 1, "spawn", "cwd is not a string");
+        }
     } else if (opts.kind != .nil) return lib.type_error(ev, args, 1, "spawn", "table");
 
     const c = ctx_of(ev);
     const index = for (&c.ptys, 0..) |*slot, i| {
         if (!slot.live) break i;
     } else {
-        return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "pty.spawn: {d} terminals are live; kill one first", .{PTYS_MAX}));
+        const why = "pty.spawn: {d} terminals are live; kill one first";
+        return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, why, .{PTYS_MAX}));
     };
     const slot = &c.ptys[index];
     slot.process.start(c.gpa, c.io, ev.arena, options) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NoPseudoTerminal, error.ForkFailed, error.TerminalModel => {
-            return lib.ret2(ev, NIL, try str(ev, try std.fmt.allocPrint(ev.arena, "pty.spawn: {s}", .{@errorName(e)})));
+            const why = try std.fmt.allocPrint(ev.arena, "pty.spawn: {s}", .{@errorName(e)});
+            return lib.ret2(ev, NIL, try str(ev, why));
         },
     };
     slot.live = true;
@@ -870,9 +898,13 @@ fn pty_spawn(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
 fn pty_size_option(ev: *Eval, t: TableId, key: []const u8, max: u16) Error!?u16 {
     const v = value.raw_get_str(&ev.o, t, key);
     if (v.kind == .nil) return null;
-    const n = number(ev, v) orelse return lib.arg_error(ev, 1, "spawn", try std.fmt.allocPrint(ev.arena, "{s} is not a number", .{key}));
+    const n = number(ev, v) orelse {
+        const why = try std.fmt.allocPrint(ev.arena, "{s} is not a number", .{key});
+        return lib.arg_error(ev, 1, "spawn", why);
+    };
     if (!(n >= 1) or n > @as(f64, @floatFromInt(max))) {
-        return lib.arg_error(ev, 1, "spawn", try std.fmt.allocPrint(ev.arena, "{s} out of range (1 to {d})", .{ key, max }));
+        const why = try std.fmt.allocPrint(ev.arena, "{s} out of range (1 to {d})", .{ key, max });
+        return lib.arg_error(ev, 1, "spawn", why);
     }
     return @intFromFloat(n);
 }
@@ -893,9 +925,13 @@ fn closed(ev: *Eval) Error![]const Value {
 
 /// A timeout argument of a handle method: 0 to `SPAWN_TIMEOUT_MS_MAX` ms.
 fn timeout_ms_arg(ev: *Eval, args: []const Value, i: usize, name: []const u8) Error!u32 {
-    const ms = number(ev, lib.arg(args, i)) orelse return lib.type_error(ev, args, i, name, "number");
+    const ms = number(ev, lib.arg(args, i)) orelse {
+        return lib.type_error(ev, args, i, name, "number");
+    };
     if (!(ms >= 0) or ms > SPAWN_TIMEOUT_MS_MAX) {
-        return lib.arg_error(ev, i, name, try std.fmt.allocPrint(ev.arena, "timeout out of range (0 to {d} ms)", .{SPAWN_TIMEOUT_MS_MAX}));
+        const range = "timeout out of range (0 to {d} ms)";
+        const why = try std.fmt.allocPrint(ev.arena, range, .{SPAWN_TIMEOUT_MS_MAX});
+        return lib.arg_error(ev, i, name, why);
     }
     return @intFromFloat(ms);
 }
@@ -906,8 +942,14 @@ fn pty_send(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     const process = try pty_process(ev, args, "send") orelse return closed(ev);
     var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
     const keys = try lib.check_str(ev, args, 1, "send", &buf);
-    if (keys.len > script_pty.SEND_BYTES_MAX) return lib.arg_error(ev, 1, "send", try std.fmt.allocPrint(ev.arena, "over {d} bytes", .{script_pty.SEND_BYTES_MAX}));
-    process.send(keys) catch return lib.ret2(ev, NIL, try str(ev, "the terminal takes no more keys"));
+    if (keys.len > script_pty.SEND_BYTES_MAX) {
+        const limit = script_pty.SEND_BYTES_MAX;
+        const why = try std.fmt.allocPrint(ev.arena, "over {d} bytes", .{limit});
+        return lib.arg_error(ev, 1, "send", why);
+    }
+    process.send(keys) catch {
+        return lib.ret2(ev, NIL, try str(ev, "the terminal takes no more keys"));
+    };
     return lib.ret1(ev, value.TRUE);
 }
 
@@ -933,7 +975,12 @@ fn pty_wait_gone(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value 
     return pty_wait_text(ev, args, "wait_gone", .gone);
 }
 
-fn pty_wait_text(ev: *Eval, args: []const Value, name: []const u8, presence: script_pty.Presence) Error![]const Value {
+fn pty_wait_text(
+    ev: *Eval,
+    args: []const Value,
+    name: []const u8,
+    presence: script_pty.Presence,
+) Error![]const Value {
     const process = try pty_process(ev, args, name) orelse return closed(ev);
     var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
     const needle = try ev.arena.dupe(u8, try lib.check_str(ev, args, 1, name, &buf));
@@ -951,10 +998,15 @@ fn pty_wait_text(ev: *Eval, args: []const Value, name: []const u8, presence: scr
 fn pty_wait(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     const process = try pty_process(ev, args, "wait") orelse return closed(ev);
     const timeout_ms = try timeout_ms_arg(ev, args, 1, "wait");
-    const end = process.wait_end(ctx_of(ev).io, timeout_ms) orelse return lib.ret2(ev, NIL, try str(ev, "timeout"));
+    const end = process.wait_end(ctx_of(ev).io, timeout_ms) orelse {
+        return lib.ret2(ev, NIL, try str(ev, "timeout"));
+    };
     return switch (end) {
         .exited => |code| lib.ret1(ev, value.int_value(code)),
-        .signaled => |sig| lib.ret2(ev, NIL, try str(ev, try std.fmt.allocPrint(ev.arena, "ended by signal {d}", .{sig}))),
+        .signaled => |sig| signaled: {
+            const why = try std.fmt.allocPrint(ev.arena, "ended by signal {d}", .{sig});
+            break :signaled lib.ret2(ev, NIL, try str(ev, why));
+        },
     };
 }
 
@@ -964,7 +1016,9 @@ fn pty_wait(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
 fn pty_restored(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     const process = try pty_process(ev, args, "restored") orelse return closed(ev);
     process.pump(0);
-    if (process.end == null) return lib.ret2(ev, value.FALSE, try str(ev, "the program still runs"));
+    if (process.end == null) {
+        return lib.ret2(ev, value.FALSE, try str(ev, "the program still runs"));
+    }
     const why = process.leftover() orelse return lib.ret1(ev, value.TRUE);
     return lib.ret2(ev, value.FALSE, try str(ev, why));
 }
@@ -1332,15 +1386,25 @@ test "script library: spawn reads long lines in parts and kills every live group
     try expect_process_gone(pid);
     try expect_process_gone(background);
 }
+
 /// Runs `source` with the script library; the caller frees the output.
 fn run_script(ctx: *Context, source: []const u8, out: *Io.Writer.Allocating) !void {
     const gpa = testing.allocator;
     var err: Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
-    var w: @import("host.zig").WriterHost = .{ .text = &out.writer, .console = &err.writer, .err = &err.writer };
-    const end = try @import("engine.zig").run(gpa, w.host(), source, .{ .chunk = "@t.lua", .setup = setup, .lib_ctx = ctx });
+    var w: @import("host.zig").WriterHost = .{
+        .text = &out.writer,
+        .console = &err.writer,
+        .err = &err.writer,
+    };
+    const engine_file = @import("engine.zig");
+    const end = try engine_file.run(gpa, w.host(), source, .{
+        .chunk = "@t.lua",
+        .setup = setup,
+        .lib_ctx = ctx,
+    });
     try testing.expectEqualStrings("", err.written());
-    try testing.expectEqual(@import("engine.zig").End.done, end);
+    try testing.expectEqual(engine_file.End.done, end);
 }
 
 test "script library: pty runs a program in a terminal, reads its screen, takes keys and checks the restore" {
@@ -1386,7 +1450,8 @@ test "script library: pty runs a program in a terminal, reads its screen, takes 
         "true nil closed\n" ++
         "0\n" ++
         "false the alternate screen is on\n" ++
-        "false t.lua:13: bad argument #1 to 'spawn' (argv[1] is not a path (pty.spawn does not search PATH))\n" ++
+        "false t.lua:13: bad argument #1 to 'spawn' " ++
+        "(argv[1] is not a path (pty.spawn does not search PATH))\n" ++
         "false t.lua:14: bad argument #2 to 'spawn' (cols out of range (1 to 1000))\n" ++
         "nil timeout\n" ++
         "false the program still runs\n", written[0..last_line]);
@@ -1403,7 +1468,12 @@ test "script library: only the script entry installs it; a run without its setup
     const gpa = testing.allocator;
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    var w: @import("host.zig").WriterHost = .{ .text = &out.writer, .console = &out.writer, .err = &out.writer };
-    _ = try @import("engine.zig").run(gpa, w.host(), "print(pty, proc, fs, sock)", .{ .chunk = "@t.lua" });
+    var w: @import("host.zig").WriterHost = .{
+        .text = &out.writer,
+        .console = &out.writer,
+        .err = &out.writer,
+    };
+    const source = "print(pty, proc, fs, sock)";
+    _ = try @import("engine.zig").run(gpa, w.host(), source, .{ .chunk = "@t.lua" });
     try testing.expectEqualStrings("nil nil nil nil\n", out.written());
 }
