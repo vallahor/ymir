@@ -14,6 +14,7 @@ const testing = std.testing;
 const posix = std.posix;
 const c = std.c;
 const Client = ymir_client.Client;
+const wire = ymir_client.wire;
 const Fixture = ymir_client.fixture.Fixture;
 const Pty = tty_test.Pty;
 
@@ -27,6 +28,8 @@ const READ_BYTES_MAX = 64 << 10;
 const READS_MAX = 64;
 const TAIL_BYTES_MAX = 256;
 const PATH_BYTES_MAX = 1024;
+/// The messages a test client reads while it waits for one event.
+const MESSAGES_MAX = 1000;
 /// TIOCSCTTY: the std constants of macOS do not have it.
 const SET_CONTROLLING_TERMINAL: u32 = if (builtin.os.tag.isDarwin()) 0x20007461 else 0x540E;
 const LEAVE_ALTERNATE_SCREEN = "\x1b[?1049l";
@@ -383,4 +386,154 @@ test "tui app: the host that ymir-tui starts outlives the end of its terminal" {
         if (c.kill(pid, @fromBackingInt(@intCast(0))) != 0) break;
         try testing.io.sleep(.fromMilliseconds(POLL_MS), .awake);
     } else return error.HostStillRuns;
+}
+
+/// The pty screen of one test: the fixture's host, a client of the test, the pseudo terminal
+/// and ymir-tui on it.
+const Run = struct {
+    fixture: Fixture = .{},
+    client: Client = undefined,
+    arena_state: std.heap.ArenaAllocator = undefined,
+    session: []const u8 = "",
+    pty: Pty = undefined,
+    screen: Screen = undefined,
+    stream: @TypeOf(@as(*vt.Terminal, undefined).vtStream()) = undefined,
+    tui: Tui = undefined,
+
+    /// The host with the fake provider's `options`, a session made by the test client with
+    /// the session settings `settings`, and ymir-tui with the session open.
+    fn start(run: *Run, options: []const []const u8, settings: []const [2][]const u8) !void {
+        const gpa = testing.allocator;
+        const io = testing.io;
+        try run.fixture.start(gpa, io, options);
+        errdefer run.fixture.stop(io);
+        run.client = try .init(gpa, io, .{ .name = "tui-popup-test", .timeout_ms = TIMEOUT_MS });
+        errdefer run.client.deinit();
+        run.arena_state = .init(gpa);
+        errdefer run.arena_state.deinit();
+        const arena = run.arena_state.allocator();
+        try run.client.connect(run.fixture.host.?.socket_path());
+        const hello = try run.client.handshake(arena);
+        const project = hello.host.?.projects[0].id;
+        const created = try run.client.call(arena, .@"session/create", .{ .project = project });
+        run.session = created.session.id;
+        for (settings) |setting| {
+            _ = try run.client.call(arena, .@"settings/write", .{
+                .session = run.session,
+                .scope = .session,
+                .key = setting[0],
+                .value = .{ .string = setting[1] },
+            });
+        }
+        try run.pty.open(COLUMNS, ROWS);
+        errdefer run.pty.close();
+        run.screen = .{ .terminal = try .init(io, gpa, .{ .cols = COLUMNS, .rows = ROWS }) };
+        errdefer run.screen.terminal.deinit(gpa);
+        run.stream = run.screen.terminal.vtStream();
+        errdefer run.stream.deinit();
+        const root = run.fixture.root();
+        run.tui = try .start(&run.pty, &run.fixture, test_options.ymir_tui, root, .default);
+        // The sidebar lists the session; Enter opens it and gives the keys to the composer.
+        try run.wait_for(run.session);
+        try write_all(run.pty.master, "\r");
+        try run.wait_for("Prompt");
+    }
+
+    fn stop(run: *Run) void {
+        const gpa = testing.allocator;
+        run.tui.stop();
+        run.stream.deinit();
+        run.screen.terminal.deinit(gpa);
+        run.pty.close();
+        run.arena_state.deinit();
+        run.client.deinit();
+        run.fixture.stop(testing.io);
+    }
+
+    fn wait_for(run: *Run, needle: []const u8) !void {
+        try run.screen.wait_for_text(&run.stream, &run.pty, &run.tui, needle);
+    }
+
+    fn write(run: *Run, bytes: []const u8) !void {
+        try write_all(run.pty.master, bytes);
+    }
+
+    /// Ctrl+C ends ymir-tui with exit 0.
+    fn quit(run: *Run) !void {
+        try run.write("\x03");
+        try run.screen.wait_end(&run.stream, &run.pty, &run.tui);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run.tui.term());
+    }
+};
+
+test "tui app: an approval card opens and y answers it; the / palette sets a setting" {
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var run: Run = .{};
+    try run.start(&.{ "--tool", "echo hi", "--text", "Approved and done" }, &.{
+        .{ "mode", "ask" },
+        .{ "sandbox_bash", "ask" },
+    });
+    defer run.stop();
+
+    try run.write("list the files");
+    try run.wait_for("list the files");
+    try run.write("\r");
+    // The card traps the keys: a key it does not know is no text and no answer.
+    try run.wait_for("Allow this tool call?");
+    try run.write("x");
+    try run.write("y");
+    try run.wait_for("Approved and done");
+    const shown = try run.screen.terminal.plainString(testing.allocator);
+    defer testing.allocator.free(shown);
+    try testing.expect(std.mem.find(u8, shown, "Allow this tool call?") == null);
+
+    // `/` opens the palette; "set" and Enter open the settings, "search" and Enter its
+    // values; Down and Enter write the second value.
+    try run.write("/");
+    try run.wait_for("type to filter");
+    try run.write("set\r");
+    try run.wait_for("/ settings ›");
+    try run.write("search\r");
+    try run.wait_for("builtin");
+    try run.write("\x1b[B\r");
+    try run.wait_for("search: rg for this session");
+    const arena = run.arena_state.allocator();
+    const read = try run.client.call(arena, .@"settings/read", .{
+        .session = run.session,
+        .keys = &.{"search"},
+    });
+    try testing.expectEqual(1, read.settings.len);
+    try testing.expectEqualStrings("rg", read.settings[0].value.string);
+    try run.quit();
+}
+
+test "tui app: Escape interrupts a running turn" {
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var run: Run = .{};
+    // Eight deltas half a second apart: the turn runs about four seconds.
+    const text = "one two three four five six seven eight";
+    try run.start(&.{ "--text", text, "--deltas", "8", "--delay", "500" }, &.{});
+    defer run.stop();
+    const arena = run.arena_state.allocator();
+    _ = try run.client.subscribe(arena, .{ .session = run.session, .snapshot = .none });
+
+    try run.write("a slow reply\r");
+    // The status row shows the running turn.
+    try run.wait_for("running");
+    try run.write("\x1b");
+    // The test's own subscription sees the end of the turn.
+    for (0..MESSAGES_MAX) |_| {
+        const message = try run.client.next_message(arena);
+        const event = switch (message) {
+            .event => |event| event,
+            .request, .unknown => continue,
+        };
+        if (event.type != .@"turn.completed") continue;
+        const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+        const Data = wire.TurnCompletedData;
+        const data = try std.json.parseFromValueLeaky(Data, arena, event.data, options);
+        try testing.expectEqual(.interrupted, data.status);
+        break;
+    } else return error.TurnNotCompleted;
+    try run.quit();
 }

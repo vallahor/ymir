@@ -280,6 +280,10 @@ pub const App = struct {
         } else {
             if (app.focus == .composer) app.finder_keys(ctx);
             app.take_keys(ctx);
+            // `/` opened the palette: it takes the keys of this frame that came after it.
+            if (app.palette.shown) {
+                if (app.palette.take_keys(ctx, &app.status)) |action| app.palette_action(action);
+            }
         }
         const popup: Popup = if (card_row != null)
             .card
