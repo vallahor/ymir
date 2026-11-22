@@ -426,7 +426,8 @@ fn add_gui(
     const gui_text = "Build and install ymir, the GUI (with -Dgui; the native target only for now)";
     const gui_step = b.step("gui", gui_text);
     const run_step = b.step("run_gui", "Run ymir, the GUI (with -Dgui; arguments after --)");
-    const headless_text = "Run the GUI's headless scripts (with -Dgui; SCRIPT... after -- limits them)";
+    const headless_text = "Run the GUI's headless scripts " ++
+        "(with -Dgui; SCRIPT... after -- limits them)";
     const headless_step = b.step("headless", headless_text);
     const option_text = "Fetch SDL3, stb_truetype and the fonts, and build ymir, the GUI, " ++
         "with its check and tests";

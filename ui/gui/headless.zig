@@ -460,6 +460,9 @@ pub const Pair = struct {
     limit: f32,
 };
 
+/// How a sent line holds the wanted text: as a part, or as the whole line (`"=text"`).
+pub const TextMatch = enum(u8) { contains, equal };
+
 /// One decoded command.
 pub const Command = union(enum) {
     echo: Span,
@@ -506,7 +509,13 @@ pub const Command = union(enum) {
     agent_fail: struct { command: agent.CommandType, message: Span },
     agent_exit: struct { session: Span, code: i32, stderr: Span },
     agent_start,
-    agent_expect: struct { command: agent.CommandType, timeout_ms: u32, has: Span },
+    /// `agent-expect TYPE [MS] ["text"]`: a leading `=` in the text wants the whole line.
+    agent_expect: struct {
+        command: agent.CommandType,
+        timeout_ms: u32,
+        has: Span,
+        match: TextMatch,
+    },
     agent_expect_not: agent.CommandType,
     idle: u32,
     client_state,
@@ -677,7 +686,13 @@ fn read_source(io: std.Io, arena: Allocator, path: []const u8) ![]const u8 {
 
 /// The lines of one file or call. `at`: the top script's line that names them (0: their own
 /// numbers).
-fn parse_lines(parser: *Parser, source: []const u8, dir: []const u8, depth: u32, at: u32) Error!void {
+fn parse_lines(
+    parser: *Parser,
+    source: []const u8,
+    dir: []const u8,
+    depth: u32,
+    at: u32,
+) Error!void {
     if (depth > NEST_MAX) {
         parser.diagnostics.set(at, "include / call nested too deep", "");
         return error.NestTooDeep;
@@ -784,7 +799,8 @@ fn parse_lines(parser: *Parser, source: []const u8, dir: []const u8, depth: u32,
                     return err;
                 };
                 if (parser.script.entries.len >= COMMANDS_MAX) return error.ScriptTooLarge;
-                try parser.script.entries.append(parser.gpa, .{ .command = command, .line = line_no });
+                const entry: Entry = .{ .command = command, .line = line_no };
+                try parser.script.entries.append(parser.gpa, entry);
             },
         }
     }
@@ -915,7 +931,9 @@ fn count_at(args: []const Token, index: usize) ?u16 {
 /// A text, an exact text or an icon.
 fn target_of(parser: *Parser, token: []const u8) Error!Target {
     if (try parse_icon(token)) |icon| return .{ .icon = icon };
-    if (token.len > 0 and token[0] == '=') return .{ .exact = try parser.script.add_text(parser.gpa, token[1..]) };
+    if (token.len > 0 and token[0] == '=') {
+        return .{ .exact = try parser.script.add_text(parser.gpa, token[1..]) };
+    }
     return .{ .text = try parser.script.add_text(parser.gpa, token) };
 }
 
@@ -943,7 +961,11 @@ fn locator_of(parser: *Parser, args: []const Token, index: usize, next: *usize) 
     return .{ .target = .{ .point = .{ .x = x, .y = y } } };
 }
 
-fn pair_of(parser: *Parser, args: []const Token, layout: enum { counts_between, counts_after }) Error!Pair {
+fn pair_of(
+    parser: *Parser,
+    args: []const Token,
+    layout: enum { counts_between, counts_after },
+) Error!Pair {
     switch (layout) {
         // "a" N "b" M [LIMIT]
         .counts_between => {
@@ -1034,7 +1056,8 @@ fn decode(
             if (args.len != 5) return error.BadArgument;
             const pair = try pair_of(parser, args, .counts_between);
             if (pair.first_nth == 0 or pair.second_nth == 0) return error.BadArgument;
-            if (!(pair.limit >= 0 and pair.limit <= std.math.floatMax(f32))) return error.BadArgument;
+            const in_range = pair.limit >= 0 and pair.limit <= std.math.floatMax(f32);
+            if (!in_range) return error.BadArgument;
             break :indent .{ .expect_indent = pair };
         },
         .@"expect-x" => .{ .expect_x = try pair_of(parser, args, .counts_between) },
@@ -1057,7 +1080,8 @@ fn decode(
             if (args.len == 0) return error.BadArgument;
             var area: ?Rect = null;
             var index: usize = 1;
-            const has_area = args.len >= 5 and !args[1].quoted and !std.mem.eql(u8, args[1].text, "scale");
+            const has_area = args.len >= 5 and !args[1].quoted and
+                !std.mem.eql(u8, args[1].text, "scale");
             if (has_area) {
                 area = .{
                     .x = try number_of(f32, args[1].text),
@@ -1131,15 +1155,19 @@ fn decode(
         },
         .hold => hold: {
             var mods: Mods = .none;
-            for (args) |token| mods = mods.join(parse_modifiers(token.text) orelse return error.UnknownKey);
+            for (args) |token| {
+                mods = mods.join(parse_modifiers(token.text) orelse return error.UnknownKey);
+            }
             break :hold .{ .hold = mods };
         },
         .type => .{ .type = try script.add_text(gpa, argument(args, 0)) },
         .paste => paste: {
             if (std.mem.eql(u8, argument(args, 0), "file") and !args[0].quoted) {
-                break :paste .{ .paste = .{ .text = try script.add_text(gpa, argument(args, 1)), .from_file = true } };
+                const path = try script.add_text(gpa, argument(args, 1));
+                break :paste .{ .paste = .{ .text = path, .from_file = true } };
             }
-            break :paste .{ .paste = .{ .text = try script.add_text(gpa, argument(args, 0)), .from_file = false } };
+            const text = try script.add_text(gpa, argument(args, 0));
+            break :paste .{ .paste = .{ .text = text, .from_file = false } };
         },
         .agent => .{ .agent = .{
             .session = try script.add_text(gpa, session_word),
@@ -1186,13 +1214,18 @@ fn decode(
             // The time is optional also before the text.
             const timed = args.len > 1 and !args[1].quoted;
             const has_at: usize = if (timed) 2 else 1;
+            const has = argument(args, has_at);
+            const equal = has.len > 0 and has[0] == '=';
             return .{ .agent_expect = .{
                 .command = try agent.command_type_of(argument(args, 0)),
                 .timeout_ms = if (timed) try number_of(u32, args[1].text) else WAIT_MS,
-                .has = try script.add_text(gpa, argument(args, has_at)),
+                .has = try script.add_text(gpa, if (equal) has[1..] else has),
+                .match = if (equal) .equal else .contains,
             } };
         },
-        .@"agent-expect-not" => .{ .agent_expect_not = try agent.command_type_of(argument(args, 0)) },
+        .@"agent-expect-not" => .{
+            .agent_expect_not = try agent.command_type_of(argument(args, 0)),
+        },
         .idle => .{ .idle = try number_or(u32, args, 0, IDLE_MS) },
         .@"client-state" => .client_state,
         .@"agent-sent" => .agent_sent,
@@ -1345,7 +1378,8 @@ test "headless: an unknown word, an unclosed quote and a missing def fail with t
     };
     for (cases) |case| {
         var diagnostics: Diagnostics = .{};
-        try std.testing.expectError(case.err, parse(gpa, std.testing.io, case.source, "", &diagnostics));
+        const result = parse(gpa, std.testing.io, case.source, "", &diagnostics);
+        try std.testing.expectError(case.err, result);
         try std.testing.expectEqual(case.line, diagnostics.line);
     }
 }
@@ -1354,10 +1388,11 @@ test "headless: a def that calls itself stops at the nesting limit" {
     const gpa = std.testing.allocator;
     var diagnostics: Diagnostics = .{};
     const source = "def loop\ncall loop\nend\ncall loop";
-    try std.testing.expectError(error.NestTooDeep, parse(gpa, std.testing.io, source, "", &diagnostics));
+    const result = parse(gpa, std.testing.io, source, "", &diagnostics);
+    try std.testing.expectError(error.NestTooDeep, result);
 }
 
-test "headless: a lone # starts a comment, #2 is a count; agent-expect takes a text without a time" {
+test "headless: a lone # is a comment, #2 a count; agent-expect takes a text without a time" {
     const gpa = std.testing.allocator;
     var diagnostics: Diagnostics = .{};
     const source =
@@ -1365,17 +1400,23 @@ test "headless: a lone # starts a comment, #2 is a count; agent-expect takes a t
         \\agent-expect prompt "hi"
         \\agent-expect bash 300 "ls"
         \\click "x" #2
+        \\agent-expect abort "={\"type\":\"abort\"}"
     ;
     var script = try parse(gpa, std.testing.io, source, "", &diagnostics);
     defer script.deinit(gpa);
     const commands = script.entries.items(.command);
-    try std.testing.expectEqual(4, commands.len);
+    try std.testing.expectEqual(5, commands.len);
     try std.testing.expectEqualStrings("a", script.text(commands[0].wait_text.target.text));
     try std.testing.expectEqual(WAIT_MS, commands[1].agent_expect.timeout_ms);
     try std.testing.expectEqualStrings("hi", script.text(commands[1].agent_expect.has));
     try std.testing.expectEqual(300, commands[2].agent_expect.timeout_ms);
     try std.testing.expectEqualStrings("ls", script.text(commands[2].agent_expect.has));
+    try std.testing.expectEqual(.contains, commands[2].agent_expect.match);
     try std.testing.expectEqual(2, commands[3].pointer.at.nth);
+    // The `=` mode is decoded here: the run compares the rest of the text with the whole line.
+    try std.testing.expectEqual(.equal, commands[4].agent_expect.match);
+    const has = script.text(commands[4].agent_expect.has);
+    try std.testing.expectEqualStrings("{\"type\":\"abort\"}", has);
 }
 
 test "headless: a command this GUI lacks parses, so the run fails on its line with its name" {

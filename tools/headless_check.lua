@@ -2,20 +2,23 @@
 --
 --   ymir-server script tools/headless_check.lua GUI [SCRIPT...]
 --
--- GUI is the ymir binary (`zig build gui -Dgui`). With no SCRIPT the check runs every script of the folder and its
--- subfolders but lib/ (shared defs), less the ones in SKIP; a SCRIPT is a name (`ask`, `p246_matrix/stop`) or a
--- path, and a named script runs even when SKIP lists it. Each script runs as `GUI --headless SCRIPT` with a clean
--- environment (`env -i`), a private HOME and state folder under a short root in /tmp, its own working folder (shots
--- go there), a timeout and a low priority (`nice`), at most JOBS_MAX at once.
+-- GUI is the ymir binary (`zig build gui -Dgui`). With no SCRIPT the check runs every script of
+-- the folder and its subfolders but lib/ (shared defs), less the ones in SKIP; a SCRIPT is a name
+-- (`ask`, `p246_matrix/stop`) or a path, and a named script runs even when SKIP lists it. Each
+-- script runs as `GUI --headless SCRIPT` with a clean environment (`env -i`), a private HOME and
+-- state folder under a short root in /tmp, its own working folder (shots go there), a timeout and
+-- a low priority (`nice`), at most JOBS_MAX at once.
 --
--- SKIP: one line per script, `NAME: reason`; `#` lines are comments. Every skipped script needs a reason.
+-- SKIP: one line per script, `NAME: reason`; `#` lines are comments. Every skipped script needs
+-- a reason.
 --
--- YMIR_HEADLESS_REAL=1: only the scripts whose first line is `# real ARGS` run, one at a time, on the real host with
--- `ymir-server fake-provider ARGS` as model fake/m. The server is next to GUI (or YMIR_SERVER). Without it, those
--- scripts are skipped.
+-- YMIR_HEADLESS_REAL=1: only the scripts whose first line is `# real ARGS` run, one at a time,
+-- on the real host with `ymir-server fake-provider ARGS` as model fake/m. The server is next to
+-- GUI (or YMIR_SERVER). Without it, those scripts are skipped.
 --
--- Prints `ok NAME`, `FAIL NAME: reason` with the last lines of the app's output, `skip NAME: reason`, and
--- `headless: P passed, F failed, S skipped`. Exit 0 when no script failed, 1 when one failed, 2 on a usage error.
+-- Prints `ok NAME`, `FAIL NAME: reason` with the last lines of the app's output,
+-- `skip NAME: reason`, and `headless: P passed, F failed, S skipped`. Exit 0 when no script
+-- failed, 1 when one failed, 2 on a usage error.
 
 local gui = arg[1]
 if not gui then
@@ -74,7 +77,9 @@ local function all_scripts()
     for _, entry in ipairs(assert(fs.list(dir))) do
       local full = path.join(dir, entry)
       if fs.is_dir(full) then
-        if not (prefix == "" and entry == "lib") then walk(full, prefix .. entry .. "/", depth + 1) end
+        if not (prefix == "" and entry == "lib") then
+          walk(full, prefix .. entry .. "/", depth + 1)
+        end
       elseif path.ext(entry) == ".txt" then
         names[#names + 1] = prefix .. entry:sub(1, -5)
       end
@@ -101,8 +106,8 @@ local PATH = env.get("PATH") or "/usr/bin:/bin"
 -- A clean environment: only these variables.
 local function clean(argv, vars)
   local out = { "env", "-i", "PATH=" .. PATH }
-  for _, name in ipairs({ "HOME", "TMPDIR", "YMIR_STATE_DIR", "YMIR_PROVIDER_FAKE_URL", "YMIR_PROVIDER_FAKE_MODELS",
-    "YMIR_MODEL", "YMIR_HEADLESS_REAL" }) do
+  for _, name in ipairs({ "HOME", "TMPDIR", "YMIR_STATE_DIR", "YMIR_PROVIDER_FAKE_URL",
+    "YMIR_PROVIDER_FAKE_MODELS", "YMIR_MODEL", "YMIR_HEADLESS_REAL" }) do
     if vars[name] then out[#out + 1] = name .. "=" .. vars[name] end
   end
   for _, a in ipairs(argv) do out[#out + 1] = a end
@@ -125,7 +130,8 @@ local function finish(job, exit, why)
     print("ok   " .. job.name)
   else
     failed = failed + 1
-    print(("FAIL %s: %s\n%s"):format(job.name, why or ("exit " .. tostring(exit)), tail_of(job.lines, job.handle:stderr())))
+    local tail = tail_of(job.lines, job.handle:stderr())
+    print(("FAIL %s: %s\n%s"):format(job.name, why or ("exit " .. tostring(exit)), tail))
   end
 end
 
@@ -200,11 +206,12 @@ local function real_setup(job, index)
   assert(fs.mkdir(project))
   local argv = { SERVER, "fake-provider" }
   for _, a in ipairs(job.real) do argv[#argv + 1] = a end
-  local fake, url = spawn_ready(clean(argv, vars), work, "^listening on (%S+)$", "the fake provider")
+  local fake, url =
+    spawn_ready(clean(argv, vars), work, "^listening on (%S+)$", "the fake provider")
   vars.YMIR_PROVIDER_FAKE_URL, vars.YMIR_PROVIDER_FAKE_MODELS, vars.YMIR_MODEL = url, "m", "fake/m"
   vars.YMIR_HEADLESS_REAL = "1"
-  local host = spawn_ready(clean({ SERVER, "--host", "--state", vars.YMIR_STATE_DIR, "--project", project }, vars),
-    work, "^ready unix:(%S+)$", "the host")
+  local host_argv = { SERVER, "--host", "--state", vars.YMIR_STATE_DIR, "--project", project }
+  local host = spawn_ready(clean(host_argv, vars), work, "^ready unix:(%S+)$", "the host")
   job.project = project
   return vars, work, { fake, host }
 end
