@@ -380,6 +380,9 @@ pub const Ast = struct {
     body: NodeId = 0, // the chunk's block, when done
     /// The source bytes of each main-block statement node, in the order of the chunk's list.
     top_spans: std.ArrayList(TopSpan) = .empty,
+    /// For each entry of top_spans, the node count when its statement ended: the statement's
+    /// nodes have ids below it and at or above the count of the statement before.
+    top_nodes_end: std.ArrayList(u32) = .empty,
 
     /// A new node of this kind with its record (record_len) in `ids`; its fields are 0.
     pub fn add_node(ast: *Ast, arena: Allocator, kind: NodeKind, line: i32) Allocator.Error!NodeId {

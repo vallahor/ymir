@@ -1120,7 +1120,8 @@ test "codemode streamed run: a write runs before the rest arrives; an unknown to
     var s: codemode.Streamed = undefined;
     try codemode.stream_run(testing.allocator, r.arena.allocator(), r.fake.catalog(), pieces.source(), r.opts(), null, &s);
     const result = try codemode.stream_report(&s, r.arena.allocator(), text);
-    // The write ran before the third line came.
+    // The write ran before the third line came. The report of a streamed run error reads no
+    // code: no hint from the code, no quoted line.
     try testing.expectEqual(@as(usize, 1), pieces.calls_seen[1]);
     try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
     try testing.expect(result.failed);
@@ -1129,8 +1130,6 @@ test "codemode streamed run: a write runs before the rest arrives; an unknown to
         \\
         \\[script error: these statements did not run]
         \\[string "codemode"]:3: attempt to call a nil value (field 'nope')
-        \\hint: there is no tool "nope"; the closest is the helper done: call done{...} without tools.
-        \\>    3 | tools.nope{}
         \\summary: the script failed at line 3 after 1 call; 1 ok; 0 not run
         \\calls[1]{n,status,tool,arg:raw}:
         \\  1,ok,write,b.txt
@@ -1189,6 +1188,8 @@ test "codemode streamed run: the name check waits for the end, then stops the ru
         .{ .text = "local function g() return f() end\nfunction f() text('ok') end\ng()\n", .end = 34, .calls = 0, .want = "ok" },
         // Nothing ran: no code ran.
         .{ .text = "text(lenn('x'))\nprint(1)\n", .end = 16, .calls = 0, .want = "[script error]\n[string \"codemode\"]:1: attempt to call a nil value (global 'lenn')\nno code ran: the check before the run found it\nhint: there is no lenn" },
+        // A statement that ran made no call: its output goes and no code ran.
+        .{ .text = "text(type(parallel))\ntext(parallel{})\n", .end = 21, .calls = 0, .want = "[script error]\n[string \"codemode\"]:2: attempt to call a nil value (global 'parallel')\nno code ran: the check before the run found it\nhint: there is no parallel" },
         // A write ran: the statements after it did not run.
         .{ .text = "tools.write{path='b.txt', content='x'}\nlenn()\n", .end = 39, .calls = 1, .want = "[script error: these statements did not run]\n[string \"codemode\"]:2: attempt to call a nil value (global 'lenn')\nhint: there is no lenn" },
     };
@@ -1451,6 +1452,21 @@ test "codemode: without the outcome pieces an unread failure does not stop, no t
     try expect_has(off.text, "nil");
     try testing.expect(std.mem.find(u8, off.text, "trace[") == null);
     try testing.expect(std.mem.find(u8, off.text, "net: ") == null);
+}
+
+test "codemode trace: a helper's failed call is a failure of its row; the script's expect marks only its own calls" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var disk: Disk = .{ .gpa = testing.allocator };
+    defer disk.deinit();
+    const source =
+        \\local r = wait_for{pid=7, seconds=1}
+        \\tools.bash({command="x"}, {structured=true, expect="any"})
+        \\return r.text
+    ;
+    const result = try disk.go(arena_state.allocator(), source, true);
+    try expect_has(result.text, "not found in 1 s (the process still runs)\nexit 1");
+    try expect_has(result.text, "  1,wait_for,failed,-\n  2,bash,expected fail,-\n");
 }
 
 test "codemode revert: e:revert() restores the file one edit changed; a second call reverts nothing" {

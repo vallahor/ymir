@@ -501,7 +501,8 @@ pub const Coordination = struct {
                 else => return .{ .text = "wait: ids is a list of run ids: wait{ids={\"yw_...\"}, seconds=30}", .failed = true },
             };
             const ended = coordination.wait_run(arena, id, if (notice.len == 0) wait_ms else 0, &notice, stop) catch |err| return failed(arena, "wait", err);
-            const state: []const u8 = if (ended.state) |known| @tagName(known) else "";
+            const known = ended.state orelse return .{ .text = try std.fmt.allocPrint(arena, "worker: no worker {s}", .{id}), .failed = true };
+            const state: []const u8 = @tagName(known);
             if (index > 0) out.writer.writeByte(',') catch return error.OutOfMemory;
             std.json.Stringify.value(id, .{}, &out.writer) catch return error.OutOfMemory;
             out.writer.writeByte(':') catch return error.OutOfMemory;
@@ -1633,6 +1634,11 @@ test "runner coordination: a stop ends wait{} at once" {
     const run_wait = try Coordination.helper_call(&coordination, arena.allocator(), .wait, "{\"ids\":[\"yw_c\"],\"seconds\":3600}", &stop);
     try testing.expect(clock.wall_ms() - run_started < Coordination.WAIT_SLICE_MS);
     try testing.expectEqualStrings("yw_c running\n", run_wait.text);
+
+    // A wait on a run that is not there fails and names it.
+    const none = try Coordination.helper_call(&coordination, arena.allocator(), .wait, "{\"ids\":[\"yw_c\",\"w1\"],\"seconds\":0}", &stop);
+    try testing.expect(none.failed);
+    try testing.expectEqualStrings("worker: no worker w1", none.text);
 }
 
 test "risk review: wait{} on a done worker says its review runs; a finished review follows its answer" {
@@ -1826,7 +1832,7 @@ test "runner coordination: consult{} with context=full seeds the consultant with
 
     // Another context is refused before a run starts.
     const bad = try codemode.run(gpa, arena, catalog, "local _, e = pcall(consult, {question='q', context='all'}) return e", options);
-    try testing.expectEqualStrings("[string \"codemode\"]:1: consult: context is handoff or full, not \"all\"", bad.text);
+    try testing.expectEqualStrings("consult: context is handoff or full, not \"all\"", bad.text);
     try testing.expectEqual(@as(usize, 0), host.scheduler.actor.entries.items.len);
 
     const thread = try std.Thread.spawn(.{}, TestHost.serve, .{&host});

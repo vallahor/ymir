@@ -1132,7 +1132,12 @@ pub fn grep(arena: std.mem.Allocator, context: *const Context, args: Args, struc
         },
         else => .model,
     };
-    const context_lines: u32 = @intCast(std.math.clamp(args.int("context") orelse 0, 0, CONTEXT_MAX));
+    const context_given: i64 = switch (args.get("context") orelse std.json.Value{ .integer = 0 }) {
+        .integer => |n| n,
+        else => -1,
+    };
+    if (context_given < 0 or context_given > std.math.maxInt(u32)) return fail(arena, "context must be an integer from 0 to 4294967295", .{});
+    const context_lines: u32 = @intCast(@min(context_given, CONTEXT_MAX));
     // A context shows the plain lines; without expand they name their definitions.
     const nav = form == .model and context_lines > 0;
     if (nav) form = .plain;
@@ -1219,7 +1224,7 @@ pub fn grep(arena: std.mem.Allocator, context: *const Context, args: Args, struc
     }
     if (run.total == 0) {
         const hint = args.boolean("literal") and std.mem.findAny(u8, pattern, "|*+?()[]\\") != null;
-        const details = if (structured) try json(arena, .{ .items = &[_]u8{}, .truncated = truncated }) else "";
+        const details = if (structured) try json(arena, .{ .items = [_]GrepItem{}, .truncated = truncated }) else "";
         return .{ .text = if (hint) NO_MATCHES ++ ". " ++ LITERAL_HINT else NO_MATCHES, .details_json = details };
     }
     var out: Io.Writer.Allocating = .init(arena);
@@ -1889,6 +1894,26 @@ test "harness files: a cancel and the deadline stop grep and find" {
     const grep_late = try grep(arena, &fixture.context, Args.parse(arena, "{\"pattern\":\"main\"}"), false, passed);
     try testing.expect(grep_late.failed);
     try testing.expect(std.mem.startsWith(u8, grep_late.text, "grep stopped at its 120 s limit"));
+}
+
+test "harness files: grep with no match gives an empty items list; a context out of 0 to 2^32-1 fails" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try fixture.put("src/a.zig", "fn main() void {}\n");
+    var flag: std.atomic.Value(bool) = .init(false);
+    const search: Search = .{ .stop = .{ .io = testing.io, .flag = &flag } };
+    const none = try grep(arena, &fixture.context, Args.parse(arena, "{\"pattern\":\"absent_name\"}"), true, search);
+    try testing.expect(!none.failed);
+    try testing.expectEqualStrings("{\"items\":[],\"truncated\":false}", none.details_json);
+    const text_context = try grep(arena, &fixture.context, Args.parse(arena, "{\"pattern\":\"main\",\"context\":\"2\"}"), true, search);
+    try testing.expect(text_context.failed);
+    try testing.expectEqualStrings("context must be an integer from 0 to 4294967295", text_context.text);
+    const negative_context = try grep(arena, &fixture.context, Args.parse(arena, "{\"pattern\":\"main\",\"context\":-1}"), false, search);
+    try testing.expect(negative_context.failed);
+    const number_context = try grep(arena, &fixture.context, Args.parse(arena, "{\"pattern\":\"main\",\"context\":2}"), false, search);
+    try testing.expect(!number_context.failed);
 }
 
 test "harness files: a backend's files get the walk's order and folder rules" {

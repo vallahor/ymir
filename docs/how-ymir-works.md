@@ -253,6 +253,11 @@ run(source):
   call. Reads still run.
 - With `"fail"` or `"any"`, a failed call gives its text or its table as its value.
 
+A failed run quotes the line its error names (`>    N | code`). A streamed run reports a run error as if it had
+no code (`server/src/codemode/codemode.zig:Runner.streamed`): no quoted line unless the error's own note holds it (a
+type error on a nil value, with a caret), no hint that reads the code and no "did not run" line. A syntax error and
+a name that the check before the run finds keep the quoted line.
+
 A failed run ends with the calls that already ran, so the model does not repeat their effects. Past 8 calls the list
 counts the calls per tool and shows the last 8 (`server/src/codemode/codemode.zig:RAN_MAX`).
 
@@ -283,7 +288,9 @@ code runs before a script. `tools.NAME` of a helper is the same helper, unless a
 set of names is `server/src/codemode/helpers.zig:Helper`; the fields, the usage line and the return text of each helper
 are comptime tables (`server/src/codemode/helpers.zig:SPECS`). `signature(name)` gives the usage line, `contract(name)`
 the same as a table. An error of a helper called from the script names the line of that call
-(`[string "codemode"]:N:`). A named field one edit from a field that is not given is taken as that field (`pth` as
+(`[string "codemode"]:N:`); a coordination helper (all but `transcript`) gives its error with no position
+(`server/src/codemode/helpers.zig:at_caller`). When `read_lines` cannot read its file, or the grep of `around`
+fails, the run fails as that `read` or `grep` call would, with the tool's own text. A named field one edit from a field that is not given is taken as that field (`pth` as
 `path`); another unknown field is an error that lists the fields. A text result of a helper prints as its `text`, and
 its methods are the string functions (`r:match(p)`).
 

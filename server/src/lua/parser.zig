@@ -283,6 +283,7 @@ pub const Parser = struct {
         try p.statement();
         for (mark..p.stack.items.len) |_| {
             try p.ast.top_spans.append(p.arena, .{ .start = start, .end = p.last_end });
+            try p.ast.top_nodes_end.append(p.arena, @intCast(p.ast.nodes.len));
         }
     }
 

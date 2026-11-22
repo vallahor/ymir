@@ -326,7 +326,7 @@ test "workers tools: msg call and reply; wait ends the turn with its kind; query
     defer reply.deinit(testing.allocator);
     try testing.expectEqualStrings("because", reply.text);
     const waited = try rig.go("return tools.wait({ids={\"yw_a\"}}, {structured=true}).wait.kind");
-    try testing.expect(std.mem.find(u8, waited.text, "worker") != null);
+    try testing.expectEqualStrings("worker", waited.text);
     const rows = try rig.go("return tools.query{from=\"mail\"}");
     try testing.expect(std.mem.find(u8, rows.text, "2 rows") != null);
     const bad = try rig.go("return tools.query({from=\"steps\"}, {expect=\"fail\"})");

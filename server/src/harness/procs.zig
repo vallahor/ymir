@@ -783,6 +783,20 @@ pub const Procs = struct {
         return null;
     }
 
+    /// The numbers of the jobs that a call can still read, in slot order.
+    pub fn job_numbers(procs: *Procs, out: *[SLOTS_MAX]u32) []const u32 {
+        procs.mutex.lockUncancelable(procs.io);
+        defer procs.mutex.unlock(procs.io);
+        var count: usize = 0;
+        for (procs.slots) |slot| {
+            if (slot.job and slot.phase != .free and slot.phase != .releasing) {
+                out[count] = slot.job_number;
+                count += 1;
+            }
+        }
+        return out[0..count];
+    }
+
     pub fn job_number(procs: *Procs, id: SlotId) u32 {
         return procs.slots[@backingInt(id)].job_number;
     }

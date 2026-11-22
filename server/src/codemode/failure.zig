@@ -67,8 +67,9 @@ pub const Failure = struct {
 };
 
 /// The top-level statements of `ast` with what their calls do: a call of a catalog tool takes
-/// the tool's effect, a helper call its kind. A call belongs to the last statement that starts
-/// at or before its line.
+/// the tool's effect, a helper call its kind. A call belongs to the statement whose nodes hold
+/// it; without the node counts of the parse, to the last statement that starts at or before its
+/// line.
 pub fn statements(arena: Allocator, ast: *const Ast, catalog: catalog_module.Catalog) Allocator.Error![]const Stmt {
     if (ast.body == 0) return &.{};
     const nodes = ast.nodes.slice();
@@ -80,12 +81,15 @@ pub fn statements(arena: Allocator, ast: *const Ast, catalog: catalog_module.Cat
         const next = if (i + 1 < out.len) out[i + 1].line else 0;
         st.head = try head(arena, ast.source, st.line, next);
     }
-    for (nodes.items(.kind), nodes.items(.data), lines) |kind, data, line| {
+    const nodes_end = ast.top_nodes_end.items;
+    const by_node = nodes_end.len == ids.len;
+    for (nodes.items(.kind), nodes.items(.data), lines, 0..) |kind, data, line, id| {
         if (kind != .call) continue;
         const callee = prerun.callee_name(ast, data.lhs) orelse continue;
         const effect = effect_of(catalog, callee);
         if (effect == .none) continue;
-        const at = stmt_at(out, @intCast(@max(line, 0))) orelse continue;
+        const of_node = if (by_node) stmt_of_node(nodes_end, @intCast(id)) else null;
+        const at = of_node orelse stmt_at(out, @intCast(@max(line, 0))) orelse continue;
         if (@backingInt(effect) > @backingInt(out[at].effect)) out[at].effect = effect;
     }
     return out;
@@ -102,6 +106,16 @@ fn effect_of(catalog: catalog_module.Catalog, callee: prerun.Callee) Effect {
     if (trace_module.ENTRIES.contains(helper)) return .write;
     if (READS.contains(helper)) return .read;
     return .none;
+}
+
+/// The index of the statement that holds node `id`: the first whose node count is above it.
+fn stmt_of_node(nodes_end: []const u32, id: u32) ?usize {
+    const at = std.sort.upperBound(u32, nodes_end, id, order_u32);
+    return if (at < nodes_end.len) at else null;
+}
+
+fn order_u32(id: u32, end: u32) std.math.Order {
+    return std.math.order(id, end);
 }
 
 /// The index of the last statement that starts at or before `line`.
