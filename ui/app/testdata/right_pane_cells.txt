@@ -1,0 +1,138 @@
+frame cell 150x16
+rectangle 0,0 150x16 color=background radius=none tag=app
+scissor_start 63.5,0 6x1
+text 64.5,0 4x1 role=ui color=muted "ymir"
+scissor_end 0,0 0x0
+text 70.5,0 1x1 role=small color=faint "›" icon=chevron_right
+scissor_start 72.5,0 13x1
+text 73.5,0 11x1 role=ui color=strong "New session"
+scissor_end 0,0 0x0
+text 85.5,0 1x1 role=ui color=muted "⋯" icon=more
+rectangle 147,0 2x1 color=surface radius=round tag=panel_pair
+rectangle 147,0 1x1 color=selection radius=round tag=toggle_side
+text 147,0 1x1 role=ui color=strong "◧" icon=panel_left
+rectangle 148,0 1x1 color=selection radius=round tag=toggle_diff
+text 148,0 1x1 role=ui color=strong "◨" icon=panel_right
+scissor_start 0,1 28x15
+rectangle 0,1 28x15 color=surface radius=none tag=sidebar_card
+text 2,1 8x1 role=bold color=text "Sessions"
+text 22,1 5x1 role=ui color=muted "n new"
+scissor_start 0,2 27x14
+scissor_start 2,2 17x1
+text 2,2 14x1 role=ui color=text "Fix the parser"
+scissor_end 0,0 0x0
+text 20,2 7x1 role=ui color=accent "running"
+rectangle 0,3 27x1 color=selection radius=none tag=session_1
+text 0,3 1x1 role=ui color=accent "●"
+scissor_start 2,3 20x1
+text 2,3 6x1 role=ui color=strong "s_beta"
+scissor_end 0,0 0x0
+text 23,3 4x1 role=ui color=muted "idle"
+scissor_start 2,4 13x1
+text 2,4 14x1 role=ui color=text "Write the docs"
+scissor_end 0,0 0x0
+text 16,4 11x1 role=ui color=warning "interrupted"
+scissor_end 0,0 0x0
+border 0,1 28x15 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar_card
+scissor_end 0,0 0x0
+scissor_start 28,1 77x15
+text 30,1 12x1 role=ui color=muted "No items yet"
+scissor_start 28,12 77x3
+rectangle 28,12 77x3 color=surface radius=none tag=prompt
+text 29,13 6x1 role=ui color=faint "Prompt"
+border 28,12 77x3 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
+scissor_end 0,0 0x0
+scissor_start 28,15 77x1
+text 80,15 8x1 role=ui color=muted "no model" tag=status_model
+text 89,15 10x1 role=ui color=muted "-/- tokens" tag=status_tokens
+text 100,15 5x1 role=ui color=muted "$0.00" tag=status_cost
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+scissor_start 105,1 45x15
+rectangle 105,1 45x15 color=surface radius=none tag=right_card
+rectangle 106,1 10x1 color=raised radius=round tag=panel_tab
+text 107,1 1x1 role=ui color=strong "±" icon=file_diff
+text 109,1 4x1 role=ui color=strong "Diff"
+text 114,1 1x1 role=ui color=muted "×" icon=close
+text 116,1 1x1 role=ui color=muted "+" icon=plus
+text 148,1 1x1 role=ui color=muted "⤢" icon=expand
+scissor_start 106,2 44x1
+text 108,2 7x1 role=ui color=text "Changes"
+text 115,2 1x1 role=small color=faint "▾" icon=chevron_down
+scissor_start 117,2 4x1
+text 117,2 4x1 role=small color=muted "main"
+scissor_end 0,0 0x0
+text 121,2 1x1 role=small color=faint "→" icon=arrow_right
+text 123,2 4x1 role=small color=text "main"
+text 127,2 1x1 role=small color=faint "▾" icon=chevron_down
+text 131,2 4x1 role=mono color=diff_add "+238"
+text 135,2 1x1 role=ui color=muted "↻" icon=refresh
+text 137,2 1x1 role=ui color=muted "⊟" icon=collapse_all
+rectangle 139,2 4x1 color=background radius=round tag=views
+rectangle 139,2 2x1 color=selection radius=round tag=stacked
+text 139,2 1x1 role=ui color=strong "☰" icon=stacked
+text 141,2 1x1 role=ui color=muted "◫" icon=split
+rectangle 143,2 2x1 color=selection radius=round tag=wrap
+text 143,2 1x1 role=ui color=strong "↩" icon=wrap
+text 145,2 1x1 role=ui color=muted "¶" icon=whitespace
+text 147,2 1x1 role=ui color=muted "⊢" icon=tree
+border 106,2 44x1 color=border kind=thin radius=none width=0,0,0,1 tag=diff_toolbar
+scissor_end 0,0 0x0
+scissor_start 106,3 44x13
+scissor_start 106,3 44x1
+rectangle 106,3 44x1 color=raised radius=none tag=file_0
+text 107,3 1x1 role=ui color=muted "▾" icon=chevron_down
+text 109,3 1x1 role=ui color=muted "▯" icon=file
+scissor_start 111,3 20x1
+text 111,3 7x1 role=ui color=muted "ui/app/"
+text 118,3 13x1 role=ui color=strong "diff_view.zig"
+scissor_end 0,0 0x0
+text 131,3 1x1 role=ui color=muted "⧉" icon=copy
+text 133,3 1x1 role=ui color=muted "▯" icon=file
+text 145,3 4x1 role=mono color=diff_add "+142"
+scissor_end 0,0 0x0
+scissor_start 106,4 44x1
+rectangle 106,4 44x1 color=raised radius=none tag=file_1
+text 107,4 1x1 role=ui color=muted "▾" icon=chevron_down
+text 109,4 1x1 role=ui color=muted "▯" icon=file
+scissor_start 111,4 17x1
+text 111,4 7x1 role=ui color=muted "ui/app/"
+text 118,4 10x1 role=ui color=strong "toasts.zig"
+scissor_end 0,0 0x0
+text 128,4 1x1 role=ui color=muted "⧉" icon=copy
+text 130,4 1x1 role=ui color=muted "▯" icon=file
+text 146,4 3x1 role=mono color=diff_add "+61"
+scissor_end 0,0 0x0
+scissor_start 106,5 44x1
+rectangle 106,5 44x1 color=raised radius=none tag=file_2
+text 107,5 1x1 role=ui color=muted "▾" icon=chevron_down
+text 109,5 1x1 role=ui color=muted "▯" icon=file
+scissor_start 111,5 18x1
+text 111,5 5x1 role=ui color=muted "docs/"
+text 116,5 13x1 role=ui color=strong "gui-parity.md"
+scissor_end 0,0 0x0
+text 129,5 1x1 role=ui color=muted "⧉" icon=copy
+text 131,5 1x1 role=ui color=muted "▯" icon=file
+text 146,5 3x1 role=mono color=diff_add "+23"
+scissor_end 0,0 0x0
+scissor_start 106,6 44x1
+rectangle 106,6 44x1 color=raised radius=none tag=file_3
+text 107,6 1x1 role=ui color=muted "▾" icon=chevron_down
+text 109,6 1x1 role=ui color=muted "▯" icon=file
+scissor_start 111,6 9x1
+text 111,6 9x1 role=ui color=strong "build.zig"
+scissor_end 0,0 0x0
+text 120,6 1x1 role=ui color=muted "⧉" icon=copy
+text 122,6 1x1 role=ui color=muted "▯" icon=file
+text 146,6 3x1 role=mono color=diff_add "+12"
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+border 105,1 45x15 color=border kind=thin radius=none width=1,0,0,0 tag=right_card
+scissor_end 0,0 0x0
+rectangle 109,12 40x3 z=5 color=surface radius=round tag=toast
+scissor_start 110,13 29x1 z=5
+text 110,13 20x1 z=5 role=ui color=text "model not found: foo"
+scissor_end 0,0 0x0
+text 141,13 4x1 z=5 role=ui color=text "Copy"
+text 147,13 1x1 z=5 role=ui color=muted "×" icon=close
+border 109,12 40x3 color=danger kind=thin radius=round width=1,1,1,1 tag=toast
