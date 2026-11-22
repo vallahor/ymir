@@ -1,6 +1,6 @@
 //! The popups and the status row through the ymui testing renderer, in both metric sets: the
-//! card of an approval and of a select dialog (a trap with its keys), the `/` palette with its
-//! levels and Escape back, the `@` file list, the tag of a shell line, and the status row with
+//! card of an approval and of a select dialog (a trap with its keys), the `/` menu over the
+//! composer, the settings navigation with its levels and Escape back, the `@` file list, the tag of a shell line, and the status row with
 //! the spinner that stops when the terminal loses the focus, and its model with a "no key" mark.
 //! The theme picker: its filter, its preview, Escape back to the theme in force and Enter.
 
@@ -177,11 +177,13 @@ test "app card: a select dialog in the flow, 2 picks, Escape cancels, in pixels"
     try select_frames(pixels, "card_select_flow_pixels.txt");
 }
 
-/// `/` opens the palette; Enter opens the settings and a setting's values; Escape goes back one
-/// level at a time; a value is a `settings/write` intent, and the palette closes.
+/// `/` in the prompt opens the menu above it: the commands, the skills and the own rows, the
+/// first under the cursor. `/set` and Enter open the settings navigation; Enter opens a
+/// setting's values; Escape goes back one level at a time; a value is a `settings/write`
+/// intent, and the navigation closes.
 fn palette_frames(
     frame_metrics: Metrics,
-    comptime root_golden: []const u8,
+    comptime menu_golden: []const u8,
     comptime values_golden: []const u8,
 ) !void {
     var screen: Screen = .{};
@@ -191,21 +193,27 @@ fn palette_frames(
     const t = &screen.t;
     try t.type_char('/');
     try screen.settle();
-    try testing.expect(app.palette.shown);
-    try testing.expectEqualStrings("", app.composer.text());
+    try testing.expect(!app.palette.shown);
+    try testing.expect(app.menu.active);
+    try testing.expectEqualStrings("/", app.composer.text());
     try testing.expectEqual(Intent.palette_load, app.take_intent());
     try app.palette.fill(gpa, .{
         .commands = &.{.{ .name = "review", .description = "Review the diff" }},
+        .skills = &.{.{ .name = "zig-lang", .description = "Zig 0.17.1 core for any task" }},
     }, .{
         .models = &.{.{ .provider = "fake", .id = "m", .name = "Fake" }},
     }, &.{});
     try screen.settle();
-    try expect_golden(root_golden, t.recorded());
+    try testing.expect(screen.ctx.find_tag("menu_body") != null);
+    try testing.expect(screen.ctx.find_tag("menu_selected") != null);
+    try expect_golden(menu_golden, t.recorded());
 
     try t.write_text("set");
     try t.press_key(.enter, .{});
     try screen.settle();
+    try testing.expect(app.palette.shown);
     try testing.expectEqual(.settings, app.palette.level);
+    try testing.expectEqualStrings("", app.composer.text());
     try t.write_text("search");
     try t.press_key(.enter, .{});
     try screen.settle();
@@ -222,63 +230,94 @@ fn palette_frames(
     try testing.expectEqual(0, app.palette.cursor);
     try t.press_key(.escape, .{});
     try screen.settle();
-    try testing.expectEqual(.root, app.palette.level);
-    try testing.expect(app.palette.shown);
-    try t.press_key(.escape, .{});
-    try screen.settle();
     try testing.expect(!app.palette.shown);
     try testing.expectEqual(Intent.none, app.take_intent());
 
-    // Again, down to the settings row and to a value: Enter writes it, and the palette closes.
-    try t.type_char('/');
-    try t.press_key(.down, .{});
+    // Again, to a value: Enter writes it, and the navigation closes.
+    try t.write_text("/settings");
     try t.press_key(.enter, .{});
+    try screen.settle();
     try t.write_text("sea");
     try t.press_key(.enter, .{});
     try t.press_key(.down, .{});
     try t.press_key(.enter, .{});
     try screen.settle();
     try testing.expect(!app.palette.shown);
-    try testing.expectEqual(.root, app.palette.level);
+    try testing.expectEqual(.settings, app.palette.level);
     const chosen: Intent = .{ .write_setting = .{ .setting = .{ .setting = search, .value = 1 } } };
     try testing.expectEqual(chosen, app.take_intent());
 }
 
-test "app palette: levels, Escape back one level, a setting's value, in cells" {
-    try palette_frames(cells, "palette_root_cells.txt", "palette_values_cells.txt");
+test "app slash menu: the rows above the prompt, /settings opens the navigation, in cells" {
+    try palette_frames(cells, "slash_menu_cells.txt", "palette_values_cells.txt");
 }
 
-test "app palette: levels, Escape back one level, a setting's value, in pixels" {
-    try palette_frames(pixels, "palette_root_pixels.txt", "palette_values_pixels.txt");
+test "app slash menu: the rows above the prompt, /settings opens the navigation, in pixels" {
+    try palette_frames(pixels, "slash_menu_pixels.txt", "palette_values_pixels.txt");
 }
 
-test "app palette: Up and Down wrap at the ends; a changed filter puts the cursor on the first row" {
+/// `/settings` and Enter: the navigation at the settings.
+fn open_settings(screen: *Screen) !void {
+    try screen.t.write_text("/settings");
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expect(screen.app.palette.shown);
+    try testing.expectEqual(.settings, screen.app.palette.level);
+}
+
+test "app slash menu: the word after / filters; Up and Down wrap; a new word puts the cursor on the first row" {
     var screen: Screen = .{};
     try screen.init(cells);
     defer screen.deinit();
     const app = &screen.app;
-    try app.palette.fill(gpa, .{ .commands = &.{.{ .name = "review" }} }, .{}, &.{});
+    try app.palette.fill(gpa, .{
+        .commands = &.{ .{ .name = "review" }, .{ .name = "reload_settings" } },
+        .skills = &.{.{ .name = "zig-lang" }},
+    }, .{}, &.{});
     try screen.t.type_char('/');
     try screen.settle();
     var buffer: [palette_file.ROWS_MAX]palette_file.Row = undefined;
-    const last: u32 = @intCast(app.palette.rows(&app.status, &buffer).len - 1);
+    const all = app.menu.rows(&app.palette, &app.status, &buffer).len;
+    // The commands, the skill and the own rows: settings, theme, grammars.
+    try testing.expectEqual(3 + palette_file.OWN_ROWS, all);
     try screen.t.press_key(.up, .{});
     try screen.settle();
-    try testing.expectEqual(last, app.palette.cursor);
+    try testing.expectEqual(all - 1, app.menu.cursor);
     try screen.t.press_key(.down, .{});
     try screen.settle();
-    try testing.expectEqual(0, app.palette.cursor);
+    try testing.expectEqual(0, app.menu.cursor);
     try screen.t.press_key(.down, .{});
-    try screen.t.write_text("se");
     try screen.settle();
-    try testing.expectEqual(0, app.palette.cursor);
-    try screen.t.press_key(.down, .{});
+    try testing.expectEqual(1, app.menu.cursor);
+    // The text after `/` is the filter: the composer holds it.
+    try screen.t.write_text("re");
+    try screen.settle();
+    try testing.expectEqualStrings("/re", app.composer.text());
+    try testing.expectEqual(0, app.menu.cursor);
+    const kept = app.menu.rows(&app.palette, &app.status, &buffer);
+    try testing.expectEqualStrings("review", kept[0].label);
+    try testing.expectEqualStrings("reload_settings", kept[1].label);
+    try screen.t.write_text("load");
+    try screen.settle();
+    try testing.expectEqual(1, app.menu.rows(&app.palette, &app.status, &buffer).len);
+    // A skill is `skill:NAME`.
     try screen.t.press_key(.backspace, .{});
     try screen.settle();
-    try testing.expectEqual(0, app.palette.cursor);
+    try testing.expect(app.menu.active);
+    try testing.expectEqualStrings("/reloa", app.composer.text());
+    app.composer.set_text("");
+    try screen.t.write_text("/skill:z");
+    try screen.settle();
+    const skill = app.menu.rows(&app.palette, &app.status, &buffer);
+    try testing.expectEqualStrings("skill:zig-lang", skill[0].label);
+    try screen.t.press_key(.tab, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("/skill:zig-lang ", app.composer.text());
+    try testing.expect(!app.menu.active);
+    try testing.expectEqual(Intent.none, app.take_intent());
 }
 
-test "app palette: a command goes into the composer; / in a typed text is text" {
+test "app slash menu: Tab and Enter put a command in the prompt; Enter on its name sends it" {
     var screen: Screen = .{};
     try screen.init(cells);
     defer screen.deinit();
@@ -291,10 +330,70 @@ test "app palette: a command goes into the composer; / in a typed text is text" 
     try testing.expect(!app.palette.shown);
     try testing.expectEqualStrings("/review ", app.composer.text());
     try testing.expectEqual(Intent.none, app.take_intent());
+    // `/` in a typed text is text.
     try screen.t.type_char('/');
     try screen.settle();
-    try testing.expect(!app.palette.shown);
+    try testing.expect(!app.menu.active);
     try testing.expectEqualStrings("/review /", app.composer.text());
+    // The text names the command: Enter sends it.
+    app.composer.set_text("");
+    try screen.t.write_text("/review");
+    try screen.settle();
+    try testing.expect(app.menu.visible(&app.palette, &app.status));
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expectEqual(Intent.submit, app.take_intent());
+}
+
+test "app slash menu: Escape closes it and keeps the text; the prompt takes the next keys" {
+    var screen: Screen = .{};
+    try screen.init(cells);
+    defer screen.deinit();
+    const app = &screen.app;
+    try app.palette.fill(gpa, .{ .commands = &.{.{ .name = "review" }} }, .{}, &.{});
+    try screen.t.write_text("/re");
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("menu_body") != null);
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("menu_body") == null);
+    try testing.expectEqualStrings("/re", app.composer.text());
+    try testing.expectEqual(app_file.Pane.composer, app.focus);
+    try testing.expectEqual(Intent.none, app.take_intent());
+    // Up and Down with the menu closed are the composer's; typing goes in.
+    try screen.t.write_text("v x");
+    try screen.settle();
+    try testing.expectEqualStrings("/rev x", app.composer.text());
+    try testing.expect(!app.menu.active);
+    // A new `/` word opens the menu again.
+    app.composer.set_text("");
+    try screen.t.write_text("/r");
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("menu_body") != null);
+}
+
+test "app slash menu: /theme and /grammars run; /settings is the one way to the settings" {
+    var screen: Screen = .{};
+    try screen.init(cells);
+    defer screen.deinit();
+    const app = &screen.app;
+    try app.palette.fill(gpa, .{}, .{}, &.{});
+    var buffer: [palette_file.ROWS_MAX]palette_file.Row = undefined;
+    try screen.t.write_text("/search");
+    try screen.settle();
+    // No setting is a top row.
+    try testing.expectEqual(0, app.menu.rows(&app.palette, &app.status, &buffer).len);
+    app.composer.set_text("");
+    try screen.t.write_text("/grammars");
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expectEqual(Intent{ .grammars_status = .asked }, app.take_intent());
+    try testing.expectEqualStrings("", app.composer.text());
+    try screen.t.write_text("/theme");
+    try screen.t.press_key(.tab, .{});
+    try screen.settle();
+    try testing.expect(app.palette.shown);
+    try testing.expectEqual(.themes, app.palette.level);
 }
 
 test "app palette: with no model listed the models level says to type provider/id; Enter writes it" {
@@ -303,7 +402,7 @@ test "app palette: with no model listed the models level says to type provider/i
     defer screen.deinit();
     const app = &screen.app;
     try app.palette.fill(gpa, .{}, .{}, &.{});
-    try screen.t.type_char('/');
+    try open_settings(&screen);
     try screen.t.write_text("model");
     try screen.t.press_key(.enter, .{});
     try screen.settle();
@@ -327,7 +426,7 @@ test "app palette: Enter on a boolean asks for one write at its scope; the palet
         .{ .key = "auto_download", .type = .boolean, .scopes = &.{ .global, .project } },
     };
     try app.palette.fill(gpa, .{}, .{}, &settings);
-    try screen.t.type_char('/');
+    try open_settings(&screen);
     try screen.t.write_text("auto");
     try screen.t.press_key(.enter, .{});
     try screen.settle();
@@ -340,7 +439,7 @@ test "app palette: Enter on a boolean asks for one write at its scope; the palet
     try testing.expectEqual(wire.WriteScope.project, write.scope);
     // The written value shows beside the key; Enter on it again turns it off.
     app.take_setting("auto_download", .{ .bool = true });
-    try screen.t.type_char('/');
+    try open_settings(&screen);
     try screen.t.write_text("auto");
     try screen.t.press_key(.enter, .{});
     try screen.settle();
@@ -348,8 +447,8 @@ test "app palette: Enter on a boolean asks for one write at its scope; the palet
     try testing.expectEqual(Intent{ .write_setting = off }, app.take_intent());
 }
 
-/// `/theme` and Enter: the themes, with the cursor on the theme in force. The palette asks for
-/// its lists first.
+/// `/theme` and Enter: the themes, with the cursor on the theme in force. The menu asks for
+/// the lists first.
 fn open_themes(screen: *Screen) !void {
     try screen.t.type_char('/');
     try screen.t.write_text("theme");
@@ -419,7 +518,7 @@ test "app themes: an arrow shows the theme at once; Escape shows the theme in fo
     try testing.expectEqual(background_of(.targino), background(&screen));
     try screen.t.press_key(.escape, .{});
     try screen.settle();
-    try testing.expectEqual(.root, app.palette.level);
+    try testing.expect(!app.palette.shown);
     try testing.expectEqual(background_of(.catppuccin_mocha), background(&screen));
     try testing.expectEqual(Intent.none, app.take_intent());
 }
@@ -452,9 +551,7 @@ test "app themes: the settings open the picker; Escape goes back to the theme se
     try screen.init(cells);
     defer screen.deinit();
     const app = &screen.app;
-    try screen.t.type_char('/');
-    try screen.t.write_text("set");
-    try screen.t.press_key(.enter, .{});
+    try open_settings(&screen);
     try screen.t.write_text("theme");
     try screen.t.press_key(.enter, .{});
     try screen.settle();

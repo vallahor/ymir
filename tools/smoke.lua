@@ -13,7 +13,8 @@
 -- Checks: the usage exit code (2); a run whose fake model calls codemode once to read a file, edit a file and run a
 -- bash command, then answers (exit 0, the file changed on disk, the tool output, the result object); a run whose
 -- provider is gone (exit 1, an error result); ymir-tui in a pseudo terminal of 120 by 40 (`pty.spawn`), driven by keys:
--- the grammar card of the project's Python files, whose `n` writes `never` to the project's local settings,
+-- the grammar notice of the project's Python files, the `/grammars` card, whose `n` writes `never` to the project's
+-- local settings,
 -- a new session, a prompt, the reply (wrapped: its last word shows) and the edit's diff, Ctrl+B hides the sidebar,
 -- Ctrl+C exits 0 and restores the terminal; ymir with SDL's dummy video driver (no display): the gallery and the app
 -- screen on the same host draw 3 frames each and exit 0 within 2 s; offscreen captures of the gallery and the app
@@ -167,8 +168,16 @@ local function tui_screen(vars)
   local started = time.clock()
   if not wait_for("tui: the sidebar shows", "Sessions") then return h:kill() end
   h:send("n")
-  -- The new session's project has Python files and no Python grammar: the card asks first, and takes the keys.
+  -- The new session's project has Python files and no Python grammar: the card of the first open is a notice above
+  -- the prompt, and the prompt keeps the keys. `/grammars` opens the menu above the prompt; Enter asks for the card
+  -- that takes the keys.
   if not wait_for("tui: the grammar card offers the missing grammars", "Install the missing grammars?") then
+    return h:kill()
+  end
+  h:send("/grammars")
+  if not wait_for("tui: / opens the menu above the prompt", "the tree-sitter grammars") then return h:kill() end
+  h:send("\r")
+  if not wait_for("tui: /grammars opens the card with its keys", "n never for this project") then
     return h:kill()
   end
   h:send("n")

@@ -1,0 +1,54 @@
+frame cell 100x20
+rectangle 0,0 100x20 color=background radius=none tag=app
+rectangle 0,0 28x20 color=surface radius=none tag=sidebar
+text 0,0 8x1 role=bold color=text "Sessions"
+text 22,0 5x1 role=ui color=muted "n new"
+scissor_start 0,1 27x19
+rectangle 0,1 27x1 color=raised radius=none tag=session_0
+text 0,1 1x1 role=ui color=accent "●"
+scissor_start 2,1 20x1
+text 2,1 14x1 role=ui color=strong "Fix the parser"
+scissor_end 0,0 0x0
+text 23,1 4x1 role=ui color=muted "idle"
+scissor_end 0,0 0x0
+border 0,0 28x20 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar
+text 28,0 12x1 role=ui color=muted "No items yet"
+scissor_start 28,16 72x3
+rectangle 28,16 72x3 color=surface radius=none tag=prompt
+text 29,17 1x1 role=ui color=text "/"
+border 28,16 72x3 color=focus kind=focus radius=none width=1,1,1,1 tag=prompt
+scissor_end 0,0 0x0
+scissor_start 28,19 72x1
+text 75,19 8x1 role=ui color=muted "no model" tag=status_model
+text 84,19 10x1 role=ui color=muted "-/- tokens" tag=status_tokens
+text 95,19 5x1 role=ui color=muted "$0.00" tag=status_cost
+scissor_end 0,0 0x0
+rectangle 28,9 72x7 z=10 color=raised radius=round tag=menu
+scissor_start 29,10 70x1 z=10
+rectangle 29,10 70x1 z=10 color=selection radius=none tag=menu_selected
+text 29,10 1x1 z=10 role=mono color=strong "/"
+text 30,10 6x1 z=10 role=mono color=strong "review"
+text 37,10 15x1 z=10 role=small color=faint "Review the diff" tag=menu_detail
+scissor_end 0,0 0x0
+scissor_start 29,11 70x1 z=10
+text 29,11 1x1 z=10 role=mono color=text "/"
+text 30,11 14x1 z=10 role=mono color=text "skill:zig-lang"
+text 45,11 28x1 z=10 role=small color=faint "Zig 0.17.1 core for any task" tag=menu_detail
+scissor_end 0,0 0x0
+scissor_start 29,12 70x1 z=10
+text 29,12 1x1 z=10 role=mono color=text "/"
+text 30,12 8x1 z=10 role=mono color=text "settings"
+text 39,12 29x1 z=10 role=small color=faint "the settings and their values" tag=menu_detail
+scissor_end 0,0 0x0
+scissor_start 29,13 70x1 z=10
+text 29,13 1x1 z=10 role=mono color=text "/"
+text 30,13 5x1 z=10 role=mono color=text "theme"
+text 36,13 31x1 z=10 role=small color=faint "the color theme, with a preview" tag=menu_detail
+scissor_end 0,0 0x0
+scissor_start 29,14 70x1 z=10
+text 29,14 1x1 z=10 role=mono color=text "/"
+text 30,14 8x1 z=10 role=mono color=text "grammars"
+text 39,14 51x1 z=10 role=small color=faint "the tree-sitter grammars of the project's languages" tag=menu_detail
+scissor_end 0,0 0x0
+border 28,9 72x7 color=border kind=thin radius=round width=1,1,1,1 tag=menu
+caret 30,17 1x1 shape=bar

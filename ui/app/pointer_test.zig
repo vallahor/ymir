@@ -402,7 +402,9 @@ test "app pointer: a press on an open popup stays in the popup, not in the pane 
     defer screen.deinit();
     try testing.expectEqual(.modal, screen.app.popup_style);
     screen.app.focus = .composer;
-    try screen.t.type_char('/');
+    try screen.t.write_text("/settings");
+    try screen.settle();
+    try screen.t.press_key(.enter, .{});
     try screen.settle();
     try testing.expect(screen.app.palette.shown);
     const cursor = screen.app.view.cursor;
@@ -423,7 +425,9 @@ test "app pointer: a press after the key that opens a popup, in one frame, stays
     defer screen.deinit();
     screen.app.focus = .composer;
     // The palette's box over the timeline pane, from an earlier opening.
-    try screen.t.type_char('/');
+    try screen.t.write_text("/settings");
+    try screen.settle();
+    try screen.t.press_key(.enter, .{});
     try screen.settle();
     const palette = try screen.box("palette");
     const position: Point = .{ .x = palette.x + palette.width / 2, .y = palette.y + 0.5 };
@@ -434,8 +438,11 @@ test "app pointer: a press after the key that opens a popup, in one frame, stays
     try testing.expect(!screen.app.modal_shown);
     const cursor = screen.app.view.cursor;
 
-    // `/` and a press in one frame: the palette opens and takes the press.
-    try screen.t.type_char('/');
+    // Enter on the menu's `/settings` and a press in one frame: the palette opens and takes
+    // the press.
+    try screen.t.write_text("/settings");
+    try screen.settle();
+    try screen.t.press_key(.enter, .{});
     try screen.press(position, 1);
     try screen.settle();
     try testing.expect(screen.app.palette.shown);
@@ -449,10 +456,11 @@ test "app pointer: a press before a key in one frame gives the pane the key" {
     defer screen.deinit();
     screen.app.focus = .timeline;
     try screen.settle();
-    // The press gives the composer the keys; its `/` opens the palette.
+    // The press gives the composer the keys; its `/` goes in and opens the menu.
     try screen.t.click(try Testing.center_of(screen.ctx, "prompt"));
     try screen.t.type_char('/');
     try screen.settle();
     try testing.expectEqual(.composer, screen.app.focus);
-    try testing.expect(screen.app.palette.shown);
+    try testing.expectEqualStrings("/", screen.app.composer.text());
+    try testing.expect(screen.app.menu.active);
 }

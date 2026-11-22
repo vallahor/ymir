@@ -468,7 +468,7 @@ const Run = struct {
     }
 };
 
-test "tui app: an approval card opens and y answers it; the / palette sets a setting" {
+test "tui app: an approval card opens and y answers it; /settings sets a setting" {
     if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
     var run: Run = .{};
     try run.start(&.{ "--tool", "echo hi", "--text", "Approved and done" }, &.{
@@ -489,9 +489,13 @@ test "tui app: an approval card opens and y answers it; the / palette sets a set
     defer testing.allocator.free(shown);
     try testing.expect(std.mem.find(u8, shown, "Allow this tool call?") == null);
 
-    // `/` opens the palette with the settings in it; "search" and Enter open its values;
-    // Down and Enter write the second value and go back to the top.
+    // `/` opens the menu above the prompt; `/settings` and Enter open the settings; "search"
+    // and Enter open its values; Down and Enter write the second value.
     try run.write("/");
+    try run.wait_for("the settings and their values");
+    try run.write("settings");
+    try run.wait_for("/settings");
+    try run.write("\r");
     try run.wait_for("type to filter");
     try run.write("search\r");
     try run.wait_for("Settings › search");
@@ -505,6 +509,29 @@ test "tui app: an approval card opens and y answers it; the / palette sets a set
     });
     try testing.expectEqual(1, read.settings.len);
     try testing.expectEqualStrings("rg", read.settings[0].value.string);
+    try run.quit();
+}
+
+test "tui app: the prompt takes keys after a send and after Escape closes the / menu" {
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    var run: Run = .{};
+    try run.start(&.{ "--text", "pong from the host" }, &.{});
+    defer run.stop();
+
+    try run.write("oi\r");
+    try run.wait_for("pong from the host");
+    // After the send the prompt still takes the keys.
+    try run.write("zebra");
+    try run.wait_for("zebra");
+    try run.write("\x7f\x7f\x7f\x7f\x7f");
+    // `/` and a word: the menu shows above the prompt; Escape closes it and keeps the text.
+    try run.write("/se");
+    try run.wait_for("the settings and their values");
+    try run.write("\x1b");
+    // A lone ESC is Escape only after the terminal parser's wait; ESC and a space is Alt+Space.
+    try testing.io.sleep(.fromMilliseconds(200), .awake);
+    try run.write(" now");
+    try run.wait_for("/se now");
     try run.quit();
 }
 

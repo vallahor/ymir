@@ -1,6 +1,8 @@
 //! The app state and its frame: the session sidebar, the timeline of the open session, the
 //! composer and the status row at the bottom, and one popup over them: the card of an open
-//! request, the grammar card, the `/` palette or the `@` file list. The frame reads its keys
+//! request, the grammar card, the settings navigation, the `/` menu or the `@` file list; the
+//! menu, the file list and the grammar notice float above the composer and leave it the keys.
+//! The frame reads its keys
 //! from the ymui context
 //! and draws with ymui elements and the frame's Metrics only; it does no I/O. What needs the
 //! server (open a session, make one, send a prompt or a shell line, interrupt, answer a
@@ -18,6 +20,7 @@ const composer_file = @import("composer.zig");
 const card_file = @import("card.zig");
 const palette_file = @import("palette.zig");
 const finder_file = @import("finder.zig");
+const slash_menu_file = @import("slash_menu.zig");
 const grammar_card_file = @import("grammar_card.zig");
 const status_file = @import("status.zig");
 
@@ -53,7 +56,7 @@ pub const SidebarChoice = enum(u8) { auto, shown, hidden };
 pub const PopupStyle = enum(u8) { modal, flow };
 
 /// The popup of a frame; at most one shows.
-pub const Popup = enum(u8) { none, card, grammars, palette, finder };
+pub const Popup = enum(u8) { none, card, grammars, palette, menu, finder };
 
 /// What the frame asks of the server.
 pub const Intent = union(enum) {
@@ -129,6 +132,7 @@ pub const App = struct {
     popup_style: PopupStyle = .modal,
     card: card_file.Card = .{},
     palette: palette_file.Palette = .{},
+    menu: slash_menu_file.SlashMenu = .{},
     finder: finder_file.Finder = .{},
     grammars: grammar_card_file.GrammarCard = .{},
     status: status_file.Status = .{},
@@ -345,14 +349,17 @@ pub const App = struct {
     }
 
     /// The frame for `ymui.renderer.run_frame` (its `build`): keys first, then the screens.
-    /// A popup takes the keys before the panes: the card and the palette take them all.
+    /// A popup takes the keys before the panes: the card and the navigation take them all; the
+    /// `/` menu and the `@` list take theirs before the composer.
     pub fn run(app: *App, ctx: *Context) Error!void {
         const frame_metrics = &ctx.metrics;
         try ctx.set_title(app.window_title());
         app.track_focus(ctx);
         const card_row: ?u32 = if (app.current() != null) app.card.sync(&app.timeline) else null;
-        // The grammar card waits while a request's card shows.
-        const grammars_shown = card_row == null and app.grammars.visible();
+        // The grammar card waits while a request's card shows. Its notice takes no key: the
+        // prompt keeps them.
+        const grammars_shown = card_row == null and app.grammars.visible() and
+            !app.grammars.notice();
         // A modal popup that opens in this frame has no box in the last layout, so no occluder
         // keeps the frame's presses from the panes under it. The presses before the first key
         // go first (a press gives a pane the keys); the later ones wait for the keys, because a
@@ -370,26 +377,37 @@ pub const App = struct {
         } else if (app.palette.shown) {
             if (app.palette.take_keys(ctx, &app.status)) |action| app.palette_action(action);
         } else {
-            if (app.focus == .composer) app.finder_keys(ctx);
+            if (app.focus == .composer) {
+                app.menu_keys(ctx);
+                app.finder_keys(ctx);
+            }
             app.take_keys(ctx);
-            // `/` opened the palette: it takes the keys of this frame that came after it.
+            // The menu opened the navigation: it takes the keys of this frame that came after.
             if (app.palette.shown) {
                 if (app.palette.take_keys(ctx, &app.status)) |action| app.palette_action(action);
             }
         }
         app.show_theme(ctx);
+        // A key of this frame may have changed the card's mode.
+        const notice = app.grammars.notice();
         const popup: Popup = if (card_row != null)
             .card
-        else if (app.grammars.visible())
+        else if (app.grammars.visible() and !notice)
             .grammars
         else if (app.palette.shown)
             .palette
+        else if (app.menu_shown())
+            .menu
         else if (app.finder.visible() and app.focus == .composer)
             .finder
+        else if (notice)
+            .grammars
         else
             .none;
+        // The popups that float above the composer leave it the keys.
+        const above = popup == .menu or popup == .finder or (popup == .grammars and notice);
         const modal = app.popup_style == .modal and
-            (popup == .card or popup == .grammars or popup == .palette);
+            (popup == .card or popup == .grammars or popup == .palette) and !above;
         if (modal and !app.modal_shown) {
             ctx.drop_presses(@src());
         } else {
@@ -422,19 +440,19 @@ pub const App = struct {
                 .width = frame_metrics.size.width - sidebar_width,
             });
         }
-        if (popup == .card or popup == .grammars or popup == .palette) {
-            try app.draw_popup(ctx, popup, card_row);
-        }
-        // The file list floats above the composer: its box is the list's parent.
+        if (popup != .none and !above) try app.draw_popup(ctx, popup, card_row);
+        // The menu, the file list and the grammar notice float above the composer: its box is
+        // their parent.
         _ = try ymui.column_begin(ctx, @src(), .{ .tag = "composer_area", .width = .grow });
-        if (popup == .finder) try app.draw_popup(ctx, popup, card_row);
+        if (above) try app.draw_popup(ctx, popup, card_row);
         const typed = try app.composer.draw(app.gpa, ctx, .{
-            .focused = app.focus == .composer and (popup == .none or popup == .finder),
+            .focused = app.focus == .composer and (popup == .none or above),
             .lines_max = prompt_lines,
         });
         ymui.column_end(ctx);
         if (typed.focused) app.focus = .composer;
         if (typed.submitted) app.ask(.submit);
+        app.follow_menu(ctx);
         if (app.finder.follow(app.composer.text()) and app.current() != null) app.ask(.find_files);
         if (status_lines > 0) try app.status.draw(ctx, app.turn_running());
         ymui.column_end(ctx);
@@ -444,10 +462,68 @@ pub const App = struct {
         }
         switch (popup) {
             .card => app.card.swallow_keys(ctx),
-            .grammars => app.grammars.swallow_keys(ctx),
+            .grammars => if (notice) app.late_keys(ctx) else app.grammars.swallow_keys(ctx),
             .palette => {},
-            .none, .finder => app.late_keys(ctx),
+            .none, .menu, .finder => app.late_keys(ctx),
         }
+    }
+
+    /// The `/` menu shows over the composer of an open session.
+    fn menu_shown(app: *const App) bool {
+        if (app.focus != .composer or app.current() == null) return false;
+        return app.menu.visible(&app.palette, &app.status);
+    }
+
+    /// The `/` menu's keys, before the composer's.
+    fn menu_keys(app: *App, ctx: *Context) void {
+        if (app.current() == null) return;
+        const text_now = app.composer.text();
+        const choice = app.menu.take_keys(ctx, &app.palette, &app.status, text_now) orelse return;
+        app.menu_choice(ctx, choice);
+    }
+
+    /// The menu follows the composer's new text; the keys that waited for it act. A `/` word
+    /// asks for the lists of the session once.
+    fn follow_menu(app: *App, ctx: *Context) void {
+        const was_active = app.menu.active;
+        if (app.menu.follow(app.composer.text())) ctx.refresh(@src());
+        if (app.current() == null) return;
+        if (!was_active and app.menu.active and !app.palette.loaded) app.ask(.palette_load);
+        if (app.menu.take_pending(&app.palette, &app.status)) |choice| app.menu_choice(ctx, choice);
+    }
+
+    /// A menu row: a command or a skill goes into the composer; `settings` and `theme` open the
+    /// navigation and `grammars` asks for the grammar card, with the `/` word gone.
+    fn menu_choice(app: *App, ctx: *Context, choice: slash_menu_file.Choice) void {
+        ctx.refresh(@src());
+        const action = switch (choice) {
+            .submit => return app.ask(.submit),
+            .row => |action| action,
+        };
+        switch (action) {
+            .insert => |index| {
+                const entry = app.palette.entries.items[index];
+                const name = app.palette.text(entry.name);
+                var buffer: [palette_file.STORE_BYTES_MAX / 1024]u8 = undefined;
+                const value = std.mem.print(&buffer, "/{s} ", .{name}) catch name;
+                app.composer.set_text(value);
+            },
+            .settings => {
+                app.composer.set_text("");
+                app.palette.open_settings();
+            },
+            .themes => {
+                app.composer.set_text("");
+                app.palette.open_themes(&app.status);
+            },
+            .grammars => {
+                app.composer.set_text("");
+                app.ask(.{ .grammars_status = .asked });
+            },
+            // The menu's rows are the top rows only.
+            .open, .chosen => unreachable,
+        }
+        _ = app.menu.follow(app.composer.text());
     }
 
     /// The lines a popup takes in the frame flow.
@@ -457,6 +533,7 @@ pub const App = struct {
             .card => app.card.frame_lines(app.timeline.row(card_row.?)),
             .grammars => app.grammars.frame_lines(),
             .palette => app.palette.frame_lines(&app.status),
+            .menu => app.menu.frame_lines(&app.palette, &app.status),
             .finder => app.finder.frame_lines(),
         };
     }
@@ -465,9 +542,13 @@ pub const App = struct {
     fn draw_popup(app: *App, ctx: *Context, popup: Popup, card_row: ?u32) Error!void {
         var options: ymui.layer.LayerOptions = switch (popup) {
             .none => return,
-            .card, .grammars => .{ .layer = .modal, .placement = .center },
+            .grammars => if (app.grammars.notice())
+                .{ .layer = .menu, .placement = .above }
+            else
+                .{ .layer = .modal, .placement = .center },
+            .card => .{ .layer = .modal, .placement = .center },
             .palette => .{ .layer = .modal, .placement = .top },
-            .finder => .{ .layer = .menu, .placement = .above },
+            .menu, .finder => .{ .layer = .menu, .placement = .above },
         };
         options.card.tag = @tagName(popup);
         switch (app.popup_style) {
@@ -484,8 +565,11 @@ pub const App = struct {
                 const view = app.timeline.row(card_row.?);
                 if (try app.card.draw(ctx, view)) |answer| app.ask(.{ .respond = answer });
             },
-            .grammars => try app.grammars.draw(ctx),
+            .grammars => {
+                if (try app.grammars.draw(ctx)) |answer| app.grammar_answer(answer);
+            },
             .palette => try app.palette.draw(ctx, &app.status),
+            .menu => try app.menu.draw(ctx, &app.palette, &app.status),
             .finder => try app.finder.draw(ctx),
         }
         switch (app.popup_style) {
@@ -553,23 +637,12 @@ pub const App = struct {
         ctx.refresh(@src());
     }
 
-    /// What the palette's Enter chose: a command goes into the composer; a model or a value
-    /// goes to the server.
+    /// What the navigation's Enter chose: a model or a value goes to the server.
     fn palette_action(app: *App, action: palette_file.Action) void {
         switch (action) {
-            .insert => |index| {
-                const entry = app.palette.entries.items[index];
-                const name = app.palette.text(entry.name);
-                var buffer: [palette_file.STORE_BYTES_MAX / 1024]u8 = undefined;
-                const slash = if (std.mem.startsWith(u8, name, "/")) "" else "/";
-                const value = std.mem.print(&buffer, "{s}{s} ", .{ slash, name }) catch name;
-                app.composer.set_text(value);
-                app.focus = .composer;
-            },
             .chosen => |chosen| app.ask(.{ .write_setting = chosen }),
-            .grammars => app.ask(.{ .grammars_status = .asked }),
-            // The palette opens its own levels.
-            .settings, .open => {},
+            // The navigation opens its own levels; the top rows are the menu's.
+            .settings, .themes, .open, .insert, .grammars => {},
         }
     }
 
@@ -608,14 +681,6 @@ pub const App = struct {
                 else => continue,
             };
             const pane = app.focus;
-            if (pane == .composer and app.opens_palette(key)) {
-                ctx.handle(event, @src());
-                app.palette.open();
-                if (!app.palette.loaded) app.ask(.palette_load);
-                // The palette takes the frame's other keys from the next frame on.
-                ctx.refresh(@src());
-                return;
-            }
             const key_command = command_of(key, pane) orelse continue;
             ctx.handle(event, @src());
             switch (key_command) {
@@ -633,12 +698,6 @@ pub const App = struct {
                 },
             }
         }
-    }
-
-    /// `/` in an empty composer of an open session opens the palette.
-    fn opens_palette(app: *const App, key: ymui.event.Key) bool {
-        if (key.code != .codepoint or key.codepoint != '/' or !key.mods.is_none()) return false;
-        return app.composer.len == 0 and app.current() != null;
     }
 
     fn sidebar_key(app: *App, key_command: KeyCommand) void {
