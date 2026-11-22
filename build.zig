@@ -483,6 +483,12 @@ fn add_gui(
         .file = b.path("ui/gui/stb_truetype.c"),
         .flags = &.{"-std=c11"},
     });
+    if (target.result.os.tag == .macos) {
+        rasterizer.root_module.addCSourceFile(.{ .file = b.path("ui/gui/system_font.m") });
+        gui.linkSystemLibrary("objc", .{});
+        for ([_][]const u8{ "AppKit", "CoreFoundation", "CoreText", "CoreGraphics" }) |framework|
+            gui.linkFramework(framework, .{});
+    }
     gui.linkLibrary(rasterizer);
     // The tests use the SDL types and constants only: no window, and no SDL library to link.
     // They link the rasterizer: the font tests draw glyphs.
