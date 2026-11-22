@@ -605,6 +605,8 @@ pub const App = struct {
         }
         try frame_layout.cards_begin(ctx, @src());
         if (cards.sidebar > 0) {
+            const zone = ctx.zone_begin(@src());
+            defer ctx.zone_end(zone);
             try frame_layout.card_begin(ctx, @src(), .sidebar, cards.sidebar);
             if (frame_metrics.unit == .pixel) {
                 _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = sizes.gap } });
@@ -630,6 +632,8 @@ pub const App = struct {
             .card_row = card_row,
         });
         if (cards.right > 0) {
+            const zone = ctx.zone_begin(@src());
+            defer ctx.zone_end(zone);
             try frame_layout.card_begin(ctx, @src(), .right, cards.right);
             const pane_action = try diff_view.draw(&app.diff, ctx, app.panel_maxed);
             if (pane_action != .none) ctx.refresh(@src());
@@ -740,6 +744,8 @@ pub const App = struct {
 
     /// The center card: the timeline, a popup, the composer and the status row.
     fn draw_center(app: *App, ctx: *Context, center: Center) Error!void {
+        const zone = ctx.zone_begin(@src());
+        defer ctx.zone_end(zone);
         const lines_total = center.lines_total;
         const popup = center.popup;
         const above = center.above;

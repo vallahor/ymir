@@ -4,6 +4,16 @@
 #define CLAY_IMPLEMENTATION
 #include "clay.h"
 
+// Text nodes receive a Clay id instead of our element id. Keep the actual id for hit
+// tests and inspection, including text that has no visible render commands.
+uint32_t ymui_open_text(Clay_String text, Clay_TextElementConfig config) {
+    Clay_Context *ctx = Clay_GetCurrentContext();
+    int32_t before = ctx->layoutElements.length;
+    Clay__OpenTextElement(text, config);
+    if (ctx->layoutElements.length == before) return 0;
+    return ctx->layoutElements.internalArray[before].id;
+}
+
 const uint32_t ymui_clay_layout[] = {
     sizeof(Clay_String),
     sizeof(Clay_ElementId),
