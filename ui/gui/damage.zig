@@ -1,6 +1,5 @@
 //! Damage in physical pixels. Compare the ordered paint stream on each tile, not command IDs.
-//! The caller supplies clipped visible bounds and fingerprints all inputs that affect the pixels,
-//! including geometry, clip, color and image content. Hash collisions can conceal a change.
+//! Fingerprints can reject a tile, but equality also requires an exact ordered stream match.
 const std = @import("std");
 const paint = @import("paint.zig");
 const Rgba = @import("ymui").command.Rgba;
@@ -10,10 +9,20 @@ pub const tile_size: u32 = 64;
 // 256 KiB for both frames. This includes an 8K display in either orientation.
 const TILE_COUNT_MAX: u32 = 16 * 1024;
 
+// One scratch pool for candidate clean tiles, shared across all unmatched operations.
+// A tile that exhausts the pool repaints; other tiles can still prove an exact match.
+const MEMBER_COUNT_MAX = 64 * 1024;
+const DIRTY = std.math.maxInt(u32);
+const Member = struct { op: u32, next: u32 };
+
 pub const Result = struct { dirty_count: u32, total_count: u32 };
 
 pub const Grid = struct {
     hashes: []u64,
+    heads: []u32,
+    members: []Member,
+    member_count: u32 = 0,
+    background: Rgba = .{},
     current: u32 = 0,
     width: u32 = 0,
     height: u32 = 0,
@@ -23,10 +32,20 @@ pub const Grid = struct {
     all_dirty: bool = true,
 
     pub fn init(gpa: std.mem.Allocator) std.mem.Allocator.Error!Grid {
-        return .{ .hashes = try gpa.alloc(u64, 2 * TILE_COUNT_MAX) };
+        const hashes = try gpa.alloc(u64, 2 * TILE_COUNT_MAX);
+        errdefer gpa.free(hashes);
+        const heads = try gpa.alloc(u32, TILE_COUNT_MAX);
+        errdefer gpa.free(heads);
+        return .{
+            .hashes = hashes,
+            .heads = heads,
+            .members = try gpa.alloc(Member, MEMBER_COUNT_MAX),
+        };
     }
 
     pub fn deinit(self: *Grid, gpa: std.mem.Allocator) void {
+        gpa.free(self.members);
+        gpa.free(self.heads);
         gpa.free(self.hashes);
         self.* = undefined;
     }
@@ -46,19 +65,50 @@ pub const Grid = struct {
             self.invalidate();
             return false;
         }
-        self.all_dirty = force or self.phase != .finished or self.width != width or self.height != height;
+        self.all_dirty = force or self.phase != .finished or self.width != width or
+            self.height != height or !std.meta.eql(self.background, background);
+        self.member_count = 0;
+        @memset(self.heads[0 .. columns * rows], 0);
+        self.background = background;
         self.phase = .recording;
         self.current = TILE_COUNT_MAX - self.current;
         self.width = width;
         self.height = height;
         self.columns = columns;
         self.rows = rows;
-        const seed = std.hash.Wyhash.hash(0, &.{ background.r, background.g, background.b, background.a });
-        @memset(self.hashes[self.current..][0 .. columns * rows], seed);
+        @memset(self.hashes[self.current..][0 .. columns * rows], 0);
         return true;
     }
 
+    pub fn reuse_hashes(self: *Grid) void {
+        assert(self.phase == .recording);
+        assert(!self.all_dirty);
+        const previous = TILE_COUNT_MAX - self.current;
+        const count = self.columns * self.rows;
+        @memcpy(self.hashes[self.current..][0..count], self.hashes[previous..][0..count]);
+    }
+
     pub fn add(self: *Grid, bounds: paint.PixelRect, fingerprint: u64) void {
+        self.visit(bounds, .hash, fingerprint, {});
+    }
+
+    pub fn remember(self: *Grid, bounds: paint.PixelRect, op: u32) void {
+        self.visit(bounds, .push, op, {});
+    }
+
+    pub fn confirm(self: *Grid, bounds: paint.PixelRect, op: u32, list: anytype) void {
+        self.visit(bounds, .pop, op, list);
+    }
+
+    const Action = enum { hash, push, pop };
+
+    fn visit(
+        self: *Grid,
+        bounds: paint.PixelRect,
+        comptime action: Action,
+        value: anytype,
+        list: anytype,
+    ) void {
         assert(self.phase == .recording);
         const x0 = @max(0, bounds.x);
         const y0 = @max(0, bounds.y);
@@ -69,9 +119,30 @@ pub const Grid = struct {
         const first = @as(u32, @intCast(x0)) / tile_size;
         const last = @divCeil(@as(u32, @intCast(x1)), tile_size);
         for (@as(u32, @intCast(y0)) / tile_size..@divCeil(@as(u32, @intCast(y1)), tile_size)) |y| {
-            const row = self.current + y * self.columns;
-            for (self.hashes[row + first .. row + last]) |*hash| {
-                hash.* = std.hash.Wyhash.hash(hash.*, std.mem.asBytes(&fingerprint));
+            const row = y * self.columns;
+            for (row + first..row + last) |i| {
+                const hash = &self.hashes[self.current + i];
+                if (action == .hash) {
+                    hash.* = std.hash.Wyhash.hash(hash.*, std.mem.asBytes(&value));
+                    continue;
+                }
+                const head = &self.heads[i];
+                if (head.* == DIRTY or hash.* != self.hashes[TILE_COUNT_MAX - self.current + i])
+                    continue;
+                if (action == .push) {
+                    if (self.member_count == MEMBER_COUNT_MAX) {
+                        head.* = DIRTY;
+                        continue;
+                    }
+                    self.members[self.member_count] = .{ .op = value, .next = head.* };
+                    self.member_count += 1;
+                    head.* = self.member_count;
+                } else if (head.* == 0) {
+                    head.* = DIRTY;
+                } else {
+                    const member = self.members[head.* - 1];
+                    head.* = if (list.same(value, member.op)) member.next else DIRTY;
+                }
             }
         }
     }
@@ -83,8 +154,9 @@ pub const Grid = struct {
         if (self.all_dirty) return .{ .dirty_count = count, .total_count = count };
         const previous = TILE_COUNT_MAX - self.current;
         var dirty: u32 = 0;
-        for (self.hashes[self.current..][0..count], self.hashes[previous..][0..count]) |a, b| {
-            dirty += @intFromBool(a != b);
+        const current = self.hashes[self.current..][0..count];
+        for (current, self.hashes[previous..][0..count], 0..) |a, b, i| {
+            dirty += @intFromBool(a != b or self.heads[i] != 0);
         }
         return .{ .dirty_count = dirty, .total_count = count };
     }
@@ -93,7 +165,9 @@ pub const Grid = struct {
         assert(self.phase == .finished);
         assert(tile_x < self.columns and tile_y < self.rows);
         const i = tile_y * self.columns + tile_x;
-        return self.all_dirty or self.hashes[self.current + i] != self.hashes[TILE_COUNT_MAX - self.current + i];
+        const previous = TILE_COUNT_MAX - self.current;
+        return self.all_dirty or self.heads[i] != 0 or
+            self.hashes[self.current + i] != self.hashes[previous + i];
     }
 
     pub fn tile_rect(self: *const Grid, x: u32, y: u32) paint.PixelRect {
@@ -117,7 +191,8 @@ test "damage follows old and new bounds on move and removal" {
     try std.testing.expect(grid.begin(129, 65, .{}, false));
     grid.add(left, 1);
     try std.testing.expectEqual(Result{ .dirty_count = 6, .total_count = 6 }, grid.finish());
-    try std.testing.expectEqual(paint.PixelRect{ .x = 128, .y = 64, .width = 1, .height = 1 }, grid.tile_rect(2, 1));
+    const corner: paint.PixelRect = .{ .x = 128, .y = 64, .width = 1, .height = 1 };
+    try std.testing.expectEqual(corner, grid.tile_rect(2, 1));
     try std.testing.expect(grid.begin(129, 65, .{}, false));
     grid.add(right, 2);
     try std.testing.expectEqual(2, grid.finish().dirty_count);
@@ -172,4 +247,31 @@ test "damage bounds capacity and invalidates after fallback" {
     try std.testing.expectEqual(TILE_COUNT_MAX, grid.finish().dirty_count);
     try std.testing.expect(grid.begin(0, 1, .{}, false));
     try std.testing.expectEqual(Result{ .dirty_count = 0, .total_count = 0 }, grid.finish());
+}
+
+test "gui damage: a tile hash collision cannot hide changed paint" {
+    const List = @import("replay.zig").List;
+    const view: paint.PixelRect = .{ .x = 0, .y = 0, .width = 128, .height = 64 };
+    const patch: paint.PixelRect = .{ .x = 4, .y = 7, .width = 16, .height = 16 };
+    const neighbor: paint.PixelRect = .{ .x = 96, .y = 7, .width = 16, .height = 16 };
+    var grid = try Grid.init(std.testing.allocator);
+    defer grid.deinit(std.testing.allocator);
+    var list = try List.init(std.testing.allocator);
+    defer list.deinit();
+    var collision: u64 = 0;
+    for ([_]u8{ 1, 0, 1 }, 0..) |red, frame| {
+        try std.testing.expect(grid.begin(128, 64, .{}, false));
+        list.reset(view);
+        list.add_fill(view, .{ .a = 255 });
+        list.add_fill(patch, .{ .r = red, .a = 127 });
+        list.add_fill(neighbor, .{ .b = 72, .a = 255 });
+        list.add_fill(patch, .{ .r = 1 - red, .a = 127 });
+        list.fingerprint(&grid);
+        _ = grid.finish();
+        if (frame == 0) collision = grid.hashes[grid.current];
+        // Give the cached tile the next frame's hash before any comparisons begin.
+        if (frame == 1) grid.hashes[grid.current] = collision;
+    }
+    try std.testing.expect(grid.is_dirty(0, 0));
+    try std.testing.expect(!grid.is_dirty(1, 0));
 }

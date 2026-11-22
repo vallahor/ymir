@@ -20,21 +20,28 @@ const Storage = struct {
 pub const List = struct {
     gpa: std.mem.Allocator,
     storage: *Storage,
+    previous: *Storage,
+    previous_count: u32 = 0,
     view: Rect = EMPTY,
     clip: Rect = EMPTY,
     op_count: u32 = 0,
     overflow: bool = false,
 
     pub fn init(gpa: std.mem.Allocator) std.mem.Allocator.Error!List {
-        return .{ .gpa = gpa, .storage = try gpa.create(Storage) };
+        const storage = try gpa.create(Storage);
+        errdefer gpa.destroy(storage);
+        return .{ .gpa = gpa, .storage = storage, .previous = try gpa.create(Storage) };
     }
 
     pub fn deinit(list: *List) void {
+        list.gpa.destroy(list.previous);
         list.gpa.destroy(list.storage);
         list.* = undefined;
     }
 
     pub fn reset(list: *List, view: Rect) void {
+        std.mem.swap(*Storage, &list.previous, &list.storage);
+        list.previous_count = list.op_count;
         list.view = view;
         list.clip = view;
         list.op_count = 0;
@@ -75,10 +82,31 @@ pub const List = struct {
         list.op_count += 1;
     }
 
-    /// Grid.add(self, ink: Rect, fingerprint: u64) void folds entries in paint order.
+    pub fn same(list: *const List, new: u32, old: u32) bool {
+        const a = list.storage;
+        const b = list.previous;
+        return std.meta.eql(a.ink[new], b.ink[old]) and std.meta.eql(a.clip[new], b.clip[old]) and
+            std.meta.eql(a.rgba[new], b.rgba[old]) and
+            std.meta.eql(a.primitive[new], b.primitive[old]);
+    }
+
     /// Call only on a complete list; on overflow the caller must paint the frame directly.
     pub fn fingerprint(list: *const List, grid: anytype) void {
         std.debug.assert(!list.overflow);
+        var first: u32 = 0;
+        var old = list.previous_count;
+        var new = list.op_count;
+        if (!grid.all_dirty) {
+            while (first < @min(old, new) and list.same(first, first)) first += 1;
+            if (first == old and first == new) {
+                grid.reuse_hashes();
+                return;
+            }
+            while (old > first and new > first and list.same(new - 1, old - 1)) {
+                old -= 1;
+                new -= 1;
+            }
+        }
         const s = list.storage;
         for (s.ink[0..list.op_count], 0..) |ink, i| {
             var hash = std.hash.Wyhash.init(0);
@@ -88,6 +116,15 @@ pub const List = struct {
             std.hash.autoHash(&hash, s.primitive[i]);
             grid.add(ink, hash.final());
         }
+        if (grid.all_dirty) return;
+
+        // Once equal ends are removed, compare only the middle projected onto each tile.
+        // Push old indices backwards so the new stream consumes them in paint order.
+        while (old > first) {
+            old -= 1;
+            grid.remember(list.previous.ink[old], old);
+        }
+        for (first..new) |i| grid.confirm(s.ink[i], @intCast(i), list);
     }
 };
 
@@ -108,7 +145,12 @@ pub const Stats = struct {
 
 /// Backend supplies fill and image. Stats accumulate across all regions of a frame.
 /// Each backend call receives the exact intersection; no renderer clip state is needed.
-pub fn replay(list: *const List, backend: anytype, region: Rect, stats: anytype) !void {
+pub fn replay(
+    list: *const List,
+    backend: anytype,
+    region: Rect,
+    stats: anytype,
+) @TypeOf(backend.*).Error!void {
     std.debug.assert(!list.overflow);
     const s = list.storage;
     for (s.ink[0..list.op_count], 0..) |ink, i| {
@@ -144,16 +186,17 @@ test "gui replay: crop an atlas image at the viewport, clip and dirty region" {
     const region: Rect = .{ .x = 1, .y = 2, .width = 3, .height = 4 };
     const color: Rgba = .{ .a = 128 };
     const Backend = struct {
+        pub const Error = error{TestExpectedEqual};
         calls: u32 = 0,
 
-        pub fn fill(b: *@This(), rect: Rect, rgba: Rgba) !void {
+        pub fn fill(b: *@This(), rect: Rect, rgba: Rgba) Error!void {
             try std.testing.expectEqual(0, b.calls);
             try std.testing.expectEqual(region, rect);
             try std.testing.expectEqual(color, rgba);
             b.calls += 1;
         }
 
-        pub fn image(b: *@This(), source: Area, rect: Rect, rgba: Rgba) !void {
+        pub fn image(b: *@This(), source: Area, rect: Rect, rgba: Rgba) Error!void {
             try std.testing.expectEqual(1, b.calls);
             try std.testing.expectEqual(Area{ .x = 14, .y = 25, .width = 2, .height = 4 }, source);
             try std.testing.expectEqual(Rect{ .x = 2, .y = 2, .width = 2, .height = 4 }, rect);
