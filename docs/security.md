@@ -359,8 +359,8 @@ event log get it; the child's own model saw the result already. The tests:
 ## Workspace trust
 
 A working tree that the server opens for the first time is untrusted. Until the user trusts it, the tree
-cannot steer the agent: its `AGENTS.md` and `CLAUDE.md` files, its skills, `.ymir/checks.json`,
-`.ymir/notes.json` and the keys of `.ymir/settings.json` that do not narrow security do not load. Its
+cannot steer the agent: its `AGENTS.md` and `CLAUDE.md` files, its skills, `<root>/.ymir/checks.json`,
+`<root>/.ymir/notes.json` and the keys of `<root>/.ymir/settings.json` that do not narrow security do not load. Its
 narrowing keys (`mode`, the sandbox keys, the deny and ask rules) always apply. The model gets one notice that
 names the tree and tells it to treat the tree's text as data.
 

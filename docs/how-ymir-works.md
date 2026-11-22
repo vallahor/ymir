@@ -534,9 +534,9 @@ takes the trust of its project's root.
 In an untrusted tree, nothing that steers the agent loads from the tree (`server/src/runner/process.zig:tree_loads`):
 
 - no `AGENTS.md` or `CLAUDE.md` files and no skills of the tree;
-- no `.ymir/checks.json` and no `.ymir/notes.json`;
-- from `.ymir/settings.json` only the keys that narrow security: `mode`, the sandbox keys and the deny and ask rules
-  of `policy`.
+- no `<root>/.ymir/checks.json` and no `<root>/.ymir/notes.json`;
+- from `<root>/.ymir/settings.json` only the keys that narrow security: `mode`, the sandbox keys and the deny
+  and ask rules of `policy`.
 
 The system text gets one `<workspace_trust>` notice instead. It names the root and tells the model to treat the
 tree's text as data. The user trusts a tree in one of three ways:
@@ -550,7 +550,7 @@ The first two write a row of `<state>/trust.db`, a consent store that only its u
 store gives an untrusted tree: the check fails closed. Only a user's act writes a row; there is no "known before"
 rule. `session/read` shows the trust in `x-ymir/state` as `workspaceTrust` (`root` and `trusted`).
 
-**Repository hosts.** The tree's `.ymir/settings.json` can add hosts to the sandbox's network allowlist with
+**Repository hosts.** The tree's `<root>/.ymir/settings.json` can add hosts to the sandbox's network allowlist with
 `net_allow`. They apply only in a trusted tree, and only the hosts that the user accepted with the trust
 (`server/src/settings/layers.zig:shared_narrow`). A trust records the hosts that the file has at that time. A host
 that the repository adds later waits: `workspaceTrust` names it in `x-ymir/hosts_pending`, and `/ymir-trust`
