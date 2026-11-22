@@ -63,7 +63,7 @@ comptime {
 /// A level of rows. `root` holds the commands, the skills and the own rows: the slash menu shows
 /// it. The navigation shows the others: `settings` lists the settings alone; `models`, `themes`,
 /// `values` and `edit` belong to one setting (`Palette.setting`).
-pub const Level = enum(u8) { root, settings, models, themes, values, edit };
+pub const Level = enum(u8) { root, settings, models, access, themes, values, edit };
 
 /// The filter line of the themes when it is empty.
 pub const THEME_PLACEHOLDER = "Select Theme...";
@@ -197,6 +197,24 @@ pub const Palette = struct {
         palette.top();
     }
 
+    pub const FooterMenu = enum { model, access };
+
+    pub fn open_footer(palette: *Palette, menu: FooterMenu) void {
+        palette.open_settings();
+        for (palette.schema.slice(), 0..) |entry, i| {
+            const matches = switch (menu) {
+                .model => entry.edit == .models,
+                .access => entry.edit == .choices and entry.known == status_file.MODE_SETTING,
+            };
+            if (matches) {
+                palette.setting = @intCast(i);
+                palette.level = if (menu == .model) .models else .access;
+                return;
+            }
+        }
+        palette.close();
+    }
+
     pub fn close(palette: *Palette) void {
         palette.shown = false;
         palette.top();
@@ -248,6 +266,7 @@ pub const Palette = struct {
         return switch (palette.level) {
             .root => "/",
             .settings => "Settings",
+            .access => "Access",
             .models, .themes, .values, .edit => {
                 const key = palette.schema.entries[palette.setting].key();
                 return std.mem.print(buffer, "Settings › {s}", .{key}) catch "Settings";
@@ -413,6 +432,7 @@ pub const Palette = struct {
         palette.schema.fill(settings);
         switch (palette.level) {
             .root, .settings => {},
+            .access => palette.open_footer(.access),
             .models, .themes, .values, .edit => {
                 palette.setting = palette.schema.find(key_buffer[0..key.len]) orelse
                     return palette.top();
@@ -553,6 +573,22 @@ pub const Palette = struct {
                     .action = .{ .chosen = chosen },
                 };
                 count += 1;
+            },
+            .access => {
+                for (status_file.MODE_NAMES, 0..) |label, index| {
+                    const value: u8 = @intCast(index);
+                    buffer[count] = .{ .label = label, .marked = status.current[status_file.MODE_SETTING] == value, .action = .{ .chosen = .{ .setting = .{ .setting = status_file.MODE_SETTING, .value = value } } } };
+                    count += 1;
+                }
+                for (palette.schema.slice()) |entry| {
+                    if (entry.edit != .choices or entry.known != status_file.SANDBOX_SETTING) continue;
+                    const on = status.current[entry.known] == 0;
+                    buffer[count] = .{ .label = "Sandbox", .marked = on, .action = .{ .chosen = .{
+                        .setting = .{ .setting = entry.known, .value = @intFromBool(on) },
+                    } } };
+                    count += 1;
+                    break;
+                }
             },
             .values => {
                 const known = palette.schema.entries[palette.setting].known;
@@ -783,7 +819,7 @@ pub const Palette = struct {
         } else if (listed.len == 0) {
             const empty = switch (palette.level) {
                 .models => if (palette.loaded) NO_MODEL_TEXT else "Loading",
-                .root, .settings, .themes, .values, .edit => "No match",
+                .root, .settings, .access, .themes, .values, .edit => "No match",
             };
             _ = try ymui.label(ctx, @src(), empty, .{ .color = .muted, .wrap = .none });
         }
@@ -908,7 +944,7 @@ fn hint(level: Level) []const u8 {
     return switch (level) {
         .root => "type to filter · ↑↓ · Enter run · Esc close",
         .settings => "type to filter · ↑↓ · Enter open or toggle · Esc close",
-        .models, .values => "type to filter · ↑↓ · Enter choose · Esc back",
+        .models, .access, .values => "type to filter · ↑↓ · Enter choose · Esc back",
         .themes => "type to filter · ↑↓ preview · Enter choose · Esc restore",
         .edit => "type a value · Enter set · Esc back",
     };
