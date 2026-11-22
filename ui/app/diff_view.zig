@@ -170,8 +170,29 @@ pub const DiffView = struct {
     copied: ?u32 = null,
     copied_at_ms: u64 = 0,
 
-    /// Takes the files and the branches; the sections start open.
+    /// A snapshot has no Git stat stream. Use the default tracked-path order.
     pub fn load(
+        view: *DiffView,
+        files: []const FileInput,
+        head_name: []const u8,
+        base_name: []const u8,
+    ) LoadError!void {
+        if (files.len > FILES_MAX) return error.TooManyFiles;
+        // Only the descriptors move. Patch bytes and their highlights stay together.
+        var sorted: [FILES_MAX]FileInput = undefined;
+        const items = sorted[0..files.len];
+        @memcpy(items, files);
+        for (items) |file| if (file.path.len > PATH_BYTES_MAX) return error.PathsTooLong;
+        std.sort.pdq(FileInput, items, {}, path_less);
+        return view.load_ordered(items, head_name, base_name);
+    }
+
+    fn path_less(_: void, lhs: FileInput, rhs: FileInput) bool {
+        return std.mem.order(u8, lhs.path, rhs.path) == .lt;
+    }
+
+    /// Git already put the files in its configured order. Keep it.
+    pub fn load_ordered(
         view: *DiffView,
         files: []const FileInput,
         head_name: []const u8,
@@ -816,7 +837,8 @@ test "diff view: load keeps the files, and refuses too many" {
         .{ .path = "b.md", .add = 2 },
     }, "main", "");
     try std.testing.expectEqual(2, view.count);
-    try std.testing.expectEqualStrings("b.md", view.path(1));
+    try std.testing.expectEqualStrings("b.md", view.path(0));
+    try std.testing.expectEqualStrings("src/a.zig", view.path(1));
     try std.testing.expectEqualStrings("HEAD", view.base());
     try std.testing.expectEqual(5, view.totals().add);
     try std.testing.expectEqual(1, view.totals().del);

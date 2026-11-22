@@ -406,7 +406,8 @@ pub const App = struct {
         const id = app.current() orelse return;
         const index = app.find_session(id);
         const group = if (index) |i| app.sessions.items[i].project else 0;
-        app.diff.load(files, app.side.projects[group].branch.get(), "HEAD") catch |err| {
+        const branch = app.side.projects[group].branch.get();
+        app.diff.load_ordered(files, branch, "HEAD") catch |err| {
             app.composer.set_notice(.failure, "Cannot display changes: {t}", .{err});
         };
     }
