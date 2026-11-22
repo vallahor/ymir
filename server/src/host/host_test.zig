@@ -13,6 +13,7 @@ const unix_socket = @import("../loop/root.zig").unix_socket;
 const SystemClock = @import("../clock.zig").SystemClock;
 const project = @import("../platform/project.zig");
 const codec = @import("../wire/codec.zig");
+const protocol = @import("../wire/protocol.zig");
 
 const WAIT_MS: c_int = 5000;
 const LINES_MAX = 32;
@@ -915,6 +916,349 @@ test "host workers: list shows a running worker; pause, resume, cancel and disca
     };
     const second_params = try std.mem.print(&params_buffer, "{{\"session\":\"{s}\"}}", .{second_id});
     try testing.expectEqualStrings("{}", try result_of(try request_and_update(&client, &buffer, &reply_buffer, 107, "workers/discard", second_params, "cancelled")));
+
+    host.request_stop();
+    thread.join();
+    joined = true;
+    try testing.expectEqual(@as(u8, 0), code);
+}
+
+/// Runs `git -C root args`; true: it exited 0.
+fn git_ok(io: std.Io, root: []const u8, args: []const []const u8) !bool {
+    var memory: [1 << 16]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&memory);
+    var argv: [12][]const u8 = undefined;
+    argv[0] = "git";
+    argv[1] = "-C";
+    argv[2] = root;
+    @memcpy(argv[3..][0..args.len], args);
+    const result = try std.process.run(fixed.allocator(), io, .{
+        .argv = argv[0 .. 3 + args.len],
+        .stdout_limit = .limited(1 << 12),
+        .stderr_limit = .limited(1 << 12),
+        .timeout = @import("../workers/prep.zig").git_deadline(io),
+    });
+    return result.term.success();
+}
+
+/// Asks workers/list until run `run` shows `state`.
+fn list_until_run(client: *LineIn, buffer: []u8, id: *u32, run: []const u8, state: []const u8) !void {
+    var needle_buffer: [96]u8 = undefined;
+    const needle = try std.mem.print(&needle_buffer, "\"session\":\"{s}\",\"state\":\"{s}\"", .{ run, state });
+    for (0..500) |_| {
+        id.* += 1;
+        const reply = try send_request(client, buffer, id.*, "workers/list", "{\"session\":\"s_1\"}");
+        if (std.mem.find(u8, reply, needle) != null) return;
+        sleep_ms(10);
+    }
+    return error.NotFound;
+}
+
+test "host workers: discard of a worker whose tree holds an uncommitted file removes the tree and the branch; a refused cleanup gives conflict after the cancel" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const store = @import("../store/store.zig");
+    const db_module = @import("../workers/db.zig");
+    const requests = @import("../workers/requests.zig");
+    const bell_module = @import("../workers/bell.zig");
+    const prep_module = @import("../workers/prep.zig");
+    const Run = @import("../workers/run.zig").Run;
+
+    var random: [4]u8 = undefined;
+    io.random(&random);
+    var base_buffer: [64]u8 = undefined;
+    const base = try std.fmt.bufPrint(&base_buffer, "/tmp/yg_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
+    try std.Io.Dir.cwd().createDirPath(io, base);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    const root = try paths.real_path(gpa, io, base);
+    defer gpa.free(root);
+    const listen_dir = try paths.join(gpa, .native, &.{ root, "l" });
+    defer gpa.free(listen_dir);
+    {
+        const db = try session_module.db_path(gpa, root, SESSION);
+        defer gpa.free(db);
+        var writer = try session_module.Writer.open(gpa, io, db, SESSION, 1);
+        writer.close();
+    }
+    var resolved = try project.resolve(gpa, io, root, true);
+    defer resolved.deinit(gpa);
+    const who = [_][]const u8{ "-c", "user.email=t@t", "-c", "user.name=t" };
+    try testing.expect(try git_ok(io, root, &.{ "init", "-q" }));
+    try testing.expect(try git_ok(io, root, &(who ++ [_][]const u8{ "commit", "-q", "--allow-empty", "-m", "init" })));
+
+    const worker_exe = try paths.join(gpa, .native, &.{ root, "fake_worker" });
+    defer gpa.free(worker_exe);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = worker_exe, .data = "#!/bin/sh\nexec sleep 30\n" });
+    const worker_exe_z = try gpa.dupeSentinel(u8, worker_exe, 0);
+    defer gpa.free(worker_exe_z);
+    try testing.expectEqual(@as(c_int, 0), c.chmod(worker_exe_z, 0o755));
+
+    const db_path = try paths.project_file(gpa, .native, root, .project_db);
+    defer gpa.free(db_path);
+    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(db_path).?);
+    const db_path_z = try gpa.dupeSentinel(u8, db_path, 0);
+    defer gpa.free(db_path_z);
+    var refusal: store.Refusal = undefined;
+    var db = try store.open(.project, db_path_z, .read_write, &refusal);
+    defer db.close();
+
+    // A run whose tree a person kept, and that runs again (as after a resume): the host's
+    // restart queues it, and it runs with its cleanup done.
+    const kept_tree = try paths.join(gpa, .native, &.{ root, prep_module.TREES_DIR, "yw_kept" });
+    defer gpa.free(kept_tree);
+    try testing.expect(try git_ok(io, root, &.{ "worktree", "add", "-q", "-b", prep_module.BRANCH_PREFIX ++ "yw_kept", kept_tree, "HEAD" }));
+    try db_module.run_put(db, gpa, &.{
+        .id = "yw_kept",
+        .parent = "sup:s_1",
+        .task = "t",
+        .state = .running,
+        .worktree = true,
+        .wt_path = kept_tree,
+        .wt_branch = prep_module.BRANCH_PREFIX ++ "yw_kept",
+        .cleanup = .done,
+        .cleanup_why = "kept by you: its worktrees and branches stay",
+    }, SESSION, null);
+
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var system_clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .projects = &.{.{ .id = &resolved.id, .root = root }},
+        .starter = stub.starter(),
+        .clock = system_clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+        .worker_exe = worker_exe,
+    }, &code });
+    var joined = false;
+    defer if (!joined) {
+        host.request_stop();
+        thread.join();
+    };
+    for (0..500) |_| {
+        if (ready.done.load(.acquire)) break;
+        sleep_ms(10);
+    }
+    try testing.expect(ready.done.load(.acquire));
+
+    const socket_path = try paths.join(gpa, .native, &.{ listen_dir, host.SOCKET_FILE });
+    defer gpa.free(socket_path);
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(client.fd);
+    var buffer: [1024]u8 = undefined;
+    var reply_buffer: [1 << 16]u8 = undefined;
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocol_version\":1}}\n");
+    _ = try client.expect("\"id\":1,");
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+    _ = try send_request(&client, &buffer, 2, "session/subscribe", "{\"session\":\"s_1\",\"snapshot\":\"none\"}");
+
+    // A run with its own tree, as a worker's start tool asks for it.
+    var run: Run = .{};
+    defer run.deinit(gpa);
+    try run.set(gpa, "id", "yw_gone");
+    try run.set(gpa, "parent", "sup:s_1");
+    try run.set(gpa, "task", "do");
+    run.worktree = true;
+    const call = try requests.send(db, gpa, "sup:s_1", .{ .kind = .start, .run = run }, system_clock.clock().wall_ms());
+    var ports_buffer: [4]u16 = undefined;
+    const ports = try db_module.bell_ports(db, requests.SCHEDULER_BELL, &ports_buffer);
+    try testing.expectEqual(@as(usize, 1), ports.len);
+    var bell = try bell_module.Bell.open(io);
+    defer bell.close(io);
+    bell.ring(io, ports[0]);
+    var started: ?db_module.Mail = null;
+    for (0..6000) |_| {
+        started = try db_module.reply_take(db, gpa, call);
+        if (started != null) break;
+        sleep_ms(5);
+    }
+    var got = started orelse return error.NoReply;
+    defer got.deinit(gpa);
+    try testing.expectEqualStrings("{\"ok\":true,\"id\":\"yw_gone\",\"error\":\"\"}", got.text);
+
+    var id: u32 = 10;
+    try list_until_run(&client, &buffer, &id, "yw_gone", "running");
+    try list_until_run(&client, &buffer, &id, "yw_kept", "running");
+    const tree = try paths.join(gpa, .native, &.{ root, prep_module.TREES_DIR, "yw_gone" });
+    defer gpa.free(tree);
+    const file = try paths.join(gpa, .native, &.{ tree, "new.txt" });
+    defer gpa.free(file);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = "work" });
+
+    // Discard: the run ends, then the cleanup removes the dirty tree and its branch with force.
+    try testing.expectEqualStrings("{}", try result_of(try request_and_update(&client, &buffer, &reply_buffer, 100, "workers/discard", "{\"session\":\"yw_gone\"}", "cancelled")));
+    var removed = false;
+    for (0..1000) |_| {
+        const tree_gone = if (std.Io.Dir.cwd().statFile(io, tree, .{})) |_| false else |_| true;
+        if (tree_gone and !try git_ok(io, root, &.{ "rev-parse", "--verify", "-q", prep_module.BRANCH_PREFIX ++ "yw_gone" })) {
+            removed = true;
+            break;
+        }
+        sleep_ms(10);
+    }
+    try testing.expect(removed);
+
+    // A discard whose cleanup is refused: the run is cancelled first, and the cancel stays;
+    // the reply is conflict, and the kept tree and its branch stay.
+    const refused = try send_request(&client, &buffer, 101, "workers/discard", "{\"session\":\"yw_kept\"}");
+    try testing.expect(std.mem.find(u8, refused, "\"kind\":\"conflict\"") != null);
+    try testing.expect(std.mem.find(u8, refused, "the run does not wait for its cleanup") != null);
+    try list_until_run(&client, &buffer, &id, "yw_kept", "cancelled");
+    _ = try std.Io.Dir.cwd().statFile(io, kept_tree, .{});
+    try testing.expect(try git_ok(io, root, &.{ "rev-parse", "--verify", "-q", prep_module.BRANCH_PREFIX ++ "yw_kept" }));
+
+    host.request_stop();
+    thread.join();
+    joined = true;
+    try testing.expectEqual(@as(u8, 0), code);
+}
+
+test "host workers: worker.updated is durable: the root session's runner stores it, and a client that subscribes again with after_seq gets it with its seq" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var random: [4]u8 = undefined;
+    io.random(&random);
+    var base_buffer: [64]u8 = undefined;
+    const base = try std.fmt.bufPrint(&base_buffer, "/tmp/yd_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
+    try std.Io.Dir.cwd().createDirPath(io, base);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    const root = try paths.real_path(gpa, io, base);
+    defer gpa.free(root);
+    const listen_dir = try paths.join(gpa, .native, &.{ root, "l" });
+    defer gpa.free(listen_dir);
+    // The test is the root session's runner: it holds the session's writer.
+    const db_path = try session_module.db_path(gpa, root, SESSION);
+    defer gpa.free(db_path);
+    var writer = try session_module.Writer.open(gpa, io, db_path, SESSION, 1);
+    defer writer.close();
+    var resolved = try project.resolve(gpa, io, root, true);
+    defer resolved.deinit(gpa);
+
+    const worker_exe = try paths.join(gpa, .native, &.{ root, "fake_worker" });
+    defer gpa.free(worker_exe);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = worker_exe, .data = "#!/bin/sh\nexec sleep 30\n" });
+    const worker_exe_z = try gpa.dupeSentinel(u8, worker_exe, 0);
+    defer gpa.free(worker_exe_z);
+    try testing.expectEqual(@as(c_int, 0), c.chmod(worker_exe_z, 0o755));
+
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var system_clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .projects = &.{.{ .id = &resolved.id, .root = root }},
+        .starter = stub.starter(),
+        .clock = system_clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+        .worker_exe = worker_exe,
+    }, &code });
+    var joined = false;
+    defer if (!joined) {
+        host.request_stop();
+        thread.join();
+    };
+    for (0..500) |_| {
+        if (ready.done.load(.acquire)) break;
+        sleep_ms(10);
+    }
+    try testing.expect(ready.done.load(.acquire));
+
+    const socket_path = try paths.join(gpa, .native, &.{ listen_dir, host.SOCKET_FILE });
+    defer gpa.free(socket_path);
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    var client_open = true;
+    defer if (client_open) host.fd_module.close(client.fd);
+    var buffer: [1024]u8 = undefined;
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocol_version\":1}}\n");
+    _ = try client.expect("\"id\":1,");
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+    _ = try send_request(&client, &buffer, 2, "session/subscribe", "{\"session\":\"s_1\",\"snapshot\":\"none\"}");
+
+    // A runner method starts the root session's runner; its reply makes it live.
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/read\",\"params\":{\"session\":\"s_1\"}}\n");
+    for (0..500) |_| {
+        if (stub.runner_fd.load(.acquire) >= 0) break;
+        sleep_ms(10);
+    }
+    var runner: LineIn = .{ .fd = stub.runner_fd.load(.acquire) };
+    try testing.expect(runner.fd >= 0);
+    defer host.fd_module.close(runner.fd);
+    const forwarded = try runner.expect("\"method\":\"session/read\"");
+    const id_start = (std.mem.find(u8, forwarded, "\"id\":") orelse return error.NoId) + 5;
+    var id_end = id_start;
+    while (id_end < forwarded.len and forwarded[id_end] >= '0' and forwarded[id_end] <= '9') id_end += 1;
+    var line_buffer: [1 << 12]u8 = undefined;
+    try runner.send(try std.fmt.bufPrint(&line_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}\n", .{forwarded[id_start..id_end]}));
+    _ = try client.expect("\"id\":3,");
+
+    // A worker starts and is cancelled: the runner gets each change as the host's note.
+    const started = try send_request(&client, &buffer, 4, "workers/start", "{\"session\":\"s_1\",\"task\":\"do\"}");
+    var run_buffer: [32]u8 = undefined;
+    const run_id = blk: {
+        const key = "\"session\":\"";
+        const start = (std.mem.find(u8, started, key) orelse return error.NoSession) + key.len;
+        const end = std.mem.findScalarPos(u8, started, start, '"') orelse return error.NoSession;
+        @memcpy(run_buffer[0 .. end - start], started[start..end]);
+        break :blk run_buffer[0 .. end - start];
+    };
+    var params_buffer: [64]u8 = undefined;
+    _ = try send_request(&client, &buffer, 5, "workers/cancel", try std.mem.print(&params_buffer, "{{\"session\":\"{s}\"}}", .{run_id}));
+
+    // The runner stores each note's event, as a runner does, and sends it with its seq.
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Note = struct { method: []const u8, params: struct { data: protocol.WorkerUpdatedData } };
+    var cancelled_seq: i64 = 0;
+    for (0..LINES_MAX) |_| {
+        const line = try runner.expect("\"method\":\"host/worker.updated\"");
+        try testing.expect(std.mem.find(u8, line, "\"id\"") == null);
+        const note = try codec.decode(Note, arena, line, null);
+        try testing.expectEqualStrings(run_id, note.params.data.session);
+        const seq = try writer.append(1, protocol.EventOf(protocol.WorkerUpdatedData){
+            .session = SESSION,
+            .type = .@"worker.updated",
+            .at = "2026-01-02T03:05:00.000Z",
+            .data = note.params.data,
+        }, null);
+        try runner.send(try std.fmt.bufPrint(&line_buffer, "{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{s}}}\n", .{writer.params_json()}));
+        if (std.mem.eql(u8, note.params.data.state, "cancelled")) {
+            cancelled_seq = seq;
+            break;
+        }
+    }
+    try testing.expect(cancelled_seq > 0);
+    var needle_buffer: [64]u8 = undefined;
+    const seq_needle = try std.mem.print(&needle_buffer, "\"params\":{{\"seq\":{d},", .{cancelled_seq});
+    // The live client gets the runner's event, with its seq.
+    const live = try client.expect("\"state\":\"cancelled\"");
+    try testing.expect(std.mem.find(u8, live, "\"type\":\"worker.updated\"") != null);
+    try testing.expect(std.mem.find(u8, live, seq_needle) != null);
+
+    // The client goes and comes back: a subscribe after the seq before the change replays it.
+    host.fd_module.close(client.fd);
+    client_open = false;
+    var again: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(again.fd);
+    try again.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocol_version\":1}}\n");
+    _ = try again.expect("\"id\":1,");
+    try again.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+    var subscribe_buffer: [128]u8 = undefined;
+    try again.send(try std.fmt.bufPrint(&subscribe_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/subscribe\",\"params\":{{\"session\":\"s_1\",\"after_seq\":{d},\"snapshot\":\"none\"}}}}\n", .{cancelled_seq - 1}));
+    const replayed = try again.expect("\"type\":\"worker.updated\"");
+    try testing.expect(std.mem.find(u8, replayed, seq_needle) != null);
+    try testing.expect(std.mem.find(u8, replayed, "\"state\":\"cancelled\"") != null);
 
     host.request_stop();
     thread.join();

@@ -23,6 +23,9 @@ const frame = host.frame;
 const process = host.process;
 const work = @import("work.zig");
 const oracle_seed = @import("../runner/oracle_seed.zig");
+const HostNote = @import("../runner/runner.zig").HostNote;
+const protocol = @import("../wire/protocol.zig");
+const codec = @import("../wire/codec.zig");
 const records = @import("records.zig");
 const session_module = host.session_module;
 const fd_module = host.fd_module;
@@ -571,6 +574,23 @@ pub fn send_title(h: *Host, slot: u32, title: []const u8) void {
         return;
     }
     entry.title_pending = true;
+}
+
+/// Gives a change of a worker to runner `slot` of the worker's root session, as the note
+/// `host/worker.updated`: the runner stores the `worker.updated` event, so it gets a seq and
+/// goes to the subscribers on the runner's path. False: the line did not go out.
+pub fn send_worker_update(h: *Host, slot: u32, data: *const protocol.WorkerUpdatedData) bool {
+    std.debug.assert(h.runners[slot].state == .live);
+    const w = h.begin();
+    (struct {
+        fn build(out: *std.Io.Writer, update: *const protocol.WorkerUpdatedData) codec.EncodeError!void {
+            try out.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"" ++ @tagName(HostNote.@"host/worker.updated") ++ "\",\"params\":{\"data\":");
+            try codec.encode(out, update.*);
+            try out.writeAll("}}");
+        }
+    }).build(w, data) catch return false;
+    if (h.written().len > frame.MESSAGE_BYTES_MAX) return false;
+    return send(h, slot, h.written());
 }
 
 /// The runner's reply to a forwarded request, to the client that sent it, as it came.

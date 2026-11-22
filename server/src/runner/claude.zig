@@ -5,7 +5,9 @@
 //! - the `--settings` file: the floor and the deny and ask rules Claude's syntax can say, and
 //!   `disableBypassPermissionsMode` when any ask exists;
 //! - `can_use_tool`: each permission prompt of Claude goes through the policy check first; a
-//!   deny or an allow answers at once, an ask opens the user's card;
+//!   deny or an allow answers at once, an ask opens the user's card. The check runs on its own
+//!   thread with the turn's stop, so a worker's ask that waits up its chain does not hold the
+//!   runner's thread, and an abort ends it at once as a deny;
 //! - the child starts under the shells' sandbox profile, with the network on and Claude's own
 //!   config trees writable.
 //! The child starts at the session's open; a start failure is kept, and the next prompt tries
@@ -348,12 +350,23 @@ pub const ClaudeAgent = struct {
     ask_request: std.ArrayList(u8) = .empty,
     ask_call: std.ArrayList(u8) = .empty,
     ask_input: std.ArrayList(u8) = .empty,
+    /// The permission prompt whose policy check runs on its own thread; null: none.
+    check: ?Check = null,
+    /// The stop of the running check: an abort sets it, and a waiting ask ends as a deny.
+    check_stop: std.atomic.Value(bool) = .init(false),
+    /// Set by the check's thread when `check_result` is ready.
+    check_done: std.atomic.Value(bool) = .init(false),
+    /// Written by the check's thread; read after its join.
+    check_result: agent_module.GateResult = .allow,
+    /// The texts of `check`.
+    check_arena: std.heap.ArenaAllocator,
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, clock: Clock, config: Config) ClaudeAgent {
-        return .{ .gpa = gpa, .io = io, .clock = clock, .config = config, .arena = .init(gpa) };
+        return .{ .gpa = gpa, .io = io, .clock = clock, .config = config, .arena = .init(gpa), .check_arena = .init(gpa) };
     }
 
     pub fn deinit(claude: *ClaudeAgent) void {
+        claude.stop_check();
         claude.stop_child();
         claude.gpa.free(claude.settings);
         claude.model.deinit(claude.gpa);
@@ -366,6 +379,7 @@ pub const ClaudeAgent = struct {
         claude.ask_call.deinit(claude.gpa);
         claude.ask_input.deinit(claude.gpa);
         claude.arena.deinit();
+        claude.check_arena.deinit();
         claude.* = undefined;
     }
 
@@ -537,6 +551,7 @@ pub const ClaudeAgent = struct {
         claude.clear_outputs();
         claude.clear_ask();
         claude.clear_steers();
+        claude.stop_check();
         if (!claude.live) return true;
         var buffer: [160]u8 = undefined;
         const line = std.fmt.bufPrint(&buffer, "{{\"type\":\"control_request\",\"request_id\":\"ymir-interrupt-{d}\",\"request\":{{\"subtype\":\"interrupt\"}}}}", .{claude.clock.wall_ms()}) catch unreachable;
@@ -658,13 +673,15 @@ pub const ClaudeAgent = struct {
     /// Reads what Claude sent and turns whole lines into outputs. The end of the stream
     /// ends the child and the turn.
     fn pull(claude: *ClaudeAgent) error{OutOfMemory}!void {
+        // Claude waits for the answer of a prompt under check: the next lines wait too.
+        if (try claude.check_waits(claude.arena.allocator())) return;
         try claude.read_available();
         var lines: u32 = 0;
         while (lines < LINES_PER_PULL_MAX) : (lines += 1) {
             const arena = claude.arena.allocator();
             const line = try claude.take_line(arena) orelse break;
             try claude.handle_line(arena, line);
-            if (!claude.running) return;
+            if (!claude.running or claude.check != null) return;
         }
         if (claude.pending.items.len > LINE_BYTES_MAX) {
             claude.stop_child();
@@ -812,7 +829,65 @@ pub const ClaudeAgent = struct {
         const tool_use_id = string_of(request.get("tool_use_id")) orelse request_id;
         const input = if (request.get("input")) |value| try std.json.Stringify.valueAlloc(arena, value, .{}) else "{}";
         const mapped = try tool_call_of(arena, tool_name, tool_use_id, request.get("input") orelse .null);
-        const result: agent_module.GateResult = if (mapped.checked) claude.gate.check(mapped.call) else .{ .ask = .{ .call_id = tool_use_id, .tool = mapped.call.name, .what = mapped.call.args } };
+        if (mapped.checked) return claude.start_check(arena, request_id, input, mapped.call);
+        try claude.answer_prompt(arena, request_id, input, tool_use_id, .{ .ask = .{ .call_id = tool_use_id, .tool = mapped.call.name, .what = mapped.call.args } });
+    }
+
+    /// Starts the policy check of a permission prompt on its own thread, with the turn's stop.
+    /// A thread that does not start leaves the check on the runner's thread.
+    fn start_check(claude: *ClaudeAgent, arena: std.mem.Allocator, request_id: []const u8, input: []const u8, call: agent_module.ToolCall) error{OutOfMemory}!void {
+        assert(claude.check == null);
+        _ = claude.check_arena.reset(.retain_capacity);
+        const kept = claude.check_arena.allocator();
+        const kept_call: agent_module.ToolCall = .{
+            .id = try kept.dupe(u8, call.id),
+            .name = try kept.dupe(u8, call.name),
+            .args = try kept.dupe(u8, call.args),
+            .stop = &claude.check_stop,
+        };
+        const kept_request = try kept.dupe(u8, request_id);
+        const kept_input = try kept.dupe(u8, input);
+        claude.check_stop.store(false, .release);
+        claude.check_done.store(false, .release);
+        const thread = std.Thread.spawn(.{}, run_check, .{ claude, kept_call }) catch |err| {
+            std.log.warn("claude: the policy check runs on the runner's thread: {t}", .{err});
+            return claude.answer_prompt(arena, request_id, input, call.id, claude.gate.check(kept_call));
+        };
+        claude.check = .{ .thread = thread, .request_id = kept_request, .input = kept_input, .call_id = kept_call.id };
+    }
+
+    /// The check's thread: one policy check, then the done flag.
+    fn run_check(claude: *ClaudeAgent, call: agent_module.ToolCall) void {
+        claude.check_result = claude.gate.check(call);
+        claude.check_done.store(true, .release);
+    }
+
+    /// Answers the prompt under check once its thread ended. True: the check still runs.
+    fn check_waits(claude: *ClaudeAgent, arena: std.mem.Allocator) error{OutOfMemory}!bool {
+        const check = claude.check orelse return false;
+        if (!claude.check_done.load(.acquire)) return true;
+        check.thread.join();
+        claude.check = null;
+        try claude.answer_prompt(arena, check.request_id, check.input, check.call_id, claude.check_result);
+        return false;
+    }
+
+    /// Stops the running check and waits for its thread: a worker's waiting ask ends as the
+    /// deny "the run was stopped". Claude gets a deny with the check's text.
+    fn stop_check(claude: *ClaudeAgent) void {
+        const check = claude.check orelse return;
+        claude.check_stop.store(true, .release);
+        check.thread.join();
+        claude.check = null;
+        const why = switch (claude.check_result) {
+            .deny => |text| text,
+            .allow, .ask => INTERRUPTED_TEXT,
+        };
+        claude.send_permission(check.request_id, .deny, check.input, why) catch |err| std.log.warn("claude: the deny was not sent: {t}", .{err});
+    }
+
+    /// The answer of the policy check `result` to permission prompt `request_id`.
+    fn answer_prompt(claude: *ClaudeAgent, arena: std.mem.Allocator, request_id: []const u8, input: []const u8, tool_use_id: []const u8, result: agent_module.GateResult) error{OutOfMemory}!void {
         switch (result) {
             .allow => try claude.send_permission(request_id, .allow, input, ""),
             .deny => |why| try claude.send_permission(request_id, .deny, input, why),
@@ -930,6 +1005,15 @@ pub const ClaudeAgent = struct {
         claude.message_open = false;
         claude.interrupt_deadline_ms = null;
     }
+};
+
+/// A permission prompt whose policy check runs on its own thread. The texts live in the
+/// agent's `check_arena`.
+const Check = struct {
+    thread: std.Thread,
+    request_id: []const u8,
+    input: []const u8,
+    call_id: []const u8,
 };
 
 fn replace(gpa: std.mem.Allocator, list: *std.ArrayList(u8), text: []const u8) error{OutOfMemory}!void {

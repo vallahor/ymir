@@ -15,6 +15,9 @@ const test_options = @import("test_options");
 const plugin_descriptor = @import("../plugin/descriptor.zig");
 const plugin_registry = @import("../plugin/registry.zig");
 const plugin_host = @import("../plugin/host.zig");
+const PolicyGate = @import("../policy/gate.zig").PolicyGate;
+const policy_layers = @import("../policy/layers.zig");
+const workers_db = @import("../workers/db.zig");
 
 const SKIP = builtin.os.tag == .windows;
 const STEPS_MAX = 4000;
@@ -296,6 +299,54 @@ test "runner claude: lever check ask: an ask becomes an approval and the user's 
     fixture.claude.agent().answer("toolu_1", true);
     const rest = try agent_rest(fixture.claude.agent(), arena);
     try testing.expectEqualStrings("approval toolu_1 | tool allow: ", try std.mem.concat(arena, u8, &.{ asked, " | ", rest }));
+}
+
+test "runner claude: ask stop: an abort ends a worker's open ask at once, as the deny the run was stopped" {
+    if (SKIP) return error.SkipZigTest;
+    var t = try workers_db.TestDb.init();
+    defer t.deinit();
+    try workers_db.run_put(t.db, testing.allocator, &.{ .id = "yw_b", .parent = "sup:s1", .state = .running }, "s1", null);
+    try workers_db.bell_put(t.db, 40001, "sup:s1", 1);
+    const policy = try policy_layers.Policy.load(testing.allocator, &.{"{\"rules\":[{\"ask\":\"exec git push *\"}]}"}, .{ .workspace = "/p" });
+    var clock: SystemClock = .init(testing.io);
+    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .worker, clock.clock());
+    defer gate.deinit();
+    gate.run = "yw_b";
+    gate.asker = .{ .db = t.db };
+    // The ask waits up to the default timeout (600 s); the abort comes while it is open.
+    try testing.expectEqual(policy_layers.ASK_TIMEOUT_S_DEFAULT, gate.policy.ask_timeout_s);
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=tool", null);
+    defer fixture.deinit();
+    fixture.claude.gate = gate.agent_gate();
+    const agent = fixture.claude.agent();
+    try agent.prompt("git push");
+    // The check waits on its own thread: the runner's thread gets pending, not a block.
+    var steps: u32 = 0;
+    while (fixture.claude.check == null) : (steps += 1) {
+        if (steps >= STEPS_MAX) return error.TestUnexpectedResult;
+        try testing.expect(agent.next().? == .pending);
+        try wait_step();
+    }
+    for (0..60) |_| {
+        try testing.expect(agent.next().? == .pending);
+        try wait_step();
+    }
+    const start = std.Io.Timestamp.now(testing.io, .awake);
+    try testing.expect(agent.abort());
+    try testing.expect(start.untilNow(testing.io, .awake).toMilliseconds() < 5_000);
+    var rows = try t.db.prepare("SELECT answer, note FROM approval");
+    defer rows.finalize();
+    try testing.expect(try rows.step());
+    try testing.expectEqualStrings("deny", rows.column_text(0));
+    try testing.expectEqualStrings("the run was stopped", rows.column_text(1));
+    try testing.expect(!try rows.step());
+    // Claude got the deny and ended its turn: the same child takes the next prompt.
+    fixture.claude.gate = TestGate.gate;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectEqualStrings("tool allow: ", try agent_turn(&fixture.claude, arena_state.allocator(), "ls"));
+    try testing.expectEqual(@as(usize, 1), starts(&fixture));
 }
 
 test "runner claude: lever settings: the child gets ymir's settings file with --settings" {

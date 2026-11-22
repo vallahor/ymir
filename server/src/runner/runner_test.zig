@@ -93,6 +93,25 @@ fn count(text: []const u8, needle: []const u8) usize {
     return std.mem.count(u8, text, needle);
 }
 
+test "runner: host worker note: the host's worker.updated note is stored and goes out with a seq; a bad note is dropped" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try fixture.open();
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"host/worker.updated\",\"params\":{\"data\":{\"session\":\"yw_1\",\"state\":\"cancelled\",\"plan\":2}}}");
+    const lines = try fixture.take();
+    defer testing.allocator.free(lines);
+    try testing.expectEqual(@as(usize, 1), count(lines, "\"params\":{\"seq\":1,"));
+    try testing.expectEqual(@as(usize, 1), count(lines, "\"type\":\"worker.updated\""));
+    try testing.expectEqual(@as(usize, 1), count(lines, "\"data\":{\"session\":\"yw_1\",\"state\":\"cancelled\",\"plan\":2}"));
+    try testing.expectEqual(@as(i64, 1), runner.last_seq());
+    // A note with no data and an unknown note change nothing and get no reply.
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"host/worker.updated\",\"params\":{}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"host/none\",\"params\":{}}");
+    try testing.expectEqual(@as(usize, 0), fixture.out.written().len);
+    try testing.expectEqual(@as(i64, 1), runner.last_seq());
+}
+
 test "runner: ready line, one fake turn, seq goes on after a reopen" {
     const fixture = try Fixture.init();
     defer fixture.deinit();

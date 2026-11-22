@@ -276,7 +276,7 @@ and is not stored: a client that misses it gets the state from the next snapshot
 | `request.resolved` | yes | `request`, `decision` |
 | `settings.updated` | yes | SettingsUpdatedData |
 | `inbox.updated` | yes | InboxUpdatedData |
-| `worker.updated` | yes | WorkerUpdatedData |
+| `worker.updated` | yes | WorkerUpdatedData. The root session's runner stores it. With no ready runner it goes out live with no `seq`; the snapshot's `workers` holds the change |
 | `item.delta` | no | `item`, `field`, `offset`, `text`: append `text` at byte `offset` of the field |
 | `item.updated` | no | ItemUpdatedData |
 | `presence.updated` | no | the list of the session's subscribers: `client`, `author`, `level`, `device`, `since` |
