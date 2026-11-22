@@ -237,7 +237,8 @@ fn diff_frames(
     try fixed_app(&app);
     defer app.deinit();
     const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
-    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena, diff_snapshot_json, options);
+    const json = diff_snapshot_json;
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena, json, options);
     try app.timeline.load(arena, snapshot);
     app.focus = .timeline;
     const ctx = try Context.create(gpa, .{});
@@ -301,4 +302,41 @@ test "app timeline: a codemode call shows its script in Lua colors and its edit'
 test "app timeline: a codemode call shows its script in Lua colors and its edit's diff, in pixels" {
     const frame_metrics: Metrics = .pixels(.{ .width = 800, .height = 400 }, 1);
     try script_frame("timeline_script_pixels.txt", frame_metrics);
+}
+
+/// An agent message with each part of the markdown subset.
+const markdown_snapshot_json =
+    \\{"snapshot_seq":1,"session":{"id":"s_beta","status":"idle","last_seq":1},
+    \\ "items":[
+    \\  {"id":"i_1","kind":"agent_message","status":"completed","data":{"text":
+    \\   "# Plan\n## Steps\n### Notes\n- Run `zig build` **now**\n  * see [the docs](https://ziglang.org)\n2. done\nA `**not bold**` and an open `tick\n```\n# not a heading\n```"}}
+    \\ ]}
+;
+
+fn markdown_frame(comptime name: []const u8, frame_metrics: Metrics) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: App = undefined;
+    try fixed_app(&app);
+    defer app.deinit();
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const json = markdown_snapshot_json;
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena, json, options);
+    try app.timeline.load(arena, snapshot);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, frame_metrics);
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try expect_golden(name, t.recorded());
+}
+
+test "app timeline: an agent message shows the markdown subset, in cells" {
+    try markdown_frame("timeline_markdown_cells.txt", .cells(120, 16));
+}
+
+test "app timeline: an agent message shows the markdown subset, in pixels" {
+    const frame_metrics: Metrics = .pixels(.{ .width = 800, .height = 400 }, 1);
+    try markdown_frame("timeline_markdown_pixels.txt", frame_metrics);
 }
