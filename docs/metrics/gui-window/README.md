@@ -48,3 +48,20 @@ a hash collision can hide damage. It retains a texture independent of the window
 A change to an atlas entry during reset can invalidate recorded coordinates: that frame uses
 direct full paint. `--full-paint` selects the direct reference independently of the cache.
 These pixels and CPU submissions do **not** establish a GPU execution time or hardware draw count.
+
+### Region checks on the same production head
+
+The frozen composer/slash, tabs and Diff oracles from `ce8b674` ran on `c6ce173`, once cached and
+once forced full. Each assertion record (expectation, tolerance, measurement, verdict) matched.
+`cmp` found **41/41** complete 2800 × 1800 RGBA pairs equal, not just equal sampled regions.
+
+| Oracle | Passed in each mode | Failed in each mode | Equal frame pairs |
+|---|---:|---:|---:|
+| Composer/slash | 23 | 27 | 19/19 |
+| Tabs | 19 | 18 | 9/9 |
+| Diff | 33 | 93 | 13/13 |
+
+All four oracle invocations returned exit 1 on reference assertions. The 138 failures in both
+modes are not visual acceptance; the missing worker-tab target did not produce a corner
+measurement. Logs, build stanza, assertion records, per-image `cmp` receipts and hashes are in
+`.ymir/local/runs/yw_49052f02f5a81d44/regions/`. This observation predates the cache review fixes.
