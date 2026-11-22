@@ -1,0 +1,725 @@
+//! Highlight spans from a grammar's `highlights.scm`: the server parses a text with tree-sitter,
+//! runs the grammar's highlight query and sends each coloured byte range with a role
+//! (protocol.HighlightRole). A text with no grammar, or a grammar with no highlight query, gets
+//! no span: no colour comes from anything but tree-sitter.
+//!
+//! The roles come from the capture names by one table (`role_of_capture`): a name not in the
+//! table is looked up again without its last `.part`, and a name with no entry is `plain`.
+//! Where two captures cover the same byte, the smaller node wins; for the same node, the pattern
+//! the grammar's precedence names (grammars.Precedence). A `plain` capture paints nothing.
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const ts = @import("ts.zig");
+const grammars = @import("grammars.zig");
+const installer = @import("installer.zig");
+const protocol = @import("../wire/protocol.zig");
+const pike = @import("../regex/pike.zig");
+
+pub const Role = protocol.HighlightRole;
+const Grammar = grammars.Grammar;
+
+/// The input bytes one item gets highlighted at most; the bytes after it get no span.
+pub const INPUT_BYTES_MAX: u32 = 256 << 10;
+/// The spans one item carries at most; the text after the last one is plain.
+pub const SPANS_MAX: u32 = 16 << 10;
+/// The least time between two highlights of a script that streams.
+pub const STREAM_INTERVAL_NS: u64 = 100 * std.time.ns_per_ms;
+/// Captures read per text at most.
+const CAPTURES_MAX: u32 = 1 << 20;
+/// Highlight queries compiled at most; a grammar past them gets no span.
+const QUERIES_MAX: u32 = 32;
+/// The memory one regex run of a predicate may take.
+const REGEX_BYTES_MAX: usize = 64 << 10;
+/// The bytes of a Lua pattern read at most.
+const PATTERN_BYTES_MAX: u32 = 512;
+/// Name parts dropped at most to find a capture's role.
+const NAME_PARTS_MAX: u32 = 4;
+/// Fence lines of one message read at most.
+const FENCE_LINES_MAX: u32 = 1 << 16;
+
+pub const Span = struct { start: u32, len: u32, role: Role };
+
+/// What one item may still use: input bytes and spans.
+pub const Budget = struct {
+    bytes: u32 = INPUT_BYTES_MAX,
+    spans: u32 = SPANS_MAX,
+};
+
+/// A byte range of an item's text. A highlight of pieces reads them joined by line ends.
+pub const Piece = struct { start: u32, len: u32 };
+
+const ROLES = std.StaticStringMap(Role).initComptime(.{
+    .{ "keyword", .keyword },
+    .{ "keyword.control", .keyword_control },
+    .{ "keyword.conditional", .keyword_control },
+    .{ "keyword.repeat", .keyword_control },
+    .{ "keyword.return", .keyword_control },
+    .{ "keyword.exception", .keyword_control },
+    .{ "keyword.coroutine", .keyword_control },
+    .{ "conditional", .keyword_control },
+    .{ "repeat", .keyword_control },
+    .{ "exception", .keyword_control },
+    .{ "keyword.import", .keyword_import },
+    .{ "include", .keyword_import },
+    .{ "import", .keyword_import },
+    .{ "preproc", .keyword_import },
+    .{ "type", .type },
+    .{ "constructor", .type },
+    .{ "function", .function },
+    .{ "method", .function },
+    .{ "constant", .constant },
+    .{ "constant.builtin", .constant_builtin },
+    .{ "string", .string },
+    .{ "character", .string },
+    .{ "string.special.key", .property },
+    .{ "string.escape", .string_escape },
+    .{ "escape", .string_escape },
+    .{ "number", .number },
+    .{ "float", .number },
+    .{ "boolean", .boolean },
+    .{ "comment", .comment },
+    .{ "punctuation", .punctuation },
+    .{ "delimiter", .punctuation },
+    .{ "punctuation.bracket", .punct_bracket },
+    .{ "variable.builtin", .variable_builtin },
+    .{ "property", .property },
+    .{ "field", .property },
+    .{ "variable.member", .property },
+    .{ "attribute", .attribute },
+});
+
+/// The role of a capture name: its entry, else the entry of the name without its last
+/// `.part`; `plain` when no form has one.
+pub fn role_of_capture(name: []const u8) Role {
+    var rest = name;
+    var parts: u32 = 0;
+    while (parts <= NAME_PARTS_MAX) : (parts += 1) {
+        if (ROLES.get(rest)) |role| return role;
+        const dot = std.mem.findScalarLast(u8, rest, '.') orelse return .plain;
+        rest = rest[0..dot];
+    }
+    return .plain;
+}
+
+const Predicate = enum {
+    @"eq?",
+    @"not-eq?",
+    @"any-of?",
+    @"not-any-of?",
+    @"match?",
+    @"not-match?",
+    @"lua-match?",
+    @"not-lua-match?",
+};
+
+/// One grammar's highlight query, compiled once and then read by every thread. `query` null:
+/// the compile failed, and it is not tried again.
+const Compiled = struct {
+    language: *const ts.Language,
+    highlights: []const u8,
+    precedence: grammars.Precedence,
+    query: ?*ts.Query,
+    pattern_count: u32,
+    /// The role of each capture id.
+    roles: []const Role,
+    /// The predicate of each string id that names one.
+    predicates: []const ?Predicate,
+    /// The program of each string id that a match predicate reads; null: none, or the
+    /// pattern does not compile (the predicate fails).
+    programs: []const ?pike.Program,
+};
+
+/// The highlighter: one compiled highlight query per grammar. Its queries and programs live in
+/// its arena; `deinit` frees them.
+pub const Highlighter = struct {
+    io: Io,
+    arena: std.heap.ArenaAllocator,
+    /// Downloaded and user grammars already in the store; null: the built-ins only.
+    store: ?*installer.Store = null,
+    mutex: Io.Mutex = .init,
+    compiled: [QUERIES_MAX]Compiled = undefined,
+    compiled_count: u32 = 0,
+
+    pub fn init(gpa: Allocator, io: Io, store: ?*installer.Store) Highlighter {
+        return .{ .io = io, .arena = .init(gpa), .store = store };
+    }
+
+    pub fn deinit(highlighter: *Highlighter) void {
+        for (highlighter.compiled[0..highlighter.compiled_count]) |compiled| {
+            if (compiled.query) |query| ts.ts_query_delete(query);
+        }
+        highlighter.arena.deinit();
+        highlighter.* = undefined;
+    }
+
+    /// The grammar of a path's extension that the server has: a user grammar, a built-in one,
+    /// or a pinned one already installed. Nothing downloads, and no Install notice comes.
+    pub fn grammar_of_path(highlighter: *Highlighter, path: []const u8) ?Grammar {
+        return highlighter.grammar_of_extension(grammars.extension_of(path));
+    }
+
+    pub fn grammar_of_extension(highlighter: *Highlighter, extension: []const u8) ?Grammar {
+        if (extension.len == 0) return null;
+        if (highlighter.store) |store| {
+            if (store.present_grammar(extension)) |grammar| {
+                if (grammar.highlights.len > 0) return grammar;
+            }
+        }
+        const known = grammars.known_of_extension(extension) orelse return null;
+        return switch (known) {
+            .builtin => |builtin| grammars.builtin_grammar(builtin),
+            .download => null,
+        };
+    }
+
+    /// The grammar of a fenced block's language: a grammar id (`rust`, `csharp`), an
+    /// extension (`rs`, `py`) or a common name (`c++`, `golang`).
+    pub fn grammar_of_language(highlighter: *Highlighter, language: []const u8) ?Grammar {
+        var buffer: [32]u8 = undefined;
+        if (language.len == 0 or language.len > buffer.len) return null;
+        const lower = std.ascii.lowerString(&buffer, language);
+        const ALIASES = std.StaticStringMap([]const u8).initComptime(.{
+            .{ "c++", "cpp" },       .{ "c#", "cs" },     .{ "golang", "go" },
+            .{ "python3", "py" },    .{ "node", "js" },   .{ "luau", "lua" },
+            .{ "javascript", "js" }, .{ "python", "py" }, .{ "csharp", "cs" },
+            .{ "ruby", "rb" },       .{ "rust", "rs" },   .{ "yaml", "yml" },
+        });
+        const name = ALIASES.get(lower) orelse lower;
+        if (grammars.known_of_id(name)) |known| return highlighter.grammar_of_extension(grammars.extensions_of(known)[0]);
+        return highlighter.grammar_of_extension(name);
+    }
+
+    /// The compiled highlight query of a grammar; null: it has none, it does not compile, or
+    /// the cache is full.
+    fn query_of(highlighter: *Highlighter, grammar: Grammar) Allocator.Error!?*const Compiled {
+        if (grammar.highlights.len == 0 or grammar.highlights.len > std.math.maxInt(u32)) return null;
+        highlighter.mutex.lockUncancelable(highlighter.io);
+        defer highlighter.mutex.unlock(highlighter.io);
+        for (highlighter.compiled[0..highlighter.compiled_count]) |*compiled| {
+            if (compiled.language != grammar.language) continue;
+            if (compiled.highlights.ptr != grammar.highlights.ptr or compiled.highlights.len != grammar.highlights.len) continue;
+            return if (compiled.query != null) compiled else null;
+        }
+        if (highlighter.compiled_count == QUERIES_MAX) return null;
+        const compiled = &highlighter.compiled[highlighter.compiled_count];
+        compiled.* = .{
+            .language = grammar.language,
+            .highlights = grammar.highlights,
+            .precedence = grammar.precedence,
+            .query = null,
+            .pattern_count = 0,
+            .roles = &.{},
+            .predicates = &.{},
+            .programs = &.{},
+        };
+        highlighter.compiled_count += 1;
+        var error_offset: u32 = 0;
+        var error_type: ts.QueryError = .none;
+        const query = ts.ts_query_new(grammar.language, grammar.highlights.ptr, @intCast(grammar.highlights.len), &error_offset, &error_type) orelse {
+            std.log.debug("highlight query of {s}: {t} at byte {d}", .{ grammar.name, error_type, error_offset });
+            return null;
+        };
+        errdefer ts.ts_query_delete(query);
+        const arena = highlighter.arena.allocator();
+        const roles = try arena.alloc(Role, ts.ts_query_capture_count(query));
+        for (roles, 0..) |*role, index| {
+            var length: u32 = 0;
+            const name = ts.ts_query_capture_name_for_id(query, @intCast(index), &length);
+            role.* = role_of_capture(name[0..length]);
+        }
+        const string_count = ts.ts_query_string_count(query);
+        const predicates = try arena.alloc(?Predicate, string_count);
+        const programs = try arena.alloc(?pike.Program, string_count);
+        @memset(programs, null);
+        for (predicates, 0..) |*predicate, index| {
+            predicate.* = std.meta.stringToEnum(Predicate, string_value(query, @intCast(index)));
+        }
+        const pattern_count = ts.ts_query_pattern_count(query);
+        for (0..pattern_count) |pattern| {
+            try compile_patterns(arena, query, @intCast(pattern), predicates, programs);
+        }
+        compiled.* = .{
+            .language = grammar.language,
+            .highlights = grammar.highlights,
+            .precedence = grammar.precedence,
+            .query = query,
+            .pattern_count = pattern_count,
+            .roles = roles,
+            .predicates = predicates,
+            .programs = programs,
+        };
+        return compiled;
+    }
+
+    /// The spans of `source` with `grammar`, sorted by start, none overlapping. Only a prefix
+    /// of whole lines within the budget is read; the spans past the budget are left out.
+    /// Empty: no highlight query, or the parse failed.
+    pub fn spans(highlighter: *Highlighter, arena: Allocator, grammar: Grammar, source: []const u8, budget: *Budget) Allocator.Error![]const Span {
+        const compiled = (try highlighter.query_of(grammar)) orelse return &.{};
+        const read = prefix_of(source, budget.bytes);
+        if (read.len == 0) return &.{};
+        budget.bytes -= @intCast(read.len);
+        const parser = ts.ts_parser_new() orelse return &.{};
+        defer ts.ts_parser_delete(parser);
+        if (!ts.ts_parser_set_language(parser, grammar.language)) return &.{};
+        const tree = ts.ts_parser_parse_string(parser, null, read.ptr, @intCast(read.len)) orelse return &.{};
+        defer ts.ts_tree_delete(tree);
+        const cursor = ts.ts_query_cursor_new() orelse return &.{};
+        defer ts.ts_query_cursor_delete(cursor);
+        ts.ts_query_cursor_exec(cursor, compiled.query.?, ts.ts_tree_root_node(tree));
+
+        var machines = try arena.alloc(?pike.Machine, compiled.programs.len);
+        @memset(machines, null);
+        var captures: std.ArrayList(Capture) = .empty;
+        var match: ts.QueryMatch = undefined;
+        while (captures.items.len < CAPTURES_MAX and ts.ts_query_cursor_next_match(cursor, &match)) {
+            if (!try predicates_pass(arena, compiled, &machines, match, read)) continue;
+            for (match.captures[0..match.capture_count]) |capture| {
+                if (capture.index >= compiled.roles.len) continue;
+                const role = compiled.roles[capture.index];
+                if (role == .plain) continue;
+                const start = ts.ts_node_start_byte(capture.node);
+                const end = @min(ts.ts_node_end_byte(capture.node), @as(u32, @intCast(read.len)));
+                if (start >= end) continue;
+                const pattern: u32 = match.pattern_index;
+                const order = switch (compiled.precedence) {
+                    .first => compiled.pattern_count - pattern,
+                    .last => pattern,
+                };
+                try captures.append(arena, .{
+                    .start = start,
+                    .end = end,
+                    .order = order,
+                    .sequence = @intCast(captures.items.len),
+                    .role = role,
+                });
+            }
+        }
+        return paint(arena, captures.items, @intCast(read.len), budget);
+    }
+
+    /// The spans of `pieces` of `text`, read as one text with a line end between two pieces;
+    /// each span is in `text`'s bytes and none crosses a piece's end.
+    pub fn piece_spans(highlighter: *Highlighter, arena: Allocator, grammar: Grammar, text: []const u8, pieces: []const Piece, budget: *Budget) Allocator.Error![]const Span {
+        var joined: std.ArrayList(u8) = .empty;
+        var starts: std.ArrayList(u32) = .empty;
+        for (pieces) |piece| {
+            assert(@as(usize, piece.start) + piece.len <= text.len);
+            if (joined.items.len + piece.len + 1 > budget.bytes) break;
+            try starts.append(arena, @intCast(joined.items.len));
+            try joined.appendSlice(arena, text[piece.start..][0..piece.len]);
+            try joined.append(arena, '\n');
+        }
+        const found = try highlighter.spans(arena, grammar, joined.items, budget);
+        var out: std.ArrayList(Span) = .empty;
+        var at: usize = 0;
+        for (found) |span| {
+            // The pieces before the span's start: the starts are sorted and so are the spans.
+            while (at + 1 < starts.items.len and starts.items[at + 1] <= span.start) at += 1;
+            var start = span.start;
+            const end = span.start + span.len;
+            var index = at;
+            while (index < starts.items.len and start < end) : (index += 1) {
+                const piece_start = starts.items[index];
+                const piece = pieces[index];
+                const piece_end = piece_start + piece.len;
+                if (start < piece_start) start = piece_start;
+                if (start >= piece_end) continue;
+                const cut = @min(end, piece_end);
+                try out.append(arena, .{ .start = piece.start + (start - piece_start), .len = cut - start, .role = span.role });
+                start = cut;
+            }
+        }
+        return out.items;
+    }
+
+    /// The spans of the fenced code blocks of a markdown text that name a language the server
+    /// has a grammar for, in the text's bytes. A block with no closing fence runs to the end
+    /// of the text: a message that streams shows its open block in colour.
+    pub fn markdown_spans(highlighter: *Highlighter, arena: Allocator, text: []const u8, budget: *Budget) Allocator.Error![]const Span {
+        var out: std.ArrayList(Span) = .empty;
+        var fence: ?Fence = null;
+        var block_start: u32 = 0;
+        var position: usize = 0;
+        var lines: u32 = 0;
+        while (position < text.len and lines < FENCE_LINES_MAX) : (lines += 1) {
+            const end = std.mem.findScalarPos(u8, text, position, '\n') orelse text.len;
+            const line = text[position..end];
+            const next = if (end < text.len) end + 1 else end;
+            defer position = next;
+            const found = fence_of(line) orelse continue;
+            if (fence) |open| {
+                if (found.mark != open.mark or found.count < open.count or found.info.len > 0) continue;
+                fence = null;
+                const grammar = highlighter.grammar_of_language(open.info) orelse continue;
+                const block = text[block_start..position];
+                const block_spans = try highlighter.spans(arena, grammar, block, budget);
+                try out.ensureUnusedCapacity(arena, block_spans.len);
+                for (block_spans) |span| {
+                    out.appendAssumeCapacity(.{ .start = block_start + span.start, .len = span.len, .role = span.role });
+                }
+            } else {
+                fence = found;
+                block_start = @intCast(next);
+            }
+        }
+        const open = fence orelse return out.items;
+        if (position < text.len) return out.items;
+        const grammar = highlighter.grammar_of_language(open.info) orelse return out.items;
+        const block_spans = try highlighter.spans(arena, grammar, text[block_start..], budget);
+        try out.ensureUnusedCapacity(arena, block_spans.len);
+        for (block_spans) |span| {
+            out.appendAssumeCapacity(.{ .start = block_start + span.start, .len = span.len, .role = span.role });
+        }
+        return out.items;
+    }
+};
+
+const Capture = struct {
+    start: u32,
+    end: u32,
+    /// Captures of one range paint in this order: the last one wins.
+    order: u32,
+    sequence: u32,
+    role: Role,
+
+    fn before(_: void, a: Capture, b: Capture) bool {
+        const a_len = a.end - a.start;
+        const b_len = b.end - b.start;
+        if (a_len != b_len) return a_len > b_len;
+        if (a.order != b.order) return a.order < b.order;
+        return a.sequence < b.sequence;
+    }
+};
+
+/// The spans of the captures: larger nodes paint first and smaller ones over them, so the
+/// most specific capture of each byte wins; equal ranges paint in their pattern order.
+fn paint(arena: Allocator, captures: []Capture, length: u32, budget: *Budget) Allocator.Error![]const Span {
+    std.mem.sort(Capture, captures, {}, Capture.before);
+    const roles = try arena.alloc(Role, length);
+    @memset(roles, .plain);
+    for (captures) |capture| @memset(roles[capture.start..capture.end], capture.role);
+    var out: std.ArrayList(Span) = .empty;
+    var at: u32 = 0;
+    while (at < length and out.items.len < budget.spans) {
+        const role = roles[at];
+        var end = at + 1;
+        while (end < length and roles[end] == role) end += 1;
+        if (role != .plain) try out.append(arena, .{ .start = at, .len = end - at, .role = role });
+        at = end;
+    }
+    budget.spans -= @intCast(out.items.len);
+    return out.items;
+}
+
+/// The longest prefix of whole lines within `bytes_max`; all of `source` when it fits.
+fn prefix_of(source: []const u8, bytes_max: u32) []const u8 {
+    if (source.len <= bytes_max) return source;
+    const cut = std.mem.findScalarLast(u8, source[0..bytes_max], '\n') orelse return "";
+    return source[0 .. cut + 1];
+}
+
+/// A fence line: up to three spaces, three or more backticks or tildes, then the info string.
+const Fence = struct { mark: u8, count: u32, info: []const u8 };
+
+fn fence_of(line: []const u8) ?Fence {
+    var at: usize = 0;
+    while (at < line.len and at < 3 and line[at] == ' ') at += 1;
+    if (at == line.len) return null;
+    const mark = line[at];
+    if (mark != '`' and mark != '~') return null;
+    var count: u32 = 0;
+    while (at < line.len and line[at] == mark) : (at += 1) count += 1;
+    if (count < 3) return null;
+    const info = std.mem.trim(u8, line[at..], " \t\r");
+    const word = info[0 .. std.mem.findAny(u8, info, " \t{") orelse info.len];
+    return .{ .mark = mark, .count = count, .info = word };
+}
+
+/// Compiles the regex of each match predicate of `pattern` once per string id.
+fn compile_patterns(arena: Allocator, query: *const ts.Query, pattern: u32, predicates: []const ?Predicate, programs: []?pike.Program) Allocator.Error!void {
+    var step_count: u32 = 0;
+    const steps = ts.ts_query_predicates_for_pattern(query, pattern, &step_count);
+    var at: u32 = 0;
+    while (at < step_count) {
+        var end = at;
+        while (end < step_count and steps[end].type != .done) end += 1;
+        const predicate = steps[at..end];
+        at = end + 1;
+        if (predicate.len != 3 or predicate[0].type != .string or predicate[2].type != .string) continue;
+        const kind = predicates[predicate[0].value_id] orelse continue;
+        const lua = switch (kind) {
+            .@"match?", .@"not-match?" => false,
+            .@"lua-match?", .@"not-lua-match?" => true,
+            else => continue,
+        };
+        const id = predicate[2].value_id;
+        if (programs[id] != null) continue;
+        var buffer: [PATTERN_BYTES_MAX * 2]u8 = undefined;
+        const text = string_value(query, id);
+        const regex = if (lua) regex_of_lua_pattern(text, &buffer) orelse continue else text;
+        programs[id] = pike.create(arena, regex, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.BadRegex, error.ProgramTooBig => null,
+        };
+    }
+}
+
+/// A Lua pattern as a regex: `%x` classes become their regex classes and `%` before another
+/// byte escapes it. Null: the pattern is too long.
+fn regex_of_lua_pattern(pattern: []const u8, buffer: []u8) ?[]const u8 {
+    if (pattern.len > PATTERN_BYTES_MAX) return null;
+    var out: std.ArrayList(u8) = .initBuffer(buffer);
+    var at: usize = 0;
+    while (at < pattern.len) : (at += 1) {
+        const byte = pattern[at];
+        if (byte != '%' or at + 1 == pattern.len) {
+            out.appendBounded(byte) catch return null;
+            continue;
+        }
+        at += 1;
+        const class: []const u8 = switch (pattern[at]) {
+            'a' => "[A-Za-z]",
+            'd' => "\\d",
+            'l' => "[a-z]",
+            's' => "\\s",
+            'u' => "[A-Z]",
+            'w' => "[A-Za-z0-9]",
+            'x' => "[0-9A-Fa-f]",
+            else => &.{ '\\', pattern[at] },
+        };
+        out.appendSliceBounded(class) catch return null;
+    }
+    return out.items;
+}
+
+/// Whether a match passes its pattern's text predicates. A directive (`#set!`) and a
+/// predicate the highlighter does not know (`#is-not?`) pass.
+fn predicates_pass(arena: Allocator, compiled: *const Compiled, machines: *[]?pike.Machine, match: ts.QueryMatch, data: []const u8) Allocator.Error!bool {
+    const query = compiled.query.?;
+    var step_count: u32 = 0;
+    const steps = ts.ts_query_predicates_for_pattern(query, match.pattern_index, &step_count);
+    var at: u32 = 0;
+    while (at < step_count) {
+        var end = at;
+        while (end < step_count and steps[end].type != .done) end += 1;
+        const predicate = steps[at..end];
+        at = end + 1;
+        if (predicate.len < 3 or predicate[0].type != .string or predicate[1].type != .capture) continue;
+        const kind = compiled.predicates[predicate[0].value_id] orelse continue;
+        // A capture a quantifier left empty passes.
+        const subject = capture_text(match, predicate[1].value_id, data) orelse continue;
+        const pass = switch (kind) {
+            .@"eq?", .@"any-of?" => any_equal(query, match, predicate[2..], subject, data),
+            .@"not-eq?", .@"not-any-of?" => !any_equal(query, match, predicate[2..], subject, data),
+            .@"match?", .@"lua-match?" => try regex_matches(arena, compiled, machines, predicate[2], subject),
+            .@"not-match?", .@"not-lua-match?" => !try regex_matches(arena, compiled, machines, predicate[2], subject),
+        };
+        if (!pass) return false;
+    }
+    return true;
+}
+
+fn any_equal(query: *const ts.Query, match: ts.QueryMatch, args: []const ts.PredicateStep, subject: []const u8, data: []const u8) bool {
+    for (args) |arg| {
+        const value = switch (arg.type) {
+            .string => string_value(query, arg.value_id),
+            .capture => capture_text(match, arg.value_id, data) orelse "",
+            .done => "",
+        };
+        if (std.mem.eql(u8, subject, value)) return true;
+    }
+    return false;
+}
+
+/// Whether the program of a match predicate finds a match in `subject`; a pattern that did
+/// not compile, or a run past its memory, matches nothing.
+fn regex_matches(arena: Allocator, compiled: *const Compiled, machines: *[]?pike.Machine, arg: ts.PredicateStep, subject: []const u8) Allocator.Error!bool {
+    if (arg.type != .string) return false;
+    const program = if (compiled.programs[arg.value_id]) |*program| program else return false;
+    const machine = if (machines.*[arg.value_id]) |*machine| machine else blk: {
+        machines.*[arg.value_id] = try pike.Machine.init(arena, program, REGEX_BYTES_MAX);
+        break :blk &machines.*[arg.value_id].?;
+    };
+    const result = pike.run(arena, machine, program, subject, 0, program.facts.unicode) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Over => return false,
+    };
+    return result.matched;
+}
+
+fn string_value(query: *const ts.Query, id: u32) []const u8 {
+    var length: u32 = 0;
+    const value = ts.ts_query_string_value_for_id(query, id, &length);
+    return value[0..length];
+}
+
+fn capture_text(match: ts.QueryMatch, id: u32, data: []const u8) ?[]const u8 {
+    for (match.captures[0..match.capture_count]) |capture| {
+        if (capture.index == id) return ts.text(capture.node, data);
+    }
+    return null;
+}
+
+/// When a script that streams is highlighted again: at most once per STREAM_INTERVAL_NS.
+/// Between two highlights the text past the last one stays plain.
+pub const Throttle = struct {
+    last_ns: ?u64 = null,
+
+    /// Whether a highlight is due at `now_ns`; a due highlight starts the next interval.
+    pub fn due(throttle: *Throttle, now_ns: u64) bool {
+        if (throttle.last_ns) |last| {
+            if (now_ns -| last < STREAM_INTERVAL_NS) return false;
+        }
+        throttle.last_ns = now_ns;
+        return true;
+    }
+};
+
+/// The wire form of spans: `[start, len, role]` each.
+pub fn wire_spans(arena: Allocator, found: []const Span) Allocator.Error![]const protocol.HighlightSpan {
+    const out = try arena.alloc(protocol.HighlightSpan, found.len);
+    for (out, found) |*item, span| item.* = .{ span.start, span.len, @backingInt(span.role) };
+    return out;
+}
+
+// Items
+
+/// The tools whose items get highlights: a script's code, a read's lines, a write's or an
+/// edit's patch.
+const HighlightTool = enum { codemode, read, write, edit };
+
+/// The records of a script's `x-ymir/nested` that get highlights (the client reads as many).
+pub const NESTED_RECORDS_MAX = 256;
+
+/// The language of a codemode script.
+const SCRIPT_LANGUAGE = "lua";
+
+/// What a tool item carries; the JSON fields are as the wire sends them.
+pub const ToolItem = struct {
+    tool: []const u8,
+    args: []const u8 = "",
+    output: []const u8 = "",
+    /// The result JSON.
+    details: []const u8 = "",
+    /// The `x-ymir/nested` JSON of a script.
+    nested: []const u8 = "",
+};
+
+/// The highlights of a tool item, all within one Budget. A field whose file has no grammar
+/// the server has gets none.
+pub fn tool_highlights(highlighter: *Highlighter, arena: Allocator, item: ToolItem) Allocator.Error![]const protocol.Highlight {
+    var budget: Budget = .{};
+    var out: std.ArrayList(protocol.Highlight) = .empty;
+    const args = object_of(arena, item.args);
+    if (std.meta.stringToEnum(HighlightTool, item.tool)) |tool| switch (tool) {
+        .codemode => if (string_of(args, "code")) |code| {
+            if (highlighter.grammar_of_language(SCRIPT_LANGUAGE)) |grammar| {
+                try add_highlight(arena, &out, .@"args.code", 0, try highlighter.spans(arena, grammar, code, &budget));
+            }
+        },
+        .read => if (string_of(args, "path")) |path| {
+            if (highlighter.grammar_of_path(path)) |grammar| {
+                const pieces = try read_pieces(arena, item.output);
+                try add_highlight(arena, &out, .output, 0, try highlighter.piece_spans(arena, grammar, item.output, pieces, &budget));
+            }
+        },
+        .write, .edit => if (string_of(args, "path")) |path| {
+            if (highlighter.grammar_of_path(path)) |grammar| {
+                if (string_of(object_of(arena, item.details), "patch")) |patch| {
+                    const pieces = try patch_pieces(arena, patch);
+                    try add_highlight(arena, &out, .@"result.patch", 0, try highlighter.piece_spans(arena, grammar, patch, pieces, &budget));
+                }
+            }
+        },
+    };
+    const nested = object_of(arena, item.nested) orelse return out.items;
+    const calls = switch (nested.get("calls") orelse return out.items) {
+        .array => |array| array.items,
+        else => return out.items,
+    };
+    for (calls[0..@min(calls.len, NESTED_RECORDS_MAX)], 0..) |call, index| {
+        if (call != .object) continue;
+        const status = string_of(call.object, "status") orelse continue;
+        if (!std.mem.eql(u8, status, "ok")) continue;
+        const patch = string_of(inner_object(call.object, "details"), "patch") orelse continue;
+        const path = string_of(inner_object(call.object, "arguments"), "path") orelse continue;
+        const grammar = highlighter.grammar_of_path(path) orelse continue;
+        const pieces = try patch_pieces(arena, patch);
+        try add_highlight(arena, &out, .@"x-ymir/nested", @intCast(index), try highlighter.piece_spans(arena, grammar, patch, pieces, &budget));
+    }
+    return out.items;
+}
+
+/// The highlights of an agent message: its fenced code blocks.
+pub fn message_highlights(highlighter: *Highlighter, arena: Allocator, text: []const u8) Allocator.Error![]const protocol.Highlight {
+    var budget: Budget = .{};
+    var out: std.ArrayList(protocol.Highlight) = .empty;
+    try add_highlight(arena, &out, .text, 0, try highlighter.markdown_spans(arena, text, &budget));
+    return out.items;
+}
+
+fn add_highlight(arena: Allocator, out: *std.ArrayList(protocol.Highlight), field: protocol.HighlightField, index: u32, found: []const Span) Allocator.Error!void {
+    if (found.len == 0) return;
+    try out.append(arena, .{ .field = field, .index = index, .spans = try wire_spans(arena, found) });
+}
+
+/// The source of each row of a read's text: the bytes after the tab of each `  N\t` line.
+fn read_pieces(arena: Allocator, output: []const u8) Allocator.Error![]const Piece {
+    var out: std.ArrayList(Piece) = .empty;
+    var position: usize = 0;
+    while (position < output.len) {
+        const end = std.mem.findScalarPos(u8, output, position, '\n') orelse output.len;
+        defer position = end + 1;
+        const line = output[position..end];
+        const blank = std.mem.findNone(u8, line, " ") orelse continue;
+        const digits = std.mem.findNone(u8, line[blank..], "0123456789") orelse continue;
+        if (blank == 0 or digits == 0 or line[blank + digits] != '\t') continue;
+        const start = position + blank + digits + 1;
+        try out.append(arena, .{ .start = @intCast(start), .len = @intCast(end - start) });
+    }
+    return out.items;
+}
+
+/// The source of each line of a unified patch: the bytes after the mark of each context,
+/// removed or added line.
+fn patch_pieces(arena: Allocator, patch: []const u8) Allocator.Error![]const Piece {
+    var out: std.ArrayList(Piece) = .empty;
+    var position: usize = 0;
+    while (position < patch.len) {
+        const end = std.mem.findScalarPos(u8, patch, position, '\n') orelse patch.len;
+        defer position = end + 1;
+        if (end == position) continue;
+        switch (patch[position]) {
+            ' ', '-', '+' => try out.append(arena, .{ .start = @intCast(position + 1), .len = @intCast(end - position - 1) }),
+            else => {},
+        }
+    }
+    return out.items;
+}
+
+/// The object a JSON text holds; null: not JSON or not an object.
+fn object_of(arena: Allocator, json: []const u8) ?std.json.ObjectMap {
+    if (json.len == 0) return null;
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{}) catch return null;
+    return switch (value) {
+        .object => |object| object,
+        else => null,
+    };
+}
+
+fn inner_object(object: std.json.ObjectMap, name: []const u8) ?std.json.ObjectMap {
+    return switch (object.get(name) orelse return null) {
+        .object => |inner| inner,
+        else => null,
+    };
+}
+
+fn string_of(object: ?std.json.ObjectMap, name: []const u8) ?[]const u8 {
+    return switch ((object orelse return null).get(name) orelse return null) {
+        .string => |string| string,
+        else => null,
+    };
+}

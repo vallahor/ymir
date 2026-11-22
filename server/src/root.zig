@@ -245,6 +245,8 @@ test {
     _ = @import("syntax/installer.zig");
     _ = @import("syntax/install_tools.zig");
     _ = @import("syntax/syntax_test.zig");
+    _ = @import("syntax/highlight.zig");
+    _ = @import("syntax/highlight_test.zig");
     _ = @import("scout/store.zig");
     _ = @import("store/private.zig");
     _ = @import("scout/tree.zig");

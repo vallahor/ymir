@@ -204,6 +204,10 @@ const LanguageFn = *const fn () callconv(.c) *const ts.Language;
 /// missing: a pinned grammar that is not installed while `auto_download` is off.
 const State = enum { unknown, ready, failed, missing };
 
+/// install: a grammar may download and compile (as `auto_download` allows); present: only a
+/// library already in the store loads.
+const LoadMode = enum { install, present };
+
 const Slot = struct {
     /// The folder name under the store root; for a download, its tag name.
     id: []const u8,
@@ -217,6 +221,9 @@ const Slot = struct {
     library: ?Library = null,
     language: ?*const ts.Language = null,
     outline: []const u8 = "",
+    /// The highlight query; "": none, so the grammar's text gets no span.
+    highlights: []const u8 = "",
+    precedence: grammars.Precedence = .first,
     note: ?[]const u8 = null,
     /// A missing grammar went out in an Install notice (`take_missing`).
     announced: bool = false,
@@ -305,7 +312,24 @@ pub const Store = struct {
         store.mutex.lockUncancelable(store.io);
         defer store.mutex.unlock(store.io);
         const index = store.find_user(extension) orelse return null;
-        return store.ready(index);
+        return store.ready(index, .install);
+    }
+
+    /// The grammar of `extension` that the store has already: a user grammar with its library
+    /// built, else a pinned grammar whose library is installed. Nothing downloads or compiles,
+    /// and a missing grammar makes no Install notice. Null: none, or it failed.
+    pub fn present_grammar(store: *Store, extension: []const u8) ?Grammar {
+        if (extension.len == 0) return null;
+        store.mutex.lockUncancelable(store.io);
+        defer store.mutex.unlock(store.io);
+        if (store.find_user(extension)) |index| return store.ready(index, .present);
+        const known = grammars.known_of_extension(extension) orelse return null;
+        const download = switch (known) {
+            .download => |download| download,
+            .builtin => return null,
+        };
+        const index = store.find_download(download) orelse return null;
+        return store.ready(index, .present);
     }
 
     /// Whether an installed grammar with an outline query reads `extension`: a user grammar
@@ -347,7 +371,7 @@ pub const Store = struct {
         store.mutex.lockUncancelable(store.io);
         defer store.mutex.unlock(store.io);
         const index = store.find_download(download) orelse return null;
-        return store.ready(index);
+        return store.ready(index, .install);
     }
 
     /// The one line about the failed grammar of `extension`, or null.
@@ -388,17 +412,19 @@ pub const Store = struct {
     }
 
     /// The grammar of a slot, loaded on its first use. A failure is kept: the next call gets
-    /// null at once.
-    fn ready(store: *Store, index: u32) ?Grammar {
+    /// null at once. `present`: only a library already in the store loads (no download, no
+    /// compile, no state change when it is not there).
+    fn ready(store: *Store, index: u32, mode: LoadMode) ?Grammar {
         const slot = &store.slots[index];
         switch (slot.state) {
-            .ready => return .{ .name = slot.id, .language = slot.language.?, .outline = slot.outline },
+            .ready => return grammar_of_slot(slot),
             .failed => return null,
-            .missing => if (!store.auto_download.load(.monotonic)) return null,
+            .missing => if (mode == .present or !store.auto_download.load(.monotonic)) return null,
             .unknown => {},
         }
         var scratch: std.heap.ArenaAllocator = .init(store.gpa);
         defer scratch.deinit();
+        if (mode == .present and !store.library_built(scratch.allocator(), slot)) return null;
         if (!slot.user) {
             if (store.auto_download.load(.monotonic)) {
                 if (slot.state == .missing) slot.note = null;
@@ -413,7 +439,7 @@ pub const Store = struct {
             }
         }
         var diagnostics: Diagnostics = .{};
-        const loaded = if (slot.user) store.load_user(scratch.allocator(), slot, &diagnostics) else store.install(scratch.allocator(), slot, &diagnostics);
+        const loaded = if (slot.user) store.load_user(scratch.allocator(), slot, &diagnostics) else store.install(scratch.allocator(), slot, mode, &diagnostics);
         loaded catch |err| {
             slot.state = .failed;
             const reason = switch (err) {
@@ -429,7 +455,64 @@ pub const Store = struct {
             return null;
         };
         slot.state = .ready;
-        return .{ .name = slot.id, .language = slot.language.?, .outline = slot.outline };
+        return grammar_of_slot(slot);
+    }
+
+    fn grammar_of_slot(slot: *const Slot) Grammar {
+        return .{
+            .name = slot.id,
+            .language = slot.language.?,
+            .outline = slot.outline,
+            .highlights = slot.highlights,
+            .precedence = slot.precedence,
+        };
+    }
+
+    /// The slot's library is in the store: a user grammar's built library, or a pinned
+    /// grammar's current version.
+    fn library_built(store: *Store, scratch: Allocator, slot: *const Slot) bool {
+        if (!slot.user) return store.library_present(scratch, slot);
+        // With no memory the library counts as absent.
+        const path = std.fs.path.join(scratch, &.{ store.root, slot.id, "local", library_name(store.os) }) catch |err| switch (err) {
+            error.OutOfMemory => return false,
+        };
+        return store.exists(path);
+    }
+
+    /// The highlight query at `path`, kept in the store arena; "": none or unreadable (the
+    /// grammar's text gets no span).
+    fn read_highlights(store: *Store, path: []const u8) Allocator.Error![]const u8 {
+        return Io.Dir.cwd().readFileAlloc(store.io, path, store.arena.allocator(), .limited(SMALL_BYTES_MAX)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => "",
+        };
+    }
+
+    /// The highlight query of a pinned version installed before the query was a pinned file:
+    /// fetched alone into `<folder>.download`, checked against its sha256, then put in
+    /// `<folder>/queries/`. A failure leaves the grammar without spans.
+    fn fetch_highlights(store: *Store, scratch: Allocator, entry: grammars.DownloadEntry, folder: []const u8) Allocator.Error!void {
+        const sha256 = for (entry.files) |file| {
+            if (std.mem.eql(u8, file.path, grammars.HIGHLIGHTS_PATH)) break file.sha256;
+        } else return;
+        const download = try std.mem.concat(scratch, u8, &.{ folder, ".download" });
+        store.remove_tree(download);
+        defer store.remove_tree(download);
+        const url = try std.fmt.allocPrint(scratch, "https://raw.githubusercontent.com/{s}/{s}/{s}", .{ entry.repo, entry.rev, grammars.HIGHLIGHTS_PATH });
+        const fetched = try std.fs.path.join(scratch, &.{ download, grammars.HIGHLIGHTS_PATH });
+        Io.Dir.cwd().createDirPath(store.io, std.fs.path.dirname(fetched).?) catch return;
+        var tool: ToolDiagnostics = .{};
+        store.network.fetch(store.network.context, scratch, url, fetched, FILE_BYTES_MAX, &tool) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Refused, error.NotRun, error.Failed => return,
+        };
+        const data = Io.Dir.cwd().readFileAlloc(store.io, fetched, scratch, .limited(FILE_BYTES_MAX)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+        if (!sha256_matches(data, sha256)) return;
+        const path = try std.fs.path.join(scratch, &.{ folder, grammars.HIGHLIGHTS_PATH });
+        store.write(path, data) catch |err| std.log.debug("grammar store: write {s}: {t}", .{ path, err });
     }
 
     /// The library of a pinned grammar's current version is in the store.
@@ -500,6 +583,17 @@ pub const Store = struct {
             }
             try store.compile(scratch, source, library_path, local, diagnostics);
         }
+        if (grammars.known_of_id(slot.id)) |known| slot.precedence = grammars.precedence_of(known);
+        slot.highlights = try store.read_highlights(try std.fs.path.join(scratch, &.{ local, grammars.HIGHLIGHTS_PATH }));
+        if (slot.highlights.len == 0) {
+            if (grammars.known_of_id(slot.id)) |known| switch (known) {
+                .builtin => |known_builtin| slot.highlights = grammars.BUILTINS.get(known_builtin).highlights,
+                .download => |download| {
+                    const rev = grammars.DOWNLOADS.get(download).rev;
+                    slot.highlights = try store.read_highlights(try std.fs.path.join(scratch, &.{ store.root, slot.id, rev, grammars.HIGHLIGHTS_PATH }));
+                },
+            };
+        }
         const query_path = try std.fs.path.join(scratch, &.{ local, "queries", "outline.scm" });
         const arena = store.arena.allocator();
         slot.outline = Io.Dir.cwd().readFileAlloc(store.io, query_path, arena, .limited(SMALL_BYTES_MAX)) catch |err| switch (err) {
@@ -516,12 +610,20 @@ pub const Store = struct {
     /// checked against the built parser; 5. `<rev>.tmp` is renamed to `<rev>`, the store index
     /// is updated and old versions are pruned. A failed step leaves no `<rev>` folder and no
     /// `.download` or `.tmp` folder, so a later install starts clean.
-    fn install(store: *Store, scratch: Allocator, slot: *Slot, diagnostics: *Diagnostics) LoadError!void {
+    fn install(store: *Store, scratch: Allocator, slot: *Slot, mode: LoadMode, diagnostics: *Diagnostics) LoadError!void {
         const entry = grammars.DOWNLOADS.get(slot.download.?);
         slot.outline = entry.outline;
+        slot.precedence = entry.precedence;
         const folder = try std.fs.path.join(scratch, &.{ store.root, slot.id, entry.rev });
         const library_path = try std.fs.path.join(scratch, &.{ folder, library_name(store.os) });
-        if (store.exists(library_path)) return store.open(scratch, slot, library_path, diagnostics);
+        const highlights_path = try std.fs.path.join(scratch, &.{ folder, grammars.HIGHLIGHTS_PATH });
+        if (store.exists(library_path)) {
+            if (mode == .install and !store.exists(highlights_path) and store.auto_download.load(.monotonic)) {
+                try store.fetch_highlights(scratch, entry, folder);
+            }
+            slot.highlights = try store.read_highlights(highlights_path);
+            return store.open(scratch, slot, library_path, diagnostics);
+        }
 
         const cwd = Io.Dir.cwd();
         const download = try std.mem.concat(scratch, u8, &.{ folder, ".download" });
@@ -571,6 +673,7 @@ pub const Store = struct {
         var previous: []const u8 = "";
         try store.index_update(scratch, slot.id, entry.rev, &previous, diagnostics);
         store.prune(scratch, slot.id, entry.rev, previous);
+        slot.highlights = try store.read_highlights(highlights_path);
         return store.open(scratch, slot, library_path, diagnostics);
     }
 

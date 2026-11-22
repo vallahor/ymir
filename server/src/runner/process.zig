@@ -61,6 +61,7 @@ const store = @import("../store/store.zig");
 const server_db = @import("../store/server_db.zig");
 const prices = @import("../spend/prices.zig");
 const SessionCatalog = @import("session_catalog.zig").SessionCatalog;
+const highlight_module = @import("../syntax/highlight.zig");
 const AgentTool = @import("../codemode/agent_tool.zig").AgentTool;
 const installer = @import("../syntax/installer.zig");
 const tooling = @import("../codemode/tooling.zig");
@@ -590,6 +591,9 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     }) catch return fail.send(out, session_id, "the session runner did not open: the tools did not start");
     defer session_catalog.deinit();
     session_catalog.codemode.notes = loads.notes;
+    // The items' code takes its colours from the built-in grammars and the store's.
+    var highlighter: highlight_module.Highlighter = .init(gpa, io, &session_catalog.store);
+    defer highlighter.deinit();
     const explore_env = init.environ_map.get(explore_module.ENV);
     session_catalog.codemode.explore.pieces = explore_module.pieces_of(explore_env);
     // The bench's outcome arm: one set for the codemode runs, the edit tool, the codemode
@@ -743,6 +747,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .gate = gate.user_gate(),
         .undo = &undo,
         .search = &session_tools.harness.search,
+        .highlighter = &highlighter,
         .state_root = layout.root,
         .approvals = gate.approval_server(),
         .untrusted_root = if (workspace_trust.trusted) null else loads.untrusted_root,

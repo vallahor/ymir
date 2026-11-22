@@ -197,11 +197,62 @@ pub const UserMessageData = struct {
     pub const omit_empty = .{ "images", "x-ymir/mention-original-bytes", "x-ymir/notice" };
 };
 
+/// The colour role of a highlight span. A client has the same names in the same order: the wire
+/// sends the index (`HighlightSpan`).
+pub const HighlightRole = enum(u8) {
+    plain,
+    keyword,
+    keyword_control,
+    keyword_import,
+    type,
+    function,
+    constant,
+    constant_builtin,
+    string,
+    string_escape,
+    number,
+    boolean,
+    comment,
+    punctuation,
+    punct_bracket,
+    variable_builtin,
+    property,
+    attribute,
+};
+
+/// One highlight span: `[start, len, role]`, a byte range of the field's text and the index
+/// of its `HighlightRole`.
+pub const HighlightSpan = [3]u32;
+
+/// The text a set of highlight spans colours.
+pub const HighlightField = enum {
+    /// A script call's `args.code`.
+    @"args.code",
+    /// The `output` of a read with a path.
+    output,
+    /// The `patch` of a write's or an edit's `result`.
+    @"result.patch",
+    /// The `details.patch` of record `index` of `x-ymir/nested`.
+    @"x-ymir/nested",
+    /// An agent message's `text` (its fenced code blocks with a language).
+    text,
+};
+
+/// The highlight spans of one field of an item, sorted by start, none overlapping.
+pub const Highlight = struct {
+    field: HighlightField,
+    /// The record of `x-ymir/nested`; 0 for another field.
+    index: u32 = 0,
+    spans: []const HighlightSpan,
+    pub const omit_empty = .{"index"};
+};
+
 pub const AgentMessageData = struct {
     text: []const u8,
     /// The request failed after this text (status failed).
     @"x-ymir/error": []const u8 = "",
-    pub const omit_empty = .{"x-ymir/error"};
+    @"x-ymir/highlight": []const Highlight = &.{},
+    pub const omit_empty = .{ "x-ymir/error", "x-ymir/highlight" };
 };
 
 pub const ToolCallData = struct {
@@ -221,9 +272,10 @@ pub const ToolCallData = struct {
     @"x-ymir/message": bool = false,
     /// The calls a script ran.
     @"x-ymir/nested": Raw = .{},
+    @"x-ymir/highlight": []const Highlight = &.{},
     pub const omit_empty = .{
         "output",       "result",         "x-ymir/pending", "x-ymir/call_id",
-        "x-ymir/no_id", "x-ymir/message", "x-ymir/nested",
+        "x-ymir/no_id", "x-ymir/message", "x-ymir/nested",  "x-ymir/highlight",
     };
 };
 
@@ -458,7 +510,9 @@ pub const ItemUpdatedData = struct {
     progress: ?f64 = null,
     /// A display while the call runs; never part of the tool call's data.
     @"x-ymir/lua_display": Raw = .{},
-    pub const omit_empty = .{"x-ymir/lua_display"};
+    /// New highlight spans of an item whose text streams: they replace the field's spans.
+    @"x-ymir/highlight": []const Highlight = &.{},
+    pub const omit_empty = .{ "x-ymir/lua_display", "x-ymir/highlight" };
 };
 
 pub const RequestResolvedData = struct {
@@ -1614,6 +1668,11 @@ fn fill(comptime T: type, arena: std.mem.Allocator, depth: u32) error{OutOfMemor
             }
             return value;
         },
+        .array => |array| {
+            var value: T = undefined;
+            for (&value) |*item| item.* = try fill(array.child, arena, depth);
+            return value;
+        },
         else => @compileError("fill has no value for " ++ @typeName(T)),
     }
 }
@@ -1654,6 +1713,34 @@ test "protocol: every message round-trips, empty and filled" {
         }
         try round_trip(errors.RpcError, filled, arena);
     }
+}
+
+test "protocol: x-ymir/highlight round-trips on a tool item, a message and an update; empty is left out" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tool =
+        \\{"tool":"codemode","args":{"code":"local x"},"x-ymir/highlight":[{"field":"args.code","spans":[[0,5,1]]},{"field":"x-ymir/nested","index":2,"spans":[[1,4,8],[6,2,12]]}]}
+    ;
+    const data = try codec.decode(ToolCallData, arena, tool, null);
+    try testing.expectEqual(2, data.@"x-ymir/highlight".len);
+    try testing.expectEqual(HighlightField.@"x-ymir/nested", data.@"x-ymir/highlight"[1].field);
+    try testing.expectEqual(2, data.@"x-ymir/highlight"[1].index);
+    try testing.expectEqual(HighlightRole.comment, @as(HighlightRole, @fromBackingInt(@as(u8, @intCast(data.@"x-ymir/highlight"[1].spans[1][2])))));
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try codec.encode(&out.writer, data);
+    try testing.expect(std.mem.find(u8, out.written(), "\"x-ymir/highlight\":[{\"field\":\"args.code\",\"spans\":[[0,5,1]]},{\"field\":\"x-ymir/nested\",\"index\":2,\"spans\":[[1,4,8],[6,2,12]]}]") != null);
+    // A span is three numbers: two or four is refused.
+    try testing.expectError(error.WrongKind, codec.decode(Highlight, arena, "{\"field\":\"text\",\"spans\":[[0,5]]}", null));
+    try testing.expectError(error.WrongKind, codec.decode(Highlight, arena, "{\"field\":\"text\",\"spans\":[[0,5,1,2]]}", null));
+    try testing.expectError(error.UnknownName, codec.decode(Highlight, arena, "{\"field\":\"body\",\"spans\":[]}", null));
+    // No spans: the member is left out, so an older client sees the item as before.
+    var empty: std.Io.Writer.Allocating = .init(arena);
+    try codec.encode(&empty.writer, AgentMessageData{ .text = "x" });
+    try testing.expectEqualStrings("{\"text\":\"x\"}", empty.written());
+    var update: std.Io.Writer.Allocating = .init(arena);
+    try codec.encode(&update.writer, ItemUpdatedData{ .item = "a_1", .@"x-ymir/highlight" = &.{.{ .field = .text, .spans = &.{.{ 3, 2, 4 }} }} });
+    try testing.expectEqualStrings("{\"item\":\"a_1\",\"x-ymir/highlight\":[{\"field\":\"text\",\"spans\":[[3,2,4]]}]}", update.written());
 }
 
 test "protocol: decode rules" {

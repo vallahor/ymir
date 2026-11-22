@@ -28,6 +28,15 @@ pub const PATCH_PATH_MARK: u8 = '=';
 const PATCH_NOTE_BYTES: u32 = 64;
 /// The row changes the change log keeps; a reader further behind takes every row as changed.
 pub const CHANGES_MAX: u32 = 256;
+/// The code spans of one text of a row; the text after the last one shows plain.
+pub const CODE_SPANS_MAX: u32 = 16 * 1024;
+/// The code spans of all rows; a text past it keeps none.
+pub const CODE_SPANS_TOTAL_MAX: u32 = 16 * 1024 * 1024;
+/// The span store compacts when its dead spans pass both its live spans and this.
+pub const COMPACT_SPANS_MIN: u32 = 64 * 1024;
+/// The `x-ymir/highlight` entries of one item the timeline reads: a script's records and its
+/// other fields.
+pub const HIGHLIGHTS_MAX: u32 = PATCH_RECORDS_MAX + 4;
 
 const DECODE: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
 
@@ -59,6 +68,30 @@ pub const Span = struct {
     start: u32 = 0,
     len: u32 = 0,
 };
+
+/// A part of a row's text in the color of its role: byte offsets in the text.
+pub const CodeSpan = struct {
+    start: u32,
+    len: u32,
+    role: wire.HighlightRole,
+};
+
+/// The texts of a row that can have code spans.
+pub const CodeTarget = enum(u8) { body, block, patch };
+
+/// A row's code spans: for each text, a range of `Timeline.code_spans`, sorted by start, with
+/// no overlap, each within its text.
+pub const Code = std.EnumArray(CodeTarget, Span);
+
+/// The fields of `x-ymir/highlight`, by their names on the wire.
+const HighlightField = enum { text, output, @"args.code", @"result.patch", @"x-ymir/nested" };
+
+/// The start of each record of a script's patch in the row's patch; NOT_SHOWN: the patch does
+/// not show the record.
+const PatchStarts = [PATCH_RECORDS_MAX]u32;
+const NOT_SHOWN: u32 = std.math.maxInt(u32);
+
+const ROLE_COUNT = @typeInfo(wire.HighlightRole).@"enum".field_names.len;
 
 pub const State = enum {
     /// A tool call the model asked for that has not started.
@@ -150,6 +183,8 @@ pub const Row = struct {
     /// A tool's arguments as JSON, an agent's error, or a request's options one per line.
     extra: Span = .{},
     detail: Detail = .text,
+    /// The code spans of the body, the block and the patch.
+    code: Code = .initFill(.{}),
     /// The timeline's revision at the last change of the row: a view keys its cache by it.
     revision: u32 = 0,
 };
@@ -200,6 +235,10 @@ pub const RowView = struct {
     /// A tool row's patch (`Tool.patch`); empty for other rows.
     patch: []const u8,
     detail: Detail,
+    /// The code spans of `body`, `block` and `patch`.
+    body_code: []const CodeSpan,
+    block_code: []const CodeSpan,
+    patch_code: []const CodeSpan,
 };
 
 pub const Change = enum {
@@ -221,6 +260,10 @@ pub const Timeline = struct {
     store: std.ArrayList(u8) = .empty,
     /// The store bytes no span names.
     dead_bytes: u32 = 0,
+    /// The code spans of all rows; each row names its ranges.
+    code_spans: std.ArrayList(CodeSpan) = .empty,
+    /// The code spans no row names.
+    dead_spans: u32 = 0,
     session_status: wire.SessionStatus = .idle,
     turn: Span = .{},
     /// Null: no turn yet.
@@ -244,6 +287,7 @@ pub const Timeline = struct {
     pub fn deinit(timeline: *Timeline) void {
         timeline.rows.deinit(timeline.gpa);
         timeline.store.deinit(timeline.gpa);
+        timeline.code_spans.deinit(timeline.gpa);
         timeline.* = undefined;
     }
 
@@ -251,6 +295,8 @@ pub const Timeline = struct {
         timeline.rows.clearRetainingCapacity();
         timeline.store.clearRetainingCapacity();
         timeline.dead_bytes = 0;
+        timeline.code_spans.clearRetainingCapacity();
+        timeline.dead_spans = 0;
         timeline.session_status = .idle;
         timeline.turn = .{};
         timeline.turn_status = null;
@@ -307,6 +353,10 @@ pub const Timeline = struct {
         return timeline.store.items[span.start..][0..span.len];
     }
 
+    fn code_of(timeline: *const Timeline, range: Span) []const CodeSpan {
+        return timeline.code_spans.items[range.start..][0..range.len];
+    }
+
     /// The revision of the row's last change: equal revisions, equal row.
     pub fn row_revision(timeline: *const Timeline, index: u32) u32 {
         assert(index < timeline.rows.len);
@@ -328,6 +378,9 @@ pub const Timeline = struct {
             .block = if (data.detail == .tool) timeline.text(data.detail.tool.block) else "",
             .patch = if (data.detail == .tool) timeline.text(data.detail.tool.patch) else "",
             .detail = data.detail,
+            .body_code = timeline.code_of(data.code.get(.body)),
+            .block_code = timeline.code_of(data.code.get(.block)),
+            .patch_code = timeline.code_of(data.code.get(.patch)),
         };
     }
 
@@ -393,7 +446,7 @@ pub const Timeline = struct {
                 break :change .applied;
             },
             .resync => .resync,
-            .@"item.updated",
+            .@"item.updated" => try timeline.update_item(scratch, try decode(wire.ItemUpdatedData, scratch, event.data)),
             .@"queue.updated",
             .@"settings.updated",
             .@"inbox.updated",
@@ -427,6 +480,8 @@ pub const Timeline = struct {
         data.kind = item.kind;
         data.state = state_of(item.status);
         const detail_old = data.detail;
+        // The code spans of each text; null: none.
+        var found: Found = .initFill(null);
         switch (item.kind) {
             .user_message, .reasoning => {
                 const fields = try decode(wire.TextData, scratch, item.data);
@@ -438,6 +493,9 @@ pub const Timeline = struct {
                 try timeline.set(&data.body, fields.text);
                 try timeline.set(&data.extra, fields.@"x-ymir/error");
                 data.detail = .text;
+                var lens: Lens = .initFill(0);
+                lens.set(.body, data.body.len);
+                found = try code_of_highlights(scratch, fields.@"x-ymir/highlight", lens, null);
             },
             .tool_call => {
                 const fields = try decode(wire.ToolCallData, scratch, item.data);
@@ -448,7 +506,8 @@ pub const Timeline = struct {
                 if (fields.@"x-ymir/pending" and item.status == .running) data.state = .pending;
                 var tool: Tool = if (detail_old == .tool) detail_old.tool else .{};
                 try timeline.set(&tool.call_id, fields.@"x-ymir/call_id");
-                const patch = try tool_patch(scratch, fields);
+                var starts: PatchStarts = @splat(NOT_SHOWN);
+                const patch = try tool_patch(scratch, fields, &starts);
                 // The real patch shows instead of the changes the arguments name.
                 var block = try tool_block(scratch, fields.tool, fields.args);
                 if (patch.len > 0 and block.kind == .diff) block = .{};
@@ -466,6 +525,12 @@ pub const Timeline = struct {
                     }
                 }
                 data.detail = .{ .tool = tool };
+                // The spans of the output do not color an error.
+                var lens: Lens = .initFill(0);
+                if (fields.output.len > 0) lens.set(.body, data.body.len);
+                if (block.kind == .script) lens.set(.block, tool.block.len);
+                lens.set(.patch, tool.patch.len);
+                found = try code_of_highlights(scratch, fields.@"x-ymir/highlight", lens, &starts);
             },
             .command => {
                 const fields = try decode(wire.CommandData, scratch, item.data);
@@ -518,6 +583,10 @@ pub const Timeline = struct {
                 data.detail = .text;
             },
             .request => unreachable,
+        }
+        // An item with no spans of a text (an older server) shows that text plain.
+        for (std.enums.values(CodeTarget)) |target| {
+            _ = try timeline.set_code(data.code.getPtr(target), found.get(target) orelse &.{});
         }
         if (detail_old == .tool and data.detail != .tool) {
             timeline.drop(detail_old.tool.call_id);
@@ -589,10 +658,57 @@ pub const Timeline = struct {
         const index = timeline.find(delta.item) orelse return .ignored;
         var body = timeline.rows.items(.body)[index];
         if (delta.offset < 0 or delta.offset > body.len) return .ignored;
-        try timeline.splice(&body, @intCast(delta.offset), delta.text);
+        const offset: u32 = @intCast(delta.offset);
+        try timeline.splice(&body, offset, delta.text);
         timeline.rows.items(.body)[index] = body;
+        // The spans of the text the delta replaced go; the spans before it stay.
+        const range = timeline.rows.items(.code)[index].getPtr(.body);
+        const spans = timeline.code_of(range.*);
+        var kept: u32 = range.len;
+        while (kept > 0 and spans[kept - 1].start + spans[kept - 1].len > offset) kept -= 1;
+        timeline.dead_spans += range.len - kept;
+        range.len = kept;
         timeline.touch(index);
         return .applied;
+    }
+
+    /// `item.updated`: new code spans replace the spans of the texts they name; a text the
+    /// update does not name keeps its spans. Other changes do not show.
+    fn update_item(timeline: *Timeline, scratch: Allocator, update: wire.ItemUpdatedData) Error!Change {
+        if (update.@"x-ymir/highlight" == .null) return .ignored;
+        const index = timeline.find(update.item) orelse return .ignored;
+        const view = timeline.row(index);
+        var lens: Lens = .initFill(0);
+        lens.set(.body, @intCast(view.body.len));
+        if (view.detail == .tool and view.detail.tool.block_kind == .script) lens.set(.block, @intCast(view.block.len));
+        lens.set(.patch, @intCast(view.patch.len));
+        // A script's records name the patch the item made: an update has none.
+        const found = try code_of_highlights(scratch, update.@"x-ymir/highlight", lens, null);
+        var code = timeline.rows.items(.code)[index];
+        var changed = false;
+        for (std.enums.values(CodeTarget)) |target| {
+            const spans = found.get(target) orelse continue;
+            if (try timeline.set_code(code.getPtr(target), spans)) changed = true;
+        }
+        timeline.rows.items(.code)[index] = code;
+        if (!changed) return .ignored;
+        timeline.touch(index);
+        return .applied;
+    }
+
+    /// Puts `spans` in place of the spans of `range`; false: they are equal. Past
+    /// CODE_SPANS_TOTAL_MAX the text keeps no spans.
+    fn set_code(timeline: *Timeline, range: *Span, spans: []const CodeSpan) Allocator.Error!bool {
+        if (spans_equal(timeline.code_of(range.*), spans)) return false;
+        timeline.dead_spans += range.len;
+        assert(timeline.dead_spans <= timeline.code_spans.items.len);
+        range.* = .{};
+        if (spans.len == 0) return true;
+        if (spans.len > CODE_SPANS_TOTAL_MAX - timeline.code_spans.items.len) return true;
+        const start: u32 = @intCast(timeline.code_spans.items.len);
+        try timeline.code_spans.appendSlice(timeline.gpa, spans);
+        range.* = .{ .start = start, .len = @intCast(spans.len) };
+        return true;
     }
 
     fn append_row(timeline: *Timeline, id: []const u8, kind: wire.ItemKind) Error!u32 {
@@ -649,7 +765,28 @@ pub const Timeline = struct {
         span.* = .{ .start = start, .len = @intCast(total) };
     }
 
+    fn compact_spans_if_needed(timeline: *Timeline) Allocator.Error!void {
+        if (timeline.dead_spans < COMPACT_SPANS_MIN) return;
+        const live = timeline.code_spans.items.len - timeline.dead_spans;
+        if (timeline.dead_spans < live) return;
+        var fresh: std.ArrayList(CodeSpan) = try .initCapacity(timeline.gpa, live);
+        const old = timeline.code_spans.items;
+        for (timeline.rows.items(.code)) |*code| {
+            for (std.enums.values(CodeTarget)) |target| {
+                const range = code.getPtr(target);
+                const start: u32 = @intCast(fresh.items.len);
+                fresh.appendSliceAssumeCapacity(old[range.start..][0..range.len]);
+                range.start = start;
+            }
+        }
+        assert(fresh.items.len == live);
+        timeline.code_spans.deinit(timeline.gpa);
+        timeline.code_spans = fresh;
+        timeline.dead_spans = 0;
+    }
+
     fn compact_if_needed(timeline: *Timeline) Allocator.Error!void {
+        try timeline.compact_spans_if_needed();
         if (timeline.dead_bytes < COMPACT_BYTES_MIN) return;
         const live = timeline.store.items.len - timeline.dead_bytes;
         if (timeline.dead_bytes < live) return;
@@ -742,9 +879,9 @@ fn tool_block(scratch: Allocator, tool_name: []const u8, args: wire.Value) Alloc
 /// `x-ymir/nested` with a patch, as a path line and its patch lines; a last `\` line counts the
 /// records not shown (the server's `omitted`, the records past PATCH_RECORDS_MAX and the ones
 /// past BLOCK_BYTES_MAX). A write's or an edit's: the `patch` of its result. "": none.
-fn tool_patch(scratch: Allocator, fields: wire.ToolCallData) Allocator.Error![]const u8 {
+fn tool_patch(scratch: Allocator, fields: wire.ToolCallData, starts: *PatchStarts) Allocator.Error![]const u8 {
     switch (fields.@"x-ymir/nested") {
-        .object => |nested| return nested_patch(scratch, nested),
+        .object => |nested| return nested_patch(scratch, nested, starts),
         else => {},
     }
     _ = std.meta.stringToEnum(PatchTool, fields.tool) orelse return "";
@@ -755,7 +892,8 @@ fn tool_patch(scratch: Allocator, fields: wire.ToolCallData) Allocator.Error![]c
     return whole_lines_prefix(string_field(result, "patch") orelse "", BLOCK_BYTES_MAX);
 }
 
-fn nested_patch(scratch: Allocator, nested: std.json.ObjectMap) Allocator.Error![]const u8 {
+/// `starts`: where the patch of each record it shows starts.
+fn nested_patch(scratch: Allocator, nested: std.json.ObjectMap, starts: *PatchStarts) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var hidden: u64 = 0;
     if (nested.get("omitted")) |omitted| {
@@ -792,6 +930,7 @@ fn nested_patch(scratch: Allocator, nested: std.json.ObjectMap) Allocator.Error!
         out.appendAssumeCapacity(PATCH_PATH_MARK);
         out.appendSliceAssumeCapacity(path);
         out.appendAssumeCapacity('\n');
+        starts[index] = @intCast(out.items.len);
         out.appendSliceAssumeCapacity(patch);
         if (line_end) out.appendAssumeCapacity('\n');
     }
@@ -800,6 +939,107 @@ fn nested_patch(scratch: Allocator, nested: std.json.ObjectMap) Allocator.Error!
         try out.print(scratch, "\\ {d} more {s} not shown\n", .{ hidden, noun });
     }
     return out.items;
+}
+
+/// The code spans of each text of a row, from an item's `x-ymir/highlight`; null: no entry
+/// names the text.
+const Found = std.EnumArray(CodeTarget, ?[]const CodeSpan);
+/// The length of each text of a row that spans may color; 0: no span colors it.
+const Lens = std.EnumArray(CodeTarget, u32);
+
+/// The spans of `value` (`[{field, index?, spans: [[start, len, role]]}]`) by text: a span
+/// moves by the start of its record in the patch and is cut at the end of its text. A span
+/// with an unknown role, one past its text and one that starts before the end of the span
+/// before it are left out; at most CODE_SPANS_MAX spans per text, HIGHLIGHTS_MAX entries.
+fn code_of_highlights(
+    scratch: Allocator,
+    value: wire.Value,
+    lens: Lens,
+    starts: ?*const PatchStarts,
+) Allocator.Error!Found {
+    var found: Found = .initFill(null);
+    const entries: []const wire.Value = switch (value) {
+        .array => |array| array.items,
+        else => return found,
+    };
+    var lists: std.EnumArray(CodeTarget, std.ArrayList(CodeSpan)) = .initFill(.empty);
+    for (entries[0..@min(entries.len, HIGHLIGHTS_MAX)]) |entry| {
+        if (entry != .object) continue;
+        const field_name = string_field(entry.object, "field") orelse continue;
+        const field = std.meta.stringToEnum(HighlightField, field_name) orelse continue;
+        const target: CodeTarget = switch (field) {
+            .text, .output => .body,
+            .@"args.code" => .block,
+            .@"result.patch", .@"x-ymir/nested" => .patch,
+        };
+        var base: u32 = 0;
+        if (field == .@"x-ymir/nested") {
+            const record_starts = starts orelse continue;
+            const index = u32_of(entry.object.get("index") orelse .{ .integer = 0 }) orelse continue;
+            if (index >= PATCH_RECORDS_MAX) continue;
+            base = record_starts[index];
+            if (base == NOT_SHOWN) continue;
+        }
+        if (found.get(target) == null) found.set(target, &.{});
+        const spans: []const wire.Value = switch (entry.object.get("spans") orelse continue) {
+            .array => |array| array.items,
+            else => continue,
+        };
+        try append_spans(scratch, lists.getPtr(target), spans, base, lens.get(target));
+    }
+    for (std.enums.values(CodeTarget)) |target| {
+        if (found.get(target) != null) found.set(target, lists.get(target).items);
+    }
+    return found;
+}
+
+fn append_spans(
+    scratch: Allocator,
+    list: *std.ArrayList(CodeSpan),
+    spans: []const wire.Value,
+    base: u32,
+    len: u32,
+) Allocator.Error!void {
+    for (spans) |value| {
+        if (list.items.len >= CODE_SPANS_MAX) return;
+        const triple: []const wire.Value = switch (value) {
+            .array => |array| array.items,
+            else => continue,
+        };
+        if (triple.len != 3) continue;
+        const span_start = u32_of(triple[0]) orelse continue;
+        const span_len = u32_of(triple[1]) orelse continue;
+        const role_index = u32_of(triple[2]) orelse continue;
+        if (role_index >= ROLE_COUNT) continue;
+        const start = @as(u64, base) + span_start;
+        if (start >= len) continue;
+        const end = @min(start + span_len, len);
+        if (end <= start) continue;
+        if (list.items.len > 0) {
+            const last = list.items[list.items.len - 1];
+            if (start < last.start + last.len) continue;
+        }
+        try list.append(scratch, .{
+            .start = @intCast(start),
+            .len = @intCast(end - start),
+            .role = @fromBackingInt(@as(u8, @intCast(role_index))),
+        });
+    }
+}
+
+fn u32_of(value: wire.Value) ?u32 {
+    return switch (value) {
+        .integer => |number| std.math.cast(u32, number),
+        else => null,
+    };
+}
+
+fn spans_equal(a: []const CodeSpan, b: []const CodeSpan) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |left, right| {
+        if (left.start != right.start or left.len != right.len or left.role != right.role) return false;
+    }
+    return true;
 }
 
 /// The string field `name` of the object field `outer`.
@@ -1320,4 +1560,134 @@ test "timeline: the change log names the changed rows; a reader too far behind g
     try testing.expectEqual(null, timeline.changes_since(cleared));
     var empty = timeline.changes_since(timeline.revision).?;
     try testing.expectEqual(null, empty.next());
+}
+
+/// The text of each code span of `spans` in `text`, with its role, one per line.
+fn spans_text(arena: Allocator, text: []const u8, spans: []const CodeSpan) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    for (spans) |span| try out.writer.print("{t} {s}\n", .{ span.role, text[span.start..][0..span.len] });
+    return out.written();
+}
+
+test "timeline: code spans of a script and an edit's patch; bad spans are skipped and the last is cut" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var timeline: Timeline = .init(testing.allocator);
+    defer timeline.deinit();
+
+    // The script "local x = 1": a keyword, a span with an unknown role, a span over the one
+    // before, a span before the one before, an unknown field, and a span past the end.
+    _ = try apply_text(&timeline, arena,
+        \\{"seq":1,"session":"s","type":"item.completed","data":{"id":"i_1","kind":"tool_call","status":"completed","data":{"tool":"codemode",
+        \\ "args":{"code":"local x = 1"},"x-ymir/highlight":[
+        \\  {"field":"args.code","spans":[[0,5,1],[6,1,18],[4,2,8],[2,1,8],[10,9,10],"x",[1,2]]},
+        \\  {"field":"x-other","spans":[[0,1,1]]}]}}}
+    );
+    const script = timeline.row(0);
+    try testing.expectEqualStrings("keyword local\nnumber 1\n", try spans_text(arena, script.block, script.block_code));
+    try testing.expectEqual(0, script.body_code.len);
+    try testing.expectEqual(0, script.patch_code.len);
+
+    // An edit's patch: its spans are offsets in the patch.
+    _ = try apply_text(&timeline, arena,
+        \\{"seq":2,"session":"s","type":"item.completed","data":{"id":"i_2","kind":"tool_call","status":"completed","data":{"tool":"edit",
+        \\ "args":{"path":"a.zig","oldText":"a","newText":"b"},"result":{"path":"a.zig","patch":"@@ -1 +1 @@\n-const a\n+var b\n"},
+        \\ "x-ymir/highlight":[{"field":"result.patch","spans":[[13,5,1],[22,3,1]]}]}}}
+    );
+    const edit = timeline.row(1);
+    try testing.expectEqualStrings("keyword const\nkeyword var\n", try spans_text(arena, edit.patch, edit.patch_code));
+    // A tool's output spans count only when the output shows; a block that is not a script
+    // takes none.
+    _ = try apply_text(&timeline, arena,
+        \\{"seq":3,"session":"s","type":"item.completed","data":{"id":"i_3","kind":"tool_call","status":"completed","data":{"tool":"edit",
+        \\ "args":{"path":"a.zig","oldText":"a","newText":"b"},"output":"",
+        \\ "x-ymir/highlight":[{"field":"output","spans":[[0,1,1]]},{"field":"args.code","spans":[[0,1,1]]}]}}}
+    );
+    try testing.expectEqual(0, timeline.row(2).body_code.len);
+    try testing.expectEqual(0, timeline.row(2).block_code.len);
+    _ = try apply_text(&timeline, arena,
+        \\{"seq":4,"session":"s","type":"item.completed","data":{"id":"i_4","kind":"tool_call","status":"completed","data":{"tool":"read",
+        \\ "args":{"path":"a.lua"},"output":"return nil",
+        \\ "x-ymir/highlight":[{"field":"output","spans":[[0,6,2],[7,3,7]]}]}}}
+    );
+    const read = timeline.row(3);
+    try testing.expectEqualStrings("keyword_control return\nconstant_builtin nil\n", try spans_text(arena, read.body, read.body_code));
+}
+
+test "timeline: the spans of a script's nested record move to the record's place in the row's patch" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var timeline: Timeline = .init(testing.allocator);
+    defer timeline.deinit();
+
+    // Record 1 has no patch: its spans go. Record 9 does not exist.
+    _ = try apply_text(&timeline, arena,
+        \\{"seq":1,"session":"s","type":"item.completed","data":{"id":"i_1","kind":"tool_call","status":"completed","data":{"tool":"codemode",
+        \\ "args":{"code":"x"},"x-ymir/nested":{"calls":[
+        \\  {"id":"c/1","name":"edit","status":"ok","arguments":{"path":"a.zig"},"details":{"patch":"@@ -1,1 +1,1 @@\n-a\n+b\n"}},
+        \\  {"id":"c/2","name":"edit","status":"error","arguments":{"path":"x.zig"}},
+        \\  {"id":"c/3","name":"write","status":"ok","arguments":{"path":"b.zig"},"details":{"patch":"@@ -0,0 +1,1 @@\n+c"}}],
+        \\ "complete":true},
+        \\ "x-ymir/highlight":[
+        \\  {"field":"x-ymir/nested","spans":[[17,1,5]]},
+        \\  {"field":"x-ymir/nested","index":1,"spans":[[0,1,1]]},
+        \\  {"field":"x-ymir/nested","index":2,"spans":[[17,1,8]]},
+        \\  {"field":"x-ymir/nested","index":9,"spans":[[0,1,1]]}]}}}
+    );
+    const script = timeline.row(0);
+    try testing.expectEqualStrings("=a.zig\n@@ -1,1 +1,1 @@\n-a\n+b\n=b.zig\n@@ -0,0 +1,1 @@\n+c\n", script.patch);
+    try testing.expectEqualStrings("function a\nstring c\n", try spans_text(arena, script.patch, script.patch_code));
+}
+
+test "timeline: item.updated replaces the spans of the texts it names; a delta drops the spans past its offset" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var timeline: Timeline = .init(testing.allocator);
+    defer timeline.deinit();
+
+    _ = try apply_text(&timeline, arena,
+        \\{"seq":1,"session":"s","type":"item.started","data":{"id":"i_1","kind":"agent_message","status":"running","data":{"text":""}}}
+    );
+    _ = try apply_text(&timeline, arena,
+        \\{"session":"s","type":"item.delta","data":{"item":"i_1","field":"text","offset":0,"text":"```zig\nconst a = 1;\n```\n"}}
+    );
+    // A message with no spans yet shows plain.
+    try testing.expectEqual(0, timeline.row(0).body_code.len);
+    const before = timeline.rows.items(.revision)[0];
+    try testing.expectEqual(.applied, try apply_text(&timeline, arena,
+        \\{"session":"s","type":"item.updated","data":{"item":"i_1","x-ymir/highlight":[{"field":"text","spans":[[7,5,1],[17,1,10]]}]}}
+    ));
+    try testing.expect(timeline.rows.items(.revision)[0] > before);
+    const message = timeline.row(0);
+    try testing.expectEqualStrings("keyword const\nnumber 1\n", try spans_text(arena, message.body, message.body_code));
+    // The same spans again, an update with no spans field, and an unknown item change nothing.
+    try testing.expectEqual(.ignored, try apply_text(&timeline, arena,
+        \\{"session":"s","type":"item.updated","data":{"item":"i_1","x-ymir/highlight":[{"field":"text","spans":[[7,5,1],[17,1,10]]}]}}
+    ));
+    try testing.expectEqual(.ignored, try apply_text(&timeline, arena,
+        \\{"session":"s","type":"item.updated","data":{"item":"i_1","status_text":"x"}}
+    ));
+    try testing.expectEqual(.ignored, try apply_text(&timeline, arena,
+        \\{"session":"s","type":"item.updated","data":{"item":"i_9","x-ymir/highlight":[{"field":"text","spans":[[0,1,1]]}]}}
+    ));
+    // A delta at 17 replaces the number: its span goes, the keyword stays.
+    _ = try apply_text(&timeline, arena,
+        \\{"session":"s","type":"item.delta","data":{"item":"i_1","field":"text","offset":17,"text":"2;\n```\n"}}
+    );
+    const cut = timeline.row(0);
+    try testing.expectEqualStrings("keyword const\n", try spans_text(arena, cut.body, cut.body_code));
+    // An update that names no text of the row keeps the spans; an empty list clears them.
+    try testing.expectEqual(.ignored, try apply_text(&timeline, arena,
+        \\{"session":"s","type":"item.updated","data":{"item":"i_1","x-ymir/highlight":[{"field":"args.code","spans":[[0,1,1]]}]}}
+    ));
+    try testing.expectEqual(1, timeline.row(0).body_code.len);
+    try testing.expectEqual(.applied, try apply_text(&timeline, arena,
+        \\{"session":"s","type":"item.updated","data":{"item":"i_1","x-ymir/highlight":[{"field":"text","spans":[]}]}}
+    ));
+    try testing.expectEqual(0, timeline.row(0).body_code.len);
+    // The span the delta dropped and the span the empty list dropped.
+    try testing.expectEqual(2, timeline.dead_spans);
 }

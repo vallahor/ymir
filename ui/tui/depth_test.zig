@@ -20,8 +20,8 @@ const ROWS = 30;
 /// Frames until the layout settles.
 const SETTLE_FRAMES_MAX = 8;
 
-/// An agent message with the markdown subset, a codemode call with its script, and the edit
-/// call it ran with its diff.
+/// An agent message with the markdown subset, a codemode call with its script and the server's
+/// code spans of it, and the edit call it ran with its diff.
 const snapshot_json =
     \\{"snapshot_seq":3,"session":{"id":"s_a","status":"idle","last_seq":3},
     \\ "items":[
@@ -29,7 +29,8 @@ const snapshot_json =
     \\   "## Plan\n- Run `zig build` **now**\n- see [docs](https://ziglang.org)"}},
     \\  {"id":"i_2","kind":"tool_call","status":"completed","data":{"tool":"codemode",
     \\   "args":{"code":"-- edit\nlocal n = 2\ntools.edit{path = \"a.zig\"}\n"},
-    \\   "x-ymir/call_id":"c_1"}},
+    \\   "x-ymir/call_id":"c_1","x-ymir/highlight":[{"field":"args.code",
+    \\   "spans":[[0,7,12],[8,5,1],[18,1,10],[26,4,5],[30,1,14],[38,7,8],[45,1,14]]}]}},
     \\  {"id":"i_3","kind":"tool_call","status":"completed","data":{"tool":"edit",
     \\   "args":{"path":"a.zig","oldText":"const a = 1;","newText":"const a = 2;"},
     \\   "parent":"i_2","x-ymir/call_id":"c_1/1"}}

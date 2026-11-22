@@ -22,24 +22,32 @@ extern fn tree_sitter_php() *const ts.Language;
 extern fn tree_sitter_zig() *const ts.Language;
 extern fn tree_sitter_yaml() *const ts.Language;
 
+/// Which of two highlight patterns that capture the same node wins: the first one in the
+/// query (the tree-sitter CLI convention) or the last one (the queries that list a general
+/// pattern first and its special cases after it).
+pub const Precedence = enum { first, last };
+
 pub const BuiltinEntry = struct {
     language: *const fn () callconv(.c) *const ts.Language,
     /// The outline query (Zed's `outline.scm` captures: @item, @name, @context).
     outline: []const u8,
     extensions: []const []const u8,
+    /// The package's `queries/highlights.scm` (build.zig embeds it as `<dependency>_highlights`).
+    highlights: []const u8,
+    precedence: Precedence = .first,
 };
 
 pub const BUILTINS = std.EnumArray(Builtin, BuiltinEntry).init(.{
-    .lua = .{ .language = tree_sitter_lua, .outline = @embedFile("queries/lua/outline.scm"), .extensions = &.{ "lua", "luau", "rockspec" } },
-    .go = .{ .language = tree_sitter_go, .outline = @embedFile("queries/go/outline.scm"), .extensions = &.{"go"} },
-    .rust = .{ .language = tree_sitter_rust, .outline = @embedFile("queries/rust/outline.scm"), .extensions = &.{"rs"} },
-    .cpp = .{ .language = tree_sitter_cpp, .outline = @embedFile("queries/cpp/outline.scm"), .extensions = &.{ "cc", "cpp", "cxx", "hpp", "hh", "hxx" } },
-    .java = .{ .language = tree_sitter_java, .outline = @embedFile("queries/java/outline.scm"), .extensions = &.{"java"} },
-    .csharp = .{ .language = tree_sitter_c_sharp, .outline = @embedFile("queries/csharp/outline.scm"), .extensions = &.{"cs"} },
-    .ruby = .{ .language = tree_sitter_ruby, .outline = @embedFile("queries/ruby/outline.scm"), .extensions = &.{ "rb", "rake", "gemspec" } },
-    .php = .{ .language = tree_sitter_php, .outline = @embedFile("queries/php/outline.scm"), .extensions = &.{"php"} },
-    .zig = .{ .language = tree_sitter_zig, .outline = @embedFile("queries/zig/outline.scm"), .extensions = &.{"zig"} },
-    .yaml = .{ .language = tree_sitter_yaml, .outline = @embedFile("queries/yaml/outline.scm"), .extensions = &.{ "yaml", "yml" } },
+    .lua = .{ .language = tree_sitter_lua, .outline = @embedFile("queries/lua/outline.scm"), .extensions = &.{ "lua", "luau", "rockspec" }, .highlights = @embedFile("grammar_lua_highlights"), .precedence = .last },
+    .go = .{ .language = tree_sitter_go, .outline = @embedFile("queries/go/outline.scm"), .extensions = &.{"go"}, .highlights = @embedFile("grammar_go_highlights") },
+    .rust = .{ .language = tree_sitter_rust, .outline = @embedFile("queries/rust/outline.scm"), .extensions = &.{"rs"}, .highlights = @embedFile("grammar_rust_highlights") },
+    .cpp = .{ .language = tree_sitter_cpp, .outline = @embedFile("queries/cpp/outline.scm"), .extensions = &.{ "cc", "cpp", "cxx", "hpp", "hh", "hxx" }, .highlights = @embedFile("grammar_cpp_highlights") },
+    .java = .{ .language = tree_sitter_java, .outline = @embedFile("queries/java/outline.scm"), .extensions = &.{"java"}, .highlights = @embedFile("grammar_java_highlights") },
+    .csharp = .{ .language = tree_sitter_c_sharp, .outline = @embedFile("queries/csharp/outline.scm"), .extensions = &.{"cs"}, .highlights = @embedFile("grammar_csharp_highlights") },
+    .ruby = .{ .language = tree_sitter_ruby, .outline = @embedFile("queries/ruby/outline.scm"), .extensions = &.{ "rb", "rake", "gemspec" }, .highlights = @embedFile("grammar_ruby_highlights") },
+    .php = .{ .language = tree_sitter_php, .outline = @embedFile("queries/php/outline.scm"), .extensions = &.{"php"}, .highlights = @embedFile("grammar_php_highlights") },
+    .zig = .{ .language = tree_sitter_zig, .outline = @embedFile("queries/zig/outline.scm"), .extensions = &.{"zig"}, .highlights = @embedFile("grammar_zig_highlights"), .precedence = .last },
+    .yaml = .{ .language = tree_sitter_yaml, .outline = @embedFile("queries/yaml/outline.scm"), .extensions = &.{ "yaml", "yml" }, .highlights = @embedFile("grammar_yaml_highlights") },
 });
 
 /// One source build.zig compiles into the binary: its package (build.zig.zon), its path in the
@@ -78,9 +86,15 @@ pub const DownloadEntry = struct {
     grammar: []const u8,
     outline: []const u8,
     extensions: []const []const u8,
-    /// The sources (`src/*.c` are compiled), their headers and the licence.
+    /// The sources (`src/*.c` are compiled), their headers, the highlight query
+    /// (HIGHLIGHTS_PATH) and the licence.
     files: []const PinnedFile,
+    precedence: Precedence = .first,
 };
+
+/// The highlight query of a grammar folder: a pinned file of each download, and the file of a
+/// user grammar's `local/` folder.
+pub const HIGHLIGHTS_PATH = "queries/highlights.scm";
 
 const PARSER_H = "180b893c8734778fd32f372dfbc27bd6ad1cd2221f26150b31256ff6716320d2";
 const ALLOC_H = "b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea";
@@ -98,6 +112,7 @@ pub const DOWNLOADS = std.EnumArray(Download, DownloadEntry).init(.{
             .{ .path = "src/tree_sitter/parser.h", .sha256 = PARSER_H },
             .{ .path = "src/tree_sitter/alloc.h", .sha256 = ALLOC_H },
             .{ .path = "src/tree_sitter/array.h", .sha256 = "31e60a1bff6f715afacce03b5b70efe42b58371b4f9595dd4af52a577ff9608c" },
+            .{ .path = HIGHLIGHTS_PATH, .sha256 = "3378d854dda695b2b282b9468247524ed4271ef74af691033d2e36883379409c" },
             .{ .path = "LICENSE", .sha256 = MIT },
         },
     },
@@ -113,6 +128,7 @@ pub const DOWNLOADS = std.EnumArray(Download, DownloadEntry).init(.{
             .{ .path = "src/tree_sitter/parser.h", .sha256 = PARSER_H },
             .{ .path = "src/tree_sitter/alloc.h", .sha256 = ALLOC_H },
             .{ .path = "src/tree_sitter/array.h", .sha256 = "5bdf6ed1a78e3409fd443e085ca967a64c188a5d082aaf7f819bccd53a471c94" },
+            .{ .path = HIGHLIGHTS_PATH, .sha256 = "a6708f209381618e2b398972c8f1ccd892f0c064eab35a2a3f911c3e22e79a7e" },
             .{ .path = "LICENSE", .sha256 = "d724405ce238a22c0d35769c5a36b386ad5958192efe8bbb304fb2896254575f" },
         },
     },
@@ -128,6 +144,7 @@ pub const DOWNLOADS = std.EnumArray(Download, DownloadEntry).init(.{
             .{ .path = "src/tree_sitter/parser.h", .sha256 = PARSER_H },
             .{ .path = "src/tree_sitter/alloc.h", .sha256 = ALLOC_H },
             .{ .path = "src/tree_sitter/array.h", .sha256 = "5bdf6ed1a78e3409fd443e085ca967a64c188a5d082aaf7f819bccd53a471c94" },
+            .{ .path = HIGHLIGHTS_PATH, .sha256 = "d3630ae6dc9b2b27b230b5f8bb92b05cd491fb12bff353dae62a0a6d780461ee" },
             .{ .path = "LICENSE", .sha256 = MIT },
         },
     },
@@ -142,17 +159,38 @@ pub const DOWNLOADS = std.EnumArray(Download, DownloadEntry).init(.{
             .{ .path = "src/tree_sitter/parser.h", .sha256 = "a1f6ef161fbaf48a0e10fca90ef5290a062462b307b3898aa562993853b9f80a" },
             .{ .path = "src/tree_sitter/alloc.h", .sha256 = ALLOC_H },
             .{ .path = "src/tree_sitter/array.h", .sha256 = "4ff743903dc46f5db6aa54f31c6b4d160a8a9779e5b2ab1ee59ae7ebcd850ea1" },
+            .{ .path = HIGHLIGHTS_PATH, .sha256 = "0511524465b56aed122580792254e68b6abbbfde7119f1d02b135acbe278233f" },
             .{ .path = "LICENSE", .sha256 = MIT },
         },
     },
 });
 
-/// A grammar ready to parse: its id (a store folder name), its language and its outline query.
-pub const Grammar = struct { name: []const u8, language: *const ts.Language, outline: []const u8 };
+/// A grammar ready to parse: its id (a store folder name), its language, its outline query and
+/// its highlight query ("": none, so no span).
+pub const Grammar = struct {
+    name: []const u8,
+    language: *const ts.Language,
+    outline: []const u8,
+    highlights: []const u8 = "",
+    precedence: Precedence = .first,
+};
 
 pub fn builtin_grammar(builtin: Builtin) Grammar {
     const entry = BUILTINS.get(builtin);
-    return .{ .name = @tagName(builtin), .language = entry.language(), .outline = entry.outline };
+    return .{
+        .name = @tagName(builtin),
+        .language = entry.language(),
+        .outline = entry.outline,
+        .highlights = entry.highlights,
+        .precedence = entry.precedence,
+    };
+}
+
+pub fn precedence_of(known: Known) Precedence {
+    return switch (known) {
+        .builtin => |builtin| BUILTINS.get(builtin).precedence,
+        .download => |download| DOWNLOADS.get(download).precedence,
+    };
 }
 
 /// The id of a known grammar: built in or downloaded.

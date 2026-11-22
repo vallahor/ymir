@@ -426,6 +426,11 @@ const Decoder = struct {
                 if (pointer.child == u8) return decoder.string();
                 return decoder.array(pointer.child);
             },
+            .array => |fixed| {
+                const items = try decoder.array(fixed.child);
+                if (items.len != fixed.len) return decoder.fail(error.WrongKind, "wrong array length");
+                return items[0..fixed.len].*;
+            },
             .@"struct" => return decoder.object(T),
             else => @compileError("the codec has no JSON form for " ++ @typeName(T)),
         }

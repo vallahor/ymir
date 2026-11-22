@@ -53,18 +53,33 @@ pub const ColorToken = enum(u8) {
 
 /// The colors of code. A text with a code role takes the theme's color of the role; its
 /// `ColorToken` stays the color it has where code roles do not count (the frame captures).
-/// `none`: the text takes its `ColorToken`. The roles are the token kinds the highlighter
-/// emits (`lua_highlight.TokenKind` in ui/app); the comment of a theme family may also name
-/// its source's colors of other roles, for a later highlighter.
+/// `none`: the text takes its `ColorToken`. The other roles are the server's highlight roles
+/// (the roles of `x-ymir/highlight` on the wire), by the same names.
 pub const CodeRole = enum(u8) {
     none,
     plain,
     keyword,
     /// The keywords that change the flow: `if`, `for`, `while`, `return`, `break`, `goto`.
     keyword_control,
+    /// The keywords that bring in other code: `import`, `use`, `require`, `@import`.
+    keyword_import,
+    type,
+    function,
+    constant,
+    /// The constants of the language: `nil`, `null`, `undefined`.
+    constant_builtin,
     string,
+    string_escape,
     number,
+    boolean,
     comment,
+    /// Delimiters and operators.
+    punctuation,
+    punct_bracket,
+    /// `self`, `this`.
+    variable_builtin,
+    property,
+    attribute,
 };
 
 /// Where the colors of a theme come from. `terminal`: the terminal's own colors. An alpha of

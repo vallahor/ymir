@@ -1,6 +1,7 @@
 //! The timeline's sideways move through the TUI renderer: Left and Right move the blocks of the
 //! cursor's row in the cells, the move stops at the longest line in view, and another row
-//! under the cursor starts at the left again.
+//! under the cursor starts at the left again. The code spans of a row paint its cells in the
+//! theme's colors of their roles.
 
 const std = @import("std");
 const ymui = @import("ymui");
@@ -44,7 +45,7 @@ const Run = struct {
     ctx: *ymui.Context,
     arena_state: std.heap.ArenaAllocator,
 
-    fn init(run: *Run) !void {
+    fn init(run: *Run, json: []const u8) !void {
         run.arena_state = .init(gpa);
         errdefer run.arena_state.deinit();
         run.app = .init(gpa);
@@ -55,7 +56,7 @@ const Run = struct {
         const arena = run.arena_state.allocator();
         const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
         const snapshot =
-            try std.json.parseFromSliceLeaky(wire.Snapshot, arena, snapshot_json, options);
+            try std.json.parseFromSliceLeaky(wire.Snapshot, arena, json, options);
         try run.app.timeline.load(arena, snapshot);
         run.app.focus = .timeline;
         try run.r.init(gpa, testing.io, COLS, ROWS, .{});
@@ -139,7 +140,7 @@ const Run = struct {
 
 test "tui timeline: Right shows the later columns of a long diff line" {
     var run: Run = undefined;
-    try run.init();
+    try run.init(snapshot_json);
     defer run.deinit();
     var out: [ROW_BYTES_MAX]u8 = undefined;
     // Up puts the cursor on the file change: its line starts at the left, cut at the edge.
@@ -159,7 +160,7 @@ test "tui timeline: Right shows the later columns of a long diff line" {
 
 test "tui timeline: a press on the moved row keeps the move; a press on another row resets it" {
     var run: Run = undefined;
-    try run.init();
+    try run.init(snapshot_json);
     defer run.deinit();
     try run.press(.up);
     try run.press(.right);
@@ -176,7 +177,7 @@ test "tui timeline: a press on the moved row keeps the move; a press on another 
 
 test "tui timeline: the move stops when the longest line ends at the edge; another row starts at the left" {
     var run: Run = undefined;
-    try run.init();
+    try run.init(snapshot_json);
     defer run.deinit();
     var out: [ROW_BYTES_MAX]u8 = undefined;
     try run.press(.up);
@@ -191,4 +192,41 @@ test "tui timeline: the move stops when the longest line ends at the edge; anoth
     try testing.expectEqual(0, run.app.view.shift);
     try run.press(.down);
     try testing.expectEqualStrings("   +" ++ LONG[0 .. COLS - 4], try run.added_line(&out));
+}
+
+/// Two codemode calls with the same script shape: the first with its code spans (a keyword and a
+/// number), the second with none (an older server, or a language with no grammar).
+const code_snapshot_json =
+    \\{"snapshot_seq":2,"session":{"id":"s_a","status":"idle","last_seq":2},
+    \\ "items":[
+    \\  {"id":"i_1","kind":"tool_call","status":"completed","data":{"tool":"codemode",
+    \\   "args":{"code":"local x = 1"},"output":"","x-ymir/call_id":"c_1",
+    \\   "x-ymir/highlight":[{"field":"args.code","spans":[[0,5,1],[10,1,10]]}]}},
+    \\  {"id":"i_2","kind":"tool_call","status":"completed","data":{"tool":"codemode",
+    \\   "args":{"code":"local y = 2"},"output":"","x-ymir/call_id":"c_2"}}
+    \\ ]}
+;
+
+test "tui timeline: a row's code spans paint the theme's role colors; a row with no spans is plain" {
+    var run: Run = undefined;
+    try run.init(code_snapshot_json);
+    defer run.deinit();
+    const theme = &run.ctx.options.theme;
+    const text: cells.Color = rgb(theme.rgba(.text));
+    const keyword: cells.Color = rgb(theme.code.get(.keyword));
+    const number: cells.Color = rgb(theme.code.get(.number));
+    try testing.expect(!std.meta.eql(text, keyword));
+    try testing.expect(!std.meta.eql(text, number));
+    // The script starts after an indent and a space: column 3.
+    const spans_row = try run.row_with("local x = 1");
+    const front = &run.r.front;
+    for (3..8) |x| try testing.expectEqual(keyword, front.cell(@intCast(x), spans_row).style.fg);
+    try testing.expectEqual(text, front.cell(9, spans_row).style.fg);
+    try testing.expectEqual(number, front.cell(13, spans_row).style.fg);
+    const plain_row = try run.row_with("local y = 2");
+    for (3..14) |x| try testing.expectEqual(text, front.cell(@intCast(x), plain_row).style.fg);
+}
+
+fn rgb(color: ymui.command.Rgba) cells.Color {
+    return .rgb(color.r, color.g, color.b);
 }

@@ -59,6 +59,7 @@ const backends = @import("../search/backends.zig");
 const search_rank = @import("../search/rank.zig");
 const finds_module = @import("finds.zig");
 const file_undo = @import("../agent/file_undo.zig");
+const highlight = @import("../syntax/highlight.zig");
 const guard_module = @import("../sandbox/guard.zig");
 
 pub const Agent = agent_module.Agent;
@@ -256,6 +257,8 @@ pub const Options = struct {
     undo: ?*file_undo.Undo = null,
     /// The backends of `x-ymir/files/find`; null: the walk alone.
     search: ?*backends.Searcher = null,
+    /// Colours the code of the items; null: no item gets highlights.
+    highlighter: ?*highlight.Highlighter = null,
     /// The global state folder: an oracle's seed file goes in its `oracle` folder. Empty: no
     /// seed file, so a main session asks for no oracle.
     state_root: []const u8 = "",
@@ -438,6 +441,9 @@ pub const Runner = struct {
     gate: agent_module.Gate,
     undo: ?*file_undo.Undo,
     search: ?*backends.Searcher,
+    highlighter: ?*highlight.Highlighter,
+    /// When the streaming agent message is highlighted again.
+    message_throttle: highlight.Throttle = .{},
     /// The user's shell line that waits for its card or runs; null: none.
     user_command: ?UserCommand = null,
     /// The user's ended shell lines that the next turn's prompt starts with; at most
@@ -581,6 +587,7 @@ pub const Runner = struct {
             .gate = options.gate,
             .undo = options.undo,
             .search = options.search,
+            .highlighter = options.highlighter,
             .clock = options.clock,
             .out = out,
             .agent = options.agent,
@@ -1222,6 +1229,13 @@ pub const Runner = struct {
 
     fn publish_agent_item_error(runner: *Runner, comptime event_type: protocol.EventType, status: protocol.ItemStatus, error_text: []const u8) !void {
         var time_buffer: [24]u8 = undefined;
+        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+        defer arena_state.deinit();
+        // A finished message is highlighted once; a running one gets `item.updated` spans.
+        const highlights: []const protocol.Highlight = if (event_type == .@"item.completed" and runner.highlighter != null)
+            try highlight.message_highlights(runner.highlighter.?, arena_state.allocator(), runner.message_text.items)
+        else
+            &.{};
         const Item = protocol.ItemOf(protocol.AgentMessageData);
         const item: Item = .{
             .id = runner.message_id.items,
@@ -1229,9 +1243,24 @@ pub const Runner = struct {
             .kind = .agent_message,
             .status = status,
             .at = runner.now_text(&time_buffer),
-            .data = .{ .text = runner.message_text.items, .@"x-ymir/error" = error_text },
+            .data = .{ .text = runner.message_text.items, .@"x-ymir/error" = error_text, .@"x-ymir/highlight" = highlights },
         };
         _ = try runner.publish(event_type, runner.turn.items, runner.message_id.items, null, item, item);
+    }
+
+    /// The spans of the streaming agent message's fenced blocks, at most once per
+    /// `highlight.STREAM_INTERVAL_NS`; the text after the last highlight stays plain.
+    fn publish_message_highlights(runner: *Runner) !void {
+        const highlighter = runner.highlighter orelse return;
+        if (!runner.message_throttle.due(runner.clock.monotonic_ns())) return;
+        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+        defer arena_state.deinit();
+        const highlights = try highlight.message_highlights(highlighter, arena_state.allocator(), runner.message_text.items);
+        if (highlights.len == 0) return;
+        _ = try runner.publish(.@"item.updated", runner.turn.items, runner.message_id.items, null, protocol.ItemUpdatedData{
+            .item = runner.message_id.items,
+            .@"x-ymir/highlight" = highlights,
+        }, null);
     }
 
     /// What a tool item carries when its call ends; empty while the call runs.
@@ -1251,6 +1280,15 @@ pub const Runner = struct {
         out: ToolOutput,
     ) !void {
         var time_buffer: [24]u8 = undefined;
+        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+        defer arena_state.deinit();
+        const highlights: []const protocol.Highlight = if (runner.highlighter) |highlighter| try highlight.tool_highlights(highlighter, arena_state.allocator(), .{
+            .tool = tool.name,
+            .args = tool.args,
+            .output = out.output,
+            .details = out.details,
+            .nested = out.nested,
+        }) else &.{};
         const Item = protocol.ItemOf(protocol.ToolCallData);
         const item: Item = .{
             .id = tool.item,
@@ -1268,6 +1306,7 @@ pub const Runner = struct {
                 .@"x-ymir/pending" = event_type == .@"item.started" and tool.pending,
                 .@"x-ymir/call_id" = tool.call_id,
                 .@"x-ymir/nested" = .{ .json = out.nested },
+                .@"x-ymir/highlight" = highlights,
             },
         };
         _ = try runner.publish(event_type, runner.turn.items, tool.item, null, item, item);
@@ -1421,6 +1460,7 @@ pub const Runner = struct {
                 var id_buffer: [ID_BYTES]u8 = undefined;
                 try runner.message_id.appendSlice(runner.gpa, runner.new_id(&id_buffer, "a"));
                 runner.message_text.clearRetainingCapacity();
+                runner.message_throttle = .{};
                 try runner.publish_agent_item(.@"item.started", .running);
             },
             .delta => |text| {
@@ -1432,6 +1472,7 @@ pub const Runner = struct {
                     .offset = offset,
                     .text = text,
                 }, null);
+                try runner.publish_message_highlights();
             },
             .message_end => |text| {
                 runner.last_text.clearRetainingCapacity();

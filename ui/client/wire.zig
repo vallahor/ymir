@@ -592,6 +592,8 @@ pub const ItemUpdatedData = struct {
     item: []const u8,
     status_text: ?[]const u8 = null,
     progress: ?f64 = null,
+    /// New code spans of the item's fields (`x-ymir/highlight` of an item).
+    @"x-ymir/highlight": Value = .null,
 };
 
 pub const RequestResolvedData = struct {
@@ -676,6 +678,8 @@ pub const AgentMessageData = struct {
     text: []const u8 = "",
     /// The request failed after this text (status failed).
     @"x-ymir/error": []const u8 = "",
+    /// The code spans of `text`: its fenced code blocks.
+    @"x-ymir/highlight": Value = .null,
 };
 
 pub const ToolCallData = struct {
@@ -694,6 +698,32 @@ pub const ToolCallData = struct {
     /// A script's writes and edits: `{calls: [{id, name, status, arguments: {path},
     /// details?: {patch}}], complete, omitted}`.
     @"x-ymir/nested": Value = .null,
+    /// The code spans of `args.code`, `output`, `result.patch` and each record of
+    /// `x-ymir/nested`.
+    @"x-ymir/highlight": Value = .null,
+};
+
+/// The role of a code span of `x-ymir/highlight`: the server sends its index. The names are
+/// the server's names of the roles, in the server's order.
+pub const HighlightRole = enum(u8) {
+    plain,
+    keyword,
+    keyword_control,
+    keyword_import,
+    type,
+    function,
+    constant,
+    constant_builtin,
+    string,
+    string_escape,
+    number,
+    boolean,
+    comment,
+    punctuation,
+    punct_bracket,
+    variable_builtin,
+    property,
+    attribute,
 };
 
 pub const CommandData = struct {

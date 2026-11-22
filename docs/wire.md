@@ -280,7 +280,7 @@ and is not stored: a client that misses it gets the state from the next snapshot
 | `inbox.updated` | yes | InboxUpdatedData |
 | `worker.updated` | yes | WorkerUpdatedData. The root session's runner stores it. With no ready runner it goes out live with no `seq`; the snapshot's `workers` holds the change |
 | `item.delta` | no | `item`, `field`, `offset`, `text`: append `text` at byte `offset` of the field |
-| `item.updated` | no | ItemUpdatedData |
+| `item.updated` | no | ItemUpdatedData; with `x-ymir/highlight` it carries new code spans of the item (see "Code spans") |
 | `presence.updated` | no | the list of the session's subscribers: `client`, `author`, `level`, `device`, `since` |
 | `status.updated` | no | `busy`, `status_line`, and `x-ymir/exit` when a runner ended |
 | `stats.updated` | no | StatsUpdatedData |
@@ -396,8 +396,43 @@ Names that start with `x-ymir/` are extensions of this server. A client that doe
 | `x-ymir/error` | agent message item data | why an agent message failed |
 | `x-ymir/nested` | script tool call item data | the writes and edits of the script: `{calls: [{id, name, status: "ok"\|"error", arguments: {path}, details?: {patch}}], complete, omitted}`. `patch` is a unified line diff; a long one ends with a `\ patch cut` line. The field holds whole records up to 64 KiB; `omitted` counts the others. The details of a write or edit tool call carry `patch_coarse: true` only when the patch is coarse (the diff search stopped at its budget and the patch removes and adds the changed middle whole); `x-ymir/nested` does not copy it |
 | `x-ymir/custom` | item kind | an item of an extension |
+| `x-ymir/highlight` | item data (`item.started`, `item.completed`, snapshot items), `item.updated` data | the code spans of the item's texts, from the server's tree-sitter grammars (see "Code spans") |
 | `x-ymir/pty.output`, `x-ymir/oracle`, `x-ymir/usage`, `x-ymir/grammar.notice` | event types | terminal output, oracle progress, the usage of model calls and the grammar Install notice |
 | `x-ymir/...` methods | method table | experimental methods; their shapes are not fixed in version 1. The table marks them for `capabilities.experimental`; the host does not check that flag yet |
+
+### Code spans
+
+The server colours code; a client only draws. `x-ymir/highlight` is a list of entries
+`{field, index?, spans}`. `field` names the text the spans index:
+
+| `field` | The text | When |
+|---|---|---|
+| `args.code` | a codemode call's script | the language of the script (Lua) |
+| `output` | a `read` call's output | the grammar of the path's extension |
+| `result.patch` | a write or edit call's patch | the grammar of the path's extension; the `+`, `-` and context lines get spans |
+| `x-ymir/nested` | record `index` of a script's `x-ymir/nested` calls (`index` absent: 0) | the grammar of the record's path; offsets in the record's `details.patch` |
+| `text` | an agent message's text | each fenced block whose language a grammar names |
+
+`spans` is a list of `[start, len, role]`: a byte offset and a byte length in the field's text, sorted by
+start, with no overlap. `role` is the index of one of these roles, in this order: `plain` 0, `keyword` 1,
+`keyword_control` 2, `keyword_import` 3, `type` 4, `function` 5, `constant` 6, `constant_builtin` 7, `string` 8,
+`string_escape` 9, `number` 10, `boolean` 11, `comment` 12, `punctuation` 13, `punct_bracket` 14,
+`variable_builtin` 15, `property` 16, `attribute` 17. A client maps each role to a colour of its theme; it skips a
+span with an unknown role, a span before the end of the span before it, and the part of a span past the end of
+its text.
+
+- Spans come only from a tree-sitter grammar and its `highlights.scm`. A text with no grammar, or a grammar with
+  no highlight query, has no spans and shows plain. Built-in grammars embed their query; installed grammars read
+  `~/.ymir/grammars/<id>/<version>/queries/highlights.scm` (or `<id>/local/queries/`), never a file of the
+  project.
+- Caps: the server highlights at most 256 KiB of text per item (a text past it gets no spans) and sends at most
+  16384 spans per item; after the last span the text shows plain. A client keeps at most 16384 spans per text.
+- A streaming agent message gets `item.updated` spans at most every 100 ms; the text after the last update
+  shows plain. `item.completed` carries the spans of the whole text. A tool call's spans come with its
+  `item.started` and `item.completed`.
+- An `item.updated` replaces the spans of the fields it names; the other fields keep theirs. An `item.delta`
+  drops the spans that end after its `offset`.
+- A client of a server without highlights shows plain text.
 
 ## A minimal client
 

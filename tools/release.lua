@@ -90,6 +90,8 @@ local LICENSES = {
   { name = "onedark-vim", repo = "licenses/onedark-vim-LICENSE", into = { TUI, GUI } },
   { name = "solarized", repo = "licenses/solarized-LICENSE", into = { TUI, GUI } },
   { name = "github-nvim-theme", repo = "licenses/github-nvim-theme-LICENSE", into = { TUI, GUI } },
+  { name = "tokyonight-nvim", repo = "licenses/tokyonight-nvim-LICENSE", into = { TUI, GUI } },
+  { name = "gruvbox", repo = "licenses/gruvbox-LICENSE", into = { TUI, GUI } },
 }
 
 -- The dependencies that no binary links, each with the reason. Every dependency of build.zig.zon,
