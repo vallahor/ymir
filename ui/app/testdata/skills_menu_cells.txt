@@ -30,9 +30,11 @@ text 29,17 6x1 role=ui color=text "fix it"
 border 28,16 72x3 color=focus kind=focus radius=none width=1,1,1,1 tag=prompt
 scissor_end 0,0 0x0
 scissor_start 28,19 72x1
-text 75,19 8x1 role=ui color=muted "no model" tag=status_model
-text 84,19 10x1 role=ui color=muted "-/- tokens" tag=status_tokens
-text 95,19 5x1 role=ui color=muted "$0.00" tag=status_cost
+text 64,19 8x1 role=ui color=muted "no model" tag=status_model
+text 73,19 10x1 role=ui color=muted "-/- tokens" tag=status_tokens
+text 84,19 5x1 role=ui color=muted "$0.00" tag=status_cost
+rectangle 90,19 10x1 color=selection radius=round tag=status_skills
+text 90,19 10x1 role=ui color=strong "Skills (1)"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 rectangle 28,11 71x5 z=10 color=raised radius=round tag=skills

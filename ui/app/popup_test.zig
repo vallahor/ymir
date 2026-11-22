@@ -691,18 +691,17 @@ test "app mention: a name after a colon asks for the declarations; Enter puts on
     try testing.expectEqual(Intent.none, app.take_intent());
 }
 
-test "app skills menu: Cmd+K opens it in the window; Available opens the others; Enter puts /skill:NAME" {
+test "app skills menu: the Skills (N) button opens it in the window; Available opens the others; Enter puts /skill:NAME" {
     var screen: Screen = .{};
     try screen.init(cells);
     defer screen.deinit();
     const app = &screen.app;
     app.palette.skill_rows = false;
     try screen.t.write_text("fix it");
-    const cmd_k: ymui.event.Key = .{ .code = .codepoint, .codepoint = 'k', .mods = .{ .super = true } };
-    try screen.t.push(.{ .key = cmd_k });
     try screen.settle();
-    try testing.expect(app.skills.shown);
+    // The button waits for the session's lists: they give N.
     try testing.expectEqual(Intent.palette_load, app.take_intent());
+    try testing.expect(screen.ctx.find_tag("status_skills") == null);
     try app.palette.fill(gpa, .{
         .commands = &.{.{ .name = "review" }},
         .skills = &.{
@@ -711,6 +710,11 @@ test "app skills menu: Cmd+K opens it in the window; Available opens the others;
         },
     }, .{}, &.{});
     try screen.settle();
+    try testing.expect(screen.ctx.find_tag("status_skills") != null);
+    try testing.expect(!app.skills.shown);
+    try screen.t.click_tag(screen.ctx, "status_skills");
+    try screen.settle();
+    try testing.expect(app.skills.shown);
     try testing.expect(screen.ctx.find_tag("skill_selected") != null);
     try screen.t.press_key(.down, .{});
     try screen.t.press_key(.right, .{});
@@ -732,12 +736,19 @@ test "app skills menu: Cmd+K opens it in the window; Available opens the others;
     }
     app.palette.skill_rows = true;
     try testing.expectEqualStrings("skill:pdf", app.palette.top_rows("pdf", &app.status, &buffer)[0].label);
-    // Escape closes the submenu first, then the menu.
-    try screen.t.push(.{ .key = cmd_k });
+    // The terminal has no button; a second click closes the window's menu.
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("status_skills") == null);
+    app.palette.skill_rows = false;
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "status_skills");
+    try screen.settle();
+    try testing.expect(app.skills.shown);
+    try screen.t.click_tag(screen.ctx, "status_skills");
     try screen.settle();
     try testing.expect(!app.skills.shown);
-    app.palette.skill_rows = false;
-    try screen.t.push(.{ .key = cmd_k });
+    // Escape closes the submenu first, then the menu.
+    try screen.t.click_tag(screen.ctx, "status_skills");
     try screen.t.press_key(.down, .{});
     try screen.t.press_key(.enter, .{});
     try screen.t.press_key(.escape, .{});

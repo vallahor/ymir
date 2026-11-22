@@ -106,8 +106,6 @@ pub const KeyCommand = enum(u8) {
     /// Move the blocks of the timeline's cursor row sideways.
     left,
     right,
-    /// Open the skills menu (in the window).
-    skills,
 };
 
 pub const Span = struct {
@@ -534,7 +532,9 @@ pub const App = struct {
         if (typed.submitted) app.ask(.submit);
         app.follow_menu(ctx);
         try app.follow_mention(ctx);
-        if (status_lines > 0) try app.status.draw(ctx, app.turn_running());
+        if (status_lines > 0) {
+            if (try app.status.draw(ctx, app.turn_running(), app.skills_button())) app.toggle_skills(ctx);
+        }
         frame_layout.card_end(ctx);
         if (cards.right > 0) {
             try frame_layout.card_begin(ctx, @src(), .right, cards.right);
@@ -563,13 +563,28 @@ pub const App = struct {
         return app.skills.shown;
     }
 
-    /// Cmd+K: the skills menu of a client that has no skill rows in its `/` menu. It asks for
-    /// the session's lists once.
-    fn open_skills(app: *App) void {
-        if (app.palette.skill_rows or app.current() == null) return;
-        app.skills.open();
-        app.focus = .composer;
-        if (!app.palette.loaded) app.ask(.palette_load);
+    /// The "Skills (N)" button of a client that has no skill rows in its `/` menu, while the
+    /// open session has a skill. It asks for the session's lists once, for N.
+    fn skills_button(app: *App) ?status_file.SkillsButton {
+        if (app.palette.skill_rows or app.current() == null) return null;
+        if (!app.palette.loaded) {
+            app.ask(.palette_load);
+            return null;
+        }
+        const loaded = skills_menu_file.skill_count(&app.palette, true);
+        if (loaded + skills_menu_file.skill_count(&app.palette, false) == 0) return null;
+        return .{ .loaded = loaded, .open = app.skills.shown };
+    }
+
+    /// A click on the "Skills (N)" button opens or closes its menu.
+    fn toggle_skills(app: *App, ctx: *Context) void {
+        ctx.refresh(@src());
+        if (app.skills.shown) {
+            app.skills.close();
+        } else {
+            app.skills.open();
+            app.focus = .composer;
+        }
     }
 
     /// A skill row puts `/skill:NAME ` at the start of the prompt as one undo step; "Manage
@@ -853,7 +868,6 @@ pub const App = struct {
                     show_sidebar = app.panels.shown(.left);
                 },
                 .toggle_right => app.toggle_side(.right),
-                .skills => app.open_skills(),
                 .switch_pane => app.focus = next_pane(app.focus, show_sidebar),
                 .up, .down, .enter, .new_session, .follow, .copy, .left, .right => switch (pane) {
                     .sidebar => app.sidebar_key(key_command),
@@ -883,7 +897,7 @@ pub const App = struct {
                 app.intent = .create;
                 app.focus = .composer;
             },
-            .toggle_sidebar, .toggle_right, .switch_pane, .follow, .copy, .left, .right, .skills => {},
+            .toggle_sidebar, .toggle_right, .switch_pane, .follow, .copy, .left, .right => {},
         }
     }
 };
@@ -900,15 +914,12 @@ fn next_pane(pane: Pane, show_sidebar: bool) Pane {
 
 /// The key map: Cmd+B (or Ctrl+B), Cmd+D (or Ctrl+D) and Tab in every pane, `n` in the
 /// sidebar, End, `c`, Ctrl+C or Cmd+C, Left and Right in the timeline; the composer's other
-/// keys go to its text input. A held Cmd+B or Cmd+D does not repeat its toggle. Cmd+K opens
-/// the skills menu (not Ctrl+K: in the prompt it cuts to the line end).
+/// keys go to its text input. A held Cmd+B or Cmd+D does not repeat its toggle.
 pub fn command_of(key: ymui.event.Key, pane: Pane) ?KeyCommand {
     const command_letter = key.code == .codepoint and key.mods.is_command();
     const pressed = key.action == .press;
     if (command_letter and key.codepoint == 'b') return if (pressed) .toggle_sidebar else null;
     if (command_letter and key.codepoint == 'd') return if (pressed) .toggle_right else null;
-    const super_only = key.mods.eql(.{ .super = true });
-    if (key.code == .codepoint and super_only and key.codepoint == 'k') return if (pressed) .skills else null;
     const letter_c = key.code == .codepoint and key.codepoint == 'c';
     if (pane == .timeline and letter_c and key.mods.is_command()) return .copy;
     if (!key.mods.is_none()) return null;
