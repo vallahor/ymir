@@ -7,7 +7,7 @@ test "gui font: native text uses the system face and its CJK fallback in the atl
     defer fonts.deinit();
     var atlas = try font.Atlas.init(std.testing.allocator);
     defer atlas.deinit(std.testing.allocator);
-    for ([_]u21{ 'A', '日' }) |scalar| {
+    for ([_]u21{ 'A', '日', '⌘', '😀' }) |scalar| {
         const item = fonts.glyph(.sans, scalar);
         try std.testing.expect(item == .font);
         try std.testing.expect(item.font.index > 0xffff);
@@ -20,5 +20,11 @@ test "gui font: native text uses the system face and its CJK fallback in the atl
         }
         try std.testing.expect(covered > 0);
     }
+    var run: font.Run = .{ .fonts = &fonts, .sized = fonts.sized(.ui, 1), .bytes = "👩‍💻" };
+    const joined = run.next().?.glyph;
+    try std.testing.expect(joined == .font);
+    try std.testing.expect(joined.font.index > 0xffff);
+    try std.testing.expect(!atlas.glyph(&fonts, joined, 20).area.is_empty());
+    try std.testing.expect(run.next() == null);
     try std.testing.expectEqual(font.Glyph{ .tofu = .one }, fonts.glyph(.sans, 0x10ffff));
 }

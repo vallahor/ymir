@@ -34,6 +34,47 @@ void ym_fonts_close(Faces *set) {
     free(set);
 }
 
+static uint32_t keep_glyph(Faces *set, CTFontRef font, CGGlyph glyph) {
+    for (unsigned i = 1; i <= set->count; ++i) {
+        if (set->face[i] && CFEqual(set->face[i], font)) return i << 16 | glyph;
+    }
+    if (set->count == face_limit) return 0;
+    // LastResort shows placeholders, not coverage of the character.
+    CFStringRef name = CTFontCopyPostScriptName(font);
+    bool missing = name && CFEqual(name, CFSTR("LastResort"));
+    if (name) CFRelease(name);
+    if (missing) return 0;
+    set->face[++set->count] = CFRetain(font);
+    return set->count << 16 | glyph;
+}
+
+// Ask CoreText to shape the whole bounded grapheme. A supported joined emoji
+// becomes one glyph, in the selected fallback font, with its own atlas key.
+uint32_t ym_fonts_sequence(Faces *set, unsigned slot, const uint8_t *bytes, unsigned length) {
+    if (!set->face[slot] || !length || length > 64) return 0;
+    @autoreleasepool {
+        NSString *text = [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding];
+        if (!text) return 0;
+        NSAttributedString *attr = [[NSAttributedString alloc] initWithString:text
+            attributes:@{NSFontAttributeName: (NSFont *)set->face[slot]}];
+        CTLineRef line = CTLineCreateWithAttributedString((CFAttributedStringRef)attr);
+        [attr release];
+        [text release];
+        if (!line) return 0;
+        CFArrayRef runs = CTLineGetGlyphRuns(line);
+        uint32_t result = 0;
+        if (CFArrayGetCount(runs) == 1 && CTLineGetGlyphCount(line) == 1) {
+            CTRunRef run = CFArrayGetValueAtIndex(runs, 0);
+            CGGlyph glyph = 0;
+            CTRunGetGlyphs(run, CFRangeMake(0, 1), &glyph);
+            CTFontRef font = CFDictionaryGetValue(CTRunGetAttributes(run), kCTFontAttributeName);
+            if (font && glyph) result = keep_glyph(set, font, glyph);
+        }
+        CFRelease(line);
+        return result;
+    }
+}
+
 // The high bits identify the owning face. A glyph number alone is not an atlas key.
 static uint32_t resolve_glyph(Faces *set, unsigned slot, uint32_t scalar) {
     CTFontRef base = set->face[slot];
@@ -52,19 +93,8 @@ static uint32_t resolve_glyph(Faces *set, unsigned slot, uint32_t scalar) {
     CTFontRef other = CTFontCreateForString(base, str, CFRangeMake(0, n));
     CFRelease(str);
     if (!other) return 0;
-    // CoreText's LastResort glyph is a placeholder, not coverage of the character.
-    CFStringRef name = CTFontCopyPostScriptName(other);
-    bool missing = name && CFEqual(name, CFSTR("LastResort"));
-    if (name) CFRelease(name);
-    uint32_t result = 0;
-    if (!missing && CTFontGetGlyphsForCharacters(other, chars, g, n) && g[0]) {
-        unsigned i = 1;
-        for (; i <= set->count; ++i) if (set->face[i] && CFEqual(set->face[i], other)) break;
-        if (i <= face_limit) {
-            if (i > set->count) set->face[++set->count] = CFRetain(other);
-            result = i << 16 | g[0];
-        }
-    }
+    uint32_t result = CTFontGetGlyphsForCharacters(other, chars, g, n) && g[0]
+        ? keep_glyph(set, other, g[0]) : 0;
     CFRelease(other);
     return result;
 }

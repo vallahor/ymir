@@ -9,6 +9,7 @@
 //! pair adjustment, read by stb_truetype); the code face is monospace and does not.
 //!
 //! Icons use dedicated faces and never enter the search for a missing text glyph.
+//! A joined emoji uses one system glyph if available, else a two-cell missing-glyph box.
 
 const std = @import("std");
 const ymui = @import("ymui");
@@ -199,7 +200,6 @@ pub const Fonts = struct {
     /// its shape (a UI symbol), else a tofu box.
     pub fn glyph(fonts: *const Fonts, face: Face, codepoint: u21) Glyph {
         if (system.available) if (fonts.native) |set| {
-            if (shape_glyph(codepoint)) |shape| return shape;
             const key = system.ym_fonts_lookup(set, native_slot(face), codepoint);
             if (key != 0) return .{ .font = .{ .face = face, .index = key } };
         };
@@ -417,7 +417,7 @@ pub const Run = struct {
             run.index += len;
             run.count += 1;
             if (is_invisible(codepoint)) continue;
-            const item = run.join_emoji(codepoint, run.fonts.glyph(run.sized.face, codepoint));
+            const item = run.join_emoji(run.index - len, codepoint, run.fonts.glyph(run.sized.face, codepoint));
             if (run.previous) |previous| {
                 run.pen += run.fonts.kern(previous, item, run.sized.pixels);
             }
@@ -433,7 +433,7 @@ pub const Run = struct {
     /// emoji, a skin tone, a flag, a keycap) draws as one tofu of two cells, and so does a
     /// pictograph with the emoji presentation selector, as a terminal draws it. Else `item`
     /// draws alone.
-    fn join_emoji(run: *Run, first: u21, item: Glyph) Glyph {
+    fn join_emoji(run: *Run, start: usize, first: u21, item: Glyph) Glyph {
         var join: ymui.text_wrap.EmojiJoin = .init(first);
         // `take` stops at the grapheme limit.
         while (run.index < run.bytes.len and run.count < RUN_CODEPOINTS_MAX) {
@@ -442,8 +442,15 @@ pub const Run = struct {
             run.index += len;
             run.count += 1;
         }
-        if (join.sequence) return .{ .tofu = .two };
-        if (join.presentation and ymui.text_wrap.is_pictographic(first)) return .{ .tofu = .two };
+        if (join.sequence or (join.presentation and ymui.text_wrap.is_pictographic(first))) {
+            if (system.available) if (run.fonts.native) |set| {
+                const face = run.sized.face;
+                const bytes = run.bytes[start..run.index];
+                const key = system.ym_fonts_sequence(set, native_slot(face), bytes.ptr, @intCast(bytes.len));
+                if (key != 0) return .{ .font = .{ .face = face, .index = key } };
+            };
+            return .{ .tofu = .two };
+        }
         return item;
     }
 };
