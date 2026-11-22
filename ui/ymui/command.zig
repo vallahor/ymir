@@ -8,6 +8,7 @@ const metrics = @import("metrics.zig");
 const event = @import("event.zig");
 const Id = @import("id.zig").Id;
 const style = @import("style.zig");
+const themes = @import("themes.zig");
 
 const Rect = metrics.Rect;
 const Span = event.Span;
@@ -50,36 +51,45 @@ pub const ColorToken = enum(u8) {
     scrim,
 };
 
+/// The colors of code. A text with a code role takes the theme's color of the role; its
+/// `ColorToken` stays the color it has where code roles do not count (the frame captures).
+/// `none`: the text takes its `ColorToken`.
+pub const CodeRole = enum(u8) {
+    none,
+    plain,
+    keyword,
+    /// The keywords that change the flow: `if`, `for`, `while`, `return`, `break`, `goto`.
+    keyword_control,
+    type,
+    function,
+    string,
+    number,
+    constant,
+    comment,
+    punctuation,
+};
+
+/// Where the colors of a theme come from. `terminal`: the terminal's own colors. An alpha of
+/// 0 is the terminal's default color, each other color is one of `themes.ANSI_16`, which a
+/// terminal shows as its index, and a selection shows as an attribute, not as a fill.
+pub const ColorSource = enum(u8) { rgb, terminal };
+
 pub const Theme = struct {
     colors: std.EnumArray(ColorToken, Rgba),
+    code: std.EnumArray(CodeRole, Rgba),
+    source: ColorSource = .rgb,
     styles: std.EnumArray(style.StyleId, style.Style) = style.defaults,
 
-    /// The one theme for now: a dark theme. Themes from JSON files come later.
-    pub const default: Theme = .{ .colors = .init(.{
-        .none = .{},
-        .background = .{ .r = 0x16, .g = 0x18, .b = 0x1d, .a = 0xff },
-        .surface = .{ .r = 0x1e, .g = 0x21, .b = 0x27, .a = 0xff },
-        .raised = .{ .r = 0x27, .g = 0x2b, .b = 0x33, .a = 0xff },
-        .border = .{ .r = 0x3b, .g = 0x41, .b = 0x4d, .a = 0xff },
-        .text = .{ .r = 0xd8, .g = 0xdc, .b = 0xe3, .a = 0xff },
-        .muted = .{ .r = 0x8a, .g = 0x92, .b = 0xa0, .a = 0xff },
-        .accent = .{ .r = 0x5f, .g = 0x9e, .b = 0xf5, .a = 0xff },
-        .focus = .{ .r = 0x7a, .g = 0xb4, .b = 0xff, .a = 0xff },
-        .danger = .{ .r = 0xe8, .g = 0x6b, .b = 0x6b, .a = 0xff },
-        .success = .{ .r = 0x7c, .g = 0xc4, .b = 0x7f, .a = 0xff },
-        .warning = .{ .r = 0xe5, .g = 0xb8, .b = 0x5c, .a = 0xff },
-        .selection = .{ .r = 0x2c, .g = 0x40, .b = 0x5e, .a = 0xff },
-        .text_selection = .{ .r = 0x3e, .g = 0x5f, .b = 0x96, .a = 0xff },
-        .diff_add = .{ .r = 0x1f, .g = 0x3d, .b = 0x2a, .a = 0xff },
-        .diff_remove = .{ .r = 0x4a, .g = 0x22, .b = 0x26, .a = 0xff },
-        .hover = .{ .r = 0x2f, .g = 0x35, .b = 0x40, .a = 0xff },
-        .strong = .{ .r = 0xf2, .g = 0xf4, .b = 0xf8, .a = 0xff },
-        .faint = .{ .r = 0x5c, .g = 0x63, .b = 0x70, .a = 0xff },
-        .scrim = .{ .r = 0x0b, .g = 0x0c, .b = 0x0f, .a = 0xa0 },
-    }) };
+    /// The theme of a window: Catppuccin Mocha.
+    pub const default: Theme = themes.theme(.catppuccin_mocha);
 
     pub fn rgba(theme: *const Theme, token: ColorToken) Rgba {
         return theme.colors.get(token);
+    }
+
+    /// The color of a text: its code role's when it has one, else its token's.
+    pub fn text_rgba(theme: *const Theme, token: ColorToken, role: CodeRole) Rgba {
+        return if (role == .none) theme.colors.get(token) else theme.code.get(role);
     }
 
     pub fn style_of(theme: *const Theme, id: style.StyleId) *const style.Style {
@@ -127,6 +137,8 @@ pub const UserData = struct {
     mods: metrics.Modifiers = .{},
     /// The text color of a text; the fill of a box.
     color: ColorToken = .none,
+    /// The code role of a text: its color comes from the theme's code colors.
+    code: CodeRole = .none,
     border_color: ColorToken = .none,
     border: metrics.BorderKind = .none,
     radius: metrics.Radius = .none,

@@ -77,6 +77,8 @@ pub const LabelOptions = struct {
     tag: []const u8 = "",
     role: metrics.TextRole = .ui,
     color: ColorToken = .text,
+    /// The code role of the text: the theme's code color replaces `color`'s.
+    code: command.CodeRole = .none,
     mods: metrics.Modifiers = .{},
     wrap: Wrap = .words,
     icon: command.Icon = .none,
@@ -185,6 +187,7 @@ pub fn label(ctx: *Context, src: SourceLocation, text: []const u8, options: Labe
     const link = if (options.link.len > 0) try ctx.add_text(options.link) else no_link;
     try ctx.text_element(id, text, .{
         .text_color = ctx.rgba_of(options.color),
+        // The frame's text colors come from the user data (`code`), not from Clay's.
         .wrap_mode = switch (options.wrap) {
             .words => .words,
             .newlines => .newlines,
@@ -194,6 +197,7 @@ pub fn label(ctx: *Context, src: SourceLocation, text: []const u8, options: Labe
         .role = options.role,
         .mods = options.mods,
         .color = options.color,
+        .code = options.code,
         .icon = options.icon,
         .link = link,
         .tag = tag,
