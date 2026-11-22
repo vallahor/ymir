@@ -52,7 +52,7 @@ fn load_crop(gpa: Allocator, io: std.Io, path: []const u8, pinned: ?[32]u8) !Ima
     return crop;
 }
 
-fn save(gpa: Allocator, io: std.Io, out: Dir, name: []const u8, image: Image, sums: *std.Io.Writer) !void {
+pub fn save(gpa: Allocator, io: std.Io, out: Dir, name: []const u8, image: Image, sums: *std.Io.Writer) !void {
     var file: std.Io.Writer.Allocating = .init(gpa);
     defer file.deinit();
     try png.encode(gpa, image, &file.writer);
@@ -82,7 +82,7 @@ const ACTUAL: Color = .{ 255, 177, 86, 255 };
 const PAD_X = 52;
 const PAD_Y = 62;
 
-fn block(image: Image, x: u32, y: u32, w: u32, h: u32, color: Color) void {
+pub fn block(image: Image, x: u32, y: u32, w: u32, h: u32, color: Color) void {
     for (y..y + h) |j| for (x..x + w) |i| {
         image.pixel(@intCast(i), @intCast(j)).* = color;
     };
@@ -106,7 +106,7 @@ const GLYPHS = [_]u16{
     0o55552, 0o55775, 0o55255, 0o55222, 0o71247, // A-Z
 };
 
-fn label(image: Image, x: u32, y: u32, value: []const u8, color: Color) void {
+pub fn label(image: Image, x: u32, y: u32, value: []const u8, color: Color) void {
     for (value, 0..) |raw, index| {
         const bits: u16 = switch (std.ascii.toUpper(raw)) {
             'A'...'Z' => |c| GLYPHS[c - 'A' + 10],
