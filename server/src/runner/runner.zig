@@ -138,6 +138,9 @@ const SKILL_OFF_COMMAND = "/ymir-skill-off ";
 /// `/ymir-trust` as a whole `turn/start` text: the user trusts the session's working tree
 /// (settings/trust.zig). No turn and no user item; the reply has item "".
 const TRUST_COMMAND = "/ymir-trust";
+/// `/reload_settings` as a whole `turn/start` text, idle only: the settings files and
+/// checks.json are read again, as `x-ymir/settings/reload` does. No turn and no user item.
+const RELOAD_COMMAND = "/reload_settings";
 const SKILL_OFF_TEXT = "Stop using the {s} skill: disregard its instructions from now on, unless it is loaded again.";
 const SKILL_AGAIN_TEXT = "Use the {s} skill again: its instructions above apply again.";
 /// A skill's place in the agent's context: `active` is in use; `pending` was taken out with a
@@ -2335,6 +2338,9 @@ pub const Runner = struct {
         if (std.mem.eql(u8, std.mem.trim(u8, params.input.text, " \t\r\n"), TRUST_COMMAND)) {
             return runner.trust_command(arena, message);
         }
+        if (std.mem.eql(u8, std.mem.trim(u8, params.input.text, " \t\r\n"), RELOAD_COMMAND)) {
+            return runner.reload_command(arena, message);
+        }
         if (std.mem.startsWith(u8, params.input.text, CLIENT_COMMAND)) {
             return runner.reply(message.id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = runner.writer.last_seq });
         }
@@ -3138,6 +3144,29 @@ pub const Runner = struct {
         try runner.reply(message.id, protocol.XResult{ .value = .{ .json = outcome.text } });
     }
 
+    /// `/reload_settings`: the checked reload of `x-ymir/settings/reload`. The outcome goes out
+    /// as a `status.updated` line of the key `settings`; a refused file gives an error reply
+    /// too. The reply of a reload has item "".
+    fn reload_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        if (runner.busy() or runner.user_command != null) return runner.reply_kind(message.id, .conflict, "busy: /reload_settings runs when the agent is idle");
+        const checks = try checks_config.load(arena, runner.io, runner.checks_files);
+        const reloaded = try runner.reload_checked(arena);
+        const line: []const u8, const level: protocol.NoticeLevel = switch (reloaded) {
+            .refused => |text| .{ text, .warning },
+            .changed => |changed| .{ if (changed) "settings: reloaded" else "settings: no key changed", .info },
+        };
+        _ = try runner.publish(.@"status.updated", null, null, null, protocol.StatusUpdatedData{
+            .busy = false,
+            .status_line = if (checks.problems.len > 0) try std.fmt.allocPrint(arena, "{s}\n{s}", .{ line, checks.problems }) else line,
+            .@"x-ymir/status_key" = "settings",
+            .@"x-ymir/level" = if (checks.problems.len > 0) .warning else level,
+        }, null);
+        switch (reloaded) {
+            .refused => |text| return runner.reply_kind(message.id, .invalid_params, text),
+            .changed => try runner.reply(message.id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = runner.writer.last_seq }),
+        }
+    }
+
     /// x-ymir/settings/reload: reads and checks every layer first. A file that does not parse
     /// or a refused value keeps the whole set in force and names the file and the error; else
     /// the new set replaces the old one at once. It reads checks.json again too: a bad file
@@ -3437,12 +3466,16 @@ pub const Runner = struct {
             .description = "put back the files the last turn changed (force: even over changes made outside ymir; FILE: an uncertain file too; redo: undo the last undo)",
             .source = "extension",
         }, .{
+            .name = RELOAD_COMMAND[1..],
+            .description = "Read the settings files and checks.json again",
+            .source = "extension",
+        }, .{
             .name = TRUST_COMMAND[1..],
             .description = "Trust this working tree: its instruction files, skills, checks and settings reach the agent",
             .source = "extension",
         } };
-        // The trust command only while the tree is not trusted or has hosts to accept.
-        const shown: usize = if (runner.untrusted_root == null and (try runner.pending_hosts(arena)).len == 0) 2 else 3;
+        // The trust command (the last) only while the tree is not trusted or has hosts to accept.
+        const shown: usize = if (runner.untrusted_root == null and (try runner.pending_hosts(arena)).len == 0) commands.len - 1 else commands.len;
         const work = if (runner.untrusted_root == null) runner.work else "";
         const skills = try skills_module.list(arena, runner.io, work, runner.home);
         try runner.reply(message.id, protocol.CommandsListResult{ .commands = commands[0..shown], .skills = skills });

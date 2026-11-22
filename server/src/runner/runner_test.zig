@@ -989,6 +989,37 @@ test "runner: a reload with one bad layer changes nothing; a good one changes al
     try testing.expectEqualStrings("\"c/d\"", layer_value(&runner, .session, "model").?);
 }
 
+test "runner: /reload_settings reloads the settings, starts no turn and shows the outcome" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const names = try settings_paths(fixture);
+    defer for (names) |name| testing.allocator.free(name);
+    try put(fixture, "local.json", "{\"mode\":\"ask\"}");
+    var runner = try open_with_files(fixture, names[0], names[1]);
+    defer runner.close();
+    const command = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/reload_settings\"}}}";
+
+    try put(fixture, "local.json", "{\"mode\":\"full\"}");
+    try runner.handle_line(command);
+    try testing.expect(!runner.busy());
+    const good = try fixture.take();
+    defer testing.allocator.free(good);
+    try testing.expectEqual(@as(usize, 1), count(good, "\"id\":4,\"result\":{\"item\":\"\",\"queued\":false,\"seq\":"));
+    try testing.expectEqual(@as(usize, 0), count(good, "\"type\":\"turn.started\""));
+    try testing.expectEqual(@as(usize, 1), count(good, "\"status_line\":\"settings: reloaded\",\"x-ymir/status_key\":\"settings\",\"x-ymir/level\":\"info\""));
+    try testing.expectEqualStrings("\"full\"", layer_value(&runner, .project, "mode").?);
+    try testing.expectEqual(@as(i64, 1), runner.settings_rev);
+
+    // A bad file: an error reply and a warning line; the set in force stays.
+    try put(fixture, "local.json", "{\"mode\":\n");
+    try runner.handle_line(command);
+    const bad = try fixture.take();
+    defer testing.allocator.free(bad);
+    try testing.expectEqual(@as(usize, 1), count(bad, "\"id\":4,\"error\":"));
+    try testing.expectEqual(@as(usize, 1), count(bad, "\"x-ymir/status_key\":\"settings\",\"x-ymir/level\":\"warning\""));
+    try testing.expectEqualStrings("\"full\"", layer_value(&runner, .project, "mode").?);
+}
+
 test "runner: a turn that runs during a hand edit and a reload reads one whole set at each read" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -1544,6 +1575,8 @@ test "runner: model/list lists the agent's models; commands/list lists the mode 
     try testing.expectEqual(@as(usize, 1), count(commands, "\"id\":2,\"result\":{\"commands\":[{\"name\":\"ymir-mode\""));
     // The runner serves /ymir-undo itself, so the client offers it.
     try testing.expectEqual(@as(usize, 1), count(commands, "},{\"name\":\"ymir-undo\",\"description\":\"put back the files the last turn changed"));
+    // The runner serves /reload_settings itself too.
+    try testing.expectEqual(@as(usize, 1), count(commands, "},{\"name\":\"reload_settings\",\"description\":\"Read the settings files and checks.json again\",\"source\":\"extension\"}"));
     const skill = try std.fmt.allocPrint(testing.allocator, "\"skills\":[{{\"name\":\"probe-skill\",\"description\":\"a probe skill\",\"path\":\"{s}/.ymir/skills/probe-skill/SKILL.md\",\"on\":true}}]", .{fixture.root});
     defer testing.allocator.free(skill);
     try testing.expectEqual(@as(usize, 1), count(commands, skill));
