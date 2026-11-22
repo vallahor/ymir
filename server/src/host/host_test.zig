@@ -488,6 +488,118 @@ fn expect_listed(client: *LineIn, line: []u8, first_id: u32, params: []const u8,
     return error.NotListed;
 }
 
+/// The next line the stub runner `runner` gets is the host's session/update of `title`.
+fn expect_title_update(runner: *LineIn, session: []const u8, title: []const u8) !void {
+    const update = try runner.expect("\"method\":\"session/update\"");
+    var buffer: [128]u8 = undefined;
+    try testing.expect(std.mem.find(u8, update, try std.mem.print(&buffer, "\"session\":\"{s}\",\"title\":\"{s}\",", .{ session, title })) != null);
+    try testing.expect(std.mem.find(u8, update, "\"level\":\"admin\"") != null);
+}
+
+test "host: session/create and session/fork apply their title: the index row lists it and the runner gets it as a session/update" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var random: [4]u8 = undefined;
+    io.random(&random);
+    var base_buffer: [64]u8 = undefined;
+    const base = try std.fmt.bufPrint(&base_buffer, "/tmp/yt_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
+    try std.Io.Dir.cwd().createDirPath(io, base);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    const root = try paths.real_path(gpa, io, base);
+    defer gpa.free(root);
+    const listen_dir = try paths.join(gpa, .native, &.{ root, "l" });
+    defer gpa.free(listen_dir);
+    var resolved = try project.resolve(gpa, io, root, true);
+    defer resolved.deinit(gpa);
+
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var system_clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .projects = &.{.{ .id = &resolved.id, .root = root }},
+        .starter = stub.starter(),
+        .clock = system_clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    var joined = false;
+    defer if (!joined) {
+        host.request_stop();
+        thread.join();
+    };
+    for (0..500) |_| {
+        if (ready.done.load(.acquire)) break;
+        sleep_ms(10);
+    }
+    try testing.expect(ready.done.load(.acquire));
+
+    const socket_path = try paths.join(gpa, .native, &.{ listen_dir, host.SOCKET_FILE });
+    defer gpa.free(socket_path);
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(client.fd);
+    var line: [1024]u8 = undefined;
+    var params: [512]u8 = undefined;
+    _ = try send_request(&client, &line, 1, "initialize", "{\"protocol_version\":1}");
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+    const all_params = try gpa.dupe(u8, try std.mem.print(&params, "{{\"project\":\"{s}\"}}", .{&resolved.id}));
+    defer gpa.free(all_params);
+    const id_key = "\"session\":\"";
+
+    // Create with a title: the wire result is the id alone; the row has the title and the
+    // runner gets it as a session/update, which writes session.db's meta.
+    const created = try send_request(&client, &line, 2, "session/create", try std.mem.print(&params, "{{\"project\":\"{s}\",\"title\":\"plan A\"}}", .{&resolved.id}));
+    const id_start = (std.mem.find(u8, created, id_key) orelse return error.NoSession) + id_key.len;
+    var session_buffer: [18]u8 = undefined;
+    @memcpy(&session_buffer, created[id_start..][0..18]);
+    const session: []const u8 = &session_buffer;
+    try testing.expectEqualStrings(try std.mem.print(&params, "{{\"session\":\"{s}\"}}", .{session}), try result_of(created));
+    try testing.expect(starts_reach(&stub, 1));
+    var runner: LineIn = .{ .fd = stub.runner_fd.load(.acquire) };
+    defer host.fd_module.close(runner.fd);
+    try expect_title_update(&runner, session, "plan A");
+    try expect_listed(&client, &line, 10, all_params, try std.mem.print(&params, "{{\"id\":\"{s}\",\"title\":\"plan A\",", .{session}));
+
+    // Fork with a title: the fork's row and runner get it, not the parent's title. The
+    // parent's session.db is the one its runner would make.
+    {
+        const path = try session_module.db_path(gpa, root, session);
+        defer gpa.free(path);
+        var writer = try session_module.Writer.open(gpa, io, path, session, 1);
+        writer.close();
+    }
+    const forked = try send_request(&client, &line, 200, "session/fork", try std.mem.print(&params, "{{\"session\":\"{s}\",\"title\":\"plan B\"}}", .{session}));
+    const fork_start = (std.mem.find(u8, forked, id_key) orelse return error.NoSession) + id_key.len;
+    var fork_buffer: [18]u8 = undefined;
+    @memcpy(&fork_buffer, forked[fork_start..][0..18]);
+    const fork: []const u8 = &fork_buffer;
+    try testing.expect(starts_reach(&stub, 2));
+    var fork_runner: LineIn = .{ .fd = stub.runner_fd.load(.acquire) };
+    defer host.fd_module.close(fork_runner.fd);
+    try expect_title_update(&fork_runner, fork, "plan B");
+    try expect_listed(&client, &line, 210, all_params, try std.mem.print(&params, "{{\"id\":\"{s}\",\"title\":\"plan B\",", .{fork}));
+
+    // Create without a title: an empty title, as before.
+    const plain = try send_request(&client, &line, 400, "session/create", all_params);
+    const plain_start = (std.mem.find(u8, plain, id_key) orelse return error.NoSession) + id_key.len;
+    var plain_buffer: [18]u8 = undefined;
+    @memcpy(&plain_buffer, plain[plain_start..][0..18]);
+    try testing.expect(starts_reach(&stub, 3));
+    const plain_fd = stub.runner_fd.load(.acquire);
+    defer host.fd_module.close(plain_fd);
+    try expect_listed(&client, &line, 410, all_params, try std.mem.print(&params, "{{\"id\":\"{s}\",\"title\":\"\",", .{&plain_buffer}));
+
+    host.request_stop();
+    thread.join();
+    joined = true;
+    try testing.expectEqual(@as(u8, 0), code);
+}
+
 test "host: a socket path over the limit fails before listen with the path and its length" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
