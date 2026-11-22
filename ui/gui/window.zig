@@ -18,6 +18,7 @@ const paint = @import("paint.zig");
 const input = @import("input.zig");
 const font = @import("font.zig");
 const png = @import("png.zig");
+const frame_stats = @import("frame_stats.zig");
 
 const assert = std.debug.assert;
 const log = std.log.scoped(.gui);
@@ -214,6 +215,10 @@ pub const Renderer = struct {
             .height = @floatFromInt(height),
         };
         r.scale = .of(logical, @floatFromInt(pixel_width), c.SDL_GetWindowDisplayScale(r.window));
+    }
+
+    pub fn atlas_use(r: *const Renderer) frame_stats.AtlasUse {
+        return frame_stats.atlas_use(&r.atlas);
     }
 
     pub fn now_ms(r: *const Renderer) u64 {
@@ -612,14 +617,23 @@ const HostWatch = struct {
 };
 
 /// The frame loop of a screen: draw, wait, and draw again only when an event came or a timer
-/// is due. It runs until the window closes, or for `frames_max` frames (a smoke run).
-pub fn run(r: *Renderer, ctx: *ymui.Context, screen: anytype, frames_max: ?u32) !void {
+/// is due. It runs until the window closes, or for `frames_max` frames (a smoke run). A
+/// `report` gets the time, the draws and the atlas use of each frame (`--metrics`).
+pub fn run(
+    r: *Renderer,
+    ctx: *ymui.Context,
+    screen: anytype,
+    frames_max: ?u32,
+    report: ?*frame_stats.Report,
+) !void {
     var schedule: ymui.renderer.Schedule = .{ .input = true };
     var frames: u32 = 0;
     // The program's loop: it ends when the window closes, after `frames_max` or on an error.
     while (!r.quit_requested) {
         if (schedule.due(r.now_ms())) {
+            const start = std.Io.Timestamp.now(r.io, .awake);
             const frame = try ymui.renderer.run_frame(ctx, r, screen);
+            if (report) |item| try item.add(&frame, frame_stats.elapsed_us(r.io, start), r.atlas_use());
             schedule = .after_frame(&frame, r.now_ms());
             frames += 1;
             if (frames_max) |limit| {
