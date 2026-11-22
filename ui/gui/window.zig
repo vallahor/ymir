@@ -97,6 +97,7 @@ pub const Renderer = struct {
     grid: damage.Grid,
     primitives: replay.List,
     cached_generation: u32 = 0,
+    cached_coverage_generation: u64 = 0,
     last_paint: PaintStats = .{},
     scale: paint.Scale,
     /// The fonts and scales of the last measure: its generation keys the caches of measured
@@ -186,7 +187,7 @@ pub const Renderer = struct {
         if (wake_type == 0) return sdl_error("SDL_RegisterEvents");
         const atlas_texture = try create_atlas_texture(sdl_renderer);
         errdefer c.SDL_DestroyTexture(atlas_texture);
-        atlas.mark_all_dirty();
+        atlas.request_full_upload();
         var grid: damage.Grid = undefined;
         var primitives: replay.List = undefined;
         if (options.paint_mode == .cached) {
@@ -252,7 +253,7 @@ pub const Renderer = struct {
         const texture = try create_atlas_texture(r.sdl_renderer);
         c.SDL_DestroyTexture(r.atlas_texture);
         r.atlas_texture = texture;
-        r.atlas.mark_all_dirty();
+        r.atlas.request_full_upload();
     }
 
     /// The window's size in logical and physical pixels and its display scale.
@@ -449,7 +450,9 @@ pub const Renderer = struct {
             return false;
         }
         const background = r.theme.rgba(.background);
-        const force = r.measure_state.generation != r.cached_generation or r.target_texture == null;
+        const coverage_generation = r.atlas.coverage_generation;
+        const force = r.measure_state.generation != r.cached_generation or
+            coverage_generation != r.cached_coverage_generation or r.target_texture == null;
         if (!r.grid.begin(@intCast(@max(width, 0)), @intCast(@max(height, 0)), background, force)) {
             r.last_paint.fallback = true;
             return false;
@@ -460,12 +463,11 @@ pub const Renderer = struct {
             return false;
         }
         const view: PixelRect = .{ .x = 0, .y = 0, .width = width, .height = height };
-        const resets = r.atlas.resets;
         const missing_before = r.notdef_drawn;
         r.primitives.reset(view);
         var recorder: Recorder = .{ .list = &r.primitives, .backend = b };
         try paint.paint(frame, &recorder, resources, r.scale, r.theme.rgba(.text));
-        if (r.atlas.resets != resets or r.primitives.overflow) {
+        if (r.atlas.coverage_generation != coverage_generation or r.primitives.overflow) {
             r.grid.invalidate();
             r.last_paint.fallback = true;
             r.notdef_drawn = missing_before;
@@ -476,6 +478,7 @@ pub const Renderer = struct {
         r.last_paint.total_tiles = result.total_count;
         r.last_paint.dirty_tiles = result.dirty_count;
         r.cached_generation = r.measure_state.generation;
+        r.cached_coverage_generation = coverage_generation;
         const texture = r.target_texture.?;
         if (result.dirty_count != 0) {
             if (!c.SDL_SetRenderTarget(r.sdl_renderer, texture)) return sdl_error("set cached target");
