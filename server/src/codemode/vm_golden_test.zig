@@ -357,6 +357,12 @@ fn answer(arena: Allocator, name: []const u8, args: []const u8, number: usize, s
     if (eql(u8, name, "bash") and has(args, "\"fail\"")) return .{ .text = "bash failed", .failed = true };
     if (eql(u8, name, "read") and has(args, "\"raw\":true")) return raw(arena, args, files);
     if (eql(u8, name, "read") and structured and has(args, "\"a.txt\"")) return .{ .text = "a.txt: 10 lines", .details_json = "{\"path\":\"a.txt\",\"first\":1,\"last\":10,\"total\":10,\"lines\":[\"l1\",\"l2\",\"l3\",\"l4\",\"l5\",\"l6\",\"l7\",\"l8\",\"l9\",\"l10\"]}" };
+    if (eql(u8, name, "bash") and structured) {
+        if (has(args, "merge-base")) return .{ .text = "main\nabc1234\nabc1234abc\n0\t0\n\n__ymir_git_section__\n\n__ymir_git_section__\n\n__ymir_git_section__\n\n__ymir_git_section__\n\n__ymir_git_section__\n\n__ymir_git_end__" };
+        if (has(args, "--abbrev-ref")) return .{ .text = "main\nabc1234\n\n__ymir_git_section__\n\n__ymir_git_section__\nabc1234\tinit\n\n__ymir_git_section__\n\n__ymir_git_section__\n\n__ymir_git_end__" };
+        if (has(args, "git -C 'd' rev-parse")) return .{ .text = "git status failed in ROOT/d (exit 128): not a git repository?", .failed = true, .details_json = "{\"exit\":121}" };
+        if (has(args, "--end-of-options 'r'")) return .{ .text = "", .failed = true, .details_json = "{\"exit\":122}" };
+    }
     if (eql(u8, name, "bash") and has(args, "__FOUND__")) return .{ .text = "__FOUND__ 2\n__LINE__ 7:ready now\nlog a\nlog b" };
     if (eql(u8, name, "bash") and has(args, "awk 'END") and has(args, "'run.log'")) return .{ .text = "12\nalpha\nbeta" };
     if (eql(u8, name, "bash") and has(args, "grep -n") and has(args, "run.log")) return .{ .text = "4:foo one\n9:foo two" };
@@ -595,8 +601,9 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
             // The wrapper checks also pin the result type. The public git helpers use bash.
             for ([_][]const u8{
                 "o2 true string read result",
-                "g2 true string bash result",
-                "d1 true table bash result",
+                "g2 false string git status failed in ROOT/d (exit 128): not a git repository?",
+                "g4 true string (took bse as base)\nmain @ abc1234, base main (fork abc1234): 0 ahead, 0 behind",
+                "d1 false string unknown commit \"r\"",
                 "l5 true table table | [1,2]",
                 "c7 false string busy: a.odin held by w1\nbusy: b.odin held by w2",
             }) |want| try testing.expect(has(result.text, want));
