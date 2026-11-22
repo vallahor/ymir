@@ -4,8 +4,7 @@ print("arg", arg[0])
 
 -- proc.run: a program that ran, a program that failed, a program that did not start
 local r = proc.run({ bin, "--version" })
-print("version", r.started, r.ok, r.exit, r.stdout:match("^ymir%-server ") ~= nil,
-  r.stdout:match("\nsqlite_version %d+%.%d+%.%d+\n") ~= nil)
+print("version", r.started, r.ok, r.exit, r.stdout:match("^ymir%-server ") ~= nil, r.stdout:match("\nsqlite_version %d+%.%d+%.%d+\n") ~= nil)
 r = proc.run({ bin, "script" })
 print("usage", r.started, r.ok, r.exit, r.stderr:match("^usage:") ~= nil)
 r = proc.run({ bin, "script", "exit_code.lua" })
