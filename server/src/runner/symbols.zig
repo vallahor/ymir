@@ -106,41 +106,59 @@ pub fn search(
         found.state = .partial;
         return found;
     };
-    var root = Io.Dir.cwd().openDir(io, request.root, .{}) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        else => {
-            found.state = .partial;
-            return found;
-        },
-    };
-    defer root.close(io);
-    var candidates: []const []const u8 = &.{};
-    var complete = true;
-    if (request.path.len > 0) {
-        const kind = confine.kind_of(io, root, request.path) catch |err| switch (err) {
+    var root = Io.Dir.cwd().openDir(io, request.root, .{ .iterate = true }) catch |err|
+        switch (err) {
             error.Canceled => return error.Canceled,
             else => {
                 found.state = .partial;
                 return found;
             },
         };
-        if (kind == .directory) {
-            found.bind_path = true;
-            complete = false;
-            candidates = try discover(arena, io, root, request.path, request.query, cancel);
-        } else {
-            candidates = try arena.dupe([]const u8, &.{request.path});
-        }
-    } else {
-        complete = false;
-        candidates = try discover(arena, io, root, "", request.query, cancel);
-    }
-    if (!complete) found.state = .partial;
-
-    var rows: Rows = .{};
+    defer root.close(io);
+    var candidates: []const Candidate = &.{};
     var budget: Budget = .{};
     const buffer = try arena.alloc(u8, FILE_BYTES_MAX + 1);
-    for (candidates) |path| {
+    if (request.path.len > 0) {
+        // One open of the path: the kind of its handle decides, and that handle is read or
+        // walked, never the path opened again by its name.
+        const opened = confine.open_entry(io, root, request.path) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => {
+                found.state = .partial;
+                return found;
+            },
+        };
+        switch (opened) {
+            .file => |file| {
+                defer file.close(io);
+                const data = if (present_grammar(trees, request.path) == null)
+                    null
+                else
+                    try budget.read(arena, io, file, buffer);
+                candidates = try arena.dupe(Candidate, &.{.{ .path = request.path, .data = data }});
+            },
+            .folder => |scope| {
+                defer scope.close(io);
+                found.bind_path = true;
+                found.state = .partial;
+                candidates = try discover(arena, io, .{
+                    .root = root,
+                    .scope = scope,
+                    .prefix = request.path,
+                }, request.query, cancel, &budget);
+            },
+        }
+    } else {
+        found.state = .partial;
+        candidates = try discover(arena, io, .{
+            .root = root,
+            .scope = root,
+            .prefix = "",
+        }, request.query, cancel, &budget);
+    }
+
+    var rows: Rows = .{};
+    for (candidates) |candidate| {
         stop.check() catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             error.Timeout => {
@@ -150,19 +168,12 @@ pub fn search(
         };
         const one_file = request.path.len > 0 and !found.bind_path;
         const no_grammar: State = if (one_file) .unavailable else .partial;
+        const path = candidate.path;
         const grammar = present_grammar(trees, path) orelse {
             found.state = no_grammar;
             continue;
         };
-        const file = confine.open_file(io, root, path) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            else => {
-                found.state = .partial;
-                continue;
-            },
-        };
-        defer file.close(io);
-        const data = try budget.read(arena, io, file, buffer) orelse {
+        const data = candidate.data orelse {
             found.state = .partial;
             continue;
         };
@@ -192,10 +203,26 @@ pub fn search(
     return found;
 }
 
+/// A file to outline: its bytes come from the handle that selected it.
+const Candidate = struct {
+    /// Relative to the project root, with `/` separators.
+    path: []const u8,
+    /// null: the file did not read whole within the limits.
+    data: ?[]const u8,
+};
+
 /// The bytes that one search read, against TOTAL_BYTES_MAX: the bytes read, not a size from an
 /// earlier stat, so a file that grows counts what came.
 const Budget = struct {
     used: u64 = 0,
+
+    /// Counts `length` bytes that discovery read whole; false when they do not fit.
+    fn take(budget: *Budget, length: usize) bool {
+        assert(budget.used <= TOTAL_BYTES_MAX);
+        if (length > TOTAL_BYTES_MAX - budget.used) return false;
+        budget.used += length;
+        return true;
+    }
 
     /// The bytes of `file`, kept in `arena`; null when it is over FILE_BYTES_MAX, when it
     /// fills what is left of the budget (it may hold more), or when it does not read. The read
@@ -213,12 +240,8 @@ const Budget = struct {
         if (left == 0) return null;
         // One byte past the file limit tells a file that is over it, when the budget has it.
         const cap: usize = @intCast(@min(FILE_BYTES_MAX + 1, left));
-        const length = file.readPositionalAll(io, buffer[0..cap], 0) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            else => return null,
-        };
-        assert(length <= cap);
-        budget.used += length;
+        const length = try read_counted(io, file, buffer[0..cap], &budget.used) orelse
+            return null;
         assert(budget.used <= TOTAL_BYTES_MAX);
         if (length > FILE_BYTES_MAX) return null;
         if (length == left) return null;
@@ -301,112 +324,279 @@ const Rows = struct {
     const Open = struct { last: u32, name: []const u8 };
 };
 
-/// A folder that discovery opens: its path from the scope and the ignore rules above it.
-const Folder = struct {
-    path: []const u8,
-    depth: u32,
-    level: ignore_module.Level,
+/// Where discovery starts: the project's handle, the held handle of the scope folder (the root's
+/// own for the whole project) and the scope's path from the root.
+const Place = struct {
+    root: Io.Dir,
+    scope: Io.Dir,
+    prefix: []const u8,
 };
 
-/// Walk the requested folder from the project handle. Keep paths relative to the project so
-/// an anchored rule in a parent ignore file still matches when the search starts in a child.
+/// The files under the scope that hold the last dotted part of `query` (every file for an empty
+/// query), with their bytes. Paths stay relative to the project so an anchored rule in a parent
+/// ignore file still matches when the search starts in a child.
 fn discover(
     arena: Allocator,
     io: Io,
-    root: Io.Dir,
-    prefix: []const u8,
+    place: Place,
     query: []const u8,
     cancel: ?*const std.atomic.Value(bool),
-) Error![]const []const u8 {
+    budget: *Budget,
+) Error![]const Candidate {
     const needle = if (std.mem.findScalarLast(u8, query, '.')) |cut| query[cut + 1 ..] else query;
-    if (needle.len == 0 and prefix.len == 0) return &.{};
-    const stop: Stop = .after_ms(io, cancel, DISCOVERY_MS_MAX);
-    var paths: std.ArrayList([]const u8) = try .initCapacity(arena, CANDIDATES_MAX);
-    var folders: std.ArrayList(Folder) = .empty;
-    var rules: ignore_module.Ignore = .{};
-    var bytes: u64 = 0;
-    const buffer = try arena.alloc(u8, FILE_BYTES_MAX);
-    // Do not follow a .git link or consult metadata outside the project.
-    var inherited: ignore_module.Level = .none;
-    if (confine.open_dir(io, root, ".git/info")) |info| {
-        defer info.close(io);
-        if (try read_part(io, info, "exclude", buffer, &bytes)) |length| {
-            const body = try arena.dupe(u8, buffer[0..length]);
-            inherited = try rules.enter_text(arena, body, "", inherited);
-        }
-    } else |err| if (err == error.Canceled) return error.Canceled;
-    var part_buffer: [confine.PARTS_MAX][]const u8 = undefined;
-    const parts = confine.parts_of(prefix, confine.NATIVE, &part_buffer) catch return &.{};
-    var base: []const u8 = "";
-    for (parts) |part| {
-        stop.check() catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            error.Timeout => return &.{},
-        };
-        const parent = confine.open_dir(io, root, base) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            else => return &.{},
-        };
-        defer parent.close(io);
-        inherited = try enter_ignore(arena, io, parent, &rules, .{
-            .path = base,
-            .level = inherited,
-            .depth = 0,
-        }, buffer, &bytes);
-        base = try join(arena, base, part);
+    if (needle.len == 0 and place.prefix.len == 0) return &.{};
+    var walk: Walk = .{
+        .arena = arena,
+        .io = io,
+        .stop = .after_ms(io, cancel, DISCOVERY_MS_MAX),
+        .needle = needle,
+        .budget = budget,
+        .buffer = try arena.alloc(u8, FILE_BYTES_MAX + 1),
+        .found = try .initCapacity(arena, CANDIDATES_MAX),
+    };
+    walk.run(place) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        // The deadline ends the walk: the files found so far stay.
+        error.Timeout => {},
+    };
+    return walk.found.items;
+}
+
+const WalkError = Allocator.Error || Stop.Error;
+
+/// One open folder of the walk: its handle, its entries left and the ignore rules for them.
+const Frame = struct {
+    dir: Io.Dir,
+    iterator: Io.Dir.Iterator,
+    path: []const u8,
+    level: ignore_module.Level,
+};
+
+/// How a file read in discovery came out.
+const Part = union(enum) {
+    /// No regular file opens by that name: it is missing, a link or a special file.
+    missing,
+    /// The read failed, or the file fills the buffer or what is left of DISCOVERY_BYTES_MAX:
+    /// it may hold more.
+    cut,
+    /// The whole file: its length in the buffer.
+    whole: usize,
+};
+
+/// A depth-first walk of the scope. Each folder opens from its parent's held handle, and each
+/// file is read from the handle that its folder holds: no path is opened again by its name. At
+/// most DISCOVERY_DEPTH_MAX folder handles and one file handle are open at a time.
+const Walk = struct {
+    arena: Allocator,
+    io: Io,
+    stop: Stop,
+    needle: []const u8,
+    budget: *Budget,
+    rules: ignore_module.Ignore = .{},
+    /// The bytes that discovery read, against DISCOVERY_BYTES_MAX.
+    bytes: u64 = 0,
+    /// FILE_BYTES_MAX + 1 bytes: one byte past the limit tells a file that is over it.
+    buffer: []u8,
+    found: std.ArrayList(Candidate),
+    folders: u32 = 0,
+    /// The entries read and the folders ended, against DISCOVERY_ENTRIES_MAX.
+    steps: u32 = 0,
+
+    fn run(walk: *Walk, place: Place) WalkError!void {
+        var part_buffer: [confine.PARTS_MAX][]const u8 = undefined;
+        const parts = confine.parts_of(place.prefix, confine.NATIVE, &part_buffer) catch return;
+        var path: []const u8 = "";
+        for (parts) |part| path = try join(walk.arena, path, part);
+        const above = try walk.inherited(place.root, parts) orelse return;
+        try walk.descend(place.scope, path, above);
     }
-    try folders.append(arena, .{ .path = base, .depth = 0, .level = inherited });
-    var entries: u32 = 0;
-    var head: usize = 0;
-    walk: while (head < folders.items.len) : (head += 1) {
-        const folder = folders.items[head];
-        if (entries >= DISCOVERY_ENTRIES_MAX) break;
-        stop.check() catch |err| switch (err) {
+
+    /// The ignore level above the scope: `.git/info/exclude`, then the `.gitignore` of each
+    /// folder from the root down to the scope's parent, each folder opened from its parent's
+    /// handle. null: a rule file did not read whole, so nothing is walked.
+    fn inherited(
+        walk: *Walk,
+        root: Io.Dir,
+        parts: []const []const u8,
+    ) WalkError!?ignore_module.Level {
+        var level: ignore_module.Level = .none;
+        try walk.stop.check();
+        // Do not follow a .git link or consult metadata outside the project.
+        if (confine.open_dir(walk.io, root, ".git/info")) |info| {
+            defer info.close(walk.io);
+            level = try walk.enter_ignore(info, "exclude", "", level) orelse return null;
+        } else |err| switch (err) {
             error.Canceled => return error.Canceled,
-            error.Timeout => break,
-        };
-        var dir = confine.open_dir(io, root, folder.path) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            else => continue,
-        };
-        defer dir.close(io);
-        const level = try enter_ignore(arena, io, dir, &rules, folder, buffer, &bytes);
-        var iterator = dir.iterate();
-        while (entries < DISCOVERY_ENTRIES_MAX) : (entries += 1) {
-            if (paths.items.len == CANDIDATES_MAX) break :walk;
-            stop.check() catch |err| switch (err) {
+            else => {},
+        }
+        if (parts.len == 0) return level;
+        var dir = root;
+        var owned = false;
+        defer if (owned) dir.close(walk.io);
+        var base: []const u8 = "";
+        for (parts[0 .. parts.len - 1]) |part| {
+            level = try walk.enter_ignore(dir, ignore_module.FILE_NAME, base, level) orelse
+                return null;
+            try walk.stop.check();
+            const child = confine.open_folder(walk.io, dir, part) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
-                error.Timeout => break :walk,
+                else => return null,
             };
-            const entry = (iterator.next(io) catch |err| switch (err) {
+            if (owned) dir.close(walk.io);
+            dir = child;
+            owned = true;
+            base = try join(walk.arena, base, part);
+        }
+        return try walk.enter_ignore(dir, ignore_module.FILE_NAME, base, level);
+    }
+
+    /// Walks the held `scope` handle, the folder `path` from the root. A folder whose rules are
+    /// not known is not entered.
+    fn descend(
+        walk: *Walk,
+        scope: Io.Dir,
+        path: []const u8,
+        above: ignore_module.Level,
+    ) WalkError!void {
+        const frames = try walk.arena.alloc(Frame, DISCOVERY_DEPTH_MAX);
+        const io = walk.io;
+        const level = try walk.enter_ignore(scope, ignore_module.FILE_NAME, path, above) orelse
+            return;
+        frames[0] = .{ .dir = scope, .iterator = scope.iterate(), .path = path, .level = level };
+        var depth: u32 = 1;
+        // The scope's handle belongs to the caller; the deeper ones to the walk.
+        defer if (depth > 1) {
+            for (frames[1..depth]) |frame| frame.dir.close(io);
+        };
+        while (depth > 0) : (walk.steps += 1) {
+            if (walk.found.items.len == CANDIDATES_MAX) return;
+            if (walk.steps >= DISCOVERY_ENTRIES_MAX) return;
+            try walk.stop.check();
+            const frame = &frames[depth - 1];
+            const next = frame.iterator.next(io) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
-                else => break,
-            }) orelse break;
+                else => null,
+            };
+            const entry = next orelse {
+                depth -= 1;
+                if (depth > 0) frame.dir.close(io);
+                continue;
+            };
             if (entry.name.len == 0 or entry.name[0] == '.') continue;
-            const path = try join(arena, folder.path, entry.name);
+            const child_path = try join(walk.arena, frame.path, entry.name);
             switch (entry.kind) {
                 .directory => {
-                    if (folder.depth + 1 >= DISCOVERY_DEPTH_MAX) continue;
-                    if (folders.items.len == DISCOVERY_FOLDERS_MAX) continue;
+                    if (depth == DISCOVERY_DEPTH_MAX) continue;
+                    if (walk.folders == DISCOVERY_FOLDERS_MAX) continue;
                     if (skipped_folder(entry.name)) continue;
-                    if (rules.ignored(level, path, true)) continue;
-                    const depth = folder.depth + 1;
-                    try folders.append(arena, .{ .path = path, .depth = depth, .level = level });
+                    const ignored = try walk.rules.ignored_until(
+                        frame.level,
+                        child_path,
+                        true,
+                        walk.stop,
+                    );
+                    if (ignored) continue;
+                    const child = confine.open_folder(io, frame.dir, entry.name) catch |err|
+                        switch (err) {
+                            error.Canceled => return error.Canceled,
+                            else => continue,
+                        };
+                    walk.folders += 1;
+                    const child_level = walk.enter_ignore(
+                        child,
+                        ignore_module.FILE_NAME,
+                        child_path,
+                        frame.level,
+                    ) catch |err| {
+                        child.close(io);
+                        return err;
+                    } orelse {
+                        child.close(io);
+                        continue;
+                    };
+                    frames[depth] = .{
+                        .dir = child,
+                        .iterator = child.iterate(),
+                        .path = child_path,
+                        .level = child_level,
+                    };
+                    depth += 1;
                 },
                 .file => {
-                    if (rules.ignored(level, path, false)) continue;
-                    if (needle.len > 0) {
-                        if (!try holds(io, dir, entry.name, needle, buffer, &bytes)) continue;
-                    }
-                    paths.appendAssumeCapacity(path);
+                    const ignored = try walk.rules.ignored_until(
+                        frame.level,
+                        child_path,
+                        false,
+                        walk.stop,
+                    );
+                    if (ignored) continue;
+                    try walk.take(frame.dir, entry.name, child_path);
                 },
                 // A link, a FIFO, a device or a socket: never followed or read.
                 else => {},
             }
         }
     }
-    return paths.items;
-}
+
+    /// The level of the folder `base` (open as `dir`) from its ignore file `name`, under
+    /// `parent`: `parent` when the file is missing. null: the rules are not known, because no
+    /// ignore slot or bytes are left, or the file does not read whole (a cut text could end in a
+    /// part of a pattern that looks whole). A slot is taken before the open.
+    fn enter_ignore(
+        walk: *Walk,
+        dir: Io.Dir,
+        name: []const u8,
+        base: []const u8,
+        parent: ignore_module.Level,
+    ) WalkError!?ignore_module.Level {
+        try walk.stop.check();
+        if (!walk.rules.reserve()) return null;
+        const length = switch (try walk.read(dir, name)) {
+            .missing => {
+                walk.rules.release();
+                return parent;
+            },
+            .cut => return null,
+            .whole => |length| length,
+        };
+        const text = try walk.arena.dupe(u8, walk.buffer[0..length]);
+        return walk.rules.enter_text(walk.arena, text, base, parent, walk.stop);
+    }
+
+    /// Reads the file `name` in `dir` once: it is a candidate when it holds the needle (ASCII
+    /// case ignored; any file for an empty needle), with its bytes when they fit the budget.
+    fn take(walk: *Walk, dir: Io.Dir, name: []const u8, path: []const u8) WalkError!void {
+        assert(walk.found.items.len < CANDIDATES_MAX);
+        const length = switch (try walk.read(dir, name)) {
+            .missing, .cut => return,
+            .whole => |length| length,
+        };
+        const text = walk.buffer[0..length];
+        if (walk.needle.len > 0) {
+            if (std.ascii.findIgnoreCase(text, walk.needle) == null) return;
+        }
+        const data = if (walk.budget.take(length)) try walk.arena.dupe(u8, text) else null;
+        walk.found.appendAssumeCapacity(.{ .path = path, .data = data });
+    }
+
+    /// The regular file `name` in `dir`, read into `buffer`; its bytes count in `bytes`.
+    fn read(walk: *Walk, dir: Io.Dir, name: []const u8) Error!Part {
+        assert(walk.bytes <= DISCOVERY_BYTES_MAX);
+        const left = DISCOVERY_BYTES_MAX - walk.bytes;
+        if (left == 0) return .cut;
+        const file = confine.open_regular(walk.io, dir, name) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return .missing,
+        };
+        defer file.close(walk.io);
+        const cap: usize = @intCast(@min(walk.buffer.len, left));
+        const length = try read_counted(walk.io, file, walk.buffer[0..cap], &walk.bytes) orelse
+            return .cut;
+        if (length == cap) return .cut;
+        return .{ .whole = length };
+    }
+};
 
 /// `name` under the folder `path`; `name` alone under the top.
 fn join(arena: Allocator, path: []const u8, name: []const u8) Allocator.Error![]const u8 {
@@ -414,55 +604,18 @@ fn join(arena: Allocator, path: []const u8, name: []const u8) Allocator.Error![]
     return std.mem.concat(arena, u8, &.{ path, "/", name });
 }
 
-/// The ignore level of `folder` (open as `dir`): its `.gitignore`, read from the handle, under
-/// the rules above it. The rules above when the file is missing or the bytes are used up.
-fn enter_ignore(
-    arena: Allocator,
-    io: Io,
-    dir: Io.Dir,
-    rules: *ignore_module.Ignore,
-    folder: Folder,
-    buffer: []u8,
-    bytes: *u64,
-) Error!ignore_module.Level {
-    const length = try read_part(io, dir, ignore_module.FILE_NAME, buffer, bytes) orelse
-        return folder.level;
-    const text = try arena.dupe(u8, buffer[0..length]);
-    return rules.enter_text(arena, text, folder.path, folder.level);
-}
-
-/// The file `name` in `dir` holds `needle` (ASCII case ignored) in its first bytes.
-fn holds(
-    io: Io,
-    dir: Io.Dir,
-    name: []const u8,
-    needle: []const u8,
-    buffer: []u8,
-    bytes: *u64,
-) Error!bool {
-    assert(needle.len > 0);
-    const length = try read_part(io, dir, name, buffer, bytes) orelse return false;
-    return std.ascii.findIgnoreCase(buffer[0..length], needle) != null;
-}
-
-/// The length of the first bytes of the regular file `name` in `dir`, read into `buffer`
-/// (at most what is left of DISCOVERY_BYTES_MAX, counted in `bytes`); null when it does not
-/// open as a regular file, does not read, or the bytes are used up.
-fn read_part(io: Io, dir: Io.Dir, name: []const u8, buffer: []u8, bytes: *u64) Error!?usize {
-    assert(bytes.* <= DISCOVERY_BYTES_MAX);
-    const left = DISCOVERY_BYTES_MAX - bytes.*;
-    if (left == 0) return null;
-    const file = confine.open_regular(io, dir, name) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        else => return null,
+/// Reads `file` from its start into `buffer` and counts the bytes in `used`; null when the read
+/// fails. A failed read may have taken bytes before its error: it counts the whole buffer.
+fn read_counted(io: Io, file: Io.File, buffer: []u8, used: *u64) Error!?usize {
+    const length = file.readPositionalAll(io, buffer, 0) catch |err| {
+        used.* += buffer.len;
+        return switch (err) {
+            error.Canceled => error.Canceled,
+            else => null,
+        };
     };
-    defer file.close(io);
-    const cap: usize = @intCast(@min(buffer.len, left));
-    const length = file.readPositionalAll(io, buffer[0..cap], 0) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        else => return null,
-    };
-    bytes.* += length;
+    assert(length <= buffer.len);
+    used.* += length;
     return length;
 }
 
@@ -776,11 +929,150 @@ test "symbols: a nested search inherits project, parent and repository ignores" 
     }
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
+    var scope = try confine.open_dir(io, tmp.dir, "src/sub");
+    defer scope.close(io);
     for ([_][]const u8{ "", "answer" }) |query| {
-        const paths = try discover(arena_state.allocator(), io, tmp.dir, "src/./sub", query, null);
-        try testing.expectEqual(1, paths.len);
-        try testing.expectEqualStrings("src/sub/kept.zig", paths[0]);
+        var budget: Budget = .{};
+        const found = try discover(
+            arena_state.allocator(),
+            io,
+            .{ .root = tmp.dir, .scope = scope, .prefix = "src/./sub" },
+            query,
+            null,
+            &budget,
+        );
+        try testing.expectEqual(1, found.len);
+        try testing.expectEqualStrings("src/sub/kept.zig", found[0].path);
+        try testing.expectEqualStrings("fn answer() void {}\n", found[0].data.?);
     }
+}
+
+test "symbols: discovery walks the held scope handle, never the scope's name again" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.createDirPath(io, "outside");
+    const inside = "fn secret_inside() void {}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/own.zig", .data = inside });
+    const outside = "fn secret_outside() void {}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/far.zig", .data = outside });
+    const opened = try confine.open_entry(io, tmp.dir, "src");
+    try testing.expect(opened == .folder);
+    defer opened.folder.close(io);
+    // After the open, the scope's name moves to a link that leads to another folder.
+    try tmp.dir.rename("src", tmp.dir, "moved", io);
+    try tmp.dir.symLink(io, "outside", "src", .{ .is_directory = true });
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var budget: Budget = .{};
+    const found = try discover(
+        arena_state.allocator(),
+        io,
+        .{ .root = tmp.dir, .scope = opened.folder, .prefix = "src" },
+        "secret",
+        null,
+        &budget,
+    );
+    try testing.expectEqual(1, found.len);
+    try testing.expectEqualStrings("src/own.zig", found[0].path);
+    // The bytes come from the handle that selected the file: no second open by its path.
+    try testing.expectEqualStrings(inside, found[0].data.?);
+    try testing.expectEqual(inside.len, budget.used);
+}
+
+test "symbols: a read counts its bytes, and a failed read counts its whole buffer" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "0123456789" });
+    const file = try confine.open_file(io, tmp.dir, "a.zig");
+    defer file.close(io);
+    var buffer: [4]u8 = undefined;
+    var used: u64 = 0;
+    try testing.expectEqual(4, (try read_counted(io, file, &buffer, &used)).?);
+    try testing.expectEqual(4, used);
+    // A folder's handle fails as a file. The bytes before the error are not known: all count.
+    var folder = try tmp.dir.openDir(io, ".", .{});
+    defer folder.close(io);
+    const not_file: Io.File = .{ .handle = folder.handle, .flags = .{ .nonblocking = false } };
+    try testing.expectEqual(null, try read_counted(io, not_file, &buffer, &used));
+    try testing.expectEqual(8, used);
+}
+
+test "symbols: an ignore file cut by the byte cap is not used, and its folder is not walked" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/own.zig", .data = "fn own_thing() void {}\n" });
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The read stops one byte past FILE_BYTES_MAX, inside the last pattern: `own.zig` would
+    // look like the whole pattern `own.z`, which keeps own.zig.
+    const cut = FILE_BYTES_MAX + 1 - "\nown.z".len;
+    const text = try arena.alloc(u8, cut + "\nown.zig\n".len);
+    @memset(text[0..cut], '#');
+    @memcpy(text[cut..], "\nown.zig\n");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/.gitignore", .data = text });
+    var scope = try confine.open_dir(io, tmp.dir, "src");
+    defer scope.close(io);
+    const place: Place = .{ .root = tmp.dir, .scope = scope, .prefix = "src" };
+    var budget: Budget = .{};
+    try testing.expectEqual(0, (try discover(arena, io, place, "own", null, &budget)).len);
+    // Negative: the same pattern read whole is used, and it keeps own.zig.
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/.gitignore", .data = "own.z\n" });
+    const found = try discover(arena, io, place, "own", null, &budget);
+    try testing.expectEqual(1, found.len);
+    try testing.expectEqualStrings("src/own.zig", found[0].path);
+}
+
+test "symbols: a passed stop or a cancel opens no ignore file" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".git/info");
+    try tmp.dir.createDirPath(io, "src/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".git/info/exclude", .data = "a.zig\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".gitignore", .data = "b.zig\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/.gitignore", .data = "c.zig\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/sub/own.zig", .data = "fn own() void {}\n" });
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var budget: Budget = .{};
+    var walk: Walk = .{
+        .arena = arena,
+        .io = io,
+        .stop = .{
+            .io = io,
+            .deadline = .fromNow(io, .{ .raw = .fromMilliseconds(-1), .clock = .awake }),
+        },
+        .needle = "own",
+        .budget = &budget,
+        .buffer = try arena.alloc(u8, FILE_BYTES_MAX + 1),
+        .found = try .initCapacity(arena, CANDIDATES_MAX),
+    };
+    const parts = [_][]const u8{ "src", "sub" };
+    try testing.expectError(error.Timeout, walk.inherited(tmp.dir, &parts));
+    try testing.expectEqual(0, walk.rules.files_read);
+    try testing.expectEqual(0, walk.bytes);
+    // A cancel before the walk: discovery ends with no file found.
+    var cancel: std.atomic.Value(bool) = .init(true);
+    var scope = try confine.open_dir(io, tmp.dir, "src/sub");
+    defer scope.close(io);
+    try testing.expectError(error.Canceled, discover(
+        arena,
+        io,
+        .{ .root = tmp.dir, .scope = scope, .prefix = "src/sub" },
+        "own",
+        &cancel,
+        &budget,
+    ));
+    try testing.expectEqual(0, budget.used);
 }
 
 test "symbols: the budget counts the bytes read, not the size of an earlier stat" {

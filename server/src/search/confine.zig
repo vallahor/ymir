@@ -73,6 +73,53 @@ pub fn kind_of(io: Io, root: Io.Dir, path: []const u8) OpenError!Io.File.Kind {
     return kind;
 }
 
+/// A path's last part as it opened: a regular file for reading or a folder.
+pub const Opened = union(enum) {
+    file: Io.File,
+    folder: Io.Dir,
+};
+
+/// `path` under `root`, opened with no link followed at any part: a regular file for reading or
+/// a folder (a new handle of the root itself for an empty path). The last part opens once on
+/// POSIX: the kind of that handle decides, so a part swapped after a check is never read as
+/// something else. The caller closes it.
+pub fn open_entry(io: Io, root: Io.Dir, path: []const u8) OpenError!Opened {
+    var buffer: [PARTS_MAX][]const u8 = undefined;
+    const parts = try parts_of(path, NATIVE, &buffer);
+    if (parts.len == 0) return .{ .folder = try open_folders(io, root, parts) };
+    const parent = try open_folders(io, root, parts[0 .. parts.len - 1]);
+    defer parent.close(io);
+    const name = parts[parts.len - 1];
+    switch (builtin.os.tag) {
+        .windows => {
+            if (open_folder(io, parent, name)) |folder| {
+                return .{ .folder = folder };
+            } else |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => {},
+            }
+            return .{ .file = try open_regular(io, parent, name) };
+        },
+        else => {
+            const file = try open_nonblocking(parent, name);
+            errdefer file.close(io);
+            const stat = file.stat(io) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => return error.Refused,
+            };
+            switch (stat.kind) {
+                .file => {
+                    try set_blocking(file.handle);
+                    return .{ .file = file };
+                },
+                // The same handle reads the folder: it is not opened again by its name.
+                .directory => return .{ .folder = .{ .handle = file.handle } },
+                else => return error.Refused,
+            }
+        },
+    }
+}
+
 /// The regular file `path` under `root`, opened for reading with no link followed at any part.
 /// The caller closes it.
 pub fn open_file(io: Io, root: Io.Dir, path: []const u8) OpenError!Io.File {
@@ -117,17 +164,12 @@ pub fn open_folder(io: Io, dir: Io.Dir, name: []const u8) OpenError!Io.Dir {
 
 /// The regular file `name` (one part) in `dir`, opened for reading, not followed when it is a
 /// link. On POSIX the open does not block (a FIFO swapped in after any check opens at once), the
-/// handle's own kind is checked, and then the handle blocks again for the reads.
+/// handle's own kind is checked, and then the handle blocks again for the reads. On Windows the
+/// open is tried once (see `open_windows`).
 pub fn open_regular(io: Io, dir: Io.Dir, name: []const u8) OpenError!Io.File {
     assert(name.len > 0);
     const file = switch (builtin.os.tag) {
-        .windows => dir.openFile(io, name, .{
-            .follow_symlinks = false,
-            .allow_directory = false,
-        }) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            else => return error.Refused,
-        },
+        .windows => try open_windows(dir, name),
         else => try open_nonblocking(dir, name),
     };
     errdefer file.close(io);
@@ -152,6 +194,36 @@ fn open_nonblocking(dir: Io.Dir, name: []const u8) OpenError!Io.File {
     const fd = c.openat(dir.handle, &name_z, flags);
     if (fd < 0) return error.Refused;
     return .{ .handle = fd, .flags = .{ .nonblocking = true } };
+}
+
+/// `name` in `dir` opened for reading as itself: a link is not followed. One try: a sharing
+/// violation refuses the file at once, where the std open sleeps and tries again, so the open
+/// never holds a search past its deadline.
+fn open_windows(dir: Io.Dir, name: []const u8) OpenError!Io.File {
+    const windows = std.os.windows;
+    if (name.len > PATH_BYTES_MAX) return error.Refused;
+    var name_buffer: [PATH_BYTES_MAX]u16 = undefined;
+    const length = std.unicode.wtf8ToWtf16Le(&name_buffer, name) catch return error.Refused;
+    var handle: windows.HANDLE = undefined;
+    var io_status: windows.IO_STATUS_BLOCK = undefined;
+    const status = windows.ntdll.NtCreateFile(
+        &handle,
+        .{ .STANDARD = .{ .SYNCHRONIZE = true }, .GENERIC = .{ .READ = true } },
+        &.{
+            .RootDirectory = dir.handle,
+            .ObjectName = @constCast(&windows.UNICODE_STRING.init(name_buffer[0..length])),
+        },
+        &io_status,
+        null,
+        .{ .NORMAL = true },
+        .VALID_FLAGS,
+        .OPEN,
+        .{ .IO = .SYNCHRONOUS_NONALERT, .NON_DIRECTORY_FILE = true, .OPEN_REPARSE_POINT = true },
+        null,
+        0,
+    );
+    if (status != .SUCCESS) return error.Refused;
+    return .{ .handle = handle, .flags = .{ .nonblocking = false } };
 }
 
 /// Clears O_NONBLOCK on a regular file's handle.
@@ -249,6 +321,16 @@ test "search confine: a link to a file outside and a linked folder on the way ar
     try testing.expectError(error.Refused, open_dir(io, root, "linked"));
     var src = try open_dir(io, root, "src");
     src.close(io);
+    // One open of the last part: its handle's kind says a file or a folder.
+    const entry_file = try open_entry(io, root, "src/a.zig");
+    try testing.expect(entry_file == .file);
+    entry_file.file.close(io);
+    const entry_folder = try open_entry(io, root, "src");
+    try testing.expect(entry_folder == .folder);
+    entry_folder.folder.close(io);
+    try testing.expectError(error.Refused, open_entry(io, root, "link.zig"));
+    try testing.expectError(error.Refused, open_entry(io, root, "linked"));
+    try testing.expectError(error.Refused, open_entry(io, root, "linked/secret.zig"));
 }
 
 extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
@@ -266,5 +348,6 @@ test "search confine: a FIFO is refused at once, never opened for a blocking rea
     try testing.expectEqual(0, mkfifo(&fifo, 0o600));
     // No writer opens the FIFO: a blocking open would hold this thread forever.
     try testing.expectError(error.Refused, open_file(io, tmp.dir, "pipe.zig"));
+    try testing.expectError(error.Refused, open_entry(io, tmp.dir, "pipe.zig"));
     try testing.expectEqual(Io.File.Kind.named_pipe, try kind_of(io, tmp.dir, "pipe.zig"));
 }
