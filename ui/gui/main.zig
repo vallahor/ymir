@@ -319,6 +319,8 @@ const Fixture = struct {
     focus: ?ymir_app.app.Pane = null,
     /// The project folder's name in the breadcrumb.
     project: []const u8 = "",
+    /// What the sidebar shows that the host does not serve yet.
+    sidebar: ymir_app.sidebar.Fixture = .{},
 };
 
 fn load_fixture(app: *App, io: std.Io, arena: std.mem.Allocator, path: []const u8) !void {
@@ -328,6 +330,7 @@ fn load_fixture(app: *App, io: std.Io, arena: std.mem.Allocator, path: []const u
     app.set_project(fixture.project);
     try app.set_sessions(fixture.sessions);
     if (fixture.current) |id| try app.set_current(id);
+    try ymir_app.sidebar.load_fixture(app, fixture.sidebar);
     if (fixture.snapshot) |snapshot| try app.timeline.load(arena, snapshot);
     if (fixture.focus) |pane| app.focus = pane;
 }

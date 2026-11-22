@@ -166,6 +166,194 @@ test "app sidebar: the list refuses more sessions than its limit and a long id" 
     try testing.expectError(error.SessionIdTooLong, app.set_current(long_id));
 }
 
+const sidebar = @import("sidebar.zig");
+
+/// Two projects and an empty one; the first has a pinned session and more sessions than it
+/// lists. The ages count from the fixture's clock.
+const sections_sessions = [_]wire.SessionSummary{
+    .{
+        .id = "s_pin",
+        .title = "Release checklist",
+        .status = .idle,
+        .last_active = "2026-11-21T09:00:00.000Z",
+    },
+    .{
+        .id = "s_beta",
+        .title = "Add a frame capture to the GUI",
+        .status = .running,
+        .last_active = "2026-11-22T09:57:00.000Z",
+    },
+    .{
+        .id = "s_alpha",
+        .title = "Fix the parser tests and the long title that needs a cut",
+        .status = .idle,
+        .last_active = "2026-11-22T09:40:00.000Z",
+    },
+    .{
+        .id = "s_gamma",
+        .title = "Review the release notes",
+        .status = .interrupted,
+        .last_active = "2026-11-22T07:00:00.000Z",
+    },
+    .{
+        .id = "s_delta",
+        .title = "Write the docs",
+        .status = .idle,
+        .last_active = "2026-11-21T10:00:00.000Z",
+    },
+    .{
+        .id = "s_eps",
+        .title = "Bench the parser",
+        .status = .idle,
+        .last_active = "2026-11-19T10:00:00.000Z",
+    },
+    .{
+        .id = "s_zeta",
+        .title = "Old idea",
+        .status = .idle,
+        .last_active = "2026-10-20T10:00:00.000Z",
+    },
+    .{
+        .id = "s_eta",
+        .title = "Older idea",
+        .status = .idle,
+        .last_active = "2026-10-01T10:00:00.000Z",
+    },
+    .{
+        .id = "s_odin",
+        .title = "Draw the renderer",
+        .status = .idle,
+        .last_active = "2026-11-22T08:00:00.000Z",
+    },
+};
+
+const sections_fixture: sidebar.Fixture = .{
+    .now = "2026-11-22T10:00:00.000Z",
+    .projects = &.{
+        .{ .name = "ymir", .branch = "main" },
+        .{ .name = "odin", .branch = "dev" },
+        .{ .name = "notes" },
+    },
+    .rows = &.{
+        .{ .id = "s_pin", .pinned = true },
+        .{ .id = "s_alpha", .unread = true },
+        .{ .id = "s_odin", .project = 1, .unread = true },
+    },
+};
+
+fn sections_app(app: *App) !void {
+    app.* = .init(gpa);
+    errdefer app.deinit();
+    try app.set_sessions(&sections_sessions);
+    try app.set_current("s_beta");
+    try sidebar.load_fixture(app, sections_fixture);
+}
+
+fn count_tags(ctx: *const Context, comptime prefix: []const u8) !u32 {
+    var count: u32 = 0;
+    for (0..sections_sessions.len) |index| {
+        var buffer: [32]u8 = undefined;
+        const tag = try std.mem.print(&buffer, prefix ++ "{d}", .{index});
+        if (ctx.find_tag(tag) != null) count += 1;
+    }
+    return count;
+}
+
+test "sidebar: sections, rows and worker tree" {
+    var app: App = undefined;
+    try sections_app(&app);
+    defer app.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(150, 24));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    // The search row: the field and its three icons; the gear at the bottom.
+    const tags = [_][]const u8{
+        "side_search",
+        "side_active_only",
+        "side_open_folder",
+        "side_new_session",
+        "side_settings",
+    };
+    for (tags) |tag| {
+        try testing.expect(ctx.find_tag(tag) != null);
+    }
+    // Pinned, then a group per project; the empty project is folded.
+    try testing.expect(ctx.find_tag("pinned") != null);
+    for ([_][]const u8{ "project_0", "project_1", "project_2" }) |tag| {
+        try testing.expect(ctx.find_tag(tag) != null);
+    }
+    const lines = app.side.lines();
+    try testing.expect(lines[0].line == .pinned_head);
+    try testing.expectEqual(0, lines[1].line.session.index);
+    try testing.expect(lines[1].line.session.show_project);
+    // The pinned row, 5 of project 0's 7 rows with the open one, and project 1's row.
+    try testing.expectEqual(7, try count_tags(ctx, "session_"));
+    const record = t.recorded();
+    try testing.expect(std.mem.find(u8, record, "\"Show 2 more\"") != null);
+    try testing.expect(std.mem.find(u8, record, "\"ymir\"") != null);
+    try testing.expect(std.mem.find(u8, record, "\"main\"") != null);
+    // A long title is cut with "…"; the ages count from the fixture's clock.
+    try testing.expect(std.mem.find(u8, record, "…\"") != null);
+    try testing.expect(std.mem.find(u8, record, "\"3m\"") != null);
+    try testing.expect(std.mem.find(u8, record, "\"1d\"") != null);
+    try expect_golden("sidebar_sections_cells.txt", record);
+
+    // "Show 2 more" lists all; "Show less" goes back.
+    try t.click_tag(ctx, "show_more");
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(9, try count_tags(ctx, "session_"));
+    try testing.expect(ctx.find_tag("show_less") != null);
+    try t.click_tag(ctx, "show_less");
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(7, try count_tags(ctx, "session_"));
+
+    // A click on a header folds its project.
+    try t.click_tag(ctx, "project_1");
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(6, try count_tags(ctx, "session_"));
+
+    // The eye keeps the open and the running sessions.
+    try t.click_tag(ctx, "side_active_only");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(app.side.active_only);
+    try testing.expectEqual(1, try count_tags(ctx, "session_"));
+}
+
+test "sidebar: Up and Down follow the drawn rows" {
+    var app: App = undefined;
+    try sections_app(&app);
+    defer app.deinit();
+    app.selected = 0;
+    // The pinned row, then project 0's rows in their order.
+    sidebar.step(&app, .down);
+    try testing.expectEqual(1, app.selected);
+    sidebar.step(&app, .up);
+    try testing.expectEqual(0, app.selected);
+    sidebar.step(&app, .up);
+    try testing.expectEqual(0, app.selected);
+    // A row behind "Show 2 more" is not a stop: the next is project 1's row.
+    app.selected = 5;
+    sidebar.step(&app, .down);
+    try testing.expectEqual(8, app.selected);
+}
+
+test "sidebar: a fixture with an unknown session or project is refused" {
+    var app: App = undefined;
+    try sections_app(&app);
+    defer app.deinit();
+    try testing.expectError(
+        error.UnknownSession,
+        sidebar.load_fixture(&app, .{ .rows = &.{.{ .id = "s_none" }} }),
+    );
+    try testing.expectError(
+        error.UnknownProject,
+        sidebar.load_fixture(&app, .{ .rows = &.{.{ .id = "s_pin", .project = 1 }} }),
+    );
+    try testing.expectError(error.BadTime, sidebar.load_fixture(&app, .{ .now = "yesterday" }));
+}
+
 /// The box of the element with `tag` in the last layout.
 fn box_of(ctx: *const Context, tag: []const u8) !ymui.metrics.Rect {
     const id = ctx.find_tag(tag) orelse return error.TagNotFound;
