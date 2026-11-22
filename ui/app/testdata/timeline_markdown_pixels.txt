@@ -1,0 +1,51 @@
+frame pixel 800x400
+rectangle 0,0 800x400 color=background radius=none tag=app
+rectangle 0,0 224x400 color=surface radius=none tag=sidebar
+text 0,2 64x16 role=bold color=text "Sessions"
+text 183,2 40x16 role=ui color=muted "n new"
+scissor_start 0,20 223x380
+scissor_start 12,22 151x16
+text 12,22 112x16 role=ui color=text "Fix the parser"
+scissor_end 0,0 0x0
+text 167,22 56x16 role=ui color=accent "running"
+rectangle 0,40 223x20 color=selection radius=none tag=session_1
+text 0,42 8x16 role=ui color=accent "●"
+scissor_start 12,42 175x16
+text 12,42 48x16 role=ui color=strong "s_beta"
+scissor_end 0,0 0x0
+text 191,42 32x16 role=ui color=muted "idle"
+scissor_start 12,62 119x16
+text 12,62 112x16 role=ui color=text "Write the docs"
+scissor_end 0,0 0x0
+text 135,62 88x16 role=ui color=warning "interrupted"
+scissor_end 0,0 0x0
+border 0,0 224x400 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar
+scissor_start 224,0 576x360
+text 224,0 48x24 role=h1 color=strong "Plan"
+text 224,20 50x20 role=h2 color=strong "Steps"
+text 224,40 45x18 role=h3 color=strong "Notes"
+text 224,60 16x16 role=ui color=accent "• "
+text 240,60 32x16 role=ui color=text "Run "
+text 272,60 72x16 role=mono color=warning "zig build"
+text 352,60 24x16 role=bold color=strong "now"
+text 240,80 16x16 role=ui color=accent "• "
+text 256,80 32x16 role=ui color=text "see "
+text 288,80 64x16 role=ui color=accent "the docs" underline link="https://ziglang.org"
+text 224,100 24x16 role=ui color=accent "2. "
+text 248,100 32x16 role=ui color=text "done"
+text 224,120 16x16 role=ui color=text "A "
+text 240,120 96x16 role=mono color=warning "**not bold**"
+text 336,120 144x16 role=ui color=text " and an open `tick"
+rectangle 224,140 576x20 color=surface radius=none
+text 224,140 120x16 role=mono color=text "# not a heading"
+scissor_end 0,0 0x0
+scissor_start 224,360 576x20
+rectangle 224,360 576x20 color=surface radius=none tag=prompt
+text 226,362 48x16 role=ui color=faint "Prompt"
+border 224,360 576x20 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
+scissor_end 0,0 0x0
+scissor_start 224,380 576x20
+text 608,382 64x16 role=ui color=muted "no model" tag=status_model
+text 676,382 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
+text 760,382 40x16 role=ui color=muted "$0.00" tag=status_cost
+scissor_end 0,0 0x0

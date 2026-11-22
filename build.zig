@@ -295,6 +295,8 @@ fn add_ui(
             .{ .name = "ymui", .module = ymui },
             .{ .name = "ghostty-vt", .module = ghostty.module("ghostty-vt") },
             .{ .name = "ymir_client", .module = client },
+            // Only the color depth tests draw the app screens; the renderer does not use it.
+            .{ .name = "ymir_app", .module = app },
         },
     });
     const tui_test = b.createModule(.{
@@ -306,6 +308,8 @@ fn add_ui(
             .{ .name = "ymui", .module = ymui },
             .{ .name = "ghostty-vt", .module = ghostty.module("ghostty-vt") },
             .{ .name = "ymir_client", .module = client_test },
+            // The color depth tests draw the app screens.
+            .{ .name = "ymir_app", .module = app_test },
         },
     });
     // The restore tests start this program in a pseudo terminal and end it on each exit path.

@@ -68,6 +68,21 @@ pub fn depth_from_environment(no_color: ?[]const u8, colorterm: ?[]const u8, ter
     return .palette_16;
 }
 
+/// The setting that forces a color depth over the environment.
+pub const DEPTH_SETTING = "YMIR_TUI_COLORS";
+
+const depth_settings: std.StaticStringMap(Depth) = .initComptime(.{
+    .{ "truecolor", .truecolor },
+    .{ "256", .palette_256 },
+    .{ "16", .palette_16 },
+    .{ "none", .none },
+});
+
+/// The depth that `DEPTH_SETTING` forces: truecolor, 256, 16 or none. Null: an unknown value.
+pub fn depth_from_setting(value: []const u8) ?Depth {
+    return depth_settings.get(value);
+}
+
 /// The 16 base colors as most terminals set them (xterm defaults).
 const BASE_16 = [16][3]u8{
     .{ 0, 0, 0 },       .{ 205, 0, 0 },   .{ 0, 205, 0 },   .{ 205, 205, 0 },
@@ -102,11 +117,47 @@ fn cube_level(value: u8) u8 {
     return @intCast((@as(u32, value) - 35) / 40);
 }
 
+/// The least chroma (brightest channel minus darkest) of a color with a clear hue.
+const CHROMA_MIN = 24;
+
+/// A color with a clear hue: its chroma is at least `CHROMA_MIN` and 30 % of its brightest
+/// channel. The nearest color by distance turns a dark hue (the fill of a diff line) into a
+/// gray; such a color keeps its hue at 256 and at 16 colors.
+fn is_chromatic(rgb: [3]u8) bool {
+    const high: u32 = @max(rgb[0], rgb[1], rgb[2]);
+    const low: u32 = @min(rgb[0], rgb[1], rgb[2]);
+    const chroma = high - low;
+    return chroma >= CHROMA_MIN and chroma * 10 >= high * 3;
+}
+
+/// The base color of a hue: red, yellow, green, cyan, blue or magenta, in steps of 60
+/// degrees from red; the bright one (8 to 15) when the brightest channel is 160 or more.
+fn hue_16(rgb: [3]u8) u8 {
+    const r: i32 = rgb[0];
+    const g: i32 = rgb[1];
+    const b: i32 = rgb[2];
+    const high = @max(r, g, b);
+    const chroma = high - @min(r, g, b);
+    assert(chroma > 0);
+    var hue: i32 = if (high == r)
+        @divTrunc(60 * (g - b), chroma)
+    else if (high == g)
+        @divTrunc(60 * (b - r), chroma) + 120
+    else
+        @divTrunc(60 * (r - g), chroma) + 240;
+    if (hue < 0) hue += 360;
+    const sector: usize = @intCast(@mod(@divFloor(hue + 30, 60), 6));
+    const base = [6]u8{ 1, 3, 2, 6, 4, 5 };
+    const bright: u8 = if (high >= 160) 8 else 0;
+    return base[sector] + bright;
+}
+
 fn nearest_256(rgb: [3]u8) u8 {
     const r = cube_level(rgb[0]);
     const g = cube_level(rgb[1]);
     const b = cube_level(rgb[2]);
     const cube_index: u8 = 16 + 36 * r + 6 * g + b;
+    if (is_chromatic(rgb)) return cube_index;
     const average: u32 = (@as(u32, rgb[0]) + rgb[1] + rgb[2]) / 3;
     const gray_step: u8 = if (average < 8) 0 else @intCast(@min(23, (average - 8 + 5) / 10));
     const gray_index: u8 = 232 + gray_step;
@@ -114,13 +165,17 @@ fn nearest_256(rgb: [3]u8) u8 {
     return cube_index;
 }
 
+/// A color with a clear hue gets the base color of its hue; another color the nearest of
+/// black, white and their bright pair.
 fn nearest_16(rgb: [3]u8) u8 {
+    if (is_chromatic(rgb)) return hue_16(rgb);
+    const grays = [4]u8{ 0, 8, 7, 15 };
     var best: u8 = 0;
     var best_distance: u32 = std.math.maxInt(u32);
-    for (BASE_16, 0..) |base, index| {
-        const d = distance(base, rgb);
+    for (grays) |index| {
+        const d = distance(BASE_16[index], rgb);
         if (d < best_distance) {
-            best = @intCast(index);
+            best = index;
             best_distance = d;
         }
     }

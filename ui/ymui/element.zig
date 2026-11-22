@@ -80,6 +80,8 @@ pub const LabelOptions = struct {
     mods: metrics.Modifiers = .{},
     wrap: Wrap = .words,
     icon: command.Icon = .none,
+    /// The target of a link text; empty: not a link. A terminal gets it as OSC 8.
+    link: []const u8 = "",
 };
 
 pub fn sizing_axis(sizing: Sizing) clay.SizingAxis {
@@ -179,6 +181,8 @@ pub fn box_end(ctx: *Context) void {
 pub fn label(ctx: *Context, src: SourceLocation, text: []const u8, options: LabelOptions) Error!Id {
     const id = try ctx.make_id(src, options.key);
     const tag = try ctx.add_tag(id, options.tag);
+    const no_link: @import("event.zig").Span = .empty;
+    const link = if (options.link.len > 0) try ctx.add_text(options.link) else no_link;
     try ctx.text_element(id, text, .{
         .text_color = ctx.rgba_of(options.color),
         .wrap_mode = switch (options.wrap) {
@@ -186,7 +190,14 @@ pub fn label(ctx: *Context, src: SourceLocation, text: []const u8, options: Labe
             .newlines => .newlines,
             .none => .none,
         },
-    }, .{ .role = options.role, .mods = options.mods, .color = options.color, .icon = options.icon, .tag = tag });
+    }, .{
+        .role = options.role,
+        .mods = options.mods,
+        .color = options.color,
+        .icon = options.icon,
+        .link = link,
+        .tag = tag,
+    });
     return id;
 }
 
