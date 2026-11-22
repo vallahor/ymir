@@ -1076,16 +1076,19 @@ pub const Coordination = struct {
     }
 
     /// state null: no run has that id or name.
-    const RunState = struct { id: []const u8, state: ?run_module.State, text: []const u8 };
+    /// `held`: the run is done and its end notice waits for its risk review.
+    const RunState = struct { id: []const u8, state: ?run_module.State, text: []const u8, held: bool = false };
 
     /// Waits up to `wait_ms` for run `name` (an id, or the name of the caller's child) to
-    /// end; mail for the caller sets `notice` and ends the wait. A stop ends it too.
+    /// end; mail for the caller sets `notice` and ends the wait. A stop ends it too. A done
+    /// run whose end notice the host holds for its risk review has not ended for the wait:
+    /// the wait ends at the release, with the verdict.
     fn wait_run(coordination: *Coordination, arena: Allocator, name: []const u8, wait_ms: i64, notice: *[]const u8, stop: *const std.atomic.Value(bool)) !RunState {
         const deadline = coordination.clock.wall_ms() + wait_ms;
         while (true) {
             const found = try coordination.run_state(arena, name);
             const state = found.state orelse return found;
-            if (state.terminal()) return found;
+            if (state.terminal() and !found.held) return found;
             const unread = try db_module.mail_unread(coordination.db, coordination.coordinator.caller.id);
             if (unread > 0) {
                 notice.* = try std.fmt.allocPrint(arena, "{d} mail came while you waited: read it with wait{{mail=true}}", .{unread});
@@ -1111,9 +1114,13 @@ pub const Coordination = struct {
         const state = std.meta.stringToEnum(run_module.State, statement.column_text(1)) orelse return error.BadRow;
         const first = try arena.dupe(u8, answer[0 .. std.mem.findScalar(u8, answer, '\n') orelse answer.len]);
         const review_state = std.meta.stringToEnum(run_module.RiskReview, statement.column_text(3)) orelse .none;
+        const held = switch (review_state) {
+            .pending, .running => state == .done and statement.column_int(4) == 0,
+            .none, .done, .failed => false,
+        };
         const text: []const u8 = switch (review_state) {
             .none => first,
-            .pending, .running => if (state == .done and statement.column_int(4) == 0) risk_review.HELD else first,
+            .pending, .running => if (held) risk_review.HELD else first,
             .done, .failed => with_review: {
                 const finished = risk_review.Review.decode(arena, statement.column_text(5)) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
@@ -1122,7 +1129,7 @@ pub const Coordination = struct {
                 break :with_review try std.fmt.allocPrint(arena, "{s}\n{s}", .{ first, try risk_review.notice_text(arena, review_state, &finished) });
             },
         };
-        return .{ .id = try arena.dupe(u8, statement.column_text(0)), .state = state, .text = text };
+        return .{ .id = try arena.dupe(u8, statement.column_text(0)), .state = state, .text = text, .held = held };
     }
 
     /// The first mail of the caller (or the reply to call `call`) within `wait_ms`, taken. A
@@ -1483,11 +1490,100 @@ test "risk review: wait{} on a done worker says its review runs; a finished revi
     const review: risk_review.Review = .{ .reasons = &.{"security: src/policy.zig"}, .fork = "f0", .model = "m2", .verdict = "Verdict: approve" };
     const record = try review.encode(arena);
     try db_module.run_put(coordination.db, gpa, &.{ .id = "yw_held", .parent = "yw_w", .state = .done, .risk_review_state = .running, .risk_review = record }, "s_1", "all done");
-    const held = try Coordination.helper_call(&coordination, arena, .wait, "{\"ids\":[\"yw_held\"]}", &stop);
+    // The clock stands still: a wait with time left would not end while the notice is held.
+    const held = try Coordination.helper_call(&coordination, arena, .wait, "{\"ids\":[\"yw_held\"],\"seconds\":0}", &stop);
     try testing.expectEqualStrings("yw_held done: " ++ risk_review.HELD ++ "\n", held.text);
     try db_module.run_put(coordination.db, gpa, &.{ .id = "yw_reviewed", .parent = "yw_w", .state = .done, .told = true, .risk_review_state = .done, .risk_review = record }, "s_1", "all done");
     const reviewed = try Coordination.helper_call(&coordination, arena, .wait, "{\"ids\":[\"yw_reviewed\"]}", &stop);
     try testing.expectEqualStrings("yw_reviewed done: all done\nRisk review (security: src/policy.zig) by m2:\nVerdict: approve\n", reviewed.text);
+}
+
+/// The host's side of a held review, on its own thread: after a pause, the reviewer starts,
+/// gives its verdict, and the held notice goes.
+fn review_later(host: *TestHost, run: u32) void {
+    review_later_steps(host, run) catch |err| std.log.err("test host: the review did not end: {t}", .{err});
+}
+
+fn review_later_steps(host: *TestHost, run: u32) !void {
+    try testing.io.sleep(.fromMilliseconds(100), .awake);
+    risk_review.step(&host.scheduler);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const review = try risk_review.Review.decode(arena_state.allocator(), host.scheduler.actor.get(run).risk_review);
+    const reviewer = host.scheduler.actor.find(review.run) orelse return error.NoReviewer;
+    try host.scheduler.send(.{ .turn_ended = .{ .run = reviewer, .end = .{ .done = "no findings\nVerdict: approve" } } });
+    risk_review.step(&host.scheduler);
+}
+
+test "risk review: wait{} on a held worker ends only at the release and gives the verdict" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var project_buffer: [256]u8 = undefined;
+    const project_db = try std.fmt.bufPrintSentinel(&project_buffer, ".zig-cache/tmp/{s}/project.db", .{&tmp.sub_path}, 0);
+    var planner_buffer: [256]u8 = undefined;
+    const planner_db = try std.fmt.bufPrintSentinel(&planner_buffer, ".zig-cache/tmp/{s}/planner.db", .{&tmp.sub_path}, 0);
+    var system_clock: clock_module.SystemClock = .init(io);
+    const clock = system_clock.clock();
+
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{ .db = try store.open(.project, project_db, .read_write, &refusal), .bell = try bell_module.Bell.open(io) };
+    defer host.db.close();
+    defer host.bell.close(io);
+    host.scheduler = .init(gpa, host.db, clock, .{
+        .runners = .{ .context = &host.context, .vtable = &.{ .spawn = TestHost.spawn, .kill = TestHost.kill } },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .notice = risk_review.hook(),
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock, .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p", .policy = "" },
+    });
+    defer coordination.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    const draft: run_module.Run = draft: {
+        var run: run_module.Run = .{ .report = .pass };
+        errdefer run.deinit(gpa);
+        try run.set(gpa, "id", "yw_c");
+        try run.set(gpa, "parent", "sup:s_1");
+        try run.set(gpa, "task", "work");
+        break :draft run;
+    };
+    const c = try host.scheduler.start(draft);
+    const review: risk_review.Review = .{ .reasons = &.{"security: src/policy.zig"}, .fork = "f0", .head = "h1", .model = "m2", .timeout_ms = 60_000 };
+    try host.scheduler.send(.{ .report = .{ .run = c, .status = .pass, .review = try review.encode(arena) } });
+    try host.scheduler.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "all done" } } });
+
+    // Held, with no time left: the wait says the review runs.
+    const early = try Coordination.helper_call(&coordination, arena, .wait, "{\"ids\":[\"yw_c\"],\"seconds\":0}", &stop);
+    try testing.expectEqualStrings("yw_c done: " ++ risk_review.HELD ++ "\n", early.text);
+
+    // Held, with time left: the wait ends at the release, with the verdict.
+    const thread = try std.Thread.spawn(.{}, review_later, .{ &host, c });
+    var joined = false;
+    defer if (!joined) thread.join();
+    const started = clock.wall_ms();
+    const released = try Coordination.helper_call(&coordination, arena, .wait, "{\"ids\":[\"yw_c\"],\"seconds\":10}", &stop);
+    thread.join();
+    joined = true;
+    try testing.expect(clock.wall_ms() - started >= 100);
+    try testing.expectEqualStrings("yw_c done: all done\nRisk review (security: src/policy.zig) by m2:\nno findings\nVerdict: approve\n", released.text);
+    try testing.expect(host.scheduler.actor.get(c).told);
+    // The end notice with the verdict is the caller's mail.
+    const mails = try db_module.mail_take(coordination.db, gpa, "sup:s_1", 10);
+    defer db_module.Mail.free_all(gpa, mails);
+    try testing.expectEqual(1, mails.len);
+    try testing.expect(std.mem.find(u8, mails[0].text, "Verdict: approve") != null);
 }
 
 test "runner coordination: consult{} with context=full seeds the consultant with the caller's history and returns its answer" {
