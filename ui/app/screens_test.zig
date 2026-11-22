@@ -528,6 +528,62 @@ test "center: tabs, bubble and working line" {
     try testing.expect(std.mem.find(u8, t.recorded(), "Working for") == null);
 }
 
+fn text_y(record: []const u8, needle: []const u8) !f32 {
+    var lines = std.mem.tokenizeScalar(u8, record, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "text ")) continue;
+        if (std.mem.find(u8, line, needle) == null) continue;
+        _, const xy = std.mem.cutScalar(u8, line, ',') orelse return error.MissingCoordinate;
+        const y, _ = std.mem.cutScalar(u8, xy, ' ') orelse return error.MissingCoordinate;
+        return std.fmt.parseFloat(f32, y);
+    }
+    return error.MissingLabel;
+}
+
+test "timeline: pixel rhythm between messages, work rows and headings" {
+    const json =
+        \\{"session":{"id":"s_beta","status":"idle","last_seq":5},"snapshot_seq":5,"items":[
+        \\{"id":"u","kind":"user_message","status":"completed","data":{"text":"Check both files"}},
+        \\{"id":"a","kind":"agent_message","status":"completed","data":{"text":"Checking now."}},
+        \\{"id":"r","kind":"tool_call","status":"completed","data":{"tool":"read","args":{"path":"a"}}},
+        \\{"id":"l","kind":"tool_call","status":"completed","data":{"tool":"list","args":{"path":"."}}},
+        \\{"id":"s","kind":"agent_message","status":"completed","data":{"text":"## Summary\n\nBoth exist.\n\n## Details"}}]}
+    ;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = undefined;
+    try fixed_app(&app);
+    defer app.deinit();
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena.allocator(), json, .{});
+    try app.timeline.load(arena.allocator(), snapshot);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    const bubble = try box_of(ctx, "user_bubble");
+    const intro = try text_y(t.recorded(), "\"Checking now.\"");
+    const header = try text_y(t.recorded(), "\"Show Work");
+    try testing.expectEqual(8, try text_y(t.recorded(), "\"Check both files\"") - bubble.y);
+    try testing.expectEqual(32.5, intro - (bubble.y + bubble.height)); // action line + footer
+    try testing.expectEqual(46, header - intro); // paragraph + action line + reply + run lead
+    try t.click(.{ .x = (try box_of(ctx, "timeline")).x + 32, .y = header + 10 });
+    _ = try t.settle(ctx, &app);
+    const open = try text_y(t.recorded(), "\"Hide Work");
+    const read = try text_y(t.recorded(), "\"Read\"");
+    const listed = try text_y(t.recorded(), "\"Listed\"");
+    const heading = try text_y(t.recorded(), "\"Summary\"");
+    const prose = try text_y(t.recorded(), "\"Both exist.\"");
+    try testing.expectEqual(header, open);
+    try testing.expectEqual(23.5, read - open);
+    try testing.expectEqual(23.5, listed - read);
+    try testing.expectEqual(31.5, heading - listed); // run end; no margin above first block
+    try testing.expectEqual(37.5, prose - heading); // H2 + block margin
+    try testing.expectEqual(37.5, try text_y(t.recorded(), "\"Details\"") - prose); // body + 10 + 6
+    try testing.expectApproxEqAbs(@as(f32, 196), open, 0.5);
+    try testing.expectApproxEqAbs(@as(f32, 274), heading, 0.5);
+}
+
 test "timeline: show work fold and script rows" {
     const json =
         \\{"session":{"id":"s_beta","status":"idle","last_seq":4},"snapshot_seq":4,"items":[

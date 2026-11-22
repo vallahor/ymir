@@ -129,6 +129,7 @@ pub const Line = struct {
     piece_end: u32 = 0,
     /// A wrapped line after the first piece of its line.
     continued: bool = false,
+    heading_level: u8 = 0,
     cell_width: f32 = 0,
 };
 
@@ -681,6 +682,7 @@ pub const View = struct {
                 .heading => runs: {
                     base.kind = .heading;
                     const heading = markdown.heading_of(part).?;
+                    base.heading_level = heading.level;
                     content = heading.content;
                     break :runs plain_runs(content, heading_role(heading.level), &runs_buffer);
                 },
@@ -998,6 +1000,104 @@ pub const DrawOptions = struct {
     width: f32,
 };
 
+const Band = struct {
+    before: f32 = 0,
+    body: f32,
+    after: f32 = 0,
+
+    fn height(b: Band) f32 {
+        return b.before + b.body + b.after;
+    }
+};
+
+/// A shared line index still names the same content in either renderer. In pixels the
+/// separator before a message has no ink; the preceding action row or run owns its gap.
+fn band(view: *const View, ctx: *const Context, index: u32) Band {
+    const n = view.line_count();
+    if (ctx.metrics.unit == .cell or index == n) return .{ .body = ctx.metrics.line };
+    const s = &ctx.metrics.chat;
+    const line = view.line_at(index);
+    const prev: ?Line = if (index > 0) view.line_at(index - 1) else null;
+    const next: ?Line = if (index + 1 < n) view.line_at(index + 1) else null;
+    const new_row = prev == null or prev.?.row != line.row;
+    const last = next == null or next.?.row != line.row;
+    var b: Band = .{ .body = s.body_line };
+    switch (line.kind) {
+        .blank => {
+            b.body = 0;
+            if (next != null and next.?.kind == .user and prev != null and prev.?.kind != .user)
+                b.body = s.message;
+            return b;
+        },
+        .user => {
+            if (line.first) b.before = s.bubble_inner;
+            if (last) {
+                const another = index + 2 < n and view.line_at(index + 2).kind == .user;
+                b.after = s.bubble_inner + if (another) s.own_neighbor else s.action_line + s.footer;
+            }
+            return b;
+        },
+        .work, .tool => {
+            if (index == 0 or (prev.?.kind != .work and prev.?.kind != .tool and
+                !view.rows.items[prev.?.row].foldable)) b.before = s.tool_row;
+            b.after = s.tool_row;
+        },
+        .note => b.after = s.notice,
+        .heading => {
+            if (line.heading_level <= 3) b.body = s.heading_line[line.heading_level - 1];
+        },
+        .text => if (line.len == 0) {
+            // Markdown empty lines separate blocks; they are not lines of body text.
+            b.body = 0;
+        },
+        else => {},
+    }
+    const message = switch (line.kind) {
+        .text, .list, .heading, .code, .language, .quote, .table_head, .table_body => true,
+        else => false,
+    };
+    if (message) {
+        if (!new_row and !line.first and !line.continued and b.body > 0) {
+            const p = prev.?;
+            if (line.kind == .list and p.kind == .list) {
+                b.before = s.item;
+            } else if (p.kind == .heading or line.kind == .heading or
+                (p.kind == .text and p.len == 0) or
+                (p.kind != line.kind and line.kind != .code and line.kind != .table_body))
+            {
+                b.before = s.block;
+                if (line.kind == .heading) b.before += s.heading_lead;
+            }
+        }
+        if (last) b.after += s.action_line + s.reply;
+    } else if (last and (view.rows.items[line.row].foldable or line.kind == .tool) and
+        (next == null or (next.?.kind != .work and next.?.kind != .tool)))
+    {
+        // A working indicator hangs one tool pitch below the last row.
+        if (next != null or view.working_since_ms == null) b.after += s.run;
+    }
+    return b;
+}
+
+/// Only measure back through one viewport, never through the scrollback.
+fn first_ending_at(view: *const View, ctx: *const Context, end: u32, height: f32) u32 {
+    var remaining = height - band(view, ctx, end).height();
+    var first = end;
+    while (first > 0) {
+        const pitch = band(view, ctx, first - 1).height();
+        if (pitch > remaining) break;
+        remaining -= pitch;
+        first -= 1;
+    }
+    return first;
+}
+
+fn vertical_gap(ctx: *Context, src: std.lang.SourceLocation, index: u32, height: f32) Error!void {
+    if (height <= 0) return;
+    _ = try ymui.box_begin(ctx, src, .{ .key = .{ .number = index }, .height = .{ .fixed = height } });
+    ymui.box_end(ctx);
+}
+
 pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Context, options: DrawOptions) Error!void {
     assert(options.lines > 0);
     const cells = ctx.metrics.unit == .cell;
@@ -1056,14 +1156,26 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         ymui.box_end(ctx);
         return;
     }
-    const window = try ymui.scroll.scroll_list_begin(ctx, @src(), count, .{
+    const height = @as(f32, @floatFromInt(row_budget)) * ctx.metrics.line;
+    const reveal = view.reveal(count);
+    var window = try ymui.scroll.scroll_list_begin(ctx, @src(), count, .{
         .tag = "timeline",
         .rows = row_budget,
         .width = .{ .fixed = width },
         .force_reveal = view.follow_requested,
-        .reveal = view.reveal(count),
+        .reveal = reveal,
+        .measured = if (cells) null else .{
+            .last_first = first_ending_at(view, ctx, count - 1, height),
+            .reveal_first = if (reveal) |r| first_ending_at(view, ctx, r, height) else 0,
+        },
     });
     view.follow_requested = false;
+    if (!cells) {
+        window.end = window.first;
+        var used: f32 = 0;
+        while (window.end < count and used < height) : (window.end += 1)
+            used += band(view, ctx, window.end).height();
+    }
     const end = @min(window.end, message_count);
     // The rows of the window, from the row of its first line: no row before or after it.
     var last_row: ?u32 = null;
@@ -1082,8 +1194,18 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             var offset = start + 1;
             while (offset < entry.count and index + offset - start < end and
                 view.cached.items[entry.start + offset].kind == .user) offset += 1;
-            try bubble(ctx, index, row, view.cached.items[entry.start + start .. entry.start + offset], inset);
+            const last_index = index + offset - start - 1;
+            const pad = if (cells) 0 else ctx.metrics.chat.bubble_inner;
+            const bottom = if (offset == entry.count) pad else 0;
+            try bubble(ctx, index, row, view.cached.items[entry.start + start .. entry.start + offset], inset, if (line.first) pad else 0, bottom);
+            try vertical_gap(ctx, @src(), index, band(view, ctx, last_index).after - bottom);
             index += offset - start - 1;
+            continue;
+        }
+        const b = band(view, ctx, index);
+        try vertical_gap(ctx, @src(), index, b.before);
+        if (b.body == 0) {
+            try vertical_gap(ctx, @src(), index, b.after);
             continue;
         }
         const selected = options.focused and view.cursor == line.row and line.kind != .blank;
@@ -1092,7 +1214,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             // The list's width, not `.grow`: a grow row in a clipped list takes the width of
             // the longest line.
             .width = .{ .percent = 1 },
-            .height = .{ .fixed = ctx.metrics.line },
+            .height = .{ .fixed = b.body },
             // A script line and a markdown line are their parts side by side.
             .gap = switch (line.kind) {
                 .script, .text, .heading, .list, .quote, .table_head, .table_body, .code => .none,
@@ -1102,6 +1224,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         });
         try draw_line(view, ctx, line, row, if (view.shifted(line)) shift_width else 0);
         ymui.row_end(ctx);
+        try vertical_gap(ctx, @src(), index, b.after);
     }
     if (running and window.end > end) {
         const since = view.working_since_ms.?;
@@ -1136,7 +1259,6 @@ fn list_press(
     first: u32,
     pass: enum { groups, rows },
 ) void {
-    const line_height = ctx.metrics.line;
     for (ctx.frame_events()) |*event| {
         const mouse = switch (event.data) {
             .mouse => |mouse| mouse,
@@ -1144,11 +1266,18 @@ fn list_press(
         };
         if (mouse.button != .left or mouse.action != .press) continue;
         if (ctx.match(event, target) != .yes) continue;
-        const offset = @floor((mouse.position.y - target.box.y) / line_height);
-        if (offset < 0) continue;
-        const index = @as(u64, first) + @as(u64, @intFromFloat(@min(offset, LINES_MAX)));
+        var offset = mouse.position.y - target.box.y;
+        var index = first;
+        while (index < view.line_count()) : (index += 1) {
+            const b = band(view, ctx, index);
+            if (offset < b.height()) {
+                if (offset < b.before or offset >= b.before + b.body) index = view.line_count();
+                break;
+            }
+            offset -= b.height();
+        }
         if (index >= view.line_count()) continue;
-        const line = view.line_at(@intCast(index));
+        const line = view.line_at(index);
         if ((line.kind == .work) != (pass == .groups)) continue;
         ctx.handle(event, @src());
         if (line.kind == .blank) continue;
@@ -1245,18 +1374,21 @@ fn cut(ctx: *Context, role: ymui.metrics.TextRole, text: []const u8, offset: f32
 }
 
 /// `offset`: the width the line moves sideways (a shifted line only).
-fn bubble(ctx: *Context, index: u32, row: RowView, lines: []const Line, inset: f32) Error!void {
+fn bubble(ctx: *Context, index: u32, row: RowView, lines: []const Line, inset: f32, top: f32, bottom: f32) Error!void {
     assert(lines.len > 0 and lines.len <= LINES_MAX);
     _ = try ymui.row_begin(ctx, @src(), .{ .key = .{ .number = index }, .width = .{ .percent = 1 }, .align_x = .end });
     _ = try ymui.row_begin(ctx, @src(), .{ .tag = "user_bubble", .fill = .raised, .radius = .round });
     _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = inset / 2 } });
     ymui.box_end(ctx);
     _ = try ymui.column_begin(ctx, @src(), .{});
+    try vertical_gap(ctx, @src(), index, top);
+    const body = if (ctx.metrics.unit == .cell) ctx.metrics.line else ctx.metrics.chat.body_line;
     for (lines, 0..) |line, at| {
-        _ = try ymui.row_begin(ctx, @src(), .{ .key = .{ .number = at }, .height = .{ .fixed = ctx.metrics.line }, .align_y = .center });
+        _ = try ymui.row_begin(ctx, @src(), .{ .key = .{ .number = at }, .height = .{ .fixed = body } });
         _ = try ymui.label(ctx, @src(), piece_of(part_of(line, row), line), .{ .wrap = .none });
         ymui.row_end(ctx);
     }
+    try vertical_gap(ctx, @src(), index, bottom);
     ymui.column_end(ctx);
     _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = inset / 2 } });
     ymui.box_end(ctx);
