@@ -276,7 +276,7 @@ fn test_palette(gpa: std.mem.Allocator) !Palette {
         .commands = &.{.{ .name = "compact" }},
         .skills = &.{
             .{ .name = "pdf", .description = "Read PDF files" },
-            .{ .name = "odin", .description = "Odin language help", .on = true },
+            .{ .name = "lint", .description = "Check source files", .on = true },
         },
     };
     try palette.fill(gpa, commands, .{}, &.{});
@@ -312,7 +312,7 @@ test "skills menu: Enter on a loaded skill, End and Enter manage, Escape closes 
     menu.open();
     const loaded = menu.press(.enter, &palette).?;
     try testing.expectEqualStrings(
-        "odin",
+        "lint",
         skill_name(palette.text(palette.entries.items[loaded.insert].name)),
     );
     try testing.expectEqual(null, menu.press(.end, &palette));
