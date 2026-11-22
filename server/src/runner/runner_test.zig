@@ -1400,6 +1400,28 @@ test "runner: nested script call: a script's call is its own tool item under the
     try testing.expectEqual(@as(usize, 1), count(lines, "\"output\":\"alpha\",\"parent\":"));
 }
 
+test "runner: a script's nested writes and edits go on its completed tool item as x-ymir/nested" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const nested = "{\"calls\":[{\"id\":\"c1/1\",\"name\":\"edit\",\"status\":\"ok\",\"arguments\":{\"path\":\"a\"},\"details\":{\"patch\":\"-a\\n+b\\n\"}}],\"complete\":true,\"omitted\":0}";
+    const outputs = [_]agent_seam.Output{
+        .{ .tool_start = .{ .call_id = "c1", .name = "codemode", .args = "{}" } },
+        .{ .tool_end = .{ .call_id = "c1", .output = "done", .nested = nested } },
+    };
+    var script_agent: ScriptCallsAgent = .{ .fake = &fixture.fake, .outputs = &outputs };
+    var options = fixture.options(fixture.root, null);
+    options.agent = script_agent.agent();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
+    try run_turn(&runner);
+    const lines = try fixture.take();
+    defer testing.allocator.free(lines);
+    // The completed item has the field as JSON; the started item has none.
+    try testing.expectEqual(@as(usize, 1), count(lines, "\"x-ymir/nested\":" ++ nested));
+    try testing.expectEqual(@as(usize, 1), count(lines, "\"x-ymir/nested\":"));
+}
+
 test "runner: a call the model asked for opens its item as pending; its start reuses the item" {
     const fixture = try Fixture.init();
     defer fixture.deinit();

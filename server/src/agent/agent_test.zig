@@ -395,6 +395,7 @@ test "agent core: a result's details and nested call texts are masked, the detai
     const nested = [_]tools_module.Nested{
         .{ .name = "grep", .args_json = "{}", .text = "a.txt:1: " ++ token },
         .{ .name = "read", .args_json = "{}" },
+        .{ .name = "edit", .args_json = "{}", .patch = "+key " ++ token ++ "\n" },
     };
     const result = try native_module.mask_result(arena, .{
         .text = "out " ++ token,
@@ -405,8 +406,42 @@ test "agent core: a result's details and nested call texts are masked, the detai
     try testing.expectEqualStrings("{\"tail\":\"x [secret: github_token]\",\"exit\":0}", result.details);
     try testing.expectEqualStrings("a.txt:1: [secret: github_token]", result.nested[0].text);
     try testing.expectEqualStrings("", result.nested[1].text);
+    try testing.expectEqualStrings("+key [secret: github_token]\n", result.nested[2].patch);
     // The caller's nested calls stay as they were.
     try testing.expectEqualStrings("a.txt:1: " ++ token, nested[0].text);
+}
+
+test "agent core: a script's writes and edits are its x-ymir/nested JSON with their patches" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const nested = [_]tools_module.Nested{
+        .{ .name = "read", .args_json = "{\"path\":\"a.txt\"}", .number = 1 },
+        .{ .name = "edit", .args_json = "{\"path\":\"a.txt\",\"oldText\":\"b\",\"newText\":\"B\"}", .number = 2, .patch = "@@ -1,1 +1,1 @@\n-b\n+B\n" },
+        .{ .name = "write", .args_json = "{\"path\":\"c.txt\"}", .number = 3, .failed = true, .text = "cannot write" },
+    };
+    try testing.expectEqualStrings(
+        "{\"calls\":[" ++
+            "{\"id\":\"c1/2\",\"name\":\"edit\",\"status\":\"ok\",\"arguments\":{\"path\":\"a.txt\"},\"details\":{\"patch\":\"@@ -1,1 +1,1 @@\\n-b\\n+B\\n\"}}," ++
+            "{\"id\":\"c1/3\",\"name\":\"write\",\"status\":\"error\",\"arguments\":{\"path\":\"c.txt\"}}" ++
+            "],\"complete\":true,\"omitted\":0}",
+        try native_module.nested_patches(arena, "c1", &nested),
+    );
+    // No write or edit: no field.
+    try testing.expectEqualStrings("", try native_module.nested_patches(arena, "c1", nested[0..1]));
+    // A patch the record dropped, and the calls past the byte limit, count as omitted.
+    const big = try arena.alloc(u8, native_module.NESTED_BYTES_MAX / 2);
+    @memset(big, 'x');
+    const over = [_]tools_module.Nested{
+        .{ .name = "write", .args_json = "{\"path\":\"a\"}", .number = 1, .patch_omitted = true },
+        .{ .name = "write", .args_json = "{\"path\":\"b\"}", .number = 2, .patch = big },
+        .{ .name = "write", .args_json = "{\"path\":\"c\"}", .number = 3, .patch = big },
+        .{ .name = "edit", .args_json = "{\"path\":\"d\"}", .number = 4, .patch = "small" },
+    };
+    const cut = try native_module.nested_patches(arena, "c1", &over);
+    try testing.expect(cut.len <= native_module.NESTED_BYTES_MAX);
+    try testing.expect(std.mem.startsWith(u8, cut, "{\"calls\":[{\"id\":\"c1/2\","));
+    try testing.expect(std.mem.endsWith(u8, cut, "\"}}],\"complete\":false,\"omitted\":3}"));
 }
 
 test "agent core: the known secret values are built again before each batch" {

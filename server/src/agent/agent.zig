@@ -177,7 +177,7 @@ const Item = struct {
             .delta => .{ .delta = item.a },
             .message_end => .{ .message_end = item.a },
             .tool_start => .{ .tool_start = .{ .call_id = item.a, .name = item.b, .args = item.c, .parent = item.d, .pending = item.flag } },
-            .tool_end => .{ .tool_end = .{ .call_id = item.a, .output = item.b, .is_error = item.flag, .details = item.c } },
+            .tool_end => .{ .tool_end = .{ .call_id = item.a, .output = item.b, .is_error = item.flag, .details = item.c, .nested = item.d } },
             .approval => .{ .approval = .{ .call_id = item.a, .what = item.b, .tool = item.c, .policy = item.d, .asked = item.e, .audit_id = item.audit } },
             .failure => .{ .failure = item.a },
             .done => .done,
@@ -198,9 +198,76 @@ pub fn mask_result(arena: std.mem.Allocator, result: tools_module.Result, known:
     if (result.details.len > 0) masked.details = (try secret_mask.mask_json(arena, result.details, known)).text;
     if (result.nested.len == 0) return masked;
     const nested = try arena.dupe(tools_module.Nested, result.nested);
-    for (nested) |*call| call.text = (try secret_mask.replace(arena, call.text, known)).text;
+    for (nested) |*call| {
+        call.text = (try secret_mask.replace(arena, call.text, known)).text;
+        call.patch = (try secret_mask.replace(arena, call.patch, known)).text;
+    }
     masked.nested = nested;
     return masked;
+}
+
+/// The bytes of a script's `x-ymir/nested` field. It holds whole records only; the others are
+/// counted in `omitted`.
+pub const NESTED_BYTES_MAX: u32 = 64 * 1024;
+/// The bytes the field keeps free for its end: `],"complete":...,"omitted":N}`.
+const NESTED_TAIL_BYTES: u32 = 64;
+
+const NestedStatus = enum { ok, @"error" };
+const NestedArguments = struct { path: ?[]const u8 = null };
+const NestedDetails = struct { patch: []const u8 };
+const NestedRecord = struct {
+    id: []const u8,
+    name: []const u8,
+    status: NestedStatus,
+    arguments: NestedArguments,
+    details: ?NestedDetails = null,
+};
+
+/// The writes and edits of a script, as the `x-ymir/nested` JSON of its tool item:
+/// `{calls: [{id, name, status, arguments: {path}, details: {patch}}], complete, omitted}`.
+/// `call_id` is the script's call; a nested call's id is `call_id/number`. A call whose patch
+/// the record dropped, and each call after the first one that does not fit in NESTED_BYTES_MAX,
+/// count in `omitted`. "": the script wrote and edited nothing.
+pub fn nested_patches(arena: Allocator, call_id: []const u8, nested: []const tools_module.Nested) error{OutOfMemory}![]const u8 {
+    var records: std.ArrayList(u8) = .empty;
+    var shown: u32 = 0;
+    var omitted: u32 = 0;
+    var full = false;
+    for (nested) |call| {
+        const kind = catalog.kind_of(call.name) orelse continue;
+        switch (kind) {
+            .write, .edit => {},
+            .read, .bash, .grep, .find, .ls => continue,
+        }
+        if (full or call.patch_omitted) {
+            omitted += 1;
+            continue;
+        }
+        const arguments = std.json.parseFromSliceLeaky(NestedArguments, arena, call.args_json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => NestedArguments{},
+        };
+        const record: NestedRecord = .{
+            .id = try std.fmt.allocPrint(arena, "{s}/{d}", .{ call_id, call.number }),
+            .name = call.name,
+            .status = if (call.failed) .@"error" else .ok,
+            .arguments = arguments,
+            .details = if (call.failed) null else .{ .patch = call.patch },
+        };
+        const text = std.json.Stringify.valueAlloc(arena, record, .{ .emit_null_optional_fields = false }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        if (records.items.len + text.len + 1 + NESTED_TAIL_BYTES > NESTED_BYTES_MAX) {
+            full = true;
+            omitted += 1;
+            continue;
+        }
+        if (shown > 0) try records.append(arena, ',');
+        try records.appendSlice(arena, text);
+        shown += 1;
+    }
+    if (shown + omitted == 0) return "";
+    return std.fmt.allocPrint(arena, "{{\"calls\":[{s}],\"complete\":{s},\"omitted\":{d}}}", .{ records.items, if (omitted == 0) "true" else "false", omitted });
 }
 
 pub const Native = struct {
@@ -1607,7 +1674,10 @@ pub const Native = struct {
 
     fn push_tool_end(native: *Native, slot: *const Slot) TurnError!void {
         native.run_stats.tool(slot.call.name, slot.result.text.len, slot.result.is_error);
-        var item = try Item.copy(native.gpa, .tool_end, &.{ slot.call.id, slot.result.text, slot.result.details });
+        var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
+        defer arena_state.deinit();
+        const nested = try nested_patches(arena_state.allocator(), slot.call.id, slot.result.nested);
+        var item = try Item.copy(native.gpa, .tool_end, &.{ slot.call.id, slot.result.text, slot.result.details, nested });
         item.flag = slot.result.is_error;
         try native.push(item);
         native.wake.call();

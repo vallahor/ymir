@@ -63,6 +63,9 @@ pub const ToolEnd = struct {
     is_error: bool = false,
     /// The tool's result details as JSON: the item's `result`. Empty: none.
     details: []const u8 = "",
+    /// A script's writes and edits with their patches as JSON: the item's `x-ymir/nested`.
+    /// Empty: none.
+    nested: []const u8 = "",
 };
 
 /// What the runner reports of the agent in `session/read` and `session/stats`. The strings
