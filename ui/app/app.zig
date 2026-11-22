@@ -299,8 +299,14 @@ pub const App = struct {
     }
 
     /// Marks `id` as the open session and selects it; the timeline view starts again.
-    pub fn set_current(app: *App, id: []const u8) error{SessionIdTooLong}!void {
+    pub fn set_current(app: *App, id: []const u8) (Allocator.Error || error{SessionIdTooLong})!void {
         if (id.len == 0 or id.len > SESSION_ID_BYTES_MAX) return error.SessionIdTooLong;
+        // The composer keeps a draft per session.
+        const same = if (app.current()) |old| std.mem.eql(u8, old, id) else false;
+        if (!same) {
+            if (app.current()) |old| try app.composer.leave(app.gpa, old);
+            app.composer.arrive(id);
+        }
         @memcpy(app.current_bytes[0..id.len], id);
         app.current_len = @intCast(id.len);
         if (app.find_session(id)) |index| app.selected = index;
@@ -508,6 +514,7 @@ pub const App = struct {
         if (above) try app.draw_popup(ctx, popup, card_row);
         const typed = try app.composer.draw(app.gpa, ctx, .{
             .focused = app.focus == .composer and (popup == .none or above),
+            .timeline = &app.timeline,
             .lines_max = prompt_lines,
         });
         ymui.column_end(ctx);

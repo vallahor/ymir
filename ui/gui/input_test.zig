@@ -105,6 +105,28 @@ test "gui input: a Ctrl key keeps no text, and a repeat is a repeat" {
     try std.testing.expectEqual(.repeat, list.events.items[2].data.key.action);
 }
 
+test "gui input: with the emacs keys, Ctrl and a letter is the key it stands for" {
+    var list: EventList = .empty;
+    defer list.deinit(gpa);
+    const emacs: input.Options = .{ .emacs_keys = true };
+    const letters = "aebfnpdh";
+    const codes = [_]ymui.event.KeyCode{ .home, .end, .left, .right, .down, .up, .delete, .backspace };
+    for (letters, codes, 0..) |letter, code, index| {
+        _ = try feed(&list, key(letter, c.SDL_KMOD_LCTRL), emacs);
+        const got = list.events.items[index].data.key;
+        try std.testing.expectEqual(code, got.code);
+        try std.testing.expect(got.mods.is_none());
+    }
+    // Ctrl+K, Ctrl with Shift, and the keys without the option stay Ctrl keys.
+    _ = try feed(&list, key('k', c.SDL_KMOD_LCTRL), emacs);
+    _ = try feed(&list, key('a', c.SDL_KMOD_LCTRL | c.SDL_KMOD_LSHIFT), emacs);
+    _ = try feed(&list, key('a', c.SDL_KMOD_LCTRL), .{ .emacs_keys = false });
+    for (list.events.items[letters.len..]) |item| {
+        try std.testing.expectEqual(.codepoint, item.data.key.code);
+        try std.testing.expect(item.data.key.mods.ctrl);
+    }
+}
+
 test "gui input: named keys, and a key with no name is dropped" {
     var list: EventList = .empty;
     defer list.deinit(gpa);
