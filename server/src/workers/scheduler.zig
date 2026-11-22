@@ -19,6 +19,7 @@ const cleanup_module = @import("cleanup.zig");
 const protocol = @import("../wire/protocol.zig");
 const sources = @import("../search/sources.zig");
 const risk_review = @import("risk_review.zig");
+const git_facts = @import("git_facts.zig");
 
 const Actor = actor_module.Actor;
 const Msg = actor_module.Msg;
@@ -134,13 +135,20 @@ pub fn end_text(gpa: std.mem.Allocator, run: *const Run, subtree: run_module.Usa
     var review_arena: std.heap.ArenaAllocator = .init(gpa);
     defer review_arena.deinit();
     const review = try risk_review.notice_of(review_arena.allocator(), run);
+    const git = git_of(review_arena.allocator(), run);
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
-    end_text_write(&out.writer, run, subtree, answer, review, config) catch return error.OutOfMemory;
+    end_text_write(&out.writer, run, subtree, answer, review, git, config) catch return error.OutOfMemory;
     return out.toOwnedSlice();
 }
 
-fn end_text_write(w: *std.Io.Writer, run: *const Run, subtree: run_module.Usage, answer: []const u8, review: []const u8, config: actor_module.Config) std.Io.Writer.Error!void {
+/// The git facts of a done run's report; null: none, or the row's JSON does not read.
+fn git_of(arena: std.mem.Allocator, run: *const Run) ?git_facts.GitFacts {
+    if (run.state != .done or run.report_git.len == 0) return null;
+    return std.json.parseFromSliceLeaky(git_facts.GitFacts, arena, run.report_git, .{ .ignore_unknown_fields = true }) catch null;
+}
+
+fn end_text_write(w: *std.Io.Writer, run: *const Run, subtree: run_module.Usage, answer: []const u8, review: []const u8, git: ?git_facts.GitFacts, config: actor_module.Config) std.Io.Writer.Error!void {
     const head = switch (run.state) {
         .done => "completed",
         .cancelled => "cancelled",
@@ -167,6 +175,10 @@ fn end_text_write(w: *std.Io.Writer, run: *const Run, subtree: run_module.Usage,
     try w.writeAll("; subtree: ");
     try cost_text(w, subtree.cost);
     try w.writeAll(" (excludes summaries and keepwarm)");
+    if (git) |facts| {
+        try w.writeByte('\n');
+        try git_facts.write_line(w, &facts);
+    }
     if (review.len != 0) try w.print("\n\n{s}", .{review});
     if (answer.len != 0) try w.print("\n\n{s}", .{answer});
 }

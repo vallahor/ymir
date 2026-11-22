@@ -498,7 +498,7 @@ fn trimmed(text: ?[]const u8) ?[]const u8 {
 }
 
 /// The output of one git command in `cwd`; null when it fails, does not start or takes too long.
-fn git(arena: Allocator, io: Io, cwd: []const u8, args: []const []const u8) error{OutOfMemory}!?[]const u8 {
+pub fn git(arena: Allocator, io: Io, cwd: []const u8, args: []const []const u8) error{OutOfMemory}!?[]const u8 {
     var argv: [GIT_ARGS_MAX + 3][]const u8 = undefined;
     assert(args.len <= GIT_ARGS_MAX);
     argv[0..3].* = .{ "git", "-C", cwd };

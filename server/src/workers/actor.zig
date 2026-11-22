@@ -125,7 +125,8 @@ pub const Msg = union(enum) {
     @"resume": struct { run: u32, text: []const u8 },
     /// The run's done{} gave its status.
     /// `review`: its pending risk review as JSON; empty: none.
-    report: struct { run: u32, status: run_module.Report, review: []const u8 = "" },
+    /// `git`: the git facts of its checkout as JSON; empty: none.
+    report: struct { run: u32, status: run_module.Report, review: []const u8 = "", git: []const u8 = "" },
     /// The bell rang for a new mail row to `run`.
     mail: struct { run: u32, sender: []const u8, reply_to: i64 = 0 },
     /// The end notice of `run` reached its parent (after the scheduler's hold point).
@@ -311,6 +312,7 @@ pub const Actor = struct {
                 if (run.state.terminal()) return;
                 run.report = r.status;
                 try run.set(actor.gpa, "risk_review", r.review);
+                try run.set(actor.gpa, "report_git", r.git);
                 run.risk_review_state = if (r.review.len != 0) .pending else .none;
                 try out.add(.{ .persist = r.run });
             },
@@ -326,6 +328,7 @@ pub const Actor = struct {
                         // A review covers one report: the next done{} classifies again.
                         try run.set(actor.gpa, "risk_review", "");
                         run.risk_review_state = .none;
+                        try run.set(actor.gpa, "report_git", "");
                         actor.requeue(r.run);
                         try out.add(.{ .persist = r.run });
                     },

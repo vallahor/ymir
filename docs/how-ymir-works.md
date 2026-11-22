@@ -747,6 +747,18 @@ workers report to `sup:<session>`. A run that monitors it gets `[ymir down] <id>
 The scheduler has one hold point for this notice (`NoticeHook`): a hook can hold it, and the parent hears nothing
 until the scheduler releases it.
 
+**Git facts.** At `done{}`, a worker's runner reads the git facts of its checkout (its worktree, else its cwd):
+the HEAD commit, the branch, the base (the branch of the main checkout), the commits ahead of and behind the
+base, and the count of uncommitted files (`server/src/workers/git_facts.zig:read`). Each fact is one git command
+with a 10 s timeout and a 1 MiB output limit; a fact that git does not give stays unknown, and `done{}` goes on.
+The result line gets the short commit and `uncommitted` (`pass · 3f2a1b0c · 1 check ok · uncommitted`), the
+`done{}` details get `git`, the run row keeps them (`report_git`), and the end notice gets a line
+`Git: branch ymir/w · head 3f2a1b0c · 2 ahead, 0 behind main · 1 uncommitted file`. A checkout with no commit
+since the base and no uncommitted file has no changes: a pass needs no checks, the line says
+`no changes; no checks needed`, and no risk review runs. Tests:
+`server/src/workers/git_facts.zig` "git facts: a worktree with 2 commits and one uncommitted file; the main checkout; no repository",
+`server/src/runner/coordination.zig` "runner coordination: done{} of a worker with 2 commits and one dirty file gives its git facts to the line, the run row and the end notice".
+
 **Worktrees.** A run that asks for a worktree gets `<root>/.ymir/local/worktrees/<id>` on the branch `ymir/<id>`.
 `git worktree add` runs on a pool thread (`server/src/workers/prep.zig:Prep`): the run stays queued and holds no
 slot, and the start reply does not wait for git. The start's `copy` list names files that git does not track (a

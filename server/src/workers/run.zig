@@ -438,6 +438,9 @@ pub const Run = struct {
     risk_review_state: RiskReview = .none,
     /// The risk review of the current report (`risk_review.Review` as JSON); empty: none.
     risk_review: []const u8 = "",
+    /// The git facts of the checkout at the current report (`git_facts.GitFacts` as JSON);
+    /// empty: none.
+    report_git: []const u8 = "",
 
     const INFO = @typeInfo(Run).@"struct";
 
