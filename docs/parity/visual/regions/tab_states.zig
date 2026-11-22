@@ -54,27 +54,40 @@ pub fn run(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context) !void {
     _ = try d.settle(ctx, app);
     r.flag("tabs.worker-event-applied", change == .applied);
 
-    if (tab(ctx, "main_tab") != null) {
-        try d.script.move_to(ctx, "main_tab");
+    // A worker event populates the list. Only a user click opens its preview.
+    const idle_before_open = tab(ctx, "worker_tab_0") == null;
+    r.flag("tabs.event-keeps-preview-closed", change == .applied and idle_before_open);
+    if (change == .applied and idle_before_open and tab(ctx, "center_plus") != null) {
+        try d.script.click_tag(ctx, "center_plus");
+        _ = try d.settle(ctx, app);
+    }
+    if (a.bounds(ctx, "worker_open_0") != null) {
+        try d.script.click_tag(ctx, "worker_open_0");
+        _ = try d.settle(ctx, app);
+    }
+    const preview = worker_open(app, ctx) and tab(ctx, "worker_tab_0") != null;
+    r.flag("tabs.launcher-opens-worker-preview", preview);
+    if (preview and tab(ctx, "main_tab") != null) {
+        try d.script.click_tag(ctx, "main_tab");
         _ = try d.settle(ctx, app);
     }
     const main = main_open(app, ctx) and !worker_open(app, ctx);
     try pixels.inspect(r, d, ctx, "tabs.main.active", if (main) tab(ctx, "main_tab") else null, .active, true);
-    const paired = main and change == .applied and tab(ctx, "main_tab") != null;
-    try pixels.inspect(r, d, ctx, "tabs.worker.idle", if (paired and !hot(ctx, "worker_tab")) tab(ctx, "worker_tab") else null, .idle, false);
+    const paired = main and preview and change == .applied and tab(ctx, "main_tab") != null;
+    try pixels.inspect(r, d, ctx, "tabs.worker.idle", if (paired and !hot(ctx, "worker_tab_0")) tab(ctx, "worker_tab_0") else null, .idle, false);
 
-    if (tab(ctx, "worker_tab") != null) {
-        try d.script.move_to(ctx, "worker_tab");
+    if (tab(ctx, "worker_tab_0") != null) {
+        try d.script.move_to(ctx, "worker_tab_0");
         _ = try d.settle(ctx, app);
     }
-    const hovered = paired and main_open(app, ctx) and !worker_open(app, ctx) and hot(ctx, "worker_tab");
-    try pixels.inspect(r, d, ctx, "tabs.worker.hover", if (hovered) tab(ctx, "worker_tab") else null, .hover, false);
+    const hovered = paired and main_open(app, ctx) and !worker_open(app, ctx) and hot(ctx, "worker_tab_0");
+    try pixels.inspect(r, d, ctx, "tabs.worker.hover", if (hovered) tab(ctx, "worker_tab_0") else null, .hover, false);
     if (hovered) {
-        try d.script.click_tag(ctx, "worker_tab");
+        try d.script.click_tag(ctx, "worker_tab_0");
         _ = try d.settle(ctx, app);
     }
     const switched = hovered and worker_open(app, ctx) and !main_open(app, ctx);
-    try pixels.inspect(r, d, ctx, "tabs.worker.active", if (switched) tab(ctx, "worker_tab") else null, .active, false);
+    try pixels.inspect(r, d, ctx, "tabs.worker.active", if (switched) tab(ctx, "worker_tab_0") else null, .active, false);
     try pixels.inspect(r, d, ctx, "tabs.main.idle", if (switched and !hot(ctx, "main_tab")) tab(ctx, "main_tab") else null, .idle, true);
 
     if (tab(ctx, "main_tab") != null) {
