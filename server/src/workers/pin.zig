@@ -3,7 +3,9 @@
 //! resumes after a rebuild would else run the new build under the old host.
 //!
 //! The pin is `<workers dir>/bin/<build id>/<binary name>`: a hard link of the host's
-//! binary, or a copy when the link fails (another volume). The folder is made as
+//! binary, or a copy when the link fails (another volume). The fff library that sits beside
+//! the host's binary goes beside the pin the same way: the fff loader looks in the binary's
+//! folder. The folder is made as
 //! `<build id>.tmp-<tag>` and renamed into place, so a folder that exists is complete and is
 //! reused. Any failure is an error; the caller writes one stderr line and runs the
 //! unpinned path. Session runners are not pinned.
@@ -11,6 +13,7 @@
 const std = @import("std");
 const Io = std.Io;
 const File = Io.File;
+const fff = @import("../search/fff.zig");
 
 /// The longest pin path.
 pub const PATH_MAX = 1024;
@@ -48,9 +51,14 @@ pub fn pin(io: Io, buffer: []u8, workers_dir: []const u8, exe: []const u8, id: [
     drop_tmp(io, tmp);
     cwd.createDirPath(io, tmp) catch return error.PinFailed;
     errdefer drop_tmp(io, tmp);
-    cwd.hardLink(exe, cwd, tmp_file, io, .{}) catch {
-        cwd.copyFile(exe, cwd, tmp_file, io, .{}) catch return error.PinFailed;
-    };
+    try link_or_copy(io, exe, tmp_file);
+    var library_buffer: [PATH_MAX]u8 = undefined;
+    const library = std.fmt.bufPrint(&library_buffer, "{s}" ++ sep ++ "{s}", .{ std.fs.path.dirname(exe) orelse ".", fff.LIBRARY_NAME }) catch return error.NameTooLong;
+    if (cwd.statFile(io, library, .{})) |_| {
+        var tmp_library_buffer: [PATH_MAX]u8 = undefined;
+        const tmp_library = std.fmt.bufPrint(&tmp_library_buffer, "{s}" ++ sep ++ "{s}", .{ tmp, fff.LIBRARY_NAME }) catch return error.NameTooLong;
+        try link_or_copy(io, library, tmp_library);
+    } else |_| {}
     cwd.rename(tmp, cwd, dir, io) catch {
         // Another host made the same pin first: its folder is complete.
         if (cwd.statFile(io, final, .{})) |_| {
@@ -59,6 +67,14 @@ pub fn pin(io: Io, buffer: []u8, workers_dir: []const u8, exe: []const u8, id: [
         } else |_| return error.PinFailed;
     };
     return final;
+}
+
+/// A hard link of `source` at `target`, or a copy when the link fails (another volume).
+fn link_or_copy(io: Io, source: []const u8, target: []const u8) Error!void {
+    const cwd = Io.Dir.cwd();
+    cwd.hardLink(source, cwd, target, io, .{}) catch {
+        cwd.copyFile(source, cwd, target, io, .{}) catch return error.PinFailed;
+    };
 }
 
 /// Removes a temporary pin folder. A failure leaves a stray folder that a later pin with
@@ -137,6 +153,36 @@ test "workers pin: the pin is the host's own binary, made once and reused; prune
     try testing.expectEqual(@as(u32, 1), prune(io, root, id));
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "bin/old-build", .{}));
     _ = try Io.Dir.cwd().statFile(io, pinned, .{});
+}
+
+test "workers pin: the fff library beside the host's binary goes beside the pin" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [PATH_MAX]u8 = undefined;
+    const root = tmp_path(&root_buffer, &tmp);
+    try tmp.dir.createDirPath(io, "build");
+    try tmp.dir.createDirPath(io, "bare");
+    try tmp.dir.writeFile(io, .{ .sub_path = "build/ymir-server", .data = "server v1" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "build/" ++ fff.LIBRARY_NAME, .data = "library v1" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bare/ymir-server", .data = "server v2" });
+    const sep = std.fs.path.sep_str;
+
+    var exe_buffer: [PATH_MAX]u8 = undefined;
+    const exe = try std.fmt.bufPrint(&exe_buffer, "{s}" ++ sep ++ "build" ++ sep ++ "ymir-server", .{root});
+    var buffer: [PATH_MAX]u8 = undefined;
+    const pinned = try pin(io, &buffer, root, exe, "b1", 1);
+    var library_buffer: [PATH_MAX]u8 = undefined;
+    const library = try std.fmt.bufPrint(&library_buffer, "{s}" ++ sep ++ "{s}", .{ std.fs.path.dirname(pinned).?, fff.LIBRARY_NAME });
+    var content_buffer: [64]u8 = undefined;
+    try testing.expectEqualStrings("library v1", try Io.Dir.cwd().readFile(io, library, &content_buffer));
+
+    // No library beside the host's binary: the pin has none either.
+    var bare_buffer: [PATH_MAX]u8 = undefined;
+    const bare = try std.fmt.bufPrint(&bare_buffer, "{s}" ++ sep ++ "bare" ++ sep ++ "ymir-server", .{root});
+    const bare_pinned = try pin(io, &buffer, root, bare, "b2", 1);
+    const bare_library = try std.fmt.bufPrint(&library_buffer, "{s}" ++ sep ++ "{s}", .{ std.fs.path.dirname(bare_pinned).?, fff.LIBRARY_NAME });
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, bare_library, .{}));
 }
 
 test "workers pin: on another volume the pin is a copy (RAM disk)" {
