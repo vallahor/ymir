@@ -323,7 +323,12 @@ const SHELL_CASES = [_]ShellCase{
     .{ .draft = "!printf STOP%s EE", .output = "STOPEE", .exclude = true, .deny = true },
 };
 
-fn next_event(app: *App, client: *Client, arena: std.mem.Allocator, kind: wire.EventType) !wire.Event {
+fn next_event(
+    app: *App,
+    client: *Client,
+    arena: std.mem.Allocator,
+    kind: wire.EventType,
+) !wire.Event {
     for (0..MESSAGES_MAX) |_| {
         const message = try client.next_message(arena);
         try testing.expect(try link.apply(app, arena, message) != .resync);
@@ -407,12 +412,24 @@ fn shell_context(frame_metrics: ymui.Metrics) !void {
             _ = try t.settle(ctx, &app);
             try link.perform(&app, &client, arena, project);
             const event = try next_event(&app, &client, arena, .@"request.resolved");
-            const resolved = try std.json.parseFromValueLeaky(wire.RequestResolvedData, arena, event.data, decode);
+            const resolved = try std.json.parseFromValueLeaky(
+                wire.RequestResolvedData,
+                arena,
+                event.data,
+                decode,
+            );
             try testing.expect(resolved.decision == .object);
-            const decision = resolved.decision.object.get("value") orelse return error.MissingDecision;
+            const decision = resolved.decision.object.get("value") orelse
+                return error.MissingDecision;
             try testing.expect(decision == .string);
-            try testing.expectEqualStrings(if (case.deny) "Deny" else "Allow once", decision.string);
-            try testing.expectEqualStrings("local", (event.author orelse return error.MissingAuthor).via);
+            try testing.expectEqualStrings(
+                if (case.deny) "Deny" else "Allow once",
+                decision.string,
+            );
+            try testing.expectEqualStrings(
+                "local",
+                (event.author orelse return error.MissingAuthor).via,
+            );
         }
         const end = try next_event(&app, &client, arena, .@"item.completed");
         const item = try std.json.parseFromValueLeaky(wire.Item, arena, end.data, decode);
@@ -422,13 +439,19 @@ fn shell_context(frame_metrics: ymui.Metrics) !void {
         try testing.expectEqual(case.bypass(), data.@"x-ymir/bypass");
         try testing.expectEqual(case.exclude, data.exclude);
         if (case.bypass()) {
-            const log = try client.call(arena, .@"session/policy_log", .{ .session = session, .limit = 1 });
+            const log = try client.call(arena, .@"session/policy_log", .{
+                .session = session,
+                .limit = 1,
+            });
             try testing.expectEqual(1, log.events.len);
             try testing.expectEqual(.user_bypass, log.events[0].decision);
             try testing.expectEqualStrings(item.id, log.events[0].call_id);
             try testing.expectEqualStrings(case.command(), log.events[0].action);
         }
-        try testing.expectEqualStrings("local", (item.author orelse return error.MissingAuthor).via);
+        try testing.expectEqualStrings(
+            "local",
+            (item.author orelse return error.MissingAuthor).via,
+        );
         _ = try t.settle(ctx, &app);
         try open_command(&t, ctx, &app, case.command());
         try testing.expectEqual(!case.deny, std.mem.find(u8, t.recorded(), case.output) != null);
@@ -448,7 +471,12 @@ fn shell_context(frame_metrics: ymui.Metrics) !void {
     _ = try t.settle(ctx, &app);
     try link.perform(&app, &client, arena, project);
     const ended = try next_event(&app, &client, arena, .@"turn.completed");
-    const turn = try std.json.parseFromValueLeaky(wire.TurnCompletedData, arena, ended.data, decode);
+    const turn = try std.json.parseFromValueLeaky(
+        wire.TurnCompletedData,
+        arena,
+        ended.data,
+        decode,
+    );
     try testing.expectEqual(.completed, turn.status);
     const path = try std.fs.path.join(arena, &.{ fixture.root(), Fixture.BODY_FILE });
     const body = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(4 * 1024 * 1024));

@@ -731,11 +731,20 @@ pub const Atlas = struct {
     fn draw_face_glyph(atlas: *Atlas, fonts: *const Fonts, item: FaceGlyph, pixels: u16) Entry {
         if (system.available and item.index > 0xffff) {
             var box: [4]i16 = undefined;
-            const bitmap = system.ym_fonts_draw(fonts.native.?, item.index, pixels, GLYPH_SIDE_MAX, &box) orelse return .{};
+            const bitmap = system.ym_fonts_draw(
+                fonts.native.?,
+                item.index,
+                pixels,
+                GLYPH_SIDE_MAX,
+                &box,
+            ) orelse return .{};
             const area = atlas.reserve(@intCast(box[2]), @intCast(box[3]));
             for (0..area.height) |row| {
                 const start = (@as(usize, area.y) + row) * ATLAS_SIDE + area.x;
-                @memcpy(atlas.pixels[start..][0..area.width], bitmap[row * area.width ..][0..area.width]);
+                @memcpy(
+                    atlas.pixels[start..][0..area.width],
+                    bitmap[row * area.width ..][0..area.width],
+                );
             }
             atlas.mark_dirty(area);
             return .{ .area = area, .offset_x = box[0], .offset_y = box[1] };
@@ -744,7 +753,13 @@ pub const Atlas = struct {
     }
 
     /// Each badge layer uses the same em square. Its offset is relative to the top left.
-    pub fn icon(atlas: *Atlas, fonts: *const Fonts, face: IconFace, codepoint: u21, pixels: u16) Entry {
+    pub fn icon(
+        atlas: *Atlas,
+        fonts: *const Fonts,
+        face: IconFace,
+        codepoint: u21,
+        pixels: u16,
+    ) Entry {
         const key: Key = .{ .icon = .{ .face = face, .codepoint = codepoint, .pixels = pixels } };
         if (atlas.entries.get(key)) |entry| return entry;
         atlas.room_for_one();
@@ -757,13 +772,19 @@ pub const Atlas = struct {
         var gap: c_int = 0;
         stb.stbtt_GetFontVMetrics(face_info, &ascent, &descent, &gap);
         const scale = scale_of(face_info, pixels);
-        const baseline = (@as(f32, @floatFromInt(pixels)) + @as(f32, @floatFromInt(ascent + descent)) * scale) / 2;
+        const extent: f32 = @floatFromInt(ascent + descent);
+        const baseline = (@as(f32, @floatFromInt(pixels)) + extent * scale) / 2;
         entry.offset_y += @intFromFloat(@round(baseline));
         atlas.entries.putAssumeCapacity(key, entry);
         return entry;
     }
 
-    fn draw_bitmap(atlas: *Atlas, face_info: *const stb.stbtt_fontinfo, index: c_int, pixels: u16) Entry {
+    fn draw_bitmap(
+        atlas: *Atlas,
+        face_info: *const stb.stbtt_fontinfo,
+        index: c_int,
+        pixels: u16,
+    ) Entry {
         const scale = scale_of(face_info, pixels);
         var x0: c_int = 0;
         var y0: c_int = 0;
