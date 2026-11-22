@@ -69,6 +69,8 @@ pub const HandshakeError = Error || error{ForeignHost};
 
 /// The error reply of the last call that failed with `error.Remote`.
 pub const RemoteError = struct {
+    /// The method of the call that got the error reply.
+    method: ?wire.Method = null,
     /// Null: a kind this client does not know.
     kind: ?wire.ErrorKind = null,
     code: i64 = 0,
@@ -339,7 +341,7 @@ pub const Client = struct {
                 else => return error.BadMessage,
             };
             if (reply.@"error") |failure| {
-                client.set_last_error(failure);
+                client.set_last_error(method, failure);
                 return error.Remote;
             }
             const result = reply.result orelse return error.BadMessage;
@@ -412,10 +414,11 @@ pub const Client = struct {
         return timeout.toDeadline(client.io);
     }
 
-    fn set_last_error(client: *Client, failure: ErrorObject) void {
+    fn set_last_error(client: *Client, method: wire.Method, failure: ErrorObject) void {
         const kind_text = if (failure.data) |data| data.kind else "";
         const length = @min(failure.message.len, ERROR_MESSAGE_BYTES_MAX);
         client.last_error = .{
+            .method = method,
             .kind = std.meta.stringToEnum(wire.ErrorKind, kind_text),
             .code = failure.code,
             .message_len = @intCast(length),

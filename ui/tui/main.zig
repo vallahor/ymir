@@ -113,7 +113,7 @@ fn app_screen(init: std.process.Init) !u8 {
     var app: App = .init(gpa);
     defer app.deinit();
     app.status.host = .terminal;
-    try link.load_sessions(&app, &client, arena_state.allocator(), project);
+    try link.start_sessions(&app, &client, arena_state.allocator(), project);
     _ = arena_state.reset(.retain_capacity);
 
     const depth = depth_of(init.environ_map) orelse
@@ -209,7 +209,6 @@ fn app_loop(
             dirty = app.intent != .none;
             link.perform(app, client, arena, project) catch |err| switch (err) {
                 error.Closed, error.NotConnected => try link.relink(app, client, arena, project),
-                else => |other| return other,
             };
         }
         if (try link.read_host(app, client, arena, project)) dirty = true;

@@ -35,6 +35,9 @@ pub const GRAMMAR_OFFER_KEY = "grammar_offer";
 
 pub const Error = ymir_client.client.Error || ymir_client.timeline.Error ||
     app_file.SessionsError || error{NoSnapshot};
+/// The errors of a user action that end the loop's pass: the link is gone, and `relink` follows.
+/// Every other failure of an action is a notice, and the app goes on.
+pub const LinkError = error{ Closed, NotConnected };
 
 comptime {
     std.debug.assert(SESSIONS_PAGE <= app_file.SESSIONS_MAX);
@@ -45,6 +48,26 @@ pub fn load_sessions(app: *App, client: *Client, arena: Allocator, project: []co
     const params: wire.ProjectSessionsParams = .{ .project = project, .limit = SESSIONS_PAGE };
     const listed = try client.call(arena, .@"project/sessions", params);
     try app.set_sessions(listed.sessions);
+}
+
+/// The first page of the sessions when the app starts. A failure shows as a notice and the
+/// list stays empty: a host that does not serve `project/sessions` still gets a screen.
+pub fn start_sessions(app: *App, client: *Client, arena: Allocator, project: []const u8) LinkError!void {
+    load_sessions(app, client, arena, project) catch |err| return report(app, client, "project/sessions", err);
+}
+
+/// Shows the failure of `action` in the composer's notice: an error reply with its method and
+/// message, another error with its name. A lost link passes to the caller.
+fn report(app: *App, client: *const Client, action: []const u8, err: Error) LinkError!void {
+    switch (err) {
+        error.Closed, error.NotConnected => |lost| return lost,
+        error.Remote => {
+            const remote = &client.last_error;
+            const method = if (remote.method) |called| @tagName(called) else action;
+            app.composer.set_notice(.failure, "{s} failed: {s}", .{ method, remote.message() });
+        },
+        else => |other| app.composer.set_notice(.failure, "{s} failed: {t}", .{ action, other }),
+    }
 }
 
 /// Subscribes to `id` with a full snapshot and shows it; the session open before is left.
@@ -77,9 +100,14 @@ fn read_session(app: *App, client: *Client, arena: Allocator, id: []const u8) Er
     for (values.settings) |setting| app.take_setting(setting.key, setting.value);
 }
 
-/// Does what the last frame asked.
-pub fn perform(app: *App, client: *Client, arena: Allocator, project: []const u8) Error!void {
-    switch (app.take_intent()) {
+/// Does what the last frame asked. A failure is a notice; only a lost link is an error.
+pub fn perform(app: *App, client: *Client, arena: Allocator, project: []const u8) LinkError!void {
+    const intent = app.take_intent();
+    perform_intent(app, client, arena, project, intent) catch |err| return report(app, client, @tagName(intent), err);
+}
+
+fn perform_intent(app: *App, client: *Client, arena: Allocator, project: []const u8, intent: app_file.Intent) Error!void {
+    switch (intent) {
         .none => {},
         .open => |index| {
             if (index >= app.session_count()) return;
@@ -425,7 +453,8 @@ pub fn read_host(app: *App, client: *Client, arena: Allocator, project: []const 
             .applied => changed = true,
             // The host lost events for this client: a new snapshot of the open session.
             .resync => if (app.current()) |current| {
-                try open(app, client, arena, try arena.dupe(u8, current));
+                const id = try arena.dupe(u8, current);
+                open(app, client, arena, id) catch |err| try report(app, client, "open", err);
                 changed = true;
             },
         }
@@ -439,7 +468,7 @@ pub fn read_host(app: *App, client: *Client, arena: Allocator, project: []const 
 pub fn relink(app: *App, client: *Client, arena: Allocator, project: []const u8) !void {
     for (0..RECONNECT_TRIES_MAX) |_| {
         if (client.reconnect(arena)) |_| {
-            try load_sessions(app, client, arena, project);
+            try start_sessions(app, client, arena, project);
             return;
         } else |err| switch (err) {
             error.FileNotFound, error.ConnectionRefused, error.Closed, error.NotConnected => {},

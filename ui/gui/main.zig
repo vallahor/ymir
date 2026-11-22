@@ -472,7 +472,7 @@ fn app_screen(init: std.process.Init, err_out: *std.Io.Writer, options: Argument
     const project = try init.arena.allocator().dupe(u8, project_ref.id);
     var app: App = .init(gpa);
     defer app.deinit();
-    try link.load_sessions(&app, &client, arena_state.allocator(), project);
+    try link.start_sessions(&app, &client, arena_state.allocator(), project);
     _ = arena_state.reset(.retain_capacity);
 
     var renderer: Renderer = undefined;
@@ -529,7 +529,6 @@ fn app_loop(
             frames += 1;
             link.perform(app, client, arena, project) catch |err| switch (err) {
                 error.Closed, error.NotConnected => try link.relink(app, client, arena, project),
-                else => |other| return other,
             };
             if (frames_max) |limit| {
                 if (frames >= limit) return;
