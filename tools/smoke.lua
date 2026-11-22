@@ -3,8 +3,9 @@
 --   ymir-server script tools/smoke.lua BIN [TUI [GUI]]
 --
 -- BIN is the ymir-server binary under test; TUI is the ymir-tui binary and GUI the ymir binary (default: next to
--- BIN; `zig build gui` installs ymir, the default install does not: with no ymir the GUI checks skip). The script makes a
--- throwaway project under a short private root in /tmp: not git, no .ymir, no AGENTS.md, a few Python files. It
+-- BIN; `zig build gui -Dgui` installs ymir, the default install does not: with no ymir the GUI checks skip). The
+-- script makes a throwaway project under a short private root in /tmp: not git, no .ymir, no AGENTS.md, a few Python
+-- files. It
 -- starts `BIN fake-provider` and a host with a private HOME and state folder, and drives one-shot runs of
 -- `TUI -p` against them. Nothing of the user's ~/.ymir is read or written: the host and the client start with a
 -- clean environment (`env -i`), so no YMIR_* variable of the caller reaches them.
@@ -189,7 +190,7 @@ end
 -- The GUI with no display: SDL's dummy video driver has a software renderer and no window on the screen.
 local GUI_MS = 2000
 local function gui_runs(vars)
-  if not fs.exists(gui) then return skip("gui", "no ymir at " .. gui .. ": run `zig build gui` first") end
+  if not fs.exists(gui) then return skip("gui", "no ymir at " .. gui .. ": run `zig build gui -Dgui` first") end
   local gui_vars = { SDL_VIDEODRIVER = "dummy" }
   for name, value in pairs(vars) do gui_vars[name] = value end
   local usage = proc.run(clean({ gui, "--frames", "0" }, gui_vars), { cwd = project, timeout = RUN_SECONDS })

@@ -87,11 +87,23 @@ test "gui input: named keys, and a key with no name is dropped" {
 test "gui input: the paste key asks for the clipboard and appends nothing" {
     var list: EventList = .empty;
     defer list.deinit(gpa);
-    try std.testing.expectEqual(.paste, try feed(&list, key('v', c.SDL_KMOD_LGUI), .{ .paste_with_super = true }));
-    try std.testing.expectEqual(.paste, try feed(&list, key('v', c.SDL_KMOD_LCTRL), .{ .paste_with_super = false }));
-    try std.testing.expectEqual(.paste, try feed(&list, key(c.SDLK_INSERT, c.SDL_KMOD_LSHIFT), .{}));
+    try std.testing.expectEqual(
+        .paste,
+        try feed(&list, key('v', c.SDL_KMOD_LGUI), .{ .paste_with_super = true }),
+    );
+    try std.testing.expectEqual(
+        .paste,
+        try feed(&list, key('v', c.SDL_KMOD_LCTRL), .{ .paste_with_super = false }),
+    );
+    try std.testing.expectEqual(
+        .paste,
+        try feed(&list, key(c.SDLK_INSERT, c.SDL_KMOD_LSHIFT), .{}),
+    );
     // Ctrl+V on macOS is a key like any other.
-    try std.testing.expectEqual(.none, try feed(&list, key('v', c.SDL_KMOD_LCTRL), .{ .paste_with_super = true }));
+    try std.testing.expectEqual(
+        .none,
+        try feed(&list, key('v', c.SDL_KMOD_LCTRL), .{ .paste_with_super = true }),
+    );
     try std.testing.expectEqual(1, list.events.items.len);
 }
 
@@ -158,10 +170,22 @@ test "gui input: the window events tell the window what to do and append nothing
     var list: EventList = .empty;
     defer list.deinit(gpa);
     try std.testing.expectEqual(.quit, try feed(&list, blank(c.SDL_EVENT_QUIT), .{}));
-    try std.testing.expectEqual(.quit, try feed(&list, blank(c.SDL_EVENT_WINDOW_CLOSE_REQUESTED), .{}));
-    try std.testing.expectEqual(.resize, try feed(&list, blank(c.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED), .{}));
-    try std.testing.expectEqual(.resize, try feed(&list, blank(c.SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED), .{}));
-    try std.testing.expectEqual(.wake, try feed(&list, blank(c.SDL_EVENT_USER + 3), .{ .wake_type = c.SDL_EVENT_USER + 3 }));
+    try std.testing.expectEqual(
+        .quit,
+        try feed(&list, blank(c.SDL_EVENT_WINDOW_CLOSE_REQUESTED), .{}),
+    );
+    try std.testing.expectEqual(
+        .resize,
+        try feed(&list, blank(c.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED), .{}),
+    );
+    try std.testing.expectEqual(
+        .resize,
+        try feed(&list, blank(c.SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED), .{}),
+    );
+    try std.testing.expectEqual(
+        .wake,
+        try feed(&list, blank(c.SDL_EVENT_USER + 3), .{ .wake_type = c.SDL_EVENT_USER + 3 }),
+    );
     // With no wake type a user event is nothing.
     try std.testing.expectEqual(.none, try feed(&list, blank(c.SDL_EVENT_USER), .{}));
     try std.testing.expectEqual(0, list.events.items.len);

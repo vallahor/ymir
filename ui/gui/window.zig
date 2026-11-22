@@ -87,14 +87,22 @@ pub const Renderer = struct {
         if (!c.SDL_Init(c.SDL_INIT_VIDEO)) return sdl_error("SDL_Init");
         errdefer c.SDL_Quit();
         const flags = c.SDL_WINDOW_RESIZABLE | c.SDL_WINDOW_HIGH_PIXEL_DENSITY;
-        const window = c.SDL_CreateWindow(options.title, options.width, options.height, flags) orelse
+        const window = c.SDL_CreateWindow(
+            options.title,
+            options.width,
+            options.height,
+            flags,
+        ) orelse
             return sdl_error("SDL_CreateWindow");
         errdefer c.SDL_DestroyWindow(window);
-        const sdl_renderer = c.SDL_CreateRenderer(window, null) orelse return sdl_error("SDL_CreateRenderer");
+        const sdl_renderer = c.SDL_CreateRenderer(window, null) orelse
+            return sdl_error("SDL_CreateRenderer");
         errdefer c.SDL_DestroyRenderer(sdl_renderer);
         // Present waits for the display; without vsync (a driver that has none) it does not.
-        if (!c.SDL_SetRenderVSync(sdl_renderer, 1)) log.info("no vsync: {s}", .{std.mem.span(c.SDL_GetError())});
-        if (!c.SDL_SetRenderDrawBlendMode(sdl_renderer, c.SDL_BLENDMODE_BLEND)) return sdl_error("SDL_SetRenderDrawBlendMode");
+        if (!c.SDL_SetRenderVSync(sdl_renderer, 1))
+            log.info("no vsync: {s}", .{std.mem.span(c.SDL_GetError())});
+        if (!c.SDL_SetRenderDrawBlendMode(sdl_renderer, c.SDL_BLENDMODE_BLEND))
+            return sdl_error("SDL_SetRenderDrawBlendMode");
         const wake_type = c.SDL_RegisterEvents(1);
         if (wake_type == 0) return sdl_error("SDL_RegisterEvents");
         const atlas_texture = try create_atlas_texture(sdl_renderer);
@@ -149,7 +157,10 @@ pub const Renderer = struct {
         // A failure leaves the zeros, and `Scale.of` counts them as scale 1.
         if (!c.SDL_GetWindowSize(r.window, &width, &height)) return;
         if (!c.SDL_GetWindowSizeInPixels(r.window, &pixel_width, &pixel_height)) return;
-        const logical: ymui.metrics.Size = .{ .width = @floatFromInt(width), .height = @floatFromInt(height) };
+        const logical: ymui.metrics.Size = .{
+            .width = @floatFromInt(width),
+            .height = @floatFromInt(height),
+        };
         r.scale = .of(logical, @floatFromInt(pixel_width), c.SDL_GetWindowDisplayScale(r.window));
     }
 
@@ -182,7 +193,8 @@ pub const Renderer = struct {
     /// Text input (and the IME) is on while a text field has the caret; the IME opens at it.
     fn text_input_at(r: *Renderer, caret: ?Caret) void {
         const item = caret orelse {
-            if (r.text_input_on and !c.SDL_StopTextInput(r.window)) log.warn("SDL_StopTextInput: {s}", .{std.mem.span(c.SDL_GetError())});
+            if (r.text_input_on and !c.SDL_StopTextInput(r.window))
+                log.warn("SDL_StopTextInput: {s}", .{std.mem.span(c.SDL_GetError())});
             r.text_input_on = false;
             return;
         };
@@ -195,8 +207,14 @@ pub const Renderer = struct {
         }
         // SDL window coordinates: logical pixels.
         const box = paint.pixel_rect(item.box, 1);
-        const area: c.SDL_Rect = .{ .x = box.x, .y = box.y, .w = @max(box.width, 1), .h = @max(box.height, 1) };
-        if (!c.SDL_SetTextInputArea(r.window, &area, 0)) log.warn("SDL_SetTextInputArea: {s}", .{std.mem.span(c.SDL_GetError())});
+        const area: c.SDL_Rect = .{
+            .x = box.x,
+            .y = box.y,
+            .w = @max(box.width, 1),
+            .h = @max(box.height, 1),
+        };
+        if (!c.SDL_SetTextInputArea(r.window, &area, 0))
+            log.warn("SDL_SetTextInputArea: {s}", .{std.mem.span(c.SDL_GetError())});
     }
 
     fn pointer_set(r: *Renderer, shape: PointerShape) void {
@@ -292,7 +310,10 @@ pub const Renderer = struct {
         const kept = paint.utf8_prefix(text, PASTE_BYTES_MAX);
         if (kept.len == 0) return;
         const span = try r.event_list.append_text(r.gpa, kept);
-        try r.event_list.append(r.gpa, .{ .paste = .{ .text = span, .truncated = kept.len < text.len } });
+        try r.event_list.append(
+            r.gpa,
+            .{ .paste = .{ .text = span, .truncated = kept.len < text.len } },
+        );
     }
 
     fn watch_handle(r: *Renderer, handle: u32) (std.Thread.SpawnError || error{OutOfMemory})!void {
@@ -316,7 +337,8 @@ pub const Renderer = struct {
             return;
         };
         defer r.gpa.free(copy);
-        if (!c.SDL_SetClipboardText(copy)) log.warn("SDL_SetClipboardText: {s}", .{std.mem.span(c.SDL_GetError())});
+        if (!c.SDL_SetClipboardText(copy))
+            log.warn("SDL_SetClipboardText: {s}", .{std.mem.span(c.SDL_GetError())});
     }
 
     pub fn title_set(r: *Renderer, text: []const u8) void {
@@ -325,7 +347,8 @@ pub const Renderer = struct {
         @memcpy(r.title[0..title.len], title);
         r.title[title.len] = 0;
         r.title_len = @intCast(title.len);
-        if (!c.SDL_SetWindowTitle(r.window, r.title[0..title.len :0])) log.warn("SDL_SetWindowTitle: {s}", .{std.mem.span(c.SDL_GetError())});
+        if (!c.SDL_SetWindowTitle(r.window, r.title[0..title.len :0]))
+            log.warn("SDL_SetWindowTitle: {s}", .{std.mem.span(c.SDL_GetError())});
     }
 };
 
@@ -372,7 +395,8 @@ const Backend = struct {
     pub const Error = error{SdlFailed};
 
     fn color(b: *Backend, rgba: Rgba) Backend.Error!void {
-        if (!c.SDL_SetRenderDrawColor(b.renderer, rgba.r, rgba.g, rgba.b, rgba.a)) return sdl_error("SDL_SetRenderDrawColor");
+        if (!c.SDL_SetRenderDrawColor(b.renderer, rgba.r, rgba.g, rgba.b, rgba.a))
+            return sdl_error("SDL_SetRenderDrawColor");
     }
 
     pub fn fill(b: *Backend, rect: PixelRect, rgba: Rgba) Backend.Error!void {
@@ -382,7 +406,10 @@ const Backend = struct {
 
     pub fn clip(b: *Backend, rect: ?PixelRect) Backend.Error!void {
         const ok = if (rect) |item|
-            c.SDL_SetRenderClipRect(b.renderer, &.{ .x = item.x, .y = item.y, .w = item.width, .h = item.height })
+            c.SDL_SetRenderClipRect(
+                b.renderer,
+                &.{ .x = item.x, .y = item.y, .w = item.width, .h = item.height },
+            )
         else
             c.SDL_SetRenderClipRect(b.renderer, null);
         if (!ok) return sdl_error("SDL_SetRenderClipRect");
@@ -466,7 +493,10 @@ const HostWatch = struct {
                 .revents = 0,
             }};
             // Not armed: the loop has not read the last wake yet, so only sleep.
-            const ready = std.posix.poll(if (armed) &fds else fds[0..0], WATCH_POLL_MS) catch |err| {
+            const ready = std.posix.poll(
+                if (armed) &fds else fds[0..0],
+                WATCH_POLL_MS,
+            ) catch |err| {
                 log.err("host watch: poll: {t}", .{err});
                 return;
             };
@@ -474,7 +504,8 @@ const HostWatch = struct {
             if (!watch.armed.swap(false, .acq_rel)) continue;
             var wake: c.SDL_Event = std.mem.zeroes(c.SDL_Event);
             wake.type = watch.wake_type;
-            if (!c.SDL_PushEvent(&wake)) log.warn("host watch: SDL_PushEvent: {s}", .{std.mem.span(c.SDL_GetError())});
+            if (!c.SDL_PushEvent(&wake))
+                log.warn("host watch: SDL_PushEvent: {s}", .{std.mem.span(c.SDL_GetError())});
         }
     }
 };
