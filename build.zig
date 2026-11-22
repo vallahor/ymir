@@ -516,6 +516,14 @@ fn add_gui(
         headless_step.dependOn(&fail.step);
         return;
     }
+    // This acceptance target stays separate while a missing feature must give a red result.
+    var visual_options = main_options;
+    visual_options.root_source_file = b.path("docs/parity/visual/composer_test.zig");
+    const visual_module = b.createModule(visual_options);
+    visual_module.linkLibrary(sdl_host.artifact("SDL3"));
+    const visual_tests = b.addTest(.{ .root_module = visual_module, .filters = test_filters });
+    b.step("visual_test", "Compare the production composer with the pinned visual scene")
+        .dependOn(&b.addRunArtifact(visual_tests).step);
     const main = b.createModule(main_options);
     main.linkLibrary(sdl_host.artifact("SDL3"));
     const exe = b.addExecutable(.{ .name = "ymir", .root_module = main });
