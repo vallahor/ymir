@@ -399,7 +399,7 @@ pub const Program = enum {
         return std.meta.stringToEnum(Program, name);
     }
 
-    fn is_wrapper(program: Program) bool {
+    pub fn is_wrapper(program: Program) bool {
         return switch (program) {
             .nohup, .time, .command, .exec, .builtin, .nice, .stdbuf, .caffeinate, .xargs, .timeout, .env => true,
             else => false,
@@ -444,13 +444,13 @@ fn option_of(word: []const u8) ?Option {
     return std.meta.stringToEnum(Option, word);
 }
 
-fn basename(word: []const u8) []const u8 {
+pub fn basename(word: []const u8) []const u8 {
     var start = word.len;
     while (start > 0 and word[start - 1] != '/') start -= 1;
     return word[start..];
 }
 
-fn is_assignment(word: []const u8) bool {
+pub fn is_assignment(word: []const u8) bool {
     const eq = std.mem.findScalar(u8, word, '=') orelse return false;
     if (eq == 0) return false;
     for (word[0..eq]) |byte| {

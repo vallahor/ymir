@@ -9,6 +9,7 @@ const assert = std.debug.assert;
 const action = @import("action.zig");
 const layers = @import("layers.zig");
 const bash = @import("bash.zig");
+const inline_code = @import("inline_code.zig");
 const audit = @import("audit.zig");
 const Document = @import("../wire/document.zig").Document;
 const Index = @import("../wire/document.zig").Index;
@@ -241,6 +242,28 @@ pub fn actions_of(arena: std.mem.Allocator, policy: *const Policy, call: Call, r
         .rule = "tool",
         .why = try std.fmt.allocPrint(arena, "the tool {s} has no policy actions, so it is denied", .{tool}),
     } };
+}
+
+/// The inline-code refusal of a bash call (`inline_code.zig`): a deny outcome, or null. It
+/// comes before the actions, so nothing of a refused command runs. Texts live in `arena`.
+pub fn inline_code_outcome(arena: std.mem.Allocator, io: std.Io, policy: *const Policy, call: Call) Error!?Outcome {
+    const class = TOOL_CLASSES.get(call.tool) orelse return null;
+    if (class != .bash) return null;
+    var document = Document.parse(arena, if (call.args.len == 0) "{}" else call.args) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // The check refuses arguments that are not JSON.
+        else => return null,
+    };
+    if (document.tag(@fromBackingInt(0)) != .object) return null;
+    const command = string_member(&document, "command") orelse return null;
+    const context: inline_code.Context = .{ .io = io, .cwd = policy.roots.workspace, .home = policy.roots.home };
+    const text = (try inline_code.refusal(arena, context, command)) orelse return null;
+    return .{
+        .decision = .deny,
+        .verdict = .{ .decision = .deny, .layer = .inline_code },
+        .subject = .{ .kind = .exec, .target = command },
+        .text = text,
+    };
 }
 
 /// The decision on one call. Texts live in `arena`.
