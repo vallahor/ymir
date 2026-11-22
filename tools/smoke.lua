@@ -149,9 +149,10 @@ local function body()
   local usage = tui_run(vars, { "-p" })
   check("usage: -p without a prompt exits 2", usage.exit == 2, "exit " .. exit_of(usage))
 
-  local fake, url = spawn_ready({ bin, "fake-provider", "--tool", MODEL_SCRIPT, "--tool-name", "codemode",
-    "--tool-arg", "code", "--text", ANSWER }, "^listening on (%S+)$", "the fake provider")
-  vars.YMIR_PROVIDER_FAKE_URL, vars.YMIR_PROVIDER_FAKE_MODELS, vars.YMIR_MODEL, vars.YMIR_TOOLS = url, "m", "fake/m", "all"
+  local fake, url = spawn_ready(clean({ bin, "fake-provider", "--tool", MODEL_SCRIPT, "--tool-name", "codemode",
+    "--tool-arg", "code", "--text", ANSWER }, vars), "^listening on (%S+)$", "the fake provider")
+  vars.YMIR_PROVIDER_FAKE_URL, vars.YMIR_PROVIDER_FAKE_MODELS = url, "m"
+  vars.YMIR_MODEL, vars.YMIR_TOOLS = "fake/m", "all"
   local _, socket = spawn_ready(clean({ bin, "--host", "--state", state, "--project", project }, vars),
     "^ready unix:(%S+)$", "the host")
   check("host: listens where ymir-tui looks", socket:find(path.join(state, "run", "host"), 1, true), socket)
@@ -165,7 +166,8 @@ local function body()
   check("read: the tool output has the file's text", out:find("READ-OK", 1, true), "no READ-OK in " .. tool_output(out))
   local edited = fs.read(path.join(project, "greet.py")) or ""
   check("edit: greet.py changed on disk", edited:find("GREETING = 'hello, smoke'", 1, true), edited)
-  check("bash: the tool output has the command's output", out:find("BASH-42", 1, true), "no BASH-42 in " .. tool_output(out))
+  check("bash: the tool output has the command's output", out:find("BASH-42", 1, true),
+    "no BASH-42 in " .. tool_output(out))
   local result = result_of(out)
   local why
   if not result then
@@ -211,7 +213,8 @@ end
 
 local ok, err = pcall(body)
 if not ok then check("setup", false, err) end
-skip("tui", "the script library has no pseudo terminal (proc.spawn gives pipes); the TUI tests in ui/tui cover the screen")
+skip("tui", "the script library has no pseudo terminal (proc.spawn gives pipes); "
+  .. "the TUI tests in ui/tui cover the screen")
 for _, h in ipairs(handles) do h:kill() end
 fs.remove_tree(root)
 summary()
