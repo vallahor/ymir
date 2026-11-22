@@ -17,6 +17,8 @@ const policy_gate = @import("../policy/gate.zig");
 const Policy = @import("../policy/layers.zig").Policy;
 const limit_module = @import("../workers/limit.zig");
 const procs_module = @import("../harness/procs.zig");
+const backends = @import("../search/backends.zig");
+const test_options = @import("test_options");
 
 const T0: i64 = 1767323100000;
 const STEPS_MAX = 1000;
@@ -3182,10 +3184,10 @@ test "runner: x-ymir/files/find ranks the project's files for a query and checks
     var runner = try fixture.open();
     defer runner.close();
     // No searcher: the walk lists the files and the server ranks them.
-    const found = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x-ymir/files/find\",\"params\":{\"session\":\"s_1\",\"query\":\"main\",\"limit\":2}}");
+    const found = try send_find(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x-ymir/files/find\",\"params\":{\"session\":\"s_1\",\"query\":\"main\",\"limit\":2}}", "\"id\":1,", 1);
     defer testing.allocator.free(found);
     try testing.expectEqual(@as(usize, 1), count(found, "\"id\":1,\"result\":{\"paths\":[\"src/main.zig\",\"src/deep/main.zig\"],\"backend\":\"builtin\"}"));
-    const all = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"x-ymir/files/find\",\"params\":{\"session\":\"s_1\"}}");
+    const all = try send_find(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"x-ymir/files/find\",\"params\":{\"session\":\"s_1\"}}", "\"id\":2,", 1);
     defer testing.allocator.free(all);
     try testing.expectEqual(@as(usize, 1), count(all, "\"paths\":[\"README.md\",\"src/main.zig\",\"src/deep/main.zig\"]"));
     const bad_limit = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"x-ymir/files/find\",\"params\":{\"session\":\"s_1\",\"limit\":0}}");
@@ -3197,4 +3199,76 @@ test "runner: x-ymir/files/find ranks the project's files for a query and checks
     const bad_query = try send(fixture, &runner, long_line);
     defer testing.allocator.free(bad_query);
     try testing.expectEqual(@as(usize, 1), count(bad_query, "\"path\":\"query\""));
+}
+/// Sends `line`, then takes the ended finds until the output holds `needle` `times` times (at
+/// most 10 s); the caller frees the output.
+fn send_find(fixture: *Fixture, runner: *Runner, line: []const u8, needle: []const u8, times: usize) ![]u8 {
+    fixture.out.clearRetainingCapacity();
+    try runner.handle_line(line);
+    var polls: u32 = 0;
+    while (count(fixture.out.written(), needle) < times) : (polls += 1) {
+        if (polls >= 1_000) return error.TestUnexpectedResult;
+        try testing.io.sleep(.fromMilliseconds(10), .awake);
+        try runner.find_poll();
+    }
+    return fixture.take();
+}
+
+/// Counts the wakes that the finds' threads send.
+const FindWakes = struct {
+    count: std.atomic.Value(u32) = .init(0),
+
+    fn wake(context: ?*anyopaque) void {
+        const wakes: *FindWakes = @ptrCast(@alignCast(context.?));
+        _ = wakes.count.fetchAdd(1, .acq_rel);
+    }
+};
+
+test "runner: x-ymir/files/find runs off the loop: a slow backend delays no other request" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "" });
+    // The fake rg prints one file and hangs: each find ends at its deadline.
+    var searcher: backends.Searcher = .init(testing.allocator, testing.io, fixture.root);
+    defer searcher.deinit();
+    try searcher.configure(.{ .order = .rg, .rg = test_options.fake_rg });
+    var options = fixture.options(fixture.root, null);
+    options.search = &searcher;
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    var wakes: FindWakes = .{};
+    runner.find_wake = .{ .context = &wakes, .function = FindWakes.wake };
+    const started = std.Io.Clock.Timestamp.now(testing.io, .awake);
+    const sent = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x-ymir/files/find\",\"params\":{\"session\":\"s_1\",\"query\":\"a\"}}");
+    defer testing.allocator.free(sent);
+    // No reply yet: the search runs on its own thread.
+    try testing.expectEqual(@as(usize, 0), count(sent, "\"id\":1,"));
+    const listed = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"queue/list\",\"params\":{\"session\":\"s_1\"}}");
+    defer testing.allocator.free(listed);
+    try testing.expectEqual(@as(usize, 1), count(listed, "\"id\":2,\"result\""));
+    // Three more finds fill the slots; the next one is refused at once.
+    for ([_][]const u8{ "3", "4", "5" }) |id| {
+        const line = try std.mem.concat(testing.allocator, u8, &.{ "{\"jsonrpc\":\"2.0\",\"id\":", id, ",\"method\":\"x-ymir/files/find\",\"params\":{\"session\":\"s_1\"}}" });
+        defer testing.allocator.free(line);
+        const queued = try send(fixture, &runner, line);
+        defer testing.allocator.free(queued);
+        try testing.expectEqual(@as(usize, 0), count(queued, "\"id\":"));
+    }
+    const refused = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"x-ymir/files/find\",\"params\":{\"session\":\"s_1\"}}");
+    defer testing.allocator.free(refused);
+    try testing.expectEqual(@as(usize, 1), count(refused, "\"id\":6,\"error\""));
+    try testing.expectEqual(@as(usize, 1), count(refused, "Too many file searches run"));
+    try testing.expectEqual(@as(usize, 1), count(refused, "\"retry_after_ms\":500"));
+    // The loop's requests did not wait for the searches.
+    try testing.expect(started.untilNow(testing.io).raw.toMilliseconds() < 1_000);
+    // Each find ends at its deadline with a reply that asks again later, and wakes the loop.
+    const late = try send_find(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"queue/list\",\"params\":{\"session\":\"s_1\"}}", "did not end in time", 4);
+    defer testing.allocator.free(late);
+    for ([_][]const u8{ "1", "3", "4", "5" }) |id| {
+        const head = try std.mem.concat(testing.allocator, u8, &.{ "\"id\":", id, ",\"error\"" });
+        defer testing.allocator.free(head);
+        try testing.expectEqual(@as(usize, 1), count(late, head));
+    }
+    try testing.expectEqual(@as(usize, 4), count(late, "\"retry_after_ms\":500"));
+    try testing.expectEqual(@as(u32, 4), wakes.count.load(.acquire));
 }

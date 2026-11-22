@@ -57,6 +57,7 @@ const Spill = @import("../harness/spill.zig").Spill;
 const harness_files = @import("../harness/files.zig");
 const backends = @import("../search/backends.zig");
 const search_rank = @import("../search/rank.zig");
+const finds_module = @import("finds.zig");
 const file_undo = @import("../agent/file_undo.zig");
 const guard_module = @import("../sandbox/guard.zig");
 
@@ -126,8 +127,6 @@ const HISTORY_LIMIT_MAX = 100;
 /// `x-ymir/files/find`: the paths of a reply by default and at most.
 const FIND_LIMIT_DEFAULT = 50;
 const FIND_LIMIT_MAX = 500;
-/// The longest a file search holds the runner's loop; fff's first scan goes on after it.
-const FIND_MS_MAX: u64 = 2_000;
 const FIND_RETRY_AFTER_MS: i64 = 500;
 /// The code of the note an undo writes to the log.
 const UNDO_NOTE_CODE = "file_undo";
@@ -466,6 +465,10 @@ pub const Runner = struct {
     oracle_import: []u8 = &.{},
     /// planner.db for the backlog methods, opened at the first call; null: not yet.
     backlog_db: ?store.Db = null,
+    /// The running `x-ymir/files/find` searches, made at the first one; null: none yet.
+    finds: ?*finds_module.Finds = null,
+    /// How an ended find wakes the loop (set by the process); none: the loop polls.
+    find_wake: agent_module.Wake = .none,
 
     /// A tool item that runs: its item id and what its events repeat. Owned by `gpa`.
     const OpenTool = struct {
@@ -815,6 +818,8 @@ pub const Runner = struct {
             if (command.slot) |id| runner.shells.?.cancel(id, .kill);
             runner.finish_command(.failed, TOOL_INTERRUPTED, null) catch |err| std.log.warn("runner: the shell line did not end at close: {t}", .{err});
         }
+        // The finds end before the root and the searcher go.
+        if (runner.finds) |finds| finds.destroy();
         for (runner.open_tools.items) |*tool| tool.free(runner.gpa);
         runner.open_tools.deinit(runner.gpa);
         runner.approval_request.deinit(runner.gpa);
@@ -2475,7 +2480,8 @@ pub const Runner = struct {
 
     /// `files/history`: the session's turns that wrote and its undos, newest first.
     /// `x-ymir/files/find`: the project's files for a client's file finder, best first. The
-    /// backends go in the order of the `search` setting.
+    /// backends go in the order of the `search` setting. The search runs on its own thread
+    /// (finds.zig); `find_poll` sends the reply at its end.
     fn files_find(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
         const params = try runner.params_of(protocol.XFilesFindParams, arena, message) orelse return;
         const query = params.query orelse "";
@@ -2483,24 +2489,43 @@ pub const Runner = struct {
         const asked = params.limit orelse FIND_LIMIT_DEFAULT;
         if (asked < 1) return runner.reply_path(message.id, "limit", "limit: at least 1");
         const limit: u32 = @intCast(@min(asked, FIND_LIMIT_MAX));
-        const search: harness_files.Search = .{ .searcher = runner.search, .stop = .after_ms(runner.io, null, FIND_MS_MAX) };
-        const found = harness_files.ranked_files(arena, runner.io, search, runner.root, query, limit) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            // The stop has no cancel flag: only its deadline ends the search.
-            error.Canceled, error.Timeout => {
-                var rpc_error = errors.rpc_error(.overloaded, "The file search did not end in time (the first scan of a large project): ask again.");
-                rpc_error.data.?.retry_after_ms = FIND_RETRY_AFTER_MS;
-                return runner.reply_error(message.id, rpc_error);
-            },
+        const finds = runner.finds orelse made: {
+            const made = try finds_module.Finds.create(runner.gpa, runner.io, runner.search, runner.root);
+            runner.finds = made;
+            break :made made;
         };
-        try runner.reply(message.id, protocol.XFilesFindResult{
-            .paths = found.paths,
-            .backend = switch (found.backend) {
-                .fff => .fff,
-                .rg => .rg,
-                .builtin => .builtin,
-            },
-        });
+        finds.start(.{ .id = message.id.json, .query = query, .limit = limit }, runner.find_wake) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Busy => return runner.reply_find_overloaded(message.id, "Too many file searches run: ask again."),
+        };
+    }
+
+    fn reply_find_overloaded(runner: *Runner, id: codec.Raw, text: []const u8) !void {
+        var rpc_error = errors.rpc_error(.overloaded, text);
+        rpc_error.data.?.retry_after_ms = FIND_RETRY_AFTER_MS;
+        return runner.reply_error(id, rpc_error);
+    }
+
+    /// Replies to each ended `x-ymir/files/find`. The loop calls it at each pass.
+    pub fn find_poll(runner: *Runner) !void {
+        const finds = runner.finds orelse return;
+        for (0..finds_module.SLOTS_MAX) |_| {
+            const index = finds.ended() orelse return;
+            defer finds.release(index);
+            const id: codec.Raw = .{ .json = finds.request_of(index).id };
+            switch (finds.outcome_of(index)) {
+                .out_of_memory => try runner.reply_kind(id, .internal, "The file search ran out of memory."),
+                .stopped => try runner.reply_find_overloaded(id, "The file search did not end in time (the first scan of a large project): ask again."),
+                .found => |found| try runner.reply(id, protocol.XFilesFindResult{
+                    .paths = found.paths,
+                    .backend = switch (found.backend) {
+                        .fff => .fff,
+                        .rg => .rg,
+                        .builtin => .builtin,
+                    },
+                }),
+            }
+        }
     }
 
     fn files_history(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
