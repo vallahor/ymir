@@ -78,7 +78,8 @@ const Bank = struct {
             const x = a.next(&i, lo, hi);
             const y = b.next(&j, lo, hi);
             if (x == null or y == null) return i == END and j == END;
-            if (@as(u64, @bitCast(x.?)) != @as(u64, @bitCast(y.?)) or a.colors[i] != b.colors[j]) return false;
+            if (a.colors[i] != b.colors[j]) return false;
+            if (@as(u64, @bitCast(x.?)) != @as(u64, @bitCast(y.?))) return false;
             i = a.links[i];
             j = b.links[j];
         }
@@ -151,7 +152,8 @@ pub const Cache = struct {
         c.visits = 0;
         bank.count = 0;
         @memset(bank.blocked[0..count], false);
-        @memset(bank.underlay[0..count], @bitCast([4]u8{ background.r, background.g, background.b, background.a }));
+        const rgba = [4]u8{ background.r, background.g, background.b, background.a };
+        @memset(bank.underlay[0..count], @bitCast(rgba));
         @memset(bank.heads[0..count], END);
         @memset(c.storage.reusable[0..count], false);
         return true;
@@ -174,7 +176,13 @@ pub const Cache = struct {
         c.add(ink, null, rgba, if (opaque_underlay) .underlay else .mask);
     }
 
-    fn add(c: *Cache, ink: Rect, source: ?Area, rgba: Rgba, layer: enum { content, underlay, mask }) void {
+    fn add(
+        c: *Cache,
+        ink: Rect,
+        source: ?Area,
+        rgba: Rgba,
+        layer: enum { content, underlay, mask },
+    ) void {
         if (c.phase != .recording or ink.is_empty()) return;
         const g = c.current;
         const left = @max(ink.x, c.viewport.x);
@@ -259,7 +267,12 @@ pub const Cache = struct {
     }
 
     fn visible_cell(c: *const Cache, col: i32, row: i32) Rect {
-        const full: Rect = .{ .x = c.viewport.x + col * CELL, .y = row * CELL - c.current.offset, .width = CELL, .height = CELL };
+        const full: Rect = .{
+            .x = c.viewport.x + col * CELL,
+            .y = row * CELL - c.current.offset,
+            .width = CELL,
+            .height = CELL,
+        };
         return full.intersect(c.viewport);
     }
 
@@ -360,14 +373,20 @@ test "retained interval projects atlas crops and rejects missing ink on either s
     for ([_]i32{ 0, 12 }) |off| {
         try std.testing.expect(c.begin(VIEW, off, .{}));
         const image: Rect = .{ .x = VIEW.x, .y = 0, .width = VIEW.width, .height = 64 - off };
-        c.add_image(image, .{ .y = @intCast(20 + off), .width = 191, .height = @intCast(image.height) }, WHITE);
+        c.add_image(image, .{
+            .y = @intCast(20 + off),
+            .width = 191,
+            .height = @intCast(image.height),
+        }, WHITE);
         // Above the new visible interval, the old frame had one more operation.
         if (off == 0) c.add_fill(.{ .x = 1, .y = 2, .width = 191, .height = 1 }, WHITE);
         // Inside the retained interval, a missing operation is not a match.
-        c.add_fill(.{ .x = if (off == 0) 65 else 129, .y = 20 - off, .width = 1, .height = 1 }, WHITE);
+        const x: i32 = if (off == 0) 65 else 129;
+        c.add_fill(.{ .x = x, .y = 20 - off, .width = 1, .height = 1 }, WHITE);
         try std.testing.expectEqual(off != 0, c.finish());
     }
-    try std.testing.expectEqual(Rect{ .x = 1, .y = 12, .width = 64, .height = 52 }, c.source_at(1, 0).?);
+    const retained: Rect = .{ .x = 1, .y = 12, .width = 64, .height = 52 };
+    try std.testing.expectEqual(retained, c.source_at(1, 0).?);
     try std.testing.expect(c.source_at(65, 0) == null);
     try std.testing.expect(c.source_at(129, 0) == null);
 }
@@ -378,8 +397,10 @@ test "static ink blocks either endpoint and uniform underlays must match" {
     for ([_]i32{ 0, 12 }) |off| {
         try std.testing.expect(c.begin(VIEW, off, .{}));
         c.add_static(VIEW, WHITE, true);
-        c.add_static(.{ .x = if (off == 0) 1 else 65, .y = 80, .width = 1, .height = 1 }, WHITE, false);
-        c.add_static(.{ .x = 129, .y = 64 - off, .width = 63, .height = 64 }, .{ .r = @intCast(off), .a = 255 }, true);
+        const x: i32 = if (off == 0) 1 else 65;
+        c.add_static(.{ .x = x, .y = 80, .width = 1, .height = 1 }, WHITE, false);
+        const fill: Rect = .{ .x = 129, .y = 64 - off, .width = 63, .height = 64 };
+        c.add_static(fill, .{ .r = @intCast(off), .a = 255 }, true);
         try std.testing.expectEqual(off != 0, c.finish());
     }
     try std.testing.expect(c.source_at(1, 80) == null);

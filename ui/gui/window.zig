@@ -620,7 +620,8 @@ pub const Renderer = struct {
                         var edge = right;
                         if (copied != null) {
                             edge = r.cells.column_end(dst.x, right);
-                            while (edge < right and (r.cells.source_at(edge, top) != null) == reuse) {
+                            while (edge < right) {
+                                if ((r.cells.source_at(edge, top) != null) != reuse) break;
                                 edge = r.cells.column_end(edge, right);
                             }
                         }
