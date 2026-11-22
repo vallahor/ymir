@@ -287,7 +287,8 @@ and is not stored: a client that misses it gets the state from the next snapshot
 | `x-ymir/backlog.changed` | no | XBacklogChangedData: `change` (`added`, `answered`, `set`, `cleared`), `id` of the item, or `removed` of a clear |
 
 `x-ymir/usage`, `files/history`, `files/undo`, the `x-ymir/backlog/*` methods, `x-ymir/files/find` and
-`x-ymir/backlog.changed` are not in the schema file: until the extensions join the schema, the schema file and its wire id stay the ones of the app (`server/src/host/host_test.zig` "host: the wire id is the app's wire id").
+`x-ymir/backlog.changed` are not in the schema file: until the extensions join the schema, the schema file
+and its wire id stay the ones of the app (`server/src/host/host_test.zig` "host: the wire id is the app's wire id").
 
 Order rules:
 
