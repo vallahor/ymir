@@ -1537,14 +1537,14 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     const helper: helpers.Helper = @fromBackingInt(@intCast(ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0].u.i));
     const name = @tagName(helper);
     var fields = try helpers.coordination_fields(ev, helper, lib.arg(args, 0));
-    if (helper == .claim) fields = try helpers.claim_args(ev, fields) orelse return eval.throw_at_caller(ev, helpers.CLAIM_USAGE);
+    if (helper == .claim) fields = try helpers.claim_args(ev, fields) orelse return eval.throw(ev, helpers.CLAIM_USAGE);
     const args_json = if (fields.kind == .nil) "{}" else try ev.arena.dupe(u8, try json.encode(ev, &.{try args_value(ev, fields, 0)}));
     // Without a Coordination interface, the catalog's coordination tool of the same name
     // (a session runner's start, msg, wait, ...) serves the helper, through the gate.
     var call_json = args_json;
     if (helper == .wait) {
         const cap_ms = runner.options.script_wait_cap_ms;
-        if (runner.waited_ms >= cap_ms) return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "this script waited {s} in all: end it; wait waits longer and wakes on mail", .{try duration_text(ev.arena, cap_ms)}));
+        if (runner.waited_ms >= cap_ms) return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "this script waited {s} in all: end it; wait waits longer and wakes on mail", .{try duration_text(ev.arena, cap_ms)}));
         call_json = try wait_within(ev.arena, args_json, cap_ms - runner.waited_ms);
     }
     const untimed_from = runner.clock.mark();
@@ -1553,12 +1553,17 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     else if (runner.catalog.find(name) != null)
         try call_catalog(ev, runner, name, call_json, true)
     else
-        return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "{s}: not available in this server yet", .{name}));
+        return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "{s}: not available in this server yet", .{name}));
     const took_ms = runner.clock.since(untimed_from);
     if (UNTIMED.has(name)) runner.clock.add_untimed(took_ms);
     if (helper == .wait) runner.waited_ms += took_ms;
     runner.last_details = try runner.arena.dupe(u8, result.details_json);
-    if (result.failed) return eval.throw_at_caller(ev, result.text);
+    // A coordination error has no position; a done{} that misses its form (the text ends with
+    // the form) names the line of its call.
+    if (result.failed) {
+        const form = helper == .done and std.mem.find(u8, result.text, " Form: ") != null;
+        return if (form) eval.throw_at_caller(ev, result.text) else eval.throw(ev, result.text);
+    }
     // A wait that took mail gives its text; the run's result shows it when the output does not.
     if (helper == .wait and result.details_json.len == 0 and runner.mail.items.len < MAIL_KEPT_MAX) try runner.mail.append(runner.arena, try runner.arena.dupe(u8, result.text));
     if (helper == .done) runner.filed = try filed_line(runner.arena, result.details_json);

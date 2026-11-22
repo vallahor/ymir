@@ -1832,7 +1832,7 @@ test "runner coordination: consult{} with context=full seeds the consultant with
 
     // Another context is refused before a run starts.
     const bad = try codemode.run(gpa, arena, catalog, "local _, e = pcall(consult, {question='q', context='all'}) return e", options);
-    try testing.expectEqualStrings("[string \"codemode\"]:1: consult: context is handoff or full, not \"all\"", bad.text);
+    try testing.expectEqualStrings("consult: context is handoff or full, not \"all\"", bad.text);
     try testing.expectEqual(@as(usize, 0), host.scheduler.actor.entries.items.len);
 
     const thread = try std.Thread.spawn(.{}, TestHost.serve, .{&host});

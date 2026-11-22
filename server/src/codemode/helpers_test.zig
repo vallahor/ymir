@@ -603,10 +603,10 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         var fake: Fake = .{ .arena = arena };
         const source = try std.fmt.allocPrint(arena, "return select(2, pcall({s}, {{}}))", .{name});
         const result = try codemode.run(testing.allocator, arena, fake.catalog(), source, .{ .stop = &stop });
-        // a built-in helper names the script line that called it; the arguments are checked
-        // before the call (the fields, then the tool)
+        // a coordination helper's error has no position; the arguments are checked before the
+        // call (the fields, then the tool)
         const expected = if (std.mem.eql(u8, name, "claim")) helpers.CLAIM_USAGE else try std.fmt.allocPrint(arena, "{s}: not available in this server yet", .{name});
-        try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "[string \"codemode\"]:1: {s}", .{expected}), result.text);
+        try testing.expectEqualStrings(expected, result.text);
     }
     var desk: Desk = .{ .arena = arena };
     var fake: Fake = .{ .arena = arena };
@@ -789,8 +789,8 @@ test "codemode helpers: claim sends its paths through the coordination interface
         // not granted and no busy line: the text raises
         .{ .source = "return select(2, pcall(claim, {paths={'closed'}}))", .text = "[string \"codemode\"]:1: the claim store is closed", .seen = "claim {\"paths\":[\"closed\"]}" },
         // no paths: the usage, and no call
-        .{ .source = "return select(2, pcall(claim, 5))", .text = "[string \"codemode\"]:1: " ++ helpers.CLAIM_USAGE, .seen = "" },
-        .{ .source = "return select(2, pcall(claim, {}))", .text = "[string \"codemode\"]:1: " ++ helpers.CLAIM_USAGE, .seen = "" },
+        .{ .source = "return select(2, pcall(claim, 5))", .text = helpers.CLAIM_USAGE, .seen = "" },
+        .{ .source = "return select(2, pcall(claim, {}))", .text = helpers.CLAIM_USAGE, .seen = "" },
     };
     for (cases) |c| {
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

@@ -457,7 +457,7 @@ const NamedFields = struct { table: TableId, note: []const u8 = "" };
 
 fn check_named_noted(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFailure!NamedFields {
     const fields = SPECS.get(helper).fields.?;
-    if (!is_table(ev, t)) return fail_at(ev, from_lua, "{s}{{...}}: give a table with fields {s}", .{ @tagName(helper), FIELD_TEXT.get(helper) });
+    if (!is_table(ev, t)) return fail_at(ev, helper, from_lua, "{s}{{...}}: give a table with fields {s}", .{ @tagName(helper), FIELD_TEXT.get(helper) });
     var unknown: [FIELDS_MAX][]const u8 = undefined;
     var unknown_count: usize = 0;
     var key = NIL;
@@ -466,11 +466,11 @@ fn check_named_noted(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFai
         if (next.k.kind == .nil) break;
         key = next.k;
         if (next.k.kind != .string) {
-            return fail_at(ev, from_lua, "{s}: every argument needs a name, as in {{{s}=...}}; fields: {s}", .{ @tagName(helper), fields[0], FIELD_TEXT.get(helper) });
+            return fail_at(ev, helper, from_lua, "{s}: every argument needs a name, as in {{{s}=...}}; fields: {s}", .{ @tagName(helper), fields[0], FIELD_TEXT.get(helper) });
         }
         const k = value.as_str(&ev.o, next.k);
         if (is_field(helper, k)) continue;
-        if (unknown_count == FIELDS_MAX) return fail_at(ev, from_lua, "{s}: more than {d} unknown fields; fields: {s}", .{ @tagName(helper), FIELDS_MAX, FIELD_TEXT.get(helper) });
+        if (unknown_count == FIELDS_MAX) return fail_at(ev, helper, from_lua, "{s}: more than {d} unknown fields; fields: {s}", .{ @tagName(helper), FIELDS_MAX, FIELD_TEXT.get(helper) });
         unknown[unknown_count] = try ev.arena.dupe(u8, k);
         unknown_count += 1;
     }
@@ -493,7 +493,7 @@ fn check_named_noted(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFai
             try problems.append(ev.arena, try std.fmt.allocPrint(ev.arena, "unknown field {s}", .{k}));
         }
     }
-    if (problems.items.len > 0) return fail_at(ev, from_lua, "{s}: {s}; fields: {s}", .{ @tagName(helper), try std.mem.join(ev.arena, "; ", problems.items), FIELD_TEXT.get(helper) });
+    if (problems.items.len > 0) return fail_at(ev, helper, from_lua, "{s}: {s}; fields: {s}", .{ @tagName(helper), try std.mem.join(ev.arena, "; ", problems.items), FIELD_TEXT.get(helper) });
     const copy = try new_table(ev);
     key = NIL;
     while (value.table_next(&ev.o, t.u.t, key)) |next| {
@@ -529,11 +529,19 @@ fn with_note(ev: *Eval, v: Value, note: []const u8) LuaFailure!Value {
     }
 }
 
-/// A helper's error: at the line of the Lua call (from_lua), as error(msg, 2) does, else
-/// without a position.
-fn fail_at(ev: *Eval, from_lua: bool, comptime format: []const u8, args: anytype) LuaFailure {
+/// A helper's error names the line of its Lua call, as error(msg, 2) does. A coordination
+/// helper's error has no position: the coordination answer is the whole text. transcript
+/// checks its fields as the data helpers do.
+fn at_caller(helper: Helper, from_lua: bool) bool {
+    if (!from_lua) return false;
+    return helper == .transcript or !is_coordination(helper);
+}
+
+/// A helper's error: at the line of the Lua call when `at_caller` says so, else without a
+/// position.
+fn fail_at(ev: *Eval, helper: Helper, from_lua: bool, comptime format: []const u8, args: anytype) LuaFailure {
     const msg = try std.fmt.allocPrint(ev.arena, format, args);
-    return if (from_lua) eval.throw_at_caller(ev, msg) else eval.throw(ev, msg);
+    return if (at_caller(helper, from_lua)) eval.throw_at_caller(ev, msg) else eval.throw(ev, msg);
 }
 
 /// The named argument table of a coordination helper, as it goes to the Coordination
@@ -560,8 +568,8 @@ const Call = struct {
     ev: *Eval,
     context: *Context,
     helper: Helper,
-    /// Lua code called the helper: an error names the line of that call, as error(msg, 2) does.
-    /// Called by pcall or another built-in, the error has no position.
+    /// Lua code called the helper: an error of a helper that `at_caller` names gives the line
+    /// of that call, as error(msg, 2) does. Called by pcall or another built-in, no position.
     from_lua: bool,
 
     fn of(ev: *Eval, f: FuncId) Call {
@@ -581,7 +589,7 @@ const Call = struct {
     }
 
     fn fail(c: Call, msg: []const u8) LuaFailure {
-        return if (c.from_lua) eval.throw_at_caller(c.ev, msg) else eval.throw(c.ev, msg);
+        return if (at_caller(c.helper, c.from_lua)) eval.throw_at_caller(c.ev, msg) else eval.throw(c.ev, msg);
     }
 
     fn failf(c: Call, comptime format: []const u8, args: anytype) LuaFailure {
