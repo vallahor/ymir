@@ -17,9 +17,8 @@ Last update: 2026-11-22.
 - **GUI role sizes** (S). The sizes are fixed.
 - **Timeline paging** (L). Fetch only the visible window of a very long session from the server.
 - **`x-ymir/lua_display`** (L). A decision skips it.
-- **Settings palette UX** (S). The open questions: does the palette stay open after a choice (default: yes),
-  and does the better match win over the commands-first order (default: better match wins, commands first on
-  a tie). Today the palette stays open, and the commands come first, then the better match.
+- **Settings palette UX** (S). A choice closes the palette. The better match comes first, a command or a
+  setting; a tie keeps the commands first. Up and Down wrap at the ends.
 - **Real-terminal checks**. Test kitty (OSC 66, mode 2027, Shift+Enter) and Ctrl+Z in a real shell.
 - **A person looks at the GUI**. Check the themes, the tofu, the shapes and the `--font-scale` captures.
 

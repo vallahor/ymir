@@ -1,15 +1,15 @@
 //! The `/` palette: one list over the session's commands and skills (`commands/list`) and its
-//! settings (`settings/schema`), commands first. Typing filters the list of the level that
-//! shows (a fuzzy match: the matched characters show in the accent color); Up and Down move;
-//! Enter runs the row: a command goes into the composer, a boolean setting takes its other
-//! value at once, another setting opens its level in place: its values (a sub-list), the
-//! models, the themes, or a typed value (a number in its bounds, a text). Escape goes back one
-//! level, to the filter and the row it left, and closes the palette at the top. The breadcrumb
-//! names the level (`Settings › mode`); each setting row shows its value in force. A choice
-//! waits in `chosen` for `settings/write` at the setting's scope, and the palette goes back to
-//! the level that opened the choice. The theme under the cursor shows at once (`preview`);
-//! Escape from the themes ends the preview. The palette is a trap: while it shows it takes
-//! every key.
+//! settings (`settings/schema`). Typing filters the list of the level that shows (a fuzzy
+//! match: the matched characters show in the accent color); the better match comes first, and
+//! a tie keeps the list order, the commands first. Up and Down move and wrap at the ends; a
+//! changed filter puts the cursor on the first row. Enter runs the row: a command goes into the
+//! composer, a boolean setting takes its other value, another setting opens its level in place:
+//! its values (a sub-list), the models, the themes, or a typed value (a number in its bounds, a
+//! text). A choice closes the palette and waits in `chosen` for `settings/write` at the
+//! setting's scope. Escape goes back one level, to the filter and the row it left, and closes
+//! the palette at the top. The breadcrumb names the level (`Settings › mode`); each setting row
+//! shows its value in force. The theme under the cursor shows at once (`preview`); Escape from
+//! the themes ends the preview. The palette is a trap: while it shows it takes every key.
 
 const std = @import("std");
 const ymui = @import("ymui");
@@ -106,8 +106,8 @@ pub const Row = struct {
     /// The value in force.
     marked: bool = false,
     action: Action,
-    /// The order of the kept rows: the commands first, then how well the filter matches.
-    rank: u8 = 0,
+    /// How well the filter matches the label (`match_score`): the higher first.
+    score: i32 = 0,
 };
 
 /// A `settings/write` of a choice.
@@ -274,7 +274,7 @@ pub const Palette = struct {
     }
 
     /// Enter on a typed value: a number out of its bounds or a text that is not one stays, with
-    /// a note; a good value goes back to the level above.
+    /// a note; a good value closes the palette.
     fn commit_edit(palette: *Palette) ?Action {
         assert(palette.level == .edit);
         const index = palette.setting;
@@ -294,7 +294,7 @@ pub const Palette = struct {
                     });
                     return null;
                 }
-                palette.back();
+                palette.close();
                 return .{ .chosen = .{ .number = .{ .entry = index, .value = number } } };
             },
             .text => {
@@ -303,7 +303,7 @@ pub const Palette = struct {
                     return null;
                 }
                 palette.keep_typed(typed_value);
-                palette.back();
+                palette.close();
                 return .{ .chosen = .{ .text = index } };
             },
             .toggle, .choices, .themes, .models => unreachable,
@@ -432,8 +432,9 @@ pub const Palette = struct {
         return palette.schema.len;
     }
 
-    /// The rows of the level that shows, which the filter keeps: the commands first, then the
-    /// rows whose label starts with the filter, holds it, then holds its characters in order.
+    /// The rows of the level that shows, which the filter keeps, the better match first; rows
+    /// of one score keep the list order (at the top: the commands, the settings row, the
+    /// settings).
     pub fn rows(
         palette: *const Palette,
         status: *const Status,
@@ -520,14 +521,13 @@ pub const Palette = struct {
         var runs: [FILTER_BYTES_MAX]Span = undefined;
         for (buffer[0..count]) |row| {
             const found = fuzzy_match(row.label, palette.filter(), &runs) orelse continue;
-            const group: u8 = if (row.action == .insert) 0 else 1;
             buffer[kept] = row;
-            buffer[kept].rank = group * 4 + @backingInt(found.kind);
+            buffer[kept].score = match_score(row.label, found);
             kept += 1;
         }
-        // Stable: rows of one rank keep their order. A block sort: no quadratic cost at
+        // Stable: rows of one score keep their order. A block sort: no quadratic cost at
         // ROWS_MAX rows.
-        std.mem.sort(Row, buffer[0..kept], {}, rank_less);
+        std.mem.sort(Row, buffer[0..kept], {}, score_greater);
         return buffer[0..kept];
     }
 
@@ -559,10 +559,15 @@ pub const Palette = struct {
         const typing = !pressed.mods.ctrl and !pressed.mods.alt and !pressed.mods.super;
         switch (pressed.code) {
             .escape => palette.back(),
-            .up => palette.cursor -|= 1,
-            .down => palette.cursor += 1,
+            .up, .down => {
+                var buffer: [ROWS_MAX]Row = undefined;
+                const count = palette.rows(status, &buffer).len;
+                if (count == 0) return null;
+                palette.cursor = step_cursor(palette.cursor, count, pressed.code == .up);
+            },
             .backspace => {
                 palette.filter_len = drop_last_codepoint(palette.filter());
+                palette.cursor = 0;
                 palette.note_len = 0;
             },
             .enter => {
@@ -573,15 +578,18 @@ pub const Palette = struct {
                 const action = listed[@min(palette.cursor, listed.len - 1)].action;
                 switch (action) {
                     .settings => palette.push(.settings, 0),
-                    .open => |index| return palette.open_setting(index, status),
+                    .open => |index| {
+                        const toggled = palette.open_setting(index, status) orelse return null;
+                        palette.close();
+                        return toggled;
+                    },
                     .insert => {
                         palette.close();
                         return action;
                     },
                     .chosen => |chosen| {
                         if (chosen == .typed) palette.keep_typed(palette.filter());
-                        // Back to the level that opened the choice: its row shows the value.
-                        palette.back();
+                        palette.close();
                         return action;
                     },
                 }
@@ -772,8 +780,17 @@ pub const Palette = struct {
 const NUMBER_ABOUT =
     std.fmt.comptimePrint("a whole number of {d} or more", .{schema_file.NUMBER_MIN});
 
-fn rank_less(_: void, a: Row, b: Row) bool {
-    return a.rank < b.rank;
+fn score_greater(_: void, a: Row, b: Row) bool {
+    return a.score > b.score;
+}
+
+/// The row after (or before) `cursor` among `count` rows; past an end it wraps to the other.
+fn step_cursor(cursor: u32, count: usize, up: bool) u32 {
+    assert(count > 0);
+    const last: u32 = @intCast(count - 1);
+    const at = @min(cursor, last);
+    if (up) return if (at == 0) last else at - 1;
+    return if (at == last) 0 else at + 1;
 }
 
 /// The label with the characters that the filter matched in the accent color.
@@ -841,11 +858,13 @@ fn model_shaped(bytes: []const u8) bool {
     return true;
 }
 
-/// How a filter matches a label; the order of the tags is the order of the rows.
+/// How a filter matches a label.
 pub const MatchKind = enum(u8) {
     /// The label starts with the filter.
     prefix,
-    /// The label holds the filter at another place.
+    /// The label holds the filter at the start of a word (after `/ _ - . :` or a space).
+    word_start,
+    /// The label holds the filter inside a word.
     substring,
     /// The label holds the filter's characters in order, with gaps.
     subsequence,
@@ -862,9 +881,25 @@ pub const Match = struct {
 pub fn fuzzy_match(label: []const u8, needle: []const u8, runs: *[FILTER_BYTES_MAX]Span) ?Match {
     assert(needle.len <= FILTER_BYTES_MAX);
     if (needle.len == 0) return .{ .kind = .prefix, .runs = runs[0..0] };
-    if (find_folded(label, needle, 0)) |start| {
+    if (find_folded(label, needle, 0)) |first| {
+        // A later place at a word start matches better than the first inside a word.
+        var start = first;
+        if (!word_start(label, first)) {
+            var from = first + 1;
+            for (0..label.len) |_| {
+                const later = find_folded(label, needle, from) orelse break;
+                if (word_start(label, later)) {
+                    start = later;
+                    break;
+                }
+                from = later + 1;
+            }
+        }
         runs[0] = .{ .start = @intCast(start), .len = @intCast(needle.len) };
-        return .{ .kind = if (start == 0) .prefix else .substring, .runs = runs[0..1] };
+        const kind: MatchKind = if (start == 0)
+            .prefix
+        else if (word_start(label, start)) .word_start else .substring;
+        return .{ .kind = kind, .runs = runs[0..1] };
     }
     var count: usize = 0;
     var at: usize = 0;
@@ -886,6 +921,54 @@ pub fn fuzzy_match(label: []const u8, needle: []const u8, runs: *[FILTER_BYTES_M
     }
     assert(rest.len == 0);
     return .{ .kind = .subsequence, .runs = runs[0..count] };
+}
+
+/// How well `found` matches `label`, the higher the better: the whole filter in one place beats
+/// its characters with gaps; in one place, the label's start beats a word start, which beats
+/// the inside of a word; with gaps, each run at a word start and each adjacent character gain,
+/// each gap loses; a longer label loses a little. No filter: 0, the list order stays.
+pub fn match_score(label: []const u8, found: Match) i32 {
+    if (found.runs.len == 0) return 0;
+    const length_cost: i32 = @intCast(@divFloor(@min(label.len, LABEL_SCORED_BYTES_MAX), 4));
+    switch (found.kind) {
+        .prefix, .word_start, .substring => {
+            const matched: i32 = @intCast(found.runs[0].len);
+            const place: i32 = switch (found.kind) {
+                .prefix => 60,
+                .word_start => 40,
+                .substring, .subsequence => 0,
+            };
+            return 100 + 8 * matched + place - length_cost;
+        },
+        .subsequence => {
+            var score: i32 = 20;
+            for (found.runs, 0..) |run, index| {
+                if (word_start(label, run.start)) score += 12;
+                const run_text = label[run.start..][0..run.len];
+                const codepoints = std.unicode.utf8CountCodepoints(run_text) catch run_text.len;
+                score += 10 * @as(i32, @intCast(codepoints - 1));
+                if (index > 0) {
+                    const before = found.runs[index - 1];
+                    const gap = run.start - (before.start + before.len);
+                    score -= @intCast(@min(gap, 20));
+                }
+            }
+            return score - length_cost;
+        },
+    }
+}
+
+/// The label bytes that count against a match's score.
+const LABEL_SCORED_BYTES_MAX = 1024;
+
+/// A word starts at `at`: the label's start, or after `/ _ - . :` or a space.
+fn word_start(label: []const u8, at: usize) bool {
+    assert(at < label.len);
+    if (at == 0) return true;
+    return switch (label[at - 1]) {
+        '/', '_', '-', '.', ':', ' ' => true,
+        else => false,
+    };
 }
 
 /// The first place at or after `from` where `haystack` holds `needle`, with ASCII letters of
@@ -948,7 +1031,7 @@ test "palette: no filter lists the commands, the settings row, then every settin
     try testing.expectEqualStrings("rg", listed[search].detail);
 }
 
-test "palette: the commands first, then the labels that start with the filter, hold it, hold its characters" {
+test "palette: the better match first, a command or a setting; a tie keeps the commands first" {
     const gpa = testing.allocator;
     var palette: Palette = .{};
     defer palette.deinit(gpa);
@@ -957,24 +1040,38 @@ test "palette: the commands first, then the labels that start with the filter, h
         .commands = &.{
             .{ .name = "ymir-mode" },
             .{ .name = "review" },
+            .{ .name = "reload_settings" },
+            .{ .name = "mode" },
         },
     };
     const settings = [_]wire.SettingSchema{
         .{ .key = "mo_de_x", .type = .string, .scopes = &.{.session} },
         .{ .key = "alpha_mode", .type = .string, .scopes = &.{.session} },
         .{ .key = "mode", .type = .string, .scopes = &.{.session} },
+        .{ .key = "xmodex", .type = .string, .scopes = &.{.session} },
         .{ .key = "other", .type = .string, .scopes = &.{.session} },
     };
     try palette.fill(gpa, commands, .{}, &settings);
     palette.open();
-    set_filter(&palette, "MODE");
     var buffer: [ROWS_MAX]Row = undefined;
-    const wanted = [_][]const u8{ "ymir-mode", "mode", "alpha_mode", "mo_de_x" };
-    try labels_equal(&wanted, palette.rows(&status, &buffer));
+    // The settings row starts with "set": it comes before the command that holds it.
+    set_filter(&palette, "set");
+    try labels_equal(&.{ "settings", "reload_settings" }, palette.rows(&status, &buffer));
+    try testing.expectEqual(Action.settings, palette.rows(&status, &buffer)[0].action);
+    // The label's start, a word start (the shorter label first, then the list order), the
+    // inside of a word, the characters with gaps.
+    set_filter(&palette, "MODE");
+    const wanted = [_][]const u8{ "mode", "mode", "ymir-mode", "alpha_mode", "xmodex", "mo_de_x" };
+    const listed = palette.rows(&status, &buffer);
+    try labels_equal(&wanted, listed);
+    // A tie: the command first, then the setting.
+    try testing.expect(listed[0].action == .insert);
+    try testing.expect(listed[1].action == .open);
     // The settings level has no commands and no settings row.
     palette.push(.settings, 0);
     set_filter(&palette, "mode");
-    try labels_equal(&.{ "mode", "alpha_mode", "mo_de_x" }, palette.rows(&status, &buffer));
+    const kept = palette.rows(&status, &buffer);
+    try labels_equal(&.{ "mode", "alpha_mode", "xmodex", "mo_de_x" }, kept);
     set_filter(&palette, "zz");
     try testing.expectEqual(0, palette.rows(&status, &buffer).len);
 }
@@ -984,9 +1081,16 @@ test "palette: the matched bytes of a label, whole codepoints, adjacent runs as 
     const prefix = fuzzy_match("search", "SEA", &runs).?;
     try testing.expectEqual(MatchKind.prefix, prefix.kind);
     try testing.expectEqualSlices(Span, &.{.{ .start = 0, .len = 3 }}, prefix.runs);
-    const substring = fuzzy_match("sandbox_net", "net", &runs).?;
+    const word = fuzzy_match("sandbox_net", "net", &runs).?;
+    try testing.expectEqual(MatchKind.word_start, word.kind);
+    try testing.expectEqualSlices(Span, &.{.{ .start = 8, .len = 3 }}, word.runs);
+    // A later word start wins over the first place, inside a word.
+    const later = fuzzy_match("internet_net", "net", &runs).?;
+    try testing.expectEqual(MatchKind.word_start, later.kind);
+    try testing.expectEqualSlices(Span, &.{.{ .start = 9, .len = 3 }}, later.runs);
+    const substring = fuzzy_match("internet", "net", &runs).?;
     try testing.expectEqual(MatchKind.substring, substring.kind);
-    try testing.expectEqualSlices(Span, &.{.{ .start = 8, .len = 3 }}, substring.runs);
+    try testing.expectEqualSlices(Span, &.{.{ .start = 5, .len = 3 }}, substring.runs);
     const gaps = fuzzy_match("sandbox_net", "sbn", &runs).?;
     try testing.expectEqual(MatchKind.subsequence, gaps.kind);
     const gap_runs = [_]Span{
@@ -1003,6 +1107,37 @@ test "palette: the matched bytes of a label, whole codepoints, adjacent runs as 
     try testing.expectEqual(null, fuzzy_match("abc", "x", &runs));
     try testing.expectEqual(null, fuzzy_match("ab", "ba", &runs));
     try testing.expectEqual(0, fuzzy_match("abc", "", &runs).?.runs.len);
+}
+
+test "palette: a match's score: start, word start, inside, gaps; a shorter label; no filter is 0" {
+    var runs: [FILTER_BYTES_MAX]Span = undefined;
+    const prefix = match_score("netx", fuzzy_match("netx", "net", &runs).?);
+    const word = match_score("a_net", fuzzy_match("a_net", "net", &runs).?);
+    const inside = match_score("anet", fuzzy_match("anet", "net", &runs).?);
+    const gaps = match_score("nxext", fuzzy_match("nxext", "net", &runs).?);
+    try testing.expect(prefix > word);
+    try testing.expect(word > inside);
+    try testing.expect(inside > gaps);
+    const short = match_score("net", fuzzy_match("net", "net", &runs).?);
+    const long = match_score("net_and_more", fuzzy_match("net_and_more", "net", &runs).?);
+    try testing.expect(short > long);
+    // With gaps: a run at a word start and adjacent characters gain; a wider gap loses.
+    const at_words = match_score("n_e_t", fuzzy_match("n_e_t", "net", &runs).?);
+    const adjacent = match_score("nexxt", fuzzy_match("nexxt", "net", &runs).?);
+    const wide = match_score("nxxexxt", fuzzy_match("nxxexxt", "net", &runs).?);
+    try testing.expect(at_words > wide);
+    try testing.expect(adjacent > wide);
+    try testing.expectEqual(0, match_score("abc", fuzzy_match("abc", "", &runs).?));
+}
+
+test "palette: Up and Down wrap at the ends" {
+    try testing.expectEqual(4, step_cursor(0, 5, true));
+    try testing.expectEqual(0, step_cursor(4, 5, false));
+    try testing.expectEqual(1, step_cursor(0, 5, false));
+    try testing.expectEqual(3, step_cursor(4, 5, true));
+    // A cursor past the last row (fewer rows after a filter) moves from the last row.
+    try testing.expectEqual(3, step_cursor(9, 5, true));
+    try testing.expectEqual(0, step_cursor(0, 1, false));
 }
 
 test "palette: Enter opens a level in place; Escape comes back to its filter and row; the breadcrumb" {
@@ -1074,7 +1209,7 @@ test "palette: Enter on a boolean writes its other value at the key's scope, and
     try testing.expectEqual(wire.WriteScope.project, download_write.scope);
 }
 
-test "palette: a typed number out of its bounds stays with a note; one in them goes back and writes" {
+test "palette: a typed number out of its bounds stays with a note; one in them closes and writes" {
     const gpa = testing.allocator;
     var palette: Palette = .{};
     defer palette.deinit(gpa);
@@ -1112,10 +1247,12 @@ test "palette: a typed number out of its bounds stays with a note; one in them g
     set_filter(&palette, "2000");
     try testing.expect(palette.commit_edit() != null);
     try testing.expectEqual(Level.root, palette.level);
+    try testing.expect(!palette.shown);
+    palette.open();
     try testing.expectEqual(null, palette.open_setting(0, &status));
     set_filter(&palette, "30");
     const chosen = palette.commit_edit().?;
-    try testing.expectEqual(Level.root, palette.level);
+    try testing.expect(!palette.shown);
     try testing.expectEqual(0, palette.note().len);
     const write = palette.write_of(chosen.chosen).?;
     try testing.expectEqualStrings("review_timeout", write.key);
@@ -1123,6 +1260,7 @@ test "palette: a typed number out of its bounds stays with a note; one in them g
     try testing.expectEqual(wire.WriteScope.session, write.scope);
 
     // A text: empty is no value; another text writes.
+    palette.open();
     try testing.expectEqual(null, palette.open_setting(1, &status));
     try testing.expectEqual(null, palette.commit_edit());
     try testing.expectEqualStrings("fallback: type a value", palette.note());
