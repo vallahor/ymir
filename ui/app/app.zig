@@ -470,7 +470,7 @@ pub const App = struct {
                     &app.palette,
                 )) |choice| try app.skills_choice(ctx, choice);
             } else if (app.focus == .composer) {
-                app.menu_keys(ctx);
+                try app.menu_keys(ctx);
                 try app.mention_keys(ctx);
             }
             app.take_keys(ctx);
@@ -688,7 +688,9 @@ pub const App = struct {
             .tag = "composer_area",
             .width = .{ .fixed = width },
         });
-        if (above) try app.draw_popup(ctx, popup, card_row);
+        const caret_menu = above and popup == .menu and app.popup_style == .modal and
+            ctx.metrics.unit == .pixel;
+        if (above and !caret_menu) try app.draw_popup(ctx, popup, card_row);
         const typed = try app.composer.draw(app.gpa, ctx, .{
             .focused = app.focus == .composer and (popup == .none or (above and popup != .palette)),
             .timeline = &app.timeline,
@@ -697,6 +699,7 @@ pub const App = struct {
             .width = width,
             .running = app.turn_running(),
         });
+        if (caret_menu and typed.focused) try app.draw_popup(ctx, popup, card_row);
         ymui.column_end(ctx);
         ymui.row_end(ctx);
         switch (typed.action) {
@@ -711,7 +714,7 @@ pub const App = struct {
         }
         if (typed.focused) app.focus = .composer;
         if (typed.submitted) app.ask(.submit);
-        app.follow_menu(ctx);
+        try app.follow_menu(ctx);
         try app.follow_mention(ctx);
         if (center.status_lines > 0) {
             if (try app.status.draw(
@@ -731,26 +734,28 @@ pub const App = struct {
     }
 
     /// The `/` menu's keys, before the composer's.
-    fn menu_keys(app: *App, ctx: *Context) void {
+    fn menu_keys(app: *App, ctx: *Context) Error!void {
         if (app.current() == null) return;
         const text_now = app.composer.text();
         const choice = app.menu.take_keys(ctx, &app.palette, &app.status, text_now) orelse return;
-        app.menu_choice(ctx, choice);
+        try app.menu_choice(ctx, choice);
     }
 
     /// The menu follows the composer's new text; the keys that waited for it act. A `/` word
     /// asks for the lists of the session once.
-    fn follow_menu(app: *App, ctx: *Context) void {
+    fn follow_menu(app: *App, ctx: *Context) Error!void {
         const was_active = app.menu.active;
         if (app.menu.follow(app.composer.text())) ctx.refresh(@src());
         if (app.current() == null) return;
         if (!was_active and app.menu.active and !app.palette.loaded) app.ask(.palette_load);
-        if (app.menu.take_pending(&app.palette, &app.status)) |choice| app.menu_choice(ctx, choice);
+        if (app.menu.take_pending(&app.palette, &app.status)) |choice| {
+            try app.menu_choice(ctx, choice);
+        }
     }
 
     /// A menu row: a command or a skill goes into the composer; `settings` and `theme` open the
     /// navigation and `grammars` asks for the grammar card, with the `/` word gone.
-    fn menu_choice(app: *App, ctx: *Context, choice: slash_menu_file.Choice) void {
+    fn menu_choice(app: *App, ctx: *Context, choice: slash_menu_file.Choice) Error!void {
         ctx.refresh(@src());
         const action = switch (choice) {
             .submit => return app.ask(.submit),
@@ -763,9 +768,14 @@ pub const App = struct {
                     .insert => |index| app.palette.text(app.palette.entries.items[index].name),
                     else => unreachable,
                 };
-                var buffer: [palette_file.STORE_BYTES_MAX / 1024]u8 = undefined;
-                const value = std.mem.print(&buffer, "/{s} ", .{name}) catch name;
-                app.composer.set_text(value);
+                var edit: mention_file.Edit = .{ .count = 1 };
+                const part = &edit.parts[0];
+                part.* = .{ .start = 0, .end = app.composer.len };
+                const value = std.mem.print(&part.bytes, "/{s} ", .{name}) catch unreachable;
+                part.len = @intCast(value.len);
+                edit.caret = part.len;
+                try app.composer.apply(app.gpa, edit, ctx.now_ms);
+                app.focus = .composer;
             },
             .settings => {
                 app.composer.set_text("");
@@ -813,6 +823,9 @@ pub const App = struct {
                 .{ .layer = .modal, .placement = .top },
             .menu, .mention, .skills => .{ .layer = .menu, .placement = .above },
         };
+        if (popup == .menu and ctx.metrics.unit == .pixel and app.popup_style == .modal) {
+            app.menu.place(ctx, &app.palette, &app.status, &options);
+        }
         options.card.tag = @tagName(popup);
         switch (app.popup_style) {
             .modal => _ = try ymui.layer_begin(ctx, @src(), options),
@@ -834,7 +847,9 @@ pub const App = struct {
             .palette => {
                 if (try app.palette.draw(ctx, &app.status)) |action| app.palette_action(action);
             },
-            .menu => try app.menu.draw(ctx, &app.palette, &app.status),
+            .menu => if (try app.menu.draw(ctx, &app.palette, &app.status)) |choice| {
+                try app.menu_choice(ctx, choice);
+            },
             .mention => try app.mention.draw(ctx),
             .skills => {
                 if (try app.skills.draw(
