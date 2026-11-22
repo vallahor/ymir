@@ -669,6 +669,8 @@ pub const Atlas = struct {
     resets: u32 = 0,
     /// Changes to coverage at previously issued coordinates (including resets).
     coverage_generation: u64 = 0,
+    /// Generation on the backend texture after the last successful upload.
+    uploaded_generation: u64 = 0,
     misses: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator) error{OutOfMemory}!Atlas {

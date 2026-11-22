@@ -167,7 +167,6 @@ pub fn paint(
         .backend = backend,
         .resources = resources,
         .scale = scale,
-        .coverage_generation = resources.atlas.coverage_generation,
     };
     try ymui.dispatch(frame, &painter);
     if (painter.depth != 0) try backend.clip(null);
@@ -215,8 +214,6 @@ pub fn Painter(comptime Backend: type) type {
         scale: Scale,
         clips: [CLIP_DEPTH_MAX]PixelRect = undefined,
         depth: u8 = 0,
-        /// The atlas resets that the backend has the pixels of.
-        coverage_generation: u64,
 
         pub const Error = Backend.Error || error{ ClipTooDeep, ClipUnbalanced };
 
@@ -408,12 +405,11 @@ pub fn Painter(comptime Backend: type) type {
         /// first while their old coverage is still on the texture.
         fn upload(p: *P) Error!void {
             const atlas = p.resources.atlas;
-            const area = atlas.take_dirty() orelse return;
-            if (atlas.coverage_generation != p.coverage_generation) {
-                try p.backend.flush();
-                p.coverage_generation = atlas.coverage_generation;
-            }
+            const area = atlas.dirty orelse return;
+            if (atlas.coverage_generation != atlas.uploaded_generation) try p.backend.flush();
             try p.backend.upload(atlas, area);
+            atlas.uploaded_generation = atlas.coverage_generation;
+            atlas.dirty = null;
         }
 
         /// The text starts at the box's left edge and its line sits in the middle of the box.
