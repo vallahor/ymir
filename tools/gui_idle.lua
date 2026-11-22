@@ -7,9 +7,11 @@ assert(server and server:sub(1,1) == '/' and gui and gui:sub(1,1) == '/'
   'usage: gui_idle.lua /abs/ymir-server /abs/ymir [5|60] [STDERR_FILE]')
 assert(fs.exists('/System/Library/Frameworks/ApplicationServices.framework') and fs.exists('/usr/bin/python3'),
   'gui_idle requires macOS with the Command Line Tools Python')
-local made = proc.run({'mktemp', '-d', '/tmp/yi.XXXXXXXX'}, {timeout=5})
+local prefix = path.join(env.get('TMPDIR') or '/tmp', 'yi.')
+local made = proc.run({'mktemp', '-d', prefix..'XXXXXX'}, {timeout=5})
 assert(made.ok, made.stderr)
-local root = assert(made.stdout:match('^(/tmp/yi%.%w+)%s*$'))
+local root = assert(made.stdout:match('^([^\n]+)\n$'))
+assert(root:sub(1,#prefix) == prefix and root:sub(#prefix+1):match('^%w%w%w%w%w%w$'))
 local state, project = root..'/state', root..'/project'
 local host, app
 local function clean(...)
