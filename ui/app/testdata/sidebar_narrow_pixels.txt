@@ -33,7 +33,7 @@ scissor_end 0,0 0x0
 scissor_start 64,32 634x166
 rectangle 64,32 634x32 color=background radius=none tag=center_tabs
 rectangle 64,34 48x30 color=surface radius=round tag=main_tab
-text 74,41 28x14 role=small color=strong "Main"
+text 74,41.5 28x14 role=small color=text "Main"
 text 120,39 14x14 role=ui color=muted "+" icon=plus
 rectangle 64,64 634x134 color=surface radius=card
 scissor_start 72,64 618x100

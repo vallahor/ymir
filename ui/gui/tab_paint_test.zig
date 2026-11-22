@@ -54,26 +54,24 @@ fn expect_ink(image: Image, rect: Rect, ground: Color) !void {
     try expect(pixels >= DENSITY * DENSITY);
 }
 
-/// Count the pixels nearer the strip color than the fill in the upper-left corner.
-/// A quarter-circle removes (1 - π/4) r² of its square. At 2×, a 5 pt and a
-/// 6 pt radius differ by about nine pixels. Allow three boundary pixels for AA.
+/// Check the circular profile, not just the extreme corner. Only the one-device-pixel
+/// antialiasing band can mix the two colors. Use doubled pixel centers for the distance.
 fn expect_radius(image: Image, x: f32, y: f32, points: u32, strip: Color, fill: Color) !void {
     const r = points * DENSITY;
-    var missing: i32 = 0;
     const col: u32 = @intFromFloat(@round(x * DENSITY));
     const row: u32 = @intFromFloat(@round(y * DENSITY));
+    const inner = (2 * r - 1) * (2 * r - 1);
+    const outer = (2 * r + 1) * (2 * r + 1);
     for (0..r) |dy| for (0..r) |dx| {
-        const px = image.pixel(col + @as(u32, @intCast(dx)), row + @as(u32, @intCast(dy)));
-        var to_strip: u32 = 0;
-        var to_fill: u32 = 0;
-        for (px[0..3], strip[0..3], fill[0..3]) |v, a, b| {
-            to_strip += @abs(@as(i32, v) - a);
-            to_fill += @abs(@as(i32, v) - b);
-        }
-        if (to_strip < to_fill) missing += 1;
+        const i: u32 = @intCast(dx);
+        const j: u32 = @intCast(dy);
+        const rx = 2 * (r - i) - 1;
+        const ry = 2 * (r - j) - 1;
+        const d2 = rx * rx + ry * ry;
+        const px = image.pixel(col + i, row + j).*;
+        if (d2 >= outer) try std.testing.expectEqual(strip, px);
+        if (d2 <= inner) try std.testing.expectEqual(fill, px);
     };
-    const expected: i32 = @intFromFloat(@round((1 - std.math.pi / 4) * @as(f32, @floatFromInt(r * r))));
-    try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(expected)), @as(f32, @floatFromInt(missing)), 3);
 }
 
 const State = enum { active, hover, idle };
@@ -115,6 +113,8 @@ fn check_tab(ctx: *Context, image: Image, tab: Rect, state: State, first: bool) 
         .hover, .idle => {
             const fill = sample(image, mid, y + 3);
             if (state == .hover) {
+                const hover = ctx.options.theme.rgba(.hover);
+                try std.testing.expectEqual(Color{ hover.r, hover.g, hover.b, hover.a }, fill);
                 try expect(!std.mem.eql(u8, &fill, &ground));
                 try expect(!std.mem.eql(u8, &fill, &active));
             } else try std.testing.expectEqual(ground, fill);

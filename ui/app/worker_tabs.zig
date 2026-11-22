@@ -35,6 +35,15 @@ pub const Tabs = struct {
         return @tagName(self.states[index]);
     }
 
+    pub fn icon_color(self: *const Tabs, tab: u32) @import("ymui").command.ColorToken {
+        return switch (self.states[self.index_at(tab)]) {
+            .running => .success,
+            .done => .accent,
+            .failed, .died => .danger,
+            .queued, .sleeping, .cancelled => .faint,
+        };
+    }
+
     fn find(self: *const Tabs, id: []const u8) ?Worker {
         for (0..self.count) |i| {
             if (std.mem.eql(u8, self.label(@intCast(i)), id)) return @fromBackingInt(@intCast(i));
