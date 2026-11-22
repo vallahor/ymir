@@ -36,7 +36,11 @@ text 0,9 1x1 role=ui color=muted "⚙" icon=oct_gear
 border 0,1 8x9 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar_card
 scissor_end 0,0 0x0
 scissor_start 8,1 72x9
-text 10,1 22x1 role=ui color=muted "Send a prompt to start"
+rectangle 8,1 72x1 color=background radius=none tag=center_tabs
+rectangle 8,1 6x1 color=surface radius=round tag=main_tab
+text 9,1 4x1 role=small color=text "Main"
+text 15,1 1x1 role=ui color=muted "+" icon=plus
+text 33,2 22x1 role=ui color=muted "Send a prompt to start"
 scissor_start 9,5 70x4
 rectangle 9,5 70x4 color=background radius=pill tag=prompt_card
 scissor_start 10,6 68x1

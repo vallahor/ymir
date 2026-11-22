@@ -31,7 +31,11 @@ text 0,11 1x1 role=ui color=muted "⚙" icon=oct_gear
 border 0,1 28x11 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar_card
 scissor_end 0,0 0x0
 scissor_start 28,1 72x11
-text 30,1 22x1 role=ui color=muted "Send a prompt to start"
+rectangle 28,1 72x1 color=background radius=none tag=center_tabs
+rectangle 28,1 6x1 color=surface radius=round tag=main_tab
+text 29,1 4x1 role=small color=text "Main"
+text 35,1 1x1 role=ui color=muted "+" icon=plus
+text 53,2 22x1 role=ui color=muted "Send a prompt to start"
 scissor_start 29,4 70x1
 text 29,4 24x1 role=ui color=danger "conflict: a command runs" tag=notice
 scissor_end 0,0 0x0

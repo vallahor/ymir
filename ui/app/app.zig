@@ -14,6 +14,7 @@ const std = @import("std");
 const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const sidebar = @import("sidebar.zig");
+const tabs = @import("tabs.zig");
 const timeline_view = @import("timeline_view.zig");
 const markdown = @import("markdown.zig");
 const composer_file = @import("composer.zig");
@@ -668,11 +669,15 @@ pub const App = struct {
         const above = center.above;
         const card_row = center.card_row;
         try frame_layout.card_begin(ctx, @src(), .center, center.width);
+        const sizes: diff_view.Sizes = .of(&ctx.metrics);
+        var below = center.prompt_lines + center.status_lines + center.flow_lines;
         if (ctx.metrics.unit == .pixel) {
-            try diff_view.main_strip(ctx, .of(&ctx.metrics));
+            try diff_view.main_strip(ctx, sizes);
             try frame_layout.body_begin(ctx, @src());
+        } else if (lines_total > 1) {
+            try tabs.draw(ctx, sizes);
+            below += 1;
         }
-        const below = center.prompt_lines + center.status_lines + center.flow_lines;
         if (lines_total > below) {
             try timeline_view.draw(&app.view, app.gpa, &app.timeline, ctx, .{
                 .lines = lines_total - below,
