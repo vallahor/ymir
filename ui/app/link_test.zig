@@ -462,6 +462,74 @@ test "worker objective: a missing name and incomplete plan never show the task o
     try testing.expectEqualStrings("Unnamed worker", app.worker_label(0));
 }
 
+test "queue controls: the active composer sends the selected turn mode" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var host = try FakeHost.init(io);
+    defer host.deinit(io);
+    var client: Client = try .init(gpa, io, .{ .name = "queue-test", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try client.connect(host.path());
+    var peer = try host.server.accept(io);
+    defer peer.close(io);
+    var writer = peer.writer(io, &.{});
+    var buffer: [4096]u8 = undefined;
+    var reader = peer.reader(io, &buffer);
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("s_1");
+    app.timeline.turn_status = .running;
+    app.focus = .composer;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    for (0..4) |i| {
+        app.composer.set_text("check this");
+        _ = try t.settle(ctx, &app);
+        const mods: ymui.event.Modifiers = .{ .super = i % 2 == 0 };
+        if (i < 2) {
+            try t.press_key(.enter, mods);
+        } else {
+            const point = try Testing.center_of(ctx, "send");
+            for ([_]ymui.event.ButtonAction{ .press, .release }) |action| {
+                try t.push(.{ .mouse = .{
+                    .position = point,
+                    .action = action,
+                    .button = .left,
+                    .mods = mods,
+                } });
+            }
+        }
+        _ = try t.settle(ctx, &app);
+        try writer.interface.print(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d}," ++
+                "\"result\":{{\"item\":\"u\",\"queued\":true,\"seq\":1}}}}\n",
+            .{i + 1},
+        );
+        try writer.interface.flush();
+        try link.perform(&app, &client, arena, .{ .id = "p" });
+        try testing.expectEqualStrings("", app.composer.text());
+        const line = (try reader.interface.takeDelimiter('\n')).?;
+        const request = try std.json.parseFromSliceLeaky(struct {
+            method: ymir_client.wire.Method,
+            params: ymir_client.wire.TurnStartParams,
+        }, arena, line, .{ .ignore_unknown_fields = true });
+        try testing.expectEqual(.@"turn/start", request.method);
+        try testing.expectEqualStrings("check this", request.params.input.text);
+        try testing.expectEqualStrings("s_1", request.params.session);
+        try testing.expectEqual(if (mods.super) .steer else .queue, request.params.mode.?);
+    }
+    _ = try t.settle(ctx, &app);
+    try t.press_key(.enter, .{ .super = true });
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(.none, app.take_intent());
+}
+
 test "worker tabs: snapshot, preview, pin, resync and close follow session ids" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -553,7 +621,7 @@ test "worker tabs: only the root's fresh updates change the roster; worker input
     event.session = "s_1";
     try testing.expectEqual(.applied, try link.apply(&app, scratch, .{ .event = event }));
     try testing.expectEqual(.ignored, try link.apply(&app, scratch, .{ .event = event }));
-    app.intent = .submit;
+    app.intent = .{ .submit = .queue };
     app.open_worker(0);
     try testing.expectEqual(.worker_read, app.take_intent());
     app.intent = .interrupt;
@@ -582,6 +650,6 @@ test "worker tabs: only the root's fresh updates change the roster; worker input
     _ = try link.apply(&app, scratch, .{ .event = event });
     try testing.expectEqual(0, app.worker_tab_count());
     try testing.expectEqualStrings("s_1", app.current().?);
-    app.intent = .submit;
-    try testing.expectEqual(.submit, app.take_intent());
+    app.intent = .{ .submit = .queue };
+    try testing.expectEqual(app_file.Intent{ .submit = .queue }, app.take_intent());
 }

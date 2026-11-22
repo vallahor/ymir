@@ -306,6 +306,7 @@ pub const Interaction = struct {
     ring: bool = false,
     /// A left press and its release on it.
     clicked: bool = false,
+    click_mods: @import("event.zig").Modifiers = .none,
     /// Enter or Space while it holds the focus.
     activated: bool = false,
 
@@ -342,7 +343,12 @@ pub fn interact(ctx: *Context, src: SourceLocation, id: Id, options: InteractOpt
         result.focused = true;
         result.ring = false;
     }
-    if (options.click) result.clicked = clicked(ctx, src, target);
+    if (options.click) {
+        if (click_modifiers(ctx, src, target)) |mods| {
+            result.clicked = true;
+            result.click_mods = mods;
+        }
+    }
     result.hovered = ctx.hovered(target);
     result.pressed = ctx.capture == id and ctx.pointer_down;
     return result;
@@ -474,7 +480,15 @@ pub fn button(ctx: *Context, src: SourceLocation, text: []const u8, options: But
 /// press of the target inside its box. The press takes the capture (G4); the focus comes from
 /// the focus event before it (G3).
 pub fn clicked(ctx: *Context, src: SourceLocation, target: context.Target) bool {
-    var result = false;
+    return click_modifiers(ctx, src, target) != null;
+}
+
+fn click_modifiers(
+    ctx: *Context,
+    src: SourceLocation,
+    target: context.Target,
+) ?@import("event.zig").Modifiers {
+    var result: ?@import("event.zig").Modifiers = null;
     for (ctx.frame_events()) |*event| {
         const mouse = switch (event.data) {
             .mouse => |mouse| mouse,
@@ -489,7 +503,7 @@ pub fn clicked(ctx: *Context, src: SourceLocation, target: context.Target) bool 
             .release => {
                 if (ctx.capture == target.id) {
                     ctx.capture_release(target.id);
-                    if (target.box.contains(mouse.position)) result = true;
+                    if (target.box.contains(mouse.position)) result = mouse.mods;
                 }
             },
         }

@@ -73,7 +73,7 @@ pub const DrawOptions = struct {
 pub const DrawResult = struct {
     action: footer.Action,
     /// Enter: send the text.
-    submitted: bool = false,
+    submitted: ?ymir_client.wire.TurnMode = null,
     /// The box holds the focus (a press may give it).
     focused: bool = false,
 };
@@ -701,7 +701,18 @@ pub const Composer = struct {
             }
         }
         if (input.focused) try composer.history_keys(gpa, ctx, options.timeline);
-        return .{ .action = action, .submitted = input.submitted, .focused = input.focused };
+        var submitted: ?ymir_client.wire.TurnMode = if (input.submitted) .queue else null;
+        if (input.focused and options.focused and options.running) {
+            for (ctx.frame_events()) |*event| {
+                if (event.handled or event.data != .key) continue;
+                const key = event.data.key;
+                if (key.action != .press or key.code != .enter or !key.mods.is_command()) continue;
+                ctx.handle(event, @src());
+                if (composer.len != 0) submitted = .steer;
+                break;
+            }
+        }
+        return .{ .action = action, .submitted = submitted, .focused = input.focused };
     }
 
     /// The Up and Down keys the box left: the history. Escape gives the user's own text back.

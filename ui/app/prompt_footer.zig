@@ -10,7 +10,7 @@ const Icon = ymui.command.Icon;
 const MODEL_LABEL_BYTES_MAX = status_file.MODEL_BYTES_MAX + " ·  ▾".len +
     status_file.THINKING_LABEL_BYTES_MAX;
 
-pub const Action = enum { none, model, access, send, stop };
+pub const Action = enum { none, model, access, send, steer, stop };
 const Control = enum { attach, model, access, mic, send, stop };
 
 pub fn diameter(metrics: *const ymui.Metrics) f32 {
@@ -118,17 +118,19 @@ pub fn draw(
         });
         if (model.len > 0) {
             if (pixels) try gap(ctx, .attach_model, scale);
-            if (try control(ctx, .model, .none, model, widths.model, true)) action = .model;
+            if (try control(ctx, .model, .none, model, widths.model, true) != null) action = .model;
         }
         try ymui.spacer(ctx, @src(), .none);
         if (pixels) try gap(ctx, .hint_access, scale);
-        if (try control(ctx, .access, .none, access, widths.access, true)) action = .access;
+        if (try control(ctx, .access, .none, access, widths.access, true) != null) action = .access;
         if (pixels) try gap(ctx, .access_mic, scale);
         _ = try control(ctx, .mic, .mic, "", d, false);
         if (pixels) try gap(ctx, .mic_send, scale);
         if (running and !has_text) {
-            if (try control(ctx, .stop, .square, "", d, true)) action = .stop;
-        } else if (try control(ctx, .send, .arrow_up, "", d, has_text)) action = .send;
+            if (try control(ctx, .stop, .square, "", d, true) != null) action = .stop;
+        } else if (try control(ctx, .send, .arrow_up, "", d, has_text)) |mods| {
+            action = if (running and mods.is_command()) .steer else .send;
+        }
     }
     ymui.row_end(ctx);
     return action;
@@ -141,7 +143,7 @@ fn control(
     label: []const u8,
     width: f32,
     enabled: bool,
-) Error!bool {
+) Error!?ymui.event.Modifiers {
     const id = try ctx.make_id(@src(), .{ .number = @backingInt(which) });
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null, .disabled = !enabled });
     // Attach and mic have a hover surface, but no click action yet. Do not take the press.
@@ -177,7 +179,7 @@ fn control(
         .wrap = .none,
     });
     ymui.box_end(ctx);
-    return hit.fired();
+    return if (hit.fired()) hit.click_mods else null;
 }
 
 test "prompt footer: measure chips in logical points with two physical pixels of slack" {
