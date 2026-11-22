@@ -1,16 +1,17 @@
-//! The `/` palette: one list over the session's commands and skills (`commands/list`) and its
-//! settings (`settings/schema`). Typing filters the list of the level that shows (a fuzzy
-//! match: the matched characters show in the accent color); the better match comes first, and
-//! a tie keeps the list order, the commands first. Up and Down move and wrap at the ends; a
-//! changed filter puts the cursor on the first row. Enter runs the row: a command goes into the
-//! composer, a boolean setting takes its other value, another setting opens its level in place:
-//! its values (a sub-list), the models, the themes, or a typed value (a number in its bounds, a
-//! text). A choice closes the palette and waits in `chosen` for `settings/write` at the
-//! setting's scope. Escape goes back one level, to the filter and the row it left, and closes
-//! the palette at the top. The breadcrumb names the level (`Settings › mode`); each setting row
-//! shows its value in force. The theme under the cursor shows at once (`preview`); Escape from
-//! the themes ends the preview. The palette is a trap: while it shows it takes every key. The
-//! `grammars` row shows the grammar card of the project's languages.
+//! The lists of the `/` commands and the settings navigation. The top rows (`Level.root`) are
+//! the session's commands and skills (`commands/list`, a skill as `skill:NAME`) and the rows of
+//! this front end: `settings`, `theme` and `grammars`; the slash menu (`slash_menu.zig`) shows
+//! them for the composer's `/` word. The navigation shows the settings (`settings/schema`) and
+//! their levels in a popup that takes every key. Typing filters the list of the level that shows
+//! (a fuzzy match: the matched characters show in the accent color); the better match comes
+//! first, and a tie keeps the list order. Up and Down move and wrap at the ends; a changed
+//! filter puts the cursor on the first row. Enter on a boolean setting gives it its other value;
+//! on another setting it opens its level in place: its values (a sub-list), the models, the
+//! themes, or a typed value (a number in its bounds, a text). A choice closes the navigation and
+//! waits in `chosen` for `settings/write` at the setting's scope. Escape goes back one level, to
+//! the filter and the row it left, and closes the navigation at its first level. The breadcrumb
+//! names the level (`Settings › mode`); each setting row shows its value in force. The theme
+//! under the cursor shows at once (`preview`); Escape from the themes ends the preview.
 
 const std = @import("std");
 const ymui = @import("ymui");
@@ -40,10 +41,16 @@ pub const STORE_BYTES_MAX = 256 * 1024;
 const TEXT_BYTES_MAX = 160;
 /// The rows of a level in view.
 pub const ROWS_SHOWN = 10;
-/// The levels under the top one: the settings, then a setting's level.
-pub const DEPTH_MAX = 2;
-/// The rows of the top level: the entries, the settings row, the grammars row and the settings.
-pub const ROWS_MAX = ENTRIES_MAX + 2 + schema_file.ENTRIES_MAX;
+/// The levels under the first one: a setting's level under the settings.
+pub const DEPTH_MAX = 1;
+/// The rows of this front end at the top level: `settings`, `theme` and `grammars`.
+pub const OWN_ROWS = 3;
+/// The rows of a level: at the top the entries and the own rows; the settings; a sub-list.
+pub const ROWS_MAX = ENTRIES_MAX + OWN_ROWS + schema_file.ENTRIES_MAX;
+/// The prefix of a skill's name in the top rows and in the composer.
+pub const SKILL_PREFIX = "skill:";
+/// The prefix of the commands of the front ends' own protocol: no row.
+const INTERNAL_PREFIX = "ymir-";
 pub const BREADCRUMB_BYTES_MAX = 16 + schema_file.KEY_BYTES_MAX;
 pub const NOTE_BYTES_MAX = 128;
 
@@ -53,8 +60,9 @@ comptime {
     assert(FILTER_BYTES_MAX <= std.math.maxInt(u8));
 }
 
-/// The level that shows. `settings` lists the settings alone; `models`, `themes`, `values`
-/// and `edit` belong to one setting (`Palette.setting`).
+/// A level of rows. `root` holds the commands, the skills and the own rows: the slash menu shows
+/// it. The navigation shows the others: `settings` lists the settings alone; `models`, `themes`,
+/// `values` and `edit` belong to one setting (`Palette.setting`).
 pub const Level = enum(u8) { root, settings, models, themes, values, edit };
 
 /// The filter line of the themes when it is empty.
@@ -94,6 +102,8 @@ pub const Chosen = union(enum) {
 pub const Action = union(enum) {
     /// Open the settings level.
     settings,
+    /// Open the themes.
+    themes,
     /// Run the setting at this index of the schema list: a toggle, or its level.
     open: u8,
     /// The command or the skill at this entry goes into the composer.
@@ -130,8 +140,9 @@ const Frame = struct {
 };
 
 pub const Palette = struct {
+    /// The navigation shows.
     shown: bool = false,
-    level: Level = .root,
+    level: Level = .settings,
     /// The index in `schema` of the setting whose level shows.
     setting: u8 = 0,
     /// The levels above the one that shows, the top first.
@@ -175,7 +186,8 @@ pub const Palette = struct {
         return palette.store.items[span.start..][0..span.len];
     }
 
-    pub fn open(palette: *Palette) void {
+    /// The navigation, at the settings.
+    pub fn open_settings(palette: *Palette) void {
         palette.shown = true;
         palette.top();
     }
@@ -187,7 +199,7 @@ pub const Palette = struct {
 
     fn top(palette: *Palette) void {
         palette.depth = 0;
-        palette.level = .root;
+        palette.level = .settings;
         palette.filter_len = 0;
         palette.cursor = 0;
         palette.note_len = 0;
@@ -195,6 +207,7 @@ pub const Palette = struct {
 
     /// Opens `level` under the one that shows; Escape comes back to this filter and row.
     fn push(palette: *Palette, level: Level, setting: u8) void {
+        assert(palette.shown);
         assert(palette.depth < DEPTH_MAX);
         assert(level != .root);
         palette.stack[palette.depth] = .{
@@ -212,7 +225,7 @@ pub const Palette = struct {
         palette.note_len = 0;
     }
 
-    /// Escape: back to the level above, with its filter and its row; the top level closes.
+    /// Escape: back to the level above, with its filter and its row; the first level closes.
     pub fn back(palette: *Palette) void {
         if (palette.depth == 0) return palette.close();
         palette.depth -= 1;
@@ -237,10 +250,17 @@ pub const Palette = struct {
         };
     }
 
-    /// The themes, under the level that shows, with the cursor on the theme in force.
+    /// The themes, under the level that shows, with the cursor on the theme in force. With no
+    /// navigation shown they are its first level: Escape closes it.
     pub fn open_themes(palette: *Palette, status: *const Status) void {
         const index = palette.schema.find("theme") orelse return;
-        palette.push(.themes, index);
+        if (palette.shown) {
+            palette.push(.themes, index);
+        } else {
+            palette.open_settings();
+            palette.level = .themes;
+            palette.setting = index;
+        }
         var buffer: [ROWS_MAX]Row = undefined;
         for (palette.rows(status, &buffer), 0..) |row, at| {
             if (row.marked) palette.cursor = @intCast(at);
@@ -336,7 +356,7 @@ pub const Palette = struct {
                 .setting => |setting| @fromBackingInt(setting.value),
                 .model, .typed, .toggle, .number, .text => null,
             },
-            .settings, .open, .insert, .grammars => null,
+            .settings, .themes, .open, .insert, .grammars => null,
         };
     }
 
@@ -363,9 +383,16 @@ pub const Palette = struct {
         palette.store.clearRetainingCapacity();
         palette.loaded = true;
         for (commands.commands) |command| {
+            // The front ends' own protocol (`/ymir-mode`), not for typing.
+            if (std.mem.startsWith(u8, command.name, INTERNAL_PREFIX)) continue;
             try palette.add(gpa, .command, command.name, command.description);
         }
-        for (commands.skills) |skill| try palette.add(gpa, .skill, skill.name, skill.description);
+        for (commands.skills) |skill| {
+            var name_buffer: [TEXT_BYTES_MAX]u8 = undefined;
+            const name = std.mem.print(&name_buffer, SKILL_PREFIX ++ "{s}", .{skill.name}) catch
+                markdown.clip_utf8(skill.name, TEXT_BYTES_MAX);
+            try palette.add(gpa, .skill, name, skill.description);
+        }
         for (models.models) |model| {
             var name_buffer: [TEXT_BYTES_MAX]u8 = undefined;
             const name = std.mem.print(&name_buffer, "{s}/{s}", .{ model.provider, model.id }) catch
@@ -436,15 +463,36 @@ pub const Palette = struct {
     }
 
     /// The rows of the level that shows, which the filter keeps, the better match first; rows
-    /// of one score keep the list order (at the top: the commands, the settings row, the
-    /// settings).
+    /// of one score keep the list order.
     pub fn rows(
         palette: *const Palette,
         status: *const Status,
         buffer: *[ROWS_MAX]Row,
     ) []const Row {
+        return palette.level_rows(palette.level, palette.filter(), status, buffer);
+    }
+
+    /// The top rows that `needle` keeps, the better match first; rows of one score keep the
+    /// list order: the commands, the skills, then the own rows.
+    pub fn top_rows(
+        palette: *const Palette,
+        needle: []const u8,
+        status: *const Status,
+        buffer: *[ROWS_MAX]Row,
+    ) []const Row {
+        return palette.level_rows(.root, needle, status, buffer);
+    }
+
+    fn level_rows(
+        palette: *const Palette,
+        level: Level,
+        needle: []const u8,
+        status: *const Status,
+        buffer: *[ROWS_MAX]Row,
+    ) []const Row {
+        assert(needle.len <= FILTER_BYTES_MAX);
         var count: usize = 0;
-        switch (palette.level) {
+        switch (level) {
             .root => {
                 for (palette.entries.items, 0..) |entry, index| {
                     if (entry.kind == .model) continue;
@@ -455,19 +503,10 @@ pub const Palette = struct {
                     };
                     count += 1;
                 }
-                buffer[count] = .{
-                    .label = "settings",
-                    .detail = "the settings and their values",
-                    .action = .settings,
-                };
-                count += 1;
-                buffer[count] = .{
-                    .label = "grammars",
-                    .detail = "the tree-sitter grammars of the project's languages",
-                    .action = .grammars,
-                };
-                count += 1;
-                count += palette.setting_rows(status, buffer[count..]);
+                for (OWN) |own| {
+                    buffer[count] = own;
+                    count += 1;
+                }
             },
             .settings => count = palette.setting_rows(status, buffer),
             .models => {
@@ -529,7 +568,7 @@ pub const Palette = struct {
         var kept: usize = 0;
         var runs: [FILTER_BYTES_MAX]Span = undefined;
         for (buffer[0..count]) |row| {
-            const found = fuzzy_match(row.label, palette.filter(), &runs) orelse continue;
+            const found = fuzzy_match(row.label, needle, &runs) orelse continue;
             buffer[kept] = row;
             buffer[kept].score = match_score(row.label, found);
             kept += 1;
@@ -586,16 +625,13 @@ pub const Palette = struct {
                 if (listed.len == 0) return null;
                 const action = listed[@min(palette.cursor, listed.len - 1)].action;
                 switch (action) {
-                    .settings => palette.push(.settings, 0),
                     .open => |index| {
                         const toggled = palette.open_setting(index, status) orelse return null;
                         palette.close();
                         return toggled;
                     },
-                    .insert, .grammars => {
-                        palette.close();
-                        return action;
-                    },
+                    // The top rows show in the slash menu, not in the navigation.
+                    .settings, .themes, .insert, .grammars => unreachable,
                     .chosen => |chosen| {
                         if (chosen == .typed) palette.keep_typed(palette.filter());
                         palette.close();
@@ -766,7 +802,8 @@ pub const Palette = struct {
             });
             const mark = if (row.marked) "●" else " ";
             _ = try ymui.label(ctx, @src(), mark, .{ .color = .accent, .wrap = .none });
-            try draw_matched(ctx, row.label, palette.filter(), if (selected) .strong else .text);
+            const color: ymui.command.ColorToken = if (selected) .strong else .text;
+            try draw_matched(ctx, row.label, palette.filter(), color, .ui);
             _ = try ymui.label(ctx, @src(), row.detail, .{ .color = .muted, .wrap = .none });
             ymui.row_end(ctx);
         }
@@ -785,6 +822,17 @@ pub const Palette = struct {
     }
 };
 
+/// The rows of this front end at the top level.
+const OWN = [OWN_ROWS]Row{
+    .{ .label = "settings", .detail = "the settings and their values", .action = .settings },
+    .{ .label = "theme", .detail = "the color theme, with a preview", .action = .themes },
+    .{
+        .label = "grammars",
+        .detail = "the tree-sitter grammars of the project's languages",
+        .action = .grammars,
+    },
+};
+
 /// The values a number key takes, as a note says them.
 const NUMBER_ABOUT =
     std.fmt.comptimePrint("a whole number of {d} or more", .{schema_file.NUMBER_MIN});
@@ -794,7 +842,7 @@ fn score_greater(_: void, a: Row, b: Row) bool {
 }
 
 /// The row after (or before) `cursor` among `count` rows; past an end it wraps to the other.
-fn step_cursor(cursor: u32, count: usize, up: bool) u32 {
+pub fn step_cursor(cursor: u32, count: usize, up: bool) u32 {
     assert(count > 0);
     const last: u32 = @intCast(count - 1);
     const at = @min(cursor, last);
@@ -803,17 +851,18 @@ fn step_cursor(cursor: u32, count: usize, up: bool) u32 {
 }
 
 /// The label with the characters that the filter matched in the accent color.
-fn draw_matched(
+pub fn draw_matched(
     ctx: *Context,
     label: []const u8,
     typed_filter: []const u8,
     color: ymui.command.ColorToken,
+    role: ymui.metrics.TextRole,
 ) Error!void {
     var runs_buffer: [FILTER_BYTES_MAX]Span = undefined;
     const found = fuzzy_match(label, typed_filter, &runs_buffer);
     const runs = if (found) |matched| matched.runs else &.{};
     if (runs.len == 0) {
-        _ = try ymui.label(ctx, @src(), label, .{ .color = color, .wrap = .none });
+        _ = try ymui.label(ctx, @src(), label, .{ .role = role, .color = color, .wrap = .none });
         return;
     }
     _ = try ymui.row_begin(ctx, @src(), .{ .height = .{ .fixed = ctx.metrics.line } });
@@ -824,6 +873,7 @@ fn draw_matched(
             const plain = label[at..run.start];
             _ = try ymui.label(ctx, @src(), plain, .{
                 .key = .{ .number = segment },
+                .role = role,
                 .color = color,
                 .wrap = .none,
             });
@@ -832,6 +882,7 @@ fn draw_matched(
         _ = try ymui.label(ctx, @src(), label[run.start..][0..run.len], .{
             .key = .{ .number = segment },
             .tag = "palette_match",
+            .role = role,
             .color = .accent,
             .wrap = .none,
         });
@@ -839,7 +890,8 @@ fn draw_matched(
         at = run.start + run.len;
     }
     if (at < label.len) {
-        _ = try ymui.label(ctx, @src(), label[at..], .{ .color = color, .wrap = .none });
+        const rest = label[at..];
+        _ = try ymui.label(ctx, @src(), rest, .{ .role = role, .color = color, .wrap = .none });
     }
     ymui.row_end(ctx);
 }
@@ -847,7 +899,7 @@ fn draw_matched(
 fn hint(level: Level) []const u8 {
     return switch (level) {
         .root => "type to filter · ↑↓ · Enter run · Esc close",
-        .settings => "type to filter · ↑↓ · Enter open or toggle · Esc back",
+        .settings => "type to filter · ↑↓ · Enter open or toggle · Esc close",
         .models, .values => "type to filter · ↑↓ · Enter choose · Esc back",
         .themes => "type to filter · ↑↓ preview · Enter choose · Esc restore",
         .edit => "type a value · Enter set · Esc back",
@@ -1015,33 +1067,46 @@ fn labels_equal(wanted: []const []const u8, listed: []const Row) !void {
     for (wanted, listed) |label, row| try testing.expectEqualStrings(label, row.label);
 }
 
-test "palette: no filter lists the commands, the settings and grammars rows, then every setting with its value" {
+test "palette: the top rows are the commands, the skills as skill:NAME and the own rows; the settings level lists each setting" {
     const gpa = testing.allocator;
     var palette: Palette = .{};
     defer palette.deinit(gpa);
     var status: Status = .{};
     const commands: wire.CommandsListResult = .{
-        .commands = &.{.{ .name = "ymir-mode", .description = "Set the mode" }},
+        .commands = &.{
+            .{ .name = "ymir-mode", .description = "Set the mode" },
+            .{ .name = "compact", .description = "Compact the context" },
+        },
         .skills = &.{.{ .name = "zig-lang", .description = "Zig" }},
     };
     try palette.fill(gpa, commands, .{}, &.{});
-    palette.open();
+    var buffer: [ROWS_MAX]Row = undefined;
+    // `ymir-` commands are the front ends' own protocol: no row.
+    const top = palette.top_rows("", &status, &buffer);
+    try labels_equal(&.{ "compact", "skill:zig-lang", "settings", "theme", "grammars" }, top);
+    try testing.expectEqualStrings("Compact the context", top[0].detail);
+    try testing.expectEqualStrings("Zig", top[1].detail);
+    try testing.expectEqual(Action{ .insert = 1 }, top[1].action);
+    try testing.expectEqual(Action.settings, top[2].action);
+    try testing.expectEqual(Action.themes, top[3].action);
+    try testing.expectEqual(Action.grammars, top[4].action);
+    // The word after `/` filters them.
+    try labels_equal(&.{"skill:zig-lang"}, palette.top_rows("zig", &status, &buffer));
+    try testing.expectEqual(0, palette.top_rows("qqq", &status, &buffer).len);
+
+    palette.open_settings();
+    try testing.expectEqual(Level.settings, palette.level);
     palette.schema.take("search", .{ .string = "rg" });
     status.set_setting("model", .{ .string = "fake/one" });
-    var buffer: [ROWS_MAX]Row = undefined;
     const listed = palette.rows(&status, &buffer);
-    try testing.expectEqual(4 + schema_file.KNOWN.len, listed.len);
-    try testing.expectEqualStrings("ymir-mode", listed[0].label);
-    try testing.expectEqualStrings("zig-lang", listed[1].label);
-    try testing.expectEqualStrings("settings", listed[2].label);
-    try testing.expectEqualStrings("grammars", listed[3].label);
-    try testing.expectEqualStrings("model", listed[4].label);
-    try testing.expectEqualStrings("fake/one", listed[4].detail);
-    const search = 4 + palette.schema.find("search").?;
+    try testing.expectEqual(schema_file.KNOWN.len, listed.len);
+    try testing.expectEqualStrings("model", listed[0].label);
+    try testing.expectEqualStrings("fake/one", listed[0].detail);
+    const search = palette.schema.find("search").?;
     try testing.expectEqualStrings("rg", listed[search].detail);
 }
 
-test "palette: the better match first, a command or a setting; a tie keeps the commands first" {
+test "palette: the better match first; a tie keeps the list order" {
     const gpa = testing.allocator;
     var palette: Palette = .{};
     defer palette.deinit(gpa);
@@ -1062,26 +1127,20 @@ test "palette: the better match first, a command or a setting; a tie keeps the c
         .{ .key = "other", .type = .string, .scopes = &.{.session} },
     };
     try palette.fill(gpa, commands, .{}, &settings);
-    palette.open();
     var buffer: [ROWS_MAX]Row = undefined;
     // The settings row starts with "set": it comes before the command that holds it.
-    set_filter(&palette, "set");
-    try labels_equal(&.{ "settings", "reload_settings" }, palette.rows(&status, &buffer));
-    try testing.expectEqual(Action.settings, palette.rows(&status, &buffer)[0].action);
+    const set = palette.top_rows("set", &status, &buffer);
+    try labels_equal(&.{ "settings", "reload_settings" }, set);
+    try testing.expectEqual(Action.settings, set[0].action);
+    // The top rows have no setting.
+    try labels_equal(&.{"mode"}, palette.top_rows("MODE", &status, &buffer));
     // The label's start, a word start (the shorter label first, then the list order), the
     // inside of a word, the characters with gaps.
+    palette.open_settings();
     set_filter(&palette, "MODE");
-    const wanted = [_][]const u8{ "mode", "mode", "ymir-mode", "alpha_mode", "xmodex", "mo_de_x" };
-    const listed = palette.rows(&status, &buffer);
-    try labels_equal(&wanted, listed);
-    // A tie: the command first, then the setting.
-    try testing.expect(listed[0].action == .insert);
-    try testing.expect(listed[1].action == .open);
-    // The settings level has no commands and no settings row.
-    palette.push(.settings, 0);
-    set_filter(&palette, "mode");
     const kept = palette.rows(&status, &buffer);
     try labels_equal(&.{ "mode", "alpha_mode", "xmodex", "mo_de_x" }, kept);
+    try testing.expect(kept[0].action == .open);
     set_filter(&palette, "zz");
     try testing.expectEqual(0, palette.rows(&status, &buffer).len);
 }
@@ -1157,11 +1216,8 @@ test "palette: Enter opens a level in place; Escape comes back to its filter and
     var status: Status = .{};
     status.set_setting("search", .{ .string = "rg" });
     try palette.fill(gpa, .{}, .{}, &.{});
-    palette.open();
+    palette.open_settings();
     var path_buffer: [BREADCRUMB_BYTES_MAX]u8 = undefined;
-    try testing.expectEqualStrings("/", palette.breadcrumb(&path_buffer));
-    set_filter(&palette, "set");
-    palette.push(.settings, 0);
     try testing.expectEqualStrings("Settings", palette.breadcrumb(&path_buffer));
     try testing.expectEqual(0, palette.filter().len);
     set_filter(&palette, "sea");
@@ -1181,10 +1237,8 @@ test "palette: Enter opens a level in place; Escape comes back to its filter and
     try testing.expectEqualStrings("sea", palette.filter());
     try testing.expectEqual(0, palette.cursor);
     palette.back();
-    try testing.expectEqual(Level.root, palette.level);
-    try testing.expectEqualStrings("set", palette.filter());
-    palette.back();
     try testing.expect(!palette.shown);
+    try testing.expectEqual(Level.settings, palette.level);
     try testing.expectEqual(1, drop_last_codepoint("aé"));
 }
 
@@ -1203,11 +1257,11 @@ test "palette: Enter on a boolean writes its other value at the key's scope, and
         .{ .key = "auto_download", .type = .boolean, .scopes = &.{ .global, .project } },
     };
     try palette.fill(gpa, .{}, .{}, &settings);
-    palette.open();
+    palette.open_settings();
     const preferred = palette.open_setting(0, &status).?;
     const turned_off: Action = .{ .chosen = .{ .toggle = .{ .entry = 0, .on = false } } };
     try testing.expectEqual(turned_off, preferred);
-    try testing.expectEqual(Level.root, palette.level);
+    try testing.expectEqual(Level.settings, palette.level);
     const preferred_write = palette.write_of(preferred.chosen).?;
     try testing.expectEqualStrings("codemode_preferred", preferred_write.key);
     try testing.expectEqual(wire.Value{ .bool = false }, preferred_write.value);
@@ -1234,7 +1288,7 @@ test "palette: a typed number out of its bounds stays with a note; one in them c
         .{ .key = "fallback", .type = .string, .scopes = &.{.session} },
     };
     try palette.fill(gpa, .{}, .{}, &settings);
-    palette.open();
+    palette.open_settings();
     try testing.expectEqual(null, palette.open_setting(0, &status));
     try testing.expectEqual(Level.edit, palette.level);
     var path_buffer: [BREADCRUMB_BYTES_MAX]u8 = undefined;
@@ -1256,9 +1310,9 @@ test "palette: a typed number out of its bounds stays with a note; one in them c
     try testing.expectEqualStrings(word, palette.note());
     set_filter(&palette, "2000");
     try testing.expect(palette.commit_edit() != null);
-    try testing.expectEqual(Level.root, palette.level);
+    try testing.expectEqual(Level.settings, palette.level);
     try testing.expect(!palette.shown);
-    palette.open();
+    palette.open_settings();
     try testing.expectEqual(null, palette.open_setting(0, &status));
     set_filter(&palette, "30");
     const chosen = palette.commit_edit().?;
@@ -1270,7 +1324,7 @@ test "palette: a typed number out of its bounds stays with a note; one in them c
     try testing.expectEqual(wire.WriteScope.session, write.scope);
 
     // A text: empty is no value; another text writes.
-    palette.open();
+    palette.open_settings();
     try testing.expectEqual(null, palette.open_setting(1, &status));
     try testing.expectEqual(null, palette.commit_edit());
     try testing.expectEqualStrings("fallback: type a value", palette.note());
@@ -1285,7 +1339,7 @@ test "palette: new settings keep a setting's level on its key; with no such key 
     var palette: Palette = .{};
     defer palette.deinit(gpa);
     var status: Status = .{};
-    palette.open();
+    palette.open_settings();
     _ = palette.open_setting(palette.schema.find("search").?, &status);
     try testing.expectEqual(Level.values, palette.level);
     const with_search = [_]wire.SettingSchema{
@@ -1298,7 +1352,7 @@ test "palette: new settings keep a setting's level on its key; with no such key 
         .{ .key = "mode", .type = .string, .scopes = &.{.session} },
     };
     try palette.fill(gpa, .{}, .{}, &without);
-    try testing.expectEqual(Level.root, palette.level);
+    try testing.expectEqual(Level.settings, palette.level);
     try testing.expectEqual(0, palette.depth);
 }
 
@@ -1311,7 +1365,7 @@ test "palette: a typed provider/id that the list does not hold is a row; a liste
         .models = &.{.{ .provider = "fake", .id = "one", .name = "Fake One" }},
     };
     try palette.fill(gpa, .{}, models, &.{});
-    palette.open();
+    palette.open_settings();
     palette.push(.models, palette.schema.find("model").?);
     var buffer: [ROWS_MAX]Row = undefined;
     const cases = [_]struct { filter: []const u8, typed_row: bool }{

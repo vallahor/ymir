@@ -1,6 +1,7 @@
-//! The grammar card through the ymui testing renderer: it shows when a grammar is missing, its
-//! keys ask for the install (all or the chosen ones), hide it (not now) or write `never` for the
-//! project; `never` keeps it hidden on open, the palette's `grammars` row asks for it, and the
+//! The grammar card through the ymui testing renderer: it shows when a grammar is missing. On the
+//! first open it is a notice that leaves the keys to the prompt, and its buttons answer; the card
+//! that the user asked for takes the keys. Its answers ask for the install (all or the chosen
+//! ones), hide it (not now) or write `never` for the project; `never` keeps it hidden on open, the palette's `grammars` row asks for it, and the
 //! install's events show each grammar's step and its failure.
 
 const std = @import("std");
@@ -72,6 +73,12 @@ const Screen = struct {
         try screen.settle();
     }
 
+    /// The card that the `/grammars` command asked for: it takes the keys.
+    fn ask(screen: *Screen) !void {
+        screen.app.grammars.fill(CENSUS, .asked, false);
+        try screen.settle();
+    }
+
     /// An event line of the server through `link.apply`.
     fn apply(screen: *Screen, line: []const u8) !void {
         const arena = screen.arena.allocator();
@@ -94,11 +101,11 @@ fn expect_ids(expected: []const []const u8, actual: []const []const u8) !void {
     for (expected, actual) |want, got| try testing.expectEqualStrings(want, got);
 }
 
-test "grammar card: a missing grammar shows the card with its languages; a installs all" {
+test "grammar card: the card asked for shows its languages, takes every key; a installs all" {
     var screen: Screen = .{};
     try screen.init();
     defer screen.deinit();
-    try screen.offer(false);
+    try screen.ask();
     const card = &screen.app.grammars;
     try testing.expect(card.visible());
     try testing.expect(screen.ctx.find_tag("grammar_card") != null);
@@ -123,7 +130,7 @@ test "grammar card: the install's events show each step and a failure in one lin
     var screen: Screen = .{};
     try screen.init();
     defer screen.deinit();
-    try screen.offer(false);
+    try screen.ask();
     try screen.t.type_char('a');
     try screen.settle();
     _ = screen.app.take_intent();
@@ -153,7 +160,7 @@ test "grammar card: c chooses the grammars; Enter with none chosen starts nothin
     var screen: Screen = .{};
     try screen.init();
     defer screen.deinit();
-    try screen.offer(false);
+    try screen.ask();
     try screen.t.type_char('c');
     try screen.settle();
     try testing.expectEqual(grammar_card_file.Mode.choose, screen.app.grammars.mode);
@@ -175,7 +182,7 @@ test "grammar card: n writes never at the project scope and hides the card" {
     var screen: Screen = .{};
     try screen.init();
     defer screen.deinit();
-    try screen.offer(false);
+    try screen.ask();
     try screen.t.type_char('n');
     try screen.settle();
     try testing.expectEqual(Intent.grammars_never, screen.app.take_intent());
@@ -190,12 +197,12 @@ test "grammar card: l and Escape hide it for now with no request" {
     var screen: Screen = .{};
     try screen.init();
     defer screen.deinit();
-    try screen.offer(false);
+    try screen.ask();
     try screen.t.type_char('l');
     try screen.settle();
     try testing.expect(!screen.app.grammars.visible());
     try testing.expectEqual(Intent.none, screen.app.take_intent());
-    try screen.offer(false);
+    try screen.ask();
     try screen.t.press_key(.escape, .{});
     try screen.settle();
     try testing.expect(!screen.app.grammars.visible());
@@ -228,7 +235,7 @@ test "grammar card: never keeps it hidden on open; nothing missing shows nothing
     try testing.expect(screen.ctx.find_tag("grammar_card") != null);
 }
 
-test "grammar card: the first open asks for the census once; the palette's grammars row asks again" {
+test "grammar card: the first open asks for the census once; the menu's grammars row asks again" {
     var screen: Screen = .{};
     try screen.init();
     defer screen.deinit();
@@ -246,5 +253,58 @@ test "grammar card: the first open asks for the census once; the palette's gramm
     try screen.t.press_key(.enter, .{});
     try screen.settle();
     try testing.expect(!app.palette.shown);
+    try testing.expectEqualStrings("", app.composer.text());
     try testing.expectEqual(Intent{ .grammars_status = .asked }, app.take_intent());
+}
+
+test "grammar card: the first open's card is a notice: the prompt keeps the keys, buttons answer" {
+    var screen: Screen = .{};
+    try screen.init();
+    defer screen.deinit();
+    try screen.offer(false);
+    const card = &screen.app.grammars;
+    try testing.expect(card.notice());
+    try testing.expect(screen.ctx.find_tag("grammar_card") != null);
+    // The keys go to the prompt, also the card's letters and Escape.
+    try screen.t.write_text("an");
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("an", screen.app.composer.text());
+    try testing.expect(card.visible());
+    try testing.expectEqual(Intent.none, screen.app.take_intent());
+    // Not now hides it with no request.
+    try screen.t.click_tag(screen.ctx, "grammar_later");
+    try screen.settle();
+    try testing.expect(!card.visible());
+    try testing.expectEqual(Intent.none, screen.app.take_intent());
+    // Never writes the project's never.
+    try screen.offer(false);
+    try screen.t.click_tag(screen.ctx, "grammar_never");
+    try screen.settle();
+    try testing.expect(!card.visible());
+    try testing.expectEqual(Intent.grammars_never, screen.app.take_intent());
+    // Choose takes the keys until Escape, which comes back to the notice.
+    try screen.offer(false);
+    try screen.t.click_tag(screen.ctx, "grammar_choose");
+    try screen.settle();
+    try testing.expectEqual(grammar_card_file.Mode.choose, card.mode);
+    try testing.expect(!card.notice());
+    try screen.t.type_char('x');
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("an", screen.app.composer.text());
+    try testing.expect(card.notice());
+    // Install all: the install's steps show in the notice; the prompt keeps the keys; Close
+    // hides it.
+    try screen.t.click_tag(screen.ctx, "grammar_install");
+    try screen.settle();
+    try testing.expectEqual(Intent.grammars_install, screen.app.take_intent());
+    try expect_ids(&.{ "json", "python" }, try screen.install_ids());
+    try testing.expectEqual(grammar_card_file.Mode.progress, card.mode);
+    try screen.t.type_char('!');
+    try screen.settle();
+    try testing.expectEqualStrings("an!", screen.app.composer.text());
+    try screen.t.click_tag(screen.ctx, "grammar_close");
+    try screen.settle();
+    try testing.expect(!card.visible());
 }
