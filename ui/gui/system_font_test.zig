@@ -18,7 +18,10 @@ test "gui font: native optical size follows logical size, not density" {
     // At equal raster size the atlas must still distinguish the two optical outlines.
     try std.testing.expectEqual(retina.slot, a.next().?.glyph.font.index >> 16);
     try std.testing.expectEqual(larger.slot, b.next().?.glyph.font.index >> 16);
-    const scale: @import("paint.zig").Scale = .{ .logical = .{ .width = 100, .height = 50 }, .density = 2 };
+    const scale: @import("paint.zig").Scale = .{
+        .logical = .{ .width = 100, .height = 50 },
+        .density = 2,
+    };
     const measured = @import("paint.zig").measure(&fonts, .small, "A", scale);
     try std.testing.expectEqual(@ceil(a.pen) / 2, measured.width);
 }
