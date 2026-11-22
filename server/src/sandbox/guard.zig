@@ -279,21 +279,31 @@ pub fn required(profile: *const Profile) Capabilities {
     return need;
 }
 
-/// The profile a start gets from the `sandbox` setting (its JSON text): null only when the
-/// setting is `"off"`. The mode does not enter: the sandbox is on in every mode.
-pub fn profile_for(sandbox_setting: []const u8, profile: *const Profile) ?*const Profile {
+/// Is the sandbox on by the `sandbox` setting (its JSON text)? Only `"off"` turns it off;
+/// another value is on, so a bad value keeps the sandbox. The mode does not enter: the
+/// sandbox is on in every mode.
+pub fn sandbox_on(sandbox_setting: []const u8) bool {
     const text = sandbox_setting;
     const quoted = text.len >= 2 and text[0] == '"' and text[text.len - 1] == '"';
     const word = if (quoted) text[1 .. text.len - 1] else "";
-    // Another value is on: the sandbox stays.
     return switch (std.meta.stringToEnum(SandboxSwitch, word) orelse .on) {
-        .on => profile,
-        .off => null,
+        .on => true,
+        .off => false,
     };
 }
 
 /// The words of the `sandbox` setting (`settings/table.zig` SANDBOX_VALUES).
-const SandboxSwitch = enum { on, off };
+pub const SandboxSwitch = enum { on, off };
+
+/// The most bytes of `switch_header`: the longest mode word and " · no sandbox".
+pub const SWITCH_HEADER_MAX = 32;
+const MODE_WORD_MAX = 16;
+
+/// The session header of the two switches: `full · sandbox` or `full · no sandbox`.
+pub fn switch_header(buffer: *[SWITCH_HEADER_MAX]u8, mode_word: []const u8, on: bool) []const u8 {
+    assert(mode_word.len <= MODE_WORD_MAX);
+    return std.mem.print(buffer, "{s} \u{b7} {s}", .{ mode_word, if (on) "sandbox" else "no sandbox" }) catch unreachable;
+}
 
 pub const SpawnError = error{ CapabilityMissing, OutOfMemory };
 
@@ -543,6 +553,16 @@ fn line_for(profile: *const Profile, path: []const u8, buffer: []u8) ?[]const u8
 
 const testing = std.testing;
 
+test "sandbox guard: the switch is off only for \"off\"; the header names the mode and the switch" {
+    try testing.expect(!sandbox_on("\"off\""));
+    try testing.expect(sandbox_on("\"on\""));
+    try testing.expect(sandbox_on("\"turbo\""));
+    try testing.expect(sandbox_on("false"));
+    var buffer: [SWITCH_HEADER_MAX]u8 = undefined;
+    try testing.expectEqualStrings("full \u{b7} sandbox", switch_header(&buffer, "full", true));
+    try testing.expectEqualStrings("read-only \u{b7} no sandbox", switch_header(&buffer, "read-only", false));
+}
+
 test "sandbox guard: capabilities, status and the header" {
     const mac: Guard = .{ .kind = .seatbelt, .available = true };
     try testing.expectEqualStrings("sandbox", mac.status().header());
@@ -575,12 +595,12 @@ test "sandbox guard: on by default in every mode, with the allowlist network" {
     defer arena_state.deinit();
     for (table.find("mode").?.choices) |mode| {
         _ = mode;
-        const chosen = profile_for(sandbox_default, &profile) orelse return error.TestUnexpectedResult;
+        try testing.expect(sandbox_on(sandbox_default));
         var missing: Capabilities = .empty;
-        const options = try prepare(arena_state.allocator(), &mac, .{ .profile = chosen, .options = .{ .argv = &.{"/bin/true"}, .env = &.{} } }, &missing);
+        const options = try prepare(arena_state.allocator(), &mac, .{ .profile = &profile, .options = .{ .argv = &.{"/bin/true"}, .env = &.{} } }, &missing);
         try testing.expectEqualStrings(seatbelt.SANDBOX_EXEC, options.argv[0]);
     }
-    try testing.expectEqual(@as(?*const Profile, null), profile_for("\"off\"", &profile));
+    try testing.expect(!sandbox_on("\"off\""));
 }
 
 test "sandbox guard: what a profile needs" {

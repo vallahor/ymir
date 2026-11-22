@@ -114,6 +114,49 @@ test "harness procs: output, exit code and the warm shell" {
     try testing.expectEqualStrings("", second.output);
 }
 
+const FakeSwitch = struct {
+    on: bool,
+
+    fn read(context: *anyopaque) bool {
+        const fake: *FakeSwitch = @ptrCast(@alignCast(context));
+        return fake.on;
+    }
+};
+
+test "harness procs: the sandbox switch is asked at each command; off starts the command with no profile" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    // A profile this guard cannot apply: a sandboxed start is refused.
+    var switch_state: FakeSwitch = .{ .on = true };
+    try fixture.procs.start(.{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .clock = fixture.system.clock(),
+        .guard = PLAIN,
+        .profiles = &.{Profile{ .write_roots = &.{fixture.root} }},
+        .root = fixture.root,
+        .env = fixture.env,
+        .spill_dir = fixture.spill,
+        .bash = BASH,
+        .warm = false,
+        .sandbox = .{ .context = &switch_state, .on_fn = FakeSwitch.read },
+    });
+    defer fixture.deinit();
+
+    const refused = try fixture.run(.{ .command = "echo ran" });
+    try testing.expect(!refused.end.success());
+    try testing.expect(refused.missing.contains(.file_write));
+    switch_state.on = false;
+    const plain = try fixture.run(.{ .command = "echo ran" });
+    try testing.expect(plain.end.success());
+    try testing.expectEqualStrings("ran\n", plain.output);
+    // On again: the next command is refused again.
+    switch_state.on = true;
+    const again = try fixture.run(.{ .command = "echo ran" });
+    try testing.expect(!again.end.success());
+}
+
 test "harness procs: a new environment reaches the next shell; the warm shell of the old one goes" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;

@@ -447,6 +447,8 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .secrets = &secrets,
         .guard = sandbox_guard,
         .bash = try procs_module.find_bash(arena, io, shell_env) orelse "",
+        .settings_files = settings_files,
+        .stamps = loaded.stamps,
     }) catch return fail.send(out, session_id, "the session runner did not open: the tools did not start");
     defer session_tools.deinit(gpa, io);
     // The MCP servers the user trusted for this project. They outlive the agent, which calls
@@ -607,7 +609,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     // The Claude Code backend: on the child route its child starts at the session's open,
     // under the shells' sandbox with the network on and Claude's own trees writable.
     const claude_own = try claude_settings.own_trees(arena, folders.home, init.environ_map.get("CLAUDE_CONFIG_DIR") orelse "");
-    var claude_profile: ?profile_module.Profile = if (session_tools.profiles[0]) |profile| claude_settings.sandbox_profile(profile, claude_own) else null;
+    var claude_profile: ?profile_module.Profile = if (session_tools.start_profile()) |profile| claude_settings.sandbox_profile(profile, claude_own) else null;
     var claude_agent: claude_module.ClaudeAgent = .init(gpa, io, system_clock.clock(), .{
         .env = shell_env,
         .path_env = init.environ_map.get("PATH") orelse "",
@@ -780,7 +782,8 @@ fn worker_turn(gpa: std.mem.Allocator, runner: *Runner, loop: *loop_module.Loop,
     try codec.write_string(&line.writer, session_id);
     try line.writer.writeAll(",\"input\":{\"text\":");
     try codec.write_string(&line.writer, prompt_text);
-    try line.writer.writeAll("}}}");
+    // An agent wrote the task: a text that only the user may send is refused.
+    try line.writer.writeAll("},\"author\":{\"id\":\"" ++ runner_module.AGENT_VIA ++ "\",\"name\":\"\",\"via\":\"" ++ runner_module.AGENT_VIA ++ "\"}}}");
     try runner.handle_line(line.written());
     var events: [EVENTS_MAX]loop_module.Event = undefined;
     var sent: u32 = 0;
@@ -1363,7 +1366,7 @@ fn start_mcp(gpa: std.mem.Allocator, io: std.Io, clock: Clock, arena: std.mem.Al
     const session_tools = inputs.session_tools;
     const sandbox: mcp.stdio.Sandbox = .{
         .guard = &session_tools.guard,
-        .profile = if (session_tools.profiles[0]) |*profile| profile else null,
+        .profile = if (session_tools.start_profile() != null) &session_tools.profiles[0].? else null,
     };
     try servers.start(gpa, io, clock, configs[0..count], sandbox, .{}, mcp.servers.STARTUP_TIMEOUT_MS, stop);
     if (servers.failure()) |failed| {
@@ -1404,6 +1407,8 @@ const SessionTools = struct {
     proxy: proxy_module.Proxy,
     proxy_on: bool,
     profiles: [1]?profile_module.Profile,
+    /// The user's `sandbox` switch; the shells ask it at each command.
+    sandbox: SandboxSetting,
     /// The sandbox of the MCP stdio servers too.
     guard: guard_module.Guard,
     harness: Harness,
@@ -1422,6 +1427,10 @@ const SessionTools = struct {
         guard: guard_module.Guard,
         /// Empty: no bash on this machine (the bash tool says so).
         bash: []const u8,
+        /// The settings files the sandbox switch reads again when one changes, and their
+        /// stamps when `stack` was read.
+        settings_files: files.Files = .{},
+        stamps: files.Stamps = .initFill(.{}),
     };
 
     /// The profile and the list live in `arena` and `gpa`; `arena` must outlive the tools.
@@ -1461,7 +1470,14 @@ const SessionTools = struct {
             },
         });
         const sandbox = (try settings_layers.merge(arena, inputs.stack, "sandbox")).value orelse "\"on\"";
-        session_tools.profiles = .{if (guard_module.profile_for(sandbox, &profile) != null) profile else null};
+        session_tools.profiles = .{profile};
+        session_tools.sandbox = .{
+            .gpa = gpa,
+            .io = io,
+            .files = inputs.settings_files,
+            .stamps = inputs.stamps,
+            .on_now = guard_module.sandbox_on(sandbox),
+        };
         session_tools.guard = inputs.guard;
         try session_tools.harness.init(.{
             .gpa = gpa,
@@ -1476,7 +1492,14 @@ const SessionTools = struct {
             .spill_run = inputs.spill_run,
             .secrets = inputs.secrets,
             .bash = inputs.bash,
+            .sandbox = session_tools.sandbox.procs_switch(),
         });
+    }
+
+    /// The profile of a child that starts now and runs on (the claude child, an MCP server):
+    /// null when the switch is off.
+    fn start_profile(session_tools: *SessionTools) ?profile_module.Profile {
+        return if (session_tools.sandbox.on()) session_tools.profiles[0] else null;
     }
 
     fn deinit(session_tools: *SessionTools, gpa: std.mem.Allocator, io: std.Io) void {
@@ -1514,6 +1537,45 @@ const SessionTools = struct {
             }
         }
         return out.items;
+    }
+};
+
+/// The user's `sandbox` setting for the shells. Each command reads the settings files again
+/// when one changed (time or size), so a `/ymir-sandbox` write or a hand edit holds from the
+/// next command. A file that does not read or parse keeps the switch in force, as the
+/// runner keeps its settings in force. Must not move after `procs_switch`.
+const SandboxSetting = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    files: files.Files,
+    stamps: files.Stamps,
+    on_now: bool,
+    /// The shells of the tools and the runner ask from their own threads.
+    mutex: std.Io.Mutex = .init,
+
+    fn procs_switch(setting: *SandboxSetting) procs_module.SandboxSwitch {
+        return .{ .context = setting, .on_fn = on_entry };
+    }
+
+    fn on_entry(context: *anyopaque) bool {
+        const setting: *SandboxSetting = @ptrCast(@alignCast(context));
+        return setting.on();
+    }
+
+    fn on(setting: *SandboxSetting) bool {
+        setting.mutex.lockUncancelable(setting.io);
+        defer setting.mutex.unlock(setting.io);
+        const now = files.stamps_of(setting.io, std.Io.Dir.cwd(), setting.files) catch return setting.on_now;
+        if (files.stamps_equal(&now, &setting.stamps)) return setting.on_now;
+        var scratch: std.heap.ArenaAllocator = .init(setting.gpa);
+        defer scratch.deinit();
+        const loaded = files.load(scratch.allocator(), setting.io, std.Io.Dir.cwd(), setting.files, false) catch return setting.on_now;
+        // The stamps of a bad file too: it is read again only after its next change.
+        setting.stamps = loaded.stamps;
+        if (loaded.bad.len > 0) return setting.on_now;
+        const value = settings_layers.merge(scratch.allocator(), &loaded.stack, "sandbox") catch return setting.on_now;
+        setting.on_now = guard_module.sandbox_on(value.value orelse "\"on\"");
+        return setting.on_now;
     }
 };
 
@@ -2012,6 +2074,33 @@ fn http_serve(server: *std.Io.net.Server, io: std.Io, count: u32) void {
         writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok") catch return;
         writer.interface.flush() catch return;
     }
+}
+
+test "runner process: the sandbox switch reads the settings files again after each change" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var setting: SandboxSetting = .{
+        .gpa = testing.allocator,
+        .io = io,
+        .files = .{ .session = try std.fs.path.join(arena, &.{ base, "settings.json" }) },
+        .stamps = .initFill(.{}),
+        .on_now = true,
+    };
+    // No file: the switch in force holds.
+    try testing.expect(setting.on());
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{\"sandbox\":\"off\"}" });
+    try testing.expect(!setting.on());
+    // A file that does not parse keeps the switch in force.
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{\"sandbox\":" });
+    try testing.expect(!setting.on());
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{\"sandbox\":\"on\"}" });
+    try testing.expect(setting.on());
 }
 
 test "runner process: a session's bash call runs in the sandbox and its network goes through the proxy" {
