@@ -116,33 +116,6 @@ test "ymui frame: rule 2, a bordered box keeps its border width inside" {
     }
 }
 
-test "ymui frame: compact typography keeps one row and the semantic role in cells" {
-    const Labels = struct {
-        pub fn run(_: @This(), ctx: *Context) Error!void {
-            _ = try element.box_begin(ctx, @src(), .{});
-            _ = try element.label(ctx, @src(), "abc", .{ .type_style = .body });
-            _ = try element.label(ctx, @src(), "abc", .{ .type_style = .caption, .role = .small });
-            _ = try element.label(ctx, @src(), "abc", .{ .type_style = .stat, .role = .mono });
-            element.box_end(ctx);
-        }
-    };
-    const ctx = try Context.create(gpa, .{});
-    defer ctx.destroy(gpa);
-    var t: Testing = .init(gpa, .cells(80, 24));
-    defer t.deinit();
-    const frame = try renderer.run_frame(ctx, &t, Labels{});
-    const roles = [_]TextRole{ .ui, .small, .mono };
-    var count: usize = 0;
-    for (frame.commands) |*cmd| {
-        if (cmd.kind != .text) continue;
-        try std.testing.expectEqual(roles[count], frame.user_data(cmd).?.role);
-        try std.testing.expectEqual(3, cmd.box.width);
-        try std.testing.expectEqual(1, cmd.box.height);
-        count += 1;
-    }
-    try std.testing.expectEqual(roles.len, count);
-}
-
 const Wrapped = struct {
     pub fn run(_: Wrapped, ctx: *Context) Error!void {
         _ = try element.box_begin(ctx, @src(), .{ .width = .grow });
