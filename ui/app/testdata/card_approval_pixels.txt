@@ -1,0 +1,39 @@
+frame pixel 900x500
+rectangle 0,0 900x500 color=background radius=none tag=app
+rectangle 0,0 224x500 color=surface radius=none tag=sidebar
+text 0,2 64x16 role=bold color=text "Sessions"
+text 183,2 40x16 role=ui color=muted "n new"
+scissor_start 0,20 223x480
+rectangle 0,20 223x20 color=raised radius=none tag=session_0
+text 0,22 8x16 role=ui color=accent "●"
+scissor_start 12,22 175x16
+text 12,22 112x16 role=ui color=strong "Fix the parser"
+scissor_end 0,0 0x0
+text 191,22 32x16 role=ui color=muted "idle"
+scissor_end 0,0 0x0
+border 0,0 224x500 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar
+scissor_start 224,0 676x460
+text 224,0 56x16 role=ui color=faint "request"
+text 284,0 144x16 role=ui color=muted "bash: rm -rf build"
+scissor_end 0,0 0x0
+scissor_start 224,460 676x20
+rectangle 224,460 676x20 color=surface radius=none tag=prompt
+text 226,462 48x16 role=ui color=faint "Prompt"
+border 224,460 676x20 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
+scissor_end 0,0 0x0
+scissor_start 224,480 676x20
+text 708,482 64x16 role=ui color=muted "no model" tag=status_model
+text 776,482 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
+text 860,482 40x16 role=ui color=muted "$0.00" tag=status_cost
+scissor_end 0,0 0x0
+rectangle 158,192 584x116 z=20 color=raised radius=round tag=card
+scissor_start 162,196 576x108 z=20
+text 162,196 168x16 z=20 role=bold color=warning "Allow this tool call?"
+text 162,212 144x16 z=20 role=ui color=text "bash: rm -rf build" tag=card_reason
+rectangle 162,228 576x20 z=20 color=selection radius=round
+text 164,230 104x16 z=20 role=ui color=strong "y  Allow once"
+text 164,250 200x16 z=20 role=ui color=text "s  Allow for this session"
+text 164,270 56x16 z=20 role=ui color=text "n  Deny"
+text 162,288 224x16 z=20 role=ui color=faint "↑↓ Enter choose · Esc cancel"
+scissor_end 0,0 0x0
+border 158,192 584x116 color=border kind=thin radius=round width=1,1,1,1 tag=card
