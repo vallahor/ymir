@@ -448,7 +448,8 @@ fn publish_update(context: *anyopaque, run: *const Run, session: []const u8) voi
     };
     if (host.runners.runner_of(h, session)) |slot| if (h.runners[slot].ready) {
         if (host.runners.send_worker_update(h, slot, &data)) return;
-        std.log.warn("workers: the change of {s} goes out with no seq: its runner did not take it", .{run.id});
+        const why = "its runner did not take it";
+        std.log.warn("workers: the change of {s} goes out with no seq: " ++ why, .{run.id});
     };
     const w = h.begin();
     (struct {

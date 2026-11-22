@@ -583,8 +583,12 @@ pub fn send_worker_update(h: *Host, slot: u32, data: *const protocol.WorkerUpdat
     std.debug.assert(h.runners[slot].state == .live);
     const w = h.begin();
     (struct {
-        fn build(out: *std.Io.Writer, update: *const protocol.WorkerUpdatedData) codec.EncodeError!void {
-            try out.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"" ++ @tagName(HostNote.@"host/worker.updated") ++ "\",\"params\":{\"data\":");
+        fn build(
+            out: *std.Io.Writer,
+            update: *const protocol.WorkerUpdatedData,
+        ) codec.EncodeError!void {
+            const method = @tagName(HostNote.@"host/worker.updated");
+            try out.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"" ++ method ++ "\",\"params\":{\"data\":");
             try codec.encode(out, update.*);
             try out.writeAll("}}");
         }

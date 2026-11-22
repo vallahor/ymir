@@ -362,7 +362,14 @@ pub const ClaudeAgent = struct {
     check_arena: std.heap.ArenaAllocator,
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, clock: Clock, config: Config) ClaudeAgent {
-        return .{ .gpa = gpa, .io = io, .clock = clock, .config = config, .arena = .init(gpa), .check_arena = .init(gpa) };
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .clock = clock,
+            .config = config,
+            .arena = .init(gpa),
+            .check_arena = .init(gpa),
+        };
     }
 
     pub fn deinit(claude: *ClaudeAgent) void {
@@ -830,12 +837,23 @@ pub const ClaudeAgent = struct {
         const input = if (request.get("input")) |value| try std.json.Stringify.valueAlloc(arena, value, .{}) else "{}";
         const mapped = try tool_call_of(arena, tool_name, tool_use_id, request.get("input") orelse .null);
         if (mapped.checked) return claude.start_check(arena, request_id, input, mapped.call);
-        try claude.answer_prompt(arena, request_id, input, tool_use_id, .{ .ask = .{ .call_id = tool_use_id, .tool = mapped.call.name, .what = mapped.call.args } });
+        const ask: agent_module.GateResult = .{ .ask = .{
+            .call_id = tool_use_id,
+            .tool = mapped.call.name,
+            .what = mapped.call.args,
+        } };
+        try claude.answer_prompt(arena, request_id, input, tool_use_id, ask);
     }
 
     /// Starts the policy check of a permission prompt on its own thread, with the turn's stop.
     /// A thread that does not start leaves the check on the runner's thread.
-    fn start_check(claude: *ClaudeAgent, arena: std.mem.Allocator, request_id: []const u8, input: []const u8, call: agent_module.ToolCall) error{OutOfMemory}!void {
+    fn start_check(
+        claude: *ClaudeAgent,
+        arena: std.mem.Allocator,
+        request_id: []const u8,
+        input: []const u8,
+        call: agent_module.ToolCall,
+    ) error{OutOfMemory}!void {
         assert(claude.check == null);
         _ = claude.check_arena.reset(.retain_capacity);
         const kept = claude.check_arena.allocator();
@@ -851,9 +869,15 @@ pub const ClaudeAgent = struct {
         claude.check_done.store(false, .release);
         const thread = std.Thread.spawn(.{}, run_check, .{ claude, kept_call }) catch |err| {
             std.log.warn("claude: the policy check runs on the runner's thread: {t}", .{err});
-            return claude.answer_prompt(arena, request_id, input, call.id, claude.gate.check(kept_call));
+            const result = claude.gate.check(kept_call);
+            return claude.answer_prompt(arena, request_id, input, call.id, result);
         };
-        claude.check = .{ .thread = thread, .request_id = kept_request, .input = kept_input, .call_id = kept_call.id };
+        claude.check = .{
+            .thread = thread,
+            .request_id = kept_request,
+            .input = kept_input,
+            .call_id = kept_call.id,
+        };
     }
 
     /// The check's thread: one policy check, then the done flag.
@@ -868,7 +892,8 @@ pub const ClaudeAgent = struct {
         if (!claude.check_done.load(.acquire)) return true;
         check.thread.join();
         claude.check = null;
-        try claude.answer_prompt(arena, check.request_id, check.input, check.call_id, claude.check_result);
+        const result = claude.check_result;
+        try claude.answer_prompt(arena, check.request_id, check.input, check.call_id, result);
         return false;
     }
 
@@ -883,11 +908,19 @@ pub const ClaudeAgent = struct {
             .deny => |text| text,
             .allow, .ask => INTERRUPTED_TEXT,
         };
-        claude.send_permission(check.request_id, .deny, check.input, why) catch |err| std.log.warn("claude: the deny was not sent: {t}", .{err});
+        claude.send_permission(check.request_id, .deny, check.input, why) catch |err|
+            std.log.warn("claude: the deny was not sent: {t}", .{err});
     }
 
     /// The answer of the policy check `result` to permission prompt `request_id`.
-    fn answer_prompt(claude: *ClaudeAgent, arena: std.mem.Allocator, request_id: []const u8, input: []const u8, tool_use_id: []const u8, result: agent_module.GateResult) error{OutOfMemory}!void {
+    fn answer_prompt(
+        claude: *ClaudeAgent,
+        arena: std.mem.Allocator,
+        request_id: []const u8,
+        input: []const u8,
+        tool_use_id: []const u8,
+        result: agent_module.GateResult,
+    ) error{OutOfMemory}!void {
         switch (result) {
             .allow => try claude.send_permission(request_id, .allow, input, ""),
             .deny => |why| try claude.send_permission(request_id, .deny, input, why),
