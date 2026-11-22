@@ -36,6 +36,65 @@ test "link: the thinking label source follows a settings read and a settings upd
     try testing.expectEqual(wire.SettingLayer.session, app.status.thinking_scope.?);
 }
 
+test "shell exclusion: each client sends independent route and context flags" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const wire = ymir_client.wire;
+    const Request = struct { method: wire.Method, params: wire.CommandExecParams };
+    const metrics = [_]ymui.Metrics{ .cells(100, 20), .pixels(.{ .width = 900, .height = 500 }, 1) };
+    for (metrics) |frame_metrics| {
+        var host = try FakeHost.init(io);
+        defer host.deinit(io);
+        var client = try Client.init(gpa, io, .{ .name = "shell-test", .timeout_ms = TIMEOUT_MS });
+        defer client.deinit();
+        try client.connect(host.path());
+        var peer = try host.server.accept(io);
+        defer peer.close(io);
+        var writer = peer.writer(io, &.{});
+        var read_buffer: [4096]u8 = undefined;
+        var reader = peer.reader(io, &read_buffer);
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var app: App = .init(gpa);
+        defer app.deinit();
+        try app.set_current("s_shell");
+        app.focus = .composer;
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, frame_metrics);
+        defer t.deinit();
+        _ = try t.settle(ctx, &app);
+        var id: u32 = 0;
+        for ([_]bool{ false, true }) |bypass| {
+            for ([_]bool{ false, true }) |exclude| {
+                try t.write_text(if (bypass) "!!whoami" else "!whoami");
+                if (exclude) try t.press_key(.f6, .{});
+                _ = try t.settle(ctx, &app);
+                try testing.expectEqual(exclude, app.composer.exclude);
+                try t.press_key(.enter, .{});
+                _ = try t.settle(ctx, &app);
+                try testing.expectEqual(app_file.Intent.submit, app.intent);
+                id += 1;
+                try writer.interface.print(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"item\":\"i\",\"seq\":1}}}}\n",
+                    .{id},
+                );
+                try link.perform(&app, &client, arena, .{ .id = "p" });
+                const line = try reader.interface.takeDelimiter('\n') orelse return error.TestUnexpectedResult;
+                const request = try std.json.parseFromSliceLeaky(Request, arena, line, .{ .ignore_unknown_fields = true });
+                try testing.expectEqual(wire.Method.@"command/exec", request.method);
+                try testing.expectEqualStrings("whoami", request.params.command);
+                try testing.expectEqual(bypass, request.params.@"x-ymir/bypass");
+                try testing.expectEqual(exclude, request.params.exclude);
+                try testing.expect(!app.composer.exclude);
+                try testing.expectEqualStrings("", app.composer.text());
+            }
+        }
+    }
+}
+
 /// A unix socket at a short random path in /tmp, for a fake host.
 const FakeHost = struct {
     path_buffer: [64]u8,

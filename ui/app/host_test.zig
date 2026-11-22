@@ -421,6 +421,13 @@ fn shell_context(frame_metrics: ymui.Metrics) !void {
         try testing.expectEqualStrings(case.command(), data.command);
         try testing.expectEqual(case.bypass(), data.@"x-ymir/bypass");
         try testing.expectEqual(case.exclude, data.exclude);
+        if (case.bypass()) {
+            const log = try client.call(arena, .@"session/policy_log", .{ .session = session, .limit = 1 });
+            try testing.expectEqual(1, log.events.len);
+            try testing.expectEqual(.user_bypass, log.events[0].decision);
+            try testing.expectEqualStrings(item.id, log.events[0].call_id);
+            try testing.expectEqualStrings(case.command(), log.events[0].action);
+        }
         try testing.expectEqualStrings("local", (item.author orelse return error.MissingAuthor).via);
         _ = try t.settle(ctx, &app);
         try open_command(&t, ctx, &app, case.command());

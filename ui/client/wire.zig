@@ -104,6 +104,7 @@ pub const Method = enum {
     @"session/create",
     @"session/fork",
     @"session/subscribe",
+    @"session/policy_log",
     @"session/unsubscribe",
     @"session/stats",
     @"session/read",
@@ -354,6 +355,22 @@ pub const SubscribeResult = struct {
 
 pub const SessionParams = struct {
     session: []const u8,
+};
+
+pub const PolicyLogParams = struct {
+    session: []const u8,
+    limit: ?i64 = null,
+};
+
+pub const PolicyLogResult = struct {
+    events: []const Row = &.{},
+
+    pub const Decision = enum { deny, ask, sandbox_deny, user_bypass };
+    pub const Row = struct {
+        call_id: []const u8,
+        action: []const u8,
+        decision: Decision,
+    };
 };
 
 pub const SessionStats = struct {
@@ -638,6 +655,7 @@ pub fn Params(comptime method: Method) type {
         .@"session/create" => SessionCreateParams,
         .@"session/fork" => ForkParams,
         .@"session/subscribe" => SubscribeParams,
+        .@"session/policy_log" => PolicyLogParams,
         .@"session/unsubscribe",
         .@"session/stats",
         .@"session/read",
@@ -669,6 +687,7 @@ pub fn Result(comptime method: Method) type {
         .@"project/sessions" => ProjectSessionsResult,
         .@"session/create", .@"session/fork" => SessionResult,
         .@"session/subscribe" => SubscribeResult,
+        .@"session/policy_log" => PolicyLogResult,
         .@"session/unsubscribe", .@"workers/cancel" => Empty,
         .@"workers/list" => WorkersListResult,
         .@"session/stats" => SessionStats,

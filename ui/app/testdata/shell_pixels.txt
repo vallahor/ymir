@@ -40,7 +40,9 @@ scissor_start 260,350 638x20
 text 260,353 7x14 role=small color=muted "…"
 scissor_end 0,0 0x0
 scissor_start 268,370 622x20
-text 268,370 336x16 role=ui color=danger "!! shell line: no policy check, no sandbox" tag=shell_tag
+rectangle 268,373 249x14 color=surface radius=none tag=shell_exclude
+text 270,373 245x14 role=small color=text "[ ] Exclude from model context (F6)"
+text 521,372 240x16 role=ui color=danger "!! no policy check, no sandbox" tag=shell_tag
 scissor_end 0,0 0x0
 scissor_start 268,390 622x96
 rectangle 268,390 622x96 color=background radius=pill tag=prompt_card

@@ -308,6 +308,9 @@ pub const PasteHook = struct {
 };
 
 pub const InputResult = struct {
+    /// Events before this index belonged to a different draft. Replacing the full selection
+    /// or changing the leading byte starts a new prefixed draft, even within one input batch.
+    prefix_since: u32 = 0,
     /// The text changed in this frame.
     changed: bool = false,
     /// Enter on one line, or Enter with `enter = .submit`.
@@ -765,8 +768,23 @@ fn keys(
     var composing = ctx.composing_at_begin;
     const caret_before = edit.caret;
     const len_before = buffer.len;
-    for (ctx.frame_events()) |*event| {
+    for (ctx.frame_events(), 0..) |*event, index| {
         if (event.handled) continue;
+        const first: ?u8 = if (buffer.len > 0) buffer.bytes[0] else null;
+        const from, const to = edit.selection();
+        const replaces_selection = buffer.len > 0 and from == 0 and to == buffer.len;
+        const inserts_text = switch (event.data) {
+            .paste => true,
+            .key => |key| key.code == .codepoint and key.text.len > 0 and
+                !key.mods.ctrl and !key.mods.super and !key.mods.alt,
+            else => false,
+        };
+        defer {
+            const next: ?u8 = if (buffer.len > 0) buffer.bytes[0] else null;
+            if (first != next or (replaces_selection and inserts_text and event.handled)) {
+                result.prefix_since = @intCast(index + 1);
+            }
+        }
         switch (event.data) {
             .compose => |compose| {
                 composing = compose.text.len > 0;

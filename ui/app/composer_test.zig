@@ -321,6 +321,66 @@ test "app composer: Escape interrupts only a running turn, after a selection is 
     try testing.expectEqual(app_file.Intent.interrupt, app.take_intent());
 }
 
+test "shell exclusion: draft discard, switch, Tab, click and F6 in both clients" {
+    for ([_]Metrics{ cells, pixels }) |metrics| {
+        var screen: Screen = .{};
+        try screen.init(metrics);
+        defer screen.deinit();
+        const app = &screen.app;
+        const t = &screen.t;
+        try testing.expect(screen.ctx.find_tag("shell_exclude") == null);
+        try t.press_key(.f6, .{});
+        try screen.settle();
+        try testing.expectEqualStrings("", app.composer.text());
+        try testing.expectEqual(app_file.Intent.none, app.take_intent());
+
+        try t.write_text("!draft");
+        try screen.settle();
+        try testing.expect(!app.composer.exclude);
+        try t.press_key(.f6, .{});
+        try screen.settle();
+        try testing.expect(app.composer.exclude);
+        try testing.expectEqualStrings("!draft", app.composer.text());
+        try testing.expectEqual(app_file.Intent.none, app.take_intent());
+        try t.press_key(.tab, .{});
+        try screen.settle();
+        try testing.expectEqual(screen.ctx.find_tag("shell_exclude").?, screen.ctx.focus);
+        try t.press_key(.enter, .{});
+        try screen.settle();
+        try testing.expect(!app.composer.exclude);
+        try testing.expectEqual(app_file.Intent.none, app.take_intent());
+        try t.click_tag(screen.ctx, "shell_exclude");
+        try screen.settle();
+        try testing.expect(app.composer.exclude);
+        try app.set_current("s_beta");
+        try screen.settle();
+        try testing.expect(!app.composer.exclude);
+        try app.set_current("s_alpha");
+        try screen.settle();
+        try testing.expectEqualStrings("!draft", app.composer.text());
+        try testing.expect(!app.composer.exclude);
+
+        // Replace the whole selection with another shell line in a single input batch.
+        try t.click_tag(screen.ctx, "prompt");
+        try t.press_key(.f6, .{});
+        try screen.settle();
+        try testing.expect(app.composer.exclude);
+        try t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'a', .mods = .{ .ctrl = true } } });
+        try t.paste("!!another");
+        try screen.settle();
+        try testing.expectEqualStrings("!!another", app.composer.text());
+        try testing.expect(!app.composer.exclude);
+        try t.press_key(.f6, .{});
+        try screen.settle();
+        try testing.expect(app.composer.exclude);
+        try t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'a', .mods = .{ .ctrl = true } } });
+        try t.press_key(.backspace, .{});
+        try screen.settle();
+        try testing.expect(!app.composer.exclude);
+        try testing.expect(screen.ctx.find_tag("shell_exclude") == null);
+    }
+}
+
 test "app composer: Tab goes from the sidebar to the timeline, to the composer, and back" {
     var screen: Screen = .{};
     try screen.init(cells);

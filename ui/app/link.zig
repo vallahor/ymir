@@ -187,9 +187,11 @@ fn create(app: *App, client: *Client, arena: Allocator, project: Project) Error!
 fn submit(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
     const typed = app.composer.text();
     if (std.mem.trim(u8, typed, " \t\r\n").len == 0) return;
+    // Opening the first session clears draft options. Capture this submission first.
+    const exclude = app.composer.exclude;
     const text = try app.composer.send_text(arena);
     if (app.current() == null) try create(app, client, arena, project);
-    if (app.composer.shell()) |kind| return exec(app, client, arena, kind);
+    if (app.composer.shell()) |kind| return exec(app, client, arena, kind, exclude);
     const session = try arena.dupe(u8, app.current().?);
     const params: wire.Params(.@"turn/start") = .{ .session = session, .input = .{ .text = text } };
     const started = client.call(arena, .@"turn/start", params) catch |err| switch (err) {
@@ -200,15 +202,17 @@ fn submit(app: *App, client: *Client, arena: Allocator, project: Project) Error!
 }
 
 /// `command/exec` of a `!cmd` or `!!cmd` line; the item is kept for Escape.
-fn exec(app: *App, client: *Client, arena: Allocator, kind: composer_file.ShellLine) Error!void {
+fn exec(app: *App, client: *Client, arena: Allocator, kind: composer_file.ShellLine, exclude: bool) Error!void {
     const command = try arena.dupe(u8, app.composer.shell_command());
     if (command.len == 0) return;
     const session = try arena.dupe(u8, app.current().?);
     const params: wire.Params(.@"command/exec") = .{
         .session = session,
         .command = command,
+        .exclude = exclude,
         .@"x-ymir/bypass" = kind == .bypass,
     };
+    app.composer.exclude = false;
     const started = client.call(arena, .@"command/exec", params) catch |err| switch (err) {
         error.Remote => return app.composer.refused(&client.last_error),
         else => |other| return other,

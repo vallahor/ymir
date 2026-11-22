@@ -180,6 +180,11 @@ command (masked as in the audit log). No row, no run: when the insert fails, the
 that stops first leaves them empty. The table is made at the session's first `!!` line; a session file without it is
 valid. There is no setting that turns `!!` off.
 
+In either client, press F6 in a shell draft or click **Exclude from model context** above the input.
+Tab from the input to the control and press Space or Enter to toggle it. The control starts off. It applies
+only to this submission, not to a replacement draft or another session. It does not hide the command or
+output from the timeline, change the policy decision, or remove an audit record.
+
 Both kinds: the next turn's prompt starts with each ended line, its command and its text, in the user message; the
 user item keeps the user's own text. A line with `exclude` stays out. The lines wait in the runner's memory (at most
 four times the bash tool's cap) and go to one turn only.
