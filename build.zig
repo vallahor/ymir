@@ -630,13 +630,24 @@ fn script_step(b: *std.Build, exe: *std.Build.Step.Compile, file: []const u8) *s
 
 /// A grammar built into the binary: its build.zig.zon dependency, the folder of its
 /// `parser.c` and whether it has a `scanner.c`. server/src/syntax/grammars.zig lists the same ids.
-const BuiltinGrammar = struct { dependency: []const u8, src: []const u8, scanner: bool };
+const BuiltinGrammar = struct {
+    dependency: []const u8,
+    src: []const u8,
+    scanner: bool,
+    local_highlights: ?[]const u8 = null,
+};
 
-/// The highlight query of each built-in grammar: `queries/highlights.scm` of its package,
+/// The default highlight query: `queries/highlights.scm` of its package,
 /// embedded as `<dependency>_highlights` (server/src/syntax/grammars.zig).
 const HIGHLIGHTS_PATH = "queries/highlights.scm";
 
 const BUILTIN_GRAMMARS = [_]BuiltinGrammar{
+    .{
+        .dependency = "grammar_odin",
+        .src = "src",
+        .scanner = true,
+        .local_highlights = "server/src/syntax/queries/odin/highlights.scm",
+    },
     .{ .dependency = "grammar_lua", .src = "src", .scanner = true },
     .{ .dependency = "grammar_go", .src = "src", .scanner = false },
     .{ .dependency = "grammar_rust", .src = "src", .scanner = true },
@@ -675,10 +686,14 @@ fn link_tree_sitter(b: *std.Build, modules: []const *std.Build.Module, target: s
             .file = source.path(b.fmt("{s}/scanner.c", .{grammar.src})),
             .flags = &.{"-std=c11"},
         });
+        const highlights = if (grammar.local_highlights) |path|
+            b.path(path)
+        else
+            source.path(HIGHLIGHTS_PATH);
         for (modules) |module| {
             module.linkLibrary(grammar_library);
             module.addAnonymousImport(b.fmt("{s}_highlights", .{grammar.dependency}), .{
-                .root_source_file = source.path(HIGHLIGHTS_PATH),
+                .root_source_file = highlights,
             });
         }
     }

@@ -56,6 +56,26 @@ test "highlight lua: keywords, a string, a number, a comment and a builtin" {
     try testing.expectEqual(Role.plain, role_at(found, source, "name ="));
 }
 
+test "highlight odin: a procedure, a string and a comment" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    var highlighter: Highlighter = .init(testing.allocator, testing.io, null);
+    defer highlighter.deinit();
+    const source = "package x\n// hi\nfoo :: proc() -> int { return 42 }\n" ++
+        "Greeting :: proc() -> string { return \"hi\" }\n";
+    const found = try spans_of(state.allocator(), &highlighter, "a.odin", source);
+    try expect_sorted(found);
+    try testing.expectEqual(Role.keyword_import, role_at(found, source, "package"));
+    try testing.expectEqual(Role.comment, role_at(found, source, "// hi"));
+    try testing.expectEqual(Role.function, role_at(found, source, "foo"));
+    try testing.expectEqual(Role.keyword, role_at(found, source, "proc"));
+    try testing.expectEqual(Role.type, role_at(found, source, "int"));
+    try testing.expectEqual(Role.keyword_control, role_at(found, source, "return"));
+    try testing.expectEqual(Role.number, role_at(found, source, "42"));
+    try testing.expectEqual(Role.function, role_at(found, source, "Greeting"));
+    try testing.expectEqual(Role.string, role_at(found, source, "\"hi\""));
+}
+
 test "highlight zig: a declaration, a builtin call, a function and a type" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
@@ -140,7 +160,7 @@ test "highlight: no grammar, or a grammar with no highlight query, gives no span
     const arena = state.allocator();
     var highlighter: Highlighter = .init(testing.allocator, testing.io, null);
     defer highlighter.deinit();
-    try testing.expectEqual(null, highlighter.grammar_of_path("a.odin"));
+    try testing.expectEqual(null, highlighter.grammar_of_path("a.unknown"));
     try testing.expectEqual(null, highlighter.grammar_of_path("Makefile"));
     // A pinned download with no store: the server does not have it.
     try testing.expectEqual(null, highlighter.grammar_of_path("a.py"));
@@ -229,7 +249,7 @@ test "highlight markdown: a fenced block with a known language gets spans; the p
     try expect_sorted(found);
     try testing.expectEqual(Role.plain, role_at(found, text, "local here"));
     try testing.expectEqual(Role.keyword, role_at(found, text, "fn main"));
-    try testing.expectEqual(Role.plain, role_at(found, text, "proc"));
+    try testing.expectEqual(Role.keyword, role_at(found, text, "proc"));
     try testing.expectEqual(Role.plain, role_at(found, text, "local x"));
     // A block with no closing fence (a message that streams) runs to the end of the text.
     const open = "```lua\nlocal x = 1\n";
@@ -287,22 +307,23 @@ test "highlight items: a script's code, a read's rows, an edit's patch and a scr
     try testing.expectEqual(Role.plain, wire_role_at(read[0].spans, read_output, "path:"));
     try testing.expectEqual(Role.plain, wire_role_at(read[0].spans, read_output, "1\tfn"));
 
-    const details = "{\"patch\":\"@@ -1 +1 @@\\n-local a = 1\\n+local a = 2\\n\"}";
+    const patch = "@@ -1 +1 @@\n-foo :: proc() {}\n+bar :: proc() {}\n";
+    const details = try std.json.Stringify.valueAlloc(arena, .{ .patch = patch }, .{});
     const edit = try highlight.tool_highlights(
         &highlighter,
         arena,
-        .{ .tool = "edit", .args = "{\"path\":\"a.lua\"}", .details = details },
+        .{ .tool = "edit", .args = "{\"path\":\"a.odin\"}", .details = details },
     );
     try testing.expectEqual(1, edit.len);
     try testing.expectEqual(.@"result.patch", edit[0].field);
-    const patch = "@@ -1 +1 @@\n-local a = 1\n+local a = 2\n";
-    try testing.expectEqual(Role.keyword, wire_role_at(edit[0].spans, patch, "local a = 2"));
-    try testing.expectEqual(Role.plain, wire_role_at(edit[0].spans, patch, "+local"));
+    try testing.expectEqual(Role.function, wire_role_at(edit[0].spans, patch, "foo"));
+    try testing.expectEqual(Role.function, wire_role_at(edit[0].spans, patch, "bar"));
+    try testing.expectEqual(Role.plain, wire_role_at(edit[0].spans, patch, "+bar"));
 
-    // Record 0 has no grammar (.odin), record 1 failed; record 2 gets index 2.
+    // Record 0 has no grammar (.unknown), record 1 failed; record 2 gets index 2.
     const nested =
         \\{"calls":[
-        \\{"status":"ok","arguments":{"path":"a.odin"},"details":{"patch":"+x\n"}},
+        \\{"status":"ok","arguments":{"path":"a.unknown"},"details":{"patch":"+x\n"}},
         \\{"status":"error","arguments":{"path":"a.lua"},"details":{"patch":"+local a\n"}},
         \\{"status":"ok","arguments":{"path":"b.lua"},"details":{"patch":"+local b\n"}}]}
     ;
@@ -318,7 +339,7 @@ test "highlight items: a script's code, a read's rows, an edit's patch and a scr
     // No grammar, no tool with code, or bad JSON: no highlight.
     const no_grammar = try highlight.tool_highlights(&highlighter, arena, .{
         .tool = "read",
-        .args = "{\"path\":\"a.odin\"}",
+        .args = "{\"path\":\"a.unknown\"}",
         .output = read_output,
     });
     try testing.expectEqual(0, no_grammar.len);
