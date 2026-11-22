@@ -52,7 +52,8 @@ pub fn main(os_init: std.process.Init) !u8 {
     const asks_version = args.len == 2 and std.meta.stringToEnum(Command, args[1]) == .@"--version";
     const sqlite = ymir_server.sqlite;
     if (!asks_version and !sqlite.library_supported()) {
-        try err.print("ymir-server: SQLite {s} is too old: ymir-server needs SQLite {s} or later. " ++
+        try err.print("ymir-server: SQLite {s} is too old: " ++
+            "ymir-server needs SQLite {s} or later. " ++
             "Update the system SQLite, or use a build that compiles SQLite in.\n", .{
             sqlite.library_version(),
             sqlite.LIBRARY_VERSION_MIN_TEXT,

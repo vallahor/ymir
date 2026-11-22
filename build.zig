@@ -364,6 +364,21 @@ fn add_ui(
     b.getInstallStep().dependOn(&b.addInstallFile(ghostty.path("LICENSE"), "share/licenses/ymir-tui/ghostty-LICENSE").step);
     const uucode = ghostty.builder.dependency("uucode", .{});
     b.getInstallStep().dependOn(&b.addInstallFile(uucode.path("LICENSE.md"), "share/licenses/ymir-tui/uucode-LICENSE.md").step);
+    // The two files uucode's LICENSE.md names, which its package does not hold: copies in
+    // licenses/.
+    for ([_][]const u8{ "uucode-LICENSE_unicode", "uucode-LICENSE_Bjoern_Hoehrmann" }) |name| {
+        const source = b.path(b.fmt("licenses/{s}", .{name}));
+        const licence = b.addInstallFile(source, b.fmt("share/licenses/ymir-tui/{s}", .{name}));
+        b.getInstallStep().dependOn(&licence.step);
+    }
+    // The image decoders of ghostty-vt's Kitty graphics: MIT or Apache-2.0; ymir takes MIT.
+    if (ghostty.builder.lazyDependency("wuffs", .{})) |ghostty_wuffs| {
+        if (ghostty_wuffs.builder.lazyDependency("wuffs", .{})) |wuffs| {
+            const installed = "share/licenses/ymir-tui/wuffs-LICENSE-MIT";
+            const licence = b.addInstallFile(wuffs.path("LICENSE-MIT"), installed);
+            b.getInstallStep().dependOn(&licence.step);
+        }
+    }
 
     const run_tui = b.addRunArtifact(exe);
     run_tui.addPassthruArgs();
