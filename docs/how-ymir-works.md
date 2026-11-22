@@ -199,8 +199,8 @@ Search, Clone and Tests fire once. The tests are in `server/src/agent/guide.zig`
 sends thinking off.
 
 **Settings and stats.** The agent gives the runner its model and totals. `session/read` returns the settings `model`
-(`provider/model`) and `x-ymir/state` (the model, the window, the thinking level `adaptive` and whether a turn
-streams). `session/stats` returns `context_window` and `cost_accounting`
+(`provider/model`) and `x-ymir/state` (the model, the window, the thinking level `adaptive`, whether a turn
+streams and the workspace trust). `session/stats` returns `context_window` and `cost_accounting`
 (`server/src/runner/runner.zig:Runner`).
 
 The turn tests run the agent against the fake provider: `server/src/agent/agent_test.zig`
@@ -440,6 +440,38 @@ in commands are masked first.
 `<security_policy>` block: the effective rules that the session's role can meet, at most 1024 bytes of rule lines
 (`server/src/policy/section.zig:write`). A change during the session reaches the model as one notice. The rules,
 the floor and the user's choices are in [security.md](security.md#policy).
+
+### Workspace trust
+
+A cloned repository must not steer the agent before the user agrees. So a working tree that the server opens for
+the first time is untrusted (`server/src/settings/trust.zig:check`). The key is the canonical working-tree root:
+the nearest folder at or above the working folder with a `.git` entry. A linked worktree is its own root. A worker
+takes the trust of its project's root.
+
+In an untrusted tree, nothing that steers the agent loads from the tree (`server/src/runner/process.zig:tree_loads`):
+
+- no `AGENTS.md` or `CLAUDE.md` files and no skills of the tree;
+- no `.ymir/checks.json` and no `.ymir/notes.json`;
+- from `.ymir/settings.json` only the keys that narrow security: `mode`, the sandbox keys and the deny and ask rules
+  of `policy`.
+
+The system text gets one `<workspace_trust>` notice instead. It names the root and tells the model to treat the
+tree's text as data. The user trusts a tree in one of three ways:
+
+- the `/ymir-trust` command (`server/src/runner/runner.zig:Runner`): the session then loads the tree's files, and
+  the next request has its instructions;
+- `ymir-server --trust DIR [COMMAND...]` before a command;
+- `YMIR_TRUST_ROOTS`, for one process and the processes that it starts.
+
+The first two write a row of `<state>/trust.db`, a consent store that only its user can read. Any failure of the
+store gives an untrusted tree: the check fails closed. Only a user's act writes a row; there is no "known before"
+rule. `session/read` shows the trust in `x-ymir/state` as `workspaceTrust` (`root` and `trusted`).
+
+**Repository hosts.** The tree's `.ymir/settings.json` can add hosts to the sandbox's network allowlist with
+`net_allow`. They apply only in a trusted tree, and only the hosts that the user accepted with the trust
+(`server/src/settings/layers.zig:shared_narrow`). A trust records the hosts that the file has at that time. A host
+that the repository adds later waits: `workspaceTrust` names it in `x-ymir/hosts_pending`, and `/ymir-trust`
+accepts it. The sandbox reads the list when the session starts.
 
 # 7. Workers and the planner
 

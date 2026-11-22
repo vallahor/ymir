@@ -245,3 +245,34 @@ The allowlist is the default list (`server/src/sandbox/net.zig:DEFAULT_HOSTS`) p
 layer; the list only grows. The default list has the git hosts and the package registries of the common
 languages. An entry is `host`, `host:port`, `*.host` (subdomains only, not `host` itself) or `host:*`
 (every port). An entry with no port number allows ports 80 and 443.
+
+The shared project file adds its `net_allow` hosts only in a trusted working tree, and only the hosts that
+the user accepted with the trust (see [workspace trust](#workspace-trust)).
+
+## Workspace trust
+
+A working tree that the server opens for the first time is untrusted. Until the user trusts it, the tree
+cannot steer the agent: its `AGENTS.md` and `CLAUDE.md` files, its skills, `.ymir/checks.json`,
+`.ymir/notes.json` and the keys of `.ymir/settings.json` that do not narrow security do not load. Its
+narrowing keys (`mode`, the sandbox keys, the deny and ask rules) always apply. The model gets one notice that
+names the tree and tells it to treat the tree's text as data.
+
+The trust is per working-tree root: the nearest folder at or above the working folder with a `.git` entry.
+A worker takes the trust of its project's root.
+
+| Way to trust | Scope | Stored |
+|---|---|---|
+| `/ymir-trust` in a session (idle only) | the session's tree, from now on | `<state>/trust.db` |
+| `ymir-server --trust DIR [COMMAND...]` | DIR's tree, before COMMAND runs | `<state>/trust.db` of COMMAND's `--state` |
+| `YMIR_TRUST_ROOTS` (roots joined by `:`, Windows `;`) | this process and the processes it starts | nothing |
+
+`<state>/trust.db` is a consent store (`server/src/settings/trust.zig:trust`). The server opens it only when
+the file and its folder belong to the user and nobody else can write them. A store that is unsafe or does not
+read gives an untrusted tree, and the runner logs why. Only a user's act writes a row: there is no rule that
+trusts a tree because the server saw it before.
+
+A trust records the `net_allow` hosts that the tree's shared settings file has at that time. When the
+repository adds a host later, the host does not apply. `session/read` names it in `x-ymir/state`
+(`workspaceTrust` with `x-ymir/hosts_pending`), commands/list offers `/ymir-trust` again, and `/ymir-trust`
+accepts it. A root in `YMIR_TRUST_ROOTS` accepts every host of its file. The sandbox reads the list when the
+session starts, so an accepted host reaches the shell from the next session.

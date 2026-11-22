@@ -57,7 +57,7 @@ local docs = {
   {
     path = "docs/security.md",
     headings = { "Policy", "Rules", "Layers and the floor", "Modes", "Asks", "Scripts", "The audit log", "The policy block",
-      "OS sandbox", "Network allowlist and proxy" },
+      "OS sandbox", "Network allowlist and proxy", "Workspace trust" },
   },
   { path = "docs/mcp.md", headings = { "Configuration", "Stdio servers", "HTTP servers", "Start and failures" } },
   {
