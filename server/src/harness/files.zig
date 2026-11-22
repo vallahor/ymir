@@ -16,6 +16,7 @@ const line_finder = @import("../scout/line_finder.zig");
 const missing_path = @import("missing.zig");
 const hit_role = @import("hit_role.zig");
 const edit_match = @import("edit_match.zig");
+const line_diff = @import("line_diff.zig");
 const backends = @import("../search/backends.zig");
 const ignore_module = @import("../search/ignore.zig");
 const fff = @import("../search/fff.zig");
@@ -321,6 +322,21 @@ fn json(arena: std.mem.Allocator, value: anytype) error{OutOfMemory}![]const u8 
     };
 }
 
+/// The details of a write or an edit: `patch` is the unified line diff from the old text to
+/// the new one, left out when a side is binary or too long to diff.
+fn change_details(arena: std.mem.Allocator, value: anytype) error{OutOfMemory}![]const u8 {
+    return std.json.Stringify.valueAlloc(arena, value, .{ .emit_null_optional_fields = false }) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+    };
+}
+
+/// The patch from `old` to `new`; null when a side is binary or has too many lines.
+fn change_patch(arena: std.mem.Allocator, old: []const u8, new: []const u8) error{OutOfMemory}!?[]const u8 {
+    if (try is_binary(arena, old)) return null;
+    if (try is_binary(arena, new)) return null;
+    return line_diff.patch(arena, old, new);
+}
+
 // read ---------------------------------------------------------------------------------------
 
 pub fn read(arena: std.mem.Allocator, context: *const Context, args: Args, structured: bool) error{OutOfMemory}!Result {
@@ -442,10 +458,17 @@ pub fn write(arena: std.mem.Allocator, context: *const Context, args: Args, stru
     const full = try resolve(arena, context, path);
     const shown_path = display(context, full);
     const existed = if (Io.Dir.cwd().statFile(context.io, full, .{})) |_| true else |_| false;
+    // The old text for the patch; an unreadable old file shows as empty.
+    const old: []const u8 = if (structured and existed) load(arena, context, full, FILE_BYTES_MAX) catch "" else "";
     store(context, full, content) catch |err| return file_error(arena, shown_path, err);
     const lines = std.mem.count(u8, content, "\n") + @intFromBool(content.len > 0 and content[content.len - 1] != '\n');
     const text = try std.fmt.allocPrint(arena, "{s} {s} ({d} lines)", .{ if (existed) "Wrote" else "Created", shown_path, lines });
-    const details = if (structured) try json(arena, .{ .path = shown_path, .bytes = content.len, .created = !existed }) else "";
+    const details = if (structured) try change_details(arena, .{
+        .path = shown_path,
+        .bytes = content.len,
+        .created = !existed,
+        .patch = try change_patch(arena, old, content),
+    }) else "";
     return .{ .text = text, .details_json = details };
 }
 
@@ -538,7 +561,12 @@ fn edit_batch(arena: std.mem.Allocator, context: *const Context, args: Args, str
             try text.print(arena, "; edit {d} matched the original text; applied after edits 1-{d}", .{ number, number - 1 });
         }
     }
-    const details = if (structured) try json(arena, .{ .path = shown_path, .edits = count, .line = first_line }) else "";
+    const details = if (structured) try change_details(arena, .{
+        .path = shown_path,
+        .edits = count,
+        .line = first_line,
+        .patch = try change_patch(arena, original, content),
+    }) else "";
     return .{ .text = text.items, .details_json = details };
 }
 
@@ -1405,6 +1433,24 @@ test "harness files: write makes folders, edit needs one match" {
     try testing.expectEqualStrings("Edited d/e/f.txt (2 changes)", ok.text);
     var buffer: [64]u8 = undefined;
     try testing.expectEqualStrings("a = 2\nb = 3\n", try fixture.tmp.dir.readFile(testing.io, "d/e/f.txt", &buffer));
+}
+
+test "harness files: the details of a write and an edit carry the unified patch" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    // A new file: every line is added.
+    const created = try fixture.call(write, "{\"path\":\"p.txt\",\"content\":\"a\\nb\\nc\\n\"}", true);
+    try testing.expectEqualStrings("{\"path\":\"p.txt\",\"bytes\":6,\"created\":true,\"patch\":\"@@ -0,0 +1,3 @@\\n+a\\n+b\\n+c\\n\"}", created.details_json);
+    // A small edit: the changed line with its context.
+    const edited = try fixture.call(edit, "{\"path\":\"p.txt\",\"oldText\":\"b\",\"newText\":\"B\"}", true);
+    try testing.expectEqualStrings("{\"path\":\"p.txt\",\"edits\":1,\"line\":2,\"patch\":\"@@ -1,3 +1,3 @@\\n a\\n-b\\n+B\\n c\\n\"}", edited.details_json);
+    // A write over a file diffs against the old text.
+    const wrote = try fixture.call(write, "{\"path\":\"p.txt\",\"content\":\"a\\nB\\n\"}", true);
+    try testing.expectEqualStrings("{\"path\":\"p.txt\",\"bytes\":4,\"created\":false,\"patch\":\"@@ -1,3 +1,2 @@\\n a\\n B\\n-c\\n\"}", wrote.details_json);
+    // A binary side gets no patch.
+    const binary = try fixture.call(write, "{\"path\":\"p.txt\",\"content\":\"a\\u0000b\"}", true);
+    try testing.expectEqualStrings("{\"path\":\"p.txt\",\"bytes\":3,\"created\":false}", binary.details_json);
 }
 
 /// n lines "l1".."lN", with "x = 1" at the lines in `at`.
