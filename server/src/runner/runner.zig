@@ -3170,22 +3170,38 @@ pub const Runner = struct {
     /// as a `status.updated` line of the key `settings`; a refused file gives an error reply
     /// too. The reply of a reload has item "".
     fn reload_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        if (runner.busy() or runner.user_command != null) return runner.reply_kind(message.id, .conflict, "busy: /reload_settings runs when the agent is idle");
+        if (runner.busy() or runner.user_command != null) {
+            const why = "busy: /reload_settings runs when the agent is idle";
+            return runner.reply_kind(message.id, .conflict, why);
+        }
         const checks = try checks_config.load(arena, runner.io, runner.checks_files);
         const reloaded = try runner.reload_checked(arena);
         const line: []const u8, const level: protocol.NoticeLevel = switch (reloaded) {
             .refused => |text| .{ text, .warning },
-            .changed => |changed| .{ if (changed) "settings: reloaded" else "settings: no key changed", .info },
+            .changed => |changed| .{
+                if (changed) "settings: reloaded" else "settings: no key changed",
+                .info,
+            },
         };
         _ = try runner.publish(.@"status.updated", null, null, null, protocol.StatusUpdatedData{
             .busy = false,
-            .status_line = if (checks.problems.len > 0) try std.fmt.allocPrint(arena, "{s}\n{s}", .{ line, checks.problems }) else line,
+            .status_line = if (checks.problems.len > 0)
+                try std.fmt.allocPrint(arena, "{s}\n{s}", .{ line, checks.problems })
+            else
+                line,
             .@"x-ymir/status_key" = "settings",
             .@"x-ymir/level" = if (checks.problems.len > 0) .warning else level,
         }, null);
         switch (reloaded) {
             .refused => |text| return runner.reply_kind(message.id, .invalid_params, text),
-            .changed => try runner.reply(message.id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = runner.writer.last_seq }),
+            .changed => {
+                const handled: protocol.TurnStartResult = .{
+                    .item = "",
+                    .queued = false,
+                    .seq = runner.writer.last_seq,
+                };
+                try runner.reply(message.id, handled);
+            },
         }
     }
 
@@ -3497,7 +3513,9 @@ pub const Runner = struct {
             .source = "extension",
         } };
         // The trust command (the last) only while the tree is not trusted or has hosts to accept.
-        const shown: usize = if (runner.untrusted_root == null and (try runner.pending_hosts(arena)).len == 0) commands.len - 1 else commands.len;
+        const pending = (try runner.pending_hosts(arena)).len;
+        const trusted = runner.untrusted_root == null and pending == 0;
+        const shown: usize = if (trusted) commands.len - 1 else commands.len;
         const work = if (runner.untrusted_root == null) runner.work else "";
         const skills = try skills_module.list(arena, runner.io, work, runner.home);
         try runner.reply(message.id, protocol.CommandsListResult{ .commands = commands[0..shown], .skills = skills });

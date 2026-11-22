@@ -5,10 +5,10 @@
 //! The pin is `<workers dir>/bin/<build id>/<binary name>`: a hard link of the host's
 //! binary, or a copy when the link fails (another volume). The fff library that sits beside
 //! the host's binary goes beside the pin the same way: the fff loader looks in the binary's
-//! folder. The folder is made as
-//! `<build id>.tmp-<tag>` and renamed into place, so a folder that exists is complete and is
-//! reused. Any failure is an error; the caller writes one stderr line and runs the
-//! unpinned path. Session runners are not pinned.
+//! folder; a library that does not go there is logged, and the pin has none. The folder is
+//! made as `<build id>.tmp-<tag>` and renamed into place, so a folder that exists is complete
+//! and is reused. Any other failure is an error; the caller writes one stderr line and runs
+//! the unpinned path. Session runners are not pinned.
 
 const std = @import("std");
 const Io = std.Io;
@@ -52,13 +52,7 @@ pub fn pin(io: Io, buffer: []u8, workers_dir: []const u8, exe: []const u8, id: [
     cwd.createDirPath(io, tmp) catch return error.PinFailed;
     errdefer drop_tmp(io, tmp);
     try link_or_copy(io, exe, tmp_file);
-    var library_buffer: [PATH_MAX]u8 = undefined;
-    const library = std.fmt.bufPrint(&library_buffer, "{s}" ++ sep ++ "{s}", .{ std.fs.path.dirname(exe) orelse ".", fff.LIBRARY_NAME }) catch return error.NameTooLong;
-    if (cwd.statFile(io, library, .{})) |_| {
-        var tmp_library_buffer: [PATH_MAX]u8 = undefined;
-        const tmp_library = std.fmt.bufPrint(&tmp_library_buffer, "{s}" ++ sep ++ "{s}", .{ tmp, fff.LIBRARY_NAME }) catch return error.NameTooLong;
-        try link_or_copy(io, library, tmp_library);
-    } else |_| {}
+    pin_library(io, std.fs.path.dirname(exe) orelse ".", tmp);
     cwd.rename(tmp, cwd, dir, io) catch {
         // Another host made the same pin first: its folder is complete.
         if (cwd.statFile(io, final, .{})) |_| {
@@ -67,6 +61,26 @@ pub fn pin(io: Io, buffer: []u8, workers_dir: []const u8, exe: []const u8, id: [
         } else |_| return error.PinFailed;
     };
     return final;
+}
+
+/// The fff library of folder `from` into folder `to`, when `from` has one. A failure is logged
+/// and leaves the pin without it: its workers search without fff.
+fn pin_library(io: Io, from: []const u8, to: []const u8) void {
+    const sep = std.fs.path.sep_str;
+    var library_buffer: [PATH_MAX]u8 = undefined;
+    const too_long = "workers: the pin has no fff library: the path is too long";
+    const name = "{s}" ++ sep ++ fff.LIBRARY_NAME;
+    const library = std.fmt.bufPrint(&library_buffer, name, .{from}) catch
+        return std.log.warn(too_long, .{});
+    const stat = Io.Dir.cwd().statFile(io, library, .{}) catch return;
+    if (stat.kind != .file) {
+        return std.log.warn("workers: the pin has no fff library: {s} is no file", .{library});
+    }
+    var target_buffer: [PATH_MAX]u8 = undefined;
+    const target = std.fmt.bufPrint(&target_buffer, name, .{to}) catch
+        return std.log.warn(too_long, .{});
+    link_or_copy(io, library, target) catch |err|
+        std.log.warn("workers: the pin has no fff library: {s}: {t}", .{ library, err });
 }
 
 /// A hard link of `source` at `target`, or a copy when the link fails (another volume).
@@ -169,20 +183,44 @@ test "workers pin: the fff library beside the host's binary goes beside the pin"
     const sep = std.fs.path.sep_str;
 
     var exe_buffer: [PATH_MAX]u8 = undefined;
-    const exe = try std.fmt.bufPrint(&exe_buffer, "{s}" ++ sep ++ "build" ++ sep ++ "ymir-server", .{root});
+    const beside = "{s}" ++ sep ++ fff.LIBRARY_NAME;
+    const in_build = "{s}" ++ sep ++ "build" ++ sep ++ "ymir-server";
+    const exe = try std.fmt.bufPrint(&exe_buffer, in_build, .{root});
     var buffer: [PATH_MAX]u8 = undefined;
     const pinned = try pin(io, &buffer, root, exe, "b1", 1);
     var library_buffer: [PATH_MAX]u8 = undefined;
-    const library = try std.fmt.bufPrint(&library_buffer, "{s}" ++ sep ++ "{s}", .{ std.fs.path.dirname(pinned).?, fff.LIBRARY_NAME });
+    const pin_dir = std.fs.path.dirname(pinned).?;
+    const library = try std.fmt.bufPrint(&library_buffer, beside, .{pin_dir});
     var content_buffer: [64]u8 = undefined;
-    try testing.expectEqualStrings("library v1", try Io.Dir.cwd().readFile(io, library, &content_buffer));
+    const library_content = try Io.Dir.cwd().readFile(io, library, &content_buffer);
+    try testing.expectEqualStrings("library v1", library_content);
 
     // No library beside the host's binary: the pin has none either.
     var bare_buffer: [PATH_MAX]u8 = undefined;
-    const bare = try std.fmt.bufPrint(&bare_buffer, "{s}" ++ sep ++ "bare" ++ sep ++ "ymir-server", .{root});
+    const in_bare = "{s}" ++ sep ++ "bare" ++ sep ++ "ymir-server";
+    const bare = try std.fmt.bufPrint(&bare_buffer, in_bare, .{root});
     const bare_pinned = try pin(io, &buffer, root, bare, "b2", 1);
-    const bare_library = try std.fmt.bufPrint(&library_buffer, "{s}" ++ sep ++ "{s}", .{ std.fs.path.dirname(bare_pinned).?, fff.LIBRARY_NAME });
+    const bare_dir = std.fs.path.dirname(bare_pinned).?;
+    const bare_library = try std.fmt.bufPrint(&library_buffer, beside, .{bare_dir});
     try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, bare_library, .{}));
+
+    // A library that is no file (here a folder): the pin still comes, with no library beside it.
+    try tmp.dir.createDirPath(io, "odd/" ++ fff.LIBRARY_NAME);
+    try tmp.dir.writeFile(io, .{ .sub_path = "odd/ymir-server", .data = "server v3" });
+    var odd_buffer: [PATH_MAX]u8 = undefined;
+    const in_odd = "{s}" ++ sep ++ "odd" ++ sep ++ "ymir-server";
+    const odd = try std.fmt.bufPrint(&odd_buffer, in_odd, .{root});
+    const level = testing.log_level;
+    testing.log_level = .err;
+    const odd_result = pin(io, &buffer, root, odd, "b3", 1);
+    testing.log_level = level;
+    const odd_pinned = try odd_result;
+    var odd_content: [64]u8 = undefined;
+    const odd_read = try Io.Dir.cwd().readFile(io, odd_pinned, &odd_content);
+    try testing.expectEqualStrings("server v3", odd_read);
+    const odd_dir = std.fs.path.dirname(odd_pinned).?;
+    const odd_library = try std.fmt.bufPrint(&library_buffer, beside, .{odd_dir});
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, odd_library, .{}));
 }
 
 test "workers pin: on another volume the pin is a copy (RAM disk)" {

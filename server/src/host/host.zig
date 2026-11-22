@@ -1185,10 +1185,12 @@ test "host: a local client's author is the OS user; an empty user name is local"
     var buffer: [128]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buffer);
     try write_local_author(&w, "ann");
-    try std.testing.expectEqualStrings("{\"id\":\"local:ann\",\"name\":\"ann\",\"via\":\"local\"}", w.buffered());
+    const ann = "{\"id\":\"local:ann\",\"name\":\"ann\",\"via\":\"local\"}";
+    try std.testing.expectEqualStrings(ann, w.buffered());
     w = .fixed(&buffer);
     try write_local_author(&w, "");
-    try std.testing.expectEqualStrings("{\"id\":\"local:local\",\"name\":\"local\",\"via\":\"local\"}", w.buffered());
+    const local = "{\"id\":\"local:local\",\"name\":\"local\",\"via\":\"local\"}";
+    try std.testing.expectEqualStrings(local, w.buffered());
 }
 
 test "host: the working folder is the real path of a folder below the root; .. and a link out of the root are refused" {

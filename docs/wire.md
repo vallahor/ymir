@@ -200,10 +200,10 @@ Notes on the served methods:
   or `session:<id>`) gets `forbidden`. The text `/ymir-trust` trusts the session's working tree, when the agent is
   idle (see [workspace trust](security.md#workspace-trust)). The text `/reload_settings`, when the agent is idle,
   reads the settings files and checks.json again as `x-ymir/settings/reload` does; a `status.updated` line with
-  `x-ymir/status_key` `settings` gives the outcome, and a refused file also gets `invalid_params`. A text `/ymir-undo [force] [redo]
-  [FILE...]` is served as `files/undo` (`force` and `redo` are flags, any other word is a path). Another text that
-  starts with `/ymir-` is a client's own command: it is no prompt. All reply with item `""`, start no turn and make no
-  user item.
+  `x-ymir/status_key` `settings` gives the outcome, and a refused file also gets `invalid_params`. A text
+  `/ymir-undo [force] [redo] [FILE...]` is served as `files/undo` (`force` and `redo` are flags, any other word is
+  a path). Another text that starts with `/ymir-` is a client's own command: it is no prompt. All reply with item
+  `""`, start no turn and make no user item.
 - `files/history` lists the session's file snapshot groups, newest first: `limit` 20 by default, at most 100. Each
   entry is `{id, kind, at, files}`: `id` is the group's time in ns as a string, `kind` is `turn` or `undo`, `at` is
   ms, and each file is `{path, change, uncertain}` with `change` `A`, `M` or `D`. `uncertain` marks a file that a
