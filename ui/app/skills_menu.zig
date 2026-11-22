@@ -1,4 +1,5 @@
-//! The skills popover of the window. Cmd+K opens it above the composer. Its rows: the skills
+//! The skills popover of the window. The status row's "Skills (N)" button opens it above the
+//! composer. Its rows: the skills
 //! loaded in the session, then "Available skills (N)", whose submenu lists the others, and
 //! "Manage skills…". Up and Down move and wrap, Home and End go to the ends. Right or Enter on
 //! "Available skills" opens the submenu with its first row lit; Left or Escape closes it. Enter
