@@ -92,7 +92,8 @@ logical and drawable sizes and VSync interval; at 2× density request `960x540` 
 
 * `metrics_wait` gives the requested wait, not a render. `metrics_wake` counts batches in which
   SDL actually returned at least one event. It records the scheduler's result separately. A
-  timeout with zero SDL events is not an event wake. The watch's socket poll is not a build.
+  timeout with zero SDL events is not an event wake. The wake's `present` count also includes
+  an exposure that restored a cached window without a frame build. The watch's socket poll is not a build.
 * `metrics_frame` is emitted after a successful build. `build` increments on entry to frame
   construction, `present` after `SDL_RenderPresent` succeeds. `reason` records the cause that
   won the frame check. Dirty app state takes precedence over an input or a scheduled deadline.

@@ -75,6 +75,10 @@ local function run()
       elseif line:match('^metrics_target window ') then
         width, drawable = line:match('logical=(%d+)x%d+ drawable=(%d+x%d+)')
         assert(width and drawable, line)
+      elseif line:match('^metrics_wake ') then
+        local p = tonumber(line:match(' present=(%d+)$'))
+        assert(p and p >= present, line)
+        present, waiting = p, false
       elseif line:match('^metrics_wait ') then
         waiting = (line..' '):match('^metrics_wait indefinite=1 ') ~= nil
       end
@@ -82,11 +86,13 @@ local function run()
     end
   end
   local deadline = time.clock() + 15
-  local stable_since, last_frames = time.clock(), 0
+  local stable_since, last_frames, last_present = time.clock(), 0, 0
   repeat
     time.sleep(0.05)
     sample()
-    if frames ~= last_frames then stable_since, last_frames = time.clock(), frames end
+    if frames ~= last_frames or present ~= last_present then
+      stable_since, last_frames, last_present = time.clock(), frames, present
+    end
     assert(time.clock() < deadline, 'no settled frame followed by an indefinite wait')
   until waiting and build > 0 and present > 0 and time.clock() - stable_since >= 0.5
 
@@ -96,7 +102,8 @@ local function run()
   repeat
     time.sleep(0.1)
     sample()
-    assert(frames == last_frames, 'unexpected idle frame: '..reason..' build='..build..' present='..present)
+    assert(frames == last_frames and build == b and present == p,
+      'unexpected idle work: '..reason..' build='..build..' present='..present)
   until time.clock() - start >= seconds
   print(('idle %.3fs: build=%d present=%d (both unchanged)'):format(time.clock() - start, b, p))
   local sent = proc.run(clean('/usr/bin/python3', '-I', '-c', resize,

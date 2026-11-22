@@ -52,10 +52,15 @@ pub const Report = struct {
         try report.out.flush();
     }
 
-    pub fn wake(report: *Report, result: ymui.renderer.Wake, sdl_events: u32) std.Io.Writer.Error!void {
+    pub fn wake(
+        report: *Report,
+        result: ymui.renderer.Wake,
+        sdl_events: u32,
+        presents: u64,
+    ) std.Io.Writer.Error!void {
         if (sdl_events != 0) report.wakes += 1;
-        try report.out.print("metrics_wake result={t} event_wakes={d} sdl_events={d}\n", .{
-            std.meta.activeTag(result), report.wakes, sdl_events,
+        try report.out.print("metrics_wake result={t} event_wakes={d} sdl_events={d} present={d}\n", .{
+            std.meta.activeTag(result), report.wakes, sdl_events, presents,
         });
         try report.out.flush();
     }
@@ -141,8 +146,10 @@ test "gui frame stats: idle wakes are not builds or presents" {
     var out: std.Io.Writer = .fixed(&buffer);
     var report: Report = .{ .memory = &memory, .out = &out };
     try report.wait(null);
-    try report.wake(.timeout, 0);
-    try report.wake(.input, 2);
+    try report.wake(.timeout, 0, 0);
+    // An exposure can present during the wait without building a frame.
+    try report.wake(.timeout, 2, 1);
+    try std.testing.expect(std.mem.find(u8, out.buffered(), "metrics_wake result=timeout event_wakes=1 sdl_events=2 present=1\n") != null);
     try std.testing.expectEqual(1, report.wakes);
     try std.testing.expectEqual(0, report.builds);
     report.begin();
