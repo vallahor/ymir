@@ -1,0 +1,81 @@
+# What changes when the GUI draws a frame?
+
+On Zig main `999edd1`, an idle app can skip a frame, and a timeline edit can reuse the
+layout of unchanged rows. **Once a frame is due, the GUI clears the target and paints the
+whole command list.** Neither a text cache hit nor a small PNG diff means the renderer
+submitted only the changed pixels. This is a source baseline, not a timing result.
+
+## Scene inventory and baseline
+
+| Tree | Evidence | Use |
+|---|---|---|
+| Main, `ui/gui/testdata/` | `app_fixture.json`; `app_1280x800_s{1,2}.png`, `gallery_1280x800_s{1,2}.png`, `app_frame_1400x900_s2.png`; `02-composer-typing.{json,png}`, `06-slash-menu.json` | App and gallery pixels, and specific UI states. `ui/gui/golden_test.zig` checks the stored screens; it does not measure repaint work. |
+| Main, `ui/gui/testdata/headless/` | `gui_compose.txt`, `gui_resize.txt`, `diff_hscroll.txt`, `table_scroll.txt`, `tabs_scroll_reverse.txt` | Input and scroll scenarios, not incremental-vs-full raster oracles. |
+| Worker, `70aa043:docs/parity/visual/` | `reference/{scene.txt,draw.txt,scene.png}`, `inputs/{snapshot.json,events.jsonl,changes.patch,slash.txt,highlights.json}`, scene drivers, `matched/` and `comparisons/` | Frozen 1400 × 900 logical scene, density 2 reference: user prompt, expanded tool work, rich reply, diff and open slash menu. Matched replays also have 1× records. Not in main. |
+| Worker revisions | `63cc6d0:docs/parity/visual/matched/9ccb58b/` pins the timeline revision, inputs and driver. Corner checks: `ea49dcb` composer, `adb1c63` timeline, `216f5f4` diff/sidebar, `d0b2281` tabs. | Use `git show REV:PATH` for records at a specific revision. Do not treat worker pixels or assertions as results for main. |
+
+For a repeatable **main** control, use the same revision and executable, fonts, theme and
+settings, no host, and the same capture flags ([GUI capture flags](../gui.md)):
+
+```
+ymir --fixture ui/gui/testdata/app_fixture.json --size 1280x800 --scale 1 --capture app.png
+```
+
+Repeat at `--scale 2` as a separate control. Record logical size, density, font scale,
+font files/fallback and renderer with each image. This specifies a static offscreen frame,
+not a replay of the worker scene or a measurement of window present. For a changed-region
+comparison, start from identical state, apply one input (e.g. type one character), and
+compare the resulting frame with a full repaint of **that same state**. Count work separately
+on the cold frame, unchanged warm frame, edit, scroll and resize. No paired incremental
+renderer or stage-by-stage measurements are supplied on main.
+
+## Work by stage on main
+
+| Stage | Work on a due frame | What to count separately |
+|---|---|---|
+| App | `ui/gui/main.zig:602–638` runs the screen when dirty or scheduled. `ui/app/timeline_view.zig:334–380` consults the revision log, checks changed/new rows and updates line starts. Width or measure changes invalidate the wrap cache. This saves row layout, not the rest of the frame build. | Wakes vs frames built; rows checked vs laid out; visible rows emitted. |
+| Clay and text measure | `ui/ymui/context.zig` (`begin`, `end`) starts and ends a Clay layout and converts its render commands. Clay retains text measurements across layouts; a measure-generation change resets that cache. The GUI updates the generation from font/scale state (`ui/gui/paint.zig:117–136`, `ui/gui/window.zig:247–263`). | Elements laid out, commands emitted, measure callbacks and cache resets. A hit does not skip layout. |
+| Paint | `ui/gui/window.zig:274–281` clears the whole target; `ui/gui/paint.zig:154–170` dispatches the frame, applies clips and then draws the caret. Clips restrict coverage, not traversal. Glyph and mask atlas reuse saves rasterization, not drawing. | Commands visited, primitives emitted, atlas misses/resets and dirty upload area. Atlas damage is not screen damage. |
+| Submission | `ui/gui/window.zig:512–593` translates fills, clips, atlas updates and tinted images to SDL calls. A logical text or round-rect command can submit many primitives. `paint.zig` flushes before overwriting atlas pixels on reset. | SDL fills, texture draws, update bytes and flushes; these are not GPU execution counts. |
+| Present | `ui/gui/window.zig:282–287` presents the window, or flushes the software surface without a present. There is no damage rectangle in the window call. | Window presents vs offscreen flushes; distinguish present wait from CPU submission and GPU work. |
+
+`ui/gui/frame_stats.zig:22–74` reports elapsed build-through-present and counts **frame
+commands** by kind, plus atlas occupancy and resets. Its 120-frame summary cannot attribute
+cost to the five stages or tell how many pixels were reused.
+
+## G-R2: shapes, tiles and scroll
+
+The Odin design calls for shapes, text roles, tiles and scroll blit, checked against
+same-theme gallery shots (`c9aa4e633:docs/design/zig-port/15-gui.md`, §5). Odin paths
+below refer to that separate repository revision.
+
+* **Shape path.** Odin `docs/ui-clay.md:166–183`, `src/paint/{shapes.odin,gpu.odin,sdf.metal}`:
+  a shape paint emits a bounded `.Shape` command. The GPU path uploads an 80-byte command
+  and shades a quad; it supports per-corner radii, strokes, gradients, shadows and shape
+  groups. Software fallback does not exercise the full shader language. On main Zig,
+  `ui/gui/paint.zig:190–372` converts a logical radius to pixels (capped by half each
+  side and 128 px), takes a disc or uniform-border ring from `ui/gui/font.zig:818–831`,
+  draws mask quarters and fills straight bands. Square-bottom fills replace the lower
+  quarters; unequal border widths use bands. Text uses role fonts and atlas images.
+  A passing rounded-corner check is not evidence of an SDF pipeline or tile reuse.
+* **Tile path.** Odin `src/paint/tiles.odin` hashes command values and text bytes in
+  draw order over the clipped tiles they touch, including the antialias fringe.
+  `src/paint/painter.odin:render` retains a target, bins commands for dirty tiles,
+  merges adjacent dirty cells and replays intersecting commands in order. Resize drops
+  old target pixels. Even a local repaint still needs command inspection and, for a
+  window, a full-target copy and present. `paint_test.odin` checks first/stable frames,
+  a local change, text bytes, clip, resize and a rounded edge crossing a tile boundary.
+* **Scroll rules.** Odin `src/paint/scroll.odin:validate_hints, plan_region` accepts
+  bounded, whole-pixel, non-overlapping regions with matching, balanced clips. It hashes
+  content in content coordinates. An integer scroll can copy overlapping pixels if the
+  old visible cell covers the new one, its hash matches and static ink at source or
+  destination does not interfere (an opaque uniform underlay interior is safe). Repaint
+  exposed, changed and obstructed cells. First frame, changed region, large jump or
+  invalid hint cannot reuse that scroll overlap. `src/paint/scroll_test.odin` compares
+  RGBA bytes at each offset against cache-off full repaint, including reverse motion,
+  a sticky item, popup, nested clip and content edit; it also requires actual blits
+  and rejects bad hints. A scroll-position assertion alone proves none of this.
+
+Main has neither this retained screen target nor a scroll-blit equivalence check on its
+GUI paint path. For G-R2, keep shape correctness, pixels reused, work submitted and final
+present as separate claims; a static gallery comparison can establish only the first.
