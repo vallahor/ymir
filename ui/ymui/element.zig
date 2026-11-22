@@ -85,6 +85,7 @@ pub const LabelOptions = struct {
     code: command.CodeRole = .none,
     mods: metrics.Modifiers = .{},
     wrap: Wrap = .words,
+    text_width: command.TextWidth = .label,
     icon: command.Icon = .none,
     file_icon: ?command.FileIcon = null,
     /// The target of a link text; empty: not a link. A terminal gets it as OSC 8.
@@ -205,6 +206,7 @@ pub fn label(ctx: *Context, src: SourceLocation, text: []const u8, options: Labe
     }, .{
         .role = options.role,
         .mods = options.mods,
+        .text_width = options.text_width,
         .color = options.color,
         .code = options.code,
         .icon = options.icon,

@@ -224,6 +224,15 @@ pub const Metrics = struct {
     }
 };
 
+test "ymui metrics: a complete label reserves its last device pixel" {
+    var pixels = Metrics.pixels(.{ .width = 100, .height = 50 }, 1);
+    pixels.density = 2;
+    try std.testing.expectEqual(27.5, pixels.text_width(27.125));
+    try std.testing.expectEqual(27.5, pixels.text_width(27.5001));
+    try std.testing.expectEqual(0, pixels.text_width(0));
+    try std.testing.expectEqual(27.125, Metrics.cells(100, 50).text_width(27.125));
+}
+
 test "ymui metrics: the cell and pixel scales" {
     const cells = Metrics.cells(80, 24);
     try std.testing.expectEqual(Unit.cell, cells.unit);

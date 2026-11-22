@@ -1461,12 +1461,12 @@ fn draw_fence_code(ctx: *Context, bytes: []const u8, offset: u32, spans: []const
                 ' ' => columns += 1,
                 else => break,
             };
-            _ = try ymui.box_begin(ctx, @src(), .{ .key = .{ .number = start }, .width = .{ .fixed = @as(f32, @floatFromInt(columns)) * ctx.text_size(.mono, " ").width } });
+            _ = try ymui.box_begin(ctx, @src(), .{ .key = .{ .number = start }, .width = .{ .fixed = @as(f32, @floatFromInt(columns)) * ctx.text_advance(.mono, " ") } });
             ymui.box_end(ctx);
         } else {
             const tail = bytes[at..stop];
             at += @intCast(std.mem.findScalar(u8, tail, '\t') orelse tail.len);
-            _ = try ymui.label(ctx, @src(), bytes[start..at], .{ .key = .{ .number = start }, .role = .mono, .code = if (inside) code_role(span.?.role) else .none, .wrap = .none });
+            _ = try ymui.label(ctx, @src(), bytes[start..at], .{ .key = .{ .number = start }, .role = .mono, .code = if (inside) code_role(span.?.role) else .none, .wrap = .none, .text_width = .advance });
         }
     }
 }
@@ -1560,7 +1560,7 @@ fn draw_grid(view: *View, ctx: *Context, row: RowView, first: u32, end: u32, dif
             _ = try ymui.row_begin(ctx, @src(), .{ .key = .{ .number = j }, .width = .{ .fixed = grid.widths[j] }, .height = .grow, .align_y = .center, .clip_x = true });
             try horizontal_gap(ctx, @src(), rich.TABLE_PAD_X * scale);
             if (i == first and initial.kind == .table_head) {
-                _ = try ymui.label(ctx, @src(), clip(cell), .{ .role = .bold, .wrap = .none });
+                _ = try ymui.label(ctx, @src(), clip(cell), .{ .role = .bold, .wrap = .none, .text_width = .advance });
             } else try draw_inline(ctx, diff, clip(cell), 0, @intCast(clip(cell).len));
             ymui.row_end(ctx);
         }
@@ -1765,7 +1765,7 @@ fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, diff: ?*DiffV
                 const scale = rich_scale(ctx);
                 _ = try ymui.row_begin(ctx, @src(), .{ .width = .{ .fixed = rich.LIST_INDENT * scale } });
                 try horizontal_gap(ctx, @src(), rich.LIST_MARK_X * scale);
-                if (!line.continued) _ = try ymui.label(ctx, @src(), std.mem.trimEnd(u8, bullet, " "), .{ .color = .muted, .wrap = .none });
+                if (!line.continued) _ = try ymui.label(ctx, @src(), std.mem.trimEnd(u8, bullet, " "), .{ .color = .muted, .wrap = .none, .text_width = .advance });
                 ymui.row_end(ctx);
             } else
             // The later lines of an item hang under its text.
@@ -1956,7 +1956,7 @@ fn draw_inline(ctx: *Context, diff: ?*DiffView, bytes: []const u8, from: u32, to
     var start: u32 = 0;
     while (parts.next()) |span| : (start = parts.position) {
         count += 1;
-        var options: ymui.element.LabelOptions = .{ .key = .{ .number = count }, .wrap = .none };
+        var options: ymui.element.LabelOptions = .{ .key = .{ .number = count }, .wrap = .none, .text_width = .advance };
         // The rest of the line is one plain part at the limit.
         const last = count == INLINE_SPANS_MAX;
         const span_start = if (last) start else span.start;
@@ -1978,7 +1978,7 @@ fn draw_inline(ctx: *Context, diff: ?*DiffView, bytes: []const u8, from: u32, to
                 // A label of only spaces has no height: the spaces are a blank box.
                 _ = try ymui.box_begin(ctx, @src(), .{
                     .key = .{ .number = count },
-                    .width = .{ .fixed = ctx.text_size(.ui, shown).width },
+                    .width = .{ .fixed = ctx.text_advance(.ui, shown) },
                     .height = .{ .fixed = ctx.metrics.line },
                 });
                 ymui.box_end(ctx);
@@ -2033,7 +2033,7 @@ fn draw_inline(ctx: *Context, diff: ?*DiffView, bytes: []const u8, from: u32, to
             shown;
         _ = try ymui.label(ctx, @src(), body, options);
         if (body.len < shown.len) {
-            _ = try ymui.box_begin(ctx, @src(), .{ .key = .{ .number = count }, .width = .{ .fixed = ctx.text_size(.ui, shown[body.len..]).width } });
+            _ = try ymui.box_begin(ctx, @src(), .{ .key = .{ .number = count }, .width = .{ .fixed = ctx.text_advance(.ui, shown[body.len..]) } });
             ymui.box_end(ctx);
         }
     }

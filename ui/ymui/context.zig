@@ -376,6 +376,7 @@ pub const Context = struct {
         text_config.user_data = encode(index);
         // Keep differently sized labels apart in Clay's measurement cache.
         text_config.font_id = (@as(u16, @backingInt(data.icon)) << 4) | @backingInt(data.role);
+        if (data.text_width == .advance) text_config.font_id |= 1 << 15;
         clay.Clay__OpenTextElement(.{
             .length = @intCast(span.len),
             .chars = ctx.text.items.ptr + span.start,
@@ -397,6 +398,13 @@ pub const Context = struct {
             .b = @floatFromInt(color.b),
             .a = @floatFromInt(color.a),
         };
+    }
+
+    /// Exact pen distance, without reserving a whole device pixel at a span boundary.
+    pub fn text_advance(ctx: *const Context, role: TextRole, bytes: []const u8) f32 {
+        assert(ctx.in_frame);
+        const measure = ctx.measure.?;
+        return measure.function(measure.renderer, role, bytes).width;
     }
 
     /// The size of a text with the renderer's measure; in a frame only.
@@ -718,7 +726,9 @@ fn measure_text(
     // Clay asks for one word at a time. Round once per complete label, not once per
     // fragment: rounding the fragments would move the last word of a long line.
     if (ctx.metrics.density > 0 and index != .none and bytes.len > 0) {
-        const all = ctx.event_text(ctx.data.items[@backingInt(index)].contents);
+        const data = ctx.data.items[@backingInt(index)];
+        if (data.text_width == .advance) return .{ .width = size.width, .height = size.height };
+        const all = ctx.event_text(data.contents);
         if (bytes.ptr + bytes.len == all.ptr + all.len) {
             const raw = if (bytes.len == all.len) size.width else measure.function(measure.renderer, role, all).width;
             size.width += ctx.metrics.text_width(raw) - raw;

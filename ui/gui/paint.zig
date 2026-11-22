@@ -97,7 +97,7 @@ pub fn utf8_prefix(text: []const u8, bytes_max: usize) []const u8 {
 }
 
 /// The text measure in logical pixels: one line of the role's font at the physical size, and
-/// the role's leading. Round in device pixels before returning to layout units.
+/// the role's leading. Keep the fractional pen for adjacent styled spans.
 pub fn measure(fonts: *const font.Fonts, role: TextRole, text: []const u8, scale: Scale) Size {
     const sized = fonts.sized(role, scale.ui * scale.density);
     var run: font.Run = .{ .fonts = fonts, .sized = sized, .bytes = text };
