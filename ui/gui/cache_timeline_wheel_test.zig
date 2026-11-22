@@ -21,11 +21,18 @@ const sessions = [_]wire.SessionSummary{
 const snapshot_json =
     \\{"snapshot_seq":9,"session":{"id":"s_beta","status":"idle","last_seq":9},
     \\ "items":[
-    \\  {"id":"i_1","kind":"user_message","status":"completed","data":{"text":"Run the tests\nand fix them"}},
-    \\  {"id":"i_2","kind":"agent_message","status":"completed","data":{"text":"I run them:\n```zig\nzig build test\n```\nDone."}},
-    \\  {"id":"i_3","kind":"tool_call","status":"completed","data":{"tool":"bash","args":{"command":"ls"},"output":"two\nlines","x-ymir/call_id":"c_1"}},
-    \\  {"id":"i_4","kind":"tool_call","status":"failed","data":{"tool":"bash","args":{"command":"false"},"parent":"i_3","x-ymir/call_id":"c_1/1"}},
-    \\  {"id":"i_5","kind":"notice","status":"completed","data":{"level":"info","text":"Context folded"}}
+    \\  {"id":"i_1","kind":"user_message","status":"completed",
+    \\   "data":{"text":"Run the tests\nand fix them"}},
+    \\  {"id":"i_2","kind":"agent_message","status":"completed",
+    \\   "data":{"text":"I run them:\n```zig\nzig build test\n```\nDone."}},
+    \\  {"id":"i_3","kind":"tool_call","status":"completed",
+    \\   "data":{"tool":"bash","args":{"command":"ls"},
+    \\    "output":"two\nlines","x-ymir/call_id":"c_1"}},
+    \\  {"id":"i_4","kind":"tool_call","status":"failed",
+    \\   "data":{"tool":"bash","args":{"command":"false"},
+    \\    "parent":"i_3","x-ymir/call_id":"c_1/1"}},
+    \\  {"id":"i_5","kind":"notice","status":"completed",
+    \\   "data":{"level":"info","text":"Context folded"}}
     \\ ]}
 ;
 fn pass(mode: Mode, reference: *Captures) !void {
@@ -45,9 +52,12 @@ fn pass(mode: Mode, reference: *Captures) !void {
     defer app.deinit();
     try app.set_sessions(&sessions);
     try app.set_current("s_beta");
-    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena.allocator(), snapshot_json, .{
-        .ignore_unknown_fields = true,
-    });
+    const snapshot = try std.json.parseFromSliceLeaky(
+        wire.Snapshot,
+        arena.allocator(),
+        snapshot_json,
+        .{ .ignore_unknown_fields = true },
+    );
     try app.timeline.load(arena.allocator(), snapshot);
     const ctx = try ymui.Context.create(gpa, renderer.display.context_options());
     defer ctx.destroy(gpa);
@@ -78,7 +88,10 @@ fn pass(mode: Mode, reference: *Captures) !void {
             else => continue,
         };
         const hint = frame.scroll_hint orelse return error.MissingTimelineHint;
-        try testing.expectEqual(@as(f32, if (stage == .ready) 0 else 59), hint.offset_y * frame.metrics.density);
+        try testing.expectEqual(
+            @as(f32, if (stage == .ready) 0 else 59),
+            hint.offset_y * frame.metrics.density,
+        );
         var image = try renderer.capture(gpa);
         if (mode == .full) {
             slot.* = image;
@@ -107,8 +120,14 @@ fn check_reuse(renderer: *const Renderer) !void {
             dirty_pixels += @intCast(tile.width * tile.height);
         }
     }
-    errdefer std.debug.print("wheel: cell phase={t} dy={d} overlap copies={d} scroll_px={d} repaint_px={d}/{d}\n", .{
-        renderer.cells.phase, renderer.cells.dy, work.scroll_copies, work.scroll_pixels, work.repaint_pixels, dirty_pixels,
+    std.debug.print("wheel: cell phase={t} dy={d} overlap copies={d} " ++
+        "scroll_px={d} repaint_px={d}/{d}\n", .{
+        renderer.cells.phase,
+        renderer.cells.dy,
+        work.scroll_copies,
+        work.scroll_pixels,
+        work.repaint_pixels,
+        dirty_pixels,
     });
     try testing.expect(work.scroll_pixels > 0);
     try testing.expect(work.repaint_pixels < dirty_pixels);

@@ -212,7 +212,12 @@ pub const Cache = struct {
         const row = @divFloor(y +| c.current.offset, CELL);
         const dst = c.current.index(col, row) orelse return null;
         if (!c.storage.reusable[dst]) return null;
-        return .{ .x = col * CELL, .y = row * CELL - c.previous.offset, .width = CELL, .height = CELL };
+        return .{
+            .x = col * CELL,
+            .y = row * CELL - c.previous.offset,
+            .width = CELL,
+            .height = CELL,
+        };
     }
 };
 
@@ -234,7 +239,15 @@ test "scroll maps interior pixels both ways and excludes partial or nonoverlappi
             0, 3, 4 => try std.testing.expect(c.source_at(127, 127) == null),
             1, 2 => {
                 const src_y: i32 = if (frame == 1) 73 else 47;
-                try std.testing.expectEqual(Rect{ .x = 64, .y = src_y, .width = CELL, .height = CELL }, hit.?);
+                try std.testing.expectEqual(
+                    Rect{
+                        .x = 64,
+                        .y = src_y,
+                        .width = CELL,
+                        .height = CELL,
+                    },
+                    hit.?,
+                );
                 try std.testing.expectEqual(src_y - (64 - offset), c.dy);
                 try std.testing.expect(c.source_at(63, 127 - offset) == null);
                 try std.testing.expect(c.source_at(192, 127 - offset) == null);
