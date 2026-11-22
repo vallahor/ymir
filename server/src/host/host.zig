@@ -103,6 +103,8 @@ pub const Kind = enum(u5) {
     worker_clean,
     /// A git head read of a held risk review; the slot is the project, the part the read.
     worker_head,
+    /// The session rows backfill of a project; the slot is the project.
+    session_backfill,
 };
 
 const GEN_MASK: u32 = (1 << 28) - 1;
@@ -444,6 +446,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
         if (entry.state == .live) runners.gone(&h, @intCast(slot), "the host stopped", false);
     }
     work.cancel_all(&h);
+    workers.backfill_stop(&h);
     const deadline = loop.now_ns() +| CLOSE_DEADLINE_NS;
     var rounds: u32 = 0;
     while (runners.any_process(&h) and rounds < 10_000) : (rounds += 1) {

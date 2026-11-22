@@ -1,9 +1,9 @@
 //! The host side of the workers: one scheduler per project, run on the host's loop thread.
 //! The host's bell (a UDP socket on 127.0.0.1) is a loop source: a ring makes the host read
 //! the request rows and the mail of every open project at once. A slice timer reads them
-//! too, so a lost ring costs at most `bell.SLICE_MS`. Worktree preparation, cleanup checks and
-//! the head reads of held risk reviews run on the host's pool, off the request path; their end
-//! comes back through the pool's signal.
+//! too, so a lost ring costs at most `bell.SLICE_MS`. Worktree preparation, cleanup checks,
+//! the head reads of held risk reviews and the session rows backfill run on the host's pool,
+//! off the request path; their end comes back through the pool's signal.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -103,6 +103,7 @@ pub const Project = struct {
     prep: prep_module.Prep = undefined,
     cleaner: cleanup_module.Cleaner = undefined,
     heads: risk_review.HeadReads = undefined,
+    backfill: host.session_index.BackfillJob = .{},
     /// The pinned worker runner binary of this host's build; empty: the unpinned path.
     exe: [pin_module.PATH_MAX]u8 = undefined,
     exe_len: u32 = 0,
@@ -173,8 +174,10 @@ pub fn open(h: *Host, index: u32, create: bool) bool {
     };
     const heads: risk_review.HeadReads = .init(h.gpa, h.io, .of_pool(h.pool), host.token(.worker_head, index, 0, 0));
     project.* = .{ .open = true, .h = h, .index = index, .db = db, .prep = prep, .cleaner = cleaner, .heads = heads };
-    // The sessions of older servers get their rows for project/sessions.
-    _ = host.session_index.backfill(h.gpa, h.io, db, root);
+    // The sessions of older servers get their rows for project/sessions, off the loop.
+    if (!project.backfill.begin(h.gpa, h.io, .of_pool(h.pool), root, host.token(.session_backfill, index, 0, 0))) {
+        std.log.warn("workers: the session rows backfill did not start", .{});
+    }
     open_plugins(h, project, root);
     project.scheduler = .init(h.gpa, db, h.config.clock, .{
         .runners = .{ .context = project, .vtable = &RUNNERS },
@@ -343,13 +346,29 @@ pub fn head_read(h: *Host, index: u32, token: host.Token) void {
     start_pending(h);
 }
 
-/// Answers whether a preparation, cleanup or head read job still runs on the pool.
+/// The session rows backfill of project `index` came back from the pool.
+pub fn backfilled(h: *Host, index: u32) void {
+    if (index >= h.workers.len) return;
+    const project = &h.workers[index];
+    if (!project.open or project.backfill.state != .running) return;
+    project.backfill.finish();
+}
+
+/// The host stops: each running backfill ends before its next folder.
+pub fn backfill_stop(h: *Host) void {
+    for (h.workers) |*project| {
+        if (project.open) project.backfill.stop.store(true, .release);
+    }
+}
+
+/// Answers whether a preparation, cleanup, head read or backfill job still runs on the pool.
 pub fn any_preparing(h: *const Host) bool {
     for (h.workers) |*project| {
         if (!project.open) continue;
         for (project.prep.jobs) |job| if (job.used) return true;
         if (project.cleaner.busy()) return true;
         if (project.heads.busy()) return true;
+        if (project.backfill.state == .running) return true;
     }
     return false;
 }
