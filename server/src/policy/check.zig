@@ -169,14 +169,19 @@ fn string_member(document: *const Document, name: []const u8) ?[]const u8 {
 
 /// A path tool's path as the tools take it: the spaces around it trimmed, `~` the home, and
 /// `$HOME` or `$PWD` a folder of that name (only bash expands them).
-fn path_target(arena: std.mem.Allocator, policy: *const Policy, resolver: Resolver, path: []const u8) Error![]const u8 {
-    const context: bash.Context = .{ .cwd = policy.roots.workspace, .home = policy.roots.home };
-    const trimmed = std.mem.trim(u8, path, " \t\r\n\x0b\x0c");
-    const literal = if (trimmed.len > 0 and trimmed[0] == '$')
-        try std.mem.concat(arena, u8, &.{ "./", trimmed })
-    else
-        trimmed;
-    const lexical = try bash.resolve_path(arena, context, literal);
+fn path_target(
+    arena: std.mem.Allocator,
+    policy: *const Policy,
+    resolver: Resolver,
+    path: []const u8,
+) Error![]const u8 {
+    const roots = policy.roots;
+    const lexical = try @import("../platform/paths.zig").tool_path(
+        arena,
+        roots.workspace,
+        roots.home,
+        path,
+    );
     return resolver.resolve(arena, lexical);
 }
 
@@ -1294,6 +1299,26 @@ test "one check: the shared walk keeps the stricter rule of the lock and inline-
         "python3 -c 'print(1)'",
     }, false, &out);
     try testing.expectEqualStrings("", out.items);
+}
+
+test "one check: a path tool's path is the path the tools open" {
+    const files = @import("../harness/files.zig");
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var policy = try lock_policy("/w/proj");
+    defer policy.deinit();
+    const context: files.Context = .{ .io = testing.io, .root = "/w/proj", .home = "/u/me" };
+    // No `@`, `$HOME` or `$PWD` expansion: only bash expands them.
+    const paths = [_][]const u8{
+        " .env", "x/../.git/y\n", "\t/abs/p ",  "a//b/./c", "@/../x",
+        "@x",    "$HOME/../y",    "${HOME}/z",  "$PWD/w",   "$(pwd)/v",
+        "~",     "~/k",           " ~/.ssh/x ", "../..",
+    };
+    for (paths) |path| {
+        const tool = try files.resolve(a, &context, path);
+        try testing.expectEqualStrings(tool, try path_target(a, &policy, .{}, path));
+    }
 }
 
 test "one check: symlinks are followed: a project through a link, a link into ~/.ssh" {

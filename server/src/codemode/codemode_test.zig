@@ -510,6 +510,34 @@ test "codemode: the pre-run check refuses before any call; the gate refuses one 
     try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
 }
 
+test "codemode: a refused nested test runner never reaches its handler" {
+    const Probe = struct {
+        fn refuse(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            name: []const u8,
+            _: []const u8,
+        ) std.mem.Allocator.Error![]const u8 {
+            return if (std.mem.eql(u8, name, "test_run")) "Blocked by the test probe." else "";
+        }
+    };
+    var r: Run = .init();
+    defer r.deinit();
+    r.fake.tools = &.{.{
+        .name = "test_run",
+        .description = "",
+        .schema_json = "{}",
+        .effect = .process,
+    }};
+    var context: u8 = 0;
+    var options = r.opts();
+    options.gate = .{ .context = &context, .check = Probe.refuse };
+    try r.go("return tools.test_run{}", options);
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.find(u8, r.result.text, "Blocked by the test probe.") != null);
+    try testing.expectEqual(0, r.fake.calls.items.len);
+}
+
 test "codemode: a stop ends the run; a nested refusal and bad arguments raise" {
     var r: Run = .init();
     defer r.deinit();

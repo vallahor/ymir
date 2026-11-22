@@ -393,6 +393,24 @@ pub fn project_root(gpa: std.mem.Allocator, os: Os, working_folder: []const u8, 
     return error.TooManyComponents;
 }
 
+/// The path a file tool opens, before any symlink resolution. Relative names start at `root`.
+/// Only `~` expands. Bash variable and substitution spellings are literal folder names.
+pub fn tool_path(
+    arena: std.mem.Allocator,
+    root: []const u8,
+    home: []const u8,
+    path: []const u8,
+) std.mem.Allocator.Error![]const u8 {
+    const trimmed = std.mem.trim(u8, path, " \t\r\n\x0b\x0c");
+    if (home.len != 0 and trimmed.len != 0 and trimmed[0] == '~') {
+        if (trimmed.len == 1 or trimmed[1] == '/') {
+            const expanded = try std.mem.concat(arena, u8, &.{ home, trimmed[1..] });
+            return std.fs.path.resolveAlloc(arena, &.{expanded});
+        }
+    }
+    return std.fs.path.resolveAlloc(arena, &.{ root, trimmed });
+}
+
 /// The final path of an existing file or folder, links resolved: policy rules and sandbox
 /// profiles match this path (macOS: `/var/folders/...` is `/private/var/folders/...`).
 pub fn real_path(gpa: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
