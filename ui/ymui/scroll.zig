@@ -18,6 +18,28 @@ const SourceLocation = std.lang.SourceLocation;
 
 const assert = std.debug.assert;
 
+/// The most rows one wheel event moves: a bigger delta (a fast trackpad, a bad value) clamps.
+pub const WHEEL_ROWS_MAX: f32 = 1024;
+
+/// The offset and the part of a row that the wheel moved but that made no whole row yet: a
+/// pixel renderer and a trackpad give fractional deltas.
+const ScrollState = struct {
+    offset: u32 = 0,
+    remainder: f32 = 0,
+};
+
+/// The whole rows of a wheel `delta` plus `remainder`; the fraction stays in `remainder`. The
+/// delta clamps to `WHEEL_ROWS_MAX`, and a NaN moves nothing.
+pub fn wheel_rows(remainder: *f32, delta: f32) i64 {
+    assert(@abs(remainder.*) < 1);
+    if (std.math.isNan(delta)) return 0;
+    const total = remainder.* + std.math.clamp(delta, -WHEEL_ROWS_MAX, WHEEL_ROWS_MAX);
+    const whole = @trunc(total);
+    remainder.* = total - whole;
+    assert(@abs(whole) <= WHEEL_ROWS_MAX + 1);
+    return @intFromFloat(whole);
+}
+
 pub const ScrollListOptions = struct {
     key: Key = .none,
     tag: []const u8 = "",
@@ -55,20 +77,25 @@ pub fn clamp_offset(offset: i64, count: u32, rows: u16, reveal: ?u32) u32 {
 pub fn scroll_list_begin(ctx: *Context, src: SourceLocation, count: u32, options: ScrollListOptions) Error!Window {
     assert(options.rows > 0);
     const id = try ctx.make_id(src, options.key);
-    const offset = try ctx.state(u32, id, 0, 0);
-    var moved: i64 = offset.*;
+    const scroll = try ctx.state(ScrollState, id, 0, .{});
+    var moved: i64 = scroll.offset;
     if (ctx.target_of(id)) |target| {
-        for (ctx.frame_events()) |*event| {
+        const events = ctx.frame_events();
+        assert(events.len <= ctx.options.events_max);
+        for (events) |*event| {
             const wheel = switch (event.data) {
                 .wheel => |wheel| wheel,
                 else => continue,
             };
             if (ctx.match(event, target) != .yes) continue;
             ctx.handle(event, src);
-            moved += @intFromFloat(wheel.delta.y);
+            // At most maxInt(u32) events of WHEEL_ROWS_MAX + 1 rows each: far inside i64.
+            moved += wheel_rows(&scroll.remainder, wheel.delta.y);
         }
     }
-    offset.* = clamp_offset(moved, count, options.rows, options.reveal);
+    scroll.offset = clamp_offset(moved, count, options.rows, options.reveal);
+    // At an edge the rest of a row does not wait for the next event.
+    if (scroll.offset != moved) scroll.remainder = 0;
     const row_height = options.row_height orelse ctx.metrics.line;
     const rows: f32 = @floatFromInt(options.rows);
     const gap: f32 = @floatFromInt(ctx.metrics.space(options.gap));
@@ -81,11 +108,65 @@ pub fn scroll_list_begin(ctx: *Context, src: SourceLocation, count: u32, options
         .clip_x = true,
         .clip_y = true,
     });
-    return .{ .id = id, .first = offset.*, .end = @min(count, offset.* + options.rows) };
+    return .{ .id = id, .first = scroll.offset, .end = @min(count, scroll.offset + options.rows) };
 }
 
 pub fn scroll_list_end(ctx: *Context) void {
     ctx.close();
+}
+
+test "ymui scroll: fractional wheel deltas add up to rows and a huge delta clamps" {
+    var remainder: f32 = 0;
+    // Four quarter rows make one row; the rest waits for the next event.
+    try std.testing.expectEqual(0, wheel_rows(&remainder, 0.25));
+    try std.testing.expectEqual(0, wheel_rows(&remainder, 0.25));
+    try std.testing.expectEqual(0, wheel_rows(&remainder, 0.25));
+    try std.testing.expectEqual(1, wheel_rows(&remainder, 0.25));
+    try std.testing.expectEqual(0, remainder);
+    try std.testing.expectEqual(0, wheel_rows(&remainder, -0.5));
+    try std.testing.expectEqual(-1, wheel_rows(&remainder, -0.75));
+    try std.testing.expectEqual(-0.25, remainder);
+    remainder = 0;
+    try std.testing.expectEqual(1024, wheel_rows(&remainder, 1e30));
+    try std.testing.expectEqual(-1024, wheel_rows(&remainder, -std.math.inf(f32)));
+    try std.testing.expectEqual(0, wheel_rows(&remainder, std.math.nan(f32)));
+    try std.testing.expectEqual(0, remainder);
+}
+
+const ScrollProbe = struct {
+    count: u32,
+    first: *u32,
+
+    pub fn run(probe: ScrollProbe, ctx: *Context) Error!void {
+        const options: ScrollListOptions = .{ .tag = "list", .rows = 4 };
+        const window = try scroll_list_begin(ctx, @src(), probe.count, options);
+        probe.first.* = window.first;
+        scroll_list_end(ctx);
+    }
+};
+
+test "ymui scroll: the list keeps the rest of a row between frames and clamps a huge delta" {
+    const gpa = std.testing.allocator;
+    const Testing = @import("testing.zig").Testing;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(20, 5));
+    defer t.deinit();
+    var first: u32 = 0;
+    const probe: ScrollProbe = .{ .count = std.math.maxInt(u32), .first = &first };
+    _ = try t.settle(ctx, probe);
+    const center = try Testing.center_of(ctx, "list");
+    for (0..3) |_| {
+        try t.push(.{ .wheel = .{ .position = center, .delta = .{ .x = 0, .y = 0.25 } } });
+        _ = try t.settle(ctx, probe);
+        try std.testing.expectEqual(0, first);
+    }
+    try t.push(.{ .wheel = .{ .position = center, .delta = .{ .x = 0, .y = 0.25 } } });
+    _ = try t.settle(ctx, probe);
+    try std.testing.expectEqual(1, first);
+    try t.push(.{ .wheel = .{ .position = center, .delta = .{ .x = 0, .y = 1e30 } } });
+    _ = try t.settle(ctx, probe);
+    try std.testing.expectEqual(1 + 1024, first);
 }
 
 test "ymui scroll: the offset stays in range and follows the revealed row" {
