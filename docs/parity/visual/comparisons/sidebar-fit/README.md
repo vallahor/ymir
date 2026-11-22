@@ -1,6 +1,6 @@
 # Sidebar comparison
 
-[Reference left, candidate right](pair.png) · [All 48 checks, before and after](rows.tsv)
+[Reference left, candidate right](pair.png) · [All 48 checks, before and after](rows.tsv) · [UI failures and pixel clusters](diagnostics.md)
 
 The left half is the [frozen sidebar crop](../regions/sidebar/reference.png) from `a0301b53d`. The right half is the same window of the real app after the matched-input replay at `0ce44d4`. The window is `(0, 30, 260, 870)` logical points at density 2. Each half is 520 × 1740 physical pixels. The image does not resize or recenter either half.
 
