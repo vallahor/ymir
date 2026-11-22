@@ -110,6 +110,13 @@ fn check_reuse(renderer: *const Renderer) !void {
     const work = renderer.last_paint;
     try testing.expect(!work.fallback);
     // Without scroll copies every pixel of each dirty tile would need repainting.
+    const viewport = renderer.cells.viewport;
+    var overlap = viewport;
+    const delta = renderer.cells.dy;
+    overlap.y += @max(0, -delta);
+    overlap.height -= @intCast(@abs(delta));
+    const overlap_area: u64 = @intCast(overlap.width * overlap.height);
+    var dirty_overlap: u64 = 0;
     var dirty_pixels: u64 = 0;
     for (0..renderer.grid.rows) |row| {
         for (0..renderer.grid.columns) |column| {
@@ -118,6 +125,8 @@ fn check_reuse(renderer: *const Renderer) !void {
             if (!renderer.grid.is_dirty(x, y)) continue;
             const tile = renderer.grid.tile_rect(x, y);
             dirty_pixels += @intCast(tile.width * tile.height);
+            const common = tile.intersect(overlap);
+            dirty_overlap += @intCast(common.width * common.height);
         }
     }
     std.debug.print("wheel: cell phase={t} dy={d} overlap copies={d} " ++
@@ -129,6 +138,10 @@ fn check_reuse(renderer: *const Renderer) !void {
         work.repaint_pixels,
         dirty_pixels,
     });
+    std.debug.print("wheel: overlap={d} clean_overlap={d} dirty_overlap={d} copied={d}\n", .{
+        overlap_area, overlap_area - dirty_overlap, dirty_overlap, work.scroll_pixels,
+    });
+    try testing.expect(work.scroll_pixels <= dirty_overlap);
     try testing.expect(work.scroll_pixels > 0);
     try testing.expect(work.repaint_pixels < dirty_pixels);
 }
