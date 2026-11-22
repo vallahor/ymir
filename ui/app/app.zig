@@ -673,7 +673,10 @@ pub const App = struct {
         const inset: f32 = @floatFromInt(ctx.metrics.space(.md));
         const width = @max(0, center.width - 2 * inset);
         _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_x = .center });
-        _ = try ymui.column_begin(ctx, @src(), .{ .tag = "composer_area", .width = .{ .fixed = width } });
+        _ = try ymui.column_begin(ctx, @src(), .{
+            .tag = "composer_area",
+            .width = .{ .fixed = width },
+        });
         if (above) try app.draw_popup(ctx, popup, card_row);
         const typed = try app.composer.draw(app.gpa, ctx, .{
             .focused = app.focus == .composer and (popup == .none or (above and popup != .palette)),
@@ -813,7 +816,9 @@ pub const App = struct {
             .grammars => {
                 if (try app.grammars.draw(ctx)) |answer| app.grammar_answer(answer);
             },
-            .palette => if (try app.palette.draw(ctx, &app.status)) |action| app.palette_action(action),
+            .palette => {
+                if (try app.palette.draw(ctx, &app.status)) |action| app.palette_action(action);
+            },
             .menu => try app.menu.draw(ctx, &app.palette, &app.status),
             .mention => try app.mention.draw(ctx),
             .skills => {

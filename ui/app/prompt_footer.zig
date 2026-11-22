@@ -5,6 +5,12 @@ const status_file = @import("status.zig");
 const Context = ymui.Context;
 const Error = ymui.context.Error;
 const Icon = ymui.command.Icon;
+const THINKING_SETTING = status_file.setting_index("thinking").?;
+const MODEL_LABEL_BYTES_MAX = status_file.MODEL_BYTES_MAX + " ·  ▾".len + longest: {
+    var longest: usize = 0;
+    for (status_file.SETTINGS[THINKING_SETTING].values) |level| longest = @max(longest, level.len);
+    break :longest longest;
+};
 
 pub const Action = enum { none, model, access, send, stop };
 const Control = enum { attach, model, access, mic, send, stop };
@@ -16,17 +22,34 @@ pub fn diameter(metrics: *const ymui.Metrics) f32 {
     };
 }
 
-pub fn draw(ctx: *Context, status: *const status_file.Status, width: f32, running: bool, has_text: bool) Error!Action {
+pub fn draw(
+    ctx: *Context,
+    status: *const status_file.Status,
+    width: f32,
+    running: bool,
+    has_text: bool,
+) Error!Action {
     const d = diameter(&ctx.metrics);
-    _ = try ymui.row_begin(ctx, @src(), .{ .tag = "composer_footer", .width = .grow, .height = .{ .fixed = d }, .gap = .sm, .align_y = .center, .clip_x = true });
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .tag = "composer_footer",
+        .width = .grow,
+        .height = .{ .fixed = d },
+        .gap = .sm,
+        .align_y = .center,
+        .clip_x = true,
+    });
     var action: Action = .none;
     _ = try control(ctx, .attach, .paperclip, "", d, false);
     const mode = status.access_label();
     var access_buffer: [64]u8 = undefined;
     const access = std.mem.print(&access_buffer, "{s} ▾", .{mode}) catch unreachable;
     const model_name = status.model();
-    var model_buffer: [status_file.MODEL_BYTES_MAX + 8]u8 = undefined;
-    const model = std.mem.print(&model_buffer, "{s} ▾", .{if (model_name.len == 0) "no model" else model_name}) catch unreachable;
+    const name = if (model_name.len == 0) "no model" else model_name;
+    var model_buffer: [MODEL_LABEL_BYTES_MAX]u8 = undefined;
+    const model = if (status.value_name(THINKING_SETTING)) |level|
+        std.mem.print(&model_buffer, "{s} · {s} ▾", .{ name, level }) catch unreachable
+    else
+        std.mem.print(&model_buffer, "{s} ▾", .{name}) catch unreachable;
     const gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
     const inset: f32 = @floatFromInt(ctx.metrics.space(.md));
     const chip_pad = gap * 2;
@@ -44,11 +67,30 @@ pub fn draw(ctx: *Context, status: *const status_file.Status, width: f32, runnin
     return action;
 }
 
-fn control(ctx: *Context, which: Control, icon: Icon, label: []const u8, width: f32, enabled: bool) Error!bool {
+fn control(
+    ctx: *Context,
+    which: Control,
+    icon: Icon,
+    label: []const u8,
+    width: f32,
+    enabled: bool,
+) Error!bool {
     const id = try ctx.make_id(@src(), .{ .number = @backingInt(which) });
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null, .disabled = !enabled });
     const round = which == .send or which == .stop;
-    try ymui.element.box_open(ctx, id, .{ .tag = @tagName(which), .semantic = .button, .width = .{ .fixed = width }, .height = .grow, .radius = .pill, .align_x = .center, .align_y = .center, .clip_x = true, .fill = if (round) (if (enabled) .text else .border) else if (hit.hovered) .hover else .none });
+    try ymui.element.box_open(ctx, id, .{
+        .tag = @tagName(which),
+        .semantic = .button,
+        .width = .{ .fixed = width },
+        .height = .grow,
+        .radius = .pill,
+        .align_x = .center,
+        .align_y = .center,
+        .clip_x = true,
+        .fill = if (round)
+            (if (enabled) .text else .border)
+        else if (hit.hovered) .hover else .none,
+    });
     _ = try ymui.label(ctx, @src(), if (icon == .none) label else icon.glyph(), .{
         .icon = icon,
         .role = if (icon == .none) .small else .ui,

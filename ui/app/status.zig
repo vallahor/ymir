@@ -304,13 +304,18 @@ pub const Status = struct {
             };
             _ = try ymui.label(ctx, @src(), "no key", options);
         }
-        const small: ymui.element.LabelOptions = .{ .role = .small, .color = .muted, .wrap = .none };
+        const small: ymui.element.LabelOptions = .{
+            .role = .small,
+            .color = .muted,
+            .wrap = .none,
+        };
         if (status.context_window > 0) {
             var buffer: [PART_BYTES_MAX]u8 = undefined;
             const tokens = format_tokens(&buffer, status.context_tokens, status.context_window);
             _ = try ymui.label(ctx, @src(), tokens, small);
         }
-        for ([_]i64{ status.input, status.output }, [_][]const u8{ "↑", "↓" }, 0..) |count, arrow, index| {
+        const counts = [_]i64{ status.input, status.output };
+        for (counts, [_][]const u8{ "↑", "↓" }, 0..) |count, arrow, index| {
             if (count <= 0) continue;
             var buffer: [PART_BYTES_MAX]u8 = undefined;
             var w: std.Io.Writer = .fixed(&buffer);
@@ -345,12 +350,23 @@ pub const Status = struct {
             const width = ctx.metrics.line * 3;
             const height: f32 = @floatFromInt(@max(1, ctx.metrics.space(.sm)));
             _ = try ymui.label(ctx, @src(), "wk", small);
-            _ = try ymui.row_begin(ctx, @src(), .{ .width = .{ .fixed = width }, .height = .{ .fixed = height }, .fill = .border, .radius = .round });
-            _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .percent = @as(f32, @floatFromInt(percent)) / 100 }, .height = .grow, .fill = .accent, .radius = .round });
+            _ = try ymui.row_begin(ctx, @src(), .{
+                .width = .{ .fixed = width },
+                .height = .{ .fixed = height },
+                .fill = .border,
+                .radius = .round,
+            });
+            _ = try ymui.box_begin(ctx, @src(), .{
+                .width = .{ .percent = @as(f32, @floatFromInt(percent)) / 100 },
+                .height = .grow,
+                .fill = .accent,
+                .radius = .round,
+            });
             ymui.box_end(ctx);
             ymui.row_end(ctx);
             var buffer: [4]u8 = undefined;
-            _ = try ymui.label(ctx, @src(), std.mem.print(&buffer, "{d}%", .{percent}) catch unreachable, small);
+            const percent_text = std.mem.print(&buffer, "{d}%", .{percent}) catch unreachable;
+            _ = try ymui.label(ctx, @src(), percent_text, small);
         }
         ymui.row_end(ctx);
         return clicked;
@@ -389,7 +405,10 @@ fn format_tokens(buffer: *[PART_BYTES_MAX]u8, used: ?i64, window: i64) []const u
 fn write_count(w: *std.Io.Writer, count: ?i64) std.Io.Writer.Error!void {
     const value = count orelse return w.writeByte('-');
     if (value < 1000) return w.print("{d}", .{value});
-    const divisor: i64, const suffix: u8 = if (value < 1_000_000) .{ 1000, 'k' } else .{ 1_000_000, 'M' };
+    const divisor: i64, const suffix: u8 = if (value < 1_000_000)
+        .{ 1000, 'k' }
+    else
+        .{ 1_000_000, 'M' };
     const tenths = @divTrunc(value +| @divTrunc(divisor, 20), @divTrunc(divisor, 10));
     try w.print("{d}", .{@divTrunc(tenths, 10)});
     if (@rem(tenths, 10) != 0) try w.print(".{d}", .{@rem(tenths, 10)});

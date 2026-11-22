@@ -225,7 +225,10 @@ pub fn text_input(
     edit.anchor = @min(edit.anchor, buffer.len);
     var result: InputResult = .{};
     const line_height = ctx.text_size(options.role, " ").height;
-    const padding: f32 = if (options.embedded) 0 else @floatFromInt(element.box_padding(&ctx.metrics, .xs, .thin));
+    const padding: f32 = if (options.embedded)
+        0
+    else
+        @floatFromInt(element.box_padding(&ctx.metrics, .xs, .thin));
     const caret_width: f32 = @floatFromInt(ctx.metrics.border(.thin));
     if (hit.target) |target| {
         const origin: Point = .{ .x = target.box.x + padding, .y = target.box.y + padding };
@@ -283,7 +286,11 @@ pub fn text_input(
         .clip_x = true,
         .clip_y = true,
     };
-    if (options.embedded) try element.box_open(ctx, id, box) else try element.styled_open(ctx, id, resolved, box);
+    if (options.embedded) {
+        try element.box_open(ctx, id, box);
+    } else {
+        try element.styled_open(ctx, id, resolved, box);
+    }
     if (buffer.len == 0 and !hit.focused and options.placeholder.len > 0) {
         _ = try element.label(ctx, src, options.placeholder, .{ .role = options.role, .color = .faint, .wrap = .none });
     } else {
