@@ -730,7 +730,7 @@ const Runner = struct {
                 if (asked.command == null) return;
                 if (runner.scripted_current()) |open| try runner.start_session(open);
                 if (asked.command == .bash) app.set_shell_item("headless-command");
-                try app.composer.sent(runner.gpa, false);
+                app.composer.sent(false);
             },
             .respond => {
                 const open = runner.scripted_current() orelse return;
