@@ -132,6 +132,14 @@ fn ensure(db: Db) Error!void {
     try store.ensure(db, schema.in_place.approval, &refusal);
 }
 
+/// Whether the table exists. Only `post` makes it: a reader never changes a project.db that
+/// has no ask yet, and no table is no row.
+fn exists(db: Db) Error!bool {
+    var statement = try db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'approval'");
+    defer statement.finalize();
+    return try statement.step();
+}
+
 /// A new nonce in `buffer`.
 pub fn nonce_new(io: std.Io, buffer: *[NONCE_HEX_BYTES]u8) []const u8 {
     var bytes: [NONCE_HEX_BYTES / 2]u8 = undefined;
@@ -195,7 +203,7 @@ fn row_of(statement: *sqlite.Statement, arena: std.mem.Allocator) Error!Row {
 
 /// The row `id`; null: none.
 pub fn get(db: Db, arena: std.mem.Allocator, id: i64) Error!?Row {
-    try ensure(db);
+    if (!try exists(db)) return null;
     var statement = try db.prepare("SELECT " ++ COLUMNS ++ " FROM approval WHERE id = ?1");
     defer statement.finalize();
     try statement.bind_int(1, id);
@@ -206,7 +214,7 @@ pub fn get(db: Db, arena: std.mem.Allocator, id: i64) Error!?Row {
 /// The open rows `holder` may answer, oldest first, each taken by this call only (another
 /// reader of the same holder does not get it), at most `TAKE_MAX`.
 pub fn take(db: Db, arena: std.mem.Allocator, holder: []const u8) Error![]Row {
-    try ensure(db);
+    if (!try exists(db)) return &.{};
     var found: std.ArrayList(Row) = .empty;
     {
         var statement = try db.prepare("SELECT " ++ COLUMNS ++ " FROM approval WHERE holder = ?1 AND taken = 0 AND answer = '' ORDER BY id LIMIT ?2");
@@ -264,7 +272,7 @@ fn hand_to_model(db: Db, arena: std.mem.Allocator, now_ms: i64, row: Row, body: 
 /// The answer of `holder`'s model to a row handed to it. False: `holder` does not hold the
 /// row, it was not handed to the model, or it has its answer.
 pub fn answer_held(db: Db, now_ms: i64, id: i64, holder: []const u8, given: ModelAnswer, note: []const u8) Error!bool {
-    try ensure(db);
+    if (!try exists(db)) return false;
     var statement = try db.prepare(
         \\UPDATE approval SET answer = ?1, answered_by = holder, note = ?2, answered_at = ?3
         \\ WHERE id = ?4 AND holder = ?5 AND taken = 2 AND answer = ''
@@ -320,7 +328,7 @@ fn quiet(db: Db, holder: []const u8) Error!void {
 /// `holder` gives back a row it took and did not answer: its next take gets it again. False:
 /// `holder` does not hold the row, or it has its answer.
 pub fn release(db: Db, id: i64, holder: []const u8) Error!bool {
-    try ensure(db);
+    if (!try exists(db)) return false;
     var statement = try db.prepare("UPDATE approval SET taken = 0 WHERE id = ?1 AND holder = ?2 AND answer = ''");
     defer statement.finalize();
     try statement.bind_int(1, id);
@@ -334,7 +342,7 @@ pub fn release(db: Db, id: i64, holder: []const u8) Error!bool {
 /// its answer already.
 pub fn answer(db: Db, now_ms: i64, id: i64, holder: []const u8, given: Answer, note: []const u8, by: By) Error!bool {
     assert(given != .none);
-    try ensure(db);
+    if (!try exists(db)) return false;
     var statement = try db.prepare(
         \\UPDATE approval SET answer = ?1, answered_by = CASE WHEN ?2 = '' THEN holder ELSE ?2 END,
         \\ note = ?3, answered_at = ?4 WHERE id = ?5 AND holder = ?6 AND answer = ''
@@ -359,7 +367,7 @@ pub fn answer(db: Db, now_ms: i64, id: i64, holder: []const u8, given: Answer, n
 pub fn pass(db: Db, now_ms: i64, id: i64, holder: []const u8, next: []const u8, body: []const u8) Error!bool {
     assert(next.len > 0);
     if (body.len > BODY_BYTES_MAX) return error.TooBig;
-    try ensure(db);
+    if (!try exists(db)) return false;
     var statement = try db.prepare("UPDATE approval SET holder = ?1, taken = 0, body = ?2 WHERE id = ?3 AND holder = ?4 AND answer = ''");
     defer statement.finalize();
     try statement.bind_text(1, next);
@@ -378,7 +386,7 @@ pub fn pass(db: Db, now_ms: i64, id: i64, holder: []const u8, next: []const u8, 
 pub fn close(db: Db, now_ms: i64, id: i64, origin: []const u8, nonce: []const u8, given: Answer, note: []const u8) Error!bool {
     assert(given == .deny or given == .timeout or given == .unattended);
     assert(nonce.len > 0);
-    try ensure(db);
+    if (!try exists(db)) return false;
     var statement = try db.prepare(
         \\UPDATE approval SET answer = ?1, answered_by = ?2, note = ?3, answered_at = ?4
         \\ WHERE id = ?5 AND origin = ?6 AND nonce = ?7 AND answer = ''
@@ -718,6 +726,19 @@ test "approval: post, take once, the wake mail names the row and is no model mai
     try testing.expect(try release(tree.t.db, id, "mid"));
     try testing.expect(!try release(tree.t.db, id, "builder"));
     try testing.expectEqual(1, (try take(tree.t.db, tree.arena(), "mid")).len);
+}
+
+test "approval: a reader of a project.db with no ask makes no table" {
+    var tree: Tree = try .init(true);
+    defer tree.deinit();
+    const db = tree.t.db;
+    try testing.expectEqual(0, (try take(db, tree.arena(), "mid")).len);
+    try testing.expectEqual(null, try get(db, tree.arena(), 1));
+    try testing.expect(!try release(db, 1, "mid"));
+    try testing.expect(!try answer_held(db, 20, 1, "mid", .allow, ""));
+    try testing.expect(!try exists(db));
+    _ = try tree.ask("n1", &.{"exec make all"});
+    try testing.expect(try exists(db));
 }
 
 test "approval: only the holder answers, once; the asker accepts only its nonce" {
