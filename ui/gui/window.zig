@@ -619,7 +619,10 @@ pub const Renderer = struct {
                     x += 1;
                     while (x < r.grid.columns and r.grid.is_dirty(x, tile_y)) : (x += 1) {
                         const next = r.grid.tile_rect(x, tile_y);
-                        if (copied != null and (r.cells.source_at(next.x, top) != null) != reuse) break;
+                        if (copied != null) {
+                            const can_copy = r.cells.source_at(next.x, top) != null;
+                            if (can_copy != reuse) break;
+                        }
                         dst.width += next.width;
                     }
                     if (reuse) {
@@ -627,8 +630,12 @@ pub const Renderer = struct {
                         var src = dst;
                         src.x -= origin.x;
                         src.y += r.cells.dy - origin.y;
-                        if (!c.SDL_RenderTexture(r.sdl_renderer, r.scroll_scratch, &frect(src), &frect(dst)))
-                            return sdl_error("restore scroll pixels");
+                        if (!c.SDL_RenderTexture(
+                            r.sdl_renderer,
+                            r.scroll_scratch,
+                            &frect(src),
+                            &frect(dst),
+                        )) return sdl_error("restore scroll pixels");
                         r.last_paint.scroll_pixels += pixel_count(dst);
                         r.last_paint.scroll_copies += 1;
                     } else {
