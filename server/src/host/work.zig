@@ -120,6 +120,9 @@ pub const ForkJob = struct {
     now_ms: i64 = 0,
     /// Null: the pool has not run the job yet.
     outcome: ?ForkOutcome = null,
+    /// `fork_write` made `dir`: only then may a failure remove it. A folder that was there
+    /// before can belong to another session.
+    dir_made: bool = false,
     /// The oracle generation of the seed of an oracle fork, and the row of its capture in
     /// main's history.
     generation: u32 = 0,
@@ -576,7 +579,7 @@ fn fork_done(h: *Host, job: *ForkJob) void {
         .failed => |err| {
             // Removed here, on the loop thread: a pool task that the stop interrupted keeps
             // its cancelation armed, so its own delete fails.
-            drop_dir(h.io, job.dir);
+            if (job.dir_made) drop_dir(h.io, job.dir);
             std.log.debug("host: the fork {s} was not written: {t}", .{ job.session, err });
             if (live) host.reply_error(h, job.client, job.id, .internal, "the fork was not written");
             return;
@@ -633,6 +636,7 @@ fn fork_write(job: *ForkJob) ForkError!void {
         error.PathAlreadyExists => return error.FolderExists,
         else => |other| return other,
     };
+    job.dir_made = true;
     errdefer drop_dir(job.io, job.dir);
     // The host's stop cancels this pool task; a long copy or write then stops too.
     const interrupt: sqlite.Interrupt = .{ .io = job.io };
@@ -1344,6 +1348,46 @@ test "host work: stopping cancels a running and a queued snapshot before their s
     try testing.expectEqual(0, t.pool.in_flight);
 }
 
+test "host work: a fork whose folder already exists fails and keeps the folder and its files" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const t = try TestHost.create();
+    defer t.destroy();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "parent.db", .data = "" });
+    // Folders of other sessions: one with a file, one with its session.db.
+    try tmp.dir.createDirPath(io, "f1");
+    try tmp.dir.writeFile(io, .{ .sub_path = "f1/keep.txt", .data = "theirs" });
+    try tmp.dir.createDirPath(io, "f2");
+    try tmp.dir.writeFile(io, .{ .sub_path = "f2/session.db", .data = "theirs" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const from = try std.fs.path.joinZ(gpa, &.{ root, "parent.db" });
+    defer gpa.free(from);
+    const Case = struct { folder: []const u8, file: []const u8, err: ForkError };
+    const cases = [_]Case{
+        .{ .folder = "f1", .file = "f1/keep.txt", .err = error.FolderExists },
+        .{ .folder = "f2", .file = "f2/session.db", .err = error.TargetExists },
+    };
+    t.h.stopping = true;
+    for (cases) |case| {
+        const dir = try std.fs.path.join(gpa, &.{ root, case.folder });
+        defer gpa.free(dir);
+        const to = try std.fs.path.joinZ(gpa, &.{ dir, "session.db" });
+        defer gpa.free(to);
+        const job = &t.h.forks[0];
+        // `fork_done` frees `buffer`; the paths belong to the test.
+        job.* = .{ .state = .running, .gpa = gpa, .io = io, .buffer = try gpa.alloc(u8, 1), .session = case.folder, .dir = dir, .from = from, .to = to };
+        fork_run(job);
+        try testing.expectEqual(ForkOutcome{ .failed = case.err }, job.outcome.?);
+        fork_done(&t.h, job);
+        var buffer: [16]u8 = undefined;
+        try testing.expectEqualStrings("theirs", try tmp.dir.readFile(io, case.file, &buffer));
+    }
+}
+
 test "host work: the host's stop interrupts a SQL statement that already runs" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const t = try TestHost.create();
@@ -1404,7 +1448,8 @@ test "host work: a fork that the stop interrupted mid-statement leaves no sessio
     // `fork_done` frees `buffer` as a plain slice.
     const dir = try gpa.dupe(u8, real);
     const job = &t.h.forks[0];
-    job.* = .{ .state = .running, .gpa = gpa, .io = io, .buffer = dir, .dir = dir, .session = "f1" };
+    // The fork made the folder before the stop interrupted it.
+    job.* = .{ .state = .running, .gpa = gpa, .io = io, .buffer = dir, .dir = dir, .session = "f1", .dir_made = true };
     job.outcome = .{ .failed = error.Interrupted };
     t.h.stopping = true;
     fork_done(&t.h, job);
