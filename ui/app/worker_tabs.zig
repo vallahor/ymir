@@ -14,6 +14,7 @@ pub const Error = error{ TooManyWorkers, InvalidWorker };
 pub const Tabs = struct {
     ids: [WORKERS_MAX][ID_MAX]u8 = undefined,
     lengths: [WORKERS_MAX]u8 = undefined,
+    view_keys: [WORKERS_MAX]u64 = undefined,
     states: [WORKERS_MAX]State = undefined,
     count: u16 = 0,
     opened: [WORKERS_MAX]Worker = undefined,
@@ -21,7 +22,7 @@ pub const Tabs = struct {
     open_count: u16 = 0,
     active: ?u32 = null,
 
-    pub fn label(self: *const Tabs, index: u32) []const u8 {
+    pub fn session_id(self: *const Tabs, index: u32) []const u8 {
         std.debug.assert(index < self.count);
         return self.ids[index][0..self.lengths[index]];
     }
@@ -31,8 +32,16 @@ pub const Tabs = struct {
         return @backingInt(self.opened[tab]);
     }
 
-    pub fn state(self: *const Tabs, index: u32) []const u8 {
-        return @tagName(self.states[index]);
+    pub fn status(self: *const Tabs, index: u32) []const u8 {
+        return switch (self.states[index]) {
+            .queued => "Queued",
+            .running => "Running",
+            .sleeping => "Waiting",
+            .done => "Done",
+            .failed => "Failed",
+            .cancelled => "Cancelled",
+            .died => "Died",
+        };
     }
 
     pub fn icon_color(self: *const Tabs, tab: u32) @import("ymui").command.ColorToken {
@@ -46,7 +55,7 @@ pub const Tabs = struct {
 
     fn find(self: *const Tabs, id: []const u8) ?Worker {
         for (0..self.count) |i| {
-            if (std.mem.eql(u8, self.label(@intCast(i)), id)) return @fromBackingInt(@intCast(i));
+            if (std.mem.eql(u8, self.session_id(@intCast(i)), id)) return @fromBackingInt(@intCast(i));
         }
         return null;
     }
@@ -59,6 +68,7 @@ pub const Tabs = struct {
             const i = self.count;
             @memcpy(self.ids[i][0..data.session.len], data.session);
             self.lengths[i] = @intCast(data.session.len);
+            self.view_keys[i] = std.hash.Wyhash.hash(0, data.session);
             self.count += 1;
             break :add @as(Worker, @fromBackingInt(i));
         };
@@ -77,7 +87,7 @@ pub const Tabs = struct {
             };
         }
         for (0..self.open_count) |i| {
-            const worker = next.find(self.label(self.index_at(@intCast(i)))) orelse continue;
+            const worker = next.find(self.session_id(self.index_at(@intCast(i)))) orelse continue;
             next.opened[next.open_count] = worker;
             next.pinned[next.open_count] = self.pinned[i];
             if (self.active == @as(u32, @intCast(i))) next.active = next.open_count;
