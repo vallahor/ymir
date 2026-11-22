@@ -1271,11 +1271,14 @@ fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, offset: f32) 
         .work => {
             const entry = view.rows.items[line.row];
             const expanded = view.groups_open.isSet(line.row);
-            const icon: ymui.command.Icon = if (expanded) .chevron_down else .chevron_left;
-            try icon_label(ctx, @src(), icon);
+            _ = try work_icon(ctx, @src(), .chevron_left, .muted);
             var buffer: [128]u8 = undefined;
             const caption = std.mem.print(&buffer, "{s} Work · {d} tools · {d} retained calls · {d} running shown", .{ if (expanded) "Hide" else "Show", entry.tools, entry.retained, entry.running }) catch unreachable;
             _ = try ymui.label(ctx, @src(), caption, .{ .color = .muted, .wrap = .none });
+            if (expanded) {
+                try ymui.spacer(ctx, @src(), .none);
+                try icon_label(ctx, @src(), .chevron_down);
+            }
         },
         .user => unreachable, // A bubble holds all its visible lines.
         .quote => {
@@ -1340,19 +1343,20 @@ fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, offset: f32) 
         },
         .tool => {
             if (depth_of(row) > 0) try app_file.blank(ctx, @src(), indent(depth_of(row)));
-            const chevron: ymui.command.Icon = if (view.open.isSet(row.index)) .chevron_down else .chevron_right;
-            // A box around the chevron: a text has no box of its own to press on.
-            const chevron_id = try ymui.box_begin(ctx, @src(), .{});
-            _ = try ymui.label(ctx, @src(), chevron.glyph(), .{
-                .color = .muted,
-                .icon = chevron,
-                .wrap = .none,
-            });
-            ymui.box_end(ctx);
-            chevron_press(view, ctx, chevron_id, row.index);
-            if (row.state == .failed) {
-                _ = try ymui.label(ctx, @src(), "✗", .{ .color = .danger, .wrap = .none });
-            }
+            const icon: ymui.command.Icon = if (row.state == .failed) .circle_x else switch (row.detail) {
+                .tool => |tool| switch (tool.verb) {
+                    .read => .eye,
+                    .bash, .list => .terminal,
+                    .edit, .write => .square_pen,
+                    .codemode => .terminal,
+                    .other => state_icon(row.state),
+                },
+                .command => .terminal,
+                .file_change => .file_diff,
+                else => unreachable,
+            };
+            const action = try work_icon(ctx, @src(), icon, if (row.state == .failed) .danger else .muted);
+            chevron_press(view, ctx, action, row.index);
             if (row.detail == .tool) {
                 const verb = row.detail.tool.verb;
                 const active = row.state == .running or row.state == .pending;
@@ -1370,7 +1374,7 @@ fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, offset: f32) 
                 const subject = first_line(row.subject);
                 if (subject.len > 0) {
                     _ = try ymui.row_begin(ctx, @src(), .{ .align_y = .center, .fill = if (file) .raised else .none, .radius = .round });
-                    if (file) try icon_label(ctx, @src(), .file);
+                    if (file) try file_badge(ctx, @src(), subject);
                     _ = try ymui.label(ctx, @src(), clip(if (file) std.fs.path.basenamePosix(subject) else subject), .{ .role = if (file) .ui else .mono, .wrap = .none });
                     ymui.row_end(ctx);
                 }
@@ -1465,6 +1469,21 @@ fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, offset: f32) 
     }
 }
 
+/// The 16-point glyph is centered in a 24-point lane; the normal row gap supplies four more.
+fn work_icon(ctx: *Context, src: std.lang.SourceLocation, icon: ymui.command.Icon, color: ColorToken) Error!ymui.Id {
+    const side = icon.side(&ctx.metrics);
+    const width = if (ctx.metrics.unit == .pixel) side * 1.5 else side;
+    const id = try ymui.row_begin(ctx, src, .{ .width = .{ .fixed = width }, .height = .grow, .align_x = .center, .align_y = .center });
+    _ = try ymui.label(ctx, @src(), icon.glyph(), .{ .icon = icon, .color = color, .wrap = .none });
+    ymui.row_end(ctx);
+    return id;
+}
+
+fn file_badge(ctx: *Context, src: std.lang.SourceLocation, path: []const u8) Error!void {
+    const icon: ymui.command.Icon = .file;
+    _ = try ymui.label(ctx, src, icon.glyph(), .{ .icon = icon, .file_icon = ymui.command.FileIcon.from_path(path), .color = .muted, .wrap = .none });
+}
+
 fn icon_label(ctx: *Context, src: std.lang.SourceLocation, icon: ymui.command.Icon) Error!void {
     _ = try ymui.label(ctx, src, icon.glyph(), .{ .icon = icon, .color = .muted, .wrap = .none });
 }
@@ -1508,7 +1527,7 @@ fn draw_inline(ctx: *Context, bytes: []const u8, from: u32, to: u32) Error!void 
             .code, .path => {
                 _ = try ymui.row_begin(ctx, @src(), .{ .key = .{ .number = count }, .fill = .raised, .radius = .round, .align_y = .center, .height = .{ .fixed = ctx.metrics.line } });
                 const file = span.kind == .path and span.start >= from and span_end <= to;
-                if (file) try icon_label(ctx, @src(), .file);
+                if (file) try file_badge(ctx, @src(), shown);
                 options.role = if (file) .ui else .mono;
                 _ = try ymui.label(ctx, @src(), if (file) std.fs.path.basenamePosix(shown) else shown, options);
                 ymui.row_end(ctx);

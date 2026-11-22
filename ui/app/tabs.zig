@@ -13,7 +13,7 @@ pub fn draw(ctx: *ymui.context.Context, sizes: Sizes) ymui.context.Error!void {
     });
     _ = try ymui.row_begin(ctx, @src(), .{
         .tag = "main_tab",
-        .height = .{ .fixed = sizes.pill },
+        .height = .{ .fixed = sizes.tab_height },
         .fill = .surface,
         .radius = .round,
         .align_y = .center,
