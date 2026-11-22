@@ -4,13 +4,8 @@
 
 The left half is the [frozen sidebar crop](../regions/sidebar/reference.png) from `a0301b53d`. The right half is the same window of the real app after the matched-input replay at `0ce44d4`. The window is `(0, 30, 260, 870)` logical points at density 2. Each half is 520 × 1740 physical pixels. The image does not resize or recenter either half.
 
-| Sidebar measurement | Pass | Fail |
-|---|---:|---:|
-| Initial `9ccb58b`, original oracle `f994e21` | 31 | 15 |
-| Before, `4d09f6a`, corrected oracle `bb6344e` | 34 | 14 |
-| After, `0ce44d4`, same corrected oracle | 48 | 0 |
+The sidebar went from **34 pass / 14 fail** in the [existing before receipt](../../observations/rounding/4d09f6a.txt) to **48 pass / 0 fail** on this branch. Both use oracle `bb6344e`. See the [assertion definitions](../../regions/sidebar.md) for the source of each bound. The comparison applies only to this branch and scene. Repeat the capture and geometry checks on the merged app for acceptance.
 
-Use the last two rows for a like-for-like comparison. The original oracle expected the only session to disappear on fold. The corrected oracle requires the selected session to stay visible. See the [before receipt](../../observations/rounding/4d09f6a.txt) and the [assertion definitions](../../regions/sidebar.md).
 
 The four text runs (Search, project, branch and age), the session title run and weight, and all eight icon boxes now pass. The project folds, keeps the selected session and unfolds. The eye enables the filter, changes icon and restores the list. The gear opens Settings.
 
