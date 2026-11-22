@@ -7,11 +7,11 @@ const Dir = std.Io.Dir;
 const Allocator = std.mem.Allocator;
 const ROOT = "docs/parity/visual/";
 const OUTPUT = ROOT ++ "comparisons/regions";
-const PIN_COUNT = 4;
+const TIMELINE_OUTPUT = ROOT ++ "comparisons/timeline-9ccb58b";
 const Pin = struct { revision: []const u8, frame_hash: []const u8, trace_hash: []const u8, replay_hash: []const u8, static_hash: []const u8 };
-const Anchor = struct { name: []const u8, draw: u16, trace: [PIN_COUNT]u16 };
+const Anchor = struct { name: []const u8, draw: u16, trace: []const u16 };
 const Region = struct { name: []const u8, window: [4]u32, anchors: []const Anchor };
-const Spec = struct { reference_hash: []const u8, draw_hash: []const u8, pins: [PIN_COUNT]Pin, regions: [6]Region };
+const Spec = struct { reference_hash: []const u8, draw_hash: []const u8, pins: []const Pin, regions: []const Region };
 const Rect = [4]f32;
 const Color = [4]u8;
 const EXPECTED: Color = .{ 88, 220, 222, 255 };
@@ -159,24 +159,35 @@ fn diagram(gpa: Allocator, region: Region, pin_index: usize, sha: []const u8, dr
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    if (args.len != 1 and args.len != 3) return error.ExpectedOptionalMatchedAndCandidateRoots;
+    const timeline = args.len > 1 and std.mem.eql(u8, args[1], "timeline");
+    const output = if (timeline) TIMELINE_OUTPUT else OUTPUT;
+    const roots = args[if (timeline) @as(usize, 2) else 1..];
+    if (roots.len != 0 and roots.len != 2) return error.ExpectedOptionalMatchedAndCandidateRoots;
     const gpa = init.gpa;
     const io = init.io;
     const cwd = Dir.cwd();
-    const bytes = try cwd.readFileAlloc(io, OUTPUT ++ "/anchors.json", arena, .limited(128 << 10));
+    const bytes = try cwd.readFileAlloc(io, try std.fs.path.join(arena, &.{ output, "anchors.json" }), arena, .limited(128 << 10));
     const spec = try std.json.parseFromSliceLeaky(Spec, arena, bytes, .{});
-    var out = try cwd.openDir(io, OUTPUT, .{});
+    if (timeline) {
+        if (spec.pins.len != 1 or spec.regions.len != 4 or
+            !std.mem.eql(u8, spec.pins[0].revision, "9ccb58b")) return error.WrongTimelineManifest;
+    } else if (spec.pins.len != 4 or spec.regions.len != 6) return error.WrongRegionManifest;
+    for (spec.regions) |region| for (region.anchors) |anchor| {
+        if (anchor.trace.len != spec.pins.len) return error.WrongAnchorCount;
+    };
+    var out = try cwd.openDir(io, output, .{});
     defer out.close(io);
     var sums: std.Io.Writer.Allocating = .init(arena);
     const draw = try pinned_bytes(arena, io, ROOT ++ "reference/draw.txt", spec.draw_hash, 1 << 20);
     var reference = try frame(gpa, io, ROOT ++ "reference/scene.png", spec.reference_hash);
     defer reference.deinit(gpa);
     for (spec.pins, 0..) |pin, i| {
-        const matched = if ((i == 1 or i == 2) and args.len == 3) args[1] else ROOT ++ "matched";
+        const external = roots.len == 2 and (timeline or i == 1 or i == 2);
+        const matched = if (external) roots[0] else ROOT ++ "matched";
         const trace = try pinned_bytes(arena, io, try std.fs.path.join(arena, &.{ matched, pin.revision, "trace.txt" }), pin.trace_hash, 1 << 20);
         var actual = try frame(gpa, io, try std.fs.path.join(arena, &.{ matched, pin.revision, "frame.png" }), pin.frame_hash);
         defer actual.deinit(gpa);
-        const candidates = if ((i == 1 or i == 2) and args.len == 3) args[2] else ROOT ++ "candidates";
+        const candidates = if (external) roots[1] else ROOT ++ "candidates";
         var replay = try frame(gpa, io, try std.fs.path.join(arena, &.{ candidates, pin.revision, "frame.png" }), pin.replay_hash);
         defer replay.deinit(gpa);
         var snapshot = try frame(gpa, io, try std.fs.path.join(arena, &.{ candidates, pin.revision, "snapshot.png" }), pin.static_hash);
