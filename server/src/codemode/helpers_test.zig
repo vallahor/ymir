@@ -834,17 +834,17 @@ test "codemode helpers: the coordination helpers bind through the interface pass
     try testing.expectEqualStrings("start {\"lessons\":\"off\",\"model\":\"m/x\",\"name\":\"builder\",\"task\":\"build it\",\"worktree\":false}", desk.seen);
 }
 
-test "codemode helpers: tools.wait and tools.read_mail wait for runs or mail through the wait helper" {
+test "codemode helpers: tools.wait is the wait helper; tools.read_mail is absent" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var stop: std.atomic.Value(bool) = .init(false);
     const cases = [_]struct { source: []const u8, text: []const u8, seen: []const u8 }{
-        // Its own function: not the wait global; the prefix form names no helper.
+        // Only the unprefixed helper name resolves.
         .{
             .source = "return tostring(tools.wait == wait)..' '..type(tools.read_mail)..' " ++
                 "'..type(tools.mcp__ymir__wait)",
-            .text = "false function nil",
+            .text = "true nil nil",
             .seen = "",
         },
         .{
@@ -852,19 +852,19 @@ test "codemode helpers: tools.wait and tools.read_mail wait for runs or mail thr
             .text = "(no output)",
             .seen = "wait {\"seconds\":1}",
         },
-        .{ .source = "tools.read_mail(5)", .text = "(no output)", .seen = "wait {\"seconds\":5}" },
+        .{ .source = "tools.wait{seconds=5}", .text = "(no output)", .seen = "wait {\"seconds\":5}" },
         .{
             .source = "tools.wait{mail=true, call=9}",
             .text = "(no output)",
-            .seen = "wait {\"call\":9}",
+            .seen = "wait {\"call\":9,\"mail\":true}",
         },
         .{
-            .source = "tools.wait{id='w1', seconds=3}",
+            .source = "tools.wait{ids={'w1'}, seconds=3}",
             .text = "(no output)",
             .seen = "wait {\"ids\":[\"w1\"],\"seconds\":3}",
         },
         .{
-            .source = "tools.wait{run='w2'}",
+            .source = "tools.wait{ids={'w2'}}",
             .text = "(no output)",
             .seen = "wait {\"ids\":[\"w2\"]}",
         },

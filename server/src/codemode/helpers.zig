@@ -405,8 +405,6 @@ pub fn setup(
         try value.raw_set_str(&ev.o, ev.arena, ev.globals, @tagName(helper), f);
     }
     for (std.enums.values(Helper)) |helper| {
-        // tools.wait is the codemode table's own wait (codemode.zig: lua_wait_any).
-        if (helper == .wait) continue;
         const name = @tagName(helper);
         if (value.raw_get_str(&ev.o, tools, name).kind != .nil) continue;
         const global = value.raw_get_str(&ev.o, ev.globals, name);
@@ -593,6 +591,7 @@ fn fail_at(
 /// that is no table, and claim's list of paths, go as they are.
 pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!Value {
     assert(is_coordination(helper));
+    if (given.kind == .nil and helper == .db) return eval.throw(ev, DB_NEEDS_SQL);
     if (!is_table(ev, given)) return given;
     if (helper == .claim and at(ev, given.u.t, 1).kind != .nil) return given;
     const copy = try new_table(ev);
@@ -604,8 +603,23 @@ pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!V
         if (next.k.kind == .string and tool_fields.is_option(value.as_str(&ev.o, next.k))) continue;
         try value.raw_set(&ev.o, ev.arena, copy, next.k, next.v);
     }
-    return value.table_value(try check_named(ev, helper, value.table_value(copy), true));
+    const named = try check_named(ev, helper, value.table_value(copy), true);
+    switch (helper) {
+        .db => if (get(ev, named, "sql").kind == .nil) {
+            if (!value.truthy(get(ev, named, "schema"))) return eval.throw(ev, DB_NEEDS_SQL);
+        },
+        .plan => if (get(ev, named, "title").kind != .nil) {
+            if (get(ev, named, "steps").kind == .nil) {
+                return eval.throw(ev, "plan: steps is required; fields: title, steps, summary");
+            }
+        },
+        else => {},
+    }
+    return value.table_value(named);
 }
+
+const DB_NEEDS_SQL = "db: sql is required (one SELECT, or schema=true); " ++
+    "fields: name, sql, args, limit, schema";
 
 /// One call of a native helper.
 const Call = struct {
@@ -1990,7 +2004,8 @@ fn lua_signature(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const V
     if (v.kind != .string) return unknown_tool(ev, try text_of(ev, try meta.tostring_value(ev, v)));
     const name = try text_of(ev, v);
     if (RE_NAMES.has(name)) return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, RE_SIGNATURE));
-    const named = lookup(c, name);
+    // string.format and fmt name the same formatter in library help.
+    const named = if (std.mem.eql(u8, name, "string.format")) Named{ .helper = .fmt } else lookup(c, name);
     if (named == .none) return unknown_tool(ev, tool_part(name));
     return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, try signature_text(ev.arena, named)));
 }
@@ -2040,6 +2055,20 @@ fn lua_contract(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
         .none => false,
     };
     if (!callable) {
+        // json is a library, not a callable tool with a schema. Its contract says what is unknown.
+        if (std.mem.eql(u8, name, "json")) {
+            const unknown = try new_table(ev);
+            try put(ev, unknown, "unknown", bool_value(true));
+            const returns = try new_list(ev);
+            try set_at(ev, returns, 1, value.table_value(unknown));
+            try put_text(ev, out, "name", name);
+            try put_text(ev, out, "kind", "helper");
+            try put(ev, out, "args", value.table_value(unknown));
+            try put(ev, out, "returns", value.table_value(returns));
+            try put_text(ev, out, "text", "json args: unknown (signature(\"json\") describes them)\n" ++
+                "json returns: unknown (signature(\"json\") describes it)");
+            return lib.ret1(ev, text_result(ev, out));
+        }
         const tool_name = tool_part(name);
         if (tool_name.len < name.len) return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "contract: unknown tool tools.{s}; ALL_TOOLS lists the tools", .{tool_name}));
         return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "contract: unknown tool or helper {s}; ALL_TOOLS lists the tools, signature(NAME) the helpers", .{name}));

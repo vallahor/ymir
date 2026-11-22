@@ -246,7 +246,8 @@ test "codemode: ALL_TOOLS and TOOL_CATALOG describe the catalog; an unknown tool
         .{ .source = "return type(_G['TOOL_CATALOG'])", .text = "table" },
         // A tool the script may not call: its signature says why.
         .{ .source = "return signature('tools.plan')", .text = "plan: plan is a direct call only" },
-        // Not caught: the text has no position and no excerpt.
+        // Case 56: read is listed here. A miss still has no position or excerpt.
+        .{ .source = "return signature('read')", .text = "tools.read{...}" },
         .{ .source = "signature('nope')", .text = "[script error]\nunknown tool: nope; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas. This is a runtime discovery miss; do not replay earlier effects." },
     };
     for (cases) |c| {
@@ -1984,6 +1985,51 @@ const SlowWaits = struct {
     }
 };
 const helpers_module = @import("helpers.zig");
+
+test "codemode case 35: the transcript page keeps its continuation flag and refuses a bad field" {
+    // The source page is 65c4b63, vm_golden.jsonl:35, result 50. The public call takes last=1.
+    const Page = struct {
+        calls: u32 = 0,
+        fn call(
+            context: *anyopaque,
+            _: std.mem.Allocator,
+            helper: helpers_module.Helper,
+            args: []const u8,
+            _: *const std.atomic.Value(bool),
+        ) std.mem.Allocator.Error!Result {
+            const page: *@This() = @ptrCast(@alignCast(context));
+            page.calls += 1;
+            if (helper != .transcript or !std.mem.eql(u8, args, "{\"last\":1}")) {
+                return .{ .text = "unexpected transcript call", .failed = true };
+            }
+            return .{
+                .text = "#1 user: hi there",
+                .details_json = "{\"items\":[{\"n\":1,\"at\":null,\"role\":\"user\"," ++
+                    "\"text\":\"hi\\nthere\"}],\"more\":true,\"text\":\"#1 user: hi there\"}",
+            };
+        }
+    };
+    var r: Run = .init();
+    defer r.deinit();
+    var page: Page = .{};
+    var options = r.opts();
+    options.coordination = .{ .context = &page, .call = Page.call };
+    try r.go("return json.encode(transcript{last=1})", options);
+    try testing.expectEqualStrings(
+        "{\"items\":[{\"at\":null,\"n\":1,\"role\":\"user\",\"text\":\"hi\\nthere\"}]," ++
+            "\"more\":true,\"text\":\"#1 user: hi there\"}",
+        r.result.text,
+    );
+    try r.go(
+        \\local ok, err = pcall(transcript, {bogus=1})
+        \\return tostring(ok)..' '..err:match('(transcript:.*)$')
+    , options);
+    try testing.expectEqualStrings(
+        "false transcript: unknown field bogus; fields: id, role, tool, grep, from, last, limit",
+        r.result.text,
+    );
+    try testing.expectEqual(1, page.calls);
+}
 
 test "codemode wait cap: the waits of one script stop at the cap; the next script waits again" {
     var r: Run = .init();

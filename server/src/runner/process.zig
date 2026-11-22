@@ -3602,6 +3602,42 @@ test "runner process: done{} in a worker's codemode call checks the result as re
     try testing.expectEqualStrings("report{}: only a worker run reports a result; this session is not one." ++ comptime trace_tail(1, "  1,done,failed,-"), main_output.text);
 }
 
+// Case 35: the live coordination checks its own arguments. A canned reply cannot prove these.
+test "runner process: case 35 control refusals and the worker brief" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    try worker_db.run_put(rig.coordination.db, std.testing.allocator, &.{
+        .id = "yw_1",
+        .parent = "sup:s_1",
+        .state = .running,
+        .task = "look",
+    }, "s_1", null);
+
+    const output = try rig.run(
+        \\local function refuses(f, a, why)
+        \\  local ok, e = pcall(f, a)
+        \\  assert(not ok and string.find(e, why, 1, true), tostring(e))
+        \\end
+        \\local parent_run, extra = parent()
+        \\assert(parent_run == nil and extra == nil)
+        \\refuses(start, 'x', 'start refused: bad arguments')
+        \\refuses(decide, {id=3}, 'result is required')
+        \\refuses(decide, nil, 'what is required; why is required; evidence is required')
+        \\refuses(close, {}, 'step= is required')
+        \\local w = worker{id='yw_1', brief=true}
+        \\assert(w.id == 'yw_1' and w.text == 'look')
+        \\refuses(worker, {brief=true}, 'id is required')
+        \\refuses(done, {}, 'is not one of')
+        \\refuses(done, 'x', 'done refused: bad arguments')
+        \\return 'checked'
+    );
+    errdefer std.debug.print("{s}\n", .{output.text});
+    try std.testing.expect(!output.failed);
+    try std.testing.expect(std.mem.startsWith(u8, output.text, "checked"));
+}
+
 test "runner process: decide{}, decisions{} and ask_user{} in a worker's codemode call keep a plan decision, read the user's earlier answers and refuse the card" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
