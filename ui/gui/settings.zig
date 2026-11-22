@@ -1,5 +1,4 @@
-//! The display settings of the GUI from its flags: the high-contrast theme, reduced motion and
-//! the font scale. The font scale multiplies the display's UI scale, so the text, the spacing
+//! The display settings of the GUI from its flags: reduced motion and the font scale. The font scale multiplies the display's UI scale, so the text, the spacing
 //! and the line grow together and the layout keeps its proportions.
 
 const std = @import("std");
@@ -10,17 +9,12 @@ pub const FONT_SCALE_PERCENT_MIN = 50;
 pub const FONT_SCALE_PERCENT_MAX = 300;
 
 pub const Display = struct {
-    high_contrast: bool = false,
     reduce_motion: bool = false,
     font_scale_percent: u16 = 100,
 
-    pub fn theme(display: Display) ymui.command.Theme {
-        return if (display.high_contrast) .high_contrast else .default;
-    }
-
-    /// The options of the ymui context: the theme and reduced motion.
+    /// The options of the ymui context: reduced motion.
     pub fn context_options(display: Display) ymui.context.Options {
-        return .{ .theme = display.theme(), .reduce_motion = display.reduce_motion };
+        return .{ .reduce_motion = display.reduce_motion };
     }
 
     /// `scale` with the font scale on its UI scale; the window size and density stay.
@@ -69,10 +63,6 @@ test "gui settings: the font scale grows the UI scale, the line and the spacing,
 test "gui settings: the flags reach the context options" {
     const plain = (Display{}).context_options();
     try std.testing.expect(!plain.reduce_motion);
-    try std.testing.expectEqual(ymui.command.Theme.default.rgba(.text), plain.theme.rgba(.text));
-    const display: Display = .{ .high_contrast = true, .reduce_motion = true };
-    const options = display.context_options();
-    try std.testing.expect(options.reduce_motion);
-    const black: ymui.command.Rgba = .{ .r = 0, .g = 0, .b = 0, .a = 0xff };
-    try std.testing.expectEqual(black, options.theme.rgba(.background));
+    const display: Display = .{ .reduce_motion = true };
+    try std.testing.expect(display.context_options().reduce_motion);
 }

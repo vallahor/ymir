@@ -42,7 +42,7 @@ pub const Options = struct {
     target: Target = .window,
     /// Physical pixels per logical pixel of an offscreen target; a window takes its display's.
     density: u8 = 1,
-    /// The theme and the font scale.
+    /// The font scale.
     display: settings.Display = .{},
 };
 
@@ -171,7 +171,6 @@ pub const Renderer = struct {
                 },
                 .density = @floatFromInt(options.density),
             }),
-            .theme = options.display.theme(),
             .display = options.display,
             .wake_type = wake_type,
             .surface = surface,
