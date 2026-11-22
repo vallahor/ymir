@@ -280,8 +280,8 @@ test "app slash menu: the word after / filters; Up and Down wrap; a new word put
     try screen.settle();
     var buffer: [palette_file.ROWS_MAX]palette_file.Row = undefined;
     const all = app.menu.rows(&app.palette, &app.status, &buffer).len;
-    // The commands, the skill and the own rows: settings, theme, grammars.
-    try testing.expectEqual(3 + palette_file.OWN_ROWS, all);
+    // Three builtins and two session commands; no navigation or skill rows.
+    try testing.expectEqual(5, all);
     try screen.t.press_key(.up, .{});
     try screen.settle();
     try testing.expectEqual(all - 1, app.menu.cursor);
@@ -319,7 +319,7 @@ test "app slash menu: the word after / filters; Up and Down wrap; a new word put
     try testing.expectEqual(Intent.none, app.take_intent());
 }
 
-test "app slash menu: Tab and Enter put a command in the prompt; Enter on its name sends it" {
+test "app slash menu: Tab and Enter complete the command without sending it" {
     var screen: Screen = .{};
     try screen.init(cells);
     defer screen.deinit();
@@ -337,14 +337,15 @@ test "app slash menu: Tab and Enter put a command in the prompt; Enter on its na
     try screen.settle();
     try testing.expect(!app.menu.active);
     try testing.expectEqualStrings("/review /", app.composer.text());
-    // The text names the command: Enter sends it.
+    // Enter completes even an exact match.
     app.composer.set_text("");
     try screen.t.write_text("/review");
     try screen.settle();
     try testing.expect(app.menu.visible(&app.palette, &app.status));
     try screen.t.press_key(.enter, .{});
     try screen.settle();
-    try testing.expectEqual(Intent.submit, app.take_intent());
+    try testing.expectEqualStrings("/review ", app.composer.text());
+    try testing.expectEqual(Intent.none, app.take_intent());
 }
 
 test "app slash menu: Escape closes it and keeps the text; the prompt takes the next keys" {

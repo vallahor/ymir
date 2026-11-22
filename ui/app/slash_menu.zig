@@ -1,13 +1,8 @@
-//! The slash menu: while the composer's text is `/` and a word, the top rows of the palette
-//! (the commands, the skills, `settings`, `theme` and `grammars`) that the word keeps float
-//! above the composer, left-aligned with it. The text stays in the composer: the word after `/`
-//! is the filter. A row shows its command in the code font and its description, cut with "…"
-//! at the menu's width. The first row is under the cursor. Up and Down move and wrap; Tab puts
-//! a command in the text; Enter does too, and runs a command that the text already names;
-//! Tab or Enter on an own row runs it. Escape closes the menu for this word and keeps the text.
+//! Slash suggestions follow the word after `/`. Arrows wrap among the ranked commands.
+//! Enter, Tab, or a row click completes the command without submitting. Escape keeps the
+//! editor text and suppresses suggestions until the token ends.
 //!
-//! The menu takes its keys before the composer. A key that comes after a typed character in
-//! one frame waits until the composer has the character: the menu then reads the new word.
+//! A key that follows a typed character in one frame waits for the composer to apply it.
 
 const std = @import("std");
 const ymui = @import("ymui");
@@ -39,7 +34,7 @@ pub const MenuKey = enum(u8) { up, down, escape, tab, enter };
 pub const Choice = union(enum) {
     /// The row's action: a command or a skill goes into the composer; an own row runs.
     row: palette_file.Action,
-    /// Enter on a command that the text already names: send the text.
+    /// Deferred Enter when editing has closed the menu: send the text.
     submit,
 };
 
@@ -65,13 +60,13 @@ pub const SlashMenu = struct {
         const typed = slash_word(text) orelse {
             const was_active = menu.active;
             menu.active = false;
+            menu.dismissed = false;
             return was_active;
         };
         if (menu.active and std.mem.eql(u8, typed, menu.word())) return false;
         @memcpy(menu.word_bytes[0..typed.len], typed);
         menu.word_len = @intCast(typed.len);
         menu.active = true;
-        menu.dismissed = false;
         menu.cursor = 0;
         return true;
     }
@@ -82,7 +77,9 @@ pub const SlashMenu = struct {
         status: *const Status,
         buffer: *[ROWS_MAX]Row,
     ) []const Row {
-        return palette.top_rows(menu.word(), status, buffer);
+        _ = status;
+        const ranked = palette.slash_rows(menu.word(), buffer);
+        return ranked[0..@min(ROWS_SHOWN, ranked.len)];
     }
 
     /// The menu shows: a word, a row for it, and no Escape.
@@ -103,6 +100,7 @@ pub const SlashMenu = struct {
         text: []const u8,
     ) ?Choice {
         menu.pending_len = 0;
+        if (ctx.composing_at_begin or ctx.composition_len > 0) return null;
         var guess: Guess = .init(menu, text);
         var typed = false;
         for (ctx.frame_events()) |*event| {
@@ -186,8 +184,7 @@ pub const SlashMenu = struct {
             .escape => menu.dismissed = true,
             .tab, .enter => {
                 const row = listed[@min(menu.cursor, listed.len - 1)];
-                const names_it = std.mem.eql(u8, row.label, menu.word());
-                if (menu_key == .enter and row.action == .insert and names_it) return .submit;
+
                 return .{ .row = row.action };
             },
         }
@@ -201,6 +198,34 @@ pub const SlashMenu = struct {
         return @intCast(@min(count, ROWS_SHOWN) + 2);
     }
 
+    pub fn place(
+        menu: *const SlashMenu,
+        ctx: *Context,
+        palette: *const Palette,
+        status: *const Status,
+        options: *ymui.layer.LayerOptions,
+    ) void {
+        const card = ctx.box_of(ctx.find_tag("prompt_card") orelse return) orelse return;
+        const owner = ctx.box_of(ctx.caret_owner) orelse return;
+        const caret = (ctx.extras.caret orelse return).box;
+        var buffer: [ROWS_MAX]Row = undefined;
+        const count: f32 = @floatFromInt(menu.rows(palette, status, &buffer).len);
+        const scale = ctx.metrics.radius(.card) / 8;
+        const width = std.math.clamp(card.width, 280 * scale, 560 * scale);
+        const height = count * 26 * scale + 8 * scale;
+        const y = owner.y + caret.y;
+        const above = y - 4 * scale - height;
+        const right = @max(card.x, card.x + card.width - width);
+        options.origin = .{
+            .x = std.math.clamp(owner.x + caret.x, card.x, right),
+            .y = if (above >= 8 * scale) above else y + caret.height + 4 * scale,
+        };
+        options.card.width = .{ .fixed = width };
+        options.card.radius = .card;
+        options.card.fill = .surface;
+        options.card.border_color = .focus;
+    }
+
     /// The rows in view: `/` and the command in the code font, the matched characters in the
     /// accent color, then the description, cut with "…" at the menu's width.
     pub fn draw(
@@ -208,39 +233,63 @@ pub const SlashMenu = struct {
         ctx: *Context,
         palette: *const Palette,
         status: *const Status,
-    ) (Error || std.mem.Allocator.Error)!void {
+    ) (Error || std.mem.Allocator.Error)!?Choice {
         var buffer: [ROWS_MAX]Row = undefined;
         const listed = menu.rows(palette, status, &buffer);
-        if (listed.len > 0) menu.cursor = @min(menu.cursor, @as(u32, @intCast(listed.len - 1)));
-        const line = ctx.metrics.line;
-        const width = menu_width(ctx);
-        const gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
+        if (listed.len == 0) return null;
+        menu.cursor = @min(menu.cursor, @as(u32, @intCast(listed.len - 1)));
+        const pixel = ctx.metrics.unit == .pixel;
+        const scale = ctx.metrics.radius(.card) / 8;
+        const pitch = if (pixel) 26 * scale else ctx.metrics.line;
+        const width = if (pixel) blk: {
+            const id = ctx.find_tag("prompt_card") orelse break :blk menu_width(ctx);
+            const card = ctx.box_of(id) orelse break :blk menu_width(ctx);
+            break :blk std.math.clamp(card.width, 280 * scale, 560 * scale) - 8 * scale;
+        } else menu_width(ctx);
+        const pad: f32 = if (pixel) @floatFromInt(ctx.metrics.space(.md)) else 0;
+        const gap: ymui.metrics.Space = if (pixel) .row_gap else .sm;
+        const role: ymui.metrics.TextRole = if (pixel) .ui else .mono;
+        var choice: ?Choice = null;
         _ = try ymui.column_begin(ctx, @src(), .{
             .tag = "menu_body",
             .width = .{ .fixed = width },
         });
-        const first = if (menu.cursor >= ROWS_SHOWN) menu.cursor + 1 - ROWS_SHOWN else 0;
-        const end = @min(listed.len, first + ROWS_SHOWN);
-        for (listed[first..end], first..) |row, index| {
+        for (listed, 0..) |row, index| {
             const selected = index == menu.cursor;
-            const color: ymui.command.ColorToken = if (selected) .strong else .text;
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .key = .{ .number = @intCast(index) },
+            const id = try ctx.make_id(@src(), .{ .number = index });
+            const target = ctx.target_of(id);
+            const hover = if (target) |hit| ctx.hovered(hit) else false;
+            if (target) |hit| {
+                if (ymui.element.clicked(ctx, @src(), hit)) choice = .{ .row = row.action };
+            }
+            try ymui.element.box_open(ctx, id, .{
                 .tag = if (selected) "menu_selected" else "",
+                .direction = .row,
                 .width = .grow,
-                .height = .{ .fixed = line },
-                .gap = .sm,
+                .height = .{ .fixed = pitch },
+                .align_y = .center,
+                .gap = gap,
                 .clip_x = true,
-                .fill = if (selected) .selection else .none,
+                .padding_x = if (pixel) .md else .none,
+                .radius = .round,
+                .fill = if (selected) .selection else if (hover) .hover else .none,
             });
-            _ = try ymui.row_begin(ctx, @src(), .{ .height = .{ .fixed = line } });
-            _ = try ymui.label(ctx, @src(), "/", .{ .role = .mono, .color = color, .wrap = .none });
-            try palette_file.draw_matched(ctx, row.label, menu.word(), color, .mono);
+            const inner = @max(0, width - 2 * pad);
+            const slash = ctx.text_size(role, "/").width;
+            const label_width = slash + ctx.text_size(role, row.label).width +
+                (if (pixel) 2 / ctx.metrics.density else 0);
+            const cap = if (row.detail.len > 0) inner * 0.6 else inner;
+            const name_width = @min(label_width, cap);
+            _ = try ymui.row_begin(ctx, @src(), .{
+                .width = .{ .fixed = name_width },
+                .clip_x = true,
+            });
+            _ = try ymui.label(ctx, @src(), "/", .{ .role = role, .wrap = .none });
+            try palette_file.draw_matched(ctx, row.label, menu.word(), .text, role);
             ymui.row_end(ctx);
-            const name_width = ctx.text_size(.mono, "/").width +
-                ctx.text_size(.mono, row.label).width;
             var detail_buffer: [DETAIL_BYTES_MAX]u8 = undefined;
-            const room = @max(0, width - name_width - gap);
+            const gap_width: f32 = @floatFromInt(ctx.metrics.space(gap));
+            const room = @max(0, inner - name_width - gap_width);
             const detail = fit_text(ctx, first_line(row.detail), room, &detail_buffer);
             _ = try ymui.label(ctx, @src(), detail, .{
                 .tag = "menu_detail",
@@ -251,6 +300,7 @@ pub const SlashMenu = struct {
             ymui.row_end(ctx);
         }
         ymui.column_end(ctx);
+        return choice;
     }
 };
 
@@ -289,7 +339,7 @@ const Guess = struct {
         @memcpy(guess.word_bytes[0..typed.len], typed);
         guess.word_len = @intCast(typed.len);
         guess.active = true;
-        guess.dismissed = menu.dismissed and menu.active and std.mem.eql(u8, typed, menu.word());
+        guess.dismissed = menu.dismissed and menu.active;
         return guess;
     }
 
@@ -315,7 +365,6 @@ const Guess = struct {
         }
         @memcpy(guess.word_bytes[guess.word_len..][0..bytes.len], bytes);
         guess.word_len += @intCast(bytes.len);
-        guess.dismissed = false;
     }
 
     fn backspace(guess: *Guess) void {
@@ -326,13 +375,13 @@ const Guess = struct {
             return;
         }
         guess.word_len = last_codepoint_start(guess.word());
-        guess.dismissed = false;
     }
 
     fn visible(guess: *const Guess, palette: *const Palette, status: *const Status) bool {
         if (!guess.active or guess.dismissed) return false;
         var buffer: [ROWS_MAX]Row = undefined;
-        return palette.top_rows(guess.word(), status, &buffer).len > 0;
+        _ = status;
+        return palette.slash_rows(guess.word(), &buffer).len > 0;
     }
 };
 
@@ -425,6 +474,20 @@ pub fn fit_text(
 
 const testing = std.testing;
 
+test "slash menu: empty query lists builtins once in command order then session commands" {
+    var palette: Palette = .{};
+    defer palette.deinit(testing.allocator);
+    try palette.fill(testing.allocator, .{ .commands = &.{
+        .{ .name = "btw" }, .{ .name = "review" }, .{ .name = "compact" },
+    } }, .{}, &.{});
+    var buffer: [ROWS_MAX]Row = undefined;
+    const rows = palette.slash_rows("", &buffer);
+    try testing.expectEqual(4, rows.len);
+    for (rows, [_][]const u8{ "compact", "btw", "plan", "review" }) |row, name| {
+        try testing.expectEqualStrings(name, row.label);
+    }
+}
+
 test "slash menu: the word after / at the start of the text, with no space" {
     try testing.expectEqualStrings("", slash_word("/").?);
     try testing.expectEqualStrings("comp", slash_word("/comp").?);
@@ -436,7 +499,7 @@ test "slash menu: the word after / at the start of the text, with no space" {
     try testing.expectEqual(1, last_codepoint_start("aé"));
 }
 
-test "slash menu: a new word puts the cursor on the first row and opens a closed menu" {
+test "slash menu: a query change resets selection but keeps dismissal until the token ends" {
     var menu: SlashMenu = .{};
     try testing.expect(menu.follow("/co"));
     try testing.expect(!menu.follow("/co"));
@@ -446,7 +509,8 @@ test "slash menu: a new word puts the cursor on the first row and opens a closed
     try testing.expect(menu.dismissed);
     try testing.expect(menu.follow("/com"));
     try testing.expectEqual(0, menu.cursor);
-    try testing.expect(!menu.dismissed);
+    try testing.expect(menu.dismissed);
     try testing.expect(menu.follow("/com x"));
+    try testing.expect(!menu.dismissed);
     try testing.expect(!menu.active);
 }
