@@ -75,18 +75,33 @@ pub fn run(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context) !void {
     r.rect("project.row", a.box(14, 72, 232, 32), a.bounds(ctx, "project_0"), 0);
     const row = a.bounds(ctx, "session_0");
     r.rect("session.row", a.box(14, 104, 232, 30), row, 0);
+    const surfaces = @import("surfaces.zig");
+    const gpa = std.testing.allocator;
+    var frame = try d.inner.capture(gpa);
+    defer frame.deinit(gpa);
+    const card = [4]usize{ 20, 144, 500, 276 };
+    r.flag("card.top-r8", surfaces.corners(frame, card, 8, false, false));
+    r.flag("card.bottom-r8", surfaces.corners(frame, card, 8, true, false));
+    r.flag("card.square-join", surfaces.card_join(frame));
+    r.flag("project.rest-clear", surfaces.unfilled(ctx, "project_0"));
     var radius: ?f32 = null;
     var fill: []const u8 = "missing";
     if (row) |b| for (ctx.commands.items) |c| {
-        if (c.kind != .rectangle or c.data == .none or !std.meta.eql(c.box, b)) continue;
-        fill = @tagName(ctx.data.items[@backingInt(c.data)].color);
-        radius = c.kind.rectangle.radius;
+        if (c.z != 0 or c.kind != .rectangle or c.kind.rectangle.color.a == 0 or !std.meta.eql(c.box, b)) continue;
+        fill = if (c.data != .none) @tagName(ctx.data.items[@backingInt(c.data)].color) else "untagged";
+        radius = surfaces.lower_radius(c.kind.rectangle);
     };
     r.string("session.fill", "selection", fill);
     r.number("session.radius", 6, radius, 0);
 
     try d.script.press_key(.escape, .{});
     _ = try d.settle(ctx, app);
+    if (a.bounds(ctx, "project_0") != null) {
+        try d.script.move_to(ctx, "project_0");
+        _ = try d.settle(ctx, app);
+    }
+    const project = a.bounds(ctx, "project_0");
+    r.number("project.hover-r8", 8, if (project) |b| surfaces.radius(ctx, b, .lower) else null, 0);
     const open = project_folded(ctx) == false;
     const visible = current_visible(ctx);
     try click(d, app, ctx, 55, 88);

@@ -7,7 +7,7 @@ const Run = struct { rect: a.Rect, role: []const u8, color: []const u8 };
 fn caption(ctx: *const a.Context, name: []const u8) ?Run {
     const pane = a.bounds(ctx, "timeline") orelse return null;
     for (ctx.commands.items) |c| {
-        if (c.kind != .text or c.data == .none or !pane.contains(c.box.center())) continue;
+        if (c.z != 0 or c.kind != .text or c.data == .none or !pane.contains(c.box.center())) continue;
         if (!std.mem.eql(u8, ctx.event_text(c.kind.text.text), name)) continue;
         const data = ctx.data.items[@backingInt(c.data)];
         return .{ .rect = c.box, .role = @tagName(data.role), .color = @tagName(data.color) };
@@ -56,17 +56,50 @@ pub fn run(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context) !void {
     r.rect("bubble.surface", a.box(678.5, 80, 153.5, 37.5), card, 0.5);
     var radius: ?f32 = null;
     var border: ?f32 = null;
+    var edge_radius: ?f32 = null;
+    var uniform = false;
+    const card_id = ctx.find_tag("user_bubble");
     if (card) |b| for (ctx.commands.items) |c| {
-        if (!std.meta.eql(c.box, b)) continue;
+        if (c.z != 0 or c.data == .none or ctx.data.items[@backingInt(c.data)].id != card_id.? or
+            !std.meta.eql(c.box, b)) continue;
         switch (c.kind) {
-            .rectangle => |rect| radius = rect.radius,
-            .border => |edge| border = @floatFromInt(@min(edge.width.top, edge.width.bottom, edge.width.left, edge.width.right)),
+            .rectangle => |rect| if (rect.color.a != 0) {
+                radius = @import("surfaces.zig").lower_radius(rect);
+            },
+            .border => |edge| if (edge.color.a != 0 and @max(edge.width.top, edge.width.bottom, edge.width.left, edge.width.right) > 0) {
+                edge_radius = edge.radius;
+                border = @floatFromInt(edge.width.top);
+                uniform = edge.width.top == edge.width.bottom and edge.width.top == edge.width.left and edge.width.top == edge.width.right;
+            },
             else => {},
         }
     };
+    r.number("bubble.outline-radius", 10, edge_radius, 0);
+    r.flag("bubble.outline-all-sides", uniform);
     r.number("bubble.radius", 10, radius, 0);
     r.number("bubble.outline", 1, border, 0);
     const both = body != null and card != null;
+    // No token spans in this prompt. Only the outer card may paint behind these words.
+    var chip_paints: ?f32 = null;
+    if (both and radius != null) {
+        const b = card.?;
+        const line = body.?.rect;
+        chip_paints = 0;
+        for (ctx.commands.items) |c| {
+            if (c.z != 0 or c.box.x <= b.x or c.box.y <= b.y or c.box.x + c.box.width >= b.x + b.width or
+                c.box.y + c.box.height >= b.y + b.height or !line.contains(c.box.center())) continue;
+            switch (c.kind) {
+                .rectangle => |v| if (v.color.a != 0) {
+                    chip_paints = chip_paints.? + 1;
+                },
+                .border => |v| if (v.color.a != 0 and @max(v.width.top, v.width.bottom, v.width.left, v.width.right) > 0) {
+                    chip_paints = chip_paints.? + 1;
+                },
+                else => {},
+            }
+        }
+    }
+    r.number("bubble.plain-prompt-chip-paints", 0, chip_paints, 0);
     r.number("bubble.text-left", 12, if (both) body.?.rect.x - card.?.x else null, 0);
     r.number("bubble.text-top", 8, if (both) body.?.rect.y - card.?.y else null, 0);
     r.number("bubble.text-bottom", 8, if (both) card.?.y + card.?.height - body.?.rect.y - body.?.rect.height else null, 0.5);

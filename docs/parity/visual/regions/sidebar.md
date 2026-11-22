@@ -17,6 +17,12 @@ Reference `a0301b53d:docs/design/zig-port/15a-visual-parity.md` §2 lines 24, 29
 
 All `.run` and `.icon` comparisons allow 0.5 logical pt per independently rounded field at density 2. `.run` requires the exact caption; `.icon` requires the named production icon, not a square/Unicode stand-in. Semantic ink and face, selected radius, state and repeat-frame comparisons are exact. Roles map color hierarchy, not Odin RGB. The frozen short title does not exercise ellipsis, pinned rows or workers. Folder picking needs a host; no picker completion is claimed. The glyph metadata does not certify the resolved font or raster contour: inspect `../candidates/<pin>/frame.png` against the reference. The checks do not regenerate captures or establish visual acceptance.
 
+## Radius audit (frozen frame, before clicks)
+
+At `a0301b53d`, `side:27–36,1152–1162,1189–1202,1213–1217,1227–1229` places a filled 240 pt wide project card at (10,72), behind **both** rows. Its header strip has 8 pt top corners and square bottom corners. Its last session strip has square top corners and 8 pt bottom corners, ending at y=138. `src/ui/clay.odin:183–195` and `src/ui/clay_fx.odin:105–116` actually paint the mixed radii. `card.top-r8`, `card.square-join` and `card.bottom-r8` inspect the rendered pixels: both outer curves and both edges at the join. They compare with the card's own flat fill, not a prescribed RGB value. The 2× silhouette checks skip the one-physical-pixel antialias fringe and the interior occupied by the inset row.
+
+The project row itself is idle and has **no fill** (`project.rest-clear`), not a second visible 8 pt pill. `side:712–714,970–983` gives it a hover fill only when hot. The on-screen session, with no worker selected, gets a separate inset **selection** fill, radius **6**, even at rest (`session.fill/radius`; `side:721–727,740–749`). Draw rows 32–35,44,47–48 locate the contents; `scene.png` distinguishes card `#141a1b`, selection `#1f2626` and pane `#0f1516`. `testdata/headless/sidebar_fold_height.txt:1–9` checks placement when folded; `sidebar_dots.txt:1–5` distinguishes folded status indicators from the on-screen session. Neither test measures a radius. After the idle frame, move the pointer over the project row and check the 8 pt hover fill (`project.hover-r8`; `side:979–983`). No drag or drop pill is credited.
+
 ## Step 2 results
 
 | Production pin / receipt | Pass | Fail | Blocked interaction | Outside this scene |

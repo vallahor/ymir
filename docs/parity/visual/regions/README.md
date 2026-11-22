@@ -6,6 +6,24 @@
 2. Use the same frozen scene in the reference app and the Zig app. On the working branch, run only the affected region oracle on your own `HEAD`. Do not run a revision matrix.
 3. Make the acceptance decision on the **merged Zig app**. Capture the scene and measure the component in its actual layout against the reference. A branch result or a gallery widget alone does not establish acceptance.
 
+## Radius audit: own-branch result
+
+The [tabs](tabs.md) check now reads the final 2× surface for both Main and a running worker. The positive control passed on the pinned Odin PNG. The other radius checks are in [bubble](bubble.md), [work](work.md), [rich](rich.md), [sidebar](sidebar.md), [Diff](diff.md) and the [composer oracle](../oracle.md).
+
+With the oracle changes applied to `63cc6d0`, the filtered `visual_regions` and `visual_test` compiled and ran in Debug with `-Dgui -j1`. Results below count assertions, not test functions:
+
+| Region | Pass | Fail |
+|---|---:|---:|
+| Tabs | 0 | 19 |
+| Bubble | 5 | 15 |
+| Work | 1 | 24 |
+| Rich | 19 | 46 |
+| Sidebar | 20 | 33 |
+| Diff | 30 | 96 |
+| Composer/slash | 16 | 34 |
+
+The own-branch app has no tagged center Main tab and does not apply the worker event. The worker paint states failed **before** sampling; they did not measure square corners. The run also lacked a matching bubble outline and separate composer card. The selected sidebar session returned 6 pt. A uniform patch is not proof of a square Diff tab base: the final check requires a resolved tab, a Diff label inside it and contrast above it. Only Sidebar and Diff were rerun after that guard changed. Full output: run `yw_50d9e32b38ebf42d`, `radius/both.log` and `radius/shape-targets.log`. These results do not revise the historical receipts or accept the merged app.
+
 ## Historical Step 2 evidence
 
 Step 2 extends the [composer and slash record](../README.md). It uses the same session, real Git patch, reference PNG, logical coordinates and approved differences. The first four pins are fixed at the start of this pass. A fifth pin adds the timeline owner's final spacing changes; it does not replace the initial timeline measurement. No result describes a moving branch tip.

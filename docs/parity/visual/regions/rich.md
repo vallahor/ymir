@@ -14,7 +14,20 @@ Expected geometry is independent of the candidate. Input: `d064efb:docs/parity/v
 
 The reporter keeps layout and interaction assertions separate. A missing heading does not suppress fence, table or link checks. Missing grouped spans or physical separators are reported even if the same characters exist inside raw markdown. No candidate binary, interaction result, resolved-font proof, pixel comparison, independent no-grammar replay or long/localized fixture was produced here. Those require the integration run; these checks are not visual acceptance by themselves.
 
-## Step 2 results
+## Paint audit
+
+Use page paint commands around the actual timeline runs. A missing required fill or outline reports missing; an alpha-zero command does not paint. A square fill reports radius 0, not “missing”. Radius and outline-width expectations below are source constants in logical points, tolerance **0**; the 0.5 pt dump tolerance applies only to measured positions. For outlined targets require coincident fill/outline bounds and 1 pt on **all four** sides. For borderless targets require a real fill before crediting the absence of an outline. This is command evidence, not a silhouette or color comparison.
+
+| Target / assertion prefix | Fill radius | Outline | Placement and source at `a0301b53d` |
+|---|---:|---|---|
+| `rich.file-chip` | 4 | 4 radius | `src/gui/app_markdown.odin:809–810,871–886,914–916,987`: basename in paragraph, code surface, border; 6+16+4 leading space and 6 trailing. Draw 106–112. |
+| `rich.inline-code` | 4 | absent | Same source lines 818,871–876,987: `main` beside “prints two lines” in bullet 1, text tint at alpha 26, inset vertically 2. Not the identically named table cell or fence token. Draw 113–115. |
+| `rich.fence` | 8 | absent | Lines 495–510,563–568,987: one code surface behind header **and** last `}`; do not substitute a language badge or one filled line. Draw 118–137. |
+| `rich.table` | 6 | 6 radius | Lines 692–703,748–775,987: panel fill and border around both rows, not two header cell fills. Match opposite cells; check internal rules separately. Draw 138–141. |
+
+`app_markdown_test.odin:131–158,178–188` checks drawn table content under its clip; lines 261–268 test chip margins against punctuation. Neither test measures these radii. Worker chips share the 4 pt base radius but acquire a border (lines 877–880); no worker chip exists in this reply. The worker state and hover/pressed tints are **unexercised**, not failures or radius passes.
+
+## Step 2 results (before the paint audit)
 
 | Production pin / receipt | Pass | Fail | Blocked interaction | Outside this scene |
 |---|---:|---:|---:|---:|
