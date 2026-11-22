@@ -10,6 +10,8 @@ The native VM compared the complete expected text and ordered calls: 60 passed, 
 
 Artifacts are in `.ymir/local/runs/yw_e5f29098d4998937/` in the project root: `differential.log` (one verdict per row), `captures/` (complete normalized messages), `negative43.log`, `check.log`, `affected.log` and `vm.log`. These results close the two provider differences in the original audit; they do not establish parity for other missing assertion sets.
 
+Cross-target `check` passed 78/78 steps for `x86_64-linux-gnu` and 39/39 for `x86_64-windows-gnu` (compile checks only). Formatting passed. `doc_check` reported 0 failures and one existing security-contact warning. The combined conformance and doc-check invocation exited 1 on conformance; the combined log did not retain the failed case name. The isolated `tools/conformance.lua` run with the same binary then passed 171/171. The full Zig suite remains the integration gate, not a claimed result of this worktree.
+
 ## Discovery (case 42)
 
 [`tools/parity_vm42.json`](../../tools/parity_vm42.json) is the per-row table: assertion, inclusive reference lines, expected bytes and source. No `expected` member means the whole indicated row must equal the live reference. Rows for known tools pin the catalog schema, including field order, required flags, description and the encoded contract. Rows for helpers cite argument validation and result construction. They do not derive the expectation from a provider capture. The [audit table](provider-assertions.md) gives the pre-fix line numbers of both captures.
