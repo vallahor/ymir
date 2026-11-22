@@ -97,16 +97,21 @@ pub fn utf8_prefix(text: []const u8, bytes_max: usize) []const u8 {
 }
 
 /// The text measure in logical pixels: one line of the role's font at the physical size, and
-/// at least the line of the metrics in height. The paint places the glyphs with the same run.
+/// the role's leading. Keep the fractional pen for adjacent styled spans.
 pub fn measure(fonts: *const font.Fonts, role: TextRole, text: []const u8, scale: Scale) Size {
     const sized = fonts.sized(role, scale.ui * scale.density);
     var run: font.Run = .{ .fonts = fonts, .sized = sized, .bytes = text };
     // The run ends at the text's end or at RUN_CODEPOINTS_MAX.
     while (run.next()) |_| {}
-    const line = ymui.Metrics.pixels(scale.logical, scale.ui).line;
+    const leading: f32 = switch (role) {
+        .ui, .bold, .h3 => 5,
+        .mono, .small => 4,
+        .h1, .h2 => 6,
+    };
     return .{
         .width = run.pen / scale.density,
-        .height = @max(line, @ceil(sized.line) / scale.density),
+        // Reserve the complete font box: rounding down can cut its last device row.
+        .height = @ceil(sized.line) / scale.density + leading * scale.ui,
     };
 }
 
@@ -162,7 +167,6 @@ pub fn paint(
         .backend = backend,
         .resources = resources,
         .scale = scale,
-        .resets_uploaded = resources.atlas.resets,
     };
     try ymui.dispatch(frame, &painter);
     if (painter.depth != 0) try backend.clip(null);
@@ -210,8 +214,6 @@ pub fn Painter(comptime Backend: type) type {
         scale: Scale,
         clips: [CLIP_DEPTH_MAX]PixelRect = undefined,
         depth: u8 = 0,
-        /// The atlas resets that the backend has the pixels of.
-        resets_uploaded: u32,
 
         pub const Error = Backend.Error || error{ ClipTooDeep, ClipUnbalanced };
 
@@ -230,6 +232,8 @@ pub fn Painter(comptime Backend: type) type {
             const mask = p.resources.atlas.disc(radius);
             try p.upload();
             try p.corners(rect, mask.area, radius, payload.color, payload.square_bottom);
+            const join = corner_pixels(payload.join_radius, rect, p.scale.density);
+            if (join != 0) try p.bottom_join(rect, join, payload.flush_left, payload.color);
             const r: i32 = radius;
             const parts = [_]PixelRect{
                 .{ .x = rect.x + r, .y = rect.y, .width = rect.width - 2 * r, .height = r },
@@ -248,6 +252,32 @@ pub fn Painter(comptime Backend: type) type {
             };
             for (parts) |part| {
                 if (!part.is_empty()) try p.backend.fill(part, payload.color);
+            }
+        }
+
+        /// Paint only the outside of each circle. A joined corner must not erase its neighbour.
+        fn bottom_join(p: *P, box: PixelRect, r: u16, flush_left: f32, color: Rgba) Error!void {
+            const mask = p.resources.atlas.outside_disc(r).area;
+            try p.upload();
+            const bottom = box.y + box.height;
+            var area: Area = .{ .x = mask.x, .y = mask.y + r, .width = r, .height = r };
+            var dest: PixelRect = .{
+                .x = box.x + box.width,
+                .y = bottom - r,
+                .width = r,
+                .height = r,
+            };
+            try p.backend.image(area, dest, color);
+            if (flush_left > 0) {
+                const width = corner_pixels(flush_left, box, p.scale.density);
+                try p.backend.fill(
+                    .{ .x = box.x, .y = bottom, .width = width, .height = width },
+                    color,
+                );
+            } else {
+                area.x += r;
+                dest.x = box.x - r;
+                try p.backend.image(area, dest, color);
             }
         }
 
@@ -371,16 +401,15 @@ pub fn Painter(comptime Backend: type) type {
             }
         }
 
-        /// The atlas changes go to the backend before the next image. After a reset the
-        /// images sent so far draw first: the upload clears the pixels they read.
+        /// Upload before the next image. If existing slots changed, draw pending images
+        /// first while their old coverage is still on the texture.
         fn upload(p: *P) Error!void {
             const atlas = p.resources.atlas;
-            const area = atlas.take_dirty() orelse return;
-            if (atlas.resets != p.resets_uploaded) {
-                try p.backend.flush();
-                p.resets_uploaded = atlas.resets;
-            }
+            const area = atlas.dirty orelse return;
+            if (atlas.coverage_generation != atlas.uploaded_generation) try p.backend.flush();
             try p.backend.upload(atlas, area);
+            atlas.uploaded_generation = atlas.coverage_generation;
+            atlas.dirty = null;
         }
 
         /// The text starts at the box's left edge and its line sits in the middle of the box.

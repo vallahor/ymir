@@ -19,6 +19,8 @@ const input = @import("input.zig");
 const font = @import("font.zig");
 const png = @import("png.zig");
 const frame_stats = @import("frame_stats.zig");
+const damage = @import("damage.zig");
+const replay = @import("replay.zig");
 const settings = @import("settings.zig");
 
 const assert = std.debug.assert;
@@ -32,7 +34,10 @@ const PixelRect = paint.PixelRect;
 
 pub const Error = error{SdlFailed};
 pub const InitError = Error || font.Error || error{OutOfMemory};
-pub const WaitError = Error || ymui.event.Error || std.Thread.SpawnError || error{OutOfMemory};
+pub const WaitError = Error || ymui.event.Error || std.Thread.SpawnError || error{
+    OutOfMemory,
+    RenderDeviceLost,
+};
 
 pub const Options = struct {
     title: [:0]const u8 = "ymir",
@@ -40,6 +45,7 @@ pub const Options = struct {
     width: u16 = 1200,
     height: u16 = 800,
     target: Target = .window,
+    paint_mode: PaintMode = .cached,
     /// Physical pixels per logical pixel of an offscreen target; a window takes its display's.
     density: u8 = 1,
     /// The font scale.
@@ -48,6 +54,17 @@ pub const Options = struct {
 
 /// Where the frames go: a window on the display, or a surface in memory (a capture).
 pub const Target = enum { window, offscreen };
+pub const PaintMode = enum { cached, full };
+
+pub const PaintStats = struct {
+    dirty_tiles: u32 = 0,
+    total_tiles: u32 = 0,
+    replay_fills: u32 = 0,
+    replay_images: u32 = 0,
+    replay_bounds: ?PixelRect = null,
+    composites: u32 = 0,
+    fallback: bool = false,
+};
 
 /// The highest density of an offscreen target.
 pub const DENSITY_MAX = 4;
@@ -76,6 +93,15 @@ pub const Renderer = struct {
     atlas_texture: *c.SDL_Texture,
     /// The RGBA rows of an upload to the atlas texture.
     upload_buffer: []u8,
+    paint_mode: PaintMode,
+    target_texture: ?*c.SDL_Texture = null,
+    target_width: i32 = 0,
+    target_height: i32 = 0,
+    grid: damage.Grid,
+    primitives: replay.List,
+    cached_generation: u32 = 0,
+    cached_coverage_generation: u64 = 0,
+    last_paint: PaintStats = .{},
     scale: paint.Scale,
     /// The fonts and scales of the last measure: its generation keys the caches of measured
     /// text.
@@ -98,6 +124,10 @@ pub const Renderer = struct {
     surface: ?*c.SDL_Surface = null,
     /// The missing-glyph boxes drawn since the start or the last reset (the headless check).
     notdef_drawn: u32 = 0,
+    observing: bool = false,
+    sample: frame_stats.Sample = .{},
+    presents: u64 = 0,
+    wait_events: u32 = 0,
 
     pub const support_mouse = true;
     pub const support_hover = true;
@@ -160,8 +190,18 @@ pub const Renderer = struct {
         if (wake_type == 0) return sdl_error("SDL_RegisterEvents");
         const atlas_texture = try create_atlas_texture(sdl_renderer);
         errdefer c.SDL_DestroyTexture(atlas_texture);
-        atlas.mark_all_dirty();
+        atlas.request_full_upload();
+        var grid: damage.Grid = undefined;
+        var primitives: replay.List = undefined;
+        if (options.paint_mode == .cached) {
+            grid = try .init(gpa);
+            errdefer grid.deinit(gpa);
+            primitives = try .init(gpa);
+        }
         r.* = .{
+            .paint_mode = options.paint_mode,
+            .grid = grid,
+            .primitives = primitives,
             .gpa = gpa,
             .io = io,
             .window = window,
@@ -195,6 +235,11 @@ pub const Renderer = struct {
             if (r.cursors.get(shape)) |cursor| c.SDL_DestroyCursor(cursor);
         }
         r.event_list.deinit(r.gpa);
+        if (r.paint_mode == .cached) {
+            r.invalidate_target();
+            r.primitives.deinit();
+            r.grid.deinit(r.gpa);
+        }
         c.SDL_DestroyTexture(r.atlas_texture);
         r.atlas.deinit(r.gpa);
         r.fonts.deinit();
@@ -208,9 +253,10 @@ pub const Renderer = struct {
 
     /// The GPU lost its textures: a new atlas texture gets the whole atlas at the next draw.
     fn renew_atlas_texture(r: *Renderer) Error!void {
+        const texture = try create_atlas_texture(r.sdl_renderer);
         c.SDL_DestroyTexture(r.atlas_texture);
-        r.atlas_texture = try create_atlas_texture(r.sdl_renderer);
-        r.atlas.mark_all_dirty();
+        r.atlas_texture = texture;
+        r.atlas.request_full_upload();
     }
 
     /// The window's size in logical and physical pixels and its display scale.
@@ -232,6 +278,55 @@ pub const Renderer = struct {
         r.scale = r.display.scaled(.of(logical, @floatFromInt(pixel_width), display_scale));
     }
 
+    pub fn zone_start(r: *const Renderer) frame_stats.Clock {
+        return if (r.observing) std.Io.Timestamp.now(r.io, .awake) else null;
+    }
+
+    pub fn zone_end(r: *Renderer, zone: frame_stats.Zone, start: frame_stats.Clock) void {
+        const stamp = start orelse return;
+        const elapsed: u64 = @intCast(@max(stamp.untilNow(r.io, .awake).toNanoseconds(), 0));
+        r.sample.ns.set(zone, r.sample.ns.get(zone) + elapsed);
+    }
+
+    pub fn draw(
+        r: *Renderer,
+        ctx: *ymui.Context,
+        screen: anytype,
+        report: ?*frame_stats.Report,
+        reason: frame_stats.Reason,
+    ) !Frame {
+        const item = report orelse return ymui.renderer.run_frame(ctx, r, screen);
+        r.observing = true;
+        defer r.observing = false;
+        r.sample = .{};
+        item.begin();
+        const start = r.zone_start();
+        const frame = try ymui.renderer.run_frame(ctx, r, screen);
+        r.zone_end(.frame, start);
+        try item.add(&frame, &r.sample, reason, r.presents, r.atlas_use());
+        var w: c_int = 0;
+        var h: c_int = 0;
+        var vsync: c_int = 0;
+        if (!c.SDL_GetCurrentRenderOutputSize(r.sdl_renderer, &w, &h))
+            return sdl_error("SDL_GetCurrentRenderOutputSize");
+        if (!c.SDL_GetRenderVSync(r.sdl_renderer, &vsync)) return sdl_error("SDL_GetRenderVSync");
+        try item.out.print("metrics_target window logical={d}x{d} drawable={d}x{d} vsync={d}\n", .{
+            r.scale.logical.width, r.scale.logical.height, w, h, vsync,
+        });
+        const work = r.last_paint;
+        try item.out.print("metrics_paint mode={t} dirty={d} tiles={d} replay_fills={d}" ++
+            " replay_images={d} composites={d} fallback={d}", .{
+            r.paint_mode,       work.dirty_tiles, work.total_tiles,            work.replay_fills,
+            work.replay_images, work.composites,  @intFromBool(work.fallback),
+        });
+        if (r.last_paint.replay_bounds) |box| try item.out.print(" bounds={d},{d},{d},{d}", .{
+            box.x, box.y, box.width, box.height,
+        });
+        try item.out.writeByte('\n');
+        try item.out.flush();
+        return frame;
+    }
+
     pub fn atlas_use(r: *const Renderer) frame_stats.AtlasUse {
         return frame_stats.atlas_use(&r.atlas);
     }
@@ -241,14 +336,22 @@ pub const Renderer = struct {
     }
 
     pub fn metrics(r: *const Renderer) ymui.Metrics {
-        return .pixels(r.scale.logical, r.scale.ui);
+        var result = ymui.Metrics.pixels(r.scale.logical, r.scale.ui);
+        result.density = r.scale.density;
+        return result;
     }
 
     pub fn measure_text(
-        r: *const Renderer,
+        r: *Renderer,
         role: ymui.metrics.TextRole,
         text: []const u8,
     ) ymui.metrics.Size {
+        const start = r.zone_start();
+        if (start != null) {
+            r.sample.measure_calls += 1;
+            r.sample.measure_bytes += text.len;
+        }
+        defer r.zone_end(.measure, start);
         return paint.measure(&r.fonts, role, text, r.scale);
     }
 
@@ -266,21 +369,50 @@ pub const Renderer = struct {
         r: *Renderer,
         frame: *const Frame,
     ) (Error || paint.Painter(Backend).Error)!void {
+        const paint_start = r.zone_start();
         var backend: Backend = .{
+            .calls = if (r.observing) &r.sample.calls else null,
             .renderer = r.sdl_renderer,
             .atlas = r.atlas_texture,
             .upload_buffer = r.upload_buffer,
         };
-        try backend.color(r.theme.rgba(.background));
-        if (!c.SDL_RenderClear(r.sdl_renderer)) return sdl_error("SDL_RenderClear");
+        r.last_paint = .{};
         const resources: paint.Resources = .{
             .fonts = &r.fonts,
             .atlas = &r.atlas,
             .notdef_drawn = &r.notdef_drawn,
         };
-        try paint.paint(frame, &backend, resources, r.scale, r.theme.rgba(.text));
+        const cached = if (r.paint_mode == .full) false else r.repaint(
+            frame,
+            &backend,
+            resources,
+        ) catch |err| {
+            // Do not commit a partially painted target. Restore the output and blend mode
+            // before another frame; a failed replacement clear may have disabled blending.
+            r.grid.invalidate();
+            try backend.restore_output();
+            r.invalidate_target();
+            if (!c.SDL_SetRenderDrawBlendMode(r.sdl_renderer, c.SDL_BLENDMODE_BLEND))
+                return sdl_error("restore blending");
+            try backend.clip(null);
+            return err;
+        };
+        if (!cached) {
+            try backend.clear(r.theme.rgba(.background));
+            try paint.paint(frame, &backend, resources, r.scale, r.theme.rgba(.text));
+        }
+        r.zone_end(.paint, paint_start);
+        if (cached) {
+            const start = r.zone_start();
+            // The backbuffer does not survive present. Copy the complete retained target.
+            try r.composite(r.target_texture.?);
+            r.zone_end(.composite, start);
+        }
         if (r.surface == null) {
+            const start = r.zone_start();
             if (!c.SDL_RenderPresent(r.sdl_renderer)) return sdl_error("SDL_RenderPresent");
+            r.zone_end(.present, start);
+            r.presents += 1;
         } else {
             // A surface has no present: the draws only have to reach its pixels.
             if (!c.SDL_FlushRenderer(r.sdl_renderer)) return sdl_error("SDL_FlushRenderer");
@@ -288,6 +420,125 @@ pub const Renderer = struct {
         r.text_input_at(frame.extras.caret);
         r.pointer_set(frame.extras.pointer);
         r.event_list.clear();
+    }
+
+    /// The device cannot retain pixels across a lost render target.
+    pub fn invalidate_target(r: *Renderer) void {
+        if (r.paint_mode == .full) return;
+        if (r.target_texture) |texture| c.SDL_DestroyTexture(texture);
+        r.target_texture = null;
+        r.grid.invalidate();
+    }
+
+    /// SDL may accept a window but reject a texture of that size (limit or memory pressure).
+    fn ensure_target(r: *Renderer, width: i32, height: i32) bool {
+        if (r.target_texture != null and width == r.target_width and height == r.target_height)
+            return true;
+        if (r.target_texture) |old| c.SDL_DestroyTexture(old);
+        r.target_texture = null;
+        const texture = c.SDL_CreateTexture(
+            r.sdl_renderer,
+            c.SDL_PIXELFORMAT_RGBA32,
+            c.SDL_TEXTUREACCESS_TARGET,
+            width,
+            height,
+        ) orelse return false;
+        if (!c.SDL_SetTextureBlendMode(texture, c.SDL_BLENDMODE_NONE) or
+            !c.SDL_SetTextureScaleMode(texture, c.SDL_SCALEMODE_NEAREST))
+        {
+            c.SDL_DestroyTexture(texture);
+            return false;
+        }
+        r.target_texture = texture;
+        r.target_width = width;
+        r.target_height = height;
+        return true;
+    }
+
+    /// Capture resolved primitives once. Their bounds include the actual ink of fallback fonts,
+    /// which need not stay in the Clay text box. Changes to unrelated atlas entries do not affect
+    /// a recorded image. A reset, however, makes its source coordinates unsafe for replay.
+    fn repaint(
+        r: *Renderer,
+        frame: *const Frame,
+        b: *Backend,
+        resources: paint.Resources,
+    ) (Error || paint.Painter(Backend).Error)!bool {
+        var width: i32 = 0;
+        var height: i32 = 0;
+        if (!c.SDL_GetCurrentRenderOutputSize(r.sdl_renderer, &width, &height))
+            return sdl_error("SDL_GetCurrentRenderOutputSize");
+        if (width <= 0 or height <= 0) {
+            r.grid.invalidate();
+            r.last_paint.fallback = true;
+            return false;
+        }
+        const background = r.theme.rgba(.background);
+        const coverage_generation = r.atlas.coverage_generation;
+        const force = r.measure_state.generation != r.cached_generation or
+            coverage_generation != r.cached_coverage_generation or r.target_texture == null;
+        if (!r.grid.begin(@intCast(@max(width, 0)), @intCast(@max(height, 0)), background, force)) {
+            r.last_paint.fallback = true;
+            return false;
+        }
+        if (!r.ensure_target(width, height)) {
+            r.grid.invalidate();
+            r.last_paint.fallback = true;
+            return false;
+        }
+        const view: PixelRect = .{ .x = 0, .y = 0, .width = width, .height = height };
+        const missing_before = r.notdef_drawn;
+        r.primitives.reset(view);
+        var recorder: Recorder = .{ .list = &r.primitives, .backend = b };
+        try paint.paint(frame, &recorder, resources, r.scale, r.theme.rgba(.text));
+        if (r.atlas.coverage_generation != coverage_generation or r.primitives.overflow) {
+            r.grid.invalidate();
+            r.last_paint.fallback = true;
+            r.notdef_drawn = missing_before;
+            return false;
+        }
+        r.primitives.fingerprint(&r.grid);
+        const result = r.grid.finish();
+        r.last_paint.total_tiles = result.total_count;
+        r.last_paint.dirty_tiles = result.dirty_count;
+        if (result.dirty_count != 0) {
+            if (!c.SDL_SetRenderTarget(r.sdl_renderer, r.target_texture.?))
+                return sdl_error("set cached target");
+            try b.clip(null);
+            if (result.dirty_count == result.total_count) {
+                try b.clear(background);
+                try replay.replay(&r.primitives, b, view, &r.last_paint);
+            } else {
+                // Merge consecutive dirty tiles in a row. Each destination pixel is cleared
+                // and blended exactly once, even for a partially transparent background.
+                for (0..r.grid.rows) |row| {
+                    const y: u32 = @intCast(row);
+                    var x: u32 = 0;
+                    while (x < r.grid.columns) {
+                        if (!r.grid.is_dirty(x, y)) {
+                            x += 1;
+                            continue;
+                        }
+                        var region = r.grid.tile_rect(x, y);
+                        x += 1;
+                        while (x < r.grid.columns and r.grid.is_dirty(x, y)) : (x += 1)
+                            region.width += r.grid.tile_rect(x, y).width;
+                        try b.clear_part(region, background);
+                        try replay.replay(&r.primitives, b, region, &r.last_paint);
+                    }
+                }
+            }
+        }
+        try r.grid.submit(result, b);
+        r.cached_generation = r.measure_state.generation;
+        r.cached_coverage_generation = coverage_generation;
+        return true;
+    }
+
+    fn composite(r: *Renderer, texture: *c.SDL_Texture) Error!void {
+        if (!c.SDL_RenderTexture(r.sdl_renderer, texture, null, null))
+            return sdl_error("composite cached target");
+        r.last_paint.composites += 1;
     }
 
     /// The pixels of the last frame of an offscreen target, as RGBA rows in physical pixels.
@@ -371,31 +622,53 @@ pub const Renderer = struct {
             }
         }
         var woke = false;
+        var exposed = false;
         var sdl_event: c.SDL_Event = undefined;
         const got = if (timeout) |limit|
             c.SDL_WaitEventTimeout(&sdl_event, @intCast(@min(limit, std.math.maxInt(i32))))
         else
             c.SDL_WaitEvent(&sdl_event);
+        r.wait_events = @intFromBool(got);
         if (got) {
-            if (try r.take(&sdl_event)) woke = true;
+            if (try r.take(&sdl_event, &exposed)) woke = true;
             for (0..EVENTS_PER_WAIT_MAX) |_| {
                 if (!c.SDL_PollEvent(&sdl_event)) break;
-                if (try r.take(&sdl_event)) woke = true;
+                r.wait_events += 1;
+                if (try r.take(&sdl_event, &exposed)) woke = true;
             }
         } else if (timeout_is_wake) woke = true;
         if (r.event_list.events.items.len > 0 or r.quit_requested) return .input;
+        // Coalesce exposes. Input (including resize or focus) already schedules a frame.
+        if (exposed and r.surface == null) {
+            const texture = r.target_texture orelse return .input;
+            if (r.paint_mode != .cached or r.grid.phase != .finished or
+                r.cached_coverage_generation != r.atlas.coverage_generation or
+                r.cached_generation != r.measure_generation()) return .input;
+            var width: c_int = 0;
+            var height: c_int = 0;
+            if (!c.SDL_GetCurrentRenderOutputSize(r.sdl_renderer, &width, &height))
+                return sdl_error("SDL_GetCurrentRenderOutputSize");
+            if (width != r.target_width or height != r.target_height) return .input;
+            r.last_paint = .{};
+            try r.composite(texture);
+            if (!c.SDL_RenderPresent(r.sdl_renderer)) return sdl_error("SDL_RenderPresent");
+            r.presents += 1;
+        }
         if (woke) return .{ .handle = 0 };
         return .timeout;
     }
 
     /// One SDL event into the list; true when it is the host watch's wake.
-    fn take(r: *Renderer, sdl_event: *const c.SDL_Event) WaitError!bool {
+    fn take(r: *Renderer, sdl_event: *const c.SDL_Event, exposed: *bool) WaitError!bool {
         switch (sdl_event.type) {
+            c.SDL_EVENT_RENDER_DEVICE_LOST => return error.RenderDeviceLost,
             c.SDL_EVENT_RENDER_TARGETS_RESET => {
+                r.invalidate_target();
                 try r.append_size();
                 return false;
             },
             c.SDL_EVENT_RENDER_DEVICE_RESET => {
+                r.invalidate_target();
                 try r.renew_atlas_texture();
                 try r.append_size();
                 return false;
@@ -412,6 +685,7 @@ pub const Renderer = struct {
                 r.take_scale();
                 try r.append_size();
             },
+            .expose => exposed.* = true,
             .paste => try r.append_paste(),
             .wake => return true,
             .quit => r.quit_requested = true,
@@ -508,6 +782,34 @@ fn system_cursor(shape: PointerShape) c.SDL_SystemCursor {
     };
 }
 
+/// This pass sends atlas uploads, but no screen draws. It keeps the normal painter's font,
+/// clipping, shape and draw-order rules in one place.
+const Recorder = struct {
+    list: *replay.List,
+    backend: *Backend,
+    pub const Error = Backend.Error;
+    pub fn clip(r: *Recorder, rect: ?PixelRect) Recorder.Error!void {
+        r.list.set_clip(rect);
+    }
+    pub fn fill(r: *Recorder, rect: PixelRect, color: Rgba) Recorder.Error!void {
+        r.list.add_fill(rect, color);
+    }
+    pub fn image(
+        r: *Recorder,
+        source: font.Area,
+        target: PixelRect,
+        color: Rgba,
+    ) Recorder.Error!void {
+        r.list.add_image(source, target, color);
+    }
+    pub fn upload(r: *Recorder, atlas: *const font.Atlas, area: font.Area) Recorder.Error!void {
+        try r.backend.upload(atlas, area);
+    }
+    pub fn flush(r: *Recorder) Recorder.Error!void {
+        try r.backend.flush();
+    }
+};
+
 /// The painter's backend on the SDL renderer, in physical pixels (render scale 1).
 const Backend = struct {
     renderer: *c.SDL_Renderer,
@@ -515,22 +817,45 @@ const Backend = struct {
     upload_buffer: []u8,
     /// The color and alpha mod of the atlas texture now.
     tint: ?Rgba = null,
+    calls: ?*frame_stats.Calls,
 
     pub const Error = error{SdlFailed};
+
+    fn clear(b: *Backend, rgba: Rgba) Backend.Error!void {
+        try b.color(rgba);
+        if (!c.SDL_RenderClear(b.renderer)) return sdl_error("SDL_RenderClear");
+        if (b.calls) |calls| calls.clear += 1;
+    }
+
+    fn clear_part(b: *Backend, rect: PixelRect, rgba: Rgba) Backend.Error!void {
+        if (rgba.a == 255) return b.fill(rect, rgba);
+        if (!c.SDL_SetRenderDrawBlendMode(b.renderer, c.SDL_BLENDMODE_NONE))
+            return sdl_error("replace dirty pixels");
+        try b.fill(rect, rgba);
+        if (!c.SDL_SetRenderDrawBlendMode(b.renderer, c.SDL_BLENDMODE_BLEND))
+            return sdl_error("blend primitives");
+    }
 
     fn color(b: *Backend, rgba: Rgba) Backend.Error!void {
         if (!c.SDL_SetRenderDrawColor(b.renderer, rgba.r, rgba.g, rgba.b, rgba.a))
             return sdl_error("SDL_SetRenderDrawColor");
+        if (b.calls) |calls| calls.draw_color += 1;
     }
 
     pub fn fill(b: *Backend, rect: PixelRect, rgba: Rgba) Backend.Error!void {
         try b.color(rgba);
         if (!c.SDL_RenderFillRect(b.renderer, &frect(rect))) return sdl_error("SDL_RenderFillRect");
+        if (b.calls) |calls| calls.fill += 1;
     }
 
-    /// The queued draws go to the target before the atlas texture changes under them.
+    pub fn restore_output(b: *Backend) Backend.Error!void {
+        if (!c.SDL_SetRenderTarget(b.renderer, null)) return sdl_error("restore output");
+    }
+
+    /// Submit queued draws before their textures or render target change.
     pub fn flush(b: *Backend) Backend.Error!void {
         if (!c.SDL_FlushRenderer(b.renderer)) return sdl_error("SDL_FlushRenderer");
+        if (b.calls) |calls| calls.flush += 1;
     }
 
     pub fn clip(b: *Backend, rect: ?PixelRect) Backend.Error!void {
@@ -542,6 +867,7 @@ const Backend = struct {
         else
             c.SDL_SetRenderClipRect(b.renderer, null);
         if (!ok) return sdl_error("SDL_SetRenderClipRect");
+        if (b.calls) |calls| calls.clip += 1;
     }
 
     /// The coverage of `area` as white RGBA with the coverage as alpha, UPLOAD_ROWS rows per
@@ -568,6 +894,10 @@ const Backend = struct {
             };
             if (!c.SDL_UpdateTexture(b.atlas, &rect, b.upload_buffer.ptr, @intCast(pitch)))
                 return sdl_error("SDL_UpdateTexture");
+            if (b.calls) |calls| {
+                calls.upload += 1;
+                calls.upload_rgba_bytes += rows * pitch;
+            }
             row += rows;
         }
     }
@@ -579,6 +909,7 @@ const Backend = struct {
                 return sdl_error("SDL_SetTextureColorMod");
             if (!c.SDL_SetTextureAlphaMod(b.atlas, rgba.a))
                 return sdl_error("SDL_SetTextureAlphaMod");
+            if (b.calls) |calls| calls.tint += 2;
             b.tint = rgba;
         }
         const from: c.SDL_FRect = .{
@@ -587,8 +918,12 @@ const Backend = struct {
             .w = @floatFromInt(source.width),
             .h = @floatFromInt(source.height),
         };
-        if (!c.SDL_RenderTexture(b.renderer, b.atlas, &from, &frect(target)))
-            return sdl_error("SDL_RenderTexture");
+        if (!c.SDL_RenderTexture(b.renderer, b.atlas, &from, &frect(target))) {
+            // The caller can discard the failed frame and retry on a valid device.
+            log.warn("SDL_RenderTexture: {s}", .{std.mem.span(c.SDL_GetError())});
+            return error.SdlFailed;
+        }
+        if (b.calls) |calls| calls.texture += 1;
     }
 };
 
@@ -663,12 +998,12 @@ pub fn run(
     // The program's loop: it ends when the window closes, after `frames_max` or on an error.
     while (!r.quit_requested) {
         if (schedule.due(r.now_ms())) {
-            const start = std.Io.Timestamp.now(r.io, .awake);
-            const frame = try ymui.renderer.run_frame(ctx, r, screen);
-            if (report) |item| {
-                const time_us = frame_stats.elapsed_us(r.io, start);
-                try item.add(&frame, time_us, r.atlas_use());
-            }
+            const reason: frame_stats.Reason = if (frames == 0)
+                .initial
+            else if (frames_max != null)
+                .forced
+            else if (schedule.input) .input else .deadline;
+            const frame = try r.draw(ctx, screen, report, reason);
             schedule = .after_frame(&frame, r.now_ms());
             frames += 1;
             if (frames_max) |limit| {
@@ -677,7 +1012,9 @@ pub fn run(
         }
         // A smoke run draws its frames one after the other.
         const timeout_ms: ?u32 = if (frames_max != null) 0 else schedule.timeout_ms(r.now_ms());
+        if (report) |item| try item.wait(timeout_ms);
         const wake = try r.wait(timeout_ms, &.{});
+        if (report) |item| try item.wake(wake, r.wait_events, r.presents);
         schedule.input = wake == .input or frames_max != null;
     }
 }

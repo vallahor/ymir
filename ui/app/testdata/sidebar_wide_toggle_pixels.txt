@@ -10,9 +10,9 @@ rectangle 973,7 20x20 color=selection radius=inner tag=toggle_diff
 text 975,9 16x16 role=ui color=strong "◨" icon=panel_right
 scissor_start 2,32 454x166
 rectangle 2,32 454x32 color=background radius=none tag=center_tabs
-rectangle 2,34 52x30 color=surface radius=round tag=main_tab
-text 12,41 32x16 role=ui color=strong "Main"
-text 61,38 16x16 role=ui color=muted "+" icon=plus
+rectangle 2,34 48x30 color=surface radius=round tag=main_tab
+text 12,41.5 28x14 role=small color=text "Main"
+text 58,39 14x14 role=ui color=muted "+" icon=plus
 rectangle 2,64 454x134 color=surface radius=card
 scissor_start 10,64 438x100
 rectangle 10,64 438x100 color=background radius=pill tag=prompt_card
@@ -48,8 +48,8 @@ rectangle 458,34 91x30 color=surface radius=round tag=panel_tab
 text 468,41 16x16 role=ui color=strong "±" icon=file_diff
 text 491,41 32x16 role=ui color=strong "Diff"
 text 530,41 16x16 role=ui color=muted "×" icon=close
-text 556,38 16x16 role=ui color=muted "+" icon=plus
-text 978,38 16x16 role=ui color=muted "⤢" icon=expand
+text 952,39 14x14 role=ui color=muted "+" icon=plus
+text 979,39 14x14 role=ui color=muted "⤢" icon=expand
 rectangle 458,64 540x134 color=surface radius=card
 scissor_start 458,64 540x34
 text 468,72.5 56x16 role=ui color=text "Changes"

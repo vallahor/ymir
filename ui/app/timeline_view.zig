@@ -38,6 +38,7 @@ const std = @import("std");
 const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
+const DiffView = @import("diff_view.zig").DiffView;
 const markdown = @import("markdown.zig");
 
 const wire = ymir_client.wire;
@@ -84,6 +85,11 @@ pub const LineKind = enum(u8) {
     /// A markdown heading or list item of an agent message.
     heading,
     list,
+    language,
+    quote,
+    table_head,
+    table_body,
+    work,
     /// The one line of a tool call, a command or a file change.
     tool,
     /// A line of an open call's output.
@@ -124,6 +130,10 @@ pub const Line = struct {
     piece_end: u32 = 0,
     /// A wrapped line after the first piece of its line.
     continued: bool = false,
+    heading_level: u8 = 0,
+    cell_width: f32 = 0,
+    /// Source offset of the opening fence or the table header.
+    block_start: u32 = 0,
 };
 
 /// What the wrap of a message needs.
@@ -133,6 +143,8 @@ pub const Layout = struct {
     width: f32,
     /// The width of the mark of a user line and the gap after it.
     user_mark: f32,
+    pixel_scale: f32 = 0,
+    density: f32 = 1,
 };
 
 /// The cached lines of a row: `count` lines from `start` of `View.cached`, and what they come
@@ -140,6 +152,7 @@ pub const Layout = struct {
 const RowLines = struct {
     /// The row's revision in the timeline.
     revision: u32 = 0,
+    fence_changed: bool = false,
     start: u32 = 0,
     count: u32 = 0,
     /// The row's output shows.
@@ -150,6 +163,13 @@ const RowLines = struct {
     patch: bool = false,
     /// The lines are set.
     laid: bool = false,
+    foldable: bool = false,
+    /// An assistant item with no prose between tool batches in the same turn.
+    empty_message: bool = false,
+    group: timeline_file.RowIndex = .none,
+    tools: u32 = 0,
+    retained: u32 = 0,
+    running: u32 = 0,
 };
 
 /// What the last frame did, in rows: the cost of a frame depends on these, not on the length
@@ -170,6 +190,7 @@ pub const View = struct {
     /// The row under the cursor; null: the view follows the end.
     cursor: ?u32 = null,
     /// The rows whose output shows; `set_open` changes it.
+    groups_open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     open: std.bit_set.Static(timeline_file.ROWS_MAX) = .empty,
     /// The width of the cached lines.
     wrap_width: f32 = 0,
@@ -177,6 +198,7 @@ pub const View = struct {
     user_mark: f32 = 0,
     /// The measure generation of the cached lines.
     measure_generation: u32 = 0,
+    pixel_scale: f32 = 0,
     /// Per row: its cached lines in `cached`.
     rows: std.ArrayList(RowLines) = .empty,
     /// Per row and one more: the lines of the rows before it (saturated at maxInt).
@@ -199,13 +221,21 @@ pub const View = struct {
     /// `c` came: the next frame copies the cursor's row.
     copy_pending: bool = false,
     stats: FrameStats = .{},
+    working_since_ms: ?u64 = null,
+    follow_requested: bool = false,
+    last_list: ymui.Id = .none,
+    last_first: u32 = 0,
     /// The columns the cursor row's code, output, diff and script lines start to the right of
     /// their start. The frame clamps it to the longest of those lines in view.
+    unwrapped: std.AutoHashMapUnmanaged(BlockKey, void) = .empty,
+    grids: std.AutoHashMapUnmanaged(BlockKey, Grid) = .empty,
     shift: u32 = 0,
     /// The part of a column that the sideways wheel moved but that made no whole column yet.
     shift_remainder: f32 = 0,
 
     pub fn deinit(view: *View, gpa: Allocator) void {
+        view.unwrapped.deinit(gpa);
+        view.grids.deinit(gpa);
         view.rows.deinit(gpa);
         view.line_starts.deinit(gpa);
         view.cached.deinit(gpa);
@@ -215,7 +245,11 @@ pub const View = struct {
 
     pub fn reset(view: *View) void {
         view.cursor = null;
+        view.unwrapped.clearRetainingCapacity();
         view.open = .empty;
+        view.groups_open = .empty;
+        view.working_since_ms = null;
+        view.follow_requested = false;
         view.copy_pending = false;
         view.shift = 0;
         view.forget();
@@ -223,10 +257,12 @@ pub const View = struct {
 
     /// Drops the cached lines: each row lays out again.
     fn forget(view: *View) void {
+        view.last_list = .none;
         view.rows.clearRetainingCapacity();
         view.line_starts.clearRetainingCapacity();
         view.starts_valid = 0;
         view.cached.clearRetainingCapacity();
+        view.grids.clearRetainingCapacity();
         view.stale = 0;
         view.revision = null;
         view.check_from = CHECK_NONE;
@@ -247,12 +283,22 @@ pub const View = struct {
             return;
         }
         const before = view.cursor;
+        const group = if (before != null and before.? < view.rows.items.len)
+            view.rows.items[before.?].group.get()
+        else
+            null;
         switch (key_command) {
             .up => view.cursor = if (view.cursor) |row| row -| 1 else count - 1,
             .down => if (view.cursor) |row| {
                 view.cursor = if (row + 1 < count) row + 1 else null;
             },
             .enter => if (view.cursor) |row| {
+                if (group) |head| {
+                    if (!view.groups_open.isSet(head)) {
+                        view.toggle_group(head);
+                        return;
+                    }
+                }
                 if (row < count and openable(timeline.row(row).kind)) {
                     view.set_open(row, !view.open.isSet(row));
                 }
@@ -265,6 +311,21 @@ pub const View = struct {
         }
         if (view.cursor) |row| {
             if (row >= count) view.cursor = null;
+        }
+        if (view.cursor) |row| {
+            if (row < view.rows.items.len) {
+                if (view.rows.items[row].group.get()) |head| {
+                    if (!view.groups_open.isSet(head)) {
+                        if (key_command == .down and group == head) {
+                            const next = view.line_starts.items[head] + 1;
+                            view.cursor = if (next < view.line_count())
+                                view.row_of_line(next)
+                            else
+                                null;
+                        } else view.cursor = head;
+                    }
+                }
+            }
         }
         if (!std.meta.eql(view.cursor, before)) view.shift = 0;
     }
@@ -300,7 +361,21 @@ pub const View = struct {
             .patch_path,
             .script,
             => true,
-            .blank, .user, .text, .heading, .list, .tool, .note, .failure, .more => false,
+            .blank,
+            .user,
+            .text,
+            .heading,
+            .list,
+            .tool,
+            .note,
+            .failure,
+            .more,
+            .work,
+            .language,
+            .quote,
+            .table_head,
+            .table_body,
+            => false,
         };
     }
 
@@ -346,11 +421,12 @@ pub const View = struct {
         errdefer view.forget();
         const count = timeline.row_count();
         const measure_changed = layout.measure.generation != view.measure_generation or
-            layout.user_mark != view.user_mark;
+            layout.user_mark != view.user_mark or layout.pixel_scale != view.pixel_scale;
         if (layout.width != view.wrap_width or measure_changed or view.rows.items.len > count) {
             view.forget();
             view.wrap_width = layout.width;
             view.user_mark = layout.user_mark;
+            view.pixel_scale = layout.pixel_scale;
             view.measure_generation = layout.measure.generation;
         }
         const changes = if (view.revision) |since| timeline.changes_since(since) else null;
@@ -376,7 +452,7 @@ pub const View = struct {
         }
         view.check_from = CHECK_NONE;
         view.revision = timeline.revision;
-        view.sum_starts();
+        view.sum_starts(timeline);
         try view.compact_if_needed(gpa);
     }
 
@@ -408,7 +484,10 @@ pub const View = struct {
     /// A line that shows, `line` below `line_count()`.
     pub fn line_at(view: *const View, line: u32) Line {
         const row = view.row_of_line(line);
-        return view.row_lines(row)[line - view.line_starts.items[row]];
+        const offset = line - view.line_starts.items[row];
+        const header = view.rows.items[row].group.get() == row;
+        if (header and offset == 0) return .{ .row = row, .kind = .work };
+        return view.row_lines(row)[offset - @intFromBool(header)];
     }
 
     /// Lays `row` out again when its cache does not match it: its revision, its open state
@@ -430,11 +509,17 @@ pub const View = struct {
             .patch = row.patch.len > 0,
             .laid = true,
         };
-        if (old.laid and old.revision == fresh_key.revision and old.open == fresh_key.open and
+        if (old.laid and !old.fence_changed and old.revision == fresh_key.revision and
+            old.open == fresh_key.open and
             old.covered == fresh_key.covered) return;
         view.stats.rows_laid_out += 1;
         view.rows.items[index] = .{};
         if (old.laid) {
+            for (view.cached.items[old.start..][0..old.count]) |line| {
+                if (line.kind == .table_head) {
+                    _ = view.grids.remove(.{ .row = index, .start = line.start });
+                }
+            }
             if (old.start + old.count == view.cached.items.len) {
                 // The last row (a streamed message): its lines go in the same place.
                 view.cached.shrinkRetainingCapacity(old.start);
@@ -450,11 +535,19 @@ pub const View = struct {
             view.cached.shrinkRetainingCapacity(start + LINES_MAX);
         }
         var entry = fresh_key;
+        entry.foldable = row.kind == .tool_call and row.state != .failed and row.patch.len == 0;
+        entry.empty_message = row.kind == .agent_message and row.body.len == 0 and
+            row.extra.len == 0;
+        entry.group = old.group;
         entry.start = start;
         entry.count = @intCast(view.cached.items.len - start);
         assert(entry.count > 0);
         view.rows.items[index] = entry;
-        if (old.count != entry.count) view.starts_valid = @min(view.starts_valid, index);
+        if (old.count != entry.count or old.foldable or entry.foldable or
+            old.empty_message != entry.empty_message)
+        {
+            view.starts_valid = @min(view.starts_valid, index);
+        }
         if (old.laid and old.patch != entry.patch) {
             view.check_from = @min(view.check_from, index + 1);
         }
@@ -502,14 +595,51 @@ pub const View = struct {
     }
 
     /// Sums the line counts from the first row whose count changed.
-    fn sum_starts(view: *View) void {
+    fn sum_starts(view: *View, timeline: *const Timeline) void {
         const starts = view.line_starts.items;
         const count: u32 = @intCast(view.rows.items.len);
         assert(starts.len == @as(usize, count) + 1);
-        for (view.starts_valid..count) |index| {
-            starts[index + 1] = starts[index] +| view.rows.items[index].count;
+        if (view.starts_valid == count) return;
+        // A new or changed member can split a group or extend the previous one.
+        var i = view.starts_valid;
+        if (i > 0) i = view.rows.items[i - 1].group.get() orelse i;
+        while (i < count) {
+            const first = i;
+            const entry = &view.rows.items[first];
+            if (!entry.foldable) {
+                entry.group = .none;
+                starts[i + 1] = starts[i] +| entry.count;
+                i += 1;
+                continue;
+            }
+            entry.retained = 0;
+            entry.running = 0;
+            entry.tools = 0;
+            while (i < count) : (i += 1) {
+                const member = &view.rows.items[i];
+                if (member.empty_message) {
+                    member.group = .of(first);
+                    starts[i + 1] = starts[i];
+                    continue;
+                }
+                if (!member.foldable) break;
+                member.group = .of(first);
+                const row = timeline.row(i);
+                if (row.detail.tool.depth == 0) entry.tools += 1;
+                entry.retained +|= row.detail.tool.retained;
+                if (row.state == .running) entry.running += 1;
+                const body = if (view.groups_open.isSet(first)) member.count else 0;
+                starts[i + 1] = starts[i] +| body +| @intFromBool(i == first);
+            }
         }
         view.starts_valid = count;
+    }
+
+    pub fn toggle_group(view: *View, head: u32) void {
+        assert(view.rows.items[head].group.get() == head);
+        view.groups_open.toggle(head);
+        view.starts_valid = @min(view.starts_valid, head);
+        view.cursor = head;
     }
 
     /// Moves the live lines to a fresh list when half of `cached` is stale.
@@ -540,6 +670,8 @@ pub const View = struct {
         const kind: LineKind = if (user) .user else .text;
         const before = view.cached.items.len;
         var runs_buffer: [INLINE_SPANS_MAX]text_wrap.Run = undefined;
+        var block_start: u32 = 0;
+        var cell_width: f32 = 0;
         var lines: markdown.Lines = .init(row.body, !user);
         while (lines.next()) |line| {
             if (view.cached.items.len - before >= LINES_MAX) break;
@@ -553,15 +685,84 @@ pub const View = struct {
             var content = part;
             var width = layout.width;
             const runs: []const text_wrap.Run = switch (line.kind) {
-                .fence => continue,
+                .fence => {
+                    if (!lines.in_code) continue;
+                    const language = std.mem.trim(u8, part, " `\t");
+                    block_start = line.start;
+                    base.block_start = block_start;
+                    base.kind = .language;
+                    base.start += @intCast(language.ptr - part.ptr);
+                    base.len = @intCast(language.len);
+                    try view.cached.append(gpa, base);
+                    continue;
+                },
+                .quote => runs: {
+                    base.kind = .quote;
+                    base.start += 2;
+                    base.len -= 2;
+                    content = part[2..];
+                    width -= measure_width(layout.measure, "│ ");
+                    break :runs inline_runs(content, &runs_buffer);
+                },
+                .table_head, .table_body => {
+                    if (line.kind == .table_head) {
+                        base.kind = .table_head;
+                        const cells = markdown.table_cells(part);
+                        block_start = line.start;
+                        var grid: Grid = .{};
+                        var widest: f32 = 0;
+                        if (layout.pixel_scale > 0) {
+                            grid.measure(&cells, layout, .bold);
+                        } else {
+                            widest = widest_cell(&cells, layout.measure);
+                        }
+                        var scan = lines;
+                        for (0..LINES_MAX) |_| {
+                            const next = scan.next() orelse break;
+                            if (next.kind != .table_body) break;
+                            const values = markdown.table_cells(scan.bytes(next));
+                            if (layout.pixel_scale > 0) {
+                                grid.measure(&values, layout, .ui);
+                            } else {
+                                widest = @max(widest, widest_cell(&values, layout.measure));
+                            }
+                        }
+                        if (layout.pixel_scale > 0) {
+                            grid.fit(cells.count, width);
+                            try view.grids.put(
+                                gpa,
+                                .{ .row = row.index, .start = block_start },
+                                grid,
+                            );
+                        } else cell_width = @min(
+                            widest + measure_width(layout.measure, "    "),
+                            width / @as(f32, @floatFromInt(cells.count)),
+                        );
+                    } else base.kind = .table_body;
+                    base.block_start = block_start;
+                    base.cell_width = cell_width;
+                    try view.cached.append(gpa, base);
+                    continue;
+                },
                 .code => {
                     base.kind = .code;
+                    base.block_start = block_start;
+                    if (layout.pixel_scale > 0 and
+                        !view.unwrapped.contains(.{ .row = row.index, .start = block_start }))
+                    {
+                        const code_runs = plain_runs(content, .mono, &runs_buffer);
+                        const inner = width - 2 * rich.FENCE_PAD_X * layout.pixel_scale;
+                        try view.add_pieces(gpa, layout.measure, base, content, code_runs, inner);
+                        continue;
+                    }
+                    base.piece_end = line.len;
                     try view.cached.append(gpa, base);
                     continue;
                 },
                 .heading => runs: {
                     base.kind = .heading;
                     const heading = markdown.heading_of(part).?;
+                    base.heading_level = heading.level;
                     content = heading.content;
                     break :runs plain_runs(content, heading_role(heading.level), &runs_buffer);
                 },
@@ -571,7 +772,10 @@ pub const View = struct {
                     content = item.content;
                     var bullet_buffer: [16]u8 = undefined;
                     width -= measure_width(layout.measure, item.indent);
-                    width -= measure_width(layout.measure, bullet_of(item, &bullet_buffer));
+                    width -= if (layout.pixel_scale > 0)
+                        rich.LIST_INDENT * layout.pixel_scale
+                    else
+                        measure_width(layout.measure, bullet_of(item, &bullet_buffer));
                     break :runs inline_runs(content, &runs_buffer);
                 },
                 .text => runs: {
@@ -634,7 +838,7 @@ pub const View = struct {
                 .code => .code,
                 .heading => .heading,
                 .list => .list,
-                .text => kind,
+                .text, .quote, .table_head, .table_body => kind,
             };
             if (!try view.add(gpa, .{ .row = row.index, .kind = line_kind, .start = line.start, .len = line.len })) return false;
         }
@@ -796,6 +1000,14 @@ fn parent_shows_patch(timeline: *const Timeline, row: RowView) bool {
     return timeline.row(parent).patch.len > 0;
 }
 
+fn widest_cell(cells: *const markdown.TableCells, measure: MeasureText) f32 {
+    var width: f32 = 0;
+    for (cells.values[0..cells.count]) |value| {
+        width = @max(width, measure_width(measure, clip(value)));
+    }
+    return width;
+}
+
 fn measure_width(measure: MeasureText, bytes: []const u8) f32 {
     if (bytes.len == 0) return 0;
     return measure.function(measure.renderer, .ui, bytes).width;
@@ -825,7 +1037,7 @@ fn inline_runs(bytes: []const u8, buffer: *[INLINE_SPANS_MAX]text_wrap.Run) []co
         const role: ymui.metrics.TextRole = switch (span.kind) {
             .code => .mono,
             .bold => .bold,
-            .text, .link => .ui,
+            .text, .link, .italic, .path => .ui,
         };
         buffer[count] = .{ .start = span.start, .len = span.len, .role = role };
         count += 1;
@@ -865,6 +1077,7 @@ fn first_line_len(text: []const u8) u32 {
 pub const DrawOptions = struct {
     /// The text lines in view.
     lines: u16,
+    diff: ?*DiffView = null,
     /// The timeline takes the keys: the cursor's row shows.
     focused: bool,
     /// A session is open.
@@ -873,13 +1086,145 @@ pub const DrawOptions = struct {
     width: f32,
 };
 
+const Band = struct {
+    before: f32 = 0,
+    body: f32,
+    after: f32 = 0,
+
+    fn height(b: Band) f32 {
+        return b.before + b.body + b.after;
+    }
+};
+
+/// A shared line index still names the same content in either renderer. In pixels the
+/// separator before a message has no ink; the preceding action row or run owns its gap.
+fn band(view: *const View, ctx: *const Context, index: u32) Band {
+    const n = view.line_count();
+    if (ctx.metrics.unit == .cell or index == n) return .{ .body = ctx.metrics.line };
+    const s = &ctx.metrics.chat;
+    const scale = rich_scale(ctx);
+    const line = view.line_at(index);
+    const prev: ?Line = if (index > 0) view.line_at(index - 1) else null;
+    const next: ?Line = if (index + 1 < n) view.line_at(index + 1) else null;
+    const new_row = prev == null or prev.?.row != line.row;
+    const last = next == null or next.?.row != line.row;
+    var b: Band = .{ .body = s.body_line };
+    switch (line.kind) {
+        .blank => {
+            b.body = 0;
+            if (next != null and next.?.kind == .user and prev != null and prev.?.kind != .user)
+                b.body = s.message;
+            return b;
+        },
+        .user => {
+            if (line.first) b.before = s.bubble_inner;
+            if (last) {
+                const another = index + 2 < n and view.line_at(index + 2).kind == .user;
+                const gap = if (another) s.own_neighbor else s.action_line + s.footer;
+                b.after = s.bubble_inner + gap;
+            }
+            return b;
+        },
+        .work, .tool => {
+            if (index == 0 or (prev.?.kind != .work and prev.?.kind != .tool and
+                !view.rows.items[prev.?.row].foldable)) b.before = s.tool_row;
+            b.after = s.tool_row;
+        },
+        .language => b.body = rich.FENCE_HEADER * scale,
+        .code => b.body = rich.MONO_PITCH * scale,
+        .table_head, .table_body => b.body += 2 * rich.TABLE_PAD_Y * scale,
+        .note => b.after = s.notice,
+        .heading => {
+            if (line.heading_level <= 3) b.body = s.heading_line[line.heading_level - 1];
+        },
+        .text => if (line.len == 0) {
+            // Markdown empty lines separate blocks; they are not lines of body text.
+            b.body = 0;
+        },
+        else => {},
+    }
+    const message = switch (line.kind) {
+        .text, .list, .heading, .code, .language, .quote, .table_head, .table_body => true,
+        else => false,
+    };
+    if (message) {
+        if (!new_row and !line.first and !line.continued and b.body > 0) {
+            const p = prev.?;
+            if (line.kind == .list and p.kind == .list) {
+                b.before = s.item;
+            } else if (p.kind == .heading or line.kind == .heading or
+                (p.kind == .text and p.len == 0) or
+                (p.kind != line.kind and line.kind != .code and line.kind != .table_body))
+            {
+                b.before = s.block;
+                if (line.kind == .heading) b.before += s.heading_lead;
+            }
+        }
+        if ((line.kind == .code or line.kind == .language) and
+            (last or next.?.kind != .code)) b.after += rich.FENCE_PAD_Y * scale;
+        if (last) b.after += s.action_line + s.reply;
+    } else if (last and (view.rows.items[line.row].foldable or line.kind == .tool) and
+        (next == null or (next.?.kind != .work and next.?.kind != .tool)))
+    {
+        // A working indicator hangs one tool pitch below the last row.
+        if (next != null or view.working_since_ms == null) b.after += s.run;
+    }
+    return b;
+}
+
+/// Only measure back through one viewport, never through the scrollback.
+fn first_ending_at(view: *const View, ctx: *const Context, end: u32, height: f32) u32 {
+    var remaining = height - band(view, ctx, end).height();
+    var first = end;
+    while (first > 0) {
+        const pitch = band(view, ctx, first - 1).height();
+        if (pitch > remaining) break;
+        remaining -= pitch;
+        first -= 1;
+    }
+    return first;
+}
+
+fn vertical_gap(ctx: *Context, src: std.lang.SourceLocation, index: u32, height: f32) Error!void {
+    if (height <= 0) return;
+    _ = try ymui.box_begin(ctx, src, .{
+        .key = .{ .number = index },
+        .height = .{ .fixed = height },
+    });
+    ymui.box_end(ctx);
+}
+
 pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Context, options: DrawOptions) Error!void {
     assert(options.lines > 0);
-    const user_gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
+    const cells = ctx.metrics.unit == .cell;
+    const inset = @min(options.width / 8, if (cells) @as(f32, 1) else ctx.metrics.line * 1.2);
+    const width = @max(1, options.width - 2 * inset);
+    const empty = timeline.row_count() == 0 and timeline.turn_status != .running;
+    const top = if (cells or empty) @as(f32, 0) else ctx.metrics.line * 0.8;
+    const row_budget = options.lines - @as(u16, @intFromBool(top > 0 and options.lines > 1));
+    _ = try ymui.column_begin(ctx, @src(), .{
+        .width = .grow,
+        .align_x = .center,
+        .height = .{ .fixed = @as(f32, @floatFromInt(options.lines)) * ctx.metrics.line },
+    });
+    defer ymui.column_end(ctx);
+    _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = top } });
+    ymui.box_end(ctx);
+    // Fold against the layout the user pressed, before computing the visible range.
+    if (view.last_list != .none and view.starts_valid == view.rows.items.len) {
+        if (ctx.target_of(view.last_list)) |target| {
+            list_press(view, ctx, timeline, target, view.last_first, .groups);
+        }
+    }
     try view.build(gpa, timeline, .{
         .measure = ctx.measure.?,
-        .width = options.width,
-        .user_mark = ctx.text_size(.ui, "›").width + user_gap,
+        .width = width,
+        .pixel_scale = if (cells) 0 else rich_scale(ctx),
+        .density = @max(1, ctx.metrics.density),
+        .user_mark = if (cells)
+            width * 0.18 + inset
+        else
+            width * (1 - BUBBLE_FRACTION) + bubble_padding(ctx),
     });
     if (view.copy_pending) {
         view.copy_pending = false;
@@ -887,12 +1232,17 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             if (row < timeline.row_count()) try ctx.copy(copy_text(timeline.row(row)));
         }
     }
-    const count = view.line_count();
+    const message_count = view.line_count();
+    const running = timeline.turn_status == .running;
+    if (running) {
+        if (view.working_since_ms == null) view.working_since_ms = ctx.now_ms;
+    } else view.working_since_ms = null;
+    const count = message_count + @intFromBool(running);
     if (count == 0) {
         _ = try ymui.box_begin(ctx, @src(), .{
             .tag = "timeline",
             .width = .grow,
-            .height = .{ .fixed = @as(f32, @floatFromInt(options.lines)) * ctx.metrics.line },
+            .height = .{ .fixed = @as(f32, @floatFromInt(row_budget)) * ctx.metrics.line },
         });
         const hint = if (options.open)
             "Send a prompt to start"
@@ -904,54 +1254,143 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             .gap = .sm,
             .align_y = .center,
         });
-        try app_file.blank(ctx, @src(), app_file.OPEN_MARK);
+        if (cells) {
+            try ymui.spacer(ctx, @src(), .none);
+        } else {
+            try app_file.blank(ctx, @src(), app_file.OPEN_MARK);
+        }
         _ = try ymui.label(ctx, @src(), hint, .{ .color = .muted, .wrap = .none });
+        if (cells) try ymui.spacer(ctx, @src(), .none);
         ymui.row_end(ctx);
         ymui.box_end(ctx);
         return;
     }
-    const window = try ymui.scroll.scroll_list_begin(ctx, @src(), count, .{
+    const height = @as(f32, @floatFromInt(row_budget)) * ctx.metrics.line;
+    const reveal = view.reveal(count);
+    var window = try ymui.scroll.scroll_list_begin(ctx, @src(), count, .{
         .tag = "timeline",
-        .rows = options.lines,
-        .reveal = view.reveal(count),
+        .rows = row_budget,
+        .width = .{ .fixed = width },
+        .force_reveal = view.follow_requested,
+        .reveal = reveal,
+        .measured = if (cells) null else .{
+            .last_first = first_ending_at(view, ctx, count - 1, height),
+            .reveal_first = if (reveal) |r| first_ending_at(view, ctx, r, height) else 0,
+        },
     });
+    view.follow_requested = false;
+    if (!cells) {
+        window.end = window.first;
+        var used: f32 = 0;
+        while (window.end < count and used < height) : (window.end += 1)
+            used += band(view, ctx, window.end).height();
+    }
+    const end = @min(window.end, message_count);
     // The rows of the window, from the row of its first line: no row before or after it.
-    var row_index = if (window.first < window.end) view.row_of_line(window.first) else 0;
-    var offset = window.first -| view.line_starts.items[row_index];
-    if (window.first < window.end) view.stats.rows_drawn = 1;
+    var last_row: ?u32 = null;
     if (window.sideways != 0) view.wheel_sideways(window.sideways);
-    view.clamp_shift(ctx, timeline, window.first, window.end, options.width);
+    view.clamp_shift(ctx, timeline, window.first, end, width);
     const shift_width = @as(f32, @floatFromInt(view.shift)) * ctx.text_size(.mono, " ").width;
-    for (window.first..window.end) |index| {
-        if (offset == view.rows.items[row_index].count) {
-            row_index += 1;
-            offset = 0;
-            view.stats.rows_drawn += 1;
-        }
-        const entry = view.rows.items[row_index];
-        assert(offset < entry.count);
-        const line = view.cached.items[entry.start + offset];
-        offset += 1;
+    var index = window.first;
+    while (index < end) : (index += 1) {
+        const line = view.line_at(index);
+        if (last_row != line.row) view.stats.rows_drawn += 1;
+        last_row = line.row;
+        const entry = view.rows.items[line.row];
         const row = timeline.row(line.row);
+        if (line.kind == .user) {
+            const start = index - view.line_starts.items[line.row];
+            var offset = start + 1;
+            while (offset < entry.count and index + offset - start < end and
+                view.cached.items[entry.start + offset].kind == .user) offset += 1;
+            const last_index = index + offset - start - 1;
+            const pad = if (cells) 0 else ctx.metrics.chat.bubble_inner;
+            const bottom = if (offset == entry.count) pad else 0;
+            const lines = view.cached.items[entry.start + start .. entry.start + offset];
+            if (cells) {
+                try cell_bubble(ctx, row, lines, inset);
+            } else try bubble(
+                ctx,
+                row,
+                lines,
+                width,
+                if (line.first) pad else 0,
+                bottom,
+                band(view, ctx, last_index).after - bottom,
+            );
+            index += offset - start - 1;
+            continue;
+        }
+        const b = band(view, ctx, index);
+        try vertical_gap(ctx, @src(), index, b.before);
+        if (b.body == 0) {
+            try vertical_gap(ctx, @src(), index, b.after);
+            continue;
+        }
+        if (!cells) switch (line.kind) {
+            .language, .code => {
+                index = try draw_fence(view, gpa, ctx, row, index, end, width, shift_width);
+                continue;
+            },
+            .table_head, .table_body => {
+                index = try draw_grid(view, ctx, row, index, end, options.diff);
+                continue;
+            },
+            else => {},
+        };
         const selected = options.focused and view.cursor == line.row and line.kind != .blank;
         _ = try ymui.row_begin(ctx, @src(), .{
             .key = .{ .number = index },
             // The list's width, not `.grow`: a grow row in a clipped list takes the width of
             // the longest line.
             .width = .{ .percent = 1 },
-            .height = .{ .fixed = ctx.metrics.line },
+            .height = .{ .fixed = b.body },
             // A script line and a markdown line are their parts side by side.
             .gap = switch (line.kind) {
-                .script, .text, .heading, .list => .none,
+                .script, .text, .heading, .list, .quote, .table_head, .table_body, .code => .none,
                 else => .sm,
             },
+            .align_y = if (line.kind == .work or line.kind == .tool) .center else .start,
             .fill = if (selected and !keeps_fill(line.kind)) .selection else fill_of(line.kind),
         });
-        try draw_line(view, ctx, line, row, if (view.shifted(line)) shift_width else 0);
+        try draw_line(
+            view,
+            ctx,
+            line,
+            row,
+            options.diff,
+            if (view.shifted(line)) shift_width else 0,
+        );
         ymui.row_end(ctx);
+        try vertical_gap(ctx, @src(), index, b.after);
+    }
+    if (running and window.end > end) {
+        const since = view.working_since_ms.?;
+        const elapsed = ctx.now_ms -| since;
+        var buffer: [64]u8 = undefined;
+        const caption = std.mem.print(&buffer, "Working for {d}s", .{elapsed / 1000}) catch
+            unreachable;
+        _ = try ymui.label(ctx, @src(), caption, .{ .color = .muted, .wrap = .none });
+        ctx.wake_at(ctx.now_ms +| (1000 - elapsed % 1000), @src());
+    }
+    if (window.end < count) {
+        _ = try ymui.layer.layer_begin(ctx, @src(), .{
+            .placement = .parent_bottom,
+            .card = .{ .fill = .raised, .radius = .round },
+        });
+        if (try ymui.button(ctx, @src(), "Scroll to end", .{})) {
+            view.cursor = null;
+            view.follow_requested = true;
+            ctx.refresh(@src());
+        }
+        ymui.layer.layer_end(ctx);
     }
     ymui.scroll.scroll_list_end(ctx);
-    if (ctx.target_of(window.id)) |target| list_press(view, ctx, timeline, target, window.first);
+    view.last_first = window.first;
+    view.last_list = window.id;
+    if (ctx.target_of(window.id)) |target| {
+        list_press(view, ctx, timeline, target, window.first, .rows);
+    }
 }
 
 /// A left press on a line of the list (in the last layout) puts the cursor on its row; the
@@ -962,8 +1401,8 @@ fn list_press(
     timeline: *const Timeline,
     target: ymui.context.Target,
     first: u32,
+    pass: enum { groups, rows },
 ) void {
-    const line_height = ctx.metrics.line;
     for (ctx.frame_events()) |*event| {
         const mouse = switch (event.data) {
             .mouse => |mouse| mouse,
@@ -971,13 +1410,26 @@ fn list_press(
         };
         if (mouse.button != .left or mouse.action != .press) continue;
         if (ctx.match(event, target) != .yes) continue;
-        const offset = @floor((mouse.position.y - target.box.y) / line_height);
-        if (offset < 0) continue;
-        const index = @as(u64, first) + @as(u64, @intFromFloat(@min(offset, LINES_MAX)));
+        var offset = mouse.position.y - target.box.y;
+        var index = first;
+        while (index < view.line_count()) : (index += 1) {
+            const b = band(view, ctx, index);
+            if (offset < b.height()) {
+                if (offset < b.before or offset >= b.before + b.body) index = view.line_count();
+                break;
+            }
+            offset -= b.height();
+        }
         if (index >= view.line_count()) continue;
+        const line = view.line_at(index);
+        if ((line.kind == .work) != (pass == .groups)) continue;
         ctx.handle(event, @src());
-        const line = view.line_at(@intCast(index));
         if (line.kind == .blank) continue;
+        if (line.kind == .work) {
+            view.toggle_group(line.row);
+            ctx.refresh(@src());
+            continue;
+        }
         view.point(line.row);
         if (mouse.clicks == 2 and openable(timeline.row(line.row).kind)) {
             view.set_open(line.row, !view.open.isSet(line.row));
@@ -1004,9 +1456,317 @@ fn chevron_press(view: *View, ctx: *Context, chevron: ymui.Id, row: u32) void {
     }
 }
 
+const BlockKey = struct { row: u32, start: u32 };
+const rich = ymui.metrics.RichText;
+
+fn rich_scale(ctx: *const Context) f32 {
+    return ctx.metrics.line / 20;
+}
+
+fn horizontal_gap(ctx: *Context, src: std.lang.SourceLocation, width: f32) Error!void {
+    _ = try ymui.box_begin(ctx, src, .{ .width = .{ .fixed = width } });
+    ymui.box_end(ctx);
+}
+
+/// Copy source lines, not the expanded tabs, wrap pieces or language label.
+fn fence_body(source: []const u8, start: u32) []const u8 {
+    var lines: markdown.Lines = .init(source[start..], true);
+    _ = lines.next();
+    const from = lines.position;
+    var to = from;
+    while (lines.next()) |line| {
+        if (line.kind != .code) break;
+        to = line.start + line.len;
+    }
+    return source[start..][from..to];
+}
+
+test "rich reply: fence copy keeps source tabs and internal line endings" {
+    try std.testing.expectEqualStrings(
+        "\ta\r\n\tb",
+        fence_body("intro\n```go\r\n\ta\r\n\tb\r\n```\nafter", 6),
+    );
+    try std.testing.expectEqualStrings("", fence_body("```\n```", 0));
+    try std.testing.expectEqualStrings("a", fence_body("```\na", 0));
+}
+
+fn draw_fence(
+    view: *View,
+    gpa: Allocator,
+    ctx: *Context,
+    row: RowView,
+    first: u32,
+    end: u32,
+    width: f32,
+    shift: f32,
+) Error!u32 {
+    const initial = view.line_at(first);
+    const key: BlockKey = .{ .row = row.index, .start = initial.block_start };
+    const scale = rich_scale(ctx);
+    const card = try ymui.column_begin(ctx, @src(), .{
+        .key = .{ .number = first },
+        .fill = .raised,
+        .radius = .card,
+        .width = .{ .fixed = width },
+        .clip_x = true,
+    });
+    const hovered = if (ctx.target_of(card)) |target| ctx.hovered(target) else false;
+    var i = first;
+    while (i < end) : (i += 1) {
+        const line = view.line_at(i);
+        if (i != first and (line.kind != .code or line.row != row.index or
+            line.block_start != key.start)) break;
+        const header = line.kind == .language;
+        const height = band(view, ctx, i).body;
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .key = .{ .number = i },
+            .width = .grow,
+            .height = .{ .fixed = height },
+            .align_y = if (header) .center else .start,
+        });
+        try horizontal_gap(ctx, @src(), rich.FENCE_PAD_X * scale);
+        if (header) {
+            _ = try ymui.label(ctx, @src(), part_of(line, row), .{
+                .role = .small,
+                .color = .muted,
+                .wrap = .none,
+            });
+            if (hovered) {
+                try ymui.spacer(ctx, @src(), .none);
+                if (try ymui.icon_button(ctx, @src(), .copy, .{})) {
+                    try ctx.copy(fence_body(row.body, key.start));
+                }
+                if (try ymui.icon_button(ctx, @src(), .wrap, .{
+                    .on = !view.unwrapped.contains(key),
+                })) {
+                    if (!view.unwrapped.remove(key)) try view.unwrapped.put(gpa, key, {});
+                    view.check_from = @min(view.check_from, row.index);
+                    view.rows.items[row.index].fence_changed = true;
+                    ctx.refresh(@src());
+                }
+            }
+        } else {
+            const piece = clip(piece_of(part_of(line, row), line));
+            const offset = if (view.shifted(line) and view.unwrapped.contains(key)) shift else 0;
+            const visible = cut(ctx, .mono, piece, offset);
+            try draw_fence_code(
+                ctx,
+                visible,
+                line.start + line.piece_start + @as(u32, @intCast(piece.len - visible.len)),
+                row.body_code,
+            );
+        }
+        ymui.row_end(ctx);
+    }
+    const after = band(view, ctx, i - 1).after;
+    const bottom = @min(after, rich.FENCE_PAD_Y * scale);
+    try vertical_gap(ctx, @src(), i, bottom);
+    ymui.column_end(ctx);
+    try vertical_gap(ctx, @src(), i, after - bottom);
+    return i - 1;
+}
+
+/// Emit syntax spans in source byte coordinates. A tab advances without adding a byte
+/// to the span; leading white space must not enlarge the following token's hit box.
+fn draw_fence_code(
+    ctx: *Context,
+    bytes: []const u8,
+    offset: u32,
+    spans: []const CodeSpan,
+) Error!void {
+    var at: u32 = 0;
+    var span_index = std.sort.partitionPoint(CodeSpan, spans, offset, ends_at_or_before);
+    while (at < bytes.len) {
+        const pos = at + offset;
+        while (span_index < spans.len and ends_at_or_before(pos, spans[span_index])) {
+            span_index += 1;
+        }
+        const span = if (span_index < spans.len) spans[span_index] else null;
+        const inside = if (span) |s| pos >= s.start else false;
+        var stop = bytes.len;
+        if (span) |s| stop = @min(stop, (if (inside) s.start + s.len else s.start) - offset);
+        const start = at;
+        if (bytes[at] == '\t' or bytes[at] == ' ') {
+            var columns: u32 = 0;
+            while (at < stop) : (at += 1) switch (bytes[at]) {
+                '\t' => columns += rich.TAB_COLUMNS,
+                ' ' => columns += 1,
+                else => break,
+            };
+            _ = try ymui.box_begin(ctx, @src(), .{
+                .key = .{ .number = start },
+                .width = .{ .fixed = @as(f32, @floatFromInt(columns)) *
+                    ctx.text_advance(.mono, " ") },
+            });
+            ymui.box_end(ctx);
+        } else {
+            const tail = bytes[at..stop];
+            at += @intCast(std.mem.findScalar(u8, tail, '\t') orelse tail.len);
+            _ = try ymui.label(ctx, @src(), bytes[start..at], .{
+                .key = .{ .number = start },
+                .role = .mono,
+                .code = if (inside) code_role(span.?.role) else .none,
+                .wrap = .none,
+                .text_width = .advance,
+            });
+        }
+    }
+}
+
+fn grid_rule(ctx: *Context, key: usize, x: f32, y: f32, width: f32, height: f32) Error!void {
+    var declaration = ymui.element.box_declaration(ctx, .{
+        .width = .{ .fixed = width },
+        .height = .{ .fixed = height },
+        .fill = .border,
+    });
+    declaration.floating = .{
+        .attach_to = .parent,
+        .clip_to = .attached_parent,
+        .offset = .{ .x = x, .y = y },
+        .pointer_capture_mode = .passthrough,
+    };
+    const id = try ctx.make_id(@src(), .{ .number = key });
+    try ctx.open(id, declaration, .{ .color = .border });
+    ctx.close();
+}
+
+const Grid = struct {
+    widths: [markdown.TABLE_COLUMNS_MAX]f32 = @splat(0),
+    total: f32 = 0,
+
+    fn measure(
+        grid: *Grid,
+        cells: *const markdown.TableCells,
+        layout: Layout,
+        role: ymui.metrics.TextRole,
+    ) void {
+        for (cells.values[0..cells.count], 0..) |cell, i| {
+            const size = layout.measure.function(layout.measure.renderer, role, clip(cell));
+            const content = (@ceil(size.width * layout.density - 0.01) + rich.TABLE_BEARING) /
+                layout.density;
+            grid.widths[i] = @max(
+                grid.widths[i],
+                content + 2 * rich.TABLE_PAD_X * layout.pixel_scale,
+            );
+        }
+    }
+
+    // Keep narrow columns at their natural width, then share the remaining space.
+    fn fit(grid: *Grid, count: u8, width: f32) void {
+        var remaining = width;
+        var flexible = count;
+        var fixed: std.bit_set.Static(markdown.TABLE_COLUMNS_MAX) = .empty;
+        while (flexible != 0) {
+            const share = remaining / @as(f32, @floatFromInt(flexible));
+            const before = flexible;
+            for (grid.widths[0..count], 0..) |column, i| {
+                if (!fixed.isSet(i) and column <= share) {
+                    fixed.set(i);
+                    remaining -= column;
+                    flexible -= 1;
+                }
+            }
+            if (before == flexible) {
+                for (grid.widths[0..count], 0..) |*column, i| {
+                    if (!fixed.isSet(i)) column.* = share;
+                }
+                break;
+            }
+        }
+        for (grid.widths[0..count]) |column| grid.total += column;
+    }
+};
+
+test "rich reply: grid keeps narrow columns and shares the remaining width" {
+    var grid: Grid = .{};
+    grid.widths[0..3].* = .{ 18, 60, 80 };
+    grid.fit(3, 96);
+    try std.testing.expectEqualSlices(f32, &.{ 18, 39, 39 }, grid.widths[0..3]);
+    try std.testing.expectEqual(96, grid.total);
+}
+
+fn draw_grid(
+    view: *View,
+    ctx: *Context,
+    row: RowView,
+    first: u32,
+    end: u32,
+    diff: ?*DiffView,
+) Error!u32 {
+    const initial = view.line_at(first);
+    const grid = view.grids.getPtr(.{ .row = row.index, .start = initial.block_start }).?;
+    const columns = markdown.table_cells(part_of(initial, row)).count;
+    const scale = rich_scale(ctx);
+    var stop = first + 1;
+    while (stop < end) : (stop += 1) {
+        const line = view.line_at(stop);
+        if (line.row != row.index or line.kind != .table_body) break;
+    }
+    const pitch = band(view, ctx, first).body;
+    const height = @as(f32, @floatFromInt(stop - first)) * pitch;
+    // The outline overlays the cells; it must not add an inset to the grid.
+    var card = ymui.element.box_declaration(ctx, .{
+        .direction = .column,
+        .width = .{ .fixed = grid.total },
+        .height = .{ .fixed = height },
+        .fill = .surface,
+        .border = .thin,
+        .radius = .round,
+    });
+    card.layout.padding = .{};
+    try ctx.open(try ctx.make_id(@src(), .{ .number = first }), card, .{
+        .color = .surface,
+        .border = .thin,
+        .border_color = .border,
+        .radius = .round,
+    });
+    var x: f32 = 0;
+    for (grid.widths[0 .. columns - 1], 0..) |column, i| {
+        x += column;
+        try grid_rule(ctx, i, x, 0, scale, height);
+    }
+    for (first..stop) |i| {
+        if (i != first) try grid_rule(
+            ctx,
+            columns + i,
+            0,
+            @as(f32, @floatFromInt(i - first)) * pitch,
+            grid.total,
+            scale,
+        );
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .key = .{ .number = i },
+            .height = .{ .fixed = pitch },
+        });
+        const cells = markdown.table_cells(part_of(view.line_at(@intCast(i)), row));
+        for (cells.values[0..cells.count], 0..) |cell, j| {
+            _ = try ymui.row_begin(ctx, @src(), .{
+                .key = .{ .number = j },
+                .width = .{ .fixed = grid.widths[j] },
+                .height = .grow,
+                .align_y = .center,
+                .clip_x = true,
+            });
+            try horizontal_gap(ctx, @src(), rich.TABLE_PAD_X * scale);
+            if (i == first and initial.kind == .table_head) {
+                _ = try ymui.label(ctx, @src(), clip(cell), .{
+                    .role = .bold,
+                    .wrap = .none,
+                    .text_width = .advance,
+                });
+            } else try draw_inline(ctx, diff, clip(cell), 0, @intCast(clip(cell).len));
+            ymui.row_end(ctx);
+        }
+        ymui.row_end(ctx);
+    }
+    ymui.column_end(ctx);
+    try vertical_gap(ctx, @src(), stop, band(view, ctx, stop - 1).after);
+    return stop - 1;
+}
+
 fn fill_of(kind: LineKind) ColorToken {
     return switch (kind) {
-        .code => .surface,
+        .code, .language => .raised,
         .diff_add => .diff_add,
         .diff_remove => .diff_remove,
         else => .none,
@@ -1065,22 +1825,183 @@ fn cut(ctx: *Context, role: ymui.metrics.TextRole, text: []const u8, offset: f32
     return text[text_wrap.cut_start(ctx.measure.?, role, text, offset)..];
 }
 
-/// `offset`: the width the line moves sideways (a shifted line only).
-fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, offset: f32) Error!void {
+/// Maximum fraction of the timeline occupied by a user message.
+const BUBBLE_FRACTION = 0.8;
+
+fn bubble_padding(ctx: *const Context) f32 {
+    const pad: f32 = @floatFromInt(ctx.metrics.space(.lg));
+    return 2 * pad + 2 / @max(1, ctx.metrics.density);
+}
+
+/// Keep the terminal's half-cell margins. The cell painter rounds the two edges.
+fn cell_bubble(ctx: *Context, row: RowView, lines: []const Line, inset: f32) Error!void {
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .key = .{ .number = row.index },
+        .width = .{ .percent = 1 },
+        .align_x = .end,
+    });
+    defer ymui.row_end(ctx);
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .tag = "user_bubble",
+        .fill = .raised,
+        .radius = .round,
+    });
+    defer ymui.row_end(ctx);
+    try horizontal_gap(ctx, @src(), inset / 2);
+    _ = try ymui.column_begin(ctx, @src(), .{});
+    for (lines, 0..) |line, at| {
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .key = .{ .number = at },
+            .height = .{ .fixed = ctx.metrics.line },
+        });
+        _ = try ymui.label(ctx, @src(), piece_of(part_of(line, row), line), .{ .wrap = .none });
+        ymui.row_end(ctx);
+    }
+    ymui.column_end(ctx);
+    try horizontal_gap(ctx, @src(), inset / 2);
+}
+
+fn bubble(
+    ctx: *Context,
+    row: RowView,
+    lines: []const Line,
+    width: f32,
+    top: f32,
+    bottom: f32,
+    footer: f32,
+) Error!void {
+    assert(lines.len > 0 and lines.len <= LINES_MAX);
+    assert(ctx.metrics.unit == .pixel);
+    const group = try ymui.column_begin(ctx, @src(), .{
+        .key = .{ .number = row.index },
+        .width = .{ .percent = 1 },
+        .align_x = .end,
+    });
+    defer ymui.column_end(ctx);
+    var longest: f32 = 0;
+    for (lines) |line| {
+        longest = @max(longest, ctx.text_size(.ui, piece_of(part_of(line, row), line)).width);
+    }
+    const border: f32 = @floatFromInt(ctx.metrics.border(.thin));
+    _ = try ymui.column_begin(ctx, @src(), .{
+        .width = .{ .fixed = @min(width * BUBBLE_FRACTION, longest + bubble_padding(ctx)) },
+        .padding_x = .lg,
+        .border = .thin,
+        .fill = .raised,
+        .radius = .bubble,
+        .tag = "user_bubble",
+    });
+    try vertical_gap(ctx, @src(), row.index, @max(0, top - border));
+    const body = ctx.metrics.chat.body_line;
+    for (lines, 0..) |line, at| {
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .key = .{ .number = at },
+            .height = .{ .fixed = body },
+        });
+        _ = try ymui.label(ctx, @src(), piece_of(part_of(line, row), line), .{
+            .color = .strong,
+            .wrap = .none,
+        });
+        ymui.row_end(ctx);
+    }
+    try vertical_gap(ctx, @src(), row.index, @max(0, bottom - border));
+    ymui.column_end(ctx);
+    if (footer <= 0) return;
+    _ = try ymui.row_begin(ctx, @src(), .{ .height = .{ .fixed = footer }, .gap = .md });
+    defer ymui.row_end(ctx);
+    if (footer < ctx.metrics.chat.action_line) return;
+    const copy = try ctx.make_id(@src(), .none);
+    const group_hit = try ctx.tab_stop(group, .field, 0);
+    const over = if (ctx.target_of(group)) |target| ctx.hovered(target) else false;
+    if (!over and !group_hit.ring and ctx.focus != copy and ctx.capture != copy) return;
+    var buffer: [5]u8 = undefined;
+    if (row.at_s) |seconds| {
+        const minutes: u16 = @intCast(@mod(@divFloor(seconds, 60), 24 * 60));
+        const time = std.mem.print(&buffer, "{d:0>2}:{d:0>2}", .{
+            minutes / 60, minutes % 60,
+        }) catch unreachable;
+        _ = try ymui.label(ctx, @src(), time, .{ .role = .small, .color = .faint, .wrap = .none });
+    }
+    const hit = try ymui.element.interact(ctx, @src(), copy, .{});
+    try ymui.element.box_open(ctx, copy, .{
+        .semantic = .button,
+        .height = .{ .fixed = ctx.metrics.chat.action_line },
+        .align_y = .center,
+    });
+    try icon_label(ctx, @src(), .copy);
+    ymui.box_end(ctx);
+    if (hit.fired()) try ctx.copy(copy_text(row));
+}
+
+fn draw_line(
+    view: *View,
+    ctx: *Context,
+    line: Line,
+    row: RowView,
+    diff: ?*DiffView,
+    offset: f32,
+) Error!void {
     const part = part_of(line, row);
     const visible = cut(ctx, block_role(line.kind), clip(part), offset);
     switch (line.kind) {
         .blank => {},
-        .user => {
-            if (line.first) {
-                _ = try ymui.label(ctx, @src(), "›", .{ .color = .accent, .wrap = .none });
-            } else {
-                try app_file.blank(ctx, @src(), "›");
+        .work => {
+            const entry = view.rows.items[line.row];
+            const expanded = view.groups_open.isSet(line.row);
+            _ = try work_icon(ctx, @src(), .chevron_left, .muted);
+            var buffer: [128]u8 = undefined;
+            const caption = std.mem.print(
+                &buffer,
+                "{s} Work · {d} tools · {d} retained calls · {d} running shown",
+                .{ if (expanded) "Hide" else "Show", entry.tools, entry.retained, entry.running },
+            ) catch unreachable;
+            _ = try ymui.label(ctx, @src(), caption, .{ .color = .muted, .wrap = .none });
+            if (expanded) {
+                try ymui.spacer(ctx, @src(), .none);
+                // Clay starts an oversized label at the lane edge. Reserve the distance
+                // from the centered glyph's left edge to the end of the disclosure lane.
+                const arrow: ymui.command.Icon = .chevron_down;
+                const width = if (ctx.metrics.unit == .cell)
+                    ctx.metrics.line
+                else
+                    (ctx.metrics.chat.work_disclosure_lane + arrow.side(&ctx.metrics)) / 2;
+                _ = try ymui.row_begin(ctx, @src(), .{ .width = .{ .fixed = width } });
+                try icon_label(ctx, @src(), .chevron_down);
+                ymui.row_end(ctx);
             }
-            const options: ymui.element.LabelOptions = .{ .color = .strong, .wrap = .none };
-            _ = try ymui.label(ctx, @src(), piece_of(part, line), options);
         },
-        .text => try draw_inline(ctx, part, line.piece_start, line.piece_end),
+        .user => unreachable, // A bubble holds all its visible lines.
+        .quote => {
+            _ = try ymui.label(ctx, @src(), "│ ", .{ .color = .faint, .wrap = .none });
+            try draw_inline(ctx, diff, part, line.piece_start, line.piece_end);
+        },
+        .language => {
+            try icon_label(ctx, @src(), .file);
+            _ = try ymui.label(ctx, @src(), if (part.len == 0) "text" else clip(part), .{
+                .role = .small,
+                .color = .muted,
+                .wrap = .none,
+            });
+        },
+        .table_head, .table_body => {
+            const cells = markdown.table_cells(part);
+            for (cells.values[0..cells.count], 0..) |cell, i| {
+                _ = try ymui.row_begin(ctx, @src(), .{
+                    .key = .{ .number = i },
+                    .width = .{ .fixed = line.cell_width },
+                    .height = .grow,
+                    .clip_x = true,
+                    .align_y = .center,
+                    .fill = if (line.kind == .table_head) .raised else .none,
+                });
+                try app_file.blank(ctx, @src(), " ");
+                if (line.kind == .table_head) {
+                    _ = try ymui.label(ctx, @src(), clip(cell), .{ .role = .bold, .wrap = .none });
+                } else try draw_inline(ctx, diff, clip(cell), 0, @intCast(clip(cell).len));
+                ymui.row_end(ctx);
+            }
+        },
+        .text => try draw_inline(ctx, diff, part, line.piece_start, line.piece_end),
         .heading => {
             const heading = markdown.heading_of(part).?;
             const options: ymui.element.LabelOptions = .{
@@ -1095,13 +2016,27 @@ fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, offset: f32) 
             if (item.indent.len > 0) try app_file.blank(ctx, @src(), clip(item.indent));
             var buffer: [16]u8 = undefined;
             const bullet = bullet_of(item, &buffer);
+            if (ctx.metrics.unit == .pixel) {
+                const scale = rich_scale(ctx);
+                _ = try ymui.row_begin(ctx, @src(), .{
+                    .width = .{ .fixed = rich.LIST_INDENT * scale },
+                });
+                try horizontal_gap(ctx, @src(), rich.LIST_MARK_X * scale);
+                const trimmed = std.mem.trimEnd(u8, bullet, " ");
+                if (!line.continued) _ = try ymui.label(ctx, @src(), trimmed, .{
+                    .color = .muted,
+                    .wrap = .none,
+                    .text_width = .advance,
+                });
+                ymui.row_end(ctx);
+            } else
             // The later lines of an item hang under its text.
             if (line.continued) {
                 try app_file.blank(ctx, @src(), bullet);
             } else {
                 _ = try ymui.label(ctx, @src(), bullet, .{ .color = .accent, .wrap = .none });
             }
-            try draw_inline(ctx, item.content, line.piece_start, line.piece_end);
+            try draw_inline(ctx, diff, item.content, line.piece_start, line.piece_end);
         },
         .code => {
             const spans = code_of(line, row);
@@ -1123,25 +2058,68 @@ fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, offset: f32) 
         },
         .tool => {
             if (depth_of(row) > 0) try app_file.blank(ctx, @src(), indent(depth_of(row)));
-            const chevron: ymui.command.Icon = if (view.open.isSet(row.index)) .chevron_down else .chevron_right;
-            // A box around the chevron: a text has no box of its own to press on.
-            const chevron_id = try ymui.box_begin(ctx, @src(), .{});
-            _ = try ymui.label(ctx, @src(), chevron.glyph(), .{
-                .color = .muted,
-                .icon = chevron,
-                .wrap = .none,
-            });
-            ymui.box_end(ctx);
-            chevron_press(view, ctx, chevron_id, row.index);
-            const icon = state_icon(row.state);
-            _ = try ymui.label(ctx, @src(), icon.glyph(), .{
-                .icon = icon,
-                .color = state_color(row.state),
-                .wrap = .none,
-            });
-            _ = try ymui.label(ctx, @src(), clip(row.title), .{ .role = .bold, .wrap = .none });
-            const summary = summary_of(row);
-            if (summary.len > 0) _ = try ymui.label(ctx, @src(), clip(summary), .{ .color = .muted, .wrap = .none });
+            const icon: ymui.command.Icon = if (row.state == .failed)
+                .circle_x
+            else switch (row.detail) {
+                .tool => |tool| switch (tool.verb) {
+                    .read => .eye,
+                    .bash, .shell_list => .terminal,
+                    .list => .search,
+                    .edit, .write => .square_pen,
+                    .codemode => .terminal,
+                    .other => state_icon(row.state),
+                },
+                .command => .terminal,
+                .file_change => .file_diff,
+                else => unreachable,
+            };
+            const action = try work_icon(
+                ctx,
+                @src(),
+                icon,
+                if (row.state == .failed) .danger else .muted,
+            );
+            chevron_press(view, ctx, action, row.index);
+            if (row.detail == .tool) {
+                const verb = row.detail.tool.verb;
+                const active = row.state == .running or row.state == .pending;
+                const caption = switch (verb) {
+                    .read => if (active) "Reading" else "Read",
+                    .list, .shell_list => if (active) "Listing" else "Listed",
+                    .bash => if (active) "Running" else "Ran",
+                    .edit => if (active) "Editing" else "Edited",
+                    .write => if (active) "Writing" else "Wrote",
+                    .codemode => "Script",
+                    .other => clip(row.title),
+                };
+                _ = try ymui.label(ctx, @src(), caption, .{ .color = .muted, .wrap = .none });
+                const file = verb == .read or verb == .edit or verb == .write;
+                const subject = first_line(row.subject);
+                if (subject.len > 0) {
+                    _ = try ymui.row_begin(ctx, @src(), .{
+                        .align_y = .center,
+                        .padding_x = if (ctx.metrics.unit == .pixel) .sm else .none,
+                        .gap = if (file) .file_icon_gap else .none,
+                        .fill = if (file and ctx.metrics.unit == .cell) .raised else .none,
+                        .radius = .round,
+                    });
+                    if (file) try file_badge(ctx, @src(), subject);
+                    _ = try ymui.label(ctx, @src(), clip(subject), .{
+                        .role = if (file or verb == .list) .ui else .mono,
+                        .wrap = .none,
+                    });
+                    ymui.row_end(ctx);
+                }
+            } else {
+                _ = try ymui.label(ctx, @src(), clip(row.title), .{ .role = .bold, .wrap = .none });
+                if (row.detail == .command) if (row.detail.command.exit) |exit| {
+                    if (exit != 0) {
+                        var buffer: [40]u8 = undefined;
+                        const code = std.mem.print(&buffer, "exit {d}", .{exit}) catch unreachable;
+                        _ = try ymui.label(ctx, @src(), code, .{ .color = .danger, .wrap = .none });
+                    }
+                };
+            }
         },
         .output => {
             try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
@@ -1223,15 +2201,78 @@ fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, offset: f32) 
     }
 }
 
+/// The 16-point glyph is centered in a 24-point lane; the normal row gap supplies four more.
+fn work_icon(
+    ctx: *Context,
+    src: std.lang.SourceLocation,
+    icon: ymui.command.Icon,
+    color: ColorToken,
+) Error!ymui.Id {
+    const side = icon.side(&ctx.metrics);
+    const width = if (ctx.metrics.unit == .pixel) side * 1.5 else side;
+    const id = try ymui.row_begin(ctx, src, .{
+        .width = .{ .fixed = width },
+        .height = .grow,
+        .align_x = .center,
+        .align_y = .center,
+    });
+    _ = try ymui.label(ctx, @src(), icon.glyph(), .{ .icon = icon, .color = color, .wrap = .none });
+    ymui.row_end(ctx);
+    return id;
+}
+
+fn file_badge(ctx: *Context, src: std.lang.SourceLocation, path: []const u8) Error!void {
+    const icon: ymui.command.Icon = .file;
+    _ = try ymui.label(ctx, src, icon.glyph(), .{
+        .icon = icon,
+        .file_icon = ymui.command.FileIcon.from_path(path),
+        .color = .muted,
+        .wrap = .none,
+    });
+}
+
+fn icon_label(ctx: *Context, src: std.lang.SourceLocation, icon: ymui.command.Icon) Error!void {
+    _ = try ymui.label(ctx, src, icon.glyph(), .{ .icon = icon, .color = .muted, .wrap = .none });
+}
+
+/// The fill and outline share a box. Neither changes the line's advance or the icon inset.
+fn chip_begin(ctx: *Context, count: u32, file: bool) Error!ymui.Id {
+    const pixels = ctx.metrics.unit == .pixel;
+    const options: ymui.element.BoxOptions = .{
+        .key = .{ .number = count },
+        .fill = if (pixels and !file) .text else .raised,
+        .radius = if (pixels) .chip else .round,
+        .border = if (pixels and file) .thin else .none,
+        .align_y = .center,
+        .height = .{ .fixed = if (pixels) ctx.metrics.chat.body_line else ctx.metrics.line },
+    };
+    const id = try ctx.make_id(@src(), options.key);
+    var decl = ymui.element.box_declaration(ctx, options);
+    decl.layout.padding = .{};
+    try ctx.open(id, decl, .{
+        .color = options.fill,
+        .radius = options.radius,
+        .border = options.border,
+        .border_color = options.border_color,
+        .paint_inset_y = if (pixels) rich.CHIP_INSET_Y * rich_scale(ctx) else 0,
+        .fill_alpha_max = if (pixels and !file) rich.CODE_FILL_ALPHA else 255,
+    });
+    return id;
+}
+
 /// The inline parts of a markdown line in `[from, to)` (a piece of its wrap) as labels side by
 /// side: code in mono, bold text in bold, a link underlined with its target.
-fn draw_inline(ctx: *Context, bytes: []const u8, from: u32, to: u32) Error!void {
+fn draw_inline(ctx: *Context, diff: ?*DiffView, bytes: []const u8, from: u32, to: u32) Error!void {
     var parts: markdown.Inline = .init(bytes);
     var count: u32 = 0;
     var start: u32 = 0;
     while (parts.next()) |span| : (start = parts.position) {
         count += 1;
-        var options: ymui.element.LabelOptions = .{ .key = .{ .number = count }, .wrap = .none };
+        var options: ymui.element.LabelOptions = .{
+            .key = .{ .number = count },
+            .wrap = .none,
+            .text_width = .advance,
+        };
         // The rest of the line is one plain part at the limit.
         const last = count == INLINE_SPANS_MAX;
         const span_start = if (last) start else span.start;
@@ -1253,16 +2294,47 @@ fn draw_inline(ctx: *Context, bytes: []const u8, from: u32, to: u32) Error!void 
                 // A label of only spaces has no height: the spaces are a blank box.
                 _ = try ymui.box_begin(ctx, @src(), .{
                     .key = .{ .number = count },
-                    .width = .{ .fixed = ctx.text_size(.ui, shown).width },
+                    .width = .{ .fixed = ctx.text_advance(.ui, shown) },
                     .height = .{ .fixed = ctx.metrics.line },
                 });
                 ymui.box_end(ctx);
                 continue;
             },
-            .code => {
-                options.role = .mono;
-                options.color = .warning;
+            .code, .path => {
+                const file = span.kind == .path and span.start >= from and span_end <= to;
+                const chip = try chip_begin(ctx, count, file);
+                const pixels = ctx.metrics.unit == .pixel;
+                const pad: f32 = if (file) rich.FILE_PAD else rich.CODE_PAD;
+                if (pixels) try horizontal_gap(ctx, @src(), pad * rich_scale(ctx));
+                if (file) {
+                    if (pixels) _ = try ymui.row_begin(ctx, @src(), .{
+                        .width = .{ .fixed = rich.FILE_ICON_SLOT * rich_scale(ctx) },
+                    });
+                    try file_badge(ctx, @src(), shown);
+                    if (pixels) ymui.row_end(ctx);
+                    if (pixels) if (diff) |changes| if (ctx.target_of(chip)) |target| {
+                        if (ymui.element.clicked(ctx, @src(), target)) {
+                            for (0..changes.count) |i| {
+                                if (std.mem.eql(u8, changes.path(@intCast(i)), shown)) {
+                                    changes.files[i].open = true;
+                                }
+                            }
+                            ctx.refresh(@src());
+                        }
+                    };
+                }
+                options.role = if (file) .ui else .mono;
+                _ = try ymui.label(
+                    ctx,
+                    @src(),
+                    if (file) std.fs.path.basenamePosix(shown) else shown,
+                    options,
+                );
+                if (pixels) try horizontal_gap(ctx, @src(), pad * rich_scale(ctx));
+                ymui.row_end(ctx);
+                continue;
             },
+            .italic => options.mods.italic = true,
             .bold => {
                 options.role = .bold;
                 options.color = .strong;
@@ -1273,7 +2345,18 @@ fn draw_inline(ctx: *Context, bytes: []const u8, from: u32, to: u32) Error!void 
                 options.link = parts.url(span);
             },
         }
-        _ = try ymui.label(ctx, @src(), shown, options);
+        const body = if (ctx.metrics.unit == .pixel and span.kind == .text)
+            std.mem.trimEnd(u8, shown, " ")
+        else
+            shown;
+        _ = try ymui.label(ctx, @src(), body, options);
+        if (body.len < shown.len) {
+            _ = try ymui.box_begin(ctx, @src(), .{
+                .key = .{ .number = count },
+                .width = .{ .fixed = ctx.text_advance(.ui, shown[body.len..]) },
+            });
+            ymui.box_end(ctx);
+        }
     }
 }
 
@@ -1368,16 +2451,6 @@ fn indent(depth: u8) []const u8 {
 fn indent_and_space(depth: u8) []const u8 {
     const spaces: [2 * (timeline_file.DEPTH_MAX + 1) + 1]u8 = @splat(' ');
     return spaces[0 .. 2 * @as(usize, @min(depth, timeline_file.DEPTH_MAX + 1)) + 1];
-}
-
-/// The arguments of a tool call (none for a codemode call: its script shows under it); the
-/// kind of a file change.
-fn summary_of(row: RowView) []const u8 {
-    return switch (row.detail) {
-        .tool => |tool| if (tool.block_kind == .script) "" else first_line(row.extra),
-        .file_change => |kind| @tagName(kind),
-        else => "",
-    };
 }
 
 fn first_line(text: []const u8) []const u8 {

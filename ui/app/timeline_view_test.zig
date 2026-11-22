@@ -137,6 +137,8 @@ test "timeline_view: a frame at ROWS_BIG rows lays out the changed rows and draw
 
     // Enter on a tool row opens it: the check runs from that row, and only it lays out again.
     view.cursor = 2;
+    view.key(&timeline, .enter); // Expand the group, then open the tool output.
+    try frame(&t, ctx, probe);
     view.key(&timeline, .enter);
     try frame(&t, ctx, probe);
     try testing.expectEqual(1, view.stats.rows_laid_out);

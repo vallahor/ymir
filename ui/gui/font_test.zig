@@ -193,11 +193,13 @@ test "gui font: the atlas fills when a glyph is first asked for" {
     try std.testing.expectEqual(first.area, atlas.take_dirty().?);
     // The second ask finds it: nothing new to upload.
     try std.testing.expectEqual(first, atlas.glyph(&fonts, glyph_a, 20));
+    try std.testing.expectEqual(1, atlas.misses);
     try std.testing.expectEqual(null, atlas.take_dirty());
     // Another size is another entry; a space has no pixels.
     try std.testing.expect(!std.meta.eql(first.area, atlas.glyph(&fonts, glyph_a, 40).area));
     try std.testing.expect(atlas.glyph(&fonts, fonts.glyph(.sans, ' '), 20).area.is_empty());
     try std.testing.expectEqual(3, atlas.entries.count());
+    try std.testing.expectEqual(3, atlas.misses);
     // The bitmap has the glyph's coverage.
     var covered: u32 = 0;
     for (0..first.area.height) |row| {

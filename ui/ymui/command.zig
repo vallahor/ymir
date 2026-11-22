@@ -189,6 +189,8 @@ pub const Icon = enum(u8) {
             .oct_chevron_right,
             .oct_chevron_down,
             .pyramid,
+            .plus,
+            .expand,
             => 14,
             else => 16,
         };
@@ -262,6 +264,13 @@ pub const FileIcon = @import("file_icon.zig").FileIcon;
 /// the labels in its box; a box with no semantic is a part of the layout only.
 pub const Semantic = enum(u8) { none, button, toggle, list_item, segmented, text_field };
 
+/// A complete label reserves whole device pixels. Adjacent spans use fractional
+/// advances so a color or emphasis change does not move the rest of the line.
+pub const TextWidth = enum { label, advance };
+
+/// How a rounded box opens onto a surface below it.
+pub const BottomJoin = enum(u8) { none, curved, flush_left };
+
 /// What a command carries beyond Clay's data. A box and its texts each have one.
 pub const UserData = struct {
     id: Id = .none,
@@ -275,6 +284,12 @@ pub const UserData = struct {
     border_color: ColorToken = .none,
     border: metrics.BorderKind = .none,
     radius: metrics.Radius = .none,
+    join: BottomJoin = .none,
+    /// A run keeps its full hit box and line height while its surface sits inside the line.
+    paint_inset_y: f32 = 0,
+    fill_alpha_max: u8 = 255,
+    contents: Span = .empty,
+    text_width: TextWidth = .label,
     link: Span = .empty,
     icon: Icon = .none,
     file_icon: ?FileIcon = null,
@@ -299,7 +314,13 @@ pub const Command = struct {
     kind: Kind,
 
     pub const Kind = union(enum) {
-        rectangle: struct { color: Rgba, radius: f32 = 0, square_bottom: bool = false },
+        rectangle: struct {
+            color: Rgba,
+            radius: f32 = 0,
+            square_bottom: bool = false,
+            join_radius: f32 = 0,
+            flush_left: f32 = 0,
+        },
         border: struct { color: Rgba, width: Sides, radius: f32 = 0 },
         text: struct { text: Span, color: Rgba },
         image: struct { color: Rgba },

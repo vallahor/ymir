@@ -8,6 +8,9 @@ enum { face_limit = 64, base_size = 14, bitmap_side_max = 512, lookup_count = 40
 typedef struct {
     CTFontRef face[face_limit + 1];
     unsigned count;
+    unsigned role[face_limit + 1];
+    uint64_t kern_keys[lookup_count];
+    float kern_values[lookup_count];
     uint32_t code[lookup_count], glyph[lookup_count];
     uint8_t scratch[bitmap_side_max * bitmap_side_max];
 } Faces;
@@ -109,6 +112,55 @@ uint32_t ym_fonts_lookup(Faces *set, unsigned slot, uint32_t scalar) {
         set->glyph[i] = resolve_glyph(set, slot, scalar);
     }
     return set->glyph[i];
+}
+
+// Optical size is a property of the logical face, not of the display density.
+unsigned ym_fonts_slot(Faces *set, unsigned base, float points) {
+    if (base == 3 || points == base_size) return base;
+    for (unsigned i = 1; i <= set->count; ++i) {
+        if (!set->face[i] || CTFontGetSize(set->face[i]) != points) continue;
+        if (set->role[i] == base) return i;
+    }
+    if (set->count == face_limit) return base;
+    NSFont *font = [NSFont systemFontOfSize:points weight:base == 2 ? NSFontWeightSemibold : NSFontWeightRegular];
+    if (!font) return base;
+    set->face[++set->count] = CFRetain((CTFontRef)font);
+    set->role[set->count] = base;
+    return set->count;
+}
+
+// The first pen of a pair includes the face's optical spacing. Use the same pen in layout
+// and paint. The cache holds em-relative values, so one entry works at every screen density.
+float ym_fonts_pair(Faces *set, unsigned slot, unsigned px, uint32_t first, uint32_t second) {
+    uint64_t key = ((uint64_t)slot << 42) | ((uint64_t)first << 21) | second;
+    unsigned i = (unsigned)((key ^ (key >> 32)) * 2654435761u) >> 20;
+    if (set->kern_keys[i] == key) return set->kern_values[i] * px;
+    float value = 0;
+    @autoreleasepool {
+        CTFontRef font = set->face[slot];
+        // Supplementary characters can form multi-scalar emoji. Their own shaping path sets
+        // the advance and the atlas key of the complete sequence.
+        if (first <= UINT16_MAX && second <= UINT16_MAX) {
+            UniChar chars[] = {(UniChar)first, (UniChar)second};
+            CGGlyph glyphs[2];
+            if (CTFontGetGlyphsForCharacters(font, chars, glyphs, 2)) {
+                NSString *s = [NSString stringWithCharacters:chars length:2];
+                NSAttributedString *a = [[NSAttributedString alloc] initWithString:s
+                    attributes:@{NSFontAttributeName:(NSFont *)font, NSLigatureAttributeName:@0}];
+                CTLineRef line = CTLineCreateWithAttributedString((CFAttributedStringRef)a);
+                if (line) {
+                    double pen = CTLineGetOffsetForStringIndex(line, 1, NULL);
+                    double advance = CTFontGetAdvancesForGlyphs(font, 0, glyphs, NULL, 1);
+                    if (pen > 0) value = (pen - advance) / CTFontGetSize(font);
+                    CFRelease(line);
+                }
+                [a release];
+            }
+        }
+    }
+    set->kern_keys[i] = key;
+    set->kern_values[i] = value;
+    return value * px;
 }
 
 bool ym_fonts_metrics(Faces *set, unsigned slot, unsigned px, float *ascent, float *line) {

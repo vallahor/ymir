@@ -485,10 +485,14 @@ const LateBackend = struct {
     images: u32 = 0,
     flushes: u32 = 0,
     wrong: u32 = 0,
+    fail: ?Failure = null,
+    last_upload: ?font.Area = null,
+
+    const Failure = enum { flush, upload };
 
     const Queued = struct { area: font.Area, sum: u64 };
 
-    pub const Error = error{OutOfMemory};
+    pub const Error = error{ OutOfMemory, InjectedFailure };
 
     fn init() !LateBackend {
         const texture = try gpa.alloc(u8, font.ATLAS_SIDE * font.ATLAS_SIDE);
@@ -514,6 +518,8 @@ const LateBackend = struct {
     pub fn clip(_: *LateBackend, _: ?PixelRect) Error!void {}
 
     pub fn upload(b: *LateBackend, atlas: *const font.Atlas, area: font.Area) Error!void {
+        if (b.fail == .upload) return error.InjectedFailure;
+        b.last_upload = area;
         for (0..area.height) |row| {
             const start = (@as(usize, area.y) + row) * font.ATLAS_SIDE + area.x;
             @memcpy(b.texture[start..][0..area.width], atlas.pixels[start..][0..area.width]);
@@ -527,10 +533,57 @@ const LateBackend = struct {
 
     pub fn flush(b: *LateBackend) Error!void {
         b.flushes += 1;
+        if (b.fail == .flush) return error.InjectedFailure;
         for (b.queued.items) |item| b.wrong += @intFromBool(b.sum_of(item.area) != item.sum);
         b.queued.clearRetainingCapacity();
     }
 };
+
+fn expect_upload_retry(failure: LateBackend.Failure) !void {
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    var backend: LateBackend = try .init();
+    defer backend.deinit();
+    const radius = font.RADIUS_PIXELS_MAX;
+    if (failure == .flush) {
+        // Fill the shelves with rings: the disc below will reset the atlas during paint.
+        const slots = font.ATLAS_SIDE / (2 * radius + 1);
+        for (0..slots * slots) |i| _ = fixture.atlas.ring(radius, @intCast(i + 1));
+        @memset(backend.texture, 99); // Even unused texture pixels must be cleared on retry.
+    }
+    const commands = [_]Command{.{
+        .box = .{ .width = 2 * radius, .height = 2 * radius },
+        .kind = .{ .rectangle = .{ .color = RED, .radius = radius } },
+    }};
+    const frame: Frame = .{
+        .metrics = .pixels(.{ .width = 300, .height = 300 }, 1),
+        .commands = &commands,
+        .data = &.{},
+        .text = "",
+    };
+    backend.fail = failure;
+    try std.testing.expectError(
+        error.InjectedFailure,
+        paint.paint(&frame, &backend, fixture.resources(), scale_of(1), RED),
+    );
+    try std.testing.expectEqual(0, backend.images);
+    backend.fail = null;
+    try paint.paint(&frame, &backend, fixture.resources(), scale_of(1), RED);
+    const side = if (failure == .flush) @as(u16, font.ATLAS_SIDE) else 2 * radius;
+    const expected: font.Area = .{ .width = side, .height = side };
+    try std.testing.expectEqual(@as(?font.Area, expected), backend.last_upload);
+    try std.testing.expectEqualSlices(u8, fixture.atlas.pixels, backend.texture);
+    try std.testing.expectEqual(null, fixture.atlas.dirty);
+    if (failure == .flush) try std.testing.expectEqual(2, backend.flushes);
+}
+
+test "gui paint: retry atlas transfer after failed flush" {
+    try expect_upload_retry(.flush);
+}
+
+test "gui paint: retry atlas transfer after failed upload" {
+    try expect_upload_retry(.upload);
+}
 
 test "gui paint: a frame with more glyphs than the atlas holds draws each one from its pixels" {
     var fixture: Fixture = try .init();
