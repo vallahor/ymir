@@ -743,6 +743,7 @@ pub const Native = struct {
                     error.OutOfMemory, error.QueueFull => std.log.warn("agent: the turn end was not queued: {t}", .{err}),
                 };
                 native.wake.call();
+                if (!native.stopped()) native.hooks.vtable.idle(native.hooks.context);
             },
         }
     }

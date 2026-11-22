@@ -189,10 +189,12 @@ pub const Undo = struct {
     taken: u32 = 0,
     failures: u32 = 0,
     failure_logged: bool = false,
-    /// The store's prune ran (once per agent, at its first snapshot).
+    /// The store's prune ran (once per agent, after its first turn that took a snapshot, when
+    /// the turn's end went out: no turn waits for it).
     pruned: bool = false,
 
-    /// `key`: the session id. `env`: the environment of the store's git calls.
+    /// `key`: the session id. `env`: the environment of the store's git calls; it outlives
+    /// the undo.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, agent: Agent, probe: paths.Probe, key: []const u8, env: *const std.process.Environ.Map) error{OutOfMemory}!Undo {
         const off: Undo = .{ .gpa = gpa, .io = io, .store = null };
         if (!snap_wanted(agent)) return off;
@@ -224,7 +226,7 @@ pub const Undo = struct {
         return undo.store != null;
     }
 
-    const hooks_vtable: tools.Hooks.VTable = .{ .before_writes = before_writes, .after_writes = after_writes, .turn_end = turn_end };
+    const hooks_vtable: tools.Hooks.VTable = .{ .before_writes = before_writes, .after_writes = after_writes, .turn_end = turn_end, .idle = idle };
 
     fn from(context: *anyopaque) *Undo {
         return @ptrCast(@alignCast(context));
@@ -291,6 +293,20 @@ pub const Undo = struct {
         undo.clear_turn();
     }
 
+    /// After the turn's end went out: the store's prune, once per agent, when due.
+    fn idle(context: *anyopaque) void {
+        const undo = from(context);
+        if (undo.store == null) return;
+        undo.mutex.lockUncancelable(undo.io);
+        defer undo.mutex.unlock(undo.io);
+        if (undo.pruned or undo.taken == 0) return;
+        undo.pruned = true;
+        var scratch: std.heap.ArenaAllocator = .init(undo.gpa);
+        defer scratch.deinit();
+        const store = &undo.store.?;
+        _ = store.prune_due(scratch.allocator(), undo.now_ns()) catch |err| std.log.warn("file undo: the snapshot prune failed ({t}): {s}", .{ err, store.why() });
+    }
+
     fn clear_turn(undo: *Undo) void {
         for (undo.turn.keys()) |key| undo.gpa.free(key);
         undo.turn.clearRetainingCapacity();
@@ -325,12 +341,7 @@ pub const Undo = struct {
 
     /// The work tree's state now; null: the snapshot failed (noted).
     fn take(undo: *Undo, scratch: std.mem.Allocator) ?TreeId {
-        const store = &undo.store.?;
-        if (!undo.pruned) {
-            undo.pruned = true;
-            _ = store.prune_due(scratch, undo.now_ns()) catch |err| std.log.warn("file undo: the snapshot prune failed ({t}): {s}", .{ err, store.why() });
-        }
-        const tree = store.take(scratch) catch |err| {
+        const tree = undo.store.?.take(scratch) catch |err| {
             undo.note_failure(err);
             return null;
         };
@@ -943,6 +954,51 @@ test "file undo: a main session's hooks take a state before and after each writi
     try testing.expectEqual(2, result.restored.len);
     try testing.expectEqualStrings("one\n", try f.tmp.dir.readFileAlloc(testing.io, "a.txt", arena, .limited(64)));
     try testing.expect(!f.exists("b.txt"));
+}
+
+test "file undo: a session start and a turn that does not write run no git" {
+    var f: UndoFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var undo = try f.undo(f.agent());
+    defer undo.deinit();
+    try testing.expect(undo.on());
+    const hooks = undo.hooks();
+    const reads = comptime calls_of(&.{ "read", "grep" });
+    hooks.vtable.before_writes(hooks.context, &reads);
+    hooks.vtable.after_writes(hooks.context, &reads);
+    hooks.vtable.turn_end(hooks.context);
+    hooks.vtable.idle(hooks.context);
+    try testing.expectEqual(0, undo.taken);
+    // The git environment is made at the first git call: there was none.
+    try testing.expect(undo.store.?.env == null);
+    try testing.expect(!undo.pruned);
+    try testing.expect(!f.exists(".ymir"));
+}
+
+test "file undo: the prune runs after the turn's end, not in a turn's hooks" {
+    var f: UndoFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var undo = try f.undo(f.agent());
+    defer undo.deinit();
+    const stamp = ".ymir/local/snapshots/pruned";
+    try write_batch(&f, &undo, &.{.{ "a.txt", "1\n" }});
+    end_turn(&undo);
+    try testing.expectEqual(2, undo.taken);
+    try testing.expect(!undo.pruned);
+    try testing.expect(!f.exists(stamp));
+    const hooks = undo.hooks();
+    hooks.vtable.idle(hooks.context);
+    try testing.expect(undo.pruned);
+    try testing.expect(f.exists(stamp));
+    try testing.expectEqual(0, undo.failures);
+    // Once per agent: a later turn's hooks and idle do not prune again.
+    try f.tmp.dir.deleteFile(testing.io, stamp);
+    try write_batch(&f, &undo, &.{.{ "a.txt", "2\n" }});
+    end_turn(&undo);
+    hooks.vtable.idle(hooks.context);
+    try testing.expect(!f.exists(stamp));
 }
 
 test "file undo: a worker, an oracle and YMIR_SNAPSHOTS=0 take no snapshot" {

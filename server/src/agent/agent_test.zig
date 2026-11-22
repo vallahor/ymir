@@ -167,7 +167,7 @@ const TestTools = struct {
     }
 
     fn hooks(t: *TestTools) tools_module.Hooks {
-        return .{ .context = t, .vtable = &.{ .before_writes = before_writes, .after_writes = after_writes, .turn_end = turn_end } };
+        return .{ .context = t, .vtable = &.{ .before_writes = before_writes, .after_writes = after_writes, .turn_end = turn_end, .idle = idle } };
     }
 
     fn from(context: *anyopaque) *TestTools {
@@ -213,6 +213,8 @@ const TestTools = struct {
     fn turn_end(context: *anyopaque) void {
         from(context).ends += 1;
     }
+
+    fn idle(_: *anyopaque) void {}
 };
 
 /// A recorded chat stream whose answer makes two calls: `bash` first, then `read`.
