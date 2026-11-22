@@ -894,7 +894,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             .width = .grow,
             .height = .{ .fixed = @as(f32, @floatFromInt(options.lines)) * ctx.metrics.line },
         });
-        const hint = if (options.open) "No items yet" else "Open a session, or press n for a new one";
+        const hint = if (options.open) "Send a prompt to start" else "Open a session, or press n for a new one";
         _ = try ymui.row_begin(ctx, @src(), .{
             .width = .grow,
             .height = .{ .fixed = ctx.metrics.line },
