@@ -142,6 +142,8 @@ pub const Renderer = struct {
     /// The last DECSCUSR shape written.
     shape: ?CaretShape = null,
     last: FrameStats = .{},
+    /// The terminal is gone (its read gave the end): the loop ends, and `wait` returns at once.
+    input_ended: bool = false,
 
     pub const support_mouse = true;
     pub const support_hover = true;
@@ -196,11 +198,11 @@ pub const Renderer = struct {
         for (0..PROBE_WAITS_MAX) |_| {
             const now = r.clock_ms();
             if (now >= deadline) break;
-            const ready = try terminal.wait(@intCast(deadline - now));
+            const ready = try terminal.wait(@intCast(deadline - now), &.{});
             if (ready.resize) try r.take_size();
             if (ready.input) try r.read_input();
             for (r.parser.take_replies()) |reply| report.add(reply);
-            if (report.done) break;
+            if (report.done or r.input_ended) break;
         }
         r.options.paint.method = report.method();
         if (report.method() == .grapheme_cluster and report.mode_2027 == 2) try terminal.grapheme_clusters_on();
@@ -329,27 +331,37 @@ pub const Renderer = struct {
     fn read_input(r: *Renderer) WaitError!void {
         const terminal = &r.terminal.?;
         var buffer: [READ_BYTES_MAX]u8 = undefined;
-        const count = try terminal.read(&buffer);
+        const count = (try terminal.read(&buffer)) orelse {
+            r.input_ended = true;
+            return;
+        };
         try r.parser.feed(r.gpa, buffer[0..count], r.clock_ms(), &r.event_list);
     }
 
-    /// Wait for input, a resize or the timeout (null: none). Extra handles come with the
-    /// wire client; now they are not watched. Off screen it returns at once.
+    /// Wait for input, a resize, one of `handles` (file descriptors, at most
+    /// `tty.HANDLES_MAX`) or the timeout (null: none). Input comes first: with events in the
+    /// list it returns `.input` also when a handle is ready, so a caller reads its handles
+    /// after each wake. Off screen, or after the terminal is gone, it returns at once.
     pub fn wait(r: *Renderer, timeout_ms: ?u32, handles: []const u32) WaitError!Wake {
-        _ = handles;
         const terminal = &(r.terminal orelse return .timeout);
+        if (r.input_ended) return .timeout;
+        if (handles.len > tty.HANDLES_MAX) return error.TooManyHandles;
+        var fds: [tty.HANDLES_MAX]std.posix.fd_t = undefined;
+        for (handles, 0..) |handle, index| fds[index] = @intCast(handle);
         var timeout = timeout_ms;
         if (r.parser.deadline_ms()) |deadline| {
             const until: u32 = @intCast(std.math.clamp(deadline - r.clock_ms(), 0, std.math.maxInt(u32)));
             timeout = if (timeout) |limit| @min(limit, until) else until;
         }
-        const ready = try terminal.wait(timeout);
+        const ready = try terminal.wait(timeout, fds[0..handles.len]);
         if (ready.resize) try r.take_size();
         if (ready.input) try r.read_input();
         try r.parser.flush(r.gpa, r.clock_ms(), &r.event_list);
         // Replies outside the probe have no reader yet.
         _ = r.parser.take_replies();
-        return if (r.event_list.events.items.len > 0) .input else .timeout;
+        if (r.event_list.events.items.len > 0) return .input;
+        if (ready.handles != 0) return .{ .handle = @ctz(ready.handles) };
+        return .timeout;
     }
 
     /// OSC 52 comes in C3; until then a copy does not reach the terminal.
@@ -401,14 +413,15 @@ test "tui title: the title drops control bytes and cuts at a codepoint boundary"
 }
 
 /// The frame loop: draw, wait, and draw again only when an event came or a timer is due. It
-/// runs until Ctrl+C.
+/// runs until Ctrl+C or the end of the terminal.
 pub fn run(r: *Renderer, ctx: *ymui.Context, app: anytype) !void {
     var schedule: Schedule = .{ .input = true };
-    // The program's loop: it ends on Ctrl+C or an error.
+    // The program's loop: it ends on Ctrl+C, the end of the terminal or an error.
     while (true) {
         for (r.event_list.events.items) |item| {
             if (is_quit(item.data)) return;
         }
+        if (r.input_ended) return;
         if (schedule.due(r.now_ms())) {
             const frame = try ymui.renderer.run_frame(ctx, r, app);
             schedule = .after_frame(&frame, r.now_ms());

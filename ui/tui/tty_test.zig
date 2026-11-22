@@ -3,10 +3,13 @@
 //! every mode that it entered.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 const posix = std.posix;
 const c = std.c;
 const test_options = @import("test_options");
+const renderer = @import("renderer.zig");
+const Wake = @import("ymui").renderer.Wake;
 
 extern "c" fn posix_openpt(flags: c_int) c_int;
 extern "c" fn grantpt(fd: c_int) c_int;
@@ -31,9 +34,62 @@ const Outcome = struct {
     after: posix.termios,
 };
 
-fn open_flags(flags: c.O) c_int {
+pub fn open_flags(flags: c.O) c_int {
     return @bitCast(@as(u32, @bitCast(flags)));
 }
+
+/// TIOCSWINSZ: the std constants of macOS do not have it.
+const SET_WINDOW_SIZE: u32 = if (builtin.os.tag.isDarwin()) 0x80087467 else 0x5414;
+
+/// A pseudo terminal: the test holds its master side; a program opens `path`.
+pub const Pty = struct {
+    master: posix.fd_t,
+    /// The test's own descriptor of the terminal: the size goes there, and the termios stays
+    /// readable after the program ends.
+    slave: posix.fd_t,
+    path_buffer: [256]u8 = undefined,
+    path_len: usize = 0,
+
+    /// A pseudo terminal of `columns` × `rows`, its master side not blocking.
+    pub fn open(pty: *Pty, columns: u16, rows: u16) !void {
+        const master = posix_openpt(open_flags(.{ .ACCMODE = .RDWR, .NOCTTY = true }));
+        if (master < 0) return error.SkipZigTest;
+        errdefer _ = c.close(master);
+        if (grantpt(master) != 0) return error.NoPseudoTerminal;
+        if (unlockpt(master) != 0) return error.NoPseudoTerminal;
+        const name = std.mem.span(ptsname(master) orelse return error.NoPseudoTerminal);
+        if (name.len >= pty.path_buffer.len) return error.NoPseudoTerminal;
+        const slave = c.open(ptsname(master).?, .{ .ACCMODE = .RDWR, .NOCTTY = true });
+        if (slave < 0) return error.NoPseudoTerminal;
+        errdefer _ = c.close(slave);
+        const window: posix.winsize = .{ .row = rows, .col = columns, .xpixel = 0, .ypixel = 0 };
+        if (c.ioctl(slave, @bitCast(SET_WINDOW_SIZE), &window) != 0) return error.NoPseudoTerminal;
+        const status_flags = c.fcntl(master, c.F.GETFL);
+        if (status_flags < 0) return error.NoPseudoTerminal;
+        if (c.fcntl(master, c.F.SETFL, status_flags | open_flags(.{ .NONBLOCK = true })) != 0) return error.NoPseudoTerminal;
+        pty.* = .{ .master = master, .slave = slave };
+        @memcpy(pty.path_buffer[0..name.len], name);
+        pty.path_buffer[name.len] = 0;
+        pty.path_len = name.len;
+    }
+
+    pub fn path(pty: *const Pty) [:0]const u8 {
+        return pty.path_buffer[0..pty.path_len :0];
+    }
+
+    /// Ends the master side: the terminal's other side reads its end.
+    pub fn close_master(pty: *Pty) void {
+        if (pty.master < 0) return;
+        _ = c.close(pty.master);
+        pty.master = -1;
+    }
+
+    pub fn close(pty: *Pty) void {
+        pty.close_master();
+        _ = c.close(pty.slave);
+        pty.* = undefined;
+    }
+};
 
 fn run_fixture(mode: []const u8, output: *[OUTPUT_BYTES_MAX]u8) !Outcome {
     if (test_options.restore_fixture.len == 0) return error.SkipZigTest;
@@ -111,6 +167,47 @@ fn expect_old_termios(outcome: Outcome) !void {
 
 fn expect_signal(sig: posix.SIG, term: std.process.Child.Term) !void {
     try testing.expectEqual(std.process.Child.Term{ .signal = sig }, term);
+}
+
+test "tui wait: the renderer wakes for a handle and for input, and the end of the terminal ends its wait" {
+    const gpa = testing.allocator;
+    var pty: Pty = undefined;
+    try pty.open(80, 24);
+    defer pty.close();
+    var r: renderer.Renderer = undefined;
+    try r.init(gpa, testing.io, 1, 1, .{});
+    defer r.deinit();
+    try r.open_terminal(.{ .path = pty.path() });
+    try testing.expectEqual(80, r.front.cols);
+    try testing.expectEqual(24, r.front.rows);
+
+    var pipe: [2]posix.fd_t = undefined;
+    try testing.expectEqual(0, c.pipe(&pipe));
+    defer for (pipe) |end| {
+        _ = c.close(end);
+    };
+    const handles = [_]u32{@intCast(pipe[0])};
+    const wait_ms = 5000;
+    try testing.expectEqual(Wake.timeout, try r.wait(0, &handles));
+    try testing.expectError(error.TooManyHandles, r.wait(0, &(@as([9]u32, @splat(handles[0])))));
+
+    try testing.expectEqual(1, c.write(pipe[1], "x", 1));
+    try testing.expectEqual(Wake{ .handle = 0 }, try r.wait(wait_ms, &handles));
+    var byte: [1]u8 = undefined;
+    try testing.expectEqual(1, c.read(pipe[0], &byte, 1));
+
+    try testing.expectEqual(1, c.write(pty.master, "a", 1));
+    try testing.expectEqual(Wake.input, try r.wait(wait_ms, &handles));
+    try testing.expect(r.event_list.events.items.len > 0);
+    r.event_list.clear();
+    try testing.expect(!r.input_ended);
+
+    // The other side closes with no hang-up signal: the read gives the end, and the waits
+    // after it return at once instead of a spin on a readable descriptor.
+    pty.close_master();
+    _ = try r.wait(wait_ms, &handles);
+    try testing.expect(r.input_ended);
+    try testing.expectEqual(Wake.timeout, try r.wait(null, &handles));
 }
 
 test "restore after a normal exit" {

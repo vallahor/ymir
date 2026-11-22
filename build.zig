@@ -263,24 +263,29 @@ fn add_ui(
     // The terminal core of Ghostty: its VT parser, its Unicode width and its terminal model.
     // Without SIMD it has no C++ dependencies; the TUI parses a few bytes per key.
     const ghostty = b.dependency("ghostty", .{ .target = target, .optimize = optimize, .simd = false });
-    const tui_imports: []const std.Build.Module.Import = &.{
-        .{ .name = "ymui", .module = ymui },
-        .{ .name = "ghostty-vt", .module = ghostty.module("ghostty-vt") },
-    };
-    // Two modules on the same sources, as for the server: only their `test_options` differ.
+    // Two modules on the same sources, as for the server: their `test_options` differ, and the
+    // test module's client has the server binary for the real-host tests of the app screen.
     const tui = b.createModule(.{
         .root_source_file = b.path("ui/tui/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = tui_imports,
+        .imports = &.{
+            .{ .name = "ymui", .module = ymui },
+            .{ .name = "ghostty-vt", .module = ghostty.module("ghostty-vt") },
+            .{ .name = "ymir_client", .module = client },
+        },
     });
     const tui_test = b.createModule(.{
         .root_source_file = b.path("ui/tui/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = tui_imports,
+        .imports = &.{
+            .{ .name = "ymui", .module = ymui },
+            .{ .name = "ghostty-vt", .module = ghostty.module("ghostty-vt") },
+            .{ .name = "ymir_client", .module = client_test },
+        },
     });
     // The restore tests start this program in a pseudo terminal and end it on each exit path.
     const restore_fixture = b.addExecutable(.{
@@ -292,13 +297,6 @@ fn add_ui(
             .imports = &.{.{ .name = "tui", .module = tui }},
         }),
     });
-    const fixture_options = b.addOptions();
-    fixture_options.addOptionPath("restore_fixture", restore_fixture.getEmittedBin());
-    const no_fixture_options = b.addOptions();
-    no_fixture_options.addOption([]const u8, "restore_fixture", "");
-    tui.addOptions("test_options", no_fixture_options);
-    tui_test.addOptions("test_options", fixture_options);
-
     const exe = b.addExecutable(.{
         .name = "ymir-tui",
         .root_module = b.createModule(.{
@@ -308,9 +306,20 @@ fn add_ui(
             .imports = &.{
                 .{ .name = "tui", .module = tui },
                 .{ .name = "ymui", .module = ymui },
+                .{ .name = "ymir_app", .module = app },
+                .{ .name = "ymir_client", .module = client },
             },
         }),
     });
+    // The app screen tests start this ymir-tui in a pseudo terminal against a real host.
+    const fixture_options = b.addOptions();
+    fixture_options.addOptionPath("restore_fixture", restore_fixture.getEmittedBin());
+    fixture_options.addOptionPath("ymir_tui", exe.getEmittedBin());
+    const no_fixture_options = b.addOptions();
+    no_fixture_options.addOption([]const u8, "restore_fixture", "");
+    no_fixture_options.addOption([]const u8, "ymir_tui", "");
+    tui.addOptions("test_options", no_fixture_options);
+    tui_test.addOptions("test_options", fixture_options);
     b.installArtifact(exe);
     // The licences of the code that goes into the binary: Ghostty (MIT) and the Unicode data
     // library it builds its tables from (MIT and Unicode-3.0).

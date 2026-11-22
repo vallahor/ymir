@@ -14,4 +14,5 @@ test {
     std.testing.refAllDecls(@This());
     _ = @import("cells_test.zig");
     _ = @import("paint_test.zig");
+    _ = @import("app_screen_test.zig");
 }

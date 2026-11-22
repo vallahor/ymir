@@ -1,7 +1,9 @@
 //! A real host for tests: the ymir-server binary built with the tests, started as a host on a
 //! private root with the fake provider. Each test owns its host, its HOME and its state, under a
 //! short /tmp root (a Unix socket path holds about 100 bytes). The client's tests and the app's
-//! tests use it; a module built with no server binary skips them.
+//! tests use it; a module built with no server binary skips them. The host listens in the
+//! socket folder of the state layout under the root (`ROOT/run/host`), so a client with
+//! `YMIR_STATE_DIR=ROOT` finds it as it finds the host of a machine.
 
 const std = @import("std");
 const test_options = @import("test_options");
@@ -68,7 +70,7 @@ pub const Fixture = struct {
         try environ_map.put("YMIR_PROVIDER_FAKE_MODELS", "m");
         try environ_map.put("YMIR_MODEL", "fake/m");
         var listen_buffer: [PATH_BYTES_MAX]u8 = undefined;
-        const listen = try std.mem.print(&listen_buffer, "unix:{s}/s", .{root_path});
+        const listen = try std.mem.print(&listen_buffer, "unix:{s}/run/host", .{root_path});
         fixture.host = try discover.start_host(io, .{
             .server_path = server,
             .args = &.{ "--listen", listen, "--project", fixture.project() },

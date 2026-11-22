@@ -159,6 +159,76 @@ test "client: a real host: after a link loss the client subscribes after its las
     try expect_answered(&timeline);
 }
 
+test "client: poll_message never waits, keeps a partial line, skips a reply, and ends with Closed" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var random: [4]u8 = undefined;
+    io.random(&random);
+    var path_buffer: [64]u8 = undefined;
+    const path = try std.mem.print(&path_buffer, "/tmp/yc_poll_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
+    const address: std.Io.net.UnixAddress = try .init(path);
+    var server = try address.listen(io, .{});
+    defer server.deinit(io);
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch |err| std.log.warn("client test: {s} stays: {t}", .{ path, err });
+
+    var client: Client = try .init(gpa, io, .{ .name = "client-test", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try client.connect(path);
+    try testing.expect(client.socket_handle() != null);
+    var peer = try server.accept(io);
+    var peer_open = true;
+    defer if (peer_open) peer.close(io);
+
+    // Nothing came: null at once.
+    try testing.expectEqual(null, try client.poll_message(arena));
+
+    const reply = "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{}}\n";
+    const event = "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"seq\":3,\"session\":\"s_1\"," ++
+        "\"type\":\"turn.started\",\"at\":\"t\",\"data\":{}}}\n";
+    const part = 30;
+    var writer = peer.writer(io, &.{});
+    // A reply nobody waits for and the first part of an event: the reply goes, the part stays.
+    try writer.interface.writeAll(reply ++ event[0..part]);
+    for (0..POLLS_MAX) |_| {
+        try testing.expectEqual(null, try client.poll_message(arena));
+        if (client.read_end == part) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try testing.expectEqual(part, client.read_end);
+    try testing.expectEqual(0, client.read_start);
+
+    // The rest of the line: the whole event.
+    try writer.interface.writeAll(event[part..]);
+    const message = for (0..POLLS_MAX) |_| {
+        if (try client.poll_message(arena)) |message| break message;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    } else return error.NoMessage;
+    try testing.expectEqual(wire.EventType.@"turn.started", message.event.type);
+    try testing.expectEqual(@as(?i64, 3), message.event.seq);
+    try testing.expectEqualStrings("s_1", message.event.session);
+
+    // The end of the link: Closed, and no handle to wait on.
+    peer.close(io);
+    peer_open = false;
+    for (0..POLLS_MAX) |_| {
+        if (client.poll_message(arena)) |none| {
+            try testing.expectEqual(null, none);
+        } else |err| {
+            try testing.expectEqual(error.Closed, err);
+            break;
+        }
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try testing.expectEqual(null, client.socket_handle());
+}
+
+/// Polls of 5 ms: 10 s for bytes to come through a local socket.
+const POLLS_MAX = 2000;
+
 /// The timeline holds the user's message and the agent's whole answer of a completed turn.
 fn expect_answered(timeline: *const timeline_module.Timeline) !void {
     try testing.expectEqual(@as(?wire.TurnStatus, .completed), timeline.turn_status);
