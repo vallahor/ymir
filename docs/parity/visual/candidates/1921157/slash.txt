@@ -1,0 +1,10 @@
+size 1400 900
+density 2
+settle
+click "Show Work"
+settle
+type "/"
+settle
+dump-color
+shot frame.png
+quit
