@@ -1098,7 +1098,8 @@ fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, offset: f32) 
                 _ = try ymui.label(ctx, @src(), visible, .{ .role = .mono, .wrap = .none });
             } else {
                 const text = clip(part);
-                try draw_code(ctx, text, @intCast(text.len - visible.len), line.start, spans, .text);
+                const skipped: u32 = @intCast(text.len - visible.len);
+                try draw_code(ctx, text, skipped, line.start, spans, .text);
             }
         },
         .failure => {
@@ -1138,7 +1139,14 @@ fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, offset: f32) 
                 _ = try ymui.label(ctx, @src(), visible, options);
             } else {
                 const text = clip(part);
-                try draw_code(ctx, text, @intCast(text.len - visible.len), line.start, spans, .muted);
+                try draw_code(
+                    ctx,
+                    text,
+                    @intCast(text.len - visible.len),
+                    line.start,
+                    spans,
+                    .muted,
+                );
             }
         },
         .diff_add, .diff_remove, .diff_context => {
@@ -1148,7 +1156,8 @@ fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, offset: f32) 
                 _ = try ymui.label(ctx, @src(), visible, .{ .role = .mono, .wrap = .none });
             } else {
                 const text = clip(part);
-                try draw_code(ctx, text, @intCast(text.len - visible.len), line.start, spans, .text);
+                const skipped: u32 = @intCast(text.len - visible.len);
+                try draw_code(ctx, text, skipped, line.start, spans, .text);
             }
         },
         .diff_meta => {
@@ -1173,7 +1182,14 @@ fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, offset: f32) 
             // The gap the other block lines have after their indent, as a space.
             try app_file.blank(ctx, @src(), indent_and_space(depth_of(row) + 1));
             const text = clip(part);
-            try draw_code(ctx, text, @intCast(text.len - visible.len), line.start, code_of(line, row), .text);
+            try draw_code(
+                ctx,
+                text,
+                @intCast(text.len - visible.len),
+                line.start,
+                code_of(line, row),
+                .text,
+            );
         },
         .more => {
             try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
@@ -1274,7 +1290,9 @@ fn draw_code(
     var position = from;
     var count: u32 = 0;
     while (position < text.len) {
-        while (index < spans.len and spans[index].start + spans[index].len <= offset + position) index += 1;
+        while (index < spans.len) : (index += 1) {
+            if (spans[index].start + spans[index].len > offset + position) break;
+        }
         count += 1;
         var options: ymui.element.LabelOptions = .{
             .key = .{ .number = count },
