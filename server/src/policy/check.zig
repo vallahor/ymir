@@ -1116,7 +1116,11 @@ test "account home: locks survive a private or absent session home" {
         try lock_mismatches(a, &policy, "write", &.{secret}, true, &failures);
         const shell_path = try a.dupe(u8, secret);
         if (windows) std.mem.replaceScalar(u8, shell_path, '\\', '/');
-        const state = try paths.join(a, .native, &.{ account, ".ymir", "ymir-nonexistent-probe-1167" });
+        const state = try paths.join(a, .native, &.{
+            account,
+            ".ymir",
+            "ymir-nonexistent-probe-1167",
+        });
         const verdict = policy.decide(.{ .kind = .file_write, .target = state });
         try testing.expectEqual(Decision.deny, verdict.decision);
         try testing.expectEqual(action.Layer.floor, verdict.layer);
@@ -1131,7 +1135,10 @@ test "account home: locks survive a private or absent session home" {
                 .tool = "read",
                 .args = "{\"path\":\"~/ymir-nonexistent-probe-1167\"}",
             }, .{});
-            const expected = try paths.join(a, .native, &.{ private, "ymir-nonexistent-probe-1167" });
+            const expected = try paths.join(a, .native, &.{
+                private,
+                "ymir-nonexistent-probe-1167",
+            });
             try testing.expect(paths.equal(.native, expected, relative.actions[0].target));
             try lock_mismatches(a, &policy, "read", &.{"~/.netrc"}, true, &failures);
             try lock_mismatches(a, &policy, "bash", &.{"cat $HOME/.netrc"}, true, &failures);

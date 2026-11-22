@@ -1133,7 +1133,8 @@ fn rm_lock(parser: *Parser, args: []const []const u8, items: []const []const u8)
         const cwd = parser.context.cwd;
         const home = parser.context.home;
         const holds_cwd = std.mem.eql(u8, path, "/") or paths.is_inside(.native, cwd, path);
-        const is_home = paths.equal(.native, path, home) or paths.equal(.native, path, parser.context.account_home);
+        const is_home = paths.equal(.native, path, home) or
+            paths.equal(.native, path, parser.context.account_home);
         if (holds_cwd or is_home) {
             const why = "rm -r on {s} (it holds the project or your home)";
             parser.lock(try std.fmt.allocPrint(parser.arena, why, .{item}));

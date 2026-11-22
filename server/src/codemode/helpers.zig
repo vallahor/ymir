@@ -118,7 +118,11 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .lines = .{ .fields = null, .usage = "lines(path or text): for line, n in lines(p) do ... end", .returns = "an iterator of (line, n)" },
     .read_lines = .{ .fields = &.{ "path", "lines" }, .usage = "read_lines{path=\"src/a.c\", lines={12, \"40-45\"}}", .returns = "{path, items={{line, text}}, total, missing, text}" },
     .around = .{ .fields = &.{ "path", "pattern", "before", "after", "max" }, .usage = "around{path=\"src/a.odin\", pattern=[=[name]=], before=3, after=12, max=20}", .returns = "the lines around each match as text" },
-    .region = .{ .fields = &.{ "path", "line", "region" }, .usage = "region{path=\"src/a.odin\", line=120}", .returns = "the definition around the line" },
+    .region = .{
+        .fields = &.{ "path", "line", "region" },
+        .usage = "region{path=\"src/a.odin\", line=120}",
+        .returns = "the definition around the line",
+    },
     .outline = .{ .fields = &.{ "path", "kinds" }, .usage = "outline{path=\"src/a.odin\"}", .returns = "the definitions of the file" },
     .refs = .{ .fields = &.{ "name", "path" }, .usage = "refs{name=\"old_name\", path=\"src\"}", .returns = "{items, text, source, by_file, summary}" },
     .where = .{ .fields = &.{ "text", "path", "glob", "max" }, .usage = "where{text=\"no such file\", path=\"src\"}", .returns = "{items, outside, text}" },
@@ -1402,7 +1406,12 @@ fn lua_around(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
     var out: std.ArrayList(u8) = .empty;
     for (windows.items, 0..) |w, i| {
         const read_args = try new_table(ev);
-        try put(ev, read_args, "limit", window_op(window_op(w.last, w.first, .subtract), one, .add));
+        try put(
+            ev,
+            read_args,
+            "limit",
+            window_op(window_op(w.last, w.first, .subtract), one, .add),
+        );
         try put(ev, read_args, "offset", w.first);
         try put(ev, read_args, "path", path);
         const part = try tostring(ev, try c.call_tool("read", value.table_value(read_args), false));
@@ -2005,7 +2014,10 @@ fn lua_signature(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const V
     const name = try text_of(ev, v);
     if (RE_NAMES.has(name)) return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, RE_SIGNATURE));
     // string.format and fmt name the same formatter in library help.
-    const named = if (std.mem.eql(u8, name, "string.format")) Named{ .helper = .fmt } else lookup(c, name);
+    const named = if (std.mem.eql(u8, name, "string.format"))
+        Named{ .helper = .fmt }
+    else
+        lookup(c, name);
     if (named == .none) return unknown_tool(ev, tool_part(name));
     return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, try signature_text(ev.arena, named)));
 }
@@ -2065,8 +2077,13 @@ fn lua_contract(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
             try put_text(ev, out, "kind", "helper");
             try put(ev, out, "args", value.table_value(unknown));
             try put(ev, out, "returns", value.table_value(returns));
-            try put_text(ev, out, "text", "json args: unknown (signature(\"json\") describes them)\n" ++
-                "json returns: unknown (signature(\"json\") describes it)");
+            try put_text(
+                ev,
+                out,
+                "text",
+                "json args: unknown (signature(\"json\") describes them)\n" ++
+                    "json returns: unknown (signature(\"json\") describes it)",
+            );
             return lib.ret1(ev, text_result(ev, out));
         }
         const tool_name = tool_part(name);

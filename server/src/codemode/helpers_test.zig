@@ -854,7 +854,11 @@ test "codemode helpers: tools.wait is the wait helper; tools.read_mail is absent
             .text = "(no output)",
             .seen = "wait {\"seconds\":1}",
         },
-        .{ .source = "tools.wait{seconds=5}", .text = "(no output)", .seen = "wait {\"seconds\":5}" },
+        .{
+            .source = "tools.wait{seconds=5}",
+            .text = "(no output)",
+            .seen = "wait {\"seconds\":5}",
+        },
         .{
             .source = "tools.wait{mail=true, call=9}",
             .text = "(no output)",
@@ -996,9 +1000,21 @@ test "codemode helpers: search, lessons and lesson send their shaped arguments t
         .{ .source = "return lessons{path='a', since=3, q='w'}", .text = "sent", .seen = "lessons {\"about\":\"w\",\"file\":\"a\",\"since\":\"3d\"}" },
         .{ .source = "return lessons{id=2, full=true, about='x'}", .text = "sent", .seen = "lessons {\"full\":true,\"id\":2}" },
         // A helper puts its correction before the result.
-        .{ .source = "return lessons{abuot='x'}", .text = "(took abuot as about)\nsent", .seen = "lessons {\"about\":\"x\"}" },
-        .{ .source = "return search{qeury='x'}.text", .text = "(took qeury as query)\nsent", .seen = "search {\"query\":\"x\"}" },
-        .{ .source = "return lesson{topic='t', symtpom='s'}", .text = "(took symtpom as symptom)\nsent", .seen = "lesson {\"symptom\":\"s\",\"topic\":\"t\"}" },
+        .{
+            .source = "return lessons{abuot='x'}",
+            .text = "(took abuot as about)\nsent",
+            .seen = "lessons {\"about\":\"x\"}",
+        },
+        .{
+            .source = "return search{qeury='x'}.text",
+            .text = "(took qeury as query)\nsent",
+            .seen = "search {\"query\":\"x\"}",
+        },
+        .{
+            .source = "return lesson{topic='t', symtpom='s'}",
+            .text = "(took symtpom as symptom)\nsent",
+            .seen = "lesson {\"symptom\":\"s\",\"topic\":\"t\"}",
+        },
         // lessons{items=true}: the items of the details
         .{ .source = "return tostring(lessons{about='x', items=true})", .text = "nil", .seen = "lessons {\"about\":\"x\"}" },
         // lesson: problem= is symptom, a rule= list its lines, files= a string is a list of one
@@ -1025,7 +1041,11 @@ test "codemode helpers: claim sends its paths through the coordination interface
         .{ .source = "return tostring(claim{'a', 'b'})", .text = "true", .seen = "claim {\"paths\":[\"a\",\"b\"]}" },
         .{ .source = "return tostring(claim{paths='a', priority=1})", .text = "true", .seen = "claim {\"paths\":[\"a\"],\"priority\":1}" },
         // busy: only the busy lines raise
-        .{ .source = "return select(2, pcall(claim, {paths={'busy'}}))", .text = "busy: a held by w1\nbusy: b held by w2", .seen = "claim {\"paths\":[\"busy\"]}" },
+        .{
+            .source = "return select(2, pcall(claim, {paths={'busy'}}))",
+            .text = "busy: a held by w1\nbusy: b held by w2",
+            .seen = "claim {\"paths\":[\"busy\"]}",
+        },
         // not granted and no busy line: the text raises
         .{ .source = "return select(2, pcall(claim, {paths={'closed'}}))", .text = "[string \"codemode\"]:1: the claim store is closed", .seen = "claim {\"paths\":[\"closed\"]}" },
         // no paths: the usage, and no call

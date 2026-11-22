@@ -63,7 +63,9 @@ const HEAD_SEARCH =
     \\Edit and check: local p="src/a.c"; claim{paths={p}}; tools.edit{path=p,edits={{oldText="a = 1",newText="a = 2"},{oldText="a = 2",newText="a = 3"}}}; local ok,report=check{paths={p}}; text(report); if not ok then return end; text(tools.bash{command="<test>"})
     \\Small projection: local r=tools.grep({pattern="main",path="src"},{structured=true}); text(pick(r,{"path","line"}))
     \\
-    \\Refactor: text(edit_files{glob="src/**/*.c",steps={{find=[=[\bold_name\b]=],with="new_name",regex=true,kinds={"code"}},{insert="#include <new.h>",after="^[#]include ",last=true}}})
+++ "\nRefactor: text(edit_files{glob=\"src/**/*.c\",steps={{find=[=[\\bold_name\\b]=]," ++
+    "with=\"new_name\",regex=true,kinds={\"code\"}},{insert=\"#include <new.h>\"," ++
+    "after=\"^[#]include \",last=true}}})\n" ++
     \\
     \\Repo state: text(git{})
     \\

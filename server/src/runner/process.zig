@@ -422,7 +422,11 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     const loaded = files.load(arena, io, std.Io.Dir.cwd(), settings_files, workspace_trust.tree()) catch return fail.send(out, session_id, "the session runner did not open: the settings did not load");
     const tmp = paths.temp_folder(arena, os, init.environ_map, folders) catch return fail.send(out, session_id, "the session runner did not open: no temporary folder");
     // A worker writes only in its own folder (its worktree): that is its workspace.
-    const account_home = paths.account_home(arena) catch return fail.send(out, session_id, "the session runner did not open: no account home for hard locks");
+    const account_home = paths.account_home(arena) catch return fail.send(
+        out,
+        session_id,
+        "the session runner did not open: no account home for hard locks",
+    );
     const roots: policy_gate.Roots = .{
         .home = folders.home,
         .account_home = account_home,
@@ -4190,7 +4194,10 @@ test "runner process: read-only mode refuses direct and computed bash at dispatc
     const child = nested.nested_ends[0];
     try testing.expect(child.is_error);
     try testing.expectEqualStrings("call_fake_1/1", child.call_id);
-    try testing.expectEqualStrings("Blocked by ymir's read-only mode (the user did not allow it).", direct.output);
+    try testing.expectEqualStrings(
+        "Blocked by ymir's read-only mode (the user did not allow it).",
+        direct.output,
+    );
     try testing.expectEqualStrings(direct.output, child.output);
     try testing.expectEqualStrings("", direct.details);
     try testing.expectEqualStrings("", child.details);
@@ -4220,7 +4227,10 @@ test "runner process: cancellation stops direct and nested bash before their mar
     });
     try testing.expect(direct.is_error);
     try testing.expectEqualStrings("interrupted", direct.output);
-    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "root/cancelled-marker", .{}));
+    try testing.expectError(
+        error.FileNotFound,
+        tmp.dir.access(testing.io, "root/cancelled-marker", .{}),
+    );
 
     const nested = try run_policy_call(arena, base, "{}", .{
         .stopped = true,
@@ -4230,7 +4240,10 @@ test "runner process: cancellation stops direct and nested bash before their mar
     });
     try testing.expect(nested.is_error);
     try testing.expect(std.mem.startsWith(u8, nested.output, "[stopped]\ncancelled"));
-    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "root/cancelled-cm-marker", .{}));
+    try testing.expectError(
+        error.FileNotFound,
+        tmp.dir.access(testing.io, "root/cancelled-cm-marker", .{}),
+    );
 }
 
 test "runner process: project scripts with -c in their arguments run" {

@@ -453,8 +453,15 @@ pub fn floor_paths(arena: std.mem.Allocator, roots: Roots) std.mem.Allocator.Err
     }
     for ([_][]const u8{ roots.home, roots.account_home }, 0..) |root, i| {
         const home = trim_separator(root);
-        if (home.len == 0 or (i == 1 and std.mem.eql(u8, home, trim_separator(roots.home)))) continue;
-        try out.append(arena, .{ .set = .ymir_state, .glob = try std.mem.concat(arena, u8, &.{ home, "/.ymir/**" }) });
+        if (home.len == 0 or
+            (i == 1 and std.mem.eql(u8, home, trim_separator(roots.home))))
+        {
+            continue;
+        }
+        try out.append(arena, .{
+            .set = .ymir_state,
+            .glob = try std.mem.concat(arena, u8, &.{ home, "/.ymir/**" }),
+        });
         for ([_][]const u8{
             "/.ssh/**",
             "/.aws/**",

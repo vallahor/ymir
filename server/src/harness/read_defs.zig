@@ -291,7 +291,11 @@ pub fn read(arena: Allocator, context: *const files.Context, args: Args, structu
         return files.open_error(arena, context, "read", full, err);
     const kind = stat.kind;
     const region = args.int("region");
-    const kinds = outline_kinds(args) orelse return files.fail(arena, "read: kinds must name definition kinds, as in kinds=[\"function\",\"method\"]", .{});
+    const kinds = outline_kinds(args) orelse return files.fail(
+        arena,
+        "read: kinds must name definition kinds, as in kinds=[\"function\",\"method\"]",
+        .{},
+    );
     const callers = args.boolean("callers");
     if (kind == .directory) {
         if (names.len > 0) return name_search(arena, context, finder, full, names, callers, structured);
@@ -336,7 +340,11 @@ fn outline_kinds(args: Args) ?KindSet {
     return kinds;
 }
 
-fn keep_kinds(arena: Allocator, entries: []const Entry, kinds: KindSet) Allocator.Error![]const Entry {
+fn keep_kinds(
+    arena: Allocator,
+    entries: []const Entry,
+    kinds: KindSet,
+) Allocator.Error![]const Entry {
     if (kinds.count() == 0) return entries;
     var kept: std.ArrayList(Entry) = .empty;
     for (entries) |entry| {
@@ -999,7 +1007,10 @@ test "read defs: kinds filters file and folder outlines" {
     try fixture.init();
     defer fixture.deinit();
     for ([_][]const u8{ "src/a.zig", "src" }) |path| {
-        const args = try testing.allocator.print("{{\"path\":\"{s}\",\"outline\":true,\"kinds\":[\"method\"]}}", .{path});
+        const args = try testing.allocator.print(
+            "{{\"path\":\"{s}\",\"outline\":true,\"kinds\":[\"method\"]}}",
+            .{path},
+        );
         defer testing.allocator.free(args);
         const result = try fixture.call(files.read, args, true);
         try testing.expect(std.mem.find(u8, result.text, "method,go") != null);
