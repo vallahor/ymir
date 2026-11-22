@@ -1,13 +1,14 @@
-//! The headless runner: `ymir --headless SCRIPT [--new | --session ID] [FOLDER]` draws the app
-//! offscreen (no window on the desktop, no focus taken) and plays a script (`gui.headless`):
-//! the user's input as ymui events, the agent's lines as wire session events, and checks on
-//! the drawn texts of the last frame. It exits 1 when a command fails.
+//! The headless runner: `ymir --headless SCRIPT [--new | --session ID] [--fixture FILE]
+//! [FOLDER]` draws the app offscreen (no window on the desktop, no focus taken) and plays a
+//! script (`gui.headless`): the user's input as ymui events, the agent's lines as wire session
+//! events, and checks on the drawn texts of the last frame. It exits 1 when a command fails.
 //!
 //! The agent is scripted: the runner is the app's link. It does what a frame asks
 //! (`App.take_intent`) without a host, logs each request as the agent command it stands for
 //! (`agent-expect` reads the log), and turns each `agent {...}` line into the wire lines a host
 //! would send (`headless_agent.Translator`), which the app reads with the client's decoder and
-//! `link.apply`, as it reads a host's.
+//! `link.apply`, as it reads a host's. `--fixture FILE` gives it the host's sessions to start
+//! with (`gui.headless_fixture`).
 
 const std = @import("std");
 const gui = @import("gui");
@@ -39,6 +40,8 @@ pub const Options = struct {
     folder: []const u8 = ".",
     new: bool = false,
     session: ?[]const u8 = null,
+    /// `--fixture FILE`: the host's sessions the script starts with (`gui.headless_fixture`).
+    fixture: ?[]const u8 = null,
     display: gui.settings.Display = .{},
     /// `YMIR_HEADLESS_REAL=1`: the app talks to the real host (started for the folder when
     /// none listens), whose agents run on the model the environment names.
@@ -93,6 +96,8 @@ const SESSION_ID_BYTES_MAX = 64;
 const SESSIONS_MAX = 64;
 /// The wire lines one scripted session keeps for its next open.
 const SESSION_LINES_BYTES_MAX = 16 << 20;
+/// The title bytes the scripted sessions keep, all updates together.
+const TITLES_BYTES_MAX = 1 << 20;
 
 /// The ymui icon of each script icon name; `.none`: the GUI does not draw it.
 const icon_table = table: {
@@ -275,6 +280,8 @@ const ScriptedSession = struct {
     id_len: u8,
     started: bool,
     status: wire.SessionStatus,
+    /// The last title a `session.updated` gave, in `Runner.titles`; the sidebar lists it.
+    title: headless.Span,
     translator: agent.Translator,
     lines: std.ArrayList(u8),
 };
@@ -296,6 +303,7 @@ const Runner = struct {
     scripted: std.MultiArrayList(ScriptedSession) = .empty,
     sent: std.MultiArrayList(Sent) = .empty,
     sent_bytes: std.ArrayList(u8) = .empty,
+    titles: std.ArrayList(u8) = .empty,
     /// The error text of the next command of each type (`agent-fail`).
     fails: std.EnumArray(CommandType, ?headless.Span) = .initFill(null),
     message: [MESSAGE_BYTES_MAX]u8 = undefined,
@@ -316,6 +324,7 @@ const Runner = struct {
         runner.scripted.deinit(runner.gpa);
         runner.sent.deinit(runner.gpa);
         runner.sent_bytes.deinit(runner.gpa);
+        runner.titles.deinit(runner.gpa);
         runner.arena_state.deinit();
     }
 
@@ -388,6 +397,7 @@ const Runner = struct {
             .id_len = @intCast(id.len),
             .started = started,
             .status = .idle,
+            .title = .empty,
             .translator = .{},
             .lines = .empty,
         };
@@ -403,13 +413,15 @@ const Runner = struct {
         const summaries = try arena.alloc(wire.SessionSummary, runner.scripted.len);
         const started = runner.scripted.items(.started);
         const statuses = runner.scripted.items(.status);
+        const titles = runner.scripted.items(.title);
         var listed: usize = 0;
         var index = runner.scripted.len;
         while (index > 0) {
             index -= 1;
             if (!started[index]) continue;
             const id = runner.scripted_id(@intCast(index));
-            summaries[listed] = .{ .id = id, .status = statuses[index] };
+            const title = runner.titles.items[titles[index].start..][0..titles[index].len];
+            summaries[listed] = .{ .id = id, .title = title, .status = statuses[index] };
             listed += 1;
         }
         try runner.app.set_sessions(summaries[0..listed]);
@@ -456,13 +468,14 @@ const Runner = struct {
             ));
         }
         try kept.appendSlice(runner.gpa, lines);
-        try runner.take_status(index, lines);
+        try runner.take_updates(index, lines);
         const open = runner.scripted_current() orelse return;
         if (open == index) try runner.apply_lines(lines);
     }
 
-    /// The status of the last `session.updated` in `lines`, for session `index`.
-    fn take_status(runner: *Runner, index: u32, lines: []const u8) !void {
+    /// The status and the title of each `session.updated` in `lines`, for session `index`: the
+    /// sidebar lists them, as a host's list does.
+    fn take_updates(runner: *Runner, index: u32, lines: []const u8) !void {
         const arena = runner.arena_state.allocator();
         const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
         var rest = std.mem.splitScalar(u8, lines, '\n');
@@ -477,9 +490,65 @@ const Runner = struct {
             const Data = wire.SessionUpdatedData;
             const parsed = std.json.parseFromValueLeaky(Data, arena, event.data, options);
             const data = parsed catch continue;
+            if (data.title) |title| try runner.set_title(index, title);
             const status = data.status orelse continue;
             runner.scripted.items(.status)[index] = status;
             runner.app.set_status(runner.scripted_id(index), status);
+        }
+    }
+
+    fn set_title(runner: *Runner, index: u32, title: []const u8) !void {
+        if (title.len > TITLES_BYTES_MAX - runner.titles.items.len) {
+            return runner.fail(std.fmt.comptimePrint(
+                "the sessions got more than {d} bytes of titles",
+                .{TITLES_BYTES_MAX},
+            ));
+        }
+        const start: u32 = @intCast(runner.titles.items.len);
+        try runner.titles.appendSlice(runner.gpa, title);
+        runner.scripted.items(.title)[index] = .{ .start = start, .len = @intCast(title.len) };
+        if (runner.scripted.items(.started)[index]) try runner.list_sessions();
+    }
+
+    /// `--fixture FILE`: each line goes to its session, which is listed at once. A session's
+    /// place in the list is where its first line comes: a later one is above, as in a host's
+    /// list of the newest first. Its lines replay when it opens.
+    fn load_fixture(runner: *Runner, path: []const u8) !void {
+        const fixture = gui.headless_fixture;
+        const limit: std.Io.Limit = .limited(fixture.FILE_BYTES_MAX);
+        const read = std.Io.Dir.cwd().readFileAlloc(runner.io, path, runner.gpa, limit);
+        const bytes = read catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return runner.fail(try runner.scratch().print(
+                "fixture {s}: {t}",
+                .{ path, err },
+            )),
+        };
+        defer runner.gpa.free(bytes);
+        var rest = std.mem.splitScalar(u8, bytes, '\n');
+        var number: u32 = 0;
+        while (rest.next()) |line| {
+            number += 1;
+            if (number > fixture.LINES_MAX) {
+                return runner.fail(std.fmt.comptimePrint(
+                    "a fixture has more than {d} lines",
+                    .{fixture.LINES_MAX},
+                ));
+            }
+            if (line.len == 0) continue;
+            defer _ = runner.arena_state.reset(.retain_capacity);
+            var unknown: []const u8 = "";
+            const decoded = fixture.decode_line(runner.scratch(), line, &unknown);
+            const kept = decoded catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => |bad| return runner.fail(try runner.scratch().print(
+                    "fixture {s}:{d}: {t} {s}",
+                    .{ path, number, bad, unknown },
+                )),
+            };
+            const index = runner.scripted_find(kept.session) orelse
+                try runner.scripted_add(kept.session, true);
+            try runner.deliver(index, try runner.scratch().print("{s}\n", .{line}));
         }
     }
 
@@ -517,6 +586,8 @@ const Runner = struct {
         sent: CommandType,
         /// The sidebar lists the open session.
         listed,
+        /// The open session's id ends with this text.
+        session: []const u8,
         time,
     };
 
@@ -534,6 +605,10 @@ const Runner = struct {
                 .listed => listed: {
                     const id = runner.app.current() orelse break :listed false;
                     break :listed runner.app.find_session(id) != null;
+                },
+                .session => |suffix| session: {
+                    const id = runner.app.current() orelse break :session false;
+                    break :session std.mem.endsWith(u8, id, suffix);
                 },
                 .time => false,
             };
@@ -608,8 +683,12 @@ const Runner = struct {
                 try runner.log_sent(.get_commands, "{\"type\":\"get_commands\"}");
                 return .{ .command = .get_commands };
             },
+            // An open asks the host for the session's history.
+            .open => {
+                try runner.log_sent(.get_messages, "{\"type\":\"get_messages\"}");
+                return .{ .command = .get_messages };
+            },
             .none,
-            .open,
             .create,
             .write_setting,
             .find_files,
@@ -723,8 +802,8 @@ const Runner = struct {
         }
     }
 
-    /// The open scripted session that `agent` and `agent-exit` (`word`) go to; `session`, when
-    /// given, ends its id.
+    /// The scripted session that `agent` and `agent-exit` (`word`) go to: the one on screen,
+    /// or, when `session` is given, the one whose id ends with it (also in the background).
     fn agent_session(runner: *Runner, word: []const u8, session: headless.Span) !u32 {
         if (runner.real != null) {
             return runner.fail(try runner.scratch().print(
@@ -732,12 +811,17 @@ const Runner = struct {
                 .{word},
             ));
         }
+        if (session.len > 0) {
+            const suffix = runner.text(session);
+            for (0..runner.scripted.len) |index| {
+                const id = runner.scripted_id(@intCast(index));
+                if (std.mem.endsWith(u8, id, suffix)) return @intCast(index);
+            }
+            const format = "{s}@{s}: no session matches";
+            return runner.fail(try runner.scratch().print(format, .{ word, suffix }));
+        }
         const current = runner.app.current() orelse
             return runner.fail(try runner.scratch().print("{s}: no session is open", .{word}));
-        if (session.len > 0 and !std.mem.endsWith(u8, current, runner.text(session))) {
-            const format = "{s}@{s}: no open session matches";
-            return runner.fail(try runner.scratch().print(format, .{ word, runner.text(session) }));
-        }
         return runner.scripted_find(current) orelse
             runner.fail(try runner.scratch().print(
                 "{s}: the open session is not scripted",
@@ -1144,6 +1228,15 @@ const Runner = struct {
                 }
             },
             .wait_ms => |ms| _ = try runner.wait_until(.time, ms),
+            .wait_session => |item| {
+                const suffix = runner.text(item.session);
+                if (!try runner.wait_until(.{ .session = suffix }, item.timeout_ms)) {
+                    return runner.fail(try runner.scratch().print(
+                        "the open session is not {s} after {d} ms",
+                        .{ suffix, item.timeout_ms },
+                    ));
+                }
+            },
             .wait_gone => |item| {
                 if (!try runner.wait_until(.{ .gone = item.target }, item.timeout_ms)) {
                     return runner.fail(try runner.scratch().print(
@@ -1555,6 +1648,22 @@ pub fn run(
     var client_live = false;
     defer if (client_live) client.deinit();
     var project_buffer: [PROJECT_ID_BYTES_MAX]u8 = undefined;
+    if (options.fixture) |path| {
+        if (options.real) {
+            try err_out.print("FAIL {s}: a fixture is for the scripted link\n", .{options.script});
+            try err_out.flush();
+            return 1;
+        }
+        runner.load_fixture(path) catch |err| switch (err) {
+            error.Failed => {
+                const message = runner.message[0..runner.message_len];
+                try err_out.print("FAIL {s}: {s}\n", .{ options.script, message });
+                try err_out.flush();
+                return 1;
+            },
+            else => |other| return other,
+        };
+    }
     if (options.real) {
         const environ_map = options.environ_map.?;
         client = try .init(gpa, io, .{ .name = "ymir" });
@@ -1585,7 +1694,7 @@ pub fn run(
             try runner.perform();
         }
     } else if (options.session) |id| {
-        const index = try runner.scripted_add(id, true);
+        const index = runner.scripted_find(id) orelse try runner.scripted_add(id, true);
         try runner.open_session(index);
     } else {
         // The launch's session is lazy: it starts at its first prompt, its first agent line or

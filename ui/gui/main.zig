@@ -48,7 +48,7 @@ const USAGE =
     \\            [DISPLAY]
     \\       ymir --conformance [--size WxH] [--scale N]
     \\       ymir --diff A B [--out FILE] [--tolerance N] [--changed-max N]
-    \\       ymir --headless SCRIPT [--new | --session ID] [DISPLAY] [FOLDER]
+    \\       ymir --headless SCRIPT [--new | --session ID] [--fixture FILE] [DISPLAY] [FOLDER]
     \\DISPLAY: [--reduce-motion] [--font-scale PERCENT]
     \\
 ;
@@ -95,6 +95,7 @@ pub fn main(init: std.process.Init) !u8 {
             .folder = options.folder,
             .new = options.new,
             .session = options.session,
+            .fixture = if (options.fixture.len > 0) options.fixture else null,
             .display = options.display,
             .real = real_of(init.environ_map),
             .environ_map = init.environ_map,
@@ -204,7 +205,8 @@ fn options_of(args: []const []const u8) error{Usage}!Arguments {
                     options.display.font_scale_percent = try gui.settings.font_scale_of(value);
                 },
                 .headless => {
-                    if (mode_given) return error.Usage;
+                    // A `--fixture` before it is the headless run's fixture.
+                    if (mode_given and options.mode != .fixture) return error.Usage;
                     mode_given = true;
                     options.mode = .headless;
                     options.script = value;
@@ -216,6 +218,11 @@ fn options_of(args: []const []const u8) error{Usage}!Arguments {
             if (mode_given) return error.Usage;
             mode_given = true;
             options.mode = if (arg[2] == 'g') .gallery else .conformance;
+        } else if (std.mem.eql(u8, arg, "--fixture") and options.mode == .headless) {
+            // The headless run's fixture: the host's sessions the script starts with.
+            if (options.fixture.len > 0 or index + 1 == args.len) return error.Usage;
+            index += 1;
+            options.fixture = args[index];
         } else if (std.mem.eql(u8, arg, "--fixture") or std.mem.eql(u8, arg, "--diff")) {
             if (mode_given) return error.Usage;
             mode_given = true;

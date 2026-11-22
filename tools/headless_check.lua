@@ -43,6 +43,10 @@ local POLL_MS = 20
 local READY_MS = 10000
 local REAL = env.get("YMIR_HEADLESS_REAL") == "1"
 local SERVER = absolute(env.get("YMIR_SERVER") or path.join(path.dir(gui), "ymir-server"))
+-- The fixture builders (`tools/headless_fixture.lua`): a script with one starts in its
+-- BASE/launch with `--fixture BASE/fixture.jsonl`.
+local FIXTURES = absolute("tools/headless_fixture.lua")
+local FIXTURE_TIMEOUT_S = 120
 
 local passed, failed, skipped = 0, 0, 0
 local function skip(name, why)
@@ -146,8 +150,46 @@ local function vars_of(index)
   return vars, path.join(base, "work")
 end
 
+-- The scripts that have a fixture builder.
+local function fixture_names()
+  if not fs.exists(SERVER) then
+    io.stderr:write("headless: no ymir-server at " .. SERVER .. " (the fixture builders)\n")
+    os.exit(2)
+  end
+  local r = proc.run({ SERVER, "script", FIXTURES, "--list" }, { timeout = FIXTURE_TIMEOUT_S })
+  if not r.ok then
+    io.stderr:write("headless: " .. FIXTURES .. " --list: " .. tostring(r.error) .. "\n"
+      .. tostring(r.stderr))
+    os.exit(2)
+  end
+  local names = {}
+  for name in r.stdout:gmatch("[^\n]+") do names[name] = true end
+  return names
+end
+
+-- Builds the job's fixture in its BASE: the app starts in BASE/launch with the fixture and the
+-- builder's arguments. Nil and why when the builder failed.
+local function build_fixture(job, index, vars)
+  local base = path.join(root, tostring(index))
+  local r = proc.run({ SERVER, "script", FIXTURES, job.name, base },
+    { timeout = FIXTURE_TIMEOUT_S, env = { HOME = vars.HOME } })
+  if not r.ok then
+    return nil, "fixture: " .. tostring(r.error) .. "\n" .. tail_of({}, r.stderr)
+  end
+  job.fixture = path.join(base, "fixture.jsonl")
+  job.fixture_args = {}
+  for a in r.stdout:gmatch("[^\n]+") do job.fixture_args[#job.fixture_args + 1] = a end
+  job.project = path.join(base, "launch")
+  return job.project
+end
+
 local function start(job, index, vars, work)
   local argv = { "nice", "-n", "10", gui, "--headless", job.file }
+  if job.fixture then
+    argv[#argv + 1] = "--fixture"
+    argv[#argv + 1] = job.fixture
+    for _, a in ipairs(job.fixture_args) do argv[#argv + 1] = a end
+  end
   if job.project then argv[#argv + 1] = job.project end
   local handle, err = proc.spawn(clean(argv, vars), { cwd = work })
   if not handle then
@@ -225,6 +267,7 @@ local function body()
   else
     names = all_scripts()
   end
+  local fixtures = fixture_names()
   local queue = {}
   for _, name in ipairs(names) do
     local file = name
@@ -243,7 +286,8 @@ local function body()
       elseif REAL and not real then
         skip(short, "not a real-host script (no `# real` first line)")
       else
-        queue[#queue + 1] = { name = short, file = file, real = real }
+        queue[#queue + 1] = { name = short, file = file, real = real,
+          has_fixture = fixtures[short] }
       end
     end
   end
@@ -261,6 +305,10 @@ local function body()
         ready, why = pcall(function() vars, work, extra = real_setup(job, next_index) end)
       else
         vars, work = vars_of(next_index)
+        if job.has_fixture then
+          local launch, why_not = build_fixture(job, next_index, vars)
+          ready, why, work = launch ~= nil, why_not, launch or work
+        end
       end
       job.extra = extra
       if not ready then

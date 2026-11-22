@@ -474,6 +474,7 @@ fn add_gui(
             .{ .name = "sdl", .module = sdl },
             .{ .name = "stb_truetype", .module = stb_header.createModule() },
             .{ .name = "fonts", .module = fonts },
+            .{ .name = "ymir_client", .module = modules.client },
         },
     });
     const rasterizer = c_library(b, target, "stb_truetype");
