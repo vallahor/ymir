@@ -524,19 +524,29 @@ pub const Palette = struct {
         return palette.level_rows(.root, needle, status, buffer);
     }
 
-    pub fn slash_rows(palette: *const Palette, needle: []const u8, buffer: *[ROWS_MAX]Row) []const Row {
+    pub fn slash_rows(
+        palette: *const Palette,
+        needle: []const u8,
+        buffer: *[ROWS_MAX]Row,
+    ) []const Row {
         var count: usize = 0;
         for (std.enums.values(Builtin)) |builtin| {
-            buffer[count] = .{ .label = @tagName(builtin), .detail = descriptions.get(builtin),
-                .action = .{ .builtin = builtin } };
+            buffer[count] = .{
+                .label = @tagName(builtin),
+                .detail = descriptions.get(builtin),
+                .action = .{ .builtin = builtin },
+            };
             count += 1;
         }
         for (palette.entries.items, 0..) |entry, index| {
             if (entry.kind == .model or entry.builtin != null) continue;
             if (entry.kind == .skill and (!palette.skill_rows or
                 !std.mem.startsWith(u8, needle, SKILL_PREFIX))) continue;
-            buffer[count] = .{ .label = palette.text(entry.name), .detail = palette.text(entry.detail),
-                .action = .{ .insert = @intCast(index) } };
+            buffer[count] = .{
+                .label = palette.text(entry.name),
+                .detail = palette.text(entry.detail),
+                .action = .{ .insert = @intCast(index) },
+            };
             count += 1;
         }
         // Front-end navigation stays reachable by typing its name, outside command discovery.
