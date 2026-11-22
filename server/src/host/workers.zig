@@ -1,8 +1,9 @@
 //! The host side of the workers: one scheduler per project, run on the host's loop thread.
 //! The host's bell (a UDP socket on 127.0.0.1) is a loop source: a ring makes the host read
 //! the request rows and the mail of every open project at once. A slice timer reads them
-//! too, so a lost ring costs at most `bell.SLICE_MS`. Worktree preparation runs on the
-//! host's pool, off the request path; its end comes back through the pool's signal.
+//! too, so a lost ring costs at most `bell.SLICE_MS`. Worktree preparation, cleanup checks and
+//! the head reads of held risk reviews run on the host's pool, off the request path; their end
+//! comes back through the pool's signal.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -101,6 +102,7 @@ pub const Project = struct {
     scheduler: Scheduler = undefined,
     prep: prep_module.Prep = undefined,
     cleaner: cleanup_module.Cleaner = undefined,
+    heads: risk_review.HeadReads = undefined,
     /// The pinned worker runner binary of this host's build; empty: the unpinned path.
     exe: [pin_module.PATH_MAX]u8 = undefined,
     exe_len: u32 = 0,
@@ -169,7 +171,8 @@ pub fn open(h: *Host, index: u32, create: bool) bool {
         unused.close();
         return false;
     };
-    project.* = .{ .open = true, .h = h, .index = index, .db = db, .prep = prep, .cleaner = cleaner };
+    const heads: risk_review.HeadReads = .init(h.gpa, h.io, .of_pool(h.pool), host.token(.worker_head, index, 0, 0));
+    project.* = .{ .open = true, .h = h, .index = index, .db = db, .prep = prep, .cleaner = cleaner, .heads = heads };
     // The sessions of older servers get their rows for project/sessions.
     _ = host.session_index.backfill(h.gpa, h.io, db, root);
     open_plugins(h, project, root);
@@ -272,7 +275,7 @@ fn serve(project: *Project) void {
         break :none 0;
     };
     project.scheduler.check_mail() catch |err| std.log.warn("workers: the mail check failed: {t}", .{err});
-    risk_review.step(&project.scheduler, project.h.io);
+    risk_review.step(&project.scheduler, &project.heads);
     if (served > 0) project.cleaner.kick();
     project.cleaner.sweep(&project.scheduler, project.scheduler.clock.wall_ms());
 }
@@ -330,12 +333,23 @@ pub fn cleaned(h: *Host, index: u32, token: host.Token) void {
     project.cleaner.finish(&project.scheduler, token) catch |err| std.log.warn("workers: a cleanup check was not taken: {t}", .{err});
 }
 
-/// Answers whether a preparation or cleanup job still runs on the pool.
+/// A head read of project `index` came back from the pool: its held review moves on now.
+pub fn head_read(h: *Host, index: u32, token: host.Token) void {
+    if (index >= h.workers.len) return;
+    const project = &h.workers[index];
+    if (!project.open or !project.heads.owns(token)) return;
+    project.heads.finish(token);
+    risk_review.step(&project.scheduler, &project.heads);
+    start_pending(h);
+}
+
+/// Answers whether a preparation, cleanup or head read job still runs on the pool.
 pub fn any_preparing(h: *const Host) bool {
     for (h.workers) |*project| {
         if (!project.open) continue;
         for (project.prep.jobs) |job| if (job.used) return true;
         if (project.cleaner.busy()) return true;
+        if (project.heads.busy()) return true;
     }
     return false;
 }

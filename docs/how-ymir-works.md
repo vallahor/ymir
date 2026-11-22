@@ -568,6 +568,9 @@ the end (`server/src/workers/risk_review.zig`).
   agent's model list, wrapping around; when the provider lists no other model it takes the worker's own, and the
   notice says so. Its brief names the reasons and the reviewed range `git diff FORK HEAD`, with HEAD read again
   when the reviewer starts. Its usage counts in the worker's subtree; its own end mail is marked read.
+- The host reads the checkout's HEAD (and the `--stat` of a moved head) on its pool, never on its loop: at most 4
+  reads run at once per project (`HEAD_READS_MAX`). A review whose read runs, or waits for a free read, stays
+  pending; the read's end moves it on at once. A slow git delays only its own review, never a reply.
 - The reviewer's answer, trimmed and cut at 6000 bytes on a character, is the verdict. A reviewer that ends with no
   answer gives `review failed: the reviewer ended (...)`; one that runs past `review_timeout` minutes (default 15)
   is cancelled and gives `review failed: timed out after N min`. In each case the held notice goes, with
@@ -593,6 +596,7 @@ A reviewer never stops the end: every outcome releases the notice. Tests:
 `server/src/workers/risk_review.zig` "risk review: a held notice survives a host restart; the review goes on and releases it",
 `server/src/workers/risk_review.zig` "risk review: the reviewer's model is the next listed model of the worker's provider, else the worker's own",
 `server/src/workers/risk_review.zig` "risk review: a head that moves during a round starts the next one; after the last the notice says review again",
+`server/src/workers/risk_review.zig` "risk review: a slow head read holds only its review; the step does not wait, and at most 4 reads run",
 `server/src/runner/coordination.zig` "risk review: wait{} on a held worker ends only at the release and gives the verdict" and
 `server/src/runner/coordination.zig` "risk review: wait{} on a done worker says its review runs; a finished review follows its answer".
 

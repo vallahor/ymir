@@ -1335,6 +1335,11 @@ const TestHost = struct {
     fn kill(_: *anyopaque, _: *const run_module.Run) void {}
     fn begin(_: *anyopaque, _: u32, _: *const run_module.Run) void {}
 
+    /// Its runs have no checkout: no head read is ever submitted.
+    fn no_reads(_: *anyopaque, _: @import("../loop/pool.zig").Job) error{ QueueFull, Stopping }!void {
+        return error.Stopping;
+    }
+
     fn ring(context: *anyopaque, who: []const u8) void {
         const host: *TestHost = @ptrCast(@alignCast(context));
         var ports_buffer: [4]u16 = undefined;
@@ -1518,13 +1523,14 @@ fn review_later(host: *TestHost, run: u32) void {
 
 fn review_later_steps(host: *TestHost, run: u32) !void {
     try testing.io.sleep(.fromMilliseconds(100), .awake);
-    risk_review.step(&host.scheduler, testing.io);
+    var reads: risk_review.HeadReads = .init(testing.allocator, testing.io, .{ .context = host, .submit_fn = TestHost.no_reads }, 0);
+    risk_review.step(&host.scheduler, &reads);
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const review = try risk_review.Review.decode(arena_state.allocator(), host.scheduler.actor.get(run).risk_review);
     const reviewer = host.scheduler.actor.find(review.run) orelse return error.NoReviewer;
     try host.scheduler.send(.{ .turn_ended = .{ .run = reviewer, .end = .{ .done = "no findings\nVerdict: approve" } } });
-    risk_review.step(&host.scheduler, testing.io);
+    risk_review.step(&host.scheduler, &reads);
 }
 
 test "risk review: wait{} on a held worker ends only at the release and gives the verdict" {
