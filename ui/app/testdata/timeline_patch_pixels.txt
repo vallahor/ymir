@@ -42,18 +42,8 @@ rectangle 224,220 576x20 color=diff_add radius=none
 text 244,220 24x16 role=mono color=text "+x2"
 text 244,240 280x16 role=mono color=faint "\\ patch cut: 3 more lines not shown"
 text 244,260 200x16 role=mono color=faint "\\ 1 more change not shown"
-text 248,280 128x16 role=mono color=text "tools.edit{path="
-text 376,280 56x16 role=mono color=success "\"a.zig\""
-text 432,280 72x16 role=mono color=text ",oldText="
-text 504,280 40x16 role=mono color=success "\"one\""
-text 544,280 72x16 role=mono color=text ",newText="
-text 616,280 40x16 role=mono color=success "\"two\""
-text 656,280 8x16 role=mono color=text "}"
-text 248,300 136x16 role=mono color=text "tools.write{path="
-text 384,300 56x16 role=mono color=success "\"b.zig\""
-text 440,300 72x16 role=mono color=text ",content="
-text 512,300 24x16 role=mono color=success "\"x\""
-text 536,300 8x16 role=mono color=text "}"
+text 248,280 416x16 role=mono color=text "tools.edit{path=\"a.zig\",oldText=\"one\",newText=\"two\"}"
+text 248,300 296x16 role=mono color=text "tools.write{path=\"b.zig\",content=\"x\"}"
 text 244,320 8x16 role=ui color=muted "›" icon=chevron_right
 text 256,320 8x16 role=ui color=success "✓"
 text 268,320 32x16 role=bold color=text "edit"
@@ -63,11 +53,19 @@ text 236,340 8x16 role=ui color=success "✓"
 text 248,340 32x16 role=bold color=text "edit"
 text 284,340 384x16 role=ui color=muted "{\"path\":\"c.zig\",\"oldText\":\"old\",\"newText\":\"new\"}"
 text 244,360 120x16 role=mono color=faint "@@ -3,3 +3,3 @@"
-text 244,380 112x16 role=mono color=text " fn f() void {"
+text 244,380 24x16 role=mono color=text " fn" code=keyword
+text 272,380 16x16 role=mono color=text " f" code=function
+text 292,380 24x16 role=mono color=text "() "
+text 320,380 32x16 role=mono color=text "void" code=type
+text 356,380 16x16 role=mono color=text " {"
 rectangle 224,400 576x20 color=diff_remove radius=none
-text 244,400 88x16 role=mono color=text "-    old();"
+text 244,400 40x16 role=mono color=text "-    "
+text 288,400 24x16 role=mono color=text "old" code=function
+text 316,400 24x16 role=mono color=text "();"
 rectangle 224,420 576x20 color=diff_add radius=none
-text 244,420 88x16 role=mono color=text "+    new();"
+text 244,420 40x16 role=mono color=text "+    "
+text 288,420 24x16 role=mono color=text "new" code=function
+text 316,420 24x16 role=mono color=text "();"
 text 244,440 16x16 role=mono color=text " }"
 text 224,460 8x16 role=ui color=muted "›" icon=chevron_right
 text 236,460 8x16 role=ui color=success "✓"

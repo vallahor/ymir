@@ -4,31 +4,34 @@ scissor_start 0,0 80x16
 text 0,0 1x1 role=ui color=muted "›" icon=chevron_right
 text 2,0 1x1 role=ui color=success "✓"
 text 4,0 8x1 role=bold color=text "codemode"
-text 3,1 22x1 role=mono color=faint "-- rename in two files"
-text 3,2 5x1 role=mono color=accent "local"
-text 8,2 10x1 role=mono color=text " paths = {"
-text 18,2 7x1 role=mono color=success "\"a.zig\""
+text 3,1 22x1 role=mono color=text "-- rename in two files" code=comment
+text 3,2 5x1 role=mono color=text "local" code=keyword
+text 8,2 9x1 role=mono color=text " paths = "
+text 17,2 1x1 role=mono color=text "{" code=punct_bracket
+text 18,2 7x1 role=mono color=text "\"a.zig\"" code=string
 text 25,2 2x1 role=mono color=text ", "
-text 27,2 7x1 role=mono color=success "'b.zig'"
-text 34,2 1x1 role=mono color=text "}"
-text 3,3 3x1 role=mono color=accent "for"
+text 27,2 7x1 role=mono color=text "'b.zig'" code=string
+text 34,2 1x1 role=mono color=text "}" code=punct_bracket
+text 3,3 3x1 role=mono color=text "for" code=keyword_control
 text 6,3 5x1 role=mono color=text " i = "
-text 11,3 1x1 role=mono color=warning "1"
+text 11,3 1x1 role=mono color=text "1" code=number
 text 12,3 9x1 role=mono color=text ", #paths "
-text 21,3 2x1 role=mono color=accent "do"
-text 3,4 40x1 role=mono color=text "  tools.edit{path = paths[i], oldText = "
-text 43,4 3x1 role=mono color=success "\"x\""
+text 21,3 2x1 role=mono color=text "do" code=keyword_control
+text 3,4 8x1 role=mono color=text "  tools."
+text 11,4 4x1 role=mono color=text "edit" code=function
+text 15,4 28x1 role=mono color=text "{path = paths[i], oldText = "
+text 43,4 3x1 role=mono color=text "\"x\"" code=string
 text 46,4 12x1 role=mono color=text ", newText = "
-text 58,4 3x1 role=mono color=success "[[y"
-text 3,5 3x1 role=mono color=success "z]]"
+text 58,4 3x1 role=mono color=text "[[y" code=string
+text 3,5 3x1 role=mono color=text "z]]" code=string
 text 6,5 1x1 role=mono color=text "}"
-text 3,6 3x1 role=mono color=accent "end"
-text 3,7 13x1 role=mono color=faint "--[==[ a long"
-text 3,8 12x1 role=mono color=faint "comment ]==]"
-text 15,8 7x1 role=mono color=accent " return"
-text 22,8 5x1 role=mono color=warning " 0x1F"
+text 3,6 3x1 role=mono color=text "end" code=keyword
+text 3,7 13x1 role=mono color=text "--[==[ a long" code=comment
+text 3,8 12x1 role=mono color=text "comment ]==]" code=comment
+text 15,8 7x1 role=mono color=text " return" code=keyword_control
+text 22,8 5x1 role=mono color=text " 0x1F" code=number
 text 27,8 3x1 role=mono color=text " + "
-text 30,8 5x1 role=mono color=warning "2.5e3"
+text 30,8 5x1 role=mono color=text "2.5e3" code=number
 text 3,9 13x1 role=mono color=faint "… 1 more line"
 text 3,10 1x1 role=ui color=muted "›" icon=chevron_right
 text 5,10 1x1 role=ui color=success "✓"

@@ -270,13 +270,17 @@ test "app timeline: an edit's diff block shows 8 lines and Enter shows all, in p
     try diff_frames("timeline_diff_pixels.txt", "timeline_diff_open_pixels.txt", frame_metrics);
 }
 
-/// A codemode call with a 9-line script and the edit call it ran.
+/// A codemode call with a 9-line script, its code spans (a long string and a long comment over
+/// two lines each), and the edit call it ran.
 const script_snapshot_json =
     \\{"snapshot_seq":3,"session":{"id":"s_beta","status":"idle","last_seq":3},
     \\ "items":[
     \\  {"id":"i_1","kind":"tool_call","status":"completed","data":{"tool":"codemode","args":{"code":
     \\   "-- rename in two files\nlocal paths = {\"a.zig\", 'b.zig'}\nfor i = 1, #paths do\n  tools.edit{path = paths[i], oldText = \"x\", newText = [[y\nz]]}\nend\n--[==[ a long\ncomment ]==] return 0x1F + 2.5e3\ntext(\"done\")\n"},
-    \\   "output":"done","x-ymir/call_id":"c_1"}},
+    \\   "output":"done","x-ymir/call_id":"c_1","x-ymir/highlight":[{"field":"args.code","spans":[
+    \\    [0,22,12],[23,5,1],[37,1,14],[38,7,8],[47,7,8],[54,1,14],[56,3,2],[64,1,10],[74,2,2],
+    \\    [85,4,5],[117,3,8],[132,7,8],[141,3,1],[145,26,12],[172,6,2],[179,4,10],[186,5,10],
+    \\    [192,4,5],[197,6,8]]}]}},
     \\  {"id":"i_2","kind":"tool_call","status":"completed","data":{"tool":"edit","args":{"path":"a.zig","oldText":"x","newText":"y\nz"},
     \\   "parent":"i_1","x-ymir/call_id":"c_1/1"}}
     \\ ]}
@@ -301,18 +305,19 @@ fn script_frame(comptime name: []const u8, frame_metrics: Metrics) !void {
     try expect_golden(name, t.recorded());
 }
 
-test "app timeline: a codemode call shows its script in Lua colors and its edit's diff, in cells" {
+test "app timeline: a codemode call shows its script in the colors of its code spans and its edit's diff, in cells" {
     try script_frame("timeline_script_cells.txt", .cells(80, 20));
 }
 
-test "app timeline: a codemode call shows its script in Lua colors and its edit's diff, in pixels" {
+test "app timeline: a codemode call shows its script in the colors of its code spans and its edit's diff, in pixels" {
     const frame_metrics: Metrics = .pixels(.{ .width = 800, .height = 400 }, 1);
     try script_frame("timeline_script_pixels.txt", frame_metrics);
 }
 
 /// A codemode call with two nested patches (the second one cut, one more change omitted) and
-/// the nested edit item the patch covers, a direct edit with its patch, and an edit with no
-/// patch (an older server): its arguments' changes.
+/// the nested edit item the patch covers, a direct edit with its patch and the patch's code
+/// spans, and an edit with no patch (an older server): its arguments' changes. The script has
+/// no code spans: it shows plain.
 const patch_snapshot_json =
     \\{"snapshot_seq":5,"session":{"id":"s_beta","status":"idle","last_seq":5},
     \\ "items":[
@@ -330,7 +335,8 @@ const patch_snapshot_json =
     \\   "parent":"i_2","x-ymir/call_id":"c_1/1"}},
     \\  {"id":"i_4","kind":"tool_call","status":"completed","data":{"tool":"edit","args":{"path":"c.zig","oldText":"old","newText":"new"},
     \\   "output":"Edited c.zig","result":{"path":"c.zig","edits":1,"line":4,"patch":"@@ -3,3 +3,3 @@\n fn f() void {\n-    old();\n+    new();\n }\n"},
-    \\   "x-ymir/call_id":"c_2"}},
+    \\   "x-ymir/call_id":"c_2","x-ymir/highlight":[{"field":"result.patch","spans":[
+    \\    [17,2,1],[20,1,5],[24,4,4],[36,3,5],[48,3,5]]}]}},
     \\  {"id":"i_5","kind":"tool_call","status":"completed","data":{"tool":"edit","args":{"path":"d.zig","oldText":"x","newText":"y"},
     \\   "output":"Edited d.zig","x-ymir/call_id":"c_3"}}
     \\ ]}

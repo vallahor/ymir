@@ -8,8 +8,9 @@
 //! `PATCH_LINES_COLLAPSED` lines until Enter. A nested call under a parent that shows the patch
 //! shows no diff of its own. An edit call with no patch (an older server) and a file change
 //! show their diff the same way, the first `BLOCK_LINES_COLLAPSED` lines until Enter. A codemode
-//! call shows its Lua script the same way, with its keywords, strings, comments and numbers in
-//! color.
+//! call shows its Lua script the same way. The code spans the server sends for a text (a
+//! script, a read's output, a patch, a fenced code block) color its parts in the theme's
+//! colors of their roles; a text with no spans shows plain.
 //!
 //! The lines of each row are cached, keyed by the row's revision in the timeline, its open state,
 //! whether its parent shows the patch, the width and the measure's generation (a new density or
@@ -38,7 +39,6 @@ const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
 const markdown = @import("markdown.zig");
-const lua_highlight = @import("lua_highlight.zig");
 
 const wire = ymir_client.wire;
 const timeline_file = ymir_client.timeline;
@@ -49,6 +49,8 @@ const Context = ymui.Context;
 const ColorToken = ymui.command.ColorToken;
 const Timeline = timeline_file.Timeline;
 const RowView = timeline_file.RowView;
+const CodeSpan = timeline_file.CodeSpan;
+const CodeRole = ymui.command.CodeRole;
 const Error = app_file.Error;
 const KeyCommand = app_file.KeyCommand;
 const assert = std.debug.assert;
@@ -62,8 +64,8 @@ pub const LINE_BYTES_MAX: u32 = 1024;
 pub const BLOCK_LINES_COLLAPSED: u32 = 8;
 /// The patch lines a closed tool row shows; Enter shows the rest.
 pub const PATCH_LINES_COLLAPSED: u32 = 24;
-/// The colored parts of one script line; the rest of the line is one plain part.
-pub const SCRIPT_TOKENS_MAX: u32 = 64;
+/// The parts of one code line; the rest of the line is one plain part.
+pub const CODE_PARTS_MAX: u32 = 64;
 /// The inline parts of one markdown line; the rest of the line is one plain part.
 pub const INLINE_SPANS_MAX: u32 = 64;
 /// The stale lines of the wrap cache before it starts again, if they are half of it.
@@ -98,7 +100,7 @@ pub const LineKind = enum(u8) {
     diff_meta,
     /// The path of a file of a script's patch.
     patch_path,
-    /// A line of a codemode script, in the colors of its Lua tokens.
+    /// A line of a codemode script.
     script,
     /// How many block lines a closed row hides, in `len`.
     more,
@@ -113,8 +115,6 @@ pub const Line = struct {
     len: u32 = 0,
     /// The first line of its row.
     first: bool = false,
-    /// A script line: the long string or comment it starts in.
-    script_state: lua_highlight.State = .{},
     /// A part of the row's patch, not of its block.
     patch: bool = false,
     /// A wrapped line (`user`, `text`, `heading`, `list`, `failure`): its piece of the
@@ -688,7 +688,6 @@ pub const View = struct {
         var lines: markdown.Lines = .init(block_of(row), false);
         var shown: u32 = 0;
         var hidden: u32 = 0;
-        var script_state: lua_highlight.State = .{};
         while (lines.next()) |line| {
             if (!open and shown >= BLOCK_LINES_COLLAPSED) {
                 hidden += 1;
@@ -704,10 +703,7 @@ pub const View = struct {
             switch (kind) {
                 .none => unreachable,
                 .diff => block_line.kind = diff_line_kind(bytes, row.kind == .file_change),
-                .script => {
-                    block_line.script_state = script_state;
-                    script_state = lua_highlight.end_state(bytes, script_state);
-                },
+                .script => {},
             }
             if (!try view.add(gpa, block_line)) return false;
             shown += 1;
@@ -1096,7 +1092,15 @@ fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, offset: f32) 
             }
             try draw_inline(ctx, item.content, line.piece_start, line.piece_end);
         },
-        .code => _ = try ymui.label(ctx, @src(), visible, .{ .role = .mono, .wrap = .none }),
+        .code => {
+            const spans = code_of(line, row);
+            if (spans.len == 0) {
+                _ = try ymui.label(ctx, @src(), visible, .{ .role = .mono, .wrap = .none });
+            } else {
+                const text = clip(part);
+                try draw_code(ctx, text, @intCast(text.len - visible.len), line.start, spans, .text);
+            }
+        },
         .failure => {
             const options: ymui.element.LabelOptions = .{ .color = .danger, .wrap = .none };
             _ = try ymui.label(ctx, @src(), piece_of(part, line), options);
@@ -1124,16 +1128,28 @@ fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, offset: f32) 
         },
         .output => {
             try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
-            const options: ymui.element.LabelOptions = .{
-                .role = .mono,
-                .color = .muted,
-                .wrap = .none,
-            };
-            _ = try ymui.label(ctx, @src(), visible, options);
+            const spans = code_of(line, row);
+            if (spans.len == 0) {
+                const options: ymui.element.LabelOptions = .{
+                    .role = .mono,
+                    .color = .muted,
+                    .wrap = .none,
+                };
+                _ = try ymui.label(ctx, @src(), visible, options);
+            } else {
+                const text = clip(part);
+                try draw_code(ctx, text, @intCast(text.len - visible.len), line.start, spans, .muted);
+            }
         },
         .diff_add, .diff_remove, .diff_context => {
             try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
-            _ = try ymui.label(ctx, @src(), visible, .{ .role = .mono, .wrap = .none });
+            const spans = code_of(line, row);
+            if (spans.len == 0) {
+                _ = try ymui.label(ctx, @src(), visible, .{ .role = .mono, .wrap = .none });
+            } else {
+                const text = clip(part);
+                try draw_code(ctx, text, @intCast(text.len - visible.len), line.start, spans, .text);
+            }
         },
         .diff_meta => {
             try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
@@ -1157,7 +1173,7 @@ fn draw_line(view: *View, ctx: *Context, line: Line, row: RowView, offset: f32) 
             // The gap the other block lines have after their indent, as a space.
             try app_file.blank(ctx, @src(), indent_and_space(depth_of(row) + 1));
             const text = clip(part);
-            try draw_script(ctx, text, @intCast(text.len - visible.len), line.script_state);
+            try draw_code(ctx, text, @intCast(text.len - visible.len), line.start, code_of(line, row), .text);
         },
         .more => {
             try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
@@ -1229,56 +1245,71 @@ fn draw_inline(ctx: *Context, bytes: []const u8, from: u32, to: u32) Error!void 
     }
 }
 
-/// The tokens of a script line from byte `from` as labels side by side, in the colors of their
-/// kinds. The tokens come from the line's start, so a line moved sideways keeps its colors.
-fn draw_script(ctx: *Context, bytes: []const u8, from: u32, state: lua_highlight.State) Error!void {
-    std.debug.assert(from <= bytes.len);
-    var lexer: lua_highlight.Lexer = .init(bytes, state);
-    var count: u32 = 0;
-    // Spaces between two tokens go with the next token: a label of only spaces has no height.
-    var start: u32 = 0;
-    while (lexer.next()) |token| {
-        const end = token.start + token.len;
-        const spaces = std.mem.trimStart(u8, bytes[token.start..end], " ").len == 0;
-        if (token.kind == .plain and spaces and end < bytes.len) continue;
-        var options: ymui.element.LabelOptions = .{
-            .key = .{ .number = count },
-            .role = .mono,
-            .color = token_color(token.kind),
-            .code = code_role(token.kind),
-            .wrap = .none,
-        };
-        count += 1;
-        if (count == SCRIPT_TOKENS_MAX) {
-            options.color = .text;
-            options.code = .plain;
-            _ = try ymui.label(ctx, @src(), bytes[@max(start, from)..], options);
-            return;
-        }
-        if (end > from) _ = try ymui.label(ctx, @src(), bytes[@max(start, from)..end], options);
-        start = end;
-    }
-}
-
-fn token_color(kind: lua_highlight.TokenKind) ColorToken {
-    return switch (kind) {
-        .plain => .text,
-        .keyword, .keyword_control => .accent,
-        .string => .success,
-        .comment => .faint,
-        .number => .warning,
+/// The code spans of the text a line shows: its row's spans of that text.
+fn code_of(line: Line, row: RowView) []const CodeSpan {
+    if (line.patch) return row.patch_code;
+    return switch (line.kind) {
+        .script => row.block_code,
+        .code, .output => row.body_code,
+        else => &.{},
     };
 }
 
-/// The theme's code color of a token kind.
-fn code_role(kind: lua_highlight.TokenKind) ymui.command.CodeRole {
-    return switch (kind) {
-        .plain => .plain,
-        .keyword => .keyword,
-        .keyword_control => .keyword_control,
-        .string => .string,
-        .comment => .comment,
-        .number => .number,
+/// A line's text as labels side by side from byte `from`: each part a code span colors in the
+/// theme's color of its role, the other parts in `color`. `text` starts at byte `offset` of
+/// the text whose spans are `spans`, so a line moved sideways keeps its colors. Spaces before
+/// a span go with it: a label of only spaces has no height.
+fn draw_code(
+    ctx: *Context,
+    text: []const u8,
+    from: u32,
+    offset: u32,
+    spans: []const CodeSpan,
+    color: ColorToken,
+) Error!void {
+    assert(from <= text.len);
+    const end = offset + @as(u32, @intCast(text.len));
+    // The first span that ends after the line's start.
+    var index = std.sort.partitionPoint(CodeSpan, spans, offset, ends_at_or_before);
+    var position = from;
+    var count: u32 = 0;
+    while (position < text.len) {
+        while (index < spans.len and spans[index].start + spans[index].len <= offset + position) index += 1;
+        count += 1;
+        var options: ymui.element.LabelOptions = .{
+            .key = .{ .number = count },
+            .role = .mono,
+            .color = color,
+            .wrap = .none,
+        };
+        if (count == CODE_PARTS_MAX or index == spans.len or spans[index].start >= end) {
+            // The rest of the line is one plain part.
+            _ = try ymui.label(ctx, @src(), text[position..], options);
+            return;
+        }
+        const span = spans[index];
+        const span_start = @max(span.start, offset + position) - offset;
+        const span_end = @min(span.start + span.len, end) - offset;
+        const gap = text[position..span_start];
+        if (std.mem.trimStart(u8, gap, " ").len > 0) {
+            _ = try ymui.label(ctx, @src(), gap, options);
+            position = span_start;
+            continue;
+        }
+        options.code = code_role(span.role);
+        _ = try ymui.label(ctx, @src(), text[position..span_end], options);
+        position = span_end;
+    }
+}
+
+fn ends_at_or_before(offset: u32, span: CodeSpan) bool {
+    return span.start + span.len <= offset;
+}
+
+/// The theme's code color of a span's role: the role of the same name.
+fn code_role(role: wire.HighlightRole) CodeRole {
+    return switch (role) {
+        inline else => |tag| @field(CodeRole, @tagName(tag)),
     };
 }
 

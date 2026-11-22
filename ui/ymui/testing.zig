@@ -367,6 +367,7 @@ const Recorder = struct {
             std.json.fmt(frame.bytes(payload.text), .{}),
         });
         if (data.icon != .none) try recorder.writer.print(" icon={t}", .{data.icon});
+        if (data.code != .none) try recorder.writer.print(" code={t}", .{data.code});
         if (data.mods.underline) try recorder.writer.writeAll(" underline");
         if (data.link.len > 0) {
             try recorder.writer.print(" link={f}", .{std.json.fmt(frame.bytes(data.link), .{})});

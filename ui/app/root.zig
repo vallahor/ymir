@@ -8,7 +8,6 @@ pub const app = @import("app.zig");
 pub const sidebar = @import("sidebar.zig");
 pub const timeline_view = @import("timeline_view.zig");
 pub const markdown = @import("markdown.zig");
-pub const lua_highlight = @import("lua_highlight.zig");
 pub const link = @import("link.zig");
 pub const composer = @import("composer.zig");
 
