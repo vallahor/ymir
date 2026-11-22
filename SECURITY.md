@@ -9,7 +9,9 @@ Only the latest release gets security fixes.
 
 ## Report a problem
 
-ymir has no report channel of its own yet; one can come later. Until then:
+**TODO (maintainer): put the report channel here (an email address or a form) before the first public release.**
+
+Until the channel is set:
 
 1. When the repository has GitHub private vulnerability reporting on, use it: the Security tab, then Report a
    vulnerability.
