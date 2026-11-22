@@ -180,14 +180,14 @@ pub const Gallery = struct {
     fn measured_items(gallery: *Gallery, ctx: *Context) Error!void {
         const count = 300;
         const lines = 4;
-        const model: RowModel = .{ .line = ctx.metrics.line, .compact = gallery.compact };
         const scroll_window = try scroll.scroll_list_begin(ctx, @src(), count, .{
             .tag = "retained_rows",
             .rows = lines,
             // In expanded mode the last pair takes three lines; its predecessor takes two.
-            .measured = .{ .last_first = count - @as(u32, if (model.compact) lines else 2), .reveal_first = 0 },
+            .measured = .{ .last_first = count - @as(u32, if (gallery.compact) lines else 2), .reveal_first = 0 },
         });
         defer scroll.scroll_list_end(ctx);
+        const model: RowModel = .{ .view_id = scroll_window.id, .line = ctx.metrics.line, .compact = gallery.compact };
         const padding: f32 = @floatFromInt(ctx.metrics.space(.sm));
         var heights: [lines]f32 = undefined;
         const window = measured_list.visible(&gallery.row_layouts, .{
@@ -258,6 +258,7 @@ pub const Gallery = struct {
 };
 
 const RowModel = struct {
+    view_id: @import("id.zig").Id,
     line: f32,
     compact: bool,
 
@@ -267,7 +268,7 @@ const RowModel = struct {
 
     pub fn key(model: RowModel, row: u32) measured_list.RowKey {
         const line_bits: u32 = @bitCast(model.line);
-        return .{ .id = row, .generation = (@as(u64, line_bits) << 1) | @intFromBool(model.detail(row)) };
+        return .{ .view_id = model.view_id, .row_id = row, .generation = (@as(u64, line_bits) << 1) | @intFromBool(model.detail(row)) };
     }
 
     pub fn measure(model: RowModel, row: u32, _: f32) f32 {

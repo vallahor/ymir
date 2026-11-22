@@ -1,9 +1,11 @@
 //! Measure a window starting at a row boundary. A list owns one cache; scrolling does not
 //! need the heights, keys, or contents of the rows before that boundary.
 const std = @import("std");
+const Id = @import("id.zig").Id;
 
 pub const RowKey = struct {
-    id: u64,
+    view_id: Id,
+    row_id: u64,
     /// Include every height-changing input other than width (including font metrics).
     generation: u64,
 };
@@ -19,7 +21,8 @@ pub fn LayoutCache(comptime capacity: u32) type {
         const Age = enum { empty, previous, current };
 
         ages: [capacity]Age = @splat(.empty),
-        ids: [capacity]u64 = undefined,
+        view_ids: [capacity]Id = undefined,
+        row_ids: [capacity]u64 = undefined,
         generations: [capacity]u64 = undefined,
         widths: [capacity]f32 = undefined,
         heights: [capacity]f32 = undefined,
@@ -30,7 +33,7 @@ pub fn LayoutCache(comptime capacity: u32) type {
 
         pub fn cached(self: *Self, key: RowKey, width: f32) ?f32 {
             for (self.ages, 0..) |age, i| {
-                if (age == .empty or self.ids[i] != key.id) continue;
+                if (age == .empty or self.view_ids[i] != key.view_id or self.row_ids[i] != key.row_id) continue;
                 if (self.generations[i] != key.generation or self.widths[i] != width) return null;
                 self.ages[i] = .current;
                 self.hits +|= 1;
@@ -45,7 +48,7 @@ pub fn LayoutCache(comptime capacity: u32) type {
             var empty: ?usize = null;
             var previous: ?usize = null;
             const i = for (self.ages, 0..) |age, i| {
-                if (age != .empty and self.ids[i] == key.id) break i;
+                if (age != .empty and self.view_ids[i] == key.view_id and self.row_ids[i] == key.row_id) break i;
                 switch (age) {
                     .empty => empty = i,
                     .previous => previous = i,
@@ -53,7 +56,8 @@ pub fn LayoutCache(comptime capacity: u32) type {
                 }
             } else empty orelse previous orelse return error.CacheFull;
             self.ages[i] = .current;
-            self.ids[i] = key.id;
+            self.view_ids[i] = key.view_id;
+            self.row_ids[i] = key.row_id;
             self.generations[i] = key.generation;
             self.widths[i] = width;
             self.heights[i] = height;
@@ -107,7 +111,7 @@ const Probe = struct {
 
     fn key(self: *Probe, i: u32) RowKey {
         self.keys += 1;
-        return .{ .id = i, .generation = if (i == 101) self.generation else 0 };
+        return .{ .view_id = @fromBackingInt(1), .row_id = i, .generation = if (i == 101) self.generation else 0 };
     }
 
     fn measure(self: *Probe, i: u32, width: f32) f32 {
@@ -150,7 +154,19 @@ test "measured list: scroll measures only new visible rows and reuses the overla
     try std.testing.expectEqual(0, cache.last_measures);
     try std.testing.expectEqual(1, cache.last_hits);
     cache.end_frame();
-    try std.testing.expectEqual(null, cache.cached(.{ .id = 101, .generation = 1 }, 4));
+    try std.testing.expectEqual(null, cache.cached(.{ .view_id = @fromBackingInt(1), .row_id = 101, .generation = 1 }, 4));
+}
+
+test "measured list: equal row ids in two views keep separate heights" {
+    var cache: LayoutCache(2) = .{};
+    const left: RowKey = .{ .view_id = @fromBackingInt(1), .row_id = 7, .generation = 0 };
+    const right: RowKey = .{ .view_id = @fromBackingInt(2), .row_id = 7, .generation = 0 };
+    try cache.store(left, 40, 2);
+    try std.testing.expectEqual(null, cache.cached(right, 40));
+    try cache.store(right, 40, 5);
+    cache.end_frame();
+    try std.testing.expectEqual(@as(?f32, 2), cache.cached(left, 40));
+    try std.testing.expectEqual(@as(?f32, 5), cache.cached(right, 40));
 }
 
 test "measured list: capacity and dimension limits do not publish an invalid height" {
