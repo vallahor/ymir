@@ -86,12 +86,12 @@ pub const table = [_]Method{
     entry("session/revert", .admin, .client, mutating, .none),
     entry("session/unrevert", .admin, .client, mutating, .none),
     entry("context/attach", .drive, .client, mutating, .none),
-    entry("workers/list", .view, .client, .{}, .none),
+    entry("workers/list", .view, .client, .{}, .host),
     entry("workers/start", .admin, .client, .{}, .host),
-    entry("workers/resume", .admin, .client, .{}, .none),
-    entry("workers/pause", .admin, .client, .{}, .none),
-    entry("workers/cancel", .admin, .client, .{}, .none),
-    entry("workers/discard", .admin, .client, .{}, .none),
+    entry("workers/resume", .admin, .client, .{}, .host),
+    entry("workers/pause", .admin, .client, .{}, .host),
+    entry("workers/cancel", .admin, .client, .{}, .host),
+    entry("workers/discard", .admin, .client, .{}, .host),
     entry("plan/read", .view, .client, .{}, .none),
     entry("inbox/list", .view, .client, .{}, .none),
     entry("inbox/release", .drive, .client, mutating, .none),
@@ -201,7 +201,8 @@ test "methods: table lookups and the advertised list" {
     try testing.expectEqual(Served.none, get(find("session/items").?).served);
     try testing.expectEqual(Served.runner, get(find("x-ymir/settings/reload").?).served);
     try testing.expectEqual(Served.host, get(find("workers/start").?).served);
-    try testing.expectEqual(@as(usize, 41), advertised.len);
+    try testing.expectEqual(Served.host, get(find("workers/cancel").?).served);
+    try testing.expectEqual(@as(usize, 46), advertised.len);
     const finder = get(find("x-ymir/files/find").?);
     try testing.expectEqual(Level.view, finder.level);
     try testing.expect(finder.flags.experimental);

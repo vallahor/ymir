@@ -204,6 +204,46 @@ test "oneshot: past --max-cost the run interrupts its turn and exits 3" {
     try testing.expectEqual(1, result.get("turns").?.integer);
 }
 
+test "oneshot: past --max-cost the run cancels each live worker of its session" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // Each model call starts a worker through codemode and costs US$ 0.6. A worker's model calls
+    // get the same stream, so a worker never ends by itself: only a cancel ends it.
+    const call =
+        \\{\"code\":\"start{task=\\\"wait\\\",name=\\\"w\\\",scout_skip=\\\"a test\\\"}\"}
+    ;
+    const head = "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",";
+    var replay: Replay = .{};
+    defer replay.delete();
+    try replay.write(head ++ "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n" ++
+        head ++ "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\"," ++
+        "\"function\":{\"name\":\"codemode\",\"arguments\":\"" ++ call ++ "\"}}]},\"finish_reason\":null}]}\n\n" ++
+        head ++ "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+        head ++ "\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":12,\"total_tokens\":112,\"cost\":0.6}}\n\n" ++
+        "data: [DONE]\n\n");
+    var fixture: Fixture = .{};
+    defer fixture.stop(testing.io);
+    try fixture.start(testing.allocator, testing.io, &.{ "--replay", replay.path() });
+    var ran = try run_in(&fixture, .{ .prompt = "start workers", .format = .json, .mode = .full, .max_cost = 1.0 });
+    defer ran.deinit();
+    try testing.expectEqual(Exit.capped, ran.exit);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, ran.out, .{});
+    defer parsed.deinit();
+    const session = parsed.value.object.get("session_id").?.string;
+
+    // The session's workers, as the host has them: each one ended by its cancel.
+    const gpa = testing.allocator;
+    var client: Client = try .init(gpa, testing.io, .{ .name = "oneshot-test", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try client.connect(fixture.host.?.socket_path());
+    _ = try client.handshake(arena);
+    const listed = try client.call(arena, .@"workers/list", .{ .session = session });
+    try testing.expect(listed.workers.len > 0);
+    for (listed.workers) |worker| try testing.expectEqualStrings("cancelled", worker.state);
+}
+
 test "oneshot: an approval is answered no; the run goes on and exits 0" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = .{};
