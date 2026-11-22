@@ -621,7 +621,14 @@ pub const View = struct {
             view.pixel_first -= 1;
             view.pixel_offset -= band(view, ctx, view.pixel_first).height();
         }
-        return @floatCast(view.pixel_offset);
+        // Anchor the following content, not the outline of a truncated bubble.
+        // Its first remaining line gets a new top edge that was not in the prefix sum.
+        const leading_edge: f32 = if (first < view.line_count()) edge: {
+            const line = view.line_at(first);
+            if (line.kind == .user and !line.first) break :edge bubble_edge(ctx, false);
+            break :edge 0;
+        } else 0;
+        return @floatCast(view.pixel_offset - leading_edge);
     }
 
     /// Sums the line counts from the first row whose count changed.
@@ -1148,11 +1155,11 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
             return b;
         },
         .user => {
-            if (line.first) b.before = s.bubble_inner;
+            if (line.first) b.before = bubble_edge(ctx, true);
             if (last) {
                 const another = index + 2 < n and view.line_at(index + 2).kind == .user;
                 const gap = if (another) s.own_neighbor else s.action_line + s.footer;
-                b.after = s.bubble_inner + gap;
+                b.after = bubble_edge(ctx, true) + gap;
             }
             return b;
         },
@@ -1337,8 +1344,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             while (offset < entry.count and index + offset - start < end and
                 view.cached.items[entry.start + offset].kind == .user) offset += 1;
             const last_index = index + offset - start - 1;
-            const pad = if (cells) 0 else ctx.metrics.chat.bubble_inner;
-            const bottom = if (offset == entry.count) pad else 0;
+            const last = offset == entry.count;
             const lines = view.cached.items[entry.start + start .. entry.start + offset];
             if (cells) {
                 try cell_bubble(ctx, row, lines, inset);
@@ -1347,9 +1353,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 row,
                 lines,
                 width,
-                if (line.first) pad else 0,
-                bottom,
-                band(view, ctx, last_index).after - bottom,
+                bubble_edge(ctx, line.first),
+                bubble_edge(ctx, last),
+                band(view, ctx, last_index).after - if (last) bubble_edge(ctx, true) else 0,
             );
             index += offset - start - 1;
             continue;
@@ -1894,6 +1900,13 @@ fn cell_bubble(ctx: *Context, row: RowView, lines: []const Line, inset: f32) Err
     try horizontal_gap(ctx, @src(), inset / 2);
 }
 
+/// Space from the outside of the outline to the text. A cut edge loses the
+/// inner gap, but layout still insets the children by the border thickness.
+fn bubble_edge(ctx: *const Context, padded: bool) f32 {
+    const border: f32 = @floatFromInt(ctx.metrics.border(.thin));
+    return if (padded) @max(border, ctx.metrics.chat.bubble_inner) else border;
+}
+
 fn bubble(
     ctx: *Context,
     row: RowView,
@@ -1924,7 +1937,7 @@ fn bubble(
         .radius = .bubble,
         .tag = "user_bubble",
     });
-    try vertical_gap(ctx, @src(), row.index, @max(0, top - border));
+    try vertical_gap(ctx, @src(), row.index, top - border);
     const body = ctx.metrics.chat.body_line;
     for (lines, 0..) |line, at| {
         _ = try ymui.row_begin(ctx, @src(), .{
@@ -1937,7 +1950,7 @@ fn bubble(
         });
         ymui.row_end(ctx);
     }
-    try vertical_gap(ctx, @src(), row.index, @max(0, bottom - border));
+    try vertical_gap(ctx, @src(), row.index, bottom - border);
     ymui.column_end(ctx);
     if (footer <= 0) return;
     _ = try ymui.row_begin(ctx, @src(), .{ .height = .{ .fixed = footer }, .gap = .md });

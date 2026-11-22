@@ -233,6 +233,14 @@ test "app pointer: the wheel scrolls the timeline under it, not over the sidebar
     try testing.expectEqual(screen.app.view.line_at(top).row, screen.app.view.cursor.?);
 }
 
+fn label_box(frame: *const ymui.Frame, label: []const u8) !ymui.metrics.Rect {
+    for (frame.commands) |item| {
+        if (item.kind == .text and std.mem.eql(u8, label, frame.bytes(item.kind.text.text)))
+            return item.box;
+    }
+    return error.LabelNotFound;
+}
+
 test "app pointer: the pixel timeline hint follows the measured wheel displacement" {
     var screen: Screen = undefined;
     var metrics: Metrics = .pixels(.{ .width = 1200, .height = 380 }, 1);
@@ -244,19 +252,21 @@ test "app pointer: the pixel timeline hint follows the measured wheel displaceme
     const list = try screen.box("timeline");
     const before = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
     try testing.expectEqual(list, before.scroll_hint.?.box);
-    try testing.expectEqual(0, before.scroll_hint.?.offset_y);
+    const origin = before.scroll_hint.?.offset_y;
+    const previous = try label_box(&before, "I run them:");
     // Scroll to end floats over the bottom center of the list. Wheel on exposed content.
     try screen.t.push(.{ .wheel = .{
         .position = .{ .x = list.x + 2, .y = list.y + 2 },
         .delta = .{ .x = 0, .y = 1 },
     } });
     const after = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
-    const chat = screen.ctx.metrics.chat;
-    // The first of the two user lines includes the bubble's top padding.
-    try testing.expectEqual(chat.bubble_inner + chat.body_line, after.scroll_hint.?.offset_y);
+    const current = try label_box(&after, "I run them:");
+    try testing.expect(current.y < previous.y);
+    try testing.expectEqual(previous.x, current.x);
+    try testing.expectEqual(previous.width, current.width);
+    try testing.expectEqual(previous.height, current.height);
+    try testing.expectEqual(previous.y - current.y, after.scroll_hint.?.offset_y - origin);
     try testing.expectEqual(list, after.scroll_hint.?.box);
-    const displacement = after.scroll_hint.?.offset_y * metrics.density;
-    try testing.expectEqual(59, displacement);
     for ([_]f32{ list.x, list.y, list.x + list.width, list.y + list.height }) |edge| {
         const physical = edge * metrics.density;
         try testing.expectEqual(@trunc(physical), physical);
