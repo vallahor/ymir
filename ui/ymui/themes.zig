@@ -201,13 +201,9 @@ const TERMINAL: Preset = .{
         .plain = TERMINAL_DEFAULT,
         .keyword = ANSI_16[5],
         .keyword_control = ANSI_16[5],
-        .type = ANSI_16[3],
-        .function = ANSI_16[4],
         .string = ANSI_16[2],
         .number = ANSI_16[3],
-        .constant = ANSI_16[3],
         .comment = ANSI_16[8],
-        .punctuation = TERMINAL_DEFAULT,
     }),
 };
 
@@ -248,13 +244,9 @@ const TARGINO: Preset = .{
         .plain = hex("#a98d92"), // nvim Normal
         .keyword = hex("#a1495c"), // nvim @keyword
         .keyword_control = hex("#794966"), // nvim @keyword.return, .conditional, .repeat
-        .type = hex("#806292"), // nvim @type
-        .function = hex("#c58d5d"), // nvim @function, @function.call, @function.builtin
         .string = hex("#b16d8a"), // nvim @string
         .number = hex("#d16d8a"), // nvim @number
-        .constant = hex("#a8899c"), // nvim @constant
         .comment = hex("#445544"), // nvim @comment
-        .punctuation = hex("#794966"), // nvim @punctuation.delimiter, @operator
     }),
 };
 
@@ -402,13 +394,9 @@ fn catppuccin(palette: CatppuccinPalette, name: []const u8, tone: Tone) Preset {
             .plain = palette.text,
             .keyword = palette.mauve,
             .keyword_control = palette.mauve,
-            .type = palette.yellow,
-            .function = palette.blue,
             .string = palette.green,
             .number = palette.peach,
-            .constant = palette.peach,
             .comment = palette.overlay2,
-            .punctuation = palette.overlay2,
         }),
     };
 }
@@ -527,13 +515,9 @@ fn rose_pine(palette: RosePinePalette, name: []const u8, tone: Tone) Preset {
             .plain = palette.text,
             .keyword = palette.pine,
             .keyword_control = palette.pine,
-            .type = palette.foam,
-            .function = palette.rose,
             .string = palette.gold,
             .number = palette.gold,
-            .constant = palette.gold,
             .comment = palette.subtle,
-            .punctuation = palette.subtle,
         }),
     };
 }
@@ -556,7 +540,6 @@ const NORD: Preset = nord: {
     const nord3 = hex("#4c566a");
     const nord4 = hex("#d8dee9");
     const nord6 = hex("#eceff4");
-    const nord7 = hex("#8fbcbb");
     const nord8 = hex("#88c0d0");
     const nord9 = hex("#81a1c1");
     const nord11 = hex("#bf616a");
@@ -593,13 +576,9 @@ const NORD: Preset = nord: {
             .plain = nord4,
             .keyword = nord9,
             .keyword_control = nord9,
-            .type = nord7,
-            .function = nord8,
             .string = nord14,
             .number = nord15,
-            .constant = nord4,
             .comment = nord3,
-            .punctuation = nord9,
         }),
     };
 };
@@ -663,13 +642,9 @@ const DRACULA: Preset = dracula: {
             .plain = fg,
             .keyword = pink,
             .keyword_control = pink,
-            .type = cyan,
-            .function = green,
             .string = yellow,
             .number = purple,
-            .constant = purple,
             .comment = comment,
-            .punctuation = pink,
         }),
     };
 };
@@ -704,11 +679,8 @@ const KANAGAWA_WAVE: Preset = kanagawa: {
     const oni_violet = hex("#957fb8");
     const crystal_blue = hex("#7e9cd8");
     const spring_violet1 = hex("#938aa9");
-    const spring_violet2 = hex("#9cabca");
-    const wave_aqua2 = hex("#7aa89f");
     const spring_green = hex("#98bb6c");
     const sakura_pink = hex("#d27e99");
-    const surimi_orange = hex("#ffa066");
     break :kanagawa .{
         .name = "Kanagawa Wave",
         .tone = .dark,
@@ -739,13 +711,9 @@ const KANAGAWA_WAVE: Preset = kanagawa: {
             .plain = fuji_white,
             .keyword = oni_violet,
             .keyword_control = oni_violet,
-            .type = wave_aqua2,
-            .function = crystal_blue,
             .string = spring_green,
             .number = sakura_pink,
-            .constant = surimi_orange,
             .comment = fuji_gray,
-            .punctuation = spring_violet2,
         }),
     };
 };
@@ -773,10 +741,8 @@ const EVERFOREST_DARK: Preset = everforest: {
     const bg_green = hex("#425047");
     const fg = hex("#d3c6aa");
     const red = hex("#e67e80");
-    const orange = hex("#e69875");
     const yellow = hex("#dbbc7f");
     const green = hex("#a7c080");
-    const aqua = hex("#83c092");
     const blue = hex("#7fbbb3");
     const purple = hex("#d699b6");
     const grey0 = hex("#7a8478");
@@ -811,13 +777,9 @@ const EVERFOREST_DARK: Preset = everforest: {
             .plain = fg,
             .keyword = red,
             .keyword_control = red,
-            .type = yellow,
-            .function = green,
             .string = green,
             .number = purple,
-            .constant = aqua,
             .comment = grey1,
-            .punctuation = orange,
         }),
     };
 };
@@ -841,7 +803,6 @@ const ONE_DARK: Preset = one_dark: {
     const dark_yellow = hex("#d19a66");
     const blue = hex("#61afef");
     const purple = hex("#c678dd");
-    const cyan = hex("#56b6c2");
     const black = hex("#282c34");
     const foreground = hex("#abb2bf");
     const background = hex("#282c34");
@@ -880,13 +841,9 @@ const ONE_DARK: Preset = one_dark: {
             .plain = foreground,
             .keyword = purple,
             .keyword_control = purple,
-            .type = yellow,
-            .function = blue,
             .string = green,
             .number = dark_yellow,
-            .constant = cyan,
             .comment = comment_grey,
-            .punctuation = purple,
         }),
     };
 };
@@ -985,13 +942,9 @@ fn solarized(base: SolarizedBase, name: []const u8, tone: Tone) Preset {
             .plain = base.rebase0,
             .keyword = SOLARIZED_GREEN,
             .keyword_control = SOLARIZED_GREEN,
-            .type = SOLARIZED_YELLOW,
-            .function = SOLARIZED_BLUE,
             .string = SOLARIZED_CYAN,
             .number = SOLARIZED_CYAN,
-            .constant = SOLARIZED_CYAN,
             .comment = base.rebase01,
-            .punctuation = SOLARIZED_GREEN,
         }),
     };
 }
@@ -1129,13 +1082,9 @@ fn github(palette: GitHubPalette, name: []const u8, tone: Tone) Preset {
             .plain = palette.fg_default,
             .keyword = palette.syntax_keyword,
             .keyword_control = palette.syntax_keyword,
-            .type = palette.syntax_variable,
-            .function = palette.syntax_entity,
             .string = palette.syntax_string,
             .number = palette.syntax_constant,
-            .constant = palette.syntax_constant,
             .comment = palette.syntax_comment,
-            .punctuation = palette.syntax_constant,
         }),
     };
 }
