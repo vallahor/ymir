@@ -1092,6 +1092,27 @@ fn send(fixture: *Fixture, runner: *Runner, line: []const u8) ![]u8 {
     return fixture.take();
 }
 
+test "runner: settings/schema lists every key of the table with its type, scopes and default" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try fixture.open();
+    defer runner.close();
+    const out = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"settings/schema\",\"params\":{\"session\":\"s_1\"}}");
+    defer testing.allocator.free(out);
+    try testing.expect(count(out, "\"id\":4,\"result\":{\"settings\":[") == 1);
+    try testing.expectEqual(@as(usize, std.enums.values(@import("../settings/table.zig").Key).len), count(out, "{\"key\":"));
+    // A choice with a default, at every layer that may set a value.
+    try testing.expect(count(out, "{\"key\":\"mode\",\"type\":\"string\",\"scopes\":[\"global\",\"project_shared\",\"project\",\"session\"],\"default\":\"auto\"}") == 1);
+    // No default: the field is left out.
+    try testing.expect(count(out, "{\"key\":\"model\",\"type\":\"string\",\"scopes\":[\"global\",\"project_shared\",\"project\",\"session\"]}") == 1);
+    try testing.expect(count(out, "{\"key\":\"secret_grants\",\"type\":\"array\",\"scopes\":[\"project\",\"session\"]}") == 1);
+    try testing.expect(count(out, "{\"key\":\"env\",\"type\":\"object\",\"scopes\":[\"global\",\"project\"]}") == 1);
+    // Any JSON value goes out as an object.
+    try testing.expect(count(out, "{\"key\":\"secrets\",\"type\":\"object\",\"scopes\":[\"global\",\"project\"]}") == 1);
+    try testing.expect(count(out, "{\"key\":\"review_timeout\",\"type\":\"integer\",") == 1);
+    try testing.expect(count(out, "{\"key\":\"codemode_preferred\",\"type\":\"boolean\",") == 1);
+}
+
 test "runner: a hand edit with a new mtime or size is seen by the next settings/read without a reload" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -1377,6 +1398,28 @@ test "runner: nested script call: a script's call is its own tool item under the
     try testing.expectEqual(@as(usize, 2), count(lines, parent));
     try testing.expectEqual(@as(usize, 2), count(lines, "\"parent\":"));
     try testing.expectEqual(@as(usize, 1), count(lines, "\"output\":\"alpha\",\"parent\":"));
+}
+
+test "runner: a script's nested writes and edits go on its completed tool item as x-ymir/nested" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const nested = "{\"calls\":[{\"id\":\"c1/1\",\"name\":\"edit\",\"status\":\"ok\",\"arguments\":{\"path\":\"a\"},\"details\":{\"patch\":\"-a\\n+b\\n\"}}],\"complete\":true,\"omitted\":0}";
+    const outputs = [_]agent_seam.Output{
+        .{ .tool_start = .{ .call_id = "c1", .name = "codemode", .args = "{}" } },
+        .{ .tool_end = .{ .call_id = "c1", .output = "done", .nested = nested } },
+    };
+    var script_agent: ScriptCallsAgent = .{ .fake = &fixture.fake, .outputs = &outputs };
+    var options = fixture.options(fixture.root, null);
+    options.agent = script_agent.agent();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
+    try run_turn(&runner);
+    const lines = try fixture.take();
+    defer testing.allocator.free(lines);
+    // The completed item has the field as JSON; the started item has none.
+    try testing.expectEqual(@as(usize, 1), count(lines, "\"x-ymir/nested\":" ++ nested));
+    try testing.expectEqual(@as(usize, 1), count(lines, "\"x-ymir/nested\":"));
 }
 
 test "runner: a call the model asked for opens its item as pending; its start reuses the item" {

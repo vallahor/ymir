@@ -28,6 +28,7 @@ test {
     _ = project_notes;
     _ = @import("missing.zig");
     _ = @import("edit_match.zig");
+    _ = @import("line_diff.zig");
     _ = @import("explore.zig");
     _ = @import("hit_role.zig");
     _ = @import("procs_test.zig");

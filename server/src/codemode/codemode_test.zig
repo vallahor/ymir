@@ -59,6 +59,8 @@ const Fake = struct {
             "{\"path\":\"a.txt\",\"content\":\"old x\\n\"}"
         else if (std.mem.eql(u8, name, "find"))
             "{\"paths\":[\"a.txt\"],\"total\":1,\"truncated\":false}"
+        else if (std.mem.eql(u8, name, "write") and std.mem.find(u8, args_json, "\"content\":\"patched\"") != null)
+            "{\"path\":\"a.txt\",\"patch\":\"@@ -0,0 +1,1 @@\\n+patched\\n\"}"
         else
             "{\"n\":1}";
         const text = try fake.gpa.dupe(u8, call);
@@ -204,6 +206,25 @@ test "codemode: past 16 MiB the guide's record keeps a call's short fields only"
     try testing.expect(nested[15].args_json.len > 1000000);
     try testing.expectEqualStrings("{\"path\":\"f17\"}", nested[16].args_json);
     try testing.expectEqualStrings("{\"path\":\"f20\"}", nested[19].args_json);
+}
+
+test "codemode: a write in text form keeps its patch and number in the guide's record" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\tools.read{path='a.txt'}
+        \\return tools.write{path='a.txt', content='patched'}
+    , r.opts());
+    try testing.expect(!r.result.failed);
+    const nested = r.result.nested;
+    try testing.expectEqual(2, nested.len);
+    // The script got the text; the record has the patch of the details.
+    try testing.expectEqualStrings("write {\"content\":\"patched\",\"path\":\"a.txt\"}", r.result.text);
+    try testing.expectEqualStrings("@@ -0,0 +1,1 @@\n+patched\n", nested[1].patch);
+    try testing.expectEqual(2, nested[1].number);
+    try testing.expect(!nested[1].patch_omitted);
+    // A read has no patch.
+    try testing.expectEqualStrings("", nested[0].patch);
 }
 
 test "codemode: ALL_TOOLS and TOOL_CATALOG describe the catalog; an unknown tool raises the discovery text" {

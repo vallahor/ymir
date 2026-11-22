@@ -8,6 +8,7 @@ const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
 const link = @import("link.zig");
+const status_file = @import("status.zig");
 
 const wire = ymir_client.wire;
 const testing = std.testing;
@@ -87,4 +88,42 @@ test "app: a real host: n makes a session, a turn shows in the timeline" {
     t.frame_metrics = .cells(80, 16);
     _ = try t.settle(ctx, &app);
     try expect_golden("host_timeline_cells.txt", t.recorded());
+}
+
+test "app: settings/schema of a real host has every key of the status settings, with its type" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fixture: Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(gpa, io, &.{ "--text", "ok" });
+
+    var client: Client = try .init(gpa, io, .{ .name = "app-test", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try client.connect(fixture.host.?.socket_path());
+    const hello = try client.handshake(arena);
+    const project = hello.host.?.projects[0].id;
+    const created = try client.call(arena, .@"session/create", .{ .project = project });
+    const schema = try client.call(arena, .@"settings/schema", .{ .session = created.session.id });
+
+    for (status_file.SETTINGS) |setting| {
+        var found: ?wire.SettingSchema = null;
+        for (schema.settings) |entry| {
+            if (std.mem.eql(u8, entry.key, setting.key)) found = entry;
+        }
+        const entry = found orelse {
+            std.debug.print("settings/schema has no key {s}\n", .{setting.key});
+            return error.TestUnexpectedResult;
+        };
+        const wanted: wire.SettingType = switch (setting.type) {
+            .string => .string,
+            .boolean => .boolean,
+        };
+        try testing.expectEqual(wanted, entry.type);
+        // The palette writes at the session layer.
+        try testing.expect(std.mem.findScalar(wire.SettingLayer, entry.scopes, .session) != null);
+    }
 }
