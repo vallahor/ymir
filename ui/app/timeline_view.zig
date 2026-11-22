@@ -230,7 +230,11 @@ fn draw_line(view: *const View, ctx: *Context, line: Line, row: RowView) Error!v
     switch (line.kind) {
         .blank => {},
         .user => {
-            _ = try ymui.label(ctx, @src(), if (line.first) "›" else " ", .{ .color = .accent, .wrap = .none });
+            if (line.first) {
+                _ = try ymui.label(ctx, @src(), "›", .{ .color = .accent, .wrap = .none });
+            } else {
+                try app_file.blank(ctx, @src(), "›");
+            }
             _ = try ymui.label(ctx, @src(), clip(part), .{ .color = .strong, .wrap = .none });
         },
         .text => _ = try ymui.label(ctx, @src(), clip(part), .{ .wrap = .none }),
@@ -241,7 +245,7 @@ fn draw_line(view: *const View, ctx: *Context, line: Line, row: RowView) Error!v
             _ = try ymui.label(ctx, @src(), clip(if (part.len > 0) part else row.title), .{ .color = .muted, .wrap = .none });
         },
         .tool => {
-            if (depth_of(row) > 0) _ = try ymui.label(ctx, @src(), indent(depth_of(row)), .{ .wrap = .none });
+            if (depth_of(row) > 0) try app_file.blank(ctx, @src(), indent(depth_of(row)));
             const chevron: ymui.command.Icon = if (view.open.isSet(row.index)) .chevron_down else .chevron_right;
             _ = try ymui.label(ctx, @src(), chevron.glyph(), .{ .color = .muted, .icon = chevron, .wrap = .none });
             _ = try ymui.label(ctx, @src(), state_glyph(row.state), .{ .color = state_color(row.state), .wrap = .none });
@@ -250,7 +254,7 @@ fn draw_line(view: *const View, ctx: *Context, line: Line, row: RowView) Error!v
             if (summary.len > 0) _ = try ymui.label(ctx, @src(), clip(summary), .{ .color = .muted, .wrap = .none });
         },
         .output => {
-            _ = try ymui.label(ctx, @src(), indent(depth_of(row) + 1), .{ .wrap = .none });
+            try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
             _ = try ymui.label(ctx, @src(), clip(part), .{ .role = .mono, .color = .muted, .wrap = .none });
         },
     }

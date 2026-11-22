@@ -4,7 +4,6 @@ rectangle 0,0 224x200 color=surface radius=none tag=sidebar
 text 0,2 64x16 role=bold color=text "Sessions"
 text 183,2 40x16 role=ui color=muted "n new"
 scissor_start 0,20 223x180
-text 0,30 8x0 role=ui color=accent " "
 scissor_start 12,22 151x16
 text 12,22 112x16 role=ui color=text "Fix the parser"
 scissor_end 0,0 0x0
@@ -15,7 +14,6 @@ scissor_start 12,42 175x16
 text 12,42 48x16 role=ui color=strong "s_beta"
 scissor_end 0,0 0x0
 text 191,42 32x16 role=ui color=muted "idle"
-text 0,70 8x0 role=ui color=accent " "
 scissor_start 12,62 119x16
 text 12,62 112x16 role=ui color=text "Write the docs"
 scissor_end 0,0 0x0

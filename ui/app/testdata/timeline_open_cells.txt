@@ -3,7 +3,6 @@ rectangle 0,0 80x16 color=background radius=none tag=app
 scissor_start 0,0 80x13
 text 0,0 1x1 role=ui color=accent "›"
 text 2,0 13x1 role=ui color=strong "Run the tests"
-text 0,1 1x0 role=ui color=accent " "
 text 2,1 12x1 role=ui color=strong "and fix them"
 text 0,3 11x1 role=ui color=text "I run them:"
 rectangle 0,4 80x1 color=surface radius=none
@@ -15,12 +14,9 @@ text 2,6 1x1 role=ui color=success "✓"
 text 4,6 6x1 role=bold color=text "script"
 text 11,6 12x1 role=ui color=muted "{\"code\":\"x\"}"
 rectangle 0,7 80x1 color=selection radius=none
-text 0,7 2x0 role=ui color=text "  "
 text 3,7 3x1 role=mono color=muted "two"
 rectangle 0,8 80x1 color=selection radius=none
-text 0,8 2x0 role=ui color=text "  "
 text 3,8 5x1 role=mono color=muted "lines"
-text 0,9 2x0 role=ui color=text "  "
 text 3,9 1x1 role=ui color=muted "›" icon=chevron_right
 text 5,9 1x1 role=ui color=danger "✗"
 text 7,9 4x1 role=bold color=text "bash"
