@@ -17,6 +17,7 @@ const std = @import("std");
 const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const status_file = @import("status.zig");
+const Catalog = @import("settings_index.zig").Catalog;
 const schema_file = @import("schema.zig");
 const markdown = @import("markdown.zig");
 
@@ -173,6 +174,8 @@ pub const Palette = struct {
     store: std.ArrayList(u8) = .empty,
     /// The settings the palette lists, with their values in force.
     schema: Schema = schema_file.KNOWN,
+    catalog: Catalog = known_catalog,
+    schema_revision: u32 = 0,
     /// The filter of the last `typed` or `text` choice.
     typed_bytes: [FILTER_BYTES_MAX]u8 = undefined,
     typed_len: u8 = 0,
@@ -333,6 +336,14 @@ pub const Palette = struct {
         return null;
     }
 
+    /// Open a single field from a Settings page. No command-list frame sits under the field.
+    pub fn edit_field(palette: *Palette, index: u8, status: *const Status) ?Action {
+        palette.open_settings();
+        const action = palette.open_setting(index, status);
+        if (action != null) palette.close() else palette.depth = 0;
+        return action;
+    }
+
     /// Enter on a typed value: a number out of its bounds or a text that is not one stays, with
     /// a note; a good value closes the palette.
     fn commit_edit(palette: *Palette) ?Action {
@@ -404,6 +415,8 @@ pub const Palette = struct {
         palette.entries.clearRetainingCapacity();
         palette.store.clearRetainingCapacity();
         palette.schema = schema_file.KNOWN;
+        palette.catalog = known_catalog;
+        palette.schema_revision +%= 1;
     }
 
     /// Keeps the commands, the skills, the models and the settings of the session. With no
@@ -440,9 +453,14 @@ pub const Palette = struct {
         }
         if (settings.len == 0) return;
         var key_buffer: [schema_file.KEY_BYTES_MAX]u8 = undefined;
-        const key = palette.schema.entries[palette.setting].key();
+        const key = if (palette.setting < palette.schema.len)
+            palette.schema.entries[palette.setting].key()
+        else
+            "";
         @memcpy(key_buffer[0..key.len], key);
         palette.schema.fill(settings);
+        palette.catalog = Catalog.init(&palette.schema);
+        palette.schema_revision +%= 1;
         switch (palette.level) {
             .root, .settings => {},
             .access => palette.open_footer(.access),
@@ -481,7 +499,7 @@ pub const Palette = struct {
     }
 
     /// The value a setting row shows: the theme that shows, the model, else the value in force.
-    fn value_text(palette: *const Palette, index: u8, status: *const Status) []const u8 {
+    pub fn value_text(palette: *const Palette, index: u8, status: *const Status) []const u8 {
         const entry = &palette.schema.entries[index];
         return switch (entry.edit) {
             .themes => themes.preset(status.theme()).name,
@@ -818,6 +836,16 @@ pub const Palette = struct {
 
     /// The breadcrumb and the filter line, the rows in view and the hint.
     pub fn draw(palette: *Palette, ctx: *Context, status: *const Status) Error!?Action {
+        return palette.draw_list(ctx, status, palette.from_footer, ROWS_SHOWN);
+    }
+
+    pub fn draw_list(
+        palette: *Palette,
+        ctx: *Context,
+        status: *const Status,
+        clickable: bool,
+        rows_shown: u16,
+    ) Error!?Action {
         var picked: ?Action = null;
         var buffer: [ROWS_MAX]Row = undefined;
         const listed = palette.rows(status, &buffer);
@@ -884,8 +912,9 @@ pub const Palette = struct {
             };
             _ = try ymui.label(ctx, @src(), palette.note(), note_options);
         }
-        const first = if (palette.cursor >= ROWS_SHOWN) palette.cursor + 1 - ROWS_SHOWN else 0;
-        const end = @min(listed.len, first + ROWS_SHOWN);
+        assert(rows_shown > 0);
+        const first = (palette.cursor + 1) -| rows_shown;
+        const end = @min(listed.len, first + rows_shown);
         for (listed[first..end], first..) |row, index| {
             const selected = index == palette.cursor;
             const row_id = try ymui.row_begin(ctx, @src(), .{
@@ -897,7 +926,7 @@ pub const Palette = struct {
                 .clip_x = true,
                 .fill = if (selected) .selection else .none,
             });
-            if (palette.from_footer) {
+            if (clickable) {
                 const hit = try ymui.element.interact(ctx, @src(), row_id, .{ .tab = null });
                 if (hit.fired()) picked = row.action;
             }
@@ -927,6 +956,11 @@ pub const Palette = struct {
             .toggle, .choices, .themes, .models => "",
         };
     }
+};
+
+const known_catalog = blk: {
+    @setEvalBranchQuota(20_000);
+    break :blk Catalog.init(&schema_file.KNOWN);
 };
 
 /// The rows of this front end at the top level.
@@ -1162,6 +1196,10 @@ fn drop_last_codepoint(bytes: []const u8) u8 {
 }
 
 const testing = std.testing;
+
+test {
+    _ = @import("settings_window_test.zig");
+}
 
 /// A filter typed in place.
 fn set_filter(palette: *Palette, typed_filter: []const u8) void {
