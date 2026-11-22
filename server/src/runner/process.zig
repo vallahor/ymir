@@ -524,6 +524,10 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     defer if (coordinated) coordination.deinit();
     // A worker has no user: its ask_user{} is refused.
     if (coordinated and worker_run == null) coordination.ask_card = &question_card;
+    if (coordinated and worker_run != null) {
+        const risk = try settings_layers.risk_review(arena, &loaded.stack);
+        coordination.risk = .{ .on = risk.on, .model = risk.model, .timeout_ms = @as(i64, risk.timeout_minutes) * 60_000 };
+    }
     // The test runners and the gate: the user's checks.json, then the project's, key by key.
     const checks = try checks_config.load(arena, io, loads.checks_files);
     if (checks.problems.len > 0) std.log.warn("{s}", .{checks.problems});

@@ -12,6 +12,7 @@ const Host = host.Host;
 const store = @import("../store/store.zig");
 const db_module = @import("../workers/db.zig");
 const scheduler_module = @import("../workers/scheduler.zig");
+const risk_review = @import("../workers/risk_review.zig");
 const requests = @import("../workers/requests.zig");
 const prep_module = @import("../workers/prep.zig");
 const bell_module = @import("../workers/bell.zig");
@@ -174,6 +175,7 @@ pub fn open(h: *Host, index: u32, create: bool) bool {
         .ring = .{ .context = project, .ring_fn = ring },
         .usage = .{ .context = project, .publish_fn = publish_usage },
         .limit = if (project.plugins_open) project.limit_route.hook() else null,
+        .notice = risk_review.hook(),
     });
     // Without its bell row the runners are not rung: the slice still reads their rows.
     if (h.bell) |*bell| db_module.bell_put(db, bell.port(), requests.SCHEDULER_BELL, own_pid()) catch |err| {
@@ -265,6 +267,7 @@ fn serve(project: *Project) void {
         break :none 0;
     };
     project.scheduler.check_mail() catch |err| std.log.warn("workers: the mail check failed: {t}", .{err});
+    risk_review.step(&project.scheduler);
     if (served > 0) project.cleaner.kick();
     project.cleaner.sweep(&project.scheduler, project.scheduler.clock.wall_ms());
 }

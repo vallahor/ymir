@@ -25,6 +25,7 @@ const lesson_calls = @import("../lessons/calls.zig");
 const ask_card = @import("ask_card.zig");
 const backlog = @import("../workers/backlog.zig");
 const fold = @import("../agent/fold.zig");
+const risk_review = @import("../workers/risk_review.zig");
 
 /// The longest a request waits for the host's reply row.
 pub const REPLY_TIMEOUT_MS: i64 = 30_000;
@@ -65,6 +66,8 @@ pub const Coordination = struct {
     ask_card: ?*ask_card.Card = null,
     /// The project key of the backlog in planner.db; empty: the backlog is not read.
     backlog_project: []const u8 = "",
+    /// The risk review settings of a worker's done{}; off: no review.
+    risk: risk_review.Settings = .{},
 
     pub const OpenError = store.OpenError || db_module.Error || std.Io.net.IpAddress.BindError;
 
@@ -666,7 +669,8 @@ pub const Coordination = struct {
                 return refused(arena, "report{{}}: check {f} exited {d}, so this is not a pass: fix it and run it again, or report status=\"issues\" with the failure in issues.", .{ std.json.fmt(check.cmd, .{}), check.exit });
         }
         const line = try result_line(arena, status, summary, checks.items, lists[0].len);
-        const reply = request(coordination, arena, .{ .kind = .report, .status = status }) catch |err| switch (err) {
+        const risk = try coordination.risk_classify(arena, line, summary);
+        const reply = request(coordination, arena, .{ .kind = .report, .status = status, .review = risk }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return refused(arena, "report{{}}: the host did not take the result ({t}); call done{{}} again.", .{err}),
         };
@@ -680,6 +684,28 @@ pub const Coordination = struct {
             .line = line,
             .text = line,
         }, .{}) };
+    }
+
+    /// The pending risk review of a worker's done{} as JSON; empty: none (the setting is off,
+    /// the run has no worktree, or its diff gives no reasons).
+    fn risk_classify(coordination: *Coordination, arena: Allocator, line: []const u8, summary: []const u8) Allocator.Error![]const u8 {
+        if (!coordination.risk.on or coordination.coordinator.caller.role != .worker) return "";
+        const worktree = coordination.worktree_of(arena) catch |err| {
+            std.log.warn("report: the worktree of the run was not read: {t}", .{err});
+            return "";
+        };
+        const report = if (summary.len != 0) try std.fmt.allocPrint(arena, "{s}\n{s}", .{ line, summary }) else line;
+        const found = try risk_review.classify(arena, coordination.io, worktree, coordination.risk, report) orelse return "";
+        return found.encode(arena);
+    }
+
+    /// The worktree path of the caller's run; empty: none.
+    fn worktree_of(coordination: *Coordination, arena: Allocator) ![]const u8 {
+        var statement = try coordination.db.prepare("SELECT json_extract(data, '$.wt_path') FROM run WHERE id = ?1");
+        defer statement.finalize();
+        try statement.bind_text(1, coordination.coordinator.caller.id);
+        if (!try statement.step()) return "";
+        return arena.dupe(u8, statement.column_text(0));
     }
 
     fn refused(arena: Allocator, comptime format: []const u8, args: anytype) Allocator.Error!catalog_module.Result {
@@ -1072,19 +1098,31 @@ pub const Coordination = struct {
     }
 
     /// Run `name` (an id, or the name of the caller's child): its id, state and the first
-    /// line of its answer; state null when no run has that id or name.
+    /// line of its answer; state null when no run has that id or name. A done run whose end
+    /// notice waits for its risk review gives `risk_review.HELD`; a finished review follows
+    /// the first line.
     fn run_state(coordination: *Coordination, arena: Allocator, name: []const u8) !RunState {
-        var statement = try coordination.db.prepare("SELECT id, state, answer FROM run WHERE id = ?1 OR (name = ?1 AND parent = ?2) ORDER BY id = ?1 DESC, created DESC LIMIT 1");
+        var statement = try coordination.db.prepare("SELECT id, state, answer, json_extract(data, '$.risk_review_state'), json_extract(data, '$.told'), json_extract(data, '$.risk_review') FROM run WHERE id = ?1 OR (name = ?1 AND parent = ?2) ORDER BY id = ?1 DESC, created DESC LIMIT 1");
         defer statement.finalize();
         try statement.bind_text(1, name);
         try statement.bind_text(2, coordination.coordinator.caller.id);
         if (!try statement.step()) return .{ .id = name, .state = null, .text = "no such run" };
         const answer = statement.column_text(2);
-        return .{
-            .id = try arena.dupe(u8, statement.column_text(0)),
-            .state = std.meta.stringToEnum(run_module.State, statement.column_text(1)) orelse return error.BadRow,
-            .text = try arena.dupe(u8, answer[0 .. std.mem.findScalar(u8, answer, '\n') orelse answer.len]),
+        const state = std.meta.stringToEnum(run_module.State, statement.column_text(1)) orelse return error.BadRow;
+        const first = try arena.dupe(u8, answer[0 .. std.mem.findScalar(u8, answer, '\n') orelse answer.len]);
+        const review_state = std.meta.stringToEnum(run_module.RiskReview, statement.column_text(3)) orelse .none;
+        const text: []const u8 = switch (review_state) {
+            .none => first,
+            .pending, .running => if (state == .done and statement.column_int(4) == 0) risk_review.HELD else first,
+            .done, .failed => with_review: {
+                const finished = risk_review.Review.decode(arena, statement.column_text(5)) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.BadReview => break :with_review first,
+                };
+                break :with_review try std.fmt.allocPrint(arena, "{s}\n{s}", .{ first, try risk_review.notice_text(arena, review_state, &finished) });
+            },
         };
+        return .{ .id = try arena.dupe(u8, statement.column_text(0)), .state = state, .text = text };
     }
 
     /// The first mail of the caller (or the reply to call `call`) within `wait_ms`, taken. A
@@ -1418,6 +1456,38 @@ test "runner coordination: a stop ends wait{} at once" {
     const run_wait = try Coordination.helper_call(&coordination, arena.allocator(), .wait, "{\"ids\":[\"yw_c\"],\"seconds\":3600}", &stop);
     try testing.expect(clock.wall_ms() - run_started < Coordination.WAIT_SLICE_MS);
     try testing.expectEqualStrings("yw_c running\n", run_wait.text);
+}
+
+test "risk review: wait{} on a done worker says its review runs; a finished review follows its answer" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var project_buffer: [256]u8 = undefined;
+    const project_db = try std.fmt.bufPrintSentinel(&project_buffer, ".zig-cache/tmp/{s}/project.db", .{&tmp.sub_path}, 0);
+    var planner_buffer: [256]u8 = undefined;
+    const planner_db = try std.fmt.bufPrintSentinel(&planner_buffer, ".zig-cache/tmp/{s}/planner.db", .{&tmp.sub_path}, 0);
+    var fake_clock: clock_module.FakeClock = .{ .wall = 1000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, fake_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "yw_w", .session = "s_1", .cwd = "/p", .policy = "" },
+    });
+    defer coordination.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    const review: risk_review.Review = .{ .reasons = &.{"security: src/policy.zig"}, .fork = "f0", .model = "m2", .verdict = "Verdict: approve" };
+    const record = try review.encode(arena);
+    try db_module.run_put(coordination.db, gpa, &.{ .id = "yw_held", .parent = "yw_w", .state = .done, .risk_review_state = .running, .risk_review = record }, "s_1", "all done");
+    const held = try Coordination.helper_call(&coordination, arena, .wait, "{\"ids\":[\"yw_held\"]}", &stop);
+    try testing.expectEqualStrings("yw_held done: " ++ risk_review.HELD ++ "\n", held.text);
+    try db_module.run_put(coordination.db, gpa, &.{ .id = "yw_reviewed", .parent = "yw_w", .state = .done, .told = true, .risk_review_state = .done, .risk_review = record }, "s_1", "all done");
+    const reviewed = try Coordination.helper_call(&coordination, arena, .wait, "{\"ids\":[\"yw_reviewed\"]}", &stop);
+    try testing.expectEqualStrings("yw_reviewed done: all done\nRisk review (security: src/policy.zig) by m2:\nVerdict: approve\n", reviewed.text);
 }
 
 test "runner coordination: consult{} with context=full seeds the consultant with the caller's history and returns its answer" {

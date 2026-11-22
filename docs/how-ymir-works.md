@@ -509,6 +509,35 @@ The backlog grants nothing: the policy check never reads it. Tests:
 `server/src/runner/ask_card.zig` "ask card: a question that names an answered backlog item gets its answer and no card" and
 `server/src/runner/coordination.zig` "runner coordination: backlog{} adds, marks done or blocked; an answer or a state is the user's and is refused".
 
+### The risk review
+
+With the setting `review_risky` on, a worker's risky change gets an independent review before its parent hears of
+the end (`server/src/workers/risk_review.zig`).
+
+- At `done{}`, the worker's runner reads the diff of its checkout since the fork point: the merge base of its HEAD
+  and the HEAD of the main checkout, plus the uncommitted changes of tracked files. A path that names security
+  (lock, policy, sandbox, secret, auth, credential, permission and the like), a schema or migration, the settings,
+  a deleted test, a gate or CI file, or a diff over 400 lines or 20 files is a reason. With no reason there is no
+  review. The reasons, the `--stat`, the fork and the head go with the report request, and the run's review is
+  pending.
+- The scheduler's `NoticeHook` holds the end notice of a done run whose review is pending or running. The host's
+  loop then starts the reviewer: a read-only, temporary `reviewer` child of the worker in its checkout, on
+  `review_model` (unset: the host's default model). Its brief names the reasons and the reviewed range
+  `git diff FORK HEAD`. Its usage counts in the worker's subtree; its own end mail is marked read.
+- The reviewer's answer, trimmed and cut at 6000 bytes on a character, is the verdict. A reviewer that ends with no
+  answer gives `review failed: the reviewer ended (...)`; one that runs past `review_timeout` minutes (default 15)
+  is cancelled and gives `review failed: timed out after N min`. In each case the held notice goes, with
+  "Risk review (reasons) by model:" and the verdict before the answer.
+- While the review runs, the parent's `wait{}` on the worker says "Its work is done; its risk review is running."
+  A resume of the worker clears the review: its next `done{}` classifies again.
+
+A reviewer never stops the end: every outcome releases the notice. Tests:
+`server/src/workers/risk_review.zig` "risk review: a safe diff gives no reasons; each risky path gives its kind",
+`server/src/workers/risk_review.zig` "risk review: classify reads a worktree's diff since the main checkout's HEAD; off or safe gives none",
+`server/src/workers/risk_review.zig` "risk review: the host holds the end notice, runs a read-only reviewer and sends the verdict with it",
+`server/src/workers/risk_review.zig` "risk review: a reviewer that dies or times out gives review failed, and the end still goes" and
+`server/src/runner/coordination.zig` "risk review: wait{} on a done worker says its review runs; a finished review follows its answer".
+
 ### Process hardening
 
 Every ymir-server process calls `server/src/platform/harden.zig:process_harden` first in main. It does three things:
