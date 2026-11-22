@@ -5,14 +5,17 @@
 
 const std = @import("std");
 
+pub const font = @import("font.zig");
 pub const paint = @import("paint.zig");
 pub const input = @import("input.zig");
 pub const window = @import("window.zig");
 
 test {
     // Not `window`: it calls SDL, and the tests link no SDL.
+    _ = font;
     _ = paint;
     _ = input;
     _ = @import("paint_test.zig");
     _ = @import("input_test.zig");
+    _ = @import("font_test.zig");
 }

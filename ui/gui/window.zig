@@ -12,6 +12,7 @@ const ymui = @import("ymui");
 const c = @import("sdl");
 const paint = @import("paint.zig");
 const input = @import("input.zig");
+const font = @import("font.zig");
 
 const assert = std.debug.assert;
 const log = std.log.scoped(.gui);
@@ -23,6 +24,7 @@ const Caret = ymui.command.Caret;
 const PixelRect = paint.PixelRect;
 
 pub const Error = error{SdlFailed};
+pub const InitError = Error || font.Error || error{OutOfMemory};
 pub const WaitError = Error || ymui.event.Error || std.Thread.SpawnError || error{OutOfMemory};
 
 pub const Options = struct {
@@ -39,12 +41,8 @@ pub const TITLE_BYTES_MAX = 256;
 pub const CLIPBOARD_BYTES_MAX = 16 << 20;
 /// A paste keeps this much of the clipboard and says that it is cut.
 pub const PASTE_BYTES_MAX = 8 << 20;
-/// The glyphs of the font atlas: ASCII from the space to the tilde.
-const ATLAS_FIRST = 0x20;
-const ATLAS_LAST = 0x7e;
-const ATLAS_GLYPHS = ATLAS_LAST - ATLAS_FIRST + 1;
-/// The cells one text command draws; a longer text is cut (no window is that wide).
-const TEXT_CELLS_MAX = 2048;
+/// The atlas rows one texture update takes: the RGBA buffer of an upload holds this many.
+const UPLOAD_ROWS = 64;
 /// The host watch's longest sleep: the most time a stop waits for the thread.
 const WATCH_POLL_MS = 200;
 
@@ -53,8 +51,13 @@ pub const Renderer = struct {
     io: std.Io,
     window: *c.SDL_Window,
     sdl_renderer: *c.SDL_Renderer,
-    /// The built-in font's glyphs, white on clear, in one row: the text draws from it.
-    atlas: *c.SDL_Texture,
+    fonts: font.Fonts,
+    /// The glyphs and the corner masks; `atlas_texture` has its pixels as white with the
+    /// coverage as alpha.
+    atlas: font.Atlas,
+    atlas_texture: *c.SDL_Texture,
+    /// The RGBA rows of an upload to the atlas texture.
+    upload_buffer: []u8,
     scale: paint.Scale,
     theme: ymui.command.Theme = .default,
     event_list: ymui.EventList = .empty,
@@ -75,7 +78,12 @@ pub const Renderer = struct {
     pub const support_ime_rect = true;
 
     /// Opens the window. `deinit` closes it.
-    pub fn init(r: *Renderer, gpa: std.mem.Allocator, io: std.Io, options: Options) Error!void {
+    pub fn init(r: *Renderer, gpa: std.mem.Allocator, io: std.Io, options: Options) InitError!void {
+        const fonts: font.Fonts = try .init();
+        var atlas: font.Atlas = try .init(gpa);
+        errdefer atlas.deinit(gpa);
+        const upload_buffer = try gpa.alloc(u8, font.ATLAS_SIDE * UPLOAD_ROWS * 4);
+        errdefer gpa.free(upload_buffer);
         if (!c.SDL_Init(c.SDL_INIT_VIDEO)) return sdl_error("SDL_Init");
         errdefer c.SDL_Quit();
         const flags = c.SDL_WINDOW_RESIZABLE | c.SDL_WINDOW_HIGH_PIXEL_DENSITY;
@@ -89,24 +97,21 @@ pub const Renderer = struct {
         if (!c.SDL_SetRenderDrawBlendMode(sdl_renderer, c.SDL_BLENDMODE_BLEND)) return sdl_error("SDL_SetRenderDrawBlendMode");
         const wake_type = c.SDL_RegisterEvents(1);
         if (wake_type == 0) return sdl_error("SDL_RegisterEvents");
-        const atlas = c.SDL_CreateTexture(
-            sdl_renderer,
-            c.SDL_PIXELFORMAT_RGBA8888,
-            c.SDL_TEXTUREACCESS_TARGET,
-            ATLAS_GLYPHS * paint.GLYPH_PIXELS,
-            paint.GLYPH_PIXELS,
-        ) orelse return sdl_error("SDL_CreateTexture");
-        errdefer c.SDL_DestroyTexture(atlas);
+        const atlas_texture = try create_atlas_texture(sdl_renderer);
+        errdefer c.SDL_DestroyTexture(atlas_texture);
+        atlas.mark_all_dirty();
         r.* = .{
             .gpa = gpa,
             .io = io,
             .window = window,
             .sdl_renderer = sdl_renderer,
+            .fonts = fonts,
             .atlas = atlas,
+            .atlas_texture = atlas_texture,
+            .upload_buffer = upload_buffer,
             .scale = .{ .logical = .{ .width = @floatFromInt(options.width), .height = @floatFromInt(options.height) } },
             .wake_type = wake_type,
         };
-        try r.bake_atlas();
         r.take_scale();
     }
 
@@ -119,29 +124,20 @@ pub const Renderer = struct {
             if (r.cursors.get(shape)) |cursor| c.SDL_DestroyCursor(cursor);
         }
         r.event_list.deinit(r.gpa);
-        c.SDL_DestroyTexture(r.atlas);
+        c.SDL_DestroyTexture(r.atlas_texture);
+        r.atlas.deinit(r.gpa);
+        r.gpa.free(r.upload_buffer);
         c.SDL_DestroyRenderer(r.sdl_renderer);
         c.SDL_DestroyWindow(r.window);
         c.SDL_Quit();
         r.* = undefined;
     }
 
-    /// Draws the font's glyphs into the atlas: at the start, and again when the GPU lost the
-    /// render targets.
-    fn bake_atlas(r: *Renderer) Error!void {
-        var glyphs: [ATLAS_GLYPHS + 1]u8 = undefined;
-        for (glyphs[0..ATLAS_GLYPHS], 0..) |*glyph, index| glyph.* = @intCast(ATLAS_FIRST + index);
-        glyphs[ATLAS_GLYPHS] = 0;
-        const renderer = r.sdl_renderer;
-        if (!c.SDL_SetRenderTarget(renderer, r.atlas)) return sdl_error("SDL_SetRenderTarget");
-        defer _ = c.SDL_SetRenderTarget(renderer, null);
-        if (!c.SDL_SetRenderDrawColor(renderer, 0, 0, 0, 0)) return sdl_error("SDL_SetRenderDrawColor");
-        if (!c.SDL_RenderClear(renderer)) return sdl_error("SDL_RenderClear");
-        if (!c.SDL_SetRenderDrawColor(renderer, 0xff, 0xff, 0xff, 0xff)) return sdl_error("SDL_SetRenderDrawColor");
-        if (!c.SDL_RenderDebugText(renderer, 0, 0, &glyphs)) return sdl_error("SDL_RenderDebugText");
-        if (!c.SDL_SetTextureBlendMode(r.atlas, c.SDL_BLENDMODE_BLEND)) return sdl_error("SDL_SetTextureBlendMode");
-        // Integer scales of a bitmap font stay sharp only with the nearest pixel.
-        if (!c.SDL_SetTextureScaleMode(r.atlas, c.SDL_SCALEMODE_NEAREST)) return sdl_error("SDL_SetTextureScaleMode");
+    /// The GPU lost its textures: a new atlas texture gets the whole atlas at the next draw.
+    fn renew_atlas_texture(r: *Renderer) Error!void {
+        c.SDL_DestroyTexture(r.atlas_texture);
+        r.atlas_texture = try create_atlas_texture(r.sdl_renderer);
+        r.atlas.mark_all_dirty();
     }
 
     /// The window's size in logical and physical pixels and its display scale.
@@ -166,16 +162,17 @@ pub const Renderer = struct {
     }
 
     pub fn measure_text(r: *const Renderer, role: ymui.metrics.TextRole, text: []const u8) ymui.metrics.Size {
-        return paint.measure(role, text, r.scale);
+        return paint.measure(&r.fonts, role, text, r.scale);
     }
 
     pub fn begin_frame(_: *Renderer) error{}!void {}
 
     pub fn end_frame(r: *Renderer, frame: *const Frame) (Error || paint.Painter(Backend).Error)!void {
-        var backend: Backend = .{ .renderer = r.sdl_renderer, .atlas = r.atlas };
+        var backend: Backend = .{ .renderer = r.sdl_renderer, .atlas = r.atlas_texture, .upload_buffer = r.upload_buffer };
         try backend.color(r.theme.rgba(.background));
         if (!c.SDL_RenderClear(r.sdl_renderer)) return sdl_error("SDL_RenderClear");
-        try paint.paint(frame, &backend, r.scale, r.theme.rgba(.text));
+        const resources: paint.Resources = .{ .fonts = &r.fonts, .atlas = &r.atlas };
+        try paint.paint(frame, &backend, resources, r.scale, r.theme.rgba(.text));
         if (!c.SDL_RenderPresent(r.sdl_renderer)) return sdl_error("SDL_RenderPresent");
         r.text_input_at(frame.extras.caret);
         r.pointer_set(frame.extras.pointer);
@@ -254,8 +251,12 @@ pub const Renderer = struct {
     /// One SDL event into the list; true when it is the host watch's wake.
     fn take(r: *Renderer, sdl_event: *const c.SDL_Event) WaitError!bool {
         switch (sdl_event.type) {
-            c.SDL_EVENT_RENDER_TARGETS_RESET, c.SDL_EVENT_RENDER_DEVICE_RESET => {
-                try r.bake_atlas();
+            c.SDL_EVENT_RENDER_TARGETS_RESET => {
+                try r.append_size();
+                return false;
+            },
+            c.SDL_EVENT_RENDER_DEVICE_RESET => {
+                try r.renew_atlas_texture();
                 try r.append_size();
                 return false;
             },
@@ -328,6 +329,22 @@ pub const Renderer = struct {
     }
 };
 
+/// The atlas texture: RGBA with straight alpha, drawn one to one, so the nearest sample is
+/// exact.
+fn create_atlas_texture(renderer: *c.SDL_Renderer) Error!*c.SDL_Texture {
+    const texture = c.SDL_CreateTexture(
+        renderer,
+        c.SDL_PIXELFORMAT_RGBA32,
+        c.SDL_TEXTUREACCESS_STATIC,
+        font.ATLAS_SIDE,
+        font.ATLAS_SIDE,
+    ) orelse return sdl_error("SDL_CreateTexture");
+    errdefer c.SDL_DestroyTexture(texture);
+    if (!c.SDL_SetTextureBlendMode(texture, c.SDL_BLENDMODE_BLEND)) return sdl_error("SDL_SetTextureBlendMode");
+    if (!c.SDL_SetTextureScaleMode(texture, c.SDL_SCALEMODE_NEAREST)) return sdl_error("SDL_SetTextureScaleMode");
+    return texture;
+}
+
 fn sdl_error(what: []const u8) Error {
     log.err("{s}: {s}", .{ what, std.mem.span(c.SDL_GetError()) });
     return error.SdlFailed;
@@ -348,6 +365,9 @@ fn system_cursor(shape: PointerShape) c.SDL_SystemCursor {
 const Backend = struct {
     renderer: *c.SDL_Renderer,
     atlas: *c.SDL_Texture,
+    upload_buffer: []u8,
+    /// The color and alpha mod of the atlas texture now.
+    tint: ?Rgba = null,
 
     pub const Error = error{SdlFailed};
 
@@ -368,26 +388,42 @@ const Backend = struct {
         if (!ok) return sdl_error("SDL_SetRenderClipRect");
     }
 
-    /// One textured quad per cell from the atlas; a codepoint outside the atlas draws as '?'.
-    pub fn text(b: *Backend, x: i32, y: i32, glyph_scale: u8, rgba: Rgba, bytes: []const u8) Backend.Error!void {
-        if (!c.SDL_SetTextureColorMod(b.atlas, rgba.r, rgba.g, rgba.b)) return sdl_error("SDL_SetTextureColorMod");
-        if (!c.SDL_SetTextureAlphaMod(b.atlas, rgba.a)) return sdl_error("SDL_SetTextureAlphaMod");
-        const size: i32 = @as(i32, paint.GLYPH_PIXELS) * glyph_scale;
-        var cell: i32 = 0;
-        for (bytes) |byte| {
-            if (byte & 0xc0 == 0x80) continue;
-            if (cell >= TEXT_CELLS_MAX) break;
-            defer cell += 1;
-            const glyph: u8 = if (byte > ATLAS_FIRST and byte <= ATLAS_LAST) byte else if (byte == ATLAS_FIRST) continue else '?';
-            const source: c.SDL_FRect = .{
-                .x = @floatFromInt(@as(u32, glyph - ATLAS_FIRST) * paint.GLYPH_PIXELS),
-                .y = 0,
-                .w = paint.GLYPH_PIXELS,
-                .h = paint.GLYPH_PIXELS,
-            };
-            const target = frect(.{ .x = x + cell * size, .y = y, .width = size, .height = size });
-            if (!c.SDL_RenderTexture(b.renderer, b.atlas, &source, &target)) return sdl_error("SDL_RenderTexture");
+    /// The coverage of `area` as white RGBA with the coverage as alpha, UPLOAD_ROWS rows per
+    /// texture update. SDL draws the queued draws before it changes the texture.
+    pub fn upload(b: *Backend, atlas: *const font.Atlas, area: font.Area) Backend.Error!void {
+        assert(area.x + area.width <= font.ATLAS_SIDE and area.y + area.height <= font.ATLAS_SIDE);
+        const pitch = @as(usize, area.width) * 4;
+        var row: u16 = 0;
+        for (0..font.ATLAS_SIDE) |_| {
+            if (row >= area.height) break;
+            const rows: u16 = @min(UPLOAD_ROWS, area.height - row);
+            for (0..rows) |index| {
+                const start = (@as(usize, area.y) + row + index) * font.ATLAS_SIDE + area.x;
+                const out = b.upload_buffer[index * pitch ..][0..pitch];
+                for (atlas.pixels[start..][0..area.width], 0..) |coverage, column| {
+                    out[column * 4 ..][0..4].* = .{ 0xff, 0xff, 0xff, coverage };
+                }
+            }
+            const rect: c.SDL_Rect = .{ .x = area.x, .y = area.y + row, .w = area.width, .h = rows };
+            if (!c.SDL_UpdateTexture(b.atlas, &rect, b.upload_buffer.ptr, @intCast(pitch))) return sdl_error("SDL_UpdateTexture");
+            row += rows;
         }
+    }
+
+    /// One textured quad from the atlas, one atlas pixel per physical pixel, in the color.
+    pub fn image(b: *Backend, source: font.Area, target: PixelRect, rgba: Rgba) Backend.Error!void {
+        if (!std.meta.eql(b.tint, rgba)) {
+            if (!c.SDL_SetTextureColorMod(b.atlas, rgba.r, rgba.g, rgba.b)) return sdl_error("SDL_SetTextureColorMod");
+            if (!c.SDL_SetTextureAlphaMod(b.atlas, rgba.a)) return sdl_error("SDL_SetTextureAlphaMod");
+            b.tint = rgba;
+        }
+        const from: c.SDL_FRect = .{
+            .x = @floatFromInt(source.x),
+            .y = @floatFromInt(source.y),
+            .w = @floatFromInt(source.width),
+            .h = @floatFromInt(source.height),
+        };
+        if (!c.SDL_RenderTexture(b.renderer, b.atlas, &from, &frect(target))) return sdl_error("SDL_RenderTexture");
     }
 };
 
