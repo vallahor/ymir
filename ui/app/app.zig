@@ -363,8 +363,10 @@ pub const App = struct {
 
     /// A setting's value from the server. A theme that this front end does not list shows
     /// its default theme and a notice.
-    pub fn take_setting(app: *App, key: []const u8, value: wire.Value) void {
-        app.status.set_setting(key, value);
+    pub fn take_setting(app: *App, setting: wire.SettingValue) void {
+        const key = setting.key;
+        const value = setting.value;
+        app.status.set_setting(setting);
         app.palette.schema.take(key, value);
         if (!std.mem.eql(u8, key, "theme")) return;
         const name = switch (value) {

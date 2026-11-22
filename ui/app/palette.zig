@@ -1210,7 +1210,7 @@ test "palette: the top rows are the commands, the skills as skill:NAME and the o
     palette.open_settings();
     try testing.expectEqual(Level.settings, palette.level);
     palette.schema.take("search", .{ .string = "rg" });
-    status.set_setting("model", .{ .string = "fake/one" });
+    status.set_setting(.{ .key = "model", .value = .{ .string = "fake/one" } });
     const listed = palette.rows(&status, &buffer);
     try testing.expectEqual(schema_file.KNOWN.len, listed.len);
     try testing.expectEqualStrings("model", listed[0].label);
@@ -1327,7 +1327,7 @@ test "palette: Enter opens a level in place; Escape comes back to its filter and
     var palette: Palette = .{};
     defer palette.deinit(gpa);
     var status: Status = .{};
-    status.set_setting("search", .{ .string = "rg" });
+    status.set_setting(.{ .key = "search", .value = .{ .string = "rg" } });
     try palette.fill(gpa, .{}, .{}, &.{});
     palette.open_settings();
     var path_buffer: [BREADCRUMB_BYTES_MAX]u8 = undefined;
