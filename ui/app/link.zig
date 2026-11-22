@@ -39,12 +39,17 @@ pub const Error = ymir_client.client.Error || ymir_client.timeline.Error ||
 /// Every other failure of an action is a notice, and the app goes on.
 pub const LinkError = error{ Closed, NotConnected };
 
+/// The hex digits of a host's build id that its notice shows.
+const HOST_BUILD_SHOWN = 12;
+
 comptime {
     std.debug.assert(SESSIONS_PAGE <= app_file.SESSIONS_MAX);
 }
 
 /// The first page of the project's sessions, newest first.
 pub fn load_sessions(app: *App, client: *Client, arena: Allocator, project: []const u8) Error!void {
+    // A host that does not list sessions: the list keeps the sessions made here.
+    if (!client.serves(.@"project/sessions")) return;
     const params: wire.ProjectSessionsParams = .{ .project = project, .limit = SESSIONS_PAGE };
     const listed = try client.call(arena, .@"project/sessions", params);
     try app.set_sessions(listed.sessions);
@@ -54,6 +59,18 @@ pub fn load_sessions(app: *App, client: *Client, arena: Allocator, project: []co
 /// list stays empty: a host that does not serve `project/sessions` still gets a screen.
 pub fn start_sessions(app: *App, client: *Client, arena: Allocator, project: []const u8) LinkError!void {
     load_sessions(app, client, arena, project) catch |err| return report(app, client, "project/sessions", err);
+}
+
+/// One line on the host when it is not the host of this build: its name, version and build.
+pub fn host_notice(app: *App, server_info: wire.ServerInfo) void {
+    if (std.mem.eql(u8, server_info.build, ymir_client.client.BUILD_ID)) return;
+    const build = server_info.build[0..@min(server_info.build.len, HOST_BUILD_SHOWN)];
+    app.composer.set_notice(.info, "host: {s} {s}, build {s}; this client: build {s}", .{
+        server_info.name,
+        server_info.version,
+        build,
+        ymir_client.client.BUILD_ID,
+    });
 }
 
 /// Shows the failure of `action` in the composer's notice: an error reply with its method and
@@ -95,6 +112,7 @@ fn read_session(app: *App, client: *Client, arena: Allocator, id: []const u8) Er
     const read = try client.call(arena, .@"session/read", .{ .session = id });
     for (read.settings) |setting| app.take_setting(setting.key, setting.value);
     app.status.set_stats(read.stats);
+    if (!client.serves(.@"settings/read")) return;
     const keys = &status_file.SETTING_KEYS;
     const values = try client.call(arena, .@"settings/read", .{ .session = id, .keys = keys });
     for (values.settings) |setting| app.take_setting(setting.key, setting.value);
@@ -130,6 +148,7 @@ fn perform_intent(app: *App, client: *Client, arena: Allocator, project: []const
 
 fn create(app: *App, client: *Client, arena: Allocator, project: []const u8) Error!void {
     const created = try client.call(arena, .@"session/create", .{ .project = project });
+    try app.add_session(created.session.id);
     try load_sessions(app, client, arena, project);
     try open(app, client, arena, created.session.id);
 }

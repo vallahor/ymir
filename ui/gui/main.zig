@@ -467,6 +467,7 @@ fn app_screen(init: std.process.Init, err_out: *std.Io.Writer, options: Argument
     const project = try init.arena.allocator().dupe(u8, project_ref.id);
     var app: App = .init(gpa);
     defer app.deinit();
+    link.host_notice(&app, hello.server_info);
     try link.start_sessions(&app, &client, arena_state.allocator(), project);
     _ = arena_state.reset(.retain_capacity);
 
