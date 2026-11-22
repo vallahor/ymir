@@ -88,7 +88,9 @@ fn script(
     for (0..head) |line| ops.appendAssumeCapacity(.{ .kind = .equal, .line = @intCast(line) });
     var compares: u32 = 0;
     const search: Search = .{ .compares_max = compares_max };
-    const shortest = try middle(arena, a[head..a_end], b[head..b_end], head, &ops, search, &compares);
+    const a_middle = a[head..a_end];
+    const b_middle = b[head..b_end];
+    const shortest = try middle(arena, a_middle, b_middle, head, &ops, search, &compares);
     assert(compares <= compares_max);
     if (!shortest) {
         for (head..a_end) |line| {
@@ -366,7 +368,9 @@ test "line diff: lines kept between two changes are context; far changes are two
     var old: std.ArrayList(u8) = .empty;
     for (0..20) |i| try old.print(arena, "l{d}\n", .{i});
     const new = try std.mem.replaceOwned(u8, arena, try std.mem.replaceOwned(u8, arena, old.items, "l1\n", "x\n"), "l18\n", "y\n");
-    try testing.expectEqualStrings("@@ -1,5 +1,5 @@\n l0\n-l1\n+x\n l2\n l3\n l4\n@@ -16,5 +16,5 @@\n l15\n l16\n l17\n-l18\n+y\n l19\n", (try patch(arena, old.items, new)).?.text);
+    const expected = "@@ -1,5 +1,5 @@\n l0\n-l1\n+x\n l2\n l3\n l4\n" ++
+        "@@ -16,5 +16,5 @@\n l15\n l16\n l17\n-l18\n+y\n l19\n";
+    try testing.expectEqualStrings(expected, (try patch(arena, old.items, new)).?.text);
 }
 
 test "line diff: invalid UTF-8 in a line goes out as U+FFFD; valid text is kept" {
