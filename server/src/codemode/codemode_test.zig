@@ -824,6 +824,29 @@ test "codemode stream on: a write runs before the arguments end, once" {
     try testing.expectEqualStrings(WRITE_CALL, r.fake.calls.items[0]);
 }
 
+test "codemode stream on: the calls that ran while the arguments streamed reach the observer at the call's end" {
+    var r: Run = .init();
+    defer r.deinit();
+    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = r.fake.catalog() };
+    defer tool.deinit();
+    const tools = tool.tools();
+    var observed: Observed = .{};
+    defer observed.lines.deinit(testing.allocator);
+    const args = "{\"code\":\"tools.read{path='a'}\\n" ++ WRITE_LINE ++ "local n = 1\\nprint(n)\\n\"}";
+    stream_in_pieces(tools, "o2", args);
+    // Nothing reaches the observer before the call runs: the call's item has not started.
+    try testing.expectEqualStrings("", observed.lines.items);
+    const result = tools.run(r.arena.allocator(), .{ .id = "o2", .name = "codemode", .args_json = args, .observer = observed.observer() }, &r.stop);
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings("1", result.text);
+    try testing.expectEqual(@as(usize, 2), r.fake.calls.items.len);
+    try testing.expectEqualStrings(
+        "start 1 read {\"path\":\"a\"}\nend 1  []\n" ++
+            "start 2 write {\"content\":\"x\",\"path\":\"b.txt\"}\nend 2  []\n",
+        observed.lines.items,
+    );
+}
+
 test "codemode stream off: nothing starts before the end; the write runs once" {
     var r: Run = .init();
     defer r.deinit();

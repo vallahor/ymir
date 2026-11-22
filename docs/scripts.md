@@ -50,6 +50,7 @@ A script has the base libraries of the evaluator (`string`, `table`, `math`, `ut
 | `path.sep` | `\` on Windows, else `/` |
 | `proc.run(argv [, options])` | runs a program and returns how it ended (below) |
 | `proc.spawn(argv [, options])` | starts a program beside the script and returns a handle to read its lines (below) |
+| `pty.spawn(argv [, options])` | starts a program in a new pseudo terminal and returns a handle to read its screen and send it keys (below); macOS and Linux only |
 | `sqlite.read(file, sql)` | the rows and the column names of the first statement of sql, on the file opened read-only; or nil and a message |
 | `env.get(name)` | the variable's value, or nil |
 | `time.now()` | the wall clock in seconds since 1970, with a fraction |
@@ -165,6 +166,44 @@ assert(host:wait(0) == nil)
 assert(fs.remove_tree(root))
 ```
 
+### pty.spawn
+
+`pty.spawn(argv [, options])` starts `argv[1]` in a new pseudo terminal, as the leader of a new session with the
+terminal as its controlling terminal, and returns a handle, or nil and a message. `argv[1]` is a path with a `/`:
+there is no `PATH` search. The script reads the screen as text through the terminal model of libghostty-vt, so a
+full-screen program (an alternate screen, cursor moves) reads as a person sees it. On Windows the call returns nil
+and `"not supported"`. Options:
+
+- `cols`, `rows`: the terminal size, 1 to 1000; 80 and 24 when absent.
+- `cwd`: the folder the program starts in.
+- `env`: a table of `NAME = value`: the program's whole environment. Without it the environment is empty, so a
+  script names each variable the program needs (`HOME`, `PATH`, `TERM`).
+
+| Handle | Result |
+|---|---|
+| `h.pid` | the process id |
+| `h:send(keys)` | writes the bytes as typed keys (`"\r"` Enter, `"\x03"` Ctrl+C); true, or nil and a message |
+| `h:screen()` | the screen's text now, one line per row |
+| `h:wait_for(text, timeout_ms)` | true once text is on the screen; nil and `"timeout"`, or nil and `"ended"` when the program ended first |
+| `h:wait_gone(text, timeout_ms)` | true once text is off the screen; nil and `"timeout"` or `"ended"` |
+| `h:wait(timeout_ms)` | the exit code once the program ended; nil and `"timeout"` while it runs; nil and `"ended by signal N"` |
+| `h:restored()` | true when the program left the terminal as it found it (the terminal modes, the main screen, a visible cursor, no mouse, paste or focus reports); false and the reason; false and `"the program still runs"` before its end |
+| `h:kill()` | kills the program with its session; true. A call on a killed handle gives nil and `"closed"` |
+
+Limits: a timeout is 0 to 3600000 ms; `h:send` takes at most 64 KiB; at most 4 handles are live at once. When the
+script ends, every live handle is killed with its session, so no program outlives the script.
+
+```lua run
+if path.sep == "\\" then return end -- no pseudo terminal on Windows
+local h = assert(pty.spawn({ "/bin/sh", "-c", "printf 'name? '; read n; printf 'hi %s\\n' \"$n\"" },
+  { cols = 40, rows = 5 }))
+assert(h:wait_for("name?", 10000))
+assert(h:send("ada\r"))
+assert(h:wait_for("hi ada", 10000))
+assert(h:wait(10000) == 0)
+assert(h:restored())
+```
+
 ## Exit codes
 
 | Code | Meaning |
@@ -195,7 +234,7 @@ file works on every OS. `zig build conformance` and `zig build doc_check` run th
 |---|---|---|
 | `tools/conformance.lua` | runs each Lua file of `server/tests/parity` and `server/tests/script` and compares its stdout, stderr and exit code with the file's `.expected` | `zig build conformance` |
 | `tools/doc_check.lua` | checks the public docs: headings, links, code pointers, Lua blocks, forbidden words, cited tests, and that docs/wire.md lists every method, event and error kind of the wire schema; it builds the C plugin example of docs/plugins.md and runs the plugin check on it | `zig build doc_check` |
-| `tools/smoke.lua` | runs the one-shot client `ymir-tui -p` with the fake provider in a throwaway project that is not ymir's own (not git, no `.ymir/`, no `AGENTS.md`, Python files) under a private HOME and state folder in `/tmp`: one turn that reads a file, edits a file and runs a bash command, the exit codes 0, 1 and 2 and the result object. It skips the TUI screen (no pseudo terminal in the script library) and, on Windows, the whole run (no host and no ymir-tui there yet) | `zig build smoke` |
+| `tools/smoke.lua` | runs the one-shot client `ymir-tui -p` with the fake provider in a throwaway project that is not ymir's own (not git, no `.ymir/`, no `AGENTS.md`, Python files) under a private HOME and state folder in `/tmp`: one turn that reads a file, edits a file and runs a bash command, the exit codes 0, 1 and 2 and the result object. Then it starts `ymir-tui` in a pseudo terminal of 120 by 40 on the same host and drives it with keys: a new session, a prompt, the reply and the edit's diff under the tool row, the file changed on disk, Ctrl+B hides the sidebar, Ctrl+C exits 0 with the terminal restored. On Windows it skips the whole run (no host and no ymir-tui there yet) | `zig build smoke` |
 | `tools/release.lua` | builds ymir-server and ymir-tui with ReleaseFast for this machine and makes the release folder: the binaries, the fff library and its licence, `LICENSE`, `THIRD_PARTY.md`, the licence of each package built in, and `SHA256SUMS`. `--dry` prints the plan and checks the licence files and packages; it builds nothing. `--debug` builds Debug, to check the script | `zig build release_dry` (the plan only) |
 | `tools/plugin_check.lua` | checks a plugin package: load, ABI refusal, registration, publication and one call (docs/plugins.md) | none: run it on your package |
 

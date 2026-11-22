@@ -259,6 +259,14 @@ pub const AgentTool = struct {
                 if (done) |result| {
                     // The streamed run was another codemode call: the kept run goes.
                     tool.kept.drop(.call);
+                    // The calls ran before the call's item started: the observer sees them now,
+                    // in run order, so a client shows them under the call as after a whole run.
+                    if (call.observer) |observer| {
+                        for (result.nested, 1..) |nested, number| {
+                            observer.started(observer.context, @intCast(number), nested.name, nested.args_json);
+                            observer.ended(observer.context, @intCast(number), nested.text, "", nested.failed);
+                        }
+                    }
                     const text = tool.capped(arena, call.id, result.text) catch return .{ .text = OUT_OF_MEMORY, .is_error = true };
                     return .{ .text = text, .is_error = result.failed, .details = result.details_json, .nested = result.nested };
                 }
