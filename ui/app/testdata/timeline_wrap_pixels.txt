@@ -49,7 +49,6 @@ text 124,172 616x16 role=ui color=danger "The model stopped: the provider closed
 scissor_end 0,0 0x0
 scissor_start 124,752 634x20
 rectangle 124,752 634x20 color=surface radius=none tag=prompt
-text 126,754 48x16 role=ui color=faint "Prompt"
 border 124,752 634x20 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
 scissor_end 0,0 0x0
 scissor_start 124,772 634x20

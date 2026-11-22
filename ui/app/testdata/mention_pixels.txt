@@ -23,7 +23,7 @@ scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 scissor_start 260,32 638x466
 rectangle 260,32 638x466 color=surface radius=round tag=center_card
-text 272,34 96x16 role=ui color=muted "No items yet"
+text 272,34 176x16 role=ui color=muted "Send a prompt to start"
 scissor_start 260,452 638x20
 rectangle 260,452 638x20 color=surface radius=none tag=prompt
 text 262,454 56x16 role=ui color=text "see @sr"
@@ -35,9 +35,15 @@ text 774,474 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
 text 858,474 40x16 role=ui color=muted "$0.00" tag=status_cost
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-rectangle 260,404 104x48 z=10 color=raised radius=round tag=finder
-rectangle 264,408 96x20 z=10 color=selection radius=none tag=finder_selected
-text 264,408 96x16 z=10 role=ui color=strong "src/main.zig"
-text 264,428 88x16 z=10 role=ui color=text "src/app.zig"
-border 260,404 104x48 color=border kind=thin radius=round width=1,1,1,1 tag=finder
+rectangle 260,404 584x48 z=10 color=raised radius=round tag=mention
+scissor_start 264,408 576x20 z=10
+rectangle 264,408 576x20 z=10 color=selection radius=none tag=mention_selected
+text 264,408 16x16 z=10 role=mono color=accent "sr" tag=palette_match
+text 280,408 80x16 z=10 role=mono color=strong "c/main.zig"
+scissor_end 0,0 0x0
+scissor_start 264,428 576x20 z=10
+text 264,428 16x16 z=10 role=mono color=accent "sr" tag=palette_match
+text 280,428 72x16 z=10 role=mono color=text "c/app.zig"
+scissor_end 0,0 0x0
+border 260,404 584x48 color=border kind=thin radius=round width=1,1,1,1 tag=mention
 caret 318,454 1x16 shape=bar

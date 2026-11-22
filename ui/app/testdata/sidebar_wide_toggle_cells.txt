@@ -8,7 +8,7 @@ rectangle 117,0 2x1 color=surface radius=round tag=panel_pair
 text 117,0 1x1 role=ui color=muted "◧" icon=panel_left
 text 118,0 1x1 role=ui color=muted "◨" icon=panel_right
 scissor_start 0,1 120x9
-text 2,1 12x1 role=ui color=muted "No items yet"
+text 2,1 22x1 role=ui color=muted "Send a prompt to start"
 scissor_start 0,6 120x3
 rectangle 0,6 120x3 color=surface radius=none tag=prompt
 border 0,6 120x3 color=focus kind=focus radius=none width=1,1,1,1 tag=prompt
