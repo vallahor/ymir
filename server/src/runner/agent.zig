@@ -50,6 +50,11 @@ pub const ToolStart = struct {
     name: []const u8,
     /// The arguments as JSON object text.
     args: []const u8,
+    /// The call id of the tool call that runs this one (a script's call); empty: none.
+    parent: []const u8 = "",
+    /// The model asked for the call and it has not started: a start of the same call id
+    /// without this flag follows when it runs.
+    pending: bool = false,
 };
 
 pub const ToolEnd = struct {

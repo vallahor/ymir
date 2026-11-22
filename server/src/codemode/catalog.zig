@@ -47,6 +47,15 @@ pub const Nested = struct {
     refused: bool = false,
 };
 
+/// Sees each call of a script as it starts and as it ends, so a client shows it while the
+/// script runs. `number` counts the script's calls from 1. The texts are valid for the callback
+/// only.
+pub const Observer = struct {
+    context: *anyopaque,
+    started: *const fn (context: *anyopaque, number: u32, name: []const u8, args_json: []const u8) void,
+    ended: *const fn (context: *anyopaque, number: u32, text: []const u8, details_json: []const u8, failed: bool) void,
+};
+
 pub const CallId = enum(u32) { _ };
 
 pub const StartError = error{ OutOfMemory, UnknownTool };

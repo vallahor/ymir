@@ -407,12 +407,17 @@ pub const Runner = struct {
         call_id: []u8,
         name: []u8,
         args: []u8,
+        /// The item of the tool call that runs this one; empty: none.
+        parent: []u8 = &.{},
+        /// The model asked for the call and it has not started.
+        pending: bool = false,
 
         fn free(tool: *OpenTool, gpa: std.mem.Allocator) void {
             gpa.free(tool.item);
             gpa.free(tool.call_id);
             gpa.free(tool.name);
             gpa.free(tool.args);
+            gpa.free(tool.parent);
             tool.* = undefined;
         }
     };
@@ -1149,6 +1154,8 @@ pub const Runner = struct {
                 .output = output,
                 .result = .{ .json = details },
                 .@"error" = error_text,
+                .parent = if (tool.parent.len > 0) tool.parent else null,
+                .@"x-ymir/pending" = event_type == .@"item.started" and tool.pending,
                 .@"x-ymir/call_id" = tool.call_id,
             },
         };
@@ -1156,6 +1163,14 @@ pub const Runner = struct {
     }
 
     fn tool_started(runner: *Runner, start: agent_module.ToolStart) !void {
+        if (!start.pending) {
+            for (runner.open_tools.items) |*open_tool| {
+                if (!open_tool.pending or !std.mem.eql(u8, open_tool.call_id, start.call_id)) continue;
+                // The call the model asked for runs now: its item starts.
+                open_tool.pending = false;
+                return runner.publish_tool_item(.@"item.started", open_tool, .running, "", null, "");
+            }
+        }
         if (runner.open_tools.items.len >= OPEN_TOOLS_MAX) return;
         var id_buffer: [ID_BYTES]u8 = undefined;
         const gpa = runner.gpa;
@@ -1165,8 +1180,20 @@ pub const Runner = struct {
         tool.call_id = try gpa.dupe(u8, start.call_id);
         tool.name = try gpa.dupe(u8, start.name);
         tool.args = try gpa.dupe(u8, start.args);
+        tool.pending = start.pending;
+        if (start.parent.len > 0) {
+            if (runner.open_tool_item(start.parent)) |parent| tool.parent = try gpa.dupe(u8, parent);
+        }
         try runner.open_tools.append(gpa, tool);
         try runner.publish_tool_item(.@"item.started", &runner.open_tools.items[runner.open_tools.items.len - 1], .running, "", null, "");
+    }
+
+    /// The item id of the open tool call `call_id`; null: no such call runs.
+    fn open_tool_item(runner: *const Runner, call_id: []const u8) ?[]const u8 {
+        for (runner.open_tools.items) |open_tool| {
+            if (std.mem.eql(u8, open_tool.call_id, call_id)) return open_tool.item;
+        }
+        return null;
     }
 
     fn tool_ended(runner: *Runner, end: agent_module.ToolEnd) !void {
@@ -1463,17 +1490,20 @@ pub const Runner = struct {
             std.fmt.bufPrint(&title_buffer, "Allow {s}?", .{approval.tool}) catch "Allow the tool call?"
         else
             "Allow the tool call?";
+        // The card names the tool item that waits on it (null: the call has no item).
+        const item = runner.open_tool_item(approval.call_id);
         if (!runner.approval_dialog) {
             const request: protocol.Request = .{
                 .request = runner.approval_request.items,
                 .session = runner.session_id,
+                .item = item,
                 .kind = .tool,
                 .reason = approval.what,
                 .title = title,
                 .message = approval.what,
                 .available_decisions = &APPROVAL_DECISIONS,
             };
-            _ = try runner.publish(.@"request.opened", runner.turn_or_null(), null, null, request, null);
+            _ = try runner.publish(.@"request.opened", runner.turn_or_null(), item, null, request, null);
             try event.write_request(runner.out, runner.approval_rpc, "request/approval", request);
             try runner.out.writeByte('\n');
             return;
@@ -1483,11 +1513,12 @@ pub const Runner = struct {
         const request: protocol.Request = .{
             .request = runner.approval_request.items,
             .session = runner.session_id,
+            .item = item,
             .kind = .select,
             .title = text,
             .options = &POLICY_OPTIONS,
         };
-        _ = try runner.publish(.@"request.opened", runner.turn_or_null(), null, null, request, null);
+        _ = try runner.publish(.@"request.opened", runner.turn_or_null(), item, null, request, null);
         try event.write_request(runner.out, runner.approval_rpc, "request/dialog", request);
         try runner.out.writeByte('\n');
     }
@@ -2869,11 +2900,15 @@ pub const Runner = struct {
     /// commands/list: the runner's own commands and the skills that the session sees.
     fn commands_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
         _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
-        const commands = [_]protocol.CommandInfo{.{
+        const commands = [_]protocol.CommandInfo{ .{
             .name = MODE_COMMAND[1 .. MODE_COMMAND.len - 1],
             .description = "Set the session's security mode: read-only, ask, auto or full",
             .source = "extension",
-        }};
+        }, .{
+            .name = UNDO_COMMAND[1..],
+            .description = "put back the files the last turn changed (force: even over changes made outside ymir; FILE: an uncertain file too; redo: undo the last undo)",
+            .source = "extension",
+        } };
         const skills = try skills_module.list(arena, runner.io, runner.work, runner.home);
         try runner.reply(message.id, protocol.CommandsListResult{ .commands = &commands, .skills = skills });
     }

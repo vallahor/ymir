@@ -146,7 +146,7 @@ const Item = struct {
             .message_start => .message_start,
             .delta => .{ .delta = item.a },
             .message_end => .{ .message_end = item.a },
-            .tool_start => .{ .tool_start = .{ .call_id = item.a, .name = item.b, .args = item.c } },
+            .tool_start => .{ .tool_start = .{ .call_id = item.a, .name = item.b, .args = item.c, .parent = item.d, .pending = item.flag } },
             .tool_end => .{ .tool_end = .{ .call_id = item.a, .output = item.b, .is_error = item.flag, .details = item.c } },
             .approval => .{ .approval = .{ .call_id = item.a, .what = item.b, .tool = item.c, .policy = item.d, .asked = item.e, .audit_id = item.audit } },
             .failure => .{ .failure = item.a },
@@ -1111,6 +1111,10 @@ pub const Native = struct {
             lanes[count_calls] = slots[count_calls].lane;
             count_calls += 1;
         }
+        // A call of a batch waits for the calls before it: each shows as asked before any runs.
+        if (count_calls > 1) {
+            for (slots[0..count_calls]) |*slot| try native.push_tool_start(slot, true);
+        }
         // The tree before the batch: a change no edit explains shows after it.
         try native.guide.begin(native.io, native.config.parts.cwd);
         const plan = tools_module.plan_of(lanes[0..count_calls]);
@@ -1269,6 +1273,68 @@ pub const Native = struct {
     }
 
     /// Runs one call: checkpoint and rewind here, any other name with the tools.
+    /// The bytes of a script call's id: the id of the call that runs the script, "/" and the
+    /// call's number.
+    const SCRIPT_CALL_ID_MAX = 256;
+
+    /// Shows each call a script runs as its own tool item under the call that runs the script,
+    /// while the script runs. Lives on the stack of one tool run.
+    const ScriptCalls = struct {
+        native: *Native,
+        /// The id of the call that runs the script.
+        parent: []const u8,
+
+        fn observer(calls: *ScriptCalls) tools_module.Observer {
+            return .{ .context = calls, .started = started, .ended = ended };
+        }
+
+        fn started(context: *anyopaque, number: u32, name: []const u8, args_json: []const u8) void {
+            const calls: *ScriptCalls = @ptrCast(@alignCast(context));
+            var id_buffer: [SCRIPT_CALL_ID_MAX]u8 = undefined;
+            // The items only show the script's progress: a call that does not fit is not shown.
+            const id = std.fmt.bufPrint(&id_buffer, "{s}/{d}", .{ calls.parent, number }) catch |err| switch (err) {
+                error.NoSpaceLeft => return,
+            };
+            const item = Item.copy(calls.native.gpa, .tool_start, &.{ id, name, args_json, calls.parent }) catch |err| switch (err) {
+                error.OutOfMemory => return,
+            };
+            calls.native.push(item) catch |err| switch (err) {
+                error.OutOfMemory, error.QueueFull => return,
+            };
+            calls.native.wake.call();
+        }
+
+        fn ended(context: *anyopaque, number: u32, text: []const u8, details_json: []const u8, failed: bool) void {
+            const calls: *ScriptCalls = @ptrCast(@alignCast(context));
+            const native = calls.native;
+            var id_buffer: [SCRIPT_CALL_ID_MAX]u8 = undefined;
+            const id = std.fmt.bufPrint(&id_buffer, "{s}/{d}", .{ calls.parent, number }) catch |err| switch (err) {
+                error.NoSpaceLeft => return,
+            };
+            var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            // The item shows the call's result: its secrets are masked as the script's are.
+            const masked_text = secret_mask.replace(arena, text, native.config.secrets) catch |err| switch (err) {
+                error.OutOfMemory => return,
+            };
+            var masked_details = details_json;
+            if (details_json.len > 0) {
+                masked_details = (secret_mask.mask_json(arena, details_json, native.config.secrets) catch |err| switch (err) {
+                    error.OutOfMemory => return,
+                }).text;
+            }
+            var item = Item.copy(native.gpa, .tool_end, &.{ id, masked_text.text, masked_details }) catch |err| switch (err) {
+                error.OutOfMemory => return,
+            };
+            item.flag = failed;
+            native.push(item) catch |err| switch (err) {
+                error.OutOfMemory, error.QueueFull => return,
+            };
+            native.wake.call();
+        }
+    };
+
     fn run_tool(native: *Native, arena: Allocator, call: tools_module.Call) tools_module.Result {
         const name = rewind_module.name_of(call.name) orelse return native.tools.run(arena, call, &native.stop);
         const result = native.rewind.call(native.gpa, arena, name, call.args_json) catch return .{ .text = "out of memory", .is_error = true };
@@ -1345,10 +1411,12 @@ pub const Native = struct {
 
     fn run_one(native: *Native, slot: *Slot) TurnError!void {
         if (native.stopped()) return;
-        try native.push_tool_start(slot);
+        try native.push_tool_start(slot, false);
         if (try native.admit(slot)) {
             var call = slot.call;
             call.steered = &native.steered;
+            var script_calls: ScriptCalls = .{ .native = native, .parent = call.id };
+            call.observer = script_calls.observer();
             slot.result = native.tools.run(slot.arena.allocator(), call, &native.stop);
             try native.mask(slot);
         }
@@ -1358,7 +1426,7 @@ pub const Native = struct {
     fn run_reads(native: *Native, slots: []Slot, order: []const u32) TurnError!void {
         for (order) |index| {
             if (native.stopped()) break;
-            try native.push_tool_start(&slots[index]);
+            try native.push_tool_start(&slots[index], false);
             slots[index].allowed = try native.admit(&slots[index]);
         }
         // One task per read; each writes only its own slot. With no free thread the Io runs the
@@ -1385,7 +1453,10 @@ pub const Native = struct {
     }
 
     fn run_read(native: *Native, slot: *Slot) void {
-        slot.result = native.run_tool(slot.arena.allocator(), slot.call);
+        var call = slot.call;
+        var script_calls: ScriptCalls = .{ .native = native, .parent = call.id };
+        call.observer = script_calls.observer();
+        slot.result = native.run_tool(slot.arena.allocator(), call);
         native.mask(slot) catch {
             slot.result = .{ .text = MASK_OUT_OF_MEMORY, .is_error = true };
         };
@@ -1396,8 +1467,11 @@ pub const Native = struct {
         slot.result = try mask_result(slot.arena.allocator(), slot.result, native.config.secrets);
     }
 
-    fn push_tool_start(native: *Native, slot: *const Slot) TurnError!void {
-        try native.push(try Item.copy(native.gpa, .tool_start, &.{ slot.call.id, slot.call.name, slot.call.args_json }));
+    /// `pending`: the model asked for the call and it has not started.
+    fn push_tool_start(native: *Native, slot: *const Slot, pending: bool) TurnError!void {
+        var item = try Item.copy(native.gpa, .tool_start, &.{ slot.call.id, slot.call.name, slot.call.args_json });
+        item.flag = pending;
+        try native.push(item);
         native.wake.call();
     }
 
