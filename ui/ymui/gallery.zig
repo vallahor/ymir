@@ -137,7 +137,11 @@ pub const Gallery = struct {
         if (typed.changed) gallery.act(.name);
         if (typed.submitted) gallery.act(.submit);
         var notes: TextBuffer = .{ .bytes = &gallery.notes_bytes, .len = gallery.notes_len };
+        const inset = ctx.metrics.space(.sm) + element.box_padding(&ctx.metrics, .xs, .thin);
+        const reserved: f32 = @floatFromInt(2 * inset + ctx.metrics.border(.thin));
+        const width = @max(1, ctx.metrics.size.width - reserved);
         const written = try text_input.text_input(ctx, @src(), &notes, .{
+            .wrap_width = if (gallery.wrap) width else null,
             .tag = "notes",
             .multiline = true,
             .lines = 3,

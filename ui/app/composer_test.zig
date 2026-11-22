@@ -116,6 +116,23 @@ test "app composer: a growing editor leaves the footer and the bottom edge in pl
     try testing.expectEqual(footer.y, input.y + input.height);
 }
 
+test "app composer: a soft wrap grows the editor up to the pane limit" {
+    var screen: Screen = .{};
+    try screen.init(pixels);
+    defer screen.deinit();
+    const ctx = screen.ctx;
+    const first = ctx.box_of(ctx.find_tag("prompt").?).?;
+    const footer = ctx.box_of(ctx.find_tag("composer_footer").?).?;
+    const words: [500]u8 = @splat('w');
+    try screen.t.paste(&words);
+    try screen.settle();
+    try testing.expectEqualStrings(&words, screen.app.composer.text());
+    const grown = ctx.box_of(ctx.find_tag("prompt").?).?;
+    try testing.expect(grown.height > first.height);
+    try testing.expect(grown.height <= pixels.size.height * 0.30);
+    try testing.expectEqual(footer, ctx.box_of(ctx.find_tag("composer_footer").?).?);
+}
+
 test "app composer: new lines and a refused send, in cells" {
     try composer_frames(cells, "composer_lines_cells.txt", "composer_refused_cells.txt");
 }
