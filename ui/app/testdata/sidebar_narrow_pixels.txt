@@ -1,13 +1,45 @@
 frame pixel 700x200
 rectangle 0,0 700x200 color=background radius=none tag=app
-text 0,0 96x16 role=ui color=muted "No items yet"
-scissor_start 0,160 700x20
-rectangle 0,160 700x20 color=surface radius=none tag=prompt
-border 0,160 700x20 color=focus kind=focus radius=none width=2,2,2,2 tag=prompt
+scissor_start 290.5,5 98x24
+text 294.5,9 88x16 role=ui color=strong "New session"
 scissor_end 0,0 0x0
-scissor_start 0,180 700x20
-text 508,182 64x16 role=ui color=muted "no model" tag=status_model
-text 576,182 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
-text 660,182 40x16 role=ui color=muted "$0.00" tag=status_cost
+text 398.5,9 8x16 role=ui color=muted "⋯" icon=more
+rectangle 649,5 46x24 color=surface radius=round tag=panel_pair
+rectangle 651,7 20x20 color=selection radius=round tag=toggle_side
+text 657,9 8x16 role=ui color=strong "◧" icon=panel_left
+text 679,9 8x16 role=ui color=muted "◨" icon=panel_right
+scissor_start 2,32 60x166
+rectangle 2,32 60x166 color=surface radius=round tag=sidebar_card
+text 2,34 64x16 role=bold color=text "Sessions"
+text 66,34 40x16 role=ui color=muted "n new"
+scissor_start 2,52 104x140
+scissor_start 14,54 32x16
+text 14,54 112x16 role=ui color=text "Fix the parser"
 scissor_end 0,0 0x0
-caret 2,162 1x16 shape=bar
+text 50,54 56x16 role=ui color=accent "running"
+rectangle 2,72 104x20 color=selection radius=none tag=session_1
+text 2,74 8x16 role=ui color=accent "●"
+scissor_start 14,74 56x16
+text 14,74 48x16 role=ui color=strong "s_beta"
+scissor_end 0,0 0x0
+text 74,74 32x16 role=ui color=muted "idle"
+scissor_start 14,94 0x16
+text 14,94 112x16 role=ui color=text "Write the docs"
+scissor_end 0,0 0x0
+text 18,94 88x16 role=ui color=warning "interrupted"
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+scissor_start 64,32 634x166
+rectangle 64,32 634x166 color=surface radius=round tag=center_card
+text 64,32 96x16 role=ui color=muted "No items yet"
+scissor_start 64,152 634x20
+rectangle 64,152 634x20 color=surface radius=none tag=prompt
+text 66,154 48x16 role=ui color=faint "Prompt"
+border 64,152 634x20 color=border kind=thin radius=none width=1,1,1,1 tag=prompt
+scissor_end 0,0 0x0
+scissor_start 64,172 634x20
+text 506,174 64x16 role=ui color=muted "no model" tag=status_model
+text 574,174 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
+text 658,174 40x16 role=ui color=muted "$0.00" tag=status_cost
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0

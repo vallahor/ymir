@@ -1,18 +1,29 @@
 frame cell 100x12
 rectangle 0,0 100x12 color=background radius=none tag=app
-rectangle 0,0 28x12 color=surface radius=none tag=sidebar
-text 0,0 8x1 role=bold color=text "Sessions"
-text 22,0 5x1 role=ui color=muted "n new"
-scissor_start 0,1 27x11
-rectangle 0,1 27x1 color=raised radius=none tag=session_0
-text 0,1 1x1 role=ui color=accent "●"
-scissor_start 2,1 20x1
-text 2,1 14x1 role=ui color=strong "Fix the parser"
+scissor_start 41.5,0 16x1
+text 42.5,0 14x1 role=ui color=strong "Fix the parser"
 scissor_end 0,0 0x0
-text 23,1 4x1 role=ui color=muted "idle"
+text 57.5,0 1x1 role=ui color=muted "⋯" icon=more
+rectangle 97,0 2x1 color=surface radius=round tag=panel_pair
+rectangle 97,0 1x1 color=selection radius=round tag=toggle_side
+text 97,0 1x1 role=ui color=strong "◧" icon=panel_left
+text 98,0 1x1 role=ui color=muted "◨" icon=panel_right
+scissor_start 0,1 28x11
+rectangle 0,1 28x11 color=surface radius=none tag=sidebar_card
+text 0,1 8x1 role=bold color=text "Sessions"
+text 22,1 5x1 role=ui color=muted "n new"
+scissor_start 0,2 27x10
+rectangle 0,2 27x1 color=raised radius=none tag=session_0
+text 0,2 1x1 role=ui color=accent "●"
+scissor_start 2,2 20x1
+text 2,2 14x1 role=ui color=strong "Fix the parser"
 scissor_end 0,0 0x0
-border 0,0 28x12 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar
-text 28,0 12x1 role=ui color=muted "No items yet"
+text 23,2 4x1 role=ui color=muted "idle"
+scissor_end 0,0 0x0
+border 0,1 28x11 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar_card
+scissor_end 0,0 0x0
+scissor_start 28,1 72x11
+text 28,1 12x1 role=ui color=muted "No items yet"
 scissor_start 28,6 72x5
 rectangle 28,6 72x5 color=surface radius=none tag=prompt
 text 29,7 7x1 role=ui color=text "Fix the"
@@ -24,5 +35,6 @@ scissor_start 28,11 72x1
 text 75,11 8x1 role=ui color=muted "no model" tag=status_model
 text 84,11 10x1 role=ui color=muted "-/- tokens" tag=status_tokens
 text 95,11 5x1 role=ui color=muted "$0.00" tag=status_cost
+scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 caret 32,9 1x1 shape=bar

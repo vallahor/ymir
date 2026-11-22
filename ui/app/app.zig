@@ -20,6 +20,8 @@ const palette_file = @import("palette.zig");
 const finder_file = @import("finder.zig");
 const grammar_card_file = @import("grammar_card.zig");
 const status_file = @import("status.zig");
+const frame_layout = @import("frame_layout.zig");
+const title_strip = @import("title_strip.zig");
 
 const wire = ymir_client.wire;
 const Allocator = std.mem.Allocator;
@@ -37,6 +39,8 @@ pub const TITLE_BYTES_MAX: u32 = 256;
 pub const ITEM_ID_BYTES_MAX: u32 = 128;
 /// A longer theme name in a notice shows its start.
 const THEME_NAME_BYTES_MAX = 64;
+/// A longer project name in the breadcrumb shows its start.
+pub const PROJECT_NAME_BYTES_MAX: u32 = 128;
 
 pub const Error = ymui.context.Error || Allocator.Error;
 pub const FrameError = Error || error{LayoutFailed};
@@ -44,9 +48,6 @@ pub const SessionsError = Allocator.Error || error{ TooManySessions, SessionIdTo
 
 /// The pane that takes the keys.
 pub const Pane = enum(u8) { sidebar, timeline, composer };
-
-/// Whether the sidebar shows: `auto` from the frame's width; Ctrl+B sets `shown` or `hidden`.
-pub const SidebarChoice = enum(u8) { auto, shown, hidden };
 
 /// Where a popup shows: `modal` floats it over the frame in a layer; `flow` puts it in the
 /// frame's flow above the composer, and the timeline gives it the lines.
@@ -85,6 +86,7 @@ pub const Intent = union(enum) {
 /// What a key does in the app.
 pub const KeyCommand = enum(u8) {
     toggle_sidebar,
+    toggle_right,
     switch_pane,
     up,
     down,
@@ -120,7 +122,11 @@ pub const App = struct {
     selected: u32 = 0,
     current_bytes: [SESSION_ID_BYTES_MAX]u8 = undefined,
     current_len: u32 = 0,
-    sidebar: SidebarChoice = .auto,
+    /// Which side cards show (Cmd+B, Cmd+D and the title strip's toggles).
+    panels: frame_layout.Panels = .{},
+    /// The project folder's name for the breadcrumb.
+    project_bytes: [PROJECT_NAME_BYTES_MAX]u8 = undefined,
+    project_len: u8 = 0,
     focus: Pane = .sidebar,
     /// The open session's timeline.
     timeline: Timeline,
@@ -178,6 +184,34 @@ pub const App = struct {
 
     pub fn session_status(app: *const App, index: u32) wire.SessionStatus {
         return app.sessions.items[index].status;
+    }
+
+    /// The project folder's name in the breadcrumb; a longer one keeps its start.
+    pub fn set_project(app: *App, name: []const u8) void {
+        const len = @min(name.len, PROJECT_NAME_BYTES_MAX);
+        @memcpy(app.project_bytes[0..len], name[0..len]);
+        app.project_len = @intCast(len);
+    }
+
+    pub fn project_name(app: *const App) []const u8 {
+        return app.project_bytes[0..app.project_len];
+    }
+
+    /// The breadcrumb: the project, and the open session's title, else "New session".
+    fn crumbs(app: *const App) title_strip.Crumbs {
+        const new_session = "New session";
+        var session: []const u8 = new_session;
+        if (app.current()) |id| {
+            if (app.find_session(id)) |index| {
+                const title = app.session_title(index);
+                if (title.len > 0) session = title;
+            }
+        }
+        return .{
+            .project = app.project_name(),
+            .session = session,
+            .session_open = app.current() != null,
+        };
     }
 
     /// The open session's title (its id when it has none), else the program's name.
@@ -336,18 +370,26 @@ pub const App = struct {
         return app.timeline.turn_status == .running;
     }
 
+    /// The sidebar shows in a frame of `frame_metrics`.
     pub fn sidebar_visible(app: *const App, frame_metrics: *const Metrics) bool {
-        return switch (app.sidebar) {
-            .auto => frame_metrics.side_panel_fits(),
-            .shown => true,
-            .hidden => false,
-        };
+        var panels = app.panels;
+        panels.fit(.of(frame_metrics), frame_metrics.size.width);
+        return panels.shown(.left);
+    }
+
+    /// The toggle of a side card; the sidebar takes the keys when it shows, and gives them to
+    /// the composer when it hides.
+    fn toggle_side(app: *App, side: frame_layout.Side) void {
+        app.panels.toggle(side);
+        if (side == .left) app.focus = if (app.panels.shown(.left)) .sidebar else .composer;
     }
 
     /// The frame for `ymui.renderer.run_frame` (its `build`): keys first, then the screens.
     /// A popup takes the keys before the panes: the card and the palette take them all.
     pub fn run(app: *App, ctx: *Context) Error!void {
         const frame_metrics = &ctx.metrics;
+        const sizes: frame_layout.Sizes = .of(frame_metrics);
+        app.panels.fit(sizes, frame_metrics.size.width);
         try ctx.set_title(app.window_title());
         app.track_focus(ctx);
         const card_row: ?u32 = if (app.current() != null) app.card.sync(&app.timeline) else null;
@@ -396,30 +438,34 @@ pub const App = struct {
             app.pointer_focus(ctx, keys_at, events_count);
         }
         app.modal_shown = modal;
-        const show_sidebar = app.sidebar_visible(frame_metrics);
-        const lines_total = frame_metrics.lines_in(frame_metrics.size.height);
+        const cards = frame_layout.widths(sizes, &app.panels, frame_metrics.size.width);
+        const cards_height = frame_metrics.size.height - sizes.title - 2 * sizes.gap;
+        const lines_total = frame_metrics.lines_in(cards_height);
         const status_lines: u16 = @min(1, lines_total);
         const prompt_lines = @min(app.composer.frame_lines(ctx), lines_total - status_lines);
         const flow_lines: u16 = switch (app.popup_style) {
             .modal => 0,
             .flow => app.popup_lines(popup, card_row),
         };
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "app",
-            .width = .grow,
-            .height = .grow,
-            .fill = .background,
-        });
-        if (show_sidebar) try sidebar.draw(app, ctx, lines_total, app.focus == .sidebar);
-        _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
+        try frame_layout.frame_begin(ctx, @src());
+        if (try title_strip.draw(ctx, sizes, app.crumbs(), &app.panels)) |side| {
+            app.toggle_side(side);
+            ctx.refresh(@src());
+        }
+        try frame_layout.cards_begin(ctx, @src());
+        if (cards.sidebar > 0) {
+            try frame_layout.card_begin(ctx, @src(), .sidebar, cards.sidebar);
+            try sidebar.draw(app, ctx, lines_total, app.focus == .sidebar);
+            frame_layout.card_end(ctx);
+        }
+        try frame_layout.card_begin(ctx, @src(), .center, cards.center);
         const below = prompt_lines + status_lines + flow_lines;
         if (lines_total > below) {
-            const sidebar_width = if (show_sidebar) frame_metrics.side_panel_width else 0;
             try timeline_view.draw(&app.view, app.gpa, &app.timeline, ctx, .{
                 .lines = lines_total - below,
                 .focused = app.focus == .timeline,
                 .open = app.current() != null,
-                .width = frame_metrics.size.width - sidebar_width,
+                .width = cards.center,
             });
         }
         if (popup == .card or popup == .grammars or popup == .palette) {
@@ -437,8 +483,14 @@ pub const App = struct {
         if (typed.submitted) app.ask(.submit);
         if (app.finder.follow(app.composer.text()) and app.current() != null) app.ask(.find_files);
         if (status_lines > 0) try app.status.draw(ctx, app.turn_running());
-        ymui.column_end(ctx);
-        ymui.row_end(ctx);
+        frame_layout.card_end(ctx);
+        if (cards.right > 0) {
+            try frame_layout.card_begin(ctx, @src(), .right, cards.right);
+            try draw_right_pane(ctx);
+            frame_layout.card_end(ctx);
+        }
+        frame_layout.cards_end(ctx);
+        frame_layout.frame_end(ctx);
         for (std.enums.values(Pane)) |pane| {
             app.pane_ids.set(pane, ctx.find_tag(@tagName(pane)) orelse .none);
         }
@@ -448,6 +500,19 @@ pub const App = struct {
             .palette => {},
             .none, .finder => app.late_keys(ctx),
         }
+    }
+
+    /// The right pane's head; the pane's views come in later slices.
+    fn draw_right_pane(ctx: *Context) Error!void {
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .tag = "right_head",
+            .width = .grow,
+            .height = .{ .fixed = ctx.metrics.line },
+            .padding = .sm,
+            .align_y = .center,
+        });
+        _ = try ymui.label(ctx, @src(), "Diff", .{ .wrap = .none });
+        ymui.row_end(ctx);
     }
 
     /// The lines a popup takes in the frame flow.
@@ -598,7 +663,7 @@ pub const App = struct {
     }
 
     fn take_keys(app: *App, ctx: *Context) void {
-        var show_sidebar = app.sidebar_visible(&ctx.metrics);
+        var show_sidebar = app.panels.shown(.left);
         // A hidden sidebar gives its keys to the composer.
         if (!show_sidebar and app.focus == .sidebar) app.focus = .composer;
         for (ctx.frame_events()) |*event| {
@@ -620,10 +685,10 @@ pub const App = struct {
             ctx.handle(event, @src());
             switch (key_command) {
                 .toggle_sidebar => {
-                    app.sidebar = if (show_sidebar) .hidden else .shown;
-                    app.focus = if (show_sidebar) .composer else .sidebar;
-                    show_sidebar = !show_sidebar;
+                    app.toggle_side(.left);
+                    show_sidebar = app.panels.shown(.left);
                 },
+                .toggle_right => app.toggle_side(.right),
                 .switch_pane => app.focus = next_pane(app.focus, show_sidebar),
                 .up, .down, .enter, .new_session, .follow, .copy, .left, .right => switch (pane) {
                     .sidebar => app.sidebar_key(key_command),
@@ -659,7 +724,7 @@ pub const App = struct {
                 app.intent = .create;
                 app.focus = .composer;
             },
-            .toggle_sidebar, .switch_pane, .follow, .copy, .left, .right => {},
+            .toggle_sidebar, .toggle_right, .switch_pane, .follow, .copy, .left, .right => {},
         }
     }
 };
@@ -674,12 +739,13 @@ fn next_pane(pane: Pane, show_sidebar: bool) Pane {
     };
 }
 
-/// The key map: Ctrl+B and Tab in every pane, `n` in the sidebar, End, `c`, Ctrl+C or Cmd+C,
-/// Left and Right in the timeline; the composer's other keys go to its text input.
+/// The key map: Cmd+B (or Ctrl+B), Cmd+D (or Ctrl+D) and Tab in every pane, `n` in the
+/// sidebar, End, `c`, Ctrl+C or Cmd+C, Left and Right in the timeline; the composer's other
+/// keys go to its text input. A held Cmd+B or Cmd+D does not repeat its toggle.
 pub fn command_of(key: ymui.event.Key, pane: Pane) ?KeyCommand {
-    const ctrl_only: ymui.event.Modifiers = .{ .ctrl = true };
-    const ctrl_b = key.code == .codepoint and key.codepoint == 'b' and key.mods.eql(ctrl_only);
-    if (ctrl_b) return .toggle_sidebar;
+    const command_letter = key.code == .codepoint and key.mods.is_command();
+    if (command_letter and key.codepoint == 'b') return if (key.action == .press) .toggle_sidebar else null;
+    if (command_letter and key.codepoint == 'd') return if (key.action == .press) .toggle_right else null;
     const letter_c = key.code == .codepoint and key.codepoint == 'c';
     if (pane == .timeline and letter_c and key.mods.is_command()) return .copy;
     if (!key.mods.is_none()) return null;

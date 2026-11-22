@@ -1,4 +1,5 @@
 {
+  "project": "ymir",
   "sessions": [
     {"id": "s_alpha", "title": "Fix the parser tests", "status": "idle"},
     {"id": "s_beta", "title": "Add a frame capture to the GUI", "status": "running"},

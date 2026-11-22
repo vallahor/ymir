@@ -317,12 +317,15 @@ const Fixture = struct {
     current: ?[]const u8 = null,
     snapshot: ?wire.Snapshot = null,
     focus: ?ymir_app.app.Pane = null,
+    /// The project folder's name in the breadcrumb.
+    project: []const u8 = "",
 };
 
 fn load_fixture(app: *App, io: std.Io, arena: std.mem.Allocator, path: []const u8) !void {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(FIXTURE_BYTES_MAX));
     const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
     const fixture = try std.json.parseFromSliceLeaky(Fixture, arena, bytes, options);
+    app.set_project(fixture.project);
     try app.set_sessions(fixture.sessions);
     if (fixture.current) |id| try app.set_current(id);
     if (fixture.snapshot) |snapshot| try app.timeline.load(arena, snapshot);
@@ -465,6 +468,7 @@ fn app_screen(init: std.process.Init, err_out: *std.Io.Writer, options: Argument
     const project = try init.arena.allocator().dupe(u8, project_ref.id);
     var app: App = .init(gpa);
     defer app.deinit();
+    app.set_project(std.fs.path.basename(project_folder));
     try link.load_sessions(&app, &client, arena_state.allocator(), project);
     _ = arena_state.reset(.retain_capacity);
 

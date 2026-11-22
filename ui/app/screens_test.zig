@@ -166,6 +166,116 @@ test "app sidebar: the list refuses more sessions than its limit and a long id" 
     try testing.expectError(error.SessionIdTooLong, app.set_current(long_id));
 }
 
+/// The box of the element with `tag` in the last layout.
+fn box_of(ctx: *const Context, tag: []const u8) !ymui.metrics.Rect {
+    const id = ctx.find_tag(tag) orelse return error.TagNotFound;
+    return ctx.box_of(id) orelse error.TagNotFound;
+}
+
+fn command_key(codepoint: u21) ymui.event.Data {
+    return .{ .key = .{ .code = .codepoint, .codepoint = codepoint, .mods = .{ .super = true } } };
+}
+
+/// The frame of the fixed app with a project name at `frame_metrics`.
+fn frame_app(app: *App) !void {
+    try fixed_app(app);
+    app.set_project("ymir");
+}
+
+test "app frame: three cards, breadcrumb and toggles" {
+    var app: App = undefined;
+    try frame_app(&app);
+    defer app.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    // The title strip over the whole width; the cards under it with a gap of 2 around each.
+    const title = try box_of(ctx, "title");
+    try testing.expectEqual(2, title.x);
+    try testing.expectEqual(1396, title.width);
+    try testing.expectEqual(30, title.height);
+    const sidebar_card = try box_of(ctx, "sidebar_card");
+    const center_card = try box_of(ctx, "center_card");
+    const right_card = try box_of(ctx, "right_card");
+    try testing.expectEqual(256, sidebar_card.width);
+    try testing.expectEqual(32, sidebar_card.y);
+    try testing.expectEqual(596, center_card.width);
+    try testing.expectEqual(260, center_card.x);
+    try testing.expectEqual(540, right_card.width);
+    try testing.expectEqual(1398, right_card.x + right_card.width);
+    // The breadcrumb is in the middle of the strip, between its two growing places.
+    const project = try box_of(ctx, "crumb_project");
+    const menu = try box_of(ctx, "session_menu");
+    const pair = try box_of(ctx, "panel_pair");
+    try testing.expect(menu.x > project.x);
+    const left_space = project.x - (title.x + 8);
+    const right_space = title.x + title.width - 3 - (menu.x + menu.width);
+    try testing.expectApproxEqAbs(left_space, right_space, 1);
+    try testing.expectEqual(title.x + title.width - 3, pair.x + pair.width);
+    try testing.expectEqual(24, pair.height);
+    try expect_golden("app_frame_pixels.txt", t.recorded());
+
+    // Cmd+D hides the right pane, Cmd+B the sidebar; the center takes their place.
+    try t.push(command_key('d'));
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("right_card") == null);
+    try testing.expect(app.panels.hidden.get(.right));
+    try t.push(command_key('b'));
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("sidebar_card") == null);
+    try testing.expectEqual(1396, (try box_of(ctx, "center_card")).width);
+    // The toggles show them again.
+    try t.click_tag(ctx, "toggle_side");
+    _ = try t.settle(ctx, &app);
+    try t.click_tag(ctx, "toggle_diff");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("sidebar_card") != null);
+    try testing.expect(ctx.find_tag("right_card") != null);
+    // A held key does not repeat the toggle.
+    var held = command_key('d');
+    held.key.action = .repeat;
+    try t.push(held);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("right_card") != null);
+}
+
+test "app frame: a narrow window hides the right pane, a toggle shows it for now" {
+    var app: App = undefined;
+    try frame_app(&app);
+    defer app.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 820, .height = 700 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("right_card") == null);
+    // The sidebar gives way so that the center keeps 640.
+    try testing.expectEqual(180, (try box_of(ctx, "sidebar_card")).width);
+    try t.push(command_key('d'));
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("right_card") != null);
+    // Shown for now: the saved choice stays.
+    try testing.expect(!app.panels.hidden.get(.right));
+    try testing.expect(app.panels.forced.get(.right));
+}
+
+test "app frame: the terminal form, all three cards at 150 columns" {
+    var app: App = undefined;
+    try frame_app(&app);
+    defer app.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(150, 16));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(28, (try box_of(ctx, "sidebar_card")).width);
+    try testing.expectEqual(45, (try box_of(ctx, "right_card")).width);
+    try testing.expectEqual(1, (try box_of(ctx, "sidebar_card")).y);
+    try expect_golden("app_frame_cells.txt", t.recorded());
+}
+
 /// A session with a user message, an agent message with a code block, a tool call with a
 /// nested call, and a notice.
 const snapshot_json =
