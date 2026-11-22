@@ -35,6 +35,7 @@ const event = @import("../wire/event.zig");
 const errors = @import("../wire/errors.zig");
 const loop_module = @import("../loop/loop.zig");
 const SystemClock = @import("../clock.zig").SystemClock;
+const telemetry = @import("../telemetry.zig");
 const policy_gate = @import("../policy/gate.zig");
 const settings_layers = @import("../settings/layers.zig");
 const Clock = @import("../clock.zig").Clock;
@@ -621,6 +622,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     defer undo.deinit();
     // A batch that runs with a background job makes its files uncertain.
     if (session_tools.harness.shells()) |shells| undo.jobs = .{ .context = shells, .running_fn = jobs_running };
+    const bench_files: telemetry.Files = .of_env(init.environ_map);
     var models: Models = .init(gpa, io, system_clock.clock(), init.environ_map, wants_fake, .{
         .descriptor = undefined,
         .model = "",
@@ -637,6 +639,8 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .secrets = &secrets.known,
         .secrets_refresh = secrets.refresher(),
         .effort_escalate = try settings_layers.effort_escalate(arena, &loaded.stack),
+        .transport = .{ .call_body = bench_files.call_body, .http_log = bench_files.http_log },
+        .run_stats = bench_files.run_stats,
     });
     defer models.deinit();
     models.hooks = undo.hooks();

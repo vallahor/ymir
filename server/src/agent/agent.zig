@@ -43,6 +43,7 @@ const notes_module = @import("notes.zig");
 const notice_nonce = @import("notice.zig");
 const explore = @import("../harness/explore.zig");
 const rewind_module = @import("rewind.zig");
+const telemetry = @import("../telemetry.zig");
 
 const History = history_module.History;
 const Tools = tools_module.Tools;
@@ -108,6 +109,9 @@ pub const Config = struct {
     secrets_refresh: secret_mask.Refresh = .none,
     /// The effort escalation after a structured failure (setting `effort_escalate`).
     effort_escalate: effort_escalate.Mode = .off,
+    /// `YMIR_RUN_STATS`: a `call_stats` line per request and a `run_stats` line per turn go to
+    /// this file. Empty: off.
+    run_stats: []const u8 = "",
 };
 
 const Kind = enum { message_start, delta, message_end, tool_start, tool_end, approval, failure, done, notice };
@@ -241,6 +245,10 @@ pub const Native = struct {
     /// The last fold's id (0: none).
     fold_id: u64 = 0,
     folds: u32 = 0,
+    /// The running turn's telemetry (task thread only).
+    run_stats: telemetry.RunStats = .{},
+    /// Nanoseconds inside `push`, all threads: the time the runner's queue takes.
+    emit_ns: std.atomic.Value(u64) = .init(0),
     /// The nested calls of each codemode result by call id (keys owned by `gpa`), at most
     /// fold.CALLS_KEPT_MAX: the fold's codemode digest reads them.
     script_calls: fold.Calls = .empty,
@@ -748,12 +756,15 @@ pub const Native = struct {
             .none => unreachable,
             .ping => native.ping(),
             .turn => {
+                native.run_stats = .start(native.clock.monotonic_ns());
                 const turned = native.turn();
                 // The rows of the answer and of a cancel's results; on no memory they go with
                 // the next save.
                 native.save(false) catch |err| switch (err) {
                     error.OutOfMemory => {},
                 };
+                // Before the turn's end goes out: a reader of the end finds the line.
+                telemetry.append_run(native.io, native.config.run_stats, &native.run_stats, native.telemetry_meta(), native.clock.monotonic_ns());
                 turned catch |err| {
                     if (!native.stopped()) native.push_text(.failure, switch (err) {
                         error.OutOfMemory => "the agent ran out of memory",
@@ -793,7 +804,9 @@ pub const Native = struct {
                 if (more) continue;
                 return;
             }
+            const batch_ns = native.clock.monotonic_ns();
             try native.run_batch();
+            native.run_stats.call.tool_ns += native.clock.monotonic_ns() -| batch_ns;
         }
         try native.push_text(.failure, "the turn reached its step limit");
     }
@@ -918,26 +931,62 @@ pub const Native = struct {
         return out;
     }
 
-    /// One model request of the turn: streams its text to the runner and adds the answer to
-    /// the history. Returns the answer's tool calls; null: the turn ends (a failure or a cancel).
+    /// One model request of the turn, and its `call_stats` line.
     fn request(native: *Native) TurnError!?usize {
+        var call: telemetry.Call = .{ .build_ns = native.clock.monotonic_ns() };
+        const result = native.request_answer(&call);
+        call.end_ns = native.clock.monotonic_ns();
+        call.emit_at_done = native.emit_ns.load(.monotonic);
+        telemetry.append_call(native.io, native.config.run_stats, &native.run_stats.call, &call, native.telemetry_meta());
+        native.run_stats.call.done(&call);
+        return result;
+    }
+
+    fn telemetry_meta(native: *const Native) telemetry.Meta {
+        return .{ .ts_ms = native.clock.wall_ms(), .model = native.config.model, .session = native.config.session, .cwd = native.config.parts.cwd };
+    }
+
+    /// Streams the request's text to the runner and adds the answer to the history. Returns
+    /// the answer's tool calls; null: the turn ends (a failure or a cancel).
+    fn request_answer(native: *Native, call: *telemetry.Call) TurnError!?usize {
         var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         try native.tooling_recheck(arena);
         const pin = try native.prefix(arena);
+        call.pre_end_ns = native.clock.monotonic_ns();
         try native.save(false);
         native.capture_row.store(native.last_row, .release);
         try native.policy_notice(arena);
         try native.tooling_notice(arena, pin);
         const sent = try native.request_of(arena, pin);
         try native.keep_payload(arena, &sent);
+        call.prepare_end_ns = native.clock.monotonic_ns();
+        call.cache_why = if (native.pin_why) |why| @tagName(why) else "";
+        call.effort = if (sent.effort) |effort| @tagName(effort) else "";
         var collect: Collect = .{ .native = native, .arena = arena, .stream = true };
+        call.emit_at_send = native.emit_ns.load(.monotonic);
+        const called_ns = native.clock.monotonic_ns();
         const outcome = transport.call(&native.client, &native.detached, &native.lookups, native.gpa, &sent, native.config.descriptor, native.config.credential, &native.abort_call, collect.sink(), native.options(.normal));
+        call.emit_at_end = native.emit_ns.load(.monotonic);
+        if (outcome) |result| {
+            call.send_ns = called_ns + result.body_ns;
+            call.first_frame_ns = result.first_frame_ns;
+            call.first_block_ns = result.first_delta_ns;
+            call.first_delta_ns = result.first_data_ns;
+            call.total_ns = result.total_ns;
+            call.status = result.status;
+            call.body_bytes = result.body_bytes;
+            native.run_stats.retries += result.attempts -| 1;
+        } else |_| {}
         native.last_request_ms = native.clock.wall_ms();
         if (collect.oom) return error.OutOfMemory;
         if (collect.queue_full) return error.QueueFull;
-        try native.count(collect.usage);
+        const cost = native.count(collect.usage);
+        if (collect.usage) |usage| call.usage = .{ .input = usage.input, .output = usage.output, .cache_read = usage.cache_read, .cache_write = usage.cache_write };
+        call.text_chars = collect.text.items.len;
+        call.thinking_chars = collect.thinking_bytes;
+        native.run_stats.request(call.usage, cost);
         if (native.stopped()) {
             // The text that came stays in the history; calls without their end go.
             if (collect.text.items.len > 0) try native.history.append_text(.assistant, collect.text.items);
@@ -950,6 +999,7 @@ pub const Native = struct {
             failure = try std.fmt.allocPrint(arena, "the provider call failed: {t}", .{err});
         }
         if (failure) |text| {
+            call.set_error(text);
             if (collect.text.items.len > 0) try native.history.append_text(.assistant, collect.text.items);
             try native.push_text(.failure, text);
             return null;
@@ -986,8 +1036,9 @@ pub const Native = struct {
         };
     }
 
-    fn count(native: *Native, usage: ?types.Usage) error{}!void {
-        const got = usage orelse return;
+    /// Adds the call's tokens and cost to the totals; returns where the cost came from.
+    fn count(native: *Native, usage: ?types.Usage) ?telemetry.Cost {
+        const got = usage orelse return null;
         // Outside the lock: the pricer reads server.db. The model changes only between turns.
         const estimate: ?f64 = if (got.cost == null) native.config.pricer.cost(native.config.descriptor.id, native.config.model, .{
             .input = got.input,
@@ -1008,11 +1059,16 @@ pub const Native = struct {
         if (got.cost) |cost| {
             t.cost += cost;
             t.reported += 1;
+            return .{ .reported = cost };
         } else if (estimate) |cost| {
             t.cost += cost;
             t.estimated += cost;
             t.estimates += 1;
-        } else t.unknown += 1;
+            return .{ .estimated = cost };
+        } else {
+            t.unknown += 1;
+            return .unknown;
+        }
     }
 
     // Folds
@@ -1061,7 +1117,11 @@ pub const Native = struct {
         var collect: Collect = .{ .native = native, .arena = arena, .stream = false };
         const outcome = transport.call(&native.client, &native.detached, &native.lookups, native.gpa, &sent, native.config.descriptor, native.config.credential, &native.abort_call, collect.sink(), native.options(.normal));
         if (collect.oom) return error.OutOfMemory;
-        try native.count(collect.usage);
+        _ = native.count(collect.usage);
+        if (collect.usage) |usage| {
+            native.run_stats.summary_input += usage.input + usage.cache_read + usage.cache_write;
+            native.run_stats.summary_output += usage.output;
+        }
         const ok = if (outcome) |result| !result.failed and !result.cancelled else |_| false;
         // A failed summary keeps the history: the next request tries again.
         if (!ok or collect.failure != null or collect.text.items.len == 0 or native.stopped()) return;
@@ -1081,6 +1141,7 @@ pub const Native = struct {
         native.rewind.folded();
         try native.save_fold(keep);
         native.folds += 1;
+        native.run_stats.folds += 1;
         native.rewritten = true;
         native.context_tokens = 0;
     }
@@ -1277,6 +1338,8 @@ pub const Native = struct {
                 native.context_tokens = 0;
                 try native.append_user_text(try rewind_module.note(arena, dropped_count, report, files));
                 try native.push_text(.notice, said);
+                native.run_stats.rewinds += 1;
+                native.run_stats.rewound_messages += @intCast(dropped_count);
             } else {
                 // No mark, or a fold after the checkpoint: the messages stay, the report too.
                 try native.append_user_text(try rewind_module.note(arena, null, report, files));
@@ -1486,6 +1549,7 @@ pub const Native = struct {
     }
 
     fn push_tool_end(native: *Native, slot: *const Slot) TurnError!void {
+        native.run_stats.tool(slot.call.name, slot.result.text.len, slot.result.is_error);
         var item = try Item.copy(native.gpa, .tool_end, &.{ slot.call.id, slot.result.text, slot.result.details });
         item.flag = slot.result.is_error;
         try native.push(item);
@@ -1502,6 +1566,8 @@ pub const Native = struct {
 
     /// Takes the item's texts; a delta after a delta joins it.
     fn push(native: *Native, item: Item) error{ OutOfMemory, QueueFull }!void {
+        const entered_ns = native.clock.monotonic_ns();
+        defer _ = native.emit_ns.fetchAdd(native.clock.monotonic_ns() -| entered_ns, .monotonic);
         var owned = item;
         native.lock();
         defer native.unlock();
@@ -1573,7 +1639,7 @@ pub const Native = struct {
         const outcome = transport.call(&native.client, &native.detached, &native.lookups, native.gpa, &sent, native.config.descriptor, native.config.credential, &native.abort_call, collect.sink(), native.options(.ping));
         const ok = if (outcome) |result| !result.failed and !result.cancelled else |_| false;
         const usage = collect.usage orelse types.Usage{};
-        native.count(collect.usage) catch |err| switch (err) {};
+        _ = native.count(collect.usage);
         native.keepwarm.pinged(native.clock.wall_ms(), ok and collect.failure == null, usage.cache_read);
     }
 };
@@ -1590,6 +1656,8 @@ const Collect = struct {
     thought: std.ArrayList(u8) = .empty,
     signature: []const u8 = "",
     in_thinking: bool = false,
+    /// The bytes of all thinking deltas.
+    thinking_bytes: u64 = 0,
     calls: [CALLS_MAX]Pending = undefined,
     call_count: usize = 0,
     usage: ?types.Usage = null,
@@ -1627,6 +1695,7 @@ const Collect = struct {
             },
             .thinking_start => try collect.end_thinking(),
             .thinking_delta => |text| {
+                collect.thinking_bytes += text.len;
                 collect.in_thinking = true;
                 try collect.thought.appendSlice(arena, text);
             },
