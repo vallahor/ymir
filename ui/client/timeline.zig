@@ -26,6 +26,8 @@ pub const PATCH_RECORDS_MAX: u32 = 256;
 pub const PATCH_PATH_MARK: u8 = '=';
 /// The bytes a script's patch keeps free for its last line, the count of changes not shown.
 const PATCH_NOTE_BYTES: u32 = 64;
+/// The row changes the change log keeps; a reader further behind takes every row as changed.
+pub const CHANGES_MAX: u32 = 256;
 
 const DECODE: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
 
@@ -148,6 +150,39 @@ pub const Row = struct {
     /// A tool's arguments as JSON, an agent's error, or a request's options one per line.
     extra: Span = .{},
     detail: Detail = .text,
+    /// The timeline's revision at the last change of the row: a view keys its cache by it.
+    revision: u32 = 0,
+};
+
+/// A change in the change log: the row and the revision it took.
+pub const RowChange = struct {
+    row: u32,
+    revision: u32,
+};
+
+/// The rows changed after a revision, newest first (`Timeline.changes_since`). A row that
+/// changed again and again in a row shows once.
+pub const ChangeIterator = struct {
+    timeline: *const Timeline,
+    /// The changes newer than the reader's revision are younger than this.
+    age: u32,
+    /// The log entries not read yet.
+    left: u32,
+    /// The slot after the next entry to read.
+    slot: u32,
+
+    pub fn next(changes: *ChangeIterator) ?u32 {
+        if (changes.left == 0) return null;
+        assert(changes.left <= CHANGES_MAX);
+        changes.left -= 1;
+        changes.slot = (changes.slot + CHANGES_MAX - 1) % CHANGES_MAX;
+        const change = changes.timeline.change_log[changes.slot];
+        if (changes.timeline.revision -% change.revision >= changes.age) {
+            changes.left = 0;
+            return null;
+        }
+        return change.row;
+    }
 };
 
 /// A row with its texts. The slices are valid until the next change of the timeline.
@@ -192,6 +227,15 @@ pub const Timeline = struct {
     turn_status: ?wire.TurnStatus = null,
     /// The seq of the last durable event applied, or of the loaded snapshot.
     last_seq: i64 = 0,
+    /// Each change of a row and each clear takes the next revision (it wraps at maxInt).
+    revision: u32 = 0,
+    /// The change log may miss a change at or before this revision: a clear, or an entry
+    /// pushed out of the log.
+    log_floor: u32 = 0,
+    /// The last row changes, a ring: `change_count` entries before slot `change_next`.
+    change_log: [CHANGES_MAX]RowChange = undefined,
+    change_count: u32 = 0,
+    change_next: u32 = 0,
 
     pub fn init(gpa: Allocator) Timeline {
         return .{ .gpa = gpa };
@@ -211,6 +255,48 @@ pub const Timeline = struct {
         timeline.turn = .{};
         timeline.turn_status = null;
         timeline.last_seq = 0;
+        // Every row of a reader's cache is gone.
+        timeline.revision +%= 1;
+        timeline.log_floor = timeline.revision;
+        timeline.change_count = 0;
+        timeline.change_next = 0;
+    }
+
+    /// The rows changed after revision `since` (a reader's last `revision`); null when the
+    /// log does not reach back to `since`: every row may have changed.
+    pub fn changes_since(timeline: *const Timeline, since: u32) ?ChangeIterator {
+        const age = timeline.revision -% since;
+        if (age > timeline.revision -% timeline.log_floor) return null;
+        return .{
+            .timeline = timeline,
+            .age = age,
+            .left = timeline.change_count,
+            .slot = timeline.change_next,
+        };
+    }
+
+    /// A row changed: it takes the next revision, and the log names it.
+    fn touch(timeline: *Timeline, index: u32) void {
+        assert(index < timeline.rows.len);
+        timeline.revision +%= 1;
+        timeline.rows.items(.revision)[index] = timeline.revision;
+        if (timeline.change_count > 0) {
+            const slot = (timeline.change_next + CHANGES_MAX - 1) % CHANGES_MAX;
+            const last = &timeline.change_log[slot];
+            if (last.row == index) {
+                // A streamed row: one entry for its run of changes.
+                last.revision = timeline.revision;
+                return;
+            }
+        }
+        if (timeline.change_count == CHANGES_MAX) {
+            timeline.log_floor = timeline.change_log[timeline.change_next].revision;
+        } else {
+            timeline.change_count += 1;
+        }
+        const change: RowChange = .{ .row = index, .revision = timeline.revision };
+        timeline.change_log[timeline.change_next] = change;
+        timeline.change_next = (timeline.change_next + 1) % CHANGES_MAX;
     }
 
     pub fn row_count(timeline: *const Timeline) u32 {
@@ -219,6 +305,12 @@ pub const Timeline = struct {
 
     pub fn text(timeline: *const Timeline, span: Span) []const u8 {
         return timeline.store.items[span.start..][0..span.len];
+    }
+
+    /// The revision of the row's last change: equal revisions, equal row.
+    pub fn row_revision(timeline: *const Timeline, index: u32) u32 {
+        assert(index < timeline.rows.len);
+        return timeline.rows.items(.revision)[index];
     }
 
     pub fn row(timeline: *const Timeline, index: u32) RowView {
@@ -433,6 +525,7 @@ pub const Timeline = struct {
             timeline.drop(detail_old.tool.patch);
         }
         timeline.rows.set(index, data);
+        timeline.touch(index);
     }
 
     fn put_request(timeline: *Timeline, scratch: Allocator, request: wire.Request, event_item: ?[]const u8) Error!void {
@@ -455,6 +548,7 @@ pub const Timeline = struct {
         data.state = if (request_row.answer == .open) .running else .completed;
         data.detail = .{ .request = request_row };
         timeline.rows.set(index, data);
+        timeline.touch(index);
     }
 
     fn resolve(timeline: *Timeline, scratch: Allocator, resolved: wire.RequestResolvedData) Error!Change {
@@ -484,6 +578,7 @@ pub const Timeline = struct {
         data.state = .completed;
         data.detail = .{ .request = request_row };
         timeline.rows.set(index, data);
+        timeline.touch(index);
         return .applied;
     }
 
@@ -496,6 +591,7 @@ pub const Timeline = struct {
         if (delta.offset < 0 or delta.offset > body.len) return .ignored;
         try timeline.splice(&body, @intCast(delta.offset), delta.text);
         timeline.rows.items(.body)[index] = body;
+        timeline.touch(index);
         return .applied;
     }
 
@@ -505,7 +601,9 @@ pub const Timeline = struct {
         const detail: Detail = if (kind == .request) .{ .request = .{ .kind = .tool } } else .text;
         const span = try timeline.put(id);
         timeline.rows.appendAssumeCapacity(.{ .id = span, .kind = kind, .state = .running, .detail = detail });
-        return @intCast(timeline.rows.len - 1);
+        const index: u32 = @intCast(timeline.rows.len - 1);
+        timeline.touch(index);
+        return index;
     }
 
     /// Copies `bytes` to the end of the store.
@@ -1168,4 +1266,58 @@ test "timeline: a block keeps whole lines within its byte limit" {
     const long: [BLOCK_BYTES_MAX]u8 = @splat('x');
     try append_change(testing.allocator, &out, "a", &long);
     try testing.expectEqualStrings("-a\n", out.items);
+}
+
+test "timeline: the change log names the changed rows; a reader too far behind gets null" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var timeline: Timeline = .init(testing.allocator);
+    defer timeline.deinit();
+    const before = timeline.revision;
+    _ = try apply_text(&timeline, arena,
+        \\{"seq":1,"session":"s","type":"item.started","data":{"id":"i_1","kind":"agent_message","status":"running","data":{"text":""}}}
+    );
+    _ = try apply_text(&timeline, arena,
+        \\{"seq":2,"session":"s","type":"item.started","data":{"id":"i_2","kind":"agent_message","status":"running","data":{"text":""}}}
+    );
+    const seen = timeline.revision;
+    // A reader up to date reads no change.
+    var none = timeline.changes_since(seen).?;
+    try testing.expectEqual(null, none.next());
+    // Three deltas of one row: one entry, with the row's newest revision.
+    for (0..3) |_| {
+        _ = try apply_text(&timeline, arena,
+            \\{"session":"s","type":"item.delta","data":{"item":"i_1","field":"text","offset":0,"text":"x"}}
+        );
+    }
+    try testing.expectEqual(timeline.revision, timeline.row_revision(0));
+    try testing.expect(timeline.row_revision(1) != timeline.row_revision(0));
+    var changes = timeline.changes_since(seen).?;
+    try testing.expectEqual(@as(?u32, 0), changes.next());
+    try testing.expectEqual(null, changes.next());
+    // From the start: each run of changes of a row, newest first.
+    var all = timeline.changes_since(before).?;
+    try testing.expectEqual(@as(?u32, 0), all.next());
+    try testing.expectEqual(@as(?u32, 1), all.next());
+    try testing.expectEqual(@as(?u32, 0), all.next());
+    try testing.expectEqual(null, all.next());
+
+    // More changes than the log keeps: a reader from `seen` cannot know them all.
+    for (0..CHANGES_MAX) |index| {
+        var buffer: [160]u8 = undefined;
+        const event = try std.mem.print(&buffer,
+            \\{{"session":"s","type":"item.delta","data":{{"item":"i_{d}","field":"text","offset":0,"text":"y"}}}}
+        , .{2 - index % 2});
+        _ = try apply_text(&timeline, arena, event);
+    }
+    try testing.expectEqual(null, timeline.changes_since(seen));
+    try testing.expect(timeline.changes_since(timeline.revision - 2) != null);
+
+    // A clear: a reader from before it lays out every row.
+    const cleared = timeline.revision;
+    timeline.clear();
+    try testing.expectEqual(null, timeline.changes_since(cleared));
+    var empty = timeline.changes_since(timeline.revision).?;
+    try testing.expectEqual(null, empty.next());
 }

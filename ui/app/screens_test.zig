@@ -387,11 +387,11 @@ test "app timeline: a closed patch shows its first lines and a count; an open on
     defer t.deinit();
     const layout: timeline_view.Layout = .{ .measure = .of(&t), .width = 80, .user_mark = 2 };
     for ([_]bool{ false, true }) |open| {
-        view.open.setValue(0, open);
+        view.set_open(0, open);
         try view.build(gpa, &timeline, layout);
         var shown: u32 = 0;
         var hidden: u32 = 0;
-        for (view.lines.items) |line| {
+        for (view.row_lines(0)) |line| {
             if (line.patch) shown += 1;
             if (line.kind == .more) hidden += line.len;
         }
@@ -423,7 +423,7 @@ test "app timeline: each line of a failed message's error shows, in its order" {
     try view.build(gpa, &timeline, .{ .measure = .of(&t), .width = 80, .user_mark = 2 });
     const extra = timeline.row(0).extra;
     var shown: std.ArrayList([]const u8) = .empty;
-    for (view.lines.items) |line| {
+    for (view.row_lines(0)) |line| {
         if (line.kind == .failure) try shown.append(arena, extra[line.start..][0..line.len]);
     }
     // The empty line between two parts does not show.
@@ -501,8 +501,8 @@ fn load_wrap_snapshot(app: *App, arena: std.mem.Allocator) !void {
 /// The lines of the view of `row` with `kind`.
 fn count_lines(view: *const timeline_view.View, row: u32, kind: timeline_view.LineKind) u32 {
     var count: u32 = 0;
-    for (view.lines.items) |line| {
-        if (line.row == row and line.kind == kind) count += 1;
+    for (view.row_lines(row)) |line| {
+        if (line.kind == kind) count += 1;
     }
     return count;
 }
@@ -587,8 +587,8 @@ fn pieces_of(
     row: u32,
     kind: timeline_view.LineKind,
 ) !void {
-    for (view.lines.items) |line| {
-        if (line.row != row or line.kind != kind) continue;
+    for (view.row_lines(row)) |line| {
+        if (line.kind != kind) continue;
         if (line.continued) try out.writeByte('|');
         const body = timeline.row(row).body;
         try out.writeAll(body[line.start..][0..line.len][line.piece_start..line.piece_end]);
