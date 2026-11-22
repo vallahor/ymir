@@ -34,7 +34,7 @@ const FIND_LIMIT: i64 = mention_file.PATHS_MAX;
 pub const GRAMMAR_OFFER_KEY = "grammar_offer";
 
 pub const Error = ymir_client.client.Error || ymir_client.timeline.Error ||
-    app_file.SessionsError || error{NoSnapshot};
+    app_file.SessionsError || ymir_client.diff.Error || error{NoSnapshot};
 /// The errors of a user action that end the loop's pass: the link is gone, and `relink` follows.
 /// Every other failure of an action is a notice, and the app goes on.
 pub const LinkError = error{ Closed, NotConnected };
@@ -118,6 +118,7 @@ pub fn open(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!
     try app.set_current(id);
     app.set_status(id, snapshot.session.status);
     try read_session(app, client, arena, id);
+    app.diff_pending = true;
     app.offer_grammars();
     const before = before_bytes[0..before_len];
     if (before.len > 0 and !std.mem.eql(u8, before, id)) try client.unsubscribe(arena, before);
@@ -168,6 +169,7 @@ fn perform_intent(
         .submit => try submit(app, client, arena, project),
         .interrupt => try interrupt(app, client, arena),
         .respond => |answer| try respond(app, client, arena, answer),
+        .load_diff => try load_diff(app, client, arena),
         .palette_load => try load_palette(app, client, arena),
         .write_setting => |chosen| try write_setting(app, client, arena, chosen),
         .find_files => try find_files(app, client, arena),
@@ -177,6 +179,15 @@ fn perform_intent(
         .grammars_never => try grammars_never(app, client, arena),
     }
     if (app.grammars.take_census_wanted()) try grammars_status(app, client, arena, .open);
+}
+
+/// The live working tree, including staged changes. `call` queues intervening events;
+/// no other session can become current until this reply has been copied into the view.
+fn load_diff(app: *App, client: *Client, arena: Allocator) Error!void {
+    const session = app.current() orelse return;
+    const result = try client.call(arena, .@"vcs/diff", .{ .session = session, .against = "HEAD" });
+    const files = try ymir_client.diff.files(arena, result.diff, @import("diff_view.zig").FILES_MAX);
+    app.take_diff(files);
 }
 
 fn create(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {
