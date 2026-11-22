@@ -719,7 +719,7 @@ test "app skills menu: Skills (N) opens it; Available opens the others; Enter pu
         .commands = &.{.{ .name = "review" }},
         .skills = &.{
             .{ .name = "pdf", .description = "Read PDF files" },
-            .{ .name = "odin", .description = "Odin language help", .on = true },
+            .{ .name = "lint", .description = "Check source files", .on = true },
         },
     }, .{}, &.{});
     try screen.settle();

@@ -265,7 +265,8 @@ Notes on the served methods:
   checked during parsing, outline queries and ranking. `state` is `ready` when every candidate was read, `partial`
   when a limit cut the result, `unavailable` when no grammar reads the file, or `hint` with no path and no query.
   It shares the find threads of `x-ymir/files/find`; a busy server returns `overloaded`. Test:
-  `server/src/runner/runner_test.zig` "runner: x-ymir/symbols/find gives the definitions of a mention's file and checks its params".
+  `server/src/runner/runner_test.zig`
+  "runner: x-ymir/symbols/find gives the definitions of a mention's file and checks its params".
 - `x-ymir/grammars/status` gives the census of the project's languages: the runner counts the files of the
   project root by extension when the session opens (at most 20000 files, 5 s, 32 languages; `truncated` says a
   limit stopped it). Each language has `name` (the grammar id; for an unknown extension, the extension),
