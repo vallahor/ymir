@@ -100,7 +100,10 @@ fn pass(case: Case, mode: Mode, reference: *[2]?Image) !void {
                 // Only four previously visible rows belong to a cell that now needs
                 // new content. Every other overlap pixel, even in the right column,
                 // must be copied. Full-frame byte equality above also checks both edges.
-                .upward, .downward => try testing.expectEqual(445 * (264 - 13 - 4), work.scroll_pixels),
+                .upward, .downward => try testing.expectEqual(
+                    445 * (264 - 13 - 4),
+                    work.scroll_pixels,
+                ),
                 .wrong_hint, .jump => try testing.expectEqual(0, work.scroll_pixels),
                 else => {
                     try testing.expect(work.scroll_pixels > 0);
