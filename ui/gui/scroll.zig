@@ -24,8 +24,48 @@ const Grid = struct {
     }
 };
 
+// Each frame shares a pool across all cells. A head points to its last paint operation;
+// comparing both lists backwards preserves paint order without a tail pointer per cell.
+const RECORDS_MAX = 32 * 1024;
+const END: u16 = RECORDS_MAX;
+const OVERFLOW: u16 = END + 1;
+const Crop = packed struct(u64) {
+    x: u6,
+    y: u6,
+    width_minus_one: u6,
+    height_minus_one: u6,
+    // Adding a crop displacement to a u16 atlas origin can require a 17th bit.
+    source_x: u17,
+    source_y: u17,
+    image: bool,
+    reserved: u5 = 0,
+};
+
+const Bank = struct {
+    heads: [CELLS_MAX]u16,
+    links: [RECORDS_MAX]u16,
+    crops: [RECORDS_MAX]u64,
+    colors: [RECORDS_MAX]u32,
+    count: u16,
+
+    fn equal(a: *const Bank, dst: usize, b: *const Bank, src: usize) bool {
+        var i = a.heads[dst];
+        var j = b.heads[src];
+        while (i < END and j < END) {
+            if (a.crops[i] != b.crops[j] or a.colors[i] != b.colors[j]) return false;
+            i = a.links[i];
+            j = b.links[j];
+        }
+        return i == END and j == END;
+    }
+};
+
+const Storage = struct { banks: [2]Bank, reusable: [CELLS_MAX]bool };
+
 pub const Cache = struct {
-    hashes: []u64,
+    storage: *Storage,
+    viewport: Rect = undefined,
+    background: Rgba = undefined,
     slot: u1 = 0,
     current: Grid = .{},
     previous: Grid = .{},
@@ -34,11 +74,11 @@ pub const Cache = struct {
     dy: i32 = 0,
 
     pub fn init(gpa: std.mem.Allocator) std.mem.Allocator.Error!Cache {
-        return .{ .hashes = try gpa.alloc(u64, 2 * CELLS_MAX) };
+        return .{ .storage = try gpa.create(Storage) };
     }
 
     pub fn deinit(c: *Cache, gpa: std.mem.Allocator) void {
-        gpa.free(c.hashes);
+        gpa.destroy(c.storage);
         c.* = undefined;
     }
 
@@ -47,10 +87,6 @@ pub const Cache = struct {
         c.previous = .{};
         c.phase = .empty;
         c.dy = 0;
-    }
-
-    fn bank(c: *const Cache, slot: u1) []u64 {
-        return c.hashes[@as(usize, slot) * CELLS_MAX ..][0..CELLS_MAX];
     }
 
     /// False discards history. Bounds match the painter's coordinate range and keep all
@@ -75,13 +111,20 @@ pub const Cache = struct {
             c.invalidate();
             return false;
         }
-        c.previous = if (c.phase == .ready) c.current else .{};
+        const comparable = c.phase == .ready and std.meta.eql(c.viewport, viewport) and
+            std.meta.eql(c.background, background);
+        c.previous = if (comparable) c.current else .{};
+        c.viewport = viewport;
+        c.background = background;
         c.current = g;
         c.slot ^= 1;
         c.dy = g.offset - c.previous.offset;
         c.phase = .recording;
         const count: usize = @intCast((g.right - g.left) * (g.bottom - g.top));
-        @memset(c.bank(c.slot)[0..count], std.hash.Wyhash.hash(0, &.{ background.r, background.g, background.b, background.a }));
+        const bank = &c.storage.banks[c.slot];
+        bank.count = 0;
+        @memset(bank.heads[0..count], END);
+        @memset(c.storage.reusable[0..count], false);
         return true;
     }
 
@@ -107,7 +150,8 @@ pub const Cache = struct {
         const bottom = @min(ink.y +| ink.height, g.bottom * CELL - g.offset);
         if (left >= right or top >= bottom) return;
 
-        const hashes = c.bank(c.slot);
+        const bank = &c.storage.banks[c.slot];
+        const color: u32 = @bitCast([4]u8{ rgba.r, rgba.g, rgba.b, rgba.a });
         var row = @divFloor(top + g.offset, CELL);
         while (row * CELL - g.offset < bottom) : (row += 1) {
             const y = row * CELL - g.offset;
@@ -116,15 +160,26 @@ pub const Cache = struct {
             while (col * CELL < right) : (col += 1) {
                 const x = col * CELL;
                 const x0 = @max(x, left);
-                // An integer array has no padding. At 1:1, the intersection width and
-                // height are also the cropped atlas width and height.
-                const record = [_]i32{
-                    x0 - x,                       y0 - y,                                    @min(x + CELL, right) - x0,                @min(y + CELL, bottom) - y0,
-                    rgba.r,                       rgba.g,                                    rgba.b,                                    rgba.a,
-                    @intFromBool(source != null), if (source) |s| (x0 - ink.x) + s.x else 0, if (source) |s| (y0 - ink.y) + s.y else 0,
+                const head = &bank.heads[g.index(col, row).?];
+                if (bank.count == RECORDS_MAX) {
+                    head.* = OVERFLOW;
+                    continue;
+                }
+                const crop: Crop = .{
+                    .x = @intCast(x0 - x),
+                    .y = @intCast(y0 - y),
+                    .width_minus_one = @intCast(@min(x + CELL, right) - x0 - 1),
+                    .height_minus_one = @intCast(@min(y + CELL, bottom) - y0 - 1),
+                    .source_x = if (source) |s| @intCast((x0 - ink.x) + s.x) else 0,
+                    .source_y = if (source) |s| @intCast((y0 - ink.y) + s.y) else 0,
+                    .image = source != null,
                 };
-                const h = &hashes[g.index(col, row).?];
-                h.* = std.hash.Wyhash.hash(h.*, std.mem.asBytes(&record));
+                const i = bank.count;
+                bank.crops[i] = @bitCast(crop);
+                bank.colors[i] = color;
+                bank.links[i] = head.*;
+                head.* = i;
+                bank.count += 1;
             }
         }
     }
@@ -132,17 +187,22 @@ pub const Cache = struct {
     pub fn finish(c: *Cache) bool {
         if (c.phase != .recording) return false;
         c.phase = .ready;
-        if (c.dy == 0) return false;
+        var any = false;
         const left = @max(c.current.left, c.previous.left);
         const right = @min(c.current.right, c.previous.right);
         var row = @max(c.current.top, c.previous.top);
         while (row < @min(c.current.bottom, c.previous.bottom)) : (row += 1) {
             var col = left;
             while (col < right) : (col += 1) {
-                if (c.source_at(col * CELL, row * CELL - c.current.offset) != null) return true;
+                const dst = c.current.index(col, row).?;
+                const src = c.previous.index(col, row).?;
+                if (c.storage.banks[c.slot].equal(dst, &c.storage.banks[c.slot ^ 1], src)) {
+                    c.storage.reusable[dst] = true;
+                    any = true;
+                }
             }
         }
-        return false;
+        return any and c.dy != 0;
     }
 
     /// A hit covers the entire returned cell. Its destination origin is (source.x, source.y - dy).
@@ -151,8 +211,7 @@ pub const Cache = struct {
         const col = @divFloor(x, CELL);
         const row = @divFloor(y +| c.current.offset, CELL);
         const dst = c.current.index(col, row) orelse return null;
-        const src = c.previous.index(col, row) orelse return null;
-        if (c.bank(c.slot)[dst] != c.bank(c.slot ^ 1)[src]) return null;
+        if (!c.storage.reusable[dst]) return null;
         return .{ .x = col * CELL, .y = row * CELL - c.previous.offset, .width = CELL, .height = CELL };
     }
 };
@@ -163,7 +222,7 @@ const WHITE: Rgba = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
 test "scroll maps interior pixels both ways and excludes partial or nonoverlapping cells" {
     var c = try Cache.init(std.testing.allocator);
     defer c.deinit(std.testing.allocator);
-    for ([_]i32{ -9, 17, -9, 512 }, 0..) |offset, frame| {
+    for ([_]i32{ -9, 17, -9, 512, -512 }, 0..) |offset, frame| {
         try std.testing.expect(c.begin(VIEW, offset, .{}));
         // The first frame's wider image has the same atlas crop within column 1.
         const x: i32 = if (frame == 0) 44 else 64;
@@ -172,7 +231,7 @@ test "scroll maps interior pixels both ways and excludes partial or nonoverlappi
         try std.testing.expectEqual(frame == 1 or frame == 2, c.finish());
         const hit = c.source_at(127, 127 - offset);
         switch (frame) {
-            0, 3 => try std.testing.expect(hit == null),
+            0, 3, 4 => try std.testing.expect(c.source_at(127, 127) == null),
             1, 2 => {
                 const src_y: i32 = if (frame == 1) 73 else 47;
                 try std.testing.expectEqual(Rect{ .x = 64, .y = src_y, .width = CELL, .height = CELL }, hit.?);
@@ -208,6 +267,34 @@ test "scroll compares stationary overlays, atlas pixels, underlay and paint orde
     try std.testing.expect(c.source_at(66, 115) == null);
     try std.testing.expect(c.source_at(130, 115) == null);
     try std.testing.expect(c.source_at(66, 180) != null);
+}
+
+test "changed viewport rejects translation even with the same complete columns" {
+    var c = try Cache.init(std.testing.allocator);
+    defer c.deinit(std.testing.allocator);
+    try std.testing.expect(c.begin(VIEW, 0, .{}));
+    try std.testing.expect(!c.finish());
+    var shifted = VIEW;
+    shifted.x += 1;
+    try std.testing.expect(c.begin(shifted, 1, .{}));
+    try std.testing.expect(!c.finish());
+    try std.testing.expect(c.source_at(65, 65) == null);
+    try std.testing.expect(c.begin(shifted, -1, .{}));
+    try std.testing.expect(c.finish());
+}
+
+test "pool overflow rejects the affected cell in either frame but not its neighbor" {
+    var c = try Cache.init(std.testing.allocator);
+    defer c.deinit(std.testing.allocator);
+    for ([_]i32{ 0, 5, -5, 5, 0 }, 0..) |offset, frame| {
+        try std.testing.expect(c.begin(VIEW, offset, .{}));
+        const ink: Rect = .{ .x = 65, .y = 65 - offset, .width = 1, .height = 1 };
+        for (0..RECORDS_MAX) |_| c.add_fill(ink, WHITE);
+        if (frame == 1 or frame == 2) c.add_fill(ink, WHITE);
+        try std.testing.expectEqual(frame != 0, c.finish());
+        try std.testing.expectEqual(frame == 4, c.source_at(66, 66 - offset) != null);
+        try std.testing.expectEqual(frame != 0, c.source_at(130, 66 - offset) != null);
+    }
 }
 
 test "scroll rejects invalid frames and does not compare across a history gap" {
