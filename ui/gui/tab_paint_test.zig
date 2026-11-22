@@ -1,0 +1,215 @@
+//! A tagged box locates a control. Only the final SDL pixels establish its shape.
+const std = @import("std");
+const gui = @import("gui");
+const ymui = @import("ymui");
+const ymir_app = @import("ymir_app");
+const wire = @import("ymir_client").wire;
+
+const App = ymir_app.App;
+const Context = ymui.Context;
+const Driver = ymui.testing.Driver(gui.window.Renderer);
+const Rect = ymui.metrics.Rect;
+const Image = gui.png.Image;
+const Color = [4]u8;
+const expect = std.testing.expect;
+const gpa = std.testing.allocator;
+const DENSITY = 2;
+
+fn box(ctx: *Context, tag: []const u8) !Rect {
+    return ctx.box_of(ctx.find_tag(tag) orelse return error.MissingTag) orelse error.MissingBox;
+}
+
+fn caption(ctx: *Context, tab: Rect, label: []const u8) !Rect {
+    for (ctx.commands.items) |c| {
+        if (c.kind == .text and tab.contains(c.box.center()) and
+            std.mem.eql(u8, ctx.event_text(c.kind.text.text), label)) return c.box;
+    }
+    return error.MissingTabCaption;
+}
+
+fn sample(image: Image, x: f32, y: f32) Color {
+    return image.pixel(@intFromFloat(x * DENSITY), @intFromFloat(y * DENSITY)).*;
+}
+
+fn expect_pixel(image: Image, x: f32, y: f32, color: Color) !void {
+    const actual = sample(image, x, y);
+    if (!std.mem.eql(u8, &actual, &color)) {
+        std.debug.print("tab pixel at ({d}, {d}): expected {any}, got {any}\n", .{ x, y, color, actual });
+        return error.TestExpectedEqual;
+    }
+}
+
+/// Find foreground ink without choosing a pixel on an antialiased glyph edge.
+fn expect_ink(image: Image, rect: Rect, ground: Color) !void {
+    const left: usize = @intFromFloat(@ceil(rect.x * DENSITY));
+    const top: usize = @intFromFloat(@ceil(rect.y * DENSITY));
+    const right: usize = @intFromFloat((rect.x + rect.width) * DENSITY);
+    const bottom: usize = @intFromFloat((rect.y + rect.height) * DENSITY);
+    try expect(right > left and bottom > top);
+    var pixels: usize = 0;
+    for (top..bottom) |y| for (left..right) |x| {
+        const pixel = image.pixel(@intCast(x), @intCast(y));
+        if (!std.mem.eql(u8, pixel, &ground)) pixels += 1;
+    };
+    try expect(pixels >= DENSITY * DENSITY);
+}
+
+/// Count the pixels nearer the strip color than the fill in the upper-left corner.
+/// A quarter-circle removes (1 - π/4) r² of its square. At 2×, a 5 pt and a
+/// 6 pt radius differ by about nine pixels. Allow three boundary pixels for AA.
+fn expect_radius(image: Image, x: f32, y: f32, points: u32, strip: Color, fill: Color) !void {
+    const r = points * DENSITY;
+    var missing: i32 = 0;
+    const col: u32 = @intFromFloat(@round(x * DENSITY));
+    const row: u32 = @intFromFloat(@round(y * DENSITY));
+    for (0..r) |dy| for (0..r) |dx| {
+        const px = image.pixel(col + @as(u32, @intCast(dx)), row + @as(u32, @intCast(dy)));
+        var to_strip: u32 = 0;
+        var to_fill: u32 = 0;
+        for (px[0..3], strip[0..3], fill[0..3]) |v, a, b| {
+            to_strip += @abs(@as(i32, v) - a);
+            to_fill += @abs(@as(i32, v) - b);
+        }
+        if (to_strip < to_fill) missing += 1;
+    };
+    const expected: i32 = @intFromFloat(@round((1 - std.math.pi / 4) * @as(f32, @floatFromInt(r * r))));
+    try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(expected)), @as(f32, @floatFromInt(missing)), 3);
+}
+
+const State = enum { active, hover, idle };
+
+fn check_tab(ctx: *Context, image: Image, tab: Rect, state: State, first: bool) !Color {
+    const x = tab.x;
+    const y = tab.y;
+    const right = x + tab.width;
+    const bottom = y + tab.height;
+    const mid = tab.center().x;
+    const strip = try box(ctx, "center_tabs");
+    const ground = sample(image, strip.x + strip.width - 10, strip.y + 1);
+    const panel = ctx.options.theme.rgba(.surface);
+    const active = Color{ panel.r, panel.g, panel.b, panel.a };
+    const inset: f32 = 0.75; // 1.5 device pixels: inside the box, outside the rounded corner.
+    try std.testing.expectApproxEqAbs(@as(f32, 30), tab.height, 0.01);
+    switch (state) {
+        .active => {
+            try expect_radius(image, x, y, 6, ground, active);
+            try expect_pixel(image, mid, y + inset, active);
+            for ([_]f32{ x + inset, right - inset }) |side| {
+                try expect_pixel(image, side, y + inset, ground);
+                try expect_pixel(image, side, y + 6, active);
+                try expect_pixel(image, side, bottom - inset, active);
+            }
+            // A concave 5 pt foot: panel below the arc, strip above it. A square
+            // extension paints both probes; a plain round rectangle paints neither.
+            try expect_pixel(image, right + inset, bottom - inset, active);
+            try expect_pixel(image, right + 3, bottom - 2, ground);
+            if (first) {
+                try std.testing.expectApproxEqAbs(strip.x, x, 0.01);
+                try expect_pixel(image, x + inset, bottom + 1, active);
+            } else {
+                try expect_pixel(image, x - inset, bottom - inset, active);
+                try expect_pixel(image, x - 3, bottom - 2, ground);
+            }
+            return active;
+        },
+        .hover, .idle => {
+            const fill = sample(image, mid, y + 3);
+            if (state == .hover) {
+                try expect(!std.mem.eql(u8, &fill, &ground));
+                try expect(!std.mem.eql(u8, &fill, &active));
+            } else try std.testing.expectEqual(ground, fill);
+            const top = y + 2;
+            if (state == .hover) try expect_radius(image, x, top, 5, ground, fill);
+            const end = top + 25;
+            try expect_pixel(image, mid, top - inset, ground);
+            try expect_pixel(image, mid, top + inset, fill);
+            try expect_pixel(image, mid, end - inset, fill);
+            try expect_pixel(image, mid, end + inset, ground);
+            for ([_]f32{ x + inset, right - inset }) |side| {
+                try expect_pixel(image, side, top + inset, ground);
+                try expect_pixel(image, side, top + 5, fill);
+                try expect_pixel(image, side, end - 5, fill);
+                try expect_pixel(image, side, end - inset, ground);
+            }
+            return fill;
+        },
+    }
+}
+
+fn check_frame(driver: *Driver, ctx: *Context, app: *App, main: State, worker: State) !void {
+    _ = try driver.settle(ctx, app);
+    var image = try driver.inner.capture(gpa);
+    defer image.deinit(gpa);
+    const m = try box(ctx, "main_tab");
+    const w = try box(ctx, "worker_tab_0");
+    const main_fill = try check_tab(ctx, image, m, main, true);
+    try expect_ink(image, try caption(ctx, m, "Main"), main_fill);
+    const worker_fill = try check_tab(ctx, image, w, worker, false);
+    const label = try caption(ctx, w, app.worker_label(0));
+    const close = try box(ctx, "worker_close");
+    try expect(w.contains(close.center()) and label.x + label.width <= close.x);
+    try expect_ink(image, label, worker_fill);
+    try expect_ink(image, close, worker_fill);
+    // The state square precedes the caption. Stay inside the straight sides
+    // and middle height, so the tab edge or its foot cannot supply the ink.
+    const lead = w.x + 6;
+    try expect(label.x > lead + 2);
+    try expect_ink(image, .{ .x = lead, .y = w.center().y - 6, .width = label.x - lead - 2, .height = 12 }, worker_fill);
+}
+
+fn toggle_pin(driver: *Driver, ctx: *Context, app: *App) !void {
+    const at = (try box(ctx, "worker_tab_0")).center();
+    inline for (.{ .press, .release }) |action| {
+        try driver.script.push(.{ .mouse = .{ .button = .right, .action = action, .position = at } });
+    }
+    _ = try driver.settle(ctx, app);
+    try driver.script.click_tag(ctx, "worker_pin");
+    _ = try driver.settle(ctx, app);
+}
+
+test "tab paint: Main and a wire worker select, hover, pin and close" {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var app = App.init(gpa);
+    defer app.deinit();
+    try app.set_current("s_1");
+    const event = try std.json.parseFromSliceLeaky(wire.Event, arena.allocator(),
+        \\{"session":"s_1","type":"worker.updated","data":{"session":"yw_parser","state":"running"}}
+    , .{});
+    _ = try ymir_app.link.apply(&app, arena.allocator(), .{ .event = event });
+    try std.testing.expectEqual(1, app.worker_count());
+    var driver: Driver = .{ .inner = undefined, .script = .{ .gpa = gpa }, .frame_ms = 0 };
+    try driver.inner.init(gpa, std.testing.io, .{ .width = 1280, .height = 800, .density = DENSITY, .target = .offscreen });
+    defer driver.inner.deinit();
+    defer driver.script.deinit();
+    const ctx = try Context.create(gpa, .{ .reduce_motion = true });
+    defer ctx.destroy(gpa);
+    _ = try driver.settle(ctx, &app);
+    try expect(ctx.find_tag("worker_tab_0") == null);
+    try driver.script.click_tag(ctx, "center_plus");
+    _ = try driver.settle(ctx, &app);
+    try driver.script.click_tag(ctx, "worker_open_0");
+    _ = try driver.settle(ctx, &app);
+    try driver.script.push(.{ .motion = .{ .position = .{ .x = 1, .y = 1 } } });
+    try check_frame(&driver, ctx, &app, .idle, .active);
+    try driver.script.push(.{ .motion = .{ .position = (try box(ctx, "main_tab")).center() } });
+    try check_frame(&driver, ctx, &app, .hover, .active);
+    try driver.script.click_tag(ctx, "main_tab");
+    try check_frame(&driver, ctx, &app, .active, .idle);
+    try driver.script.push(.{ .motion = .{ .position = (try box(ctx, "worker_tab_0")).center() } });
+    try check_frame(&driver, ctx, &app, .active, .hover);
+    try driver.script.click_tag(ctx, "worker_tab_0");
+    try check_frame(&driver, ctx, &app, .idle, .active);
+    try expect(!app.worker_tab_pinned(0));
+    try toggle_pin(&driver, ctx, &app);
+    try expect(app.worker_tab_pinned(0));
+    try toggle_pin(&driver, ctx, &app);
+    try expect(!app.worker_tab_pinned(0));
+    try driver.script.click_tag(ctx, "worker_close");
+    _ = try driver.settle(ctx, &app);
+    try expect(ctx.find_tag("worker_tab_0") == null);
+    try expect(ctx.find_tag("worker_close") == null);
+    var image = try driver.inner.capture(gpa);
+    defer image.deinit(gpa);
+    _ = try check_tab(ctx, image, try box(ctx, "main_tab"), .active, true);
+}
