@@ -53,19 +53,29 @@ fn split_lines(arena: Allocator, text: []const u8) error{OutOfMemory}!?[]const [
 }
 
 /// The edit script from `a` to `b`, in order.
-fn script(arena: Allocator, a: []const []const u8, b: []const []const u8) error{OutOfMemory}![]const Op {
+fn script(
+    arena: Allocator,
+    a: []const []const u8,
+    b: []const []const u8,
+) error{OutOfMemory}![]const Op {
     var head: u32 = 0;
     while (head < a.len and head < b.len and std.mem.eql(u8, a[head], b[head])) head += 1;
     var tail: u32 = 0;
-    while (tail < a.len - head and tail < b.len - head and std.mem.eql(u8, a[a.len - 1 - tail], b[b.len - 1 - tail])) tail += 1;
+    while (tail < a.len - head and tail < b.len - head) : (tail += 1) {
+        if (!std.mem.eql(u8, a[a.len - 1 - tail], b[b.len - 1 - tail])) break;
+    }
     const a_end: u32 = @intCast(a.len - tail);
     const b_end: u32 = @intCast(b.len - tail);
     var ops: std.ArrayList(Op) = .empty;
     try ops.ensureTotalCapacity(arena, a.len + b.len);
     for (0..head) |line| ops.appendAssumeCapacity(.{ .kind = .equal, .line = @intCast(line) });
     if (!try middle(arena, a[head..a_end], b[head..b_end], head, &ops)) {
-        for (head..a_end) |line| ops.appendAssumeCapacity(.{ .kind = .delete, .line = @intCast(line) });
-        for (head..b_end) |line| ops.appendAssumeCapacity(.{ .kind = .insert, .line = @intCast(line) });
+        for (head..a_end) |line| {
+            ops.appendAssumeCapacity(.{ .kind = .delete, .line = @intCast(line) });
+        }
+        for (head..b_end) |line| {
+            ops.appendAssumeCapacity(.{ .kind = .insert, .line = @intCast(line) });
+        }
     }
     for (a_end..a.len) |line| ops.appendAssumeCapacity(.{ .kind = .equal, .line = @intCast(line) });
     return ops.items;
@@ -73,7 +83,13 @@ fn script(arena: Allocator, a: []const []const u8, b: []const []const u8) error{
 
 /// Appends the shortest edit script of `a` to `b` to `ops` (capacity reserved), with the
 /// lines offset by `base`. False: more than EDITS_MAX edits; `ops` is unchanged.
-fn middle(arena: Allocator, a: []const []const u8, b: []const []const u8, base: u32, ops: *std.ArrayList(Op)) error{OutOfMemory}!bool {
+fn middle(
+    arena: Allocator,
+    a: []const []const u8,
+    b: []const []const u8,
+    base: u32,
+    ops: *std.ArrayList(Op),
+) error{OutOfMemory}!bool {
     const n: i32 = @intCast(a.len);
     const m: i32 = @intCast(b.len);
     if (n == 0 and m == 0) return true;
@@ -116,7 +132,9 @@ fn middle(arena: Allocator, a: []const []const u8, b: []const []const u8, base: 
         // saved[j] is v at k = j - (step - 1).
         const k = x - y;
         const lower = step - 1;
-        const prev_k = if (k == -step or (k != step and saved[@intCast(k - 1 + lower)] < saved[@intCast(k + 1 + lower)])) k + 1 else k - 1;
+        const down = k == -step or
+            (k != step and saved[@intCast(k - 1 + lower)] < saved[@intCast(k + 1 + lower)]);
+        const prev_k = if (down) k + 1 else k - 1;
         const prev_x = saved[@intCast(prev_k + lower)];
         const prev_y = prev_x - prev_k;
         while (x > prev_x and y > prev_y) {
@@ -125,9 +143,11 @@ fn middle(arena: Allocator, a: []const []const u8, b: []const []const u8, base: 
             ops.appendAssumeCapacity(.{ .kind = .equal, .line = base + @as(u32, @intCast(x)) });
         }
         if (x == prev_x) {
-            ops.appendAssumeCapacity(.{ .kind = .insert, .line = base + @as(u32, @intCast(y - 1)) });
+            const line = base + @as(u32, @intCast(y - 1));
+            ops.appendAssumeCapacity(.{ .kind = .insert, .line = line });
         } else {
-            ops.appendAssumeCapacity(.{ .kind = .delete, .line = base + @as(u32, @intCast(x - 1)) });
+            const line = base + @as(u32, @intCast(x - 1));
+            ops.appendAssumeCapacity(.{ .kind = .delete, .line = line });
         }
         x = prev_x;
         y = prev_y;
@@ -143,7 +163,12 @@ fn middle(arena: Allocator, a: []const []const u8, b: []const []const u8, base: 
 }
 
 /// The hunks of `ops` as unified text, cut at PATCH_LINES_MAX lines or PATCH_BYTES_MAX bytes.
-fn render(arena: Allocator, a: []const []const u8, b: []const []const u8, ops: []const Op) error{OutOfMemory}![]const u8 {
+fn render(
+    arena: Allocator,
+    a: []const []const u8,
+    b: []const []const u8,
+    ops: []const Op,
+) error{OutOfMemory}![]const u8 {
     // The old and new line before each op: the hunk headers read them.
     const a_at = try arena.alloc(u32, ops.len + 1);
     const b_at = try arena.alloc(u32, ops.len + 1);
@@ -174,7 +199,8 @@ fn render(arena: Allocator, a: []const []const u8, b: []const []const u8, ops: [
                 .equal, .delete => a[op.line],
                 .insert => b[op.line],
             };
-            if (shown == PATCH_LINES_MAX or out.items.len + body.items.len + line.len + 2 + RESERVE_BYTES > PATCH_BYTES_MAX) {
+            const bytes = out.items.len + body.items.len + line.len + 2 + RESERVE_BYTES;
+            if (shown == PATCH_LINES_MAX or bytes > PATCH_BYTES_MAX) {
                 cut_at = at;
                 break;
             }
@@ -189,7 +215,11 @@ fn render(arena: Allocator, a: []const []const u8, b: []const []const u8, ops: [
             shown += 1;
         }
         const stop = cut_at orelse end;
-        if (stop > start) try header(arena, &out, a_at[start], a_at[stop] - a_at[start], b_at[start], b_at[stop] - b_at[start], body.items);
+        if (stop > start) {
+            const old_lines: Range = .{ .start = a_at[start], .count = a_at[stop] - a_at[start] };
+            const new_lines: Range = .{ .start = b_at[start], .count = b_at[stop] - b_at[start] };
+            try header(arena, &out, old_lines, new_lines, body.items);
+        }
         if (cut_at) |at| {
             try out.print(arena, CUT_MARK, .{lines_left(ops, at, end)});
             break;
@@ -207,13 +237,22 @@ fn next_change(ops: []const Op, from: usize) ?usize {
     return null;
 }
 
-fn header(arena: Allocator, out: *std.ArrayList(u8), a_start: u32, a_count: u32, b_start: u32, b_count: u32, body: []const u8) error{OutOfMemory}!void {
+/// The lines of one side of a hunk: the line before its first one and their count.
+const Range = struct { start: u32, count: u32 };
+
+fn header(
+    arena: Allocator,
+    out: *std.ArrayList(u8),
+    old_lines: Range,
+    new_lines: Range,
+    body: []const u8,
+) error{OutOfMemory}!void {
     // A side with no lines names the line before the hunk, as unified diffs do.
     try out.print(arena, "@@ -{d},{d} +{d},{d} @@\n", .{
-        if (a_count > 0) a_start + 1 else a_start,
-        a_count,
-        if (b_count > 0) b_start + 1 else b_start,
-        b_count,
+        if (old_lines.count > 0) old_lines.start + 1 else old_lines.start,
+        old_lines.count,
+        if (new_lines.count > 0) new_lines.start + 1 else new_lines.start,
+        new_lines.count,
     });
     try out.appendSlice(arena, body);
 }
@@ -296,6 +335,18 @@ test "line diff: a patch is cut at PATCH_BYTES_MAX bytes" {
     try testing.expect(text.len <= PATCH_BYTES_MAX);
     try testing.expect(std.mem.startsWith(u8, text, "@@ -0,0 +1,16 @@\n"));
     try testing.expect(std.mem.endsWith(u8, text, "\\ patch cut: 84 more lines not shown\n"));
+}
+
+test "line diff: a side with more than LINES_MAX lines gets no patch" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const lines = try arena.alloc(u8, LINES_MAX + 1);
+    @memset(lines, '\n');
+    try testing.expectEqual(@as(?[]const u8, null), try patch(arena, "", lines));
+    try testing.expectEqual(@as(?[]const u8, null), try patch(arena, lines, ""));
+    // At LINES_MAX lines the patch is made.
+    try testing.expect((try patch(arena, "", lines[0..LINES_MAX])) != null);
 }
 
 test "line diff: past EDITS_MAX the middle is removed and added whole" {

@@ -325,13 +325,18 @@ fn json(arena: std.mem.Allocator, value: anytype) error{OutOfMemory}![]const u8 
 /// The details of a write or an edit: `patch` is the unified line diff from the old text to
 /// the new one, left out when a side is binary or too long to diff.
 fn change_details(arena: std.mem.Allocator, value: anytype) error{OutOfMemory}![]const u8 {
-    return std.json.Stringify.valueAlloc(arena, value, .{ .emit_null_optional_fields = false }) catch |err| switch (err) {
+    const options: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
+    return std.json.Stringify.valueAlloc(arena, value, options) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
     };
 }
 
 /// The patch from `old` to `new`; null when a side is binary or has too many lines.
-fn change_patch(arena: std.mem.Allocator, old: []const u8, new: []const u8) error{OutOfMemory}!?[]const u8 {
+fn change_patch(
+    arena: std.mem.Allocator,
+    old: []const u8,
+    new: []const u8,
+) error{OutOfMemory}!?[]const u8 {
     if (try is_binary(arena, old)) return null;
     if (try is_binary(arena, new)) return null;
     return line_diff.patch(arena, old, new);
@@ -459,7 +464,10 @@ pub fn write(arena: std.mem.Allocator, context: *const Context, args: Args, stru
     const shown_path = display(context, full);
     const existed = if (Io.Dir.cwd().statFile(context.io, full, .{})) |_| true else |_| false;
     // The old text for the patch; an unreadable old file shows as empty.
-    const old: []const u8 = if (structured and existed) load(arena, context, full, FILE_BYTES_MAX) catch "" else "";
+    const old: []const u8 = if (structured and existed)
+        load(arena, context, full, FILE_BYTES_MAX) catch ""
+    else
+        "";
     store(context, full, content) catch |err| return file_error(arena, shown_path, err);
     const lines = std.mem.count(u8, content, "\n") + @intFromBool(content.len > 0 and content[content.len - 1] != '\n');
     const text = try std.fmt.allocPrint(arena, "{s} {s} ({d} lines)", .{ if (existed) "Wrote" else "Created", shown_path, lines });

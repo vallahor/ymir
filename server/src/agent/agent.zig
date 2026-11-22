@@ -177,7 +177,13 @@ const Item = struct {
             .delta => .{ .delta = item.a },
             .message_end => .{ .message_end = item.a },
             .tool_start => .{ .tool_start = .{ .call_id = item.a, .name = item.b, .args = item.c, .parent = item.d, .pending = item.flag } },
-            .tool_end => .{ .tool_end = .{ .call_id = item.a, .output = item.b, .is_error = item.flag, .details = item.c, .nested = item.d } },
+            .tool_end => .{ .tool_end = .{
+                .call_id = item.a,
+                .output = item.b,
+                .is_error = item.flag,
+                .details = item.c,
+                .nested = item.d,
+            } },
             .approval => .{ .approval = .{ .call_id = item.a, .what = item.b, .tool = item.c, .policy = item.d, .asked = item.e, .audit_id = item.audit } },
             .failure => .{ .failure = item.a },
             .done => .done,
@@ -228,7 +234,11 @@ const NestedRecord = struct {
 /// `call_id` is the script's call; a nested call's id is `call_id/number`. A call whose patch
 /// the record dropped, and each call after the first one that does not fit in NESTED_BYTES_MAX,
 /// count in `omitted`. "": the script wrote and edited nothing.
-pub fn nested_patches(arena: Allocator, call_id: []const u8, nested: []const tools_module.Nested) error{OutOfMemory}![]const u8 {
+pub fn nested_patches(
+    arena: Allocator,
+    call_id: []const u8,
+    nested: []const tools_module.Nested,
+) error{OutOfMemory}![]const u8 {
     var records: std.ArrayList(u8) = .empty;
     var shown: u32 = 0;
     var omitted: u32 = 0;
@@ -243,7 +253,9 @@ pub fn nested_patches(arena: Allocator, call_id: []const u8, nested: []const too
             omitted += 1;
             continue;
         }
-        const arguments = std.json.parseFromSliceLeaky(NestedArguments, arena, call.args_json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+        const parsed = std.json.parseFromSliceLeaky(NestedArguments, arena, call.args_json, options);
+        const arguments = parsed catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => NestedArguments{},
         };
@@ -254,7 +266,8 @@ pub fn nested_patches(arena: Allocator, call_id: []const u8, nested: []const too
             .arguments = arguments,
             .details = if (call.failed) null else .{ .patch = call.patch },
         };
-        const text = std.json.Stringify.valueAlloc(arena, record, .{ .emit_null_optional_fields = false }) catch |err| switch (err) {
+        const encode: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
+        const text = std.json.Stringify.valueAlloc(arena, record, encode) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
         };
         if (records.items.len + text.len + 1 + NESTED_TAIL_BYTES > NESTED_BYTES_MAX) {
@@ -267,7 +280,9 @@ pub fn nested_patches(arena: Allocator, call_id: []const u8, nested: []const too
         shown += 1;
     }
     if (shown + omitted == 0) return "";
-    return std.fmt.allocPrint(arena, "{{\"calls\":[{s}],\"complete\":{s},\"omitted\":{d}}}", .{ records.items, if (omitted == 0) "true" else "false", omitted });
+    const complete = if (omitted == 0) "true" else "false";
+    const format = "{{\"calls\":[{s}],\"complete\":{s},\"omitted\":{d}}}";
+    return std.fmt.allocPrint(arena, format, .{ records.items, complete, omitted });
 }
 
 pub const Native = struct {
@@ -1676,8 +1691,10 @@ pub const Native = struct {
         native.run_stats.tool(slot.call.name, slot.result.text.len, slot.result.is_error);
         var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
         defer arena_state.deinit();
-        const nested = try nested_patches(arena_state.allocator(), slot.call.id, slot.result.nested);
-        var item = try Item.copy(native.gpa, .tool_end, &.{ slot.call.id, slot.result.text, slot.result.details, nested });
+        const result = &slot.result;
+        const nested = try nested_patches(arena_state.allocator(), slot.call.id, result.nested);
+        const texts = [_][]const u8{ slot.call.id, result.text, result.details, nested };
+        var item = try Item.copy(native.gpa, .tool_end, &texts);
         item.flag = slot.result.is_error;
         try native.push(item);
         native.wake.call();
