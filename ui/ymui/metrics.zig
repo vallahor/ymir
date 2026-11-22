@@ -9,7 +9,19 @@ const event = @import("event.zig");
 pub const Unit = enum(u8) { cell, pixel };
 
 /// The spacing scale.
-pub const Space = enum(u8) { none, xs, sm, md, lg, xl, tab_gap, toolbar_pad, row_gap };
+pub const Space = enum(u8) {
+    none,
+    xs,
+    sm,
+    md,
+    lg,
+    xl,
+    tab_gap,
+    toolbar_pad,
+    row_gap,
+    picker_lead,
+    picker_tail,
+};
 
 /// A border: none, a thin line, or the focus ring.
 pub const BorderKind = enum(u8) { none, thin, focus };
@@ -126,6 +138,8 @@ pub const Metrics = struct {
                 .tab_gap = 0,
                 .toolbar_pad = 1,
                 .row_gap = 1,
+                .picker_lead = 1,
+                .picker_tail = 1,
             }),
             .borders = .init(.{ .none = 0, .thin = 1, .focus = 1 }),
             .radii = .init(.{
@@ -145,7 +159,7 @@ pub const Metrics = struct {
     /// A window of `size` logical pixels at the UI `scale`.
     pub fn pixels(size: Size, scale: f32) Metrics {
         std.debug.assert(scale > 0);
-        const base = [_]f32{ 0, 2, 4, 8, 12, 16, 3, 6, 10 };
+        const base = [_]f32{ 0, 2, 4, 8, 12, 16, 3, 6, 10, 7, 5 };
         var spacing: std.EnumArray(Space, u16) = .initFill(0);
         for (std.enums.values(Space), base) |token, value| {
             spacing.set(token, @intFromFloat(@round(value * scale)));
@@ -174,6 +188,11 @@ pub const Metrics = struct {
         return metrics.spacing.get(token);
     }
 
+    /// A spacing token in layout coordinates, for a fixed-size gap or inset.
+    pub fn gap(metrics: *const Metrics, token: Space) f32 {
+        return @floatFromInt(metrics.space(token));
+    }
+
     pub fn border(metrics: *const Metrics, kind: BorderKind) u16 {
         return metrics.borders.get(kind);
     }
@@ -199,8 +218,8 @@ test "ymui metrics: the cell and pixel scales" {
     const cells = Metrics.cells(80, 24);
     try std.testing.expectEqual(Unit.cell, cells.unit);
     try std.testing.expectEqual(80, cells.size.width);
-    const cell_steps = [_]u16{ 0, 0, 1, 1, 2, 3, 0, 1, 1 };
-    const pixel_steps = [_]u16{ 0, 2, 4, 8, 12, 16, 3, 6, 10 };
+    const cell_steps = [_]u16{ 0, 0, 1, 1, 2, 3, 0, 1, 1, 1, 1 };
+    const pixel_steps = [_]u16{ 0, 2, 4, 8, 12, 16, 3, 6, 10, 7, 5 };
     const pixels = Metrics.pixels(.{ .width = 800, .height = 600 }, 1);
     const doubled = Metrics.pixels(.{ .width = 800, .height = 600 }, 2);
     for (std.enums.values(Space), cell_steps, pixel_steps) |token, cell_step, pixel_step| {
