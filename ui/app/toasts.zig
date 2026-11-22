@@ -1,0 +1,250 @@
+//! The toasts: a stack of short notices at the bottom right of the frame, over the page and
+//! under the menus, the newest at the bottom. An error toast has Copy (then "Copied") and ✕,
+//! and goes after `ERROR_MS`; the pointer over the stack holds it. The disk toast says the
+//! free space is low; its button offers to show what takes the space, and it stays until ✕.
+
+const std = @import("std");
+const ymui = @import("ymui");
+
+const Context = ymui.Context;
+const Icon = ymui.command.Icon;
+const assert = std.debug.assert;
+
+pub const Error = ymui.context.Error;
+
+/// The toasts that show at once: a new one drops the oldest.
+pub const TOAST_MAX: u32 = 4;
+/// An error toast goes this long after it came.
+pub const ERROR_MS: u64 = 8000;
+/// The pointer over the stack keeps each toast at least this long.
+pub const HOLD_MS: u64 = 1500;
+/// A toast that stays until ✕.
+pub const FOREVER_MS: u64 = 1 << 62;
+/// A longer text shows its start.
+pub const TEXT_BYTES_MAX: u32 = 512;
+/// A toast's width and height at the ui scale 1, and the space at the frame's edge.
+const TOAST_WIDTH: f32 = 380;
+const TOAST_HEIGHT: f32 = 36;
+const PIXEL_LINE: f32 = 20;
+
+/// The free space under which the disk toast comes, and over which it can come again.
+pub const DISK_LOW: u64 = 20 << 30;
+pub const DISK_OK: u64 = 22 << 30;
+/// The free space is measured again after this long.
+pub const DISK_CHECK_MS: u64 = 60_000;
+/// The bytes of a size text ("1023.9 GB").
+const SIZE_BYTES_MAX = 32;
+
+pub const Kind = enum(u8) {
+    /// An error: Copy and ✕.
+    failure,
+    /// The disk is almost full: "See what takes it" and ✕.
+    disk,
+};
+
+pub const Toast = struct {
+    text_bytes: [TEXT_BYTES_MAX]u8 = undefined,
+    text_len: u16 = 0,
+    kind: Kind,
+    /// The frame clock's time at which it goes.
+    until_ms: u64,
+    /// Copy was clicked: the button says "Copied".
+    copied: bool = false,
+
+    pub fn text(toast: *const Toast) []const u8 {
+        return toast.text_bytes[0..toast.text_len];
+    }
+};
+
+/// What a click on a toast asks of the frame.
+pub const Action = enum(u8) {
+    none,
+    /// The disk toast's "See what takes it".
+    open_storage,
+};
+
+pub const Toasts = struct {
+    /// The oldest first.
+    list: [TOAST_MAX]Toast = undefined,
+    count: u32 = 0,
+    /// The disk toast came, and the free space did not rise over `DISK_OK` since.
+    disk_warned: bool = false,
+
+    pub fn items(toasts: *const Toasts) []const Toast {
+        return toasts.list[0..toasts.count];
+    }
+
+    /// Adds a toast at the bottom; with `TOAST_MAX` shown, the oldest goes.
+    pub fn push(toasts: *Toasts, kind: Kind, text: []const u8, until_ms: u64) void {
+        if (toasts.count == TOAST_MAX) toasts.remove(0);
+        assert(toasts.count < TOAST_MAX);
+        const len = @min(text.len, TEXT_BYTES_MAX);
+        var toast: Toast = .{ .kind = kind, .until_ms = until_ms, .text_len = @intCast(len) };
+        @memcpy(toast.text_bytes[0..len], text[0..len]);
+        toasts.list[toasts.count] = toast;
+        toasts.count += 1;
+    }
+
+    /// An error toast that goes after `ERROR_MS`.
+    pub fn push_error(toasts: *Toasts, text: []const u8, now_ms: u64) void {
+        toasts.push(.failure, text, now_ms + ERROR_MS);
+    }
+
+    pub fn remove(toasts: *Toasts, index: u32) void {
+        assert(index < toasts.count);
+        const rest = toasts.list[index + 1 .. toasts.count];
+        @memmove(toasts.list[index .. toasts.count - 1], rest);
+        toasts.count -= 1;
+    }
+
+    /// The disk's free space, measured: under `DISK_LOW` the disk toast comes once; it can come
+    /// again only after the free space rose over `DISK_OK`.
+    pub fn observe_disk(toasts: *Toasts, free_bytes: u64) void {
+        if (free_bytes > DISK_OK) toasts.disk_warned = false;
+        if (free_bytes >= DISK_LOW or toasts.disk_warned) return;
+        toasts.disk_warned = true;
+        var size_buffer: [SIZE_BYTES_MAX]u8 = undefined;
+        var text_buffer: [SIZE_BYTES_MAX + 32]u8 = undefined;
+        const size = size_text(&size_buffer, free_bytes);
+        const text = std.mem.print(&text_buffer, "Only {s} left on the disk", .{size}) catch unreachable;
+        toasts.push(.disk, text, FOREVER_MS);
+    }
+};
+
+/// A size in bytes for a person: "1.5 GB" from a GiB on, "12.0 MB" from a MiB on, else KB
+/// rounded up.
+pub fn size_text(buffer: *[SIZE_BYTES_MAX]u8, bytes: u64) []const u8 {
+    const gib: u64 = 1 << 30;
+    const mib: u64 = 1 << 20;
+    if (bytes >= gib) return print_tenths(buffer, bytes, gib, "GB");
+    if (bytes >= mib) return print_tenths(buffer, bytes, mib, "MB");
+    return std.mem.print(buffer, "{d} KB", .{@divFloor(bytes + 1023, 1024)}) catch unreachable;
+}
+
+fn print_tenths(buffer: *[SIZE_BYTES_MAX]u8, bytes: u64, unit: u64, name: []const u8) []const u8 {
+    const value = @as(f64, @floatFromInt(bytes)) / @as(f64, @floatFromInt(unit));
+    const tenths: u64 = @intFromFloat(@round(value * 10));
+    return std.mem.print(buffer, "{d}.{d} {s}", .{ tenths / 10, tenths % 10, name }) catch unreachable;
+}
+
+/// The stack in the toast layer. Toasts whose time passed go first; the pointer over the stack
+/// holds them.
+pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
+    const now = ctx.now_ms;
+    var index = toasts.count;
+    while (index > 0) {
+        index -= 1;
+        if (now >= toasts.list[index].until_ms) toasts.remove(index);
+    }
+    if (toasts.count == 0) return .none;
+    const scale: f32 = switch (ctx.metrics.unit) {
+        .cell => 0,
+        .pixel => ctx.metrics.line / PIXEL_LINE,
+    };
+    // The stack's padding is its space from the frame's edges.
+    const stack_id = try ymui.layer_begin(ctx, @src(), .{
+        .layer = .toast,
+        .placement = .bottom_right,
+        .card = .{
+            .tag = "toasts",
+            .direction = .column,
+            .padding = if (scale > 0) .xl else .sm,
+            .gap = .md,
+        },
+    });
+    // The stack's box of the last layout: the pointer over it holds the toasts.
+    const held = if (ctx.box_of(stack_id)) |box|
+        ctx.hovered(.{ .id = stack_id, .box = box, .layer = .toast })
+    else
+        false;
+    var action: Action = .none;
+    var removed: ?u32 = null;
+    for (toasts.list[0..toasts.count], 0..) |*toast, index_usize| {
+        const at: u32 = @intCast(index_usize);
+        if (held) toast.until_ms = @max(toast.until_ms, now + HOLD_MS);
+        if (toast.until_ms < FOREVER_MS) ctx.wake_at(toast.until_ms, @src());
+        const width: ymui.element.Sizing = if (scale > 0) .{ .fixed = TOAST_WIDTH * scale } else .{ .fixed = 40 };
+        const height: ymui.element.Sizing = if (scale > 0) .{ .fixed = TOAST_HEIGHT * scale } else .fit;
+        _ = try ymui.box_begin(ctx, @src(), .{
+            .key = .{ .number = at },
+            .tag = "toast",
+            .width = width,
+            .height = height,
+            .padding = if (scale > 0) .lg else .sm,
+            .gap = .lg,
+            .fill = .surface,
+            .border = .thin,
+            .border_color = switch (toast.kind) {
+                .failure => .danger,
+                .disk => .focus,
+            },
+            .radius = .round,
+            .align_y = .center,
+        });
+        _ = try ymui.box_begin(ctx, @src(), .{ .key = .{ .number = at }, .width = .grow, .clip_x = true });
+        _ = try ymui.label(ctx, @src(), toast.text(), .{ .key = .{ .number = at }, .wrap = .none });
+        ymui.box_end(ctx);
+        const button_text = switch (toast.kind) {
+            .failure => if (toast.copied) "Copied" else "Copy",
+            .disk => "See what takes it",
+        };
+        if (try ymui.button(ctx, @src(), button_text, .{ .key = .{ .number = at }, .tag = "toast_button", .style = .subtle })) {
+            switch (toast.kind) {
+                .failure => {
+                    try ctx.copy(toast.text());
+                    toast.copied = true;
+                },
+                .disk => action = .open_storage,
+            }
+        }
+        if (try ymui.icon_button(ctx, @src(), .close, .{ .key = .{ .number = at }, .tag = "toast_x" })) {
+            removed = at;
+        }
+        ymui.box_end(ctx);
+    }
+    ymui.layer_end(ctx);
+    if (removed) |at| {
+        toasts.remove(at);
+        ctx.refresh(@src());
+    }
+    return action;
+}
+
+test "toasts: a fifth drops the oldest, and the newest is last" {
+    var toasts: Toasts = .{};
+    for (0..TOAST_MAX + 1) |index| {
+        var buffer: [8]u8 = undefined;
+        toasts.push_error(std.mem.print(&buffer, "e{d}", .{index}) catch unreachable, 0);
+    }
+    try std.testing.expectEqual(TOAST_MAX, toasts.count);
+    try std.testing.expectEqualStrings("e1", toasts.items()[0].text());
+    try std.testing.expectEqualStrings("e4", toasts.items()[TOAST_MAX - 1].text());
+    try std.testing.expectEqual(ERROR_MS, toasts.items()[0].until_ms);
+}
+
+test "toasts: the disk toast warns once, and again only after the space rose over DISK_OK" {
+    var toasts: Toasts = .{};
+    toasts.observe_disk(DISK_LOW);
+    try std.testing.expectEqual(0, toasts.count);
+    toasts.observe_disk(DISK_LOW - 1);
+    try std.testing.expectEqual(1, toasts.count);
+    try std.testing.expectEqualStrings("Only 20.0 GB left on the disk", toasts.items()[0].text());
+    try std.testing.expectEqual(FOREVER_MS, toasts.items()[0].until_ms);
+    toasts.observe_disk(1 << 30);
+    try std.testing.expectEqual(1, toasts.count);
+    // Between the two limits it stays warned.
+    toasts.observe_disk(21 << 30);
+    toasts.observe_disk(1 << 30);
+    try std.testing.expectEqual(1, toasts.count);
+    toasts.observe_disk(DISK_OK + 1);
+    toasts.observe_disk(1 << 30);
+    try std.testing.expectEqual(2, toasts.count);
+}
+
+test "toasts: size texts" {
+    var buffer: [SIZE_BYTES_MAX]u8 = undefined;
+    try std.testing.expectEqualStrings("1.5 GB", size_text(&buffer, 3 << 29));
+    try std.testing.expectEqualStrings("12.0 MB", size_text(&buffer, 12 << 20));
+    try std.testing.expectEqualStrings("1 KB", size_text(&buffer, 1));
+    try std.testing.expectEqualStrings("0 KB", size_text(&buffer, 0));
+}

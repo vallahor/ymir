@@ -319,6 +319,15 @@ const Fixture = struct {
     focus: ?ymir_app.app.Pane = null,
     /// The project folder's name in the breadcrumb.
     project: []const u8 = "",
+    /// The right pane's changed files and branches.
+    diff: ?struct {
+        files: []const ymir_app.diff_view.FileInput = &.{},
+        head: []const u8 = "",
+        base: []const u8 = "",
+    } = null,
+    /// The error toasts, oldest first, and the disk's free bytes.
+    errors: []const []const u8 = &.{},
+    disk_free: ?u64 = null,
 };
 
 fn load_fixture(app: *App, io: std.Io, arena: std.mem.Allocator, path: []const u8) !void {
@@ -330,6 +339,9 @@ fn load_fixture(app: *App, io: std.Io, arena: std.mem.Allocator, path: []const u
     if (fixture.current) |id| try app.set_current(id);
     if (fixture.snapshot) |snapshot| try app.timeline.load(arena, snapshot);
     if (fixture.focus) |pane| app.focus = pane;
+    if (fixture.diff) |diff| try app.diff.load(diff.files, diff.head, diff.base);
+    for (fixture.errors) |text| app.toasts.push_error(text, 0);
+    if (fixture.disk_free) |free| app.toasts.observe_disk(free);
 }
 
 /// The gallery script on the real renderer: its trace must equal the cell trace.

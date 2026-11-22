@@ -50,5 +50,26 @@ scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 scissor_start 858,32 540x866
 rectangle 858,32 540x866 color=surface radius=round tag=right_card
-text 862,34 32x16 role=ui color=text "Diff"
+rectangle 860,35.5 79x25 color=raised radius=round tag=panel_tab
+text 870,40 8x16 role=ui color=strong "±" icon=file_diff
+text 883,40 32x16 role=ui color=strong "Diff"
+text 923,40 8x16 role=ui color=muted "×" icon=close
+text 949,40 8x16 role=ui color=muted "+" icon=plus
+text 1380,40 8x16 role=ui color=muted "⤢" icon=expand
+scissor_start 858,64 540x34
+text 866,73 56x16 role=ui color=text "Changes"
+text 924,74 7x14 role=small color=faint "▾" icon=chevron_down
+text 1252,73 8x16 role=ui color=muted "↻" icon=refresh
+rectangle 1270,69 46x24 color=background radius=round tag=views
+rectangle 1272,71 20x20 color=selection radius=round tag=stacked
+text 1278,73 8x16 role=ui color=strong "☰" icon=stacked
+text 1300,73 8x16 role=ui color=muted "◫" icon=split
+rectangle 1318,69 24x24 color=selection radius=round tag=wrap
+text 1326,73 8x16 role=ui color=strong "↩" icon=wrap
+text 1352,73 8x16 role=ui color=muted "¶" icon=whitespace
+text 1378,73 8x16 role=ui color=muted "⊢" icon=tree
+border 858,64 540x34 color=border kind=thin radius=none width=0,0,0,1 tag=diff_toolbar
+scissor_end 0,0 0x0
+scissor_start 858,98 540x800
+scissor_end 0,0 0x0
 scissor_end 0,0 0x0
