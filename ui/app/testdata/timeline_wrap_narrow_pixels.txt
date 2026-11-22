@@ -9,7 +9,7 @@ text 357,9 8x16 role=ui color=muted "◧" icon=panel_left
 text 379,9 8x16 role=ui color=muted "◨" icon=panel_right
 scissor_start 2,32 396x766
 rectangle 2,32 396x766 color=surface radius=round tag=center_card
-scissor_start 2,32 396x720
+scissor_start 2,32 396x640
 text 2,32 8x16 role=ui color=accent "›"
 text 14,32 376x16 role=ui color=strong "Please explain why the timeline cuts long lines"
 text 14,52 184x16 role=ui color=strong "at the edge of the pane"
@@ -30,14 +30,32 @@ text 2,232 672x16 role=mono color=text "const a_very_long_code_line = call(with,
 text 2,252 392x16 role=ui color=danger "The model stopped: the provider closed the stream"
 text 2,272 216x16 role=ui color=danger "before the end of the reply"
 scissor_end 0,0 0x0
-scissor_start 2,752 396x20
-rectangle 2,752 396x20 color=surface radius=none tag=prompt
-border 2,752 396x20 color=focus kind=focus radius=none width=2,2,2,2 tag=prompt
+scissor_start 10,672 380x100
+rectangle 10,672 380x100 color=background radius=pill tag=prompt_card
+scissor_start 18,680 364x16
+scissor_end 0,0 0x0
+scissor_start 18,736 364x28
+scissor_start 18,736 28x28
+text 28,742 8x16 role=ui color=muted "⌕" icon=paperclip
+scissor_end 0,0 0x0
+scissor_start 50,736 78x28
+text 54,743 70x14 role=small color=muted "no model ▾"
+scissor_end 0,0 0x0
+scissor_start 254,736 64x28
+text 258,743 56x14 role=small color=muted "Access ▾"
+scissor_end 0,0 0x0
+scissor_start 322,736 28x28
+text 332,742 8x16 role=ui color=muted "♩" icon=mic
+scissor_end 0,0 0x0
+scissor_start 354,736 28x28
+rectangle 354,736 28x28 color=border radius=pill tag=send
+text 364,742 8x16 role=ui color=surface "↑" icon=arrow_up
+scissor_end 0,0 0x0
+scissor_end 0,0 0x0
+border 10,672 380x100 color=focus kind=focus radius=pill width=2,2,2,2 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_start 2,772 396x20
-text 206,774 64x16 role=ui color=muted "no model" tag=status_model
-text 274,774 80x16 role=ui color=muted "-/- tokens" tag=status_tokens
-text 358,774 40x16 role=ui color=muted "$0.00" tag=status_cost
+text 2,774 8x16 role=small color=muted "…"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-caret 4,754 1x16 shape=bar
+caret 18,680 1x16 shape=bar

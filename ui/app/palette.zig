@@ -144,6 +144,7 @@ const Frame = struct {
 pub const Palette = struct {
     /// The navigation shows.
     shown: bool = false,
+    from_footer: bool = false,
     level: Level = .settings,
     /// The index in `schema` of the setting whose level shows.
     setting: u8 = 0,
@@ -207,6 +208,7 @@ pub const Palette = struct {
                 .access => entry.edit == .choices and entry.known == status_file.MODE_SETTING,
             };
             if (matches) {
+                palette.from_footer = true;
                 palette.setting = @intCast(i);
                 palette.level = if (menu == .model) .models else .access;
                 return;
@@ -221,6 +223,7 @@ pub const Palette = struct {
     }
 
     fn top(palette: *Palette) void {
+        palette.from_footer = false;
         palette.depth = 0;
         palette.level = .settings;
         palette.filter_len = 0;
@@ -765,7 +768,8 @@ pub const Palette = struct {
     }
 
     /// The breadcrumb and the filter line, the rows in view and the hint.
-    pub fn draw(palette: *Palette, ctx: *Context, status: *const Status) Error!void {
+    pub fn draw(palette: *Palette, ctx: *Context, status: *const Status) Error!?Action {
+        var picked: ?Action = null;
         var buffer: [ROWS_MAX]Row = undefined;
         const listed = palette.rows(status, &buffer);
         if (listed.len > 0) {
@@ -835,7 +839,7 @@ pub const Palette = struct {
         const end = @min(listed.len, first + ROWS_SHOWN);
         for (listed[first..end], first..) |row, index| {
             const selected = index == palette.cursor;
-            _ = try ymui.row_begin(ctx, @src(), .{
+            const row_id = try ymui.row_begin(ctx, @src(), .{
                 .key = .{ .number = @intCast(index) },
                 .tag = if (selected) "palette_selected" else "",
                 .width = .grow,
@@ -844,6 +848,10 @@ pub const Palette = struct {
                 .clip_x = true,
                 .fill = if (selected) .selection else .none,
             });
+            if (palette.from_footer) {
+                const hit = try ymui.element.interact(ctx, @src(), row_id, .{ .tab = null });
+                if (hit.fired()) picked = row.action;
+            }
             const mark = if (row.marked) "●" else " ";
             _ = try ymui.label(ctx, @src(), mark, .{ .color = .accent, .wrap = .none });
             const color: ymui.command.ColorToken = if (selected) .strong else .text;
@@ -853,6 +861,12 @@ pub const Palette = struct {
         }
         _ = try ymui.label(ctx, @src(), hint(palette.level), .{ .color = .faint, .wrap = .none });
         ymui.column_end(ctx);
+        if (picked) |action| {
+            if (action.chosen == .typed) palette.keep_typed(palette.filter());
+            palette.close();
+            ctx.refresh(@src());
+        }
+        return picked;
     }
 
     /// What the typed value of the `edit` level takes.
