@@ -28,7 +28,7 @@ pub const Grid = struct {
     height: u32 = 0,
     columns: u32 = 0,
     rows: u32 = 0,
-    phase: enum { invalid, recording, finished } = .invalid,
+    phase: enum { invalid, recording, pending, finished } = .invalid,
     all_dirty: bool = true,
 
     pub fn init(gpa: std.mem.Allocator) std.mem.Allocator.Error!Grid {
@@ -147,9 +147,10 @@ pub const Grid = struct {
         }
     }
 
+    /// Compute damage before the target commands have reached the driver.
     pub fn finish(self: *Grid) Result {
         assert(self.phase == .recording);
-        self.phase = .finished;
+        self.phase = .pending;
         const count = self.columns * self.rows;
         if (self.all_dirty) return .{ .dirty_count = count, .total_count = count };
         const previous = TILE_COUNT_MAX - self.current;
@@ -161,8 +162,26 @@ pub const Grid = struct {
         return .{ .dirty_count = dirty, .total_count = count };
     }
 
+    /// A target switch may drain the queue without reporting a submission failure.
+    /// Check the active target first. Only publish damage after restoring the output.
+    pub fn submit(self: *Grid, result: Result, b: anytype) @TypeOf(b.*).Error!void {
+        assert(self.phase == .pending);
+        errdefer self.invalidate();
+        if (result.dirty_count != 0) {
+            try b.flush();
+            try b.restore_output();
+        }
+        try b.clip(null);
+        self.commit();
+    }
+
+    fn commit(self: *Grid) void {
+        assert(self.phase == .pending);
+        self.phase = .finished;
+    }
+
     pub fn is_dirty(self: *const Grid, tile_x: u32, tile_y: u32) bool {
-        assert(self.phase == .finished);
+        assert(self.phase == .pending or self.phase == .finished);
         assert(tile_x < self.columns and tile_y < self.rows);
         const i = tile_y * self.columns + tile_x;
         const previous = TILE_COUNT_MAX - self.current;
@@ -191,6 +210,7 @@ test "damage follows old and new bounds on move and removal" {
     try std.testing.expect(grid.begin(129, 65, .{}, false));
     grid.add(left, 1);
     try std.testing.expectEqual(Result{ .dirty_count = 6, .total_count = 6 }, grid.finish());
+    grid.commit();
     const corner: paint.PixelRect = .{ .x = 128, .y = 64, .width = 1, .height = 1 };
     try std.testing.expectEqual(corner, grid.tile_rect(2, 1));
     try std.testing.expect(grid.begin(129, 65, .{}, false));
@@ -199,9 +219,62 @@ test "damage follows old and new bounds on move and removal" {
     try std.testing.expect(grid.is_dirty(0, 0));
     try std.testing.expect(grid.is_dirty(2, 0));
     try std.testing.expect(!grid.is_dirty(1, 0));
+    grid.commit();
     try std.testing.expect(grid.begin(129, 65, .{}, false));
     try std.testing.expectEqual(1, grid.finish().dirty_count);
     try std.testing.expect(grid.is_dirty(2, 0));
+}
+
+test "cache submission publishes damage only after checked flush and target restoration" {
+    const Driver = struct {
+        const Error = error{ FlushFailed, RestoreFailed, WrongOrder };
+        const Event = enum { flush, restore, clip };
+        events: [3]Event = undefined,
+        count: usize = 0,
+        fail: ?Event,
+        grid: *const Grid,
+
+        fn record(d: *@This(), event: Event) Error!void {
+            if (d.grid.phase != .pending or d.count == d.events.len) return error.WrongOrder;
+            d.events[d.count] = event;
+            d.count += 1;
+        }
+        fn flush(d: *@This()) Error!void {
+            try d.record(.flush);
+            if (d.fail == .flush) return error.FlushFailed;
+        }
+        fn restore_output(d: *@This()) Error!void {
+            try d.record(.restore);
+            if (d.fail == .restore) return error.RestoreFailed;
+        }
+        fn clip(d: *@This(), _: ?paint.PixelRect) Error!void {
+            try d.record(.clip);
+        }
+    };
+    var grid = try Grid.init(std.testing.allocator);
+    defer grid.deinit(std.testing.allocator);
+    const events = [_]Driver.Event{ .flush, .restore, .clip };
+    for ([_]?Driver.Event{ .flush, .restore, null }, 1..) |fail, calls| {
+        try std.testing.expect(grid.begin(128, 64, .{}, false));
+        const result = grid.finish();
+        try std.testing.expectEqual(2, result.dirty_count);
+        var driver: Driver = .{ .grid = &grid, .fail = fail };
+        const submission = grid.submit(result, &driver);
+        if (fail == .flush) {
+            try std.testing.expectError(error.FlushFailed, submission);
+        } else if (fail == .restore) {
+            try std.testing.expectError(error.RestoreFailed, submission);
+        } else try submission;
+        try std.testing.expectEqualSlices(
+            Driver.Event,
+            events[0..calls],
+            driver.events[0..driver.count],
+        );
+        const expected_phase: @TypeOf(grid.phase) = if (fail == null) .finished else .invalid;
+        try std.testing.expectEqual(expected_phase, grid.phase);
+    }
+    try std.testing.expect(grid.begin(128, 64, .{}, false));
+    try std.testing.expectEqual(0, grid.finish().dirty_count);
 }
 
 test "damage preserves order on overlapping tiles" {
@@ -215,6 +288,7 @@ test "damage preserves order on overlapping tiles" {
         grid.add(across, 9);
         if (frame != 2) grid.add(patch, 11);
         const result = grid.finish();
+        grid.commit();
         try std.testing.expectEqual(([_]u32{ 2, 0, 1 })[frame], result.dirty_count);
     }
     try std.testing.expect(!grid.is_dirty(0, 0));
@@ -232,6 +306,7 @@ test "damage handles resize, background, force and explicit invalidation" {
         const expected = [_]u32{ 2, 2, 2, 2, 0, 2, 0 };
         try std.testing.expectEqual(expected[frame], grid.finish().dirty_count);
         try std.testing.expectEqual(expected[frame] != 0, grid.is_dirty(0, 0));
+        grid.commit();
     }
 }
 
@@ -268,6 +343,7 @@ test "gui damage: a tile hash collision cannot hide changed paint" {
         list.add_fill(patch, .{ .r = 1 - red, .a = 127 });
         list.fingerprint(&grid);
         _ = grid.finish();
+        grid.commit();
         if (frame == 0) collision = grid.hashes[grid.current];
         // Give the cached tile the next frame's hash before any comparisons begin.
         if (frame == 1) grid.hashes[grid.current] = collision;

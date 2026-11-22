@@ -387,7 +387,7 @@ pub const Renderer = struct {
             // Do not commit a partially painted target. Restore the output and blend mode
             // before another frame; a failed replacement clear may have disabled blending.
             r.grid.invalidate();
-            if (!c.SDL_SetRenderTarget(r.sdl_renderer, null)) return sdl_error("restore output");
+            try backend.restore_output();
             r.invalidate_target();
             if (!c.SDL_SetRenderDrawBlendMode(r.sdl_renderer, c.SDL_BLENDMODE_BLEND))
                 return sdl_error("restore blending");
@@ -498,11 +498,9 @@ pub const Renderer = struct {
         const result = r.grid.finish();
         r.last_paint.total_tiles = result.total_count;
         r.last_paint.dirty_tiles = result.dirty_count;
-        r.cached_generation = r.measure_state.generation;
-        r.cached_coverage_generation = coverage_generation;
-        const texture = r.target_texture.?;
         if (result.dirty_count != 0) {
-            if (!c.SDL_SetRenderTarget(r.sdl_renderer, texture)) return sdl_error("set cached target");
+            if (!c.SDL_SetRenderTarget(r.sdl_renderer, r.target_texture.?))
+                return sdl_error("set cached target");
             try b.clip(null);
             if (result.dirty_count == result.total_count) {
                 try b.clear(background);
@@ -527,9 +525,10 @@ pub const Renderer = struct {
                     }
                 }
             }
-            if (!c.SDL_SetRenderTarget(r.sdl_renderer, null)) return sdl_error("restore window target");
         }
-        try b.clip(null);
+        try r.grid.submit(result, b);
+        r.cached_generation = r.measure_state.generation;
+        r.cached_coverage_generation = coverage_generation;
         return true;
     }
 
@@ -841,7 +840,11 @@ const Backend = struct {
         if (b.calls) |calls| calls.fill += 1;
     }
 
-    /// The queued draws go to the target before the atlas texture changes under them.
+    pub fn restore_output(b: *Backend) Backend.Error!void {
+        if (!c.SDL_SetRenderTarget(b.renderer, null)) return sdl_error("restore output");
+    }
+
+    /// Submit queued draws before their textures or render target change.
     pub fn flush(b: *Backend) Backend.Error!void {
         if (!c.SDL_FlushRenderer(b.renderer)) return sdl_error("SDL_FlushRenderer");
         if (b.calls) |calls| calls.flush += 1;
