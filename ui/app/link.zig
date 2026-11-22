@@ -194,7 +194,7 @@ fn submit(app: *App, client: *Client, arena: Allocator, project: Project) Error!
         error.Remote => return app.composer.refused(&client.last_error),
         else => |other| return other,
     };
-    try app.composer.sent(app.gpa, started.queued);
+    app.composer.sent(started.queued);
 }
 
 /// `command/exec` of a `!cmd` or `!!cmd` line; the item is kept for Escape.
@@ -212,7 +212,7 @@ fn exec(app: *App, client: *Client, arena: Allocator, kind: composer_file.ShellL
         else => |other| return other,
     };
     app.set_shell_item(started.item);
-    try app.composer.sent(app.gpa, false);
+    app.composer.sent(false);
 }
 
 /// `command/interrupt` of the running shell line, else `turn/interrupt` of the open session;

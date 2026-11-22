@@ -528,7 +528,9 @@ fn ascii_key(byte: u8) ev.Key {
     return switch (byte) {
         '\r' => .{ .code = .enter },
         '\t' => .{ .code = .tab },
-        0x7f, 0x08 => .{ .code = .backspace },
+        0x7f => .{ .code = .backspace },
+        // Terminals send BS for Ctrl+Backspace.
+        0x08 => .{ .code = .backspace, .mods = .{ .ctrl = true } },
         0x1b => .{ .code = .escape },
         0x00 => .{ .code = .codepoint, .codepoint = ' ', .mods = .{ .ctrl = true } },
         0x01...0x07, 0x0a...0x0c, 0x0e...0x1a => .{ .code = .codepoint, .codepoint = 'a' + byte - 1, .mods = .{ .ctrl = true } },

@@ -40,6 +40,8 @@ pub const Options = struct {
     wake_type: u32 = 0,
     /// The paste key is Cmd+V (macOS), else Ctrl+V.
     paste_with_super: bool = @import("builtin").os.tag == .macos,
+    /// Ctrl+A, E, B, F, N, P, D and H are the keys they stand for in a macOS text field.
+    emacs_keys: bool = @import("builtin").os.tag == .macos,
 };
 
 pub fn modifiers(mod: c.SDL_Keymod) Modifiers {
@@ -93,6 +95,22 @@ pub fn key_codepoint(key: c.SDL_Keycode) ?u21 {
     const codepoint: u21 = @intCast(key);
     if (codepoint >= 'A' and codepoint <= 'Z') return codepoint + ('a' - 'A');
     return codepoint;
+}
+
+/// The key that Ctrl and a letter stands for in a macOS text field; Ctrl+K stays a key of its
+/// own (it kills to the line end).
+fn emacs_key(codepoint: u21) ?KeyCode {
+    return switch (codepoint) {
+        'a' => .home,
+        'e' => .end,
+        'b' => .left,
+        'f' => .right,
+        'n' => .down,
+        'p' => .up,
+        'd' => .delete,
+        'h' => .backspace,
+        else => null,
+    };
 }
 
 fn is_paste(key: event.Key, options: Options) bool {
@@ -204,6 +222,9 @@ fn key_down(
     } else if (key_codepoint(key_event.key)) |codepoint| {
         key.codepoint = codepoint;
     } else return .none;
+    if (options.emacs_keys and key.code == .codepoint and mods.eql(.{ .ctrl = true })) {
+        if (emacs_key(key.codepoint)) |code| key = .{ .code = code, .action = key.action };
+    }
     if (is_paste(key, options)) return .paste;
     try list.append(gpa, .{ .key = key });
     return .none;
