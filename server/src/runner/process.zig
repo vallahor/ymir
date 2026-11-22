@@ -461,6 +461,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .values = init.environ_map.values(),
         .env_file = try layout.file(arena, os, ENV_FILE),
         .files = settings_files,
+        .home = folders.home,
         .tree_trusted = .init(workspace_trust.trusted),
         .known = .{ .io = io },
     };
@@ -1837,6 +1838,8 @@ const SecretSources = struct {
     values: []const []const u8,
     env_file: []const u8,
     files: files.Files,
+    /// The home folder of the process: a granted path that starts with `~/` is under it.
+    home: []const u8,
     /// The working tree is trusted, so its local settings file gives secrets; `/ymir-trust`
     /// sets it from the runner's thread.
     tree_trusted: std.atomic.Value(bool),
@@ -1882,7 +1885,7 @@ const SecretSources = struct {
         };
         const setting = try settings_layers.merge(scratch, &loaded.stack, "secrets");
         if (setting.value) |json| try fresh.add_setting(gpa, scratch, json);
-        const grants = try settings_layers.grants_of(scratch, &loaded.stack, "secret_grants");
+        const grants = try settings_layers.secret_grants_of(scratch, &loaded.stack, sources.home);
         for (grants[0..@min(grants.len, GRANTED_FILES_MAX)]) |path| {
             const bytes = cwd.readFileAlloc(sources.io, path, scratch, .limited(secret_mask.GRANTED_FILE_MAX)) catch continue;
             try fresh.add_file_tokens(gpa, bytes);
@@ -2540,6 +2543,7 @@ test "runner process: the secret sources read the env file, the secrets setting 
         .values = &values,
         .env_file = try std.fs.path.join(arena, &.{ base, "env" }),
         .files = .{ .local = try std.fs.path.join(arena, &.{ base, "local.json" }), .session = try std.fs.path.join(arena, &.{ base, "session.json" }) },
+        .home = base,
         .tree_trusted = .init(true),
         .known = .{ .io = io },
     };
@@ -2552,6 +2556,10 @@ test "runner process: the secret sources read the env file, the secrets setting 
     try tmp.dir.writeFile(io, .{ .sub_path = "local.json", .data = "{\"secrets\":{\"Deploy\":\"settingvalue3x\"}}" });
     const grants = try std.json.Stringify.valueAlloc(arena, .{ .secret_grants = &[_][]const u8{granted} }, .{});
     try tmp.dir.writeFile(io, .{ .sub_path = "session.json", .data = grants });
+    sources.refresh();
+    try testing.expectEqualStrings("[secret: gh_token] [secret: api_key] [secret: deploy] [secret: granted_secret]", (try secret_mask.replace(arena, text, &sources.known)).text);
+    // A grant written under the home folder as ~/ reads the same file.
+    try tmp.dir.writeFile(io, .{ .sub_path = "session.json", .data = "{\"secret_grants\":[\"~/granted.txt\"]}" });
     sources.refresh();
     try testing.expectEqualStrings("[secret: gh_token] [secret: api_key] [secret: deploy] [secret: granted_secret]", (try secret_mask.replace(arena, text, &sources.known)).text);
     // A removed grant stops counting at the next refresh.
@@ -3531,4 +3539,104 @@ test "runner process: an untrusted tree loads no instructions, project checks or
     const worktree = try std.fs.path.join(arena, &.{ root, ".ymir", "local", "worktrees", "w1" });
     try testing.expect((try trust.check(arena, testing.io, store_path, trust_folder(true, root, worktree), "")).trusted);
     try testing.expect(!(try trust.check(arena, testing.io, store_path, trust_folder(false, root, worktree), "")).trusted);
+}
+
+test "runner process: the trust feed loads the tree's instructions, project checks and notes and trusts the secrets, the sandbox switch and the Claude child" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/.ymir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/AGENTS.md", .data = "TRUSTED-RULES-517" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.ymir/checks.json", .data = "{\"runners\":[{\"id\":\"tests\",\"run\":[\"make\",\"test\"]}]}" });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const root = try std.fs.path.join(arena, &.{ base, "repo" });
+    const user_checks = try std.fs.path.join(arena, &.{ base, "checks.json" });
+
+    // The state of an untrusted tree at the start: the user's checks only, no instructions, no
+    // notes, and the tree's local settings file read in part.
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
+    var models: Models = .init(gpa, io, clock.clock(), &env, false, .{
+        .descriptor = undefined,
+        .model = "",
+        .session = "s_1",
+        .parts = .{ .cwd = root, .date = "2026-11-22", .untrusted_root = root },
+        .keepwarm = false,
+    });
+    defer models.deinit();
+    var harness: Harness = undefined;
+    try harness.init(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = clock.clock(),
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profiles = &.{null},
+        .root = root,
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .spill_dir = try std.fs.path.join(arena, &.{ base, "spill" }),
+        .bash = "/bin/bash",
+    });
+    defer harness.deinit();
+    harness.checks = .{ .io = io, .files = &.{user_checks} };
+    // The feed reads no catalog: the tool runs no call here.
+    var codemode: AgentTool = .{ .gpa = gpa, .io = io, .catalog = undefined, .checks = harness.checks, .notes = false };
+    defer codemode.deinit();
+    var note_sources: NoteSources = .{
+        .project_hints = .{ .io = io, .root = "" },
+        .lesson_hints = .init(gpa, io, clock.clock(), null, root),
+    };
+    defer note_sources.deinit();
+    var secrets: SecretSources = .{
+        .gpa = gpa,
+        .io = io,
+        .names = &.{},
+        .values = &.{},
+        .env_file = try std.fs.path.join(arena, &.{ base, "env" }),
+        .files = .{},
+        .home = base,
+        .tree_trusted = .init(false),
+        .known = .{ .io = io },
+    };
+    defer secrets.known.deinit(gpa);
+    var sandbox: SandboxSetting = .{
+        .gpa = gpa,
+        .io = io,
+        .files = .{},
+        .stamps = .initFill(.{}),
+        .on_now = true,
+        .tree_trusted = .init(false),
+        .read_trusted = false,
+    };
+    var claude: claude_module.ClaudeAgent = .init(gpa, io, clock.clock(), .{ .env = &.{}, .path_env = "" });
+    defer claude.deinit();
+    claude.tree_trusted = false;
+
+    var feed: TrustFeed = .{ .arena = arena, .io = io, .user_checks = user_checks, .root = root, .launch = root, .models = &models, .harness = &harness, .codemode = &codemode, .note_sources = &note_sources, .secrets = &secrets, .sandbox = &sandbox, .claude = &claude };
+    const checks_files = try feed.sink().trusted();
+
+    // The project's checks file joins the user's, and both readers take its runner.
+    const project_checks = try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" });
+    try testing.expectEqual(@as(usize, 2), checks_files.len);
+    try testing.expectEqualStrings(project_checks, checks_files[1]);
+    try testing.expect(harness.checks.runner("tests") != null);
+    try testing.expect(codemode.checks.runner("tests") != null);
+    // The launch folder's instructions reach the prompt, and its trust notice goes.
+    var tail: std.Io.Writer.Allocating = .init(arena);
+    try prompt.write_tail(&tail.writer, models.base.parts);
+    try testing.expect(std.mem.find(u8, tail.written(), "TRUSTED-RULES-517") != null);
+    try testing.expect(std.mem.find(u8, tail.written(), "<workspace_trust>") == null);
+    // The tree's notes give codemode lines and project hints.
+    try testing.expect(codemode.notes);
+    try testing.expectEqualStrings(root, note_sources.project_hints.root);
+    // The readers of the local settings file read it whole from now.
+    try testing.expect(secrets.tree_trusted.load(.acquire));
+    try testing.expect(sandbox.tree_trusted.load(.acquire));
+    // The next Claude child reads all of Claude's setting sources.
+    try testing.expect(claude.tree_trusted);
 }

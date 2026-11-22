@@ -97,7 +97,7 @@ fn valid_document(document: *const Document, setting: *const table.Setting) bool
                 if (document.tag(item) != .string) return false;
                 const text = document.string(item);
                 const ok = switch (setting.kind) {
-                    .paths => paths.is_absolute(paths.Os.native, text),
+                    .paths => paths.is_absolute(paths.Os.native, text) or std.mem.startsWith(u8, text, HOME_PREFIX),
                     .grants => text.len > 0,
                     .hosts => is_host(text),
                     else => unreachable,
@@ -490,6 +490,26 @@ pub fn grants_of(arena: std.mem.Allocator, stack: *const Stack, key: []const u8)
         }
     }
     return out.toOwnedSlice(arena);
+}
+
+/// The start of a path under the home folder in a paths value. `~user/` is not one: the
+/// value check refuses it.
+pub const HOME_PREFIX = "~/";
+
+/// The granted secret paths of the project local and session layers, each once, with a
+/// leading `~/` read as `home`, the home folder of the process. A `~/` path is left out when
+/// `home` is empty. The strings live in `arena`.
+pub fn secret_grants_of(arena: std.mem.Allocator, stack: *const Stack, home: []const u8) std.mem.Allocator.Error![]const []const u8 {
+    const grants = try grants_of(arena, stack, "secret_grants");
+    var out: std.ArrayList([]const u8) = try .initCapacity(arena, grants.len);
+    for (grants) |grant| {
+        const path = if (std.mem.startsWith(u8, grant, HOME_PREFIX)) path: {
+            if (home.len == 0) continue;
+            break :path try std.fs.path.join(arena, &.{ home, grant[HOME_PREFIX.len..] });
+        } else grant;
+        if (!contains(out.items, path)) out.appendAssumeCapacity(path);
+    }
+    return out.items;
 }
 
 /// The tools mode of `model`: the environment value (YMIR_TOOLS) `all` or `codemode` decides
@@ -1276,6 +1296,34 @@ test "settings merge: secret_grants add up" {
     const grants = try grants_of(arena, &stack, "secret_grants");
     try testing.expectEqual(@as(usize, 3), grants.len);
     try testing.expectEqualStrings(if (windows) "C:\\p\\c" else "/p/c", grants[2]);
+}
+
+test "settings merge: secret_grants: a leading ~/ is the home folder; ~user is a bad value" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const windows = paths.Os.native == .windows;
+    const home = if (windows) "C:\\h" else "/h";
+    const absolute = if (windows) "C:\\\\p\\\\a" else "/p/a";
+    var stack = empty_stack();
+    stack.set(.project, .{ .members = &.{.{ .key = "secret_grants", .value = "[\"~/.config/x\",\"" ++ absolute ++ "\"]" }} });
+    // The same file by its expanded path: one grant.
+    const expanded = try std.fs.path.join(arena, &.{ home, ".config/x" });
+    stack.set(.session, .{ .members = &.{.{ .key = "secret_grants", .value = try std.json.Stringify.valueAlloc(arena, &[_][]const u8{expanded}, .{}) }} });
+    const grants = try secret_grants_of(arena, &stack, home);
+    try testing.expectEqual(@as(usize, 2), grants.len);
+    try testing.expectEqualStrings(expanded, grants[0]);
+    try testing.expectEqualStrings(if (windows) "C:\\p\\a" else "/p/a", grants[1]);
+    // No home folder: the ~/ grant is left out, the absolute one stays.
+    stack.set(.session, .{});
+    const no_home = try secret_grants_of(arena, &stack, "");
+    try testing.expectEqual(@as(usize, 1), no_home.len);
+    // ~user and a bare ~ are refused at the write, and a layer that holds one gives nothing.
+    try testing.expectEqual(WriteCheck.bad_value, try write_check(testing.allocator, .session, "secret_grants", "[\"~root/.ssh/id\"]"));
+    try testing.expectEqual(WriteCheck.bad_value, try write_check(testing.allocator, .session, "secret_grants", "[\"~\"]"));
+    try testing.expectEqual(WriteCheck.ok, try write_check(testing.allocator, .session, "secret_grants", "[\"~/.config/x\"]"));
+    stack.set(.session, .{ .members = &.{.{ .key = "secret_grants", .value = "[\"~root/.ssh/id\"]" }} });
+    try testing.expectEqual(@as(usize, 2), (try secret_grants_of(arena, &stack, home)).len);
 }
 
 test "settings merge: a value that fails its check is skipped and the value below stays" {

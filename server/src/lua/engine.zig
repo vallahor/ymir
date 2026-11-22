@@ -22,8 +22,9 @@ const Error = value.Error;
 /// The run's bound is this many times the live limit: the arena never frees, so the bound
 /// counts every byte allocated, live or not.
 pub const MEM_BOUND_FACTOR: usize = 4;
-/// The default live limit of a run.
-pub const MEM_LIMIT_RUN: usize = 16 << 30;
+/// The default live limit of a run: a run without its own limit (a project script, a test
+/// output parser) stops with "not enough memory" past it, as a codemode run does.
+pub const MEM_LIMIT_RUN: usize = 256 << 20;
 
 /// Counts every byte the run allocates. An allocation past the bound is still made; the next
 /// step stops the run (mem_check).
@@ -740,6 +741,21 @@ test "a long loop of calls allocates nothing per call" {
     const end = try run(testing.allocator, w.host(), source, .{ .mem_limit = 1 << 20 });
     try testing.expectEqualStrings("10000100003 100000\n", out.written());
     try testing.expect(end == .done);
+}
+
+test "a run past its memory limit ends with not enough memory, and the next run runs" {
+    try testing.expectEqual(@as(usize, 256 << 20), MEM_LIMIT_RUN);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var w: host.WriterHost = .{ .text = &out.writer, .console = &out.writer, .err = &out.writer };
+    const grow = "local t = {} while true do t[#t + 1] = string.rep('x', 1 << 16) .. #t end";
+    const end = try run(testing.allocator, w.host(), grow, .{ .mem_limit = 1 << 20 });
+    try testing.expect(end == .failed);
+    try testing.expectEqualStrings("error: not enough memory\n", out.written());
+    out.clearRetainingCapacity();
+    const next = try run(testing.allocator, w.host(), "print('alive')", .{});
+    try testing.expect(next == .done);
+    try testing.expectEqualStrings("alive\n", out.written());
 }
 
 test "deep recursion stops at the call depth" {
