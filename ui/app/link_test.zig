@@ -182,32 +182,33 @@ test "shell exclusion: each client sends independent route and context flags" {
     }
 }
 
-/// A unix socket at a short random path in /tmp, for a fake host.
-const FakeHost = struct {
+/// A short unix socket in the test directory.
+pub const FakeHost = struct {
+    dir: testing.TmpDir,
     path_buffer: [64]u8,
     path_len: u8,
     server: std.Io.net.Server,
 
-    fn init(io: std.Io) !FakeHost {
-        var random: [4]u8 = undefined;
-        io.random(&random);
+    pub fn init(io: std.Io) !FakeHost {
         var host: FakeHost = undefined;
-        const name_suffix = std.mem.readInt(u32, &random, .little);
-        const name = try std.mem.print(&host.path_buffer, "/tmp/ya_link_{x:0>8}", .{name_suffix});
+        host.dir = testing.tmpDir(.{});
+        errdefer host.dir.cleanup();
+        const name = try std.mem.print(&host.path_buffer, "{s}/{s}/host", .{
+            testing.TmpDir.parent_dir_path, &host.dir.sub_path,
+        });
         host.path_len = @intCast(name.len);
         const address: std.Io.net.UnixAddress = try .init(name);
         host.server = try address.listen(io, .{});
         return host;
     }
 
-    fn path(host: *const FakeHost) []const u8 {
+    pub fn path(host: *const FakeHost) []const u8 {
         return host.path_buffer[0..host.path_len];
     }
 
-    fn deinit(host: *FakeHost, io: std.Io) void {
+    pub fn deinit(host: *FakeHost, io: std.Io) void {
         host.server.deinit(io);
-        std.Io.Dir.cwd().deleteFile(io, host.path()) catch |err|
-            std.log.warn("link test: {s} stays: {t}", .{ host.path(), err });
+        host.dir.cleanup();
     }
 };
 
@@ -506,10 +507,17 @@ test "queue controls: the active composer sends the selected turn mode" {
             }
         }
         _ = try t.settle(ctx, &app);
+        if (!mods.super) {
+            const before = client.next_id;
+            try link.perform(&app, &client, arena, .{ .id = "p" });
+            try testing.expectEqual(before, client.next_id);
+            try testing.expectEqualStrings("check this", app.local_queue().?.text(0));
+            continue;
+        }
         try writer.interface.print(
             "{{\"jsonrpc\":\"2.0\",\"id\":{d}," ++
                 "\"result\":{{\"item\":\"u\",\"queued\":true,\"seq\":1}}}}\n",
-            .{i + 1},
+            .{client.next_id},
         );
         try writer.interface.flush();
         try link.perform(&app, &client, arena, .{ .id = "p" });
@@ -522,7 +530,7 @@ test "queue controls: the active composer sends the selected turn mode" {
         try testing.expectEqual(.@"turn/start", request.method);
         try testing.expectEqualStrings("check this", request.params.input.text);
         try testing.expectEqualStrings("s_1", request.params.session);
-        try testing.expectEqual(if (mods.super) .steer else .queue, request.params.mode.?);
+        try testing.expectEqual(.steer, request.params.mode.?);
     }
     _ = try t.settle(ctx, &app);
     try t.press_key(.enter, .{ .super = true });

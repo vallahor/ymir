@@ -110,6 +110,8 @@ pub const Method = enum {
     @"session/read",
     @"turn/start",
     @"turn/interrupt",
+    @"queue/list",
+    @"queue/cancel",
     @"queue/clear",
     @"command/exec",
     @"command/interrupt",
@@ -424,6 +426,16 @@ pub const MutateParams = struct {
     client_request_id: ?[]const u8 = null,
 };
 
+pub const QueueResult = struct {
+    queue: []const QueueEntry = &.{},
+};
+
+pub const QueueCancelParams = struct {
+    session: []const u8,
+    id: []const u8,
+    client_request_id: ?[]const u8 = null,
+};
+
 pub const QueueClearResult = struct {
     withdrawn: []const QueueEntry = &.{},
     seq: i64,
@@ -679,6 +691,8 @@ pub fn Params(comptime method: Method) type {
         => SessionParams,
         .@"turn/start" => TurnStartParams,
         .@"turn/interrupt" => TurnInterruptParams,
+        .@"queue/list" => SessionParams,
+        .@"queue/cancel" => QueueCancelParams,
         .@"queue/clear" => MutateParams,
         .@"command/exec" => CommandExecParams,
         .@"command/interrupt" => CommandInterruptParams,
@@ -707,6 +721,8 @@ pub fn Result(comptime method: Method) type {
         .@"session/read" => SessionReadResult,
         .@"turn/start" => TurnStartResult,
         .@"turn/interrupt", .@"command/interrupt", .@"request/respond" => SeqResult,
+        .@"queue/list" => QueueResult,
+        .@"queue/cancel" => SeqResult,
         .@"queue/clear" => QueueClearResult,
         .@"command/exec" => ItemResult,
         .@"commands/list" => CommandsListResult,
@@ -770,6 +786,7 @@ pub const ResyncData = struct {
 
 pub const StatusUpdatedData = struct {
     busy: bool,
+    @"x-ymir/exit": ?struct { code: ?i64 = null, signal: ?i64 = null } = null,
     title: ?[]const u8 = null,
     status_line: ?[]const u8 = null,
 };

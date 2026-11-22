@@ -104,6 +104,9 @@ pub const Composer = struct {
     exclude: bool = false,
     exclude_id: ymui.Id = .none,
     field_menu: @import("field_menu.zig").Menu = .{},
+    editing: @import("queue.zig").Editor = .none,
+    stash: std.ArrayList(u8) = .empty,
+    stash_caret: u32 = 0,
     bytes: [TEXT_BYTES_MAX]u8 = undefined,
     len: u32 = 0,
     typed_prefix: u32 = 0,
@@ -137,6 +140,7 @@ pub const Composer = struct {
     height_drawn: f32 = 0,
 
     pub fn deinit(composer: *Composer, gpa: Allocator) void {
+        composer.stash.deinit(gpa);
         composer.history.deinit(gpa);
         composer.history_bytes.deinit(gpa);
         composer.draft.deinit(gpa);
@@ -162,6 +166,51 @@ pub const Composer = struct {
         composer.typed_prefix = 0;
         composer.caret_to = composer.len;
         composer.undo_kept = false;
+    }
+
+    pub fn begin_edit(
+        composer: *Composer,
+        editor: @import("queue.zig").Editor,
+        body: []const u8,
+    ) void {
+        assert(body.len <= TEXT_BYTES_MAX);
+        assert(composer.editing == .none);
+        if (composer.history_cursor != null) composer.history_cancel();
+        composer.stash.clearRetainingCapacity();
+        composer.stash.appendSliceAssumeCapacity(composer.text());
+        composer.stash_caret = composer.caret_to orelse composer.caret;
+        composer.editing = editor;
+        composer.set_text(body);
+        composer.set_notice(.info, "Editing queued message: Enter saves, Escape cancels", .{});
+    }
+
+    pub fn end_edit(composer: *Composer) void {
+        if (composer.editing == .none) return;
+        composer.set_text(composer.stash.items);
+        composer.caret_to = @min(composer.stash_caret, composer.len);
+        composer.editing = .none;
+        composer.clear_notice();
+    }
+
+    pub fn restore(composer: *Composer, remaining: *std.ArrayList(u8)) void {
+        if (remaining.items.len == 0) return;
+        if (composer.history_cursor != null) composer.history_cancel();
+        const sep: []const u8 = if (composer.len == 0) "" else "\n\n";
+        const space = TEXT_BYTES_MAX - composer.len;
+        const part = markdown.clip_utf8(remaining.items, space -| sep.len);
+        if (part.len != 0) {
+            @memcpy(composer.bytes[composer.len..][0..sep.len], sep);
+            composer.len += @intCast(sep.len);
+            @memcpy(composer.bytes[composer.len..][0..part.len], part);
+            composer.len += @intCast(part.len);
+            const rest = remaining.items[part.len..];
+            @memmove(remaining.items[0..rest.len], rest);
+            remaining.items.len = rest.len;
+            composer.caret_to = composer.len;
+            composer.undo_kept = false;
+        }
+        if (remaining.items.len != 0)
+            composer.set_notice(.info, "More recovered text waits. Make room in the draft.", .{});
     }
 
     /// A row of the `@` popup changes the text as one undo step; the caret goes after it.
@@ -274,7 +323,7 @@ pub const Composer = struct {
             composer.set_text("");
         }
         if (queued) {
-            composer.set_notice(.info, "queued: the running turn takes it", .{});
+            composer.set_notice(.info, "Message queued", .{});
         } else {
             composer.clear_notice();
         }
@@ -689,7 +738,9 @@ pub const Composer = struct {
         // The frame placed the box for the text before the keys: the next frame fits the new
         // text.
         if (input.changed) ctx.refresh(@src());
-        if (input.changed and composer.notice_level == .info) composer.clear_notice();
+        if (composer.editing == .none and input.changed and composer.notice_level == .info) {
+            composer.clear_notice();
+        }
         if (options.focused and composer.shell() != null) {
             for (ctx.frame_events()[input.prefix_since..]) |*event| {
                 if (event.handled or event.data != .key) continue;
@@ -700,7 +751,9 @@ pub const Composer = struct {
                 ctx.refresh(@src());
             }
         }
-        if (input.focused) try composer.history_keys(gpa, ctx, options.timeline);
+        if (input.focused and composer.editing == .none) {
+            try composer.history_keys(gpa, ctx, options.timeline);
+        }
         var submitted: ?ymir_client.wire.TurnMode = if (input.submitted) .queue else null;
         if (input.focused and options.focused and options.running) {
             for (ctx.frame_events()) |*event| {

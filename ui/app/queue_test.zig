@@ -1,0 +1,347 @@
+//! Frame input through the live dispatch path. For mutations check the request that left
+//! the socket, not just the action returned by a button.
+const std = @import("std");
+const ymui = @import("ymui");
+const client_file = @import("ymir_client");
+const App = @import("app.zig").App;
+const link = @import("link.zig");
+const FakeHost = @import("link_test.zig").FakeHost;
+const wire = client_file.wire;
+const t = std.testing;
+const gpa = t.allocator;
+const io = t.io;
+const Testing = ymui.testing.Testing;
+const Screen = struct {
+    app: App,
+    ctx: *ymui.Context,
+    view: Testing,
+    arena: std.heap.ArenaAllocator,
+    host: FakeHost,
+    client: client_file.Client,
+    peer: std.Io.net.Stream,
+
+    fn init(s: *Screen) !void {
+        if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+        s.host = try .init(io);
+        errdefer s.host.deinit(io);
+        s.client = try .init(gpa, io, .{ .name = "queue-test", .timeout_ms = 2000 });
+        errdefer s.client.deinit();
+        try s.client.connect(s.host.path());
+        s.peer = try s.host.server.accept(io);
+        errdefer s.peer.close(io);
+        s.app = .init(gpa);
+        errdefer s.app.deinit();
+        try s.app.set_current("s_1");
+        s.app.timeline.turn_status = .running;
+        s.app.focus = .composer;
+        s.ctx = try ymui.Context.create(gpa, .{});
+        errdefer s.ctx.destroy(gpa);
+        s.arena = .init(gpa);
+        errdefer s.arena.deinit();
+        s.view = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+        errdefer s.view.deinit();
+        try s.frame();
+    }
+
+    fn deinit(s: *Screen) void {
+        s.peer.close(io);
+        s.client.deinit();
+        s.host.deinit(io);
+        s.view.deinit();
+        s.ctx.destroy(gpa);
+        s.app.deinit();
+        s.arena.deinit();
+    }
+
+    fn frame(s: *Screen) !void {
+        _ = try s.view.settle(s.ctx, &s.app);
+    }
+
+    fn dispatch(s: *Screen) !void {
+        try s.frame();
+        try link.perform(&s.app, &s.client, s.arena.allocator(), .{ .id = "p" });
+        try s.frame();
+    }
+
+    fn click(s: *Screen, tag: []const u8) !void {
+        try s.view.click_tag(s.ctx, tag);
+        try s.dispatch();
+    }
+
+    fn key(s: *Screen, code: ymui.event.KeyCode, mods: ymui.event.Modifiers) !void {
+        try s.view.press_key(code, mods);
+        try s.dispatch();
+    }
+
+    fn enqueue(s: *Screen, body: []const u8) !void {
+        s.app.composer.set_text(body);
+        const before = s.client.next_id;
+        try s.key(.enter, .{});
+        try t.expectEqual(before, s.client.next_id);
+        try t.expectEqualStrings("", s.app.composer.text());
+    }
+
+    fn reply(s: *Screen, offset: i64, member: []const u8) !void {
+        var writer = s.peer.writer(io, &.{});
+        try writer.interface.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},{s}}}\n", .{
+            s.client.next_id + offset, member,
+        });
+        try writer.interface.flush();
+    }
+
+    fn event(s: *Screen, json: []const u8) !client_file.timeline.Change {
+        const arena = s.arena.allocator();
+        const parsed = try std.json.parseFromSliceLeaky(wire.Event, arena, json, .{});
+        return link.apply(&s.app, arena, .{ .event = parsed });
+    }
+
+    fn pending(s: *Screen) !void {
+        try t.expectEqual(.applied, try s.event(PENDING));
+        try s.frame();
+    }
+
+    fn visible(s: *const Screen, body: []const u8) bool {
+        return std.mem.find(u8, s.view.recorded(), body) != null;
+    }
+
+    fn requests(s: *Screen, expected: []const []const []const u8) !void {
+        s.client.close_link();
+        var buf: [4096]u8 = undefined;
+        var reader = s.peer.reader(io, &buf);
+        for (expected) |fields| {
+            const line = (try reader.interface.takeDelimiter('\n')) orelse
+                return error.TestUnexpectedResult;
+            for (fields) |field| try t.expect(std.mem.find(u8, line, field) != null);
+        }
+        try t.expectEqual(null, try reader.interface.takeDelimiter('\n'));
+    }
+};
+const PENDING =
+    \\{"session":"s_1","type":"queue.updated","seq":5,"data":[
+    \\{"id":"u_42","mode":"steer","text":"steer text"}]}
+;
+const END =
+    \\{"session":"s_1","type":"turn.completed","seq":9,"data":{"status":"completed"}}
+;
+const EXIT =
+    \\{"session":"s_1","type":"status.updated","data":{"busy":false,"x-ymir/exit":{}}}
+;
+const REFUSED = "\"error\":{\"code\":-32000,\"message\":\"row refused\"}";
+const ACCEPTED = "\"result\":{\"item\":\"u_7\",\"queued\":true,\"seq\":7}";
+const CANCELLED = "\"result\":{\"seq\":6}";
+
+test "queue controls: list fresh pending steers and local prompts without dropping frame regions" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.enqueue("next task");
+    try s.pending();
+    try t.expect(s.visible("Pending steer"));
+    try t.expect(s.visible("steer text"));
+    try t.expect(s.visible("next task"));
+    for ([_][]const u8{ "timeline", "prompt", "status", "right_card", "sidebar_card" }) |tag| {
+        const box = s.ctx.box_of(s.ctx.find_tag(tag).?).?;
+        try t.expect(box.height > 0 and box.width > 0);
+    }
+    try t.expectEqual(.ignored, try s.event(PENDING));
+    try t.expectEqual(.ignored, try s.event(
+        \\{"session":"s_other","seq":99,"type":"queue.updated","data":[]}
+    ));
+    try t.expectEqual(1, s.app.pending.count);
+}
+
+test "queue controls: unfold the group, scroll its rows and fold again" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    for (0..12) |i| {
+        var buf: [16]u8 = undefined;
+        try s.enqueue(try std.mem.print(&buf, "waiting {d}", .{i}));
+    }
+    try t.expect(!s.visible("waiting 11"));
+    try s.click("queue_group");
+    const pos = try Testing.center_of(s.ctx, "queue_list");
+    try s.view.push(.{ .wheel = .{ .position = pos, .delta = .{ .x = 0, .y = 64 } } });
+    try s.frame();
+    try t.expect(s.visible("waiting 11"));
+    try s.view.push(.{ .wheel = .{ .position = pos, .delta = .{ .x = 0, .y = -64 } } });
+    try s.frame();
+    try s.click("queue_group");
+    try t.expect(!s.visible("waiting 11"));
+}
+
+test "queue controls: expand and fold one multiline prompt" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.enqueue("first line\nsecond line");
+    try s.enqueue("another\nstill hidden");
+    try t.expect(!s.visible("second line"));
+    try s.click("queue_expand");
+    try t.expect(s.visible("second line"));
+    try t.expect(!s.visible("still hidden"));
+    try s.click("queue_expand");
+    try t.expect(!s.visible("second line"));
+}
+
+test "queue controls: edit a prompt and cancel to the draft and caret" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.enqueue("original");
+    s.app.composer.set_text("draft");
+    s.app.composer.caret_to = 2;
+    try s.frame();
+    try s.click("queue_edit");
+    try t.expectEqualStrings("original", s.app.composer.text());
+    s.app.composer.set_text("discarded");
+    try s.key(.escape, .{});
+    try t.expectEqualStrings("draft", s.app.composer.text());
+    try t.expectEqual(2, s.app.composer.caret);
+    try t.expectEqualStrings("original", s.app.local_queue().?.text(0));
+    try s.requests(&.{});
+}
+
+test "queue controls: save in place; an edit holds automatic advance" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.enqueue("one");
+    try s.enqueue("two");
+    s.app.composer.set_text("draft");
+    try s.click("queue_edit");
+    try t.expectEqual(.applied, try s.event(END));
+    try s.dispatch();
+    try t.expectEqual(1, s.client.next_id);
+    s.app.composer.set_text("longer edited body");
+    try s.key(.enter, .{});
+    const q = s.app.local_queue().?;
+    try t.expectEqualStrings("longer edited body", q.text(0));
+    try t.expectEqualStrings("two", q.text(1));
+    try t.expectEqualStrings("draft", s.app.composer.text());
+    try s.reply(0, REFUSED);
+    try s.dispatch();
+    try t.expectEqual(2, q.count);
+    try t.expectEqual(.ignored, try s.event(END));
+    try s.dispatch();
+    try s.requests(&.{&.{ "turn/start", "longer edited body", "\"mode\":\"queue\"" }});
+}
+
+test "queue controls: Alt Up edits the newest item, and remove affects one id" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.enqueue("first");
+    try s.enqueue("newest");
+    try s.key(.up, .{ .alt = true });
+    try t.expectEqualStrings("newest", s.app.composer.text());
+    try s.key(.escape, .{});
+    try s.click("queue_remove");
+    try t.expectEqual(1, s.app.local_queue().?.count);
+    try t.expectEqualStrings("newest", s.app.local_queue().?.text(0));
+    try s.requests(&.{});
+}
+
+test "queue controls: send now retains a refused row and steers only after acceptance" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.enqueue("one");
+    try s.reply(0, REFUSED);
+    try s.click("queue_send");
+    try t.expect(s.visible("row refused"));
+    try t.expectEqual(1, s.app.local_queue().?.count);
+    try s.reply(0, ACCEPTED);
+    try s.click("queue_send");
+    try t.expectEqual(0, s.app.local_queue().?.count);
+    const call: []const []const u8 = &.{ "turn/start", "\"mode\":\"steer\"", "one" };
+    try s.requests(&.{ call, call });
+}
+
+test "queue controls: Command Shift Enter steers the first item only with an empty draft" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.enqueue("first");
+    try s.enqueue("second");
+    s.app.composer.set_text("not empty");
+    const mods: ymui.event.Modifiers = .{ .super = true, .shift = true };
+    try s.key(.enter, mods);
+    try t.expectEqual(1, s.client.next_id);
+    s.app.composer.set_text("");
+    try s.reply(0, ACCEPTED);
+    try s.key(.enter, mods);
+    try t.expectEqualStrings("second", s.app.local_queue().?.text(0));
+    try s.requests(&.{&.{ "turn/start", "first", "\"mode\":\"steer\"" }});
+}
+
+test "queue controls: pull a pending steer and retain its edited text on a failed reissue" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.pending();
+    s.app.composer.set_text("draft");
+    try s.reply(0, CANCELLED);
+    try s.click("steer_edit");
+    try t.expectEqualStrings("steer text", s.app.composer.text());
+    try t.expectEqual(0, s.app.pending.count);
+    s.app.composer.set_text("edited steer");
+    try s.reply(0, REFUSED);
+    try s.key(.enter, .{});
+    try t.expectEqualStrings("draft", s.app.composer.text());
+    try t.expectEqualStrings("edited steer", s.app.local_queue().?.text(0));
+    try s.requests(&.{ &.{ "queue/cancel", "u_42" }, &.{ "turn/start", "edited steer", "steer" } });
+}
+
+test "queue controls: return only an acknowledged pending steer to local follow-ups" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.pending();
+    try s.reply(0, REFUSED);
+    try s.click("steer_back");
+    try t.expectEqual(1, s.app.pending.count);
+    try t.expectEqual(0, s.app.local_queue().?.count);
+    try s.reply(0, CANCELLED);
+    try s.click("steer_back");
+    try t.expectEqual(0, s.app.pending.count);
+    try t.expectEqualStrings("steer text", s.app.local_queue().?.text(0));
+    try s.requests(&.{ &.{ "queue/cancel", "u_42" }, &.{ "queue/cancel", "u_42" } });
+}
+
+test "queue controls: stop restores acknowledged texts and clears before interrupt" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.enqueue("local");
+    s.app.composer.set_text("draft");
+    try s.reply(0, "\"result\":{\"seq\":9,\"withdrawn\":[" ++
+        "{\"id\":\"u\",\"mode\":\"steer\",\"text\":\"just arrived\"}]}");
+    try s.reply(1, "\"result\":{\"seq\":10}");
+    try s.key(.escape, .{});
+    try t.expectEqualStrings("draft\n\njust arrived\n\nlocal", s.app.composer.text());
+    try t.expectEqual(0, s.app.local_queue().?.count);
+    try s.requests(&.{ &.{"queue/clear"}, &.{"turn/interrupt"} });
+}
+
+test "queue controls: runner exit recovers once; switching does not mix session queues" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.enqueue("local");
+    try s.app.set_current("s_2");
+    try s.frame();
+    try t.expect(s.ctx.find_tag("queue_list") == null);
+    try t.expectEqual(.ignored, try s.event(EXIT));
+    try s.app.set_current("s_1");
+    try s.pending();
+    try t.expectEqual(.ignored, try s.event(
+        \\{"session":"s_1","type":"status.updated","data":{"busy":false}}
+    ));
+    try t.expectEqual(.applied, try s.event(EXIT));
+    try s.dispatch();
+    try t.expectEqualStrings("steer text\n\nlocal", s.app.composer.text());
+    _ = try s.event(EXIT);
+    try t.expectEqualStrings("steer text\n\nlocal", s.app.composer.text());
+    try s.requests(&.{});
+}

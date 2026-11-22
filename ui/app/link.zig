@@ -16,6 +16,7 @@ const mention_file = @import("mention.zig");
 const grammar_card_file = @import("grammar_card.zig");
 
 const wire = ymir_client.wire;
+const queue_link = @import("queue_link.zig");
 const Allocator = std.mem.Allocator;
 const Client = ymir_client.Client;
 const App = app_file.App;
@@ -33,7 +34,7 @@ const FIND_LIMIT: i64 = mention_file.PATHS_MAX;
 /// The project setting that hides the grammar card on open (`ask` or `never`).
 pub const GRAMMAR_OFFER_KEY = "grammar_offer";
 
-pub const Error = ymir_client.client.Error || ymir_client.timeline.Error ||
+pub const Error = queue_link.Error || ymir_client.timeline.Error ||
     app_file.SessionsError || ymir_client.diff.Error || error{ NoSnapshot, WrongSession };
 /// The errors of a user action that end the loop's pass: the link is gone, and `relink` follows.
 /// Every other failure of an action is a notice, and the app goes on.
@@ -138,6 +139,12 @@ fn open_session(
     const snapshot = subscribed.snapshot orelse return error.NoSnapshot;
     try app.load_current(arena, id, &snapshot, kind);
     app.set_status(id, snapshot.session.status);
+    try app.pending.load(app.gpa, snapshot.queue);
+    if (client.serves(.@"queue/list")) {
+        const list = try client.call(arena, .@"queue/list", .{ .session = id });
+        try app.pending.load(app.gpa, list.queue);
+    }
+    if (app.local_queue()) |q| q.due = !app.turn_running();
     try read_session(app, client, arena, id);
     app.diff_pending = true;
     app.offer_grammars();
@@ -213,6 +220,7 @@ fn perform_intent(
         },
         .create => try create(app, client, arena, project),
         .submit => |mode| try submit(app, client, arena, project, mode),
+        .queue_action => |action| try queue_link.act(app, client, arena, action),
         .interrupt => try interrupt(app, client, arena),
         .respond => |answer| try respond(app, client, arena, answer),
         .load_diff => try load_diff(app, client, arena),
@@ -263,12 +271,14 @@ fn submit(
 ) Error!void {
     const typed = app.composer.text();
     if (std.mem.trim(u8, typed, " \t\r\n").len == 0) return;
+    if (app.composer.editing != .none) return queue_link.save(app, client, arena);
     // Opening the first session clears draft options. Capture this submission first.
     const exclude = app.composer.exclude;
     const text = try app.composer.send_text(arena);
     if (app.current() == null) try create(app, client, arena, project);
     if (app.composer.shell()) |kind| return exec(app, client, arena, kind, exclude);
     const session = try arena.dupe(u8, app.current().?);
+    if (mode == .queue and app.turn_running()) return queue_link.enqueue(app, session);
     const params: wire.Params(.@"turn/start") = .{
         .session = session,
         .input = .{ .text = text },
@@ -320,6 +330,7 @@ fn interrupt(app: *App, client: *Client, arena: Allocator) Error!void {
         };
         return;
     }
+    if (app.turn_running()) try queue_link.clear(app, client, arena);
     _ = client.call(arena, .@"turn/interrupt", .{ .session = session }) catch |err| switch (err) {
         error.Remote => return app.composer.refused(&client.last_error),
         else => |other| return other,
@@ -599,6 +610,23 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
         }
         return .applied;
     }
+    if (event.seq) |seq| if (seq <= app.timeline.last_seq) return .ignored;
+    if (event.type == .@"queue.updated") {
+        const seq = event.seq orelse return .ignored;
+        if (seq < app.pending.floor_seq) return .ignored;
+        const rows = decode([]const wire.QueueEntry, scratch, event.data) orelse return .ignored;
+        try app.pending.load(app.gpa, rows);
+        _ = try app.timeline.apply(scratch, event);
+        return .applied;
+    }
+    if (event.type == .@"status.updated") {
+        const status = decode(wire.StatusUpdatedData, scratch, event.data) orelse return .ignored;
+        if (status.@"x-ymir/exit" != null and !status.busy) {
+            try queue_link.exited(app);
+            _ = try app.timeline.apply(scratch, event);
+            return .applied;
+        }
+    }
     if (event.type == .@"worker.updated") {
         if (event.seq) |seq| if (seq <= app.timeline.last_seq) return .ignored;
         const data = decode(wire.WorkerUpdatedData, scratch, event.data) orelse return .ignored;
@@ -609,6 +637,9 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
     }
     const before = app.timeline.revision;
     const change = try app.timeline.apply(scratch, event);
+    if (change == .applied and event.type == .@"turn.completed") {
+        if (app.local_queue()) |q| q.due = true;
+    }
     if (change == .applied) {
         app.set_status(id, app.timeline.session_status);
         if (app.timeline.revision != before) app.take_crumb_prompt(before);
