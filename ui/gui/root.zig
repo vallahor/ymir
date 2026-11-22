@@ -1,7 +1,7 @@
 //! The GUI client's renderer on SDL3: the pixel painter of the ymui commands (`paint`), the
 //! SDL events as ymui events (`input`) and the window with its frame loop (`window`). It
 //! imports no server code; the app screens and the wire client come from `ui/app` and
-//! `ui/client`.
+//! `ui/client` (the headless fixture decodes its lines with the client's decoder).
 
 const std = @import("std");
 
@@ -15,6 +15,7 @@ pub const frame_stats = @import("frame_stats.zig");
 pub const settings = @import("settings.zig");
 pub const headless = @import("headless.zig");
 pub const headless_agent = @import("headless_agent.zig");
+pub const headless_fixture = @import("headless_fixture.zig");
 
 test {
     // Not `window`: it calls SDL, and the tests link no SDL.
@@ -27,6 +28,7 @@ test {
     _ = settings;
     _ = headless;
     _ = headless_agent;
+    _ = headless_fixture;
     _ = @import("paint_test.zig");
     _ = @import("input_test.zig");
     _ = @import("font_test.zig");

@@ -368,7 +368,6 @@ pub const Unsupported = enum(u8) {
     @"tabs-native",
     @"host-wire",
     @"oracle-ready",
-    @"wait-session",
     @"expect-fill",
 };
 
@@ -429,6 +428,7 @@ pub const CommandKind = enum(u8) {
     @"expect-notdef",
     @"host-build",
     window,
+    @"wait-session",
     // The reference runner's commands that this GUI does not serve.
     @"stats-reset",
     mem,
@@ -439,7 +439,6 @@ pub const CommandKind = enum(u8) {
     @"tabs-native",
     @"host-wire",
     @"oracle-ready",
-    @"wait-session",
     @"expect-fill",
 };
 
@@ -469,6 +468,8 @@ pub const Command = union(enum) {
     /// `wait [MS]`.
     wait_ms: u32,
     wait_gone: struct { target: Target, timeout_ms: u32 },
+    /// `wait-session ID [MS]`: until the open session's id ends with ID.
+    wait_session: struct { session: Span, timeout_ms: u32 },
     /// `expect "text" [#n]`: drawn (at least n times).
     expect: struct { target: Target, count: ?u16 },
     /// `expect-not "text" [#n]`: not drawn (fewer than n times).
@@ -728,7 +729,8 @@ fn parse_lines(
         const name_end = std.mem.findAny(u8, line, " \t") orelse line.len;
         const word = line[0..name_end];
         const after = std.mem.trim(u8, line[name_end..], " \t");
-        // `agent@PATH`, `agent-exit@PATH`: to the open session whose id ends with PATH.
+        // `agent@PATH`, `agent-exit@PATH`: to the session whose id ends with PATH, on screen or
+        // in the background.
         const at_index = std.mem.findScalar(u8, word, '@');
         const name = if (at_index) |index| word[0..index] else word;
         const session = if (at_index) |index| word[index + 1 ..] else "";
@@ -1048,6 +1050,13 @@ fn decode(
             .target = try target_of(parser, argument(args, 0)),
             .timeout_ms = try number_or(u32, args, 1, WAIT_MS),
         } },
+        .@"wait-session" => session: {
+            if (argument(args, 0).len == 0) return error.BadArgument;
+            break :session .{ .wait_session = .{
+                .session = try script.add_text(gpa, argument(args, 0)),
+                .timeout_ms = try number_or(u32, args, 1, WAIT_MS),
+            } };
+        },
         .expect => .{ .expect = .{
             .target = try target_of(parser, argument(args, 0)),
             .count = count_at(args, 1),
@@ -1268,7 +1277,6 @@ fn decode(
         .@"tabs-native",
         .@"host-wire",
         .@"oracle-ready",
-        .@"wait-session",
         .@"expect-fill",
         => |tag| .{ .unsupported = @field(Unsupported, @tagName(tag)) },
     };
@@ -1449,12 +1457,12 @@ test "headless: a command this GUI lacks parses, so the run fails on its line wi
         \\mic
         \\host-wire other
         \\stats-reset
-        \\wait-session
+        \\oracle-ready
     ;
     var script = try parse(gpa, std.testing.io, source, "", &diagnostics);
     defer script.deinit(gpa);
     const commands = script.entries.items(.command);
-    const expected = [_]Unsupported{ .mic, .@"host-wire", .@"stats-reset", .@"wait-session" };
+    const expected = [_]Unsupported{ .mic, .@"host-wire", .@"stats-reset", .@"oracle-ready" };
     try std.testing.expectEqual(expected.len, commands.len);
     for (expected, commands) |word, command| try std.testing.expectEqual(word, command.unsupported);
 }
@@ -1496,6 +1504,19 @@ test "headless: advance, fake-model, drop, expect-notdef, host-build and window 
     try std.testing.expectEqual(WindowAction.close, commands[8].window);
 }
 
+test "headless: wait-session takes the session's id ending and an optional time" {
+    const gpa = std.testing.allocator;
+    var diagnostics: Diagnostics = .{};
+    var script = try parse(gpa, std.testing.io, "wait-session aaa 3000\nwait-session bbb", "", &diagnostics);
+    defer script.deinit(gpa);
+    const commands = script.entries.items(.command);
+    try std.testing.expectEqual(2, commands.len);
+    try std.testing.expectEqualStrings("aaa", script.text(commands[0].wait_session.session));
+    try std.testing.expectEqual(3000, commands[0].wait_session.timeout_ms);
+    try std.testing.expectEqualStrings("bbb", script.text(commands[1].wait_session.session));
+    try std.testing.expectEqual(WAIT_MS, commands[1].wait_session.timeout_ms);
+}
+
 test "headless: the new commands refuse a missing or unknown argument" {
     const gpa = std.testing.allocator;
     const sources = [_][]const u8{
@@ -1506,6 +1527,8 @@ test "headless: the new commands refuse a missing or unknown argument" {
         "expect-notdef many",
         "window minimize",
         "window",
+        "wait-session",
+        "wait-session aaa soon",
     };
     for (sources) |source| {
         var diagnostics: Diagnostics = .{};
