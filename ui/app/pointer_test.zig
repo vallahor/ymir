@@ -334,13 +334,18 @@ test "app pointer: a paste stops at the composer's limit" {
     try screen.init(wide);
     defer screen.deinit();
     screen.app.focus = .composer;
-    const long = try gpa.alloc(u8, composer_file.TEXT_BYTES_MAX + 100);
-    defer gpa.free(long);
-    @memset(long, 'x');
+    // A big paste is a chip: the text before the paste fills the box but 100 bytes.
+    const filled = try gpa.alloc(u8, composer_file.TEXT_BYTES_MAX - 100);
+    defer gpa.free(filled);
+    @memset(filled, 'y');
+    screen.app.composer.set_text(filled);
+    try screen.settle();
+    var pasted: [200]u8 = undefined;
+    @memset(&pasted, 'x');
     // A two-byte codepoint across the limit does not go in by half.
-    long[composer_file.TEXT_BYTES_MAX - 1] = 0xc3;
-    long[composer_file.TEXT_BYTES_MAX] = 0xa9;
-    try screen.t.paste(long);
+    pasted[99] = 0xc3;
+    pasted[100] = 0xa9;
+    try screen.t.paste(&pasted);
     try screen.settle();
     try testing.expectEqual(composer_file.TEXT_BYTES_MAX - 1, screen.app.composer.len);
 }
