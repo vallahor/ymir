@@ -314,6 +314,7 @@ const CenterTab = struct {
     label: []const u8,
     worker: bool = false,
     pinned: bool = false,
+    icon_color: ColorToken = .muted,
     active: bool,
 };
 
@@ -340,7 +341,7 @@ fn center_tab(view: *DiffView, ctx: *Context, sizes: Sizes, tab: CenterTab) Erro
     });
     try space(ctx, @src(), sizes.tab_pad);
     if (tab.worker) {
-        _ = try ymui.label(ctx, @src(), Icon.square.glyph(), .{ .icon = .square, .color = .muted });
+        _ = try ymui.label(ctx, @src(), Icon.square.glyph(), .{ .icon = .square, .color = tab.icon_color });
         try space(ctx, @src(), sizes.tab_gap);
     }
     if (tab.pinned) {
@@ -411,6 +412,7 @@ pub fn main_strip(view: *DiffView, ctx: *Context, sizes: Sizes, app: *App) Error
             .label = app.worker_tab_label(worker),
             .active = active == worker,
             .worker = true,
+            .icon_color = app.workers.icon_color(worker),
             .pinned = app.worker_tab_pinned(worker),
         });
         if (result != .none) {
