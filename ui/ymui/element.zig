@@ -125,7 +125,12 @@ pub fn box_declaration(ctx: *const Context, options: BoxOptions) clay.ElementDec
         options.border;
     const border_width = frame_metrics.border(options.border);
     const sides = options.border_sides;
-    const radius = frame_metrics.radius(options.radius);
+    var radius = frame_metrics.radius(options.radius);
+    // On a small button the two pill corners meet at the center of its short side.
+    if (options.radius == .pill and frame_metrics.unit == .pixel) {
+        if (options.width == .fixed) radius = @min(radius, options.width.fixed / 2);
+        if (options.height == .fixed) radius = @min(radius, options.height.fixed / 2);
+    }
     return .{
         .layout = .{
             .sizing = .{ .width = sizing_axis(options.width), .height = sizing_axis(options.height) },

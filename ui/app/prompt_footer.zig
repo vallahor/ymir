@@ -127,6 +127,11 @@ fn control(
 ) Error!bool {
     const id = try ctx.make_id(@src(), .{ .number = @backingInt(which) });
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null, .disabled = !enabled });
+    // Attach and mic have a hover surface, but no click action yet. Do not take the press.
+    const hovered = switch (which) {
+        .attach, .mic => if (ctx.target_of(id)) |target| ctx.hovered(target) else false,
+        else => hit.hovered,
+    };
     const round = which == .send or which == .stop;
     const chip = ctx.metrics.unit == .pixel and icon == .none;
     try ymui.element.box_open(ctx, id, .{
@@ -141,7 +146,7 @@ fn control(
         .clip_x = true,
         .fill = if (round)
             (if (enabled) .text else .border)
-        else if (hit.hovered) .hover else .none,
+        else if (hovered) .hover else .none,
     });
     var fitted: [menu.DETAIL_BYTES_MAX]u8 = undefined;
     const padding: f32 = @floatFromInt(ctx.metrics.space(.md));
@@ -149,7 +154,7 @@ fn control(
     _ = try ymui.label(ctx, @src(), if (icon == .none) visible else icon.glyph(), .{
         .icon = icon,
         .role = if (icon == .none) .small else .ui,
-        .color = if (which == .stop) .danger else if (round) .surface else .muted,
+        .color = if (which == .stop) .danger else if (round) .surface else if (hovered) .strong else .muted,
         .wrap = .none,
     });
     ymui.box_end(ctx);
