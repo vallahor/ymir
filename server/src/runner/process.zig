@@ -687,6 +687,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     // claude-subscription strategy, else in the claude child. A plugin reload settles the
     // route again at the next turn.
     var backend_agent: claude_module.BackendAgent = .{ .native = models.agent(), .claude = &claude_agent, .registry = &plugins.registry };
+    if (coordinated) coordination.agent = backend_agent.agent();
     var policy_feed: PolicyFeed = .{ .gate = &gate, .models = &models, .section_on = section_on, .grammars = &session_catalog.store, .catalog = &session_catalog, .search = &session_tools.harness.search };
     // A worker's session events go to its session.db only; its stdout has the end line.
     var discard_buffer: [256]u8 = undefined;

@@ -26,6 +26,7 @@ const ask_card = @import("ask_card.zig");
 const backlog = @import("../workers/backlog.zig");
 const fold = @import("../agent/fold.zig");
 const risk_review = @import("../workers/risk_review.zig");
+const agent_module = @import("agent.zig");
 
 /// The longest a request waits for the host's reply row.
 pub const REPLY_TIMEOUT_MS: i64 = 30_000;
@@ -68,6 +69,9 @@ pub const Coordination = struct {
     backlog_project: []const u8 = "",
     /// The risk review settings of a worker's done{}; off: no review.
     risk: risk_review.Settings = .{},
+    /// The worker's agent: with `review_model` unset, its model and the models it lists pick
+    /// the reviewer's model (`risk_review.reviewer_model`). Null: none, the host's default.
+    agent: ?agent_module.Agent = null,
 
     pub const OpenError = store.OpenError || db_module.Error || std.Io.net.IpAddress.BindError;
 
@@ -695,7 +699,15 @@ pub const Coordination = struct {
             return "";
         };
         const report = if (summary.len != 0) try std.fmt.allocPrint(arena, "{s}\n{s}", .{ line, summary }) else line;
-        const found = try risk_review.classify(arena, coordination.io, worktree, coordination.risk, report) orelse return "";
+        var found = try risk_review.classify(arena, coordination.io, worktree, coordination.risk, report) orelse return "";
+        if (found.model.len == 0) if (coordination.agent) |agent| {
+            const models = try agent.models(arena);
+            const names = try arena.alloc([]const u8, models.len);
+            for (models, names) |model, *name| name.* = try std.fmt.allocPrint(arena, "{s}/{s}", .{ model.provider, model.id });
+            const choice = risk_review.reviewer_model(try agent.selected(arena), names);
+            found.model = choice.model;
+            found.same_model = choice.same;
+        };
         return found.encode(arena);
     }
 
@@ -1506,13 +1518,13 @@ fn review_later(host: *TestHost, run: u32) void {
 
 fn review_later_steps(host: *TestHost, run: u32) !void {
     try testing.io.sleep(.fromMilliseconds(100), .awake);
-    risk_review.step(&host.scheduler);
+    risk_review.step(&host.scheduler, testing.io);
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const review = try risk_review.Review.decode(arena_state.allocator(), host.scheduler.actor.get(run).risk_review);
     const reviewer = host.scheduler.actor.find(review.run) orelse return error.NoReviewer;
     try host.scheduler.send(.{ .turn_ended = .{ .run = reviewer, .end = .{ .done = "no findings\nVerdict: approve" } } });
-    risk_review.step(&host.scheduler);
+    risk_review.step(&host.scheduler, testing.io);
 }
 
 test "risk review: wait{} on a held worker ends only at the release and gives the verdict" {
@@ -1577,7 +1589,7 @@ test "risk review: wait{} on a held worker ends only at the release and gives th
     thread.join();
     joined = true;
     try testing.expect(clock.wall_ms() - started >= 100);
-    try testing.expectEqualStrings("yw_c done: all done\nRisk review (security: src/policy.zig) by m2:\nno findings\nVerdict: approve\n", released.text);
+    try testing.expectEqualStrings("yw_c done: all done\nRisk review (security: src/policy.zig) by m2:\nno findings\nVerdict: approve\nReviewed head: h1. Merge this commit, not a later head of its branch.\n", released.text);
     try testing.expect(host.scheduler.actor.get(c).told);
     // The end notice with the verdict is the caller's mail.
     const mails = try db_module.mail_take(coordination.db, gpa, "sup:s_1", 10);
