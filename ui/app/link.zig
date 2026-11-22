@@ -1,11 +1,17 @@
 //! What the app asks of the server, through the wire client: the session list, a new session,
-//! the open session's subscription and its events into the timeline, a prompt and an
-//! interrupt. A client's loop calls `perform` after each frame and `apply` for each message it
-//! reads.
+//! the open session's subscription, settings and stats, its events into the timeline and the
+//! status row, a prompt or a shell line, an interrupt, a request's answer, the palette's lists
+//! and its setting writes, and the files of the `@` list. A client's loop calls `perform` after
+//! each frame and `apply` for each message it reads.
 
 const std = @import("std");
 const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
+const composer_file = @import("composer.zig");
+const card_file = @import("card.zig");
+const palette_file = @import("palette.zig");
+const status_file = @import("status.zig");
+const finder_file = @import("finder.zig");
 
 const wire = ymir_client.wire;
 const Allocator = std.mem.Allocator;
@@ -15,6 +21,8 @@ const Change = ymir_client.timeline.Change;
 
 /// The sessions one `project/sessions` call asks for.
 pub const SESSIONS_PAGE: i64 = 200;
+/// The paths one `x-ymir/files/find` asks for.
+const FIND_LIMIT: i64 = finder_file.PATHS_MAX;
 
 pub const Error = ymir_client.client.Error || ymir_client.timeline.Error || app_file.SessionsError ||
     error{NoSnapshot};
@@ -42,11 +50,23 @@ pub fn open(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!
     try app.timeline.load(arena, snapshot);
     try app.set_current(id);
     app.set_status(id, snapshot.session.status);
+    try read_session(app, client, arena, id);
     const before = before_bytes[0..before_len];
     if (before.len > 0 and !std.mem.eql(u8, before, id)) try client.unsubscribe(arena, before);
 }
 
-/// Does what the last frame asked: open a session of the list, or make one and open it.
+/// The model, the settings and the stats of the open session, for the status row and the
+/// palette's marks. `session/read` gives the agent's model; `settings/read` the other values.
+fn read_session(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void {
+    const read = try client.call(arena, .@"session/read", .{ .session = id });
+    for (read.settings) |setting| app.status.set_setting(setting.key, setting.value);
+    app.status.set_stats(read.stats);
+    const keys = &status_file.SETTING_KEYS;
+    const values = try client.call(arena, .@"settings/read", .{ .session = id, .keys = keys });
+    for (values.settings) |setting| app.status.set_setting(setting.key, setting.value);
+}
+
+/// Does what the last frame asked.
 pub fn perform(app: *App, client: *Client, arena: Allocator, project: []const u8) Error!void {
     switch (app.take_intent()) {
         .none => {},
@@ -58,6 +78,10 @@ pub fn perform(app: *App, client: *Client, arena: Allocator, project: []const u8
         .create => try create(app, client, arena, project),
         .submit => try submit(app, client, arena, project),
         .interrupt => try interrupt(app, client, arena),
+        .respond => |answer| try respond(app, client, arena, answer),
+        .palette_load => try load_palette(app, client, arena),
+        .write_setting => |chosen| try write_setting(app, client, arena, chosen),
+        .find_files => try find_files(app, client, arena),
     }
 }
 
@@ -74,6 +98,7 @@ fn submit(app: *App, client: *Client, arena: Allocator, project: []const u8) Err
     if (std.mem.trim(u8, typed, " \t\r\n").len == 0) return;
     const text = try arena.dupe(u8, typed);
     if (app.current() == null) try create(app, client, arena, project);
+    if (app.composer.shell()) |kind| return exec(app, client, arena, kind);
     const session = try arena.dupe(u8, app.current().?);
     const params: wire.Params(.@"turn/start") = .{ .session = session, .input = .{ .text = text } };
     const started = client.call(arena, .@"turn/start", params) catch |err| switch (err) {
@@ -83,13 +108,143 @@ fn submit(app: *App, client: *Client, arena: Allocator, project: []const u8) Err
     try app.composer.sent(app.gpa, started.queued);
 }
 
-/// `turn/interrupt` of the open session; a refusal (no turn runs) shows its reason.
+/// `command/exec` of a `!cmd` or `!!cmd` line; the item is kept for Escape.
+fn exec(app: *App, client: *Client, arena: Allocator, kind: composer_file.ShellLine) Error!void {
+    const command = try arena.dupe(u8, app.composer.shell_command());
+    if (command.len == 0) return;
+    const session = try arena.dupe(u8, app.current().?);
+    const params: wire.Params(.@"command/exec") = .{
+        .session = session,
+        .command = command,
+        .@"x-ymir/bypass" = kind == .bypass,
+    };
+    const started = client.call(arena, .@"command/exec", params) catch |err| switch (err) {
+        error.Remote => return app.composer.refused(&client.last_error),
+        else => |other| return other,
+    };
+    app.set_shell_item(started.item);
+    try app.composer.sent(app.gpa, false);
+}
+
+/// `command/interrupt` of the running shell line, else `turn/interrupt` of the open session;
+/// a refusal (nothing runs) shows its reason.
 fn interrupt(app: *App, client: *Client, arena: Allocator) Error!void {
     const session = try arena.dupe(u8, app.current() orelse return);
+    if (app.command_running()) {
+        const item = try arena.dupe(u8, app.shell_item());
+        const params: wire.Params(.@"command/interrupt") = .{ .session = session, .item = item };
+        _ = client.call(arena, .@"command/interrupt", params) catch |err| switch (err) {
+            error.Remote => return app.composer.refused(&client.last_error),
+            else => |other| return other,
+        };
+        return;
+    }
     _ = client.call(arena, .@"turn/interrupt", .{ .session = session }) catch |err| switch (err) {
         error.Remote => return app.composer.refused(&client.last_error),
         else => |other| return other,
     };
+}
+
+/// `request/respond` with the card's answer. The card hides until `request.resolved` comes; a
+/// refusal (another client answered first) shows its reason.
+fn respond(app: *App, client: *Client, arena: Allocator, answer: card_file.Answer) Error!void {
+    const session = try arena.dupe(u8, app.current() orelse return);
+    const request = try arena.dupe(u8, app.card.request());
+    const index = app.timeline.find(request) orelse return;
+    const view = app.timeline.row(index);
+    const decision = try card_file.decision_json(arena, &app.card, view, answer);
+    app.card.answered = true;
+    const params: wire.Params(.@"request/respond") = .{
+        .session = session,
+        .request = request,
+        .decision = decision,
+    };
+    _ = client.call(arena, .@"request/respond", params) catch |err| switch (err) {
+        error.Remote => return app.composer.refused(&client.last_error),
+        else => |other| return other,
+    };
+}
+
+/// The palette's lists of the open session: its commands and skills, and the models. A
+/// refusal of one shows its reason; the palette keeps what came.
+fn load_palette(app: *App, client: *Client, arena: Allocator) Error!void {
+    const session = try arena.dupe(u8, app.current() orelse return);
+    const params: wire.SessionParams = .{ .session = session };
+    var commands: wire.CommandsListResult = .{};
+    if (client.call(arena, .@"commands/list", params)) |listed| {
+        commands = listed;
+    } else |err| switch (err) {
+        error.Remote => app.composer.refused(&client.last_error),
+        else => |other| return other,
+    }
+    var models: wire.ModelListResult = .{};
+    if (client.call(arena, .@"model/list", params)) |listed| {
+        models = listed;
+    } else |err| switch (err) {
+        error.Remote => app.composer.refused(&client.last_error),
+        else => |other| return other,
+    }
+    try app.palette.fill(app.gpa, commands, models);
+}
+
+/// `settings/write` of the palette's choice at the session layer. The status row shows the
+/// new value when `settings.updated` comes; the notice says what was set.
+fn write_setting(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    chosen: palette_file.Chosen,
+) Error!void {
+    const session = try arena.dupe(u8, app.current() orelse return);
+    var key: []const u8 = undefined;
+    var value: wire.Value = undefined;
+    switch (chosen) {
+        .model => |index| {
+            if (index >= app.palette.entries.items.len) return;
+            const name = app.palette.text(app.palette.entries.items[index].name);
+            key = "model";
+            value = .{ .string = try arena.dupe(u8, name) };
+        },
+        .setting => |setting| {
+            const entry = &status_file.SETTINGS[setting.setting];
+            key = entry.key;
+            value = status_file.value_json(entry, setting.value);
+        },
+    }
+    const params: wire.Params(.@"settings/write") = .{
+        .session = session,
+        .scope = .session,
+        .key = key,
+        .value = value,
+    };
+    _ = client.call(arena, .@"settings/write", params) catch |err| switch (err) {
+        error.Remote => return app.composer.refused(&client.last_error),
+        else => |other| return other,
+    };
+    const shown = switch (value) {
+        .string => |name| name,
+        .bool => |on| if (on) "on" else "off",
+        else => "",
+    };
+    app.composer.set_notice(.info, "{s}: {s} for this session", .{ key, shown });
+}
+
+/// `x-ymir/files/find` for the composer's `@` word. A refusal (a busy search) shows its
+/// reason; the list asks again when the word changes.
+fn find_files(app: *App, client: *Client, arena: Allocator) Error!void {
+    const session = try arena.dupe(u8, app.current() orelse return);
+    if (!app.finder.active) return;
+    app.finder.asked = true;
+    const params: wire.Params(.@"x-ymir/files/find") = .{
+        .session = session,
+        .query = try arena.dupe(u8, app.finder.query()),
+        .limit = FIND_LIMIT,
+    };
+    const found = client.call(arena, .@"x-ymir/files/find", params) catch |err| switch (err) {
+        error.Remote => return app.composer.refused(&client.last_error),
+        else => |other| return other,
+    };
+    try app.finder.set_paths(app.gpa, found.paths);
 }
 
 /// An event of the open session goes into its timeline; its status goes to the list. On
@@ -103,5 +258,24 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
     if (!std.mem.eql(u8, event.session, id)) return .ignored;
     const change = try app.timeline.apply(scratch, event);
     if (change == .applied) app.set_status(id, app.timeline.session_status);
-    return change;
+    switch (event.type) {
+        .@"settings.updated" => {
+            const data = decode(wire.SettingsUpdatedData, scratch, event.data) orelse return change;
+            app.status.set_setting(data.key, data.value);
+            return .applied;
+        },
+        .@"stats.updated" => {
+            const data = decode(wire.StatsUpdatedData, scratch, event.data) orelse return change;
+            app.status.update_stats(data);
+            return .applied;
+        },
+        else => return change,
+    }
+}
+
+/// The data of an event for the status row; null: it does not decode, and the row keeps what
+/// it had.
+fn decode(comptime T: type, scratch: Allocator, data: wire.Value) ?T {
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    return std.json.parseFromValueLeaky(T, scratch, data, options) catch null;
 }

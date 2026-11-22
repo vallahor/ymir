@@ -1,7 +1,10 @@
-//! The app state and its frame: the session sidebar, the timeline of the open session and the
-//! composer at the bottom. The frame reads its keys from the ymui context and draws with ymui
-//! elements and the frame's Metrics only; it does no I/O. What needs the server (open a
-//! session, make one, send a prompt, interrupt a turn) waits in `intent` for `link.perform`.
+//! The app state and its frame: the session sidebar, the timeline of the open session, the
+//! composer and the status row at the bottom, and one popup over them: the card of an open
+//! request, the `/` palette or the `@` file list. The frame reads its keys from the ymui context
+//! and draws with ymui elements and the frame's Metrics only; it does no I/O. What needs the
+//! server (open a session, make one, send a prompt or a shell line, interrupt, answer a
+//! request, load the palette, write a setting, find files) waits in `intent` for
+//! `link.perform`.
 
 const std = @import("std");
 const ymui = @import("ymui");
@@ -10,6 +13,10 @@ const sidebar = @import("sidebar.zig");
 const timeline_view = @import("timeline_view.zig");
 const markdown = @import("markdown.zig");
 const composer_file = @import("composer.zig");
+const card_file = @import("card.zig");
+const palette_file = @import("palette.zig");
+const finder_file = @import("finder.zig");
+const status_file = @import("status.zig");
 
 const wire = ymir_client.wire;
 const Allocator = std.mem.Allocator;
@@ -23,6 +30,8 @@ pub const SESSIONS_MAX: u32 = 1024;
 pub const SESSION_ID_BYTES_MAX: u32 = ymir_client.client.SESSION_ID_BYTES_MAX;
 /// A longer title shows its start.
 pub const TITLE_BYTES_MAX: u32 = 256;
+/// A longer item id of a shell line is not kept: Escape does not interrupt that line.
+pub const ITEM_ID_BYTES_MAX: u32 = 128;
 
 pub const Error = ymui.context.Error || Allocator.Error;
 pub const FrameError = Error || error{LayoutFailed};
@@ -34,6 +43,13 @@ pub const Pane = enum(u8) { sidebar, timeline, composer };
 /// Whether the sidebar shows: `auto` from the frame's width; Ctrl+B sets `shown` or `hidden`.
 pub const SidebarChoice = enum(u8) { auto, shown, hidden };
 
+/// Where a popup shows: `modal` floats it over the frame in a layer; `flow` puts it in the
+/// frame's flow above the composer, and the timeline gives it the lines.
+pub const PopupStyle = enum(u8) { modal, flow };
+
+/// The popup of a frame; at most one shows.
+pub const Popup = enum(u8) { none, card, palette, finder };
+
 /// What the frame asks of the server.
 pub const Intent = union(enum) {
     none,
@@ -43,8 +59,16 @@ pub const Intent = union(enum) {
     create,
     /// Send the composer's text: `turn/start` (with no open session, make one first).
     submit,
-    /// Interrupt the running turn.
+    /// Interrupt the running shell line, else the running turn.
     interrupt,
+    /// Answer the request of the card: `request/respond`.
+    respond: card_file.Answer,
+    /// Load the palette's lists: `commands/list` and `model/list`.
+    palette_load,
+    /// The palette's choice: `settings/write` at the session layer.
+    write_setting: palette_file.Chosen,
+    /// The files for the composer's `@` word: `x-ymir/files/find`.
+    find_files,
 };
 
 /// What a key does in the app.
@@ -85,6 +109,14 @@ pub const App = struct {
     timeline: Timeline,
     view: timeline_view.View = .{},
     composer: composer_file.Composer = .{},
+    popup_style: PopupStyle = .modal,
+    card: card_file.Card = .{},
+    palette: palette_file.Palette = .{},
+    finder: finder_file.Finder = .{},
+    status: status_file.Status = .{},
+    /// The item of the last shell line this app sent, for Escape.
+    shell_item_bytes: [ITEM_ID_BYTES_MAX]u8 = undefined,
+    shell_item_len: u8 = 0,
     intent: Intent = .none,
 
     pub fn init(gpa: Allocator) App {
@@ -97,6 +129,8 @@ pub const App = struct {
         app.timeline.deinit();
         app.view.deinit(app.gpa);
         app.composer.deinit(app.gpa);
+        app.palette.deinit(app.gpa);
+        app.finder.deinit(app.gpa);
         app.* = undefined;
     }
 
@@ -180,6 +214,35 @@ pub const App = struct {
         app.current_len = @intCast(id.len);
         if (app.find_session(id)) |index| app.selected = index;
         app.view.reset();
+        app.status.clear();
+        app.palette.forget();
+        app.shell_item_len = 0;
+    }
+
+    /// Keeps the item of a sent shell line; a longer id is not kept.
+    pub fn set_shell_item(app: *App, id: []const u8) void {
+        if (id.len > ITEM_ID_BYTES_MAX) {
+            app.shell_item_len = 0;
+            return;
+        }
+        @memcpy(app.shell_item_bytes[0..id.len], id);
+        app.shell_item_len = @intCast(id.len);
+    }
+
+    pub fn shell_item(app: *const App) []const u8 {
+        return app.shell_item_bytes[0..app.shell_item_len];
+    }
+
+    /// The shell line this app sent runs.
+    pub fn command_running(app: *const App) bool {
+        if (app.shell_item_len == 0) return false;
+        const index = app.timeline.find(app.shell_item()) orelse return false;
+        return app.timeline.row(index).state == .running;
+    }
+
+    /// Asks the server for `intent` unless the frame asked for another one first.
+    fn ask(app: *App, intent: Intent) void {
+        if (app.intent == .none) app.intent = intent;
     }
 
     /// The intent of the last frames, which the caller now performs.
@@ -204,34 +267,156 @@ pub const App = struct {
     }
 
     /// The frame for `ymui.renderer.run_frame` (its `build`): keys first, then the screens.
+    /// A popup takes the keys before the panes: the card and the palette take them all.
     pub fn run(app: *App, ctx: *Context) Error!void {
         const frame_metrics = &ctx.metrics;
-        app.take_keys(ctx);
+        app.track_focus(ctx);
+        const card_row: ?u32 = if (app.current() != null) app.card.sync(&app.timeline) else null;
+        if (card_row) |row| {
+            const view = app.timeline.row(row);
+            if (app.card.take_keys(ctx, view)) |answer| app.ask(.{ .respond = answer });
+        } else if (app.palette.shown) {
+            if (app.palette.take_keys(ctx, &app.status)) |action| app.palette_action(action);
+        } else {
+            if (app.focus == .composer) app.finder_keys(ctx);
+            app.take_keys(ctx);
+            // `/` opened the palette: it takes the keys of this frame that came after it.
+            if (app.palette.shown) {
+                if (app.palette.take_keys(ctx, &app.status)) |action| app.palette_action(action);
+            }
+        }
+        const popup: Popup = if (card_row != null)
+            .card
+        else if (app.palette.shown)
+            .palette
+        else if (app.finder.visible() and app.focus == .composer)
+            .finder
+        else
+            .none;
         const show_sidebar = app.sidebar_visible(frame_metrics);
         const lines_total = frame_metrics.lines_in(frame_metrics.size.height);
-        const prompt_lines = @min(app.composer.frame_lines(ctx), lines_total);
+        const status_lines: u16 = @min(1, lines_total);
+        const prompt_lines = @min(app.composer.frame_lines(ctx), lines_total - status_lines);
+        const flow_lines: u16 = switch (app.popup_style) {
+            .modal => 0,
+            .flow => app.popup_lines(popup, card_row),
+        };
         _ = try ymui.row_begin(ctx, @src(), .{ .tag = "app", .width = .grow, .height = .grow, .fill = .background });
         if (show_sidebar) try sidebar.draw(app, ctx, lines_total, app.focus == .sidebar);
         _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
-        if (lines_total > prompt_lines) {
+        const below = prompt_lines + status_lines + flow_lines;
+        if (lines_total > below) {
             try timeline_view.draw(&app.view, app.gpa, &app.timeline, ctx, .{
-                .lines = lines_total - prompt_lines,
+                .lines = lines_total - below,
                 .focused = app.focus == .timeline,
                 .open = app.current() != null,
             });
         }
+        if (popup == .card or popup == .palette) try app.draw_popup(ctx, popup, card_row);
+        // The file list floats above the composer: its box is the list's parent.
+        _ = try ymui.column_begin(ctx, @src(), .{ .tag = "composer_area", .width = .grow });
+        if (popup == .finder) try app.draw_popup(ctx, popup, card_row);
         const typed = try app.composer.draw(app.gpa, ctx, .{
-            .focused = app.focus == .composer,
+            .focused = app.focus == .composer and (popup == .none or popup == .finder),
             .lines_max = prompt_lines,
         });
+        ymui.column_end(ctx);
         if (typed.focused) app.focus = .composer;
-        if (typed.submitted and app.intent == .none) app.intent = .submit;
+        if (typed.submitted) app.ask(.submit);
+        if (app.finder.follow(app.composer.text()) and app.current() != null) app.ask(.find_files);
+        if (status_lines > 0) try app.status.draw(ctx, app.turn_running());
         ymui.column_end(ctx);
         ymui.row_end(ctx);
-        app.late_keys(ctx);
+        switch (popup) {
+            .card => app.card.swallow_keys(ctx),
+            .palette => {},
+            .none, .finder => app.late_keys(ctx),
+        }
     }
 
-    /// The keys no element took: Escape interrupts the running turn.
+    /// The lines a popup takes in the frame flow.
+    fn popup_lines(app: *const App, popup: Popup, card_row: ?u32) u16 {
+        return switch (popup) {
+            .none => 0,
+            .card => app.card.frame_lines(app.timeline.row(card_row.?)),
+            .palette => app.palette.frame_lines(&app.status),
+            .finder => app.finder.frame_lines(),
+        };
+    }
+
+    /// The popup in a layer (`modal`) or in a bordered box of the flow (`flow`).
+    fn draw_popup(app: *App, ctx: *Context, popup: Popup, card_row: ?u32) Error!void {
+        var options: ymui.layer.LayerOptions = switch (popup) {
+            .none => return,
+            .card => .{ .layer = .modal, .placement = .center },
+            .palette => .{ .layer = .modal, .placement = .top },
+            .finder => .{ .layer = .menu, .placement = .above },
+        };
+        options.card.tag = @tagName(popup);
+        switch (app.popup_style) {
+            .modal => _ = try ymui.layer_begin(ctx, @src(), options),
+            .flow => {
+                var card = options.card;
+                card.width = .grow;
+                _ = try ymui.box_begin(ctx, @src(), card);
+            },
+        }
+        switch (popup) {
+            .none => unreachable,
+            .card => {
+                const view = app.timeline.row(card_row.?);
+                if (try app.card.draw(ctx, view)) |answer| app.ask(.{ .respond = answer });
+            },
+            .palette => try app.palette.draw(ctx, &app.status),
+            .finder => try app.finder.draw(ctx),
+        }
+        switch (app.popup_style) {
+            .modal => ymui.layer_end(ctx),
+            .flow => ymui.box_end(ctx),
+        }
+    }
+
+    /// The terminal's focus: the spinner turns only while the terminal has it.
+    fn track_focus(app: *App, ctx: *Context) void {
+        for (ctx.frame_events()) |event| {
+            switch (event.data) {
+                .focus_gained => app.status.terminal_focused = true,
+                .focus_lost => app.status.terminal_focused = false,
+                else => {},
+            }
+        }
+    }
+
+    /// The `@` list's keys; a chosen path takes the place of the word.
+    fn finder_keys(app: *App, ctx: *Context) void {
+        const chosen = app.finder.take_keys(ctx) orelse return;
+        const word = finder_file.at_word(app.composer.text()) orelse return;
+        var path_buffer: [finder_file.PATH_BYTES_MAX + 1]u8 = undefined;
+        const value = std.mem.print(&path_buffer, "{s} ", .{chosen}) catch return;
+        app.composer.replace_end(@intCast(word.len), value);
+        app.finder.active = false;
+        ctx.refresh(@src());
+    }
+
+    /// What the palette's Enter chose: a command goes into the composer; a model or a value
+    /// goes to the server.
+    fn palette_action(app: *App, action: palette_file.Action) void {
+        switch (action) {
+            .insert => |index| {
+                const entry = app.palette.entries.items[index];
+                const name = app.palette.text(entry.name);
+                var buffer: [palette_file.STORE_BYTES_MAX / 1024]u8 = undefined;
+                const slash = if (std.mem.startsWith(u8, name, "/")) "" else "/";
+                const value = std.mem.print(&buffer, "{s}{s} ", .{ slash, name }) catch name;
+                app.composer.set_text(value);
+                app.focus = .composer;
+            },
+            .chosen => |chosen| app.ask(.{ .write_setting = chosen }),
+            .level, .values => {},
+        }
+    }
+
+    /// The keys no element took: Escape interrupts the running shell line or turn.
     fn late_keys(app: *App, ctx: *Context) void {
         for (ctx.frame_events()) |*event| {
             if (event.handled) continue;
@@ -240,9 +425,9 @@ pub const App = struct {
                 else => continue,
             };
             if (key.code != .escape or !key.mods.is_none()) continue;
-            if (!app.turn_running()) continue;
+            if (!app.turn_running() and !app.command_running()) continue;
             ctx.handle(event, @src());
-            if (app.intent == .none) app.intent = .interrupt;
+            app.ask(.interrupt);
         }
     }
 
@@ -257,6 +442,14 @@ pub const App = struct {
                 else => continue,
             };
             const pane = app.focus;
+            if (pane == .composer and app.opens_palette(key)) {
+                ctx.handle(event, @src());
+                app.palette.open();
+                if (!app.palette.loaded) app.ask(.palette_load);
+                // The palette takes the frame's other keys from the next frame on.
+                ctx.refresh(@src());
+                return;
+            }
             const key_command = command_of(key, pane) orelse continue;
             ctx.handle(event, @src());
             switch (key_command) {
@@ -274,6 +467,12 @@ pub const App = struct {
                 },
             }
         }
+    }
+
+    /// `/` in an empty composer of an open session opens the palette.
+    fn opens_palette(app: *const App, key: ymui.event.Key) bool {
+        if (key.code != .codepoint or key.codepoint != '/' or !key.mods.is_none()) return false;
+        return app.composer.len == 0 and app.current() != null;
     }
 
     fn sidebar_key(app: *App, key_command: KeyCommand) void {

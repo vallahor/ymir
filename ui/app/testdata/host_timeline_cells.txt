@@ -1,6 +1,6 @@
 frame cell 80x16
 rectangle 0,0 80x16 color=background radius=none tag=app
-scissor_start 0,0 80x13
+scissor_start 0,0 80x12
 text 0,0 1x1 role=ui color=accent "›"
 text 2,0 5x1 role=ui color=strong "hello"
 text 0,1 1x1 role=ui color=muted "›" icon=chevron_right
@@ -11,8 +11,14 @@ text 0,3 5x1 role=ui color=text "Done:"
 rectangle 0,4 80x1 color=surface radius=none
 text 0,4 2x1 role=mono color=text "hi"
 scissor_end 0,0 0x0
-scissor_start 0,13 80x3
-rectangle 0,13 80x3 color=surface radius=none tag=prompt
-border 0,13 80x3 color=focus kind=focus radius=none width=1,1,1,1 tag=prompt
+scissor_start 0,12 80x3
+rectangle 0,12 80x3 color=surface radius=none tag=prompt
+border 0,12 80x3 color=focus kind=focus radius=none width=1,1,1,1 tag=prompt
 scissor_end 0,0 0x0
-caret 1,14 1x1 shape=bar
+scissor_start 0,15 80x1
+text 47,15 6x1 role=ui color=text "fake/m" tag=status_model
+text 54,15 4x1 role=ui color=accent "auto" tag=status_mode
+text 59,15 15x1 role=ui color=muted "-/200.0k tokens" tag=status_tokens
+text 75,15 5x1 role=ui color=muted "$0.00" tag=status_cost
+scissor_end 0,0 0x0
+caret 1,13 1x1 shape=bar
