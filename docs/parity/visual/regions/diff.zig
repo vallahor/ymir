@@ -45,14 +45,14 @@ fn hunk(r: *a.Report, ctx: *const a.Context, comptime id: []const u8, marker: []
         if (cmd.kind != .text or cmd.z != 0 or pane == null or !pane.?.contains(cmd.box.center())) continue;
         if (@abs(cmd.box.center().y - v.box.center().y) > 0.5) continue;
         if (g) |num| if (cmd.box.x <= num.box.x) continue;
-        const run = ctx.event_text(cmd.kind.text.text);
-        if (run.len > bytes.len - used) {
+        const span = ctx.event_text(cmd.kind.text.text);
+        if (span.len > bytes.len - used) {
             mono = false;
             break;
         }
         if (first == null) first = cmd.box;
-        @memcpy(bytes[used..][0..run.len], run);
-        used += run.len;
+        @memcpy(bytes[used..][0..span.len], span);
+        used += span.len;
         mono = mono and cmd.data != .none and ctx.data.items[@backingInt(cmd.data)].role == .mono;
     };
     r.string(id ++ "-line", line, bytes[0..used]);

@@ -16,10 +16,10 @@ fn label(ctx: *const a.Context, prefix: []const u8) ?Run {
 }
 
 fn inspect_label(r: *a.Report, ctx: *const a.Context, comptime name: []const u8, prefix: []const u8, want: []const u8, rect: a.Rect) ?a.Rect {
-    const run = label(ctx, prefix);
-    r.string(name ++ "-text", want, if (run) |v| v.text else "missing");
-    r.string(name ++ "-face", "ui", if (run) |v| v.role else "missing");
-    const actual = if (run) |v| v.box else null;
+    const drawn = label(ctx, prefix);
+    r.string(name ++ "-text", want, if (drawn) |v| v.text else "missing");
+    r.string(name ++ "-face", "ui", if (drawn) |v| v.role else "missing");
+    const actual = if (drawn) |v| v.box else null;
     r.rect(name ++ "-rect", rect, actual, 0.5);
     return actual;
 }
