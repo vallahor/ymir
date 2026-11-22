@@ -1,5 +1,7 @@
 # Asserções sobre o texto entregue ao provedor
 
+**Revisão seguinte:** [Gate por asserção e resultados dos casos 42 e 43](provider-gate.md). A análise abaixo registra as capturas anteriores à correção.
+
 **Resultado:** não há base para aceitar as duas diferenças integrais. No caso 42, B3 permite atualizar a descrição de um nome conhecido, não transformá-lo em desconhecido sem justificar a resolução do nome. No caso 43, B9 explica quatro mudanças de validação. B6 explica a troca de rota, mas não especifica, por si só, os cinco resultados de Git nem todos os bytes do rastreio.
 
 As entradas são `65c4b63f8:testdata/native_eval/vm_golden.jsonl:42–43` no repositório Odin. A norma citada abaixo é `2b6ac8049:docs/design/zig-port/03-codemode-harness.md`, § 2.12. As capturas são do servidores reais com provedor simulado no ensaio isolado, não do catálogo fictício desse JSONL. `R` e `Z` indicam linhas físicas inclusivas de `vm_N.ref.txt` e `vm_N.zig.txt` em `.ymir/local/runs/yw_b93885aadffaac3d/provider_bytes_final/`. A comparação inclui as continuações, o JSON, linhas vazias e o guia até o fim do arquivo. Não se normalizou o conteúdo. `differential_final.log:2,7` registra `is_error=false` em ambos os lados nos dois casos; isso não torna iguais os resultados de `pcall` dentro do script.

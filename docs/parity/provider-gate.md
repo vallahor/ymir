@@ -2,6 +2,14 @@
 
 This gate compares the tool message delivered to the provider by two isolated hosts. It does not use the VM fake's tool echo as a provider result. `tools/codemode_parity.lua` checks `is_error=false` on both arms, then splits each **complete** message into assertion rows. It rejects a missing or extra row, a wrong reference span, and a mismatch anywhere in the expected row. Agreement between the two hosts cannot bypass a changed contract. The unchanged input scripts still come from VM rows 42 and 43.
 
+## Gate result
+
+The run at `4445175` passed 40/40 provider rows for case 42 and 75/75 for case 43. Each also passed its independent `is_error` check. Cases 17 and 57 passed their exact B5 and B4 comparisons. No selected case failed to run. As a negative control, the pre-fix candidate failed precisely g1, g2, g4, g7 and d1 in the comparison of case 43 before the rename-note change.
+
+The native VM compared the complete expected text and ordered calls: 60 passed, 0 failed. `zig build check -j1` passed 77/77 steps. The affected test selection passed 26/26 tests. The tested `ymir-server` has SHA-256 `a46a40f3d53a0974b30676995e0932947c6f17c148f11b9d410cbbfdf17891cb`.
+
+Artifacts are in `.ymir/local/runs/yw_e5f29098d4998937/` in the project root: `differential.log` (one verdict per row), `captures/` (complete normalized messages), `negative43.log`, `check.log`, `affected.log` and `vm.log`. These results close the two provider differences in the original audit; they do not establish parity for other missing assertion sets.
+
 ## Discovery (case 42)
 
 [`tools/parity_vm42.json`](../../tools/parity_vm42.json) is the per-row table: assertion, inclusive reference lines, expected bytes and source. No `expected` member means the whole indicated row must equal the live reference. Rows for known tools pin the catalog schema, including field order, required flags, description and the encoded contract. Rows for helpers cite argument validation and result construction. They do not derive the expectation from a provider capture. The [audit table](provider-assertions.md) gives the pre-fix line numbers of both captures.
