@@ -59,7 +59,10 @@ fn chip_widths(metrics: *const ymui.Metrics, card: f32, advances: Widths) Widths
     const access = 2 * inset + @min(264 * scale, advances.access + extra);
     if (model + access <= room) return .{ .model = model, .access = access };
     const ratio = room / (model + access);
-    return .{ .model = @max(40 * scale, ratio * model), .access = @max(40 * scale, ratio * access) };
+    return .{
+        .model = @max(40 * scale, ratio * model),
+        .access = @max(40 * scale, ratio * access),
+    };
 }
 
 pub fn draw(
