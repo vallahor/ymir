@@ -774,6 +774,9 @@ fn script_frame(comptime name: []const u8, frame_metrics: Metrics) !void {
     _ = try t.settle(ctx, &app);
     try testing.expect(std.mem.find(u8, t.recorded(), "Hide Work") != null);
     try testing.expect(std.mem.find(u8, t.recorded(), "code=keyword") != null);
+    // The footer leaves less room for the script. Follow the turn to see its nested edit.
+    app.view.key(&app.timeline, .follow);
+    _ = try t.settle(ctx, &app);
     try testing.expect(std.mem.find(u8, t.recorded(), "color=diff_add") != null);
     try testing.expect(std.mem.find(u8, t.recorded(), "color=diff_remove") != null);
     try expect_golden(name, t.recorded());
