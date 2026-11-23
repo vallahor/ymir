@@ -10,6 +10,7 @@ const Id = @import("id.zig").Id;
 const style = @import("style.zig");
 const themes = @import("themes.zig");
 const cells = @import("cells.zig");
+const renderer = @import("renderer.zig");
 
 const Rect = metrics.Rect;
 const Span = event.Span;
@@ -393,7 +394,7 @@ pub const UserData = struct {
     /// Between hover endpoints, the fill lies between two theme colors.
     fill_override: ?Rgba = null,
     shine: ?Sweep = null,
-    image: ?Image = null,
+    image: ?ImageLayout = null,
     contents: Span = .empty,
     text_width: TextWidth = .label,
     link: Span = .empty,
@@ -416,6 +417,22 @@ pub const Image = struct {
     source: ?ImageId = null,
     /// The source crop in normalized coordinates, from the top left.
     uv: Rect = FULL_UV,
+    fallback: ?ImageFallback = null,
+};
+
+pub const ImageFallback = struct {
+    /// The full viewport, before fitting the image.
+    box: Rect = .{},
+    text: Span,
+    text_size: metrics.Size,
+    text_color: Rgba,
+    radius: f32,
+};
+
+pub const ImageLayout = struct {
+    payload: Image,
+    /// Destination relative to the viewport. Null keeps the entire viewport.
+    box: ?Rect = null,
 };
 
 pub const DataIndex = enum(u32) { none = std.math.maxInt(u32), _ };
@@ -680,6 +697,19 @@ pub fn dispatch(frame: *const Frame, target: anytype) @TypeOf(target.*).Error!vo
             else => {},
         };
         switch (command.kind) {
+            .image => |image| {
+                if (frame.metrics.unit == .cell) {
+                    if (renderer.image_fallback(command, image, .cell)) |fallback| {
+                        try target.rectangle(frame, &fallback.fill, fallback.fill.kind.rectangle);
+                        const axes = fallback.clip.kind.scissor_start;
+                        try target.scissor_start(frame, &fallback.clip, axes);
+                        try target.text(frame, &fallback.caption, fallback.caption.kind.text);
+                        try target.scissor_end(frame, &fallback.clip, {});
+                        continue;
+                    }
+                }
+                try target.image(frame, command, image);
+            },
             .shape => |index| if (@hasDecl(Target, "shape")) {
                 try target.shape(frame, command, index);
             } else if (braille) {

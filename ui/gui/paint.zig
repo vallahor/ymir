@@ -741,19 +741,28 @@ pub fn Painter(comptime Backend: type) type {
 
         pub fn image(
             p: *P,
-            _: *const Frame,
+            frame: *const Frame,
             command: *const Command,
             payload: ymui.command.Image,
         ) Error!void {
             const rect = pixel_rect(command.box, p.scale.density);
-            if (rect.is_empty()) return;
-            if (p.depth > 0 and rect.intersect(p.clips[p.depth - 1]).is_empty()) return;
+            const visible = if (p.depth == 0) rect else rect.intersect(p.clips[p.depth - 1]);
             if (@hasDecl(Backend, "draw_source")) {
-                if (p.resources.images) |images| if (payload.source) |source| {
-                    if (try p.backend.draw_source(images, source, payload.uv, rect)) return;
+                if (!visible.is_empty()) if (p.resources.images) |images| {
+                    if (payload.source) |source| {
+                        if (try p.backend.draw_source(images, source, payload.uv, rect)) return;
+                    }
                 };
             }
-            if (payload.color.a != 0) try p.backend.fill(rect, payload.color);
+            if (ymui.renderer.image_fallback(command, payload, .pixel)) |fallback| {
+                const axes = fallback.clip.kind.scissor_start;
+                try p.rectangle(frame, &fallback.fill, fallback.fill.kind.rectangle);
+                try p.scissor_start(frame, &fallback.clip, axes);
+                try p.text(frame, &fallback.caption, fallback.caption.kind.text);
+                try p.scissor_end(frame, &fallback.clip, {});
+            } else if (!visible.is_empty() and payload.color.a != 0) {
+                try p.backend.fill(rect, payload.color);
+            }
         }
 
         fn composer_hill(p: *P, box: Rect, hill: ymui.command.ComposerHill) Error!void {

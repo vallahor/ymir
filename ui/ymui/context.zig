@@ -1353,11 +1353,27 @@ test "surface pairing: equal sibling bounds do not join owners or clip scopes" {
     }
 }
 
-fn image_data(ctx: *const Context, render: clay.ImageRenderData) command.Image {
+fn image_data(
+    ctx: *const Context,
+    render: clay.ImageRenderData,
+    box: *Rect,
+) command.Image {
     // Clay carries an encoded frame index, never a pointer to an image or its bytes.
     const encoded = @intFromPtr(render.image_data);
     if (encoded > 0 and encoded <= ctx.data.items.len) {
-        if (ctx.data.items[encoded - 1].image) |image| return image;
+        if (ctx.data.items[encoded - 1].image) |image| {
+            var payload = image.payload;
+            if (payload.fallback) |*fallback| fallback.box = box.*;
+            if (image.box) |dest| {
+                box.* = .{
+                    .x = box.x + dest.x,
+                    .y = box.y + dest.y,
+                    .width = dest.width,
+                    .height = dest.height,
+                };
+            }
+            return payload;
+        }
     }
     return .{ .color = rgba(render.background_color) };
 }
@@ -1367,6 +1383,13 @@ fn convert(ctx: *const Context, source: *const clay.RenderCommand) ?Command {
     const data: UserData = if (index == .none) .{} else ctx.data.items[@backingInt(index)];
     const theme = &ctx.options.theme;
     const render = &source.render_data;
+    const clay_box = source.bounding_box;
+    var box: Rect = .{
+        .x = clay_box.x,
+        .y = clay_box.y,
+        .width = clay_box.width,
+        .height = clay_box.height,
+    };
     const kind: Command.Kind = switch (source.command_type) {
         .none => return null,
         .rectangle => .{ .rectangle = .{
@@ -1395,7 +1418,7 @@ fn convert(ctx: *const Context, source: *const clay.RenderCommand) ?Command {
             .text = ctx.span_of(render.text.string_contents),
             .color = theme.text_rgba(data.color, data.code),
         } },
-        .image => .{ .image = image_data(ctx, render.image) },
+        .image => .{ .image = image_data(ctx, render.image, &box) },
         .scissor_start => .{ .scissor_start = .{
             .horizontal = render.clip.horizontal,
             .vertical = render.clip.vertical,
@@ -1408,7 +1431,6 @@ fn convert(ctx: *const Context, source: *const clay.RenderCommand) ?Command {
         else
             .{ .color = rgba(render.custom.background_color) } },
     };
-    var box = source.bounding_box;
     if (kind == .rectangle and data.snap_fill_origin) {
         box.x = @round(box.x);
         box.y = @round(box.y);
@@ -1419,7 +1441,7 @@ fn convert(ctx: *const Context, source: *const clay.RenderCommand) ?Command {
         box.height -= 2 * inset;
     }
     return .{
-        .box = .{ .x = box.x, .y = box.y, .width = box.width, .height = box.height },
+        .box = box,
         .z = source.z_index,
         .data = index,
         .kind = kind,

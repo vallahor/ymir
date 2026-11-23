@@ -118,6 +118,46 @@ pub fn run_frame(ctx: *context.Context, renderer: anytype, build: anytype) !comm
     return frame;
 }
 
+pub const ImageFallback = struct {
+    fill: command.Command,
+    caption: command.Command,
+    clip: command.Command,
+};
+
+/// Substitute theme-colored drawing commands without changing the viewport or its layout.
+pub fn image_fallback(
+    item: *const command.Command,
+    image: command.Image,
+    unit: metrics.Unit,
+) ?ImageFallback {
+    const fallback = image.fallback orelse return null;
+    const box = fallback.box;
+    const size = fallback.text_size;
+    const caption_box: metrics.Rect = switch (unit) {
+        .cell => @import("cells.zig").image_caption_box(box, size),
+        .pixel => .{
+            .x = box.x + @max(0, box.width - size.width) / 2,
+            .y = box.y + @max(0, box.height - size.height) / 2,
+            .width = @min(size.width, box.width),
+            .height = size.height,
+        },
+    };
+    return .{
+        .fill = .{ .box = box, .data = item.data, .z = item.z, .kind = .{ .rectangle = .{
+            .color = image.color,
+            .radius = fallback.radius,
+        } } },
+        .caption = .{ .box = caption_box, .z = item.z, .kind = .{ .text = .{
+            .text = fallback.text,
+            .color = fallback.text_color,
+        } } },
+        .clip = .{ .box = box, .z = item.z, .kind = .{ .scissor_start = .{
+            .horizontal = true,
+            .vertical = true,
+        } } },
+    };
+}
+
 const Point = metrics.Point;
 const PathPaint = command.ShapePaint;
 const POINTS_MAX = @import("canvas.zig").POINTS_MAX;
