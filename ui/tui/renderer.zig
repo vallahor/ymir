@@ -198,10 +198,11 @@ pub const Renderer = struct {
             const now = r.clock_ms();
             if (now >= deadline) break;
             const ready = try terminal.wait(@intCast(deadline - now), &.{});
-            if (ready.resize) try r.take_size();
             if (ready.input) try r.read_input();
+            if (r.input_ended) break;
+            if (ready.resize) try r.take_size();
             for (r.parser.take_replies()) |reply| report.add(reply);
-            if (report.done or r.input_ended) break;
+            if (report.done) break;
         }
         r.options.paint.method = report.method();
         if (report.method() == .grapheme_cluster and report.mode_2027 == 2) try terminal.grapheme_clusters_on();
@@ -368,8 +369,9 @@ pub const Renderer = struct {
             timeout = if (timeout) |limit| @min(limit, until) else until;
         }
         const ready = try terminal.wait(timeout, fds[0..handles.len]);
-        if (ready.resize) try r.take_size();
         if (ready.input) try r.read_input();
+        if (r.input_ended) return .timeout;
+        if (ready.resize) try r.take_size();
         try r.parser.flush(r.gpa, r.clock_ms(), &r.event_list);
         // Replies outside the probe have no reader yet.
         _ = r.parser.take_replies();

@@ -80,6 +80,30 @@ pub fn require(gpa: Allocator, io: Io, options: Options) Error!void {
     };
 }
 
+/// Create a short, private root for a host fixture. The caller owns the tree and the path.
+pub fn create_host_root(gpa: Allocator, io: Io) Error![]u8 {
+    if (comptime state_paths.Os.native == .windows) return error.UnsupportedPlatform;
+    const result = std.process.run(gpa, io, .{
+        .argv = &.{ "/usr/bin/env", "-i", "/usr/bin/mktemp", "-d", "/tmp/yh.XXXXXXXX" },
+        .stdout_limit = .limited(64),
+        .stderr_limit = .limited(64),
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.CannotCreateRoot,
+    };
+    defer gpa.free(result.stderr);
+    errdefer gpa.free(result.stdout);
+    if (!result.term.success()) return error.CannotCreateRoot;
+    const path = std.mem.trimEnd(u8, result.stdout, "\n");
+    errdefer Io.Dir.cwd().deleteTree(io, path) catch |err|
+        std.log.warn("host test root {s} stays: {t}", .{ path, err });
+    try check(gpa, io, .{ .root = path }, null);
+    const owned = try gpa.dupe(u8, path);
+    gpa.free(result.stdout);
+    return owned;
+}
+
 /// Create a short private root for test sockets. The caller owns the tree and the path.
 pub fn create(gpa: Allocator, io: Io, failure: ?*Failure) Error![]u8 {
     if (failure) |out| out.path = TEMP_BASE;

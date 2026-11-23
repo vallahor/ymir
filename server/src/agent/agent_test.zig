@@ -1346,6 +1346,39 @@ test "agent core: a cancel during the stream ends the call" {
     try h.finish();
 }
 
+test "agent core: a prompt after a stop sends the resolved mention to the provider" {
+    const replies = [_]fake.Reply{ .hang, .{ .script = .{ .text = "resumed" } } };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var tools: TestTools = .{
+        .text = "{\"items\":[{\"path\":\"a.zig\",\"name\":\"first\",\"kind\":\"function\"," ++
+            "\"first\":1,\"last\":1,\"depth\":0,\"text\":\"fn first() void {}\"}]}",
+    };
+    defer tools.runs.deinit(testing.allocator);
+    h.native.tools = tools.tools();
+    const agent = h.native.agent();
+    try agent.prompt(.{ .text = "Stop this turn" });
+    try h.server.hanging.waitTimeout(testing.io, .{
+        .duration = .{ .raw = .fromSeconds(5), .clock = .awake },
+    });
+    try testing.expect(agent.abort());
+    try testing.expect(agent.next() == null);
+
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try agent.prompt(.{ .text = "Now read @a.zig:first@" });
+    try pull(&h.native, &out, null);
+    try testing.expectEqualStrings("start\ndelta resumed\nend resumed\ndone\n", out.written());
+    try h.finish();
+    try testing.expectEqual(2, h.server.bodies.items.len);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const text = try last_user_text(arena.allocator(), h.server.bodies.items[1]);
+    try testing.expect(std.mem.startsWith(u8, text, "Now read @a.zig:first@\n\n"));
+    try testing.expectEqual(1, std.mem.count(u8, text, "fn first() void {}"));
+}
+
 test "agent core: a failed call is sent again and the turn completes" {
     const replies = [_]fake.Reply{
         .{ .status = .{ .code = 503, .body = "{\"error\":{\"message\":\"busy\"}}" } },
