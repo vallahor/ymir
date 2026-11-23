@@ -159,21 +159,15 @@ fn forms(kit: *GalleryKit, ctx: *Context) Error!void {
     defer field.field_end(ctx);
     std.debug.assert(kit.forms_email_len <= kit.forms_email.len);
     var buffer: input.TextBuffer = .{ .bytes = &kit.forms_email, .len = kit.forms_email_len };
-    {
-        // The embedded input uses this frame until it accepts an invalid state itself.
-        const frame = try ctx.make_id(@src(), .none);
-        const look = element.resolve(ctx, .input, .xs, .{ .invalid = form_field.invalid });
-        try element.styled_open(ctx, frame, look, .{ .width = .grow, .overlay_border = true });
-        defer ctx.close();
-        const result = try input.text_input(ctx, @src(), &buffer, .{
-            .tag = "forms_email",
-            .placeholder = "name@example.com",
-            .height = if (pixel) .{ .fixed = line } else null,
-            .embedded = true,
-            .embedded_padding = .text_pad,
-        });
-        if (result.changed) ctx.refresh(@src());
-    }
+    const result = try input.text_input(ctx, @src(), &buffer, .{
+        .tag = "forms_email",
+        .accessible_label = "Email",
+        .placeholder = "name@example.com",
+        .width = .grow,
+        .height = if (pixel) .{ .fixed = line } else null,
+        .invalid = form_field.invalid,
+    });
+    if (result.changed) ctx.refresh(@src());
     kit.forms_email_len = buffer.len;
 }
 
