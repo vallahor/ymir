@@ -59,6 +59,8 @@ forms_name: [64]u8 = undefined,
 forms_name_len: u32 = 0,
 forms_email: [64]u8 = undefined,
 forms_email_len: u32 = 0,
+forms_notes: [256]u8 = undefined,
+forms_notes_len: u32 = 0,
 
 // values: sliders and number inputs.
 values_level: f32 = 0.4,
@@ -300,6 +302,7 @@ fn forms(kit: *GalleryKit, ctx: *Context) Error!void {
         });
     }
 
+    try kit.forms_textarea(ctx);
     try settings.section_header(ctx, @src(), "Validation", .{});
     const form_field = try field.field_begin(ctx, @src(), .{
         .tag = "forms_email_field",
@@ -321,6 +324,26 @@ fn forms(kit: *GalleryKit, ctx: *Context) Error!void {
     });
     if (result.changed) ctx.refresh(@src());
     kit.forms_email_len = buffer.len;
+}
+
+fn forms_textarea(kit: *GalleryKit, ctx: *Context) Error!void {
+    _ = try element.label(ctx, @src(), "Notes", .{});
+    const width: f32 = if (ctx.metrics.unit == .pixel) 320 * ctx.metrics.line / 20 else 32;
+    const inset: f32 = @floatFromInt(element.box_padding(&ctx.metrics, .text_pad, .hairline));
+    const caret: f32 = @floatFromInt(ctx.metrics.border(.thin));
+    var notes: text_input.TextBuffer = .{ .bytes = &kit.forms_notes, .len = kit.forms_notes_len };
+    _ = try text_input.textarea(ctx, @src(), &notes, .{
+        .input = .{
+            .tag = "forms_notes",
+            .accessible_label = "Notes",
+            .placeholder = "Add a note",
+            .width = .{ .fixed = width },
+            .wrap_width = width - 2 * inset - caret,
+        },
+        .auto_grow = .{ .min_lines = 2, .max_lines = 4 },
+        .counter = .{ .limit = 160 },
+    });
+    kit.forms_notes_len = notes.len;
 }
 
 /// Sliders, range sliders and number inputs.
