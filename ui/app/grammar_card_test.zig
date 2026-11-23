@@ -255,7 +255,7 @@ test "grammar card: the first open asks for the census once; an unmatched slash 
     try screen.settle();
     try testing.expect(!app.palette.shown);
     try testing.expectEqualStrings("/gramm", app.composer.text());
-    try testing.expectEqual(Intent.submit, app.take_intent());
+    try testing.expectEqual(Intent{ .submit = .queue }, app.take_intent());
     try testing.expect(!app.grammars.take_census_wanted());
 }
 
