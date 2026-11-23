@@ -3021,7 +3021,7 @@ test "codemode explore: without handoff no start evidence, the brief's first sea
     // EXPLORE=-handoff: the notice is the brief alone, mapped or not.
     tool.explore.pieces = explore_module.pieces_of("-handoff");
     const brief = "Change add_two.";
-    try testing.expectEqualStrings(brief, try tool.start_notice(arena, brief, &stop));
+    try testing.expectEqualStrings(brief, try tool.start_notice(arena, brief, "", &stop));
     try testing.expectEqualStrings("", try tool.start_evidence(arena, true, &stop));
     const options: codemode.Options = .{
         .stop = &stop,

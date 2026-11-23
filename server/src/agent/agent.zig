@@ -25,6 +25,7 @@ const seam = @import("../runner/agent.zig");
 const types = @import("../providers/types.zig");
 const transport = @import("../providers/transport.zig");
 const adapter = @import("../providers/adapter.zig");
+pub const Login = @import("login.zig");
 const chat = @import("../providers/chat.zig");
 const protocol = @import("../wire/protocol.zig");
 const OwnedInput = @import("../runner/OwnedInput.zig");
@@ -259,7 +260,7 @@ pub const ModelRoute = struct {
     credential: adapter.Credential = .{},
     model: []const u8,
     thinking: ?thinking_module.Level = null,
-    login: ?transport.Login = null,
+    login: ?Login = null,
 };
 
 pub const ModelPick = struct {
@@ -297,6 +298,8 @@ pub const Config = struct {
     /// The outcome pieces on (`YMIR_OUTCOME`): the guide reads them.
     outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
     transport: transport.Options = .{},
+    /// The host-managed login of the model; null: the credential is sent as it is.
+    login: ?Login = null,
     /// Cache keepwarm (the descriptor must offer it too).
     keepwarm: bool = true,
     /// Prices a call whose provider reports no cost (ymir.db's model_price).
@@ -310,6 +313,8 @@ pub const Config = struct {
     /// `YMIR_RUN_STATS`: a `call_stats` line per request and a `run_stats` line per turn go to
     /// this file. Empty: off.
     run_stats: []const u8 = "",
+    /// The planner of this session, if a rewind can save its brief.
+    rewind_plan: ?rewind_module.Plan = null,
     /// The `thinking` setting: what each request sends, in its provider's form.
     thinking: thinking_module.Level = .adaptive,
     /// The tools mode of the model (`tools_mode`, `tools_mode_models`, `YMIR_TOOLS`).
@@ -327,6 +332,8 @@ const Kind = enum {
     failure,
     done,
     notice,
+    warning,
+    note,
     compaction,
     retry_start,
     retry_end,
@@ -348,6 +355,8 @@ const Item = struct {
     user_mode: protocol.TurnMode = .steer,
     mention_original_bytes: i64 = 0,
     provider_end: ?transport.Ended = null,
+    /// The level of a `.note`.
+    note_level: Login.Level = .info,
 
     fn free(item: *Item, gpa: Allocator) void {
         if (item.user_input) |*input| input.deinit(gpa);
@@ -416,6 +425,8 @@ const Item = struct {
             .retry_start => .{ .retry_start = item.retry.start },
             .retry_end => .{ .retry_end = item.retry.end },
             .notice => .{ .notice = item.a },
+            .warning => .{ .warning = item.a },
+            .note => .{ .note = .{ .level = item.note_level, .text = item.a } },
             .compaction => .{ .compaction = .{
                 .summary = item.a,
                 .tokens_before = item.audit,
@@ -621,7 +632,7 @@ fn vt_notice(context: *anyopaque, value: seam.Notice) error{OutOfMemory}!void {
     native.lock();
     defer native.unlock();
     if (native.steers.items.len >= STEERS_MAX) return;
-    try native.add_steer(.{ .text = value.text }, value.skill, null);
+    try native.add_steer(.{ .text = value.text }, value.skill, null, value.literal);
 }
 
 fn vt_payload(context: *anyopaque, arena: Allocator) error{OutOfMemory}![]const u8 {
@@ -771,7 +782,7 @@ fn queue_steer(native: *Native, input: protocol.Input, user: ?seam.UserItem) All
     if (!native.accepting_steers) return false;
     if (input.images.len > 0 and !native.takes_images()) return false;
     if (native.steers.items.len >= STEERS_MAX) return false;
-    try native.add_steer(input, null, user);
+    try native.add_steer(input, null, user, false);
     native.steered.store(true, .release);
     return true;
 }
@@ -1217,6 +1228,7 @@ const Steer = struct {
     owned: OwnedInput,
     skill: ?types.SkillProvenance,
     user: ?Item,
+    literal: bool,
 
     fn deinit(steer: *Steer, gpa: Allocator) void {
         steer.owned.deinit(gpa);
@@ -1231,6 +1243,7 @@ fn add_steer(
     input: protocol.Input,
     provenance: ?types.SkillProvenance,
     user: ?seam.UserItem,
+    literal: bool,
 ) error{OutOfMemory}!void {
     assert(native.steers.items.len < STEERS_MAX);
     assert(provenance == null or input.images.len == 0);
@@ -1241,7 +1254,12 @@ fn add_steer(
     errdefer if (skill) |origin| native.gpa.free(origin.name);
     var item: ?Item = if (user) |value| try Item.user_header(native.gpa, value) else null;
     errdefer if (item) |*value| value.free(native.gpa);
-    try native.steers.append(native.gpa, .{ .owned = owned, .skill = skill, .user = item });
+    try native.steers.append(native.gpa, .{
+        .owned = owned,
+        .skill = skill,
+        .user = item,
+        .literal = literal,
+    });
 }
 
 fn clear_steers(native: *Native) void {
@@ -1462,6 +1480,10 @@ fn take_steers(native: *Native) TurnError!void {
                 .text = input.text,
                 .provenance = origin,
             } });
+        } else if (steer.literal) {
+            try native.save(false);
+            try native.append_user_input(input);
+            try native.save(true);
         } else {
             var mention_arena: std.heap.ArenaAllocator = .init(native.gpa);
             defer mention_arena.deinit();
@@ -1538,7 +1560,7 @@ fn mention_read(
         .name = "read",
         .args_json = args_json,
     }, &native.stop);
-    return .{ .text = result.text, .failed = result.is_error };
+    return .{ .text = result.text, .failed = result.is_error, .details = result.details };
 }
 
 fn append_user_input(
@@ -1790,11 +1812,114 @@ fn request_of(
 fn options(native: *const Native, mode: transport.Mode) transport.Options {
     var out = native.config.transport;
     out.mode = mode;
-    if (native.active_route) |route| {
-        out.base_url = null;
-        out.login = route.login;
-    }
+    if (native.active_route != null) out.base_url = null;
     return out;
+}
+
+/// The login of the next request: the active route's, else the model's.
+fn login_now(native: *const Native) ?Login {
+    if (native.active_route) |route| return route.login;
+    return native.config.login;
+}
+
+/// A login note during a turn: a `notify` notice at its level, as the reference's `note`
+/// notifies the app. A keepwarm ping runs outside a turn: its notes go to the log.
+fn login_note(native: *Native, mode: transport.Mode) Login.Note {
+    return switch (mode) {
+        .ping => .{ .note_fn = log_note },
+        .normal, .probe => .{ .context = native, .note_fn = push_note },
+    };
+}
+
+fn push_note(context: ?*anyopaque, level: Login.Level, text: []const u8) void {
+    const native: *Native = @ptrCast(@alignCast(context.?));
+    native.push_level_text(level, text) catch |err| {
+        std.log.warn("agent: login note lost ({t}): {s}", .{ err, text });
+    };
+}
+
+fn push_level_text(
+    native: *Native,
+    level: Login.Level,
+    text: []const u8,
+) error{ OutOfMemory, QueueFull }!void {
+    // push takes the copy, also when it fails.
+    try native.push(.{ .kind = .note, .a = try native.gpa.dupe(u8, text), .note_level = level });
+    native.wake.call();
+}
+
+fn log_note(_: ?*anyopaque, level: Login.Level, text: []const u8) void {
+    switch (level) {
+        .info => std.log.info("{s}", .{text}),
+        .warning, .@"error" => std.log.warn("{s}", .{text}),
+    }
+}
+
+/// One provider call with the request's login, as the reference's request loop does it
+/// (`oauth_prepare`, `oauth_recover`): the login gives the credential before the send, and a
+/// refusal renews it once and sends the same body again at once. A login that renewed before
+/// the send gets no second renewal; after a renewal (or a failed one) the transport retries a
+/// refusal. A login with no credential fails the call before a send.
+fn call_with_login(
+    native: *Native,
+    sent: *const types.Request,
+    collect: *Collect,
+    mode: transport.Mode,
+) transport.Error!transport.Outcome {
+    var call_options = native.options(mode);
+    const login = native.login_now() orelse
+        return native.call_once(sent, collect, native.config.credential, call_options);
+    const link: transport.Link = .{
+        .client = &native.client,
+        .detached = &native.detached,
+        .lookups = &native.lookups,
+    };
+    const note = native.login_note(mode);
+    // One buffer for the prepared secret, one for the renewed one: the renewal reads the
+    // refused secret while it writes the new one.
+    var buffers: [2][adapter.CREDENTIAL_BYTES_MAX]u8 = undefined;
+    const prepared = login.prepare(link, native.config.credential, &buffers[0], note);
+    if (prepared.failure) |text| {
+        collect.failure = try collect.arena.dupe(u8, text);
+        return .{ .failed = true, .end = .{ .class = .permanent } };
+    }
+    var credential = prepared.credential;
+    call_options.renewal = if (prepared.renewed) .spent else .ready;
+    const first = try native.call_once(sent, collect, credential, call_options);
+    if (call_options.renewal == .spent) return first;
+    const end = first.end orelse return first;
+    if (end.class != .auth or native.stopped()) return first;
+    if (login.renew(link, credential, &buffers[1], note)) |fresh| credential = fresh;
+    // A refusal comes before any frame: the next attempt starts clean.
+    collect.end_attempt() catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.QueueFull => collect.queue_full = true,
+    };
+    call_options.renewal = .spent;
+    var again = try native.call_once(sent, collect, credential, call_options);
+    again.attempts += first.attempts;
+    return again;
+}
+
+fn call_once(
+    native: *Native,
+    sent: *const types.Request,
+    collect: *Collect,
+    credential: adapter.Credential,
+    call_options: transport.Options,
+) transport.Error!transport.Outcome {
+    return transport.call(
+        &native.client,
+        &native.detached,
+        &native.lookups,
+        native.gpa,
+        sent,
+        native.config.descriptor,
+        credential,
+        &native.abort_call,
+        collect.sink(),
+        call_options,
+    );
 }
 
 /// One model request of the turn, and its `call_stats` line.
@@ -1850,18 +1975,7 @@ fn request_answer(
     var collect: Collect = .{ .native = native, .arena = arena, .stream = true };
     call.emit_at_send = native.emit_ns.load(.monotonic);
     const called_ns = native.clock.monotonic_ns();
-    const outcome = transport.call(
-        &native.client,
-        &native.detached,
-        &native.lookups,
-        native.gpa,
-        &sent,
-        native.config.descriptor,
-        native.config.credential,
-        &native.abort_call,
-        collect.sink(),
-        native.options(.normal),
-    );
+    const outcome = native.call_with_login(&sent, &collect, .normal);
     call.emit_at_end = native.emit_ns.load(.monotonic);
     if (outcome) |result| {
         call.send_ns = called_ns + result.body_ns;
@@ -1939,6 +2053,11 @@ fn request_answer(
             }
         },
     }
+    // Store the measured ratio with this answer so a restart uses the same fold threshold.
+    if (collect.usage) |usage| {
+        const input = usage.input + usage.cache_read + usage.cache_write;
+        native.context_ratio = fold.measure_ratio(input, estimated, native.context_ratio);
+    }
     // Save while the model and usage still belong to this answer, before tools or a switch.
     if (native.history.items().len > before_answer) try native.save_rows(.{ .answer = .{
         .model = try arena.print("{s}/{s}", .{ native.config.descriptor.id, sent.model }),
@@ -1962,7 +2081,6 @@ fn request_answer(
     if (collect.usage) |usage| {
         const input = usage.input + usage.cache_read + usage.cache_write;
         native.context_tokens = input + usage.output;
-        native.context_ratio = fold.measure_ratio(input, estimated, native.context_ratio);
         native.keepwarm.remember(
             native.clock.wall_ms(),
             usage.cache_read,
@@ -2204,18 +2322,7 @@ fn fold_run(
         .thinking = .off,
     };
     var collect: Collect = .{ .native = native, .arena = arena, .stream = false };
-    const outcome = transport.call(
-        &native.client,
-        &native.detached,
-        &native.lookups,
-        native.gpa,
-        &sent,
-        native.config.descriptor,
-        native.config.credential,
-        &native.abort_call,
-        collect.sink(),
-        native.options(.normal),
-    );
+    const outcome = native.call_with_login(&sent, &collect, .normal);
     if (collect.oom) return error.OutOfMemory;
     _ = native.count(collect.usage);
     if (collect.usage) |usage| {
@@ -2538,8 +2645,17 @@ fn rewind_after(native: *Native) TurnError!void {
             state.force,
         ) else rewind_module.FILES_OFF;
         const report = try arena.dupe(u8, state.report.items);
+        const step = if (native.config.rewind_plan) |plan|
+            plan.apply(arena, state, native.clock.wall_ms()) catch |err| no_brief: {
+                std.log.warn("rewind: the step brief was not saved: {t}", .{err});
+                break :no_brief "";
+            }
+        else
+            "";
         const mark = state.mark;
         state.report.clearRetainingCapacity();
+        state.brief.clearRetainingCapacity();
+        state.step_done = false;
         state.mark = .none;
         state.rewound = true;
         state.files = false;
@@ -2569,20 +2685,38 @@ fn rewind_after(native: *Native) TurnError!void {
             native.tools.folded();
             native.rewritten = true;
             native.context_tokens = 0;
-            try native.append_user_text(
-                try rewind_module.note(arena, dropped_count, report, files),
+            try native.append_rewind_reminder(
+                try rewind_module.note(arena, dropped_count, report, files, step),
             );
             try native.push_text(.notice, said);
             native.run_stats.rewinds += 1;
             native.run_stats.rewound_messages += @intCast(dropped_count);
         } else {
             // No mark, or a fold after the checkpoint: the messages stay, the report too.
-            try native.append_user_text(try rewind_module.note(arena, null, report, files));
+            try native.append_rewind_reminder(
+                try rewind_module.note(arena, null, report, files, step),
+            );
         }
     }
     if (state.pending) {
         state.pending = false;
         state.mark = .{ .at = @intCast(native.history.items().len) };
+    }
+}
+
+/// A rewind reminder goes to the provider, not to the session log.
+fn append_rewind_reminder(native: *Native, text: []const u8) TurnError!void {
+    const logged = native.log.append_fn != null;
+    if (logged) {
+        try native.save(false);
+        try native.message_rows.ensureUnusedCapacity(native.gpa, 1);
+    }
+    try native.history.append_text(.user, text);
+    if (logged) {
+        native.message_rows.appendAssumeCapacity(transcript.KEEP_NONE);
+        native.saved_messages += 1;
+        native.saved_blocks = 1;
+        assert(native.saved_messages == native.history.items().len);
     }
 }
 
@@ -3000,18 +3134,7 @@ fn ping(native: *Native) void {
     const pin = &(native.pin orelse return);
     const sent = native.request_of(arena, pin, null) catch return;
     var collect: Collect = .{ .native = native, .arena = arena, .stream = false };
-    const outcome = transport.call(
-        &native.client,
-        &native.detached,
-        &native.lookups,
-        native.gpa,
-        &sent,
-        native.config.descriptor,
-        native.config.credential,
-        &native.abort_call,
-        collect.sink(),
-        native.options(.ping),
-    );
+    const outcome = native.call_with_login(&sent, &collect, .ping);
     const ok = if (outcome) |result| !result.failed and !result.cancelled else |_| false;
     const usage = collect.usage orelse types.Usage{};
     _ = native.count(collect.usage);

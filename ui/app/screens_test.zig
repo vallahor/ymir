@@ -1487,7 +1487,30 @@ fn record_diff_row(
     try writer.writeByte('\n');
 }
 
-test "app Diff pixels: open rows use the panel, line fills, gutters and stripes" {
+fn expect_diff_ink(
+    frame: *const ymui.command.Frame,
+    row: ymui.metrics.Rect,
+    bytes: []const u8,
+    color: ymui.command.Rgba,
+    code: ymui.command.CodeRole,
+) !void {
+    for (frame.commands) |*command| {
+        if (command.box.x < row.x or command.box.y < row.y) continue;
+        if (command.box.x >= row.x + row.width) continue;
+        if (command.box.y >= row.y + row.height) continue;
+        const ink = switch (command.kind) {
+            .text => |ink| ink,
+            else => continue,
+        };
+        if (!std.mem.eql(u8, bytes, std.mem.trimStart(u8, frame.bytes(ink.text), " "))) continue;
+        try testing.expectEqual(code, frame.user_data(command).?.code);
+        try testing.expectEqual(color, ink.color);
+        return;
+    }
+    return error.MissingDiffInk;
+}
+
+test "app Diff pixels: one change tint under the gutter divider" {
     var app: App = undefined;
     try frame_app(&app);
     defer app.deinit();
@@ -1507,12 +1530,78 @@ test "app Diff pixels: open rows use the panel, line fills, gutters and stripes"
         try record.writer.print("{s} surface={x:0>8}\n", .{ name, surface_value(panel) });
         const tags = [_][]const u8{ "diff_line_0", "diff_line_1", "diff_line_2" };
         const kinds = [_][]const u8{ "context", "remove", "add" };
-        for (tags, kinds) |tag, kind| {
+        const theme = &ctx.options.theme;
+        const context_ink = if (std.mem.eql(u8, name, "targino"))
+            ymui.command.Rgba{ .r = 0x49, .g = 0x34, .b = 0x41, .a = 255 }
+        else
+            theme.rgba(.faint_text);
+        const numbers = [_][]const u8{ "1", "2", "2" };
+        const inks = [_]ymui.command.Rgba{ context_ink, theme.rgba(.danger), theme.rgba(.success) };
+        var previous_end: ?f32 = null;
+        for (tags, kinds, numbers, inks) |tag, kind, number, ink| {
+            const row = try box_of(ctx, tag);
+            if (previous_end) |end| try testing.expectEqual(end, row.y);
+            previous_end = row.y + row.height;
+            try expect_diff_ink(&frame, row, number, ink, .none);
             try record.writer.writeAll(kind);
-            try record_diff_row(&record.writer, &frame, try box_of(ctx, tag));
+            try record_diff_row(&record.writer, &frame, row);
         }
+        const added = try box_of(ctx, tags[2]);
+        try expect_diff_ink(&frame, added, "new", theme.code.get(.keyword), .keyword);
     }
     try expect_golden("diff_open_pixels.txt", record.written());
+}
+
+test "app Diff gap centers three dots above the bottom border in each theme" {
+    var app: App = undefined;
+    try frame_app(&app);
+    defer app.deinit();
+    try app.diff.load_ordered(&.{.{
+        .path = "src/x.lua",
+        .add = 2,
+        .del = 1,
+        .patch = sample_patch ++ "@@ -5 +5,2 @@\n tail\n+last\n",
+    }}, "feat", "main");
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    for ([_][]const u8{ "targino", "catppuccin_mocha", "github_light" }) |name| {
+        app.take_setting(.{ .key = "theme", .value = .{ .string = name } });
+        _ = try t.settle(ctx, &app);
+        const frame = try ymui.renderer.run_frame(ctx, &t, &app);
+        const gap = try box_of(ctx, "diff_line_3");
+        const theme = &ctx.options.theme;
+        const fill = try surface_color(ctx, &frame, "diff_line_3");
+        try testing.expectEqual(theme.rgba(.code), fill);
+        const rule_height: f32 = @floatFromInt(ctx.metrics.border(.thin));
+        const rule_y = gap.y + gap.height - rule_height;
+        var ink_count: u32 = 0;
+        var rule_count: u32 = 0;
+        for (frame.commands) |command| switch (command.kind) {
+            .text => |ink| {
+                if (command.box.y < gap.y or command.box.y >= rule_y) continue;
+                if (!std.mem.eql(u8, "⋯", frame.bytes(ink.text))) continue;
+                try testing.expectEqual(theme.rgba(.faint_text), ink.color);
+                try testing.expect(!std.meta.eql(fill, ink.color));
+                try testing.expectApproxEqAbs(gap.center().x, command.box.center().x, 0.5);
+                try testing.expect(command.box.y >= gap.y);
+                try testing.expect(command.box.y + command.box.height <= rule_y);
+                ink_count += 1;
+            },
+            .rectangle => |rect| {
+                if (command.box.y != rule_y or command.box.x != gap.x) continue;
+                try testing.expectEqual(gap.width, command.box.width);
+                try testing.expectEqual(rule_height, command.box.height);
+                try testing.expectEqual(theme.rgba(.border), rect.color);
+                rule_count += 1;
+            },
+            else => {},
+        };
+        try testing.expectEqual(1, ink_count);
+        try testing.expectEqual(1, rule_count);
+        try testing.expectEqual(gap.y + gap.height, (try box_of(ctx, "diff_line_4")).y);
+    }
 }
 
 test "app right pane: mono geometry, semantic colors and stable disclosure" {
@@ -1665,7 +1754,40 @@ test "app right pane: the tab strip, the toolbar and the file rows, in pixels" {
     try testing.expectEqual(36, toast.height);
     try testing.expectEqual(1400 - 16, toast.x + toast.width);
     try testing.expectEqual(900 - 16, toast.y + toast.height);
-    try expect_golden("right_pane_pixels.txt", t.recorded());
+    try expect_right_pane_pixels(t.recorded());
+}
+
+fn expect_right_pane_pixels(record: []const u8) !void {
+    // The reference insets the 380 px card by 12 px on each side, then cuts off
+    // the 20 px close control, two 12 px gaps and the measured 136 px action.
+    // That leaves 176 px for the message. Clay stops distributing space within
+    // 0.01 px of the target. Check those three coordinates, and no others, with
+    // that tolerance: both records paint the same pixels at density 1.
+    const message_x = 1004 + 12;
+    const message_width = 380 - 2 * 12 - 20 - 2 * 12 - 136;
+    const action_x = message_x + message_width + 12;
+    const close_x = action_x + 136 + 12 + (20 - 16) / 2;
+    var expected: []const u8 = @embedFile("testdata/right_pane_pixels.txt");
+    var actual = record;
+    const coordinates = [_]struct { golden: []const u8, end: u8, pixel: f32 }{
+        .{ .golden = "176.00684x16 z=5", .end = 'x', .pixel = message_width },
+        .{ .golden = "1204.0068,858", .end = ',', .pixel = action_x },
+        .{ .golden = "1354.0068,858", .end = ',', .pixel = close_x },
+    };
+    for (coordinates) |coordinate| {
+        const prefix = std.mem.find(u8, expected, coordinate.golden) orelse unreachable;
+        try testing.expect(actual.len >= prefix);
+        try testing.expectEqualStrings(expected[0..prefix], actual[0..prefix]);
+        expected = expected[prefix..];
+        actual = actual[prefix..];
+        const end = std.mem.findScalar(u8, actual, coordinate.end) orelse
+            return error.MissingCoordinate;
+        const value = try std.fmt.parseFloat(f32, actual[0..end]);
+        try testing.expectApproxEqAbs(coordinate.pixel, value, 0.01);
+        actual = actual[end..];
+        expected = expected[std.mem.findScalar(u8, expected, coordinate.end).?..];
+    }
+    try testing.expectEqualStrings(expected, actual);
 }
 
 test "app right pane: the terminal form at 150 columns" {
@@ -1988,7 +2110,12 @@ test "app toasts: each card casts one shadow and only failures use a danger outl
             try testing.expect(next.kind == .rectangle);
             try testing.expectEqual(item.box, next.box);
             try testing.expectEqual(36, next.box.height);
-            try testing.expectEqual(8, item.kind.custom.popup_shadow.radius);
+            const shadow = item.kind.custom.popup_shadow;
+            try testing.expectEqual(ymui.layer.Layer.toast.z(), item.z);
+            try testing.expectEqual(ymui.command.Rgba{ .a = 64 }, shadow.color);
+            try testing.expectEqual(8, shadow.radius);
+            try testing.expectEqual(4, shadow.blur);
+            try testing.expectEqual(2, shadow.offset_y);
             shadows += 1;
         }
         if (item.kind != .border) continue;

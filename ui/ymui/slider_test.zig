@@ -368,3 +368,35 @@ test "ymui range_slider: a disabled range takes no events and no tab stop" {
     try std.testing.expectApproxEqAbs(0.25, low, tolerance);
     try std.testing.expectApproxEqAbs(0.75, high, tolerance);
 }
+
+test "ymui wave8 slider: a vertical log slider follows height and multiplicative keys" {
+    for ([_]Metrics{ .cells(40, 17), pixels }) |frame_metrics| {
+        var probe: Probe = try .init(frame_metrics);
+        defer probe.deinit();
+        var value: f32 = 10;
+        var changed = false;
+        const height: f32 = if (frame_metrics.unit == .pixel) 160 else 15;
+        const screen: One = .{ .value = &value, .changed = &changed, .options = .{
+            .min = 1,
+            .max = 100,
+            .scale = .logarithmic,
+            .orientation = .vertical,
+            .height = .{ .fixed = height },
+        } };
+        _ = try probe.t.settle(probe.ctx, screen);
+        const track = try probe.box("s");
+        try std.testing.expectEqual(height, track.height);
+        try std.testing.expectEqual(frame_metrics.line, track.width);
+        try probe.t.click(track.center());
+        try probe.frame(screen);
+        try std.testing.expectApproxEqAbs(10, value, tolerance);
+        try probe.key(screen, .page_up);
+        const expected: f32 = @exp(@log(@as(f32, 100)) * 0.6);
+        try std.testing.expectApproxEqAbs(expected, value, tolerance);
+        try probe.t.click(.{ .x = track.center().x, .y = track.y });
+        try probe.frame(screen);
+        try std.testing.expectEqual(100, value);
+        try probe.key(screen, .home);
+        try std.testing.expectEqual(1, value);
+    }
+}

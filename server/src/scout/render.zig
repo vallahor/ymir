@@ -242,6 +242,7 @@ fn continuation(
     request: JsonValue,
     id: []const u8,
     offset: u32,
+    investigation: ?packet_module.Investigation,
 ) (Writer.Error || Allocator.Error)!void {
     var call: std.json.ObjectMap = .empty;
     if (request == .object) {
@@ -258,9 +259,43 @@ fn continuation(
             try call.put(arena, k, entry.value_ptr.*);
         }
     }
-    try call.put(arena, "queries", try chain(arena, request, id, id, offset, false));
+    if (get(request, "expand")) |expansion| {
+        try call.put(arena, "expand", try with_offset(arena, expansion, offset));
+    } else if (investigation) |meta| {
+        if (meta.mode == .run and !has_spec(request, id)) {
+            for (meta.mode.run.next_specs) |spec| {
+                if (!std.mem.eql(u8, string_of(get(spec, "id")), id)) continue;
+                var queries = std.json.Array.init(arena);
+                try queries.append(try with_offset(arena, spec, offset));
+                var run = std.json.Array.init(arena);
+                try run.append(.{ .string = id });
+                try call.put(arena, "run", .{ .array = run });
+                try call.put(arena, "queries", .{ .array = queries });
+                if (meta.id.len > 0) try call.put(arena, "investigation_id", .{ .string = meta.id });
+                break;
+            }
+        } else try call.put(arena, "queries", try chain(arena, request, id, id, offset, false));
+    } else try call.put(arena, "queries", try chain(arena, request, id, id, offset, false));
     try w.writeAll("tools.scout");
     try lua_value(w, arena, .{ .object = call }, 0);
+}
+
+fn has_spec(request: JsonValue, id: []const u8) bool {
+    const queries = get(request, "queries") orelse return false;
+    if (queries != .array) return false;
+    for (queries.array.items) |spec| {
+        if (std.mem.eql(u8, string_of(get(spec, "id")), id)) return true;
+    }
+    return false;
+}
+
+fn with_offset(arena: Allocator, value: JsonValue, offset: u32) Allocator.Error!JsonValue {
+    std.debug.assert(value == .object);
+    var copy: std.json.ObjectMap = .empty;
+    try copy.ensureTotalCapacity(arena, value.object.count() + 1);
+    for (value.object.keys(), value.object.values()) |field_name, field| copy.putAssumeCapacity(field_name, field);
+    copy.putAssumeCapacity("offset", .{ .integer = offset });
+    return .{ .object = copy };
 }
 
 /// The narrower call a stop line prints: the query and its dependencies under the part of its
@@ -403,13 +438,100 @@ fn incomplete(q: *const QueryResult) bool {
 }
 
 /// The packet as the text a model reads.
+const Targets = struct {
+    available: packet_module.Retention.Available,
+    shown: std.bit_set.Static(@import("store.zig").TARGETS_MAX) = .empty,
+    need_id: bool = false,
+
+    fn take(targets: *Targets, symbol: Symbol) []const u8 {
+        for (targets.available.targets, 0..) |target, index| {
+            if (targets.shown.isSet(index)) continue;
+            if (target.first != symbol.first or target.last != symbol.last) continue;
+            if (!std.mem.eql(u8, target.path, symbol.path)) continue;
+            if (!std.mem.eql(u8, target.name, symbol.name)) continue;
+            targets.shown.set(index);
+            return target.id;
+        }
+        return "";
+    }
+
+    fn suffix(targets: *const Targets, id: []const u8) ?[]const u8 {
+        const result = targets.available.result_id;
+        if (result.len == 0 or id.len <= result.len or id[result.len] != ':') return null;
+        if (!std.mem.startsWith(u8, id, result)) return null;
+        return id[result.len..];
+    }
+};
+
+fn write_investigation(w: *Writer, packet: *const Packet) Writer.Error!void {
+    const meta = packet.investigation orelse return;
+    if (meta.id.len > 0) {
+        try w.writeAll("investigation_id: ");
+        try label(w, meta.id);
+        try w.writeByte('\n');
+    }
+    if (meta.refusal.len > 0) {
+        try w.writeAll("Investigation: ");
+        try label(w, meta.refusal);
+        try w.writeAll("; ");
+        try label(w, meta.freshness());
+        try w.writeByte('\n');
+    }
+    switch (meta.mode) {
+        .listing => |specs| for (specs) |spec| {
+            try label(w, string_of(get(spec, "id")));
+            try w.writeAll(" (");
+            try label(w, string_of(get(spec, "op")));
+            try w.writeAll(") [stored; not executed]\n");
+        },
+        .run => |run| for (run.names) |name| {
+            for (packet.queries.items) |item| {
+                if (std.mem.eql(u8, item.id, name)) break;
+            } else {
+                try label(w, name);
+                try w.writeAll(" [stored; not executed]\n");
+            }
+        },
+    }
+}
+
+fn write_roots(w: *Writer, request: JsonValue) Writer.Error!void {
+    const path = string_of(get(request, "path"));
+    if (path.len > 0) {
+        try w.writeAll("path=");
+        return lua_string(w, path);
+    }
+    if (get(request, "paths")) |paths| {
+        if (paths == .array and paths.array.items.len > 0) {
+            try w.writeAll("paths={");
+            for (paths.array.items, 0..) |item, index| {
+                if (index > 0) try w.writeByte(',');
+                try lua_string(w, string_of(item));
+            }
+            return w.writeByte('}');
+        }
+    }
+    try w.writeAll("path=\".\"");
+}
+
 pub fn render(
     arena: Allocator,
     packet: *const Packet,
     request: JsonValue,
 ) (Writer.Error || Allocator.Error)![]const u8 {
     var out: Writer.Allocating = .init(arena);
-    const w = &out.writer;
+    try write_investigation(&out.writer, packet);
+    var rows: Writer.Allocating = .init(arena);
+    const w = &rows.writer;
+    var targets: Targets = .{ .available = switch (packet.retention) {
+        .available => |available| available,
+        else => .{ .result_id = "" },
+    } };
+    if (packet.retention == .unavailable) {
+        try w.writeAll("Retention: ");
+        try label(w, packet.retention.unavailable);
+        try w.writeByte('\n');
+    }
     var bodies: std.StringHashMapUnmanaged(Range) = .empty;
     for (packet.queries.items) |q| for (q.groups.items) |g| for (g.symbols.items) |s| for (
         g.ranges.items,
@@ -445,10 +567,17 @@ pub fn render(
         packet,
         &bodies,
         &shown_bodies,
+        &targets,
     );
     if (packet.partial and packet.queries.items.len == 0) try w.writeAll(
         "Inconclusive: partial coverage; no returned evidence does not prove absence.\n",
     );
+    if (targets.need_id and targets.available.result_id.len > 0) {
+        try out.writer.writeAll("result_id: ");
+        try label(&out.writer, targets.available.result_id);
+        try out.writer.writeByte('\n');
+    }
+    try out.writer.writeAll(rows.written());
     return out.written();
 }
 
@@ -460,6 +589,7 @@ fn render_query(
     packet: *const Packet,
     bodies: *const std.StringHashMapUnmanaged(Range),
     shown_bodies: *std.StringHashMapUnmanaged(void),
+    targets: *Targets,
 ) (Writer.Error || Allocator.Error)!void {
     // Groups whose every symbol body was shown above are skipped.
     var groups: std.ArrayList(Group) = .empty;
@@ -539,7 +669,13 @@ fn render_query(
         }
         if (q.unsearched.items.len > 0) try w.writeByte('.');
         try w.writeAll(" Next: ");
-        try narrow(w, arena, request, q);
+        if (q.stop.read_scope and !q.stop.entries and !q.stop.source_size and
+            !q.stop.parses and !q.stop.output)
+        {
+            try w.writeAll("denied paths stay unread; no rerun reaches them");
+        } else {
+            try narrow(w, arena, request, q);
+        }
         try w.writeByte('\n');
     } else if (q.status == .no_match and q.searched > 0) {
         try w.print("  Complete: {d} files searched.\n", .{q.searched});
@@ -577,7 +713,7 @@ fn render_query(
     );
     if (q.more) {
         try w.writeAll("  Continuation: ");
-        try continuation(w, arena, request, q.id, q.next);
+        try continuation(w, arena, request, q.id, q.next, packet.investigation);
         try w.writeByte('\n');
     }
     const tabular = try arena.alloc(Rows, groups.items.len);
@@ -598,6 +734,8 @@ fn render_query(
     var last_fields: []const u8 = "";
     var omitted: u32 = 0;
     var hint: ?Symbol = null;
+    var hint_target: []const u8 = "";
+    var query_target = false;
     for (groups.items, tabular) |g, rows| {
         switch (rows) {
             .hits => {
@@ -630,11 +768,19 @@ fn render_query(
                 continue;
             },
             .identities => {
-                for (g.symbols.items) |s| {
+                const group_targets = try arena.alloc([]const u8, g.symbols.items.len);
+                var has_target = false;
+                for (g.symbols.items, group_targets) |s, *target| {
+                    const id = targets.take(s);
+                    target.* = if (targets.suffix(id)) |suffix| suffix[1..] else id;
                     if (omitted == 0) hint = s;
                     omitted += 1;
+                    if (id.len == 0) continue;
+                    has_target = true;
+                    query_target = true;
+                    if (hint_target.len == 0) hint_target = id;
                 }
-                const fields = "{lines,kind,name}";
+                const fields = if (has_target) "{lines,kind,name,target}" else "{lines,kind,name}";
                 try w.writeAll("  ");
                 try key(w, g.path);
                 try w.print(
@@ -645,11 +791,15 @@ fn render_query(
                     },
                 );
                 last_fields = fields;
-                for (g.symbols.items) |s| {
+                for (g.symbols.items, group_targets) |s, id| {
                     try w.print("    {d}-{d},", .{ s.first, s.last });
-                    try w.writeAll(@tagName(s.kind));
+                    try cell(w, @tagName(s.kind));
                     try w.writeByte(',');
                     try cell(w, s.name);
+                    if (has_target) {
+                        try w.writeByte(',');
+                        try cell(w, id);
+                    }
                     try w.writeByte('\n');
                 }
                 continue;
@@ -692,6 +842,19 @@ fn render_query(
                 try source_text(w, arena, r.text, pad, r.first);
                 continue;
             }
+            const id = targets.take(s);
+            if (id.len > 0) {
+                query_target = true;
+                try w.writeAll(pad);
+                if (targets.suffix(id)) |suffix| {
+                    try w.writeAll("  target_id = result_id .. ");
+                    try lua_string(w, suffix);
+                } else {
+                    try w.writeAll("  target_id: ");
+                    try label(w, id);
+                }
+                try w.writeByte('\n');
+            }
             var found = false;
             for (g.ranges.items) |r| {
                 if (!body_of(s, r)) continue;
@@ -701,6 +864,7 @@ fn render_query(
             if (!found) {
                 if (omitted == 0) hint = s;
                 omitted += 1;
+                if (hint_target.len == 0) hint_target = id;
             }
         }
         for (g.ranges.items) |r| {
@@ -737,14 +901,28 @@ fn render_query(
     }
     // One line says how to get a body the compact view left out.
     const names_body = q.op == .symbols or q.op == .body or q.op == .definition;
+    var hinted = false;
     if (omitted > 0 and q.status != .ambiguous and names_body) {
         const s = hint.?;
-        try w.writeAll("  body: tools.scout{path=");
-        try lua_string(w, s.path);
-        try w.writeAll(",queries={{id=\"b\",op=\"body\",symbol=");
-        try lua_string(w, s.name);
-        try w.writeAll("}},view=\"full\"}\n");
+        try w.writeAll("  body: tools.scout{");
+        const id = targets.available.result_id;
+        if (id.len > 0 and hint_target.len > 0) {
+            try write_roots(w, request);
+            try w.writeAll(",expand={result_id=");
+            try lua_string(w, id);
+            try w.writeAll(",targets={");
+            try lua_string(w, hint_target);
+            try w.writeAll("},op=\"body\"},view=\"full\"}\n");
+            hinted = true;
+        } else {
+            try w.writeAll("path=");
+            try lua_string(w, s.path);
+            try w.writeAll(",queries={{id=\"b\",op=\"body\",symbol=");
+            try lua_string(w, s.name);
+            try w.writeAll("}},view=\"full\"}\n");
+        }
     }
+    targets.need_id = targets.need_id or (query_target and !hinted);
     if (q.rest.items.len > 0) {
         try w.writeAll("  rest by file:");
         var listed: u32 = 0;

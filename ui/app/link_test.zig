@@ -16,6 +16,29 @@ const App = app_file.App;
 
 const TIMEOUT_MS: u32 = 10_000;
 
+test "link: a Context edit keeps the other members of the global object" {
+    var storage: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const original = try std.json.parseFromSliceLeaky(
+        ymir_client.wire.Value,
+        arena,
+        "{\"at\":100000,\"keep\":30000,\"other\":true}",
+        .{},
+    );
+    const edit = try link.edit_context(arena, original, .{ .limit = .at, .value = 150_000 });
+    try testing.expectEqual(150_000, edit.object.get("at").?.integer);
+    try testing.expectEqual(30_000, edit.object.get("keep").?.integer);
+    try testing.expect(edit.object.get("other").?.bool);
+    const reset = try link.edit_context(arena, edit, .{ .limit = .at, .value = null });
+    try testing.expectEqual(null, reset.object.get("at"));
+    try testing.expectEqual(30_000, reset.object.get("keep").?.integer);
+    try testing.expect(reset.object.get("other").?.bool);
+    const single = try link.edit_context(arena, .null, .{ .limit = .keep, .value = 30_000 });
+    const empty = try link.edit_context(arena, single, .{ .limit = .keep, .value = null });
+    try testing.expectEqual(.null, empty);
+}
+
 test "link: the thinking label source follows a settings read and a settings update" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -461,6 +484,78 @@ test "worker objective: a missing name and incomplete plan never show the task o
     try testing.expectEqualStrings("Unnamed worker", app.worker_label(0));
     try app.workers.update(.{ .session = "yw_one", .state = "done", .step = 3 });
     try testing.expectEqualStrings("Unnamed worker", app.worker_label(0));
+}
+
+test "model tools: the link edits the global map and keeps local state on refusal" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const wire = ymir_client.wire;
+    const Model = @import("model_tools.zig").Model;
+    var host: FakeHost = try .init(io);
+    defer host.deinit(io);
+    var client: Client = try .init(gpa, io, .{ .name = "tools-test", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try client.connect(host.path());
+    const peer = try host.server.accept(io);
+    defer peer.close(io);
+    var writer = peer.writer(io, &.{});
+    var buffer: [4096]u8 = undefined;
+    var reader = peer.reader(io, &buffer);
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("s_1");
+    const tools = &app.palette.model_tools;
+    tools.supported = true;
+    tools.ready = true;
+    const target = Model.parse("fake/target").?;
+    const read_prefix = "\"result\":{\"settings\":[{\"key\":\"tools_mode_models\"," ++
+        "\"scope\":\"global\",\"value\":";
+    const read_value = "{\"fake/other\":\"codemode\"}}]}}\n";
+    const okay = "\"result\":{\"rev\":1,\"seq\":2}}\n";
+    const refused = "\"error\":{\"code\":-32000,\"message\":\"Cannot write settings\"}}\n";
+    for ([_]bool{ true, false }) |saved| {
+        try writer.interface.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},{s}{s}", .{
+            client.next_id, read_prefix, read_value,
+        });
+        try writer.interface.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},{s}", .{
+            client.next_id + 1, if (saved) okay else refused,
+        });
+        try writer.interface.flush();
+        app.intent = .{ .write_setting = .{ .model_tools = .{ .model = .{
+            .target = target,
+            .mode = if (saved) .all else null,
+        } } } };
+        try link.perform(&app, &client, arena, .{ .id = "p" });
+        const read = try std.json.parseFromSliceLeaky(struct {
+            method: wire.Method,
+            params: wire.SettingsReadParams,
+        }, arena, (try reader.interface.takeDelimiter('\n')).?, .{ .ignore_unknown_fields = true });
+        try testing.expectEqual(.@"settings/read", read.method);
+        try testing.expectEqual(.global, read.params.scope.?);
+        try testing.expectEqual(1, read.params.keys.len);
+        try testing.expectEqualStrings("tools_mode_models", read.params.keys[0]);
+        const write = try std.json.parseFromSliceLeaky(struct {
+            method: wire.Method,
+            params: wire.SettingsWriteParams,
+        }, arena, (try reader.interface.takeDelimiter('\n')).?, .{ .ignore_unknown_fields = true });
+        try testing.expectEqual(.@"settings/write", write.method);
+        try testing.expectEqual(.global, write.params.scope);
+        try testing.expectEqualStrings("tools_mode_models", write.params.key.?);
+        const rows = write.params.value.?.object;
+        try testing.expectEqualStrings("codemode", rows.get("fake/other").?.string);
+        if (saved) {
+            try testing.expectEqualStrings("all", rows.get("fake/target").?.string);
+        } else {
+            try testing.expectEqual(null, rows.get("fake/target"));
+            try testing.expect(std.mem.find(u8, app.composer.notice(), "Cannot write") != null);
+        }
+        try testing.expectEqual(.all, tools.mode(target.name()).?);
+        try testing.expectEqual(.codemode, tools.mode("fake/other").?);
+    }
 }
 
 test "queue controls: the active composer sends the selected turn mode" {

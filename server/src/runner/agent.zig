@@ -20,6 +20,13 @@ const catalog_module = @import("../codemode/catalog.zig");
 pub const Notice = struct {
     text: []const u8,
     skill: ?@import("../providers/types.zig").SkillProvenance = null,
+    /// Data from the runner, not user input or a request to read other files.
+    literal: bool = false,
+};
+
+pub const Note = struct {
+    level: protocol.NoticeLevel,
+    text: []const u8,
 };
 
 pub const UserItem = struct {
@@ -64,6 +71,9 @@ pub const Output = union(enum) {
     /// A warning for the user: a `notice` item with code `notify`; the turn goes on. Valid
     /// until the next call.
     warning: []const u8,
+    /// A note for the user at its level (a login renewal): a `notice` item with code
+    /// `notify`; the turn goes on. Valid until the next call.
+    note: Note,
     /// The provider call waits, then sends the failed request again; the turn goes on. The
     /// text is valid until the next call.
     retry_start: provider_types.Retry,
@@ -218,6 +228,26 @@ pub const TrustSink = struct {
     pub fn trusted(sink: TrustSink) error{OutOfMemory}![]const []const u8 {
         const trusted_fn = sink.trusted_fn orelse return &.{};
         return trusted_fn(sink.context);
+    }
+};
+
+/// Where the runner moves a claude-code session to ymir's agent: before the session's first
+/// turn, when the user picks a Claude subscription model. `none`: the session cannot move (a
+/// worker run or an oracle).
+pub const BackendSink = struct {
+    context: ?*anyopaque = null,
+    to_ymir_fn: ?*const fn (context: ?*anyopaque) void = null,
+
+    pub const none: BackendSink = .{};
+
+    pub fn can_move(sink: BackendSink) bool {
+        return sink.to_ymir_fn != null;
+    }
+
+    /// The session's turns run on ymir's agent from now on; the idle claude child ends.
+    pub fn to_ymir(sink: BackendSink) void {
+        const to_ymir_fn = sink.to_ymir_fn.?;
+        to_ymir_fn(sink.context);
     }
 };
 

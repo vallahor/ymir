@@ -88,6 +88,48 @@ test "ymui component: the focus ring after Tab in pixels" {
     try expect_items(pixels, 1, @embedFile("testdata/ring_pixels.txt"));
 }
 
+const SwitchSample = struct {
+    on: bool = false,
+
+    fn source() std.lang.SourceLocation {
+        return @src();
+    }
+
+    pub fn run(screen: *SwitchSample, ctx: *Context) Error!void {
+        _ = try component.toggle(ctx, source(), "Prompts", &screen.on, .{
+            .tag = "switch",
+            .size = .large,
+            .label_placement = .before,
+            .hint = "Ask before changes",
+        });
+    }
+};
+
+test "ymui wave8 switch: leading label, large track and tooltip share one control" {
+    const ctx = try Context.create(gpa, .{ .reduce_motion = true });
+    defer ctx.destroy(gpa);
+    var view: Testing = .init(gpa, pixels);
+    defer view.deinit();
+    view.frame_ms = 0;
+    var screen: SwitchSample = .{};
+    _ = try view.settle(ctx, &screen);
+    const switch_id = ctx.find_tag("switch").?;
+    const track_id = @import("id.zig").make(switch_id, SwitchSample.source(), .{ .text = "track" });
+    const track = ctx.box_of(track_id).?;
+    try std.testing.expectEqual(28, track.height);
+    const box = ctx.box_of(switch_id).?;
+    try std.testing.expect(track.x > box.x + ctx.metrics.gap(.md));
+    try view.move_to(ctx, "switch");
+    const waiting = try renderer.run_frame(ctx, &view, &screen);
+    try std.testing.expectEqual(view.clock_ms + 500, waiting.wake_at_ms.?);
+    view.clock_ms += 500;
+    _ = try renderer.run_frame(ctx, &view, &screen);
+    try std.testing.expect(std.mem.find(u8, view.recorded(), "Ask before changes") != null);
+    try view.click(.{ .x = box.x + 2, .y = box.center().y });
+    _ = try view.settle(ctx, &screen);
+    try std.testing.expect(screen.on);
+}
+
 const Probe = struct {
     ctx: *Context,
     t: Testing,

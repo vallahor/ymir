@@ -296,10 +296,10 @@ pub const Channel = struct {
         }
         var request = client.request(channel_state.method, channel_state.uri, .{
             .redirect_behavior = .not_allowed,
-            .headers = if (deleting)
-                .{}
-            else
-                .{ .content_type = .{ .override = "application/json" } },
+            .headers = .{
+                .content_type = if (deleting) .omit else .{ .override = "application/json" },
+                .accept_encoding = .{ .override = "identity" },
+            },
             .extra_headers = headers[0..count],
             .connection = connection,
         }) catch {

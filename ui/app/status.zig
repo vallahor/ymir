@@ -8,6 +8,8 @@ test {
 }
 
 const std = @import("std");
+const state_file = @import("state.zig");
+const status_format = @import("status_format.zig");
 const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const markdown = @import("markdown.zig");
@@ -53,17 +55,19 @@ test "status: spinner respects reduced motion and wraps at one turn" {
 /// A value's JSON type on the wire.
 pub const ValueType = enum(u8) { string, boolean };
 
-/// A setting the palette sets at the session layer, with its closed set of values.
+/// A palette setting with its closed set of values.
 pub const Setting = struct {
     key: []const u8,
     about: []const u8,
     type: ValueType = .string,
+    /// The write scope before the host sends its schema.
+    scope: wire.WriteScope = .session,
     values: []const []const u8,
     /// The names Settings shows for `values`, in their order; null: the values themselves.
     labels: ?[]const []const u8 = null,
 };
 
-/// The settings of the session layer that take one of a closed set of values (the settings
+/// The settings that take one of a closed set of values (the settings
 /// table of docs/configuration.md). The wire gives no list of a setting's values
 /// (`settings/schema` gives the type alone), so the client keeps it. `model` is not here: its
 /// values come from `model/list`.
@@ -102,6 +106,13 @@ pub const SETTINGS = [_]Setting{
         .key = "codemode_stream",
         .about = "what a codemode call runs while the model writes it",
         .values = &.{ "on", "reads", "off" },
+    },
+    .{
+        .key = "driver",
+        .about = "the backend of new sessions",
+        .scope = .global,
+        .values = &.{ "ymir", "claude-code" },
+        .labels = &.{ "ymir", "Claude Code" },
     },
     .{
         .key = "codemode_preferred",
@@ -566,40 +577,226 @@ pub const Status = struct {
             })) action = .skills;
         };
         if (status.weekly_percent) |percent| {
-            const meter_width = if (pixels) 24 * line / 20 else line * 3;
-            const height: f32 = @floatFromInt(@max(1, ctx.metrics.space(.sm)));
-            _ = try ymui.label(ctx, @src(), "wk", small);
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .width = .{ .fixed = meter_width },
-                .height = .{ .fixed = height },
-                .fill = .border,
-                .radius = .round,
-            });
-            const fraction = @as(f32, @floatFromInt(percent)) / 100;
-            _ = try ymui.box_begin(ctx, @src(), .{
-                .width = if (pixels) .{ .fixed = if (percent > 0)
-                    @min(meter_width, @max(height, meter_width * fraction))
-                else
-                    0 } else .{ .percent = fraction },
-                .height = .grow,
-                .fill = if (!pixels)
-                    .accent
-                else if (percent < 70)
-                    .muted
-                else if (percent < 90)
-                    .warning
-                else
-                    .danger,
-                .radius = .round,
-            });
-            ymui.box_end(ctx);
-            ymui.row_end(ctx);
-            _ = try ymui.label(ctx, @src(), percent_text, small);
+            try draw_usage(ctx, percent, percent_text, small);
         }
         ymui.row_end(ctx);
         return action;
     }
+
+    /// Use an edited format in the GUI. Empty or built-in text takes the existing fixed path.
+    pub fn draw_format(
+        status: *Status,
+        ctx: *Context,
+        running: bool,
+        skills: ?SkillsButton,
+        width: f32,
+        more_skills: ?StatusMore.Skills,
+        format: []const u8,
+    ) Error!StatusMore.Action {
+        if (ctx.metrics.unit != .pixel or format.len == 0 or
+            std.mem.eql(u8, format, status_format.DEFAULT) or !state_file.status_format_ok(format))
+        {
+            return status.draw(ctx, running, skills, width, more_skills);
+        }
+        var line: status_format.Line = undefined;
+        line.parse(format);
+        var measurements: [status_format.BYTES_MAX]f32 = undefined;
+        const widths = measurements[0..line.count];
+        status.measure_format(ctx, &line, widths, more_skills != null);
+        line.collapse(widths);
+        line.fit(widths, width);
+        status.row_id = try ymui.row_begin(ctx, @src(), .{
+            .tag = "status",
+            .width = .{ .fixed = width },
+            .height = .{ .fixed = ctx.metrics.line },
+            .align_y = .center,
+            .clip_x = true,
+        });
+        defer ymui.row_end(ctx);
+        return status.draw_format_parts(ctx, &line, widths, width);
+    }
+
+    fn measure_format(
+        status: *const Status,
+        ctx: *Context,
+        line: *const status_format.Line,
+        widths: []f32,
+        more_available: bool,
+    ) void {
+        var buffer: [PART_BYTES_MAX]u8 = undefined;
+        const scale = ctx.metrics.line / 20;
+        var has_more = false;
+        for (line.kinds[0..line.count], widths, 0..) |kind, *width, index| {
+            const text = line.text(index);
+            width.* = switch (kind) {
+                .more => more: {
+                    // The row owns one opener and one popup.
+                    if (!more_available or has_more) break :more -1;
+                    has_more = true;
+                    break :more StatusMore.slot_width(scale);
+                },
+                .usage => usage: {
+                    const percent = status.weekly_percent orelse break :usage -1;
+                    if (text.len > 0 and !std.mem.eql(u8, text, "wk")) break :usage -1;
+                    const shown = usage_percent(&buffer, percent);
+                    break :usage ctx.text_size(.small, "wk").width + 24 * scale +
+                        ctx.text_size(.small, shown).width + 2 * ctx.metrics.gap(.row_gap);
+                },
+                .fill => 0,
+                else => if (status.format_text(&buffer, kind, text)) |label|
+                    ctx.text_size(.small, label).width
+                else
+                    -1,
+            };
+        }
+    }
+
+    fn draw_format_parts(
+        status: *Status,
+        ctx: *Context,
+        line: *const status_format.Line,
+        widths: []const f32,
+        row_width: f32,
+    ) Error!StatusMore.Action {
+        const small: ymui.element.LabelOptions = .{
+            .role = .small,
+            .color = .faint_text,
+            .wrap = .none,
+        };
+        var buffer: [PART_BYTES_MAX]u8 = undefined;
+        var action: StatusMore.Action = .none;
+        var more_drawn = false;
+        var gap: f32 = 0;
+        var x: f32 = 0;
+        for (line.kinds[0..line.count], widths, 0..) |kind, width, index| {
+            if (width < 0) continue;
+            if (x >= row_width) break;
+            const left = x;
+            x += width;
+            switch (kind) {
+                .space, .fill => {
+                    gap += width;
+                    continue;
+                },
+                .more => {
+                    action = try status.more.draw_at(ctx, row_width, left - gap, .{
+                        .free = gap,
+                        .trust = if (status.untrusted) status.trust_root() else null,
+                    });
+                    more_drawn = true;
+                    gap = 0;
+                    continue;
+                },
+                else => {},
+            }
+            if (gap > 0) {
+                _ = try ymui.box_begin(ctx, @src(), .{
+                    .key = .{ .number = index },
+                    .width = .{ .fixed = gap },
+                });
+                ymui.box_end(ctx);
+                gap = 0;
+            }
+            if (kind == .usage) {
+                _ = try ymui.row_begin(ctx, @src(), .{
+                    .key = .{ .number = index },
+                    .width = .{ .fixed = width },
+                    .align_y = .center,
+                    .gap = .row_gap,
+                });
+                const percent = status.weekly_percent.?;
+                try draw_usage(ctx, percent, usage_percent(&buffer, percent), small);
+                ymui.row_end(ctx);
+            } else {
+                var label = small;
+                label.key = .{ .number = index };
+                const text = status.format_text(&buffer, kind, line.text(index)).?;
+                _ = try ymui.label(ctx, @src(), text, label);
+            }
+        }
+        if (!more_drawn) status.more = .{};
+        return action;
+    }
+
+    fn format_text(
+        status: *const Status,
+        buffer: *[PART_BYTES_MAX]u8,
+        kind: status_format.Kind,
+        text: []const u8,
+    ) ?[]const u8 {
+        return switch (kind) {
+            .text, .space, .separator => text,
+            .ctx => if (status.context_window > 0)
+                format_tokens(buffer, status.context_tokens, status.context_window)
+            else
+                null,
+            .tokens => format_totals(buffer, status.input, status.output),
+            .cost => if (status.cost) |amount|
+                std.mem.print(buffer, "${d:.2}", .{amount}) catch "$?"
+            else
+                null,
+            .more, .usage, .fill => unreachable,
+        };
+    }
 };
+
+fn usage_percent(buffer: []u8, percent: u8) []const u8 {
+    return std.mem.print(buffer, "{d}%", .{percent}) catch unreachable;
+}
+
+fn format_totals(buffer: *[PART_BYTES_MAX]u8, input: i64, output: i64) ?[]const u8 {
+    var w: std.Io.Writer = .fixed(buffer);
+    if (input > 0) {
+        w.writeAll("↑") catch unreachable;
+        write_count(&w, input) catch unreachable;
+    }
+    if (output > 0) {
+        if (input > 0) w.writeByte(' ') catch unreachable;
+        w.writeAll("↓") catch unreachable;
+        write_count(&w, output) catch unreachable;
+    }
+    const text = w.buffered();
+    return if (text.len > 0) text else null;
+}
+
+fn draw_usage(
+    ctx: *Context,
+    percent: u8,
+    percent_text: []const u8,
+    small: ymui.element.LabelOptions,
+) Error!void {
+    const pixels = ctx.metrics.unit == .pixel;
+    const line = ctx.metrics.line;
+    const meter_width = if (pixels) 24 * line / 20 else line * 3;
+    const height: f32 = @floatFromInt(@max(1, ctx.metrics.space(.sm)));
+    _ = try ymui.label(ctx, @src(), "wk", small);
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .width = .{ .fixed = meter_width },
+        .height = .{ .fixed = height },
+        .fill = .border,
+        .radius = .round,
+    });
+    const fraction = @as(f32, @floatFromInt(percent)) / 100;
+    _ = try ymui.box_begin(ctx, @src(), .{
+        .width = if (pixels) .{ .fixed = if (percent > 0)
+            @min(meter_width, @max(height, meter_width * fraction))
+        else
+            0 } else .{ .percent = fraction },
+        .height = .grow,
+        .fill = if (!pixels)
+            .accent
+        else if (percent < 70)
+            .muted
+        else if (percent < 90)
+            .warning
+        else
+            .danger,
+        .radius = .round,
+    });
+    ymui.box_end(ctx);
+    ymui.row_end(ctx);
+    _ = try ymui.label(ctx, @src(), percent_text, small);
+}
 
 /// False when the model of an `x-ymir/state` value says `"x-ymir/usable": false`.
 fn model_usable(state: wire.Value) bool {

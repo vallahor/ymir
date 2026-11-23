@@ -123,6 +123,8 @@ test "app: a real host: n makes a session, a turn shows in the timeline" {
     try testing.expect(app.is_current(0));
     const session = app.current().?;
 
+    // This test checks the timeline, not the host's OS sandbox.
+    try set_sandbox(&client, arena, session, .off);
     _ = try client.call(arena, .@"turn/start", .{ .session = session, .input = .{ .text = "hello" } });
     var ended = false;
     for (0..MESSAGES_MAX) |_| {
@@ -146,6 +148,9 @@ test "app: a real host: n makes a session, a turn shows in the timeline" {
     try testing.expectEqual(wire.SessionStatus.idle, app.session_status(0));
     try testing.expect(app.is_current(0));
 
+    // Restore the default access setting before checking the frame.
+    try set_sandbox(&client, arena, session, .on);
+    _ = try next_event(&app, &client, arena, .@"settings.updated");
     // A narrow frame: the timeline takes the whole width, and its frame has no random id.
     t.frame_metrics = .cells(80, 16);
     _ = try t.settle(ctx, &app);
@@ -291,8 +296,12 @@ test "app: settings/schema of a real host has every key of the status settings, 
             .boolean => .boolean,
         };
         try testing.expectEqual(wanted, entry.type);
-        // The palette writes at the session layer.
-        try testing.expect(std.mem.findScalar(wire.SettingLayer, entry.scopes, .session) != null);
+        const layer: wire.SettingLayer = switch (setting.scope) {
+            .session => .session,
+            .project => .project,
+            .global => .global,
+        };
+        try testing.expect(std.mem.findScalar(wire.SettingLayer, entry.scopes, layer) != null);
     }
 }
 
@@ -416,6 +425,22 @@ fn open_command(t: *Testing, ctx: *Context, app: *App, command: []const u8) !voi
     return error.CommandTitleNotVisible;
 }
 
+const Sandbox = enum { on, off };
+
+fn set_sandbox(
+    client: *Client,
+    arena: std.mem.Allocator,
+    session: []const u8,
+    setting: Sandbox,
+) !void {
+    _ = try client.call(arena, .@"settings/write", .{
+        .session = session,
+        .scope = .session,
+        .key = "sandbox",
+        .value = .{ .string = @tagName(setting) },
+    });
+}
+
 fn shell_context(frame_metrics: ymui.Metrics) !void {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -433,6 +458,8 @@ fn shell_context(frame_metrics: ymui.Metrics) !void {
     const project: link.Project = .{ .id = hello.host.?.projects[0].id };
     const created = try client.call(arena, .@"session/create", .{ .project = project.id });
     const session = created.session.id;
+    // Test the policy card and command context independently of the OS sandbox.
+    try set_sandbox(&client, arena, session, .off);
     const policy = try std.json.parseFromSliceLeaky(wire.Value, arena,
         \\{"rules":[{"ask":"exec printf *"}]}
     , .{});

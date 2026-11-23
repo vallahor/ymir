@@ -37,6 +37,8 @@ pub const Run = struct {
     start: u32,
     len: u32,
     role: TextRole = .ui,
+    /// A replaced span, such as an image chip, is one unbreakable box.
+    box_width: ?f32 = null,
 
     fn end(run: Run) u32 {
         return run.start + run.len;
@@ -269,7 +271,7 @@ const Wrapper = struct {
             if (run.start >= end) break;
             const from = @max(run.start, start);
             const to = @min(run.end(), end);
-            total += wrapper.width_of(run.role, wrapper.text[from..to]);
+            total += run.box_width orelse wrapper.width_of(run.role, wrapper.text[from..to]);
         }
         return total;
     }
@@ -308,6 +310,16 @@ const Wrapper = struct {
         for (wrapper.runs) |run| {
             assert(run.end() <= text.len);
             assert(run.start >= token_end);
+            if (run.box_width != null) {
+                if (token_start) |start| {
+                    try wrapper.finish(start, token_end, token_space, token_width);
+                    token_start = null;
+                }
+                wrapper.started = true;
+                try wrapper.place(run.start, run.end());
+                token_end = run.end();
+                continue;
+            }
             var position = run.start;
             // Each round moves on at least one byte.
             while (position < run.end()) {
@@ -453,6 +465,27 @@ test "ymui text_wrap: words break at spaces, the spaces at a break do not show" 
 test "ymui text_wrap: an empty line is one empty piece; the indent shows" {
     try expect_wrap("", "", 10);
     try expect_wrap("  ab|cd", "  ab cd", 4);
+}
+
+test "ymui text_wrap: an inline box uses its drawn width and never splits" {
+    const gpa = std.testing.allocator;
+    var measure_state: TestMeasure = .{};
+    var pieces: std.ArrayList(Piece) = .empty;
+    defer pieces.deinit(gpa);
+    const text = "a [Image #1] b";
+    const runs = [_]Run{
+        .{ .start = 0, .len = 2 },
+        .{ .start = 2, .len = 10, .box_width = 13 },
+        .{ .start = 12, .len = 2 },
+    };
+    try wrap(gpa, .of(&measure_state), text, &runs, 14, &pieces);
+    try std.testing.expectEqualSlices(Piece, &.{
+        .{ .start = 0, .end = 1 }, .{ .start = 2, .end = 12 }, .{ .start = 13, .end = 14 },
+    }, pieces.items);
+    pieces.clearRetainingCapacity();
+    try wrap(gpa, .of(&measure_state), text, &runs, 5, &pieces);
+    try std.testing.expectEqual(Piece{ .start = 2, .end = 12 }, pieces.items[1]);
+    try std.testing.expectEqual(3, pieces.items.len);
 }
 
 test "ymui text_wrap: a word wider than the width breaks at a cell" {

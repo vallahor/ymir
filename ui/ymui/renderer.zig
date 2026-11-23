@@ -158,6 +158,68 @@ pub fn image_fallback(
     };
 }
 
+pub fn intersection(left: metrics.Rect, right: metrics.Rect) metrics.Rect {
+    const x = @max(left.x, right.x);
+    const y = @max(left.y, right.y);
+    return .{
+        .x = x,
+        .y = y,
+        .width = @max(0, @min(left.x + left.width, right.x + right.width) - x),
+        .height = @max(0, @min(left.y + left.height, right.y + right.height) - y),
+    };
+}
+
+/// Preserve the source transform when drawing only the visible part of an image.
+pub fn crop_uv(uv: metrics.Rect, full: metrics.Rect, part: metrics.Rect) metrics.Rect {
+    std.debug.assert(full.width > 0);
+    std.debug.assert(full.height > 0);
+    const horizontal = uv.width / full.width;
+    const vertical = uv.height / full.height;
+    return .{
+        .x = uv.x + (part.x - full.x) * horizontal,
+        .y = uv.y + (part.y - full.y) * vertical,
+        .width = part.width * horizontal,
+        .height = part.height * vertical,
+    };
+}
+
+/// A circle mask expressed in device rows to keep the image transform backend-independent.
+pub const CircleBands = struct {
+    const BANDS_MAX = 128;
+
+    center: metrics.Point,
+    radius: f32,
+    count: u32,
+
+    pub fn init(box: metrics.Rect, density: f32) CircleBands {
+        const side = @min(box.width, box.height);
+        if (side <= 0 or !std.math.isFinite(side)) {
+            return .{ .center = box.center(), .radius = 0, .count = 0 };
+        }
+        const pixels = @ceil(side * @max(density, 1));
+        return .{
+            .center = box.center(),
+            .radius = side / 2,
+            .count = @intFromFloat(@min(pixels, BANDS_MAX)),
+        };
+    }
+
+    pub fn at(bands: CircleBands, row: u32) metrics.Rect {
+        std.debug.assert(row < bands.count);
+        const count: f32 = @floatFromInt(bands.count);
+        const index: f32 = @floatFromInt(row);
+        const height = 2 * bands.radius / count;
+        const y = (index + 0.5) * height - bands.radius;
+        const half_width = @sqrt(@max(0, bands.radius * bands.radius - y * y));
+        return .{
+            .x = bands.center.x - half_width,
+            .y = bands.center.y - bands.radius + index * height,
+            .width = 2 * half_width,
+            .height = height,
+        };
+    }
+};
+
 const Point = metrics.Point;
 const PathPaint = command.ShapePaint;
 const POINTS_MAX = @import("canvas.zig").POINTS_MAX;

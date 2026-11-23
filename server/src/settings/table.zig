@@ -128,6 +128,7 @@ pub const GRAMMAR_OFFER_VALUES = [_][]const u8{ "ask", "never" };
 /// The tags of `stream.Mode` (codemode/stream.zig; layers.zig checks that they agree).
 pub const CODEMODE_STREAM_VALUES = [_][]const u8{ "on", "reads", "off" };
 pub const EFFORT_ESCALATE_VALUES = [_][]const u8{ "off", "on", "force" };
+pub const DRIVER_VALUES = [_][]const u8{ "ymir", "claude-code" };
 pub const SESSION_START_VALUES = [_][]const u8{ "launch_folder", "git_root" };
 /// The tags of `backends.Order` (search/backends.zig; layers.zig checks that they agree).
 pub const SEARCH_VALUES = [_][]const u8{ "fff", "rg", "builtin" };
@@ -211,6 +212,8 @@ pub const Key = enum(u8) {
     codemode_preferred,
     effort_escalate,
     session_start,
+    worker_start_context,
+    driver,
     claim_policy,
     checks,
     gate,
@@ -372,6 +375,18 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
             .effect = "Where a new session starts: the folder where ymir was started (or the " ++
                 "path given), or the project root (the first folder at or above it with a " ++
                 ".git entry).",
+        },
+        .worker_start_context = .{
+            .kind = .any,
+            .layers = .initOne(.project),
+            .effect = "Receiver-local files and role-specific signatures in a worker's first notice.",
+        },
+        .driver = .{
+            .kind = .choice,
+            .choices = &DRIVER_VALUES,
+            .default = "\"ymir\"",
+            .layers = .initOne(.global),
+            .effect = "Agent for new sessions.",
         },
         .claim_policy = .{
             .kind = .any,

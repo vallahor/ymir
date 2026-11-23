@@ -130,6 +130,7 @@ fn read_value(comptime T: type, arena: Allocator, v: Value) ReadError!T {
         else
             error.InvalidState,
         .bool => return if (v == .bool) v.bool else error.InvalidState,
+        .optional => |o| return if (v == .null) null else try read_value(o.child, arena, v),
         .int => return if (v == .integer)
             std.math.cast(T, v.integer) orelse error.InvalidState
         else
@@ -230,7 +231,8 @@ pub fn encode(
     while (true) : (capacity *= 2) {
         const bytes = try gpa.alloc(u8, capacity);
         var writer: std.Io.Writer = .fixed(bytes);
-        std.json.Stringify.value(state.*, .{}, &writer) catch {
+        const options: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
+        std.json.Stringify.value(state.*, options, &writer) catch {
             gpa.free(bytes);
             if (capacity == MAX_BYTES) return error.TooLarge;
             continue;

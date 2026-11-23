@@ -23,9 +23,65 @@ pub const Node = struct {
     lazy_children: u32 = 0,
 };
 
+pub const NodeIndex = enum(u32) { _ };
+const NodeSet = std.bit_set.Static(NODES_MAX);
+
+comptime {
+    assert(NODES_MAX <= lists.ROWS_MAX);
+}
+
+pub const MultiSelection = struct {
+    cursor: ?NodeIndex = null,
+    anchor: ?NodeIndex = null,
+    nodes: NodeSet = .empty,
+
+    pub fn contains(selection: *const MultiSelection, index: NodeIndex) bool {
+        const at = @backingInt(index);
+        return at < NODES_MAX and selection.nodes.isSet(at);
+    }
+};
+
 pub const State = struct {
-    expanded: std.bit_set.Static(NODES_MAX) = .empty,
+    expanded: NodeSet = .empty,
     selected: ?u32 = null,
+    multiple: MultiSelection = .{},
+    pending_loads: NodeSet = .empty,
+
+    /// Call after inserting nodes, before drawing. Update the model's parent indices too.
+    pub fn insert_positions(state: *State, old_count: u32, first: u32, count: u32) void {
+        assert(first <= old_count);
+        assert(old_count <= NODES_MAX);
+        assert(count <= NODES_MAX - old_count);
+        for (0..old_count - first) |offset| {
+            const source = old_count - 1 - offset;
+            const target = source + count;
+            state.expanded.setValue(target, state.expanded.isSet(source));
+            state.multiple.nodes.setValue(target, state.multiple.nodes.isSet(source));
+            state.pending_loads.setValue(target, state.pending_loads.isSet(source));
+        }
+        for (first..first + count) |at| {
+            state.expanded.unset(at);
+            state.multiple.nodes.unset(at);
+            state.pending_loads.unset(at);
+        }
+        if (state.selected) |*at| {
+            if (at.* >= first) at.* += count;
+        }
+        shift_position(&state.multiple.cursor, first, count);
+        shift_position(&state.multiple.anchor, first, count);
+    }
+
+    /// Permit another request. A visible open branch retries on the next frame.
+    pub fn retry_load(state: *State, index: NodeIndex) void {
+        const at = @backingInt(index);
+        assert(at < NODES_MAX);
+        state.pending_loads.unset(at);
+    }
+
+    fn shift_position(position: *?NodeIndex, first: u32, count: u32) void {
+        const at = @backingInt(position.* orelse return);
+        if (at >= first) position.* = @fromBackingInt(at + count);
+    }
 };
 
 pub const Options = struct {
@@ -36,6 +92,8 @@ pub const Options = struct {
     width: element.Sizing = .grow,
     rows: u16 = 6,
     guides: bool = true,
+    /// In multiple mode, range and replacement actions apply to visible nodes only.
+    mode: lists.Mode = .single,
 };
 
 pub const Load = struct { node: u32, count: u32 };
@@ -50,7 +108,6 @@ const Visible = struct {
     rows: [NODES_MAX]lists.Row = undefined,
     indices: [NODES_MAX]u32 = undefined,
     count: u32 = 0,
-    cursor: ?u32 = null,
 
     fn build(visible: *Visible, nodes: []const Node, state: *const State) Error!void {
         if (nodes.len > NODES_MAX) return error.TooManyNodes;
@@ -69,7 +126,6 @@ const Visible = struct {
             const shown = depth == 0 or children_visible[depth - 1];
             children_visible[depth] = shown and state.expanded.isSet(index);
             if (!shown) continue;
-            if (state.selected == at and !node.disabled) visible.cursor = visible.count;
             visible.indices[visible.count] = at;
             visible.rows[visible.count] = .{
                 .label = node.label,
@@ -81,7 +137,54 @@ const Visible = struct {
     }
 };
 
-/// Caller owns the branch and selection state. If positions change, remap the state as well.
+fn project_selection(
+    state: *const State,
+    visible: *const Visible,
+    mode: lists.Mode,
+) lists.Selection {
+    var result: lists.Selection = .{};
+    for (visible.indices[0..visible.count], 0..) |index, row| {
+        if (visible.rows[row].disabled) continue;
+        const at: u32 = @intCast(row);
+        switch (mode) {
+            .single => if (state.selected == index) {
+                result.select_only(at);
+                break;
+            },
+            .multiple => {
+                const node: NodeIndex = @fromBackingInt(index);
+                if (state.multiple.cursor == node) result.cursor = at;
+                if (state.multiple.anchor == node) result.anchor = at;
+                if (state.multiple.contains(node)) result.selected.set(at);
+            },
+        }
+    }
+    return result;
+}
+
+fn save_selection(
+    state: *State,
+    visible: *const Visible,
+    selection: *const lists.Selection,
+    mode: lists.Mode,
+) bool {
+    const indices = visible.indices[0..visible.count];
+    if (mode == .single) {
+        const row = selection.cursor orelse return false;
+        const before = state.selected;
+        state.selected = indices[row];
+        return before != state.selected;
+    }
+    const before = state.multiple.nodes;
+    for (indices, 0..) |index, row| {
+        state.multiple.nodes.setValue(index, selection.selected.isSet(row));
+    }
+    if (selection.cursor) |row| state.multiple.cursor = @fromBackingInt(indices[row]);
+    if (selection.anchor) |row| state.multiple.anchor = @fromBackingInt(indices[row]);
+    return !before.eql(state.multiple.nodes);
+}
+
+/// Caller owns expansion and selection. Remap both if positions change.
 /// Right opens a branch or selects its first child; Left closes it or selects its parent.
 pub fn tree(
     ctx: *Context,
@@ -94,9 +197,7 @@ pub fn tree(
     try visible.build(nodes, state);
     const rows = visible.rows[0..visible.count];
     const indices = visible.indices[0..visible.count];
-    const before = state.selected;
-    var selection: lists.Selection = .{};
-    if (visible.cursor) |cursor| selection.select_only(cursor);
+    var selection = project_selection(state, &visible, options.mode);
     const list_options: lists.Options = .{
         .key = options.key,
         .tag = options.tag,
@@ -104,6 +205,7 @@ pub fn tree(
         .tab_index = options.tab_index,
         .width = options.width,
         .rows = options.rows,
+        .mode = options.mode,
         .row_semantic = .tree_item,
     };
     const opened = lists.list_begin(ctx, src, rows, &selection, list_options);
@@ -115,12 +217,12 @@ pub fn tree(
     var result: Result = .{
         .activated = if (window.result.activated) |at| indices[at] else null,
     };
-    if (selection.cursor) |index| state.selected = indices[index];
     if (!options.disabled and ctx.focus == window.id) {
-        read_arrows(ctx, nodes, indices, state, &selection, &result);
+        read_arrows(ctx, nodes, indices, state, &selection, &result, options.mode);
     }
     for (window.first..window.end) |index| {
         const at: u32 = @intCast(index);
+        const before_click = if (options.mode == .multiple) selection else undefined;
         const slot = try lists.row_begin(ctx, &window, rows, at, &selection, list_options);
         defer lists.row_end(ctx);
         const node_index = indices[index];
@@ -128,13 +230,21 @@ pub fn tree(
         const branch = has_children(nodes, node_index);
         const disclosure = try draw_node(ctx, node, state, node_index, branch, slot.color, options);
         if (slot.click) |mouse| {
-            state.selected = node_index;
             if (branch) if (ctx.box_of(disclosure)) |box| {
-                if (box.contains(mouse.position)) toggle(ctx, node, node_index, state, &result);
+                if (box.contains(mouse.position)) {
+                    if (options.mode == .multiple) {
+                        selection = before_click;
+                        selection.cursor = at;
+                    }
+                    toggle(ctx, node_index, state, &result);
+                }
             };
         }
     }
-    result.changed = before != state.selected;
+    if (!options.disabled) {
+        result.changed = save_selection(state, &visible, &selection, options.mode);
+        result.load = next_load(ctx, nodes, indices, state);
+    }
     return result;
 }
 
@@ -151,6 +261,7 @@ fn read_arrows(
     state: *State,
     selection: *lists.Selection,
     result: *Result,
+    mode: lists.Mode,
 ) void {
     const events = ctx.frame_events();
     assert(events.len <= ctx.options.events_max);
@@ -166,20 +277,20 @@ fn read_arrows(
         ctx.handle(input, @src());
         if (key.code == .left) {
             if (open and has_children(nodes, index)) {
-                toggle(ctx, node, index, state, result);
+                toggle(ctx, index, state, result);
             } else if (node.parent) |parent| {
                 if (!nodes[parent].disabled) {
                     const row = std.mem.findScalar(u32, indices[0..at], parent).?;
-                    move(ctx, state, selection, @intCast(row), parent);
+                    move(ctx, selection, @intCast(row), mode);
                 }
             }
         } else if (!open and has_children(nodes, index)) {
-            toggle(ctx, node, index, state, result);
+            toggle(ctx, index, state, result);
         } else if (open) {
             for (indices[at + 1 ..], at + 1..) |child, row| {
                 if (nodes[child].depth <= node.depth) break;
                 if (nodes[child].parent != index or nodes[child].disabled) continue;
-                move(ctx, state, selection, @intCast(row), child);
+                move(ctx, selection, @intCast(row), mode);
                 break;
             }
         }
@@ -188,19 +299,35 @@ fn read_arrows(
     }
 }
 
-fn move(ctx: *Context, state: *State, selection: *lists.Selection, row: u32, index: u32) void {
-    state.selected = index;
-    selection.select_only(row);
+fn move(ctx: *Context, selection: *lists.Selection, row: u32, mode: lists.Mode) void {
+    if (mode == .single) selection.select_only(row) else selection.cursor = row;
     ctx.refresh(@src());
 }
 
-fn toggle(ctx: *Context, node: Node, index: u32, state: *State, result: *Result) void {
+fn toggle(ctx: *Context, index: u32, state: *State, result: *Result) void {
     state.expanded.toggle(index);
     result.toggled = index;
-    if (state.expanded.isSet(index) and node.lazy_children > 0) {
-        result.load = .{ .node = index, .count = node.lazy_children };
-    }
     ctx.refresh(@src());
+}
+
+fn next_load(ctx: *Context, nodes: []const Node, indices: []const u32, state: *State) ?Load {
+    assert(nodes.len <= NODES_MAX);
+    var request: ?Load = null;
+    for (indices) |index| {
+        const node = nodes[index];
+        if (node.lazy_children == 0) {
+            state.pending_loads.unset(index);
+            continue;
+        }
+        if (node.disabled or !state.expanded.isSet(index) or state.pending_loads.isSet(index)) {
+            continue;
+        }
+        if (request == null) {
+            state.pending_loads.set(index);
+            request = .{ .node = index, .count = node.lazy_children };
+        } else ctx.refresh(@src());
+    }
+    return request;
 }
 
 fn draw_node(

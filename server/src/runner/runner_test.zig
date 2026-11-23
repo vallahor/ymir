@@ -1548,6 +1548,67 @@ test "runner: settings/schema lists every key of the table with its type, scopes
     try testing.expect(count(out, "{\"key\":\"codemode_preferred\",\"type\":\"boolean\",") == 1);
 }
 
+test "runner: Settings keys write and reset through the existing scopes" {
+    const layers = @import("../settings/layers.zig");
+    const gpa = testing.allocator;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const names = try settings_paths(fixture);
+    defer for (names) |name| gpa.free(name);
+    var options = fixture.options(fixture.root, null);
+    options.settings_files = .{ .global = names[0], .session = names[1] };
+    var runner = try Runner.open(gpa, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    try testing.expect(try layers.codemode_preferred(gpa, &runner.settings.stack));
+    try testing.expectEqual(.fff, try layers.search_order(gpa, &runner.settings.stack));
+
+    const global = try send(fixture, &runner,
+        \\{"jsonrpc":"2.0","id":4,"method":"settings/write","params":{"session":"s_1",
+        \\"scope":"global","values":{"driver":"claude-code","context":{"at":100000,"keep":30000}}}}
+    );
+    defer gpa.free(global);
+    try testing.expectEqual(2, count(global, "\"type\":\"settings.updated\""));
+    try testing.expectEqualStrings("\"claude-code\"", layer_value(&runner, .global, "driver").?);
+    try testing.expectEqual(100_000, try layers.context_at(gpa, &runner.settings.stack));
+    try testing.expectEqual(30_000, try layers.context_keep(gpa, &runner.settings.stack));
+
+    const local = try send(fixture, &runner,
+        \\{"jsonrpc":"2.0","id":5,"method":"settings/write","params":{"session":"s_1",
+        \\"scope":"session","values":{"codemode_preferred":false,"search":"rg"}}}
+    );
+    defer gpa.free(local);
+    try testing.expectEqual(2, count(local, "\"type\":\"settings.updated\""));
+    try testing.expect(!try layers.codemode_preferred(gpa, &runner.settings.stack));
+    try testing.expectEqual(.rg, try layers.search_order(gpa, &runner.settings.stack));
+
+    const refused = try send(fixture, &runner,
+        \\{"jsonrpc":"2.0","id":6,"method":"settings/write","params":{"session":"s_1",
+        \\"scope":"session","key":"driver","value":"ymir"}}
+    );
+    defer gpa.free(refused);
+    try testing.expectEqual(1, count(refused, "\"error\":"));
+    try testing.expectEqual(null, layer_value(&runner, .session, "driver"));
+
+    const reset = try send(fixture, &runner,
+        \\{"jsonrpc":"2.0","id":7,"method":"settings/write","params":{"session":"s_1",
+        \\"scope":"session","values":{"codemode_preferred":null,"search":null}}}
+    );
+    defer gpa.free(reset);
+    try testing.expectEqual(2, count(reset, "\"type\":\"settings.updated\""));
+    try testing.expect(try layers.codemode_preferred(gpa, &runner.settings.stack));
+    try testing.expectEqual(.fff, try layers.search_order(gpa, &runner.settings.stack));
+
+    const reset_global = try send(fixture, &runner,
+        \\{"jsonrpc":"2.0","id":8,"method":"settings/write","params":{"session":"s_1",
+        \\"scope":"global","values":{"driver":null,"context":{"keep":30000}}}}
+    );
+    defer gpa.free(reset_global);
+    try testing.expectEqual(2, count(reset_global, "\"type\":\"settings.updated\""));
+    try testing.expectEqual(null, layer_value(&runner, .global, "driver"));
+    try testing.expectEqual(0, try layers.context_at(gpa, &runner.settings.stack));
+    try testing.expectEqual(30_000, try layers.context_keep(gpa, &runner.settings.stack));
+}
+
 test "runner: a hand edit with a new mtime or size is seen by the next settings/read without a reload" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -2032,6 +2093,29 @@ test "runner: context/compact publishes the deferred fold on the active turn" {
     try testing.expectEqual(null, lines.next());
     try testing.expect(runner.busy());
     try run_turn(&runner);
+}
+
+test "runner: a login note reaches the client as a notify notice at its level" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const refused = "The Claude Code login was refused: asking Claude Code to renew it…";
+    const failed = "OAuth refresh: could not open the env lock";
+    const outputs = [_]agent_seam.Output{
+        .{ .note = .{ .level = .info, .text = refused } },
+        .{ .note = .{ .level = .@"error", .text = failed } },
+    };
+    var script_agent: ScriptCallsAgent = .{ .fake = &fixture.fake, .outputs = &outputs };
+    var runner = try open_script_agent(fixture, &script_agent);
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
+    try run_turn(&runner);
+    const lines = try fixture.take();
+    defer testing.allocator.free(lines);
+    const info = "{\"level\":\"info\",\"text\":\"" ++ refused ++ "\",\"code\":\"notify\"}";
+    const @"error" = "{\"level\":\"error\",\"text\":\"" ++ failed ++ "\",\"code\":\"notify\"}";
+    try testing.expect(std.mem.find(u8, lines, info) != null);
+    try testing.expect(std.mem.find(u8, lines, @"error") != null);
 }
 
 test "runner: nested script call: a script's call is its own tool item under the script's item" {
@@ -3956,6 +4040,38 @@ test "runner: a plugin command returns its value" {
     const reply = try fixture.take();
     defer testing.allocator.free(reply);
     try testing.expect(count(reply, "\"result\":{\"value\":{\"said\":\"hello Ada\"}}") == 1);
+}
+
+test "fff settings: client command checks access, session, and args before reading status" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const Search = @import("../search/backends.zig");
+    var search = Search.init(testing.allocator, testing.io, fixture.root);
+    defer search.deinit();
+    var options = fixture.options(fixture.root, null);
+    options.search = &search;
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    const prefix = "{\"jsonrpc\":\"2.0\",\"id\":5," ++
+        "\"method\":\"x-ymir/plugin/command\",\"params\":" ++
+        "{\"plugin\":\"x-ymir/fff\",\"command\":\"status\",";
+    const Case = struct { params: []const u8, result: []const u8 };
+    for ([_]Case{
+        .{ .params = "\"session\":\"s_1\"}}", .result = "\"version\":\"0.11.0\"" },
+        .{ .params = "\"session\":\"s_2\"}}", .result = "\"kind\":\"not_found\"" },
+        .{
+            .params = "\"session\":\"s_1\",\"level\":\"view\"}}",
+            .result = "\"kind\":\"forbidden\"",
+        },
+        .{ .params = "\"session\":\"s_1\",\"args\":{}}}", .result = "\"kind\":\"invalid_params\"" },
+    }) |case| {
+        const line = try testing.allocator.print("{s}{s}", .{ prefix, case.params });
+        defer testing.allocator.free(line);
+        try runner.handle_line(line);
+        const reply = try fixture.take();
+        defer testing.allocator.free(reply);
+        try testing.expect(count(reply, case.result) == 1);
+    }
 }
 
 test "runner: a command no plugin publishes is an error" {

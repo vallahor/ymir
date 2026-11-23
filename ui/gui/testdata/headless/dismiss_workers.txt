@@ -1,3 +1,4 @@
+# The reference uses a legacy delegate tool; this fixture uses a host worker instead.
 # A session row's right-click → Dismiss workers: its workers leave the sidebar and the center tabs (a stale running
 # one too), until one is opened again.
 size 1400 900
@@ -14,9 +15,9 @@ agent {"type":"agent_start"}
 agent {"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"split the work"}],"timestamp":1761700000000}}
 agent {"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"split the work"}],"timestamp":1761700000000}}
 agent {"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1761700001000}}
-agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"d1","name":"acp_delegate","arguments":{"agent":"worker","task":"Run the full test suite"}}],"timestamp":1761700001000}}
-agent {"type":"tool_execution_start","toolCallId":"d1","toolName":"acp_delegate","args":{"agent":"worker","task":"Run the full test suite"}}
-agent {"type":"tool_execution_end","toolCallId":"d1","toolName":"acp_delegate","result":{"content":[{"type":"text","text":"started"}],"details":{"kind":"delegate","runId":"del_dismiss_1","agent":"worker","task":"Run the full test suite","status":"running"}},"isError":false}
+agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"d1","name":"codemode","arguments":{"code":"start{task='Run the full test suite', name='test worker', scout_skip='Fixture'}"}}],"timestamp":1761700001000}}
+agent {"type":"tool_execution_start","toolCallId":"d1","toolName":"codemode","args":{"code":"start{task='Run the full test suite', name='test worker', scout_skip='Fixture'}"}}
+agent {"type":"tool_execution_end","toolCallId":"d1","toolName":"codemode","result":{"content":[{"type":"text","text":"Started yw_menu_1."}]},"isError":false}
 # running: it has a tab
 wait "=Unnamed worker"
 click "1 tools"

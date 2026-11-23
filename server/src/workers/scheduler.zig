@@ -23,6 +23,7 @@ const protocol = @import("../wire/protocol.zig");
 const sources = @import("../search/sources.zig");
 const risk_review = @import("risk_review.zig");
 const git_facts = @import("git_facts.zig");
+const red_green = @import("red_green.zig");
 const Status = @import("status.zig");
 
 const Actor = actor_module;
@@ -166,7 +167,11 @@ pub fn end_text(
     const git = git_of(review_arena.allocator(), run);
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
-    end_text_write(&out.writer, run, subtree, answer, review, git, config) catch
+    const evidence = if (run.report_red_green.len > 0)
+        std.json.parseFromSliceLeaky(red_green.Report, review_arena.allocator(), run.report_red_green, .{ .ignore_unknown_fields = true }) catch null
+    else
+        null;
+    end_text_write(&out.writer, run, subtree, answer, review, git, evidence, config) catch
         return error.OutOfMemory;
     return out.toOwnedSlice();
 }
@@ -186,6 +191,7 @@ fn end_text_write(
     answer: []const u8,
     review: []const u8,
     git: ?git_facts.GitFacts,
+    evidence: ?red_green.Report,
     config: actor_module.Config,
 ) std.Io.Writer.Error!void {
     const head = switch (run.state) {
@@ -230,6 +236,7 @@ fn end_text_write(
         try w.writeByte('\n');
         try git_facts.write_line(w, &facts);
     }
+    if (evidence) |report| try red_green.write_notice(w, report);
     if (review.len != 0) try w.print("\n\n{s}", .{review});
     if (run.state == .died) {
         try write_exit_status(w, run);
@@ -1653,6 +1660,47 @@ test "workers scheduler: a tick adopts the live rows that no entry holds; a runn
     try s.send(.tick);
     try testing.expect(s.actor.find("yw_l") != null);
     try testing.expectEqual(@as(i64, 4), try adopted_events(rig.t.db));
+}
+
+test "workers scheduler: recover live rows with blank defaults" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var scheduler = rig.scheduler(NoticeHook.none);
+    defer scheduler.deinit();
+    // Insert the stored JSON directly. The current writer uses names for these defaults.
+    try rig.t.db.exec(
+        \\INSERT INTO run (id, parent, state, created, data) VALUES
+        \\('yw_r', 'sup:s1', 'running', 1, '{"id":"yw_r","parent":"sup:s1","cwd":".",
+        \\ "agent":"worker","thinking":"high","thinking_from":"worker_start",
+        \\ "state":"running","created_ms":1,"security":"full","restart":"","wait_kind":"",
+        \\ "strategy":"","cleanup":"","held":"","cause":"none","retries":{"none":0,
+        \\ "done":0,"login":0,"connection":0,"overload":0,"context_limit":0,"start":0,
+        \\ "tool":0,"crash":0,"cancelled":0,"host_restart":0,"provider":0,"limit":0,
+        \\ "quota":0,"other":0},"activity":"requesting"}'),
+        \\('yw_d', 'sup:s1', 'done', 2, '{"id":"yw_d","parent":"sup:s1",
+        \\ "state":"done","created_ms":2,"cleanup":"waiting","activity":""}');
+    );
+    const rows = try db_module.run_load(rig.t.db, testing.allocator, true);
+    defer {
+        for (rows) |*row| row.deinit(testing.allocator);
+        testing.allocator.free(rows);
+    }
+    try testing.expectEqual(2, rows.len);
+    try testing.expectEqual(run_module.Activity.requesting, rows[0].activity);
+    try testing.expectEqual(run_module.Restart.transient, rows[0].restart);
+    try testing.expectEqual(run_module.WaitKind.none, rows[0].wait_kind);
+    try testing.expectEqual(run_module.Strategy.one_for_all, rows[0].strategy);
+    try testing.expectEqual(run_module.Cleanup.none, rows[0].cleanup);
+    try testing.expectEqual(run_module.Held.none, rows[0].held);
+    try testing.expectEqual(run_module.Cleanup.waiting, rows[1].cleanup);
+    try testing.expectEqual(run_module.Activity.unknown, rows[1].activity);
+
+    try testing.expectEqual(2, try scheduler.recover());
+    const recovered = scheduler.actor.get(scheduler.actor.find("yw_r").?);
+    const host_restart = @backingInt(run_module.EndCause.host_restart);
+    try testing.expectEqual(1, recovered.retries.counts[host_restart]);
+    try testing.expectEqual(1, rig.runners.spawned.items.len);
+    try testing.expectEqualStrings("yw_r", rig.runners.spawned.items[0]);
 }
 
 test "workers scheduler: recovered host loss tells the parent why the process is gone" {

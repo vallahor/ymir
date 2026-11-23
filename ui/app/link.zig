@@ -14,6 +14,8 @@ const palette_file = @import("palette.zig");
 const status_file = @import("status.zig");
 const mention_file = @import("mention.zig");
 const grammar_card_file = @import("grammar_card.zig");
+const schema_file = @import("schema.zig");
+const model_tools = @import("model_tools.zig");
 const providers_file = @import("settings_providers.zig");
 
 const wire = ymir_client.wire;
@@ -75,7 +77,16 @@ pub fn load_sessions(app: *App, client: *Client, arena: Allocator, project: Proj
             return report(app, client, "workers/list", err);
         app.side.background.append(summary.id, rows.workers) catch {
             app.composer.set_notice(.info, "Worker list is partial", .{});
+            continue;
         };
+        if (app.current()) |current| {
+            if (std.mem.eql(u8, current, summary.id)) continue;
+        }
+        if (app.view_index(summary.id)) |view| {
+            const background = &app.side.background;
+            const range = background.range(summary.id);
+            app.views.items[view].dismissed.load_background(background, range);
+        }
     }
 }
 
@@ -174,8 +185,7 @@ fn open_session(
             return report(app, client, "workers/list", err);
         workers = list.workers;
     }
-    if (app.workers.load(workers)) app.composer.set_notice(.info, "Worker list is partial", .{});
-    app.restore_worker_order();
+    if (app.load_workers(workers)) app.composer.set_notice(.info, "Worker list is partial", .{});
 }
 
 /// After a gap, a missing pending ID is not proof of either delivery or withdrawal.
@@ -285,6 +295,14 @@ fn perform_intent(
     }
     if (app.grammars.take_census_wanted()) try grammars_status(app, client, arena, .open);
     if (app.palette.providers.take_wanted()) |call| try provider_call(app, client, arena, call);
+    // Settings uses the current main session's runner. No session is not a host refusal.
+    if (app.current()) |session| {
+        if (app.settings_window.fff.take_command()) |command| {
+            const fff = @import("settings_fff_link.zig");
+            const result = try fff.request(client, arena, session, command);
+            app.settings_window.fff.accept(result);
+        }
+    }
 }
 
 /// The live working tree, including staged changes. `call` queues intervening events;
@@ -484,6 +502,138 @@ fn load_palette(app: *App, client: *Client, arena: Allocator) Error!void {
         error.Remote => app.composer.refused(&client.last_error),
         else => |other| return other,
     }
+    if (app.palette.model_tools.supported) try load_model_tools(app, client, arena, session);
+    if (app.palette.schema.context != null) {
+        const value = read_context(client, arena, session) catch |err| switch (err) {
+            error.Remote => return app.composer.refused(&client.last_error),
+            else => |other| return other,
+        };
+        app.take_setting(.{ .key = "context", .value = value, .scope = .global });
+    }
+}
+
+fn read_context(
+    client: *Client,
+    arena: Allocator,
+    session: []const u8,
+) ymir_client.client.Error!wire.Value {
+    const read = try client.call(arena, .@"settings/read", .{
+        .session = session,
+        .scope = .global,
+        .keys = &.{"context"},
+    });
+    return if (read.settings.len == 0) .null else read.settings[0].value;
+}
+
+/// The wire replaces the whole object. Keep all other members, including unknown ones.
+pub fn edit_context(
+    arena: Allocator,
+    current: wire.Value,
+    edit: schema_file.ContextEdit,
+) Allocator.Error!wire.Value {
+    var object: std.json.ObjectMap = .{};
+    if (current == .object) object = try current.object.clone(arena);
+    errdefer object.deinit(arena);
+    const key = @tagName(edit.limit);
+    if (edit.value) |value| {
+        try object.put(arena, key, .{ .integer = value });
+    } else {
+        _ = object.orderedRemove(key);
+    }
+    if (object.count() > 0) return .{ .object = object };
+    object.deinit(arena);
+    return .null;
+}
+
+fn write_context(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    session: []const u8,
+    edit: schema_file.ContextEdit,
+) Error!void {
+    const current = read_context(client, arena, session) catch |err| switch (err) {
+        error.Remote => return app.composer.refused(&client.last_error),
+        else => |other| return other,
+    };
+    const value = try edit_context(arena, current, edit);
+    _ = client.call(arena, .@"settings/write", .{
+        .session = session,
+        .scope = .global,
+        .key = "context",
+        .value = value,
+    }) catch |err| switch (err) {
+        error.Remote => return app.composer.refused(&client.last_error),
+        else => |other| return other,
+    };
+    app.take_setting(.{ .key = "context", .value = value, .scope = .global });
+}
+
+fn load_model_tools(app: *App, client: *Client, arena: Allocator, session: []const u8) Error!void {
+    const result = client.call(arena, .@"settings/read", .{
+        .session = session,
+        .scope = .global,
+        .keys = &.{ model_tools.DEFAULT_KEY, model_tools.KEY },
+    }) catch |err| switch (err) {
+        error.Remote => return app.composer.refused(&client.last_error),
+        else => |other| return other,
+    };
+    const settings = &app.palette.model_tools;
+    settings.take_default(.null);
+    settings.take_models(.null);
+    for (result.settings) |setting| settings.take(setting.key, setting.value);
+    settings.ready = true;
+}
+
+/// The same edit is used by the scripted link, backed by its own settings state.
+pub const edit_model_tools = model_tools.apply;
+
+fn write_model_tools(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    session: []const u8,
+    edit: model_tools.Edit,
+) Error!void {
+    const settings = &app.palette.model_tools;
+    if (!settings.supported or !settings.ready) return;
+    const key = switch (edit) {
+        .default => model_tools.DEFAULT_KEY,
+        .model => model_tools.KEY,
+    };
+    var current: wire.Value = .null;
+    if (edit == .model) {
+        const read = client.call(arena, .@"settings/read", .{
+            .session = session,
+            .scope = .global,
+            .keys = &.{key},
+        }) catch |err| switch (err) {
+            error.Remote => return app.composer.refused(&client.last_error),
+            else => |other| return other,
+        };
+        if (read.settings.len > 0) current = read.settings[0].value;
+    }
+    const value = model_tools.apply(arena, current, edit) catch |err| switch (err) {
+        error.InvalidToolsModes, error.TooManyToolsModes => return app.composer.set_notice(
+            .info,
+            "Cannot change the saved model tools modes: {t}",
+            .{err},
+        ),
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    _ = client.call(arena, .@"settings/write", .{
+        .session = session,
+        .scope = .global,
+        .key = key,
+        .value = value,
+    }) catch |err| switch (err) {
+        error.Remote => return app.composer.refused(&client.last_error),
+        else => |other| return other,
+    };
+    switch (edit) {
+        .default => settings.take_default(value),
+        .model => settings.take_models(value),
+    }
 }
 
 /// `settings/write` of the palette's choice at the scope of its key. The value counts at once;
@@ -495,6 +645,11 @@ fn write_setting(
     chosen: palette_file.Chosen,
 ) Error!void {
     const session = try arena.dupe(u8, app.current() orelse return);
+    switch (chosen) {
+        .context => |edit| return write_context(app, client, arena, session, edit),
+        .model_tools => |edit| return write_model_tools(app, client, arena, session, edit),
+        else => {},
+    }
     const write = app.palette.write_of(chosen) orelse return;
     // The palette's texts change with its lists: the call and the notice keep copies.
     const key = try arena.dupe(u8, write.key);
@@ -795,12 +950,14 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
     }
     if (event.type == .@"worker.updated") {
         const data = decode(wire.WorkerUpdatedData, scratch, event.data) orelse return .ignored;
-        app.workers.update(data) catch
+        app.update_worker(data) catch
             app.composer.set_notice(.info, "Worker list is partial", .{});
         _ = try app.timeline.apply(scratch, event);
         return .applied;
     }
     const before = app.timeline.revision;
+    const was_compacting = app.timeline.running_compactions > 0;
+    const draft_item = new_draft_item(app, event);
     const change = try app.timeline.apply(scratch, event);
     const item_event = event.type == .@"item.started" or event.type == .@"item.completed";
     if (change == .applied and item_event) {
@@ -810,6 +967,10 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
         if (app.local_queue()) |q| q.due = true;
     }
     if (change == .applied and event.type == .@"item.completed") {
+        if (was_compacting and !app.timeline.busy()) {
+            if (app.local_queue()) |q| q.due = true;
+        }
+        if (draft_item) |item| take_draft(app, item);
         if (event.item) |item| {
             if (std.mem.eql(u8, app.shell_item(), item)) {
                 if (app.local_queue()) |q| q.due = true;
@@ -832,6 +993,9 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
     switch (event.type) {
         .@"settings.updated" => {
             const data = decode(wire.SettingsUpdatedData, scratch, event.data) orelse return change;
+            if (data.scope == .global and data.stored and app.palette.model_tools.ready) {
+                app.palette.model_tools.take(data.key, data.value);
+            }
             app.take_setting(.{
                 .key = data.key,
                 .value = data.value,
@@ -859,6 +1023,23 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
         },
         else => return change,
     }
+}
+
+fn new_draft_item(app: *const App, event: wire.Event) ?[]const u8 {
+    if (event.type != .@"item.completed" or app.timeline.turn_status != .running) return null;
+    if (app.composer.editing != .none or app.composer.text().len == 0) return null;
+    const item = event.item orelse return null;
+    if (app.timeline.find(item)) |index| {
+        if (app.timeline.row(index).state == .completed) return null;
+    }
+    return item;
+}
+
+fn take_draft(app: *App, item: []const u8) void {
+    const index = app.timeline.find(item) orelse return;
+    const row = app.timeline.row(index);
+    if (row.kind != .user_message or row.state != .completed or row.automatic) return;
+    if (std.mem.eql(u8, app.composer.text(), row.body)) app.composer.sent(false);
 }
 
 /// Only sessions with pending work stay subscribed. These events must not touch the active

@@ -262,6 +262,14 @@ pub const Queue = struct {
         return lines;
     }
 
+    /// A header and at least one text line separate successive gaps. Reserve room for the
+    /// most gaps the line-based scroll window can show, even when a prompt is expanded.
+    pub fn gap_room(q: *const Queue, budget: u16, gap: f32) f32 {
+        if (budget < 2) return 0;
+        const gaps: f32 = @floatFromInt(@min(q.shown() -| 1, budget / 2));
+        return gaps * gap;
+    }
+
     pub fn draw(
         q: *Queue,
         ctx: *ymui.Context,
@@ -270,6 +278,7 @@ pub const Queue = struct {
         source: Source,
         lines: u32,
         budget: u16,
+        gap: f32,
         /// The row the composer edits: it shows that, not its actions.
         editing: Key,
         images: *const @import("Images.zig"),
@@ -280,6 +289,8 @@ pub const Queue = struct {
             .tag = if (source == .local) "queue_list" else "pending_list",
             .key = .{ .text = session },
             .rows = budget,
+            .row_height = ctx.metrics.line + q.gap_room(budget, gap) /
+                @as(f32, @floatFromInt(budget)),
         });
         var action: ?Action = null;
         var cursor: u32 = 0;
@@ -299,6 +310,13 @@ pub const Queue = struct {
             const range = q.ranges[i];
             const count = if (q.expanded[i]) range.len else 1;
             if (cursor >= window.first) {
+                if (gap > 0 and i > 0 and cursor > window.first) {
+                    _ = try ymui.row_begin(ctx, @src(), .{
+                        .key = .{ .number = i },
+                        .height = .{ .fixed = gap },
+                    });
+                    ymui.row_end(ctx);
+                }
                 _ = try ymui.row_begin(ctx, @src(), .{
                     .key = .{ .number = @backingInt(key) },
                     .height = .{ .fixed = ctx.metrics.line },
@@ -335,8 +353,12 @@ pub const Queue = struct {
                     const tip = "Edit: takes it back from the agent; saving steers it again";
                     if (try icon_control(ctx, @src(), .pencil, tip, "steer_edit"))
                         action = .{ .source = source, .key = key, .kind = .edit };
-                    if (try control(ctx, @src(), "Back to queue", "steer_back"))
-                        action = .{ .source = source, .key = key, .kind = .back };
+                    const back_tip = "Takes it back from the agent: " ++
+                        "it waits in the queue for the run to end";
+                    if (try draw_control(ctx, @src(), .none, "Back to queue", .{
+                        .tag = "steer_back",
+                        .tip = back_tip,
+                    })) action = .{ .source = source, .key = key, .kind = .back };
                 } else if (source == .local) {
                     if (try icon_control(ctx, @src(), .pencil, "Edit", "queue_edit"))
                         action = .{ .source = source, .key = key, .kind = .edit };
@@ -496,15 +518,26 @@ pub fn keyed_control(
     label: []const u8,
     tag: []const u8,
 ) ymui.context.Error!bool {
+    return draw_control(ctx, src, key, label, .{ .tag = tag });
+}
+
+fn draw_control(
+    ctx: *ymui.Context,
+    src: std.lang.SourceLocation,
+    key: ymui.id.Key,
+    label: []const u8,
+    options: struct { tag: []const u8, tip: ?[]const u8 = null },
+) ymui.context.Error!bool {
     const id = try ctx.make_id(src, key);
     const hit = try ymui.element.interact(ctx, src, id, .{});
     try ymui.element.box_open(ctx, id, .{
-        .tag = tag,
+        .tag = options.tag,
         .semantic = .button,
         .height = .{ .fixed = ctx.metrics.line },
         .fill = if (hit.hovered or hit.focused) .hover else .none,
     });
     _ = try ymui.label(ctx, @src(), label, .{ .role = .small, .color = .muted, .wrap = .none });
     ymui.box_end(ctx);
+    if (options.tip) |tip| try ymui.tooltip(ctx, id, tip, .above);
     return hit.fired();
 }

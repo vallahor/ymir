@@ -102,6 +102,7 @@ pub const Preset = struct {
     title_fill: ColorToken = .code,
     diff_add_gutter: ?Rgba = null,
     diff_remove_gutter: ?Rgba = null,
+    diff_line_number: ?Rgba = null,
     diff_selection_gutter: ?Rgba = null,
     colors: Colors,
     code: Code,
@@ -183,10 +184,12 @@ pub fn theme(id: ThemeId) Theme {
         .colors = chosen.colors,
         .code = chosen.code,
         .source = chosen.source,
+        .tone = chosen.tone,
         .panel_fill = chosen.panel_fill,
         .title_fill = chosen.title_fill,
         .diff_add_gutter = chosen.diff_add_gutter,
         .diff_remove_gutter = chosen.diff_remove_gutter,
+        .diff_line_number = chosen.diff_line_number,
         .diff_selection_gutter = chosen.diff_selection_gutter,
     };
 }
@@ -377,6 +380,7 @@ const TARGINO: Preset = .{
     .diff_add_gutter = hex("#213f1c"),
     .diff_remove_gutter = hex("#502533"),
     .diff_selection_gutter = hex("#3c2e3c"),
+    .diff_line_number = hex("#493441"), // zed editor.line_number
     .colors = semantic_colors(.{
         .none = Rgba{},
         .background = hex("#121112"), // zed background and panel.background

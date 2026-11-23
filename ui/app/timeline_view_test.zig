@@ -52,13 +52,15 @@ const Probe = struct {
     view: *timeline_view.View,
     timeline: *const Timeline,
     lines: u16,
+    spacing: @import("spacing.zig") = .{},
 
     pub fn run(probe: Probe, ctx: *Context) !void {
         try timeline_view.draw(probe.view, gpa, probe.timeline, ctx, .{
             .lines = probe.lines,
+            .spacing = probe.spacing,
             .focused = true,
             .open = true,
-            .width = 80,
+            .width = if (ctx.metrics.unit == .pixel) ctx.metrics.size.width else 80,
         });
     }
 };
@@ -144,6 +146,99 @@ test "timeline_view: a frame at ROWS_BIG rows lays out the changed rows and draw
     try testing.expectEqual(1, view.stats.rows_laid_out);
     try testing.expectEqual(3, view.row_lines(2).len);
     try testing.expect(std.mem.find(u8, t.recorded(), "line two") != null);
+}
+
+test "timeline spacing: edit the drawn footer without changing the bubble or its wrap" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var timeline: Timeline = .init(gpa);
+    defer timeline.deinit();
+    try load_big(&timeline, arena.allocator(), 4);
+    var view: timeline_view.View = .{ .cursor = 0 };
+    defer view.deinit(gpa);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    const metrics: ymui.metrics.Metrics = .pixels(.{ .width = 320, .height = 480 }, 1);
+    var t: Testing = .init(gpa, metrics);
+    defer t.deinit();
+    var probe: Probe = .{ .view = &view, .timeline = &timeline, .lines = 24 };
+
+    const original = try ymui.renderer.run_frame(ctx, &t, probe);
+    const bubble = ctx.box_of(ctx.find_tag("user_bubble").?).?;
+    const reply = try label_box(&original, "Answer 1");
+    const gap = reply.y - (bubble.y + bubble.height);
+    const lines = view.line_count();
+    try testing.expect(view.row_lines(0).len > 1);
+    try testing.expectApproxEqAbs(metrics.chat.action_line + metrics.chat.footer, gap, 0.01);
+
+    probe.spacing.footer = 0;
+    const edited = try ymui.renderer.run_frame(ctx, &t, probe);
+    const smaller_gap = (try label_box(&edited, "Answer 1")).y - (bubble.y + bubble.height);
+    try testing.expectApproxEqAbs(metrics.chat.action_line, smaller_gap, 0.01);
+    try testing.expectEqual(bubble, ctx.box_of(ctx.find_tag("user_bubble").?).?);
+    try testing.expectEqual(lines, view.line_count());
+    try testing.expectEqual(0, view.stats.rows_laid_out);
+
+    probe.spacing = .{};
+    const restored = try ymui.renderer.run_frame(ctx, &t, probe);
+    try testing.expectEqual(reply, try label_box(&restored, "Answer 1"));
+}
+
+test "timeline spacing: update the measured offset without moving a wheeled viewport" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var timeline: Timeline = .init(gpa);
+    defer timeline.deinit();
+    try load_big(&timeline, arena.allocator(), 20);
+    var view: timeline_view.View = .{ .cursor = 0 };
+    defer view.deinit(gpa);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 320, .height = 320 }, 1));
+    defer t.deinit();
+    var probe: Probe = .{ .view = &view, .timeline = &timeline, .lines = 12 };
+    try frame(&t, ctx, probe);
+    const position = try Testing.center_of(ctx, "timeline");
+    try t.push(.{ .wheel = .{ .position = position, .delta = .{ .x = 0, .y = 16 } } });
+    const scrolled = try ymui.renderer.run_frame(ctx, &t, probe);
+    const original = scrolled.scroll_hint orelse return error.MissingScrollHint;
+    const first = view.last_first;
+    var footers: f32 = 0;
+    for (0..timeline.row_count()) |row| {
+        if (view.line_starts.items[row + 1] > first) break;
+        if (timeline.row(@intCast(row)).kind == .user_message) footers += 1;
+    }
+    try testing.expect(footers > 0);
+
+    probe.spacing.footer = 26;
+    const edited = try ymui.renderer.run_frame(ctx, &t, probe);
+    const changed = edited.scroll_hint orelse return error.MissingScrollHint;
+    try testing.expectEqual(first, view.last_first);
+    try testing.expectEqual(original.box, changed.box);
+    try testing.expectApproxEqAbs(original.offset_y + footers * 12, changed.offset_y, 0.01);
+}
+
+test "timeline spacing: terminal geometry ignores the inventory" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var timeline: Timeline = .init(gpa);
+    defer timeline.deinit();
+    try load_big(&timeline, arena.allocator(), 8);
+    var view: timeline_view.View = .{ .cursor = 0 };
+    defer view.deinit(gpa);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(80, 40));
+    defer t.deinit();
+    var probe: Probe = .{ .view = &view, .timeline = &timeline, .lines = 38 };
+    try frame(&t, ctx, probe);
+    const original = try gpa.dupe(u8, t.recorded());
+    defer gpa.free(original);
+
+    probe.spacing = .{ .scale = 180, .message = 0, .footer = 0, .reply = 22 };
+    try frame(&t, ctx, probe);
+    try testing.expectEqualStrings(original, t.recorded());
+    try testing.expectEqual(0, view.stats.rows_laid_out);
 }
 
 /// The lines of every row of `incremental` equal the lines of a fresh view of the timeline.
@@ -499,10 +594,13 @@ test "markdown: strike decorates only the closed inline span outside code" {
     }
 }
 fn label_center(result: *const ymui.Frame, label: []const u8) !ymui.event.Point {
+    return (try label_box(result, label)).center();
+}
+
+fn label_box(result: *const ymui.Frame, label: []const u8) !ymui.metrics.Rect {
     for (result.commands) |cmd| {
         if (cmd.kind == .text and std.mem.eql(u8, result.bytes(cmd.kind.text.text), label)) {
-            const p = cmd.box.center();
-            return .{ .x = p.x, .y = p.y };
+            return cmd.box;
         }
     }
     return error.LabelNotShown;

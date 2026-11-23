@@ -24,6 +24,8 @@ const damage = @import("damage.zig");
 const scroll = @import("scroll.zig");
 const scroll_hint = @import("scroll_hint.zig");
 const replay = @import("replay.zig");
+const ToastShape = @import("toast_shadow.zig").Shape;
+const ShadowPainter = @import("shadow_painter.zig");
 const settings = @import("settings.zig");
 const pacing = @import("pacing.zig");
 
@@ -99,6 +101,7 @@ pub const Renderer = struct {
     /// coverage as alpha.
     atlas: font.Atlas,
     atlas_texture: *c.SDL_Texture,
+    shadow_painter: ShadowPainter = .{},
     images: ImageStore = .init(.{}),
     /// The RGBA rows of an upload to the atlas texture.
     upload_buffer: []u8,
@@ -266,6 +269,7 @@ pub const Renderer = struct {
         r.atlas.deinit(r.gpa);
         r.fonts.deinit();
         r.gpa.free(r.upload_buffer);
+        r.shadow_painter.deinit();
         c.SDL_DestroyRenderer(r.sdl_renderer);
         if (r.surface) |surface| c.SDL_DestroySurface(surface);
         c.SDL_DestroyWindow(r.window);
@@ -318,6 +322,8 @@ pub const Renderer = struct {
         report: ?*frame_stats.Report,
         reason: frame_stats.Reason,
     ) !Frame {
+        // App screens supply an Appearance size. The Gallery keeps the renderer default.
+        if (@hasField(@TypeOf(screen.*), "code_font")) r.fonts.set_code_size(screen.code_font);
         const item = report orelse return ymui.renderer.run_frame(ctx, r, screen);
         r.observing = true;
         defer r.observing = false;
@@ -429,6 +435,7 @@ pub const Renderer = struct {
             .calls = if (r.observing) &r.sample.calls else null,
             .renderer = r.sdl_renderer,
             .atlas = r.atlas_texture,
+            .shadow_painter = &r.shadow_painter,
             .upload_buffer = r.upload_buffer,
         };
         r.last_paint = .{};
@@ -772,6 +779,7 @@ pub const Renderer = struct {
             .upload_buffer = r.upload_buffer,
             .calls = null,
         };
+        defer backend.local_shadow.deinit();
         try backend.clear(background);
         const resources: paint.Resources = .{ .fonts = &r.fonts, .atlas = &atlas };
         try paint.paint(frame, &backend, resources, scale, frame.caret_color);
@@ -1127,6 +1135,14 @@ const Recorder = struct {
     ) Recorder.Error!void {
         r.list.add_image(source, target, color);
     }
+    pub fn shadow(
+        r: *Recorder,
+        shape: ToastShape,
+        rect: PixelRect,
+        rgba: Rgba,
+    ) Recorder.Error!void {
+        r.list.add_shadow(shape, rect, rgba);
+    }
     pub fn upload(r: *Recorder, atlas: *const font.Atlas, area: font.Area) Recorder.Error!void {
         try r.backend.upload(atlas, area);
     }
@@ -1142,6 +1158,8 @@ const Backend = struct {
     upload_buffer: []u8,
     /// The color and alpha mod of the atlas texture now.
     tint: ?Rgba = null,
+    shadow_painter: ?*ShadowPainter = null,
+    local_shadow: ShadowPainter = .{},
     calls: ?*frame_stats.Calls,
 
     pub const Error = error{SdlFailed};
@@ -1171,6 +1189,16 @@ const Backend = struct {
         try b.color(rgba);
         if (!c.SDL_RenderFillRect(b.renderer, &frect(rect))) return sdl_error("SDL_RenderFillRect");
         if (b.calls) |calls| calls.fill += 1;
+    }
+
+    pub fn shadow(
+        b: *Backend,
+        shape: ToastShape,
+        rect: PixelRect,
+        rgba: Rgba,
+    ) Backend.Error!void {
+        const painter = b.shadow_painter orelse &b.local_shadow;
+        if (!painter.draw(b.renderer, shape, rect, rgba)) return sdl_error("draw toast shadow");
     }
 
     pub fn restore_output(b: *Backend) Backend.Error!void {

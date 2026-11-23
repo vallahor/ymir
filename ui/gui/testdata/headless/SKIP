@@ -9,7 +9,6 @@ a11y_keys_menus: needs host state: workers
 a11y_keys_palette: menus: the Actions menu: does not draw "Actions" (line 7)
 a11y_keys_skills: menus: the Actions menu: does not draw "Actions" (line 11)
 a11y_keys_tips: sidebar: the session … menu: does not draw "<Ellipsis>" (line 10)
-a11y_motion: Settings: does not draw "<Oct_Gear>" (line 6)
 a11y_status: sidebar: no project groups: does not draw "No Project" (line 17)
 ask: timeline: no ask_user card (Other row, line 19)
 ask_long: timeline: no ask_user card (=Select, line 25)
@@ -27,8 +26,6 @@ btw_mode: composer: the mode picker: does not draw "=Full access · sandbox ▾"
 btw_tabs: needs host state: workers
 center_tabs: needs host state: workers
 claim_notices: does not draw "Working on it." (line 12)
-claude_subscription: the session … menu: does not draw "<Ellipsis>" (line 3)
-claude_subscription_models: needs the server: no native Claude subscription backend switch: does not draw "Claude Subscription (native)" (line 9)
 code_blocks: drawn 1 times, want none (line 18)
 code_checks: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 code_run: does not draw "<Play>" (line 11)
@@ -52,7 +49,6 @@ diff_select: does not draw "a.txt" (line 20)
 diff_show_file: right pane: the Changes view (git): does not draw "plan.md" (line 5)
 diff_source: git branches (the work folder is no git repo): does not draw "=feat" (line 30)
 diff_toolbar: right pane: the Changes view (git): does not draw "a_big.txt" (line 6)
-dismiss_workers: needs host state: workers
 edit_counts: the Show Work toggle: does not draw "Show Work" (line 16)
 error_line: does not draw "retry 1/10: 502 · upstream/network reset" (line 10)
 files_chip: right pane: no file view: does not draw "=main.txt" (line 11)
@@ -81,7 +77,6 @@ held_continue: UnknownEventType agent (line 7)
 host_stale: toasts: no older-host notice: does not draw "The session host runs an older build of Ymir" (line 9)
 human_agent_cards: needs host state: planner
 images: timeline: the tool-group row (N tools): does not draw "1 tools" (line 5)
-input_history_user_only: does not draw "[ymir wake] human steering" (line 14)
 jj_conflict: a git/jj view: stays skipped
 jj_diff_readonly: a git/jj view: stays skipped
 jj_flow: a git/jj view: stays skipped
@@ -98,8 +93,6 @@ mention_kinds: the reference start screen (Main, the project header and Settings
 mention_nav: timeline: no mention navigation: does not draw "Deferred" (line 6)
 mention_paths: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 mention_symbols: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
-mention_word_delete: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
-menu_covers: needs the server: workers are host runs (no acp_delegate worker) and no method hides a session's workers: does not draw "=Unnamed worker" (line 21)
 mic: voice input: does not draw "<Mic>" (line 8)
 mic_field: timeline: no ask_user card (Other row, line 15)
 mic_spacing: voice input: does not draw "<Mic>" (line 6)
@@ -111,8 +104,7 @@ native_executed: the tool-group row (N tools): does not draw "1 tools" (line 12)
 nested_diff_patch: the Changes view (git): does not draw "=Changes" (line 12)
 notice_batch: does not draw "yw_one · Message → me" (line 5)
 offline_baseline: needs host state: grammars
-one_line_field: Settings: does not draw "<Oct_Gear>" (line 4)
-openai_zai_providers: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
+openai_zai_providers: out of scope: this build has no openai-codex provider (user decision)
 oracle: composer: the mode picker: does not draw "=Auto · sandbox ▾" (line 6)
 oracle_ends: composer: the mode picker: does not draw "=Auto · sandbox ▾" (line 3)
 out_links: timeline: the tool row of a command: does not draw "=make" (line 19)
@@ -129,8 +121,6 @@ panel_btn_style: right pane: the Changes view (git): does not draw "a_big.txt" (
 panel_keep: right pane: the Changes view (git): does not draw "a01.txt" (line 8)
 panel_keep_worker: needs host state: workers
 panel_max: right pane: the Changes view (git): does not draw "a_big.txt" (line 5)
-panel_toggle: sidebar: no search field: does not draw "Search" (line 14)
-paste_replace: paste file src/main.odin: FileNotFound (line 7)
 perf_resize: timeline: the find bar (cmd+f): does not draw "ZE059Z" (line 19)
 plan_none: does not draw "This project has no open plan" (line 8)
 plan_running: needs host state: planner
@@ -150,34 +140,25 @@ qa_agent_exit: timeline: the Working-for status: does not draw "Working for" (li
 qa_commands: the Working-for status: does not draw "Working for" (line 6)
 qa_dialog_tall: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 qa_steppers: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
-queue_compacting: does not draw "Compacting context" (line 10)
-queue_images_btw: composer: the mode picker: does not draw "=Auto · sandbox ▾" (line 5)
 queue_images_sessions: composer: the mode picker: does not draw "=Auto · sandbox ▾" (line 5)
 queue_keep: needs host state: queue
 queue_scroll: does not draw "Long one" (line 18)
 queue_timeline: does not draw "Show all 4 queued" (line 26)
 rail: timeline: the message rail: the run times out after 180 s
 rail_long: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 8)
-reload_settings: toasts: no notify toast: does not draw "loaded fixture-plugin" (line 12)
 run: drawn 1 times, want none (line 18)
 sandbox_switch: the mode picker: does not draw "=Auto · sandbox ▾" (line 5)
 script_error: does not draw "=text" (line 12)
-search_settings: needs the server: no method reports the fff version or checks for updates: does not draw "Version 0.11.0" (line 13)
 select_bubble: the clipboard is "" (line 23)
 select_bubble_clipped: the tool-group row (N tools): does not draw "1 tools" (line 15)
 select_cite: the clipboard is "" (line 18)
 select_code_clipped: drawn 1 times, want none (line 18)
 select_units: the tool-group row (N tools): does not draw "1 tools" (line 16)
-send_keys: does not draw "Enter queues · ⌘Enter steers" (line 14)
-settings_budget: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
-settings_keys: needs the server: no driver key (General's first stop) and no settings/schema defaults in the scripted host: does not draw "<Rotate_Ccw>" (line 15)
 settings_plugins: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 settings_quota: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 settings_quota_migrate: needs host state: workers
 settings_select: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 settings_thinking: Settings: does not draw "<Oct_Gear>" (line 6)
-settings_tools_mode: settings: no settings gear (<Oct_Gear>, line 8)
-side_search_btns: does not draw "<Eye>" (line 5)
 sidebar_dots: sidebar: no project groups: does not draw "No Project" (line 17)
 sidebar_fold_height: sidebar: no project groups: does not draw "No Project" (line 4)
 sidebar_hide: sidebar: the session context menu: does not draw "Hide session" (line 14)
@@ -185,14 +166,9 @@ sidebar_layout_followup: needs host state: workers
 sidebar_menus: sidebar: the session context menu: does not draw "Rename" (line 7)
 skills: sidebar: the session … menu: does not draw "<Ellipsis>" (line 7)
 skills_auto: the session … menu: does not draw "<Ellipsis>" (line 6)
-spacing: Settings: does not draw "<Oct_Gear>" (line 4)
 spend_alert: needs host state: usage
-steer_back: does not draw "Use the old parser" (line 14)
 steer_edit: does not draw "Use the old parser" (line 15)
 steer_images_stop: the Working-for status: does not draw "Working for" (line 5)
-steering_answers: the tool-group row (N tools): does not draw "1 tools" (line 33)
-steering_answers_plain: the tool-group row (N tools): does not draw "1 tools" (line 27)
-steering_answers_typed: does not draw "Send now" (line 18)
 storage: settings: does not draw "<Oct_Gear>" (line 4)
 storage_worktrees: settings: does not draw "<Oct_Gear>" (line 6)
 surfaces: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
@@ -205,7 +181,6 @@ terminal_close: the reference start screen (Main, the project header and Setting
 terminal_colors: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
 terminal_echo: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
 terminal_select: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
-text_edit_basics: does not draw "alpha GAMMA" (line 10)
 themes_custom: settings: does not draw "<Oct_Gear>" (line 3)
 themes_diff: right pane: the Changes view (git): does not draw "=owner.odin" (line 4)
 themes_matrix: Settings: does not draw "<Oct_Gear>" (line 13)
@@ -278,7 +253,6 @@ workers_cleanup_pending: needs host state: workers
 workers_cleanup_resolve: needs host state: workers
 workers_near: needs host state: workers
 wrap_lines: the tool-group row (N tools): does not draw "1 tools" (line 40)
-ymir_sizes: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 ymir_tool_rows: the tool-group row (N tools): does not draw "1 tools" (line 9)
 ymir_worker_model: needs host state: workers
 ymir_workers: needs host state: workers

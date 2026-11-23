@@ -160,20 +160,39 @@ pub fn start_evidence(
     return explore_module.start_section(arena, body, mapped);
 }
 
-/// A worker's start notice: `prompt` (its brief and mail) and, after one blank line, its
-/// `<start_evidence>` section. The notice becomes the latest request with its block shown:
-/// when the agent sends it, the brief's first search gets no second block.
+/// Selects the block from the brief, without putting the notice in the brief itself.
+pub fn worker_evidence(
+    tool: *AgentTool,
+    arena: Allocator,
+    brief: []const u8,
+    mapped: bool,
+    stop: *const std.atomic.Value(bool),
+) Allocator.Error![]const u8 {
+    tool.set_request(brief);
+    return tool.start_evidence(arena, mapped, stop);
+}
+
+/// A worker's start notice: `prompt` (its brief and mail), its `scout_map` (the parent's
+/// selection read in this checkout, "" for none) and, after one blank line, its
+/// `<start_evidence>` section. The brief alone selects the block. The notice becomes the
+/// latest request with its block shown: when the agent sends it, the brief's first search
+/// gets no second block.
 pub fn start_notice(
     tool: *AgentTool,
     arena: Allocator,
     prompt: []const u8,
+    scout_map: []const u8,
     stop: *const std.atomic.Value(bool),
 ) Allocator.Error![]const u8 {
     tool.set_request(prompt);
-    const section = try tool.start_evidence(arena, false, stop);
-    if (section.len == 0) return prompt;
-    const gap = if (prompt.len == 0 or std.mem.endsWith(u8, prompt, "\n\n")) "" else "\n\n";
-    const notice = try std.mem.concat(arena, u8, &.{ prompt, gap, section });
+    const section = try tool.start_evidence(arena, scout_map.len > 0, stop);
+    const head = try std.mem.concat(arena, u8, &.{ prompt, scout_map });
+    if (section.len == 0) {
+        if (scout_map.len > 0) tool.set_request(head);
+        return head;
+    }
+    const gap = if (head.len == 0 or std.mem.endsWith(u8, head, "\n\n")) "" else "\n\n";
+    const notice = try std.mem.concat(arena, u8, &.{ head, gap, section });
     tool.set_request(notice);
     tool.explore.done.store(true, .release);
     return notice;

@@ -72,7 +72,7 @@ pub const Fixture = struct {
             &fixture.server_buffer,
         );
         const server = fixture.server_path();
-        const root_path = try safe_root.create(gpa, io, null);
+        const root_path = try safe_root.create_host_root(gpa, io);
         defer gpa.free(root_path);
         @memcpy(fixture.root_buffer[0..root_path.len], root_path);
         fixture.root_len = root_path.len;

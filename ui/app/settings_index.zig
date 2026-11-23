@@ -112,8 +112,8 @@ pub const ABOUT_ICON: ymui.command.Icon = .info;
 
 /// The sections in page order: a page shows its sections in this order.
 const Section = enum(u8) {
-    defaults,
     invocation,
+    defaults,
     reasoning,
     files,
     colors,
@@ -169,6 +169,7 @@ pub const Field = enum {
     sandbox_net,
     sandbox_bash,
     tools_mode,
+    driver,
     codemode_preferred,
     codemode_stream,
     search,
@@ -191,7 +192,7 @@ pub const Field = enum {
             .session_start => .defaults,
             .roots_file => .libraries,
             .tools_mode => .model_tools,
-            .codemode_preferred, .codemode_stream => .invocation,
+            .driver, .codemode_preferred, .codemode_stream => .invocation,
             .search => .files,
             .auto_download, .grammar_offer => .grammars,
             .review_risky, .review_model, .review_timeout => .reviews,
@@ -210,7 +211,8 @@ pub const Field = enum {
             .sandbox => "Enable sandbox",
             .sandbox_net => "Sandbox network access",
             .sandbox_bash => "Shell approval rules",
-            .tools_mode => "Available tools",
+            .tools_mode => "Tools",
+            .driver => "Agent",
             .codemode_preferred => "Prefer codemode",
             .codemode_stream => "Stream codemode calls",
             .search => "Search with",
@@ -244,6 +246,7 @@ pub const Field = enum {
                 "none, read-only commands, or all.",
             .tools_mode => "The tools the provider gets: all sends every tool and codemode, " ++
                 "codemode sends codemode alone.",
+            .driver => "The agent for new sessions. Claude Code uses your own Claude login.",
             .codemode_preferred => "Prefer safe multi-step tool flows in codemode. Direct " ++
                 "tools remain available. It is prompt text only: it allows or refuses no tool.",
             .codemode_stream => "What a codemode call runs while the model still writes it: " ++

@@ -3,7 +3,7 @@
 //! in force as a text. The wire gives a key's JSON type and layers but no list of its values,
 //! so the closed sets come from status.SETTINGS; a string key with no list takes a typed text.
 //! Before the schema comes (or when the server refuses it), the list is KNOWN: the model, the
-//! fallback model and status.SETTINGS at the session scope.
+//! fallback model and status.SETTINGS at their known scopes.
 
 const std = @import("std");
 const ymir_client = @import("ymir_client");
@@ -107,7 +107,28 @@ pub const Entry = struct {
     }
 };
 
+pub const ContextLimit = enum { at, keep };
+pub const ContextEdit = struct { limit: ContextLimit, value: ?i64 };
+
+/// The Context page edits the global layer, not the effective session policy.
+pub const ContextSettings = struct {
+    at: ?i64 = null,
+    keep: ?i64 = null,
+
+    fn from_json(json: wire.Value) ContextSettings {
+        if (json != .object) return .{};
+        return .{ .at = read_limit(json, .at), .keep = read_limit(json, .keep) };
+    }
+
+    fn read_limit(json: wire.Value, limit: ContextLimit) ?i64 {
+        const value = json.object.get(@tagName(limit)) orelse return null;
+        if (value != .integer or value.integer <= 0) return null;
+        return value.integer;
+    }
+};
+
 pub const Schema = struct {
+    context: ?ContextSettings = null,
     entries: [ENTRIES_MAX]Entry = undefined,
     len: u8 = 0,
 
@@ -144,6 +165,10 @@ pub const Schema = struct {
         json: wire.Value,
         layer: ?wire.SettingLayer,
     ) void {
+        if (schema.context != null and std.mem.eql(u8, key, "context")) {
+            if (layer == .global) schema.context = ContextSettings.from_json(json);
+            return;
+        }
         const index = schema.find(key) orelse return;
         schema.entries[index].set_value(json);
         schema.entries[index].layer = if (json == .null) null else layer;
@@ -154,6 +179,11 @@ pub const Schema = struct {
     pub fn fill(schema: *Schema, settings: []const wire.SettingSchema) void {
         var next: Schema = .{};
         for (settings) |setting| {
+            if (setting.type == .object and std.mem.eql(u8, setting.key, "context")) {
+                if (std.mem.findScalar(wire.SettingLayer, setting.scopes, .global) != null)
+                    next.context = .{};
+                continue;
+            }
             if (next.len >= ENTRIES_MAX) break;
             const edit = edit_of(setting.key, setting.type) orelse continue;
             const scope = write_scope(setting.scopes) orelse continue;
@@ -186,8 +216,8 @@ pub const Schema = struct {
     }
 };
 
-/// The list before the schema comes: the model, the fallback model, then status.SETTINGS, at the
-/// session scope. Every host has both model keys, so Settings shows them before the schema.
+/// The list before the schema comes: the model, the fallback model, then status.SETTINGS.
+/// Every host has both model keys, so Settings shows them before the schema.
 pub const KNOWN: Schema = known: {
     @setEvalBranchQuota(20_000);
     var schema: Schema = .{};
@@ -198,7 +228,7 @@ pub const KNOWN: Schema = known: {
             .string => .string,
             .boolean => .boolean,
         };
-        _ = schema.add(setting.key, edit_of(setting.key, wire_type).?, .session);
+        _ = schema.add(setting.key, edit_of(setting.key, wire_type).?, setting.scope);
     }
     break :known schema;
 };
@@ -248,6 +278,10 @@ comptime {
 }
 
 const testing = std.testing;
+
+test "schema: driver writes globally before the host sends the schema" {
+    try testing.expectEqual(.global, KNOWN.scope_of("driver"));
+}
 
 test "schema: each type gets its edit and the narrowest scope; arrays, objects and long keys stay out" {
     var schema: Schema = KNOWN;

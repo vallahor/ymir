@@ -3,6 +3,7 @@ const StatusMore = @This();
 const std = @import("std");
 const skills_menu = @import("skills_menu.zig");
 const Palette = @import("palette.zig").Palette;
+const native_subscription = @import("settings_providers.zig").native_subscription;
 const ymui = @import("ymui");
 const Context = ymui.Context;
 const Error = ymui.context.Error;
@@ -12,7 +13,10 @@ card: ymui.Id = .none,
 list: ymui.Id = .none,
 viewport: ymui.metrics.Size = .{ .width = 0, .height = 0 },
 
-pub const Action = enum { none, opened, closed, skills, trust };
+plugins_open: bool = false,
+
+pub const Action = enum { none, opened, closed, skills, subscription, trust };
+pub const Choice = union(enum) { skill: skills_menu.Choice, subscription };
 pub const Skills = enum { loading, empty, ready };
 
 pub fn focused(menu: StatusMore, ctx: *const Context) bool {
@@ -41,8 +45,26 @@ pub fn take_input(menu: *StatusMore, ctx: *Context, ready: bool, list_open: bool
                 if (!key.mods.is_none() or key.action != .press) continue;
                 const activate = key.code == .enter or (key.code == .codepoint and
                     key.codepoint == ' ');
+                if (menu.plugins_open) {
+                    if (activate) {
+                        ctx.drop_presses(@src());
+                        return .subscription;
+                    }
+                    if (key.code == .escape or key.code == .left) {
+                        menu.plugins_open = false;
+                        menu.list = .none;
+                        ctx.focus_from_keyboard(menu.opener, @src());
+                        ctx.refresh(@src());
+                    }
+                    continue;
+                }
+                if (key.code == .right and !list_open) {
+                    menu.plugins_open = true;
+                    ctx.refresh(@src());
+                    continue;
+                }
                 if (key.code != .escape and !(ready and activate)) continue;
-                if (!activate) menu.card = .none;
+                if (!activate) menu.close();
                 ctx.focus_from_keyboard(menu.opener, @src());
                 return if (activate) .skills else .closed;
             },
@@ -54,7 +76,7 @@ pub fn take_input(menu: *StatusMore, ctx: *Context, ready: bool, list_open: bool
                     if (box.contains(mouse.position)) break;
                 } else {
                     ctx.drop_presses(@src());
-                    menu.card = .none;
+                    menu.close();
                     ctx.refresh(@src());
                     return .closed;
                 }
@@ -66,6 +88,10 @@ pub fn take_input(menu: *StatusMore, ctx: *Context, ready: bool, list_open: bool
     return .none;
 }
 
+pub fn close(menu: *StatusMore) void {
+    menu.* = .{ .opener = menu.opener };
+}
+
 const MORE_TAB_TOP = 32;
 const MORE_TAB_FEET = 12;
 const MORE_DOTS_DROP = 3;
@@ -74,7 +100,17 @@ const PLAIN_WIDTH = 24;
 
 /// Space before or after the reserved handle and its two feet.
 pub fn flank(row_width: f32, scale: f32) f32 {
-    return (row_width - (MORE_TAB_TOP + 2 * MORE_TAB_FEET) * scale) / 2;
+    return (row_width - slot_width(scale)) / 2;
+}
+
+fn hill_color(theme: *const ymui.command.Theme, lit: bool) ymui.command.Rgba {
+    if (theme.tone == .light) {
+        // A white wash disappears on a light surface. Match Targino contrast in SDL captures.
+        var ink = theme.rgba(.text);
+        ink.a = if (lit) 13 else 5;
+        return ink;
+    }
+    return .{ .r = 255, .g = 255, .b = 255, .a = if (lit) 12 else 6 };
 }
 
 /// Widths before rounding, in the same coordinate system as the centered prompt. `trust`:
@@ -86,9 +122,27 @@ pub fn draw(
     leading: f32,
     trust: ?[]const u8,
 ) Error!Action {
+    const free = @max(0, flank(row_width, ctx.metrics.line / 20) - leading);
+    return menu.draw_at(ctx, row_width, leading, .{ .free = free, .trust = trust });
+}
+
+pub fn slot_width(scale: f32) f32 {
+    return (MORE_TAB_TOP + 2 * MORE_TAB_FEET) * scale;
+}
+
+pub const Placement = struct { free: f32, trust: ?[]const u8 };
+
+/// Draw the handle at its measured position. `free` is the gap just before the handle.
+pub fn draw_at(
+    menu: *StatusMore,
+    ctx: *Context,
+    row_width: f32,
+    leading: f32,
+    placement: Placement,
+) Error!Action {
     const scale = ctx.metrics.line / 20;
-    const slot = (MORE_TAB_TOP + 2 * MORE_TAB_FEET) * scale;
-    const free = @max(0, flank(row_width, scale) - leading);
+    const slot = slot_width(scale);
+    const free = placement.free;
     const center = leading + free + slot / 2;
     const tab = @abs(center - row_width / 2) < scale;
     const width = (if (tab) @as(f32, MORE_TAB_TOP) else PLAIN_WIDTH) * scale;
@@ -98,7 +152,7 @@ pub fn draw(
         .align_x = .end,
     });
     defer ymui.row_end(ctx);
-    const trusted = if (trust) |root| try draw_trust(ctx, root, free, scale) else false;
+    const trusted = if (placement.trust) |root| try draw_trust(ctx, root, free, scale) else false;
     _ = try ymui.row_begin(ctx, @src(), .{
         .tag = "more_slot",
         .width = .{ .fixed = slot },
@@ -112,7 +166,7 @@ pub fn draw(
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab_index = 1 });
     const opening = hit.fired() and menu.card == .none;
     if (hit.fired()) {
-        menu.card = .none;
+        menu.close();
         ctx.refresh(@src());
     }
     const open = opening or menu.card != .none;
@@ -139,7 +193,10 @@ pub fn draw(
         .align_y = if (tab) .end else .center,
         .fill = if (!tab and lit) .hover else .none,
         .radius = if (tab) .none else .inner,
-        .composer_hill = if (tab) .{ .scale = scale, .hot = lit } else null,
+        .composer_hill = if (tab) .{
+            .scale = scale,
+            .color = hill_color(&ctx.options.theme, lit),
+        } else null,
     });
     _ = try ymui.row_begin(ctx, @src(), .{
         .height = .{ .fixed = if (tab) 2 * (half_line - MORE_DOTS_DROP * scale) else width },
@@ -214,7 +271,7 @@ const Tab = enum { skills, plugins, payload, profiler };
 const BAR_HEIGHT = 30;
 const BAR_GAP = 4;
 
-/// Skills uses the session command catalog. Other tabs describe a client limitation.
+/// Skills uses the session catalog. Plugins lists built-in integrations.
 pub fn draw_bar(
     menu: *StatusMore,
     ctx: *Context,
@@ -223,7 +280,7 @@ pub fn draw_bar(
     loaded: u32,
     picker: *skills_menu.SkillsMenu,
     palette: *const Palette,
-) (Error || std.mem.Allocator.Error)!?skills_menu.Choice {
+) (Error || std.mem.Allocator.Error)!?Choice {
     // Absolute layer origins use solved boxes. A resize needs the new opener box.
     if (!std.meta.eql(menu.viewport, ctx.metrics.size)) {
         menu.viewport = ctx.metrics.size;
@@ -262,16 +319,30 @@ pub fn draw_bar(
     defer ymui.layer_end(ctx);
     const prior_list = menu.list;
     menu.list = .none;
-    var choice: ?skills_menu.Choice = null;
+    var choice: ?Choice = null;
     inline for (std.enums.values(Tab), 0..) |tab, i| {
         const id = try ctx.make_id(@src(), .{ .number = i });
-        const usable = tab == .skills and availability == .ready;
+        const usable = tab == .plugins or (tab == .skills and availability == .ready);
         const hit = try ymui.element.interact(ctx, @src(), id, .{ .disabled = !usable });
         if (hit.fired()) {
-            if (picker.shown) picker.close() else picker.open();
+            switch (tab) {
+                .skills => {
+                    menu.plugins_open = false;
+                    if (picker.shown) picker.close() else picker.open();
+                },
+                .plugins => {
+                    picker.close();
+                    menu.plugins_open = !menu.plugins_open;
+                },
+                .payload, .profiler => unreachable,
+            }
             ctx.refresh(@src());
         }
-        const selected = tab == .skills and picker.shown;
+        const selected = switch (tab) {
+            .skills => picker.shown,
+            .plugins => menu.plugins_open,
+            .payload, .profiler => false,
+        };
         const hot = hit.hovered or hit.ring;
         try ymui.element.box_open(ctx, id, .{
             .tag = "status_more_" ++ @tagName(tab),
@@ -295,11 +366,11 @@ pub fn draw_bar(
                 "Loading skills…"
             else
                 "No skills found for this project (Settings → Skills)",
-            .plugins => "Plugin management is not available in this client",
+            .plugins => unreachable,
             .payload => "Payload inspection is not available in this client",
             .profiler => "Profiling is not available in this client",
         }, .above);
-        if (selected) {
+        if (tab == .skills and selected) {
             // The list ends at the tab's right end, a gap above the bar, so the bar stays in
             // sight. Its size and the tab's box come from the last frame.
             const prior = ctx.box_of(prior_list);
@@ -317,10 +388,65 @@ pub fn draw_bar(
             } };
             options.card.tag = "skills";
             menu.list = try ymui.layer_begin(ctx, @src(), options);
-            choice = try picker.draw(ctx, palette);
+            if (try picker.draw(ctx, palette)) |skill| choice = .{ .skill = skill };
             ymui.layer_end(ctx);
         }
         ymui.box_end(ctx);
     }
+    if (menu.plugins_open) {
+        const bar_top = row.y - (BAR_HEIGHT + BAR_GAP) * scale;
+        if (try menu.draw_plugins(ctx, row, x + width / 2, bar_top, scale)) {
+            return .subscription;
+        }
+    }
     return choice;
+}
+
+fn draw_plugins(
+    menu: *StatusMore,
+    ctx: *Context,
+    row: ymui.metrics.Rect,
+    center_x: f32,
+    bar_top: f32,
+    scale: f32,
+) Error!bool {
+    const name = native_subscription.name;
+    const width = @min(row.width, @max(260 * scale, ctx.text_size(.ui, name).width + 24 * scale));
+    const height = 28 * scale;
+    const gap: f32 = @floatFromInt(ctx.metrics.space(.tab_gap));
+    menu.list = try ymui.layer_begin(ctx, @src(), .{
+        .origin = .{
+            .x = std.math.clamp(center_x - width / 2, row.x, row.x + (row.width - width)),
+            .y = @max(0, bar_top - BAR_GAP * scale - height - 2 * gap),
+        },
+        .card = .{
+            .tag = "status_plugins",
+            .direction = .column,
+            .width = .{ .fixed = width },
+            .padding = .tab_gap,
+            .fill = .surface,
+            .border = .thin,
+            .border_color = .border_focus,
+            .radius = .card,
+        },
+    });
+    defer ymui.layer_end(ctx);
+    const id = try ctx.make_id(@src(), .none);
+    const hit = try ymui.element.interact(ctx, @src(), id, .{});
+    try ymui.element.box_open(ctx, id, .{
+        .tag = "plugin_subscription",
+        .semantic = .button,
+        .accessible_label = name,
+        .states = hit.states(false, false),
+        .width = .grow,
+        .height = .{ .fixed = height },
+        .padding_x = .sm,
+        .align_y = .center,
+        .clip_x = true,
+        .fill = if (hit.hovered or hit.ring) .hover else .none,
+        .radius = .inner,
+    });
+    _ = try ymui.label(ctx, @src(), name, .{ .wrap = .none });
+    ymui.box_end(ctx);
+    return hit.fired();
 }

@@ -176,6 +176,44 @@ test "ymui chart: all kinds record the expected marks and clip in cells and pixe
     }
 }
 
+test "ymui chart: ordinal colors style marks and legend swatches" {
+    const series: []const chart.Series = &.{
+        .{ .name = "First", .y = &.{ 1, 2, 3 }, .category = @fromBackingInt(2) },
+        .{ .name = "Second", .y = &.{ 3, 2, 1 }, .category = @fromBackingInt(1) },
+        .{ .name = "Unknown", .y = &.{ 2, 3, 2 } },
+    };
+    const cases = [_]chart.Data{
+        .{ .line = series },
+        .{ .radar = .{ .axes = &.{ "A", "B", "C" }, .series = series, .maximum = 3 } },
+    };
+    for (cases, FRAMES) |data, metrics| {
+        const ctx = try context.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var testing: Testing = .init(gpa, metrics);
+        defer testing.deinit();
+        var screen: Screen = .{ .data = data, .options = .{
+            .axes = false,
+            .legend = .show,
+            .series_colors = .{
+                .category_count = 3,
+                .outputs = &.{ .danger, .success },
+                .unknown = .muted,
+            },
+        } };
+        _ = try testing.settle(ctx, &screen);
+        const frame = try renderer.run_frame(ctx, &testing, &screen);
+        try equal(3, shape_commands(frame));
+        for (frame.shapes[0..3], [_]command.ColorToken{ .danger, .success, .muted }) |mark, color| {
+            try equal(color, mark.paint.stroke);
+            if (data == .radar) try equal(color, mark.paint.fill);
+        }
+        const record = testing.recorded();
+        try expect(has(record, "color=danger \"■\""));
+        try expect(has(record, "color=success \"■\""));
+        try expect(has(record, "color=muted \"■\""));
+    }
+}
+
 test "ymui chart: hover breaks ties by y, and one tab stop steps points in x order" {
     const ctx = try context.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
@@ -282,6 +320,139 @@ test "ymui chart: a full heatmap keeps tiles beyond the first canvas" {
         );
     }
     try expect(found_corner);
+}
+
+const RADAR: chart.Radar = .{
+    .axes = &.{ "Speed", "Range", "Cost" },
+    .series = &.{.{ .name = "Plan", .y = &.{ 1, 0.5, 0.75 } }},
+};
+const CANDLES: []const chart.Candle = &.{
+    .{ .x = 1, .open = 2, .high = 5, .low = 1, .close = 4 },
+    .{ .x = 2, .open = 4, .high = 5, .low = 1, .close = 2 },
+};
+const FLOW: chart.Sankey = .{
+    .nodes = &.{ .{ .name = "In", .column = 0 }, .{ .name = "Out", .column = 1 } },
+    .links = &.{.{ .source = @fromBackingInt(0), .target = @fromBackingInt(1), .value = 3 }},
+};
+
+fn move_in_plot(ctx: *context.Context, testing: *Testing, screen: *Screen, at: Canvas.Point) !void {
+    const owner = ctx.box_of(ctx.find_tag("chart").?).?;
+    const area = screen.result.area;
+    try testing.push(.{ .motion = .{ .position = .{
+        .x = owner.x + area.x + area.width * at.x,
+        .y = owner.y + area.y + area.height * at.y,
+    } } });
+    _ = try renderer.run_frame(ctx, testing, screen);
+}
+
+test "ymui chart: radar records axes and reports the nearest vertex" {
+    for (FRAMES) |metrics| {
+        const ctx = try context.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var testing: Testing = .init(gpa, metrics);
+        defer testing.deinit();
+        testing.frame_ms = 0;
+        var screen: Screen = .{ .data = .{ .radar = RADAR }, .options = .{} };
+        _ = try testing.settle(ctx, &screen);
+        const frame = try renderer.run_frame(ctx, &testing, &screen);
+        try equal(5, shape_commands(frame));
+        try equal(command.ShapeKind.polygon, frame.shapes[4].kind);
+        try equal(3, frame.shapes[4].points.len);
+        try expect(has(testing.recorded(), "Speed"));
+        const area = screen.result.area;
+        const y = 0.5 - 0.35 * @min(area.width, area.height) / area.height;
+        try move_in_plot(ctx, &testing, &screen, .{ .x = 0.5, .y = y });
+        try equal(chart.Hit{ .series = 0, .point = 0 }, screen.result.hovered.?);
+        testing.clock_ms = 500;
+        _ = try renderer.run_frame(ctx, &testing, &screen);
+        try expect(has(testing.recorded(), "Plan / Speed: 1"));
+        try move_in_plot(ctx, &testing, &screen, .{ .x = 0.99, .y = 0.01 });
+        try equal(null, screen.result.hovered);
+    }
+}
+
+test "ymui chart: candlesticks draw wicks and bodies and show OHLC values" {
+    for (FRAMES) |metrics| {
+        const ctx = try context.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var testing: Testing = .init(gpa, metrics);
+        defer testing.deinit();
+        testing.frame_ms = 0;
+        var screen: Screen = .{ .data = .{ .candlestick = CANDLES } };
+        _ = try testing.settle(ctx, &screen);
+        const frame = try renderer.run_frame(ctx, &testing, &screen);
+        try equal(4, shape_commands(frame));
+        try equal(command.ShapeKind.line, frame.shapes[0].kind);
+        try equal(command.ShapeKind.polygon, frame.shapes[1].kind);
+        try equal(command.ColorToken.success, frame.shapes[1].paint.fill);
+        try equal(command.ColorToken.danger, frame.shapes[3].paint.fill);
+        try move_in_plot(ctx, &testing, &screen, .{ .x = 0.25, .y = 0.5 });
+        try equal(chart.Hit{ .series = 0, .point = 0 }, screen.result.hovered.?);
+        testing.clock_ms = 500;
+        _ = try renderer.run_frame(ctx, &testing, &screen);
+        try expect(has(testing.recorded(), "O 2 H 5 L 1 C 4"));
+        try move_in_plot(ctx, &testing, &screen, .{ .x = 0.5, .y = 0.5 });
+        try equal(null, screen.result.hovered);
+    }
+}
+
+test "ymui chart: sankey reports source link and node indices" {
+    for (FRAMES) |metrics| {
+        const ctx = try context.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var testing: Testing = .init(gpa, metrics);
+        defer testing.deinit();
+        testing.frame_ms = 0;
+        var screen: Screen = .{ .data = .{ .sankey = FLOW } };
+        _ = try testing.settle(ctx, &screen);
+        const frame = try renderer.run_frame(ctx, &testing, &screen);
+        try equal(3, shape_commands(frame));
+        try equal(command.ShapeKind.polygon, frame.shapes[0].kind);
+        try expect(frame.shapes[0].points.len > 4);
+        try move_in_plot(ctx, &testing, &screen, .{ .x = 0.5, .y = 0.5 });
+        try equal(chart.Hit{ .series = 0, .point = 0 }, screen.result.hovered.?);
+        testing.clock_ms = 500;
+        _ = try renderer.run_frame(ctx, &testing, &screen);
+        try expect(has(testing.recorded(), "In → Out: 3"));
+        try move_in_plot(ctx, &testing, &screen, .{ .x = 0.75, .y = 0.5 });
+        try equal(chart.Hit{ .series = 1, .point = 1 }, screen.result.hovered.?);
+        try move_in_plot(ctx, &testing, &screen, .{ .x = 0.99, .y = 0.5 });
+        try equal(null, screen.result.hovered);
+    }
+}
+
+test "ymui chart: reject malformed radar, candle, and sankey data before layout" {
+    const invalid_radar: []const chart.Series = &.{.{ .y = &.{ 1, 0 } }};
+    const nan_radar: []const chart.Series = &.{.{ .y = &.{ 1, std.math.nan(f64), 0 } }};
+    const bad_candles: []const chart.Candle = &.{
+        .{ .x = 1, .open = 2, .high = 1, .low = 0, .close = 1 },
+    };
+    const cases = [_]chart.Data{
+        .{ .radar = .{ .axes = RADAR.axes, .series = invalid_radar } },
+        .{ .radar = .{ .axes = RADAR.axes, .series = nan_radar } },
+        .{ .radar = .{ .axes = RADAR.axes, .series = RADAR.series, .maximum = 0.5 } },
+        .{ .candlestick = bad_candles },
+        .{ .candlestick = &.{ CANDLES[1], CANDLES[0] } },
+        .{ .sankey = .{ .nodes = FLOW.nodes[0..1], .links = FLOW.links } },
+        .{ .sankey = .{ .nodes = FLOW.nodes, .links = &.{.{
+            .source = @fromBackingInt(1),
+            .target = @fromBackingInt(0),
+            .value = 3,
+        }} } },
+        .{ .sankey = .{ .nodes = FLOW.nodes, .links = &.{.{
+            .source = @fromBackingInt(0),
+            .target = @fromBackingInt(1),
+            .value = std.math.inf(f64),
+        }} } },
+    };
+    for (cases) |data| {
+        const ctx = try context.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var testing: Testing = .init(gpa, FRAMES[0]);
+        defer testing.deinit();
+        var screen: Screen = .{ .data = data };
+        try std.testing.expectError(error.InvalidData, renderer.run_frame(ctx, &testing, &screen));
+    }
 }
 
 test "ymui chart: empty charts describe themselves and take no focus" {

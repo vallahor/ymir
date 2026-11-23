@@ -147,6 +147,7 @@ pub const Msg = union(enum) {
         status: run_module.Report,
         review: []const u8 = "",
         git: []const u8 = "",
+        red_green: []const u8 = "",
     },
     /// The bell rang for a new mail row to `run`.
     mail: struct { run: u32, sender: []const u8, reply_to: i64 = 0 },
@@ -341,6 +342,7 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
             run.report = r.status;
             try run.set(actor.gpa, "risk_review", r.review);
             try run.set(actor.gpa, "report_git", r.git);
+            try run.set(actor.gpa, "report_red_green", r.red_green);
             run.risk_review_state = if (r.review.len != 0) .pending else .none;
             try out.add(.{ .persist = r.run });
         },
@@ -359,6 +361,7 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
                     try run.set(actor.gpa, "risk_review", "");
                     run.risk_review_state = .none;
                     try run.set(actor.gpa, "report_git", "");
+                    try run.set(actor.gpa, "report_red_green", "");
                     actor.requeue(r.run);
                     try out.add(.{ .persist = r.run });
                 },

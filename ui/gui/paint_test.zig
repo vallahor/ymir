@@ -257,7 +257,10 @@ test "composer hill: the face emits its custom command before the dots" {
             _ = try ymui.box_begin(ctx, @src(), .{
                 .width = .{ .fixed = 32 },
                 .height = .{ .fixed = 20 },
-                .composer_hill = .{ .scale = 1, .hot = false },
+                .composer_hill = .{
+                    .scale = 1,
+                    .color = .{ .r = 255, .g = 255, .b = 255, .a = 6 },
+                },
             });
             _ = try ymui.label(ctx, @src(), "…", .{});
             ymui.box_end(ctx);
@@ -283,7 +286,10 @@ test "composer hill: one clipped smooth union ends at the composer top" {
             .scissor_start = .{ .horizontal = true, .vertical = true },
         } },
         .{ .box = .{ .x = 24, .y = 20, .width = 32, .height = 20 }, .kind = .{
-            .custom = .{ .composer_hill = .{ .scale = 1, .hot = true } },
+            .custom = .{ .composer_hill = .{
+                .scale = 1,
+                .color = .{ .r = 255, .g = 255, .b = 255, .a = 12 },
+            } },
         } },
         .{ .box = .{}, .kind = .scissor_end },
     };
@@ -311,7 +317,7 @@ test "composer hill: one clipped smooth union ends at the composer top" {
         \\
     , recorder.written());
 
-    commands[1].kind.custom.composer_hill.hot = false;
+    commands[1].kind.custom.composer_hill.color.a = 6;
     commands[0].box = .{ .x = 39, .y = 19, .width = 2, .height = 2 };
     var normal: Recorder = .init();
     defer normal.deinit();
@@ -746,6 +752,77 @@ test "gui paint: Diff label measures and draws the same compact mono run" {
     }
     try std.testing.expect(run.next() == null);
     try std.testing.expectEqual(run.pen / scale.density, size.width);
+}
+
+fn code_label_targets(
+    fixture: *Fixture,
+    scale: paint.Scale,
+    size: ymui.metrics.Size,
+) ![2]PixelRect {
+    const frame: Frame = .{
+        .metrics = .pixels(scale.logical, scale.ui),
+        .commands = &.{.{
+            .box = .{ .width = size.width, .height = size.height },
+            .data = @fromBackingInt(0),
+            .kind = .{ .text = .{ .text = .{ .start = 0, .len = 2 }, .color = WHITE } },
+        }},
+        .data = &.{.{ .role = .mono }},
+        .text = "HH",
+    };
+    var recorder: Recorder = .init();
+    defer recorder.deinit();
+    try paint.paint(&frame, &recorder, fixture.resources(), scale, RED);
+    try std.testing.expectEqual(2, recorder.targets.items.len);
+    return recorder.targets.items[0..2].*;
+}
+
+test "gui paint: Code font receiver changes code measure and paint in one generation" {
+    const testing = std.testing;
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    const fonts = &fixture.fonts;
+    const scale = scale_of(2);
+    var state: paint.MeasureState = .of(fonts, scale);
+    const original_roles = fonts.roles;
+    const stat: ymui.metrics.LabelType = .{ .role = .mono, .style = .stat };
+    const stat_size = paint.measure_label(fonts, stat, "+3", scale);
+    const stat_font = fonts.label_font(stat, scale.ui, scale.density);
+    const original = paint.measure(fonts, .mono, "HH", scale);
+    const original_targets = try code_label_targets(&fixture, scale, original);
+
+    for ([_]i32{ 13, 10, 20, 20, 13 }, [_]u32{ 0, 1, 2, 2, 3 }) |size, generation| {
+        fonts.set_code_size(size);
+        state.update(fonts, scale);
+        try testing.expectEqual(generation, state.generation);
+        try testing.expectEqual(stat_size, paint.measure_label(fonts, stat, "+3", scale));
+        try testing.expectEqual(stat_font, fonts.label_font(stat, scale.ui, scale.density));
+        var roles = fonts.roles;
+        roles.set(.mono, original_roles.get(.mono));
+        try testing.expectEqual(original_roles, roles);
+
+        const measured = paint.measure(fonts, .mono, "HH", scale);
+        const targets = try code_label_targets(&fixture, scale, measured);
+        const step = targets[1].x - targets[0].x;
+        const original_step = original_targets[1].x - original_targets[0].x;
+        switch (size) {
+            10 => {
+                try testing.expect(measured.width < original.width);
+                try testing.expect(measured.height < original.height);
+                try testing.expect(step < original_step);
+                try testing.expect(targets[0].height < original_targets[0].height);
+            },
+            20 => {
+                try testing.expect(measured.width > original.width);
+                try testing.expect(measured.height > original.height);
+                try testing.expect(step > original_step);
+                try testing.expect(targets[0].height > original_targets[0].height);
+            },
+            else => {
+                try testing.expectEqual(original, measured);
+                try testing.expectEqualSlices(PixelRect, &original_targets, &targets);
+            },
+        }
+    }
 }
 
 test "gui paint: kerning narrows the measure, and the measure is the drawn width" {

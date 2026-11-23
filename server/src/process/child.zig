@@ -332,7 +332,21 @@ pub fn run(
     options: Options,
     timeout_ns: ?u64,
 ) RunError!Output {
+    return run_controlled(gpa, io, clock, options, timeout_ns, null);
+}
+
+/// Like `run`, but also kills the process group when `stop` is set. The caller
+/// owns the flag until this call returns and the process has been reaped.
+pub fn run_controlled(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    clock: Clock,
+    options: Options,
+    timeout_ns: ?u64,
+    stop: ?*const std.atomic.Value(bool),
+) RunError!Output {
     const TOKEN_TIMEOUT: Token = TOKEN_SPAN;
+    const STOP_POLL_NS = 50 * std.time.ns_per_ms;
     var loop = try Loop.init(gpa, io, clock, .{ .post_max = 16 });
     defer loop.deinit();
     var child: Child = undefined;
@@ -345,7 +359,13 @@ pub fn run(
     }
     var events: [16]Event = undefined;
     while (!child.done()) {
-        const ready = loop.wait(&events, null) catch |err| switch (err) {
+        var wait_ns: ?u64 = null;
+        if (!child.killed) {
+            if (stop) |flag| {
+                if (flag.load(.acquire)) child.kill() else wait_ns = STOP_POLL_NS;
+            }
+        }
+        const ready = loop.wait(&events, wait_ns) catch |err| switch (err) {
             error.WrongThread => unreachable,
             error.SystemResources => return error.SystemResources,
         };

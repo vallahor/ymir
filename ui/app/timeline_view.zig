@@ -40,6 +40,7 @@ const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
 const Images = @import("Images.zig");
 const DiffView = @import("diff_view.zig").DiffView;
+const Spacing = @import("spacing.zig");
 const find_file = @import("timeline_find.zig");
 const Marks = find_file.Marks;
 pub const Find = find_file.Find;
@@ -262,6 +263,7 @@ pub const View = struct {
     // Sum of measured band heights before pixel_first. A wheel visits only crossed bands.
     pixel_first: u32 = 0,
     pixel_offset: f64 = 0,
+    /// Frame metrics with the inventory gaps applied. Wrapping uses the original metrics.
     pixel_chat: ymui.metrics.ChatSpacing = .{},
     /// The columns the cursor row's code, output, diff and script lines start to the right of
     /// their start. The frame clamps it to the longest of those lines in view.
@@ -626,7 +628,7 @@ pub const View = struct {
             for (view.cached.items[start..]) |line| {
                 if (line.kind != .user) continue;
                 const piece = piece_of(part_of(line, row), line);
-                const advance = measure_width(layout.measure, piece);
+                const advance = bubble_width(layout, piece);
                 entry.bubble_text_width = @max(entry.bubble_text_width, advance);
             }
         }
@@ -691,14 +693,23 @@ pub const View = struct {
         }
     }
 
+    fn update_pixel_chat(view: *View, metrics: *const ymui.metrics.Metrics, spacing: Spacing) void {
+        var chat = metrics.chat;
+        inline for ([_]Spacing.Gap{ .message, .footer, .reply, .run, .tool_row, .notice }) |gap| {
+            const height = &@field(chat, @tagName(gap));
+            height.* = spacing.height(metrics, gap, height.*);
+        }
+        if (!std.meta.eql(view.pixel_chat, chat)) {
+            // Discard the prefix sum, not the list's logical scroll anchor.
+            view.invalidate_offset(0);
+            view.pixel_chat = chat;
+        }
+    }
+
     fn content_offset(view: *View, ctx: *const Context, first: u32) f32 {
         const cells = ctx.metrics.unit == .cell;
         if (cells and view.rich_count == 0) {
             return @as(f32, @floatFromInt(first)) * ctx.metrics.line;
-        }
-        if (!std.meta.eql(view.pixel_chat, ctx.metrics.chat)) {
-            view.invalidate_offset(0);
-            view.pixel_chat = ctx.metrics.chat;
         }
         while (view.pixel_first < first) : (view.pixel_first += 1)
             view.pixel_offset += band(view, ctx, view.pixel_first).height();
@@ -793,6 +804,7 @@ pub const View = struct {
         const kind: LineKind = if (user) .user else .text;
         const before = view.cached.items.len;
         var runs_buffer: [INLINE_SPANS_MAX]text_wrap.Run = undefined;
+        var image_runs: [2 * Images.COUNT_MAX + 1]text_wrap.Run = undefined;
         var block_start: u32 = 0;
         var cell_width: f32 = 0;
         var lines: markdown.Lines = .init(row.body, !user);
@@ -953,6 +965,9 @@ pub const View = struct {
                 .text => runs: {
                     if (!user) break :runs inline_runs(content, &runs_buffer);
                     width -= layout.user_mark;
+                    if (layout.pixel_scale > 0) {
+                        break :runs bubble_runs(layout, content, &image_runs);
+                    }
                     break :runs plain_runs(content, .ui, &runs_buffer);
                 },
             };
@@ -1200,6 +1215,44 @@ fn measure_width(measure: MeasureText, bytes: []const u8) f32 {
     return measure.function(measure.renderer, .ui, bytes).width;
 }
 
+fn bubble_runs(
+    layout: Layout,
+    text: []const u8,
+    runs: *[2 * Images.COUNT_MAX + 1]text_wrap.Run,
+) []const text_wrap.Run {
+    var count: u32 = 0;
+    var start: u32 = 0;
+    for (0..Images.COUNT_MAX) |_| {
+        const marker = Images.sent_marker(text, start) orelse break;
+        if (marker.start > start) {
+            runs[count] = .{ .start = start, .len = marker.start - start };
+            count += 1;
+        }
+        var buffer: [9]u8 = undefined;
+        runs[count] = .{
+            .start = marker.start,
+            .len = marker.end - marker.start,
+            .box_width = Images.sent_advance(layout.measure, layout.density, marker.label(&buffer)),
+        };
+        count += 1;
+        start = marker.end;
+    }
+    if (start < text.len) {
+        runs[count] = .{ .start = start, .len = @as(u32, @intCast(text.len)) - start };
+        count += 1;
+    }
+    return runs[0..count];
+}
+
+fn bubble_width(layout: Layout, text: []const u8) f32 {
+    var runs: [2 * Images.COUNT_MAX + 1]text_wrap.Run = undefined;
+    var width: f32 = 0;
+    for (bubble_runs(layout, text, &runs)) |run| {
+        width += run.box_width orelse measure_width(layout.measure, text[run.start..][0..run.len]);
+    }
+    return width;
+}
+
 /// The whole text as one run in `role`; an empty text has none.
 fn plain_runs(
     bytes: []const u8,
@@ -1271,6 +1324,7 @@ pub const DrawOptions = struct {
     /// Pixel clips meet the status row; rounding the viewport to lines leaves an extra gap.
     height: ?f32 = null,
     diff: ?*DiffView = null,
+    spacing: Spacing = .{},
     /// The timeline takes the keys: the cursor's row shows.
     focused: bool,
     /// A session is open.
@@ -1283,6 +1337,7 @@ const Band = struct {
     before: f32 = 0,
     body: f32,
     after: f32 = 0,
+    user_actions: bool = false,
 
     fn height(b: Band) f32 {
         return b.before + b.body + b.after;
@@ -1302,7 +1357,7 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
     if (ctx.metrics.unit == .cell) {
         return .{ .body = if (rich_height > 0) rich_height else ctx.metrics.line };
     }
-    const s = &ctx.metrics.chat;
+    const s = &view.pixel_chat;
     const scale = rich_scale(ctx);
     const prev: ?Line = if (index > 0) view.line_at(index - 1) else null;
     const next: ?Line = if (index + 1 < n) view.line_at(index + 1) else null;
@@ -1321,6 +1376,7 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
             if (line.first and view.rows.items[line.row].steer) b.before += s.action_line;
             if (last) {
                 const another = index + 2 < n and view.line_at(index + 2).kind == .user;
+                b.user_actions = !another;
                 const gap = if (another) s.own_neighbor else s.action_line + s.footer;
                 b.after = bubble_edge(ctx, true) + gap;
             }
@@ -1456,7 +1512,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         }
     }
     const message_count = view.line_count();
-    const running = timeline.turn_status == .running;
+    const running = timeline.busy();
     if (running != (view.working_since_ms != null)) view.invalidate_offset(message_count);
     if (running) {
         if (view.working_since_ms == null) view.working_since_ms = ctx.now_ms;
@@ -1496,6 +1552,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     else
         view.reveal(count);
     const measured_rows = !cells or view.rich_count > 0;
+    if (measured_rows) view.update_pixel_chat(&ctx.metrics, options.spacing);
     const wheel_mask = view.rich_wheels.mask_outer(ctx, view.last_list);
     var window = window: {
         defer rich_view.WheelRouter.unmask_inner(ctx, wheel_mask);
@@ -1562,21 +1619,28 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             if (!cells and line.first and entry.steer) try steer_tag(ctx, row.index);
             if (cells) {
                 try cell_bubble(Marks.of(&view.find, row), ctx, row, lines, inset);
-            } else try bubble(
-                &view.selection,
-                timeline.row_revision(row.index),
-                Marks.of(&view.find, row),
-                ctx,
-                row,
-                lines,
-                @min(
-                    width * BUBBLE_FRACTION,
-                    ctx.metrics.text_width(entry.bubble_text_width) + bubble_padding(ctx),
-                ),
-                bubble_edge(ctx, line.first),
-                bubble_edge(ctx, last),
-                band(view, ctx, last_index).after - if (last) bubble_edge(ctx, true) else 0,
-            );
+            } else {
+                const trailing = band(view, ctx, last_index);
+                const bottom = bubble_edge(ctx, last);
+                try bubble(
+                    &view.selection,
+                    timeline.row_revision(row.index),
+                    Marks.of(&view.find, row),
+                    ctx,
+                    row,
+                    lines,
+                    @min(
+                        width * BUBBLE_FRACTION,
+                        ctx.metrics.text_width(entry.bubble_text_width) + bubble_padding(ctx),
+                    ),
+                    bubble_edge(ctx, line.first),
+                    bottom,
+                    .{
+                        .height = trailing.after - if (last) bottom else 0,
+                        .actions = trailing.user_actions,
+                    },
+                );
+            }
             index += offset - start - 1;
             continue;
         }
@@ -1668,8 +1732,10 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         const since = view.working_since_ms.?;
         const elapsed = ctx.now_ms -| since;
         var buffer: [64]u8 = undefined;
-        const caption = std.mem.print(&buffer, "Working for {d}s", .{elapsed / 1000}) catch
-            unreachable;
+        const caption = if (timeline.running_compactions > 0)
+            "Compacting context"
+        else
+            std.mem.print(&buffer, "Working for {d}s", .{elapsed / 1000}) catch unreachable;
         if (cells) {
             _ = try ymui.label(ctx, @src(), caption, .{ .color = .muted, .wrap = .none });
         } else {
@@ -2253,7 +2319,7 @@ fn bubble(
     width: f32,
     top: f32,
     bottom: f32,
-    footer: f32,
+    footer: struct { height: f32, actions: bool },
 ) Error!void {
     assert(lines.len > 0 and lines.len <= LINES_MAX);
     assert(ctx.metrics.unit == .pixel);
@@ -2291,10 +2357,11 @@ fn bubble(
     }
     try vertical_gap(ctx, @src(), row.index, bottom - border);
     ymui.column_end(ctx);
-    if (footer <= 0) return;
-    _ = try ymui.row_begin(ctx, @src(), .{ .height = .{ .fixed = footer }, .gap = .md });
+    if (footer.height <= 0) return;
+    _ = try ymui.row_begin(ctx, @src(), .{ .height = .{ .fixed = footer.height }, .gap = .md });
     defer ymui.row_end(ctx);
-    if (footer < ctx.metrics.chat.action_line) return;
+    // The action line still shows when the configurable gap is zero.
+    if (!footer.actions) return;
     const copy = try ctx.make_id(@src(), .none);
     const group_hit = try ctx.tab_stop(group, .field, 0);
     const over = if (ctx.target_of(group)) |target| ctx.hovered(target) else false;
@@ -2320,40 +2387,25 @@ fn bubble(
 
 const BUBBLE_INK: ymui.element.LabelOptions = .{ .color = .strong, .wrap = .none };
 
-/// Use the same chip surface for the wire's numbered image markers. Keep the marker's
-/// advance and original bytes for selection and copy.
+/// Draw numbered image markers as the same padded label used in the composer. The row
+/// still keeps the wire bytes for selection and copy.
 fn bubble_text(ctx: *Context, marks: Marks, text: []const u8) Error!void {
-    const prefix = "[Image #";
     var start: u32 = 0;
-    var scan: u32 = 0;
     for (0..text.len) |_| {
-        const open: u32 = @intCast(std.mem.findPos(u8, text, scan, prefix) orelse break);
-        const first = open + @as(u32, prefix.len);
-        scan = first;
-        var end = first;
-        var number: u16 = 0;
-        for (text[first..][0..@min(3, text.len - first)]) |char| {
-            if (!std.ascii.isDigit(char)) break;
-            number = number * 10 + (char - '0');
-            end += 1;
+        const marker = Images.sent_marker(text, start) orelse break;
+        if (start < marker.start) {
+            try marks.label(ctx, @src(), text[start..marker.start], BUBBLE_INK);
         }
-        if (number == 0 or end == text.len or text[end] != ']') continue;
-        if (start < open) try marks.label(ctx, @src(), text[start..open], BUBBLE_INK);
-        const id = try ctx.make_id(@src(), .{ .number = open });
-        var name_buffer: [9]u8 = undefined;
-        const name = std.mem.print(&name_buffer, "Image {d}", .{number}) catch unreachable;
-        const advance = ctx.text_size(.ui, text[open .. end + 1]).width;
-        const name_width = ctx.text_size(.ui, name).width;
-        const lead = ctx.text_size(.ui, @import("mention.zig").TOK_PAD).width;
+        const id = try ctx.make_id(@src(), .{ .number = marker.start });
+        var buffer: [9]u8 = undefined;
+        const name = marker.label(&buffer);
         try Images.draw_chip(ctx, id, name, .{
             .pitch = ctx.metrics.chat.body_line,
-            .advance = advance,
-            .lead = @min(lead, @max(1, advance - name_width - ctx.metrics.line / 10)),
+            .advance = Images.sent_advance(ctx.measure.?, ctx.metrics.density, name),
             .ink = .strong,
             .tag = "message_image_chip",
         });
-        start = @intCast(end + 1);
-        scan = start;
+        start = marker.end;
     }
     if (start < text.len) try marks.label(ctx, @src(), text[start..], BUBBLE_INK);
 }

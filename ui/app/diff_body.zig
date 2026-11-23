@@ -22,13 +22,19 @@ pub const Geometry = struct {
     text_pad: f32,
     number_lead: f32,
 
-    pub fn of(ctx: *const Context) Geometry {
+    pub fn of(ctx: *const Context, code_font: i32) Geometry {
         // A pen advances fractionally between glyphs, even when a whole label is rounded.
         const advance = ctx.text_advance(.mono, "0");
         const scale = ctx.metrics.line / 20;
         const pixel = ctx.metrics.unit == .pixel;
+        const pitch = if (pixel) blk: {
+            if (code_font == @import("spacing.zig").CODE_FONT_DEFAULT) {
+                break :blk HUNK_LINE_PT * scale;
+            }
+            break :blk ctx.text_size(.mono, "0").height;
+        } else 1;
         return .{
-            .pitch = if (pixel) HUNK_LINE_PT * scale else 1,
+            .pitch = pitch,
             .advance = @max(1, advance),
             .bar = if (pixel) 3 * scale else 1,
             .number_pad = if (pixel) 8 * scale else 0,
@@ -133,11 +139,16 @@ pub const Body = struct {
         y: f32,
     ) Error!void {
         const row = store.row(i);
+        if (row.kind == .gap and ctx.metrics.unit == .pixel) {
+            return draw_gap(ctx, g.pitch, i);
+        }
         const gutter = g.gutter(store.section(file).digits);
+        const pixels = ctx.metrics.unit == .pixel;
+        const neutral: Color = if (pixels) .faint_text else .faint;
         const fill: Color, const ink: Color = switch (row.kind) {
             .added => .{ .diff_add, .success },
             .removed => .{ .diff_remove, .danger },
-            .context, .note => .{ .none, .faint },
+            .context, .note => .{ .none, neutral },
             .gap => .{ if (ctx.metrics.unit == .pixel) .code else .raised, .faint },
         };
         const source = store.original(i);
@@ -146,36 +157,32 @@ pub const Body = struct {
         const height: ymui.element.Sizing = .{ .fixed = g.pitch };
         var tag_buf: [24]u8 = undefined;
         const tag = std.mem.print(&tag_buf, "diff_line_{d}", .{i}) catch unreachable;
-        _ = try ymui.row_begin(ctx, @src(), .{
+        const theme = &ctx.options.theme;
+        const change = if (pixels) change_tints(theme, row.kind, fill, ink) else null;
+        const row_fill: Color = if (marked) .selection else fill;
+        const row_ink = if (marked) null else if (change) |colors| colors.fill else null;
+        try tinted_box(ctx, @src(), row_ink, .{
             .key = .{ .number = i },
             .tag = tag,
             .width = .{ .percent = 1 },
             .height = height,
-            .fill = if (marked) .selection else fill,
+            .fill = row_fill,
             .clip_x = true,
         });
-        const gutter_color = if (ctx.metrics.unit == .pixel)
-            line_gutter(&ctx.options.theme, row.kind, marked)
-        else
-            null;
+        const gutter_color = if (marked and pixels) theme.diff_selection_gutter else null;
         if (gutter_color) |color| {
-            const id = try ctx.make_id(@src(), .none);
-            try ymui.element.styled_open(ctx, id, .{
-                .states = .{},
-                .look = .{ .fill = if (marked) .selection else fill },
-                .fill_override = color,
-                .radius = .none,
-                .border = .none,
-            }, .{
+            try tinted_box(ctx, @src(), color, .{
                 .width = .{ .fixed = gutter },
                 .height = height,
+                .fill = row_fill,
             });
         }
-        const bar: Color = if (marked) .accent else if (fill == .diff_add or fill == .diff_remove)
-            ink
-        else
-            .none;
-        try stripe(ctx, @src(), g.bar, g.pitch, bar);
+        const bar: Color = if (marked) .accent else switch (row.kind) {
+            .added, .removed => ink,
+            else => .none,
+        };
+        const bar_ink = if (marked) null else if (change) |colors| colors.bar else null;
+        try stripe(ctx, @src(), g.bar, g.pitch, bar, bar_ink);
         _ = try ymui.row_begin(ctx, @src(), .{
             .width = .{ .fixed = gutter - g.bar - g.number_pad },
             .align_x = .end,
@@ -184,13 +191,20 @@ pub const Body = struct {
         if (row.number > 0) {
             var buf: [10]u8 = undefined;
             const n = std.mem.print(&buf, "{d}", .{row.number}) catch unreachable;
-            _ = try ymui.label(ctx, @src(), n, .{ .role = .mono, .color = ink, .wrap = .none });
+            const context_number = row.kind == .context and ctx.metrics.unit == .pixel;
+            _ = try ymui.label(ctx, @src(), n, .{
+                .role = .mono,
+                .color = ink,
+                .ink_override = if (context_number) ctx.options.theme.diff_line_number else null,
+                .wrap = .none,
+            });
         }
         ymui.row_end(ctx);
-        try stripe(ctx, @src(), g.number_pad, g.pitch, .none);
+        try stripe(ctx, @src(), g.number_pad, g.pitch, .none, null);
         if (gutter_color != null) ymui.row_end(ctx);
-        try stripe(ctx, @src(), g.separator, g.pitch, .border);
-        try stripe(ctx, @src(), g.text_pad, g.pitch, .none);
+        // The border covers the row fill. Adjacent strips meet at the snapped row edge.
+        try stripe(ctx, @src(), g.separator, g.pitch, .border, null);
+        try stripe(ctx, @src(), g.text_pad, g.pitch, .none, null);
         const line = store.text(i);
         const spans = store.spans(i);
         if (selected) |range| {
@@ -213,20 +227,74 @@ pub const Body = struct {
     }
 };
 
-fn line_gutter(
+fn draw_gap(ctx: *Context, pitch: f32, index: u32) Error!void {
+    var tag_buffer: [24]u8 = undefined;
+    const tag = std.mem.print(&tag_buffer, "diff_line_{d}", .{index}) catch unreachable;
+    _ = try ymui.column_begin(ctx, @src(), .{
+        .key = .{ .number = index },
+        .tag = tag,
+        .width = .{ .percent = 1 },
+        .height = .{ .fixed = pitch },
+        .fill = .code,
+        .clip_x = true,
+        .clip_y = true,
+    });
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .width = .grow,
+        .height = .grow,
+        .align_x = .center,
+        .align_y = .center,
+    });
+    _ = try ymui.label(ctx, @src(), "⋯", .{
+        .role = .small,
+        .color = .faint_text,
+        .wrap = .none,
+    });
+    ymui.row_end(ctx);
+    _ = try ymui.box_begin(ctx, @src(), .{
+        .width = .grow,
+        .height = .{ .fixed = @floatFromInt(ctx.metrics.border(.thin)) },
+        .fill = .border,
+    });
+    ymui.box_end(ctx);
+    ymui.column_end(ctx);
+}
+
+const Rgba = ymui.command.Rgba;
+const ChangeTints = struct { fill: Rgba, bar: Rgba };
+
+fn change_tints(
     theme: *const ymui.command.Theme,
     kind: patch.RowKind,
-    marked: bool,
-) ?ymui.command.Rgba {
-    if (marked) return theme.diff_selection_gutter;
-    // If the palette has no gutter color, give its row fill a stronger tint.
-    const mix = ymui.themes.mix;
-    return switch (kind) {
-        .added => theme.diff_add_gutter orelse mix(theme.rgba(.diff_add), theme.rgba(.success), 15),
-        .removed => theme.diff_remove_gutter orelse
-            mix(theme.rgba(.diff_remove), theme.rgba(.danger), 15),
-        .context, .note, .gap => null,
+    fill: Color,
+    ink: Color,
+) ?ChangeTints {
+    const reference_gutter = switch (kind) {
+        .added => theme.diff_add_gutter,
+        .removed => theme.diff_remove_gutter,
+        .context, .note, .gap => return null,
     };
+    const mix = ymui.themes.mix;
+    const base = theme.rgba(fill);
+    const tint = if (reference_gutter) |color| mix(base, color, 70) else base;
+    const muted = mix(theme.rgba(theme.panel_fill), tint, 55);
+    return .{ .fill = muted, .bar = mix(muted, theme.rgba(ink), 28) };
+}
+
+fn tinted_box(
+    ctx: *Context,
+    src: std.lang.SourceLocation,
+    tint: ?Rgba,
+    options: ymui.element.BoxOptions,
+) Error!void {
+    const id = try ctx.make_id(src, options.key);
+    try ymui.element.styled_open(ctx, id, .{
+        .states = .{},
+        .look = .{ .fill = options.fill },
+        .fill_override = tint,
+        .radius = .none,
+        .border = .none,
+    }, options);
 }
 
 fn code(
@@ -242,9 +310,16 @@ fn code(
     ymui.row_end(ctx);
 }
 
-fn stripe(ctx: *Context, src: std.lang.SourceLocation, w: f32, h: f32, fill: Color) Error!void {
+fn stripe(
+    ctx: *Context,
+    src: std.lang.SourceLocation,
+    w: f32,
+    h: f32,
+    fill: Color,
+    tint: ?Rgba,
+) Error!void {
     if (w == 0) return;
-    _ = try ymui.box_begin(ctx, src, .{
+    try tinted_box(ctx, src, tint, .{
         .width = .{ .fixed = w },
         .height = .{ .fixed = h },
         .fill = fill,

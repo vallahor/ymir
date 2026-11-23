@@ -57,7 +57,8 @@ const USAGE =
     \\       data, shell, panels)
     \\       ymir --conformance [--size WxH] [--scale N]
     \\       ymir --diff A B [--out FILE] [--tolerance N] [--changed-max N]
-    \\       ymir --headless SCRIPT [-c | --new | --session ID] [--fixture FILE] [DISPLAY] [FOLDER]
+    \\       ymir --headless SCRIPT [-c | --new | --session ID] [--fixture FILE [--backends FILE]]
+    \\            [DISPLAY] [FOLDER]
     \\-c, --continue: open the most recent session in FOLDER, if one exists.
     \\DISPLAY: [--reduce-motion] [--hover-fades] [--font-scale PERCENT]
     \\         [--no-rich-blocks]
@@ -113,6 +114,7 @@ pub fn main(init: std.process.Init) !u8 {
             .folder = options.folder,
             .startup = options.startup,
             .fixture = if (options.fixture.len > 0) options.fixture else null,
+            .backends = if (options.backends.len > 0) options.backends else null,
             .display = options.display,
             .paint_mode = options.paint_mode,
             .real = real_of(init.environ_map),
@@ -136,6 +138,8 @@ const Arguments = struct {
     frames_max: ?u32 = null,
     folder: []const u8 = ".",
     fixture: []const u8 = "",
+    /// The headless run's `--backends FILE`: the launch session's agent backends.
+    backends: []const u8 = "",
     /// The PNG file of a capture: the frames go offscreen.
     capture: ?[]const u8 = null,
     /// The offscreen size in logical pixels and the physical pixels per logical pixel.
@@ -263,6 +267,10 @@ fn options_of(args: []const []const u8) error{Usage}!Arguments {
             if (options.fixture.len > 0 or index + 1 == args.len) return error.Usage;
             index += 1;
             options.fixture = args[index];
+        } else if (std.mem.eql(u8, arg, "--backends") and options.mode == .headless) {
+            if (options.backends.len > 0 or index + 1 == args.len) return error.Usage;
+            index += 1;
+            options.backends = args[index];
         } else if (std.mem.eql(u8, arg, "--fixture") or std.mem.eql(u8, arg, "--diff")) {
             if (mode_given) return error.Usage;
             mode_given = true;
@@ -317,6 +325,8 @@ fn check_options(
     }
     if (diff_given and options.mode != .diff) return error.Usage;
     if (options.page != .none and options.mode != .gallery) return error.Usage;
+    // The backends come with the host's state of a fixture.
+    if (options.backends.len > 0 and options.fixture.len == 0) return error.Usage;
     const screen = options.mode == .gallery or options.mode == .fixture;
     if (options.capture != null and !screen) return error.Usage;
     const drawn_offscreen = options.capture != null or options.mode == .conformance;
@@ -698,6 +708,7 @@ fn app_screen(
     // The window starts with the keys in the prompt; its skills have their own menu.
     app.focus = .composer;
     app.palette.skill_rows = false;
+    app.system_reduce_motion = gui.settings.system_reduce_motion();
     try persistence.restore(&app, project_folder);
     try link.start_sessions(&app, &client, arena_state.allocator(), project);
     if (options.startup.requested(&app)) |id| {

@@ -166,6 +166,40 @@ fn trim_prefix(text: []const u8, prefix: []const u8) []const u8 {
     return if (std.mem.startsWith(u8, text, prefix)) text[prefix.len..] else text;
 }
 
+/// The list read once, as the reference reads each connected provider's catalog once (at the
+/// start, and a provider not read yet when it is needed): the first call with a token sends
+/// the request; later calls, also after a key change, give the same list. A call with no
+/// token sends nothing and reads nothing, so a later sign-in reads the list.
+pub const Listing = struct {
+    arena: std.heap.ArenaAllocator,
+    models: []const Model = &.{},
+    read: bool = false,
+
+    pub fn init(gpa: Allocator) Listing {
+        return .{ .arena = .init(gpa) };
+    }
+
+    pub fn deinit(listing: *Listing) void {
+        listing.arena.deinit();
+        listing.* = undefined;
+    }
+
+    pub fn get(
+        listing: *Listing,
+        gpa: Allocator,
+        io: std.Io,
+        base: []const u8,
+        token: []const u8,
+    ) Allocator.Error![]const Model {
+        if (listing.read) return listing.models;
+        if (token.len == 0) return &.{};
+        const list = try load(gpa, io, listing.arena.allocator(), base, token);
+        listing.models = list;
+        listing.read = true;
+        return list;
+    }
+};
+
 const testing = std.testing;
 const fake = @import("../providers/fake.zig");
 
@@ -266,4 +300,33 @@ test "chatgpt models: the list comes from GET {base}/models; an HTTP error gives
     try testing.expectEqualStrings("GPT-6.2 Sol", list[0].name);
     try testing.expectEqual(0, (try fetch(link, arena, base, "fake-token")).len);
     try testing.expectEqual(2, server.served);
+}
+
+test "chatgpt models: the list is read once, at the first call with a token" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const body = "{\"models\":[{\"slug\":\"gpt-6.2-sol\",\"display_name\":\"GPT-6.2 Sol\"}]}";
+    const replies = [_]fake.Reply{.{ .status = .{ .code = 200, .body = body } }};
+    var server = try fake.Server.init(io, 0, &replies);
+    defer server.deinit(io, gpa);
+    var serving = try io.concurrent(fake.Server.serve, .{ &server, io, gpa });
+    defer _ = serving.cancel(io) catch {};
+    const base = try arena.print("http://127.0.0.1:{d}/v1", .{server.port});
+    var listing: Listing = .init(gpa);
+    defer listing.deinit();
+    // No token: no request, and the list is not read yet.
+    try testing.expectEqual(0, (try listing.get(gpa, io, base, "")).len);
+    try testing.expectEqual(0, server.served);
+    try testing.expect(!listing.read);
+    const first = try listing.get(gpa, io, base, "token-1");
+    try testing.expectEqual(1, first.len);
+    try testing.expectEqual(1, server.served);
+    // A key change (another token) sends no request: the list stays.
+    const again = try listing.get(gpa, io, base, "token-2");
+    try testing.expectEqual(1, again.len);
+    try testing.expectEqualStrings("gpt-6.2-sol", again[0].id);
+    try testing.expectEqual(1, server.served);
 }

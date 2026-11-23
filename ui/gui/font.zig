@@ -192,7 +192,14 @@ pub const Fonts = struct {
         return fonts.faces.getPtrConst(face);
     }
 
-    /// The role at its default logical size and the given display density.
+    /// Set the code size in logical pixels before the next measure and paint.
+    pub fn set_code_size(fonts: *Fonts, size: i32) void {
+        assert(size >= 10);
+        assert(size <= 20);
+        fonts.roles.getPtr(.mono).size = @floatFromInt(size);
+    }
+
+    /// The role at its logical size and the given display density.
     pub fn sized(fonts: *const Fonts, role: TextRole, density: f32) Sized {
         return fonts.sized_scaled(role, 1, density);
     }
@@ -209,8 +216,9 @@ pub const Fonts = struct {
     ) Sized {
         var role_font = fonts.roles.get(kind.role);
         if (kind.style == .stat) {
+            // Diff counts use mono ink but keep their fixed em and line.
             role_font = fonts.roles.get(.mono);
-            role_font.size = @max(1, role_font.size - 2);
+            role_font.size = ymui.metrics.TypeStyle.stat.points().?.em;
         }
         const wanted = @round(role_font.size * (ui * density));
         const pixels: u16 = @intFromFloat(std.math.clamp(wanted, PIXELS_MIN, PIXELS_MAX));

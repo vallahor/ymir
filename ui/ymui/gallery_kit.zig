@@ -41,6 +41,11 @@ pub const Page = enum(u8) {
     data,
     shell,
     panels,
+    editing,
+    navigation,
+    arrangement,
+    dates,
+    fields,
 };
 
 page: Page = .none,
@@ -61,6 +66,7 @@ values_steps: i32 = 3,
 values_low: f32 = 0.2,
 values_high: f32 = 0.7,
 values_frozen: f32 = 0.5,
+values_gain: f32 = 10,
 values_count: f64 = 42,
 values_ratio: f64 = 0.25,
 values_frozen_count: f64 = 7,
@@ -138,8 +144,10 @@ image_size: ?@import("metrics.zig").Size = null,
 // data: list and navigation examples.
 data_list_selection: @import("list.zig").Selection = .{},
 data_tree_state: @import("tree.zig").State = .{},
+data_tree_loaded: bool = false,
 data_table_state: @import("data_table.zig").State = .{},
 data_sort: ?@import("data_table.zig").Sort = null,
+data_columns_reversed: bool = false,
 data_palette_open: bool = false,
 data_palette_state: @import("command_palette.zig").State = .{},
 data_command: ?u32 = null,
@@ -164,6 +172,12 @@ panels_query_len: u32 = 0,
 panels_wrap: bool = true,
 panels_numbers: bool = true,
 panels_restore: bool = false,
+
+editing_page: @import("Wave7Editing.zig") = .{},
+navigation_page: @import("Wave7Navigation.zig") = .{},
+arrangement_page: @import("Wave7Arrangement.zig") = .{},
+dates_page: @import("Wave7Dates.zig") = .{},
+fields_page: @import("Wave7Fields.zig") = .{},
 
 pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
     std.debug.assert(kit.page != .none);
@@ -213,6 +227,11 @@ pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
         .data => try kit.data_page(ctx),
         .shell => try kit.shell_page(ctx),
         .panels => try kit.panels_page(ctx),
+        .editing => try kit.editing_page.draw(ctx),
+        .navigation => try kit.navigation_page.draw(ctx),
+        .arrangement => try kit.arrangement_page.draw(ctx),
+        .dates => try kit.dates_page.draw(ctx),
+        .fields => try kit.fields_page.draw(ctx),
     }
     component.column_end(ctx);
 }
@@ -367,6 +386,24 @@ fn values(kit: *GalleryKit, ctx: *Context) Error!void {
         .disabled = true,
     });
     component.row_end(ctx);
+    try kit.values_gain_slider(ctx);
+}
+
+fn values_gain_slider(kit: *GalleryKit, ctx: *Context) Error!void {
+    _ = try component.row_begin(ctx, @src(), .{ .align_y = .center, .gap = .md });
+    defer component.row_end(ctx);
+    _ = try @import("slider.zig").slider(ctx, @src(), &kit.values_gain, .{
+        .tag = "values_gain",
+        .accessible_label = "Logarithmic gain",
+        .orientation = .vertical,
+        .scale = .logarithmic,
+        .min = 1,
+        .max = 100,
+        .height = .{ .fixed = 5 * ctx.metrics.line },
+    });
+    var bytes: [48]u8 = undefined;
+    const label = std.mem.print(&bytes, "Logarithmic gain: {d:.1}", .{kit.values_gain});
+    _ = try element.label(ctx, @src(), label catch unreachable, .{});
 }
 
 /// Checkboxes, radio groups, selects and comboboxes.
@@ -437,7 +474,7 @@ const FRUITS = [_][]const u8{
     "Orange",     "Papaya",  "Peach",     "Pear",       "Pineapple",   "Plum",
 };
 
-/// Button variants and sizes, badges, key caps, spinners and progress bars.
+/// Button variants and sizes, badges, key caps, and progress indicators.
 fn actions(kit: *GalleryKit, ctx: *Context) Error!void {
     for (std.enums.values(buttons.Variant)) |variant| {
         _ = try component.row_begin(ctx, @src(), .{
@@ -497,6 +534,21 @@ fn actions(kit: *GalleryKit, ctx: *Context) Error!void {
         try progress.progress_bar(ctx, @src(), value, .{ .key = .{ .number = index } });
     }
     component.column_end(ctx);
+    try action_ring(ctx);
+}
+
+fn action_ring(ctx: *Context) Error!void {
+    progress.progress_ring_begin(ctx, @src(), 0.72, .{
+        .tag = "upload_ring",
+        .tone = .success,
+        .accessible_label = "Upload, 72% complete",
+    }) catch |err| switch (err) {
+        error.OutOfMemory, error.CanvasFull => return error.CommandsFull,
+        error.InvalidGeometry => unreachable,
+        else => |rest| return rest,
+    };
+    defer progress.progress_ring_end(ctx);
+    _ = try element.label(ctx, @src(), "72%", .{ .role = .bold, .wrap = .none });
 }
 /// Native rectangles and labels, geometry, a clipped group and a scaled group.
 fn canvas_page(ctx: *Context) @import("canvas.zig").Error!void {
@@ -505,7 +557,7 @@ fn canvas_page(ctx: *Context) @import("canvas.zig").Error!void {
     const drawing = try Canvas.canvas_begin(ctx, @src(), .{
         .tag = "canvas_example",
         .height = .{ .fixed = 18 * unit },
-        .label = "Canvas shapes, a clip, a scaled group, and three arcs",
+        .label = "Canvas shapes, a clip, a filled sector, and three arcs",
     });
     defer Canvas.canvas_end(ctx);
     const box = drawing.rect() orelse return;
@@ -546,6 +598,14 @@ fn canvas_page(ctx: *Context) @import("canvas.zig").Error!void {
     defer drawing.transform_pop();
     try drawing.translate(50, 10);
     try drawing.scale(1.25, 0.9);
+    const sector: @import("plot.zig").Arc = .{
+        .center = .{ .x = 0, .y = 0 },
+        .inner_radius = 1.5,
+        .outer_radius = 5.4,
+        .sweep = 4.6,
+        .pad = 0.4,
+    };
+    try sector.draw(drawing, .{ .fill = .raised });
     for ([_]@import("command.zig").ColorToken{ .accent, .success, .warning }, 0..) |ink, i| {
         const radius = 2 + @as(f32, @floatFromInt(i)) * 1.5;
         try drawing.arc(.{ .x = 0, .y = 0 }, radius, -std.math.pi / 2.0, 4.6, .{
@@ -634,6 +694,32 @@ const SLICE_NAMES: plot.Scale = .{ .category = &.{ "Active", "Idle", "Queued" } 
 const SLICES: chart.Series = .{ .y = &.{ 7, 4, 3 } };
 
 const CHART_EXAMPLES = [_]ChartExample{
+    .{ .data = .{ .radar = .{
+        .axes = &.{ "Speed", "Quality", "Cost", "Reach", "Uptime" },
+        .series = &.{
+            .{ .name = "Plan A", .y = &.{ 0.9, 0.7, 0.5, 0.8, 0.6 } },
+            .{ .name = "Plan B", .y = &.{ 0.5, 0.9, 0.8, 0.6, 0.9 } },
+        },
+    } }, .options = .{ .title = "Radar" } },
+    .{ .data = .{ .candlestick = &.{
+        .{ .x = 1, .open = 2, .high = 5, .low = 1, .close = 4 },
+        .{ .x = 2, .open = 4, .high = 7, .low = 2, .close = 3 },
+        .{ .x = 3, .open = 3, .high = 8, .low = 2, .close = 6 },
+        .{ .x = 4, .open = 6, .high = 9, .low = 5, .close = 8 },
+    } }, .options = .{ .title = "Candlestick" } },
+    .{ .data = .{ .sankey = .{
+        .nodes = &.{
+            .{ .name = "Site", .column = 0 },
+            .{ .name = "Mail", .column = 0 },
+            .{ .name = "Trial", .column = 1 },
+            .{ .name = "Buy", .column = 1 },
+        },
+        .links = &.{
+            .{ .source = @fromBackingInt(0), .target = @fromBackingInt(2), .value = 4 },
+            .{ .source = @fromBackingInt(0), .target = @fromBackingInt(3), .value = 3 },
+            .{ .source = @fromBackingInt(1), .target = @fromBackingInt(2), .value = 2 },
+        },
+    } }, .options = .{ .title = "Sankey" } },
     .{ .data = .{ .line = SERIES }, .options = .{ .title = "Smooth line", .smooth = true } },
     .{ .data = .{ .area = SERIES }, .options = .{ .title = "Stacked area", .stacked = true } },
     .{ .data = .{ .bar = SERIES }, .options = .{ .title = "Grouped bars" } },
@@ -675,6 +761,19 @@ const PLOT_EXAMPLES = [_]ChartExample{
     .{ .data = .{ .bar = SERIES }, .options = .{
         .title = "Category bands",
         .x_scale = .{ .category = &.{ "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" } },
+    } },
+    .{ .data = .{ .line = &.{
+        .{ .name = "Coast", .y = &.{ 2, 5, 3, 7 }, .category = @fromBackingInt(0) },
+        .{ .name = "Hills", .y = &.{ 3, 3, 6, 4 }, .category = @fromBackingInt(1) },
+        .{ .name = "Other", .y = &.{ 1, 3, 4, 6 } },
+    } }, .options = .{
+        .title = "Category points and colors",
+        .x_scale = .{ .point = &.{ "Spring", "Summer", "Autumn", "Winter" } },
+        .series_colors = .{
+            .category_count = 2,
+            .outputs = &.{ .success, .warning },
+            .unknown = .muted,
+        },
     } },
     .{ .data = .{ .line = &.{
         .{ .name = "North region", .y = &.{ 1, 2, 4 } },
@@ -1298,7 +1397,7 @@ fn structure_disclosure_section(kit: *GalleryKit, ctx: *Context) Error!void {
         @src(),
         "Details",
         &kit.structure_open,
-        .{ .tag = "structure_disclosure" },
+        .{ .tag = "structure_disclosure", .motion = .reveal },
     );
     if (details.open) {
         _ = try element.label(ctx, @src(), "Extra details go here.", .{});
@@ -1308,6 +1407,7 @@ fn structure_disclosure_section(kit: *GalleryKit, ctx: *Context) Error!void {
     const group = try structure_disclosure.accordion_begin(ctx, @src(), flags, .{
         .bordered = true,
         .tag = "structure_accordion",
+        .motion = .reveal,
     });
     const titles = [_][]const u8{ "Local files", "Shared files" };
     for (titles, flags.*, 0..) |title, open, index| {
@@ -1382,6 +1482,13 @@ fn images_page(kit: *GalleryKit, ctx: *Context) Error!void {
     }
     _ = try images.image(ctx, @src(), .{ .loading = true });
     _ = try images.image(ctx, @src(), .{ .alt = "No preview" });
+    _ = try element.label(ctx, @src(), "Round photo", .{ .role = .h3 });
+    try @import("avatar.zig").avatar(ctx, @src(), .{
+        .initials = "CB",
+        .name = "Color bands",
+        .photo = kit.image_source,
+        .photo_size = kit.image_size,
+    }, .{ .size = .lg, .tag = "round-photo" });
 }
 
 fn data_page(kit: *GalleryKit, ctx: *Context) Error!void {
@@ -1429,27 +1536,55 @@ fn data_list(kit: *GalleryKit, ctx: *Context) Error!void {
 }
 fn data_tree(kit: *GalleryKit, ctx: *Context) Error!void {
     const trees = @import("tree.zig");
-    const nodes: []const trees.Node = &.{
+    const nodes = [_]trees.Node{
         .{ .label = "Sources" },
         .{ .label = "Interface", .parent = 0, .depth = 1 },
         .{ .label = "Tests", .parent = 0, .depth = 1 },
-        .{ .label = "Assets", .lazy_children = 3 },
+        .{ .label = "Assets", .lazy_children = if (kit.data_tree_loaded) 0 else 3 },
+        .{ .label = "Icons", .parent = 3, .depth = 1 },
+        .{ .label = "Fonts", .parent = 3, .depth = 1 },
+        .{ .label = "Photos", .parent = 3, .depth = 1 },
     };
-    _ = trees.tree(ctx, @src(), nodes, &kit.data_tree_state, .{
+    const count: usize = if (kit.data_tree_loaded) nodes.len else 4;
+    _ = try element.label(ctx, @src(), "Select a range with Shift", .{
+        .role = .small,
+        .color = .muted,
+    });
+    const result = trees.tree(ctx, @src(), nodes[0..count], &kit.data_tree_state, .{
         .tag = "data_tree",
         .rows = 5,
+        .mode = .multiple,
     }) catch |err| switch (err) {
         error.InvalidTree, error.TooManyNodes => unreachable,
         else => |context_error| return context_error,
     };
+    if (result.load != null) {
+        kit.data_tree_loaded = true;
+        ctx.refresh(@src());
+    }
 }
 
 fn data_grid(kit: *GalleryKit, ctx: *Context) Error!void {
     const DataTable = @import("data_table.zig");
-    const columns: []const DataTable.Column = &.{
-        .{ .heading = "Name", .sort_tag = "data_sort", .resize_tag = "data_resize" },
-        .{ .heading = "Count", .sortable = false, .alignment = .right },
+    const name: DataTable.Column = .{
+        .heading = "Name",
+        .sort_tag = "data_sort",
+        .resize_tag = "data_resize",
+        .move_tag = "data_move_name",
     };
+    const count: DataTable.Column = .{
+        .heading = "Count",
+        .sortable = false,
+        .alignment = .right,
+        .move_tag = "data_move_count",
+    };
+    const columns: [2]DataTable.Column = if (kit.data_columns_reversed) .{ count, name } else .{
+        name, count,
+    };
+    _ = try element.label(ctx, @src(), "Select a cell or drag ⋮ to move a column", .{
+        .role = .small,
+        .color = .muted,
+    });
     const ascending: []const @import("list.zig").Row = &.{
         .{ .label = "Amber" }, .{ .label = "Jade" }, .{ .label = "Quartz" },
     };
@@ -1460,21 +1595,33 @@ fn data_grid(kit: *GalleryKit, ctx: *Context) Error!void {
     const rows = if (reverse) descending else ascending;
     const counts = [_][]const u8{ "12", "5", "48" };
     var grid: DataTable = undefined;
-    try DataTable.data_table_begin(ctx, @src(), &grid, columns, rows, &kit.data_table_state, .{
+    try DataTable.data_table_begin(ctx, @src(), &grid, &columns, rows, &kit.data_table_state, .{
         .tag = "data_grid",
         .visible_rows = 3,
         .sort = kit.data_sort,
+        .selection_mode = .cell,
+        .movable_columns = true,
     });
     for (grid.first..grid.end) |index| {
         try grid.row_begin(ctx, rows, @intCast(index), &kit.data_table_state);
         defer grid.row_end(ctx);
-        try grid.cell(ctx, rows[index].label, .{});
-        try grid.cell(ctx, counts[if (reverse) counts.len - 1 - index else index], .{});
+        const value = counts[if (reverse) counts.len - 1 - index else index];
+        const label = rows[index].label;
+        try grid.cell(ctx, if (kit.data_columns_reversed) value else label, .{});
+        try grid.cell(ctx, if (kit.data_columns_reversed) label else value, .{});
     }
     const result = try grid.data_table_end(ctx);
     if (result.sort) |sort| {
         kit.data_sort = sort;
-        kit.data_table_state.selection = .{};
+        kit.data_table_state.selected_cell = null;
+    }
+    if (result.moved) |move| {
+        kit.data_columns_reversed = !kit.data_columns_reversed;
+        kit.data_table_state.move_column(move);
+        if (kit.data_sort) |*sort| {
+            const column: DataTable.ColumnIndex = @fromBackingInt(sort.column);
+            sort.column = @backingInt(move.remap(column));
+        }
     }
 }
 

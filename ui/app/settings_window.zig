@@ -6,9 +6,12 @@ const std = @import("std");
 const ymui = @import("ymui");
 const index = @import("settings_index.zig");
 const controls = @import("settings_controls.zig");
+const Spacing = @import("spacing.zig");
+const settings_fff = @import("settings_fff.zig");
 const palette_file = @import("palette.zig");
 const status_file = @import("status.zig");
 const schema_file = @import("schema.zig");
+const model_tools = @import("model_tools.zig");
 const Status = status_file.Status;
 const Palette = palette_file.Palette;
 const Action = palette_file.Action;
@@ -21,6 +24,8 @@ const Entry = schema_file.Entry;
 const FieldMenu = @import("field_menu.zig").Menu;
 const Source = std.lang.SourceLocation;
 const wire = @import("ymir_client").wire;
+
+pub const StatusFormat = @import("status_format_setting.zig");
 
 /// A closed set with this many values or fewer shows as a segmented control, else as a select.
 const SEGMENTED_MAX = 4;
@@ -42,10 +47,11 @@ const REOPEN_NOTE = "On: a session goes on with the model picked in it. Off: eve
 /// The keys of the Models rows that have no schema entry of their own, after the row keys.
 const PROJECT_MODEL_KEY = 0x100;
 const REOPEN_KEY = 0x101;
-const FFF_KEY = 0x102;
-const FFF_TITLE = "fff library";
-const FFF_NOTE = "The version the server searches with. Not available yet: the server does " ++
-    "not report its fff library or check for updates.";
+
+pub const Motion = struct {
+    enabled: bool,
+    system_default: bool,
+};
 
 const Sizes = struct {
     header: f32,
@@ -107,6 +113,8 @@ pub const Window = struct {
     cursor: u32 = 0,
     /// The search field's edit menu: Cut, Copy, Paste, Select All.
     field_menu: FieldMenu = .{ .prompt = false },
+    search_undo: ymui.text_input.Undo = .{},
+    fff: settings_fff.State = .{},
 
     pub fn shortcut(key: ymui.event.Key) bool {
         const command: ymui.event.Modifiers = if (@import("builtin").os.tag == .macos)
@@ -117,13 +125,25 @@ pub const Window = struct {
             key.codepoint == ',' and key.mods.eql(command);
     }
 
+    pub fn deinit(window: *Window, gpa: std.mem.Allocator) void {
+        window.search_undo.deinit(gpa);
+        window.* = undefined;
+    }
+
+    pub fn reset(window: *Window) void {
+        window.search_undo.clear();
+        window.* = .{ .search_undo = window.search_undo };
+    }
+
     pub fn open(window: *Window) void {
-        window.* = .{ .shown = true };
+        window.reset();
+        window.shown = true;
     }
 
     /// Opens Settings at `page` (the command palette's "Settings: PAGE" rows).
     pub fn open_page(window: *Window, page: Page) void {
-        window.* = .{ .shown = true, .schema_page = page };
+        window.open();
+        window.schema_page = page;
     }
 
     fn close(window: *Window, ctx: *Context, palette: *Palette) void {
@@ -141,6 +161,7 @@ pub const Window = struct {
         window.reveal = REVEAL_FRAMES;
         window.select = .{};
         window.restoring = null;
+        window.search_undo.clear();
         window.len = 0;
         window.cursor = 0;
         ctx.focus = .none;
@@ -151,13 +172,19 @@ pub const Window = struct {
     /// consumes the returned action.
     pub fn draw(
         window: *Window,
+        gpa: std.mem.Allocator,
         ctx: *Context,
         palette: *Palette,
         status: *const Status,
         chat_rich_blocks: *bool,
         shadows: *bool,
+        motion: *Motion,
+        status_format: *StatusFormat,
+        spacing: *Spacing,
+        code_font: *i32,
     ) Error!?Action {
         std.debug.assert(window.shown);
+        try window.search_undo.reserve(gpa);
         if (window.revision != palette.schema_revision) {
             window.revision = palette.schema_revision;
             window.anchor = null;
@@ -179,13 +206,29 @@ pub const Window = struct {
         defer ctx.tab_group_end();
         // The menu takes its presses and keys before the rows under it.
         _ = window.field_menu.take_input(ctx, !palette.shown);
-        const restore = try window.title_bar(ctx, palette, sizes, editing, !shadows.*);
+        const pixel_settings = ctx.metrics.unit == .pixel;
+        const local_dirty = if (pixel_settings) switch (window.schema_page orelse .general) {
+            .appearance => !shadows.* or motion.enabled != motion.system_default or
+                !std.meta.eql(spacing.*, Spacing.DEFAULT) or
+                code_font.* != Spacing.CODE_FONT_DEFAULT,
+            .status_bar => status_format.value().len > 0,
+            else => false,
+        } else false;
+        const restore = try window.title_bar(ctx, palette, sizes, editing, local_dirty);
         if (!window.shown) return null;
         if (restore) {
             window.restoring = 0;
-            if (window.schema_page == .appearance and ctx.metrics.unit == .pixel) {
-                shadows.* = true;
-            }
+            if (pixel_settings) switch (window.schema_page orelse .general) {
+                .appearance => {
+                    shadows.* = true;
+                    motion.enabled = motion.system_default;
+                    spacing.* = Spacing.DEFAULT;
+                    code_font.* = Spacing.CODE_FONT_DEFAULT;
+                    ctx.refresh(@src());
+                },
+                .status_bar => status_format.* = .{},
+                else => {},
+            };
         }
         if (editing) {
             const keyed = palette.take_keys(ctx, status);
@@ -265,6 +308,10 @@ pub const Window = struct {
             clipped != null,
             chat_rich_blocks,
             shadows,
+            motion,
+            status_format,
+            spacing,
+            code_font,
         );
         return restored orelse chosen;
     }
@@ -276,7 +323,7 @@ pub const Window = struct {
         palette: *Palette,
         sizes: Sizes,
         editing: bool,
-        shadows_off: bool,
+        local_dirty: bool,
     ) Error!bool {
         _ = try ymui.row_begin(ctx, @src(), .{
             .tag = "settings_header",
@@ -304,10 +351,8 @@ pub const Window = struct {
         try ymui.spacer(ctx, @src(), .none);
         var restore = false;
         if (window.schema_page) |page| if (!editing) {
-            const display_dirty = page == .appearance and ctx.metrics.unit == .pixel and
-                shadows_off;
             const disabled = window.restoring != null or
-                (!display_dirty and !page_dirty(palette, page));
+                (!local_dirty and !page_dirty(palette, page));
             restore = if (sizes.narrow) try ymui.icon_button(ctx, @src(), controls.RESET_ICON, .{
                 .tip = "Restore defaults",
                 .tag = "settings_restore",
@@ -370,6 +415,7 @@ pub const Window = struct {
                         .escape => if (window.select.open != .none) {
                             continue;
                         } else if (focused and window.len > 0) {
+                            window.search_undo.clear();
                             window.len = 0;
                             window.cursor = 0;
                         } else if (focused) {
@@ -430,6 +476,7 @@ pub const Window = struct {
         const line = ctx.label_size(.{ .role = .ui }, " ").height;
         const typed = try window.field_menu.draw(ctx, @src(), &buffer, false, .{
             .tag = "settings_search_input",
+            .undo = &window.search_undo,
             .accessible_label = "Search settings",
             .placeholder = "Search settings",
             .placeholder_focused = pixels,
@@ -615,6 +662,10 @@ pub const Window = struct {
         tip: bool,
         chat_rich_blocks: *bool,
         shadows: *bool,
+        motion: *Motion,
+        status_format: *StatusFormat,
+        spacing: *Spacing,
+        code_font: *i32,
     ) Error!?Action {
         const page = window.schema_page orelse {
             const reserve = sizes.row + (if (tip) sizes.row * 2 else 0);
@@ -634,6 +685,10 @@ pub const Window = struct {
         _ = try controls.page_column_begin(ctx, @src(), .{
             .key = .{ .number = @backingInt(page) },
             .tag = "settings_rows",
+            .max_width = if (page == .appearance and ctx.metrics.unit == .pixel)
+                960
+            else
+                controls.PAGE_WIDTH_MAX,
             .reveal = reveal,
         });
         defer controls.page_column_end(ctx);
@@ -643,9 +698,21 @@ pub const Window = struct {
             try controls.section_header(ctx, @src(), "Display", .{});
             try rich_blocks_row(ctx, chat_rich_blocks);
             try shadows_row(ctx, shadows);
+            try reduce_motion_row(ctx, motion);
+            const action = try window.schema_rows(ctx, palette, status, page);
+            try @import("spacing_settings.zig").draw(ctx, spacing, code_font);
+            return action;
+        }
+        if (page == .status_bar and ctx.metrics.unit == .pixel) {
+            try status_format.draw(ctx);
+            return null;
         }
         return switch (page) {
             .providers => try @import("settings_providers.zig").draw(ctx, palette, status),
+            .context => if (palette.schema.context) |settings|
+                window.context_rows(ctx, settings)
+            else
+                window.schema_rows(ctx, palette, status, page),
             else => window.schema_rows(ctx, palette, status, page),
         };
     }
@@ -670,6 +737,86 @@ pub const Window = struct {
         defer controls.settings_row_end(ctx);
         if (row.reset) enabled.* = true;
         _ = try ymui.toggle(ctx, @src(), "", enabled, .{ .tag = "shadows" });
+    }
+
+    fn reduce_motion_row(ctx: *Context, motion: *Motion) Error!void {
+        const row = try controls.settings_row_begin(ctx, @src(), .{
+            .title = "Reduce motion",
+            .description = "No shimmer on running work, no pulsing dots, " ++
+                "jumps instead of animated scrolls. Starts as macOS's Reduce motion",
+            .dirty = motion.enabled != motion.system_default,
+        });
+        defer controls.settings_row_end(ctx);
+        if (row.reset) motion.enabled = motion.system_default;
+        _ = try ymui.toggle(ctx, @src(), "", &motion.enabled, .{ .tag = "reduce_motion" });
+        // The title and description also activate the switch. Its own control and the reset
+        // take presses first. Only the switch is a tab stop.
+        if (ctx.target_of(row.id)) |target| {
+            if (ymui.element.clicked(ctx, @src(), target)) motion.enabled = !motion.enabled;
+        }
+    }
+
+    fn context_rows(
+        window: *Window,
+        ctx: *Context,
+        settings: schema_file.ContextSettings,
+    ) Error!?Action {
+        try controls.section_header(ctx, @src(), "Context summary", .{});
+        const at = try window.context_limit(ctx, .at, settings.at);
+        const keep = try window.context_limit(ctx, .keep, settings.keep);
+        return at orelse keep;
+    }
+
+    fn context_limit(
+        window: *Window,
+        ctx: *Context,
+        limit: schema_file.ContextLimit,
+        tokens: ?i64,
+    ) Error!?Action {
+        const labels: []const []const u8 = switch (limit) {
+            .at => &.{ "≤ 180K (default)", "100K", "150K", "200K", "300K", "500K", "800K" },
+            .keep => &.{ "15K (default)", "30K", "60K", "100K" },
+        };
+        const steps: []const ?i64 = switch (limit) {
+            .at => &.{ null, 100_000, 150_000, 200_000, 300_000, 500_000, 800_000 },
+            .keep => &.{ null, 30_000, 60_000, 100_000 },
+        };
+        var selected: ?u32 = null;
+        for (steps, 0..) |step, at| {
+            if (step == tokens) selected = @intCast(at);
+        }
+        var buffer: [24]u8 = undefined;
+        const shown = if (tokens) |size|
+            std.mem.print(&buffer, "{d}K", .{@divTrunc(size, 1000)}) catch unreachable
+        else switch (limit) {
+            .at => "≤ 180K",
+            .keep => "15K",
+        };
+        const key = switch (limit) {
+            .at => "ctx_at",
+            .keep => "ctx_keep",
+        };
+        const row = try controls.settings_row_begin(ctx, @src(), .{
+            .key = .{ .number = @backingInt(limit) },
+            .tag = "settings_row",
+            .title = switch (limit) {
+                .at => "Summarize at",
+                .keep => "Keep",
+            },
+            .description = switch (limit) {
+                .at => "Context size in tokens that triggers a summary of older steps.",
+                .keep => "Tokens of the newest steps to keep after a summary.",
+            },
+            .dirty = tokens != null,
+        });
+        defer controls.settings_row_end(ctx);
+        const picked = try controls.select(ctx, @src(), &window.select, labels, selected, .{
+            .tag = key,
+            .text = shown,
+        });
+        const value = if (row.reset) null else steps[picked orelse return null];
+        if (value == tokens) return null;
+        return .{ .chosen = .{ .context = .{ .limit = limit, .value = value } } };
     }
 
     /// The sections and rows of the schema on `page`, or a line that says there are none.
@@ -702,7 +849,14 @@ pub const Window = struct {
                 .row => |row| {
                     const action = try window.schema_row(ctx, palette, status, row, anchored);
                     if (chosen == null) chosen = action;
-                    if (palette.catalog.field_of(row) == .search) try fff_row(ctx);
+                    switch (catalog.field_of(row)) {
+                        .search => try window.fff.draw(ctx),
+                        .tools_mode => if (palette.model_tools.ready) {
+                            const tools = try window.model_tools_rows(ctx, palette, status);
+                            if (chosen == null) chosen = tools;
+                        },
+                        else => {},
+                    }
                 },
             }
         }
@@ -738,7 +892,10 @@ pub const Window = struct {
             .tag = "settings_row",
             .title = palette.catalog.title(&palette.schema, .{ .row = row }),
             .description = field.description(),
-            .dirty = entry.dirty(),
+            .dirty = if (field == .tools_mode and palette.model_tools.ready)
+                palette.model_tools.has_default
+            else
+                entry.dirty(),
             .lit = anchored,
             .title_tag = if (anchored) "settings_anchor" else "",
         });
@@ -746,12 +903,148 @@ pub const Window = struct {
         if (anchored) window.anchor_id = line.id;
         const picked = switch (field) {
             .model, .fallback, .review_model => try window.model_select(ctx, palette, row, .{}),
+            .tools_mode => if (palette.model_tools.supported) blk: {
+                const tools = &palette.model_tools;
+                if (!tools.ready) {
+                    _ = try ymui.label(ctx, @src(), "Global tools settings unavailable", .{
+                        .color = .muted,
+                    });
+                    break :blk null;
+                }
+                if (line.reset) return tools_choice(.{ .default = null });
+                var mode: u32 = @backingInt(tools.default);
+                if (!try ymui.segmented(ctx, @src(), &.{ "All tools", "Codemode only" }, &mode, .{
+                    .tag = "tools_mode",
+                    .accessible_label = "Tools",
+                })) break :blk null;
+                break :blk tools_choice(.{ .default = @fromBackingInt(@as(u8, @intCast(mode))) });
+            } else try window.value_control(ctx, palette, status, row),
             else => try window.value_control(ctx, palette, status, row),
         };
         if (line.reset) {
             return .{ .chosen = .{ .reset = .{ .entry = row, .scope = reset_scope(entry) } } };
         }
         return picked;
+    }
+
+    fn tools_choice(edit: model_tools.Edit) Action {
+        return .{ .chosen = .{ .model_tools = edit } };
+    }
+
+    fn model_tools_rows(
+        window: *Window,
+        ctx: *Context,
+        palette: *const Palette,
+        status: *const Status,
+    ) Error!?Action {
+        const tools = &palette.model_tools;
+        var storage: [model_tools.ROWS_MAX + 3][]const u8 = undefined;
+        var names: std.ArrayList([]const u8) = .initBuffer(&storage);
+        for ([_][]const u8{ status.model(), "model", "fallback" }, 0..) |entry, at| {
+            const name = if (at == 0) entry else if (palette.schema.find(entry)) |row|
+                palette.schema.entries[row].value() orelse ""
+            else
+                "";
+            if (model_tools.Model.parse(name) == null) continue;
+            if (!tools_name_shown(names.items, name)) names.appendAssumeCapacity(name);
+        }
+        for (tools.models[0..tools.count]) |*model| {
+            if (tools_name_shown(names.items, model.name())) continue;
+            names.appendAssumeCapacity(model.name());
+        }
+        for (names.items) |name| {
+            if (try model_tools_row(ctx, palette, name)) |action| return action;
+        }
+        if (tools.limited) {
+            _ = try ymui.label(ctx, @src(), "More model modes are saved than fit on this page.", .{
+                .color = .muted,
+            });
+        }
+        return window.add_model_tools(ctx, palette, names.items);
+    }
+
+    fn tools_name_shown(names: []const []const u8, name: []const u8) bool {
+        for (names) |shown| if (std.mem.eql(u8, shown, name)) return true;
+        return false;
+    }
+
+    fn model_tools_row(ctx: *Context, palette: *const Palette, name: []const u8) Error!?Action {
+        const tools = &palette.model_tools;
+        const own = tools.mode(name);
+        var label: [MODEL_LABEL_BYTES_MAX]u8 = undefined;
+        var title: [MODEL_LABEL_BYTES_MAX + "Tools for ".len]u8 = undefined;
+        const shown = model_label(&label, name, catalog_name(palette, name));
+        const line = try controls.settings_row_begin(ctx, @src(), .{
+            .key = .{ .text = name },
+            .title = std.mem.print(&title, "Tools for {s}", .{shown}) catch unreachable,
+            .dirty = own != null,
+        });
+        defer controls.settings_row_end(ctx);
+        const inherited = switch (tools.default) {
+            .all => "Default · All",
+            .codemode => "Default · Codemode",
+        };
+        var picked: u32 = if (own) |mode| 1 + @as(u32, @backingInt(mode)) else 0;
+        const labels: []const []const u8 = &.{ inherited, "All", "Codemode" };
+        const changed = try ymui.segmented(ctx, @src(), labels, &picked, .{
+            .tag = "model_tools_mode",
+            .accessible_label = shown,
+        });
+        if (!line.reset and !changed) return null;
+        const mode: ?model_tools.Mode = if (line.reset or picked == 0)
+            null
+        else
+            @fromBackingInt(@as(u8, @intCast(picked - 1)));
+        const target = model_tools.Model.parse(name).?;
+        return tools_choice(.{ .model = .{ .target = target, .mode = mode } });
+    }
+
+    fn add_model_tools(
+        window: *Window,
+        ctx: *Context,
+        palette: *const Palette,
+        shown: []const []const u8,
+    ) Error!?Action {
+        var bytes: [MODELS_MAX][MODEL_LABEL_BYTES_MAX]u8 = undefined;
+        var labels: [MODELS_MAX + 1][]const u8 = undefined;
+        var models: [MODELS_MAX][]const u8 = undefined;
+        labels[0] = "Pick a model";
+        var count: u32 = 0;
+        for (palette.entries.items) |entry| {
+            if (count == MODELS_MAX) break;
+            if (entry.kind != .model) continue;
+            const name = palette.text(entry.name);
+            if (model_tools.Model.parse(name) == null) continue;
+            if (tools_name_shown(shown, name)) continue;
+            if (tools_name_shown(models[0..count], name)) continue;
+            labels[count + 1] = model_label(&bytes[count], name, palette.text(entry.detail));
+            models[count] = name;
+            count += 1;
+        }
+        if (count == 0) return null;
+        _ = try controls.settings_row_begin(ctx, @src(), .{
+            .title = "Tools for another model",
+            .description = "Add a row for the model with the other mode.",
+        });
+        defer controls.settings_row_end(ctx);
+        const items = labels[0 .. count + 1];
+        const picked = try controls.select(ctx, @src(), &window.select, items, 0, .{
+            .tag = "model_tools_add",
+            .width = MODEL_WIDTH,
+        }) orelse return null;
+        if (picked == 0) return null;
+        return tools_choice(.{ .model = .{
+            .target = model_tools.Model.parse(models[picked - 1]).?,
+            .mode = if (palette.model_tools.default == .all) .codemode else .all,
+        } });
+    }
+
+    fn catalog_name(palette: *const Palette, name: []const u8) []const u8 {
+        for (palette.entries.items) |entry| {
+            if (entry.kind != .model) continue;
+            if (std.mem.eql(u8, palette.text(entry.name), name)) return palette.text(entry.detail);
+        }
+        return "";
     }
 
     /// The control of an entry by its kind: a switch, a segmented control, a select, or a
@@ -767,7 +1060,8 @@ pub const Window = struct {
         const key = entry.key();
         switch (entry.edit) {
             .toggle => {
-                var on = if (entry.value()) |value| std.mem.eql(u8, value, "true") else false;
+                const value = entry.value() orelse entry.default() orelse "false";
+                var on = std.mem.eql(u8, value, "true");
                 if (try ymui.toggle(ctx, @src(), "", &on, .{ .tag = key })) {
                     return .{ .chosen = .{ .toggle = .{ .entry = row, .on = on } } };
                 }
@@ -798,18 +1092,6 @@ pub const Window = struct {
         }
     }
 
-    /// The row of the search library under "Search with". The server has no key or method for
-    /// it: the title and an honest note, no control.
-    fn fff_row(ctx: *Context) Error!void {
-        _ = try controls.settings_row_begin(ctx, @src(), .{
-            .key = .{ .number = FFF_KEY },
-            .tag = "settings_row",
-            .title = FFF_TITLE,
-            .description = FFF_NOTE,
-        });
-        controls.settings_row_end(ctx);
-    }
-
     /// A closed set: a switch for on and off, a segmented control for a few values, else a
     /// select.
     fn choices(
@@ -825,6 +1107,7 @@ pub const Window = struct {
         if (current == null) if (status.current[known]) |at| {
             current = at;
         };
+        if (current == null) current = value_index(values, entry.default());
         const on_at = value_index(values, "on");
         if (values.len == 2 and on_at != null and current != null) {
             var on = current.? == on_at.?;

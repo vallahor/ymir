@@ -21,7 +21,8 @@ const markdown = @import("markdown.zig");
 const composer_file = @import("composer.zig");
 const card_file = @import("card.zig");
 const palette_file = @import("palette.zig");
-const SettingsWindow = @import("settings_window.zig").Window;
+const settings_file = @import("settings_window.zig");
+const SettingsWindow = settings_file.Window;
 const mention_file = @import("mention.zig");
 const slash_menu_file = @import("slash_menu.zig");
 const skills_menu_file = @import("skills_menu.zig");
@@ -32,6 +33,8 @@ const crumb_menu_file = @import("crumb_menu.zig");
 const title_strip = @import("title_strip.zig");
 const diff_view = @import("diff_view.zig");
 const toasts_file = @import("toasts.zig");
+const worker_tabs = @import("worker_tabs.zig");
+const session_views = @import("session_views.zig");
 
 const wire = ymir_client.wire;
 const queue_file = @import("queue.zig");
@@ -165,7 +168,8 @@ pub const App = struct {
     crumb_title_bytes: [TITLE_BYTES_MAX]u8 = undefined,
     crumb_title_len: u32 = 0,
     crumb_menu: crumb_menu_file.Menu = .{},
-    workers: @import("worker_tabs.zig").Tabs = .{},
+    workers: worker_tabs.Tabs = .{},
+    workers_cleanup_s: i32 = @as(@import("state.zig").Settings, .{}).workers_cleanup_s,
     /// Which side cards show (Cmd+B, Cmd+D and the title strip's toggles).
     panels: frame_layout.Panels = .{},
     /// The project folder's name for the breadcrumb.
@@ -186,6 +190,12 @@ pub const App = struct {
     /// Only a change in Settings is saved; a startup flag is temporary.
     chat_rich_blocks_changed: bool = false,
     shadows: bool = true,
+    reduce_motion: ?bool = null,
+    system_reduce_motion: ?bool = null,
+    reduce_motion_changed: bool = false,
+    status_format: settings_file.StatusFormat = .{},
+    spacing: @import("spacing.zig") = .{},
+    code_font: i32 = @import("spacing.zig").CODE_FONT_DEFAULT,
     menu: slash_menu_file.SlashMenu = .{},
     mention: mention_file.Menu = .{},
     skills: skills_menu_file.SkillsMenu = .{},
@@ -224,7 +234,7 @@ pub const App = struct {
     }
 
     pub fn deinit(app: *App) void {
-        for (app.views.items) |*view| view.order.deinit(app.gpa);
+        for (app.views.items) |*view| view.deinit(app.gpa);
         app.views.deinit(app.gpa);
         app.gpa.free(app.new_draft_key);
         app.diff.clear();
@@ -235,6 +245,7 @@ pub const App = struct {
         app.queues.deinit(app.gpa);
         app.pending.deinit(app.gpa);
         app.composer.deinit(app.gpa);
+        app.settings_window.deinit(app.gpa);
         app.palette.deinit(app.gpa);
         app.mention.deinit(app.gpa);
         app.* = undefined;
@@ -268,8 +279,116 @@ pub const App = struct {
 
     pub fn open_worker(app: *App, index: u32) void {
         if (index >= app.worker_count()) return;
+        if (app.current() != null) {
+            app.views.items[0].dismissed.show(app.workers.session_id(index));
+        }
+        app.workers.cleanup_at[index] = null;
         app.workers.open(index);
         app.intent = .worker_read;
+    }
+
+    pub fn worker_rows(app: *const App, owner: u32) worker_tabs.Range {
+        if (app.is_current(owner)) return .{ .count = app.worker_count() };
+        return app.side.background.range(app.session_id(owner));
+    }
+
+    fn worker_id(app: *const App, current_owner: bool, index: u32) []const u8 {
+        if (current_owner) return app.workers.session_id(index);
+        return app.side.background.ids[index].get();
+    }
+
+    pub fn worker_listed(app: *const App, owner: u32, index: u32) bool {
+        const view = app.view_index(app.session_id(owner)) orelse return true;
+        const id = app.worker_id(app.is_current(owner), index);
+        return !app.views.items[view].dismissed.hidden(id);
+    }
+
+    pub fn listed_worker_count(app: *const App, owner: u32) u32 {
+        const range = app.worker_rows(owner);
+        var count: u32 = 0;
+        for (range.start..range.start + range.count) |i| {
+            if (app.worker_listed(owner, @intCast(i))) count += 1;
+        }
+        return count;
+    }
+
+    pub fn dismiss_workers(app: *App, owner: u32) worker_tabs.Dismissals.ReserveError!void {
+        const count = app.listed_worker_count(owner);
+        if (count == 0) return;
+        const id = app.session_id(owner);
+        const index = app.view_index(id) orelse index: {
+            try app.views.ensureUnusedCapacity(app.gpa, 1);
+            app.trim_views();
+            app.views.appendAssumeCapacity(.{ .session = .of(id) });
+            break :index app.views.items.len - 1;
+        };
+        const range = app.worker_rows(owner);
+        const current_owner = app.is_current(owner);
+        const view = &app.views.items[index];
+        try view.dismissed.reserve(app.gpa, count);
+        for (range.start..range.start + range.count) |i| {
+            const worker = app.worker_id(current_owner, @intCast(i));
+            if (view.dismissed.hidden(worker)) continue;
+            const state = if (current_owner)
+                app.workers.states[i]
+            else
+                app.side.background.states[i];
+            view.dismissed.hide(worker, state);
+        }
+        view.order.clearRetainingCapacity();
+        if (current_owner) {
+            app.workers.open_count = 0;
+            app.workers.active = null;
+            app.order_pending = false;
+            if (app.intent == .worker_read) app.intent = .none;
+        }
+    }
+
+    pub fn load_workers(app: *App, rows: []const wire.WorkerInfo) bool {
+        const partial = app.workers.load(rows);
+        app.restore_worker_order();
+        const dismissed = &app.views.items[0].dismissed;
+        dismissed.load(&app.workers, !partial);
+        for (0..app.worker_count()) |i| app.workers.adopt(dismissed, @intCast(i));
+        return partial;
+    }
+
+    pub fn update_worker(app: *App, row: wire.WorkerUpdatedData) worker_tabs.Error!void {
+        try app.workers.update(row);
+        const worker = app.workers.find(row.session).?;
+        const dismissed = &app.views.items[0].dismissed;
+        dismissed.update(&app.workers, worker);
+        app.workers.adopt(dismissed, @backingInt(worker));
+    }
+
+    fn sweep_workers(app: *App, ctx: *Context) Allocator.Error!void {
+        if (app.current() == null) return;
+        const list = &app.views.items[0].dismissed;
+        var tab: u32 = app.worker_tab_count();
+        while (tab > 0) {
+            tab -= 1;
+            const worker = app.workers.index_at(tab);
+            const deadline = &app.workers.cleanup_at[worker];
+            const state = app.workers.states[worker];
+            if (app.workers_cleanup_s < 0 or !state.known_end() or app.workers.active == tab) {
+                deadline.* = null;
+                continue;
+            }
+            const delay = @as(u64, @intCast(app.workers_cleanup_s)) * 1000;
+            const at = deadline.* orelse ctx.now_ms +| delay;
+            deadline.* = at;
+            if (ctx.now_ms < at) {
+                ctx.wake_at(at, @src());
+                continue;
+            }
+            list.reserve(app.gpa, 1) catch |err| switch (err) {
+                error.TooManyWorkers => continue,
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            list.hide(app.workers.session_id(worker), state);
+            app.workers.close(tab);
+            deadline.* = null;
+        }
     }
 
     pub fn worker_tab_count(app: *const App) u32 {
@@ -286,7 +405,7 @@ pub const App = struct {
     }
 
     pub fn worker_tab_pinned(app: *const App, index: u32) bool {
-        return index < app.worker_tab_count() and app.workers.pinned[index];
+        return app.workers.is_pinned(index);
     }
 
     pub fn toggle_worker_tab_pin(app: *App, index: u32) void {
@@ -304,6 +423,15 @@ pub const App = struct {
     }
 
     pub fn close_worker_tab(app: *App, index: u32) void {
+        if (index >= app.worker_tab_count()) return;
+        if (app.current() != null) {
+            const list = &app.views.items[0].dismissed;
+            list.reserve(app.gpa, 1) catch {
+                app.composer.set_notice(.info, "Cannot close the worker tab", .{});
+                return;
+            };
+            list.close_tab(app.worker_tab_id(index));
+        }
         app.workers.close(index);
     }
 
@@ -451,11 +579,22 @@ pub const App = struct {
         return null;
     }
 
+    fn trim_views(app: *App) void {
+        if (app.views.items.len < SESSIONS_MAX) return;
+        var oldest = app.views.pop().?;
+        oldest.deinit(app.gpa);
+    }
+
     /// Apply an order once, after the host (or the script) supplies the roster.
     pub fn restore_worker_order(app: *App) void {
         if (!app.order_pending) return;
         app.order_pending = false;
-        for (app.views.items[0].order.items) |*tab| app.workers.restore(tab.id.text(), tab.pinned);
+        const view = &app.views.items[0];
+        for (view.order.items) |*tab| {
+            if (!view.dismissed.blocks_tab(tab.id.text())) {
+                app.workers.restore(tab.id.text(), tab.pinned);
+            }
+        }
     }
 
     /// An involuntary leave is not Cancel. Keep the edited row before restoring its draft.
@@ -520,15 +659,12 @@ pub const App = struct {
             } else if (app.new_draft_key.len != 0 and kind == .existing) {
                 try app.composer.leave(app.gpa, app.new_draft_key);
             }
-            var view: @import("session_views.zig").View = if (at) |i|
+            var view: session_views.View = if (at) |i|
                 app.views.orderedRemove(i)
             else
                 .{ .session = .of(id) };
             view.visited = true;
-            if (app.views.items.len == SESSIONS_MAX) {
-                var oldest = app.views.pop().?;
-                oldest.order.deinit(app.gpa);
-            }
+            app.trim_views();
             app.views.insertAssumeCapacity(0, view);
             app.order_pending = view.order.items.len != 0;
             app.shell_item_len = 0;
@@ -551,7 +687,7 @@ pub const App = struct {
         if (app.view.find.shown) app.focus = app.view.find.saved_pane;
         app.view.reset();
         app.status.clear();
-        app.settings_window = .{};
+        app.settings_window.reset();
         app.palette.forget();
         app.skills.close();
     }
@@ -661,10 +797,13 @@ pub const App = struct {
         theme.colors = chosen.colors;
         theme.code = chosen.code;
         theme.source = chosen.source;
+        theme.tone = chosen.tone;
         theme.panel_fill = chosen.panel_fill;
         theme.title_fill = chosen.title_fill;
         theme.diff_add_gutter = chosen.diff_add_gutter;
         theme.diff_remove_gutter = chosen.diff_remove_gutter;
+        theme.diff_selection_gutter = chosen.diff_selection_gutter;
+        theme.diff_line_number = chosen.diff_line_number;
     }
 
     /// Asks the server for `intent` unless the frame asked for another one first.
@@ -709,10 +848,10 @@ pub const App = struct {
         return intent;
     }
 
-    /// A turn of the open session runs.
+    /// The open session runs a turn or compacts its context.
     pub fn turn_running(app: *const App) bool {
         if (app.current() == null) return false;
-        return app.timeline.turn_status == .running;
+        return app.timeline.busy();
     }
 
     /// The sidebar shows in a frame of `frame_metrics`.
@@ -740,12 +879,21 @@ pub const App = struct {
     /// `/` menu and the `@` list take theirs before the composer.
     pub fn run(app: *App, ctx: *Context) Error!void {
         const frame_metrics = &ctx.metrics;
-        if (frame_metrics.unit == .pixel) ctx.shadows = app.shadows;
+        if (frame_metrics.unit == .pixel) {
+            ctx.shadows = app.shadows;
+            // A startup flag applies until the user makes a choice in Settings.
+            if (ctx.options.reduce_motion and !app.reduce_motion_changed) {
+                ctx.reduce_motion = true;
+            } else if (app.reduce_motion orelse app.system_reduce_motion) |enabled| {
+                ctx.reduce_motion = enabled;
+            }
+        }
         var sizes = app.panels.sizes_for(frame_metrics);
         app.panels.fit(sizes, frame_metrics.size.width);
         try ctx.set_title(app.window_title());
         app.track_focus(ctx);
         app.dismiss_view_menu(ctx);
+        if (frame_metrics.unit == .pixel) try app.sweep_workers(ctx);
         const worker_view = app.active_worker_tab() != null;
         const edit = &app.composer.undo;
         const typing = edit.kind != .none and ctx.now_ms -| edit.kind_ms <=
@@ -756,7 +904,7 @@ pub const App = struct {
             null;
         if (app.settings_window.shown) {
             if (card_row != null or worker_view or app.current() == null) {
-                app.settings_window = .{};
+                app.settings_window.reset();
                 app.palette.close();
                 ctx.focus = .none;
             } else {
@@ -776,18 +924,32 @@ pub const App = struct {
                     });
                 }
                 const rich_before = app.view.chat_rich_blocks;
+                var motion: settings_file.Motion = .{
+                    .enabled = ctx.reduce_motion,
+                    .system_default = app.system_reduce_motion orelse false,
+                };
                 const action = try app.settings_window.draw(
+                    app.gpa,
                     ctx,
                     &app.palette,
                     &app.status,
                     &app.view.chat_rich_blocks,
                     &app.shadows,
+                    &motion,
+                    &app.status_format,
+                    &app.spacing,
+                    &app.code_font,
                 );
+                if (motion.enabled != ctx.reduce_motion) {
+                    app.reduce_motion = motion.enabled;
+                    app.reduce_motion_changed = true;
+                    ctx.refresh(@src());
+                }
                 if (side > 0) ymui.row_end(ctx);
                 if (app.view.chat_rich_blocks != rich_before) app.chat_rich_blocks_changed = true;
                 if (action) |chosen| app.palette_action(chosen);
                 if (app.intent == .open) {
-                    app.settings_window = .{};
+                    app.settings_window.reset();
                     app.palette.close();
                 }
                 return;
@@ -865,7 +1027,7 @@ pub const App = struct {
                     ctx,
                     &app.palette,
                 )) |choice| try app.skills_choice(ctx, choice);
-                if (!app.skills.shown) app.status.more.card = .none;
+                if (!app.skills.shown) app.status.more.close();
                 // A press that waited for the list's keys: the More bar or the popup takes it now.
                 if (app.status.more.card != .none and !app.palette.shown) app.more_input(ctx);
                 if (app.skills.shown and app.status.more.card == .none) {
@@ -1026,7 +1188,10 @@ pub const App = struct {
             } else switch (app.diff.surface) {
                 .diff => diff: {
                     app.files.owner = null;
-                    break :diff try diff_view.draw(&app.diff, ctx, app.panel_maxed, cards.right);
+                    break :diff try diff_view.draw(&app.diff, ctx, app.panel_maxed, .{
+                        .width = cards.right,
+                        .code_font = app.code_font,
+                    });
                 },
                 .files => files: {
                     const strip = try diff_view.draw_strip(
@@ -1118,9 +1283,17 @@ pub const App = struct {
                 app.toggle_skills(ctx);
             },
             .closed => app.skills.close(),
+            .subscription => app.open_subscription_settings(ctx),
             .none => {},
             .opened, .trust => unreachable,
         }
+    }
+
+    fn open_subscription_settings(app: *App, ctx: *Context) void {
+        app.status.more.close();
+        app.skills.close();
+        app.show_settings_window(ctx, .providers);
+        if (app.settings_window.shown) app.palette.providers.open_native_subscription();
     }
 
     /// A press outside the skills popup closes it, and nothing under it takes the press. A
@@ -1165,7 +1338,7 @@ pub const App = struct {
         ctx.refresh(@src());
         if (choice == .remove) return app.ask(.{ .remove_skill = choice.remove });
         app.skills.close();
-        app.status.more.card = .none;
+        app.status.more.close();
         switch (choice) {
             .insert => |index| {
                 const label = app.palette.text(app.palette.entries.items[index].name);
@@ -1294,6 +1467,8 @@ pub const App = struct {
         const budget = available - recover_lines;
         const steer_lines: u16 = @intCast(@min(steers, if (rows == 0) budget else budget / 2));
         const queue_lines: u16 = @intCast(@min(rows, budget - steer_lines));
+        const steer_gap = app.spacing.pixels(&ctx.metrics, .queue);
+        const steer_room = app.pending.gap_room(steer_lines, steer_gap);
         const timeline_lines = room - steer_lines - queue_lines - recover_lines;
         const finding = app.view.find.shown;
         if (finding and (popup == .card or popup == .palette or popup == .skills or
@@ -1303,10 +1478,11 @@ pub const App = struct {
                 .lines = timeline_lines,
                 .height = if (pixels) @max(0, center.timeline_height -
                     @as(f32, @floatFromInt(center.timeline_lines - timeline_lines)) *
-                        ctx.metrics.line) else null,
+                        ctx.metrics.line - steer_room) else null,
                 .diff = &app.diff,
                 .focused = app.focus == .timeline,
                 .open = app.current() != null,
+                .spacing = app.spacing,
                 .width = center.width,
             });
         }
@@ -1321,6 +1497,7 @@ pub const App = struct {
             .remote,
             steers,
             steer_lines,
+            steer_gap,
             .none,
             images,
             preview,
@@ -1338,6 +1515,7 @@ pub const App = struct {
                 .local,
                 rows,
                 queue_lines,
+                0,
                 editing,
                 images,
                 preview,
@@ -1489,7 +1667,14 @@ pub const App = struct {
             _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_x = .center });
         }
         defer if (pixels) ymui.row_end(ctx);
-        const action = try app.status.draw(ctx, app.turn_running(), button, width, availability);
+        const action = try app.status.draw_format(
+            ctx,
+            app.turn_running(),
+            button,
+            width,
+            availability,
+            app.status_format.value(),
+        );
         switch (action) {
             .none => {},
             .opened => {
@@ -1498,6 +1683,7 @@ pub const App = struct {
             },
             .closed => app.skills.close(),
             .skills => app.toggle_skills(ctx),
+            .subscription => unreachable,
             .trust => {
                 // Hidden until the agent reports the trust again: one click, one command.
                 app.status.untrusted = false;
@@ -1513,7 +1699,10 @@ pub const App = struct {
                 if (button) |b| b.loaded else 0,
                 &app.skills,
                 &app.palette,
-            )) |choice| try app.skills_choice(ctx, choice);
+            )) |choice| switch (choice) {
+                .skill => |skill| try app.skills_choice(ctx, skill),
+                .subscription => app.open_subscription_settings(ctx),
+            };
         }
     }
 
@@ -1755,11 +1944,21 @@ pub const App = struct {
     }
 
     pub fn open_settings_window(app: *App, ctx: *Context) void {
+        app.show_settings_window(ctx, null);
+    }
+
+    fn show_settings_window(
+        app: *App,
+        ctx: *Context,
+        page: ?@import("settings_index.zig").Page,
+    ) void {
         if (app.current() == null or app.active_worker_tab() != null) {
             app.composer.set_notice(.info, "Open a main session to change its settings", .{});
         } else {
             app.palette.close();
-            app.settings_window.open();
+            if (page) |target| {
+                app.settings_window.open_page(target);
+            } else app.settings_window.open();
             if (!app.palette.loaded) app.ask(.palette_load);
             ctx.focus = .none;
         }

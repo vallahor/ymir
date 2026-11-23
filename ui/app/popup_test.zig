@@ -857,6 +857,68 @@ fn open_more(screen: *Screen) !void {
     try testing.expect(screen.ctx.find_tag("status_more_menu") != null);
 }
 
+test "status More: Plugins opens subscription setup without a plugin catalog" {
+    var screen: Screen = .{};
+    try more_screen(&screen, pixels, &.{});
+    defer screen.deinit();
+    try screen.t.write_text("Keep this draft");
+    try screen.settle();
+    try open_more(&screen);
+    try screen.t.click_tag(screen.ctx, "status_more_plugins");
+    try screen.settle();
+    const list = screen.ctx.box_of(screen.app.status.more.list).?;
+    const bar = screen.ctx.box_of(screen.app.status.more.card).?;
+    try testing.expect(list.y + list.height <= bar.y);
+    try testing.expect(screen.ctx.find_tag("plugin_subscription") != null);
+
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("plugin_subscription") == null);
+    try testing.expect(screen.ctx.find_tag("status_more_menu") != null);
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("status_more_menu") == null);
+    try testing.expectEqual(Intent.none, screen.app.take_intent());
+
+    try open_more(&screen);
+    try screen.t.click_tag(screen.ctx, "status_more_plugins");
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "timeline");
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("status_more_menu") == null);
+    try testing.expectEqual(Intent.none, screen.app.take_intent());
+
+    try open_more(&screen);
+    try screen.t.click_tag(screen.ctx, "status_more_plugins");
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "plugin_subscription");
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("status_more_menu") == null);
+    try testing.expect(screen.ctx.find_tag("settings_window") != null);
+    const output = screen.t.recorded();
+    try testing.expect(std.mem.find(u8, output, "claude setup-token") != null);
+    try testing.expect(std.mem.find(u8, output, "YMIR_CLAUDE_ACCESS_TOKEN") != null);
+    try testing.expectEqualStrings("Keep this draft", screen.app.composer.text());
+    try testing.expectEqual(Intent.none, screen.app.take_intent());
+}
+
+test "status More: Right and Enter select the built-in plugin" {
+    var screen: Screen = .{};
+    try more_screen(&screen, pixels, &MORE_COMMANDS);
+    defer screen.deinit();
+    try open_more(&screen);
+    try screen.t.press_key(.right, .{});
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("plugin_subscription") != null);
+    try testing.expect(!screen.app.skills.shown);
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("status_more_menu") == null);
+    try testing.expect(screen.ctx.find_tag("settings_window") != null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "claude setup-token") != null);
+    try testing.expectEqual(Intent.none, screen.app.take_intent());
+}
+
 test "status More: the ellipsis opens Skills for the session and the skill edits the draft" {
     var screen: Screen = .{};
     try more_screen(&screen, pixels, &MORE_COMMANDS);
@@ -1259,7 +1321,11 @@ fn more_record(screen: *Screen, scale: f32, hot: bool, tooltip: bool, plain: boo
     for (frame.commands) |*cmd| switch (cmd.kind) {
         .custom => |custom| if (custom == .composer_hill) {
             try testing.expectEqual(face, cmd.box);
-            try testing.expectEqual(hot, custom.composer_hill.hot);
+            const expected: ymui.command.Rgba = if (ctx.options.theme.tone == .light)
+                .{ .r = 31, .g = 35, .b = 40, .a = if (hot) 13 else 5 }
+            else
+                .{ .r = 255, .g = 255, .b = 255, .a = if (hot) 12 else 6 };
+            try testing.expectEqual(expected, custom.composer_hill.color);
             try testing.expectEqual(scale, custom.composer_hill.scale);
             hills += 1;
         },
@@ -1315,11 +1381,16 @@ fn more_record(screen: *Screen, scale: f32, hot: bool, tooltip: bool, plain: boo
     try testing.expectEqual(hints, fills);
 }
 
-fn more_pixels(scale: f32) !void {
+fn more_pixels(scale: f32, theme: ymui.themes.ThemeId) !void {
     var screen: Screen = .{};
     const size: ymui.metrics.Size = .{ .width = 900 * scale, .height = 500 * scale };
     try more_screen(&screen, .pixels(size, scale), &MORE_COMMANDS);
     defer screen.deinit();
+    screen.app.take_setting(.{ .key = "theme", .value = .{ .string = @tagName(theme) } });
+    try screen.settle();
+    try testing.expectEqual(theme, screen.app.status.theme());
+    const tone: ymui.themes.Tone = if (theme == .github_light) .light else .dark;
+    try testing.expectEqual(tone, screen.ctx.options.theme.tone);
     try more_record(&screen, scale, false, false, false);
     try screen.t.move_to(screen.ctx, "status_more");
     try screen.settle();
@@ -1420,7 +1491,6 @@ fn more_composition(width: f32, density: f32) !void {
             std.meta.eql(cmd.box, bar)) break;
     } else return error.MissingBarShadow;
     for ([_][]const u8{
-        "status_more_plugins",
         "status_more_payload",
         "status_more_profiler",
     }) |tag| {
@@ -1460,11 +1530,15 @@ test "status More: the fresh composer has a centered handle and no session skill
 }
 
 test "status More: idle, hot, open and crowded pixel records at s1" {
-    try more_pixels(1);
+    try more_pixels(1, .targino);
 }
 
 test "status More: idle, hot, open and crowded pixel records at s2" {
-    try more_pixels(2);
+    try more_pixels(2, .targino);
+}
+
+test "status More: GitHub Light uses text ink for the idle and highlighted hill" {
+    try more_pixels(1, .github_light);
 }
 
 test "app skills menu: Skills (N) opens it; Available opens the others; Enter puts /skill:NAME" {

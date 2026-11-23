@@ -125,9 +125,20 @@ const Rows = struct {
     start: u32 = 0,
     hard_end: u32 = 0,
     finished: bool = false,
+    folded_after: bool = false,
+    fold_index: u32 = 0,
+    view: FoldView = .{},
 
     fn init(text: []const u8) Rows {
         return .{ .hard_end = line_end(text, 0) };
+    }
+
+    fn projected(text: []const u8, options: InputOptions, caret: u32) Rows {
+        var rows = Rows.init(text);
+        if (options.code) |code| {
+            rows.view = .{ .folds = code.folds, .match = code.match, .caret = caret };
+        }
+        return rows;
     }
 
     fn next(
@@ -139,6 +150,7 @@ const Rows = struct {
     ) ?text_wrap.Piece {
         if (rows.finished) return null;
         const start = rows.start;
+        rows.folded_after = false;
         const end = if (width) |w|
             soft_end(ctx, text, role, start, rows.hard_end, w)
         else
@@ -147,9 +159,38 @@ const Rows = struct {
             rows.start = end;
         } else if (end < text.len) {
             rows.start = end + 1;
+            rows.skip_fold(text);
             rows.hard_end = line_end(text, rows.start);
         } else rows.finished = true;
         return .{ .start = start, .end = end };
+    }
+
+    fn skip_fold(rows: *Rows, text: []const u8) void {
+        if (rows.fold_index == rows.view.folds.len) return;
+        const fold = rows.view.folds[rows.fold_index];
+        if (rows.start != fold.start) return;
+        rows.fold_index += 1;
+        if (rows.view.reveals(text, fold)) return;
+        rows.start = fold.end;
+        rows.folded_after = true;
+        if (fold.end == text.len) rows.finished = text[fold.end - 1] != '\n';
+    }
+};
+
+const FoldView = struct {
+    folds: []const CodeLook.Range = &.{},
+    match: ?CodeLook.Range = null,
+    caret: u32 = 0,
+
+    fn reveals(view: FoldView, text: []const u8, fold: CodeLook.Range) bool {
+        if (view.caret >= fold.start) {
+            if (view.caret < fold.end) return true;
+            if (view.caret == fold.end and fold.end == text.len) {
+                if (text[fold.end - 1] != '\n') return true;
+            }
+        }
+        if (view.match) |match| return match.start < fold.end and match.end > fold.start;
+        return false;
     }
 };
 
@@ -216,7 +257,7 @@ const Located = struct {
 };
 
 fn locate(ctx: *Context, text: []const u8, edit: Edit, options: InputOptions) Located {
-    var rows = Rows.init(text);
+    var rows = Rows.projected(text, options, edit.caret);
     var index: u32 = 0;
     while (rows.next(ctx, text, options.role, options.wrap_width)) |piece| : (index += 1) {
         if (rows.finished or edit.caret < rows.start or
@@ -229,8 +270,14 @@ fn locate(ctx: *Context, text: []const u8, edit: Edit, options: InputOptions) Lo
     unreachable;
 }
 
-fn row_at(ctx: *Context, text: []const u8, options: InputOptions, wanted: u32) text_wrap.Piece {
-    var rows = Rows.init(text);
+fn row_at(
+    ctx: *Context,
+    text: []const u8,
+    options: InputOptions,
+    caret: u32,
+    wanted: u32,
+) text_wrap.Piece {
+    var rows = Rows.projected(text, options, caret);
     var index: u32 = 0;
     while (rows.next(ctx, text, options.role, options.wrap_width)) |piece| : (index += 1) {
         if (index == wanted or rows.finished) return piece;
@@ -261,10 +308,9 @@ const Edit = struct {
     previous_wrap_width: ?f32 = null,
     /// The first line in view (many lines).
     top_line: u32 = 0,
-    /// One line: the first byte in view, on a codepoint edge of the caret's line.
+    /// One line in cells: the first byte in view, on a codepoint edge of the caret's line.
     first: u32 = 0,
-    /// One line: the width of the text before `first`, in the frame's unit (cells in a
-    /// terminal). The view moves sideways by it so the caret stays in the box.
+    /// One line: the distance the viewport moves to keep the caret in the box.
     scroll_x: f32 = 0,
 
     fn selection(edit: Edit) struct { u32, u32 } {
@@ -337,7 +383,38 @@ pub const InputOptions = struct {
     chip_hook: ?ChipHook = null,
     paste_hook: ?PasteHook = null,
     drop_hook: ?DropHook = null,
+    /// Optional presentation for a multiline code field with no soft wrap or chips.
+    code: ?CodeLook = null,
 };
+
+pub const CodeLook = struct {
+    pub const Span = struct { start: u32, end: u32, role: command.CodeRole };
+    pub const Range = struct { start: u32, end: u32 };
+    pub const Decoration = struct { range: Range, color: command.ColorToken = .warning };
+    pub const SPANS_MAX = 512;
+    pub const FOLDS_MAX = 128;
+    pub const DECORATIONS_MAX = 128;
+
+    line_numbers: bool = true,
+    current_line: bool = true,
+    /// Ordered byte ranges with non-overlapping UTF-8 boundaries.
+    spans: []const Span = &.{},
+    match: ?Range = null,
+    /// Validated by the editor; ordered whole lines with a visible header before each range.
+    folds: []const Range = &.{},
+    decorations: []const Decoration = &.{},
+};
+
+fn unfolded(options: InputOptions) InputOptions {
+    var visible = options;
+    if (visible.code) |*code| code.folds = &.{};
+    return visible;
+}
+
+fn has_folds(options: InputOptions) bool {
+    const code = options.code orelse return false;
+    return code.folds.len > 0;
+}
 
 /// The caller's look at a paste before it goes in: the text that goes in its place (a chip), or
 /// null for the pasted text itself.
@@ -430,6 +507,14 @@ pub fn text_input(
     assert(options.lines > 0);
     if (!options.multiline) assert(options.lines == 1);
     if (options.wrap_width != null) assert(options.multiline);
+    if (options.code) |code| {
+        assert(options.multiline);
+        assert(options.wrap_width == null);
+        assert(options.chips == null);
+        assert(code.spans.len <= CodeLook.SPANS_MAX);
+        assert(code.folds.len <= CodeLook.FOLDS_MAX);
+        assert(code.decorations.len <= CodeLook.DECORATIONS_MAX);
+    }
     const id = try ctx.make_id(src, options.key);
     if (options.focus) |wanted| {
         if (wanted) {
@@ -464,8 +549,12 @@ pub fn text_input(
     else
         @floatFromInt(element.box_padding(&ctx.metrics, .text_pad, .hairline));
     const caret_width: f32 = @floatFromInt(ctx.metrics.border(.thin));
+    var gutter = gutter_width(ctx, options, buffer);
     if (hit.target) |target| {
-        const origin: Point = .{ .x = target.box.x + padding, .y = target.box.y + padding };
+        const origin: Point = .{
+            .x = target.box.x + padding + gutter,
+            .y = target.box.y + padding,
+        };
         var previous = options;
         previous.wrap_width = edit.previous_wrap_width;
         pointer(ctx, src, target, buffer.text(), edit, origin, line_height, previous);
@@ -473,14 +562,16 @@ pub fn text_input(
     edit.previous_wrap_width = options.wrap_width;
     if (hit.focused or (!options.disabled and options.drop_hook != null)) {
         result = keys(ctx, src, buffer, edit, options, hit.focused);
+        if (result.changed) gutter = gutter_width(ctx, options, buffer);
     }
     result.id = id;
     result.anchor = edit.anchor;
     result.focused = hit.focused;
     result.caret = edit.caret;
     // The view follows the caret.
-    const visual = if (options.wrap_width != null)
-        locate(ctx, buffer.text(), edit.*, options)
+    const view = if (result.changed) unfolded(options) else options;
+    const visual = if (view.wrap_width != null or has_folds(view))
+        locate(ctx, buffer.text(), edit.*, view)
     else
         null;
     const caret_line = if (visual) |v| v.index else line_index(buffer.text(), edit.caret);
@@ -565,7 +656,9 @@ pub fn text_input(
             .color = resolved.text(),
             .composition = composition,
             .caret_line = caret_line,
-        }, options, line_height);
+            .changed = result.changed,
+            .gutter = gutter,
+        }, view, line_height);
     }
     ctx.close();
 
@@ -578,7 +671,7 @@ pub fn text_input(
             ctx.text_size(options.role, composition[0..composition_cursor]).width;
         const row: f32 = @floatFromInt(caret_line - edit.top_line);
         ctx.set_caret(id, .{ .role = options.role, .box = .{
-            .x = padding + prefix - edit.scroll_x,
+            .x = padding + gutter + prefix - edit.scroll_x,
             .y = padding + row * line_height + (line_height - label_height) / 2,
             .width = caret_width,
             .height = label_height,
@@ -597,9 +690,9 @@ const Follow = struct {
     caret_width: f32,
 };
 
-/// The view of one line after the caret moved: the first byte in view and the width before it.
-/// The caret stays inside `inner`; a view with room after the end of the text moves back to show
-/// more of its start. A line that fits has no offset.
+/// The view of one line after the caret moved: the first drawn byte and the scroll offset.
+/// The caret stays inside `inner`; extra room shows more of the start. A line that fits has
+/// no offset. In pixels, draw the whole line to keep its glyph positions when it scrolls.
 fn follow_caret(
     ctx: *Context,
     role: metrics.TextRole,
@@ -613,6 +706,7 @@ fn follow_caret(
     const lowest = @max(0, caret_x + follow.caret_width - follow.inner);
     const highest = @max(lowest, @min(caret_x, total + follow.caret_width - follow.inner));
     const wanted = std.math.clamp(follow.scroll_x, lowest, highest);
+    if (ctx.metrics.unit == .pixel) return .{ 0, wanted };
     // The first codepoint edge at or after `wanted`, not past the caret: a grapheme is never cut
     // at the left edge. Each step passes at least one byte.
     var at: u32 = 0;
@@ -630,7 +724,23 @@ const LinesLook = struct {
     /// The IME's text that has not committed: it shows at the caret, underlined.
     composition: []const u8,
     caret_line: u32,
+    changed: bool,
+    gutter: f32,
 };
+
+const NUMBER_BYTES_MAX = 12; // A decimal u32 and two spaces.
+
+fn gutter_width(ctx: *const Context, options: InputOptions, buffer: *const TextBuffer) f32 {
+    const code = options.code orelse return 0;
+    if (!code.line_numbers) return 0;
+    var bytes: [NUMBER_BYTES_MAX]u8 = undefined;
+    const last = line_index(buffer.text(), buffer.len);
+    return ctx.text_size(options.role, line_number(&bytes, last)).width;
+}
+
+fn line_number(bytes: *[NUMBER_BYTES_MAX]u8, line: u32) []const u8 {
+    return std.mem.print(bytes, " {d} ", .{line + 1}) catch unreachable;
+}
 
 /// The lines in view; the selection on each line is a box with the text selection fill. A
 /// composition takes the place of the selection: it shows between the two parts of the
@@ -644,12 +754,21 @@ fn draw_lines(
     options: InputOptions,
     line_height: f32,
 ) Error!void {
+    const shifted = ctx.metrics.unit == .pixel and !options.multiline and edit.scroll_x > 0;
+    if (shifted) {
+        const viewport = try ctx.make_id(@src(), .none);
+        var clip = element.box_declaration(ctx, .{ .width = .grow, .clip_x = true });
+        clip.clip.child_offset.x = -edit.scroll_x;
+        try ctx.open(viewport, clip, .{});
+    }
+    defer if (shifted) ctx.close();
     const selection_start, const selection_end = edit.selection();
     const composing = look.focused and look.composition.len > 0;
     const show_selection = look.focused and edit.selected() and !composing;
     const color = look.color;
-    var rows = Rows.init(text);
+    var rows = Rows.projected(text, options, edit.caret);
     var line: u32 = 0;
+    var source_line: u32 = 0;
     while (rows.next(ctx, text, options.role, options.wrap_width)) |piece| : (line += 1) {
         const start = piece.start;
         const end = piece.end;
@@ -658,11 +777,20 @@ fn draw_lines(
             _ = try element.box_begin(ctx, src, .{
                 .key = .{ .number = line },
                 .align_y = if (options.min_line_height > 0) .center else .start,
-                .height = if (options.wrap_width != null) .{
-                    .fixed = line_height,
-                } else .fit,
+                .width = if (options.code != null) .grow else .fit,
+                .height = if (options.wrap_width != null or options.code != null)
+                    .{ .fixed = line_height }
+                else
+                    .fit,
+                .fill = if (options.code) |code|
+                    if (code.current_line and line == look.caret_line) .selection else .none
+                else
+                    .none,
             });
-            // One line moved sideways starts at its first byte in view.
+            if (look.gutter > 0) {
+                try draw_line_number(ctx, source_line, look.gutter, options.role);
+            }
+            // In cells, a one-line view starts on a whole codepoint.
             const from = if (edit.first > start and edit.first <= end) edit.first else start;
             const caret_here = composing and line == look.caret_line;
             // With no selection the line is one text.
@@ -694,24 +822,120 @@ fn draw_lines(
                         .fill = .text_selection,
                     });
                 }
-                const chips = if (caret_here) null else options.chips;
-                try draw_part(
-                    ctx,
-                    src,
-                    text,
-                    starts[index],
-                    part,
-                    index,
-                    color,
-                    .{ .role = options.role, .style = options.type_style },
-                    chips,
-                    options.chip_hook,
-                );
+                if (options.code != null and !look.changed and !caret_here) {
+                    try draw_code_part(ctx, part, starts[index], color, options);
+                } else {
+                    const chips = if (caret_here) null else options.chips;
+                    try draw_part(
+                        ctx,
+                        src,
+                        text,
+                        starts[index],
+                        part,
+                        index,
+                        color,
+                        .{ .role = options.role, .style = options.type_style },
+                        chips,
+                        options.chip_hook,
+                    );
+                }
                 if (chosen) element.box_end(ctx);
+            }
+            if (rows.folded_after) {
+                _ = try element.label(ctx, @src(), "  [folded]", .{
+                    .role = options.role,
+                    .color = .muted,
+                    .wrap = .none,
+                });
             }
             element.box_end(ctx);
         }
+        if (options.code != null and !rows.finished) {
+            source_line += 1;
+            if (rows.folded_after) {
+                source_line += line_index(text[end + 1 ..], rows.start - end - 1);
+            }
+        }
     }
+}
+
+fn draw_line_number(ctx: *Context, line: u32, width: f32, role: metrics.TextRole) Error!void {
+    _ = try element.box_begin(ctx, @src(), .{ .width = .{ .fixed = width }, .align_x = .end });
+    defer element.box_end(ctx);
+    var bytes: [NUMBER_BYTES_MAX]u8 = undefined;
+    _ = try element.label(ctx, @src(), line_number(&bytes, line), .{
+        .role = role,
+        .color = .muted,
+        .wrap = .none,
+    });
+}
+
+fn draw_code_part(
+    ctx: *Context,
+    part: []const u8,
+    start: u32,
+    color: command.ColorToken,
+    options: InputOptions,
+) Error!void {
+    const code = options.code.?;
+    const end = start + @as(u32, @intCast(part.len));
+    var at = start;
+    var index: usize = 0;
+    var decoration_index: usize = 0;
+    // Each pass crosses one or more range edges, or the end of the part.
+    const edges_max = 2 * (CodeLook.SPANS_MAX + CodeLook.DECORATIONS_MAX) + 3;
+    for (0..edges_max) |_| {
+        if (at == end) return;
+        while (index < code.spans.len and code.spans[index].end <= at) : (index += 1) {}
+        var next = end;
+        var role: command.CodeRole = .none;
+        if (index < code.spans.len and !options.disabled) {
+            const span = code.spans[index];
+            if (at < span.start) {
+                next = @min(next, span.start);
+            } else {
+                next = @min(next, span.end);
+                role = span.role;
+            }
+        }
+        var tint = color;
+        var decorated = false;
+        while (decoration_index < code.decorations.len) : (decoration_index += 1) {
+            if (code.decorations[decoration_index].range.end > at) break;
+        }
+        if (decoration_index < code.decorations.len and !options.disabled) {
+            const decoration = code.decorations[decoration_index];
+            if (at < decoration.range.start) {
+                next = @min(next, decoration.range.start);
+            } else {
+                next = @min(next, decoration.range.end);
+                tint = decoration.color;
+                decorated = true;
+            }
+        }
+        var marked = false;
+        if (code.match) |match| {
+            if (at < match.start) {
+                next = @min(next, match.start);
+            } else if (at < match.end) {
+                next = @min(next, match.end);
+                marked = true;
+            }
+        }
+        assert(next > at);
+        _ = try element.label(ctx, @src(), part[at - start .. next - start], .{
+            .key = .{ .number = at },
+            .role = options.role,
+            .type_style = options.type_style,
+            .color = if (marked) .accent else tint,
+            .code = if (marked or decorated) .none else role,
+            .mods = .{ .underline = marked or decorated },
+            .text_width = .advance,
+            .wrap = .none,
+        });
+        at = next;
+    }
+    assert(at == end);
 }
 
 /// A part of a line at byte `start` of `text`: plain labels, and a chip (the raised fill, the
@@ -802,13 +1026,14 @@ fn byte_at(
     origin: Point,
     line_height: f32,
     options: InputOptions,
+    view_caret: u32,
     position: Point,
     extend: bool,
 ) void {
     const rows = @max(0, @floor((position.y - origin.y) / line_height));
     const limit: f32 = @floatFromInt(text.len);
     const wanted = edit.top_line +| @as(u32, @intFromFloat(@min(rows, limit)));
-    const piece = row_at(ctx, text, options, wanted);
+    const piece = row_at(ctx, text, options, view_caret, wanted);
     const at = nearest(ctx, text, options, piece, position.x - origin.x + edit.scroll_x);
     edit.move(at, extend);
     edit.trailing = options.wrap_width != null and at == piece.end;
@@ -850,6 +1075,7 @@ fn pointer(
     line_height: f32,
     options: InputOptions,
 ) void {
+    const view_caret = edit.caret;
     for (ctx.frame_events()) |*event| {
         switch (event.data) {
             .mouse => |mouse| {
@@ -865,6 +1091,7 @@ fn pointer(
                             origin,
                             line_height,
                             options,
+                            view_caret,
                             mouse.position,
                             mouse.mods.shift,
                         );
@@ -877,7 +1104,17 @@ fn pointer(
                 if (ctx.capture != target.id) continue;
                 if (ctx.match(event, target, @src()) != .yes) continue;
                 ctx.handle(event, src);
-                byte_at(ctx, text, edit, origin, line_height, options, motion.position, true);
+                byte_at(
+                    ctx,
+                    text,
+                    edit,
+                    origin,
+                    line_height,
+                    options,
+                    view_caret,
+                    motion.position,
+                    true,
+                );
             },
             else => {},
         }
@@ -976,7 +1213,8 @@ fn keys(
                     }
                     composing = false;
                 }
-                if (key_edit(ctx, buffer, edit, key, options, &result)) ctx.handle(event, src);
+                const current = if (result.changed) unfolded(options) else options;
+                if (key_edit(ctx, buffer, edit, key, current, &result)) ctx.handle(event, src);
             },
             else => {},
         }
@@ -1230,19 +1468,22 @@ fn key_edit(
         },
         .up, .down => {
             if (!multiline) return false;
-            if (options.wrap_width != null) {
+            if (options.wrap_width != null or has_folds(options)) {
                 const here = locate(ctx, text, edit.*, options);
                 const up = key.code == .up;
-                if ((up and here.index == 0) or (!up and here.piece.end == text.len)) {
+                if ((up and here.index == 0) or (!up and here.remaining.finished)) {
                     if (options.history_keys and !extend and !edit.selected()) return false;
                     edit.move(if (up) 0 else buffer.len, extend);
                 } else {
                     const index = if (up) here.index - 1 else here.index + 1;
-                    const to = row_at(ctx, text, options, index);
-                    const x = ctx.text_size(options.role, text[here.piece.start..edit.caret]).width;
-                    const at = nearest(ctx, text, options, to, x);
+                    const to = row_at(ctx, text, options, edit.caret, index);
+                    const prefix = text[here.piece.start..edit.caret];
+                    const at = if (options.wrap_width != null)
+                        nearest(ctx, text, options, to, ctx.text_size(options.role, prefix).width)
+                    else
+                        at_column(text, to.start, codepoints(prefix));
                     edit.move(at, extend);
-                    edit.trailing = at == to.end;
+                    edit.trailing = options.wrap_width != null and at == to.end;
                 }
                 moved(options);
                 return true;

@@ -323,7 +323,9 @@ pub const Policy = struct {
                 return allow;
             },
             .reviewer, .consultant => {
-                if (subject.kind == .spawn) return .{
+                // A reviewer may ask a consultant, as the reference lets it.
+                const consultant = rules.words_match("consultant", subject.target);
+                if (subject.kind == .spawn and (policy.role == .consultant or !consultant)) return .{
                     .decision = .deny,
                     .layer = .role,
                     .rule = "role reviewer",

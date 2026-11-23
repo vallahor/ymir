@@ -329,12 +329,12 @@ fn inspect_events(gpa: std.mem.Allocator, io: std.Io) !void {
         if (parser.deadline_ms()) |deadline| timeout_ms = @intCast(std.math.clamp(deadline - now_ms, 0, 1000));
         const ready = try terminal.wait(timeout_ms, &.{});
         const woke_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds();
-        if (ready.resize) try append_size(gpa, &terminal, &events);
         if (ready.input) {
             // The terminal is gone: nothing more comes.
             const count = (try terminal.read(&read_buffer)) orelse return;
             try parser.feed(gpa, read_buffer[0..count], woke_ms, &events);
         }
+        if (ready.resize) try append_size(gpa, &terminal, &events);
         try parser.flush(gpa, woke_ms, &events);
         for (parser.take_replies()) |reply| {
             var w: std.Io.Writer = .fixed(&line_buffer);

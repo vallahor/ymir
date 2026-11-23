@@ -3,6 +3,7 @@
 //! and the layout keeps its proportions.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const ymui = @import("ymui");
 const paint = @import("paint.zig");
 
@@ -37,6 +38,15 @@ pub const Display = struct {
 };
 
 const assert = std.debug.assert;
+extern "c" fn ym_system_reduce_motion() c_int;
+
+/// Read the accessibility default for a native window, not for a scripted run.
+pub fn system_reduce_motion() bool {
+    return switch (builtin.os.tag) {
+        .macos => ym_system_reduce_motion() != 0,
+        else => false,
+    };
+}
 
 /// The percent of `--font-scale`, from FONT_SCALE_PERCENT_MIN to FONT_SCALE_PERCENT_MAX.
 pub fn font_scale_of(text: []const u8) error{Usage}!u16 {

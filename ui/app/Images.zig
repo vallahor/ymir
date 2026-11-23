@@ -237,11 +237,50 @@ pub fn chip_label(token: []const u8) []const u8 {
 pub const ChipLook = struct {
     pitch: f32,
     advance: f32,
-    lead: f32,
     ink: ymui.command.ColorToken,
     tag: []const u8 = "chip",
     remove: ?ymui.Id = null,
 };
+
+pub const SentMarker = struct {
+    start: u32,
+    end: u32,
+    number: u16,
+
+    pub fn label(marker: SentMarker, buffer: *[9]u8) []const u8 {
+        return std.mem.print(buffer, "Image {d}", .{marker.number}) catch unreachable;
+    }
+};
+
+pub fn sent_marker(text: []const u8, from: u32) ?SentMarker {
+    const prefix = "[Image #";
+    var position = from;
+    for (from..text.len) |_| {
+        const found = std.mem.findPos(u8, text, position, prefix) orelse return null;
+        const start: u32 = @intCast(found);
+        position = start + @as(u32, prefix.len);
+        var end = position;
+        var number: u16 = 0;
+        for (text[position..][0..@min(3, text.len - position)]) |byte| {
+            if (!std.ascii.isDigit(byte)) break;
+            number = number * 10 + (byte - '0');
+            end += 1;
+        }
+        if (number > 0 and end < text.len and text[end] == ']') {
+            return .{ .start = start, .end = end + 1, .number = number };
+        }
+    }
+    return null;
+}
+
+pub fn sent_advance(measure: ymui.context.MeasureText, density: f32, name: []const u8) f32 {
+    // Use the same token measure as the composer, without the space after the chip.
+    var buffer: [mention.TOK_PAD.len + 9 + ID_BYTES + mention.TOK_END.len + 1]u8 = undefined;
+    const token = chip_text(&buffer, .{ .lead = false, .name = name, .id = @fromBackingInt(0) });
+    const bytes = token orelse unreachable;
+    const width = measure.function(measure.renderer, .ui, bytes[0 .. bytes.len - 1]).width;
+    return if (density > 0) @ceil(width * density - 0.01) / density else width;
+}
 
 /// The chip uses the line pitch with a one-point inset at each end. Center its ink
 /// in that slot without the leading of a regular label.
@@ -257,6 +296,7 @@ pub fn draw_chip(
     const inset = @min(2 * scale, look.advance);
     const width = look.advance - inset;
     const height = look.pitch;
+    const lead = ctx.text_size(.ui, mention.TOK_PAD).width;
     const options: ymui.element.BoxOptions = .{
         .width = .{ .fixed = width },
         .height = .{ .fixed = height },
@@ -281,7 +321,7 @@ pub fn draw_chip(
         .paint_inset_y = scale,
     });
     _ = try ymui.box_begin(ctx, @src(), .{
-        .width = .{ .fixed = look.lead },
+        .width = .{ .fixed = lead },
         .height = .{ .fixed = height },
         .align_y = .center,
     });
@@ -302,7 +342,7 @@ pub fn draw_chip(
     if (look.remove) |remove| {
         // Replace the file icon while the pointer is over the chip. The advance stays fixed.
         var overlay = ymui.element.box_declaration(ctx, .{
-            .width = .{ .fixed = look.lead },
+            .width = .{ .fixed = lead },
             .height = .{ .fixed = height },
             .align_x = .center,
             .align_y = .center,

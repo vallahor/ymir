@@ -73,6 +73,7 @@ const Fixture = struct {
             args_json,
             true,
             &fixture.no_stop,
+            .script,
         );
     }
 

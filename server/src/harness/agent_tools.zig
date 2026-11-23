@@ -37,7 +37,7 @@ fn run(
         .write, .edit => true,
         .read, .bash, .grep, .find, .ls => false,
     };
-    const result = harness.run(arena, kind, call.args_json, structured, stop);
+    const result = harness.run(arena, kind, call.args_json, structured, stop, .direct);
     const details = if (structured) result.details_json else "";
     if (result.nav.len == 0) {
         return .{ .text = result.text, .is_error = result.failed, .details = details };

@@ -109,6 +109,8 @@ pub const Kind = enum(u5) {
     worker_clean,
     /// A git head read of a held risk review; the slot is the project, the part the read.
     worker_head,
+    /// A worker delete selection; the slot is the project.
+    worker_delete,
 };
 
 const GEN_MASK: u32 = (1 << 28) - 1;
@@ -192,6 +194,7 @@ pub const Config = struct {
     /// Real paths; a project there is refused (`project.check_root`).
     home: []const u8 = "",
     state_root: []const u8 = "",
+    settings_file: []const u8 = "",
     /// The client author's name (USER).
     user: []const u8 = "local",
     /// Event bytes queued for one client before it resyncs.
@@ -438,6 +441,8 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
     defer gpa.free(h.worker_procs);
     for (h.worker_procs) |*entry| entry.* = .{};
     workers.start(&h);
+    var clean_stop = false;
+    defer if (clean_stop) records.finish(gpa, io, config.records_dir);
     // After `work.wait_all`: no preparation job is left on the pool.
     defer workers.stop(&h);
     for (config.projects) |entry| {
@@ -449,6 +454,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
         "cannot watch the listener",
     );
     records.start(gpa, io, config.records_dir);
+    recover_worker_roots(&h);
     if (config.ready) |ready| ready(config.ready_context, socket_path);
     runners.arm_idle_check(&h);
 
@@ -503,7 +509,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
         std.log.err("host: the pool did not stop in time: {t}", .{err});
         std.process.exit(1);
     };
-    records.finish(gpa, io, config.records_dir);
+    clean_stop = !h.failed;
     return if (h.failed) 1 else 0;
 }
 
@@ -624,8 +630,31 @@ pub fn add_project(h: *Host, id: []const u8, root: []const u8) error{OutOfMemory
     const root_copy = try h.gpa.dupe(u8, root);
     errdefer h.gpa.free(root_copy);
     try h.projects.append(h.gpa, .{ .id = id_copy, .root = root_copy });
-    // A project that has project.db gets its scheduler now, so its live runs go on.
-    _ = workers.open(h, @intCast(h.projects.items.len - 1), false);
+}
+
+/// Recover only projects that had an open scheduler. A registered root alone does not
+/// start one. A later session runner can open a scheduler for that root.
+fn recover_worker_roots(h: *Host) void {
+    const roots_bytes_max = PROJECTS_MAX * (std.fs.max_path_bytes + 1);
+    const contents = (records.read_worker_roots(
+        h.gpa,
+        h.io,
+        h.config.records_dir,
+        roots_bytes_max,
+    ) catch |err| {
+        std.log.warn("host: the worker roots record was not read: {t}", .{err});
+        return;
+    }) orelse return;
+    defer h.gpa.free(contents);
+
+    var lines = std.mem.tokenizeScalar(u8, contents, '\n');
+    for (0..PROJECTS_MAX) |_| {
+        const root = lines.next() orelse break;
+        const index = for (h.projects.items, 0..) |entry, index| {
+            if (std.mem.eql(u8, entry.root, root)) break @as(u32, @intCast(index));
+        } else register_root(h, root) orelse continue;
+        _ = workers.open(h, index, .recover);
+    }
 }
 
 fn host_free(h: *Host) void {
@@ -1416,6 +1445,46 @@ test "host: the working folder is the real path of a folder below the root; .. a
     );
 }
 
+/// An unset, unreadable or invalid preference leaves the runner's own default in use.
+fn default_driver(gpa: std.mem.Allocator, io: std.Io, file: []const u8) ?Backend {
+    if (file.len == 0) return null;
+    const settings = @import("../settings/files.zig");
+    const layers = @import("../settings/layers.zig");
+    var storage: std.heap.ArenaAllocator = .init(gpa);
+    defer storage.deinit();
+    const read = settings.read_layer(storage.allocator(), io, .cwd(), file) catch |err| {
+        std.log.warn("Cannot read the default session driver: {t}", .{err});
+        return null;
+    };
+    const text = layers.plain_string(read.values.get("driver") orelse return null) orelse
+        return null;
+    return switch (std.meta.stringToEnum(Backend, text) orelse return null) {
+        .ymir, .@"claude-code" => |backend| backend,
+        .fake => null,
+    };
+}
+
+test "host: the default driver comes from the global settings file for each create" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    try temp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{}" });
+    const file = try temp.dir.realPathFileAlloc(io, "settings.json", gpa);
+    defer gpa.free(file);
+    try std.testing.expectEqual(null, default_driver(gpa, io, file));
+    try temp.dir.writeFile(io, .{
+        .sub_path = "settings.json",
+        .data = "{ driver: 'claude-code' }",
+    });
+    try std.testing.expectEqual(.@"claude-code", default_driver(gpa, io, file).?);
+    try temp.dir.writeFile(io, .{
+        .sub_path = "settings.json",
+        .data = "{ driver: 'fake' }",
+    });
+    try std.testing.expectEqual(null, default_driver(gpa, io, file));
+}
+
 /// session/create {project | root, backend, title}: a new session id; its runner starts now and
 /// makes session.db. A title that is not empty goes to the index row and to the runner as a
 /// session/update. The settings param is not applied here.
@@ -1440,6 +1509,7 @@ fn create_session(h: *Host, ref: Ref, id: []const u8, params: []const Member, kn
             h.projects.items.len == 1)) continue;
         var session_buffer: [18]u8 = undefined;
         const session = new_session_id(h, &session_buffer, "s_");
+        if (backend == null) backend = default_driver(h.gpa, h.io, h.config.settings_file);
         const slot = runners.runner_for(
             h,
             @intCast(index),

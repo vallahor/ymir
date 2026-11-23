@@ -140,18 +140,22 @@ pub const Tty = struct {
     pub fn wait(t: *Tty, timeout_ms: ?u32, handles: []const posix.fd_t) Error!Ready {
         if (handles.len > HANDLES_MAX) return error.TooManyHandles;
         var ready: Ready = .{};
-        if (!resized.load(.acquire)) {
-            const timeout: i32 = if (timeout_ms) |ms| @intCast(@min(ms, std.math.maxInt(i32))) else -1;
-            var fds: [HANDLES_MAX + 2]posix.fd_t = undefined;
-            fds[0] = t.fd;
-            fds[1] = t.wake_read;
-            @memcpy(fds[2..][0..handles.len], handles);
-            const readable = try wait_readable(fds[0 .. handles.len + 2], timeout);
-            ready.input = readable & 1 != 0;
-            if (readable & 2 != 0) drain(t.wake_read);
-            ready.handles = @truncate(readable >> 2);
-        }
+        // A queued resize must not hide terminal EOF from the caller.
+        const timeout: i32 = if (resized.load(.acquire)) 0 else if (timeout_ms) |ms|
+            @intCast(@min(ms, std.math.maxInt(i32)))
+        else
+            -1;
+        var fds: [HANDLES_MAX + 2]posix.fd_t = undefined;
+        fds[0] = t.fd;
+        fds[1] = t.wake_read;
+        @memcpy(fds[2..][0..handles.len], handles);
+        const readable = try wait_readable(fds[0 .. handles.len + 2], timeout);
+        ready.input = readable & 1 != 0;
+        if (readable & 2 != 0) drain(t.wake_read);
+        ready.handles = @truncate(readable >> 2);
         ready.resize = resized.swap(false, .acq_rel);
+        // A resize may also have interrupted the wait before it reported readable fds.
+        if (ready.resize and !ready.input) ready.input = try wait_readable(fds[0..1], 0) != 0;
         return ready;
     }
 

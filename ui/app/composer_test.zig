@@ -163,7 +163,7 @@ test "prompt footer: explain unavailable controls and distinguish queue, stop an
     app.timeline.turn_status = .running;
     try screen.settle();
     try expect_tip(&screen, "send", "Queue prompt for the running turn");
-    const hint = "role=small color=faint_text \"Send to queue\" tag=prompt_hint";
+    const hint = "\"Enter queues · ⌘Enter steers\" tag=prompt_hint";
     try testing.expect(std.mem.find(u8, screen.t.recorded(), hint) != null);
     try screen.t.click_tag(screen.ctx, "send");
     try screen.settle();
@@ -374,7 +374,15 @@ test "composer record: the focused line anchors the caret at both densities" {
 }
 
 // Record relative rectangles so a change outside the composer cannot change this golden.
-fn record_image_chip(screen: *Screen, writer: *std.Io.Writer, sent: bool) !void {
+const ChipInsets = struct {
+    left: f32,
+    right: f32,
+    top: f32,
+    bottom: f32,
+    icon_gap: f32,
+};
+
+fn record_image_chip(screen: *Screen, writer: *std.Io.Writer, sent: bool) !ChipInsets {
     const ctx = screen.ctx;
     const parent_tag = if (sent) "user_bubble" else "prompt_card";
     const parent = ctx.find_tag(parent_tag) orelse return error.MissingControl;
@@ -383,6 +391,7 @@ fn record_image_chip(screen: *Screen, writer: *std.Io.Writer, sent: bool) !void 
     const id = ctx.find_tag(tag) orelse return error.MissingChip;
     var chip: ?ymui.metrics.Rect = null;
     var label_box: ?ymui.metrics.Rect = null;
+    var icon_box: ?ymui.metrics.Rect = null;
     const theme = &ctx.options.theme;
     var fill_count: u32 = 0;
     var text_count: u32 = 0;
@@ -411,6 +420,7 @@ fn record_image_chip(screen: *Screen, writer: *std.Io.Writer, sent: bool) !void 
                 edge_count += 1;
             },
             .text => |ink| {
+                if (data.file_icon == .image) icon_box = box;
                 const label = ctx.text.items[ink.text.start..][0..ink.text.len];
                 if (!std.mem.eql(u8, label, if (sent) "Image 1" else "pasted-1.png")) continue;
                 const token: ymui.command.ColorToken = if (sent) .strong else .accent;
@@ -430,9 +440,20 @@ fn record_image_chip(screen: *Screen, writer: *std.Io.Writer, sent: bool) !void 
     const outer = chip orelse return error.MissingChip;
     const inner = label_box orelse return error.MissingLabel;
     try testing.expectEqual(19.5, outer.height);
-    const gap = inner.y - outer.y;
-    try testing.expect(gap > 0);
-    try testing.expectEqual(gap, outer.y + outer.height - inner.y - inner.height);
+    const icon = icon_box orelse return error.MissingIcon;
+    const insets: ChipInsets = .{
+        .left = icon.x - outer.x,
+        .right = outer.x + outer.width - inner.x - inner.width,
+        .top = inner.y - outer.y,
+        .bottom = outer.y + outer.height - inner.y - inner.height,
+        .icon_gap = inner.x - icon.x - icon.width,
+    };
+    try testing.expect(insets.left > 0);
+    try testing.expect(insets.right > 0);
+    try testing.expect(insets.top > 0);
+    try testing.expectEqual(insets.top, insets.bottom);
+    try testing.expect(insets.icon_gap > 0);
+    return insets;
 }
 
 fn record_caret(screen: *Screen, writer: *std.Io.Writer) !void {
@@ -483,7 +504,7 @@ test "composer pixels: an image keeps the paperclip in place and the caret in it
         try testing.expectEqual(empty.y + pitch + (pitch - empty.height) / 2, caret.y);
         try record.writer.print("scale {d} image\n", .{density});
         try record_caret(&screen, &record.writer);
-        try record_image_chip(&screen, &record.writer, false);
+        const composer_chip = try record_image_chip(&screen, &record.writer, false);
         try screen.t.move_to(screen.ctx, "chip");
         try screen.settle();
         try screen.t.click_tag(screen.ctx, "remove_image");
@@ -501,7 +522,12 @@ test "composer pixels: an image keeps the paperclip in place and the caret in it
         try screen.app.timeline.load(arena, snapshot);
         try screen.settle();
         try record.writer.print("scale {d} sent\n", .{density});
-        try record_image_chip(&screen, &record.writer, true);
+        const sent_chip = try record_image_chip(&screen, &record.writer, true);
+        try testing.expectEqual(composer_chip.left, sent_chip.left);
+        try testing.expectEqual(composer_chip.right, sent_chip.right);
+        try testing.expectEqual(composer_chip.top, sent_chip.top);
+        try testing.expectEqual(composer_chip.bottom, sent_chip.bottom);
+        try testing.expectEqual(composer_chip.icon_gap, sent_chip.icon_gap);
     }
     try expect_golden("composer_caret_pixels.txt", record.written());
 }
@@ -854,6 +880,43 @@ test "app composer: Up and Down step the history from the edge lines" {
     try screen.settle();
     try testing.expectEqualStrings("second\nline!", app.composer.text());
     try testing.expectEqual(null, app.composer.history_cursor);
+}
+
+test "app composer: recall skips automatic messages but keeps a prompt with the same text" {
+    var screen: Screen = .{};
+    try screen.init(pixels);
+    defer screen.deinit();
+    var storage: std.heap.ArenaAllocator = .init(gpa);
+    defer storage.deinit();
+    const scratch = storage.allocator();
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, scratch,
+        \\{"snapshot_seq":4,"session":{"id":"s_alpha","status":"idle","last_seq":4},"items":[
+        \\{"id":"u1","kind":"user_message","status":"completed","data":{"text":"first"}},
+        \\{"id":"u2","kind":"user_message","status":"completed",
+        \\ "data":{"text":"[ymir wake] resume work","x-ymir/notice":false}},
+        \\{"id":"u3","kind":"user_message","status":"completed",
+        \\ "data":{"text":"[ymir wake] resume work","x-ymir/notice":true}},
+        \\{"id":"u4","kind":"user_message","status":"completed",
+        \\ "data":{"text":"Checked","x-ymir/notice":true}}]}
+    , .{});
+    const app = &screen.app;
+    try app.timeline.load(scratch, snapshot);
+    try testing.expect(!app.timeline.row(1).automatic);
+    try testing.expect(app.timeline.row(2).automatic);
+    try testing.expectEqualStrings("Checked", app.timeline.row(3).body);
+    try screen.t.write_text("draft");
+    try screen.t.press_key(.up, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("[ymir wake] resume work", app.composer.text());
+    try screen.t.press_key(.up, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("first", app.composer.text());
+    try screen.t.press_key(.down, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("[ymir wake] resume work", app.composer.text());
+    try screen.t.press_key(.down, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("draft", app.composer.text());
 }
 
 test "app composer: each session keeps its draft when another one opens" {

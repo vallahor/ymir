@@ -8,7 +8,8 @@
 //! (`agent-expect` reads the log), and turns each `agent {...}` line into the wire lines a host
 //! would send (`headless_agent.Translator`), which the app reads with the client's decoder and
 //! `link.apply`, as it reads a host's. `--fixture FILE` gives it the host's sessions to start
-//! with (`gui.headless_fixture`).
+//! with (`gui.headless_fixture`); `--backends FILE` the agent backends of the launch session
+//! (`Backends`).
 
 const std = @import("std");
 const gui = @import("gui");
@@ -43,6 +44,8 @@ pub const Options = struct {
     startup: @import("startup.zig").Session = .normal,
     /// `--fixture FILE`: the host's sessions the script starts with (`gui.headless_fixture`).
     fixture: ?[]const u8 = null,
+    /// `--backends FILE`: the launch session's agent backends (`Backends`), with a fixture.
+    backends: ?[]const u8 = null,
     display: gui.settings.Display = .{},
     paint_mode: gui.window.PaintMode = .cached,
     /// `YMIR_HEADLESS_REAL=1`: the app talks to the real host (started for the folder when
@@ -90,6 +93,40 @@ const SCRIPTED_HOST: wire.ServerInfo = .{
     .version = "scripted",
     .build = ymir_client.client.BUILD_ID,
 };
+/// Settings served by the scripted link. The setting choices stay in the app.
+const SCRIPTED_SETTINGS = settings: {
+    @setEvalBranchQuota(2000);
+    const settings = ymir_app.status.SETTINGS;
+    var entries: [settings.len + 4]wire.SettingSchema = undefined;
+    entries[0] = .{ .key = "model", .type = .string, .scopes = &.{.session} };
+    entries[1] = .{ .key = "fallback", .type = .string, .scopes = &.{.session} };
+    entries[2] = .{ .key = "context", .type = .object, .scopes = &.{.global} };
+    entries[3] = .{ .key = "tools_mode_models", .type = .object, .scopes = &.{.global} };
+    const Key = enum { codemode_preferred, driver, search, tools_mode };
+    for (settings, entries[4..]) |setting, *entry| {
+        const key = std.meta.stringToEnum(Key, setting.key);
+        entry.* = .{
+            .key = setting.key,
+            .type = switch (setting.type) {
+                .string => .string,
+                .boolean => .boolean,
+            },
+            .scopes = switch (key orelse .search) {
+                .driver => &.{.global},
+                .tools_mode => &.{ .global, .session },
+                else => &.{.session},
+            },
+            .default = if (key) |known| switch (known) {
+                .codemode_preferred => .{ .bool = true },
+                .driver => .{ .string = "ymir" },
+                .search => .{ .string = "fff" },
+                .tools_mode => .{ .string = "all" },
+            } else .null,
+        };
+    }
+    break :settings entries;
+};
+
 /// The build id `host-build` gives the app.
 const BUILD_ID_BYTES_MAX = 64;
 /// The session the scripted link opens; a new session takes the next number.
@@ -319,6 +356,30 @@ const ScriptedSession = struct {
     lines: std.ArrayList(u8),
 };
 
+/// `--backends FILE`: the agent backends of the launch session, as a host serves a cold
+/// claude-code session (a builder writes the file: `tools/headless_fixture.lua`). The session
+/// runs Claude Code. Until its first prompt it lists `claude_code` and `subscription`; a session
+/// pick of a `subscription` model moves it to the native agent, as the host's settings/write
+/// does (the server runner's `move_on_pick`), and Claude Code gets no `set_model`. The native
+/// agent then lists `native` and reports `native_model`, the model it opens with.
+const Backends = struct {
+    claude_code: []const wire.ModelInfo,
+    subscription: []const wire.ModelInfo,
+    native: []const wire.ModelInfo,
+    native_model: wire.ModelInfo,
+};
+
+/// Where the launch session's turns run, with `Backends`.
+const Backend = enum {
+    /// Claude Code, before the first prompt: a subscription pick moves the session.
+    claude_code_cold,
+    claude_code,
+    native,
+};
+
+/// The largest `--backends` file.
+const BACKENDS_BYTES_MAX = 1 << 20;
+
 /// The models of a `get_available_models` response's data (`{"models":[...]}`); data that is
 /// not that shape lists none.
 fn models_of(arena: Allocator, data: []const u8) Allocator.Error!wire.ModelListResult {
@@ -440,8 +501,14 @@ const Runner = struct {
     /// The event of the last successful `get_commands` response: the fake's palette and skills
     /// menu list its commands and skills. Null: none came.
     commands_event: ?u32 = null,
+    /// The session the run starts in, when no startup flag names one.
+    launch: ?u32 = null,
+    /// `--backends`: the launch session's agent backends; null: none.
+    backends: ?std.json.Parsed(Backends) = null,
+    backend: Backend = .claude_code_cold,
 
     fn deinit(runner: *Runner) void {
+        if (runner.backends) |*parsed| parsed.deinit();
         const slice = runner.scripted.slice();
         for (slice.items(.translator), slice.items(.lines)) |*translator, *lines| {
             translator.deinit(runner.gpa);
@@ -595,6 +662,16 @@ const Runner = struct {
         try runner.app.switch_session(id, kind);
         runner.app.take_setting(.{ .key = "mode", .value = .{ .string = "auto" } });
         runner.app.take_setting(.{ .key = "sandbox", .value = .{ .string = "on" } });
+        // Restore the draft after the retained prompts, as a full host snapshot does.
+        const composer = &runner.app.composer;
+        const has_draft = composer.editing == .none and
+            std.mem.trim(u8, composer.text(), " \t\r\n").len != 0;
+        const exclude = composer.exclude;
+        if (has_draft) try composer.leave(runner.gpa, id);
+        defer if (has_draft) {
+            composer.arrive(id);
+            composer.exclude = exclude;
+        };
         try runner.apply_lines(runner.scripted.items(.lines)[index].items);
         runner.app.restore_worker_order();
     }
@@ -696,6 +773,67 @@ const Runner = struct {
         }
     }
 
+    /// The host's state: the sessions of `--fixture` and the backends of `--backends`.
+    fn load_host(runner: *Runner, fixture: []const u8, backends: ?[]const u8) !void {
+        try runner.load_fixture(fixture);
+        if (backends) |path| try runner.load_backends(path);
+    }
+
+    /// `--backends FILE`: the launch session's agent backends (`Backends`).
+    fn load_backends(runner: *Runner, path: []const u8) !void {
+        const limit: std.Io.Limit = .limited(BACKENDS_BYTES_MAX);
+        const read = std.Io.Dir.cwd().readFileAlloc(runner.io, path, runner.gpa, limit);
+        const bytes = read catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return runner.fail(try runner.scratch().print(
+                "backends {s}: {t}",
+                .{ path, err },
+            )),
+        };
+        defer runner.gpa.free(bytes);
+        const options: std.json.ParseOptions = .{ .allocate = .alloc_always };
+        const parsed = std.json.parseFromSlice(Backends, runner.gpa, bytes, options);
+        runner.backends = parsed catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return runner.fail(try runner.scratch().print(
+                "backends {s}: {t}",
+                .{ path, err },
+            )),
+        };
+    }
+
+    /// The backends of the open session: `--backends` when it is the launch session.
+    fn launch_backends(runner: *const Runner) ?*const Backends {
+        if (runner.backends == null) return null;
+        const launch = runner.launch orelse return null;
+        const open = runner.scripted_current() orelse return null;
+        if (open != launch) return null;
+        return &runner.backends.?.value;
+    }
+
+    /// A session pick of a model that the cold launch session lists for the Claude subscription
+    /// moves the session to the native agent, as the host's settings/write does.
+    fn moves(runner: *const Runner, scope: wire.WriteScope, value: []const u8) bool {
+        if (runner.backend != .claude_code_cold) return false;
+        if (scope != .session) return false;
+        const backends = runner.launch_backends() orelse return false;
+        const provider, const id = std.mem.cutScalar(u8, value, '/') orelse return false;
+        for (backends.subscription) |model| {
+            if (!std.mem.eql(u8, model.provider, provider)) continue;
+            if (std.mem.eql(u8, model.id, id)) return true;
+        }
+        return false;
+    }
+
+    /// The launch session moves to the native agent, which reports the model it opens with.
+    fn move_native(runner: *Runner) !void {
+        const backends = runner.launch_backends().?;
+        runner.backend = .native;
+        const model = backends.native_model;
+        const name = try runner.scratch().print("{s}/{s}", .{ model.provider, model.id });
+        try runner.setting_update(runner.launch.?, .session, "model", name);
+    }
+
     // Frames.
 
     /// One frame, then what it asked. True: the app wants another frame.
@@ -709,6 +847,7 @@ const Runner = struct {
         }
         // Paste reads the script's clipboard, as the window reads the system's.
         runner.ctx.clipboard = .{ .memory = runner.screen.clipboard.items };
+        runner.screen.inner.fonts.set_code_size(runner.app.code_font);
         const frame = try ymui.renderer.run_frame(runner.ctx, runner.screen, runner.app);
         // As the window does after drawing: save the rich block the frame asked for, and log
         // the toast text, which names the file.
@@ -795,6 +934,8 @@ const Runner = struct {
         /// The answer of a `respond`, as JSON.
         decision: []const u8 = "",
         request: []const u8 = "",
+        /// The pick moves the launch session to the native agent (`moves`): no command.
+        move: bool = false,
     };
 
     fn log_prompt(runner: *Runner, body: []const u8, steer: bool) !Asked {
@@ -920,6 +1061,7 @@ const Runner = struct {
         const value = write.value.string;
         const arena = runner.arena_state.allocator();
         if (std.mem.eql(u8, write.key, "model")) {
+            if (runner.moves(write.scope, value)) return .{ .move = true };
             const provider, const id = std.mem.cutScalar(u8, value, '/') orelse return .{};
             const line = try arena.print("{f}", .{std.json.fmt(.{
                 .type = "set_model",
@@ -990,6 +1132,20 @@ const Runner = struct {
             }
         }
         if (runner.real) |real| return link.perform(app, real.client, arena, real.project);
+        if (app.settings_window.fff.take_command()) |command| switch (command) {
+            .status => app.settings_window.fff.accept(.{ .local = .{
+                .version = "0.11.0",
+                .installed = false,
+                .loads = true,
+            } }),
+            .check, .install, .previous => app.settings_window.fff.accept(null),
+        };
+        // A prompt starts the launch session's first turn: from now on it cannot move.
+        if (asked.command == .prompt and runner.backend == .claude_code_cold and
+            runner.launch_backends() != null)
+        {
+            runner.backend = .claude_code;
+        }
         const intent = app.take_intent();
         _ = app.grammars.take_census_wanted();
         switch (intent) {
@@ -999,6 +1155,33 @@ const Runner = struct {
             .queue_action => |action| try runner.take_back(action),
             // The scripted host takes the write, as the real one takes a valid one.
             .write_setting => |chosen| {
+                if (chosen == .context) {
+                    const settings = app.palette.schema.context orelse return;
+                    var object: std.json.ObjectMap = .{};
+                    if (settings.at) |at| try object.put(arena, "at", .{ .integer = at });
+                    if (settings.keep) |keep| try object.put(arena, "keep", .{ .integer = keep });
+                    const value = try link.edit_context(
+                        arena,
+                        .{ .object = object },
+                        chosen.context,
+                    );
+                    app.take_setting(.{ .key = "context", .value = value, .scope = .global });
+                    return;
+                }
+                if (chosen == .model_tools) {
+                    const edit = chosen.model_tools;
+                    const tools = &app.palette.model_tools;
+                    const current: wire.Value = if (edit == .model)
+                        try tools.object(arena)
+                    else
+                        .null;
+                    const value = try link.edit_model_tools(arena, current, edit);
+                    switch (edit) {
+                        .default => tools.take_default(value),
+                        .model => tools.take_models(value),
+                    }
+                    return;
+                }
                 const write = app.palette.write_of(chosen) orelse return;
                 const key = try arena.dupe(u8, write.key);
                 const value: wire.Value = switch (write.value) {
@@ -1006,6 +1189,7 @@ const Runner = struct {
                     else => |other| other,
                 };
                 app.take_setting(.{ .key = key, .value = value, .scope = write.scope.layer() });
+                if (asked.move) try runner.move_native();
             },
             .palette_load => try runner.fill_palette(),
             .list_paths => app.files.result = .{ .failed = .unavailable },
@@ -1253,14 +1437,28 @@ const Runner = struct {
         const arena = runner.arena_state.allocator();
         const list = &runner.script.events;
         var models: wire.ModelListResult = .{};
-        if (runner.models_event) |event| {
+        if (runner.launch_backends()) |backends| {
+            // A cold claude-code session lists the subscription's models too, as the host does.
+            models.models = switch (runner.backend) {
+                .claude_code_cold => try std.mem.concat(
+                    arena,
+                    wire.ModelInfo,
+                    &.{ backends.claude_code, backends.subscription },
+                ),
+                .claude_code => backends.claude_code,
+                .native => backends.native,
+            };
+        } else if (runner.models_event) |event| {
             models = try models_of(arena, list.text(list.get(event).response.data));
         }
         var commands: wire.CommandsListResult = .{};
         if (runner.commands_event) |event| {
             commands = try commands_of(arena, list.text(list.get(event).response.data));
         }
-        try runner.app.palette.fill(runner.gpa, commands, models, &.{});
+        const context = runner.app.palette.schema.context;
+        try runner.app.palette.fill(runner.gpa, commands, models, &SCRIPTED_SETTINGS);
+        if (context) |settings| runner.app.palette.schema.context = settings;
+        runner.app.palette.model_tools.ready = true;
     }
 
     // Targets.
@@ -1759,8 +1957,13 @@ const Runner = struct {
                 if (!item.from_file) return runner.paste(runner.text(item.text));
                 const path = runner.text(item.text);
                 const limit: std.Io.Limit = .limited(PASTE_FILE_BYTES_MAX);
-                const cwd = std.Io.Dir.cwd();
-                const bytes = cwd.readFileAlloc(runner.io, path, runner.gpa, limit) catch |err|
+                const file = if (std.fs.path.isAbsolute(path)) path else try std.fs.path.join(runner.scratch(), &.{ runner.project_root, path });
+                const bytes = std.Io.Dir.cwd().readFileAlloc(
+                    runner.io,
+                    file,
+                    runner.gpa,
+                    limit,
+                ) catch |err|
                     return runner.fail(try runner.scratch().print(
                         "paste file {s}: {t}",
                         .{ path, err },
@@ -2071,7 +2274,7 @@ pub fn run(
             try err_out.flush();
             return 1;
         }
-        runner.load_fixture(path) catch |err| switch (err) {
+        runner.load_host(path, options.backends) catch |err| switch (err) {
             error.Failed => {
                 const message = runner.message[0..runner.message_len];
                 try err_out.print("FAIL {s}: {s}\n", .{ options.script, message });
@@ -2119,6 +2322,7 @@ pub fn run(
         } else {
             // The scripted session starts at the first prompt or agent line.
             const index = try runner.scripted_add(SESSION_PREFIX ++ "1", false);
+            runner.launch = index;
             try runner.open_session(index, .created);
         }
     }

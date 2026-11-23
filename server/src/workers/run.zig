@@ -300,6 +300,8 @@ pub const WaitKind = enum {
     paused,
     /// A limit plugin holds it: only a resume wakes it; `error` holds the plugin's reason.
     limit,
+
+    pub const jsonParse = RowTagParser(WaitKind, .none).parse;
 };
 
 /// Token counts and the provider-reported USD of one model call, or a sum of calls.
@@ -329,6 +331,8 @@ pub const Restart = enum {
     transient,
     /// Never resumed: its parent hears that it died.
     temporary,
+
+    pub const jsonParse = RowTagParser(Restart, .transient).parse;
 };
 
 /// What an abnormal end of one member does to its group.
@@ -337,10 +341,19 @@ pub const Strategy = enum {
     one_for_all,
     /// The members started after it are cancelled.
     rest_for_one,
+
+    pub const jsonParse = RowTagParser(Strategy, .one_for_all).parse;
 };
 
 /// The limit that keeps a queued run waiting.
-pub const Held = enum { none, global, session, tree };
+pub const Held = enum {
+    none,
+    global,
+    session,
+    tree,
+
+    pub const jsonParse = RowTagParser(Held, .none).parse;
+};
 
 /// The cleanup of what a run made (its worktree and branch). It lives in the run's `data`
 /// JSON as `cleanup`, `cleanup_why` and `cleanup_asks`; the app reads the same values.
@@ -457,7 +470,17 @@ test "workers run: only five end causes resume, with two delays for each cause" 
 }
 
 /// What a running worker does now.
-pub const Activity = enum { unknown, requesting, thinking, writing, tool, retry, waiting };
+pub const Activity = enum {
+    unknown,
+    requesting,
+    thinking,
+    writing,
+    tool,
+    retry,
+    waiting,
+
+    pub const jsonParse = RowTagParser(Activity, .unknown).parse;
+};
 
 /// The agent kind of a run.
 pub const Agent = enum { worker, reviewer, consultant };
@@ -541,6 +564,21 @@ pub const ThinkingSource = enum {
 
 const JsonWriteError = std.json.Stringify.Error;
 const JsonReadError = std.json.ParseError(std.json.Scanner);
+
+// Older run rows use empty strings for defaults. Requests still require named tags.
+fn RowTagParser(comptime T: type, comptime blank: T) type {
+    return struct {
+        fn parse(
+            arena: std.mem.Allocator,
+            source: *std.json.Scanner,
+            options: std.json.ParseOptions,
+        ) JsonReadError!T {
+            const word = try std.json.innerParse([]const u8, arena, source, options);
+            if (word.len == 0) return blank;
+            return std.meta.stringToEnum(T, word) orelse error.InvalidEnumTag;
+        }
+    };
+}
 
 fn read_setting(
     comptime T: type,
@@ -696,6 +734,8 @@ pub const Run = struct {
     /// The git facts of the checkout at the current report (`git_facts.GitFacts` as JSON);
     /// empty: none.
     report_git: []const u8 = "",
+    /// The current report line and red-green evidence (`red_green.Report` as JSON).
+    report_red_green: []const u8 = "",
 
     const INFO = @typeInfo(Run).@"struct";
 
