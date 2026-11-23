@@ -51,6 +51,7 @@ pub const Draft = struct {
     key: Span,
     text: Span,
     caret: u32,
+    typed_prefix: u32,
 };
 
 const footer = @import("prompt_footer.zig");
@@ -99,12 +100,13 @@ const PasteChip = struct {
 };
 
 pub const Composer = struct {
-    /// Session drafts and history store text alone.
+    /// Exclusion is not part of a saved draft.
     exclude: bool = false,
     exclude_id: ymui.Id = .none,
     field_menu: @import("field_menu.zig").Menu = .{},
     bytes: [TEXT_BYTES_MAX]u8 = undefined,
     len: u32 = 0,
+    typed_prefix: u32 = 0,
     /// Where the caret goes in the next frame, after a change from outside the box.
     caret_to: ?u32 = null,
     /// The change from outside is an undo step (`apply`): the undo steps stay.
@@ -121,6 +123,7 @@ pub const Composer = struct {
     /// The user's own text while the box shows a history entry.
     draft: std.ArrayList(u8) = .empty,
     draft_caret: u32 = 0,
+    draft_typed_prefix: u32 = 0,
     /// The drafts of the sessions the box left, the least recently left first.
     drafts: std.ArrayList(Draft) = .empty,
     draft_bytes: std.ArrayList(u8) = .empty,
@@ -155,6 +158,8 @@ pub const Composer = struct {
         const kept = markdown.clip_utf8(value, TEXT_BYTES_MAX);
         @memcpy(composer.bytes[0..kept.len], kept);
         composer.len = @intCast(kept.len);
+        // External text, including a recalled prompt, does not opt into shell execution.
+        composer.typed_prefix = 0;
         composer.caret_to = composer.len;
         composer.undo_kept = false;
     }
@@ -168,8 +173,17 @@ pub const Composer = struct {
     ) Allocator.Error!void {
         assert(edit.count > 0);
         try composer.undo.reserve(gpa);
-        composer.undo.record(composer.text(), composer.caret, composer.caret, .step, true, now_ms);
-        var buffer: TextBuffer = .{ .bytes = &composer.bytes, .len = composer.len };
+        composer.undo.record(.{
+            .text = composer.text(),
+            .caret = composer.caret,
+            .anchor = composer.caret,
+            .typed_prefix = composer.typed_prefix,
+        }, .step, true, now_ms);
+        var buffer: TextBuffer = .{
+            .bytes = &composer.bytes,
+            .len = composer.len,
+            .typed_prefix = composer.typed_prefix,
+        };
         // The later part first: the offsets of the earlier one stay.
         var index = edit.count;
         while (index > 0) {
@@ -179,6 +193,7 @@ pub const Composer = struct {
             _ = buffer.replace(part.start, part.end, part.text());
         }
         composer.len = buffer.len;
+        composer.typed_prefix = buffer.typed_prefix;
         composer.caret_to = @min(edit.caret, composer.len);
         composer.undo_kept = true;
         composer.own_text();
@@ -200,7 +215,10 @@ pub const Composer = struct {
     /// The kind of shell line the text is, or null for a prompt.
     pub fn shell(composer: *const Composer) ?ShellLine {
         const typed = composer.text();
-        if (std.mem.startsWith(u8, typed, "!!")) return .bypass;
+        if (composer.typed_prefix == 0) return null;
+        if (std.mem.startsWith(u8, typed, "!!")) {
+            return if (composer.typed_prefix >= 2) .bypass else null;
+        }
         if (std.mem.startsWith(u8, typed, "!")) return .sandboxed;
         return null;
     }
@@ -333,6 +351,7 @@ pub const Composer = struct {
             composer.draft.clearRetainingCapacity();
             try composer.draft.appendSlice(gpa, composer.text());
             composer.draft_caret = composer.caret;
+            composer.draft_typed_prefix = composer.typed_prefix;
             composer.history_cursor = count - 1;
         }
         composer.set_text(composer.history_text(composer.history_cursor.?));
@@ -354,6 +373,7 @@ pub const Composer = struct {
         assert(composer.history_cursor != null);
         composer.history_cursor = null;
         composer.set_text(composer.draft.items);
+        composer.typed_prefix = composer.draft_typed_prefix;
         composer.caret_to = @min(composer.draft_caret, composer.len);
         composer.draft.clearRetainingCapacity();
     }
@@ -366,7 +386,8 @@ pub const Composer = struct {
         const caret = if (browsing) composer.draft_caret else composer.caret;
         if (composer.find_draft(key)) |index| composer.drop_draft(index);
         if (std.mem.trim(u8, own, " \t\r\n").len > 0) {
-            try composer.put_draft(gpa, key, own, caret);
+            const prefix = if (browsing) composer.draft_typed_prefix else composer.typed_prefix;
+            try composer.put_draft(gpa, key, own, caret, prefix);
         }
         composer.history_cursor = null;
         composer.draft.clearRetainingCapacity();
@@ -384,6 +405,7 @@ pub const Composer = struct {
             const found = composer.drafts.items[index];
             composer.set_text(composer.draft_bytes.items[found.text.start..][0..found.text.len]);
             composer.caret_to = @min(found.caret, composer.len);
+            composer.typed_prefix = found.typed_prefix;
         }
         composer.drop_draft(index);
     }
@@ -408,6 +430,7 @@ pub const Composer = struct {
         key: []const u8,
         value: []const u8,
         caret: u32,
+        typed_prefix: u32,
     ) Allocator.Error!void {
         const need = key.len + value.len;
         assert(need <= DRAFTS_BYTES_MAX);
@@ -427,6 +450,7 @@ pub const Composer = struct {
             .key = .{ .start = start, .len = @intCast(key.len) },
             .text = .{ .start = start + @as(u32, @intCast(key.len)), .len = @intCast(value.len) },
             .caret = @min(caret, @as(u32, @intCast(value.len))),
+            .typed_prefix = typed_prefix,
         });
     }
 
@@ -618,6 +642,7 @@ pub const Composer = struct {
         var buffer: TextBuffer = .{
             .bytes = &composer.bytes,
             .len = composer.len,
+            .typed_prefix = composer.typed_prefix,
             .caret_to = composer.caret_to,
             .undo_kept = composer.undo_kept,
         };
@@ -648,6 +673,7 @@ pub const Composer = struct {
         ymui.column_end(ctx);
         if (paste_chip.failed) |err| return err;
         composer.len = buffer.len;
+        composer.typed_prefix = buffer.typed_prefix;
         composer.caret_to = buffer.caret_to;
         composer.undo_kept = buffer.undo_kept;
         composer.caret = input.caret;

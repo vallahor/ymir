@@ -36,6 +36,84 @@ test "link: the thinking label source follows a settings read and a settings upd
     try testing.expectEqual(wire.SettingLayer.session, app.status.thinking_scope.?);
 }
 
+test "paste origin: native paste and field paste both submit a prompt" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const wire = ymir_client.wire;
+    var host = try FakeHost.init(io);
+    defer host.deinit(io);
+    var client = try Client.init(gpa, io, .{ .name = "paste-test", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    try client.connect(host.path());
+    var peer = try host.server.accept(io);
+    defer peer.close(io);
+    var writer = peer.writer(io, &.{});
+    var storage: [4096]u8 = undefined;
+    var reader = peer.reader(io, &storage);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("s_paste");
+    app.focus = .composer;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    const example = "! example punctuation";
+    const breaks: [@import("mention.zig").PASTE_LINES_MIN]u8 = @splat('\n');
+    const lines = "!! quoted example" ++ breaks;
+    const Route = enum { native, menu, chip, replay };
+    for ([_]Route{ .native, .menu, .chip, .replay }, 1..) |route, id| {
+        _ = try t.settle(ctx, &app);
+        switch (route) {
+            .native => try t.paste(example),
+            .menu => {
+                t.clipboard_set(example);
+                const point = try Testing.center_of(ctx, "prompt");
+                for ([_]ymui.event.ButtonAction{ .press, .release }) |action| {
+                    try t.push(.{ .mouse = .{
+                        .button = .right,
+                        .action = action,
+                        .position = point,
+                    } });
+                }
+                _ = try t.settle(ctx, &app);
+                try t.click_tag(ctx, "field_paste");
+            },
+            .chip => try t.paste(lines),
+            .replay => app.composer.set_text(example),
+        }
+        _ = try t.settle(ctx, &app);
+        if (route == .chip) {
+            try testing.expect(std.mem.find(u8, app.composer.text(), "Pasted") != null);
+        }
+        try testing.expect(ctx.find_tag("shell_tag") == null);
+        try t.press_key(.enter, .{});
+        _ = try t.settle(ctx, &app);
+        try testing.expectEqual(app_file.Intent.submit, app.intent);
+        try writer.interface.print(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":" ++
+                "{{\"item\":\"i\",\"seq\":1,\"queued\":true}}}}\n",
+            .{id},
+        );
+        try link.perform(&app, &client, arena.allocator(), .{ .id = "p" });
+        const line = try reader.interface.takeDelimiter('\n') orelse
+            return error.TestUnexpectedResult;
+        const Request = struct { method: wire.Method, params: wire.TurnStartParams };
+        const request = try std.json.parseFromSliceLeaky(Request, arena.allocator(), line, .{
+            .ignore_unknown_fields = true,
+        });
+        try testing.expectEqual(wire.Method.@"turn/start", request.method);
+        if (route == .chip) {
+            try testing.expect(std.mem.find(u8, request.params.input.text, lines) != null);
+        } else {
+            try testing.expectEqualStrings(example, request.params.input.text);
+        }
+    }
+}
+
 test "shell exclusion: each client sends independent route and context flags" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
