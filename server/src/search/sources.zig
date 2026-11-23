@@ -82,7 +82,7 @@ fn mark_get(comptime Mark: type, arena: Allocator, db: Db, key: []const u8) Erro
     };
 }
 
-fn mark_put(arena: Allocator, db: Db, key: []const u8, mark: anytype) Error!void {
+fn mark_put(comptime Mark: type, arena: Allocator, db: Db, key: []const u8, mark: Mark) Error!void {
     var statement = try db.prepare("INSERT OR REPLACE INTO kv (key, value) VALUES (?1, ?2)");
     defer statement.finalize();
     try statement.bind_text(1, key);
@@ -245,7 +245,7 @@ pub fn sync_plans(gpa: Allocator, index: Index, planner_db: Db, filter: *Project
         synced.written += 1;
     }
     mark.updated_ids = at_ids.items;
-    if (synced.scanned > 0) try mark_put(arena, index.db, PLANS_KEY, mark);
+    if (synced.scanned > 0) try mark_put(PlanMark, arena, index.db, PLANS_KEY, mark);
     return synced;
 }
 
@@ -307,7 +307,7 @@ pub fn sync_reports(gpa: Allocator, index: Index) Error!Synced {
         synced.written += 1;
     }
     mark.tally = try ended_tally(index.db, mark.ended);
-    if (synced.scanned > 0 or !std.meta.eql(mark.tally, marked_tally)) try mark_put(arena, index.db, REPORTS_KEY, mark);
+    if (synced.scanned > 0 or !std.meta.eql(mark.tally, marked_tally)) try mark_put(ReportMark, arena, index.db, REPORTS_KEY, mark);
     return synced;
 }
 
