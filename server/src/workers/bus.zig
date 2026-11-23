@@ -10,9 +10,19 @@
 //!
 //! The rules and the texts are those of the Odin server (src/worker_host/bus.odin), whose kv
 //! `bus` JSON this module reads and writes: a project keeps one claim store across both.
+//!
+//! Every text and list lives in `arena`.
+
+const Bus = @This();
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+
+arena: Allocator,
+holds: std.ArrayList(Hold) = .empty,
+wants: std.ArrayList(Want) = .empty,
+/// The notes of the changes so far, in order.
+notes: std.ArrayList(Note) = .empty,
 
 /// One priority level per minute of waiting.
 pub const AGE_MS: i64 = 60_000;
@@ -62,153 +72,192 @@ const Saved = struct {
     wants: []const Want = &.{},
 };
 
-/// Every text and list lives in `arena`.
-pub const Bus = struct {
-    arena: Allocator,
-    holds: std.ArrayList(Hold) = .empty,
-    wants: std.ArrayList(Want) = .empty,
-    /// The notes of the changes so far, in order.
-    notes: std.ArrayList(Note) = .empty,
+/// The bus of a kv `bus` text; "" is an empty bus.
+pub fn decode(arena: Allocator, text: []const u8) (Allocator.Error || error{BadRow})!Bus {
+    var bus: Bus = .{ .arena = arena };
+    if (text.len == 0) return bus;
+    const saved = std.json.parseFromSliceLeaky(Saved, arena, text, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.BadRow,
+    };
+    try bus.holds.appendSlice(arena, saved.holds);
+    try bus.wants.appendSlice(arena, saved.wants);
+    return bus;
+}
 
-    /// The bus of a kv `bus` text; "" is an empty bus.
-    pub fn decode(arena: Allocator, text: []const u8) (Allocator.Error || error{BadRow})!Bus {
-        var bus: Bus = .{ .arena = arena };
-        if (text.len == 0) return bus;
-        const saved = std.json.parseFromSliceLeaky(Saved, arena, text, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.BadRow,
-        };
-        try bus.holds.appendSlice(arena, saved.holds);
-        try bus.wants.appendSlice(arena, saved.wants);
-        return bus;
+/// The kv `bus` text of the holds and wants.
+pub fn encode(bus: *const Bus) Allocator.Error![]const u8 {
+    return std.json.Stringify.valueAlloc(bus.arena, Saved{
+        .holds = bus.holds.items,
+        .wants = bus.wants.items,
+    }, .{});
+}
+
+/// `who` wants `pattern` with priority `prio`. Granted at once when `who` holds it, or
+/// holds a pattern that covers a plain path. Otherwise the want waits (once per pattern)
+/// and the queue is granted again; the result says whether it is `who`'s now.
+/// A new want past CLAIMS_MAX, or a pattern past PATTERN_BYTES_MAX, is an error and
+/// changes nothing.
+pub fn claim(
+    bus: *Bus,
+    who: []const u8,
+    pattern: []const u8,
+    prio: i64,
+    now_ms: i64,
+) ClaimError!ClaimResult {
+    if (pattern.len > PATTERN_BYTES_MAX) return error.PatternTooLong;
+    for (bus.holds.items) |h| {
+        if (eql(h.who, who) and (eql(h.pattern, pattern) or !wild(
+            pattern,
+        ) and covers(h.pattern, pattern))) return .{ .granted = true };
     }
-
-    /// The kv `bus` text of the holds and wants.
-    pub fn encode(bus: *const Bus) Allocator.Error![]const u8 {
-        return std.json.Stringify.valueAlloc(bus.arena, Saved{ .holds = bus.holds.items, .wants = bus.wants.items }, .{});
-    }
-
-    /// `who` wants `pattern` with priority `prio`. Granted at once when `who` holds it, or
-    /// holds a pattern that covers a plain path. Otherwise the want waits (once per pattern)
-    /// and the queue is granted again; the result says whether it is `who`'s now.
-    /// A new want past CLAIMS_MAX, or a pattern past PATTERN_BYTES_MAX, is an error and
-    /// changes nothing.
-    pub fn claim(bus: *Bus, who: []const u8, pattern: []const u8, prio: i64, now_ms: i64) ClaimError!ClaimResult {
-        if (pattern.len > PATTERN_BYTES_MAX) return error.PatternTooLong;
-        for (bus.holds.items) |h| {
-            if (eql(h.who, who) and (eql(h.pattern, pattern) or !wild(pattern) and covers(h.pattern, pattern))) return .{ .granted = true };
-        }
-        const queued = bus.want_of(who, pattern) != null;
-        if (!queued) {
-            if (bus.holds.items.len + bus.wants.items.len >= CLAIMS_MAX) return error.TooManyClaims;
-            try bus.wants.append(bus.arena, .{ .pattern = try bus.arena.dupe(u8, pattern), .who = try bus.arena.dupe(u8, who), .prio = prio, .since = now_ms });
-            // The holder learns that someone waits.
-            if (bus.held_by_other(who, pattern)) |holder| {
-                try bus.note(holder, try std.fmt.allocPrint(bus.arena, "{s} waits for {s}, which you hold: release it (claim release) once you are done with it.", .{ who, pattern }), false);
-            }
-        }
-        try bus.grant(now_ms, who);
-        for (bus.holds.items) |h| {
-            if (eql(h.who, who) and eql(h.pattern, pattern)) return .{ .granted = true };
-        }
-        const mine = bus.wants.items[bus.want_of(who, pattern).?];
-        var result: ClaimResult = .{ .granted = false, .holder = bus.held_by_other(who, pattern) orelse "", .place = 1 };
-        // Its place: the overlapping wants ranked before it, + 1.
-        for (bus.wants.items) |w| {
-            if (eql(w.who, who) or !overlap(w.pattern, pattern) or rank(w, now_ms) <= rank(mine, now_ms)) continue;
-            result.place += 1;
-            // Blocked by a higher-ranked want, not by a hold.
-            if (result.holder.len == 0) result.holder = w.who;
-        }
-        return result;
-    }
-
-    /// `who` lets `pattern` go ("": all it holds and wants, as when its run ended). A wild
-    /// pattern also lets go the holds it overlaps. The queue is granted again. Returns the
-    /// holds let go.
-    pub fn release(bus: *Bus, who: []const u8, pattern: []const u8, now_ms: i64) Allocator.Error!u32 {
-        var n: u32 = 0;
-        var i = bus.holds.items.len;
-        while (i > 0) {
-            i -= 1;
-            const h = bus.holds.items[i];
-            if (!eql(h.who, who)) continue;
-            if (pattern.len == 0 or eql(h.pattern, pattern) or overlap(pattern, h.pattern) and wild(pattern)) {
-                _ = bus.holds.orderedRemove(i);
-                n += 1;
-            }
-        }
-        i = bus.wants.items.len;
-        while (i > 0) {
-            i -= 1;
-            const w = bus.wants.items[i];
-            if (eql(w.who, who) and (pattern.len == 0 or eql(w.pattern, pattern))) _ = bus.wants.orderedRemove(i);
-        }
-        try bus.grant(now_ms, "");
-        return n;
-    }
-
-    /// Grants what can be granted, best rank first; a want waits behind a higher-ranked
-    /// overlapping one. Each new holder but `skip` (the one asking now: it gets the answer
-    /// itself) gets an urgent note.
-    fn grant(bus: *Bus, now_ms: i64, skip: []const u8) Allocator.Error!void {
-        const count = bus.wants.items.len;
-        if (count == 0) return;
-        const order = try bus.arena.alloc(usize, count);
-        for (order, 0..) |*o, i| o.* = i;
-        const Rank = struct {
-            wants: []const Want,
-            now_ms: i64,
-            fn before(r: @This(), a: usize, b: usize) bool {
-                const ra = rank(r.wants[a], r.now_ms);
-                const rb = rank(r.wants[b], r.now_ms);
-                return ra > rb or ra == rb and r.wants[a].since < r.wants[b].since;
-            }
-        };
-        std.sort.insertion(usize, order, Rank{ .wants = bus.wants.items, .now_ms = now_ms }, Rank.before);
-        var blocked: std.ArrayList(usize) = .empty;
-        const done = try bus.arena.alloc(bool, count);
-        @memset(done, false);
-        for (order) |i| {
-            const w = bus.wants.items[i];
-            const ahead = for (blocked.items) |k| {
-                if (!eql(bus.wants.items[k].who, w.who) and overlap(bus.wants.items[k].pattern, w.pattern)) break true;
-            } else false;
-            if (ahead or bus.held_by_other(w.who, w.pattern) != null) {
-                try blocked.append(bus.arena, i);
-                continue;
-            }
-            try bus.holds.append(bus.arena, .{ .pattern = w.pattern, .who = w.who, .since = now_ms });
-            done[i] = true;
-            if (!eql(w.who, skip)) {
-                try bus.note(w.who, try std.fmt.allocPrint(bus.arena, "Your turn: {s} is yours now. Release it (claim release) when you are done; it goes by itself when your run ends.", .{w.pattern}), true);
-            }
-        }
-        var i = count;
-        while (i > 0) {
-            i -= 1;
-            if (done[i]) _ = bus.wants.orderedRemove(i);
+    const queued = bus.want_of(who, pattern) != null;
+    if (!queued) {
+        if (bus.holds.items.len + bus.wants.items.len >= CLAIMS_MAX) return error.TooManyClaims;
+        try bus.wants.append(bus.arena, .{
+            .pattern = try bus.arena.dupe(u8, pattern),
+            .who = try bus.arena.dupe(u8, who),
+            .prio = prio,
+            .since = now_ms,
+        });
+        // The holder learns that someone waits.
+        if (bus.held_by_other(who, pattern)) |holder| {
+            try bus.note(holder, try std.fmt.allocPrint(
+                bus.arena,
+                "{s} waits for {s}, which you hold: release it (claim release) once you " ++
+                    "are done with it.",
+                .{ who, pattern },
+            ), false);
         }
     }
-
-    fn note(bus: *Bus, to: []const u8, text: []const u8, urgent: bool) Allocator.Error!void {
-        try bus.notes.append(bus.arena, .{ .to = to, .text = text, .urgent = urgent });
+    try bus.grant(now_ms, who);
+    for (bus.holds.items) |h| {
+        if (eql(h.who, who) and eql(h.pattern, pattern)) return .{ .granted = true };
     }
+    const mine = bus.wants.items[bus.want_of(who, pattern).?];
+    var result: ClaimResult = .{
+        .granted = false,
+        .holder = bus.held_by_other(who, pattern) orelse "",
+        .place = 1,
+    };
+    // Its place: the overlapping wants ranked before it, + 1.
+    for (bus.wants.items) |w| {
+        if (eql(w.who, who) or !overlap(
+            w.pattern,
+            pattern,
+        ) or rank(w, now_ms) <= rank(mine, now_ms)) continue;
+        result.place += 1;
+        // Blocked by a higher-ranked want, not by a hold.
+        if (result.holder.len == 0) result.holder = w.who;
+    }
+    return result;
+}
 
-    fn want_of(bus: *const Bus, who: []const u8, pattern: []const u8) ?usize {
-        for (bus.wants.items, 0..) |w, i| {
-            if (eql(w.who, who) and eql(w.pattern, pattern)) return i;
+/// `who` lets `pattern` go ("": all it holds and wants, as when its run ended). A wild
+/// pattern also lets go the holds it overlaps. The queue is granted again. Returns the
+/// holds let go.
+pub fn release(bus: *Bus, who: []const u8, pattern: []const u8, now_ms: i64) Allocator.Error!u32 {
+    var n: u32 = 0;
+    var i = bus.holds.items.len;
+    while (i > 0) {
+        i -= 1;
+        const h = bus.holds.items[i];
+        if (!eql(h.who, who)) continue;
+        if (pattern.len == 0 or eql(
+            h.pattern,
+            pattern,
+        ) or overlap(pattern, h.pattern) and wild(pattern)) {
+            _ = bus.holds.orderedRemove(i);
+            n += 1;
         }
-        return null;
     }
+    i = bus.wants.items.len;
+    while (i > 0) {
+        i -= 1;
+        const w = bus.wants.items[i];
+        if (eql(w.who, who) and (pattern.len == 0 or eql(
+            w.pattern,
+            pattern,
+        ))) _ = bus.wants.orderedRemove(i);
+    }
+    try bus.grant(now_ms, "");
+    return n;
+}
 
-    fn held_by_other(bus: *const Bus, who: []const u8, pattern: []const u8) ?[]const u8 {
-        for (bus.holds.items) |h| {
-            if (!eql(h.who, who) and overlap(h.pattern, pattern)) return h.who;
+/// Grants what can be granted, best rank first; a want waits behind a higher-ranked
+/// overlapping one. Each new holder but `skip` (the one asking now: it gets the answer
+/// itself) gets an urgent note.
+fn grant(bus: *Bus, now_ms: i64, skip: []const u8) Allocator.Error!void {
+    const count = bus.wants.items.len;
+    if (count == 0) return;
+    const order = try bus.arena.alloc(usize, count);
+    for (order, 0..) |*o, i| o.* = i;
+    const Rank = struct {
+        wants: []const Want,
+        now_ms: i64,
+        fn before(r: @This(), a: usize, b: usize) bool {
+            const ra = rank(r.wants[a], r.now_ms);
+            const rb = rank(r.wants[b], r.now_ms);
+            return ra > rb or ra == rb and r.wants[a].since < r.wants[b].since;
         }
-        return null;
+    };
+    std.sort.insertion(usize, order, Rank{
+        .wants = bus.wants.items,
+        .now_ms = now_ms,
+    }, Rank.before);
+    var blocked: std.ArrayList(usize) = .empty;
+    const done = try bus.arena.alloc(bool, count);
+    @memset(done, false);
+    for (order) |i| {
+        const w = bus.wants.items[i];
+        const ahead = for (blocked.items) |k| {
+            if (!eql(bus.wants.items[k].who, w.who) and overlap(
+                bus.wants.items[k].pattern,
+                w.pattern,
+            )) break true;
+        } else false;
+        if (ahead or bus.held_by_other(w.who, w.pattern) != null) {
+            try blocked.append(bus.arena, i);
+            continue;
+        }
+        try bus.holds.append(bus.arena, .{ .pattern = w.pattern, .who = w.who, .since = now_ms });
+        done[i] = true;
+        if (!eql(w.who, skip)) {
+            try bus.note(w.who, try std.fmt.allocPrint(
+                bus.arena,
+                "Your turn: {s} is yours now. Release it (claim release) when you are done; it " ++
+                    "goes by itself when your run ends.",
+                .{w.pattern},
+            ), true);
+        }
     }
-};
+    var i = count;
+    while (i > 0) {
+        i -= 1;
+        if (done[i]) _ = bus.wants.orderedRemove(i);
+    }
+}
+
+fn note(bus: *Bus, to: []const u8, text: []const u8, urgent: bool) Allocator.Error!void {
+    try bus.notes.append(bus.arena, .{ .to = to, .text = text, .urgent = urgent });
+}
+
+fn want_of(bus: *const Bus, who: []const u8, pattern: []const u8) ?usize {
+    for (bus.wants.items, 0..) |w, i| {
+        if (eql(w.who, who) and eql(w.pattern, pattern)) return i;
+    }
+    return null;
+}
+
+fn held_by_other(bus: *const Bus, who: []const u8, pattern: []const u8) ?[]const u8 {
+    for (bus.holds.items) |h| {
+        if (!eql(h.who, who) and overlap(h.pattern, pattern)) return h.who;
+    }
+    return null;
+}
 
 /// The rank of a want now: higher first.
 fn rank(w: Want, now_ms: i64) i64 {

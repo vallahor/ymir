@@ -5,7 +5,7 @@
 const std = @import("std");
 const sqlite = @import("../store/sqlite.zig");
 const run_module = @import("run.zig");
-const bus_module = @import("bus.zig");
+const Bus = @import("bus.zig");
 const Run = run_module.Run;
 
 pub const Db = sqlite.Db;
@@ -872,17 +872,17 @@ pub fn monitors_of(db: Db, gpa: std.mem.Allocator, id: []const u8) Error![][]u8 
 pub const KEY_BUS = "bus";
 
 /// The claims in `arena`; an empty bus when kv has none.
-pub fn bus_load(db: Db, arena: std.mem.Allocator) Error!bus_module.Bus {
+pub fn bus_load(db: Db, arena: std.mem.Allocator) Error!Bus {
     var statement = try db.prepare("SELECT value FROM kv WHERE key = ?1");
     defer statement.finalize();
     try statement.bind_text(1, KEY_BUS);
     const text = if (try statement.step()) try arena.dupe(u8, statement.column_text(0)) else "";
-    return bus_module.Bus.decode(arena, text);
+    return Bus.decode(arena, text);
 }
 
 /// Saves the claims and sends the notes of the change as mail from ymir. The caller rings
 /// the recipients after the commit.
-fn bus_save(db: Db, bus: *bus_module.Bus, now_ms: i64) Error!void {
+fn bus_save(db: Db, bus: *Bus, now_ms: i64) Error!void {
     try kv_put(db, KEY_BUS, try bus.encode());
     for (bus.notes.items) |note| {
         _ = try mail_send(db, .{ .sender = SENDER_YMIR, .recipient = note.to, .text = note.text, .urgent = note.urgent }, now_ms);
@@ -891,7 +891,14 @@ fn bus_save(db: Db, bus: *bus_module.Bus, now_ms: i64) Error!void {
 
 /// `who` claims `pattern` (bus.zig `claim`) in one transaction. The texts of the result live
 /// in `arena`.
-pub fn claim_take(db: Db, arena: std.mem.Allocator, who: []const u8, pattern: []const u8, priority: i64, now_ms: i64) (Error || bus_module.ClaimError)!bus_module.ClaimResult {
+pub fn claim_take(
+    db: Db,
+    arena: std.mem.Allocator,
+    who: []const u8,
+    pattern: []const u8,
+    priority: i64,
+    now_ms: i64,
+) (Error || Bus.ClaimError)!Bus.ClaimResult {
     try db.begin_immediate();
     var committed = false;
     defer if (!committed) db.rollback();
@@ -907,7 +914,7 @@ pub const Released = struct {
     /// The holds let go.
     count: u32,
     /// The notes sent as mail: the caller rings their recipients.
-    notes: []const bus_module.Note,
+    notes: []const Bus.Note,
 };
 
 /// `who` lets `pattern` go ("": every claim of `who`, as when its run ended) in one
