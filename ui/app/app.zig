@@ -68,6 +68,8 @@ pub const Intent = union(enum) {
     none,
     /// Open the session at this index of the list.
     open: u32,
+    /// Read the selected worker's identity without switching the root subscription.
+    worker_read,
     /// Make a session in the project, then open it.
     create,
     /// Send the composer's text: `turn/start` (with no open session, make one first).
@@ -200,14 +202,25 @@ pub const App = struct {
 
     pub fn worker_label(app: *const App, index: u32) []const u8 {
         std.debug.assert(index < app.worker_count());
-        // The worker roster has no display title or plan step. Never show a run ID as a title.
+        const identity = &app.workers.identities[index];
+        if (identity.display_len > 0) return identity.display[0..identity.display_len];
+        const id = app.workers.session_id(index);
+        const name = if (identity.name_len) |len|
+            identity.name[0..len]
+        else if (app.find_session(id)) |session|
+            app.session_title(session)
+        else
+            "";
+        if (name.len > 0 and !std.mem.eql(u8, name, id)) return name;
+        const plan_len = app.workers.plan_lengths[index];
+        if (plan_len > 0) return app.workers.plan_labels[index][0..plan_len];
         return "Unnamed worker";
     }
 
     pub fn open_worker(app: *App, index: u32) void {
         if (index >= app.worker_count()) return;
         app.workers.open(index);
-        app.intent = .none;
+        app.intent = .worker_read;
     }
 
     pub fn worker_tab_count(app: *const App) u32 {
@@ -238,7 +251,7 @@ pub const App = struct {
     pub fn activate_worker_tab(app: *App, index: ?u32) void {
         if (index) |tab| if (tab >= app.worker_tab_count()) return;
         app.workers.active = index;
-        app.intent = .none;
+        app.intent = if (index != null) .worker_read else .none;
     }
 
     pub fn close_worker_tab(app: *App, index: u32) void {
@@ -475,7 +488,7 @@ pub const App = struct {
         const intent = app.intent;
         app.intent = .none;
         if (app.active_worker_tab() != null) switch (intent) {
-            .none, .open, .create => {},
+            .none, .open, .create, .worker_read => {},
             else => return .none,
         };
         return intent;
@@ -778,7 +791,7 @@ pub const App = struct {
         });
         _ = try ymui.label(ctx, @src(), title, .{});
         ymui.row_end(ctx);
-        var buf: [96]u8 = undefined;
+        var buf: [TITLE_BYTES_MAX + "\nRuns on its own · Cancelled".len]u8 = undefined;
         const tip = std.mem.print(&buf, "{s}\nRuns on its own · {s}", .{
             title, app.workers.status(app.workers.index_at(tab)),
         }) catch unreachable;

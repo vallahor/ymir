@@ -164,6 +164,25 @@ fn perform_intent(
             const id = try arena.dupe(u8, app.session_id(index));
             try open(app, client, arena, id);
         },
+        .worker_read => {
+            const tab = app.active_worker_tab() orelse return;
+            const worker = app.workers.opened[tab];
+            const id = app.worker_tab_id(tab);
+            const read = client.call(arena, .@"session/read", .{ .session = id }) catch |err| {
+                // A roster entry can outlive an addressable session.
+                if (err == error.Remote and client.last_error.kind == .not_found) return;
+                return err;
+            };
+            if (!std.mem.eql(u8, read.session.id, id)) return error.BadMessage;
+            app.workers.set_name(worker, read.session.title);
+            app.workers.set_display(worker, .null);
+            for (read.settings) |setting| {
+                if (std.mem.eql(u8, setting.key, "x-ymir/state")) {
+                    app.workers.set_display(worker, setting.value);
+                    break;
+                }
+            }
+        },
         .create => try create(app, client, arena, project),
         .submit => try submit(app, client, arena, project),
         .interrupt => try interrupt(app, client, arena),
@@ -481,11 +500,26 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
         .request, .unknown => return .ignored,
     };
     const id = app.current() orelse return .ignored;
-    if (!std.mem.eql(u8, event.session, id)) return .ignored;
+    if (!std.mem.eql(u8, event.session, id)) {
+        const worker = app.workers.find(event.session) orelse return .ignored;
+        switch (event.type) {
+            .@"session.updated" => {
+                const data = decode(wire.SessionUpdatedData, scratch, event.data) orelse return .ignored;
+                app.workers.set_name(worker, data.title orelse return .ignored);
+            },
+            .@"settings.updated" => {
+                const data = decode(wire.SettingsUpdatedData, scratch, event.data) orelse return .ignored;
+                if (!std.mem.eql(u8, data.key, "x-ymir/state")) return .ignored;
+                app.workers.set_display(worker, data.value);
+            },
+            else => return .ignored,
+        }
+        return .applied;
+    }
     if (event.type == .@"worker.updated") {
         if (event.seq) |seq| if (seq <= app.timeline.last_seq) return .ignored;
         const data = decode(wire.WorkerUpdatedData, scratch, event.data) orelse return .ignored;
-        app.workers.update(.{ .session = data.session, .state = data.state }) catch
+        app.workers.update(data) catch
             app.composer.set_notice(.info, "Worker list is partial", .{});
         _ = try app.timeline.apply(scratch, event);
         return .applied;
