@@ -316,6 +316,48 @@ test "ymui gallery chat: upload glyphs and track share the card insets" {
     }
 }
 
+test "ymui gallery forms: the email text and caret share the field center" {
+    const logical: Metrics = .pixels(.{ .width = 1280, .height = 800 }, 1);
+    for ([_]f32{ 1, 2 }) |density| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var setup: Testing = .init(gpa, logical.with_density(density));
+        defer setup.deinit();
+        var forms: ChatGallery = .{ .page = .forms };
+        _ = try setup.settle(ctx, &forms);
+        const renderer = @import("renderer.zig");
+        const before = try renderer.run_frame(ctx, &setup, &forms);
+        const field = try tagged_box(ctx, "forms_email");
+        const placeholder = try label_box(ctx, "name@example.com");
+        try std.testing.expectApproxEqAbs(field.center().y, placeholder.center().y, 0.5 / density);
+        try expect_email_error_center(ctx, &before, density);
+        try setup.click_tag(ctx, "forms_email");
+        try setup.type_char('a');
+        const after = try renderer.run_frame(ctx, &setup, &forms);
+        const value = try label_box(ctx, "a");
+        const caret = after.extras.caret orelse return error.CaretNotFound;
+        try std.testing.expectEqual(placeholder.height, value.height);
+        try std.testing.expectApproxEqAbs(placeholder.y, value.y, 0.5 / density);
+        try std.testing.expectApproxEqAbs(field.center().y, value.center().y, 0.5 / density);
+        try std.testing.expectApproxEqAbs(value.center().y, caret.box.center().y, 0.5 / density);
+    }
+}
+
+fn expect_email_error_center(
+    ctx: *Context,
+    frame: *const @import("command.zig").Frame,
+    density: f32,
+) !void {
+    const label = try label_box(ctx, "Enter a work email address.");
+    for (frame.commands) |item| {
+        const data = frame.user_data(&item) orelse continue;
+        if (item.kind != .text or data.icon != .circle_alert) continue;
+        try std.testing.expectApproxEqAbs(label.center().y, item.box.center().y, 0.5 / density);
+        return;
+    }
+    return error.LabelNotFound;
+}
+
 fn tagged_box(ctx: *Context, tag: []const u8) !metrics.Rect {
     const id = ctx.find_tag(tag) orelse return error.TagNotFound;
     return ctx.box_of(id) orelse error.BoxNotFound;
