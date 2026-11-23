@@ -771,6 +771,14 @@ pub const App = struct {
         const keys_at = first_key(ctx);
         const card_opens = (card_row != null or grammars_shown) and
             app.popup_style == .modal and !app.modal_shown;
+        if (worker_view or card_row != null or grammars_shown or app.palette.shown) {
+            app.status.more = .{};
+        } else if (app.status.more.card != .none) {
+            if (app.status.more.take_input(ctx, app.skills_button() != null) == .skills) {
+                ctx.focus = .none;
+                app.toggle_skills(ctx);
+            }
+        }
         if (!card_opens) app.pointer_focus(ctx, 0, keys_at);
         if (worker_view) {
             try app.take_keys(ctx);
@@ -959,6 +967,9 @@ pub const App = struct {
         frame_layout.frame_end(ctx);
         for (std.enums.values(Pane)) |pane| {
             app.pane_ids.set(pane, ctx.find_tag(@tagName(pane)) orelse .none);
+        }
+        if (cards.center <= 0 or status_lines == 0 or app.active_worker_tab() != null) {
+            app.status.more = .{};
         }
         if (app.diff.launcher != .closed) {
             app.launcher_button = switch (app.diff.launcher) {
@@ -1212,7 +1223,7 @@ pub const App = struct {
         if (finding and !app.view.find.shown) app.focus = app.view.find.saved_pane;
         if (pixels) {
             ymui.column_end(ctx);
-            if (center.status_lines > 0) try app.draw_status(ctx);
+            if (center.status_lines > 0) try app.draw_status(ctx, center);
         }
         if (popup != .none and !above) try app.draw_popup(ctx, popup, card_row);
         // The menu, the file list and the grammar notice float above the composer: its box is
@@ -1233,6 +1244,7 @@ pub const App = struct {
         const typed = try app.composer.draw(app.gpa, ctx, .{
             .can_find_files = app.current() != null,
             .focused = !app.view.find.shown and app.focus == .composer and
+                !app.status.more.focused(ctx) and app.status.more.card == .none and
                 (popup == .none or (above and popup != .palette)),
             .timeline = &app.timeline,
             .height = center.prompt_height,
@@ -1261,14 +1273,30 @@ pub const App = struct {
             try app.follow_menu(ctx);
             try app.follow_mention(ctx);
         }
-        if (!pixels and center.status_lines > 0) try app.draw_status(ctx);
+        if (!pixels and center.status_lines > 0) try app.draw_status(ctx, center);
         if (pixels) ymui.column_end(ctx);
         frame_layout.card_end(ctx);
     }
 
-    fn draw_status(app: *App, ctx: *Context) Error!void {
-        if (try app.status.draw(ctx, app.turn_running(), app.skills_button())) {
-            app.toggle_skills(ctx);
+    fn draw_status(app: *App, ctx: *Context, center: Center) Error!void {
+        const button = app.skills_button();
+        const eligible = ctx.metrics.unit == .pixel and !app.palette.skill_rows and
+            app.current() != null and (center.popup == .none or center.popup == .skills);
+        const availability: ?status_file.StatusMore.Skills = if (!eligible)
+            null
+        else if (!app.palette.loaded)
+            .loading
+        else if (button == null)
+            .empty
+        else
+            .ready;
+        switch (try app.status.draw(ctx, app.turn_running(), button, center.width, availability)) {
+            .none => {},
+            .opened => {
+                app.skills.close();
+                app.focus = .composer;
+            },
+            .skills => app.toggle_skills(ctx),
         }
     }
 
@@ -1637,6 +1665,7 @@ pub const App = struct {
                     continue;
                 }
             }
+            if (key.code == .enter and ctx.tabs.visible and app.status.more.focused(ctx)) continue;
             if (session_jump.binding(key)) |jump| {
                 ctx.handle(event, @src());
                 if (app.intent != .none) continue;
@@ -1662,7 +1691,9 @@ pub const App = struct {
                     {
                         ctx.focus_from_keyboard(app.composer.exclude_id, @src());
                     } else {
-                        if (app.composer.exclude_focused(ctx)) ctx.focus = .none;
+                        if (app.composer.exclude_focused(ctx) or app.status.more.focused(ctx)) {
+                            ctx.focus = .none;
+                        }
                         app.focus = next_pane(pane, show_sidebar);
                     }
                 },
