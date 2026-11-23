@@ -168,6 +168,54 @@ test "harness procs: the sandbox switch is asked at each command; off starts the
     try testing.expect(!again.end.success());
 }
 
+test "harness procs: a plain slot refills with a profiled warm shell" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const io = testing.io;
+    const seatbelt = guard.detect(testing.allocator, io, .seatbelt);
+    if (!seatbelt.available) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+    defer fixture.arena_state.deinit();
+    const profiles: []const ?Profile = &.{.{ .write_roots = &.{fixture.root} }};
+    try fixture.start(seatbelt, profiles, null);
+    defer fixture.procs.deinit();
+
+    // Consume the first warm shell so slot zero is free and the warm shell is in slot one.
+    try fixture.wait_warm(1);
+    const first = try fixture.run(.{ .command = "true" });
+    try testing.expect(first.end.success());
+    for (0..500) |_| {
+        fixture.procs.mutex.lockUncancelable(io);
+        const free = fixture.procs.slots[0].phase == .free;
+        fixture.procs.mutex.unlock(io);
+        if (free) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    } else return error.TestUnexpectedResult;
+    try fixture.wait_warm(1);
+    const command = "printf '%s' plain > ../outside";
+    const plain = try fixture.run(.{ .command = command, .plain = true });
+    try testing.expect(plain.end.success());
+    var bytes: [16]u8 = undefined;
+    try testing.expectEqualStrings("plain", try fixture.tmp.dir.readFile(io, "outside", &bytes));
+    try fixture.tmp.dir.deleteFile(io, "outside");
+
+    // The environment refresh retires slot one's warm shell. The refill reuses slot zero.
+    try fixture.procs.set_env(&.{.{ .name = "YMIR_PROBE", .value = "new" }});
+    for (0..500) |_| {
+        fixture.procs.mutex.lockUncancelable(io);
+        const switched = fixture.procs.env_next == null;
+        fixture.procs.mutex.unlock(io);
+        if (switched) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    } else return error.TestUnexpectedResult;
+    try fixture.wait_warm(1);
+    const confined = try fixture.run(.{ .command = command });
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(io, "outside", .{}));
+    try testing.expect(!confined.end.success());
+    try testing.expect(std.mem.find(u8, confined.output, "Operation not permitted") != null);
+}
+
 test "harness procs: a new environment reaches the next shell; the warm shell of the old one goes" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;

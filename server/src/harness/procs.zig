@@ -1085,6 +1085,7 @@ fn refill(procs: *Procs) void {
             procs.slots[index].phase = .warming;
             procs.slots[index].profile = @intCast(profile);
             procs.slots[index].job = false;
+            procs.slots[index].plain = false;
             procs.slots[index].cancel = .none;
             break :blk index;
         };
