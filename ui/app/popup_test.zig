@@ -97,6 +97,61 @@ const Screen = struct {
     }
 };
 
+test "settings shortcut: Command comma toggles the page unless a card owns the keys" {
+    var screen: Screen = .{};
+    try screen.init(pixels);
+    defer screen.deinit();
+    const mac = @import("builtin").os.tag == .macos;
+    const command: ymui.event.Modifiers = if (mac) .{ .super = true } else .{ .ctrl = true };
+    const comma: ymui.event.Key = .{ .code = .codepoint, .codepoint = ',', .mods = command };
+    try screen.t.write_text("Draft,");
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("settings_window") == null);
+    try testing.expectEqualStrings("Draft,", screen.app.composer.text());
+    try screen.t.push(.{ .key = comma });
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("settings_window") != null);
+    try testing.expect(screen.ctx.find_tag("composer") == null);
+    try testing.expect(screen.ctx.find_tag("thinking") != null);
+    const page = "\"General\" tag=settings_page";
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), page) != null);
+    try testing.expectEqual(Intent.palette_load, screen.app.take_intent());
+
+    var held = comma;
+    held.action = .repeat;
+    try screen.t.push(.{ .key = held });
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("settings_window") != null);
+    for ([_]ymui.event.Modifiers{
+        .{ .shift = true, .super = mac, .ctrl = !mac },
+        .{ .alt = true, .super = mac, .ctrl = !mac },
+        .{ .super = true, .ctrl = true },
+        .{ .super = !mac, .ctrl = mac },
+    }) |mods| {
+        var conflicting = comma;
+        conflicting.mods = mods;
+        try screen.t.push(.{ .key = conflicting });
+        try screen.settle();
+        try testing.expect(screen.ctx.find_tag("settings_window") != null);
+    }
+    try screen.t.push(.{ .key = comma });
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("settings_window") == null);
+    try testing.expect(screen.ctx.find_tag("composer") != null);
+    try testing.expectEqualStrings("Draft,", screen.app.composer.text());
+    try testing.expectEqual(Intent.none, screen.app.take_intent());
+
+    try screen.apply(APPROVAL);
+    try screen.t.push(.{ .key = comma });
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("card_body") != null);
+    try testing.expect(screen.ctx.find_tag("settings_window") == null);
+    try testing.expectEqual(Intent.none, screen.app.take_intent());
+    try screen.t.type_char('y');
+    try screen.settle();
+    try testing.expectEqual(Intent{ .respond = .{ .decision = .once } }, screen.app.take_intent());
+}
+
 /// An approval card over the frame: it takes the keys, and `y` answers once.
 fn approval_frames(frame_metrics: Metrics, comptime golden: []const u8) !void {
     var screen: Screen = .{};
