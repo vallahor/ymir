@@ -33,6 +33,14 @@ const MODEL_LABEL_BYTES_MAX = 96;
 /// The frames a jump keeps its row in view while the layout settles.
 const REVEAL_FRAMES = 3;
 const EMPTY_PAGE = "No settings on this page yet: the server has no keys for it.";
+const PROJECT_MODEL_TITLE = "Model for this project";
+const PROJECT_MODEL_NOTE = "This project's new sessions start on it, over the default model.";
+const REOPEN_TITLE = "Reopen a session on its own model";
+const REOPEN_NOTE = "On: a session goes on with the model picked in it. Off: every session " ++
+    "opens on the default model. Not available yet: the server has no key for it.";
+/// The keys of the Models rows that have no schema entry of their own, after the row keys.
+const PROJECT_MODEL_KEY = 0x100;
+const REOPEN_KEY = 0x101;
 
 const Sizes = struct {
     header: f32,
@@ -623,6 +631,7 @@ pub const Window = struct {
     ) Error!?Action {
         const entry = &palette.schema.entries[row];
         const field = palette.catalog.field_of(row);
+        if (field == .model) return window.model_rows(ctx, palette, row, anchored);
         const line = try controls.settings_row_begin(ctx, @src(), .{
             .key = .{ .number = row },
             .tag = "settings_row",
@@ -724,11 +733,82 @@ pub const Window = struct {
         return .{ .chosen = .{ .setting = .{ .setting = known, .value = @intCast(at) } } };
     }
 
+    /// The rows of the `model` key, as the reference's Models page: the default model, the
+    /// project's model, and the reopen row that the server cannot serve yet.
+    fn model_rows(
+        window: *Window,
+        ctx: *Context,
+        palette: *const Palette,
+        row: u8,
+        anchored: bool,
+    ) Error!?Action {
+        const entry = &palette.schema.entries[row];
+        const project = entry.layer == .project or entry.layer == .project_shared;
+        var chosen: ?Action = null;
+        const line = try controls.settings_row_begin(ctx, @src(), .{
+            .key = .{ .number = row },
+            .tag = "settings_row",
+            .title = palette.catalog.title(&palette.schema, .{ .row = row }),
+            .description = index.Field.model.description(),
+            .dirty = entry.dirty() and !project,
+            .lit = anchored,
+            .title_tag = if (anchored) "settings_anchor" else "",
+        });
+        if (anchored) window.anchor_id = line.id;
+        const default_pick = try window.model_select(ctx, palette, row, .{
+            .scope = .global,
+            .shown = .global,
+        });
+        controls.settings_row_end(ctx);
+        if (line.reset) {
+            chosen = .{ .chosen = .{ .reset = .{ .entry = row, .scope = .global } } };
+        } else chosen = default_pick;
+        const own = try controls.settings_row_begin(ctx, @src(), .{
+            .key = .{ .number = PROJECT_MODEL_KEY },
+            .tag = "settings_row",
+            .title = PROJECT_MODEL_TITLE,
+            .description = PROJECT_MODEL_NOTE,
+            .dirty = project,
+        });
+        const project_pick = try window.model_select(ctx, palette, row, .{
+            .scope = .project,
+            .shown = .project,
+            .unset = "The default model",
+            .tag = "model_project",
+        });
+        controls.settings_row_end(ctx);
+        if (own.reset) {
+            chosen = .{ .chosen = .{ .reset = .{ .entry = row, .scope = .project } } };
+        } else if (project_pick != null) chosen = project_pick;
+        // The server has no key for it: the title and an honest note, no control.
+        _ = try controls.settings_row_begin(ctx, @src(), .{
+            .key = .{ .number = REOPEN_KEY },
+            .tag = "settings_row",
+            .title = REOPEN_TITLE,
+            .description = REOPEN_NOTE,
+        });
+        controls.settings_row_end(ctx);
+        return chosen;
+    }
+
     const ModelOptions = struct {
         /// The scope of a pick; null: the entry's.
         scope: ?wire.WriteScope = null,
         /// The first item, that resets the key; null: by the key.
         unset: ?[]const u8 = null,
+        /// The value the select shows.
+        shown: Shown = .in_force,
+        /// The tag of the field; empty: the key.
+        tag: []const u8 = "",
+
+        const Shown = enum {
+            /// The value in force, from any layer.
+            in_force,
+            /// The value in force when it comes from the global layer, or from an unknown one.
+            global,
+            /// The value in force when it comes from the project's layer.
+            project,
+        };
     };
 
     /// A select of the session's models ("NAME · provider"), with an item first that resets
@@ -747,7 +827,17 @@ pub const Window = struct {
         var models: [MODELS_MAX + 1]u32 = undefined;
         labels[0] = options.unset orelse unset_text(palette.catalog.field_of(row));
         var count: u32 = 1;
-        const value = entry.value();
+        const value = switch (options.shown) {
+            .in_force => entry.value(),
+            .global => if (entry.layer) |layer| switch (layer) {
+                .global, .default => entry.value(),
+                .session, .project, .project_shared => null,
+            } else entry.value(),
+            .project => if (entry.layer) |layer| switch (layer) {
+                .project, .project_shared => entry.value(),
+                .session, .global, .default => null,
+            } else null,
+        };
         var current: ?u32 = if (value == null) 0 else null;
         for (palette.entries.items, 0..) |model, at| {
             if (model.kind != .model or count > MODELS_MAX) continue;
@@ -761,7 +851,7 @@ pub const Window = struct {
             count += 1;
         }
         const at = try controls.select(ctx, @src(), &window.select, labels[0..count], current, .{
-            .tag = entry.key(),
+            .tag = if (options.tag.len > 0) options.tag else entry.key(),
             .width = MODEL_WIDTH,
             .text = if (current == null) value.? else "",
         }) orelse return null;

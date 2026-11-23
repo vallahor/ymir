@@ -583,3 +583,57 @@ test "settings window: page edits keep boolean number text model theme and choic
     try testing.expectEqualStrings("ask", (try s.take_write()).value.string);
     try testing.expect(s.has("settings_window") and !s.has("palette_body"));
 }
+
+test "settings window: Models lists the session's models; picks and resets write at once" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.app.palette.fill(gpa, .{}, .{ .models = &.{
+        .{ .provider = "zai", .id = "glm-5", .name = "GLM 5", .context_window = 1000 },
+        .{ .provider = "openai-chatgpt", .id = "gpt-6", .name = "GPT 6", .context_window = 1000 },
+    } }, &.{
+        .{ .key = "model", .type = .string, .scopes = &.{ .session, .project, .global } },
+        .{ .key = "fallback", .type = .string, .scopes = &.{.global} },
+    });
+    try s.settle();
+    try s.nav("models");
+    for ([_][]const u8{
+        "\"Default model\"",                     "\"Last used\"",
+        "\"Model for this project\"",            "\"The default model\"",
+        "\"Reopen a session on its own model\"", "Not available yet",
+        "\"Fallback model\"",                    "\"None\"",
+    }) |text| try testing.expect(s.shows(text));
+    try testing.expect(!s.has("settings_reset") and !s.has("settings_empty"));
+    // The default model: the list is the session's models, "NAME · provider".
+    try s.click("model");
+    try testing.expect(s.shows("\"GLM 5 · zai\"") and s.shows("\"GPT 6 · openai-chatgpt\""));
+    try s.press(.down);
+    try s.press(.enter);
+    const default_model = try s.take_write();
+    try testing.expectEqualStrings("model", default_model.key);
+    try testing.expectEqualStrings("zai/glm-5", default_model.value.string);
+    try testing.expectEqual(.global, default_model.scope);
+    try testing.expect(!s.has("settings_select_list"));
+    // The project's model writes at the project's scope.
+    try s.click("model_project");
+    try s.press(.down);
+    try s.press(.down);
+    try s.press(.enter);
+    const project_model = try s.take_write();
+    try testing.expectEqualStrings("openai-chatgpt/gpt-6", project_model.value.string);
+    try testing.expectEqual(.project, project_model.scope);
+    // A value from the project's layer: its row shows it, with a reset that writes null there.
+    s.app.palette.schema.take_layer("model", .{ .string = "zai/glm-5" }, .project);
+    try s.settle();
+    try testing.expect(s.shows("\"GLM 5 · zai\"") and s.shows("\"Last used\""));
+    try s.click("settings_reset");
+    const reset = try s.take_write();
+    try testing.expectEqualStrings("model", reset.key);
+    try testing.expect(reset.value == .null);
+    try testing.expectEqual(.project, reset.scope);
+    // Restore defaults resets the dirty rows of the page the same way.
+    try s.click("settings_restore");
+    const restored = try s.take_write();
+    try testing.expect(restored.value == .null);
+    try testing.expectEqual(.project, restored.scope);
+}
