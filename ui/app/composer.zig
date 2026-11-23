@@ -354,7 +354,6 @@ pub const Composer = struct {
             .remove = remove,
             .pitch = @max(ctx.metrics.chat.body_line, ctx.label_size(kind, " ").height),
             .advance = ctx.text_size(kind.role, chip).width,
-            .lead = ctx.text_size(kind.role, mention_file.TOK_PAD).width,
             .ink = .accent,
         });
         return true;
