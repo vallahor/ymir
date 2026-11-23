@@ -69,7 +69,7 @@ pub const RADIUS_PIXELS_MAX = 128;
 /// not read the next entry.
 const PADDING = 1;
 /// The largest glyph bitmap side: a larger glyph (only a broken font has one) draws nothing.
-const GLYPH_SIDE_MAX = 512;
+pub const GLYPH_SIDE_MAX = 512;
 const REPLACEMENT: u21 = 0xfffd;
 /// The turns of a turned icon: a rotation goes to the nearest of these steps of a whole turn.
 pub const TURN_STEPS = 32;
@@ -602,6 +602,7 @@ pub const Key = union(enum) {
     icon: struct { face: IconFace, codepoint: u21, pixels: u16, phase: u2 },
     /// A thin icon turned clockwise by `turn` of TURN_STEPS.
     icon_turned: struct { codepoint: u21, pixels: u16, turn: u5 },
+    canvas_tile: u128,
     glyph: struct { glyph: Glyph, pixels: u16, phase: u3 },
     /// A filled disc: the four corners of a rounded fill.
     disc: struct { radius: u16 },
@@ -1161,6 +1162,30 @@ pub const Atlas = struct {
         atlas.mark_dirty(entry.area);
         atlas.entries.putAssumeCapacity(key, entry);
         return entry;
+    }
+
+    /// Store a new coverage tile. It has the same lifetime and reset rules as glyphs.
+    pub fn store_canvas_tile(
+        atlas: *Atlas,
+        hash: u128,
+        width: u16,
+        height: u16,
+        coverage: []const u8,
+    ) Area {
+        assert(width > 0 and width <= GLYPH_SIDE_MAX);
+        assert(height > 0 and height <= GLYPH_SIDE_MAX);
+        assert(coverage.len == @as(usize, width) * height);
+        const key: Key = .{ .canvas_tile = hash };
+        assert(!atlas.entries.contains(key));
+        atlas.room_for_one();
+        const area = atlas.reserve(width, height);
+        for (0..height) |row| {
+            const start = (@as(usize, area.y) + row) * ATLAS_SIDE + area.x;
+            @memcpy(atlas.pixels[start..][0..width], coverage[row * width ..][0..width]);
+        }
+        atlas.mark_dirty(area);
+        atlas.entries.putAssumeCapacity(key, .{ .area = area });
+        return area;
     }
 
     /// Room in the entry table for one more entry: a full table starts the atlas empty.
