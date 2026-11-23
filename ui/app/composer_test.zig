@@ -144,6 +144,61 @@ test "composer record: focus changes the ring; send explains and performs its ac
     }
 }
 
+fn expect_attach_button(screen: *Screen, hovered: bool) !void {
+    const ctx = screen.ctx;
+    const id = ctx.find_tag("attach") orelse return error.MissingAttachButton;
+    const box = ctx.box_of(id) orelse return error.MissingAttachBox;
+    const density = ctx.metrics.density;
+    try testing.expectEqual(28 * density, box.width * density);
+    try testing.expectEqual(28 * density, box.height * density);
+    var icon_seen = false;
+    var fill_seen = false;
+    for (ctx.commands.items) |cmd| {
+        if (cmd.data == .none) continue;
+        const data = ctx.data.items[@backingInt(cmd.data)];
+        if (cmd.kind == .text and data.icon == .paperclip) {
+            try testing.expect(!icon_seen);
+            const center = box.center();
+            const ink = cmd.box.center();
+            try testing.expectApproxEqAbs(center.x * density, ink.x * density, 0.5);
+            try testing.expectApproxEqAbs(center.y * density, ink.y * density, 0.5);
+            try testing.expectEqual(16 * density, data.icon_size.pixels(data.icon) * density);
+            try testing.expectEqual(0, data.rotation);
+            const ink_color: ymui.command.ColorToken = if (hovered) .strong else .muted;
+            try testing.expectEqual(ink_color, data.color);
+            icon_seen = true;
+        }
+        if (cmd.kind == .rectangle and data.id == id) {
+            try testing.expect(hovered and !fill_seen);
+            try testing.expectEqual(box, cmd.box);
+            try testing.expectEqual(14 * density, cmd.kind.rectangle.radius * density);
+            try testing.expectEqual(ctx.options.theme.rgba(.hover), cmd.kind.rectangle.color);
+            fill_seen = true;
+        }
+    }
+    try testing.expect(icon_seen);
+    try testing.expectEqual(hovered, fill_seen);
+}
+
+test "prompt footer: center the attach glyph in the rest, hover and press states" {
+    for ([_]f32{ 1, 2 }) |density| {
+        var screen: Screen = .{};
+        try screen.init(pixels.with_density(density));
+        defer screen.deinit();
+        screen.app.composer.image_io = testing.io;
+        try screen.settle();
+        try expect_attach_button(&screen, false);
+        try screen.t.move_to(screen.ctx, "attach");
+        try screen.settle();
+        try expect_attach_button(&screen, true);
+        const point = try Testing.center_of(screen.ctx, "attach");
+        try screen.t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = point } });
+        try screen.settle();
+        try testing.expect(screen.ctx.pointer_down);
+        try expect_attach_button(&screen, true);
+    }
+}
+
 test "prompt footer: explain unavailable controls and distinguish queue, stop and shell" {
     var screen: Screen = .{};
     try screen.init(pixels);

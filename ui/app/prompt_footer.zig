@@ -219,8 +219,6 @@ fn control(
         .height = .grow,
         .radius = if (chip or (ctx.metrics.unit == .pixel and which == .mic)) .group else .pill,
         .padding_x = if (chip) .md else .none,
-        // Align the paperclip ink with the text without moving its hit target.
-        .padding_right = if (ctx.metrics.unit == .pixel and which == .attach) .md else null,
         .align_x = if (chip) .start else .center,
         .align_y = .center,
         .clip_x = true,
