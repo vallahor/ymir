@@ -5448,10 +5448,16 @@ fn cold_claude(runner: *const Runner) bool {
 
 /// `value` (a setting's JSON text; null: removed) names a model of the Claude subscription's
 /// published list.
-fn subscription_model(value: ?[]const u8) bool {
+fn subscription_model(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    value: ?[]const u8,
+) error{OutOfMemory}!bool {
     const text = value orelse return false;
     const model = layers.plain_string(text) orelse return false;
     const id = std.mem.cutPrefix(u8, model, SUBSCRIPTION_PROVIDER ++ "/") orelse return false;
+    if (runner.has_subscription_override())
+        return agent_module.listed(try runner.agent.models(arena), model);
     for (descriptor_module.CATALOG) |listed| {
         if (!std.mem.eql(u8, listed.provider, SUBSCRIPTION_PROVIDER)) continue;
         if (std.mem.eql(u8, listed.id, id)) return true;
@@ -5472,12 +5478,24 @@ fn move_on_pick(
 ) !void {
     if (scope != .session or !runner.cold_claude()) return;
     const picked = for (pairs) |pair| {
-        if (std.mem.eql(u8, pair.key, "model")) break subscription_model(pair.value);
+        if (std.mem.eql(u8, pair.key, "model")) {
+            break try runner.subscription_model(arena, pair.value);
+        }
     } else false;
     if (!picked) return;
     try runner.store_setting_row(arena, BACKEND_KEY, @tagName(Backend.ymir));
     runner.backend = .ymir;
     runner.backend_sink.to_ymir();
+}
+
+fn has_subscription_override(runner: *const Runner) bool {
+    const host = runner.plugins orelse return false;
+    for (host.registry.entries) |entry| {
+        if (entry.descriptor != .provider) continue;
+        if (entry.descriptor.provider.credential_strategy == .@"claude-subscription")
+            return true;
+    }
+    return false;
 }
 
 /// model/list: the models that the agent lists, and the model that it runs.
@@ -5496,7 +5514,7 @@ fn model_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
     }
     // A cold claude-code session lists the Claude subscription's models too: a pick of one
     // moves it to ymir's agent (`move_on_pick`).
-    if (runner.cold_claude()) {
+    if (runner.cold_claude() and !runner.has_subscription_override()) {
         for (descriptor_module.CATALOG) |model| {
             if (!std.mem.eql(u8, model.provider, SUBSCRIPTION_PROVIDER)) continue;
             try models.append(arena, .{
@@ -5507,7 +5525,7 @@ fn model_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
             });
         }
     }
-    const of = runner.agent.stats();
+    const of = (try runner.shown_model(arena)).stats;
     if (of.provider.len > 0 and of.model.len > 0) {
         const listed = for (models.items) |model| {
             if (std.mem.eql(u8, model.provider, of.provider) and

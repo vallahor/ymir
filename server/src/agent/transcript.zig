@@ -278,7 +278,7 @@ fn write_tail(w: *Writer, mark: Mark, at_ms: i64) Writer.Error!void {
         "false" });
 }
 
-fn write_block(w: *Writer, block: Block) Writer.Error!void {
+pub fn write_block(w: *Writer, block: Block) Writer.Error!void {
     switch (block) {
         .text => |text| try write_text(w, text),
         .skill_text => |skill| {

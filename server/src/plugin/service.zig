@@ -69,7 +69,7 @@ pub const Send = struct {
     url: []const u8,
     headers: []const Header,
     body: ?[]const u8,
-    /// `Bearer <credential>`; the transport adds it as the Authorization header.
+    /// `Bearer <credential>` as the Authorization header, or empty to omit it.
     authorization: []const u8,
     timeout_ms: u32,
     /// When set, require a deadline watch, and read bodies only for status 200.
@@ -543,8 +543,11 @@ pub const HttpTransport = struct {
         };
         var extra: [HEADERS_MAX]std.http.Header = undefined;
         assert(request.headers.len <= HEADERS_MAX);
-        for (request.headers, extra[0..request.headers.len]) |header, *out|
+        var has_user_agent = false;
+        for (request.headers, extra[0..request.headers.len]) |header, *out| {
             out.* = .{ .name = header.name, .value = header.value };
+            if (std.ascii.eqlIgnoreCase(header.name, "user-agent")) has_user_agent = true;
+        }
         var sent = client.request(std.meta.stringToEnum(
             std.http.Method,
             @tagName(request.method),
@@ -552,7 +555,10 @@ pub const HttpTransport = struct {
             .redirect_behavior = .unhandled,
             .keep_alive = request.usage_body_bytes_max == null,
             .headers = .{
-                .authorization = .{ .override = request.authorization },
+                .authorization = if (request.authorization.len == 0) .omit else .{
+                    .override = request.authorization,
+                },
+                .user_agent = if (has_user_agent) .omit else .default,
                 .content_type = .omit,
                 // Do not add a second Accept-Encoding header if the plugin supplies one.
                 .accept_encoding = .omit,

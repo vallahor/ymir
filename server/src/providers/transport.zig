@@ -395,7 +395,18 @@ pub const Wait = struct {
     wait_fn: *const fn (context: ?*anyopaque, ms: u32) void,
 };
 
+const provider_hook = @import("../plugin/provider_hook.zig");
+
+/// One retained hook result for a request and its login resend.
+pub const HookRequest = struct {
+    arena: std.mem.Allocator,
+    mapped: ?@import("../plugin/custom_wire.zig").Request = null,
+    secret: []const u8 = "",
+};
+
 pub const Options = struct {
+    provider: ?provider_hook.Link = null,
+    hook_request: ?*HookRequest = null,
     mode: Mode = .normal,
     connect_timeout_ms: u32 = CONNECT_TIMEOUT_MS,
     /// The clocks of the retry series and of a usage limit's reset; null: the system's.
@@ -454,7 +465,7 @@ pub const Ended = struct {
 };
 
 pub const Error = adapter.BuildError || adapter.Parser.Error || std.mem.Allocator.Error ||
-    std.Uri.ParseError || error{ KeepwarmNotOffered, Canceled };
+    std.Uri.ParseError || provider_hook.Error || error{ KeepwarmNotOffered, Canceled };
 
 /// The request as the mode sends it.
 pub fn request_for(
@@ -514,14 +525,48 @@ pub fn call(
     const sent = try request_for(request, descriptor, options.mode);
     const body = try adapter.body_alloc(gpa, &sent, descriptor);
     defer gpa.free(body);
-    if (options.mode != .ping) telemetry.replace(io, .call_body, options.call_body, body);
     var target = descriptor.*;
     if (options.base_url) |base| target.base_url = base;
     var url_buffer: [adapter.URL_BYTES_MAX]u8 = undefined;
-    const url = try adapter.url(&url_buffer, &target);
+    var url = try adapter.url(&url_buffer, &target);
+    var hook_memory: std.heap.ArenaAllocator = .init(gpa);
+    defer hook_memory.deinit();
+    var mapped_body = body;
+    var mapped_headers: ?[]const adapter.Header = null;
+    if (options.provider) |link| {
+        if (abort.is_set()) {
+            var outcome: Outcome = .{};
+            _ = cancel_early(sink, &outcome);
+            return outcome;
+        }
+        var local: HookRequest = .{ .arena = hook_memory.allocator() };
+        const retained = options.hook_request orelse &local;
+        const arena = retained.arena;
+        const mapped = retained.mapped orelse first: {
+            var buffer: [adapter.HEADERS_MAX]adapter.Header = undefined;
+            const headers = try adapter.headers(arena, &buffer, &sent, &target, credential);
+            const first = try provider_hook.request(link, arena, .{
+                .url = url,
+                .headers = headers,
+                .body = body,
+                .model = sent.model,
+                .credential = credential.secret,
+            });
+            retained.secret = credential.secret;
+            retained.mapped = first;
+            break :first first;
+        };
+        url = mapped.url;
+        mapped_body = try hook_memory.allocator().dupe(u8, mapped.body);
+        mapped_headers = mapped.headers;
+        if (!std.mem.eql(u8, retained.secret, credential.secret)) {
+            mapped_headers = try renew_headers(arena, mapped.headers, credential.secret);
+        }
+    }
+    if (options.mode != .ping) telemetry.replace(io, .call_body, options.call_body, mapped_body);
     const uri = try std.Uri.parse(url);
 
-    var outcome: Outcome = .{ .body_bytes = @intCast(@min(body.len, std.math.maxInt(u32))) };
+    var outcome: Outcome = .{ .body_bytes = @intCast(@min(mapped_body.len, std.math.maxInt(u32))) };
     var series: recover.Series = .{};
     const start = std.Io.Timestamp.now(io, .awake);
     outcome.body_ns = @intCast(@max(0, entered.durationTo(start).toNanoseconds()));
@@ -547,7 +592,8 @@ pub fn call(
             uri,
             options.connect_timeout_ms,
             options.http_log,
-            body,
+            mapped_body,
+            mapped_headers,
             abort,
             sink,
             start,
@@ -573,10 +619,12 @@ pub fn call(
                     .transient => options.renewal != .none or descriptor.auth != .subscription,
                     .quota, .permanent => false,
                 };
+                // A mapped request must not replay a response that has already started.
+                const clean = options.provider == null or outcome.first_frame_ns == 0;
                 const step = series.next(
                     failure.class,
                     failure.wait_ms,
-                    may_retry,
+                    may_retry and clean,
                     monotonic_ns(io, options),
                     jitter_of(io, options),
                 );
@@ -664,6 +712,30 @@ const Attempt = union(enum) {
     failure: types.Failure,
 };
 
+fn renew_headers(
+    arena: std.mem.Allocator,
+    headers: []const adapter.Header,
+    secret: []const u8,
+) std.mem.Allocator.Error![]const adapter.Header {
+    const value = try arena.print("Bearer {s}", .{secret});
+    const out = try arena.alloc(adapter.Header, headers.len + 1);
+    var len: usize = 0;
+    var changed = false;
+    for (headers) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "authorization")) {
+            if (changed) continue;
+            out[len] = .{ .name = header.name, .value = value };
+            changed = true;
+        } else out[len] = header;
+        len += 1;
+    }
+    if (!changed) {
+        out[len] = .{ .name = "authorization", .value = value };
+        len += 1;
+    }
+    return out[0..len];
+}
+
 fn attempt(
     client: *std.http.Client,
     detached: *std.Io.Group,
@@ -678,6 +750,7 @@ fn attempt(
     connect_timeout_ms: u32,
     http_log: []const u8,
     body: []u8,
+    mapped_headers: ?[]const adapter.Header,
     abort: *Abort,
     sink: Sink,
     start: std.Io.Timestamp,
@@ -686,7 +759,8 @@ fn attempt(
 ) Error!Attempt {
     const io = client.io;
     var header_buffer: [adapter.HEADERS_MAX]adapter.Header = undefined;
-    const headers = try adapter.headers(arena, &header_buffer, request, descriptor, credential);
+    const headers = mapped_headers orelse
+        try adapter.headers(arena, &header_buffer, request, descriptor, credential);
     const attempt_start = std.Io.Timestamp.now(io, .awake);
     var http: telemetry.Http = .{ .origin = telemetry.origin_of(url) };
     defer if (http_log.len > 0) log_http(io, http_log, &http, attempt_start, abort);
@@ -814,7 +888,7 @@ fn attempt(
                 return transport_failure(arena, "read", cause);
             },
         };
-        if (outcome.first_frame_ns == 0) outcome.first_frame_ns = elapsed(io, start);
+        if (outcome.first_frame_ns == 0) outcome.first_frame_ns = @max(1, elapsed(io, start));
         try parser.push(chunk);
         reader.toss(chunk.len);
         while (try parser.next()) |events| {
