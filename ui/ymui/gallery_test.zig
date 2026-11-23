@@ -142,7 +142,11 @@ test "ymui gallery: resolved control paint in normal, hot and keyboard focus sta
         defer record.deinit();
         for (targets) |target| {
             const tag, const layer = target;
-            const ctx = try Context.create(gpa, .{ .reduce_motion = true });
+            // The record holds the colors of this theme; the default theme is Targino.
+            const ctx = try Context.create(gpa, .{
+                .theme = @import("themes.zig").theme(.catppuccin_mocha),
+                .reduce_motion = true,
+            });
             defer ctx.destroy(gpa);
             var t: Testing = .init(gpa, pixel_metrics.with_density(density));
             defer t.deinit();
