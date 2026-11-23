@@ -104,7 +104,7 @@ pub const SessionCatalog = struct {
     trees: TreeFinder,
     root_dir: Io.Dir,
     disk: DiskTree,
-    recalls: scout_store.Store,
+    recalls: scout_store,
     harness_view: HarnessView,
     scout: scout_tool.Scout,
     scout_catalog: scout_tool.ScoutCatalog,

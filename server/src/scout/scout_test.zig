@@ -316,7 +316,7 @@ test "scout render: labels are quoted only when they need it" {
 }
 
 const tool = @import("tool.zig");
-const store_module = @import("store.zig");
+const Store = @import("store.zig");
 const catalog_module = @import("../codemode/catalog.zig");
 const codemode = @import("../codemode/codemode.zig");
 
@@ -349,7 +349,7 @@ test "scout tool: a result starts with its recall id; recall checks the session 
     var memory: MemoryTree = .{ .files = &files };
     var finder_state: tree_finder.TreeFinder = .{ .io = testing.io };
     defer finder_state.deinit();
-    var store: store_module.Store = .init(testing.allocator, "ab".*);
+    var store: Store = .init(testing.allocator, "ab".*);
     defer store.deinit();
     var scout: tool.Scout = .{ .io = testing.io, .tree = memory.tree(), .finder = finder_state.finder(), .store = &store, .session = "s1" };
     const first = try scout.call(arena,
@@ -383,7 +383,7 @@ test "scout tool: codemode calls scout through the scout catalog, text and struc
     var memory: MemoryTree = .{ .files = &FILES };
     var finder_state: tree_finder.TreeFinder = .{ .io = testing.io };
     defer finder_state.deinit();
-    var store: store_module.Store = .init(testing.allocator, "cd".*);
+    var store: Store = .init(testing.allocator, "cd".*);
     defer store.deinit();
     var scout: tool.Scout = .{ .io = testing.io, .tree = memory.tree(), .finder = finder_state.finder(), .store = &store, .session = "s1" };
     var empty: EmptyCatalog = .{};

@@ -18,7 +18,7 @@ const Catalog = catalog_module.Catalog;
 const Tool = catalog_module.Tool;
 const Result = catalog_module.Result;
 const CallId = catalog_module.CallId;
-const Store = store_module.Store;
+const Store = store_module;
 
 pub const NAME = "scout";
 
