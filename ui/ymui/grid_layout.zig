@@ -43,6 +43,8 @@ pub const TileOptions = struct {
     move_tag: []const u8 = "",
     resize_tag: []const u8 = "",
     accessible_label: []const u8 = "Tile",
+    /// Insets the handles and body without changing the tile bounds.
+    padding: metrics.Space = .none,
 };
 
 pub const Grid = struct {
@@ -122,6 +124,7 @@ pub fn tile_begin(
         .width = .{ .fixed = grid.pitch.width * units(before.columns) - grid.gap },
         .height = .{ .fixed = grid.pitch.height * units(before.rows) - grid.gap },
         .direction = .column,
+        .padding = options.padding,
         .fill = .surface,
         .radius = .card,
         .clip_x = true,

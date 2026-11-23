@@ -59,11 +59,16 @@ fn draw_slides(page: *Wave7Arrangement, ctx: *Context, width: element.Sizing) Er
 }
 
 fn draw_grid(page: *Wave7Arrangement, ctx: *Context) Error!void {
-    const board = try grid.grid_begin(ctx, @src(), .{ .column_units = 6 });
+    const cells = ctx.metrics.unit == .cell;
+    const board = try grid.grid_begin(ctx, @src(), .{
+        .column_units = if (cells) 10 else 6,
+        .row_units = if (cells) 5 else 4,
+    });
     defer grid.grid_end(ctx);
     for (TILE_NAMES, 0..) |name, index| {
         _ = try grid.tile_begin(board, ctx, @src(), &page.tiles, @intCast(index), .{
             .accessible_label = name,
+            .padding = if (cells) .sm else .xl,
         });
         defer grid.tile_end(ctx);
         _ = try element.label(ctx, @src(), name, .{ .wrap = .none });
