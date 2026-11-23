@@ -39,7 +39,8 @@ const FIND_LIMIT: i64 = mention_file.PATHS_MAX;
 pub const GRAMMAR_OFFER_KEY = "grammar_offer";
 
 pub const Error = queue_link.Error || ymir_client.timeline.Error ||
-    app_file.SessionsError || ymir_client.diff.Error || error{ NoSnapshot, WrongSession };
+    app_file.SessionsError || ymir_client.diff.Error || @import("diff_view.zig").LoadError ||
+    error{ NoSnapshot, WrongSession };
 /// The errors of a user action that end the loop's pass: the link is gone, and `relink` follows.
 /// Every other failure of an action is a notice, and the app goes on.
 pub const LinkError = error{ Closed, NotConnected };
@@ -368,8 +369,15 @@ fn load_diff(app: *App, client: *Client, arena: Allocator) Error!void {
     }) catch |err| switch (err) {
         error.Remote => {
             if (client.last_error.kind == .unsupported and client.last_error.missing_git_worktree) {
-                app.take_diff(&.{});
-                app.diff.no_git = true;
+                const recorded = try ymir_client.diff.recorded_files(
+                    arena,
+                    &app.timeline,
+                    app.project_root(),
+                    @import("diff_view.zig").FILES_MAX,
+                );
+                try app.diff.load_ordered(recorded, "", "");
+                app.diff.source = .recorded;
+                app.use_recorded_source();
                 return;
             }
             return error.Remote;
@@ -382,6 +390,7 @@ fn load_diff(app: *App, client: *Client, arena: Allocator) Error!void {
         @import("diff_view.zig").FILES_MAX,
     );
     app.take_diff(files);
+    app.diff.probe_source = false;
 }
 
 /// `/ymir-trust` as a whole `turn/start` text: the agent trusts the session's working tree.
@@ -1165,6 +1174,12 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
         }
         if (draft_item) |item| take_draft(app, item);
         if (event.item) |item| {
+            if (app.diff.source == .recorded) {
+                if (app.timeline.find(item)) |index| {
+                    const row = app.timeline.row(index);
+                    if (row.patch.len != 0 or row.detail == .file_change) app.diff_pending = true;
+                }
+            }
             if (std.mem.eql(u8, app.shell_item(), item)) {
                 if (app.local_queue()) |q| q.due = true;
             }

@@ -251,7 +251,8 @@ local function clean(argv, vars)
   out[#out + 1] = "GIT_CONFIG_NOSYSTEM=1"
   out[#out + 1] = "YMIR_PROC_HARNESS=" .. assert(safe_root.harness())
   for _, name in ipairs({ "HOME", "TMPDIR", "YMIR_STATE_DIR", "YMIR_PROVIDER_FAKE_URL",
-    "YMIR_PROVIDER_FAKE_MODELS", "YMIR_MODEL", "YMIR_HEADLESS_REAL", "YMIR_VIEW_COMPARE" }) do
+    "YMIR_PROVIDER_FAKE_MODELS", "YMIR_MODEL", "YMIR_HEADLESS_REAL", "YMIR_HEADLESS_FILES",
+    "YMIR_VIEW_COMPARE" }) do
     if vars[name] then out[#out + 1] = name .. "=" .. vars[name] end
   end
   for _, a in ipairs(argv) do out[#out + 1] = a end
@@ -319,6 +320,10 @@ local function finish(job, exit, why)
   if exit == 0 and job.name == "real_plain_folder" then
     if fs.exists(path.join(job.project, ".git")) then
       exit, why = 1, "the plain project gained a .git entry"
+    elseif fs.read(path.join(job.project, "plain-file.txt")) ~=
+      "First line.\nSecond line.\nEdited plain folder contents.\n"
+    then
+      exit, why = 1, "the tool did not change the expected line on disk"
     end
   end
   if exit == 0 and job.name == "real_new_chat" then
@@ -560,7 +565,8 @@ local function real_setup(job, index)
   if job.name == "real_plain_folder" then
     guard_job(job, project, work, vars)
     assert(not fs.exists(path.join(project, ".git")), "expected a plain project")
-    assert(fs.write(path.join(project, "plain-file.txt"), "Plain-folder file contents.\n"))
+    assert(fs.write(path.join(project, "plain-file.txt"),
+      "First line.\nSecond line.\nPlain-folder file contents.\n"))
   else
     init_project(project, vars)
   end
@@ -571,7 +577,6 @@ local function real_setup(job, index)
   local listen = child_dir(child_dir(vars.YMIR_STATE_DIR, "run"), "host")
   local expected_socket = path.join(listen, "server.sock")
   local argv = { SERVER, "fake-provider" }
-  local rules
   assert(#job.real % 2 == 0, "expected fake-provider flag/value pairs")
   for i = 1, #job.real, 2 do
     local flag, value = job.real[i], job.real[i + 1]
@@ -580,8 +585,13 @@ local function real_setup(job, index)
       guard(project, work, vars, rules)
       assert(fs.write(rules, assert(fs.read(path.join(FOLDER, "real_approval.rules")))))
       value = rules
+    elseif job.name == "real_plain_folder" and flag == "--tool-args" and value == "plain_edit.json"
+    then
+      value = assert(fs.read(path.join(FOLDER, value))):gsub("[\r\n]", "")
     else
-      assert(flag == "--text", "unsupported headless fake-provider flag: " .. flag)
+      assert(flag == "--text" or (job.name == "real_plain_folder" and
+        (flag == "--tool-name" or flag == "--delay")),
+        "unsupported headless fake-provider flag: " .. flag)
     end
     argv[#argv + 1], argv[#argv + 2] = flag, value
   end

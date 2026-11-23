@@ -175,6 +175,8 @@ pub const App = struct {
     panels: frame_layout.Panels = .{},
     /// The project folder's name for the breadcrumb.
     project_bytes: [PROJECT_NAME_BYTES_MAX]u8 = undefined,
+    project_root_bytes: [std.fs.max_path_bytes]u8 = undefined,
+    project_root_len: u16 = 0,
     project_len: u8 = 0,
     focus: Pane = .sidebar,
     /// The open session's timeline.
@@ -467,6 +469,16 @@ pub const App = struct {
         const len = @min(name.len, PROJECT_NAME_BYTES_MAX);
         @memcpy(app.project_bytes[0..len], name[0..len]);
         app.project_len = @intCast(len);
+    }
+
+    pub fn set_project_root(app: *App, path: []const u8) void {
+        if (path.len > app.project_root_bytes.len) return;
+        @memcpy(app.project_root_bytes[0..path.len], path);
+        app.project_root_len = @intCast(path.len);
+    }
+
+    pub fn project_root(app: *const App) []const u8 {
+        return app.project_root_bytes[0..app.project_root_len];
     }
 
     pub fn project_name(app: *const App) []const u8 {
@@ -1537,12 +1549,7 @@ pub const App = struct {
                 .spacing = app.spacing,
                 .width = center.width,
             });
-            if (app.view.take_source()) |target| {
-                if (app.files.open(target)) {
-                    app.show_files();
-                    ctx.refresh(@src());
-                }
-            }
+            if (app.view.take_source()) |target| app.open_source(ctx, target);
         }
         const session = app.current() orelse "";
         const pending = &app.pending;
@@ -2134,6 +2141,29 @@ pub const App = struct {
             ctx.refresh(@src());
             return;
         }
+    }
+
+    fn open_source(app: *App, ctx: *Context, target: @import("markdown.zig").SourceTarget) void {
+        var source = target;
+        source.path = ymir_client.diff.relative_path(target.path, app.project_root());
+        if (app.diff.focus_recorded(source.path, source.line)) {
+            if (!app.panels.shown(.right)) app.toggle_side(.right);
+        } else if (app.files.open(source)) {
+            app.show_files();
+            if (app.current() != null and app.diff.source == .pending) {
+                app.diff.probe_source = true;
+                app.diff_pending = true;
+            }
+        } else return;
+        ctx.refresh(@src());
+    }
+
+    pub fn use_recorded_source(app: *App) void {
+        if (!app.diff.probe_source) return;
+        app.diff.probe_source = false;
+        if (app.diff.surface != .files) return;
+        const path = app.files.open_path() orelse return;
+        if (app.diff.focus_recorded(path, app.files.reveal_line)) app.files.open_len = 0;
     }
 
     fn show_files(app: *App) void {

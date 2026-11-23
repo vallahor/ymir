@@ -1,23 +1,27 @@
-# real --text PLAIN
-# The right tab strip is drawn before the center strip. Its plus opens the Files view.
+# real --tool-name edit --tool-args plain_edit.json --text `./plain-file.txt:3` --delay 450
 size 1400 900
 wait "=Send a prompt to start"
-type "Check this plain folder"
+type "Change the plain file"
 key enter
-wait "=PLAIN" 20000
-wait "=Changes"
-wait "=Not a git repository"
+wait "=No recorded patches."
+wait "=plain-file.txt:3" 20000
+wait "=All recorded edits"
+wait "=plain-file.txt"
+wait "=Plain-folder file contents."
+wait "=Edited plain folder contents."
+expect "=3"
+expect-not "No recorded patches."
+click "=plain-file.txt"
+wait-gone "=Edited plain folder contents."
+click "=plain-file.txt:3"
+wait "=Edited plain folder contents."
+expect "=All recorded edits"
+expect "=3"
 expect-not "vcs/diff failed:"
 click "<Plus>"
 wait "=Files"
 click "=Files"
 wait "=plain-file.txt"
 click "=plain-file.txt"
-wait "Plain-folder file contents."
-click "<Plus>"
-wait "=Diff"
-click "=Diff"
-wait "=Changes"
-wait "=Not a git repository"
-expect-not "vcs/diff failed:"
+wait "=Edited plain folder contents."
 quit

@@ -3057,7 +3057,7 @@ fn file_chip_action(
     const target = ctx.target_of(chip) orelse return;
     if (!ymui.element.clicked(ctx, @src(), target)) return;
     if (diff) |changes| {
-        if (changes.find_path(source.path) != null) {
+        if (changes.source != .recorded and changes.find_path(source.path) != null) {
             try changes.reveal_file(ctx, chip, source.path);
             changes.surface = .diff;
             return;
