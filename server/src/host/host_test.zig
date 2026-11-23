@@ -81,7 +81,14 @@ const StubStarter = struct {
     session: [32]u8 = undefined,
     session_len: usize = 0,
 
-    const vtable: host.Starter.VTable = .{ .start = start };
+    exit_status: ?host.Exit = null,
+
+    const vtable: host.Starter.VTable = .{ .start = start, .exit = exit };
+
+    fn exit(context: *anyopaque, _: []const u8) ?host.Exit {
+        const self: *const StubStarter = @ptrCast(@alignCast(context));
+        return self.exit_status;
+    }
 
     fn starter(self: *StubStarter) host.Starter {
         return .{ .context = self, .vtable = &vtable };
@@ -129,7 +136,7 @@ test "host: the wire id is the app's wire id" {
     try testing.expectEqualStrings("604a29dd20369bf7", &host.wire_id());
 }
 
-test "host: handshake, forwarding, an ask and raw fan-out through the socket" {
+test "host: handshake, forwarding, an ask, raw fan-out and runner exit through the socket" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -162,7 +169,7 @@ test "host: handshake, forwarding, an ask and raw fan-out through the socket" {
     var resolved = try project.resolve(gpa, io, root, true);
     defer resolved.deinit(gpa);
 
-    var stub: StubStarter = .{};
+    var stub: StubStarter = .{ .exit_status = .{ .code = 7, .signal = 0 } };
     var ready: Ready = .{};
     var system_clock: SystemClock = .init(io);
     var code: u8 = 99;
@@ -362,6 +369,24 @@ test "host: handshake, forwarding, an ask and raw fan-out through the socket" {
         "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32003,\"message\":\"this client may " ++
             "only read the session\",\"data\":{\"kind\":\"forbidden\",\"need\":\"admin\"}}}",
         try viewer.expect("\"id\":3,"),
+    );
+
+    // On runner exit, a pending request fails and the subscriber gets the status notice.
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":90,\"method\":\"session/read\",\"params\":" ++
+        "{\"session\":\"s_1\"}}\n");
+    _ = try runner.expect("\"method\":\"session/read\"");
+    try testing.expectEqual(@as(c_int, 0), c.shutdown(runner.fd, c.SHUT.WR));
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":90,\"error\":{\"code\":-32603,\"message\":" ++
+            "\"the session runner exited\",\"data\":{\"kind\":\"internal\"}}}",
+        try client.expect("\"id\":90,"),
+    );
+    const status = try client.expect("\"type\":\"status.updated\"");
+    const data_at = std.mem.find(u8, status, "\"data\":") orelse return error.NoStatusData;
+    try testing.expectEqualStrings(
+        "\"data\":{\"busy\":false,\"status_line\":\"the session runner exited\"," ++
+            "\"x-ymir/exit\":{\"code\":7,\"signal\":0}}}}",
+        status[data_at..],
     );
 
     host.request_stop();
@@ -975,6 +1000,53 @@ test "host: a second host for the same state folder stops before it listens; the
     lock.release();
 }
 test "host workers: a start request row gets its reply row through the host's bell" {
+    try worker_start_and_mail(null);
+}
+
+const WorkerExitFixture = struct {
+    script: []const u8,
+    reason: []const u8,
+};
+
+test "host workers: the parent gets the exit code with no stderr reason" {
+    try worker_start_and_mail(.{
+        .script = "exit 7\n",
+        .reason = "the agent exited (code 7) before finishing",
+    });
+}
+
+test "host workers: the parent gets the last meaningful stderr line and exit code" {
+    try worker_start_and_mail(.{
+        .script = "printf '%4200s\\n' '' >&2\n" ++
+            "printf 'first\\n  Error: boom  \\r\\n  ^~~ \\n  at stack frame\\nNode.js v22\\n' >&2\n" ++
+            "exit 12\n",
+        .reason = "the agent exited (code 12) before finishing: Error: boom",
+    });
+}
+
+test "host workers: the parent gets a signal without stderr" {
+    try worker_start_and_mail(.{
+        .script = "kill -TERM $$\n",
+        .reason = "the agent exited (code 0) before finishing: killed by signal 15",
+    });
+}
+
+test "host workers: the parent gets a signal with the last stderr reason" {
+    try worker_start_and_mail(.{
+        .script = "printf 'last words\\n' >&2\nkill -TERM $$\n",
+        .reason = "the agent exited (code 0) before finishing: killed by signal 15 · last words",
+    });
+}
+
+test "host workers: the parent gets the worker runner's interrupted turn reason and code" {
+    try worker_start_and_mail(.{
+        .script = "printf '%s\\n' '{\"type\":\"end\",\"status\":\"interrupted\",\"text\":" ++
+            "\"the turn was interrupted\"}'\nexit 6\n",
+        .reason = "the agent exited (code 6) before finishing: the turn was interrupted",
+    });
+}
+
+fn worker_start_and_mail(exit: ?WorkerExitFixture) !void {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -993,13 +1065,25 @@ test "host workers: a start request row gets its reply row through the host's be
         .{std.mem.readInt(u32, &random, .little)},
     );
     try std.Io.Dir.cwd().createDirPath(io, base);
-    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch |err| {
+        std.log.warn("cannot remove worker test folder: {t}", .{err});
+    };
     const root = try paths.real_path(gpa, io, base);
     defer gpa.free(root);
     const listen_dir = try paths.join(gpa, .native, &.{ root, "l" });
     defer gpa.free(listen_dir);
     var resolved = try project.resolve(gpa, io, root, true);
     defer resolved.deinit(gpa);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const worker_exe: []const u8 = if (exit) |fixture| executable: {
+        const path = try paths.join(arena, .native, &.{ root, "fake_worker" });
+        const script = try std.mem.concat(arena, u8, &.{ "#!/bin/sh\n", fixture.script });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = script });
+        try testing.expectEqual(@as(c_int, 0), c.chmod(try arena.dupeSentinel(u8, path, 0), 0o755));
+        break :executable path;
+    } else "";
 
     // project.db exists before the host starts, so the host opens its scheduler at once.
     const db_path = try paths.project_file(gpa, .native, root, .project_db);
@@ -1013,13 +1097,14 @@ test "host workers: a start request row gets its reply row through the host's be
 
     var stub: StubStarter = .{};
     var ready: Ready = .{};
-    var system_clock: SystemClock = .init(io);
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1_000 };
     var code: u8 = 99;
     const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
         .listen_dir = listen_dir,
         .projects = &.{.{ .id = &resolved.id, .root = root }},
         .starter = stub.starter(),
-        .clock = system_clock.clock(),
+        .clock = clock.clock(),
+        .worker_exe = worker_exe,
         .build = "test",
         .ready = Ready.on_ready,
         .ready_context = &ready,
@@ -1041,7 +1126,7 @@ test "host workers: a start request row gets its reply row through the host's be
     const ports = try db_module.bell_ports(db, requests.SCHEDULER_BELL, &ports_buffer);
     try testing.expectEqual(@as(usize, 1), ports.len);
 
-    var run: Run = .{};
+    var run: Run = .{ .restart = .temporary, .worktree = false };
     defer run.deinit(gpa);
     try run.set(gpa, "id", "yw_host1");
     try run.set(gpa, "parent", "sup:s_1");
@@ -1052,7 +1137,7 @@ test "host workers: a start request row gets its reply row through the host's be
         gpa,
         "sup:s_1",
         .{ .kind = .start, .run = run },
-        system_clock.clock().wall_ms(),
+        clock.clock().wall_ms(),
     );
     var bell = try Bell.open(io);
     defer bell.close(io);
@@ -1067,6 +1152,29 @@ test "host workers: a start request row gets its reply row through the host's be
     var got = reply orelse return error.NoReply;
     defer got.deinit(gpa);
     try testing.expectEqualStrings("{\"ok\":true,\"id\":\"yw_host1\",\"error\":\"\"}", got.text);
+
+    if (exit) |fixture| {
+        const expected = try arena.print(
+            "[ymir_worker FAILED] **worker** (runId `yw_host1`, exit 1) one (died: {s})" ++
+                " · cause crash\n\nIt was temporary: not restarted.\n" ++
+                "Usage: 0 turns, 0 tokens, 0 s active; answer cost own: cost unknown; " ++
+                "subtree: cost unknown (excludes summaries and keepwarm)\n\n" ++
+                "Status: failed: crash\nNext: read its error; resume it once the cause is fixed, " ++
+                "or do the task another way\n\n",
+            .{fixture.reason},
+        );
+        for (0..6000) |_| {
+            const mails = try db_module.mail_take(db, gpa, "sup:s_1", 10);
+            defer db_module.Mail.free_all(gpa, mails);
+            if (mails.len == 0) {
+                sleep_ms(5);
+                continue;
+            }
+            try testing.expectEqual(@as(usize, 1), mails.len);
+            try testing.expectEqualStrings(expected, mails[0].text);
+            break;
+        } else return error.NoNotice;
+    }
 
     host.request_stop();
     thread.join();

@@ -131,9 +131,9 @@ pub const Msg = union(enum) {
     /// `usage`: the model calls of the turn; they count before the end, so the end's usage
     /// event has them.
     turn_ended: struct { run: u32, end: TurnEnd, usage: run_module.Usage = .{} },
-    /// The runner process went away before its turn ended. `why`: its exit (a signal, the
-    /// last stderr line); its end cause is `run.cause_of_death(why)`.
-    exited: struct { run: u32, why: []const u8 = "" },
+    /// The runner went away before its turn ended. Code -1 means the status is unknown.
+    /// The end cause comes from the raw reason, before the exit code goes into the notice.
+    exited: struct { run: u32, code: i64 = -1, why: []const u8 = "" },
     cancel: struct { run: u32 },
     /// A person pauses a live run: its process ends and it sleeps until a resume.
     pause: struct { run: u32 },
@@ -307,7 +307,7 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
         .exited => |e| {
             const run = actor.get(e.run);
             if (run.state != .running) return;
-            try actor.died(e.run, run_module.cause_of_death(e.why), e.why, now_ms, out);
+            try actor.died(e.run, e.code, e.why, now_ms, out);
         },
         .cancel => |c| {
             const run = actor.get(c.run);
@@ -566,12 +566,13 @@ fn limit_clear(actor: *Actor, index: u32) error{OutOfMemory}!void {
 fn died(
     actor: *Actor,
     index: u32,
-    cause: EndCause,
+    code: i64,
     why: []const u8,
     now_ms: i64,
     out: *Effects,
 ) Error!void {
     const run = actor.get(index);
+    const cause = run_module.cause_of_death(why);
     if (run.restart == .transient and !run.released) {
         if (cause == .host_restart) {
             const spent = run.retries.counts[@backingInt(cause)];
@@ -579,23 +580,28 @@ fn died(
                 try actor.retry_run(index, cause, out);
                 return;
             }
-            return actor.end(index, .died, cause, why, now_ms, out);
-        }
-        if (now_ms - run.window_at > actor.config.restart_window_ms) {
-            run.window_at = now_ms;
-            run.window_n = 0;
-        }
-        if (run.window_n < actor.config.restart_max) {
-            if (run.resume_text.len == 0) try run.set(actor.gpa, "resume_text", RETRY_TEXT);
-            run.window_n += 1;
-            run.restarts += 1;
-            run.cause = cause;
-            actor.requeue(index);
-            try out.add(.{ .persist = index });
-            return;
+        } else {
+            if (now_ms - run.window_at > actor.config.restart_window_ms) {
+                run.window_at = now_ms;
+                run.window_n = 0;
+            }
+            if (run.window_n < actor.config.restart_max) {
+                if (run.resume_text.len == 0) try run.set(actor.gpa, "resume_text", RETRY_TEXT);
+                run.window_n += 1;
+                run.restarts += 1;
+                run.cause = cause;
+                actor.requeue(index);
+                try out.add(.{ .persist = index });
+                return;
+            }
         }
     }
-    try actor.end(index, .died, cause, why, now_ms, out);
+    const message = if (why.len > 0)
+        try actor.gpa.print("the agent exited (code {d}) before finishing: {s}", .{ code, why })
+    else
+        try actor.gpa.print("the agent exited (code {d}) before finishing", .{code});
+    defer actor.gpa.free(message);
+    try actor.end(index, .died, cause, message, now_ms, out);
 }
 
 /// A failure that will resume gives up its slot, but does not tell its parent or clean up.
@@ -1274,11 +1280,12 @@ test "workers actor: a death takes its cause from its exit text, else crash" {
     const b = try f.admit("yw_b", "sup:s1", .{});
     try f.send(.{ .exited = .{
         .run = b,
+        .code = 0,
         .why = "killed by signal 9 · connection reset by peer",
     } });
     try testing.expectEqual(EndCause.connection, f.actor.get(b).cause);
     try testing.expectEqualStrings(
-        "killed by signal 9 · connection reset by peer",
+        "the agent exited (code 0) before finishing: killed by signal 9 · connection reset by peer",
         f.actor.get(b).@"error",
     );
     const c = try f.admit("yw_c", "sup:s1", .{});

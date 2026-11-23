@@ -4274,6 +4274,78 @@ test "runner process: a worker's first prompt carries the start evidence; its fi
     try testing.expect(std.mem.find(u8, output, explore.HEAD) == null);
 }
 
+// A crash that the scheduler can restart gives the next provider call the recovery notice.
+test "runner process: the next provider request gets the crash resume text" {
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const fake = @import("../providers/fake.zig");
+    const Actor = @import("../workers/actor.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var actor: Actor = .init(arena, .{});
+    defer actor.deinit();
+    var effects: Actor.Effects = .{};
+    var run_row: WorkerRun = .{};
+    try run_row.set(arena, "id", "yw_1");
+    try run_row.set(arena, "task", "first brief");
+    try actor.receive(.{ .admit = run_row }, 1_000, &effects);
+    effects = .{};
+    try actor.receive(.{ .exited = .{ .run = 0, .code = 7 } }, 1_001, &effects);
+    const resume_prompt = try worker_prompt(arena, root, actor.get(0).*);
+
+    const replies = [_]fake.Reply{.{ .script = .{ .text = "resumed" } }};
+    var provider = try fake.Server.init(io, 0, &replies);
+    defer provider.deinit(io, gpa);
+    var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
+    defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
+    var url_buffer: [64]u8 = undefined;
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("YMIR_PROVIDER_FAKE_URL", provider.url(&url_buffer));
+    var clock: SystemClock = .init(io);
+    var models: Models = .init(gpa, io, clock.clock(), &env, false, .{
+        .descriptor = undefined,
+        .model = "",
+        .session = "yw_1",
+        .parts = .{ .cwd = root, .date = "2026-11-23" },
+        .keepwarm = false,
+    });
+    defer models.deinit();
+    const agent = models.agent();
+    try agent.select_model("fake/m");
+    try agent.prompt(resume_prompt);
+    for (0..5000) |_| {
+        const output = agent.next() orelse return error.NoModelOutput;
+        switch (output) {
+            .pending => try io.sleep(.fromMilliseconds(2), .awake),
+            .done => break,
+            .failure => return error.ModelFailure,
+            else => {},
+        }
+    } else return error.ModelTimeout;
+    try serving.await(io);
+
+    const Request = struct { messages: []const struct {
+        role: []const u8,
+        content: []const u8 = "",
+    } };
+    try testing.expectEqual(1, provider.bodies.items.len);
+    const request = try codec.decode(Request, arena, provider.bodies.items[0], null);
+    const message = request.messages[request.messages.len - 1];
+    try testing.expectEqualStrings("user", message.role);
+    try testing.expectEqualStrings(
+        "You were interrupted (your process stopped). " ++
+            "Go on with the task from where you were; do not redo finished steps.",
+        message.content,
+    );
+}
+
 /// A runner's codemode call through the production path: the session catalog gets the
 /// coordination that `open_coordination` opens for the run, and a fake provider asks for one
 /// codemode call. Must not move after `init`.

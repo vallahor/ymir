@@ -47,7 +47,7 @@ const STDOUT_MAX: u32 = STDOUT_LINE_MAX + Child.STDOUT_BURST_MAX;
 comptime {
     std.debug.assert(STDOUT_MAX > Child.STDOUT_BURST_MAX);
 }
-const STDERR_MAX: u32 = 16 * 1024;
+const STDERR_MAX: u32 = 4 * 1024;
 /// A killed worker runner gets this long to stop before the kill.
 const STOP_GRACE_NS: u64 = 2 * std.time.ns_per_s;
 /// Passes of `start_pending` per call; the rest waits for the next slice.
@@ -891,6 +891,7 @@ fn start_options(
         .cwd = cwd,
         .capture_max = STDOUT_MAX,
         .stderr_capture_max = STDERR_MAX,
+        .stderr_tail = true,
         .stdout_flow = true,
     };
 }
@@ -933,6 +934,11 @@ fn finish(h: *Host, proc: *Proc) void {
         } } } });
         return;
     }
+    const code: i64 = switch (end) {
+        .exited, .crashed => |code| code,
+        .signaled => 0,
+        .failed_start => unreachable,
+    };
     const output = child.stdout.data.items;
     const msg: Actor.Msg = if (wire.find_end(arena, output)) |line| switch (line.status) {
         .completed => .{ .turn_ended = .{
@@ -952,7 +958,11 @@ fn finish(h: *Host, proc: *Proc) void {
                     .{ index, err },
                 );
             };
-            break :interrupted .{ .exited = .{ .run = index, .why = clip(line.text) } };
+            break :interrupted .{ .exited = .{
+                .run = index,
+                .code = code,
+                .why = clip(line.text),
+            } };
         },
         .failed => .{ .turn_ended = .{ .run = index, .end = .{ .failed = .{
             .cause = line.cause(),
@@ -964,24 +974,24 @@ fn finish(h: *Host, proc: *Proc) void {
             .end = .{ .failed = .{ .cause = .start, .@"error" = clip(text) } },
         } }
     else
-        .{ .exited = .{ .run = index, .why = exit_why(arena, child) } };
+        .{ .exited = .{ .run = index, .code = code, .why = exit_why(arena, child) } };
     project.scheduler.send_end(msg);
 }
 
 /// Why a runner went away: "killed by signal N", then " · " and its last stderr line.
 fn exit_why(arena: std.mem.Allocator, child: *const Child) []const u8 {
-    const stderr = std.mem.trimEnd(u8, child.stderr.data.items, " \t\r\n");
-    const last = std.mem.trim(
-        u8,
-        stderr[if (std.mem.findLast(u8, stderr, "\n")) |at| at + 1 else 0..],
-        " \t\r",
-    );
+    var stderr = child.stderr.data.items;
+    if (stderr.len == STDERR_MAX) {
+        // The first line at the capture limit may start in the middle of a line.
+        if (std.mem.findScalar(u8, stderr, '\n')) |at| stderr = stderr[at + 1 ..];
+    }
+    const last = last_exit_line(stderr);
     return switch (child.end.?) {
         // Out of memory keeps what is known without a new text: the run still ends.
         .signaled => |signal| if (last.len > 0)
             arena.print(
                 "killed by signal {d} · {s}",
-                .{ signal, clip(last) },
+                .{ signal, last },
             ) catch |err| switch (err) {
                 error.OutOfMemory => last,
             }
@@ -989,7 +999,7 @@ fn exit_why(arena: std.mem.Allocator, child: *const Child) []const u8 {
             arena.print("killed by signal {d}", .{signal}) catch |err| switch (err) {
                 error.OutOfMemory => "",
             },
-        else => clip(last),
+        else => last,
     };
 }
 
@@ -1029,6 +1039,20 @@ fn take_usage(h: *Host, proc: *Proc) void {
     }
     // Reads stdout again when it waits and has room now.
     child.take_stdout(0);
+}
+
+/// Stack frames, source markers and the runtime version do not explain the exit.
+fn last_exit_line(stderr: []const u8) []const u8 {
+    var lines = std.mem.splitBackwardsScalar(u8, stderr, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, &std.ascii.whitespace);
+        if (trimmed.len == 0) continue;
+        if (std.mem.startsWith(u8, trimmed, "at ")) continue;
+        if (std.mem.startsWith(u8, trimmed, "Node.js v")) continue;
+        if (std.mem.trim(u8, trimmed, "^~ ").len == 0) continue;
+        return trimmed;
+    }
+    return "";
 }
 
 fn clip(text: []const u8) []const u8 {
