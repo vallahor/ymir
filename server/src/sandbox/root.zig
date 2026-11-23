@@ -2,7 +2,7 @@
 //! start API for agent processes, the network allowlist and its proxy.
 
 pub const profile = @import("profile.zig");
-pub const Profile = profile.Profile;
+pub const Profile = profile;
 pub const seatbelt = @import("seatbelt.zig");
 pub const bwrap = @import("bwrap.zig");
 pub const guard = @import("guard.zig");

@@ -22,7 +22,7 @@ const End = process.child.End;
 const guard_module = @import("../sandbox/guard.zig");
 const Guard = guard_module.Guard;
 const Capabilities = guard_module.Capabilities;
-const Profile = @import("../sandbox/profile.zig").Profile;
+const Profile = @import("../sandbox/profile.zig");
 const fd_module = @import("../loop/fd.zig");
 const procs = @import("../harness/procs.zig");
 

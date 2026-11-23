@@ -51,7 +51,7 @@ const Searcher = @import("../search/backends.zig");
 const tools_module = @import("../agent/tools.zig");
 const file_undo = @import("../agent/file_undo.zig");
 const guard_module = @import("../sandbox/guard.zig");
-const profile_module = @import("../sandbox/profile.zig");
+const Profile = @import("../sandbox/profile.zig");
 const net = @import("../sandbox/net.zig");
 const proxy_module = @import("../sandbox/proxy.zig");
 const policy_layers = @import("../policy/layers.zig");
@@ -709,7 +709,13 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     // The Claude Code backend: on the child route its child starts at the session's open,
     // under the shells' sandbox with the network on and Claude's own trees writable.
     const claude_own = try claude_settings.own_trees(arena, folders.home, init.environ_map.get("CLAUDE_CONFIG_DIR") orelse "");
-    var claude_profile: ?profile_module.Profile = if (session_tools.start_profile()) |profile| claude_settings.sandbox_profile(profile, claude_own) else null;
+    var claude_profile: ?Profile = if (session_tools.start_profile()) |profile|
+        claude_settings.sandbox_profile(
+            profile,
+            claude_own,
+        )
+    else
+        null;
     var claude_agent: claude_module.ClaudeAgent = .init(gpa, io, system_clock.clock(), .{
         .env = shell_env,
         .path_env = init.environ_map.get("PATH") orelse "",
@@ -1802,10 +1808,10 @@ fn env_of(arena: std.mem.Allocator, map: *const std.process.Environ.Map) error{O
 const SessionTools = struct {
     allowlist: net.Allowlist,
     /// The `sandbox_net` mode.
-    net_mode: profile_module.NetMode,
+    net_mode: Profile.NetMode,
     proxy: proxy_module.Proxy,
     proxy_on: bool,
-    profiles: [1]?profile_module.Profile,
+    profiles: [1]?Profile,
     /// The user's `sandbox` switch; the shells ask it at each command.
     sandbox: SandboxSetting,
     /// The sandbox of the MCP stdio servers too.
@@ -1859,7 +1865,7 @@ const SessionTools = struct {
             } else |_| {}
         }
         errdefer if (session_tools.proxy_on) session_tools.proxy.deinit(io);
-        const profile = try profile_module.build(arena, io, .{
+        const profile = try Profile.build(arena, io, .{
             .write = &.{inputs.root},
             .home = inputs.home,
             .temp = inputs.temp,
@@ -1902,7 +1908,7 @@ const SessionTools = struct {
 
     /// The profile of a child that starts now and runs on (the claude child, an MCP server):
     /// null when the switch is off.
-    fn start_profile(session_tools: *SessionTools) ?profile_module.Profile {
+    fn start_profile(session_tools: *SessionTools) ?Profile {
         return if (session_tools.sandbox.on()) session_tools.profiles[0] else null;
     }
 
@@ -1918,17 +1924,20 @@ const SessionTools = struct {
     }
 
     /// The `sandbox_net` setting as a mode; the default is the allowlist.
-    fn net_mode_of(value: settings_layers.Value) profile_module.NetMode {
+    fn net_mode_of(value: settings_layers.Value) Profile.NetMode {
         const json = value.value orelse return .allowlist;
         const text = settings_layers.plain_string(json) orelse return .allowlist;
-        return profile_module.NetMode.parse(text) orelse .allowlist;
+        return Profile.NetMode.parse(text) orelse .allowlist;
     }
 
     /// The policy's `deny file.write` and `deny file.read` paths; the profile keeps the ones
     /// that name a tree, the code check keeps the rest.
-    fn deny_of(arena: std.mem.Allocator, policy: *const policy_layers.Policy) error{OutOfMemory}![]const profile_module.DenyPattern {
+    fn deny_of(
+        arena: std.mem.Allocator,
+        policy: *const policy_layers.Policy,
+    ) error{OutOfMemory}![]const Profile.DenyPattern {
         var paths_denied: std.ArrayList(policy_layers.DenyPath) = .empty;
-        var out: std.ArrayList(profile_module.DenyPattern) = .empty;
+        var out: std.ArrayList(Profile.DenyPattern) = .empty;
         inline for (.{ policy_action.Kind.file_write, policy_action.Kind.file_read }) |kind| {
             paths_denied.clearRetainingCapacity();
             try policy.deny_paths(arena, kind, &paths_denied);

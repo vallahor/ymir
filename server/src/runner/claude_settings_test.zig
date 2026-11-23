@@ -5,7 +5,7 @@ const testing = std.testing;
 const claude_settings = @import("claude_settings.zig");
 const policy_layers = @import("../policy/layers.zig");
 const Policy = policy_layers.Policy;
-const Profile = @import("../sandbox/profile.zig").Profile;
+const Profile = @import("../sandbox/profile.zig");
 
 const ROOTS: policy_layers.Roots = .{ .home = "/h", .project = "/p", .workspace = "/p", .tmp = "/t" };
 

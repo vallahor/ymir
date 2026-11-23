@@ -37,7 +37,7 @@ const lsp_tool = @import("../lsp/tool.zig");
 const languages = @import("../settings/languages.zig");
 const mcp = @import("../mcp/root.zig");
 const guard_module = @import("../sandbox/guard.zig");
-const profile_module = @import("../sandbox/profile.zig");
+const Profile = @import("../sandbox/profile.zig");
 const Host = @import("../plugin/host.zig");
 const plugin_registry = @import("../plugin/registry.zig");
 const Coordination = @import("coordination.zig").Coordination;
@@ -73,10 +73,10 @@ pub const Inputs = struct {
     guard: guard_module.Guard,
     /// The sandbox profile of the language servers and the grammar compiles; null: the
     /// sandbox is off.
-    profile: ?*const profile_module.Profile,
+    profile: ?*const Profile,
     /// The session's network (`sandbox_net` and its allowlist): a grammar download host must
     /// pass it. Null: an empty list.
-    net_mode: profile_module.NetMode = .allowlist,
+    net_mode: Profile.NetMode = .allowlist,
     allowlist: ?*const net.Allowlist = null,
     /// The `auto_download` setting: off, nothing downloads or compiles by itself.
     auto_download: bool = false,

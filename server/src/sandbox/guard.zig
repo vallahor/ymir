@@ -17,7 +17,7 @@ const Loop = @import("../loop/loop.zig").Loop;
 const Token = @import("../loop/loop.zig").Token;
 const Clock = @import("../clock.zig").Clock;
 const profile_module = @import("profile.zig");
-const Profile = profile_module.Profile;
+const Profile = profile_module;
 const seatbelt = @import("seatbelt.zig");
 const bwrap = @import("bwrap.zig");
 
