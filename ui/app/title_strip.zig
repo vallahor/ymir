@@ -158,6 +158,8 @@ fn crumb_part(
     const id = try ctx.make_id(src, .none);
     const hit = try ymui.element.interact(ctx, src, id, .{
         .tab = if (selectable) .stop else null,
+        // Shift+Tab from a pane without widget focus must not land on its inactive prompt.
+        .tab_index = 1,
     });
     const width = @min(ctx.text_size(.ui, text).width + sizes.crumb_extra, sizes.crumb_max);
     try ymui.element.box_open(ctx, id, .{
