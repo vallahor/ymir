@@ -3,9 +3,10 @@
 //!
 //! In a private scratch directory export `git archive eaf1910 server/src` and put a copy of
 //! policy_portability_observe.zig in that export's server/src. With OLD set to the export:
-//!   zig test -j1 -fllvm --test-filter 'policy portability:' --dep baseline \
+//!   zig test -j1 -fllvm --test-filter 'policy portability:' --dep baseline --dep state_paths \
 //!     -Mroot=server/src/policy_portability_test.zig \
-//!     -Mbaseline=$OLD/server/src/policy_portability_observe.zig
+//!     -Mbaseline=$OLD/server/src/policy_portability_observe.zig \
+//!     -Mstate_paths=shared/state_paths.zig
 //! To run the original named assertions, test the observation adapter in each tree with
 //! --test-filter 'bash parse:' --test-filter 'inline code:' --test-filter 'resolve:'.
 const std = @import("std");
