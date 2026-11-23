@@ -162,10 +162,10 @@ pub fn toggle(ctx: *Context, src: SourceLocation, text: []const u8, on: *bool, o
     const hit = try element.interact(ctx, src, id, .{ .disabled = options.disabled, .tab_index = options.tab_index });
     const flipped = hit.fired();
     if (flipped) on.* = !on.*;
-    var row = element.resolve(ctx, .subtle, .xs, hit.states(false, options.disabled));
-    // The track paints the checked look; the switch owns the checked state.
-    row.states.on = on.*;
-    try element.styled_open(ctx, id, row, .{
+    const states = hit.states(on.*, options.disabled);
+    // Both the track and the label are clickable. Only the track changes its surface.
+    try element.box_open(ctx, id, .{
+        .states = states,
         .overlay_border = true,
         .align_y = .center,
         .gap = .md,
@@ -173,11 +173,7 @@ pub fn toggle(ctx: *Context, src: SourceLocation, text: []const u8, on: *bool, o
         .semantic = .toggle,
         .accessible_label = text,
     });
-    var track = element.resolve(ctx, .toggle, .none, .{
-        .hover = hit.hovered,
-        .on = on.*,
-        .disabled = options.disabled,
-    });
+    var track = element.resolve(ctx, .toggle, .xs, states);
     const track_id = try ctx.make_id(src, .{ .text = "track" });
     const pixel = ctx.metrics.unit == .pixel;
     const scale = ctx.metrics.line / 20;
@@ -198,7 +194,10 @@ pub fn toggle(ctx: *Context, src: SourceLocation, text: []const u8, on: *bool, o
     });
     ctx.close();
     ctx.close();
-    _ = try element.label(ctx, src, text, .{ .color = row.text(), .wrap = .none });
+    const color: command.ColorToken = if (options.disabled)
+        .faint
+    else if (hit.ring) .strong else .text;
+    _ = try element.label(ctx, src, text, .{ .color = color, .wrap = .none });
     ctx.close();
     return flipped;
 }
@@ -243,7 +242,9 @@ pub fn segmented(
         }
     }
     const pixel = ctx.metrics.unit == .pixel;
-    var frame = element.resolve(ctx, .segmented, .none, hit.states(false, options.disabled));
+    var group_states = hit.states(false, options.disabled);
+    if (pixel) group_states.focus = false;
+    var frame = element.resolve(ctx, .segmented, .none, group_states);
     if (pixel) frame.radius = .group;
     try element.styled_open(ctx, id, frame, .{
         .height = if (pixel) .{ .fixed = 28 * ctx.metrics.line / 20 } else .fit,
@@ -258,11 +259,14 @@ pub fn segmented(
         const option_hit = try element.interact(ctx, src, option_id, .{ .tab = null, .disabled = options.disabled });
         if (option_hit.clicked) selected.* = @intCast(index);
         const chosen = selected.* == index;
-        var look = element.resolve(ctx, .segment, .xs, option_hit.states(chosen, options.disabled));
+        var states = option_hit.states(chosen, options.disabled);
+        states.focus = pixel and chosen and hit.ring;
+        var look = element.resolve(ctx, .segment, .xs, states);
         if (pixel) look.radius = .inner;
         try element.styled_open(ctx, option_id, look, .{
             .padding = if (pixel) .none else .xs,
             .padding_x = if (pixel) .row_gap else null,
+            .overlay_border = pixel,
             .height = if (pixel) .grow else .fit,
             .align_y = .center,
             .semantic = .choice,

@@ -371,11 +371,14 @@ pub const Resolved = struct {
 
 pub fn resolve(ctx: *const Context, style_id: StyleId, padding: metrics.Space, states: States) Resolved {
     const style = ctx.options.theme.style_of(style_id);
-    const look = style.resolve(states);
+    var look = style.resolve(states);
+    const border = style.border_kind(&ctx.metrics, padding, states);
+    // A one-line terminal control has no cells for a ring; use its focus fill instead.
+    if (ctx.metrics.unit == .cell and states.focus and border == .none) look.fill = .hover;
     return .{
         .states = states,
         .look = look,
-        .border = style.border_kind(&ctx.metrics, padding, states),
+        .border = border,
         .radius = style.radius,
     };
 }

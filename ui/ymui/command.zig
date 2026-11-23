@@ -27,6 +27,10 @@ pub const ColorToken = enum(u8) {
     surface,
     raised,
     border,
+    /// A neutral control edge under the pointer.
+    border_hot,
+    /// Keyboard and field focus. Distinct from the decorative active accent.
+    focus_ring,
     text,
     muted,
     accent,

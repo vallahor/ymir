@@ -80,6 +80,89 @@ test "ymui gallery: both text button hit boxes contain the full horizontal inset
     }
 }
 
+// A source-side record: use the resolved drawing commands, not style declarations or a bitmap.
+fn record_control(
+    writer: *std.Io.Writer,
+    frame: *const @import("command.zig").Frame,
+    box: metrics.Rect,
+    id: @import("id.zig").Id,
+    children: bool,
+) !void {
+    for (frame.commands) |*item| {
+        const data = frame.user_data(item) orelse continue;
+        if (data.id != id) {
+            if (!children or !box.contains(item.box.center())) continue;
+            if (item.box.width > box.width or item.box.height > box.height) continue;
+        }
+        const color = switch (item.kind) {
+            .rectangle => |fill| fill.color,
+            .border => |stroke| stroke.color,
+            else => continue,
+        };
+        try writer.print(" {t}:#{x:0>2}{x:0>2}{x:0>2}{x:0>2}", .{
+            item.kind, color.r, color.g, color.b, color.a,
+        });
+        if (item.kind == .border) {
+            const sides = item.kind.border.width;
+            try std.testing.expectEqual(sides.left, sides.right);
+            try std.testing.expectEqual(sides.left, sides.top);
+            try std.testing.expectEqual(sides.left, sides.bottom);
+            try writer.print("/{d}", .{sides.left});
+        }
+    }
+    try writer.writeByte('\n');
+}
+
+test "ymui gallery: resolved control paint in normal, hot and keyboard focus states" {
+    const Layer = enum { page, popup, modal, toast };
+    const targets = [_]struct { []const u8, Layer }{
+        .{ "save", .page },   .{ "cancel", .page },     .{ "off", .page },
+        .{ "add", .page },    .{ "menu", .page },       .{ "close", .page },
+        .{ "wrap", .page },   .{ "compact", .page },    .{ "mode", .page },
+        .{ "name", .page },   .{ "notes", .page },      .{ "item_1", .page },
+        .{ "item_2", .page }, .{ "menu_card", .popup }, .{ "copy", .popup },
+        .{ "modal", .modal }, .{ "modal_ok", .modal },  .{ "modal_cancel", .modal },
+        .{ "toast", .toast },
+    };
+    for ([_]f32{ 1, 2 }) |density| {
+        var record: std.Io.Writer.Allocating = .init(gpa);
+        defer record.deinit();
+        for (targets) |target| {
+            const tag, const layer = target;
+            const ctx = try Context.create(gpa, .{ .reduce_motion = true });
+            defer ctx.destroy(gpa);
+            var t: Testing = .init(gpa, pixel_metrics.with_density(density));
+            defer t.deinit();
+            var gallery: Gallery = .{ .menu_open = layer == .popup, .modal_open = layer == .modal };
+            _ = try t.settle(ctx, &gallery);
+            const id = ctx.find_tag(tag) orelse return error.TagNotFound;
+            const State = enum { normal, hot, focus };
+            for (std.enums.values(State)) |state| {
+                switch (state) {
+                    .normal => {},
+                    .hot => try t.move_to(ctx, tag),
+                    .focus => {
+                        try t.push(.{ .motion = .{ .position = .{ .x = 0, .y = 0 } } });
+                        ctx.focus_from_keyboard(id, @src());
+                    },
+                }
+                _ = try t.settle(ctx, &gallery);
+                const frame = try @import("renderer.zig").run_frame(ctx, &t, &gallery);
+                const box = ctx.box_of(id) orelse return error.BoxNotFound;
+                const children = for (frame.data) |data| {
+                    if (data.id == id) {
+                        break data.semantic == .toggle or data.semantic == .segmented;
+                    }
+                } else false;
+                try record.writer.print("{s} {t}", .{ tag, state });
+                try record_control(&record.writer, &frame, box, id, children);
+            }
+        }
+        const expected = @embedFile("testdata/gallery_styles.txt");
+        try std.testing.expectEqualStrings(expected, record.written());
+    }
+}
+
 fn expect_measured_rows(frame_metrics: Metrics, compare: bool) !void {
     const ctx = try Context.create(gpa, .{ .view_compare = compare });
     defer ctx.destroy(gpa);

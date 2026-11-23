@@ -86,9 +86,9 @@ fn cell_color(source: command.ColorSource, color: Rgba) cells.Color {
 fn terminal_fill_mods(token: command.ColorToken) cells.Mods {
     return switch (token) {
         .selection, .text_selection => .{ .reverse = true },
-        .focus => .{ .bold = true },
+        .focus, .focus_ring => .{ .bold = true },
         .hover => .{ .underline = .single },
-        .none, .background, .surface, .raised, .border, .text, .muted, .accent => .{},
+        .none, .background, .surface, .raised, .border, .border_hot, .text, .muted, .accent => .{},
         .danger, .success, .warning, .diff_add, .diff_remove, .strong, .faint, .scrim => .{},
     };
 }
