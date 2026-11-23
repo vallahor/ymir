@@ -7,7 +7,7 @@ const types = @import("types.zig");
 const stream = @import("stream.zig");
 const descriptor_mod = @import("descriptor.zig");
 const codec = @import("../wire/codec.zig");
-const document = @import("../wire/document.zig");
+const Document = @import("../wire/document.zig");
 
 const Request = types.Request;
 const Descriptor = descriptor_mod.Descriptor;
@@ -299,7 +299,7 @@ fn stop_of(reason: ?FinishReason) types.StopReason {
 pub fn parse(state: *stream.State, frame: []const u8) stream.Error!void {
     if (std.mem.eql(u8, std.mem.trim(u8, frame, " "), "[DONE]")) return finish_stop(state);
     const doc = (try state.parse(frame)) orelse return;
-    const root: document.Index = .root;
+    const root: Document.Index = .root;
     if (doc.tag(root) != .object) return;
     if (stream.get(&doc, root, "error")) |failure| {
         var message = stream.string(&doc, stream.get(&doc, failure, "message"));
@@ -322,7 +322,7 @@ pub fn parse(state: *stream.State, frame: []const u8) stream.Error!void {
     }
 }
 
-fn choice(state: *stream.State, doc: *const document.Document, at: document.Index) stream.Error!void {
+fn choice(state: *stream.State, doc: *const Document, at: Document.Index) stream.Error!void {
     const delta = stream.get(doc, at, "delta");
     const reasoning = stream.string(doc, stream.get(doc, delta, "reasoning_content"));
     if (reasoning.len > 0) try state.emit(.{ .thinking_delta = reasoning });
@@ -360,7 +360,7 @@ pub fn finish_stop(state: *stream.State) stream.Error!void {
     try state.emit(.{ .stop = reason });
 }
 
-fn class_of_event(doc: *const document.Document, failure: document.Index) types.ErrorClass {
+fn class_of_event(doc: *const Document, failure: Document.Index) types.ErrorClass {
     if (stream.integer(doc, stream.get(doc, failure, "code"))) |code| {
         if (code == 429 or code >= 500) return .retryable;
     }
@@ -376,9 +376,9 @@ fn class_of_event(doc: *const document.Document, failure: document.Index) types.
 /// The usage chunk. The cached tokens come in three dialects: OpenAI
 /// (`prompt_tokens_details.cached_tokens`), DeepSeek (`prompt_cache_hit_tokens`) and Moonshot
 /// (`cached_tokens`). `input` is `prompt_tokens` without them.
-pub fn usage_of(doc: *const document.Document, usage: document.Index) types.Usage {
+pub fn usage_of(doc: *const Document, usage: Document.Index) types.Usage {
     var out: types.Usage = .{};
-    const fields = [_]?document.Index{
+    const fields = [_]?Document.Index{
         stream.get(doc, stream.get(doc, usage, "prompt_tokens_details"), "cached_tokens"),
         stream.get(doc, usage, "prompt_cache_hit_tokens"),
         stream.get(doc, usage, "cached_tokens"),

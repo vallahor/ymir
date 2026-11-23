@@ -13,10 +13,10 @@ const helpers_module = @import("../codemode/helpers.zig");
 const clock_module = @import("../clock.zig");
 const store = @import("../store/store.zig");
 const db_module = @import("../workers/db.zig");
-const bell_module = @import("../workers/bell.zig");
-const bus_module = @import("../workers/bus.zig");
+const Bell = @import("../workers/bell.zig");
+const Bus = @import("../workers/bus.zig");
 const requests = @import("../workers/requests.zig");
-const tools = @import("../workers/tools.zig");
+const Coordinator = @import("../workers/tools.zig");
 const run_module = @import("../workers/run.zig");
 const planner = @import("../workers/planner.zig");
 const ymir_db_module = @import("../store/ymir_db.zig");
@@ -39,12 +39,12 @@ db: db_module.Db,
 planner_db: db_module.Db,
 /// Null: ymir.db did not open; decisions{} has no records.
 ymir_db: ?db_module.Db,
-bell: bell_module.Bell,
+bell: Bell,
 reply_timeout_ms: i64,
 root: []const u8,
 session_db: []const u8,
-coordinator: tools.Coordinator,
-coord: tools.CoordCatalog = undefined,
+coordinator: Coordinator,
+coord: Coordinator.CoordCatalog = undefined,
 coord_ready: bool = false,
 /// The user's question card of ask_user{}; null: this run has none (a worker).
 ask_card: ?*ask_card_module.Card = null,
@@ -65,7 +65,7 @@ pub const Options = struct {
     project_db: [:0]const u8,
     planner_db: [:0]const u8,
     /// Who calls: a worker's run id, or `sup:<session>` for a session runner.
-    caller: tools.Caller,
+    caller: Coordinator.Caller,
     reply_timeout_ms: i64 = REPLY_TIMEOUT_MS,
     /// ymir.db, where decisions{} reads the user's earlier answers; null: none.
     ymir_db: ?[:0]const u8 = null,
@@ -85,7 +85,7 @@ pub fn open(coordination: *Coordination, gpa: Allocator, io: std.Io, clock: cloc
     errdefer db.close();
     var planner_db = try store.open(.planner, options.planner_db, .read_write, &refusal);
     errdefer planner_db.close();
-    var bell = try bell_module.Bell.open(io);
+    var bell = try Bell.open(io);
     errdefer bell.close(io);
     try db_module.bell_put(db, bell.port(), options.caller.id, own_pid());
     // Last: nothing after it fails, so it needs no errdefer.
@@ -299,7 +299,7 @@ fn bad_args(arena: Allocator, helper: helpers_module.Helper, err: ArgsError) All
 }
 
 /// A call of the coordinator; its text joins its details, the helper's result table.
-fn forward(coordination: *Coordination, arena: Allocator, name: tools.Name, args: anytype) Allocator.Error!catalog_module.Result {
+fn forward(coordination: *Coordination, arena: Allocator, name: Coordinator.Name, args: anytype) Allocator.Error!catalog_module.Result {
     return coordination.coordinator.call(arena, name, try std.json.Stringify.valueAlloc(arena, args, .{}));
 }
 
@@ -1285,7 +1285,7 @@ fn ring_of(coordination: *Coordination, who: []const u8) void {
 }
 
 /// The errors of the stores and the host requests that a helper call meets.
-const FailError = tools.RequestError || planner.Error;
+const FailError = Coordinator.RequestError || planner.Error;
 
 fn failed(arena: Allocator, name: []const u8, err: FailError) Allocator.Error!catalog_module.Result {
     if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -1302,12 +1302,12 @@ fn pattern_of(arena: Allocator, cwd: []const u8, path: []const u8) Allocator.Err
 }
 
 /// The errors of `db_module.claim_take`.
-const ClaimFailError = db_module.Error || bus_module.ClaimError;
+const ClaimFailError = db_module.Error || Bus.ClaimError;
 
 fn claim_failed(arena: Allocator, err: ClaimFailError) Allocator.Error!catalog_module.Result {
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    if (err == error.TooManyClaims) return .{ .text = try std.fmt.allocPrint(arena, "claim refused: the project has {d} claims (holds and wants), the most it keeps; release claims you are done with", .{bus_module.CLAIMS_MAX}), .failed = true };
-    if (err == error.PatternTooLong) return .{ .text = try std.fmt.allocPrint(arena, "claim refused: a path longer than {d} bytes", .{bus_module.PATTERN_BYTES_MAX}), .failed = true };
+    if (err == error.TooManyClaims) return .{ .text = try std.fmt.allocPrint(arena, "claim refused: the project has {d} claims (holds and wants), the most it keeps; release claims you are done with", .{Bus.CLAIMS_MAX}), .failed = true };
+    if (err == error.PatternTooLong) return .{ .text = try std.fmt.allocPrint(arena, "claim refused: a path longer than {d} bytes", .{Bus.PATTERN_BYTES_MAX}), .failed = true };
     return .{ .text = try std.fmt.allocPrint(arena, "claim failed: {t}", .{err}), .failed = true };
 }
 
@@ -1319,7 +1319,7 @@ fn wait(context: *anyopaque, timeout_ms: i64) void {
 
 /// Writes the caller's context (its session.db history) as the session.db of run `id`, in
 /// the run's folder where the host starts its runner.
-fn seed_context(context: *anyopaque, arena: Allocator, id: []const u8) tools.SeedError!void {
+fn seed_context(context: *anyopaque, arena: Allocator, id: []const u8) Coordinator.SeedError!void {
     const coordination: *Coordination = @ptrCast(@alignCast(context));
     if (coordination.session_db.len == 0 or coordination.root.len == 0) return error.NoContext;
     const folder = try paths.run_file(arena, .native, coordination.root, .run, id);
@@ -1338,7 +1338,7 @@ fn seed_context(context: *anyopaque, arena: Allocator, id: []const u8) tools.See
 }
 
 /// Writes the request row, rings the host and waits for the reply row.
-fn request(context: *anyopaque, arena: Allocator, req: requests.Request) tools.RequestError!requests.Reply {
+fn request(context: *anyopaque, arena: Allocator, req: requests.Request) Coordinator.RequestError!requests.Reply {
     const coordination: *Coordination = @ptrCast(@alignCast(context));
     const call = try requests.send(coordination.db, arena, coordination.coordinator.caller.id, req, coordination.clock.wall_ms());
     var ports_buffer: [HOST_PORTS_MAX]u16 = undefined;
@@ -1359,7 +1359,7 @@ fn own_pid() i64 {
 
 const testing = std.testing;
 const codemode = @import("../codemode/codemode.zig");
-const scheduler_module = @import("../workers/scheduler.zig");
+const Scheduler = @import("../workers/scheduler.zig");
 
 const Empty = struct {
     fn list(_: *anyopaque) []const catalog_module.Tool {
@@ -1377,8 +1377,8 @@ const Empty = struct {
 /// rows and rings the caller's bell, as the host's loop does.
 const TestHost = struct {
     db: db_module.Db,
-    bell: bell_module.Bell,
-    scheduler: scheduler_module.Scheduler = undefined,
+    bell: Bell,
+    scheduler: Scheduler = undefined,
     context: u8 = 0,
     stop: std.atomic.Value(bool) = .init(false),
     /// Non-empty: each running consultant ends its turn with this answer.
@@ -1432,7 +1432,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
     var system_clock: clock_module.SystemClock = .init(io);
 
     var refusal: store.Refusal = .{};
-    var host: TestHost = .{ .db = try store.open(.project, project_db, .read_write, &refusal), .bell = try bell_module.Bell.open(io) };
+    var host: TestHost = .{ .db = try store.open(.project, project_db, .read_write, &refusal), .bell = try Bell.open(io) };
     defer host.db.close();
     defer host.bell.close(io);
     try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
@@ -1465,7 +1465,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
         gpa,
         arena.allocator(),
         tools_catalog,
-        "return tools.start({task=\"t\", name=\"late\"}, {expect=\"fail\"})",
+        "return Coordinator.start({task=\"t\", name=\"late\"}, {expect=\"fail\"})",
         .{ .stop = &stop },
     );
     try testing.expect(std.mem.find(u8, lost.text, "NoReply") != null);
@@ -1482,7 +1482,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
         gpa,
         arena.allocator(),
         tools_catalog,
-        "return tools.start{task=\"build it\", name=\"builder\", " ++
+        "return Coordinator.start{task=\"build it\", name=\"builder\", " ++
             "policy={rules={{deny=\"exec git push *\"}}}}",
         .{ .stop = &stop },
     );
@@ -1524,7 +1524,7 @@ test "runner coordination: done{} of a worker with 2 commits and one dirty file 
     var refusal: store.Refusal = .{};
     var host: TestHost = .{
         .db = try store.open(.project, project_db, .read_write, &refusal),
-        .bell = try bell_module.Bell.open(io),
+        .bell = try Bell.open(io),
     };
     defer host.db.close();
     defer host.bell.close(io);
@@ -1749,7 +1749,7 @@ test "risk review: wait{} on a held worker ends only at the release and gives th
     const clock = system_clock.clock();
 
     var refusal: store.Refusal = .{};
-    var host: TestHost = .{ .db = try store.open(.project, project_db, .read_write, &refusal), .bell = try bell_module.Bell.open(io) };
+    var host: TestHost = .{ .db = try store.open(.project, project_db, .read_write, &refusal), .bell = try Bell.open(io) };
     defer host.db.close();
     defer host.bell.close(io);
     host.scheduler = .init(gpa, host.db, clock, .{
@@ -1853,7 +1853,7 @@ test "runner coordination: consult{} with context=full seeds the consultant with
     }
 
     var refusal: store.Refusal = .{};
-    var host: TestHost = .{ .db = try store.open(.project, project_db, .read_write, &refusal), .bell = try bell_module.Bell.open(io), .answer = "Use the bell." };
+    var host: TestHost = .{ .db = try store.open(.project, project_db, .read_write, &refusal), .bell = try Bell.open(io), .answer = "Use the bell." };
     defer host.db.close();
     defer host.bell.close(io);
     try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());

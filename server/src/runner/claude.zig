@@ -27,7 +27,7 @@ const policy_layers = @import("../policy/layers.zig");
 const Clock = @import("../clock.zig").Clock;
 const secret_mask = @import("../agent/secret_mask.zig");
 const claude_settings = @import("claude_settings.zig");
-const plugin_registry = @import("../plugin/registry.zig");
+const Registry = @import("../plugin/registry.zig");
 
 const IS_WINDOWS = builtin.os.tag == .windows;
 const Fd = stdio.Fd;
@@ -135,7 +135,7 @@ pub const Route = enum { native, child };
 
 /// The route of a claude-code session with the published plugin set `entries`: native when an
 /// enabled provider plugin has the `claude-subscription` strategy.
-pub fn route_of(entries: []const plugin_registry.Entry) Route {
+pub fn route_of(entries: []const Registry.Entry) Route {
     for (entries) |entry| {
         if (entry.descriptor != .provider) continue;
         const strategy = entry.descriptor.provider.credential_strategy orelse continue;
@@ -155,7 +155,7 @@ pub const BackendAgent = struct {
     native: agent_module.Agent,
     claude: *ClaudeAgent,
     /// The published plugin set; null: no plugins, so the child route.
-    registry: ?*const plugin_registry.Registry = null,
+    registry: ?*const Registry = null,
     /// The registry generation of `route`; null: not settled yet.
     generation: ?u32 = null,
 

@@ -13,8 +13,8 @@ const FakeClock = @import("../clock.zig").FakeClock;
 const SystemClock = @import("../clock.zig").SystemClock;
 const test_options = @import("test_options");
 const plugin_descriptor = @import("../plugin/descriptor.zig");
-const plugin_registry = @import("../plugin/registry.zig");
-const plugin_host = @import("../plugin/host.zig");
+const Registry = @import("../plugin/registry.zig");
+const Host = @import("../plugin/host.zig");
 const PolicyGate = @import("../policy/gate.zig").PolicyGate;
 const policy_layers = @import("../policy/layers.zig");
 const workers_db = @import("../workers/db.zig");
@@ -63,7 +63,12 @@ const Fixture = struct {
         return fixture.open_agent(fixture.claude.agent(), backend, null);
     }
 
-    fn open_agent(fixture: *Fixture, agent: agent_module.Agent, backend: claude_module.Backend, plugins: ?*plugin_host.Host) !Runner {
+    fn open_agent(
+        fixture: *Fixture,
+        agent: agent_module.Agent,
+        backend: claude_module.Backend,
+        plugins: ?*Host,
+    ) !Runner {
         return Runner.open(testing.allocator, testing.io, &fixture.out.writer, .{
             .root = fixture.root,
             .session = "s_1",
@@ -444,7 +449,7 @@ test "runner claude: trust restart: the trust ends the idle child, and the next 
 }
 
 /// Publishes one plugin with the one provider `provider`.
-fn publish_provider(registry: *plugin_registry.Registry, provider: plugin_descriptor.Provider) !void {
+fn publish_provider(registry: *Registry, provider: plugin_descriptor.Provider) !void {
     var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
     defer scratch.deinit();
     const descriptors = [_]plugin_descriptor.Descriptor{.{ .provider = provider }};
@@ -452,7 +457,7 @@ fn publish_provider(registry: *plugin_registry.Registry, provider: plugin_descri
 }
 
 /// A turn of "hi" in a claude-code session whose published plugin set is `registry`.
-fn route_turn(fixture: *Fixture, fake: *agent_module.FakeAgent, registry: *const plugin_registry.Registry) !void {
+fn route_turn(fixture: *Fixture, fake: *agent_module.FakeAgent, registry: *const Registry) !void {
     var backend_agent: claude_module.BackendAgent = .{ .native = fake.agent(), .claude = &fixture.claude, .registry = registry };
     var runner = try fixture.open_agent(backend_agent.agent(), .@"claude-code", null);
     defer runner.close();
@@ -469,7 +474,7 @@ test "runner claude: route native: a claude-subscription provider plugin runs th
     defer fixture.deinit();
     var fake: agent_module.FakeAgent = .init(testing.allocator);
     defer fake.deinit();
-    var registry: plugin_registry.Registry = .init(testing.allocator, &.{});
+    var registry: Registry = .init(testing.allocator, &.{});
     defer registry.deinit();
     try publish_provider(&registry, .{ .id = "claude-subscription", .wire = .anthropic, .base = "https://api.anthropic.com", .credential_strategy = .@"claude-subscription", .override = true });
     try route_turn(&fixture, &fake, &registry);
@@ -484,7 +489,7 @@ test "runner claude: route child: without a claude-subscription provider plugin 
     defer fixture.deinit();
     var fake: agent_module.FakeAgent = .init(testing.allocator);
     defer fake.deinit();
-    var registry: plugin_registry.Registry = .init(testing.allocator, &.{});
+    var registry: Registry = .init(testing.allocator, &.{});
     defer registry.deinit();
     try publish_provider(&registry, .{ .id = "plain", .wire = .anthropic, .base = "https://x" });
     try route_turn(&fixture, &fake, &registry);
@@ -499,7 +504,7 @@ test "runner claude: route provider: the child route's session provider is claud
     defer fixture.deinit();
     var fake: agent_module.FakeAgent = .init(testing.allocator);
     defer fake.deinit();
-    var registry: plugin_registry.Registry = .init(testing.allocator, &.{});
+    var registry: Registry = .init(testing.allocator, &.{});
     defer registry.deinit();
     var backend_agent: claude_module.BackendAgent = .{ .backend = .@"claude-code", .native = fake.agent(), .claude = &fixture.claude, .registry = &registry };
     try backend_agent.refresh();
@@ -529,7 +534,7 @@ test "runner claude: route reload: a plugin reload that enables a claude-subscri
     try fixture.tmp.dir.createDirPath(testing.io, "source");
     try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.json", .data = ROUTE_MANIFEST });
     try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.lua", .data = ROUTE_ENTRY });
-    var host: plugin_host.Host = try .init(testing.allocator, testing.io, .{
+    var host: Host = try .init(testing.allocator, testing.io, .{
         .plugins_dir = try std.fs.path.join(arena, &.{ fixture.root, "plugins" }),
         .store_path = try std.fs.path.join(arena, &.{ fixture.root, "plugins.db" }),
         .root = fixture.root,

@@ -23,13 +23,13 @@ const catalog_module = @import("../codemode/catalog.zig");
 const AgentTool = @import("../codemode/agent_tool.zig");
 const codemode_module = @import("../codemode/codemode.zig");
 const description = @import("../codemode/description.zig");
-const InstallTools = @import("../syntax/install_tools.zig").InstallTools;
+const InstallTools = @import("../syntax/install_tools.zig");
 const net = @import("../sandbox/net.zig");
 const tooling = @import("../codemode/tooling.zig");
-const installer = @import("../syntax/installer.zig");
-const TreeFinder = @import("../syntax/tree_finder.zig").TreeFinder;
+const Store = @import("../syntax/installer.zig");
+const TreeFinder = @import("../syntax/tree_finder.zig");
 const scout_tool = @import("../scout/tool.zig");
-const scout_store = @import("../scout/store.zig");
+const RecallStore = @import("../scout/store.zig");
 const DiskTree = @import("../scout/tree.zig").DiskTree;
 const lsp_servers = @import("../lsp/servers.zig");
 const lsp_client = @import("../lsp/client.zig");
@@ -37,9 +37,9 @@ const lsp_tool = @import("../lsp/tool.zig");
 const languages = @import("../settings/languages.zig");
 const mcp = @import("../mcp/root.zig");
 const guard_module = @import("../sandbox/guard.zig");
-const profile_module = @import("../sandbox/profile.zig");
-const plugin_host = @import("../plugin/host.zig");
-const plugin_registry = @import("../plugin/registry.zig");
+const Profile = @import("../sandbox/profile.zig");
+const Host = @import("../plugin/host.zig");
+const Registry = @import("../plugin/registry.zig");
 const Coordination = @import("coordination.zig");
 const stream_module = @import("../codemode/stream.zig");
 const checks_config = @import("../codemode/checks_config.zig");
@@ -73,16 +73,16 @@ pub const Inputs = struct {
     guard: guard_module.Guard,
     /// The sandbox profile of the language servers and the grammar compiles; null: the
     /// sandbox is off.
-    profile: ?*const profile_module.Profile,
+    profile: ?*const Profile,
     /// The session's network (`sandbox_net` and its allowlist): a grammar download host must
     /// pass it. Null: an empty list.
-    net_mode: profile_module.NetMode = .allowlist,
+    net_mode: Profile.NetMode = .allowlist,
     allowlist: ?*const net.Allowlist = null,
     /// The `auto_download` setting: off, nothing downloads or compiles by itself.
     auto_download: bool = false,
     session: []const u8,
     /// The session's plugins; it outlives the catalog. Null: no plugin tools.
-    plugins: ?*plugin_host.Host = null,
+    plugins: ?*Host = null,
     /// The coordination tools (start{}, msg, wait and the others), put on top of the catalog
     /// that codemode calls; it outlives the catalog. Null: none.
     coordination: ?*Coordination = null,
@@ -100,11 +100,11 @@ pub const SessionCatalog = struct {
     io: Io,
     harness: *Harness,
     install: InstallTools,
-    store: installer.Store,
+    store: Store,
     trees: TreeFinder,
     root_dir: Io.Dir,
     disk: DiskTree,
-    recalls: scout_store.Store,
+    recalls: RecallStore,
     harness_view: HarnessView,
     scout: scout_tool.Scout,
     scout_catalog: scout_tool.ScoutCatalog,
@@ -155,7 +155,7 @@ pub const SessionCatalog = struct {
         session.root_dir = try Io.Dir.cwd().openDir(io, inputs.root, .{});
         errdefer session.root_dir.close(io);
         session.disk = .{ .io = io, .root = session.root_dir };
-        session.recalls = .init(gpa, tag[0..scout_store.TAG_BYTES].*);
+        session.recalls = .init(gpa, tag[0..RecallStore.TAG_BYTES].*);
         errdefer session.recalls.deinit();
         try session.servers.start(.{ .gpa = gpa, .io = io, .clock = inputs.clock, .guard = inputs.guard, .profile = inputs.profile, .env = inputs.env });
         errdefer session.servers.deinit();
@@ -378,7 +378,7 @@ const AgentTools = struct {
     mcp_count: usize,
     codemode: *AgentTool,
     /// The session's plugins; null: no plugin tools.
-    host: ?*plugin_host.Host,
+    host: ?*Host,
     schemas: []const types.ToolSchema = &.{},
     /// Holds `schemas` and the plugin tool texts.
     memory: std.heap.ArenaAllocator,
@@ -404,7 +404,7 @@ const AgentTools = struct {
         gpa: Allocator,
         mcp_set: *mcp.tools.Set,
         codemode: *AgentTool,
-        host: ?*plugin_host.Host,
+        host: ?*Host,
     ) Allocator.Error!AgentTools {
         var out: AgentTools = .{ .gpa = gpa, .inner = mcp_set.tools(), .mcp_count = mcp_set.entries.len, .codemode = codemode, .host = host, .memory = .init(gpa), .texts = .init(gpa) };
         errdefer out.memory.deinit();
@@ -485,7 +485,7 @@ const AgentTools = struct {
 
     /// The harness schemas, the plugin tools of `entries`, the MCP schemas, then codemode's.
     /// The pin holds `PIN_TOOLS_MAX` tools at most: plugin tools past it are left out.
-    fn make_schemas(agent_tools: *AgentTools, entries: []const plugin_registry.Entry) Allocator.Error!void {
+    fn make_schemas(agent_tools: *AgentTools, entries: []const Registry.Entry) Allocator.Error!void {
         var next: std.heap.ArenaAllocator = .init(agent_tools.gpa);
         errdefer next.deinit();
         const arena = next.allocator();
@@ -505,7 +505,7 @@ const AgentTools = struct {
             if (plugin_tools == room) break;
             const tool = entry.descriptor.tool;
             out.appendAssumeCapacity(.{
-                .name = try plugin_registry.tool_name(arena, entry.plugin, tool.id),
+                .name = try Registry.tool_name(arena, entry.plugin, tool.id),
                 .description = try arena.dupe(u8, tool.description),
                 .schema = try arena.dupe(u8, tool.input_schema),
             });
@@ -551,7 +551,7 @@ const AgentTools = struct {
         };
         if (agent_tools.host) |host| {
             // The agent's gate has checked the call as the action `mcp <plugin>/<tool>`.
-            if (plugin_registry.split_tool_name(call.name) != null) {
+            if (Registry.split_tool_name(call.name) != null) {
                 const outcome = host.call_tool(arena, call.name, call.args_json) catch return .{ .text = "out of memory", .is_error = true };
                 return .{ .text = outcome.text, .is_error = outcome.is_error };
             }
@@ -679,7 +679,7 @@ const PluginCatalog = struct {
     inner: Catalog,
     /// The count of MCP tools at the end of `inner`'s list.
     mcp_count: usize,
-    host: ?*plugin_host.Host,
+    host: ?*Host,
     /// The inner harness tools, the plugin tools of `generation`, then the inner MCP tools.
     tools: []const Tool = &.{},
     /// Holds `tools` and the plugin tool names.
@@ -696,7 +696,7 @@ const PluginCatalog = struct {
 
     const VTABLE: Catalog.VTable = .{ .list = list, .start = start, .wait = wait };
 
-    fn init(gpa: Allocator, inner: Catalog, mcp_count: usize, host: ?*plugin_host.Host) PluginCatalog {
+    fn init(gpa: Allocator, inner: Catalog, mcp_count: usize, host: ?*Host) PluginCatalog {
         var out: PluginCatalog = .{ .gpa = gpa, .inner = inner, .mcp_count = mcp_count, .host = host, .memory = .init(gpa), .slots = undefined };
         for (&out.slots) |*slot| slot.* = .{ .memory = .init(gpa) };
         return out;
@@ -724,7 +724,7 @@ const PluginCatalog = struct {
         return plugin_catalog.tools;
     }
 
-    fn make_tools(plugin_catalog: *PluginCatalog, host: *plugin_host.Host) Allocator.Error![]const Tool {
+    fn make_tools(plugin_catalog: *PluginCatalog, host: *Host) Allocator.Error![]const Tool {
         var next: std.heap.ArenaAllocator = .init(plugin_catalog.gpa);
         errdefer next.deinit();
         const arena = next.allocator();
@@ -738,7 +738,7 @@ const PluginCatalog = struct {
             if (entry.descriptor != .tool) continue;
             const tool = entry.descriptor.tool;
             out.appendAssumeCapacity(.{
-                .name = try std.fmt.allocPrint(arena, "{s}{s}{s}{s}", .{ plugin_registry.TOOL_PREFIX, entry.plugin, plugin_registry.SEPARATOR, tool.id }),
+                .name = try std.fmt.allocPrint(arena, "{s}{s}{s}{s}", .{ Registry.TOOL_PREFIX, entry.plugin, Registry.SEPARATOR, tool.id }),
                 .description = try arena.dupe(u8, tool.description),
                 .schema_json = try arena.dupe(u8, tool.input_schema),
                 // A plugin tool is not read-only: it counts as an effect.
@@ -755,7 +755,7 @@ const PluginCatalog = struct {
     fn start(context: *anyopaque, name: []const u8, args_json: []const u8, structured: bool, stop: *const std.atomic.Value(bool)) catalog_module.StartError!CallId {
         const plugin_catalog: *PluginCatalog = @ptrCast(@alignCast(context));
         const host = plugin_catalog.host orelse return plugin_catalog.inner.start(name, args_json, structured, stop);
-        if (plugin_registry.split_tool_name(name) == null) {
+        if (Registry.split_tool_name(name) == null) {
             const id = try plugin_catalog.inner.start(name, args_json, structured, stop);
             assert(@backingInt(id) & PLUGIN_BIT == 0);
             return id;
@@ -963,7 +963,7 @@ test "session catalog: plugin calls in a codemode script pass the policy gate on
     try tmp.dir.createDirPath(testing.io, "source");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.json", .data = PLUGIN_MANIFEST });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.lua", .data = PLUGIN_ENTRY });
-    var host: plugin_host.Host = try .init(testing.allocator, testing.io, .{
+    var host: Host = try .init(testing.allocator, testing.io, .{
         .plugins_dir = try std.fs.path.join(arena, &.{ base, "plugins" }),
         .store_path = try std.fs.path.join(arena, &.{ base, "plugins.db" }),
         .root = base,
@@ -1029,7 +1029,7 @@ test "session catalog: the plugin tool list follows a reload" {
     try tmp.dir.createDirPath(testing.io, "source");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.json", .data = PLUGIN_MANIFEST });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.lua", .data = PLUGIN_ENTRY });
-    var host: plugin_host.Host = try .init(testing.allocator, testing.io, .{
+    var host: Host = try .init(testing.allocator, testing.io, .{
         .plugins_dir = try std.fs.path.join(arena, &.{ base, "plugins" }),
         .store_path = try std.fs.path.join(arena, &.{ base, "plugins.db" }),
         .root = base,
@@ -1103,12 +1103,12 @@ test "session catalog: tool order: the model's tools are harness, then plugin, t
 }
 
 /// A host with the demo plugin installed, trusted, enabled and published.
-fn demo_host(tmp: *std.testing.TmpDir, arena: Allocator) !*plugin_host.Host {
+fn demo_host(tmp: *std.testing.TmpDir, arena: Allocator) !*Host {
     const base = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
     try tmp.dir.createDirPath(testing.io, "source");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.json", .data = PLUGIN_MANIFEST });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.lua", .data = PLUGIN_ENTRY });
-    const host = try arena.create(plugin_host.Host);
+    const host = try arena.create(Host);
     host.* = try .init(testing.allocator, testing.io, .{
         .plugins_dir = try std.fs.path.join(arena, &.{ base, "plugins" }),
         .store_path = try std.fs.path.join(arena, &.{ base, "plugins.db" }),
@@ -1142,7 +1142,7 @@ test "session catalog: a direct plugin call joins the model's tools and passes t
     try tmp.dir.createDirPath(testing.io, "source");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.json", .data = PLUGIN_MANIFEST });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.lua", .data = PLUGIN_ENTRY });
-    var host: plugin_host.Host = try .init(testing.allocator, testing.io, .{
+    var host: Host = try .init(testing.allocator, testing.io, .{
         .plugins_dir = try std.fs.path.join(arena, &.{ base, "plugins" }),
         .store_path = try std.fs.path.join(arena, &.{ base, "plugins.db" }),
         .root = base,

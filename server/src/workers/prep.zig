@@ -12,6 +12,8 @@
 //! repository list `<root>/.ymir/worktree-include`, then the private list
 //! `<state root>/projects/<project folder>/worktree-include`.
 
+const Prep = @This();
+
 const std = @import("std");
 const Io = std.Io;
 const run_module = @import("run.zig");
@@ -21,7 +23,21 @@ const pool_module = @import("../loop/pool.zig");
 const Token = @import("../loop/loop.zig").Token;
 
 const Run = run_module.Run;
-const Scheduler = scheduler_module.Scheduler;
+const Scheduler = scheduler_module;
+
+gpa: std.mem.Allocator,
+io: Io,
+executor: Executor,
+/// The project root: the repository the trees branch from.
+root: []const u8,
+/// `<state root>/projects/<project folder>/worktree-include`, owned; empty: no state root.
+private_list: []const u8,
+/// Tokens `token_base + slot` come back from the executor.
+token_base: Token,
+jobs: [PREP_MAX]Job = @splat(.{}),
+memory: []u8,
+/// Run indices that wait for a free job, oldest first.
+waiting: std.ArrayList(u32) = .empty,
 
 /// Preparations at once; more wait for a free job.
 pub const PREP_MAX = 8;
@@ -98,115 +114,125 @@ const Job = struct {
     }
 };
 
-pub const Prep = struct {
+/// `state_root`: the global state folder (`~/.ymir`); empty: no private list.
+pub fn init(
     gpa: std.mem.Allocator,
     io: Io,
     executor: Executor,
-    /// The project root: the repository the trees branch from.
     root: []const u8,
-    /// `<state root>/projects/<project folder>/worktree-include`, owned; empty: no state root.
-    private_list: []const u8,
-    /// Tokens `token_base + slot` come back from the executor.
+    state_root: []const u8,
     token_base: Token,
-    jobs: [PREP_MAX]Job = @splat(.{}),
-    memory: []u8,
-    /// Run indices that wait for a free job, oldest first.
-    waiting: std.ArrayList(u32) = .empty,
+) error{OutOfMemory}!Prep {
+    const private_list = try private_list_path(gpa, state_root, root);
+    errdefer gpa.free(private_list);
+    const memory = try gpa.alloc(u8, PREP_MAX * JOB_MEMORY);
+    return .{
+        .gpa = gpa,
+        .io = io,
+        .executor = executor,
+        .root = root,
+        .private_list = private_list,
+        .token_base = token_base,
+        .memory = memory,
+    };
+}
 
-    /// `state_root`: the global state folder (`~/.ymir`); empty: no private list.
-    pub fn init(gpa: std.mem.Allocator, io: Io, executor: Executor, root: []const u8, state_root: []const u8, token_base: Token) error{OutOfMemory}!Prep {
-        const private_list = try private_list_path(gpa, state_root, root);
-        errdefer gpa.free(private_list);
-        const memory = try gpa.alloc(u8, PREP_MAX * JOB_MEMORY);
-        return .{ .gpa = gpa, .io = io, .executor = executor, .root = root, .private_list = private_list, .token_base = token_base, .memory = memory };
+/// Call it after the executor has no job of this Prep left.
+pub fn deinit(prep: *Prep) void {
+    prep.gpa.free(prep.private_list);
+    prep.gpa.free(prep.memory);
+    prep.waiting.deinit(prep.gpa);
+    prep.* = undefined;
+}
+
+pub fn preparer(prep: *Prep) scheduler_module.Preparer {
+    return .{ .context = prep, .begin_fn = begin_fn };
+}
+
+fn begin_fn(context: *anyopaque, index: u32, run: *const Run) void {
+    const prep: *Prep = @ptrCast(@alignCast(context));
+    prep.begin(index, run.id);
+}
+
+/// Takes a job for run `index`, else puts the run in the wait list.
+fn begin(prep: *Prep, index: u32, id: []const u8) void {
+    const slot = for (&prep.jobs, 0..) |*job, i| {
+        if (!job.used) break i;
+    } else {
+        prep.wait(index);
+        return;
+    };
+    const job = &prep.jobs[slot];
+    job.* = .{
+        .used = true,
+        .io = prep.io,
+        .index = index,
+        .root = prep.root,
+        .private_list = prep.private_list,
+        .memory = prep.memory[slot * JOB_MEMORY ..][0..JOB_MEMORY],
+    };
+    if (id.len > ID_MAX) {
+        job.outcome = .{ .failed = "the run id is too long" };
+        job.used = true;
+    } else {
+        @memcpy(job.id_buffer[0..id.len], id);
+        job.id_len = id.len;
     }
+    prep.executor.submit(.{
+        .run = run_job,
+        .context = job,
+        .token = prep.token_base + slot,
+    }) catch |err| switch (err) {
+        error.QueueFull, error.Stopping => {
+            job.* = .{};
+            prep.wait(index);
+        },
+    };
+}
 
-    /// Call it after the executor has no job of this Prep left.
-    pub fn deinit(prep: *Prep) void {
-        prep.gpa.free(prep.private_list);
-        prep.gpa.free(prep.memory);
-        prep.waiting.deinit(prep.gpa);
-        prep.* = undefined;
+/// Puts run `index` in the wait list. Without memory for it the run stays queued with no
+/// tree, and the log says so.
+fn wait(prep: *Prep, index: u32) void {
+    prep.waiting.append(prep.gpa, index) catch |err|
+        std.log.warn("workers: run {d} lost its place in the worktree queue: {t}", .{ index, err });
+}
+
+/// Answers whether `token` belongs to this Prep.
+pub fn owns(prep: *const Prep, token: Token) bool {
+    return token >= prep.token_base and token < prep.token_base + PREP_MAX;
+}
+
+/// On the scheduler's thread, after the executor gave `token` back: sends `prepared`
+/// and starts the next waiting run on the freed job.
+pub fn finish(prep: *Prep, scheduler: *Scheduler, token: Token) Scheduler.Error!void {
+    const job = &prep.jobs[@intCast(token - prep.token_base)];
+    std.debug.assert(job.used);
+    defer job.* = .{};
+    if (job.canceled) {
+        // Not the run's failure: it stays queued with no tree and waits for a job again.
+        // After the host's stop, the next host prepares it.
+        prep.wait(job.index);
+        return;
     }
+    // `run_job` sets the outcome on every other path.
+    try scheduler.send(.{ .prepared = .{ .run = job.index, .outcome = job.outcome.? } });
+    prep.retry(scheduler);
+}
 
-    pub fn preparer(prep: *Prep) scheduler_module.Preparer {
-        return .{ .context = prep, .begin_fn = begin_fn };
-    }
-
-    fn begin_fn(context: *anyopaque, index: u32, run: *const Run) void {
-        const prep: *Prep = @ptrCast(@alignCast(context));
+/// Starts the waiting runs that still need a tree, while jobs are free.
+pub fn retry(prep: *Prep, scheduler: *Scheduler) void {
+    var rounds: usize = 0;
+    while (prep.waiting.items.len > 0 and rounds < PREP_MAX) : (rounds += 1) {
+        const free = for (prep.jobs) |job| {
+            if (!job.used) break true;
+        } else false;
+        if (!free) return;
+        const index = prep.waiting.orderedRemove(0);
+        const run = scheduler.actor.get(index);
+        if (run.state != .queued or run.wt_path.len != 0) continue;
         prep.begin(index, run.id);
     }
-
-    /// Takes a job for run `index`, else puts the run in the wait list.
-    fn begin(prep: *Prep, index: u32, id: []const u8) void {
-        const slot = for (&prep.jobs, 0..) |*job, i| {
-            if (!job.used) break i;
-        } else {
-            prep.wait(index);
-            return;
-        };
-        const job = &prep.jobs[slot];
-        job.* = .{ .used = true, .io = prep.io, .index = index, .root = prep.root, .private_list = prep.private_list, .memory = prep.memory[slot * JOB_MEMORY ..][0..JOB_MEMORY] };
-        if (id.len > ID_MAX) {
-            job.outcome = .{ .failed = "the run id is too long" };
-            job.used = true;
-        } else {
-            @memcpy(job.id_buffer[0..id.len], id);
-            job.id_len = id.len;
-        }
-        prep.executor.submit(.{ .run = run_job, .context = job, .token = prep.token_base + slot }) catch |err| switch (err) {
-            error.QueueFull, error.Stopping => {
-                job.* = .{};
-                prep.wait(index);
-            },
-        };
-    }
-
-    /// Puts run `index` in the wait list. Without memory for it the run stays queued with no
-    /// tree, and the log says so.
-    fn wait(prep: *Prep, index: u32) void {
-        prep.waiting.append(prep.gpa, index) catch |err|
-            std.log.warn("workers: run {d} lost its place in the worktree queue: {t}", .{ index, err });
-    }
-
-    /// Answers whether `token` belongs to this Prep.
-    pub fn owns(prep: *const Prep, token: Token) bool {
-        return token >= prep.token_base and token < prep.token_base + PREP_MAX;
-    }
-
-    /// On the scheduler's thread, after the executor gave `token` back: sends `prepared`
-    /// and starts the next waiting run on the freed job.
-    pub fn finish(prep: *Prep, scheduler: *Scheduler, token: Token) Scheduler.Error!void {
-        const job = &prep.jobs[@intCast(token - prep.token_base)];
-        std.debug.assert(job.used);
-        defer job.* = .{};
-        if (job.canceled) {
-            // Not the run's failure: it stays queued with no tree and waits for a job again.
-            // After the host's stop, the next host prepares it.
-            prep.wait(job.index);
-            return;
-        }
-        // `run_job` sets the outcome on every other path.
-        try scheduler.send(.{ .prepared = .{ .run = job.index, .outcome = job.outcome.? } });
-        prep.retry(scheduler);
-    }
-
-    /// Starts the waiting runs that still need a tree, while jobs are free.
-    pub fn retry(prep: *Prep, scheduler: *Scheduler) void {
-        var rounds: usize = 0;
-        while (prep.waiting.items.len > 0 and rounds < PREP_MAX) : (rounds += 1) {
-            const free = for (prep.jobs) |job| {
-                if (!job.used) break true;
-            } else false;
-            if (!free) return;
-            const index = prep.waiting.orderedRemove(0);
-            const run = scheduler.actor.get(index);
-            if (run.state != .queued or run.wt_path.len != 0) continue;
-            prep.begin(index, run.id);
-        }
-    }
-};
+}
 
 /// One deadline for a whole `git` run: std's run then bounds every read by the same time.
 pub fn git_deadline(io: Io) Io.Timeout {

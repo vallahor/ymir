@@ -752,7 +752,7 @@ test "host workers: a start request row gets its reply row through the host's be
     const store = @import("../store/store.zig");
     const db_module = @import("../workers/db.zig");
     const requests = @import("../workers/requests.zig");
-    const bell_module = @import("../workers/bell.zig");
+    const Bell = @import("../workers/bell.zig");
     const Run = @import("../workers/run.zig").Run;
 
     var random: [4]u8 = undefined;
@@ -815,7 +815,7 @@ test "host workers: a start request row gets its reply row through the host's be
     try run.set(gpa, "name", "one");
     try run.set(gpa, "task", "do");
     const call = try requests.send(db, gpa, "sup:s_1", .{ .kind = .start, .run = run }, system_clock.clock().wall_ms());
-    var bell = try bell_module.Bell.open(io);
+    var bell = try Bell.open(io);
     defer bell.close(io);
     bell.ring(io, ports[0]);
     // A generous deadline (30 s): on a busy machine the host can serve the row seconds late.
@@ -1045,7 +1045,7 @@ test "host workers: discard of a worker whose tree holds an uncommitted file rem
     const store = @import("../store/store.zig");
     const db_module = @import("../workers/db.zig");
     const requests = @import("../workers/requests.zig");
-    const bell_module = @import("../workers/bell.zig");
+    const Bell = @import("../workers/bell.zig");
     const prep_module = @import("../workers/prep.zig");
     const Run = @import("../workers/run.zig").Run;
 
@@ -1152,7 +1152,7 @@ test "host workers: discard of a worker whose tree holds an uncommitted file rem
     var ports_buffer: [4]u16 = undefined;
     const ports = try db_module.bell_ports(db, requests.SCHEDULER_BELL, &ports_buffer);
     try testing.expectEqual(@as(usize, 1), ports.len);
-    var bell = try bell_module.Bell.open(io);
+    var bell = try Bell.open(io);
     defer bell.close(io);
     bell.ring(io, ports[0]);
     var started: ?db_module.Mail = null;

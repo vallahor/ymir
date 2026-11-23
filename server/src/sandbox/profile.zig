@@ -5,11 +5,32 @@
 //! A profile borrows its slices; `build` fills one from the session's roots and the policy's
 //! denials into an arena that the caller owns.
 
+const Profile = @This();
+
 const std = @import("std");
 const assert = std.debug.assert;
 const builtin = @import("builtin");
 const paths = @import("../platform/paths.zig");
 const process = @import("../process/root.zig");
+
+/// The writable trees: the workspace, the session's temp folder, the shared temp folders
+/// and the tool caches.
+write_roots: []const []const u8 = &.{},
+/// Read-only trees under the write roots (git hooks and config) and writable ones again.
+write_rules: []const Rule = &.{},
+hide: []const Hide = &.{},
+deny: []const Deny = &.{},
+/// The sandboxed program's own trees: writable with their `name.*` siblings, never hidden.
+own: []const []const u8 = &.{},
+/// Unix sockets no process may connect to (the ssh agent signs as the user).
+sockets_deny: []const []const u8 = &.{},
+/// Folders and links on the way to a hidden, denied or read-only path: a move of one of
+/// them would take the path out from under its rule (Seatbelt rules follow the path).
+guarded: []const []const u8 = &.{},
+net: Net = .{},
+limits: Limits = .{},
+/// The environment keys the process gets; null: every key the caller passes.
+env_allow: ?[]const []const u8 = null,
 
 pub const Limits = process.child.Limits;
 
@@ -63,80 +84,59 @@ pub const Net = struct {
     }
 };
 
-pub const Profile = struct {
-    /// The writable trees: the workspace, the session's temp folder, the shared temp folders
-    /// and the tool caches.
-    write_roots: []const []const u8 = &.{},
-    /// Read-only trees under the write roots (git hooks and config) and writable ones again.
-    write_rules: []const Rule = &.{},
-    hide: []const Hide = &.{},
-    deny: []const Deny = &.{},
-    /// The sandboxed program's own trees: writable with their `name.*` siblings, never hidden.
-    own: []const []const u8 = &.{},
-    /// Unix sockets no process may connect to (the ssh agent signs as the user).
-    sockets_deny: []const []const u8 = &.{},
-    /// Folders and links on the way to a hidden, denied or read-only path: a move of one of
-    /// them would take the path out from under its rule (Seatbelt rules follow the path).
-    guarded: []const []const u8 = &.{},
-    net: Net = .{},
-    limits: Limits = .{},
-    /// The environment keys the process gets; null: every key the caller passes.
-    env_allow: ?[]const []const u8 = null,
-
-    /// A hash of every field: the shell pool keeps shells of one profile apart.
-    pub fn key(profile: *const Profile) u64 {
-        var hasher: std.hash.Wyhash = .init(0x79_6d_69_72);
-        hash_list(&hasher, profile.write_roots);
-        for (profile.write_rules) |rule| {
-            hash_text(&hasher, rule.path);
-            hasher.update(&.{@intFromBool(rule.write)});
-        }
-        hasher.update("|");
-        for (profile.hide) |hide| {
-            hash_text(&hasher, hide.path);
-            hasher.update(&.{@intFromBool(hide.tree)});
-        }
-        hasher.update("|");
-        for (profile.deny) |deny| {
-            hash_text(&hasher, deny.path);
-            hasher.update(&.{@intFromBool(deny.read)});
-        }
-        hasher.update("|");
-        hash_list(&hasher, profile.own);
-        hash_list(&hasher, profile.sockets_deny);
-        hash_list(&hasher, profile.guarded);
-        hasher.update(&.{@backingInt(profile.net.effective())});
-        hasher.update(std.mem.asBytes(&profile.net.http_port));
-        hasher.update(std.mem.asBytes(&profile.net.socks_port));
-        hash_text(&hasher, profile.net.token);
-        hash_text(&hasher, profile.net.socket);
-        hasher.update(std.mem.asBytes(&profile.limits.file_size_bytes));
-        hasher.update(std.mem.asBytes(&profile.limits.cpu_seconds));
-        hasher.update(std.mem.asBytes(&profile.limits.processes));
-        hasher.update(std.mem.asBytes(&profile.limits.memory_bytes));
-        if (profile.env_allow) |keys| hash_list(&hasher, keys) else hasher.update("*");
-        return hasher.final();
+/// A hash of every field: the shell pool keeps shells of one profile apart.
+pub fn key(profile: *const Profile) u64 {
+    var hasher: std.hash.Wyhash = .init(0x79_6d_69_72);
+    hash_list(&hasher, profile.write_roots);
+    for (profile.write_rules) |rule| {
+        hash_text(&hasher, rule.path);
+        hasher.update(&.{@intFromBool(rule.write)});
     }
-
-    /// True when `path` is in a write root (or an own tree) and no later read-only rule or
-    /// denial takes it back.
-    pub fn writable(profile: *const Profile, path: []const u8) bool {
-        var result = false;
-        for (profile.write_roots) |root| {
-            if (in_tree(path, root)) result = true;
-        }
-        for (profile.own) |root| {
-            if (in_tree(path, root)) result = true;
-        }
-        for (profile.write_rules) |rule| {
-            if (in_tree(path, rule.path)) result = rule.write;
-        }
-        for (profile.deny) |deny| {
-            if (in_tree(path, deny.path)) result = false;
-        }
-        return result;
+    hasher.update("|");
+    for (profile.hide) |hide| {
+        hash_text(&hasher, hide.path);
+        hasher.update(&.{@intFromBool(hide.tree)});
     }
-};
+    hasher.update("|");
+    for (profile.deny) |deny| {
+        hash_text(&hasher, deny.path);
+        hasher.update(&.{@intFromBool(deny.read)});
+    }
+    hasher.update("|");
+    hash_list(&hasher, profile.own);
+    hash_list(&hasher, profile.sockets_deny);
+    hash_list(&hasher, profile.guarded);
+    hasher.update(&.{@backingInt(profile.net.effective())});
+    hasher.update(std.mem.asBytes(&profile.net.http_port));
+    hasher.update(std.mem.asBytes(&profile.net.socks_port));
+    hash_text(&hasher, profile.net.token);
+    hash_text(&hasher, profile.net.socket);
+    hasher.update(std.mem.asBytes(&profile.limits.file_size_bytes));
+    hasher.update(std.mem.asBytes(&profile.limits.cpu_seconds));
+    hasher.update(std.mem.asBytes(&profile.limits.processes));
+    hasher.update(std.mem.asBytes(&profile.limits.memory_bytes));
+    if (profile.env_allow) |keys| hash_list(&hasher, keys) else hasher.update("*");
+    return hasher.final();
+}
+
+/// True when `path` is in a write root (or an own tree) and no later read-only rule or
+/// denial takes it back.
+pub fn writable(profile: *const Profile, path: []const u8) bool {
+    var result = false;
+    for (profile.write_roots) |root| {
+        if (in_tree(path, root)) result = true;
+    }
+    for (profile.own) |root| {
+        if (in_tree(path, root)) result = true;
+    }
+    for (profile.write_rules) |rule| {
+        if (in_tree(path, rule.path)) result = rule.write;
+    }
+    for (profile.deny) |deny| {
+        if (in_tree(path, deny.path)) result = false;
+    }
+    return result;
+}
 
 fn hash_text(hasher: *std.hash.Wyhash, text: []const u8) void {
     hasher.update(text);

@@ -17,7 +17,7 @@ const policy_gate = @import("../policy/gate.zig");
 const Policy = @import("../policy/layers.zig").Policy;
 const limit_module = @import("../workers/limit.zig");
 const Procs = @import("../harness/procs.zig");
-const backends = @import("../search/backends.zig");
+const Searcher = @import("../search/backends.zig");
 const test_options = @import("test_options");
 
 const T0: i64 = 1767323100000;
@@ -2849,7 +2849,7 @@ test "runner: session/read shows the model that the agent is set to run before i
     defer testing.allocator.free(none);
     try testing.expectEqual(@as(usize, 0), count(none, "\"key\":\"model\""));
 }
-const plugin_host = @import("../plugin/host.zig");
+const Host = @import("../plugin/host.zig");
 
 const PLUGIN_MANIFEST = "{\"id\":\"demo\",\"version\":\"1\",\"contract\":1,\"experimental\":true,\"runtime\":\"lua\",\"entry\":\"plugin.lua\",\"roles\":\"server\"}";
 const PLUGIN_ENTRY =
@@ -2864,12 +2864,12 @@ const PLUGIN_ENTRY =
 
 /// A plugin host whose package `demo` is installed, trusted and enabled for the fixture's root;
 /// not reloaded yet.
-fn plugin_fixture(fixture: *Fixture, arena: std.mem.Allocator) !plugin_host.Host {
+fn plugin_fixture(fixture: *Fixture, arena: std.mem.Allocator) !Host {
     try fixture.tmp.dir.createDirPath(testing.io, "state");
     try fixture.tmp.dir.createDirPath(testing.io, "source");
     try put(fixture, "source/plugin.json", PLUGIN_MANIFEST);
     try put(fixture, "source/plugin.lua", PLUGIN_ENTRY);
-    var host: plugin_host.Host = try .init(testing.allocator, testing.io, .{
+    var host: Host = try .init(testing.allocator, testing.io, .{
         .plugins_dir = try std.fs.path.join(arena, &.{ fixture.root, "state", "plugins" }),
         .store_path = try std.fs.path.join(arena, &.{ fixture.root, "state", "plugins.db" }),
         .root = fixture.root,
@@ -2885,7 +2885,7 @@ const PLUGIN_INSPECT = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"x-ymir/plugin
 const PLUGIN_RELOAD = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"x-ymir/plugin/reload\",\"params\":{\"session\":\"s_1\"}}";
 const PLUGIN_COMMAND = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"x-ymir/plugin/command\",\"params\":{\"session\":\"s_1\",\"plugin\":\"demo\",\"command\":\"hello\",\"args\":{\"name\":\"Ada\"}}}";
 
-fn plugin_runner(fixture: *Fixture, host: *plugin_host.Host) !Runner {
+fn plugin_runner(fixture: *Fixture, host: *Host) !Runner {
     var options = fixture.options(fixture.root, null);
     options.plugins = host;
     return Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
@@ -3816,7 +3816,7 @@ test "runner: x-ymir/files/find runs off the loop: a slow backend delays no othe
     defer fixture.deinit();
     try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "" });
     // The fake rg prints one file and hangs: each find ends at its deadline.
-    var searcher: backends.Searcher = .init(testing.allocator, testing.io, fixture.root);
+    var searcher: Searcher = .init(testing.allocator, testing.io, fixture.root);
     defer searcher.deinit();
     try searcher.configure(.{ .order = .rg, .rg = test_options.fake_rg });
     var options = fixture.options(fixture.root, null);

@@ -12,7 +12,7 @@ const scan = @import("../wire/scan.zig");
 const json5 = @import("json5.zig");
 const codec = @import("../wire/codec.zig");
 const document_module = @import("../wire/document.zig");
-const Document = document_module.Document;
+const Document = document_module;
 const Index = document_module.Index;
 
 const Layer = table.Layer;

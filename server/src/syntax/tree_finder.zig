@@ -2,23 +2,41 @@
 //! from its extension: a user grammar of the store wins, then a built-in grammar, then a pinned
 //! grammar the store downloads and compiles. A file with no grammar, or one whose grammar failed,
 //! gets the line finder's answer.
+//!
+//! The syntax finder. It keeps one compiled outline query per grammar and the idle parsers of
+//! earlier calls; it must not move after its first call, and `deinit` frees them.
+
+const TreeFinder = @This();
+
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const ts = @import("ts.zig");
 const grammars = @import("grammars.zig");
-const installer = @import("installer.zig");
+const Store = @import("installer.zig");
 const finder_module = @import("../scout/finder.zig");
 const line_finder = @import("../scout/line_finder.zig");
-const Stop = @import("../search/stop.zig").Stop;
+const Stop = @import("../search/stop.zig");
 
 const Def = finder_module.Def;
 const DefKind = finder_module.DefKind;
 const Ref = finder_module.Ref;
 const RefKind = finder_module.RefKind;
-const Finder = finder_module.Finder;
+const Finder = finder_module;
 const Grammar = grammars.Grammar;
+
+io: Io,
+line: line_finder.LineFinder = .{},
+/// Downloaded and user grammars; null: the built-ins only.
+store: ?*Store = null,
+mutex: Io.Mutex = .init,
+compiled: [QUERIES_MAX]Compiled = undefined,
+compiled_count: u32 = 0,
+idle: [WORKERS_MAX]Worker = undefined,
+idle_count: u32 = 0,
+/// Outline query compiles so far: at most one per grammar.
+compiles: u32 = 0,
 
 /// The largest file parsed; a larger one gets the line finder (tree-sitter lengths are u32).
 pub const SOURCE_BYTES_MAX: u32 = 16 << 20;
@@ -66,266 +84,313 @@ const Worker = struct {
     }
 };
 
-/// The syntax finder. It keeps one compiled outline query per grammar and the idle parsers of
-/// earlier calls; it must not move after its first call, and `deinit` frees them.
-pub const TreeFinder = struct {
-    io: Io,
-    line: line_finder.LineFinder = .{},
-    /// Downloaded and user grammars; null: the built-ins only.
-    store: ?*installer.Store = null,
-    mutex: Io.Mutex = .init,
-    compiled: [QUERIES_MAX]Compiled = undefined,
-    compiled_count: u32 = 0,
-    idle: [WORKERS_MAX]Worker = undefined,
-    idle_count: u32 = 0,
-    /// Outline query compiles so far: at most one per grammar.
-    compiles: u32 = 0,
-
-    const VTABLE: Finder.VTable = .{
-        .defs = defs_entry,
-        .refs = refs_entry,
-        .refs_many = refs_many_entry,
-        .note = note_entry,
-        .language = language_entry,
-        .knows = knows_entry,
-        .parses = parses_entry,
-    };
-
-    pub fn deinit(tree_finder: *TreeFinder) void {
-        for (tree_finder.compiled[0..tree_finder.compiled_count]) |compiled| {
-            if (compiled.query) |query| ts.ts_query_delete(query);
-        }
-        for (tree_finder.idle[0..tree_finder.idle_count]) |worker| worker.close();
-        tree_finder.* = undefined;
-    }
-
-    pub fn finder(tree_finder: *TreeFinder) Finder {
-        return .{ .context = tree_finder, .vtable = &VTABLE };
-    }
-
-    /// The outline query of a grammar, compiled on its first use; null: it does not compile,
-    /// or the cache is full.
-    fn outline_query(tree_finder: *TreeFinder, grammar: Grammar) ?*const Compiled {
-        tree_finder.mutex.lockUncancelable(tree_finder.io);
-        defer tree_finder.mutex.unlock(tree_finder.io);
-        for (tree_finder.compiled[0..tree_finder.compiled_count]) |*compiled| {
-            if (compiled.language != grammar.language) continue;
-            if (compiled.outline.ptr != grammar.outline.ptr or compiled.outline.len != grammar.outline.len) continue;
-            return if (compiled.query != null) compiled else null;
-        }
-        if (tree_finder.compiled_count == QUERIES_MAX) return null;
-        const compiled = &tree_finder.compiled[tree_finder.compiled_count];
-        compiled.* = .{ .language = grammar.language, .outline = grammar.outline, .query = null, .roles = @splat(.none), .role_count = 0 };
-        tree_finder.compiled_count += 1;
-        tree_finder.compiles += 1;
-        if (grammar.outline.len > std.math.maxInt(u32)) return null;
-        var error_offset: u32 = 0;
-        var error_type: ts.QueryError = .none;
-        const query = ts.ts_query_new(grammar.language, grammar.outline.ptr, @intCast(grammar.outline.len), &error_offset, &error_type) orelse return null;
-        compiled.query = query;
-        compiled.role_count = @min(ts.ts_query_capture_count(query), ROLES_MAX);
-        for (compiled.roles[0..compiled.role_count], 0..) |*role, index| {
-            var length: u32 = 0;
-            const name = ts.ts_query_capture_name_for_id(query, @intCast(index), &length);
-            role.* = ROLES.get(name[0..length]) orelse .none;
-        }
-        return compiled;
-    }
-
-    /// An idle parser and cursor, one of the same language first; else new ones. Null: tree-
-    /// sitter could not make them or the language does not load.
-    fn take(tree_finder: *TreeFinder, language: *const ts.Language) ?Worker {
-        const reused: ?Worker = blk: {
-            tree_finder.mutex.lockUncancelable(tree_finder.io);
-            defer tree_finder.mutex.unlock(tree_finder.io);
-            if (tree_finder.idle_count == 0) break :blk null;
-            var at: u32 = tree_finder.idle_count - 1;
-            for (tree_finder.idle[0..tree_finder.idle_count], 0..) |worker, index| {
-                if (worker.language == language) {
-                    at = @intCast(index);
-                    break;
-                }
-            }
-            const worker = tree_finder.idle[at];
-            tree_finder.idle_count -= 1;
-            tree_finder.idle[at] = tree_finder.idle[tree_finder.idle_count];
-            break :blk worker;
-        };
-        if (reused) |worker| {
-            if (worker.language == language) return worker;
-            if (ts.ts_parser_set_language(worker.parser, language)) return .{ .language = language, .parser = worker.parser, .cursor = worker.cursor };
-            worker.close();
-            return null;
-        }
-        const parser = ts.ts_parser_new() orelse return null;
-        const cursor = ts.ts_query_cursor_new() orelse {
-            ts.ts_parser_delete(parser);
-            return null;
-        };
-        const worker: Worker = .{ .language = language, .parser = parser, .cursor = cursor };
-        if (!ts.ts_parser_set_language(parser, language)) {
-            worker.close();
-            return null;
-        }
-        return worker;
-    }
-
-    fn give(tree_finder: *TreeFinder, worker: Worker) void {
-        tree_finder.mutex.lockUncancelable(tree_finder.io);
-        defer tree_finder.mutex.unlock(tree_finder.io);
-        if (tree_finder.idle_count == WORKERS_MAX) return worker.close();
-        tree_finder.idle[tree_finder.idle_count] = worker;
-        tree_finder.idle_count += 1;
-    }
-
-    /// One parse of `data`; null when a step fails or `watch` ended it.
-    fn open(tree_finder: *TreeFinder, grammar: Grammar, data: []const u8, watch: ?*Watch) ?Parsed {
-        if (data.len > SOURCE_BYTES_MAX) return null;
-        const compiled = tree_finder.outline_query(grammar) orelse return null;
-        const worker = tree_finder.take(grammar.language) orelse return null;
-        const tree = parse(worker.parser, data, watch) orelse {
-            ts.ts_parser_reset(worker.parser);
-            tree_finder.give(worker);
-            return null;
-        };
-        return .{ .worker = worker, .tree = tree, .query = compiled.query.?, .roles = compiled.roles[0..compiled.role_count] };
-    }
-
-    fn close(tree_finder: *TreeFinder, parsed: Parsed) void {
-        ts.ts_tree_delete(parsed.tree);
-        tree_finder.give(parsed.worker);
-    }
-
-    /// The definitions of `data` with `grammar`, in source order; null: the parse or the query
-    /// failed.
-    pub fn grammar_defs(tree_finder: *TreeFinder, arena: Allocator, grammar: Grammar, data: []const u8) Allocator.Error!?[]const Def {
-        return tree_finder.defs_watched(arena, grammar, data, null);
-    }
-
-    /// `grammar_defs` that `stop` ends inside the parse and inside the outline query too, so a
-    /// slow file ends a few hundred parse steps after the stop.
-    pub fn grammar_defs_until(
-        tree_finder: *TreeFinder,
-        arena: Allocator,
-        grammar: Grammar,
-        data: []const u8,
-        stop: Stop,
-    ) (Allocator.Error || Stop.Error)!?[]const Def {
-        try stop.check();
-        var watch: Watch = .{ .stop = stop };
-        const found = try tree_finder.defs_watched(arena, grammar, data, &watch);
-        if (watch.ended) |err| return err;
-        return found;
-    }
-
-    fn defs_watched(
-        tree_finder: *TreeFinder,
-        arena: Allocator,
-        grammar: Grammar,
-        data: []const u8,
-        watch: ?*Watch,
-    ) Allocator.Error!?[]const Def {
-        const parsed = tree_finder.open(grammar, data, watch) orelse return null;
-        defer tree_finder.close(parsed);
-        const items = try outline(arena, parsed, data, watch) orelse return null;
-        if (watch) |held| {
-            if (held.ended != null) return null;
-        }
-        return try nest(arena, items, data);
-    }
-
-    /// The uses of `name` (its last part after `.` or `:`) in `data`, one per line in line
-    /// order: identifier leaves outside strings, a word in a comment as `comment`, a callee as
-    /// `call`. The names of the definitions are left out. Null: the parse failed.
-    pub fn grammar_refs(tree_finder: *TreeFinder, arena: Allocator, grammar: Grammar, data: []const u8, name: []const u8) Allocator.Error!?[]const Ref {
-        const found = try tree_finder.grammar_refs_many(arena, grammar, data, &.{name}) orelse return null;
-        return found[0];
-    }
-
-    /// The uses of each of `names` in `data`, one list per name in the same order, from one
-    /// parse and one walk per `NAMES_MAX` names. Null: the parse failed.
-    pub fn grammar_refs_many(tree_finder: *TreeFinder, arena: Allocator, grammar: Grammar, data: []const u8, names: []const []const u8) Allocator.Error!?[]const []const Ref {
-        const out = try arena.alloc([]const Ref, names.len);
-        if (names.len == 0) return out;
-        const parsed = tree_finder.open(grammar, data, null) orelse return null;
-        defer tree_finder.close(parsed);
-        const items = try outline(arena, parsed, data, null) orelse return null;
-        var from: usize = 0;
-        while (from < names.len) : (from += NAMES_MAX) {
-            const end = @min(names.len, from + NAMES_MAX);
-            try walk_refs(arena, parsed, items, data, names[from..end], out[from..end]);
-        }
-        return out;
-    }
-
-    /// The grammar of a path, or null: the line finder answers.
-    pub fn grammar_of(tree_finder: *TreeFinder, path: []const u8) ?Grammar {
-        const extension = grammars.extension_of(path);
-        if (tree_finder.store) |store| {
-            if (store.user_grammar(extension)) |grammar| return grammar;
-        }
-        const known = grammars.known_of_extension(extension) orelse return null;
-        return switch (known) {
-            .builtin => |builtin| grammars.builtin_grammar(builtin),
-            .download => |download| if (tree_finder.store) |store| store.download_grammar(download) else null,
-        };
-    }
-
-    fn defs_entry(context: *anyopaque, arena: Allocator, path: []const u8, data: []const u8) Allocator.Error!?[]const Def {
-        const tree_finder: *TreeFinder = @ptrCast(@alignCast(context));
-        if (tree_finder.grammar_of(path)) |grammar| {
-            if (try tree_finder.grammar_defs(arena, grammar, data)) |found| return found;
-        }
-        return tree_finder.line.finder().defs(arena, path, data);
-    }
-
-    fn refs_entry(context: *anyopaque, arena: Allocator, path: []const u8, data: []const u8, name: []const u8) Allocator.Error!?[]const Ref {
-        const tree_finder: *TreeFinder = @ptrCast(@alignCast(context));
-        if (tree_finder.grammar_of(path)) |grammar| {
-            if (try tree_finder.grammar_refs(arena, grammar, data, name)) |found| return found;
-        }
-        return tree_finder.line.finder().refs(arena, path, data, name);
-    }
-
-    fn refs_many_entry(context: *anyopaque, arena: Allocator, path: []const u8, data: []const u8, names: []const []const u8) Allocator.Error!?[]const []const Ref {
-        const tree_finder: *TreeFinder = @ptrCast(@alignCast(context));
-        if (tree_finder.grammar_of(path)) |grammar| {
-            if (try tree_finder.grammar_refs_many(arena, grammar, data, names)) |found| return found;
-        }
-        return tree_finder.line.finder().refs_many(arena, path, data, names);
-    }
-
-    fn language_entry(context: *anyopaque, path: []const u8) ?[]const u8 {
-        const tree_finder: *TreeFinder = @ptrCast(@alignCast(context));
-        const grammar = tree_finder.grammar_of(path) orelse return null;
-        return grammar.name;
-    }
-
-    /// A grammar is known for the extension (built in, pinned or installed in the store), or the
-    /// line finder reads the file.
-    fn knows_entry(context: *anyopaque, path: []const u8) bool {
-        const tree_finder: *TreeFinder = @ptrCast(@alignCast(context));
-        if (line_finder.syntax_of(path) != null) return true;
-        const extension = grammars.extension_of(path);
-        if (grammars.known_of_extension(extension) != null) return true;
-        const store = tree_finder.store orelse return false;
-        return store.has_installed(extension);
-    }
-
-    fn parses_entry(context: *anyopaque, path: []const u8, data: []const u8) bool {
-        const tree_finder: *TreeFinder = @ptrCast(@alignCast(context));
-        const grammar = tree_finder.grammar_of(path) orelse return false;
-        const parsed = tree_finder.open(grammar, data, null) orelse return false;
-        tree_finder.close(parsed);
-        return true;
-    }
-
-    fn note_entry(context: *anyopaque, path: []const u8) ?[]const u8 {
-        const tree_finder: *TreeFinder = @ptrCast(@alignCast(context));
-        const store = tree_finder.store orelse return null;
-        return store.note_of(grammars.extension_of(path));
-    }
+const VTABLE: Finder.VTable = .{
+    .defs = defs_entry,
+    .refs = refs_entry,
+    .refs_many = refs_many_entry,
+    .note = note_entry,
+    .language = language_entry,
+    .knows = knows_entry,
+    .parses = parses_entry,
 };
+
+pub fn deinit(tree_finder: *TreeFinder) void {
+    for (tree_finder.compiled[0..tree_finder.compiled_count]) |compiled| {
+        if (compiled.query) |query| ts.ts_query_delete(query);
+    }
+    for (tree_finder.idle[0..tree_finder.idle_count]) |worker| worker.close();
+    tree_finder.* = undefined;
+}
+
+pub fn finder(tree_finder: *TreeFinder) Finder {
+    return .{ .context = tree_finder, .vtable = &VTABLE };
+}
+
+/// The outline query of a grammar, compiled on its first use; null: it does not compile,
+/// or the cache is full.
+fn outline_query(tree_finder: *TreeFinder, grammar: Grammar) ?*const Compiled {
+    tree_finder.mutex.lockUncancelable(tree_finder.io);
+    defer tree_finder.mutex.unlock(tree_finder.io);
+    for (tree_finder.compiled[0..tree_finder.compiled_count]) |*compiled| {
+        if (compiled.language != grammar.language) continue;
+        if (compiled.outline.ptr != grammar.outline.ptr or
+            compiled.outline.len != grammar.outline.len) continue;
+        return if (compiled.query != null) compiled else null;
+    }
+    if (tree_finder.compiled_count == QUERIES_MAX) return null;
+    const compiled = &tree_finder.compiled[tree_finder.compiled_count];
+    compiled.* = .{
+        .language = grammar.language,
+        .outline = grammar.outline,
+        .query = null,
+        .roles = @splat(.none),
+        .role_count = 0,
+    };
+    tree_finder.compiled_count += 1;
+    tree_finder.compiles += 1;
+    if (grammar.outline.len > std.math.maxInt(u32)) return null;
+    var error_offset: u32 = 0;
+    var error_type: ts.QueryError = .none;
+    const query = ts.ts_query_new(
+        grammar.language,
+        grammar.outline.ptr,
+        @intCast(grammar.outline.len),
+        &error_offset,
+        &error_type,
+    ) orelse return null;
+    compiled.query = query;
+    compiled.role_count = @min(ts.ts_query_capture_count(query), ROLES_MAX);
+    for (compiled.roles[0..compiled.role_count], 0..) |*role, index| {
+        var length: u32 = 0;
+        const name = ts.ts_query_capture_name_for_id(query, @intCast(index), &length);
+        role.* = ROLES.get(name[0..length]) orelse .none;
+    }
+    return compiled;
+}
+
+/// An idle parser and cursor, one of the same language first; else new ones. Null: tree-
+/// sitter could not make them or the language does not load.
+fn take(tree_finder: *TreeFinder, language: *const ts.Language) ?Worker {
+    const reused: ?Worker = blk: {
+        tree_finder.mutex.lockUncancelable(tree_finder.io);
+        defer tree_finder.mutex.unlock(tree_finder.io);
+        if (tree_finder.idle_count == 0) break :blk null;
+        var at: u32 = tree_finder.idle_count - 1;
+        for (tree_finder.idle[0..tree_finder.idle_count], 0..) |worker, index| {
+            if (worker.language == language) {
+                at = @intCast(index);
+                break;
+            }
+        }
+        const worker = tree_finder.idle[at];
+        tree_finder.idle_count -= 1;
+        tree_finder.idle[at] = tree_finder.idle[tree_finder.idle_count];
+        break :blk worker;
+    };
+    if (reused) |worker| {
+        if (worker.language == language) return worker;
+        if (ts.ts_parser_set_language(worker.parser, language)) return .{
+            .language = language,
+            .parser = worker.parser,
+            .cursor = worker.cursor,
+        };
+        worker.close();
+        return null;
+    }
+    const parser = ts.ts_parser_new() orelse return null;
+    const cursor = ts.ts_query_cursor_new() orelse {
+        ts.ts_parser_delete(parser);
+        return null;
+    };
+    const worker: Worker = .{ .language = language, .parser = parser, .cursor = cursor };
+    if (!ts.ts_parser_set_language(parser, language)) {
+        worker.close();
+        return null;
+    }
+    return worker;
+}
+
+fn give(tree_finder: *TreeFinder, worker: Worker) void {
+    tree_finder.mutex.lockUncancelable(tree_finder.io);
+    defer tree_finder.mutex.unlock(tree_finder.io);
+    if (tree_finder.idle_count == WORKERS_MAX) return worker.close();
+    tree_finder.idle[tree_finder.idle_count] = worker;
+    tree_finder.idle_count += 1;
+}
+
+/// One parse of `data`; null when a step fails or `watch` ended it.
+fn open(tree_finder: *TreeFinder, grammar: Grammar, data: []const u8, watch: ?*Watch) ?Parsed {
+    if (data.len > SOURCE_BYTES_MAX) return null;
+    const compiled = tree_finder.outline_query(grammar) orelse return null;
+    const worker = tree_finder.take(grammar.language) orelse return null;
+    const tree = parse(worker.parser, data, watch) orelse {
+        ts.ts_parser_reset(worker.parser);
+        tree_finder.give(worker);
+        return null;
+    };
+    return .{
+        .worker = worker,
+        .tree = tree,
+        .query = compiled.query.?,
+        .roles = compiled.roles[0..compiled.role_count],
+    };
+}
+
+fn close(tree_finder: *TreeFinder, parsed: Parsed) void {
+    ts.ts_tree_delete(parsed.tree);
+    tree_finder.give(parsed.worker);
+}
+
+/// The definitions of `data` with `grammar`, in source order; null: the parse or the query
+/// failed.
+pub fn grammar_defs(
+    tree_finder: *TreeFinder,
+    arena: Allocator,
+    grammar: Grammar,
+    data: []const u8,
+) Allocator.Error!?[]const Def {
+    return tree_finder.defs_watched(arena, grammar, data, null);
+}
+
+/// `grammar_defs` that `stop` ends inside the parse and inside the outline query too, so a
+/// slow file ends a few hundred parse steps after the stop.
+pub fn grammar_defs_until(
+    tree_finder: *TreeFinder,
+    arena: Allocator,
+    grammar: Grammar,
+    data: []const u8,
+    stop: Stop,
+) (Allocator.Error || Stop.Error)!?[]const Def {
+    try stop.check();
+    var watch: Watch = .{ .stop = stop };
+    const found = try tree_finder.defs_watched(arena, grammar, data, &watch);
+    if (watch.ended) |err| return err;
+    return found;
+}
+
+fn defs_watched(
+    tree_finder: *TreeFinder,
+    arena: Allocator,
+    grammar: Grammar,
+    data: []const u8,
+    watch: ?*Watch,
+) Allocator.Error!?[]const Def {
+    const parsed = tree_finder.open(grammar, data, watch) orelse return null;
+    defer tree_finder.close(parsed);
+    const items = try outline(arena, parsed, data, watch) orelse return null;
+    if (watch) |held| {
+        if (held.ended != null) return null;
+    }
+    return try nest(arena, items, data);
+}
+
+/// The uses of `name` (its last part after `.` or `:`) in `data`, one per line in line
+/// order: identifier leaves outside strings, a word in a comment as `comment`, a callee as
+/// `call`. The names of the definitions are left out. Null: the parse failed.
+pub fn grammar_refs(
+    tree_finder: *TreeFinder,
+    arena: Allocator,
+    grammar: Grammar,
+    data: []const u8,
+    name: []const u8,
+) Allocator.Error!?[]const Ref {
+    const found = try tree_finder.grammar_refs_many(
+        arena,
+        grammar,
+        data,
+        &.{name},
+    ) orelse return null;
+    return found[0];
+}
+
+/// The uses of each of `names` in `data`, one list per name in the same order, from one
+/// parse and one walk per `NAMES_MAX` names. Null: the parse failed.
+pub fn grammar_refs_many(
+    tree_finder: *TreeFinder,
+    arena: Allocator,
+    grammar: Grammar,
+    data: []const u8,
+    names: []const []const u8,
+) Allocator.Error!?[]const []const Ref {
+    const out = try arena.alloc([]const Ref, names.len);
+    if (names.len == 0) return out;
+    const parsed = tree_finder.open(grammar, data, null) orelse return null;
+    defer tree_finder.close(parsed);
+    const items = try outline(arena, parsed, data, null) orelse return null;
+    var from: usize = 0;
+    while (from < names.len) : (from += NAMES_MAX) {
+        const end = @min(names.len, from + NAMES_MAX);
+        try walk_refs(arena, parsed, items, data, names[from..end], out[from..end]);
+    }
+    return out;
+}
+
+/// The grammar of a path, or null: the line finder answers.
+pub fn grammar_of(tree_finder: *TreeFinder, path: []const u8) ?Grammar {
+    const extension = grammars.extension_of(path);
+    if (tree_finder.store) |store| {
+        if (store.user_grammar(extension)) |grammar| return grammar;
+    }
+    const known = grammars.known_of_extension(extension) orelse return null;
+    return switch (known) {
+        .builtin => |builtin| grammars.builtin_grammar(builtin),
+        .download => |download| if (tree_finder.store) |store| store.download_grammar(
+            download,
+        ) else null,
+    };
+}
+
+fn defs_entry(
+    context: *anyopaque,
+    arena: Allocator,
+    path: []const u8,
+    data: []const u8,
+) Allocator.Error!?[]const Def {
+    const tree_finder: *TreeFinder = @ptrCast(@alignCast(context));
+    if (tree_finder.grammar_of(path)) |grammar| {
+        if (try tree_finder.grammar_defs(arena, grammar, data)) |found| return found;
+    }
+    return tree_finder.line.finder().defs(arena, path, data);
+}
+
+fn refs_entry(
+    context: *anyopaque,
+    arena: Allocator,
+    path: []const u8,
+    data: []const u8,
+    name: []const u8,
+) Allocator.Error!?[]const Ref {
+    const tree_finder: *TreeFinder = @ptrCast(@alignCast(context));
+    if (tree_finder.grammar_of(path)) |grammar| {
+        if (try tree_finder.grammar_refs(arena, grammar, data, name)) |found| return found;
+    }
+    return tree_finder.line.finder().refs(arena, path, data, name);
+}
+
+fn refs_many_entry(
+    context: *anyopaque,
+    arena: Allocator,
+    path: []const u8,
+    data: []const u8,
+    names: []const []const u8,
+) Allocator.Error!?[]const []const Ref {
+    const tree_finder: *TreeFinder = @ptrCast(@alignCast(context));
+    if (tree_finder.grammar_of(path)) |grammar| {
+        if (try tree_finder.grammar_refs_many(arena, grammar, data, names)) |found| return found;
+    }
+    return tree_finder.line.finder().refs_many(arena, path, data, names);
+}
+
+fn language_entry(context: *anyopaque, path: []const u8) ?[]const u8 {
+    const tree_finder: *TreeFinder = @ptrCast(@alignCast(context));
+    const grammar = tree_finder.grammar_of(path) orelse return null;
+    return grammar.name;
+}
+
+/// A grammar is known for the extension (built in, pinned or installed in the store), or the
+/// line finder reads the file.
+fn knows_entry(context: *anyopaque, path: []const u8) bool {
+    const tree_finder: *TreeFinder = @ptrCast(@alignCast(context));
+    if (line_finder.syntax_of(path) != null) return true;
+    const extension = grammars.extension_of(path);
+    if (grammars.known_of_extension(extension) != null) return true;
+    const store = tree_finder.store orelse return false;
+    return store.has_installed(extension);
+}
+
+fn parses_entry(context: *anyopaque, path: []const u8, data: []const u8) bool {
+    const tree_finder: *TreeFinder = @ptrCast(@alignCast(context));
+    const grammar = tree_finder.grammar_of(path) orelse return false;
+    const parsed = tree_finder.open(grammar, data, null) orelse return false;
+    tree_finder.close(parsed);
+    return true;
+}
+
+fn note_entry(context: *anyopaque, path: []const u8) ?[]const u8 {
+    const tree_finder: *TreeFinder = @ptrCast(@alignCast(context));
+    const store = tree_finder.store orelse return null;
+    return store.note_of(grammars.extension_of(path));
+}
 
 /// The stop of a parse and an outline query, read by tree-sitter's progress callbacks; `ended`
 /// keeps why the stop ended them.
@@ -679,7 +744,10 @@ fn nest(arena: Allocator, items: []const Item, data: []const u8) Allocator.Error
             _ = stack.pop();
         }
         var inside_body = false;
-        for (stack.items) |open| inside_body = inside_body or !open.kept or open.kind == .function or open.kind == .method;
+        for (stack.items) |entry| {
+            inside_body = inside_body or !entry.kept or
+                entry.kind == .function or entry.kind == .method;
+        }
         const parent: ?Open = if (stack.items.len > 0) stack.items[stack.items.len - 1] else null;
         var kind = item.kind;
         const local = inside_body and (kind == .constant or kind == .variable);

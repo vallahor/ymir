@@ -8,7 +8,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Io = std.Io;
 const grammars = @import("grammars.zig");
-const installer = @import("installer.zig");
+const Store = @import("installer.zig");
 const harness_files = @import("../harness/files.zig");
 const backends = @import("../search/backends.zig");
 
@@ -68,7 +68,7 @@ pub fn take(
     io: Io,
     search: harness_files.Search,
     root: []const u8,
-    store: ?*installer.Store,
+    store: ?*Store,
 ) Error!Census {
     assert(root.len > 0);
     const listed = try harness_files.listed_files(arena, io, search, root);
@@ -125,7 +125,7 @@ pub fn count(arena: std.mem.Allocator, paths: []const []const u8) error{OutOfMem
 
 /// The store's grammars: a pinned grammar whose library is there, or a user grammar for the
 /// extension, counts as installed. A built-in grammar stays built in.
-pub fn classify(languages: []Language, store: *installer.Store) void {
+pub fn classify(languages: []Language, store: *Store) void {
     for (languages) |*language| {
         switch (language.status) {
             .builtin, .installed => {},

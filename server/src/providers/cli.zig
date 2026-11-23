@@ -14,7 +14,7 @@ const descriptor_mod = @import("descriptor.zig");
 const adapter = @import("adapter.zig");
 const transport = @import("transport.zig");
 const fake = @import("fake.zig");
-const document = @import("../wire/document.zig");
+const Document = @import("../wire/document.zig");
 
 const Writer = std.Io.Writer;
 
@@ -204,7 +204,7 @@ pub fn provider_check(init: std.process.Init, args: []const []const u8, out: *Wr
 
     var bodies_valid = server.bodies.items.len == 2;
     for (server.bodies.items, 1..) |body, number| {
-        _ = document.Document.parse(arena, body) catch {
+        _ = Document.parse(arena, body) catch {
             bodies_valid = false;
             continue;
         };

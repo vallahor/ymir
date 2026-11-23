@@ -43,7 +43,7 @@ const folders_module = @import("folders.zig");
 const audit = @import("../policy/audit.zig");
 const approval_module = @import("../policy/approval.zig");
 const GRANTS_MAX = @import("../policy/check.zig").GRANTS_MAX;
-const plugin_host = @import("../plugin/host.zig");
+const Host = @import("../plugin/host.zig");
 const limit_module = @import("../workers/limit.zig");
 const SESSION_PREFIX = @import("../workers/actor.zig").SESSION_PREFIX;
 const worker_db = @import("../workers/db.zig");
@@ -56,14 +56,14 @@ const Procs = @import("../harness/procs.zig");
 const bash_tool = @import("../harness/bash.zig");
 const Spill = @import("../harness/spill.zig").Spill;
 const harness_files = @import("../harness/files.zig");
-const backends = @import("../search/backends.zig");
+const Searcher = @import("../search/backends.zig");
 const search_rank = @import("../search/rank.zig");
 const confine = @import("../search/confine.zig");
 const Finds = @import("finds.zig");
 const symbols_module = @import("symbols.zig");
 const GrammarJobs = @import("grammar_jobs.zig");
 const grammars = @import("../syntax/grammars.zig");
-const installer = @import("../syntax/installer.zig");
+const Store = @import("../syntax/installer.zig");
 const Undo = @import("../agent/file_undo.zig");
 const highlight = @import("../syntax/highlight.zig");
 const guard_module = @import("../sandbox/guard.zig");
@@ -160,12 +160,12 @@ open_tools: std.ArrayList(OpenTool) = .empty,
 /// How the last turn ended and the agent's last text in it (a worker's answer).
 last_status: protocol.TurnStatus = .running,
 last_text: std.ArrayList(u8) = .empty,
-plugins: ?*plugin_host.Host,
+plugins: ?*Host,
 limit: ?limit_module.Hook,
 shells: ?*Procs,
 gate: agent_module.Gate,
 undo: ?*Undo,
-search: ?*backends.Searcher,
+search: ?*Searcher,
 highlighter: ?*highlight.Highlighter,
 /// When the streaming agent message is highlighted again.
 message_throttle: highlight.Throttle = .{},
@@ -211,7 +211,7 @@ backlog_db: ?store.Db = null,
 finds: ?*Finds = null,
 /// How an ended find wakes the loop (set by the process); none: the loop polls.
 find_wake: agent_module.Wake = .none,
-grammar_store: ?*installer.Store = null,
+grammar_store: ?*Store = null,
 /// The grammar census and installs, made at the first need; null: none yet.
 grammar_jobs: ?*GrammarJobs = null,
 
@@ -382,7 +382,7 @@ pub const Options = struct {
     db_path: ?[]const u8 = null,
     /// The plugins of the session's working tree; it outlives the runner. Null: the plugin
     /// methods are unsupported.
-    plugins: ?*plugin_host.Host = null,
+    plugins: ?*Host = null,
     /// The backend that session/create named; null: none (ymir). A session keeps the backend of
     /// its first open.
     backend: ?Backend = null,
@@ -401,12 +401,12 @@ pub const Options = struct {
     /// the session takes no snapshots.
     undo: ?*Undo = null,
     /// The backends of `x-ymir/files/find`; null: the walk alone.
-    search: ?*backends.Searcher = null,
+    search: ?*Searcher = null,
     /// Colours the code of the items; null: no item gets highlights.
     highlighter: ?*highlight.Highlighter = null,
     /// The grammar store of the session's tools (`x-ymir/grammars/*`); it outlives the runner.
     /// Null: no grammar counts as installed and `x-ymir/grammars/install` is unsupported.
-    grammars: ?*installer.Store = null,
+    grammars: ?*Store = null,
     /// The global state folder: an oracle's seed file goes in its `oracle` folder. Empty: no
     /// seed file, so a main session asks for no oracle.
     state_root: []const u8 = "",
@@ -3649,10 +3649,10 @@ fn plugin_reload(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
     _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
     const host = runner.plugins orelse return runner.reply_unsupported(message.id, message.method, "this runner has no plugins");
     if (runner.turn.items.len > 0) return runner.reply_kind(message.id, .conflict, "a plugin reload waits for an idle point: a turn runs");
-    var refused: plugin_host.Diagnostics = .{};
+    var refused: Host.Diagnostics = .{};
     host.reload(arena, &refused) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => |refusal| return runner.reply_kind(message.id, .invalid_params, try plugin_host.describe(arena, refusal, refused)),
+        else => |refusal| return runner.reply_kind(message.id, .invalid_params, try Host.describe(arena, refusal, refused)),
     };
     try runner.reply(message.id, protocol.XResult{ .value = .{ .json = try host.inspect(arena) } });
 }

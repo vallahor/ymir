@@ -4,6 +4,8 @@
 //! lessons and their signatures are read at the first failure and again after an edit of a
 //! lesson file.
 
+const Hints = @This();
+
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const lesson = @import("lesson.zig");
@@ -11,6 +13,21 @@ const store = @import("store.zig");
 const match = @import("match.zig");
 const sqlite = @import("../store/sqlite.zig");
 const Clock = @import("../clock.zig").Clock;
+
+gpa: Allocator,
+io: std.Io,
+clock: Clock,
+/// project.db: the lesson table; null: no lesson line.
+db: ?sqlite.Db,
+/// The project root, absolute: the lessons folder is under it.
+top: []const u8,
+/// The lessons and their signatures once read; their memory.
+cache: std.heap.ArenaAllocator,
+loaded: bool = false,
+cites: []const Cite = &.{},
+signatures: []const []const []const u8 = &.{},
+/// The lessons cited in this session.
+seen: std.AutoHashMapUnmanaged(i64, void) = .empty,
 
 /// Lessons one session cites at most: past it no line comes.
 pub const SEEN_MAX: u32 = 256;
@@ -20,93 +37,92 @@ const Tool = enum { edit, write, bash, check, codemode };
 
 const Cite = struct { id: i64, created: i64, title: []const u8 };
 
-pub const Hints = struct {
-    gpa: Allocator,
-    io: std.Io,
-    clock: Clock,
-    /// project.db: the lesson table; null: no lesson line.
-    db: ?sqlite.Db,
-    /// The project root, absolute: the lessons folder is under it.
-    top: []const u8,
-    /// The lessons and their signatures once read; their memory.
-    cache: std.heap.ArenaAllocator,
-    loaded: bool = false,
-    cites: []const Cite = &.{},
-    signatures: []const []const []const u8 = &.{},
-    /// The lessons cited in this session.
-    seen: std.AutoHashMapUnmanaged(i64, void) = .empty,
+pub fn init(gpa: Allocator, io: std.Io, clock: Clock, db: ?sqlite.Db, top: []const u8) Hints {
+    return .{ .gpa = gpa, .io = io, .clock = clock, .db = db, .top = top, .cache = .init(gpa) };
+}
 
-    pub fn init(gpa: Allocator, io: std.Io, clock: Clock, db: ?sqlite.Db, top: []const u8) Hints {
-        return .{ .gpa = gpa, .io = io, .clock = clock, .db = db, .top = top, .cache = .init(gpa) };
-    }
+pub fn deinit(hints: *Hints) void {
+    hints.cache.deinit();
+    hints.seen.deinit(hints.gpa);
+    hints.* = undefined;
+}
 
-    pub fn deinit(hints: *Hints) void {
-        hints.cache.deinit();
-        hints.seen.deinit(hints.gpa);
-        hints.* = undefined;
+/// The lesson line of call `name` and its result `text`; "" when none.
+pub fn hint(
+    hints: *Hints,
+    arena: Allocator,
+    name: []const u8,
+    args_json: []const u8,
+    text: []const u8,
+    failed: bool,
+) Allocator.Error![]const u8 {
+    const db = hints.db orelse return "";
+    const tool = std.meta.stringToEnum(Tool, name) orelse return "";
+    switch (tool) {
+        .edit, .write => {
+            if (!failed and try edits_lesson(arena, hints.top, args_json)) hints.reset();
+            return "";
+        },
+        .bash, .check, .codemode => {
+            if (!failed) return "";
+            return hints.error_line(arena, db, text) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => |other| {
+                    std.log.debug("lesson hint: the lesson store failed: {t}", .{other});
+                    return "";
+                },
+            };
+        },
     }
+}
 
-    /// The lesson line of call `name` and its result `text`; "" when none.
-    pub fn hint(hints: *Hints, arena: Allocator, name: []const u8, args_json: []const u8, text: []const u8, failed: bool) Allocator.Error![]const u8 {
-        const db = hints.db orelse return "";
-        const tool = std.meta.stringToEnum(Tool, name) orelse return "";
-        switch (tool) {
-            .edit, .write => {
-                if (!failed and try edits_lesson(arena, hints.top, args_json)) hints.reset();
-                return "";
-            },
-            .bash, .check, .codemode => {
-                if (!failed) return "";
-                return hints.error_line(arena, db, text) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => |other| {
-                        std.log.debug("lesson hint: the lesson store failed: {t}", .{other});
-                        return "";
-                    },
-                };
-            },
-        }
-    }
+/// The next failure reads the lessons again.
+fn reset(hints: *Hints) void {
+    _ = hints.cache.reset(.free_all);
+    hints.loaded = false;
+    hints.cites = &.{};
+    hints.signatures = &.{};
+}
 
-    /// The next failure reads the lessons again.
-    fn reset(hints: *Hints) void {
-        _ = hints.cache.reset(.free_all);
-        hints.loaded = false;
-        hints.cites = &.{};
-        hints.signatures = &.{};
-    }
+/// The line of the lesson that `text` matches best, when it matches well enough, was not
+/// cited in this session and is not stale (its cites are checked now).
+fn error_line(
+    hints: *Hints,
+    arena: Allocator,
+    db: sqlite.Db,
+    text: []const u8,
+) store.Error![]const u8 {
+    if (hints.seen.count() >= SEEN_MAX) return "";
+    if (!hints.loaded) try hints.load(db);
+    const found = try match.error_match(arena, hints.signatures, text);
+    if (!found.ok) return "";
+    const cite = hints.cites[found.best.?];
+    if (hints.seen.contains(cite.id)) return "";
+    const s = try store.open(db, null, hints.io, hints.top, lesson.DEFAULT_DIR, null);
+    try store.refresh(arena, &s, &.{cite.id}, hints.clock.wall_ms(), store.REFRESH_BUDGET_MS);
+    const rows = try store.load(arena, &s, .{ .id = cite.id });
+    if (rows.len != 1 or lesson.stale(rows[0])) return "";
+    try hints.seen.put(hints.gpa, cite.id, {});
+    return line(arena, rows[0].id, rows[0].created, rows[0].title);
+}
 
-    /// The line of the lesson that `text` matches best, when it matches well enough, was not
-    /// cited in this session and is not stale (its cites are checked now).
-    fn error_line(hints: *Hints, arena: Allocator, db: sqlite.Db, text: []const u8) store.Error![]const u8 {
-        if (hints.seen.count() >= SEEN_MAX) return "";
-        if (!hints.loaded) try hints.load(db);
-        const found = try match.error_match(arena, hints.signatures, text);
-        if (!found.ok) return "";
-        const cite = hints.cites[found.best.?];
-        if (hints.seen.contains(cite.id)) return "";
-        const s = try store.open(db, null, hints.io, hints.top, lesson.DEFAULT_DIR, null);
-        try store.refresh(arena, &s, &.{cite.id}, hints.clock.wall_ms(), store.REFRESH_BUDGET_MS);
-        const rows = try store.load(arena, &s, .{ .id = cite.id });
-        if (rows.len != 1 or lesson.stale(rows[0])) return "";
-        try hints.seen.put(hints.gpa, cite.id, {});
-        return line(arena, rows[0].id, rows[0].created, rows[0].title);
-    }
-
-    /// Reads the lessons of the tree (after a sync with its files) and their signatures. A
-    /// failed read is not tried again before the next lesson edit.
-    fn load(hints: *Hints, db: sqlite.Db) store.Error!void {
-        hints.loaded = true;
-        const cache = hints.cache.allocator();
-        var s = try store.open(db, null, hints.io, hints.top, lesson.DEFAULT_DIR, null);
-        _ = try store.sync(hints.gpa, cache, &s);
-        const rows = try store.load(cache, &s, .all);
-        const cites = try cache.alloc(Cite, rows.len);
-        for (rows, cites) |row, *cite| cite.* = .{ .id = row.id, .created = row.created, .title = row.title };
-        hints.signatures = try match.signatures(cache, rows);
-        hints.cites = cites;
-    }
-};
+/// Reads the lessons of the tree (after a sync with its files) and their signatures. A
+/// failed read is not tried again before the next lesson edit.
+fn load(hints: *Hints, db: sqlite.Db) store.Error!void {
+    hints.loaded = true;
+    const cache = hints.cache.allocator();
+    var s = try store.open(db, null, hints.io, hints.top, lesson.DEFAULT_DIR, null);
+    _ = try store.sync(hints.gpa, cache, &s);
+    const rows = try store.load(cache, &s, .all);
+    const cites = try cache.alloc(Cite, rows.len);
+    for (rows, cites) |row, *cite| cite.* = .{
+        .id = row.id,
+        .created = row.created,
+        .title = row.title,
+    };
+    hints.signatures = try match.signatures(cache, rows);
+    hints.cites = cites;
+}
 
 /// "lesson 3 (2026-11-09): Title · lessons{id=3}".
 pub fn line(arena: Allocator, id: i64, created: i64, title: []const u8) Allocator.Error![]const u8 {

@@ -5,8 +5,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
-const package_module = @import("package.zig");
-const registry_module = @import("registry.zig");
+const Package = @import("package.zig");
+const Registry = @import("registry.zig");
 const native_plugin = @import("native_plugin.zig");
 const providers_descriptor = @import("../providers/descriptor.zig");
 
@@ -83,11 +83,11 @@ pub fn check(
     options: Options,
     out: *Writer,
 ) (Allocator.Error || Writer.Error)!?[]const u8 {
-    var package: package_module.Package = undefined;
-    var load_refused: package_module.Diagnostics = .{};
+    var package: Package = undefined;
+    var load_refused: Package.Diagnostics = .{};
     package.load(gpa, scratch, io, dir, root, options.config, null, &load_refused) catch |load_error| switch (load_error) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => |refusal| return try package_module.describe(scratch, refusal, load_refused),
+        else => |refusal| return try Package.describe(scratch, refusal, load_refused),
     };
     defer package.deinit();
     const manifest = package.manifest;
@@ -102,25 +102,28 @@ pub fn check(
         },
         .lua => {},
     }
-    const descriptors = switch (try package_module.register(scratch, package.as_plugin())) {
+    const descriptors = switch (try Package.register(scratch, package.as_plugin())) {
         .descriptors => |descriptors| descriptors,
         .refused => |why| return why,
     };
     try out.print("register: {d} descriptors\n", .{descriptors.len});
     for (descriptors) |descriptor| {
         switch (descriptor) {
-            .tool => |tool| try out.print("  tool {s} as {s}\n", .{ tool.id, try registry_module.tool_name(scratch, manifest.id, tool.id) }),
+            .tool => |tool| try out.print("  tool {s} as {s}\n", .{
+                tool.id,
+                try Registry.tool_name(scratch, manifest.id, tool.id),
+            }),
             else => try out.print("  {s} {s}\n", .{ @tagName(descriptor), descriptor.id() }),
         }
     }
     const built_in = try scratch.alloc([]const u8, providers_descriptor.BUILT_IN.len);
     for (providers_descriptor.BUILT_IN, built_in) |provider, *id| id.* = provider.id;
-    var registry: registry_module.Registry = .init(gpa, built_in);
+    var registry: Registry = .init(gpa, built_in);
     defer registry.deinit();
-    var refused: registry_module.Diagnostics = .{};
+    var refused: Registry.Diagnostics = .{};
     registry.publish(scratch, &.{.{ .plugin = manifest.id, .descriptors = descriptors }}, &refused) catch |publish_error| switch (publish_error) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => |refusal| return try registry_module.describe(scratch, refusal, refused),
+        else => |refusal| return try Registry.describe(scratch, refusal, refused),
     };
     try out.writeAll("publish: ok\n");
     const operation = options.operation orelse return null;
@@ -166,7 +169,7 @@ const LUA_BUILT_IN =
 fn check_test(manifest: []const u8, entry_name: []const u8, entry: []const u8, options: Options) !?[]const u8 {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = package_module.MANIFEST_NAME, .data = manifest });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = Package.MANIFEST_NAME, .data = manifest });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = entry_name, .data = entry });
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();

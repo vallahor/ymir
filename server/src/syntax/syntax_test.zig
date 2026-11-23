@@ -8,8 +8,8 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const grammars = @import("grammars.zig");
 const ts = @import("ts.zig");
-const tree_finder = @import("tree_finder.zig");
-const installer = @import("installer.zig");
+const TreeFinder = @import("tree_finder.zig");
+const Store = @import("installer.zig");
 const highlight = @import("highlight.zig");
 const census = @import("census.zig");
 const finder_module = @import("../scout/finder.zig");
@@ -20,7 +20,7 @@ const DefKind = finder_module.DefKind;
 
 /// The definition of `name` in `source`, read by a built-in grammar.
 fn def_named(arena: Allocator, builtin_grammar: grammars.Builtin, source: []const u8, name: []const u8) !Def {
-    var finder_state: tree_finder.TreeFinder = .{ .io = testing.io };
+    var finder_state: TreeFinder = .{ .io = testing.io };
     defer finder_state.deinit();
     const found = (try finder_state.grammar_defs(arena, grammars.builtin_grammar(builtin_grammar), source)) orelse return error.ParseFailed;
     for (found) |d| {
@@ -101,7 +101,7 @@ test "syntax refs: a call, a use, a comment; strings, longer words and the defin
         \\const f = run;
         \\
     ;
-    var finder_state: tree_finder.TreeFinder = .{ .io = testing.io };
+    var finder_state: TreeFinder = .{ .io = testing.io };
     defer finder_state.deinit();
     const found = (try finder_state.grammar_refs(state.allocator(), grammars.builtin_grammar(.zig), source, "run")).?;
     const expected = [_]finder_module.Ref{
@@ -117,7 +117,7 @@ test "syntax refs: many names come from one walk, each list as one name's own" {
     defer state.deinit();
     const arena = state.allocator();
     const source = "fn run() void {}\nfn stop() void {}\nconst x = run();\nconst y = stop;\n// run, then stop\n";
-    var finder_state: tree_finder.TreeFinder = .{ .io = testing.io };
+    var finder_state: TreeFinder = .{ .io = testing.io };
     defer finder_state.deinit();
     const finder = finder_state.finder();
     const many = (try finder.refs_many(arena, "a.zig", source, &.{ "run", "S.stop", "none" })).?;
@@ -131,7 +131,7 @@ test "syntax finder: the outline query compiles once per grammar and the parsers
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
-    var finder_state: tree_finder.TreeFinder = .{ .io = testing.io };
+    var finder_state: TreeFinder = .{ .io = testing.io };
     defer finder_state.deinit();
     const finder = finder_state.finder();
     _ = try finder.defs(arena, "a.zig", "fn a() void {}\n");
@@ -149,7 +149,7 @@ test "syntax finder: a language with no grammar gets the line finder's definitio
     defer state.deinit();
     const arena = state.allocator();
     const source = "function target(): number {\n    return 1;\n}\n";
-    var finder_state: tree_finder.TreeFinder = .{ .io = testing.io };
+    var finder_state: TreeFinder = .{ .io = testing.io };
     defer finder_state.deinit();
     var lines: line_finder.LineFinder = .{};
     const from_tree = (try finder_state.finder().defs(arena, "a/p.ts", source)).?;
@@ -166,11 +166,18 @@ const FakeNetwork = struct {
     /// The file the first download was written to.
     first_path: []const u8 = "",
 
-    fn network(fake: *FakeNetwork) installer.Network {
+    fn network(fake: *FakeNetwork) Store.Network {
         return .{ .context = fake, .fetch = fetch };
     }
 
-    fn fetch(context: *anyopaque, arena: Allocator, url: []const u8, path: []const u8, bytes_max: u32, diagnostics: ?*installer.ToolDiagnostics) installer.ToolCallError!void {
+    fn fetch(
+        context: *anyopaque,
+        arena: Allocator,
+        url: []const u8,
+        path: []const u8,
+        bytes_max: u32,
+        diagnostics: ?*Store.ToolDiagnostics,
+    ) Store.ToolCallError!void {
         _ = bytes_max;
         const fake: *FakeNetwork = @ptrCast(@alignCast(context));
         fake.fetches += 1;
@@ -210,9 +217,9 @@ const FakeCompiler = struct {
     writable_len: usize = 0,
     output_in_writable: bool = false,
 
-    const VTABLE: installer.Compiler.VTable = .{ .found = found, .run = run };
+    const VTABLE: Store.Compiler.VTable = .{ .found = found, .run = run };
 
-    fn compiler(fake: *FakeCompiler) installer.Compiler {
+    fn compiler(fake: *FakeCompiler) Store.Compiler {
         return .{ .context = fake, .vtable = &VTABLE };
     }
 
@@ -225,7 +232,13 @@ const FakeCompiler = struct {
         };
     }
 
-    fn run(context: *anyopaque, arena: Allocator, argv: []const []const u8, writable: []const u8, diagnostics: ?*installer.ToolDiagnostics) installer.ToolCallError!void {
+    fn run(
+        context: *anyopaque,
+        arena: Allocator,
+        argv: []const []const u8,
+        writable: []const u8,
+        diagnostics: ?*Store.ToolDiagnostics,
+    ) Store.ToolCallError!void {
         const fake: *FakeCompiler = @ptrCast(@alignCast(context));
         fake.runs += 1;
         @memcpy(fake.writable[0..writable.len], writable);
@@ -246,7 +259,7 @@ const FakeCompiler = struct {
     }
 };
 
-fn tool_failed(diagnostics: ?*installer.ToolDiagnostics, line: []const u8) installer.ToolError {
+fn tool_failed(diagnostics: ?*Store.ToolDiagnostics, line: []const u8) Store.ToolError {
     if (diagnostics) |detail| detail.line = line;
     return error.Failed;
 }
@@ -254,15 +267,26 @@ fn tool_failed(diagnostics: ?*installer.ToolDiagnostics, line: []const u8) insta
 const StoreFixture = struct {
     tmp: std.testing.TmpDir,
     root: []const u8,
-    store: installer.Store = undefined,
-    finder: tree_finder.TreeFinder = undefined,
+    store: Store = undefined,
+    finder: TreeFinder = undefined,
 
     /// The store installs (`auto_download` on).
-    fn init(fixture: *StoreFixture, arena: Allocator, network: installer.Network, compiler: installer.Compiler) !void {
+    fn init(
+        fixture: *StoreFixture,
+        arena: Allocator,
+        network: Store.Network,
+        compiler: Store.Compiler,
+    ) !void {
         return fixture.init_with(arena, network, compiler, true);
     }
 
-    fn init_with(fixture: *StoreFixture, arena: Allocator, network: installer.Network, compiler: installer.Compiler, auto_download: bool) !void {
+    fn init_with(
+        fixture: *StoreFixture,
+        arena: Allocator,
+        network: Store.Network,
+        compiler: Store.Compiler,
+        auto_download: bool,
+    ) !void {
         fixture.tmp = testing.tmpDir(.{});
         const base = try fixture.tmp.dir.realPathFileAlloc(testing.io, ".", arena);
         fixture.root = try std.fs.path.join(arena, &.{ base, "grammars" });
@@ -291,7 +315,13 @@ test "syntax store: auto_download is off by default; off, nothing starts and no 
     const arena = state.allocator();
     // Off by default: the setting and the store option.
     try testing.expectEqualStrings("\"off\"", @import("../settings/table.zig").find("auto_download").?.default);
-    try testing.expect(!(installer.Options{ .gpa = testing.allocator, .io = testing.io, .root = "", .network = undefined, .compiler = undefined }).auto_download);
+    try testing.expect(!(Store.Options{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .root = "",
+        .network = undefined,
+        .compiler = undefined,
+    }).auto_download);
     var network: FakeNetwork = .{};
     defer network.deinit();
     var compiler: FakeCompiler = .{ .mode = .failing };
@@ -382,7 +412,7 @@ test "syntax store: a failed compile leaves no version folder; the compile write
     try testing.expect(!try fixture.exists(arena, &.{ "json", temporary }));
     try testing.expect(!try fixture.exists(arena, &.{ "json", try std.mem.concat(arena, u8, &.{ rev, ".download" }) }));
     // A later install starts clean: it runs the compile again.
-    var again: installer.Store = undefined;
+    var again: Store = undefined;
     try again.init(.{ .gpa = testing.allocator, .io = testing.io, .root = fixture.root, .network = network.network(), .compiler = compiler.compiler(), .auto_download = true });
     defer again.deinit();
     try testing.expectEqual(@as(?grammars.Grammar, null), again.download_grammar(.json));
@@ -394,10 +424,18 @@ test "syntax store: the outline query is checked against the built parser" {
     defer state.deinit();
     const arena = state.allocator();
     const zig_grammar = grammars.builtin_grammar(.zig);
-    try installer.check_query(zig_grammar.language, zig_grammar.outline, null);
-    var diagnostics: installer.Diagnostics = .{};
-    try testing.expectError(error.QueryFailed, installer.check_query(zig_grammar.language, "(no_such_node) @item\n", &diagnostics));
-    try testing.expectEqualStrings("queries/outline.scm does not compile with the built parser (node_type error at byte 1); it is not installed", try installer.describe(arena, error.QueryFailed, diagnostics));
+    try Store.check_query(zig_grammar.language, zig_grammar.outline, null);
+    var diagnostics: Store.Diagnostics = .{};
+    try testing.expectError(error.QueryFailed, Store.check_query(
+        zig_grammar.language,
+        "(no_such_node) @item\n",
+        &diagnostics,
+    ));
+    try testing.expectEqualStrings(
+        "queries/outline.scm does not compile with the built parser (node_type error at " ++
+            "byte 1); it is not installed",
+        try Store.describe(arena, error.QueryFailed, diagnostics),
+    );
 }
 
 test "syntax store: only an installed grammar with an outline query counts as installed" {
@@ -414,7 +452,12 @@ test "syntax store: only an installed grammar with an outline query counts as in
     try testing.expect(!fixture.store.has_installed("json"));
     // Its library in the store: yes, with nothing downloaded or loaded.
     const entry = grammars.DOWNLOADS.get(.json);
-    const library = try std.fs.path.join(arena, &.{ fixture.root, "json", entry.rev, installer.library_name(builtin.os.tag) });
+    const library = try std.fs.path.join(arena, &.{
+        fixture.root,
+        "json",
+        entry.rev,
+        Store.library_name(builtin.os.tag),
+    });
     try Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(library).?);
     try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = library, .data = "" });
     try testing.expect(fixture.store.has_installed("json"));
@@ -438,7 +481,7 @@ test "syntax census: the status of each language: built in, installed, a user gr
         fixture.root,
         "json",
         grammars.DOWNLOADS.get(.json).rev,
-        installer.library_name(builtin.os.tag),
+        Store.library_name(builtin.os.tag),
     });
     try Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(library).?);
     try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = library, .data = "" });
@@ -572,7 +615,7 @@ test "syntax install_now: a user install with a good file, a bad sha and no comp
     if (!have_zig(arena)) return error.SkipZigTest;
     compiler.mode = .real;
     try testing.expect(fixture.store.install_now(.json) == .installed);
-    const library_parts = [_][]const u8{ "json", rev, installer.library_name(builtin.os.tag) };
+    const library_parts = [_][]const u8{ "json", rev, Store.library_name(builtin.os.tag) };
     try testing.expect(try fixture.exists(arena, &library_parts));
     try testing.expect(try fixture.exists(arena, &.{ "json", rev, "queries", "highlights.scm" }));
     try testing.expect(fixture.store.has_installed("json"));
@@ -605,13 +648,17 @@ test "syntax store: a pinned grammar downloads, compiles with zig cc and loads" 
         try Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(path).?);
         try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = "" });
     }
-    const index_path = try std.fs.path.join(arena, &.{ fixture.root, installer.INDEX_FILE });
+    const index_path = try std.fs.path.join(arena, &.{ fixture.root, Store.INDEX_FILE });
     try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = index_path, .data = "{\"langs\":{\"json\":{\"version\":\"prev\",\"previous\":\"older\"}}}" });
     const found = (try fixture.finder.finder().defs(arena, "a.json", "{\n  \"name\": 1\n}\n")).?;
     try testing.expectEqualDeep(@as([]const Def, &.{.{ .name = "name", .kind = .variable, .first = 2, .last = 2 }}), found);
     const rev = grammars.DOWNLOADS.get(.json).rev;
     // The library is in <rev>, and no .tmp or .download folder is left.
-    try testing.expect(try fixture.exists(arena, &.{ "json", rev, installer.library_name(builtin.os.tag) }));
+    try testing.expect(try fixture.exists(arena, &.{
+        "json",
+        rev,
+        Store.library_name(builtin.os.tag),
+    }));
     try testing.expect(!try fixture.exists(arena, &.{ "json", try std.mem.concat(arena, u8, &.{ rev, ".tmp" }) }));
     try testing.expect(!try fixture.exists(arena, &.{ "json", try std.mem.concat(arena, u8, &.{ rev, ".download" }) }));
     // The index names <rev> and keeps the old current version as the previous one.
@@ -667,10 +714,10 @@ test "syntax store: a user grammar of the same id wins over the pinned download"
         try Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(path).?);
         try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = file[1] });
     }
-    var store: installer.Store = undefined;
+    var store: Store = undefined;
     try store.init(.{ .gpa = testing.allocator, .io = testing.io, .root = root, .network = network.network(), .compiler = compiler.compiler() });
     defer store.deinit();
-    var finder_state: tree_finder.TreeFinder = .{ .io = testing.io, .store = &store };
+    var finder_state: TreeFinder = .{ .io = testing.io, .store = &store };
     defer finder_state.deinit();
     const found = (try finder_state.finder().defs(arena, "a.json", "{\n  \"name\": 42\n}\n")).?;
     try testing.expectEqualDeep(@as([]const Def, &.{.{ .name = "42", .kind = .variable, .first = 2, .last = 2 }}), found);
@@ -700,7 +747,7 @@ test "syntax metric: defs time on a 10k-line file, tree-sitter against the line 
         try source.print(testing.allocator, "pub fn f{d}(a: u32) u32 {{\n    // add one\n    const b = a + {d};\n    return b;\n}}\n\nconst S{d} = struct {{\n    x: u32,\n}};\n\n", .{ index, index, index });
     }
     const runs = 5;
-    var finder_state: tree_finder.TreeFinder = .{ .io = testing.io };
+    var finder_state: TreeFinder = .{ .io = testing.io };
     defer finder_state.deinit();
     var tree_ns: u64 = std.math.maxInt(u64);
     var parse_ns: u64 = std.math.maxInt(u64);
@@ -763,7 +810,7 @@ test "syntax metric: defs time on a 10k-line file, tree-sitter against the line 
         var query_ns: u64 = std.math.maxInt(u64);
         var best_ns: u64 = std.math.maxInt(u64);
         var first_ns: u64 = 0;
-        var sample_finder: tree_finder.TreeFinder = .{ .io = testing.io };
+        var sample_finder: TreeFinder = .{ .io = testing.io };
         defer sample_finder.deinit();
         for (0..runs) |run| {
             const query_begin = Io.Timestamp.now(testing.io, .awake);

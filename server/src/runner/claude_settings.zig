@@ -11,7 +11,7 @@ const policy_layers = @import("../policy/layers.zig");
 const Policy = policy_layers.Policy;
 const Rule = policy_layers.Rule;
 const Layer = policy_layers.Layer;
-const Profile = @import("../sandbox/profile.zig").Profile;
+const Profile = @import("../sandbox/profile.zig");
 
 /// The most Bash entries of one exec rule (its `a|b` alternatives multiply).
 pub const BASH_ENTRIES_MAX: u32 = 16;

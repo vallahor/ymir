@@ -10,6 +10,9 @@
 //! direct provider. The plugin keeps one evaluator for its life (lua/kept.zig): the libraries
 //! are set up once, and each invoke runs the chunk from a copy of that state, so no state lives
 //! between calls.
+
+const LuaPlugin = @This();
+
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
@@ -31,6 +34,18 @@ const FuncId = value.FuncId;
 const LuaFailure = value.Error;
 const NIL = value.NIL;
 const Outcome = invoke_module.Outcome;
+
+gpa: Allocator,
+source: []u8,
+/// "@<entry>": messages show "<entry>:LINE:".
+chunk: []u8,
+config: []u8,
+parser: Parser,
+/// The evaluator of every invoke; calls are serialized per plugin.
+kept: Kept,
+harness: ?Harness,
+mem_limit: usize = MEM_LIMIT,
+calls_max: u32 = CALLS_MAX,
 
 /// The live memory of one invoke.
 pub const MEM_LIMIT: usize = 64 << 20;
@@ -56,100 +71,125 @@ pub const Harness = struct {
     stop: *const std.atomic.Value(bool),
 };
 
-pub const LuaPlugin = struct {
+/// Parses the entry and refuses a removed global. On a refusal nothing stays to free, and
+/// `diagnostics` gets the detail (texts in `scratch` and `entry`). The plugin must not move
+/// after a load.
+pub fn load(
+    plugin: *LuaPlugin,
     gpa: Allocator,
-    source: []u8,
-    /// "@<entry>": messages show "<entry>:LINE:".
-    chunk: []u8,
-    config: []u8,
-    parser: Parser,
-    /// The evaluator of every invoke; calls are serialized per plugin.
-    kept: Kept,
+    scratch: Allocator,
+    entry: []const u8,
+    source: []const u8,
+    config: []const u8,
     harness: ?Harness,
-    mem_limit: usize = MEM_LIMIT,
-    calls_max: u32 = CALLS_MAX,
-
-    /// Parses the entry and refuses a removed global. On a refusal nothing stays to free, and
-    /// `diagnostics` gets the detail (texts in `scratch` and `entry`). The plugin must not move
-    /// after a load.
-    pub fn load(
-        plugin: *LuaPlugin,
-        gpa: Allocator,
-        scratch: Allocator,
-        entry: []const u8,
-        source: []const u8,
-        config: []const u8,
-        harness: ?Harness,
-        diagnostics: ?*Diagnostics,
-    ) (LoadError || Allocator.Error)!void {
-        if (source.len > SOURCE_BYTES_MAX) return refuse(diagnostics, .{ .entry = entry }, error.EntryTooLarge);
-        const owned_source = try gpa.dupe(u8, source);
-        errdefer gpa.free(owned_source);
-        const chunk = try std.fmt.allocPrint(gpa, "@{s}", .{entry});
-        errdefer gpa.free(chunk);
-        const owned_config = try gpa.dupe(u8, config);
-        errdefer gpa.free(owned_config);
-        plugin.* = .{ .gpa = gpa, .source = owned_source, .chunk = chunk, .config = owned_config, .parser = undefined, .kept = undefined, .harness = harness };
-        plugin.parser.init(gpa);
-        errdefer plugin.parser.deinit();
-        if (!try plugin.parser.parse(owned_source, .{ .chunk = chunk })) {
-            const message = try scratch.dupe(u8, plugin.parser.err().message);
-            return refuse(diagnostics, .{ .entry = entry, .message = message }, error.EntryParse);
-        }
-        if (try removed_call(scratch, &plugin.parser.ast)) |removed| {
-            return refuse(diagnostics, .{ .entry = entry, .removed = removed }, error.RemovedGlobal);
-        }
-        if (plugin.parser.ast.nodes.len > ast_module.NODES_MAX) return refuse(diagnostics, .{ .entry = entry }, error.NodesMax);
-        const idle: lua_host.Host = .{ .ctx = plugin, .vtable = &IDLE_VTABLE };
-        plugin.kept.init(gpa, idle, plugin.parser.ast, plugin.chunk, setup) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.TooLarge => return refuse(diagnostics, .{ .entry = entry }, error.InstsMax),
-            // The libraries and the `ymir` table neither throw nor write.
-            error.LuaError, error.WriteFailed => unreachable,
-        };
+    diagnostics: ?*Diagnostics,
+) (LoadError || Allocator.Error)!void {
+    if (source.len > SOURCE_BYTES_MAX) return refuse(
+        diagnostics,
+        .{ .entry = entry },
+        error.EntryTooLarge,
+    );
+    const owned_source = try gpa.dupe(u8, source);
+    errdefer gpa.free(owned_source);
+    const chunk = try std.fmt.allocPrint(gpa, "@{s}", .{entry});
+    errdefer gpa.free(chunk);
+    const owned_config = try gpa.dupe(u8, config);
+    errdefer gpa.free(owned_config);
+    plugin.* = .{
+        .gpa = gpa,
+        .source = owned_source,
+        .chunk = chunk,
+        .config = owned_config,
+        .parser = undefined,
+        .kept = undefined,
+        .harness = harness,
+    };
+    plugin.parser.init(gpa);
+    errdefer plugin.parser.deinit();
+    if (!try plugin.parser.parse(owned_source, .{ .chunk = chunk })) {
+        const message = try scratch.dupe(u8, plugin.parser.err().message);
+        return refuse(diagnostics, .{ .entry = entry, .message = message }, error.EntryParse);
     }
-
-    pub fn deinit(plugin: *LuaPlugin) void {
-        plugin.kept.deinit();
-        plugin.parser.deinit();
-        plugin.free_texts();
+    if (try removed_call(scratch, &plugin.parser.ast)) |removed| {
+        return refuse(diagnostics, .{ .entry = entry, .removed = removed }, error.RemovedGlobal);
     }
+    if (plugin.parser.ast.nodes.len > ast_module.NODES_MAX) return refuse(
+        diagnostics,
+        .{ .entry = entry },
+        error.NodesMax,
+    );
+    const idle: lua_host.Host = .{ .ctx = plugin, .vtable = &IDLE_VTABLE };
+    plugin.kept.init(gpa, idle, plugin.parser.ast, plugin.chunk, setup) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.TooLarge => return refuse(diagnostics, .{ .entry = entry }, error.InstsMax),
+        // The libraries and the `ymir` table neither throw nor write.
+        error.LuaError, error.WriteFailed => unreachable,
+    };
+}
 
-    fn free_texts(plugin: *LuaPlugin) void {
-        plugin.gpa.free(plugin.source);
-        plugin.gpa.free(plugin.chunk);
-        plugin.gpa.free(plugin.config);
-        plugin.* = undefined;
-    }
+pub fn deinit(plugin: *LuaPlugin) void {
+    plugin.kept.deinit();
+    plugin.parser.deinit();
+    plugin.free_texts();
+}
 
-    pub fn as_plugin(lua: *LuaPlugin) invoke_module {
-        return .{ .context = lua, .invoke_fn = invoke_erased };
-    }
+fn free_texts(plugin: *LuaPlugin) void {
+    plugin.gpa.free(plugin.source);
+    plugin.gpa.free(plugin.chunk);
+    plugin.gpa.free(plugin.config);
+    plugin.* = undefined;
+}
 
-    fn invoke_erased(context: *anyopaque, arena: Allocator, operation: []const u8, input: []const u8) Allocator.Error!Outcome {
-        const lua: *LuaPlugin = @ptrCast(@alignCast(context));
-        return lua.invoke(arena, operation, input);
-    }
+pub fn as_plugin(lua: *LuaPlugin) invoke_module {
+    return .{ .context = lua, .invoke_fn = invoke_erased };
+}
 
-    /// One call: the entry runs, then its dispatch function with the operation, the input and
-    /// the configuration. Texts live in `arena`.
-    pub fn invoke(lua: *LuaPlugin, arena: Allocator, operation: []const u8, input: []const u8) Allocator.Error!Outcome {
-        var call: Invocation = .{ .plugin = lua, .arena = arena, .operation = operation, .input = input };
-        const host: lua_host.Host = .{ .ctx = &call, .vtable = &HOST_VTABLE };
-        const end = lua.kept.run(host, &call, lua.mem_limit, dispatch) catch |err| switch (err) {
-            error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
-            // The engine reports a Lua error as an error output.
-            error.LuaError => unreachable,
-        };
-        if (call.write_failed) return error.OutOfMemory;
-        const log = call.log.items;
-        return switch (end) {
-            .done => if (call.result) |text| .{ .is_error = false, .text = text, .log = log } else .{ .is_error = true, .text = "the plugin returned no JSON text", .log = log },
-            .failed, .exited => .{ .is_error = true, .text = if (call.err.len > 0) call.err else "the plugin failed", .log = log },
-            .stopped => .{ .is_error = true, .text = "the plugin call was stopped", .log = log },
-        };
-    }
-};
+fn invoke_erased(
+    context: *anyopaque,
+    arena: Allocator,
+    operation: []const u8,
+    input: []const u8,
+) Allocator.Error!Outcome {
+    const lua: *LuaPlugin = @ptrCast(@alignCast(context));
+    return lua.invoke(arena, operation, input);
+}
+
+/// One call: the entry runs, then its dispatch function with the operation, the input and
+/// the configuration. Texts live in `arena`.
+pub fn invoke(
+    lua: *LuaPlugin,
+    arena: Allocator,
+    operation: []const u8,
+    input: []const u8,
+) Allocator.Error!Outcome {
+    var call: Invocation = .{
+        .plugin = lua,
+        .arena = arena,
+        .operation = operation,
+        .input = input,
+    };
+    const host: lua_host.Host = .{ .ctx = &call, .vtable = &HOST_VTABLE };
+    const end = lua.kept.run(host, &call, lua.mem_limit, dispatch) catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+        // The engine reports a Lua error as an error output.
+        error.LuaError => unreachable,
+    };
+    if (call.write_failed) return error.OutOfMemory;
+    const log = call.log.items;
+    return switch (end) {
+        .done => if (call.result) |text| .{
+            .is_error = false,
+            .text = text,
+            .log = log,
+        } else .{ .is_error = true, .text = "the plugin returned no JSON text", .log = log },
+        .failed, .exited => .{
+            .is_error = true,
+            .text = if (call.err.len > 0) call.err else "the plugin failed",
+            .log = log,
+        },
+        .stopped => .{ .is_error = true, .text = "the plugin call was stopped", .log = log },
+    };
+}
 
 /// Why an entry is refused at load.
 pub const LoadError = error{ EntryTooLarge, EntryParse, RemovedGlobal, NodesMax, InstsMax };

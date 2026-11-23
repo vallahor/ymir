@@ -7,15 +7,15 @@ const testing = std.testing;
 const metric = @import("../metric.zig");
 const clock_module = @import("../clock.zig");
 const protocol = @import("../wire/protocol.zig");
-const package_module = @import("../plugin/package.zig");
-const registry_module = @import("../plugin/registry.zig");
+const Package = @import("../plugin/package.zig");
+const Registry = @import("../plugin/registry.zig");
 const run_module = @import("run.zig");
 const db_module = @import("db.zig");
 const limit_module = @import("limit.zig");
 const scheduler_module = @import("scheduler.zig");
 
 const Run = run_module.Run;
-const Scheduler = scheduler_module.Scheduler;
+const Scheduler = scheduler_module;
 
 /// Decides on the run's own input tokens; a start by its task.
 const CAP_SOURCE =
@@ -76,9 +76,9 @@ const Rig = struct {
     fake_clock: clock_module.FakeClock = .{ .wall = 1_000 },
     arena: std.heap.ArenaAllocator,
     tmps: [PLUGINS_MAX]testing.TmpDir = undefined,
-    packages: [PLUGINS_MAX]package_module.Package = undefined,
+    packages: [PLUGINS_MAX]Package = undefined,
     count: u32 = 0,
-    registry: registry_module.Registry,
+    registry: Registry,
     route: limit_module.Route = .{ .targets = &.{} },
     spawned: u32 = 0,
     killed: u32 = 0,
@@ -108,24 +108,24 @@ const Rig = struct {
         rig.tmps[slot] = testing.tmpDir(.{});
         const tmp = &rig.tmps[slot];
         const manifest = try std.fmt.allocPrint(arena, "{{\"id\":\"{s}\",\"version\":\"0.1.0\",\"contract\":1,\"experimental\":true,\"runtime\":\"lua\",\"entry\":\"plugin.lua\",\"roles\":\"server\"}}", .{id});
-        try tmp.dir.writeFile(testing.io, .{ .sub_path = package_module.MANIFEST_NAME, .data = manifest });
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = Package.MANIFEST_NAME, .data = manifest });
         try tmp.dir.writeFile(testing.io, .{ .sub_path = "plugin.lua", .data = source });
         const root = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}", .{tmp.sub_path});
-        var refused: package_module.Diagnostics = .{};
+        var refused: Package.Diagnostics = .{};
         rig.packages[slot].load(testing.allocator, arena, testing.io, tmp.dir, root, "{}", null, &refused) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => |refusal| {
                 tmp.cleanup();
-                std.log.err("load: {s}", .{try package_module.describe(arena, refusal, refused)});
+                std.log.err("load: {s}", .{try Package.describe(arena, refusal, refused)});
                 return error.PluginRefused;
             },
         };
         rig.count += 1;
-        var batches: [PLUGINS_MAX]registry_module.Batch = undefined;
+        var batches: [PLUGINS_MAX]Registry.Batch = undefined;
         var named: [PLUGINS_MAX]limit_module.Named = undefined;
         for (rig.packages[0..rig.count], 0..) |*package, i| {
             const plugin = package.as_plugin();
-            const descriptors = switch (try package_module.register(arena, plugin)) {
+            const descriptors = switch (try Package.register(arena, plugin)) {
                 .descriptors => |descriptors| descriptors,
                 .refused => return error.PluginRefused,
             };

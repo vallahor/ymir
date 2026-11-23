@@ -8,16 +8,16 @@ const Finds = @This();
 const std = @import("std");
 const assert = std.debug.assert;
 const harness_files = @import("../harness/files.zig");
-const backends = @import("../search/backends.zig");
-const Stop = @import("../search/stop.zig").Stop;
+const Searcher = @import("../search/backends.zig");
+const Stop = @import("../search/stop.zig");
 const Wake = @import("agent.zig").Wake;
 const symbols = @import("symbols.zig");
-const installer = @import("../syntax/installer.zig");
-const TreeFinder = @import("../syntax/tree_finder.zig").TreeFinder;
+const Store = @import("../syntax/installer.zig");
+const TreeFinder = @import("../syntax/tree_finder.zig");
 
 gpa: std.mem.Allocator,
 io: std.Io,
-searcher: ?*backends.Searcher,
+searcher: ?*Searcher,
 /// The project folder; owned.
 root: []const u8,
 /// The outlines of the symbol finds; shared by their threads.
@@ -72,8 +72,8 @@ const Slot = struct {
 pub fn create(
     gpa: std.mem.Allocator,
     io: std.Io,
-    searcher: ?*backends.Searcher,
-    store: ?*installer.Store,
+    searcher: ?*Searcher,
+    store: ?*Store,
     root: []const u8,
 ) error{OutOfMemory}!*Finds {
     assert(root.len > 0);

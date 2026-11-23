@@ -14,7 +14,7 @@ const Procs = @import("procs.zig");
 const spill_module = @import("spill.zig");
 const shell_hints = @import("shell_hints.zig");
 const checks_config = @import("../codemode/checks_config.zig");
-const backends = @import("../search/backends.zig");
+const Searcher = @import("../search/backends.zig");
 
 const Result = catalog.Result;
 
@@ -33,7 +33,7 @@ shell: shell_hints.Shell = .{},
 /// strings outlive the harness. Set after `init`.
 checks: checks_config.Config = .{},
 /// The backends of grep and find: the walk alone until `search.configure`.
-search: backends.Searcher,
+search: Searcher,
 
 /// The most catalog calls open at once.
 pub const CALLS_MAX: u32 = 32;

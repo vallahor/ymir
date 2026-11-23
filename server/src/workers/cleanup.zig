@@ -20,7 +20,7 @@ const Run = run_module.Run;
 const Cleanup = run_module.Cleanup;
 const How = run_module.CleanupHow;
 const Why = run_module.CleanupWhy;
-const Scheduler = scheduler_module.Scheduler;
+const Scheduler = scheduler_module;
 
 pub const OUTPUT_MAX = 64 * 1024;
 pub const ERROR_MAX = 300;

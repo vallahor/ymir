@@ -14,7 +14,7 @@ const line_finder = @import("../scout/line_finder.zig");
 
 const Def = finder_module.Def;
 const DefKind = finder_module.DefKind;
-const Finder = finder_module.Finder;
+const Finder = finder_module;
 
 /// Request names looked up at most.
 pub const NAMES_MAX: u32 = 10;
@@ -792,13 +792,13 @@ test "explore pieces: the words of YMIR_EXPLORE in order" {
     try testing.expect(pieces_of("default").eql(all));
     try testing.expect(pieces_of("nope").eql(.empty));
 }
-const tree_finder = @import("../syntax/tree_finder.zig");
+const TreeFinder = @import("../syntax/tree_finder.zig");
 
 const Fixture = struct {
     tmp: testing.TmpDir,
     root_buffer: [Io.Dir.max_path_bytes]u8 = undefined,
     context: files.Context = undefined,
-    trees: tree_finder.TreeFinder,
+    trees: TreeFinder,
     arena_state: std.heap.ArenaAllocator,
 
     fn init(fixture: *Fixture) !void {

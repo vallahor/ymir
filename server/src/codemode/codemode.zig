@@ -46,7 +46,7 @@ const explore_module = @import("../harness/explore.zig");
 const harness_files = @import("../harness/files.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
 const harness_catalog = @import("../harness/catalog.zig");
-const finder_module = @import("../scout/finder.zig");
+const Finder = @import("../scout/finder.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -128,7 +128,7 @@ pub const Explore = struct {
     /// The first search of the request ran: the request gets no other block.
     done: std.atomic.Value(bool) = .init(false),
     /// The definitions; null: the line finder.
-    finder: ?finder_module.Finder = null,
+    finder: ?Finder = null,
     /// The pieces on (`YMIR_EXPLORE`): without `first` no search gets the block.
     pieces: explore_module.Pieces = .full,
 };

@@ -14,7 +14,7 @@ const Allocator = std.mem.Allocator;
 const sqlite = @import("../store/sqlite.zig");
 const invoke = @import("../plugin/invoke.zig");
 const registry_module = @import("../plugin/registry.zig");
-const plugin_host = @import("../plugin/host.zig");
+const Host = @import("../plugin/host.zig");
 const protocol = @import("../wire/protocol.zig");
 
 /// The decisions in strictness order: a higher value wins.
@@ -104,7 +104,7 @@ pub const Route = struct {
 /// Asks the published `limit` descriptors of a plugin host, in plugin id order, under its
 /// lock: a disabled plugin's call fails like any failed call.
 pub const PluginsRoute = struct {
-    plugins: *plugin_host.Host,
+    plugins: *Host,
 
     pub fn hook(route: *PluginsRoute) Hook {
         return .{ .context = route, .ask_fn = ask };
@@ -129,7 +129,7 @@ pub const PluginsRoute = struct {
         return answers.items;
     }
 
-    fn active_of(plugins: *plugin_host.Host, id: []const u8) ?invoke {
+    fn active_of(plugins: *Host, id: []const u8) ?invoke {
         for (plugins.active, 0..) |*package, index| {
             if (!std.mem.eql(u8, package.manifest.id, id)) continue;
             if (plugins.revoked.isSet(index)) return null;

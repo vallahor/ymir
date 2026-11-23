@@ -46,13 +46,13 @@ const NoteSources = @import("note_sources.zig");
 const notes_module = @import("../agent/notes.zig");
 const procs_module = @import("../harness/procs.zig");
 const spill_module = @import("../harness/spill.zig");
-const backends = @import("../search/backends.zig");
+const Searcher = @import("../search/backends.zig");
 const tools_module = @import("../agent/tools.zig");
 const Undo = @import("../agent/file_undo.zig");
 const guard_module = @import("../sandbox/guard.zig");
-const profile_module = @import("../sandbox/profile.zig");
+const Profile = @import("../sandbox/profile.zig");
 const net = @import("../sandbox/net.zig");
-const proxy_module = @import("../sandbox/proxy.zig");
+const Proxy = @import("../sandbox/proxy.zig");
 const policy_layers = @import("../policy/layers.zig");
 const policy_action = @import("../policy/action.zig");
 const mcp = @import("../mcp/root.zig");
@@ -62,7 +62,7 @@ const prices = @import("../spend/prices.zig");
 const SessionCatalog = @import("session_catalog.zig").SessionCatalog;
 const highlight_module = @import("../syntax/highlight.zig");
 const AgentTool = @import("../codemode/agent_tool.zig");
-const installer = @import("../syntax/installer.zig");
+const Store = @import("../syntax/installer.zig");
 const tooling = @import("../codemode/tooling.zig");
 const checks_config = @import("../codemode/checks_config.zig");
 const plugin = @import("../plugin/root.zig");
@@ -71,12 +71,12 @@ const worker_db = @import("../workers/db.zig");
 const worker_wire = @import("../workers/wire.zig");
 const limit_module = @import("../workers/limit.zig");
 const WorkerRun = @import("../workers/run.zig").Run;
-const worker_status = @import("../workers/status.zig");
+const Status = @import("../workers/status.zig");
 const description = @import("../codemode/description.zig");
 const Coordination = @import("coordination.zig");
 const AskCard = @import("ask_card.zig").Card;
 const oracle_seed = @import("oracle_seed.zig");
-const worker_tools = @import("../workers/tools.zig");
+const Coordinator = @import("../workers/tools.zig");
 const planner = @import("../workers/planner.zig");
 const Focus = @import("../agent/focus.zig");
 const explore_module = @import("../harness/explore.zig");
@@ -184,7 +184,7 @@ fn role_of(agent: anytype) policy_layers.Role {
 
 /// The coordination role of a run's agent kind: it decides which coordination tools the run
 /// may use.
-fn caller_role_of(agent: anytype) worker_tools.Role {
+fn caller_role_of(agent: anytype) Coordinator.Role {
     return switch (agent) {
         .worker => .worker,
         .reviewer => .reviewer,
@@ -319,7 +319,7 @@ fn open_coordination(coordination: *Coordination, gpa: std.mem.Allocator, io: st
     const planner_db = try layout.file(arena, os, "planner.db");
     // The open of planner.db below reports a folder that is not there.
     std.Io.Dir.cwd().createDirPath(io, layout.root) catch |err| std.log.warn("coordination: the state folder was not made: {t}", .{err});
-    const caller: worker_tools.Caller = if (worker_run) |run_row| .{
+    const caller: Coordinator.Caller = if (worker_run) |run_row| .{
         .id = run_row.id,
         .session = session_id,
         .cwd = launch,
@@ -539,7 +539,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     for (descriptor_module.BUILT_IN, built_in) |provider, *id| id.* = provider.id;
     var service_http: plugin.service.HttpTransport = .init(gpa, io);
     defer service_http.deinit();
-    var plugins: plugin.host.Host = try .init(gpa, io, .{
+    var plugins: plugin.host = try .init(gpa, io, .{
         .plugins_dir = try layout.file(arena, os, plugin.host.PLUGINS_FOLDER),
         .store_path = try layout.file(arena, os, plugin.consent.STORE_FILE),
         .root = root,
@@ -724,7 +724,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     // The Claude Code backend: on the child route its child starts at the session's open,
     // under the shells' sandbox with the network on and Claude's own trees writable.
     const claude_own = try claude_settings.own_trees(arena, folders.home, init.environ_map.get("CLAUDE_CONFIG_DIR") orelse "");
-    var claude_profile: ?profile_module.Profile = if (session_tools.start_profile()) |profile| claude_settings.sandbox_profile(profile, claude_own) else null;
+    var claude_profile: ?Profile = if (session_tools.start_profile()) |profile| claude_settings.sandbox_profile(profile, claude_own) else null;
     var claude_agent: claude_module.ClaudeAgent = .init(gpa, io, system_clock.clock(), .{
         .env = shell_env,
         .path_env = init.environ_map.get("PATH") orelse "",
@@ -826,7 +826,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         // The codemode description of this agent's form (docs 03b section 1).
         try session_catalog.describe(.{
             .form = if (worker_run != null) .worker else if (oracle_source_of(scratch.allocator(), root, session_id) != null) .oracle else .main,
-            .report = if (worker_run) |run_row| worker_status.report_expected(&run_row) else false,
+            .report = if (worker_run) |run_row| Status.report_expected(&run_row) else false,
             .preferred = try settings_layers.codemode_preferred(scratch.allocator(), &loaded.stack),
             .project_lines = if (loads.notes) try description.project_lines(scratch.allocator(), io, launch) else &.{},
             .outcome = outcome,
@@ -1286,7 +1286,7 @@ fn plugin_model_of(arena: std.mem.Allocator, provider: plugin.descriptor.Provide
 /// The runner's policy seam: each new set of settings builds the gate's policy and its block
 /// first, then puts both in force. The agent sends the new block as a notice.
 /// The Install notice: each pinned grammar a tool found missing since the last pass, once.
-fn publish_grammar_notices(gpa: std.mem.Allocator, runner: *Runner, grammars: *installer.Store) !void {
+fn publish_grammar_notices(gpa: std.mem.Allocator, runner: *Runner, grammars: *Store) !void {
     var scratch: std.heap.ArenaAllocator = .init(gpa);
     defer scratch.deinit();
     for (try grammars.take_missing(scratch.allocator())) |missing| {
@@ -1348,11 +1348,11 @@ const PolicyFeed = struct {
     /// The Claude Code agent of a claude-code session: it gets the new settings and mode too.
     claude: ?*claude_module.ClaudeAgent = null,
     /// The grammar store: it gets the new `auto_download`.
-    grammars: ?*installer.Store = null,
+    grammars: ?*Store = null,
     /// The session's tools: they get the new `codemode_preferred`.
     catalog: ?*SessionCatalog = null,
     /// grep's and find's backends: they get the new `search` order.
-    search: ?*backends.Searcher = null,
+    search: ?*Searcher = null,
 
     fn sink(feed: *PolicyFeed) agent_module.PolicySink {
         return .{ .context = feed, .swap_fn = swap };
@@ -1445,7 +1445,7 @@ const Models = struct {
     fold_block: ?@import("../agent/fold.zig").BlockSource = null,
     /// The published plugin set: its providers name models too. The runner reloads it on its
     /// own thread, the one that selects.
-    registry: ?*const plugin.registry.Registry = null,
+    registry: ?*const plugin.registry = null,
     /// The registry generation of `selected`; a new one selects again.
     generation: u32 = 0,
     /// The session's tools: the codemode description follows the tools mode.
@@ -1829,10 +1829,10 @@ fn env_of(arena: std.mem.Allocator, map: *const std.process.Environ.Map) error{O
 const SessionTools = struct {
     allowlist: net.Allowlist,
     /// The `sandbox_net` mode.
-    net_mode: profile_module.NetMode,
-    proxy: proxy_module.Proxy,
+    net_mode: Profile.NetMode,
+    proxy: Proxy,
     proxy_on: bool,
-    profiles: [1]?profile_module.Profile,
+    profiles: [1]?Profile,
     /// The user's `sandbox` switch; the shells ask it at each command.
     sandbox: SandboxSetting,
     /// The sandbox of the MCP stdio servers too.
@@ -1876,7 +1876,7 @@ const SessionTools = struct {
         session_tools.proxy_on = false;
         if (mode == .allowlist) {
             // No proxy: the allowlist becomes the closed `localhost` network (Net.effective).
-            if (proxy_module.Proxy.init(io, &session_tools.allowlist, .{})) |proxy| {
+            if (Proxy.init(io, &session_tools.allowlist, .{})) |proxy| {
                 session_tools.proxy = proxy;
                 session_tools.proxy_on = true;
                 session_tools.proxy.start(io) catch {
@@ -1886,7 +1886,7 @@ const SessionTools = struct {
             } else |_| {}
         }
         errdefer if (session_tools.proxy_on) session_tools.proxy.deinit(io);
-        const profile = try profile_module.build(arena, io, .{
+        const profile = try Profile.build(arena, io, .{
             .write = &.{inputs.root},
             .home = inputs.home,
             .temp = inputs.temp,
@@ -1929,7 +1929,7 @@ const SessionTools = struct {
 
     /// The profile of a child that starts now and runs on (the claude child, an MCP server):
     /// null when the switch is off.
-    fn start_profile(session_tools: *SessionTools) ?profile_module.Profile {
+    fn start_profile(session_tools: *SessionTools) ?Profile {
         return if (session_tools.sandbox.on()) session_tools.profiles[0] else null;
     }
 
@@ -1945,17 +1945,17 @@ const SessionTools = struct {
     }
 
     /// The `sandbox_net` setting as a mode; the default is the allowlist.
-    fn net_mode_of(value: settings_layers.Value) profile_module.NetMode {
+    fn net_mode_of(value: settings_layers.Value) Profile.NetMode {
         const json = value.value orelse return .allowlist;
         const text = settings_layers.plain_string(json) orelse return .allowlist;
-        return profile_module.NetMode.parse(text) orelse .allowlist;
+        return Profile.NetMode.parse(text) orelse .allowlist;
     }
 
     /// The policy's `deny file.write` and `deny file.read` paths; the profile keeps the ones
     /// that name a tree, the code check keeps the rest.
-    fn deny_of(arena: std.mem.Allocator, policy: *const policy_layers.Policy) error{OutOfMemory}![]const profile_module.DenyPattern {
+    fn deny_of(arena: std.mem.Allocator, policy: *const policy_layers.Policy) error{OutOfMemory}![]const Profile.DenyPattern {
         var paths_denied: std.ArrayList(policy_layers.DenyPath) = .empty;
-        var out: std.ArrayList(profile_module.DenyPattern) = .empty;
+        var out: std.ArrayList(Profile.DenyPattern) = .empty;
         inline for (.{ policy_action.Kind.file_write, policy_action.Kind.file_read }) |kind| {
             paths_denied.clearRetainingCapacity();
             try policy.deny_paths(arena, kind, &paths_denied);
@@ -2355,7 +2355,7 @@ test "runner process: the coordination caller has the role of the run's agent; a
     const layout: paths.StateLayout = .{ .root = try std.fs.path.join(arena, &.{ base, "state" }), .settings_file = "" };
     var system_clock: SystemClock = .init(io);
     const Agent = @import("../workers/run.zig").Agent;
-    const cases = [_]struct { agent: Agent, role: worker_tools.Role }{
+    const cases = [_]struct { agent: Agent, role: Coordinator.Role }{
         .{ .agent = .worker, .role = .worker },
         .{ .agent = .reviewer, .role = .reviewer },
         .{ .agent = .consultant, .role = .consultant },
@@ -2371,7 +2371,7 @@ test "runner process: the coordination caller has the role of the run's agent; a
     var coordination: Coordination = undefined;
     try testing.expect(try open_coordination(&coordination, gpa, io, system_clock.clock(), arena, &layout, root, root, "s_1", "", null));
     defer coordination.deinit();
-    try testing.expectEqual(worker_tools.Role.main, coordination.coordinator.caller.role);
+    try testing.expectEqual(Coordinator.Role.main, coordination.coordinator.caller.role);
     try testing.expectEqualStrings("sup:s_1", coordination.coordinator.caller.id);
 }
 
@@ -2697,7 +2697,7 @@ test "runner process: a custom provider of the environment: its models, the usab
 }
 
 /// Models with no model in force over the published plugin set `registry`.
-fn plugin_models(env: *const std.process.Environ.Map, clock: *@import("../clock.zig").FakeClock, registry: *const plugin.registry.Registry) Models {
+fn plugin_models(env: *const std.process.Environ.Map, clock: *@import("../clock.zig").FakeClock, registry: *const plugin.registry) Models {
     var models: Models = .init(std.testing.allocator, std.testing.io, clock.clock(), env, false, .{
         .descriptor = undefined,
         .model = "",
@@ -2710,7 +2710,7 @@ fn plugin_models(env: *const std.process.Environ.Map, clock: *@import("../clock.
 }
 
 /// Publishes one plugin with the one provider `provider`.
-fn publish_provider(registry: *plugin.registry.Registry, provider: plugin.descriptor.Provider) !void {
+fn publish_provider(registry: *plugin.registry, provider: plugin.descriptor.Provider) !void {
     var scratch: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer scratch.deinit();
     const descriptors = [_]plugin.descriptor.Descriptor{.{ .provider = provider }};
@@ -2722,7 +2722,7 @@ test "runner process: a provider plugin's model runs on the native agent from th
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
     var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
-    var registry: plugin.registry.Registry = .init(testing.allocator, &.{});
+    var registry: plugin.registry = .init(testing.allocator, &.{});
     defer registry.deinit();
     var models = plugin_models(&env, &clock, &registry);
     defer models.deinit();
@@ -2743,7 +2743,7 @@ test "runner process: claude-code/<model> takes the claude-subscription provider
     defer env.deinit();
     try env.put(CLAUDE_TOKEN_ENV, "token-1");
     var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
-    var registry: plugin.registry.Registry = .init(testing.allocator, &.{});
+    var registry: plugin.registry = .init(testing.allocator, &.{});
     defer registry.deinit();
     try publish_provider(&registry, .{ .id = "claude-subscription", .wire = .anthropic, .base = "https://api.anthropic.com/v1", .key_env = "OTHER_KEY", .credential_strategy = .@"claude-subscription", .override = true });
     var models = plugin_models(&env, &clock, &registry);
@@ -2762,7 +2762,7 @@ test "runner process: claude-code native route: the session's provider is claude
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
     var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
-    var registry: plugin.registry.Registry = .init(testing.allocator, &.{});
+    var registry: plugin.registry = .init(testing.allocator, &.{});
     defer registry.deinit();
     try publish_provider(&registry, .{ .id = "claude-subscription", .wire = .anthropic, .base = "https://api.anthropic.com/v1", .credential_strategy = .@"claude-subscription", .override = true });
     var models = plugin_models(&env, &clock, &registry);

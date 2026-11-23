@@ -23,7 +23,7 @@ const Range = packet_module.Range;
 const Rest = packet_module.Rest;
 const Unsearched = packet_module.Unsearched;
 const Tree = tree_module.Tree;
-const Finder = finder_module.Finder;
+const Finder = finder_module;
 const Def = finder_module.Def;
 
 pub const QUERIES_MAX: u32 = 8;

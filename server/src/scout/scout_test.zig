@@ -7,7 +7,7 @@ const tree_module = @import("tree.zig");
 const query = @import("query.zig");
 const render = @import("render.zig");
 const packet_module = @import("packet.zig");
-const tree_finder = @import("../syntax/tree_finder.zig");
+const TreeFinder = @import("../syntax/tree_finder.zig");
 
 const File = struct { path: []const u8, data: []const u8 };
 
@@ -102,7 +102,7 @@ const Run = struct {
 /// test with its text.
 fn run(arena: Allocator, files: []const File, request: []const u8, bounds: query.Bounds) !Run {
     var memory: MemoryTree = .{ .files = files };
-    var finder_state: tree_finder.TreeFinder = .{ .io = testing.io };
+    var finder_state: TreeFinder = .{ .io = testing.io };
     defer finder_state.deinit();
     const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, request, .{});
     const parsed = switch (try query.parse(arena, value)) {
@@ -316,7 +316,7 @@ test "scout render: labels are quoted only when they need it" {
 }
 
 const tool = @import("tool.zig");
-const store_module = @import("store.zig");
+const Store = @import("store.zig");
 const catalog_module = @import("../codemode/catalog.zig");
 const codemode = @import("../codemode/codemode.zig");
 
@@ -347,9 +347,9 @@ test "scout tool: a result starts with its recall id; recall checks the session 
     const arena = state.allocator();
     var files = FILES;
     var memory: MemoryTree = .{ .files = &files };
-    var finder_state: tree_finder.TreeFinder = .{ .io = testing.io };
+    var finder_state: TreeFinder = .{ .io = testing.io };
     defer finder_state.deinit();
-    var store: store_module.Store = .init(testing.allocator, "ab".*);
+    var store: Store = .init(testing.allocator, "ab".*);
     defer store.deinit();
     var scout: tool.Scout = .{ .io = testing.io, .tree = memory.tree(), .finder = finder_state.finder(), .store = &store, .session = "s1" };
     const first = try scout.call(arena,
@@ -381,9 +381,9 @@ test "scout tool: codemode calls scout through the scout catalog, text and struc
     defer state.deinit();
     const arena = state.allocator();
     var memory: MemoryTree = .{ .files = &FILES };
-    var finder_state: tree_finder.TreeFinder = .{ .io = testing.io };
+    var finder_state: TreeFinder = .{ .io = testing.io };
     defer finder_state.deinit();
-    var store: store_module.Store = .init(testing.allocator, "cd".*);
+    var store: Store = .init(testing.allocator, "cd".*);
     defer store.deinit();
     var scout: tool.Scout = .{ .io = testing.io, .tree = memory.tree(), .finder = finder_state.finder(), .store = &store, .session = "s1" };
     var empty: EmptyCatalog = .{};

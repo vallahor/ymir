@@ -9,20 +9,20 @@ const Jobs = @This();
 const std = @import("std");
 const assert = std.debug.assert;
 const grammars = @import("../syntax/grammars.zig");
-const installer = @import("../syntax/installer.zig");
+const Store = @import("../syntax/installer.zig");
 const census_module = @import("../syntax/census.zig");
 const harness_files = @import("../harness/files.zig");
-const backends = @import("../search/backends.zig");
-const Stop = @import("../search/stop.zig").Stop;
+const Searcher = @import("../search/backends.zig");
+const Stop = @import("../search/stop.zig");
 const Wake = @import("agent.zig").Wake;
 
 pub const Census = census_module.Census;
 
 gpa: std.mem.Allocator,
 io: std.Io,
-searcher: ?*backends.Searcher,
+searcher: ?*Searcher,
 /// Null: every pinned grammar counts as missing and nothing installs.
-store: ?*installer.Store,
+store: ?*Store,
 /// The project folder; owned.
 root: []const u8,
 wake: Wake,
@@ -63,8 +63,8 @@ pub const StartError = error{ OutOfMemory, Busy };
 pub fn create(
     gpa: std.mem.Allocator,
     io: std.Io,
-    searcher: ?*backends.Searcher,
-    store: ?*installer.Store,
+    searcher: ?*Searcher,
+    store: ?*Store,
     root: []const u8,
     wake: Wake,
 ) error{OutOfMemory}!*Jobs {

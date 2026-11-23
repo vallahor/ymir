@@ -10,8 +10,8 @@
 const std = @import("std");
 const run_module = @import("run.zig");
 const db_module = @import("db.zig");
-const bell_module = @import("bell.zig");
-const scheduler_module = @import("scheduler.zig");
+const Bell = @import("bell.zig");
+const Scheduler = @import("scheduler.zig");
 const cleanup = @import("cleanup.zig");
 const risk_review = @import("risk_review.zig");
 const git_facts = @import("git_facts.zig");
@@ -77,7 +77,7 @@ pub fn send(db: Db, gpa: std.mem.Allocator, sender: []const u8, request: Request
 }
 
 /// Takes the open requests and answers each with a reply row. Returns how many it served.
-pub fn serve(scheduler: *scheduler_module.Scheduler) scheduler_module.Scheduler.Error!u32 {
+pub fn serve(scheduler: *Scheduler) Scheduler.Error!u32 {
     const gpa = scheduler.gpa;
     const mails = try db_module.mail_take(scheduler.db, gpa, HOST, SERVE_MAX);
     defer db_module.Mail.free_all(gpa, mails);
@@ -93,7 +93,7 @@ pub fn serve(scheduler: *scheduler_module.Scheduler) scheduler_module.Scheduler.
 }
 
 /// Takes the `request` table rows and answers each that has a reply key.
-fn serve_rows(scheduler: *scheduler_module.Scheduler) scheduler_module.Scheduler.Error!u32 {
+fn serve_rows(scheduler: *Scheduler) Scheduler.Error!u32 {
     var arena_state: std.heap.ArenaAllocator = .init(scheduler.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -108,7 +108,11 @@ fn serve_rows(scheduler: *scheduler_module.Scheduler) scheduler_module.Scheduler
 }
 
 /// One `request` row: "" when done, else why not.
-fn handle_row(scheduler: *scheduler_module.Scheduler, arena: std.mem.Allocator, row: db_module.RequestRow) scheduler_module.Scheduler.Error![]const u8 {
+fn handle_row(
+    scheduler: *Scheduler,
+    arena: std.mem.Allocator,
+    row: db_module.RequestRow,
+) Scheduler.Error![]const u8 {
     const op = std.meta.stringToEnum(RowOp, row.op) orelse return std.fmt.allocPrint(arena, "unknown request {s}", .{row.op});
     switch (op) {
         .cleanup_resolve => {
@@ -121,7 +125,12 @@ fn handle_row(scheduler: *scheduler_module.Scheduler, arena: std.mem.Allocator, 
     }
 }
 
-fn handle(scheduler: *scheduler_module.Scheduler, arena: std.mem.Allocator, sender: []const u8, text: []const u8) scheduler_module.Scheduler.Error!Reply {
+fn handle(
+    scheduler: *Scheduler,
+    arena: std.mem.Allocator,
+    sender: []const u8,
+    text: []const u8,
+) Scheduler.Error!Reply {
     const request = std.json.parseFromSliceLeaky(Request, arena, text, .{ .ignore_unknown_fields = true }) catch
         return .{ .ok = false, .@"error" = "bad request" };
     switch (request.kind) {
@@ -183,9 +192,24 @@ const ReplyWait = struct {
 };
 
 /// Waits under the bell for the reply to call `call_id`; null after `timeout_ms`.
-pub fn await_reply(db: Db, gpa: std.mem.Allocator, io: std.Io, bell: *bell_module.Bell, call_id: i64, timeout_ms: i64) db_module.Error!?db_module.Mail {
+pub fn await_reply(
+    db: Db,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    bell: *Bell,
+    call_id: i64,
+    timeout_ms: i64,
+) db_module.Error!?db_module.Mail {
     const wait: ReplyWait = .{ .db = db, .gpa = gpa, .call_id = call_id };
-    return bell_module.await_row(db_module.Mail, db_module.Error, io, bell, timeout_ms, &wait, ReplyWait.found);
+    return Bell.await_row(
+        db_module.Mail,
+        db_module.Error,
+        io,
+        bell,
+        timeout_ms,
+        &wait,
+        ReplyWait.found,
+    );
 }
 
 const testing = std.testing;
@@ -222,7 +246,7 @@ test "workers requests: a cancel or a resume of a live row that no entry holds a
     defer t.deinit();
     var fake: clock_module.FakeClock = .{ .wall = 5 };
     var context: u8 = 0;
-    var s: scheduler_module.Scheduler = .init(gpa, t.db, fake.clock(), .{
+    var s: Scheduler = .init(gpa, t.db, fake.clock(), .{
         .runners = .{ .context = &context, .vtable = &.{ .spawn = NoRunners.spawn, .kill = NoRunners.kill } },
         .preparer = .{ .context = &context, .begin_fn = NoRunners.begin },
     });
@@ -258,7 +282,7 @@ test "workers requests: a start request survives until served and gets a reply r
     const bad = try send(t.db, gpa, "yw_p", .{ .kind = .cancel, .id = "yw_none" }, 2);
     // Nothing answers until the scheduler serves: a delivered request is not an answer.
     try testing.expectEqual(@as(?db_module.Mail, null), try db_module.reply_take(t.db, gpa, call));
-    var s: scheduler_module.Scheduler = .init(gpa, t.db, fake.clock(), .{
+    var s: Scheduler = .init(gpa, t.db, fake.clock(), .{
         .runners = .{ .context = &context, .vtable = &.{ .spawn = NoRunners.spawn, .kill = NoRunners.kill } },
         .preparer = .{ .context = &context, .begin_fn = NoRunners.begin },
     });

@@ -11,6 +11,8 @@
 //! (Windows exception), or a failed start. A failed start is never an exit code, so a caller
 //! cannot read it as a pass.
 
+const Child = @This();
+
 const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
@@ -23,6 +25,20 @@ const Clock = @import("../clock.zig").Clock;
 
 const IS_WINDOWS = builtin.os.tag == .windows;
 const Os = if (IS_WINDOWS) @import("child_windows.zig") else @import("child_posix.zig");
+
+gpa: std.mem.Allocator,
+loop: *Loop,
+token_base: Token,
+stdout: Capture,
+stderr: Capture,
+end: ?End = null,
+/// The wrapper ended the program (cancel or kill), so its end is not its own.
+killed: bool = false,
+grace_timer: ?TimerId = null,
+stdout_flow: bool = false,
+/// stdout is not read until `take_stdout` makes room (only with `stdout_flow`).
+stdout_paused: bool = false,
+os: Os.State = .{},
 
 /// Tokens a child uses after its base: stdout, stderr, exit and the grace timer.
 pub const TOKEN_SPAN = 4;
@@ -140,143 +156,141 @@ pub const Capture = struct {
     }
 };
 
-pub const Child = struct {
+/// Starts the program. Never fails: a start that cannot happen sets `end` to
+/// `failed_start`. The child must not move until `deinit`; the loop must outlive it.
+pub fn start(
+    self: *Child,
     gpa: std.mem.Allocator,
     loop: *Loop,
+    options: Options,
     token_base: Token,
-    stdout: Capture,
-    stderr: Capture,
-    end: ?End = null,
-    /// The wrapper ended the program (cancel or kill), so its end is not its own.
-    killed: bool = false,
-    grace_timer: ?TimerId = null,
-    stdout_flow: bool = false,
-    /// stdout is not read until `take_stdout` makes room (only with `stdout_flow`).
-    stdout_paused: bool = false,
-    os: Os.State = .{},
-
-    /// Starts the program. Never fails: a start that cannot happen sets `end` to
-    /// `failed_start`. The child must not move until `deinit`; the loop must outlive it.
-    pub fn start(self: *Child, gpa: std.mem.Allocator, loop: *Loop, options: Options, token_base: Token) void {
-        assert(token_base + TOKEN_SPAN - 1 <= loop_module.TOKEN_MAX);
-        self.* = .{
-            .gpa = gpa,
-            .loop = loop,
-            .token_base = token_base,
-            .stdout = .{ .max = options.capture_max },
-            .stderr = .{ .max = if (options.stderr_capture_max != 0) options.stderr_capture_max else options.capture_max },
-            .stdout_flow = options.stdout_flow,
-        };
-        if (options.argv.len == 0 or options.argv.len > ARGV_MAX or options.env.len > ENV_MAX or
-            options.stdin.len > STDIN_MAX or (options.stdio != null and options.stdin.len > 0) or
-            (options.stdout_flow and options.capture_max <= STDOUT_BURST_MAX))
-        {
-            self.end = .{ .failed_start = .{ .reason = .bad_argument, .code = 0 } };
-            return;
-        }
-        if (options.stdio != null) {
-            if (Os.start(self, options)) |failure| self.end = .{ .failed_start = failure };
-            return;
-        }
-        self.stdout.data.ensureTotalCapacityPrecise(gpa, options.capture_max) catch {
-            self.end = .{ .failed_start = .{ .reason = .system_resources, .code = 0 } };
-            return;
-        };
-        self.stderr.data.ensureTotalCapacityPrecise(gpa, self.stderr.max) catch {
-            self.end = .{ .failed_start = .{ .reason = .system_resources, .code = 0 } };
-            return;
-        };
+) void {
+    assert(token_base + TOKEN_SPAN - 1 <= loop_module.TOKEN_MAX);
+    self.* = .{
+        .gpa = gpa,
+        .loop = loop,
+        .token_base = token_base,
+        .stdout = .{ .max = options.capture_max },
+        .stderr = .{
+            .max = if (options.stderr_capture_max != 0)
+                options.stderr_capture_max
+            else
+                options.capture_max,
+        },
+        .stdout_flow = options.stdout_flow,
+    };
+    if (options.argv.len == 0 or options.argv.len > ARGV_MAX or options.env.len > ENV_MAX or
+        options.stdin.len > STDIN_MAX or (options.stdio != null and options.stdin.len > 0) or
+        (options.stdout_flow and options.capture_max <= STDOUT_BURST_MAX))
+    {
+        self.end = .{ .failed_start = .{ .reason = .bad_argument, .code = 0 } };
+        return;
+    }
+    if (options.stdio != null) {
         if (Os.start(self, options)) |failure| self.end = .{ .failed_start = failure };
+        return;
     }
+    self.stdout.data.ensureTotalCapacityPrecise(gpa, options.capture_max) catch {
+        self.end = .{ .failed_start = .{ .reason = .system_resources, .code = 0 } };
+        return;
+    };
+    self.stderr.data.ensureTotalCapacityPrecise(gpa, self.stderr.max) catch {
+        self.end = .{ .failed_start = .{ .reason = .system_resources, .code = 0 } };
+        return;
+    };
+    if (Os.start(self, options)) |failure| self.end = .{ .failed_start = failure };
+}
 
-    pub fn owns(self: *const Child, token: Token) bool {
-        return token >= self.token_base and token < self.token_base + TOKEN_SPAN;
-    }
+pub fn owns(self: *const Child, token: Token) bool {
+    return token >= self.token_base and token < self.token_base + TOKEN_SPAN;
+}
 
-    /// True when the program was reaped and both streams reached their end.
-    pub fn done(self: *const Child) bool {
-        return self.end != null and !self.stdout.open and !self.stderr.open;
-    }
+/// True when the program was reaped and both streams reached their end.
+pub fn done(self: *const Child) bool {
+    return self.end != null and !self.stdout.open and !self.stderr.open;
+}
 
-    /// Takes one loop event whose token `owns` accepts.
-    pub fn handle(self: *Child, ev: Event) void {
-        assert(self.owns(ev.token));
-        switch (ev.token - self.token_base) {
-            PART_STDOUT => {
-                Os.on_stream(self, &self.stdout, PART_STDOUT, ev);
-                self.flow_check();
-            },
-            PART_STDERR => Os.on_stream(self, &self.stderr, PART_STDERR, ev),
-            PART_EXIT => {
-                Os.on_exit(self);
-                if (self.grace_timer) |timer| {
-                    _ = self.loop.timer_cancel(timer) catch unreachable;
-                    self.grace_timer = null;
-                }
-            },
-            PART_GRACE => {
+/// Takes one loop event whose token `owns` accepts.
+pub fn handle(self: *Child, ev: Event) void {
+    assert(self.owns(ev.token));
+    switch (ev.token - self.token_base) {
+        PART_STDOUT => {
+            Os.on_stream(self, &self.stdout, PART_STDOUT, ev);
+            self.flow_check();
+        },
+        PART_STDERR => Os.on_stream(self, &self.stderr, PART_STDERR, ev),
+        PART_EXIT => {
+            Os.on_exit(self);
+            if (self.grace_timer) |timer| {
+                _ = self.loop.timer_cancel(timer) catch unreachable;
                 self.grace_timer = null;
-                if (self.end == null) Os.kill_group(self);
-            },
-            else => unreachable,
-        }
+            }
+        },
+        PART_GRACE => {
+            self.grace_timer = null;
+            if (self.end == null) Os.kill_group(self);
+        },
+        else => unreachable,
     }
+}
 
-    /// With `stdout_flow`: stops reading stdout when the capture has no room for one more burst.
-    fn flow_check(self: *Child) void {
-        if (!self.stdout_flow or self.stdout_paused or !self.stdout.open) return;
-        if (self.stdout.max - self.stdout.data.items.len >= STDOUT_BURST_MAX) return;
-        Os.pause_stdout(self);
-        self.stdout_paused = true;
-    }
+/// With `stdout_flow`: stops reading stdout when the capture has no room for one more burst.
+fn flow_check(self: *Child) void {
+    if (!self.stdout_flow or self.stdout_paused or !self.stdout.open) return;
+    if (self.stdout.max - self.stdout.data.items.len >= STDOUT_BURST_MAX) return;
+    Os.pause_stdout(self);
+    self.stdout_paused = true;
+}
 
-    /// Drops the first `n` kept stdout bytes, which the owner has consumed. A paused stdout
-    /// with room for a burst again is read again.
-    pub fn take_stdout(self: *Child, n: usize) void {
-        const data = &self.stdout.data;
-        assert(n <= data.items.len);
-        const rest = data.items.len - n;
-        std.mem.copyForwards(u8, data.items[0..rest], data.items[n..]);
-        data.shrinkRetainingCapacity(rest);
-        if (self.stdout_paused and self.stdout.max - rest >= STDOUT_BURST_MAX) {
-            // A resume that fails ends the stream; either way the stream is no longer paused.
-            if (self.stdout.open) Os.resume_stdout(self);
-            self.stdout_paused = false;
-        }
+/// Drops the first `n` kept stdout bytes, which the owner has consumed. A paused stdout
+/// with room for a burst again is read again.
+pub fn take_stdout(self: *Child, n: usize) void {
+    const data = &self.stdout.data;
+    assert(n <= data.items.len);
+    const rest = data.items.len - n;
+    std.mem.copyForwards(u8, data.items[0..rest], data.items[n..]);
+    data.shrinkRetainingCapacity(rest);
+    if (self.stdout_paused and self.stdout.max - rest >= STDOUT_BURST_MAX) {
+        // A resume that fails ends the stream; either way the stream is no longer paused.
+        if (self.stdout.open) Os.resume_stdout(self);
+        self.stdout_paused = false;
     }
+}
 
-    /// Asks the whole group to stop (SIGTERM), then kills it after `grace_ns`. On Windows the
-    /// job ends at once: a console-less child has no stop request to receive.
-    pub fn cancel(self: *Child, grace_ns: u64) void {
-        if (self.end != null or self.killed) return;
-        self.killed = true;
-        if (Os.request_stop(self)) {
-            // With no timer the group is killed at once below.
-            self.grace_timer = self.loop.timer_after(grace_ns, self.token_base + PART_GRACE) catch |err| timer: {
-                std.log.debug("child: grace timer: {t}", .{err});
-                break :timer null;
-            };
-            if (self.grace_timer != null) return;
-        }
-        Os.kill_group(self);
+/// Asks the whole group to stop (SIGTERM), then kills it after `grace_ns`. On Windows the
+/// job ends at once: a console-less child has no stop request to receive.
+pub fn cancel(self: *Child, grace_ns: u64) void {
+    if (self.end != null or self.killed) return;
+    self.killed = true;
+    if (Os.request_stop(self)) {
+        // With no timer the group is killed at once below.
+        self.grace_timer = self.loop.timer_after(
+            grace_ns,
+            self.token_base + PART_GRACE,
+        ) catch |err| timer: {
+            std.log.debug("child: grace timer: {t}", .{err});
+            break :timer null;
+        };
+        if (self.grace_timer != null) return;
     }
+    Os.kill_group(self);
+}
 
-    /// Kills the whole group or job at once.
-    pub fn kill(self: *Child) void {
-        if (self.end != null) return;
-        self.killed = true;
-        Os.kill_group(self);
-    }
+/// Kills the whole group or job at once.
+pub fn kill(self: *Child) void {
+    if (self.end != null) return;
+    self.killed = true;
+    Os.kill_group(self);
+}
 
-    /// A child that is still running is killed and reaped here, so no process is left.
-    pub fn deinit(self: *Child) void {
-        if (self.grace_timer) |timer| _ = self.loop.timer_cancel(timer) catch unreachable;
-        Os.release(self);
-        self.stdout.data.deinit(self.gpa);
-        self.stderr.data.deinit(self.gpa);
-        self.* = undefined;
-    }
-};
+/// A child that is still running is killed and reaped here, so no process is left.
+pub fn deinit(self: *Child) void {
+    if (self.grace_timer) |timer| _ = self.loop.timer_cancel(timer) catch unreachable;
+    Os.release(self);
+    self.stdout.data.deinit(self.gpa);
+    self.stderr.data.deinit(self.gpa);
+    self.* = undefined;
+}
 
 /// What `run` returns. The caller frees it with `deinit`.
 pub const Output = struct {

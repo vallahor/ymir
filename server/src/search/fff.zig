@@ -13,7 +13,7 @@ const assert = std.debug.assert;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const DynamicLibrary = @import("../plugin/native_plugin.zig").Library;
-const Stop = @import("stop.zig").Stop;
+const Stop = @import("stop.zig");
 const test_options = @import("test_options");
 
 /// The fff version the release ships beside the server.

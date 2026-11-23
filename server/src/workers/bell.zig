@@ -3,55 +3,61 @@
 //! the row is the message. Every wait therefore also ends after a slice and reads again,
 //! so a lost ring costs one slice, never a lost message.
 
+const Bell = @This();
+
 const std = @import("std");
 const net = std.Io.net;
+
+socket: net.Socket,
 
 /// The longest a wait sleeps before it reads the rows again (a lost ring costs this much).
 pub const SLICE_MS: i64 = 500;
 
-pub const Bell = struct {
-    socket: net.Socket,
+/// Binds a new bell on an ephemeral port of 127.0.0.1.
+pub fn open(io: std.Io) !Bell {
+    const address = net.IpAddress.parseIp4("127.0.0.1", 0) catch unreachable;
+    const socket = try address.bind(io, .{ .mode = .dgram });
+    return .{ .socket = socket };
+}
 
-    /// Binds a new bell on an ephemeral port of 127.0.0.1.
-    pub fn open(io: std.Io) !Bell {
-        const address = net.IpAddress.parseIp4("127.0.0.1", 0) catch unreachable;
-        const socket = try address.bind(io, .{ .mode = .dgram });
-        return .{ .socket = socket };
-    }
+pub fn close(bell: *Bell, io: std.Io) void {
+    bell.socket.close(io);
+    bell.* = undefined;
+}
 
-    pub fn close(bell: *Bell, io: std.Io) void {
-        bell.socket.close(io);
-        bell.* = undefined;
-    }
+pub fn port(bell: *const Bell) u16 {
+    return bell.socket.address.getPort();
+}
 
-    pub fn port(bell: *const Bell) u16 {
-        return bell.socket.address.getPort();
+/// Waits up to `timeout_ms` for a ring; true when one came. Rings that came before are
+/// taken too, so one wait answers many rings.
+pub fn wait(bell: *Bell, io: std.Io, timeout_ms: i64) bool {
+    var buffer: [16]u8 = undefined;
+    const timeout: std.Io.Timeout = .{ .duration = .{
+        .raw = .fromMilliseconds(@max(timeout_ms, 0)),
+        .clock = .awake,
+    } };
+    // A timeout is the normal "no ring"; a socket failure answers the same, because the
+    // caller reads its row again after each wait.
+    _ = bell.socket.receiveTimeout(io, &buffer, timeout) catch return false;
+    // Drain what is already there without a wait.
+    var drained: u32 = 0;
+    while (drained < 64) : (drained += 1) {
+        _ = bell.socket.receiveTimeout(io, &buffer, .{ .duration = .{
+            .raw = .fromMilliseconds(0),
+            .clock = .awake,
+        } }) catch break;
     }
+    return true;
+}
 
-    /// Waits up to `timeout_ms` for a ring; true when one came. Rings that came before are
-    /// taken too, so one wait answers many rings.
-    pub fn wait(bell: *Bell, io: std.Io, timeout_ms: i64) bool {
-        var buffer: [16]u8 = undefined;
-        const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(@max(timeout_ms, 0)), .clock = .awake } };
-        // A timeout is the normal "no ring"; a socket failure answers the same, because the
-        // caller reads its row again after each wait.
-        _ = bell.socket.receiveTimeout(io, &buffer, timeout) catch return false;
-        // Drain what is already there without a wait.
-        var drained: u32 = 0;
-        while (drained < 64) : (drained += 1) {
-            _ = bell.socket.receiveTimeout(io, &buffer, .{ .duration = .{ .raw = .fromMilliseconds(0), .clock = .awake } }) catch break;
-        }
-        return true;
-    }
-
-    /// Rings the bell at `to_port` from this socket. A failed send is not an error: the
-    /// reader's slice reads the row anyway.
-    pub fn ring(bell: *const Bell, io: std.Io, to_port: u16) void {
-        const address = net.IpAddress.parseIp4("127.0.0.1", to_port) catch unreachable;
-        bell.socket.send(io, &address, "r") catch |err|
-            std.log.debug("bell: the ring to port {d} failed: {t}", .{ to_port, err });
-    }
-};
+/// Rings the bell at `to_port` from this socket. A failed send is not an error: the
+/// reader's slice reads the row anyway.
+pub fn ring(bell: *const Bell, io: std.Io, to_port: u16) void {
+    const address = net.IpAddress.parseIp4("127.0.0.1", to_port) catch unreachable;
+    bell.socket.send(io, &address, "r") catch |err|
+        std.log.debug("bell: the ring to port {d} failed: {t}", .{ to_port, err });
+}
 
 /// Waits for a row: calls `found` until it gives a value, between bell waits of at most
 /// `SLICE_MS`, until `timeout_ms` passes. This one helper replaces every reply polling loop.
@@ -104,12 +110,12 @@ const Box = struct {
     }
 };
 
-fn set_and_ring(box: *Box, port: u16) void {
+fn set_and_ring(box: *Box, bell_port: u16) void {
     const io = testing.io;
     var other = Bell.open(io) catch return;
     defer other.close(io);
     box.value.store(7, .release);
-    other.ring(io, port);
+    other.ring(io, bell_port);
 }
 
 test "workers bell: await_row returns the row after a ring, null after the timeout" {

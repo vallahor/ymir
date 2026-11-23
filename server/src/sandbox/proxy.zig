@@ -11,6 +11,8 @@
 //! On Linux the proxy also listens on a Unix socket: bwrap binds it into the network
 //! namespace, where `net-relay` forwards both ports to it.
 
+const Proxy = @This();
+
 const std = @import("std");
 const assert = std.debug.assert;
 const Io = std.Io;
@@ -18,6 +20,21 @@ const IpAddress = Io.net.IpAddress;
 const Stream = Io.net.Stream;
 const net = @import("net.zig");
 const NetMode = @import("profile.zig").NetMode;
+
+list: *const net.Allowlist,
+options: Options,
+servers: [2]Io.net.Server,
+/// The Unix socket of the relay (Linux); null: none.
+unix: ?Io.net.Server = null,
+http_port: u16,
+socks_port: u16,
+mutex: Io.Mutex = .init,
+tokens: [TOKENS_MAX][TOKEN_LEN]u8 = undefined,
+live: [TOKENS_MAX]bool = @splat(false),
+connections: std.atomic.Value(u32) = .init(0),
+/// One group per accept loop: each loop is the only one that adds to its group.
+groups: [3]Io.Group = .{ .init, .init, .init },
+accepting: [3]?Io.Future(void) = .{ null, null, null },
 
 pub const TOKENS_MAX = 64;
 /// Hex digits of a token (16 random bytes).
@@ -67,119 +84,120 @@ const Listener = enum(u2) { http, socks, unix };
 /// The first byte of a SOCKS5 greeting; an HTTP request starts with a letter.
 const SOCKS_VERSION: u8 = 5;
 
-pub const Proxy = struct {
-    list: *const net.Allowlist,
-    options: Options,
-    servers: [2]Io.net.Server,
-    /// The Unix socket of the relay (Linux); null: none.
-    unix: ?Io.net.Server = null,
-    http_port: u16,
-    socks_port: u16,
-    mutex: Io.Mutex = .init,
-    tokens: [TOKENS_MAX][TOKEN_LEN]u8 = undefined,
-    live: [TOKENS_MAX]bool = @splat(false),
-    connections: std.atomic.Value(u32) = .init(0),
-    /// One group per accept loop: each loop is the only one that adds to its group.
-    groups: [3]Io.Group = .{ .init, .init, .init },
-    accepting: [3]?Io.Future(void) = .{ null, null, null },
+/// Listens on two free ports of 127.0.0.1. `list` must outlive the proxy.
+pub fn init(io: Io, list: *const net.Allowlist, options: Options) !Proxy {
+    const address = try IpAddress.parseIp4("127.0.0.1", 0);
+    var http = try address.listen(io, .{});
+    errdefer http.deinit(io);
+    var socks = try address.listen(io, .{});
+    errdefer socks.deinit(io);
+    return .{
+        .list = list,
+        .options = options,
+        .servers = .{ http, socks },
+        .http_port = http.socket.address.getPort(),
+        .socks_port = socks.socket.address.getPort(),
+    };
+}
 
-    /// Listens on two free ports of 127.0.0.1. `list` must outlive the proxy.
-    pub fn init(io: Io, list: *const net.Allowlist, options: Options) !Proxy {
-        const address = try IpAddress.parseIp4("127.0.0.1", 0);
-        var http = try address.listen(io, .{});
-        errdefer http.deinit(io);
-        var socks = try address.listen(io, .{});
-        errdefer socks.deinit(io);
-        return .{
-            .list = list,
-            .options = options,
-            .servers = .{ http, socks },
-            .http_port = http.socket.address.getPort(),
-            .socks_port = socks.socket.address.getPort(),
-        };
-    }
+/// Also listens on a Unix socket at `path`, for the relay in a network namespace. The
+/// first byte of a connection picks the protocol: SOCKS5 starts with its version, HTTP
+/// with a letter. Call before `start`; the caller removes the file after `deinit`.
+pub fn listen_unix(
+    proxy: *Proxy,
+    io: Io,
+    path: []const u8,
+) (Io.net.UnixAddress.InitError || Io.net.UnixAddress.ListenError)!void {
+    assert(proxy.unix == null);
+    assert(proxy.accepting[0] == null);
+    const address = try Io.net.UnixAddress.init(path);
+    proxy.unix = try address.listen(io, .{});
+}
 
-    /// Also listens on a Unix socket at `path`, for the relay in a network namespace. The
-    /// first byte of a connection picks the protocol: SOCKS5 starts with its version, HTTP
-    /// with a letter. Call before `start`; the caller removes the file after `deinit`.
-    pub fn listen_unix(proxy: *Proxy, io: Io, path: []const u8) (Io.net.UnixAddress.InitError || Io.net.UnixAddress.ListenError)!void {
-        assert(proxy.unix == null);
-        assert(proxy.accepting[0] == null);
-        const address = try Io.net.UnixAddress.init(path);
-        proxy.unix = try address.listen(io, .{});
-    }
+/// Starts the accept loops. The proxy must not move until `deinit`.
+pub fn start(proxy: *Proxy, io: Io) Io.ConcurrentError!void {
+    assert(proxy.accepting[0] == null);
+    proxy.accepting[0] = try io.concurrent(accept_loop, .{ proxy, io, Listener.http });
+    proxy.accepting[1] = try io.concurrent(accept_loop, .{ proxy, io, Listener.socks });
+    if (proxy.unix != null) proxy.accepting[2] = try io.concurrent(
+        accept_loop,
+        .{ proxy, io, Listener.unix },
+    );
+}
 
-    /// Starts the accept loops. The proxy must not move until `deinit`.
-    pub fn start(proxy: *Proxy, io: Io) Io.ConcurrentError!void {
-        assert(proxy.accepting[0] == null);
-        proxy.accepting[0] = try io.concurrent(accept_loop, .{ proxy, io, Listener.http });
-        proxy.accepting[1] = try io.concurrent(accept_loop, .{ proxy, io, Listener.socks });
-        if (proxy.unix != null) proxy.accepting[2] = try io.concurrent(accept_loop, .{ proxy, io, Listener.unix });
+/// Stops the loops, ends every open connection and closes the ports and the socket.
+pub fn deinit(proxy: *Proxy, io: Io) void {
+    for (&proxy.accepting) |*slot| {
+        if (slot.*) |*future| future.cancel(io);
+        slot.* = null;
     }
+    for (&proxy.groups) |*group| group.cancel(io);
+    for (&proxy.servers) |*server| server.deinit(io);
+    if (proxy.unix) |*server| server.deinit(io);
+    proxy.* = undefined;
+}
 
-    /// Stops the loops, ends every open connection and closes the ports and the socket.
-    pub fn deinit(proxy: *Proxy, io: Io) void {
-        for (&proxy.accepting) |*slot| {
-            if (slot.*) |*future| future.cancel(io);
-            slot.* = null;
-        }
-        for (&proxy.groups) |*group| group.cancel(io);
-        for (&proxy.servers) |*server| server.deinit(io);
-        if (proxy.unix) |*server| server.deinit(io);
-        proxy.* = undefined;
+/// A new shell token; the shell keeps the slot until `remove_token`. With no secure entropy
+/// there is no token (fail closed): the caller keeps the shell's network closed.
+pub fn add_token(
+    proxy: *Proxy,
+    io: Io,
+) (error{TooManyTokens} || Io.RandomSecureError)!struct { shell: u32, token: [TOKEN_LEN]u8 } {
+    var bytes: [TOKEN_LEN / 2]u8 = undefined;
+    try io.randomSecure(&bytes);
+    const token = std.fmt.bytesToHex(bytes, .lower);
+    try proxy.mutex.lock(io);
+    defer proxy.mutex.unlock(io);
+    for (&proxy.live, 0..) |*live, slot| {
+        if (live.*) continue;
+        live.* = true;
+        proxy.tokens[slot] = token;
+        return .{ .shell = @intCast(slot), .token = token };
     }
+    return error.TooManyTokens;
+}
 
-    /// A new shell token; the shell keeps the slot until `remove_token`. With no secure entropy
-    /// there is no token (fail closed): the caller keeps the shell's network closed.
-    pub fn add_token(proxy: *Proxy, io: Io) (error{TooManyTokens} || Io.RandomSecureError)!struct { shell: u32, token: [TOKEN_LEN]u8 } {
-        var bytes: [TOKEN_LEN / 2]u8 = undefined;
-        try io.randomSecure(&bytes);
-        const token = std.fmt.bytesToHex(bytes, .lower);
-        try proxy.mutex.lock(io);
-        defer proxy.mutex.unlock(io);
-        for (&proxy.live, 0..) |*live, slot| {
-            if (live.*) continue;
-            live.* = true;
-            proxy.tokens[slot] = token;
-            return .{ .shell = @intCast(slot), .token = token };
-        }
-        return error.TooManyTokens;
-    }
+pub fn remove_token(proxy: *Proxy, io: Io, shell: u32) void {
+    assert(shell < TOKENS_MAX);
+    proxy.mutex.lockUncancelable(io);
+    defer proxy.mutex.unlock(io);
+    proxy.live[shell] = false;
+}
 
-    pub fn remove_token(proxy: *Proxy, io: Io, shell: u32) void {
-        assert(shell < TOKENS_MAX);
-        proxy.mutex.lockUncancelable(io);
-        defer proxy.mutex.unlock(io);
-        proxy.live[shell] = false;
+fn shell_of(proxy: *Proxy, io: Io, password: []const u8) ?u32 {
+    if (password.len != TOKEN_LEN) return null;
+    proxy.mutex.lockUncancelable(io);
+    defer proxy.mutex.unlock(io);
+    for (proxy.live, 0..) |live, slot| {
+        if (live and std.crypto.timing_safe.eql(
+            [TOKEN_LEN]u8,
+            proxy.tokens[slot],
+            password[0..TOKEN_LEN].*,
+        )) return @intCast(slot);
     }
+    return null;
+}
 
-    fn shell_of(proxy: *Proxy, io: Io, password: []const u8) ?u32 {
-        if (password.len != TOKEN_LEN) return null;
-        proxy.mutex.lockUncancelable(io);
-        defer proxy.mutex.unlock(io);
-        for (proxy.live, 0..) |live, slot| {
-            if (live and std.crypto.timing_safe.eql([TOKEN_LEN]u8, proxy.tokens[slot], password[0..TOKEN_LEN].*)) return @intCast(slot);
-        }
-        return null;
+/// The decision for one connection: the rules, the list, the mode, then the card.
+fn verdict(proxy: *Proxy, request: Request) net.Verdict {
+    const decider = proxy.options.decider;
+    const rule: net.RuleDecision = if (decider) |d| d.rule_fn(d.context, request) else null;
+    var result = net.decide(proxy.list, .{
+        .mode = proxy.options.mode,
+        .rule = rule,
+        .ask_mode = proxy.options.ask_mode,
+    }, request.host, request.port);
+    if (result.decision == .ask) {
+        const yes = if (decider) |d| d.ask_fn(d.context, request) else false;
+        result.decision = if (yes) .allow else .deny;
     }
+    proxy.record(request, result);
+    return result;
+}
 
-    /// The decision for one connection: the rules, the list, the mode, then the card.
-    fn verdict(proxy: *Proxy, request: Request) net.Verdict {
-        const decider = proxy.options.decider;
-        const rule: net.RuleDecision = if (decider) |d| d.rule_fn(d.context, request) else null;
-        var result = net.decide(proxy.list, .{ .mode = proxy.options.mode, .rule = rule, .ask_mode = proxy.options.ask_mode }, request.host, request.port);
-        if (result.decision == .ask) {
-            const yes = if (decider) |d| d.ask_fn(d.context, request) else false;
-            result.decision = if (yes) .allow else .deny;
-        }
-        proxy.record(request, result);
-        return result;
-    }
-
-    fn record(proxy: *Proxy, request: Request, result: net.Verdict) void {
-        if (proxy.options.decider) |d| d.record_fn(d.context, request, result);
-    }
-};
+fn record(proxy: *Proxy, request: Request, result: net.Verdict) void {
+    if (proxy.options.decider) |d| d.record_fn(d.context, request, result);
+}
 
 const Opened = union(enum) {
     stream: Stream,

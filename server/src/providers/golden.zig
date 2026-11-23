@@ -15,7 +15,7 @@ const anthropic = @import("anthropic.zig");
 const chat = @import("chat.zig");
 const transport = @import("transport.zig");
 const fake = @import("fake.zig");
-const document = @import("../wire/document.zig");
+const Document = @import("../wire/document.zig");
 
 const Block = types.Block;
 const Message = types.Message;
@@ -165,7 +165,7 @@ test "providers golden 1: request bodies are byte-equal for every provider and f
             defer gpa.free(body);
             try out.writer.print("== {s}\n{s}\n", .{ fixture.name, body });
             // Every body is valid JSON.
-            var doc = try document.Document.parse(gpa, body);
+            var doc = try Document.parse(gpa, body);
             doc.deinit(gpa);
         }
         if (!try golden_matches("bodies_" ++ entry.id ++ ".txt", expected, out.written())) all_match = false;

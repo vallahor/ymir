@@ -40,7 +40,7 @@ pub const work = @import("work.zig");
 pub const records = @import("records.zig");
 pub const workers = @import("workers.zig");
 pub const session_index = @import("session_index.zig");
-const bell_module = @import("../workers/bell.zig");
+const Bell = @import("../workers/bell.zig");
 const prep_module = @import("../workers/prep.zig");
 
 pub const Fd = c.fd_t;
@@ -299,7 +299,7 @@ pub const Host = struct {
     /// The workers of each project, by project index; `PROJECTS_MAX` slots that never move.
     workers: []workers.Project = &.{},
     worker_procs: []workers.Proc = &.{},
-    bell: ?bell_module.Bell = null,
+    bell: ?Bell = null,
     live_bytes: usize = 0,
     live_lines: usize = 0,
     /// Builds one outgoing line; reused.

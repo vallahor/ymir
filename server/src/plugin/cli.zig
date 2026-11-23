@@ -5,7 +5,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const paths = @import("../platform/paths.zig");
-const host_module = @import("host.zig");
+const Host = @import("host.zig");
 const consent = @import("consent.zig");
 
 const USAGE =
@@ -63,13 +63,13 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *Writer, err: 
         try err.print("plugin: the state folder {s} cannot be made\n", .{layout.root});
         return 1;
     };
-    var host: host_module.Host = try .init(init.gpa, io, .{
-        .plugins_dir = try layout.file(arena, .native, host_module.PLUGINS_FOLDER),
+    var host: Host = try .init(init.gpa, io, .{
+        .plugins_dir = try layout.file(arena, .native, Host.PLUGINS_FOLDER),
         .store_path = try layout.file(arena, .native, consent.STORE_FILE),
         .root = root,
     });
     defer host.deinit();
-    var refused: host_module.Diagnostics = .{};
+    var refused: Host.Diagnostics = .{};
     const result = switch (action) {
         .install => host.install(arena, positional[1], &refused),
         .trust => host.set(arena, positional[1], .trust, &refused),
@@ -84,7 +84,10 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *Writer, err: 
     result catch |failure| switch (failure) {
         error.OutOfMemory => return error.OutOfMemory,
         else => |refusal| {
-            try err.print("plugin {t}: {s}\n", .{ action, try host_module.describe(arena, refusal, refused) });
+            try err.print("plugin {t}: {s}\n", .{
+                action,
+                try Host.describe(arena, refusal, refused),
+            });
             return 1;
         },
     };
