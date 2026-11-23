@@ -173,6 +173,9 @@ pub const search_input = input_groups.search_input;
 pub const Form = @import("form.zig");
 pub const form_begin = Form.form_begin;
 pub const ImageId = command.ImageId;
+pub const toolbar = @import("toolbar.zig");
+pub const toolbar_begin = toolbar.toolbar_begin;
+pub const toolbar_end = toolbar.toolbar_end;
 
 pub const lists = @import("list.zig");
 pub const list_begin = lists.list_begin;
@@ -231,4 +234,5 @@ test {
     _ = @import("alert_test.zig");
     _ = @import("scroll_area_test.zig");
     _ = @import("split_test.zig");
+    _ = @import("toolbar_test.zig");
 }
