@@ -29,6 +29,7 @@ pub const view = @import("view.zig");
 pub const measured_list = @import("measured_list.zig");
 pub const scroll = @import("scroll.zig");
 pub const text_wrap = @import("text_wrap.zig");
+pub const toast_card = @import("toast_card.zig");
 pub const gallery = @import("gallery.zig");
 pub const renderer = @import("renderer.zig");
 pub const cells = @import("cells.zig");
