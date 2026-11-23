@@ -1787,15 +1787,19 @@ pub fn grep(
         }
     }
     if (run.total == 0) {
-        const hint = args.boolean("literal") and std.mem.findAny(u8, pattern, "|*+?()[]\\") != null;
+        const literal_hint = args.boolean("literal") and
+            std.mem.findAny(u8, pattern, "|*+?()[]\\") != null;
+        const text = if (literal_hint)
+            NO_MATCHES ++ ". " ++ LITERAL_HINT
+        else if (kind == .directory)
+            try empty_glob_hint(arena, context, search, full, glob)
+        else
+            NO_MATCHES;
         const details = if (structured)
             try json(arena, .{ .items = [_]GrepItem{}, .truncated = truncated })
         else
             "";
-        return .{ .text = if (hint)
-            NO_MATCHES ++ ". " ++ LITERAL_HINT
-        else
-            NO_MATCHES, .details_json = details };
+        return .{ .text = text, .details_json = details };
     }
     var out: Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
@@ -1849,6 +1853,40 @@ pub fn grep(
             ) catch return error.OutOfMemory;
     }
     return .{ .text = out.written(), .details_json = details };
+}
+
+/// A grep backend can return only files that contain the needle. Use the file list to tell
+/// a glob that matched nothing from a search that missed in files selected by the glob.
+fn empty_glob_hint(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    search: Search,
+    full: []const u8,
+    glob: ?[]const u8,
+) std.mem.Allocator.Error![]const u8 {
+    const pattern = glob orelse return NO_MATCHES;
+    if (pattern.len == 0) return NO_MATCHES;
+    var scratch_state: std.heap.ArenaAllocator = .init(arena);
+    defer scratch_state.deinit();
+    const files = search_files(
+        scratch_state.allocator(),
+        context.io,
+        search,
+        context.root,
+        full,
+        .list,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled, error.Timeout => return NO_MATCHES,
+    };
+    if (files.truncated) return NO_MATCHES;
+    for (files.files.items) |file| {
+        if (glob_matches(pattern, file)) return NO_MATCHES;
+    }
+    return arena.print(NO_MATCHES ++
+        ". No file under {s} matches glob {q}: widen the glob or drop it.", .{
+        display(context, full), pattern,
+    });
 }
 
 /// A glob without `/` matches the file's name at any depth; one with `/` the whole relative
@@ -3084,6 +3122,28 @@ test "harness files: grep rows carry a role and an enclosing definition, find an
     try testing.expect(bad.failed);
     const none = try fixture.search(grep, "{\"pattern\":\"qqq\"}", false);
     try testing.expectEqualStrings("No matches", none.text);
+    const glob_empty = try fixture.search(
+        grep,
+        "{\"pattern\":\"main\",\"glob\":\"*.go\"}",
+        true,
+    );
+    try testing.expectEqualStrings(
+        "No matches. No file under . matches glob \"*.go\": widen the glob or drop it.",
+        glob_empty.text,
+    );
+    try testing.expectEqualStrings("{\"items\":[],\"truncated\":false}", glob_empty.details_json);
+    const needle_missing = try fixture.search(
+        grep,
+        "{\"pattern\":\"qqq\",\"glob\":\"*.zig\"}",
+        false,
+    );
+    try testing.expectEqualStrings("No matches", needle_missing.text);
+    const single_missing = try fixture.search(
+        grep,
+        "{\"pattern\":\"qqq\",\"path\":\"src/a.zig\",\"glob\":\"*.go\"}",
+        false,
+    );
+    try testing.expectEqualStrings("No matches", single_missing.text);
     const literal = try fixture.search(grep, "{\"pattern\":\"a|b\",\"literal\":true}", false);
     try testing.expectEqualStrings("No matches. literal=true searched these characters as text " ++
         "(| ( * \\ are not regex here): drop literal for a regex.", literal.text);
