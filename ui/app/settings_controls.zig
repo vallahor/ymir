@@ -362,7 +362,7 @@ pub fn select(
         options.text
     else if (selected) |at| items[at] else "";
     const open = state.open == id;
-    try ymui.element.box_open(ctx, id, .{
+    try open_exact(ctx, id, .{
         .tag = options.tag,
         .semantic = .button,
         .accessible_label = shown,
@@ -372,24 +372,30 @@ pub fn select(
         .align_y = .center,
         .padding_x = .sm,
         .gap = .sm,
-        .fill = .input,
+        // The reference's field: lit while open or under the pointer, a 6 px radius.
+        .fill = if (open or hit.hovered) .selection else .input,
         .border = .thin,
-        .border_color = if (hit.ring or open)
-            .focus
-        else if (hit.hovered) .border_focus else .border,
-        .radius = .inner,
+        .border_color = if (hit.ring) .focus else if (open) .border_focus else .border,
+        .radius = .round,
         .clip_x = true,
         .overlay_border = true,
+    }, .{
+        // The value starts 8 px in; the chevron's 14 px box ends 6 px before the right edge.
+        .left = px_u16(ctx, 8, 1),
+        .right = px_u16(ctx, 6, 1),
+        .gap = px_u16(ctx, 6, 1),
     });
     _ = try ymui.label(ctx, @src(), shown, .{
+        .tag = "select_value",
         .color = if (options.disabled) .faint else .text,
         .wrap = .none,
     });
     try ymui.spacer(ctx, @src(), .none);
     const chevron: ymui.command.Icon = .chevron_down;
     _ = try ymui.label(ctx, @src(), chevron.glyph(), .{
+        .tag = "select_chevron",
         .icon = chevron,
-        .icon_size = .small,
+        .icon_size = .medium,
         .color = .muted,
         .wrap = .none,
     });
