@@ -45,6 +45,7 @@ const NEAR_FIRST = [_]helpers.Helper{
     .edit_files,
     .signature,
     .outcome,
+    .parallel,
     .fmt,
 };
 
@@ -1111,7 +1112,6 @@ test "codemode hint: an unknown global with no near name lists the built-ins, th
     // Names the server has no helper for are not in the list.
     for (
         [_][]const u8{
-            "parallel",
             "await",
             "wait_mail",
             "plan_create",

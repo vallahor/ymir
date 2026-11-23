@@ -113,6 +113,7 @@ pub fn check(
     globals: value.TableId,
     tool_names: []const []const u8,
 ) Allocator.Error!?[]const u8 {
+    if (try async_problem(arena, tree)) |problem| return problem;
     const defined = try defined_of(arena, tree);
     const protected = try protected_of(arena, tree);
     const kinds = tree.nodes.items(.kind);
@@ -131,6 +132,30 @@ pub fn check(
             else => null,
         };
         if (problem) |text| return text;
+    }
+    return null;
+}
+
+/// The compatibility handle table is not a public entry point for scripts.
+fn async_problem(arena: Allocator, tree: *const Ast) Allocator.Error!?[]const u8 {
+    for (tree.nodes.items(.kind), 0..) |kind, index| {
+        const node = tree.full(@intCast(index));
+        const name = switch (kind) {
+            .global => if (std.mem.eql(u8, tree.name_text(node.name), "async")) "async" else continue,
+            .index => name: {
+                if (node.v == 0) continue;
+                if (!std.mem.eql(u8, tree.str_text(@intCast(node.v)), "async")) continue;
+                const target = tree.full(node.a);
+                if (target.kind != .global) continue;
+                if (!std.mem.eql(u8, tree.name_text(target.name), "_G")) continue;
+                break :name "_G.async";
+            },
+            else => continue,
+        };
+        return try arena.print(
+            "[string \"codemode\"]:{d}: async and await are gone ({s}); no code ran",
+            .{ node.line, name },
+        );
     }
     return null;
 }
