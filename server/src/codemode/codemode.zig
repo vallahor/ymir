@@ -1673,8 +1673,9 @@ fn nested_call(
     if (effect != .read) try drain_handles(runner, runner.handles.len);
     const call = try begin_nested(ev, runner, name, args_json, structured, effect, expect);
     // A read can start alongside earlier reads. Record completions in dispatch order.
+    const drained = drain_handles(runner, runner.handles.len);
     const result = try wait_catalog(runner, ev.arena, call.job);
-    try drain_handles(runner, runner.handles.len);
+    try drained;
     const recorded = try record_nested(runner, ev.arena, call, result);
     try eval.check_stop(ev, 0);
     return recorded;
@@ -1697,6 +1698,7 @@ fn begin_nested(
         if (steered.load(.acquire)) runner.stop = .steered;
     }
     if (runner.stop == null and runner.observed >= runner.options.calls_max) {
+        try drain_handles(runner, runner.handles.len);
         runner.limit_err = try runner.arena.print(
             "tool call limit ({d})",
             .{runner.options.calls_max},
@@ -1770,8 +1772,10 @@ fn begin_handle(
     if (tool.effect != .read) try drain_handles(runner, runner.handles.len);
     const size = tool.name.len + args_json.len;
     if (size > runner.options.job_bytes - runner.handle_arg_bytes) {
+        try drain_handles(runner, runner.handles.len);
         runner.limit_err = "Lua live argument budget exhausted";
         runner.stop = .run_limit;
+        runner.stop_at = try stop_position(runner.arena, runner.calls.items, tool.name, args_json);
         try eval.check_stop(ev, 0);
         unreachable;
     }
@@ -1977,7 +1981,15 @@ fn record_nested(
     else
         "";
     const kept_text = if (result.failed or searched) result.text else "";
-    try nested_record(runner, owned_name, args_json, kept_text, result.failed, patch);
+    try nested_record(runner, .{
+        .name = owned_name,
+        .args_json = args_json,
+        .text = kept_text,
+        .failed = result.failed,
+        .refused = call.refused,
+        .number = call.number,
+        .patch = patch,
+    });
     return result;
 }
 
@@ -2003,21 +2015,14 @@ const NESTED_TEXT_HEAD: usize = 4096;
 /// holds less than JOB_BYTES; past it the call keeps the argument fields of at most
 /// NESTED_FIELD_MAX bytes and the head of its text, and no patch, so a loop of large writes does
 /// not grow the record with each one.
-fn nested_record(
-    runner: *Runner,
-    name: []const u8,
-    args_json: []const u8,
-    text: []const u8,
-    failed: bool,
-    patch: []const u8,
-) Allocator.Error!void {
+fn nested_record(runner: *Runner, call: catalog_module.Nested) Allocator.Error!void {
     const arena = runner.arena;
-    var args = args_json;
-    var kept_text = text;
-    var kept_patch = patch;
-    if (runner.nested_bytes + args.len + text.len + patch.len > JOB_BYTES) {
+    var args = call.args_json;
+    var kept_text = call.text;
+    var kept_patch = call.patch;
+    if (runner.nested_bytes + args.len + kept_text.len + kept_patch.len > JOB_BYTES) {
         kept_patch = "";
-        args = try short_fields(arena, args_json);
+        args = try short_fields(arena, args);
         if (kept_text.len > NESTED_TEXT_HEAD) {
             var end = NESTED_TEXT_HEAD;
             // A UTF-8 continuation byte is no place to cut.
@@ -2027,14 +2032,14 @@ fn nested_record(
     }
     runner.nested_bytes += args.len + kept_text.len + kept_patch.len;
     try runner.nested.append(arena, .{
-        .name = name,
+        .name = call.name,
         .args_json = try arena.dupe(u8, args),
         .text = try arena.dupe(u8, kept_text),
-        .failed = failed,
-        .refused = runner.gate_refused,
-        .number = runner.observed,
+        .failed = call.failed,
+        .refused = call.refused,
+        .number = call.number,
         .patch = try arena.dupe(u8, kept_patch),
-        .patch_omitted = kept_patch.len < patch.len,
+        .patch_omitted = kept_patch.len < call.patch.len,
     });
 }
 
@@ -2055,7 +2060,14 @@ fn amend_record(
         const last = runner.nested.pop().?;
         runner.nested_bytes -|= last.args_json.len + last.text.len + last.patch.len;
     }
-    try nested_record(runner, name, args_json, text, failed, "");
+    try nested_record(runner, .{
+        .name = name,
+        .args_json = args_json,
+        .text = text,
+        .failed = failed,
+        .refused = runner.gate_refused,
+        .number = runner.observed,
+    });
 }
 
 /// The fields of a JSON object whose values have at most NESTED_FIELD_MAX bytes of JSON.
