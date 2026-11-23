@@ -248,7 +248,8 @@ pub fn label(ctx: *Context, src: SourceLocation, text: []const u8, options: Labe
     }, .{
         .role = options.role,
         .mods = options.mods,
-        .text_width = options.text_width,
+        // Only a complete, unwrapped label can round its final advance.
+        .text_width = if (options.wrap == .none) options.text_width else .advance,
         .color = options.color,
         .code = options.code,
         .icon = options.icon,
