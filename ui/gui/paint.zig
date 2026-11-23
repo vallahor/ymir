@@ -818,7 +818,7 @@ pub fn Painter(comptime Backend: type) type {
             if (clip.is_empty()) return;
 
             // Emit disjoint runs of equal coverage through the normal fill and replay paths.
-            const alpha: f32 = if (hill.hot) 12 else 6;
+            const alpha: f32 = @floatFromInt(hill.color.a);
             const right = clip.x + clip.width;
             var y = clip.y;
             while (y < clip.y + clip.height) : (y += 1) {
@@ -833,12 +833,16 @@ pub fn Painter(comptime Backend: type) type {
                     const next: u8 = if (x == right) 0 else @intFromFloat(@round(alpha *
                         hill_coverage(px, y_top, y_base, hill.scale * density)));
                     if (next == ink) continue;
-                    if (ink != 0) try p.backend.fill(.{
-                        .x = first,
-                        .y = y,
-                        .width = x - first,
-                        .height = 1,
-                    }, .{ .r = 255, .g = 255, .b = 255, .a = ink });
+                    if (ink != 0) {
+                        var color = hill.color;
+                        color.a = ink;
+                        try p.backend.fill(.{
+                            .x = first,
+                            .y = y,
+                            .width = x - first,
+                            .height = 1,
+                        }, color);
+                    }
                     ink = next;
                     first = x;
                 }

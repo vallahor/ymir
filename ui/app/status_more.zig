@@ -77,6 +77,16 @@ pub fn flank(row_width: f32, scale: f32) f32 {
     return (row_width - (MORE_TAB_TOP + 2 * MORE_TAB_FEET) * scale) / 2;
 }
 
+fn hill_color(theme: *const ymui.command.Theme, lit: bool) ymui.command.Rgba {
+    if (theme.tone == .light) {
+        // A white wash disappears on a light surface. Match Targino contrast in SDL captures.
+        var ink = theme.rgba(.text);
+        ink.a = if (lit) 13 else 5;
+        return ink;
+    }
+    return .{ .r = 255, .g = 255, .b = 255, .a = if (lit) 12 else 6 };
+}
+
 /// Widths before rounding, in the same coordinate system as the centered prompt. `trust`:
 /// the root of the untrusted working tree; its Trust button sits in the gap left of "…".
 pub fn draw(
@@ -139,7 +149,10 @@ pub fn draw(
         .align_y = if (tab) .end else .center,
         .fill = if (!tab and lit) .hover else .none,
         .radius = if (tab) .none else .inner,
-        .composer_hill = if (tab) .{ .scale = scale, .hot = lit } else null,
+        .composer_hill = if (tab) .{
+            .scale = scale,
+            .color = hill_color(&ctx.options.theme, lit),
+        } else null,
     });
     _ = try ymui.row_begin(ctx, @src(), .{
         .height = .{ .fixed = if (tab) 2 * (half_line - MORE_DOTS_DROP * scale) else width },
