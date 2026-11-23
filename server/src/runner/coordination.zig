@@ -1465,7 +1465,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
         gpa,
         arena.allocator(),
         tools_catalog,
-        "return Coordinator.start({task=\"t\", name=\"late\"}, {expect=\"fail\"})",
+        "return tools.start({task=\"t\", name=\"late\"}, {expect=\"fail\"})",
         .{ .stop = &stop },
     );
     try testing.expect(std.mem.find(u8, lost.text, "NoReply") != null);
@@ -1482,7 +1482,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
         gpa,
         arena.allocator(),
         tools_catalog,
-        "return Coordinator.start{task=\"build it\", name=\"builder\", " ++
+        "return tools.start{task=\"build it\", name=\"builder\", " ++
             "policy={rules={{deny=\"exec git push *\"}}}}",
         .{ .stop = &stop },
     );
