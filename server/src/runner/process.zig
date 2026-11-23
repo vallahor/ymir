@@ -1425,7 +1425,7 @@ const Models = struct {
     fold_block: ?@import("../agent/fold.zig").BlockSource = null,
     /// The published plugin set: its providers name models too. The runner reloads it on its
     /// own thread, the one that selects.
-    registry: ?*const plugin.registry.Registry = null,
+    registry: ?*const plugin.registry = null,
     /// The registry generation of `selected`; a new one selects again.
     generation: u32 = 0,
     /// The session's tools: the codemode description follows the tools mode.
@@ -2667,7 +2667,11 @@ test "runner process: a custom provider of the environment: its models, the usab
 }
 
 /// Models with no model in force over the published plugin set `registry`.
-fn plugin_models(env: *const std.process.Environ.Map, clock: *@import("../clock.zig").FakeClock, registry: *const plugin.registry.Registry) Models {
+fn plugin_models(
+    env: *const std.process.Environ.Map,
+    clock: *@import("../clock.zig").FakeClock,
+    registry: *const plugin.registry,
+) Models {
     var models: Models = .init(std.testing.allocator, std.testing.io, clock.clock(), env, false, .{
         .descriptor = undefined,
         .model = "",
@@ -2680,7 +2684,7 @@ fn plugin_models(env: *const std.process.Environ.Map, clock: *@import("../clock.
 }
 
 /// Publishes one plugin with the one provider `provider`.
-fn publish_provider(registry: *plugin.registry.Registry, provider: plugin.descriptor.Provider) !void {
+fn publish_provider(registry: *plugin.registry, provider: plugin.descriptor.Provider) !void {
     var scratch: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer scratch.deinit();
     const descriptors = [_]plugin.descriptor.Descriptor{.{ .provider = provider }};
@@ -2692,7 +2696,7 @@ test "runner process: a provider plugin's model runs on the native agent from th
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
     var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
-    var registry: plugin.registry.Registry = .init(testing.allocator, &.{});
+    var registry: plugin.registry = .init(testing.allocator, &.{});
     defer registry.deinit();
     var models = plugin_models(&env, &clock, &registry);
     defer models.deinit();
@@ -2713,7 +2717,7 @@ test "runner process: claude-code/<model> takes the claude-subscription provider
     defer env.deinit();
     try env.put(CLAUDE_TOKEN_ENV, "token-1");
     var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
-    var registry: plugin.registry.Registry = .init(testing.allocator, &.{});
+    var registry: plugin.registry = .init(testing.allocator, &.{});
     defer registry.deinit();
     try publish_provider(&registry, .{ .id = "claude-subscription", .wire = .anthropic, .base = "https://api.anthropic.com/v1", .key_env = "OTHER_KEY", .credential_strategy = .@"claude-subscription", .override = true });
     var models = plugin_models(&env, &clock, &registry);
@@ -2732,7 +2736,7 @@ test "runner process: claude-code native route: the session's provider is claude
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
     var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
-    var registry: plugin.registry.Registry = .init(testing.allocator, &.{});
+    var registry: plugin.registry = .init(testing.allocator, &.{});
     defer registry.deinit();
     try publish_provider(&registry, .{ .id = "claude-subscription", .wire = .anthropic, .base = "https://api.anthropic.com/v1", .credential_strategy = .@"claude-subscription", .override = true });
     var models = plugin_models(&env, &clock, &registry);

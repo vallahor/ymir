@@ -4,6 +4,9 @@
 //! only by an explicit `override`; no two descriptors win the same provider id; no plugin
 //! registers the same tool, command, context or limit id twice. Entries are in plugin id order,
 //! so context hooks add up in that order.
+
+const Registry = @This();
+
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
@@ -11,6 +14,14 @@ const descriptor_module = @import("descriptor.zig");
 const mcp_names = @import("../mcp/names.zig");
 
 const Descriptor = descriptor_module.Descriptor;
+
+gpa: Allocator,
+/// Holds the published entries; replaced as one at a publish.
+arena: std.heap.ArenaAllocator,
+entries: []const Entry = &.{},
+/// Counts the publications: a client sees a new set once per successful reload.
+generation: u32 = 0,
+built_in_providers: []const []const u8,
 
 /// A plugin tool's name in the tool catalog: `plugin__<plugin>__<tool>`. The policy reads the
 /// action `mcp plugin/tool` from it (policy/check.zig); neither part holds `__`.
@@ -29,67 +40,70 @@ pub const Entry = struct {
     descriptor: Descriptor,
 };
 
-pub const Registry = struct {
-    gpa: Allocator,
-    /// Holds the published entries; replaced as one at a publish.
-    arena: std.heap.ArenaAllocator,
-    entries: []const Entry = &.{},
-    /// Counts the publications: a client sees a new set once per successful reload.
-    generation: u32 = 0,
-    built_in_providers: []const []const u8,
+pub fn init(gpa: Allocator, built_in_providers: []const []const u8) Registry {
+    return .{ .gpa = gpa, .arena = .init(gpa), .built_in_providers = built_in_providers };
+}
 
-    pub fn init(gpa: Allocator, built_in_providers: []const []const u8) Registry {
-        return .{ .gpa = gpa, .arena = .init(gpa), .built_in_providers = built_in_providers };
-    }
+pub fn deinit(registry: *Registry) void {
+    registry.arena.deinit();
+    registry.* = undefined;
+}
 
-    pub fn deinit(registry: *Registry) void {
-        registry.arena.deinit();
-        registry.* = undefined;
-    }
-
-    /// Checks every batch, then publishes them as one set. On a refusal the old set stays,
-    /// and `diagnostics` gets the detail (its texts live in `scratch` and the batches).
-    pub fn publish(registry: *Registry, scratch: Allocator, batches: []const Batch, diagnostics: ?*Diagnostics) Error!void {
-        if (batches.len > PLUGINS_MAX) return refuse(diagnostics, .{ .count = batches.len }, error.PluginsMax);
-        var total: usize = 0;
-        for (batches) |batch| total += batch.descriptors.len;
-        if (total > descriptor_module.DESCRIPTORS_MAX) return refuse(diagnostics, .{ .count = total }, error.DescriptorsMax);
-        const sorted = try scratch.dupe(Batch, batches);
-        std.mem.sortUnstable(Batch, sorted, {}, plugin_less);
-        try check_rules(scratch, registry.built_in_providers, sorted, diagnostics);
-        var next: std.heap.ArenaAllocator = .init(registry.gpa);
-        errdefer next.deinit();
-        const arena = next.allocator();
-        var count: usize = 0;
-        for (sorted) |batch| count += batch.descriptors.len;
-        const entries = try arena.alloc(Entry, count);
-        var at: usize = 0;
-        for (sorted) |batch| {
-            const plugin = try arena.dupe(u8, batch.plugin);
-            for (batch.descriptors) |descriptor| {
-                entries[at] = .{ .plugin = plugin, .descriptor = try copy(arena, descriptor) };
-                at += 1;
-            }
+/// Checks every batch, then publishes them as one set. On a refusal the old set stays,
+/// and `diagnostics` gets the detail (its texts live in `scratch` and the batches).
+pub fn publish(
+    registry: *Registry,
+    scratch: Allocator,
+    batches: []const Batch,
+    diagnostics: ?*Diagnostics,
+) Error!void {
+    if (batches.len > PLUGINS_MAX) return refuse(
+        diagnostics,
+        .{ .count = batches.len },
+        error.PluginsMax,
+    );
+    var total: usize = 0;
+    for (batches) |batch| total += batch.descriptors.len;
+    if (total > descriptor_module.DESCRIPTORS_MAX) return refuse(
+        diagnostics,
+        .{ .count = total },
+        error.DescriptorsMax,
+    );
+    const sorted = try scratch.dupe(Batch, batches);
+    std.mem.sortUnstable(Batch, sorted, {}, plugin_less);
+    try check_rules(scratch, registry.built_in_providers, sorted, diagnostics);
+    var next: std.heap.ArenaAllocator = .init(registry.gpa);
+    errdefer next.deinit();
+    const arena = next.allocator();
+    var count: usize = 0;
+    for (sorted) |batch| count += batch.descriptors.len;
+    const entries = try arena.alloc(Entry, count);
+    var at: usize = 0;
+    for (sorted) |batch| {
+        const plugin = try arena.dupe(u8, batch.plugin);
+        for (batch.descriptors) |descriptor| {
+            entries[at] = .{ .plugin = plugin, .descriptor = try copy(arena, descriptor) };
+            at += 1;
         }
-        assert(at == count);
-        errdefer comptime unreachable;
-        registry.arena.deinit();
-        registry.arena = next;
-        registry.entries = entries;
-        registry.generation += 1;
     }
+    assert(at == count);
+    errdefer comptime unreachable;
+    registry.arena.deinit();
+    registry.arena = next;
+    registry.entries = entries;
+    registry.generation += 1;
+}
 
-    /// The tool entry of a catalog name `plugin__<plugin>__<tool>`, or null.
-    pub fn find_tool(registry: *const Registry, name: []const u8) ?Entry {
-        const split = split_tool_name(name) orelse return null;
-        for (registry.entries) |entry| {
-            if (entry.descriptor != .tool) continue;
-            if (!std.mem.eql(u8, entry.plugin, split.plugin)) continue;
-            if (std.mem.eql(u8, entry.descriptor.tool.id, split.tool)) return entry;
-        }
-        return null;
+/// The tool entry of a catalog name `plugin__<plugin>__<tool>`, or null.
+pub fn find_tool(registry: *const Registry, name: []const u8) ?Entry {
+    const split = split_tool_name(name) orelse return null;
+    for (registry.entries) |entry| {
+        if (entry.descriptor != .tool) continue;
+        if (!std.mem.eql(u8, entry.plugin, split.plugin)) continue;
+        if (std.mem.eql(u8, entry.descriptor.tool.id, split.tool)) return entry;
     }
-};
+    return null;
+}
 
 fn plugin_less(_: void, a: Batch, b: Batch) bool {
     return std.mem.order(u8, a.plugin, b.plugin) == .lt;

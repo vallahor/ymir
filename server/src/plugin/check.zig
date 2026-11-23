@@ -6,7 +6,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const Package = @import("package.zig");
-const registry_module = @import("registry.zig");
+const Registry = @import("registry.zig");
 const native_plugin = @import("native_plugin.zig");
 const providers_descriptor = @import("../providers/descriptor.zig");
 
@@ -109,18 +109,21 @@ pub fn check(
     try out.print("register: {d} descriptors\n", .{descriptors.len});
     for (descriptors) |descriptor| {
         switch (descriptor) {
-            .tool => |tool| try out.print("  tool {s} as {s}\n", .{ tool.id, try registry_module.tool_name(scratch, manifest.id, tool.id) }),
+            .tool => |tool| try out.print("  tool {s} as {s}\n", .{
+                tool.id,
+                try Registry.tool_name(scratch, manifest.id, tool.id),
+            }),
             else => try out.print("  {s} {s}\n", .{ @tagName(descriptor), descriptor.id() }),
         }
     }
     const built_in = try scratch.alloc([]const u8, providers_descriptor.BUILT_IN.len);
     for (providers_descriptor.BUILT_IN, built_in) |provider, *id| id.* = provider.id;
-    var registry: registry_module.Registry = .init(gpa, built_in);
+    var registry: Registry = .init(gpa, built_in);
     defer registry.deinit();
-    var refused: registry_module.Diagnostics = .{};
+    var refused: Registry.Diagnostics = .{};
     registry.publish(scratch, &.{.{ .plugin = manifest.id, .descriptors = descriptors }}, &refused) catch |publish_error| switch (publish_error) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => |refusal| return try registry_module.describe(scratch, refusal, refused),
+        else => |refusal| return try Registry.describe(scratch, refusal, refused),
     };
     try out.writeAll("publish: ok\n");
     const operation = options.operation orelse return null;

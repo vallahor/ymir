@@ -28,7 +28,7 @@ const lua_plugin = @import("lua_plugin.zig");
 const service_module = @import("service.zig");
 
 const Package = package_module;
-const Registry = registry_module.Registry;
+const Registry = registry_module;
 const Outcome = invoke_module.Outcome;
 
 gpa: Allocator,

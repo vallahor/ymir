@@ -8,7 +8,7 @@ const metric = @import("../metric.zig");
 const clock_module = @import("../clock.zig");
 const protocol = @import("../wire/protocol.zig");
 const Package = @import("../plugin/package.zig");
-const registry_module = @import("../plugin/registry.zig");
+const Registry = @import("../plugin/registry.zig");
 const run_module = @import("run.zig");
 const db_module = @import("db.zig");
 const limit_module = @import("limit.zig");
@@ -78,7 +78,7 @@ const Rig = struct {
     tmps: [PLUGINS_MAX]testing.TmpDir = undefined,
     packages: [PLUGINS_MAX]Package = undefined,
     count: u32 = 0,
-    registry: registry_module.Registry,
+    registry: Registry,
     route: limit_module.Route = .{ .targets = &.{} },
     spawned: u32 = 0,
     killed: u32 = 0,
@@ -121,7 +121,7 @@ const Rig = struct {
             },
         };
         rig.count += 1;
-        var batches: [PLUGINS_MAX]registry_module.Batch = undefined;
+        var batches: [PLUGINS_MAX]Registry.Batch = undefined;
         var named: [PLUGINS_MAX]limit_module.Named = undefined;
         for (rig.packages[0..rig.count], 0..) |*package, i| {
             const plugin = package.as_plugin();
