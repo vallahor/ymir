@@ -36,6 +36,7 @@ const discover = ymir_client.discover;
 const link = ymir_app.link;
 const wire = ymir_client.wire;
 const headless_run = @import("headless_run.zig");
+const Startup = @import("startup.zig").Session;
 
 /// The debug log of a Debug build (ymui logs each handled key) is noise for a window.
 pub const std_options: std.Options = .{
@@ -44,13 +45,14 @@ pub const std_options: std.Options = .{
 };
 
 const USAGE =
-    \\usage: ymir [--frames N] [--metrics] [--size WxH] [DISPLAY] [FOLDER]
+    \\usage: ymir [-c] [--frames N] [--metrics] [--size WxH] [DISPLAY] [FOLDER]
     \\       ymir (--gallery | --fixture FILE) [--frames N] [--metrics] [--size WxH] [DISPLAY]
     \\       ymir (--gallery | --fixture FILE) --capture FILE [--size WxH] [--scale N] [--frames N]
     \\            [DISPLAY]
     \\       ymir --conformance [--size WxH] [--scale N]
     \\       ymir --diff A B [--out FILE] [--tolerance N] [--changed-max N]
-    \\       ymir --headless SCRIPT [--new | --session ID] [--fixture FILE] [DISPLAY] [FOLDER]
+    \\       ymir --headless SCRIPT [-c | --new | --session ID] [--fixture FILE] [DISPLAY] [FOLDER]
+    \\-c, --continue: open the most recent session in FOLDER, if one exists.
     \\DISPLAY: [--reduce-motion] [--hover-fades] [--font-scale PERCENT]
     \\
 ;
@@ -99,8 +101,7 @@ pub fn main(init: std.process.Init) !u8 {
         .headless => return headless_run.run(init.gpa, init.io, out, err_out, .{
             .script = options.script,
             .folder = options.folder,
-            .new = options.new,
-            .session = options.session,
+            .startup = options.startup,
             .fixture = if (options.fixture.len > 0) options.fixture else null,
             .display = options.display,
             .paint_mode = options.paint_mode,
@@ -142,8 +143,16 @@ const Arguments = struct {
     display: gui.settings.Display = .{},
     /// The script of `--headless`, and the session it starts in.
     script: []const u8 = "",
-    new: bool = false,
-    session: ?[]const u8 = null,
+    startup: Startup = .normal,
+
+    fn set_startup(options: *Arguments, startup: Startup) error{Usage}!void {
+        if (options.startup != .normal) {
+            if (std.meta.activeTag(options.startup) != std.meta.activeTag(startup)) {
+                return error.Usage;
+            }
+        }
+        options.startup = startup;
+    }
 };
 
 /// The flags that take a value, and which mode or flag they need.
@@ -172,6 +181,8 @@ const flag_names = std.StaticStringMap(Flag).initComptime(.{
     .{ "--headless", .headless },
     .{ "--session", .session },
 });
+
+const SessionFlag = enum { @"-c", @"--continue", @"--new" };
 
 /// The arguments after the program name.
 fn options_of(args: []const []const u8) error{Usage}!Arguments {
@@ -220,7 +231,7 @@ fn options_of(args: []const []const u8) error{Usage}!Arguments {
                     options.mode = .headless;
                     options.script = value;
                 },
-                .session => options.session = value,
+                .session => try options.set_startup(.{ .named = value }),
             }
             if (flag == .out or flag == .tolerance or flag == .changed_max) diff_given = true;
         } else if (std.mem.eql(u8, arg, "--gallery") or std.mem.eql(u8, arg, "--conformance")) {
@@ -246,8 +257,11 @@ fn options_of(args: []const []const u8) error{Usage}!Arguments {
                 options.second = args[index + 2];
             }
             index += values;
-        } else if (std.mem.eql(u8, arg, "--new")) {
-            options.new = true;
+        } else if (std.meta.stringToEnum(SessionFlag, arg)) |session_flag| {
+            try options.set_startup(switch (session_flag) {
+                .@"-c", .@"--continue" => .continue_last,
+                .@"--new" => .fresh,
+            });
         } else if (std.mem.eql(u8, arg, "--metrics")) {
             options.metrics = true;
         } else if (std.mem.eql(u8, arg, "--full-paint")) {
@@ -274,9 +288,11 @@ fn check_options(
 ) error{Usage}!void {
     const folder_mode = options.mode == .app or options.mode == .headless;
     if (folder_given and !folder_mode) return error.Usage;
-    const session_given = options.new or options.session != null;
-    if (session_given and options.mode != .headless) return error.Usage;
-    if (options.new and options.session != null) return error.Usage;
+    switch (options.startup) {
+        .normal => {},
+        .continue_last => if (!folder_mode) return error.Usage,
+        .fresh, .named => if (options.mode != .headless) return error.Usage,
+    }
     if (diff_given and options.mode != .diff) return error.Usage;
     const screen = options.mode == .gallery or options.mode == .fixture;
     if (options.capture != null and !screen) return error.Usage;
@@ -609,6 +625,9 @@ fn app_screen(
     app.palette.skill_rows = false;
     try persistence.restore(&app, project_folder);
     try link.start_sessions(&app, &client, arena_state.allocator(), project);
+    if (options.startup.requested(&app)) |id| {
+        try link.open(&app, &client, arena_state.allocator(), id);
+    }
     _ = arena_state.reset(.retain_capacity);
 
     var renderer: Renderer = undefined;

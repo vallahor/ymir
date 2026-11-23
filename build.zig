@@ -211,6 +211,9 @@ pub fn build(b: *std.Build) void {
     // `zig build smoke`: the installed ymir-server and ymir-tui (next to each other, as ymir-tui
     // needs) in a throwaway project that is not ymir's own.
     const smoke = b.addRunArtifact(exe);
+    for ([_][]const u8{ "YMIR_SMOKE_ROOT", "YMIR_SCRATCH" }) |key| {
+        if (b.graph.environ_map.get(key)) |value| smoke.setEnvironmentVariable(key, value);
+    }
     smoke.setCwd(b.path("."));
     smoke.addArgs(&.{ "script", "tools/smoke.lua" });
     smoke.addFileArg(.{ .relative = .{ .base = .install_bin, .sub_path = exe.out_filename } });
@@ -696,6 +699,12 @@ fn add_gui(
     // The headless check runs the scripts on the installed ymir, with the ymir-server next to it
     // for the real-host scripts.
     const headless = b.addRunArtifact(server_exe);
+    // Keep the direct script and this step on the same guard. Do not replace an unsafe
+    // override with a default. Show the resolved project paths or refusal to the caller.
+    for ([_][]const u8{ "YMIR_HEADLESS_ROOT", "YMIR_HEADLESS_REAL", "YMIR_SCRATCH" }) |key| {
+        if (b.graph.environ_map.get(key)) |value| headless.setEnvironmentVariable(key, value);
+    }
+    headless.stdio = .inherit;
     headless.setCwd(b.path("."));
     headless.addArgs(&.{ "script", "tools/headless_check.lua" });
     headless.addFileArg(.{ .relative = .{ .base = .install_bin, .sub_path = exe.out_filename } });

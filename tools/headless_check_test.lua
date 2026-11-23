@@ -1,7 +1,7 @@
 -- Regressions of the headless check's command line (tools/headless_check.lua), run on the real
 -- check with the real GUI:
 --
---   ymir-server script tools/headless_check_test.lua GUI
+--   ymir-server script tools/headless_check_test.lua GUI [--refusal-only]
 --
 -- GUI is the ymir binary (`zig build gui -Dgui`); ymir-server is next to it (or YMIR_SERVER).
 -- Run it from the repo root. Prints `ok NAME` or `FAIL NAME: reason` per case and
@@ -101,7 +101,26 @@ if not fs.exists(gui) then
   io.stderr:write("headless_check_test: no ymir at " .. gui .. "\n")
   os.exit(2)
 end
-existing_root()
-suite_paths()
+-- Exercise the same entry point as `zig build headless`, not a copy of its path predicate.
+-- A missing server path also makes an accidental successful host launch impossible.
+local function refuse_checkout()
+  local candidate = path.join(fs.cwd(), "must-not-create-headless-root")
+  assert(not fs.exists(candidate), "test candidate already exists")
+  local r = check("real_continue", { YMIR_HEADLESS_REAL = "1", YMIR_HEADLESS_ROOT = candidate,
+    YMIR_SERVER = path.join(candidate, "no-server") })
+  local refusal = "refuse YMIR_HEADLESS_ROOT in real mode: " .. candidate ..
+    "; unset it to use mktemp"
+  assert(r.exit == 1 and r.stdout:find(refusal, 1, true), "missing root refusal: " .. r.stdout)
+  assert(has_line(r.stdout, "headless: 0 passed, 1 failed, 0 skipped"))
+  assert(not fs.exists(candidate), "refused path was created")
+  print(refusal)
+  report("checkout root refused before setup", nil)
+end
+
+refuse_checkout()
+if arg[2] ~= "--refusal-only" then
+  existing_root()
+  suite_paths()
+end
 print(("headless_check_test: %d passed, %d failed"):format(passed, failed))
 os.exit(failed == 0 and 0 or 1)
