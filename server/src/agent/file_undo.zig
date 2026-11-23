@@ -9,7 +9,7 @@ const assert = std.debug.assert;
 const tools = @import("tools.zig");
 const catalog = @import("../harness/catalog.zig");
 const paths = @import("../platform/paths.zig");
-const store_module = @import("snapshot_store.zig");
+const Store = @import("snapshot_store.zig");
 const rewind = @import("rewind.zig");
 
 /// A batch with a call that may change files: a catalog tool outside the read lane (write,
@@ -56,15 +56,15 @@ pub fn snap_root(gpa: std.mem.Allocator, os: paths.Os, cwd: []const u8, probe: p
 }
 
 /// A turn keeps at most this many files.
-const TURN_FILES_MAX: u32 = store_module.TAKE_FILES_MAX;
+const TURN_FILES_MAX: u32 = Store.TAKE_FILES_MAX;
 /// The first record of a turn's files blob.
 const FILES_HEADER = "ymir-files 1";
 const CHECKPOINT_NONE = "Files: the checkpoint has no snapshot; nothing was restored.";
 const LEFT_TEXT = "Left as they are (uncertain: a background job ran while the turn changed them, or a change outside ymir mixed in): {s}. /ymir-undo FILE puts one back too.";
 
-const TreeId = store_module.TreeId;
-const Kind = store_module.Kind;
-const Status = store_module.Change.Status;
+const TreeId = Store.TreeId;
+const Kind = Store.Kind;
+const Status = Store.Change.Status;
 
 /// A file a turn changed: it goes back to tree `base`. Uncertain: a background job ran while a
 /// batch changed it, or it changed outside ymir after the turn changed it.
@@ -173,7 +173,7 @@ pub const Undo = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     /// Null: this agent takes no snapshots.
-    store: ?store_module.Store,
+    store: ?Store,
     mutex: std.Io.Mutex = .init,
     jobs: Jobs = .{},
     /// The group of the running turn's snapshots once it wrote; null: no write yet.
@@ -378,7 +378,7 @@ pub const Undo = struct {
     }
 
     /// The files of the turn that changed from `after` to `tree` (outside ymir) are uncertain.
-    fn mark_gap(undo: *Undo, arena: std.mem.Allocator, after: TreeId, tree: TreeId) store_module.Error!void {
+    fn mark_gap(undo: *Undo, arena: std.mem.Allocator, after: TreeId, tree: TreeId) Store.Error!void {
         const gap = try undo.store.?.diff(arena, after, tree);
         for (gap) |change| {
             if (undo.turn.getPtr(change.path)) |file| file.uncertain = true;
@@ -387,7 +387,7 @@ pub const Undo = struct {
 
     /// The batch's files join the turn's: a new one goes back to `base`; one the turn changed
     /// before keeps its base. Then the turn's files blob is pinned.
-    fn add_batch(undo: *Undo, arena: std.mem.Allocator, group: u64, base: TreeId, tree: TreeId, background: bool) store_module.Error!void {
+    fn add_batch(undo: *Undo, arena: std.mem.Allocator, group: u64, base: TreeId, tree: TreeId, background: bool) Store.Error!void {
         const store = &undo.store.?;
         const batch = try store.diff(arena, base, tree);
         for (batch) |change| {
@@ -414,7 +414,7 @@ pub const Undo = struct {
         return tree;
     }
 
-    fn note_failure(undo: *Undo, err: store_module.Error) void {
+    fn note_failure(undo: *Undo, err: Store.Error) void {
         undo.failures += 1;
         if (undo.failure_logged) return;
         undo.failure_logged = true;
@@ -448,7 +448,7 @@ pub const Undo = struct {
         };
     }
 
-    fn run_undo(undo: *Undo, arena: std.mem.Allocator, request: Request) store_module.Error!Outcome {
+    fn run_undo(undo: *Undo, arena: std.mem.Allocator, request: Request) Store.Error!Outcome {
         const groups = try groups_of(arena, try undo.store.?.list(arena, .own));
         var turn_index: ?usize = null;
         var undo_index: ?usize = null;
@@ -470,13 +470,13 @@ pub const Undo = struct {
         return undo.undo_turn(arena, groups[index], request, groups[groups.len - 1].group_ns);
     }
 
-    fn undo_turn(undo: *Undo, arena: std.mem.Allocator, group: Group, request: Request, newest_ns: u64) store_module.Error!Outcome {
+    fn undo_turn(undo: *Undo, arena: std.mem.Allocator, group: Group, request: Request, newest_ns: u64) Store.Error!Outcome {
         const store = &undo.store.?;
         const before = group.refs.get(.before).?;
         const after = group.refs.get(.after) orelse return .{ .failed = "the state after the turn was not saved" };
         const files = try undo.turn_files(arena, before, after, group.refs.get(.files));
         if (try not_uncertain(arena, &files, request.files)) |names| return .{ .not_uncertain = names };
-        var backs: std.ArrayList(store_module.Back) = .empty;
+        var backs: std.ArrayList(Store.Back) = .empty;
         var left: std.ArrayList([]const u8) = .empty;
         for (files.keys(), files.values()) |path, file| {
             if (file.uncertain and !named(request.files, path)) {
@@ -529,13 +529,13 @@ pub const Undo = struct {
     }
 
     /// Right after an undo: the named uncertain files of its turn go back too.
-    fn pick(undo: *Undo, arena: std.mem.Allocator, group: Group, request: Request) store_module.Error!Outcome {
+    fn pick(undo: *Undo, arena: std.mem.Allocator, group: Group, request: Request) Store.Error!Outcome {
         const store = &undo.store.?;
         const turn_before = group.refs.get(.turn_before) orelse return .{ .failed = "the undone turn's state before it was not saved" };
         const turn_after = group.refs.get(.turn_after) orelse return .{ .failed = "the undone turn's state after it was not saved" };
         const files = try undo.turn_files(arena, turn_before, turn_after, group.refs.get(.turn_files));
         if (try not_uncertain(arena, &files, request.files)) |names| return .{ .not_uncertain = names };
-        var backs: std.ArrayList(store_module.Back) = .empty;
+        var backs: std.ArrayList(Store.Back) = .empty;
         for (request.files, 0..) |path, index| {
             // A name twice goes back once.
             if (named(request.files[0..index], path)) continue;
@@ -552,14 +552,17 @@ pub const Undo = struct {
             };
         } else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => std.log.warn("file undo: a redo will not put the picked files back: {s}", .{store.why()}),
+            else => std.log.warn(
+                "file undo: a redo will not put the picked files back: {s}",
+                .{store.why()},
+            ),
         }
         return .{ .done = .{ .restored = result.restored, .left = &.{}, .text = try report(arena, result.restored) } };
     }
 
     /// The newest undo undone: the files it changed take their state before it, and its turn
     /// is a turn again.
-    fn redo(undo: *Undo, arena: std.mem.Allocator, group: Group, force: bool) store_module.Error!Outcome {
+    fn redo(undo: *Undo, arena: std.mem.Allocator, group: Group, force: bool) Store.Error!Outcome {
         const store = &undo.store.?;
         const undo_before = group.refs.get(.undo_before).?;
         const undo_after = group.refs.get(.undo_after) orelse return .{ .failed = "the state after the undo was not saved" };
@@ -580,7 +583,7 @@ pub const Undo = struct {
                 else => pin_failure = try arena.dupe(u8, store.why()),
             };
         }
-        var dropped: std.ArrayList(store_module.Snapshot) = .empty;
+        var dropped: std.ArrayList(Store.Snapshot) = .empty;
         for (try group.snapshots(arena)) |snapshot| {
             switch (snapshot.kind) {
                 .before, .after, .files, .cp => {},
@@ -610,7 +613,7 @@ pub const Undo = struct {
         return .{ .entries = entries };
     }
 
-    fn read_history(undo: *Undo, arena: std.mem.Allocator, limit: u32) store_module.Error![]const Entry {
+    fn read_history(undo: *Undo, arena: std.mem.Allocator, limit: u32) Store.Error![]const Entry {
         const store = &undo.store.?;
         const groups = try groups_of(arena, try store.list(arena, .own));
         var entries: std.ArrayList(Entry) = .empty;
@@ -645,7 +648,7 @@ pub const Undo = struct {
 
     /// A turn's files: its files blob, or (no blob) all that differs from `before` to `after`,
     /// certain.
-    fn turn_files(undo: *Undo, arena: std.mem.Allocator, before: TreeId, after: TreeId, blob: ?TreeId) store_module.Error!FileMap {
+    fn turn_files(undo: *Undo, arena: std.mem.Allocator, before: TreeId, after: TreeId, blob: ?TreeId) Store.Error!FileMap {
         const store = &undo.store.?;
         if (blob) |id| {
             if (store.blob_read(arena, id)) |text| {
@@ -670,8 +673,8 @@ const Group = struct {
     group_ns: u64,
     refs: std.EnumArray(Kind, ?TreeId),
 
-    fn snapshots(group: Group, arena: std.mem.Allocator) error{OutOfMemory}![]store_module.Snapshot {
-        var list: std.ArrayList(store_module.Snapshot) = .empty;
+    fn snapshots(group: Group, arena: std.mem.Allocator) error{OutOfMemory}![]Store.Snapshot {
+        var list: std.ArrayList(Store.Snapshot) = .empty;
         var refs = group.refs;
         var entries = refs.iterator();
         while (entries.next()) |entry| {
@@ -683,7 +686,9 @@ const Group = struct {
 };
 
 /// The groups of `snapshots` (sorted by group), oldest first.
-fn groups_of(arena: std.mem.Allocator, snapshots: []const store_module.Snapshot) error{OutOfMemory}![]Group {
+fn groups_of(arena: std.mem.Allocator, snapshots: []const Store.Snapshot) error{
+    OutOfMemory,
+}![]Group {
     var groups: std.ArrayList(Group) = .empty;
     for (snapshots) |snapshot| {
         const fresh = groups.items.len == 0 or groups.items[groups.items.len - 1].group_ns != snapshot.group_ns;
@@ -714,7 +719,7 @@ fn named(names: []const []const u8, path: []const u8) bool {
     return false;
 }
 
-fn changed(changes: []const store_module.Change, path: []const u8) bool {
+fn changed(changes: []const Store.Change, path: []const u8) bool {
     for (changes) |change| {
         if (std.mem.eql(u8, change.path, path)) return true;
     }
@@ -761,8 +766,8 @@ fn parse_files(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?F
     var files: FileMap = .empty;
     while (records.next()) |record| {
         // `<base> Kf ` and at least one path byte.
-        if (record.len < store_module.TREE_HEX + 5) continue;
-        const sep = store_module.TREE_HEX;
+        if (record.len < Store.TREE_HEX + 5) continue;
+        const sep = Store.TREE_HEX;
         if (record[sep] != ' ' or record[sep + 3] != ' ') continue;
         const status: Status = switch (record[sep + 1]) {
             'A' => .added,
@@ -1012,7 +1017,7 @@ test "file undo: a main session's hooks take a state before and after each writi
     const snapshots = try store.list(arena, .own);
     try testing.expectEqual(6, snapshots.len);
     try testing.expectEqual(snapshots[0].group_ns, snapshots[2].group_ns);
-    try testing.expectEqual(store_module.Kind.files, snapshots[2].kind);
+    try testing.expectEqual(Store.Kind.files, snapshots[2].kind);
     try testing.expect(snapshots[3].group_ns > snapshots[0].group_ns);
     // The first turn's before state puts back its files: the edit and the new file.
     const result = try store.restore(arena, snapshots[0].tree, snapshots[1].tree, false);

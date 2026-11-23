@@ -11,11 +11,34 @@
 //! id: the sessions of one project share the objects, and each has its own index, so a take
 //! reads again only what changed since that session's last take.
 
+const Store = @This();
+
 const std = @import("std");
 const assert = std.debug.assert;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Environ = std.process.Environ;
+
+gpa: Allocator,
+io: Io,
+/// The work tree; owned.
+root: []u8,
+/// `<root>/.ymir/local/snapshots`, its `git` folder, the key's index and the key's input
+/// file (path lists for git); owned.
+dir: []u8,
+git_dir: []u8,
+index: []u8,
+input: []u8,
+key: []u8,
+/// The caller's environment without `GIT_*` and `LC_ALL`, as `NAME\x00VALUE\x00` records;
+/// owned. A copy of the bytes only: the map of the git calls is made from it later.
+inherited: []u8,
+/// The environment of every git call: `inherited`, then the store's own. Made at the
+/// first git call: a session that never writes makes none.
+env: ?Environ.Map = null,
+limits: Limits,
+why_buffer: [WHY_BYTES_MAX]u8 = undefined,
+why_len: u16 = 0,
 
 /// The store's folder below the root.
 pub const FOLDER = [_][]const u8{ ".ymir", "local", "snapshots" };
@@ -144,571 +167,725 @@ fn git_inherits(name: []const u8) bool {
     return name.len > 0 and !std.mem.startsWith(u8, name, "GIT_") and !std.mem.eql(u8, name, "LC_ALL");
 }
 
-pub const Store = struct {
+pub fn init(
     gpa: Allocator,
     io: Io,
-    /// The work tree; owned.
-    root: []u8,
-    /// `<root>/.ymir/local/snapshots`, its `git` folder, the key's index and the key's input
-    /// file (path lists for git); owned.
-    dir: []u8,
-    git_dir: []u8,
-    index: []u8,
-    input: []u8,
-    key: []u8,
-    /// The caller's environment without `GIT_*` and `LC_ALL`, as `NAME\x00VALUE\x00` records;
-    /// owned. A copy of the bytes only: the map of the git calls is made from it later.
-    inherited: []u8,
-    /// The environment of every git call: `inherited`, then the store's own. Made at the
-    /// first git call: a session that never writes makes none.
-    env: ?Environ.Map = null,
+    root: []const u8,
+    key: []const u8,
+    parent: *const Environ.Map,
     limits: Limits,
-    why_buffer: [WHY_BYTES_MAX]u8 = undefined,
-    why_len: u16 = 0,
-
-    pub fn init(gpa: Allocator, io: Io, root: []const u8, key: []const u8, parent: *const Environ.Map, limits: Limits) error{OutOfMemory}!Store {
-        assert(root.len > 0);
-        const owned_root = try gpa.dupe(u8, root);
-        errdefer gpa.free(owned_root);
-        const owned_key = try key_of(gpa, key);
-        errdefer gpa.free(owned_key);
-        const dir = try std.fs.path.join(gpa, &.{ root, FOLDER[0], FOLDER[1], FOLDER[2] });
-        errdefer gpa.free(dir);
-        const git_dir = try std.fs.path.join(gpa, &.{ dir, "git" });
-        errdefer gpa.free(git_dir);
-        const index = try std.fmt.allocPrint(gpa, "{s}{c}index-{s}", .{ dir, std.fs.path.sep, owned_key });
-        errdefer gpa.free(index);
-        const input = try std.fmt.allocPrint(gpa, "{s}.in", .{index});
-        errdefer gpa.free(input);
-        const inherited = try inherited_of(gpa, parent);
-        return .{
-            .gpa = gpa,
-            .io = io,
-            .root = owned_root,
-            .dir = dir,
-            .git_dir = git_dir,
-            .index = index,
-            .input = input,
-            .key = owned_key,
-            .inherited = inherited,
-            .limits = limits,
-        };
-    }
-
-    pub fn deinit(store: *Store) void {
-        const gpa = store.gpa;
-        if (store.env) |*env| env.deinit();
-        gpa.free(store.inherited);
-        gpa.free(store.root);
-        gpa.free(store.dir);
-        gpa.free(store.git_dir);
-        gpa.free(store.index);
-        gpa.free(store.input);
-        gpa.free(store.key);
-        store.* = undefined;
-    }
-
-    /// Why the last call failed, for a person.
-    pub fn why(store: *const Store) []const u8 {
-        return store.why_buffer[0..store.why_len];
-    }
-
-    /// The work tree's state now: the tree id. Only what changed since this key's last take
-    /// is read again.
-    pub fn take(store: *Store, scratch: Allocator) Error!TreeId {
-        try store.ensure(scratch);
-        const listed = try store.run_ok(scratch, &.{ "ls-files", "-z", "-t", "--others", "--modified", "--deleted", "--exclude-standard" }, null);
-        var adds: std.ArrayList(u8) = .empty;
-        var drops: std.ArrayList(u8) = .empty;
-        var files: u32 = 0;
-        var bytes: u64 = 0;
-        var entries = std.mem.splitScalar(u8, listed, 0);
-        while (entries.next()) |entry| {
-            // A tag, a space and at least one path byte.
-            if (entry.len < 3) continue;
-            const tag = entry[0];
-            const path = entry[2..];
-            // A nested repository.
-            if (path[path.len - 1] == '/') continue;
-            const full = try std.fs.path.join(scratch, &.{ store.root, path });
-            const stat: ?Io.File.Stat = Io.Dir.cwd().statFile(store.io, full, .{ .follow_symlinks = false }) catch null;
-            if (stat) |s| {
-                if (s.kind == .directory) continue;
-                if (s.kind == .file and store.left_out(full, s.size)) {
-                    // In the index from an older take: out of it.
-                    if (tag != '?') try append_path(scratch, &drops, path);
-                    continue;
-                }
-                if (s.kind == .file) bytes += s.size;
-            }
-            try append_path(scratch, &adds, path);
-            files += 1;
-            if (files > store.limits.files_max or bytes > store.limits.bytes_max) {
-                return store.fail(error.TooMuch, "too much to snapshot (over {d} files or {d} MiB): a home folder, not a project", .{ store.limits.files_max, store.limits.bytes_max >> 20 });
-            }
-        }
-        if (drops.items.len > 0) {
-            try store.write_input(drops.items);
-            const spec = try std.fmt.allocPrint(scratch, "--pathspec-from-file={s}", .{store.input});
-            _ = try store.run_ok(scratch, &.{ "rm", "--cached", "-q", "--ignore-unmatch", spec, "--pathspec-file-nul" }, null);
-        }
-        if (adds.items.len > 0) {
-            try store.write_input(adds.items);
-            const spec = try std.fmt.allocPrint(scratch, "--pathspec-from-file={s}", .{store.input});
-            _ = try store.run_ok(scratch, &.{ "add", "-A", "-f", spec, "--pathspec-file-nul" }, null);
-        }
-        const written = try store.run_ok(scratch, &.{"write-tree"}, null);
-        return store.tree_of(written);
-    }
-
-    /// The ref of a snapshot of this key: `refs/ymir/<key>/<group ns>/<kind>`.
-    pub fn ref_name(store: *const Store, arena: Allocator, group_ns: u64, kind: Kind) error{OutOfMemory}![]u8 {
-        return std.fmt.allocPrint(arena, REF_PREFIX ++ "{s}/{d}/{t}", .{ store.key, group_ns, kind });
-    }
-
-    /// Keeps `tree` as the snapshot `kind` of group `group_ns` (a new ref or a moved one).
-    pub fn pin(store: *Store, scratch: Allocator, group_ns: u64, kind: Kind, tree: TreeId) Error!void {
-        const name = try store.ref_name(scratch, group_ns, kind);
-        _ = try store.run_ok(scratch, &.{ "update-ref", name, &tree }, null);
-    }
-
-    /// The snapshots of this key or of all keys, oldest group first, `before` before `after`.
-    /// A ref of another shape is skipped.
-    pub fn list(store: *Store, arena: Allocator, scope: Scope) Error![]Snapshot {
-        if (!store.made(arena)) return &.{};
-        const prefix = switch (scope) {
-            .own => try std.fmt.allocPrint(arena, REF_PREFIX ++ "{s}/", .{store.key}),
-            .all => REF_PREFIX,
-        };
-        const count = std.fmt.comptimePrint("--count={d}", .{REFS_MAX});
-        const out = try store.run_ok(arena, &.{ "for-each-ref", count, "--format=%(refname) %(objectname)", prefix }, null);
-        var snapshots: std.ArrayList(Snapshot) = .empty;
-        var lines = std.mem.splitScalar(u8, out, '\n');
-        while (lines.next()) |line| {
-            const snapshot = snapshot_of(line) orelse continue;
-            try snapshots.append(arena, snapshot);
-        }
-        std.mem.sort(Snapshot, snapshots.items, {}, snapshot_less);
-        return snapshots.items;
-    }
-
-    /// The paths that differ from tree `a` to tree `b`.
-    pub fn diff(store: *Store, arena: Allocator, a: TreeId, b: TreeId) Error![]Change {
-        if (std.mem.eql(u8, &a, &b)) return &.{};
-        const out = try store.run_ok(arena, &.{ "diff-tree", "-r", "-z", "--no-renames", "--name-status", &a, &b }, null);
-        var changes: std.ArrayList(Change) = .empty;
-        var fields = std.mem.splitScalar(u8, out, 0);
-        while (fields.next()) |status| {
-            const path = fields.next() orelse break;
-            if (status.len == 0 or path.len == 0) continue;
-            try changes.append(arena, .{ .path = path, .status = switch (status[0]) {
-                'A' => .added,
-                'D' => .deleted,
-                else => .modified,
-            } });
-        }
-        return changes.items;
-    }
-
-    /// Puts the work tree back to snapshot `base`: each path that differs from `base` to
-    /// `last` (the agent's last state; null: now) takes its content in `base`, and a path that
-    /// `base` does not have (a file made after it) is removed. Ignored files and files left
-    /// out by size are in no snapshot, so they stay. Unless `force`, a path of the restore
-    /// that changed from `last` to now (outside the agent) stops all of it: `conflicts`.
-    pub fn restore(store: *Store, arena: Allocator, base: TreeId, last: ?TreeId, force: bool) Error!Restored {
-        const now = try store.take(arena);
-        const until = last orelse now;
-        const changes = try store.diff(arena, base, until);
-        const backs = try arena.alloc(Back, changes.len);
-        for (changes, backs) |change, *back| back.* = .{ .path = change.path, .base = base, .status = change.status };
-        return store.put_back(arena, backs, until, now, force);
-    }
-
-    /// Puts each path of `backs` back to its own base. Unless `force`, a path that changed
-    /// from `last` (the agent's last state; null: now) to now stops all of it: `conflicts`.
-    pub fn restore_each(store: *Store, arena: Allocator, backs: []const Back, last: ?TreeId, force: bool) Error!RestoredEach {
-        const now = try store.take(arena);
-        const done = try store.put_back(arena, backs, last orelse now, now, force);
-        return .{ .restored = done.restored, .conflicts = done.conflicts, .now = now };
-    }
-
-    fn put_back(store: *Store, arena: Allocator, backs: []const Back, last: TreeId, now: TreeId, force: bool) Error!Restored {
-        if (!force and !std.mem.eql(u8, &last, &now)) {
-            const moved = try store.diff(arena, last, now);
-            var outside: std.StringHashMapUnmanaged(void) = .empty;
-            for (moved) |change| try outside.put(arena, change.path, {});
-            var conflicts: std.ArrayList([]const u8) = .empty;
-            for (backs) |back| {
-                if (outside.contains(back.path)) try conflicts.append(arena, back.path);
-            }
-            if (conflicts.items.len > 0) {
-                std.mem.sort([]const u8, conflicts.items, {}, path_less);
-                return .{ .restored = &.{}, .conflicts = conflicts.items };
-            }
-        }
-        // A failed write puts the paths back to `now`: an error restores nothing.
-        const existed = try arena.alloc(bool, backs.len);
-        for (backs, existed) |back, *was| was.* = try store.exists(arena, back.path);
-        store.write_backs(arena, backs) catch |err| {
-            store.roll_back(arena, backs, existed, now);
-            return err;
-        };
-        const restored = try arena.alloc([]const u8, backs.len);
-        for (backs, restored) |back, *path| path.* = back.path;
-        std.mem.sort([]const u8, restored, {}, path_less);
-        return .{ .restored = restored, .conflicts = &.{} };
-    }
-
-    /// A path of the work tree is there now (a dangling link counts).
-    fn exists(store: *const Store, arena: Allocator, path: []const u8) error{OutOfMemory}!bool {
-        const full = try std.fs.path.join(arena, &.{ store.root, path });
-        _ = Io.Dir.cwd().statFile(store.io, full, .{ .follow_symlinks = false }) catch return false;
-        return true;
-    }
-
-    /// Writes each path of `backs`: a remove, or its content in its base.
-    fn write_backs(store: *Store, arena: Allocator, backs: []const Back) Error!void {
-        // One checkout per base: the bases in first-seen order, each with its paths.
-        var bases: std.ArrayList(TreeId) = .empty;
-        var lists: std.ArrayList(std.ArrayList(u8)) = .empty;
-        for (backs) |back| {
-            switch (back.status) {
-                .added => {
-                    const full = try std.fs.path.join(arena, &.{ store.root, back.path });
-                    Io.Dir.cwd().deleteFile(store.io, full) catch |err| switch (err) {
-                        error.FileNotFound => {},
-                        else => return store.fail(error.FileSystem, "cannot remove {s}: {t}", .{ back.path, err }),
-                    };
-                },
-                .deleted, .modified => {
-                    const slot = for (bases.items, 0..) |base, index| {
-                        if (std.mem.eql(u8, &base, &back.base)) break index;
-                    } else fresh: {
-                        try bases.append(arena, back.base);
-                        try lists.append(arena, .empty);
-                        break :fresh bases.items.len - 1;
-                    };
-                    try append_path(arena, &lists.items[slot], back.path);
-                },
-            }
-        }
-        for (bases.items, lists.items) |base, paths| {
-            try store.write_input(paths.items);
-            const spec = try std.fmt.allocPrint(arena, "--pathspec-from-file={s}", .{store.input});
-            _ = try store.run_ok(arena, &.{ "checkout", &base, spec, "--pathspec-file-nul" }, null);
-        }
-    }
-
-    /// After a failed write: each path of `backs` takes its state in `now` again, and a path
-    /// that was not there is removed. A file in no snapshot (left out by size) stays as it is.
-    /// The reason of the failure stays; a failed rollback adds its own.
-    fn roll_back(store: *Store, arena: Allocator, backs: []const Back, existed: []const bool, now: TreeId) void {
-        var reason_buffer: [WHY_BYTES_MAX]u8 = undefined;
-        const reason = reason_buffer[0..store.why_len];
-        @memcpy(reason, store.why());
-        store.put_now(arena, backs, existed, now) catch {
-            var second_buffer: [WHY_BYTES_MAX]u8 = undefined;
-            const second = second_buffer[0..store.why_len];
-            @memcpy(second, store.why());
-            store.set_why("{s}; some files may be restored: the rollback failed: {s}", .{ reason, second });
-            return;
-        };
-        store.set_why("{s}", .{reason});
-    }
-
-    fn put_now(store: *Store, arena: Allocator, backs: []const Back, existed: []const bool, now: TreeId) Error!void {
-        const listed = try store.run_ok(arena, &.{ "ls-tree", "-r", "-z", "--name-only", "--full-tree", &now }, null);
-        var in_now: std.StringHashMapUnmanaged(void) = .empty;
-        var names = std.mem.splitScalar(u8, listed, 0);
-        while (names.next()) |name| {
-            if (name.len > 0) try in_now.put(arena, name, {});
-        }
-        var again: std.ArrayList(u8) = .empty;
-        for (backs, existed) |back, was| {
-            if (was and in_now.contains(back.path)) try append_path(arena, &again, back.path);
-        }
-        if (again.items.len > 0) {
-            try store.write_input(again.items);
-            const spec = try std.fmt.allocPrint(arena, "--pathspec-from-file={s}", .{store.input});
-            _ = try store.run_ok(arena, &.{ "checkout", &now, spec, "--pathspec-file-nul" }, null);
-        }
-        for (backs, existed) |back, was| {
-            if (was) continue;
-            const full = try std.fs.path.join(arena, &.{ store.root, back.path });
-            Io.Dir.cwd().deleteFile(store.io, full) catch |err| switch (err) {
-                error.FileNotFound => {},
-                else => return store.fail(error.FileSystem, "cannot remove {s}: {t}", .{ back.path, err }),
-            };
-        }
-    }
-
-    /// Keeps `data` as a blob object of the store: its id (a ref must keep it).
-    pub fn blob_write(store: *Store, scratch: Allocator, data: []const u8) Error!TreeId {
-        try store.ensure(scratch);
-        try store.write_input(data);
-        const out = try store.run_ok(scratch, &.{ "hash-object", "-w", "--stdin" }, store.input);
-        return store.tree_of(out);
-    }
-
-    /// The bytes of blob `id`.
-    pub fn blob_read(store: *Store, arena: Allocator, id: TreeId) Error![]u8 {
-        return store.run_ok(arena, &.{ "cat-file", "blob", &id }, null);
-    }
-
-    /// Drops the refs of `snapshots` (of this key).
-    pub fn drop(store: *Store, scratch: Allocator, snapshots: []const Snapshot) Error!void {
-        if (snapshots.len == 0) return;
-        var lines: std.ArrayList(u8) = .empty;
-        for (snapshots) |snapshot| {
-            try lines.print(scratch, "delete " ++ REF_PREFIX ++ "{s}/{d}/{t}\n", .{ store.key, snapshot.group_ns, snapshot.kind });
-        }
-        try store.write_input(lines.items);
-        _ = try store.run_ok(scratch, &.{ "update-ref", "--stdin" }, store.input);
-    }
-
-    /// Drops the groups older than `keep_age_ns` before `now_ns`, then the oldest half of the
-    /// rest while the objects take more than `keep_bytes_max`; git gc removes the trees only
-    /// they kept. gc reads no key's index, so every index goes too (the next take adds all
-    /// again): an index must not name objects gc removed. A `stop` ends it after its current
-    /// round, so a next turn waits for one round at most. Returns the groups dropped.
-    pub fn prune(store: *Store, scratch: Allocator, now_ns: u64, keep_age_ns: u64, keep_bytes_max: u64, stop: *const std.atomic.Value(bool)) Error!u32 {
-        if (!store.made(scratch)) return 0;
-        const snapshots = try store.list(scratch, .all);
-        var groups: std.ArrayList(u64) = .empty;
-        for (snapshots) |snapshot| {
-            const fresh = groups.items.len == 0 or groups.items[groups.items.len - 1] != snapshot.group_ns;
-            if (fresh) try groups.append(scratch, snapshot.group_ns);
-        }
-        const cut = now_ns -| keep_age_ns;
-        var gone: usize = 0;
-        while (gone < groups.items.len and groups.items[gone] < cut) gone += 1;
-        var dropped_refs: usize = 0;
-        var rounds: u32 = 0;
-        while (rounds < PRUNE_ROUNDS_MAX) : (rounds += 1) {
-            if (gone > 0) {
-                const last_ns = groups.items[gone - 1];
-                var lines: std.ArrayList(u8) = .empty;
-                while (dropped_refs < snapshots.len and snapshots[dropped_refs].group_ns <= last_ns) : (dropped_refs += 1) {
-                    const snapshot = snapshots[dropped_refs];
-                    try lines.print(scratch, "delete " ++ REF_PREFIX ++ "{s}/{d}/{t}\n", .{ snapshot.key, snapshot.group_ns, snapshot.kind });
-                }
-                if (lines.items.len > 0) {
-                    try store.write_input(lines.items);
-                    _ = try store.run_ok(scratch, &.{ "update-ref", "--stdin" }, store.input);
-                }
-            }
-            _ = try store.run_ok(scratch, &.{ "gc", "-q", "--prune=now" }, null);
-            if (try store.objects_bytes(scratch) <= keep_bytes_max or gone >= groups.items.len) break;
-            if (stop.load(.acquire)) break;
-            gone += @max((groups.items.len - gone) / 2, 1);
-        }
-        try store.drop_indexes(scratch);
-        return @intCast(gone);
-    }
-
-    /// Prunes at most once per `PRUNE_EVERY_NS` (the change time of `<store>/pruned`) with
-    /// the store's limits. Null: not due, or no store yet.
-    pub fn prune_due(store: *Store, scratch: Allocator, now_ns: u64, stop: *const std.atomic.Value(bool)) Error!?u32 {
-        if (!store.made(scratch)) return null;
-        const stamp = try std.fs.path.join(scratch, &.{ store.dir, "pruned" });
-        if (Io.Dir.cwd().statFile(store.io, stamp, .{})) |stat| {
-            const then: u64 = std.math.cast(u64, stat.mtime.nanoseconds) orelse 0;
-            if (now_ns -| then < PRUNE_EVERY_NS) return null;
-        } else |_| {}
-        Io.Dir.cwd().writeFile(store.io, .{ .sub_path = stamp, .data = "" }) catch |err| return store.fail(error.FileSystem, "cannot write {s}: {t}", .{ stamp, err });
-        return try store.prune(scratch, now_ns, KEEP_AGE_NS, KEEP_BYTES_MAX, stop);
-    }
-
-    /// The store exists: its git folder has a HEAD.
-    fn made(store: *const Store, scratch: Allocator) bool {
-        const head = std.fs.path.join(scratch, &.{ store.git_dir, "HEAD" }) catch return false;
-        Io.Dir.cwd().access(store.io, head, .{}) catch return false;
-        return true;
-    }
-
-    /// Makes the store on first use.
-    fn ensure(store: *Store, scratch: Allocator) Error!void {
-        if (store.made(scratch)) return;
-        const io = store.io;
-        Io.Dir.cwd().createDirPath(io, store.git_dir) catch |err| return store.fail(error.FileSystem, "cannot make {s}: {t}", .{ store.git_dir, err });
-        // The user's git status does not list the store: a folder of ignored files only is
-        // not shown.
-        try store.write(scratch, &.{ store.dir, ".gitignore" }, "*\n");
-        _ = try store.run_ok(scratch, &.{ "init", "-q" }, null);
-        const info = try std.fs.path.join(scratch, &.{ store.git_dir, "info" });
-        Io.Dir.cwd().createDirPath(io, info) catch |err| return store.fail(error.FileSystem, "cannot make {s}: {t}", .{ info, err });
-        // Its own folder is no part of a snapshot: the user's .gitignore may not list it.
-        try store.write(scratch, &.{ info, "exclude" }, "/.ymir/local/\n");
-    }
-
-    fn write(store: *Store, scratch: Allocator, parts: []const []const u8, data: []const u8) Error!void {
-        const path = try std.fs.path.join(scratch, parts);
-        Io.Dir.cwd().writeFile(store.io, .{ .sub_path = path, .data = data }) catch |err| return store.fail(error.FileSystem, "cannot write {s}: {t}", .{ path, err });
-    }
-
-    fn write_input(store: *Store, data: []const u8) Error!void {
-        Io.Dir.cwd().writeFile(store.io, .{ .sub_path = store.input, .data = data }) catch |err| return store.fail(error.FileSystem, "cannot write {s}: {t}", .{ store.input, err });
-    }
-
-    /// A file a snapshot leaves out: a text file over the text bound, or a binary one over the
-    /// binary bound.
-    fn left_out(store: *const Store, full: []const u8, size: u64) bool {
-        if (size > store.limits.text_bytes_max) return true;
-        if (size <= store.limits.binary_bytes_max) return false;
-        return is_binary(store.io, full);
-    }
-
-    fn tree_of(store: *Store, text: []const u8) Error!TreeId {
-        const id = std.mem.trim(u8, text, " \t\r\n");
-        if (id.len != TREE_HEX) return store.fail(error.GitFailed, "git: not an object id: {s}", .{id});
-        for (id) |c| {
-            if (!std.ascii.isHex(c)) return store.fail(error.GitFailed, "git: not an object id: {s}", .{id});
-        }
-        return id[0..TREE_HEX].*;
-    }
-
-    /// The bytes of the store's objects (`git count-objects`: loose and packed, in KiB).
-    fn objects_bytes(store: *Store, scratch: Allocator) Error!u64 {
-        const out = try store.run_ok(scratch, &.{ "count-objects", "-v" }, null);
-        var kib: u64 = 0;
-        var lines = std.mem.splitScalar(u8, out, '\n');
-        while (lines.next()) |line| {
-            const name, const value = std.mem.cutScalar(u8, line, ':') orelse continue;
-            const counted = std.mem.eql(u8, name, "size") or std.mem.eql(u8, name, "size-pack");
-            if (!counted) continue;
-            kib += std.fmt.parseInt(u64, std.mem.trim(u8, value, " "), 10) catch 0;
-        }
-        return kib * 1024;
-    }
-
-    /// Removes every key's index (after a gc).
-    fn drop_indexes(store: *Store, scratch: Allocator) Error!void {
-        const io = store.io;
-        var dir = Io.Dir.cwd().openDir(io, store.dir, .{ .iterate = true }) catch |err| return store.fail(error.FileSystem, "cannot open {s}: {t}", .{ store.dir, err });
-        defer dir.close(io);
-        var names: std.ArrayList([]const u8) = .empty;
-        var entries = dir.iterate();
-        var seen: u32 = 0;
-        while (seen < INDEX_FILES_MAX) : (seen += 1) {
-            const entry = (entries.next(io) catch |err| return store.fail(error.FileSystem, "cannot read {s}: {t}", .{ store.dir, err })) orelse break;
-            if (std.mem.startsWith(u8, entry.name, "index-")) try names.append(scratch, try scratch.dupe(u8, entry.name));
-        }
-        for (names.items) |name| dir.deleteFile(io, name) catch |err| switch (err) {
-            error.FileNotFound => {},
-            else => return store.fail(error.FileSystem, "cannot remove {s}: {t}", .{ name, err }),
-        };
-    }
-
-    /// Runs git and returns its stdout; a failure is `GitFailed` with git's stderr.
-    fn run_ok(store: *Store, arena: Allocator, args: []const []const u8, stdin_path: ?[]const u8) Error![]u8 {
-        return switch (try store.git(arena, args, stdin_path)) {
-            .succeeded => |out| out,
-            .failed => |err_text| store.fail(error.GitFailed, "git {s}: {s}", .{ args[0], std.mem.trim(u8, err_text, " \t\r\n") }),
-        };
-    }
-
-    const Outcome = union(enum) {
-        succeeded: []u8,
-        failed: []u8,
+) error{OutOfMemory}!Store {
+    assert(root.len > 0);
+    const owned_root = try gpa.dupe(u8, root);
+    errdefer gpa.free(owned_root);
+    const owned_key = try key_of(gpa, key);
+    errdefer gpa.free(owned_key);
+    const dir = try std.fs.path.join(gpa, &.{ root, FOLDER[0], FOLDER[1], FOLDER[2] });
+    errdefer gpa.free(dir);
+    const git_dir = try std.fs.path.join(gpa, &.{ dir, "git" });
+    errdefer gpa.free(git_dir);
+    const index = try std.fmt.allocPrint(
+        gpa,
+        "{s}{c}index-{s}",
+        .{ dir, std.fs.path.sep, owned_key },
+    );
+    errdefer gpa.free(index);
+    const input = try std.fmt.allocPrint(gpa, "{s}.in", .{index});
+    errdefer gpa.free(input);
+    const inherited = try inherited_of(gpa, parent);
+    return .{
+        .gpa = gpa,
+        .io = io,
+        .root = owned_root,
+        .dir = dir,
+        .git_dir = git_dir,
+        .index = index,
+        .input = input,
+        .key = owned_key,
+        .inherited = inherited,
+        .limits = limits,
     };
+}
 
-    /// The environment of the git calls, made on first use.
-    fn environment(store: *Store) error{OutOfMemory}!*const Environ.Map {
-        if (store.env) |*env| return env;
-        var env: Environ.Map = .init(store.gpa);
-        errdefer env.deinit();
-        var fields = std.mem.splitScalar(u8, store.inherited, 0);
-        while (fields.next()) |name| {
-            if (name.len == 0) break;
-            try env.put(name, fields.next().?);
-        }
-        try env.put("GIT_DIR", store.git_dir);
-        try env.put("GIT_WORK_TREE", store.root);
-        try env.put("GIT_INDEX_FILE", store.index);
-        try env.put("GIT_TERMINAL_PROMPT", "0");
-        try env.put("LC_ALL", "C");
-        store.env = env;
-        return &store.env.?;
-    }
+pub fn deinit(store: *Store) void {
+    const gpa = store.gpa;
+    if (store.env) |*env| env.deinit();
+    gpa.free(store.inherited);
+    gpa.free(store.root);
+    gpa.free(store.dir);
+    gpa.free(store.git_dir);
+    gpa.free(store.index);
+    gpa.free(store.input);
+    gpa.free(store.key);
+    store.* = undefined;
+}
 
-    /// Runs git in the root with the store's environment; stdin from `stdin_path` when set.
-    fn git(store: *Store, arena: Allocator, args: []const []const u8, stdin_path: ?[]const u8) Error!Outcome {
-        const head = [_][]const u8{
-            "git", "--literal-pathspecs",
-            "-c",  "core.autocrlf=false",
-            "-c",  "core.safecrlf=false",
-            "-c",  "core.fsmonitor=false",
-            "-c",  "core.quotepath=false",
-            "-c",  "core.untrackedCache=false",
-            "-c",  "gc.auto=0",
-            "-c",  "init.defaultObjectFormat=sha1",
-        };
-        assert(args.len > 0);
-        assert(head.len + args.len <= GIT_ARGS_MAX);
-        var argv: [GIT_ARGS_MAX][]const u8 = undefined;
-        @memcpy(argv[0..head.len], &head);
-        @memcpy(argv[head.len..][0..args.len], args);
-        const io = store.io;
-        var stdin_file: ?Io.File = null;
-        if (stdin_path) |path| {
-            stdin_file = Io.Dir.cwd().openFile(io, path, .{}) catch |err| return store.fail(error.FileSystem, "cannot open {s}: {t}", .{ path, err });
-        }
-        defer if (stdin_file) |file| file.close(io);
-        const env = try store.environment();
-        var child = std.process.spawn(io, .{
-            .argv = argv[0 .. head.len + args.len],
-            .cwd = .{ .path = store.root },
-            .environ_map = env,
-            .stdin = if (stdin_file) |file| .{ .file = file } else .ignore,
-            .stdout = .pipe,
-            .stderr = .pipe,
-        }) catch |err| return store.fail(error.GitFailed, "git {s} did not start: {t}", .{ args[0], err });
-        defer child.kill(io);
-        var buffer: Io.File.MultiReader.Buffer(2) = undefined;
-        var multi: Io.File.MultiReader = undefined;
-        multi.init(arena, io, buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
-        defer multi.deinit();
-        const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(GIT_TIMEOUT_S), .clock = .awake } };
-        const deadline = timeout.toDeadline(io);
-        while (multi.fill(64, deadline)) |_| {
-            if (multi.reader(0).buffered().len > GIT_OUTPUT_MAX or multi.reader(1).buffered().len > GIT_ERROR_MAX) {
-                return store.fail(error.GitFailed, "git {s}: its output is over the limit", .{args[0]});
+/// Why the last call failed, for a person.
+pub fn why(store: *const Store) []const u8 {
+    return store.why_buffer[0..store.why_len];
+}
+
+/// The work tree's state now: the tree id. Only what changed since this key's last take
+/// is read again.
+pub fn take(store: *Store, scratch: Allocator) Error!TreeId {
+    try store.ensure(scratch);
+    const listed = try store.run_ok(
+        scratch,
+        &.{ "ls-files", "-z", "-t", "--others", "--modified", "--deleted", "--exclude-standard" },
+        null,
+    );
+    var adds: std.ArrayList(u8) = .empty;
+    var drops: std.ArrayList(u8) = .empty;
+    var files: u32 = 0;
+    var bytes: u64 = 0;
+    var entries = std.mem.splitScalar(u8, listed, 0);
+    while (entries.next()) |entry| {
+        // A tag, a space and at least one path byte.
+        if (entry.len < 3) continue;
+        const tag = entry[0];
+        const path = entry[2..];
+        // A nested repository.
+        if (path[path.len - 1] == '/') continue;
+        const full = try std.fs.path.join(scratch, &.{ store.root, path });
+        const stat: ?Io.File.Stat = Io.Dir.cwd().statFile(
+            store.io,
+            full,
+            .{ .follow_symlinks = false },
+        ) catch null;
+        if (stat) |s| {
+            if (s.kind == .directory) continue;
+            if (s.kind == .file and store.left_out(full, s.size)) {
+                // In the index from an older take: out of it.
+                if (tag != '?') try append_path(scratch, &drops, path);
+                continue;
             }
-        } else |err| switch (err) {
-            error.EndOfStream => {},
-            else => return store.failed_run(args[0], err),
+            if (s.kind == .file) bytes += s.size;
         }
-        multi.checkAnyError() catch |err| return store.failed_run(args[0], err);
-        const term = child.wait(io) catch |err| return store.failed_run(args[0], err);
-        const stdout = try multi.toOwnedSlice(0);
-        const stderr = try multi.toOwnedSlice(1);
-        return if (term.success()) .{ .succeeded = stdout } else .{ .failed = stderr };
+        try append_path(scratch, &adds, path);
+        files += 1;
+        if (files > store.limits.files_max or bytes > store.limits.bytes_max) {
+            return store.fail(
+                error.TooMuch,
+                "too much to snapshot (over {d} files or {d} MiB): a home folder, not a project",
+                .{ store.limits.files_max, store.limits.bytes_max >> 20 },
+            );
+        }
     }
-
-    /// The errors of reading a git call's output and of waiting for its end.
-    const RunError = Io.File.MultiReader.FillError || Io.File.MultiReader.UnendingError || std.process.Child.WaitError;
-
-    fn failed_run(store: *Store, command: []const u8, err: RunError) Error {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        return store.fail(error.GitFailed, "git {s}: {t}", .{ command, err });
+    if (drops.items.len > 0) {
+        try store.write_input(drops.items);
+        const spec = try std.fmt.allocPrint(scratch, "--pathspec-from-file={s}", .{store.input});
+        _ = try store.run_ok(
+            scratch,
+            &.{ "rm", "--cached", "-q", "--ignore-unmatch", spec, "--pathspec-file-nul" },
+            null,
+        );
     }
+    if (adds.items.len > 0) {
+        try store.write_input(adds.items);
+        const spec = try std.fmt.allocPrint(scratch, "--pathspec-from-file={s}", .{store.input});
+        _ = try store.run_ok(scratch, &.{ "add", "-A", "-f", spec, "--pathspec-file-nul" }, null);
+    }
+    const written = try store.run_ok(scratch, &.{"write-tree"}, null);
+    return store.tree_of(written);
+}
 
-    /// Keeps the reason (cut at the buffer) and returns `err`.
-    fn fail(store: *Store, err: Error, comptime format: []const u8, args: anytype) Error {
-        store.set_why(format, args);
+/// The ref of a snapshot of this key: `refs/ymir/<key>/<group ns>/<kind>`.
+pub fn ref_name(store: *const Store, arena: Allocator, group_ns: u64, kind: Kind) error{
+    OutOfMemory,
+}![]u8 {
+    return std.fmt.allocPrint(arena, REF_PREFIX ++ "{s}/{d}/{t}", .{ store.key, group_ns, kind });
+}
+
+/// Keeps `tree` as the snapshot `kind` of group `group_ns` (a new ref or a moved one).
+pub fn pin(store: *Store, scratch: Allocator, group_ns: u64, kind: Kind, tree: TreeId) Error!void {
+    const name = try store.ref_name(scratch, group_ns, kind);
+    _ = try store.run_ok(scratch, &.{ "update-ref", name, &tree }, null);
+}
+
+/// The snapshots of this key or of all keys, oldest group first, `before` before `after`.
+/// A ref of another shape is skipped.
+pub fn list(store: *Store, arena: Allocator, scope: Scope) Error![]Snapshot {
+    if (!store.made(arena)) return &.{};
+    const prefix = switch (scope) {
+        .own => try std.fmt.allocPrint(arena, REF_PREFIX ++ "{s}/", .{store.key}),
+        .all => REF_PREFIX,
+    };
+    const count = std.fmt.comptimePrint("--count={d}", .{REFS_MAX});
+    const out = try store.run_ok(
+        arena,
+        &.{ "for-each-ref", count, "--format=%(refname) %(objectname)", prefix },
+        null,
+    );
+    var snapshots: std.ArrayList(Snapshot) = .empty;
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    while (lines.next()) |line| {
+        const snapshot = snapshot_of(line) orelse continue;
+        try snapshots.append(arena, snapshot);
+    }
+    std.mem.sort(Snapshot, snapshots.items, {}, snapshot_less);
+    return snapshots.items;
+}
+
+/// The paths that differ from tree `a` to tree `b`.
+pub fn diff(store: *Store, arena: Allocator, a: TreeId, b: TreeId) Error![]Change {
+    if (std.mem.eql(u8, &a, &b)) return &.{};
+    const out = try store.run_ok(
+        arena,
+        &.{ "diff-tree", "-r", "-z", "--no-renames", "--name-status", &a, &b },
+        null,
+    );
+    var changes: std.ArrayList(Change) = .empty;
+    var fields = std.mem.splitScalar(u8, out, 0);
+    while (fields.next()) |status| {
+        const path = fields.next() orelse break;
+        if (status.len == 0 or path.len == 0) continue;
+        try changes.append(arena, .{ .path = path, .status = switch (status[0]) {
+            'A' => .added,
+            'D' => .deleted,
+            else => .modified,
+        } });
+    }
+    return changes.items;
+}
+
+/// Puts the work tree back to snapshot `base`: each path that differs from `base` to
+/// `last` (the agent's last state; null: now) takes its content in `base`, and a path that
+/// `base` does not have (a file made after it) is removed. Ignored files and files left
+/// out by size are in no snapshot, so they stay. Unless `force`, a path of the restore
+/// that changed from `last` to now (outside the agent) stops all of it: `conflicts`.
+pub fn restore(
+    store: *Store,
+    arena: Allocator,
+    base: TreeId,
+    last: ?TreeId,
+    force: bool,
+) Error!Restored {
+    const now = try store.take(arena);
+    const until = last orelse now;
+    const changes = try store.diff(arena, base, until);
+    const backs = try arena.alloc(Back, changes.len);
+    for (changes, backs) |change, *back| back.* = .{
+        .path = change.path,
+        .base = base,
+        .status = change.status,
+    };
+    return store.put_back(arena, backs, until, now, force);
+}
+
+/// Puts each path of `backs` back to its own base. Unless `force`, a path that changed
+/// from `last` (the agent's last state; null: now) to now stops all of it: `conflicts`.
+pub fn restore_each(
+    store: *Store,
+    arena: Allocator,
+    backs: []const Back,
+    last: ?TreeId,
+    force: bool,
+) Error!RestoredEach {
+    const now = try store.take(arena);
+    const done = try store.put_back(arena, backs, last orelse now, now, force);
+    return .{ .restored = done.restored, .conflicts = done.conflicts, .now = now };
+}
+
+fn put_back(
+    store: *Store,
+    arena: Allocator,
+    backs: []const Back,
+    last: TreeId,
+    now: TreeId,
+    force: bool,
+) Error!Restored {
+    if (!force and !std.mem.eql(u8, &last, &now)) {
+        const moved = try store.diff(arena, last, now);
+        var outside: std.StringHashMapUnmanaged(void) = .empty;
+        for (moved) |change| try outside.put(arena, change.path, {});
+        var conflicts: std.ArrayList([]const u8) = .empty;
+        for (backs) |back| {
+            if (outside.contains(back.path)) try conflicts.append(arena, back.path);
+        }
+        if (conflicts.items.len > 0) {
+            std.mem.sort([]const u8, conflicts.items, {}, path_less);
+            return .{ .restored = &.{}, .conflicts = conflicts.items };
+        }
+    }
+    // A failed write puts the paths back to `now`: an error restores nothing.
+    const existed = try arena.alloc(bool, backs.len);
+    for (backs, existed) |back, *was| was.* = try store.exists(arena, back.path);
+    store.write_backs(arena, backs) catch |err| {
+        store.roll_back(arena, backs, existed, now);
         return err;
-    }
+    };
+    const restored = try arena.alloc([]const u8, backs.len);
+    for (backs, restored) |back, *path| path.* = back.path;
+    std.mem.sort([]const u8, restored, {}, path_less);
+    return .{ .restored = restored, .conflicts = &.{} };
+}
 
-    /// Keeps the reason, cut at the buffer.
-    fn set_why(store: *Store, comptime format: []const u8, args: anytype) void {
-        var w: Io.Writer = .fixed(&store.why_buffer);
-        w.print(format, args) catch |write_err| switch (write_err) {
-            // The reason is cut at the buffer's end.
-            error.WriteFailed => {},
-        };
-        store.why_len = @intCast(w.end);
+/// A path of the work tree is there now (a dangling link counts).
+fn exists(store: *const Store, arena: Allocator, path: []const u8) error{OutOfMemory}!bool {
+    const full = try std.fs.path.join(arena, &.{ store.root, path });
+    _ = Io.Dir.cwd().statFile(store.io, full, .{ .follow_symlinks = false }) catch return false;
+    return true;
+}
+
+/// Writes each path of `backs`: a remove, or its content in its base.
+fn write_backs(store: *Store, arena: Allocator, backs: []const Back) Error!void {
+    // One checkout per base: the bases in first-seen order, each with its paths.
+    var bases: std.ArrayList(TreeId) = .empty;
+    var lists: std.ArrayList(std.ArrayList(u8)) = .empty;
+    for (backs) |back| {
+        switch (back.status) {
+            .added => {
+                const full = try std.fs.path.join(arena, &.{ store.root, back.path });
+                Io.Dir.cwd().deleteFile(store.io, full) catch |err| switch (err) {
+                    error.FileNotFound => {},
+                    else => return store.fail(
+                        error.FileSystem,
+                        "cannot remove {s}: {t}",
+                        .{ back.path, err },
+                    ),
+                };
+            },
+            .deleted, .modified => {
+                const slot = for (bases.items, 0..) |base, index| {
+                    if (std.mem.eql(u8, &base, &back.base)) break index;
+                } else fresh: {
+                    try bases.append(arena, back.base);
+                    try lists.append(arena, .empty);
+                    break :fresh bases.items.len - 1;
+                };
+                try append_path(arena, &lists.items[slot], back.path);
+            },
+        }
     }
+    for (bases.items, lists.items) |base, paths| {
+        try store.write_input(paths.items);
+        const spec = try std.fmt.allocPrint(arena, "--pathspec-from-file={s}", .{store.input});
+        _ = try store.run_ok(arena, &.{ "checkout", &base, spec, "--pathspec-file-nul" }, null);
+    }
+}
+
+/// After a failed write: each path of `backs` takes its state in `now` again, and a path
+/// that was not there is removed. A file in no snapshot (left out by size) stays as it is.
+/// The reason of the failure stays; a failed rollback adds its own.
+fn roll_back(
+    store: *Store,
+    arena: Allocator,
+    backs: []const Back,
+    existed: []const bool,
+    now: TreeId,
+) void {
+    var reason_buffer: [WHY_BYTES_MAX]u8 = undefined;
+    const reason = reason_buffer[0..store.why_len];
+    @memcpy(reason, store.why());
+    store.put_now(arena, backs, existed, now) catch {
+        var second_buffer: [WHY_BYTES_MAX]u8 = undefined;
+        const second = second_buffer[0..store.why_len];
+        @memcpy(second, store.why());
+        store.set_why(
+            "{s}; some files may be restored: the rollback failed: {s}",
+            .{ reason, second },
+        );
+        return;
+    };
+    store.set_why("{s}", .{reason});
+}
+
+fn put_now(
+    store: *Store,
+    arena: Allocator,
+    backs: []const Back,
+    existed: []const bool,
+    now: TreeId,
+) Error!void {
+    const listed = try store.run_ok(
+        arena,
+        &.{ "ls-tree", "-r", "-z", "--name-only", "--full-tree", &now },
+        null,
+    );
+    var in_now: std.StringHashMapUnmanaged(void) = .empty;
+    var names = std.mem.splitScalar(u8, listed, 0);
+    while (names.next()) |name| {
+        if (name.len > 0) try in_now.put(arena, name, {});
+    }
+    var again: std.ArrayList(u8) = .empty;
+    for (backs, existed) |back, was| {
+        if (was and in_now.contains(back.path)) try append_path(arena, &again, back.path);
+    }
+    if (again.items.len > 0) {
+        try store.write_input(again.items);
+        const spec = try std.fmt.allocPrint(arena, "--pathspec-from-file={s}", .{store.input});
+        _ = try store.run_ok(arena, &.{ "checkout", &now, spec, "--pathspec-file-nul" }, null);
+    }
+    for (backs, existed) |back, was| {
+        if (was) continue;
+        const full = try std.fs.path.join(arena, &.{ store.root, back.path });
+        Io.Dir.cwd().deleteFile(store.io, full) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return store.fail(
+                error.FileSystem,
+                "cannot remove {s}: {t}",
+                .{ back.path, err },
+            ),
+        };
+    }
+}
+
+/// Keeps `data` as a blob object of the store: its id (a ref must keep it).
+pub fn blob_write(store: *Store, scratch: Allocator, data: []const u8) Error!TreeId {
+    try store.ensure(scratch);
+    try store.write_input(data);
+    const out = try store.run_ok(scratch, &.{ "hash-object", "-w", "--stdin" }, store.input);
+    return store.tree_of(out);
+}
+
+/// The bytes of blob `id`.
+pub fn blob_read(store: *Store, arena: Allocator, id: TreeId) Error![]u8 {
+    return store.run_ok(arena, &.{ "cat-file", "blob", &id }, null);
+}
+
+/// Drops the refs of `snapshots` (of this key).
+pub fn drop(store: *Store, scratch: Allocator, snapshots: []const Snapshot) Error!void {
+    if (snapshots.len == 0) return;
+    var lines: std.ArrayList(u8) = .empty;
+    for (snapshots) |snapshot| {
+        try lines.print(
+            scratch,
+            "delete " ++ REF_PREFIX ++ "{s}/{d}/{t}\n",
+            .{ store.key, snapshot.group_ns, snapshot.kind },
+        );
+    }
+    try store.write_input(lines.items);
+    _ = try store.run_ok(scratch, &.{ "update-ref", "--stdin" }, store.input);
+}
+
+/// Drops the groups older than `keep_age_ns` before `now_ns`, then the oldest half of the
+/// rest while the objects take more than `keep_bytes_max`; git gc removes the trees only
+/// they kept. gc reads no key's index, so every index goes too (the next take adds all
+/// again): an index must not name objects gc removed. A `stop` ends it after its current
+/// round, so a next turn waits for one round at most. Returns the groups dropped.
+pub fn prune(
+    store: *Store,
+    scratch: Allocator,
+    now_ns: u64,
+    keep_age_ns: u64,
+    keep_bytes_max: u64,
+    stop: *const std.atomic.Value(bool),
+) Error!u32 {
+    if (!store.made(scratch)) return 0;
+    const snapshots = try store.list(scratch, .all);
+    var groups: std.ArrayList(u64) = .empty;
+    for (snapshots) |snapshot| {
+        const fresh = groups.items.len == 0 or
+            groups.items[groups.items.len - 1] != snapshot.group_ns;
+        if (fresh) try groups.append(scratch, snapshot.group_ns);
+    }
+    const cut = now_ns -| keep_age_ns;
+    var gone: usize = 0;
+    while (gone < groups.items.len and groups.items[gone] < cut) gone += 1;
+    var dropped_refs: usize = 0;
+    var rounds: u32 = 0;
+    while (rounds < PRUNE_ROUNDS_MAX) : (rounds += 1) {
+        if (gone > 0) {
+            const last_ns = groups.items[gone - 1];
+            var lines: std.ArrayList(u8) = .empty;
+            while (dropped_refs < snapshots.len and
+                snapshots[dropped_refs].group_ns <= last_ns) : (dropped_refs += 1)
+            {
+                const snapshot = snapshots[dropped_refs];
+                try lines.print(
+                    scratch,
+                    "delete " ++ REF_PREFIX ++ "{s}/{d}/{t}\n",
+                    .{ snapshot.key, snapshot.group_ns, snapshot.kind },
+                );
+            }
+            if (lines.items.len > 0) {
+                try store.write_input(lines.items);
+                _ = try store.run_ok(scratch, &.{ "update-ref", "--stdin" }, store.input);
+            }
+        }
+        _ = try store.run_ok(scratch, &.{ "gc", "-q", "--prune=now" }, null);
+        if (try store.objects_bytes(scratch) <= keep_bytes_max or gone >= groups.items.len) break;
+        if (stop.load(.acquire)) break;
+        gone += @max((groups.items.len - gone) / 2, 1);
+    }
+    try store.drop_indexes(scratch);
+    return @intCast(gone);
+}
+
+/// Prunes at most once per `PRUNE_EVERY_NS` (the change time of `<store>/pruned`) with
+/// the store's limits. Null: not due, or no store yet.
+pub fn prune_due(
+    store: *Store,
+    scratch: Allocator,
+    now_ns: u64,
+    stop: *const std.atomic.Value(bool),
+) Error!?u32 {
+    if (!store.made(scratch)) return null;
+    const stamp = try std.fs.path.join(scratch, &.{ store.dir, "pruned" });
+    if (Io.Dir.cwd().statFile(store.io, stamp, .{})) |stat| {
+        const then: u64 = std.math.cast(u64, stat.mtime.nanoseconds) orelse 0;
+        if (now_ns -| then < PRUNE_EVERY_NS) return null;
+    } else |_| {}
+    Io.Dir.cwd().writeFile(
+        store.io,
+        .{ .sub_path = stamp, .data = "" },
+    ) catch |err| return store.fail(error.FileSystem, "cannot write {s}: {t}", .{ stamp, err });
+    return try store.prune(scratch, now_ns, KEEP_AGE_NS, KEEP_BYTES_MAX, stop);
+}
+
+/// The store exists: its git folder has a HEAD.
+fn made(store: *const Store, scratch: Allocator) bool {
+    const head = std.fs.path.join(scratch, &.{ store.git_dir, "HEAD" }) catch return false;
+    Io.Dir.cwd().access(store.io, head, .{}) catch return false;
+    return true;
+}
+
+/// Makes the store on first use.
+fn ensure(store: *Store, scratch: Allocator) Error!void {
+    if (store.made(scratch)) return;
+    const io = store.io;
+    Io.Dir.cwd().createDirPath(io, store.git_dir) catch |err| return store.fail(
+        error.FileSystem,
+        "cannot make {s}: {t}",
+        .{ store.git_dir, err },
+    );
+    // The user's git status does not list the store: a folder of ignored files only is
+    // not shown.
+    try store.write(scratch, &.{ store.dir, ".gitignore" }, "*\n");
+    _ = try store.run_ok(scratch, &.{ "init", "-q" }, null);
+    const info = try std.fs.path.join(scratch, &.{ store.git_dir, "info" });
+    Io.Dir.cwd().createDirPath(
+        io,
+        info,
+    ) catch |err| return store.fail(error.FileSystem, "cannot make {s}: {t}", .{ info, err });
+    // Its own folder is no part of a snapshot: the user's .gitignore may not list it.
+    try store.write(scratch, &.{ info, "exclude" }, "/.ymir/local/\n");
+}
+
+fn write(
+    store: *Store,
+    scratch: Allocator,
+    parts: []const []const u8,
+    data: []const u8,
+) Error!void {
+    const path = try std.fs.path.join(scratch, parts);
+    Io.Dir.cwd().writeFile(
+        store.io,
+        .{ .sub_path = path, .data = data },
+    ) catch |err| return store.fail(error.FileSystem, "cannot write {s}: {t}", .{ path, err });
+}
+
+fn write_input(store: *Store, data: []const u8) Error!void {
+    Io.Dir.cwd().writeFile(
+        store.io,
+        .{ .sub_path = store.input, .data = data },
+    ) catch |err| return store.fail(
+        error.FileSystem,
+        "cannot write {s}: {t}",
+        .{ store.input, err },
+    );
+}
+
+/// A file a snapshot leaves out: a text file over the text bound, or a binary one over the
+/// binary bound.
+fn left_out(store: *const Store, full: []const u8, size: u64) bool {
+    if (size > store.limits.text_bytes_max) return true;
+    if (size <= store.limits.binary_bytes_max) return false;
+    return is_binary(store.io, full);
+}
+
+fn tree_of(store: *Store, text: []const u8) Error!TreeId {
+    const id = std.mem.trim(u8, text, " \t\r\n");
+    if (id.len != TREE_HEX) return store.fail(error.GitFailed, "git: not an object id: {s}", .{id});
+    for (id) |c| {
+        if (!std.ascii.isHex(c)) return store.fail(
+            error.GitFailed,
+            "git: not an object id: {s}",
+            .{id},
+        );
+    }
+    return id[0..TREE_HEX].*;
+}
+
+/// The bytes of the store's objects (`git count-objects`: loose and packed, in KiB).
+fn objects_bytes(store: *Store, scratch: Allocator) Error!u64 {
+    const out = try store.run_ok(scratch, &.{ "count-objects", "-v" }, null);
+    var kib: u64 = 0;
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    while (lines.next()) |line| {
+        const name, const value = std.mem.cutScalar(u8, line, ':') orelse continue;
+        const counted = std.mem.eql(u8, name, "size") or std.mem.eql(u8, name, "size-pack");
+        if (!counted) continue;
+        kib += std.fmt.parseInt(u64, std.mem.trim(u8, value, " "), 10) catch 0;
+    }
+    return kib * 1024;
+}
+
+/// Removes every key's index (after a gc).
+fn drop_indexes(store: *Store, scratch: Allocator) Error!void {
+    const io = store.io;
+    var dir = Io.Dir.cwd().openDir(
+        io,
+        store.dir,
+        .{ .iterate = true },
+    ) catch |err| return store.fail(error.FileSystem, "cannot open {s}: {t}", .{ store.dir, err });
+    defer dir.close(io);
+    var names: std.ArrayList([]const u8) = .empty;
+    var entries = dir.iterate();
+    var seen: u32 = 0;
+    while (seen < INDEX_FILES_MAX) : (seen += 1) {
+        const entry = (entries.next(io) catch |err| return store.fail(
+            error.FileSystem,
+            "cannot read {s}: {t}",
+            .{ store.dir, err },
+        )) orelse break;
+        if (std.mem.startsWith(u8, entry.name, "index-")) try names.append(
+            scratch,
+            try scratch.dupe(u8, entry.name),
+        );
+    }
+    for (names.items) |name| dir.deleteFile(io, name) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return store.fail(error.FileSystem, "cannot remove {s}: {t}", .{ name, err }),
+    };
+}
+
+/// Runs git and returns its stdout; a failure is `GitFailed` with git's stderr.
+fn run_ok(
+    store: *Store,
+    arena: Allocator,
+    args: []const []const u8,
+    stdin_path: ?[]const u8,
+) Error![]u8 {
+    return switch (try store.git(arena, args, stdin_path)) {
+        .succeeded => |out| out,
+        .failed => |err_text| store.fail(
+            error.GitFailed,
+            "git {s}: {s}",
+            .{ args[0], std.mem.trim(u8, err_text, " \t\r\n") },
+        ),
+    };
+}
+
+const Outcome = union(enum) {
+    succeeded: []u8,
+    failed: []u8,
 };
+
+/// The environment of the git calls, made on first use.
+fn environment(store: *Store) error{OutOfMemory}!*const Environ.Map {
+    if (store.env) |*env| return env;
+    var env: Environ.Map = .init(store.gpa);
+    errdefer env.deinit();
+    var fields = std.mem.splitScalar(u8, store.inherited, 0);
+    while (fields.next()) |name| {
+        if (name.len == 0) break;
+        try env.put(name, fields.next().?);
+    }
+    try env.put("GIT_DIR", store.git_dir);
+    try env.put("GIT_WORK_TREE", store.root);
+    try env.put("GIT_INDEX_FILE", store.index);
+    try env.put("GIT_TERMINAL_PROMPT", "0");
+    try env.put("LC_ALL", "C");
+    store.env = env;
+    return &store.env.?;
+}
+
+/// Runs git in the root with the store's environment; stdin from `stdin_path` when set.
+fn git(
+    store: *Store,
+    arena: Allocator,
+    args: []const []const u8,
+    stdin_path: ?[]const u8,
+) Error!Outcome {
+    const head = [_][]const u8{
+        "git", "--literal-pathspecs",
+        "-c",  "core.autocrlf=false",
+        "-c",  "core.safecrlf=false",
+        "-c",  "core.fsmonitor=false",
+        "-c",  "core.quotepath=false",
+        "-c",  "core.untrackedCache=false",
+        "-c",  "gc.auto=0",
+        "-c",  "init.defaultObjectFormat=sha1",
+    };
+    assert(args.len > 0);
+    assert(head.len + args.len <= GIT_ARGS_MAX);
+    var argv: [GIT_ARGS_MAX][]const u8 = undefined;
+    @memcpy(argv[0..head.len], &head);
+    @memcpy(argv[head.len..][0..args.len], args);
+    const io = store.io;
+    var stdin_file: ?Io.File = null;
+    if (stdin_path) |path| {
+        stdin_file = Io.Dir.cwd().openFile(
+            io,
+            path,
+            .{},
+        ) catch |err| return store.fail(error.FileSystem, "cannot open {s}: {t}", .{ path, err });
+    }
+    defer if (stdin_file) |file| file.close(io);
+    const env = try store.environment();
+    var child = std.process.spawn(io, .{
+        .argv = argv[0 .. head.len + args.len],
+        .cwd = .{ .path = store.root },
+        .environ_map = env,
+        .stdin = if (stdin_file) |file| .{ .file = file } else .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    }) catch |err| return store.fail(
+        error.GitFailed,
+        "git {s} did not start: {t}",
+        .{ args[0], err },
+    );
+    defer child.kill(io);
+    var buffer: Io.File.MultiReader.Buffer(2) = undefined;
+    var multi: Io.File.MultiReader = undefined;
+    multi.init(arena, io, buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    defer multi.deinit();
+    const timeout: Io.Timeout = .{
+        .duration = .{ .raw = .fromSeconds(GIT_TIMEOUT_S), .clock = .awake },
+    };
+    const deadline = timeout.toDeadline(io);
+    while (multi.fill(64, deadline)) |_| {
+        if (multi.reader(0).buffered().len > GIT_OUTPUT_MAX or
+            multi.reader(1).buffered().len > GIT_ERROR_MAX)
+        {
+            return store.fail(error.GitFailed, "git {s}: its output is over the limit", .{args[0]});
+        }
+    } else |err| switch (err) {
+        error.EndOfStream => {},
+        else => return store.failed_run(args[0], err),
+    }
+    multi.checkAnyError() catch |err| return store.failed_run(args[0], err);
+    const term = child.wait(io) catch |err| return store.failed_run(args[0], err);
+    const stdout = try multi.toOwnedSlice(0);
+    const stderr = try multi.toOwnedSlice(1);
+    return if (term.success()) .{ .succeeded = stdout } else .{ .failed = stderr };
+}
+
+/// The errors of reading a git call's output and of waiting for its end.
+const RunError = Io.File.MultiReader.FillError || Io.File.MultiReader.UnendingError ||
+    std.process.Child.WaitError;
+
+fn failed_run(store: *Store, command: []const u8, err: RunError) Error {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    return store.fail(error.GitFailed, "git {s}: {t}", .{ command, err });
+}
+
+/// Keeps the reason (cut at the buffer) and returns `err`.
+fn fail(store: *Store, err: Error, comptime format: []const u8, args: anytype) Error {
+    store.set_why(format, args);
+    return err;
+}
+
+/// Keeps the reason, cut at the buffer.
+fn set_why(store: *Store, comptime format: []const u8, args: anytype) void {
+    var w: Io.Writer = .fixed(&store.why_buffer);
+    w.print(format, args) catch |write_err| switch (write_err) {
+        // The reason is cut at the buffer's end.
+        error.WriteFailed => {},
+    };
+    store.why_len = @intCast(w.end);
+}
 
 /// The key of a session id: `A-Z a-z 0-9 - _` kept, another byte `_`, at most
 /// `KEY_BYTES_MAX`; empty: `main`.
@@ -722,9 +899,11 @@ fn key_of(gpa: Allocator, id: []const u8) error{OutOfMemory}![]u8 {
     return key;
 }
 
-fn append_path(arena: Allocator, list: *std.ArrayList(u8), path: []const u8) error{OutOfMemory}!void {
-    try list.appendSlice(arena, path);
-    try list.append(arena, 0);
+fn append_path(arena: Allocator, buffer: *std.ArrayList(u8), path: []const u8) error{
+    OutOfMemory,
+}!void {
+    try buffer.appendSlice(arena, path);
+    try buffer.append(arena, 0);
 }
 
 fn is_binary(io: Io, path: []const u8) bool {
