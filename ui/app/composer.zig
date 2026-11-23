@@ -107,6 +107,7 @@ pub const Composer = struct {
     editing: @import("queue.zig").Editor = .none,
     stash: std.ArrayList(u8) = .empty,
     stash_caret: u32 = 0,
+    stash_exclude: bool = false,
     bytes: [TEXT_BYTES_MAX]u8 = undefined,
     len: u32 = 0,
     typed_prefix: u32 = 0,
@@ -179,6 +180,7 @@ pub const Composer = struct {
         composer.stash.clearRetainingCapacity();
         composer.stash.appendSliceAssumeCapacity(composer.text());
         composer.stash_caret = composer.caret_to orelse composer.caret;
+        composer.stash_exclude = composer.exclude;
         composer.editing = editor;
         composer.set_text(body);
         composer.set_notice(.info, "Editing queued message: Enter saves, Escape cancels", .{});
@@ -188,6 +190,7 @@ pub const Composer = struct {
         if (composer.editing == .none) return;
         composer.set_text(composer.stash.items);
         composer.caret_to = @min(composer.stash_caret, composer.len);
+        composer.exclude = composer.stash_exclude;
         composer.editing = .none;
         composer.clear_notice();
     }

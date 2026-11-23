@@ -141,15 +141,20 @@ fn open_session(
     app.set_status(id, snapshot.session.status);
     try app.pending.load(app.gpa, snapshot.queue);
     if (client.serves(.@"queue/list")) {
-        const list = try client.call(arena, .@"queue/list", .{ .session = id });
-        try app.pending.load(app.gpa, list.queue);
+        // The full snapshot already has a queue. A refusal must not interrupt session open.
+        if (client.call(arena, .@"queue/list", .{ .session = id })) |list| {
+            try app.pending.load(app.gpa, list.queue);
+        } else |err| try report(app, client, "queue/list", err);
     }
     if (app.local_queue()) |q| q.due = !app.turn_running();
     try read_session(app, client, arena, id);
     app.diff_pending = true;
     app.offer_grammars();
     const before = before_bytes[0..before_len];
-    if (before.len > 0 and !std.mem.eql(u8, before, id)) try client.unsubscribe(arena, before);
+    if (before.len > 0 and !std.mem.eql(u8, before, id)) {
+        const watched = if (app.queues.slot_for(before)) |slot| slot.watching else false;
+        if (!watched) try client.unsubscribe(arena, before);
+    }
     // The roster is optional. A refused list does not prevent the root session from opening.
     var workers = snapshot.workers;
     if (workers.len == 0 and client.serves(.@"workers/list")) {
@@ -188,7 +193,7 @@ fn perform_intent(
     intent: app_file.Intent,
 ) Error!void {
     switch (intent) {
-        .none => {},
+        .none => try queue_link.advance_parked(app, client, arena),
         .open => |index| {
             const pending = app.side.pending;
             app.side.pending = null;
@@ -585,7 +590,8 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
     };
     const id = app.current() orelse return .ignored;
     if (!std.mem.eql(u8, event.session, id)) {
-        const worker = app.workers.find(event.session) orelse return .ignored;
+        const worker = app.workers.find(event.session) orelse
+            return apply_parked(app, scratch, event);
         switch (event.type) {
             .@"session.updated" => {
                 const data = decode(wire.SessionUpdatedData, scratch, event.data) orelse
@@ -608,6 +614,7 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
         if (seq < app.pending.floor_seq) return .ignored;
         const rows = decode([]const wire.QueueEntry, scratch, event.data) orelse return .ignored;
         try app.pending.load(app.gpa, rows);
+        if (app.local_queue()) |q| q.awaiting_steer = false;
         _ = try app.timeline.apply(scratch, event);
         return .applied;
     }
@@ -633,15 +640,7 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
     const before = app.timeline.revision;
     const change = try app.timeline.apply(scratch, event);
     if (change == .applied and (event.type == .@"item.started" or event.type == .@"item.completed")) {
-        if (event.item) |item| {
-            for (0..app.pending.count) |i| {
-                const index: u32 = @intCast(i);
-                if (std.mem.eql(u8, app.pending.id(index), item)) {
-                    app.pending.remove(index, .remote);
-                    break;
-                }
-            }
-        }
+        if (event.item) |item| app.pending.delivered(item);
     }
     if (change == .applied and event.type == .@"turn.completed") {
         if (app.local_queue()) |q| q.due = true;
@@ -696,6 +695,47 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
         },
         else => return change,
     }
+}
+
+/// Only sessions with pending work stay subscribed. These events must not touch the active
+/// timeline, draft or selection. A snapshot gap suspends automatic delivery until reopen.
+fn apply_parked(app: *App, scratch: Allocator, event: wire.Event) Error!Change {
+    const slot = app.queues.slot_for(event.session) orelse return .ignored;
+    if (!slot.watching) return .ignored;
+    if (event.seq) |seq| {
+        if (seq <= slot.last_seq) return .ignored;
+        slot.last_seq = seq;
+    }
+    const q = &slot.queue;
+    switch (event.type) {
+        .@"queue.updated" => {
+            if ((event.seq orelse return .ignored) < slot.pending.floor_seq) return .ignored;
+            const rows = decode([]const wire.QueueEntry, scratch, event.data) orelse return .ignored;
+            try slot.pending.load(app.gpa, rows);
+            q.awaiting_steer = false;
+        },
+        .@"turn.started" => q.due = false,
+        .@"turn.completed" => q.due = true,
+        .@"item.started", .@"item.completed" => {
+            const item = event.item orelse return .ignored;
+            slot.pending.delivered(item);
+            if (event.type == .@"item.completed" and std.mem.eql(u8, slot.shell[0..slot.shell_len], item))
+                q.due = true;
+        },
+        .@"status.updated" => {
+            const status = decode(wire.StatusUpdatedData, scratch, event.data) orelse return .ignored;
+            if (status.busy or status.@"x-ymir/exit" == null) return .ignored;
+            queue_link.recover_parked(app.gpa, q, &slot.pending) catch |err| {
+                app.composer.set_notice(.failure, "Recovery held in {s}: {t}", .{ event.session, err });
+            };
+        },
+        .resync => {
+            q.due = false;
+            app.composer.set_notice(.info, "Reopen {s} to check its queue", .{event.session});
+        },
+        else => return .ignored,
+    }
+    return .applied;
 }
 
 /// Reads what the host sent, with no wait, into the app: at most MESSAGES_PER_PASS_MAX

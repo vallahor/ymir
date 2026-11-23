@@ -49,7 +49,10 @@ pub const Fixture = struct {
         const server = fixture.server_path();
         var random: [4]u8 = undefined;
         io.random(&random);
-        const root_path = try std.mem.print(&fixture.root_buffer, "/tmp/yc_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
+        const base = std.testing.environ.getPosix("YMIR_SCRATCH") orelse "/tmp";
+        const root_path = try std.mem.print(&fixture.root_buffer, "{s}/yc_{x:0>8}", .{
+            base, std.mem.readInt(u32, &random, .little),
+        });
         fixture.root_len = root_path.len;
         const cwd = std.Io.Dir.cwd();
         var path_buffer: [PATH_BYTES_MAX]u8 = undefined;
