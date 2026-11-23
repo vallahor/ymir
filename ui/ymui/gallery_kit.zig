@@ -116,6 +116,7 @@ overlay_toasts: @import("toast_host.zig").Toasts = .{},
 chat_cache: @import("message_scroller.zig").Cache = .{},
 chat_count: u32 = 6,
 chat_attachment: bool = true,
+chat_fade_since_ms: ?u64 = null,
 // content: the example owns only the values; controls manage their own transient state.
 content_search: [80]u8 = undefined,
 content_entry: [80]u8 = undefined,
@@ -1183,6 +1184,7 @@ fn chat(kit: *GalleryKit, ctx: *Context) ChatError!void {
         }
     }
     try chat_code_example(ctx, width);
+    try kit.chat_stream_example(ctx, width);
     _ = try component.row_begin(ctx, @src(), .{ .gap = .md, .width = .grow });
     defer component.row_end(ctx);
     _ = try @import("image.zig").image(ctx, @src(), .{ .tag = "chat_image", .alt = "Preview" });
@@ -1215,6 +1217,23 @@ fn chat_code_example(ctx: *Context, width: f32) ChatError!void {
     if (result.code_action) |activation| {
         if (activation.action == CHAT_COPY_COMMAND) try ctx.copy(code);
     }
+}
+
+fn chat_stream_example(kit: *GalleryKit, ctx: *Context, width: f32) ChatError!void {
+    _ = try component.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
+    defer component.row_end(ctx);
+    if (try buttons.button(ctx, @src(), "Replay fade", .{ .size = .compact })) {
+        kit.chat_fade_since_ms = ctx.now_ms;
+    }
+    const prefix = "Receiving: ";
+    const fade: ?chat_text.StreamFade = if (kit.chat_fade_since_ms) |since|
+        .{ .start = prefix.len, .since_ms = since, .duration_ms = 420 }
+    else
+        null;
+    _ = try chat_text.text_view(ctx, @src(), &.{.{ .paragraph = .{
+        .text = prefix ++ "Build logs arrived.",
+        .stream_fade = fade,
+    } }}, .{ .width = @min(width * 0.6, 20 * ctx.metrics.line) });
 }
 
 fn chat_build_result(

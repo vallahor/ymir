@@ -7,6 +7,7 @@ const metrics = @import("metrics.zig");
 const wrap = @import("text_wrap.zig");
 const buttons = @import("buttons.zig");
 const image = @import("image.zig");
+const animation = @import("animation.zig");
 const Key = @import("id.zig").Key;
 const Context = context.Context;
 
@@ -34,12 +35,21 @@ pub const RangeHighlight = struct {
     end: u32,
     fill: command.ColorToken = .text_selection,
 };
+/// Fade an appended UTF-8 suffix. Keep this descriptor after completion to keep run cuts.
+/// `since_ms` uses the frame clock. Zero duration, cells and reduced motion show it at once.
+pub const StreamFade = struct {
+    start: u32,
+    since_ms: u64,
+    duration_ms: u16 = 180,
+};
+
 pub const Inline = struct {
     /// One logical line. Ordered, non-overlapping spans override the default style;
     /// gaps are plain text. For a hard line break, use a separate block.
     text: []const u8,
     spans: []const Span = &.{},
     highlights: []const RangeHighlight = &.{},
+    stream_fade: ?StreamFade = null,
 };
 pub const Heading = enum { h1, h2, h3 };
 pub const Bullet = union(enum) { dot, number: u32, task: bool };
@@ -49,6 +59,7 @@ pub const Code = struct {
     language: []const u8 = "",
     /// Offsets include newlines. The code header is not part of this text.
     highlights: []const RangeHighlight = &.{},
+    stream_fade: ?StreamFade = null,
 };
 pub const BlockIndex = enum(u16) { _ };
 pub const CodeAction = enum(u16) { _ };
@@ -294,7 +305,30 @@ const Paint = struct {
     ranges: []const RangeHighlight,
     index: u32 = 0,
     offset: u32 = 0,
+    fade: ?StreamFade = null,
+    opacity: ?u8 = null,
 };
+
+fn fade_for(bytes: []const u8, fade: ?StreamFade) Error!?StreamFade {
+    const value = fade orelse return null;
+    if (value.start > bytes.len or !boundary(bytes, value.start)) return error.InvalidTextView;
+    return if (value.start == bytes.len) null else value;
+}
+
+fn stream_opacity(ctx: *Context, paint: *Paint, fade: StreamFade) u8 {
+    if (paint.opacity) |opacity| return opacity;
+    if (ctx.reduce_motion or ctx.metrics.unit == .cell or fade.duration_ms == 0) return 255;
+    const end_ms = fade.since_ms +| fade.duration_ms;
+    if (ctx.now_ms >= end_ms) return 255;
+    const tick = animation.anim_step(ctx, @src()).?;
+    ctx.wake_at(end_ms, @src());
+    const elapsed: f32 = @floatFromInt(tick -| fade.since_ms);
+    const duration: f32 = @floatFromInt(fade.duration_ms);
+    const part = animation.ease(.out_cubic, elapsed / duration);
+    const opacity: u8 = @intFromFloat(@round(part * 255));
+    paint.opacity = opacity;
+    return opacity;
+}
 
 /// Resolve precedence before drawing. The run and line iterators can then walk forward once.
 fn paint_ranges(
@@ -339,7 +373,10 @@ fn paint_ranges(
 fn draw_inline(ctx: *Context, view: *View, input: Inline, width: f32, face: Face) Error!void {
     if (input.text.len > TEXT_BYTES_MAX) return error.TextViewLimit;
     var ranges: [PAINT_RANGES_MAX]RangeHighlight = undefined;
-    var paint: Paint = .{ .ranges = try paint_ranges(input.text, input.highlights, &ranges) };
+    var paint: Paint = .{
+        .ranges = try paint_ranges(input.text, input.highlights, &ranges),
+        .fade = try fade_for(input.text, input.stream_fade),
+    };
     try draw_inline_painted(ctx, view, input, width, face, &paint);
 }
 
@@ -477,9 +514,12 @@ fn paint_run(
 ) Error!void {
     std.debug.assert(bytes.len == bounds.end - bounds.start);
     var start = bounds.start;
-    for (0..PAINT_RANGES_MAX * 2 + 1) |_| {
+    for (0..PAINT_RANGES_MAX * 2 + 2) |_| {
         if (start == bounds.end) return;
         var end = bounds.end;
+        if (paint.fade) |fade| {
+            if (start < fade.start) end = @min(end, fade.start);
+        }
         var fill: command.ColorToken = .none;
         if (paint.index < paint.ranges.len) {
             const range = paint.ranges[paint.index];
@@ -496,6 +536,9 @@ fn paint_run(
         std.debug.assert(start < end);
         var options = label;
         options.key = .{ .number = start };
+        if (paint.fade) |fade| {
+            if (start >= fade.start) options.opacity = stream_opacity(ctx, paint, fade);
+        }
         if (fill != .none) _ = try element.box_begin(ctx, @src(), .{
             .key = options.key,
             .fill = fill,
@@ -542,7 +585,10 @@ fn draw_code(ctx: *Context, view: *View, block: BlockIndex, code: Code, width: f
         return error.TextViewLimit;
     }
     var ranges: [PAINT_RANGES_MAX]RangeHighlight = undefined;
-    var paint: Paint = .{ .ranges = try paint_ranges(code.text, code.highlights, &ranges) };
+    var paint: Paint = .{
+        .ranges = try paint_ranges(code.text, code.highlights, &ranges),
+        .fade = try fade_for(code.text, code.stream_fade),
+    };
     try code_header(ctx, view, block, code);
     var lines = std.mem.splitScalar(u8, code.text, '\n');
     for (0..LINES_MAX + 1) |index| {
