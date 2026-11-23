@@ -533,6 +533,10 @@ const Desk = struct {
             .details_json = "{\"workers\":[],\"text\":\"No running or sleeping workers.\"}",
         };
         if (helper == .brief_of) return .{ .text = "worker: no worker w0", .failed = true };
+        if (helper == .plan_create) return .{
+            .text = "P1 \"parity\" (open, 0/1 done)\n  [>] 1 one",
+            .details_json = "{\"plan\":1}",
+        };
         if (helper == .search) return .{
             .text = "sent",
             .details_json = "{\"id\":3,\"state\":\"queued\",\"text\":\"sent\"}",
@@ -1243,16 +1247,6 @@ test "codemode helpers: signature and contract name an unknown tool with the exa
                 "ALL_TOOLS lists the tools, signature(NAME) the helpers",
         },
         .{
-            .source = "return type(wait_workers)..' '..select(2, pcall(contract, 'wait_workers'))",
-            .text = "nil contract: unknown tool or helper wait_workers; " ++
-                "ALL_TOOLS lists the tools, signature(NAME) the helpers",
-        },
-        .{
-            .source = "return type(step_done)..' '..select(2, pcall(contract, 'step_done'))",
-            .text = "nil contract: unknown tool or helper step_done; " ++
-                "ALL_TOOLS lists the tools, signature(NAME) the helpers",
-        },
-        .{
             .source = "return select(2, pcall(signature, 'async.pick'))",
             .text = "unknown tool: pick; ALL_TOOLS lists available tool names and " ++
                 "TOOL_CATALOG has their schemas. This is a runtime discovery miss; do " ++
@@ -1716,6 +1710,11 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         "workers",
         "worker_activity",
         "brief_of",
+        "worker_start",
+        "plan_create",
+        "decision",
+        "step_done",
+        "wait_workers",
         "done",
         "decide",
         "decisions",
@@ -1733,12 +1732,15 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         if (std.mem.eql(u8, name, "msg")) continue;
         var fake: Fake = .{ .arena = arena };
         // A valid db request reaches the binding, not the missing-SQL check.
-        const args = if (std.mem.eql(u8, name, "db"))
-            "{schema=true}"
-        else if (std.mem.eql(u8, name, "brief_of"))
-            "{id='w0'}"
-        else
-            "{}";
+        const args = switch (std.meta.stringToEnum(helpers.Helper, name).?) {
+            .db => "{schema=true}",
+            .brief_of => "{id='w0'}",
+            .worker_start => "{task='build it'}",
+            .plan_create => "{title='parity',steps={'one'}}",
+            .decision => "{what='x',why='x',evidence='x'}",
+            .step_done => "{step=1}",
+            else => "{}",
+        };
         const source = try arena.print("return select(2, pcall({s}, {s}))", .{ name, args });
         const result = try codemode.run(
             testing.allocator,
@@ -1841,6 +1843,43 @@ test "codemode helpers: worker look checks its arguments and returns data or rai
             .coordination = desk.coordination(),
         });
         try testing.expectEqualStrings(case.text, result.text);
+        try testing.expectEqualStrings(case.seen, desk.seen);
+    }
+}
+
+test "codemode helpers: the plan verbs check the form before calling coordination" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var desk: Desk = .{ .arena = arena };
+    var fake: Fake = .{ .arena = arena };
+    const cases = [_]struct { source: []const u8, text: []const u8, seen: []const u8 = "" }{
+        .{
+            .source = "local id, t = plan_create{title='parity', steps={'one'}}; " ++
+                "assert(id == 1); return t",
+            .text = "P1 \"parity\" (open, 0/1 done)\n  [>] 1 one",
+            .seen = "plan_create {\"steps\":[\"one\"],\"title\":\"parity\"}",
+        },
+        .{
+            .source = "return select(2, pcall(decision, {result='x'}))",
+            .text = "decision: what is required; why is required; evidence is required; " ++
+                "fields: what, why, evidence, result, step, plan",
+        },
+        .{
+            .source = "return select(2, pcall(decision, {id=1, what='x'}))",
+            .text = "decision: unknown field what; result is required; fields: id, result, plan",
+        },
+    };
+    for (cases) |case| {
+        desk.seen = "";
+        const result = try codemode.run(testing.allocator, arena, fake.catalog(), case.source, .{
+            .stop = &stop,
+            .coordination = desk.coordination(),
+        });
+        // The trace also shows the plan verb, independently of its returned values.
+        const body = result.text[0 .. std.mem.find(u8, result.text, "\n\ntrace[") orelse result.text.len];
+        try testing.expectEqualStrings(case.text, body);
         try testing.expectEqualStrings(case.seen, desk.seen);
     }
 }

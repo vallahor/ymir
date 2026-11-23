@@ -2581,7 +2581,10 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         @intCast(ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0].u.i),
     );
     const name = @tagName(helper);
-    var fields = try helpers.coordination_fields(ev, helper, lib.arg(args, 0));
+    var fields = if (helper == .wait_workers)
+        try helpers.wait_workers_fields(ev, lib.arg(args, 0), lib.arg(args, 1))
+    else
+        try helpers.coordination_fields(ev, helper, lib.arg(args, 0));
     if (helper == .wait and fields.kind != .table and fields.kind != .nil) {
         if (fields.kind == .bool) {
             return eval.throw_at_caller(ev, "attempt to index a boolean value (local 'a')");
@@ -2608,7 +2611,8 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     // Without a Coordination interface, the catalog's coordination tool of the same name
     // (a session runner's start, msg, wait, ...) serves the helper, through the gate.
     var call_json = args_json;
-    if (helper == .wait) {
+    const waits = helper == .wait or helper == .wait_workers;
+    if (waits) {
         const cap_ms = runner.options.script_wait_cap_ms;
         if (runner.waited_ms >= cap_ms) {
             const cap_text = try duration_text(ev.arena, cap_ms);
@@ -2631,8 +2635,8 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
             try ev.arena.print("{s}: not available in this server yet", .{name}),
         );
     const took_ms = runner.clock.since(untimed_from);
-    if (UNTIMED.has(name)) runner.clock.add_untimed(took_ms);
-    if (helper == .wait) runner.waited_ms += took_ms;
+    if (UNTIMED.has(name) or helper == .wait_workers) runner.clock.add_untimed(took_ms);
+    if (waits) runner.waited_ms += took_ms;
     runner.last_details = try runner.arena.dupe(u8, result.details_json);
     // A coordination error has no position; a done{} that misses its form (the text ends with
     // the form) names the line of its call.
@@ -2682,6 +2686,35 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
             try value.str_copy(&ev.o, ev.arena, result.details_json),
         );
         return lib.ret1(ev, try helpers.worker_look_result(ev, details));
+    }
+    switch (helper) {
+        .worker_start, .plan_create, .decision, .step_done => {
+            const details = if (result.details_json.len > 0)
+                try json.decode(ev, try value.str_copy(&ev.o, ev.arena, result.details_json))
+            else
+                NIL;
+            const first = if (helper == .step_done) details else if (details.kind == .table)
+                value.raw_get_str(&ev.o, details.u.t, switch (helper) {
+                    .worker_start => "run",
+                    .plan_create => "plan",
+                    .decision => "decision",
+                    else => unreachable,
+                })
+            else
+                NIL;
+            // Keep the created plan's id with its steps for the guide's delegation hint.
+            if (helper == .plan_create and first.kind == .int and fields.kind == .table) {
+                const note = try value.new_table(&ev.o, ev.arena, 0, .object);
+                try value.raw_set_str(&ev.o, ev.arena, note, "plan", first);
+                try value.raw_set_str(&ev.o, ev.arena, note, "steps", value.raw_get_str(&ev.o, fields.u.t, "steps"));
+                const note_json = try json.encode(ev, &.{value.table_value(note)});
+                try amend_record(ev, 0, name, note_json, result.text, false);
+            } else if (helper == .worker_start) {
+                try amend_record(ev, 0, name, call_json, result.text, false);
+            }
+            return lib.ret2(ev, first, try value.str_copy(&ev.o, ev.arena, result.text));
+        },
+        else => {},
     }
     // me() or parent() with no run: nil.
     if (std.mem.eql(u8, result.details_json, "null")) return lib.ret1(ev, NIL);

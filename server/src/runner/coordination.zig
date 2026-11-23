@@ -177,6 +177,9 @@ fn helper_call(
         .claim => coordination.claim(arena, args_json),
         .msg => coordination.msg(arena, args_json),
         .start => coordination.start(arena, args_json),
+        .worker_start => coordination.worker_start(arena, args_json),
+        .plan_create, .decision, .step_done => coordination.plan_action(arena, helper, args_json),
+        .wait_workers => coordination.wait_workers(arena, args_json, stop),
         .plan => coordination.plan(arena, args_json),
         .close => coordination.close(arena, args_json),
         .review => coordination.review(arena, args_json),
@@ -600,6 +603,118 @@ fn start(
     return with_text(arena, result, .{ .started = .{ .run = started.run, .text = result.text } });
 }
 
+/// Validate the worker tool's input before scheduling it through the shared start path.
+fn worker_start(
+    coordination: *Coordination,
+    arena: Allocator,
+    args_json: []const u8,
+) Allocator.Error!catalog_module.Result {
+    var args = parse_args(std.json.Value, arena, args_json) catch |err|
+        return bad_args(arena, .worker_start, err);
+    if (args != .object) return .{ .text = "worker: the arguments are not JSON", .failed = true };
+    const object = &args.object;
+    if (object.get("effort")) |effort| {
+        if (effort != .string or @import("../agent/thinking.zig").Level.parse(effort.string) == null) {
+            return .{ .text = Coordinator.EFFORT_ERROR, .failed = true };
+        }
+    }
+    if (object.get("scout")) |scout| {
+        if (scout != .array or scout.array.items.len == 0 or scout.array.items.len > 4) {
+            return .{ .text = "worker: scout must contain 1..4 selected slices", .failed = true };
+        }
+    }
+    if (object.get("metadata")) |metadata| {
+        if (metadata != .object) {
+            return .{ .text = "worker: bad worker metadata or JSON", .failed = true };
+        }
+    }
+    if (object.get("of")) |of| if (of == .object) {
+        if (of.object.get("id")) |id| if (id == .string) try object.put(arena, "of", id);
+    };
+    if (try worker_start_type_error(arena, object)) |problem| {
+        return .{ .text = problem, .failed = true };
+    }
+    const plan_id: i64 = if (object.get("plan")) |plan_field| switch (plan_field) {
+        .integer => |id| id,
+        .string => |label| std.fmt.parseInt(i64, if (std.mem.startsWith(u8, label, "P"))
+            label[1..]
+        else
+            label, 10) catch return .{ .text = try arena.print(
+            "worker: plan {f} names no single plan: pass its number (696 or \"P696\"); " ++
+                "plan_create{{}} returns it",
+            .{std.json.fmt(label, .{})},
+        ), .failed = true },
+        else => 0,
+    } else 0;
+    const priority = if (object.get("priority")) |field| field.integer else 0;
+    const options: Coordinator.WorkerStartOptions = .{
+        .strategy = if (object.get("strategy")) |field|
+            std.meta.stringToEnum(run_module.Strategy, field.string) orelse .one_for_all
+        else
+            .one_for_all,
+        .restart = if (object.get("restart")) |field|
+            std.meta.stringToEnum(run_module.Restart, field.string) orelse .transient
+        else
+            .transient,
+        .priority = std.math.lossyCast(i32, priority),
+    };
+    if (coordination.coordinator.caller.role == .reviewer) {
+        return .{ .text = REVIEWER_STARTS, .failed = true };
+    }
+    if (plan_id != 0 or object.contains("step")) {
+        coordination.use_plan(plan_id) catch |err| return failed(arena, "worker", err);
+    }
+    var forwarded: std.json.ObjectMap = .empty;
+    for ([_][]const u8{ "task", "name", "step", "of", "model", "effort", "worktree", "group", "scout", "scout_skip", "lessons" }) |key| {
+        if (object.get(key)) |field| try forwarded.put(arena, key, field);
+    }
+    const payload = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = forwarded }, .{});
+    return coordination.coordinator.worker_start(arena, payload, options);
+}
+
+/// The worker argument reader reports the token's position in the compact tool arguments.
+fn worker_start_type_error(arena: Allocator, object: *const std.json.ObjectMap) !?[]const u8 {
+    const FieldType = enum { string, int, bool };
+    const types = std.StaticStringMap(FieldType).initComptime(.{
+        .{ "task", .string },  .{ "name", .string },    .{ "model", .string },    .{ "of", .string },
+        .{ "agent", .string }, .{ "group", .string },   .{ "strategy", .string }, .{ "priority", .int },
+        .{ "step", .int },     .{ "restart", .string }, .{ "worktree", .bool },
+    });
+    var offset: usize = "{\"action\":\"start\"".len;
+    for (object.keys(), object.values()) |key, field| {
+        if (std.mem.eql(u8, key, "plan")) continue;
+        offset += (try std.json.Stringify.valueAlloc(arena, key, .{})).len + 2;
+        const encoded = try std.json.Stringify.valueAlloc(arena, field, .{});
+        const expected = types.get(key);
+        if (expected) |kind| if (field != @as(std.meta.Tag(std.json.Value), switch (kind) {
+            .string => .string,
+            .int => .integer,
+            .bool => .bool,
+        })) {
+            const token: struct { kind: []const u8, text: []const u8 } = switch (field) {
+                .object => .{ .kind = "Open_Brace", .text = "{" },
+                .array => |arr| if (arr.items.len == 0)
+                    .{ .kind = "Open_Brace", .text = "{" }
+                else
+                    .{ .kind = "Open_Bracket", .text = "[" },
+                .string => .{ .kind = "String", .text = encoded },
+                .bool => .{ .kind = if (field.bool) "True" else "False", .text = encoded },
+                .null => .{ .kind = "Null", .text = encoded },
+                else => .{ .kind = "Number", .text = encoded },
+            };
+            return try arena.print(
+                "worker: a field has the wrong type (Unsupported_Type_Error{{id = {t}, " ++
+                    "token = Token{{pos = Pos{{offset = {d}, line = 1, column = {d}}}, " ++
+                    "kind = {f}, text = {f}}}, field = {f}}}): " ++
+                    "id, of, name, model and task take text; plan and step take numbers",
+                .{ kind, offset, offset + 1, std.json.fmt(token.kind, .{}), std.json.fmt(token.text, .{}), std.json.fmt(key, .{}) },
+            );
+        };
+        offset += encoded.len;
+    }
+    return null;
+}
+
 const StepIn = struct {
     title: []const u8 = "",
     summary: []const u8 = "",
@@ -716,6 +831,143 @@ fn plan(
     const result = try coordination.forward(arena, .{ .plan_show = .{} });
     if (result.failed) return result;
     return with_text(arena, result, .{ .text = .{ .text = result.text } });
+}
+
+/// The plan verbs share the existing planner writes, but use the plan tool's argument types.
+fn plan_action(
+    coordination: *Coordination,
+    arena: Allocator,
+    helper: helpers_module.Helper,
+    args_json: []const u8,
+) Allocator.Error!catalog_module.Result {
+    const args = parse_args(std.json.Value, arena, args_json) catch |err|
+        return bad_args(arena, helper, err);
+    if (args != .object) return .{ .text = "plan: arguments must be an object.", .failed = true };
+    const Field = enum { title, summary, what, why, evidence, result, brief, plan, step, id, steps, checks };
+    for (args.object.keys(), args.object.values()) |key, val| {
+        const field = std.meta.stringToEnum(Field, key) orelse continue;
+        const kind: std.meta.Tag(std.json.Value) = switch (field) {
+            .title, .summary, .what, .why, .evidence, .result, .brief => .string,
+            .plan, .step, .id => .integer,
+            .steps, .checks => .array,
+        };
+        if (val != kind) {
+            if (field == .checks) return .{
+                .text = "plan.checks must be an array. checks={{n=1, pass=true, note=\"...\"}}: " ++
+                    "n is the accept criterion's number (an integer, not its text), one check per criterion.",
+                .failed = true,
+            };
+            return .{ .text = try arena.print("plan.{s} must be {s}", .{
+                if (field == .id) "decision" else key, if (kind == .array) "an array" else @tagName(kind),
+            }), .failed = true };
+        }
+        if (kind == .integer and val.integer <= 0) return .{
+            .text = try arena.print("plan: {s} must be a positive integer", .{
+                if (field == .id) "decision" else key,
+            }),
+            .failed = true,
+        };
+    }
+    if (helper == .plan_create) return coordination.plan_create(arena, args.object);
+    const plan_id = if (args.object.get("plan")) |val| val.integer else 0;
+    if (plan_id != 0) {
+        const plan_row = planner.load(coordination.planner_db, arena, plan_id) catch |err|
+            return failed(arena, "plan", err);
+        if (plan_row == null) return .{
+            .text = try arena.print("plan: no plan P{d}.", .{plan_id}),
+            .failed = true,
+        };
+    }
+    coordination.use_plan(plan_id) catch |err| return failed(arena, "plan", err);
+    if (coordination.coordinator.caller.plan == 0) return .{
+        .text = "plan: this project has no open plan (create one).",
+        .failed = true,
+    };
+    return switch (helper) {
+        .decision => coordination.decide(arena, args_json),
+        .step_done => coordination.step_done(arena, args_json),
+        else => unreachable,
+    };
+}
+
+fn plan_create(
+    coordination: *Coordination,
+    arena: Allocator,
+    args: std.json.ObjectMap,
+) Allocator.Error!catalog_module.Result {
+    const title = args.get("title").?.string;
+    const summary = if (args.get("summary")) |val| val.string else "";
+    const list = args.get("steps").?.array.items;
+    if (list.len == 0 or list.len > planner.PLAN_STEPS_MAX) {
+        return .{ .text = "plan refused: too_many_steps", .failed = true };
+    }
+    const steps = try arena.alloc(StepIn, list.len);
+    for (list, steps, 1..) |val, *step, number| {
+        step.* = switch (val) {
+            .string => |name| .{ .title = name },
+            .object => std.json.parseFromValueLeaky(StepIn, arena, val, .{
+                .ignore_unknown_fields = true,
+            }) catch |err| return bad_args(arena, .plan_create, err),
+            else => return .{ .text = try arena.print(
+                "plan.steps[{d}] must be a string or step object. A step is a string or " ++
+                    "{{title=\"...\" (required), summary?=\"...\", accept?={{\"criterion\", ...}} " ++
+                    "(a list), needs?={{1}}, uses?={{1}}, who?=\"...\"}}.",
+                .{number},
+            ), .failed = true },
+        };
+        // A plan outline does not start its steps; each start has its own arguments.
+        step.task = null;
+    }
+    const shaped = try std.json.Stringify.valueAlloc(arena, PlanArgs{
+        .title = title,
+        .summary = summary,
+        .steps = steps,
+    }, .{});
+    const created = try coordination.plan(arena, shaped);
+    if (created.failed) return created;
+    const id = coordination.coordinator.caller.plan;
+    const loaded = (planner.load(coordination.planner_db, arena, id) catch |err|
+        return failed(arena, "plan", err)) orelse return created;
+    var text: std.ArrayList(u8) = .empty;
+    try text.print(arena, "P{d} \"{s}\" ({t}, 0/{d} done)", .{ id, loaded.title, loaded.state, steps.len });
+    const clean_summary = std.mem.trim(u8, summary, " \t\r\n");
+    if (clean_summary.len > 0) try text.print(arena, "\n  {s}", .{clean_summary});
+    for (loaded.steps) |step| try text.print(arena, "\n  [{c}] {d} {s}", .{
+        if (step.state == .active) @as(u8, '>') else ' ', step.n, step.title,
+    });
+    return .{ .text = text.items, .details_json = try arena.print("{{\"plan\":{d}}}", .{id}) };
+}
+
+fn step_done(
+    coordination: *Coordination,
+    arena: Allocator,
+    args_json: []const u8,
+) Allocator.Error!catalog_module.Result {
+    const result = try coordination.close(arena, args_json);
+    if (result.failed) return result;
+    const args = parse_args(CloseArgs, arena, args_json) catch |err|
+        return bad_args(arena, .step_done, err);
+    const id = coordination.coordinator.caller.plan;
+    const found = planner.load(coordination.planner_db, arena, id) catch |err|
+        return failed(arena, "plan", err);
+    const ended = if (found) |current| current.state != .open else true;
+    var next_step: ?u32 = null;
+    var next_owner: ?[]const u8 = null;
+    if (found) |current| for (current.steps) |step| {
+        if (step.state == .active) {
+            next_step = step.n;
+            if (step.who.len > 0) next_owner = step.who;
+            break;
+        }
+    };
+    return .{ .text = try arena.print("P{d} step {d}: done{s}", .{
+        id, args.step, if (ended) "; the plan ended" else "",
+    }), .details_json = try std.json.Stringify.valueAlloc(arena, .{
+        .ended = ended,
+        .plan = id,
+        .next_step = next_step,
+        .next_owner = next_owner,
+    }, .{ .emit_null_optional_fields = false }) };
 }
 
 const CheckIn = struct { n: u32 = 0, pass: bool = false, note: []const u8 = "", cmd: []const u8 =
@@ -960,6 +1212,19 @@ fn wait_helper(
     }
     out.writer.writeByte('}') catch return error.OutOfMemory;
     return .{ .text = text.written(), .details_json = out.written() };
+}
+
+fn wait_workers(
+    coordination: *Coordination,
+    arena: Allocator,
+    args_json: []const u8,
+    stop: *const std.atomic.Value(bool),
+) Allocator.Error!catalog_module.Result {
+    const args = parse_args(WaitArgs, arena, args_json) catch |err|
+        return bad_args(arena, .wait_workers, err);
+    const ids = args.ids orelse return .{ .text = "{}", .details_json = "{}" };
+    if (ids == .array and ids.array.items.len == 0) return .{ .text = "{}", .details_json = "{}" };
+    return coordination.wait_helper(arena, args_json, stop);
 }
 
 fn query(

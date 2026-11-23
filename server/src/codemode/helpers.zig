@@ -85,6 +85,11 @@ pub const Helper = enum {
     workers,
     worker_activity,
     brief_of,
+    worker_start,
+    plan_create,
+    decision,
+    step_done,
+    wait_workers,
     done,
     decide,
     decisions,
@@ -113,6 +118,11 @@ pub const COORDINATION = [_]Helper{
     .workers,
     .worker_activity,
     .brief_of,
+    .worker_start,
+    .plan_create,
+    .decision,
+    .step_done,
+    .wait_workers,
     .done,
     .decide,
     .decisions,
@@ -193,6 +203,9 @@ pub const PICK_USAGE = "pick(r, {\"path\",\"line\"}, max?): r is a structured re
 
 // The compatibility name is callable but discovery recommends direct calls.
 const PARALLEL_HELP = "parallel is gone: call tools directly; independent calls already run in parallel.";
+
+const DECISION_FIELDS = [_][]const u8{ "what", "why", "evidence", "result", "step", "plan" };
+const WAIT_WORKERS_USAGE = "wait_workers{ids={\"w1\"}, seconds=30}: fields ids, seconds";
 
 pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .pick = .{
@@ -453,6 +466,31 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .usage = WORKERS_HELP,
         .returns = "rows, text",
     },
+    .worker_start = .{
+        .fields = &.{ "task", "name", "model", "effort", "plan", "step", "worktree", "of", "agent", "group", "strategy", "priority", "restart", "display_title", "display_description", "metadata", "scout", "scout_skip", "lessons" },
+        .usage = "worker_start{task, scout or scout_skip, ...}",
+        .returns = "run id, text",
+    },
+    .plan_create = .{
+        .fields = &.{ "title", "steps", "summary" },
+        .usage = "plan_create{title, steps, summary?}",
+        .returns = "plan id, text",
+    },
+    .decision = .{
+        .fields = &(DECISION_FIELDS ++ [_][]const u8{"id"}),
+        .usage = "decision{what, why, evidence, result?, step?, plan?} or decision{id, result, plan?}",
+        .returns = "decision id, text",
+    },
+    .step_done = .{
+        .fields = &.{ "step", "plan", "brief", "checks" },
+        .usage = "step_done{step, plan?, brief?, checks?} or step_done(step)",
+        .returns = "{ended, next_step, next_owner, plan}, text",
+    },
+    .wait_workers = .{
+        .fields = &.{ "ids", "seconds" },
+        .usage = WAIT_WORKERS_USAGE,
+        .returns = "the worker status for each id, and an optional notice field",
+    },
     .worker_activity = .{
         .fields = &.{ "id", "minutes" },
         .usage = "worker_activity{id?, minutes?}",
@@ -709,6 +747,11 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .workers = null,
     .worker_activity = null,
     .brief_of = null,
+    .worker_start = null,
+    .plan_create = null,
+    .decision = null,
+    .step_done = null,
+    .wait_workers = null,
     .done = null,
     .decide = null,
     .decisions = null,
@@ -836,13 +879,33 @@ pub fn check_named(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFailu
 const NamedFields = struct { table: TableId, note: []const u8 = "" };
 
 fn check_named_noted(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFailure!NamedFields {
-    const fields = SPECS.get(helper).fields.?;
+    return check_named_form(ev, helper, t, from_lua, .{
+        .fields = SPECS.get(helper).fields.?,
+        .field_text = FIELD_TEXT.get(helper),
+    });
+}
+
+const NamedForm = struct {
+    fields: []const []const u8,
+    field_text: []const u8,
+    required: []const []const u8 = &.{},
+    custom_fields: bool = false,
+};
+
+fn check_named_form(
+    ev: *Eval,
+    helper: Helper,
+    t: Value,
+    from_lua: bool,
+    form: NamedForm,
+) LuaFailure!NamedFields {
+    const fields = form.fields;
     if (!is_table(ev, t)) return fail_at(
         ev,
         helper,
         from_lua,
         "{s}{{...}}: give a table with fields {s}",
-        .{ @tagName(helper), FIELD_TEXT.get(helper) },
+        .{ @tagName(helper), form.field_text },
     );
     var unknown: [FIELDS_MAX][]const u8 = undefined;
     var unknown_count: usize = 0;
@@ -857,22 +920,28 @@ fn check_named_noted(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFai
                 helper,
                 from_lua,
                 "{s}: every argument needs a name, as in {{{s}=...}}; fields: {s}",
-                .{ @tagName(helper), fields[0], FIELD_TEXT.get(helper) },
+                .{ @tagName(helper), fields[0], form.field_text },
             );
         }
         const k = value.as_str(&ev.o, next.k);
-        if (is_field(helper, k)) continue;
+        const known = if (form.custom_fields) named: {
+            if (std.mem.eql(u8, k, "expect")) break :named true;
+            for (fields) |field| {
+                if (std.mem.eql(u8, k, field)) break :named true;
+            }
+            break :named false;
+        } else is_field(helper, k);
+        if (known) continue;
         if (unknown_count == FIELDS_MAX) return fail_at(
             ev,
             helper,
             from_lua,
             "{s}: more than {d} unknown fields; fields: {s}",
-            .{ @tagName(helper), FIELDS_MAX, FIELD_TEXT.get(helper) },
+            .{ @tagName(helper), FIELDS_MAX, form.field_text },
         );
         unknown[unknown_count] = try ev.arena.dupe(u8, k);
         unknown_count += 1;
     }
-    if (unknown_count == 0) return .{ .table = t.u.t };
     std.mem.sort([]const u8, unknown[0..unknown_count], {}, text_less);
     var taken: [FIELDS_MAX]struct { key: []const u8, field: []const u8 } = undefined;
     var taken_count: usize = 0;
@@ -899,6 +968,12 @@ fn check_named_noted(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFai
             try problems.append(ev.arena, try ev.arena.print("unknown field {s}", .{k}));
         }
     }
+    for (form.required) |field| {
+        if (get(ev, t.u.t, field).kind != .nil) continue;
+        for (taken[0..taken_count]) |fix| {
+            if (std.mem.eql(u8, fix.field, field)) break;
+        } else try problems.append(ev.arena, try ev.arena.print("{s} is required", .{field}));
+    }
     if (problems.items.len > 0) {
         const joined = try std.mem.join(ev.arena, "; ", problems.items);
         return fail_at(
@@ -906,9 +981,10 @@ fn check_named_noted(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFai
             helper,
             from_lua,
             "{s}: {s}; fields: {s}",
-            .{ @tagName(helper), joined, FIELD_TEXT.get(helper) },
+            .{ @tagName(helper), joined, form.field_text },
         );
     }
+    if (unknown_count == 0) return .{ .table = t.u.t };
     const copy = try new_table(ev);
     key = NIL;
     while (value.table_next(&ev.o, t.u.t, key)) |next| {
@@ -964,6 +1040,95 @@ fn fail_at(
     return if (at_caller(helper, from_lua)) eval.throw_at_caller(ev, msg) else eval.throw(ev, msg);
 }
 
+/// The compatibility calls have their own required fields and positional forms.
+fn reference_coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!Value {
+    if (helper == .brief_of or helper == .worker_activity) return worker_look_fields(ev, helper, given);
+    const by_id = helper == .decision and is_table(ev, given) and
+        get(ev, given.u.t, "id").kind != .nil;
+    const form: NamedForm = switch (helper) {
+        .decision => if (by_id) .{
+            .fields = &.{ "id", "result", "plan" },
+            .field_text = "id, result, plan",
+            .required = &.{ "id", "result" },
+            .custom_fields = true,
+        } else .{
+            .fields = &DECISION_FIELDS,
+            .field_text = "what, why, evidence, result, step, plan",
+            .required = &.{ "what", "why", "evidence" },
+            .custom_fields = true,
+        },
+        else => .{
+            .fields = SPECS.get(helper).fields.?,
+            .field_text = FIELD_TEXT.get(helper),
+            .required = switch (helper) {
+                .worker_start => &.{"task"},
+                .plan_create => &.{ "title", "steps" },
+                .step_done => &.{"step"},
+                else => unreachable,
+            },
+        },
+    };
+    if (helper == .worker_start and is_table(ev, given)) {
+        if (get(ev, given.u.t, "explore").kind != .nil) {
+            return eval.throw(ev, "worker_start: explore has been removed; use scout");
+        }
+        for ([_][]const u8{ "budget", "release", "report", "max_cost", "max_minutes" }) |key| {
+            if (get(ev, given.u.t, key).kind != .nil) return eval.throw(ev, try ev.arena.print(
+                "worker_start: {s} has been removed; worker budget controls are no longer supported",
+                .{key},
+            ));
+        }
+    }
+    const input = if (helper == .step_done) switch (given.kind) {
+        .int, .float, .string => try one_coordination_field(ev, "step", given),
+        else => given,
+    } else given;
+    return value.table_value((try check_named_form(ev, helper, input, false, form)).table);
+}
+
+fn one_coordination_field(ev: *Eval, key: []const u8, field: Value) LuaFailure!Value {
+    const table = try new_table(ev);
+    try put(ev, table, key, field);
+    return value.table_value(table);
+}
+
+pub fn wait_workers_fields(ev: *Eval, given: Value, seconds: Value) LuaFailure!Value {
+    if (!is_table(ev, given)) return eval.throw(ev, WAIT_WORKERS_USAGE);
+    const named_ids = get(ev, given.u.t, "ids");
+    const ids = either(named_ids, given);
+    if (!is_table(ev, ids)) return eval.throw(ev, WAIT_WORKERS_USAGE);
+    const fields = try new_table(ev);
+    const list = try new_list(ev);
+    const length: usize = @intCast(value.raw_len(&ev.o, ids.u.t));
+    for (1..length + 1) |index| {
+        const i: i64 = @intCast(index);
+        try set_at(ev, list, i, at(ev, ids.u.t, i));
+    }
+    try put(ev, fields, "ids", value.table_value(list));
+    if (value.truthy(named_ids)) {
+        var input = given;
+        const timeout = get(ev, given.u.t, "timeout");
+        if (timeout.kind != .nil and get(ev, given.u.t, "seconds").kind == .nil) {
+            const alias = try new_table(ev);
+            var key = NIL;
+            while (value.table_next(&ev.o, given.u.t, key)) |next| {
+                if (next.k.kind == .nil) break;
+                key = next.k;
+                if (key.kind == .string and std.mem.eql(u8, value.as_str(&ev.o, key), "timeout")) {
+                    try put(ev, alias, "seconds", timeout);
+                } else try value.raw_set(&ev.o, ev.arena, alias, key, next.v);
+            }
+            input = value.table_value(alias);
+        }
+        const named = try check_named(ev, .wait_workers, input, false);
+        const time = get(ev, named, "seconds");
+        if (value.truthy(time)) try put(ev, fields, "seconds", time);
+    } else if (value.to_number(&ev.o, seconds)) |time| {
+        try put(ev, fields, "seconds", time);
+    }
+    return value.table_value(fields);
+}
+
 /// Both worker look helpers accept a string in place of {id=...}.
 fn worker_look_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!Value {
     const input = if (given.kind == .string) input: {
@@ -1004,8 +1169,9 @@ pub fn worker_look_result(ev: *Eval, details: Value) LuaFailure!Value {
 /// that is no table, and claim's list of paths, go as they are.
 pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!Value {
     assert(is_coordination(helper));
-    if (helper == .brief_of or helper == .worker_activity) {
-        return worker_look_fields(ev, helper, given);
+    switch (helper) {
+        .brief_of, .worker_activity, .plan_create, .worker_start, .decision, .step_done => return reference_coordination_fields(ev, helper, given),
+        else => {},
     }
     if (given.kind == .nil and helper == .db) return eval.throw(ev, DB_NEEDS_SQL);
     if (!is_table(ev, given)) return given;

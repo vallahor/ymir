@@ -500,6 +500,30 @@ const StartArgs = struct {
     lessons: []const u8 = "",
 };
 
+pub const WorkerStartOptions = struct {
+    strategy: run_module.Strategy = .one_for_all,
+    restart: run_module.Restart = .transient,
+    priority: i32 = 0,
+};
+
+/// Worker starts through codemode can leave the run unnamed outside a plan.
+pub fn worker_start(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    args_json: []const u8,
+    options: WorkerStartOptions,
+) Allocator.Error!Result {
+    const args = parse(StartArgs, arena, args_json) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .text = "worker: the arguments are not JSON", .failed = true },
+    };
+    return coordinator.start_with_options(arena, args, options) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Refused => .{ .text = coordinator.last_refusal, .failed = true },
+        else => .{ .text = try arena.print("worker start failed: {t}", .{err}), .failed = true },
+    };
+}
+
 fn new_id(coordinator: *Coordinator, buffer: *[19]u8) []const u8 {
     coordinator.counter += 1;
     var hasher: std.hash.Wyhash = .init(coordinator.seed);
@@ -544,6 +568,15 @@ fn start_effort(value: std.json.Value) error{BadEffort}!?Thinking {
 }
 
 fn start(coordinator: *Coordinator, arena: Allocator, args: StartArgs) CallError!Result {
+    return coordinator.start_with_options(arena, args, null);
+}
+
+fn start_with_options(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    args: StartArgs,
+    options: ?WorkerStartOptions,
+) CallError!Result {
     const explicit = start_effort(args.effort) catch return .{
         .text = EFFORT_ERROR,
         .failed = true,
@@ -554,7 +587,7 @@ fn start(coordinator: *Coordinator, arena: Allocator, args: StartArgs) CallError
         args.task,
         " \t\r\n",
     ).len == 0) return coordinator.refuse(arena, "worker start: the task is empty", .{});
-    if (args.step == 0 and std.mem.trim(u8, args.name, " \t\r\n").len == 0)
+    if (options == null and args.step == 0 and std.mem.trim(u8, args.name, " \t\r\n").len == 0)
         return coordinator.refuse(
             arena,
             "start{{}} without a step needs a name: start{{task=..., name=\"...\"}}",
@@ -599,6 +632,9 @@ fn start(coordinator: *Coordinator, arena: Allocator, args: StartArgs) CallError
         .worktree = args.worktree orelse (base != null),
         .worktree_base = base orelse "",
         .group = args.group,
+        .strategy = if (options) |extra| extra.strategy else .one_for_all,
+        .restart = if (options) |extra| extra.restart else .transient,
+        .priority = if (options) |extra| extra.priority else 0,
         .of = args.of,
         .agent = if (args.of.len != 0) .reviewer else .worker,
         .plan = if (args.step != 0) coordinator.caller.plan else 0,
