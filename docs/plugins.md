@@ -85,8 +85,10 @@ limit of 64 MiB and at most 256 harness calls.
    load yet: the server refuses them.
 2. **Install, trust and enable.** A package runs only after the user trusts and enables it for the working tree.
    Opening a repository never runs its plugin files (`server/src/plugin/host.zig`).
-   - `ymir-server plugin install DIR` copies the manifest, the entry and the modules to `<state>/plugins/<id>/`. It
-     runs no plugin code and enables nothing. A second install of one id is refused.
+   - `ymir-server plugin install DIR` copies the manifest, entry and modules. New native packages
+     go to `<state>/plugins/native/<id>/`. Lua installs and legacy packages use
+     `<state>/plugins/<id>/`. Install runs no plugin code and enables nothing. The host refuses
+     an ID with packages in both locations.
    - `ymir-server plugin trust ID`, then `ymir-server plugin enable ID`, for the working tree of `--root DIR` (default:
      the current folder). Trust names the installed content: a change of the manifest, the entry or a module drops
      it, and enable needs the trust of the current content.
