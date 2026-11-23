@@ -1202,7 +1202,10 @@ const CHAT_COPY_COMMAND: chat_text.CodeAction = @fromBackingInt(0);
 
 fn chat_code_example(ctx: *Context, width: f32) ChatError!void {
     const code = "zig build check";
-    const result = try chat_text.text_view(ctx, @src(), &.{.{ .code = .{ .text = code } }}, .{
+    const result = try chat_text.text_view(ctx, @src(), &.{.{ .code = .{
+        .text = code,
+        .highlights = &.{.{ .start = 4, .end = 9 }},
+    } }}, .{
         .width = @min(width, 22 * ctx.metrics.line),
         .code_actions = chat_code_actions,
     });

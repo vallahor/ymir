@@ -149,6 +149,78 @@ test "ymui text_view: custom code actions activate only their own block" {
     try std.testing.expectEqual(null, result.code_action);
 }
 
+const SearchMarks = struct {
+    const SOURCE = "go éab cd end";
+    const RANGES: []const text.RangeHighlight = &.{
+        .{ .start = 1, .end = 10 },
+        .{ .start = 3, .end = 7, .fill = .selection },
+    };
+
+    result: *text.Result,
+    highlights: []const text.RangeHighlight = RANGES,
+
+    pub fn run(screen: SearchMarks, ctx: *context.Context) text.Error!void {
+        screen.result.* = try text.text_view(ctx, @src(), &.{.{ .paragraph = .{
+            .text = SOURCE,
+            .spans = &.{
+                .{ .start = 0, .end = 3, .style = .code },
+                .{ .start = 3, .end = 10, .style = .{ .link = Target } },
+            },
+            .highlights = screen.highlights,
+        } }}, .{ .tag = "marked_text", .width = 6 });
+    }
+};
+
+test "ymui text_view: range backgrounds cross style and wrap boundaries in cells" {
+    const ctx = try context.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var setup: Testing = .init(gpa, .cells(48, 18));
+    defer setup.deinit();
+    var result: text.Result = .{};
+    const plain: SearchMarks = .{ .result = &result, .highlights = &.{} };
+    _ = try setup.settle(ctx, plain);
+    const bounds = ctx.box_of(ctx.find_tag("marked_text").?).?;
+    const marked: SearchMarks = .{ .result = &result };
+    _ = try setup.settle(ctx, marked);
+    try std.testing.expectEqual(bounds, ctx.box_of(ctx.find_tag("marked_text").?).?);
+    const record = setup.recorded();
+    try std.testing.expect(std.mem.find(u8, record, "color=text_selection radius=none") != null);
+    try std.testing.expect(std.mem.find(u8, record, "color=selection radius=none") != null);
+    try std.testing.expect(std.mem.find(u8, record, "role=mono color=accent \"o \"") != null);
+    try std.testing.expect(std.mem.find(u8, record, "\"éab\" underline link=") != null);
+    try std.testing.expect(std.mem.find(u8, record, "\"cd\" underline link=") != null);
+    try setup.press_key(.tab, .{});
+    _ = try setup.settle(ctx, marked);
+    try setup.press_key(.enter, .{});
+    _ = try setup.settle(ctx, marked);
+    const link = result.link orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(Target, link);
+}
+
+test "ymui text_view: range backgrounds reject a boundary inside a UTF-8 code point" {
+    const ctx = try context.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var setup: Testing = .init(gpa, .cells(48, 18));
+    defer setup.deinit();
+    var result: text.Result = .{};
+    const invalid: SearchMarks = .{
+        .result = &result,
+        .highlights = &.{.{ .start = 4, .end = 7 }},
+    };
+    try std.testing.expectError(error.InvalidTextView, setup.settle(ctx, invalid));
+}
+
+test "ymui text_view: range background limit rejects an oversized set" {
+    const ctx = try context.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var setup: Testing = .init(gpa, .cells(48, 18));
+    defer setup.deinit();
+    var result: text.Result = .{};
+    const ranges: [text.HIGHLIGHTS_MAX + 1]text.RangeHighlight = @splat(.{ .start = 0, .end = 1 });
+    const invalid: SearchMarks = .{ .result = &result, .highlights = &ranges };
+    try std.testing.expectError(error.TextViewLimit, setup.settle(ctx, invalid));
+}
+
 test "ymui text_view: clamped code has no action and the visible action accepts keys" {
     const ctx = try context.Context.create(gpa, .{});
     defer ctx.destroy(gpa);

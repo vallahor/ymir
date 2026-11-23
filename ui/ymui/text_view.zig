@@ -14,6 +14,7 @@ pub const Error = context.Error || error{ TextViewLimit, InvalidTextView };
 pub const BLOCKS_MAX = 256;
 pub const ITEMS_MAX = 128;
 pub const SPANS_MAX = 128;
+pub const HIGHLIGHTS_MAX = 64;
 pub const TEXT_BYTES_MAX = 64 * 1024;
 pub const LINES_MAX = 512;
 
@@ -27,16 +28,28 @@ pub const InlineStyle = union(enum) {
 };
 
 pub const Span = struct { start: u32, end: u32, style: InlineStyle = .plain };
+/// A background on the rendered UTF-8 byte range [start, end). Later ranges take priority.
+pub const RangeHighlight = struct {
+    start: u32,
+    end: u32,
+    fill: command.ColorToken = .text_selection,
+};
 pub const Inline = struct {
     /// One logical line. Ordered, non-overlapping spans override the default style;
     /// gaps are plain text. For a hard line break, use a separate block.
     text: []const u8,
     spans: []const Span = &.{},
+    highlights: []const RangeHighlight = &.{},
 };
 pub const Heading = enum { h1, h2, h3 };
 pub const Bullet = union(enum) { dot, number: u32, task: bool };
 pub const Item = struct { text: Inline, bullet: Bullet = .dot };
-pub const Code = struct { text: []const u8, language: []const u8 = "" };
+pub const Code = struct {
+    text: []const u8,
+    language: []const u8 = "",
+    /// Offsets include newlines. The code header is not part of this text.
+    highlights: []const RangeHighlight = &.{},
+};
 pub const BlockIndex = enum(u16) { _ };
 pub const CodeAction = enum(u16) { _ };
 pub const CodeActivation = struct { block: BlockIndex, action: CodeAction };
@@ -215,8 +228,69 @@ fn append_run(
     });
 }
 
+const PAINT_RANGES_MAX = HIGHLIGHTS_MAX * 2 - 1;
+const Paint = struct {
+    ranges: []const RangeHighlight,
+    index: u32 = 0,
+    offset: u32 = 0,
+};
+
+/// Resolve precedence before drawing. The run and line iterators can then walk forward once.
+fn paint_ranges(
+    bytes: []const u8,
+    ranges: []const RangeHighlight,
+    out: *[PAINT_RANGES_MAX]RangeHighlight,
+) Error![]const RangeHighlight {
+    if (ranges.len > HIGHLIGHTS_MAX) return error.TextViewLimit;
+    if (ranges.len == 0) return &.{};
+    var limits: [HIGHLIGHTS_MAX * 2]u32 = undefined;
+    for (ranges, 0..) |range, index| {
+        if (range.start >= range.end or range.end > bytes.len) return error.InvalidTextView;
+        if (!boundary(bytes, range.start) or !boundary(bytes, range.end)) {
+            return error.InvalidTextView;
+        }
+        limits[index * 2] = range.start;
+        limits[index * 2 + 1] = range.end;
+    }
+    const sorted = limits[0 .. ranges.len * 2];
+    std.mem.sort(u32, sorted, {}, std.sort.asc(u32));
+    var result: std.ArrayList(RangeHighlight) = .initBuffer(out);
+    for (sorted[0 .. sorted.len - 1], sorted[1..]) |start, end| {
+        if (start == end) continue;
+        for (0..ranges.len) |index| {
+            const range = ranges[ranges.len - 1 - index];
+            if (start < range.start or end > range.end) continue;
+            if (range.fill != .none) {
+                if (result.getLastOrNull()) |last| {
+                    if (last.end == start and last.fill == range.fill) {
+                        result.items[result.items.len - 1].end = end;
+                        break;
+                    }
+                }
+                result.appendAssumeCapacity(.{ .start = start, .end = end, .fill = range.fill });
+            }
+            break;
+        }
+    }
+    return result.items;
+}
+
 fn draw_inline(ctx: *Context, view: *View, input: Inline, width: f32, face: Face) Error!void {
-    if (input.text.len > TEXT_BYTES_MAX or input.spans.len > SPANS_MAX) return error.TextViewLimit;
+    if (input.text.len > TEXT_BYTES_MAX) return error.TextViewLimit;
+    var ranges: [PAINT_RANGES_MAX]RangeHighlight = undefined;
+    var paint: Paint = .{ .ranges = try paint_ranges(input.text, input.highlights, &ranges) };
+    try draw_inline_painted(ctx, view, input, width, face, &paint);
+}
+
+fn draw_inline_painted(
+    ctx: *Context,
+    view: *View,
+    input: Inline,
+    width: f32,
+    face: Face,
+    paint: *Paint,
+) Error!void {
+    if (input.spans.len > SPANS_MAX) return error.TextViewLimit;
     var run_buffer: [RUNS_MAX]Run = undefined;
     var runs: std.ArrayList(Run) = .initBuffer(&run_buffer);
     var from: u32 = 0;
@@ -276,7 +350,8 @@ fn draw_inline(ctx: *Context, view: *View, input: Inline, width: f32, face: Face
             const high = @min(piece.end, run.span.end);
             if (low >= high) continue;
             const tab = !links_seen.isSet(run_index);
-            try draw_run(ctx, view, input.text[low..high], run, run_index, tab);
+            const bounds: wrap.Piece = .{ .start = paint.offset + low, .end = paint.offset + high };
+            try draw_run(ctx, view, input.text[low..high], run, run_index, tab, paint, bounds);
             links_seen.set(run_index);
         }
     }
@@ -293,6 +368,8 @@ fn draw_run(
     run: Run,
     index: usize,
     tab: bool,
+    paint: *Paint,
+    bounds: wrap.Piece,
 ) Error!void {
     const style = run.span.style;
     const link = if (style == .link) style.link else "";
@@ -319,8 +396,7 @@ fn draw_run(
         });
     }
     defer if (link.len != 0) element.box_end(ctx);
-    _ = try element.label(ctx, @src(), bytes, .{
-        .key = key,
+    try paint_run(ctx, bytes, bounds, paint, .{
         .role = run.face.role,
         .color = if (view.options.disabled) .faint else run.face.color,
         .mods = mods,
@@ -329,6 +405,46 @@ fn draw_run(
         .text_width = .advance,
         .shine = view.options.shine,
     });
+}
+
+fn paint_run(
+    ctx: *Context,
+    bytes: []const u8,
+    bounds: wrap.Piece,
+    paint: *Paint,
+    label: element.LabelOptions,
+) Error!void {
+    std.debug.assert(bytes.len == bounds.end - bounds.start);
+    var start = bounds.start;
+    for (0..PAINT_RANGES_MAX * 2 + 1) |_| {
+        if (start == bounds.end) return;
+        var end = bounds.end;
+        var fill: command.ColorToken = .none;
+        if (paint.index < paint.ranges.len) {
+            const range = paint.ranges[paint.index];
+            if (range.end <= start) {
+                paint.index += 1;
+                continue;
+            }
+            if (range.start <= start) {
+                end = @min(end, range.end);
+                fill = range.fill;
+                if (end == range.end) paint.index += 1;
+            } else end = @min(end, range.start);
+        }
+        std.debug.assert(start < end);
+        var options = label;
+        options.key = .{ .number = start };
+        if (fill != .none) _ = try element.box_begin(ctx, @src(), .{
+            .key = options.key,
+            .fill = fill,
+        });
+        defer if (fill != .none) element.box_end(ctx);
+        const fragment = bytes[start - bounds.start .. end - bounds.start];
+        _ = try element.label(ctx, @src(), fragment, options);
+        start = end;
+    }
+    std.debug.assert(start == bounds.end);
 }
 
 fn code_header(ctx: *Context, view: *View, block: BlockIndex, code: Code) Error!void {
@@ -364,6 +480,8 @@ fn draw_code(ctx: *Context, view: *View, block: BlockIndex, code: Code, width: f
     if (code.text.len > TEXT_BYTES_MAX or code.language.len > TEXT_BYTES_MAX) {
         return error.TextViewLimit;
     }
+    var ranges: [PAINT_RANGES_MAX]RangeHighlight = undefined;
+    var paint: Paint = .{ .ranges = try paint_ranges(code.text, code.highlights, &ranges) };
     try code_header(ctx, view, block, code);
     var lines = std.mem.splitScalar(u8, code.text, '\n');
     for (0..LINES_MAX + 1) |index| {
@@ -377,6 +495,7 @@ fn draw_code(ctx: *Context, view: *View, block: BlockIndex, code: Code, width: f
             .direction = .column,
         });
         defer element.box_end(ctx);
-        try draw_inline(ctx, view, .{ .text = line }, width, .{ .role = .mono });
+        try draw_inline_painted(ctx, view, .{ .text = line }, width, .{ .role = .mono }, &paint);
+        paint.offset += @as(u32, @intCast(line.len)) + 1;
     }
 }
