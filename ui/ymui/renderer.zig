@@ -90,6 +90,13 @@ pub fn support(comptime R: type) metrics.Support {
 pub fn run_frame(ctx: *context.Context, renderer: anytype, build: anytype) !command.Frame {
     comptime check(@TypeOf(renderer.*));
     try renderer.begin_frame();
+    // A scripted renderer uses its own clipboard, never the desktop's clipboard.
+    const memory = @hasDecl(@TypeOf(renderer.*), "clipboard_text");
+    const previous = ctx.clipboard;
+    if (memory) ctx.clipboard = .{ .memory = renderer.clipboard_text() };
+    defer if (memory) {
+        ctx.clipboard = previous;
+    };
     try context.begin(ctx, .{
         .metrics = renderer.metrics(),
         .events = renderer.events(),

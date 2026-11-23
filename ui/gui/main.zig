@@ -635,6 +635,7 @@ fn app_screen(
     defer renderer.deinit();
     const ctx = try ymui.Context.create(gpa, options.display.context_options());
     defer ctx.destroy(gpa);
+    ctx.clipboard = gui.input.clipboard;
     var report: gui.frame_stats.Report = .{ .out = err_out, .memory = memory };
     const report_or_null: ?*gui.frame_stats.Report = if (options.metrics) &report else null;
     try app_loop(&renderer, ctx, &app, &client, &arena_state, project, .{

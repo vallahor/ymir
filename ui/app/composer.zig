@@ -56,6 +56,7 @@ pub const Draft = struct {
 const footer = @import("prompt_footer.zig");
 
 pub const DrawOptions = struct {
+    can_find_files: bool,
     status: *const @import("status.zig").Status,
     running: bool,
     width: f32,
@@ -150,6 +151,7 @@ pub const Composer = struct {
     /// Puts `value` in the box with the caret at its end; a longer text keeps its start.
     pub fn set_text(composer: *Composer, value: []const u8) void {
         composer.exclude = false;
+        composer.field_menu.open = false;
         const kept = markdown.clip_utf8(value, TEXT_BYTES_MAX);
         @memcpy(composer.bytes[0..kept.len], kept);
         composer.len = @intCast(kept.len);
@@ -619,7 +621,7 @@ pub const Composer = struct {
             .caret_to = composer.caret_to,
             .undo_kept = composer.undo_kept,
         };
-        const input = try composer.field_menu.draw(ctx, @src(), &buffer, .{
+        const input = try composer.field_menu.draw(ctx, @src(), &buffer, options.can_find_files, .{
             .tag = "prompt",
             .embedded = true,
             .embedded_padding = if (pixels) .text_pad else .none,

@@ -112,6 +112,32 @@ pub const MeasureText = struct {
     }
 };
 
+/// Reading is optional. A platform probes only for an open menu, and reads only on Paste.
+pub const Clipboard = union(enum) {
+    unavailable,
+    memory: []const u8,
+    platform: struct {
+        has_text: *const fn () bool,
+        read: *const fn ([]u8) ?[]const u8,
+    },
+
+    pub fn available(source: Clipboard) bool {
+        return switch (source) {
+            .unavailable => false,
+            .memory => |bytes| bytes.len > 0,
+            .platform => |provider| provider.has_text(),
+        };
+    }
+
+    pub fn read(source: Clipboard, scratch: []u8) ?[]const u8 {
+        return switch (source) {
+            .unavailable => null,
+            .memory => |bytes| if (bytes.len <= scratch.len) bytes else null,
+            .platform => |provider| provider.read(scratch),
+        };
+    }
+};
+
 pub const Input = struct {
     metrics: Metrics,
     events: *const EventList,
@@ -216,6 +242,7 @@ pub const composition_bytes_max = 512;
 pub const Context = struct {
     options: Options,
     views: view.Store,
+    clipboard: Clipboard = .unavailable,
     clay_memory: []align(64) u8,
     clay_context: *clay.Context,
     clay_error: ?clay.ErrorType = null,
