@@ -350,6 +350,58 @@ function builders.fixture_sessions(fx)
     { "user", "a middle prompt", "title", "The titled middle" })
 end
 
+-- The server's model lists, read from its sources so that the fixture shows the real catalogs:
+-- Claude Code's models (runner/claude.zig MODELS) and the Claude subscription's
+-- (providers/descriptor.zig CATALOG).
+local REPO = path.dir(path.dir(arg[0]))
+
+local function source_of(relative)
+  local text = fs.read(path.join(REPO, relative))
+  if not text then die("cannot read " .. relative) end
+  return text
+end
+
+local function claude_code_models()
+  local text = source_of("server/src/runner/claude.zig")
+  local provider = text:match('pub const PROVIDER = "([^"]+)";')
+  local block = text:match("pub const MODELS = %[_%]agent_module%.Model{(.-)\n};")
+  if not provider or not block then die("no MODELS in claude.zig") end
+  local models = {}
+  for id, name in block:gmatch('%.id = "([^"]+)",%s*%.name = "([^"]+)"') do
+    models[#models + 1] = { provider = provider, id = id, name = name }
+  end
+  if #models == 0 then die("no models in claude.zig MODELS") end
+  return models
+end
+
+local function subscription_models()
+  local text = source_of("server/src/providers/descriptor.zig")
+  local models = {}
+  local listed = 'listed%("claude%-subscription", "([^"]+)", "([^"]+)", ([%d_]+)%)'
+  for id, name, window in text:gmatch(listed) do
+    models[#models + 1] = { provider = "claude-subscription", id = id, name = name,
+      context_window = math.tointeger(tonumber((window:gsub("_", "")))) }
+  end
+  if #models == 0 then die("no claude-subscription models in descriptor.zig CATALOG") end
+  return models
+end
+
+-- A cold Claude Code launch session (`--backends`, ui/gui/headless_run.zig Backends): it lists
+-- Claude Code's and the subscription's models; a subscription pick moves it to the native agent,
+-- whose fake transport opens with "Fake Model" and lists the subscription's models.
+function builders.claude_subscription(fx)
+  local subscription = subscription_models()
+  local fake = { provider = "fake", id = "Fake Model", name = "Fake Model" }
+  local native = { fake }
+  for _, model in ipairs(subscription) do native[#native + 1] = model end
+  local file = path.join(fx.base, "backends.json")
+  local ok, err = fs.write(file, json.encode({ claude_code = claude_code_models(),
+    subscription = subscription, native = native, native_model = fake }))
+  if not ok then die(tostring(err)) end
+  fx.args[#fx.args + 1] = "--backends"
+  fx.args[#fx.args + 1] = file
+end
+
 -- The scripts of each builder.
 local USES = {
   sidebar_dots = { "sidebar_dots", "a11y_status", "host_stale", "qa2_bg_events", "qa_agent_exit",
@@ -367,6 +419,7 @@ local USES = {
   sidebar_fold_height = { "sidebar_fold_height" },
   mention_nav = { "mention_nav" },
   fixture_sessions = { "fixture_sessions" },
+  claude_subscription = { "claude_subscription_models", "claude_subscription_kept" },
 }
 
 local builder_of = {}

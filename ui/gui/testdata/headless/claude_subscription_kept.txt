@@ -1,0 +1,25 @@
+# The pair of claude_subscription_models: a Claude Code pick sends set_model and does not move the
+# session; after the first prompt a subscription pick does not move it either and sends set_model.
+size 1400 900
+wait "Send a prompt to start"
+agent-start
+key cmd+k
+type "model"
+wait "Actions"
+key enter
+wait "Claude Subscription (native)"
+click "Claude Opus (Claude Code)"
+wait-gone "Claude Subscription (native)"
+agent-expect set_model 2000 "opus"
+expect-not "Fake Model"
+type "hi"
+key enter
+agent-expect prompt
+key cmd+k
+type "model"
+wait "Actions"
+key enter
+wait "Claude Sonnet 4.6"
+click "Claude Sonnet 4.6"
+agent-expect set_model 2000 "claude-sonnet-4-6"
+expect-not "Fake Model"

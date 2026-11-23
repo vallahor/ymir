@@ -222,7 +222,7 @@ pub const TrustSink = struct {
 };
 
 /// Where the runner moves a claude-code session to ymir's agent: before the session's first
-/// turn, when its model is a Claude subscription model. `none`: the session cannot move (a
+/// turn, when the user picks a Claude subscription model. `none`: the session cannot move (a
 /// worker run or an oracle).
 pub const BackendSink = struct {
     context: ?*anyopaque = null,

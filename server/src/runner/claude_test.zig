@@ -733,17 +733,19 @@ fn write_model(runner: *Runner, comptime model: []const u8) !void {
 }
 
 /// A new claude-code session on `backend_agent`, which can move it to ymir's agent; its session
-/// settings file is `session_file`. The child starts at the open.
+/// settings file is `session_file`, its project settings file `local` (null: none). The child
+/// starts at the open.
 fn open_movable(
     fixture: *Fixture,
     backend_agent: *claude_module.BackendAgent,
     session_file: []const u8,
+    local: ?[]const u8,
 ) !Runner {
     var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, .{
         .root = fixture.root,
         .session = "s_1",
         .launch_folder = fixture.root,
-        .settings_files = .{ .session = session_file },
+        .settings_files = .{ .session = session_file, .local = local },
         .agent = backend_agent.agent(),
         .clock = fixture.clock.clock(),
         .lock_wait_ms = 0,
@@ -756,7 +758,7 @@ fn open_movable(
     return runner;
 }
 
-test "runner claude: subscription list: a cold claude-code session lists Claude Code's and the Claude subscription's models" {
+test "runner claude: subscription list: a cold Claude Code session lists both model catalogs" {
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=reply", null);
@@ -769,12 +771,13 @@ test "runner claude: subscription list: a cold claude-code session lists Claude 
     };
     const session_file = try std.fs.path.join(testing.allocator, &.{ fixture.root, "s.json" });
     defer testing.allocator.free(session_file);
-    var runner = try open_movable(&fixture, &backend_agent, session_file);
+    var runner = try open_movable(&fixture, &backend_agent, session_file, null);
     defer runner.close();
     fixture.out.clearRetainingCapacity();
     try runner.handle_line(MODEL_LIST);
     const lines = fixture.out.written();
-    try testing.expectEqual(@as(usize, 1), count(lines, "{\"provider\":\"claude-code\",\"id\":\"opus\""));
+    const claude_opus = "{\"provider\":\"claude-code\",\"id\":\"opus\"";
+    try testing.expectEqual(@as(usize, 1), count(lines, claude_opus));
     try testing.expectEqual(@as(usize, 1), count(
         lines,
         "{\"provider\":\"claude-subscription\",\"id\":\"claude-sonnet-4-6\",\"name\":\"Claude " ++
@@ -785,7 +788,7 @@ test "runner claude: subscription list: a cold claude-code session lists Claude 
     try testing.expect(runner.backend == .@"claude-code" and fixture.claude.live);
 }
 
-test "runner claude: subscription move: a subscription model picked before the first turn moves the session to ymir's agent, with no set_model to Claude Code" {
+test "runner claude: subscription move: an early pick moves the session to ymir, no set_model" {
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=reply", null);
@@ -799,10 +802,12 @@ test "runner claude: subscription move: a subscription model picked before the f
     const session_file = try std.fs.path.join(testing.allocator, &.{ fixture.root, "s.json" });
     defer testing.allocator.free(session_file);
     {
-        var runner = try open_movable(&fixture, &backend_agent, session_file);
+        var runner = try open_movable(&fixture, &backend_agent, session_file, null);
         defer runner.close();
         try testing.expect(fixture.claude.live);
         try write_model(&runner, SUBSCRIPTION_MODEL);
+        // The write moves the session; the next read puts the model in force on ymir's agent.
+        try testing.expect(runner.backend == .ymir);
         fixture.out.clearRetainingCapacity();
         try runner.handle_line(MODEL_LIST);
         try testing.expect(runner.backend == .ymir);
@@ -828,7 +833,27 @@ test "runner claude: subscription move: a subscription model picked before the f
     try testing.expect(reopened.backend == .ymir);
 }
 
-test "runner claude: subscription refused: after the first turn a subscription model keeps Claude Code, lists no subscription model and sends no set_model" {
+const SESSION_READ = "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"session/read\",\"params\":" ++
+    "{\"session\":\"s_1\"}}";
+
+/// Reads the cold session (model/list, session/read) and expects that it kept Claude Code:
+/// the child runs, the stored row and the agent name claude-code, and no set_model went out.
+fn expect_kept(
+    fixture: *Fixture,
+    runner: *Runner,
+    backend_agent: *claude_module.BackendAgent,
+) !void {
+    try runner.handle_line(MODEL_LIST);
+    try runner.handle_line(SESSION_READ);
+    try testing.expect(runner.backend == .@"claude-code");
+    try testing.expect(backend_agent.backend == .@"claude-code");
+    try testing.expect(fixture.claude.live);
+    try testing.expectEqualStrings("", fixture.claude.model.items);
+    var buffer: [4096]u8 = undefined;
+    try testing.expectEqual(@as(usize, 0), count(controls(fixture, &buffer), "set_model"));
+}
+
+test "runner claude: subscription invalid: a model the subscription does not list moves nothing" {
     if (SKIP) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=reply", null);
@@ -841,7 +866,54 @@ test "runner claude: subscription refused: after the first turn a subscription m
     };
     const session_file = try std.fs.path.join(testing.allocator, &.{ fixture.root, "s.json" });
     defer testing.allocator.free(session_file);
-    var runner = try open_movable(&fixture, &backend_agent, session_file);
+    var runner = try open_movable(&fixture, &backend_agent, session_file, null);
+    defer runner.close();
+    try write_model(&runner, "claude-subscription/claude-bogus-9");
+    try expect_kept(&fixture, &runner, &backend_agent);
+    // Still cold: the list still offers the subscription's models.
+    fixture.out.clearRetainingCapacity();
+    try runner.handle_line(MODEL_LIST);
+    try testing.expect(count(fixture.out.written(), "\"provider\":\"claude-subscription\"") > 0);
+}
+
+test "runner claude: subscription inherited: a project settings model moves nothing at a read" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=reply", null);
+    defer fixture.deinit();
+    var fake: agent_module.FakeAgent = .init(testing.allocator);
+    defer fake.deinit();
+    var backend_agent: claude_module.BackendAgent = .{
+        .native = fake.agent(),
+        .claude = &fixture.claude,
+    };
+    try fixture.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "local.json",
+        .data = "{\"model\":\"" ++ SUBSCRIPTION_MODEL ++ "\"}",
+    });
+    const local = try std.fs.path.join(testing.allocator, &.{ fixture.root, "local.json" });
+    defer testing.allocator.free(local);
+    const session_file = try std.fs.path.join(testing.allocator, &.{ fixture.root, "s.json" });
+    defer testing.allocator.free(session_file);
+    var runner = try open_movable(&fixture, &backend_agent, session_file, local);
+    defer runner.close();
+    try expect_kept(&fixture, &runner, &backend_agent);
+}
+
+test "runner claude: subscription refused: after the first turn a pick keeps Claude Code" {
+    if (SKIP) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init("FAKE_CLAUDE_MODE=reply", null);
+    defer fixture.deinit();
+    var fake: agent_module.FakeAgent = .init(testing.allocator);
+    defer fake.deinit();
+    var backend_agent: claude_module.BackendAgent = .{
+        .native = fake.agent(),
+        .claude = &fixture.claude,
+    };
+    const session_file = try std.fs.path.join(testing.allocator, &.{ fixture.root, "s.json" });
+    defer testing.allocator.free(session_file);
+    var runner = try open_movable(&fixture, &backend_agent, session_file, null);
     defer runner.close();
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
         "\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");

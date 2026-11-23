@@ -1788,7 +1788,7 @@ fn begin_prompt(
     defer arena_state.deinit();
     // The turn runs with the files as they are now and the model of that set.
     try runner.refresh_settings(arena_state.allocator());
-    try runner.select_in_force(arena_state.allocator());
+    try runner.agent.select_model(try runner.model_in_force(arena_state.allocator()));
     var id_buffer: [ID_BYTES]u8 = undefined;
     const turn_id = runner.new_id(&id_buffer, "t");
     try runner.turn.appendSlice(runner.gpa, turn_id);
@@ -5212,10 +5212,13 @@ fn settings_write(
     }
     switch (try runner.store_settings(arena, params.scope, pairs.items, caller.author)) {
         .refused => |refused| return runner.reply_kind(message.id, refused.kind, refused.text),
-        .seq => |seq| return runner.reply(
-            message.id,
-            protocol.SettingsWriteResult{ .rev = runner.settings_rev, .seq = seq },
-        ),
+        .seq => |seq| {
+            try runner.move_on_pick(arena, params.scope, pairs.items);
+            return runner.reply(
+                message.id,
+                protocol.SettingsWriteResult{ .rev = runner.settings_rev, .seq = seq },
+            );
+        },
     }
 }
 
@@ -5319,7 +5322,7 @@ fn publish_warning(runner: *Runner, text: []const u8) !void {
 /// model: the reply shows the model of the next turn, also one that `x-ymir/start` set.
 fn select_idle(runner: *Runner, arena: std.mem.Allocator) !void {
     if (runner.busy()) return;
-    try runner.select_in_force(arena);
+    try runner.agent.select_model(try runner.model_in_force(arena));
 }
 
 /// A claude-code session that no turn has started yet, with a sink to move it: it can still
@@ -5330,18 +5333,38 @@ fn cold_claude(runner: *const Runner) bool {
     return runner.backend_sink.can_move();
 }
 
-/// Puts the `model` setting in force. A cold claude-code session whose model is a Claude
-/// subscription model moves to ymir's agent first: the stored backend row becomes ymir, so a
-/// reopen keeps the move, and Claude Code never gets the model. After the first turn the
-/// session keeps its backend.
-fn select_in_force(runner: *Runner, arena: std.mem.Allocator) !void {
-    const model = try runner.model_in_force(arena);
-    if (runner.cold_claude() and std.mem.startsWith(u8, model, SUBSCRIPTION_PROVIDER ++ "/")) {
-        try runner.store_setting_row(arena, BACKEND_KEY, @tagName(Backend.ymir));
-        runner.backend = .ymir;
-        runner.backend_sink.to_ymir();
+/// `value` (a setting's JSON text; null: removed) names a model of the Claude subscription's
+/// published list.
+fn subscription_model(value: ?[]const u8) bool {
+    const text = value orelse return false;
+    const model = layers.plain_string(text) orelse return false;
+    const id = std.mem.cutPrefix(u8, model, SUBSCRIPTION_PROVIDER ++ "/") orelse return false;
+    for (descriptor_module.CATALOG) |listed| {
+        if (!std.mem.eql(u8, listed.provider, SUBSCRIPTION_PROVIDER)) continue;
+        if (std.mem.eql(u8, listed.id, id)) return true;
     }
-    try runner.agent.select_model(model);
+    return false;
+}
+
+/// After a stored settings/write: the user's own pick of a Claude subscription model (the
+/// session's `model`) in a cold claude-code session moves the session to ymir's agent. The
+/// stored backend row becomes ymir, so a reopen and a fork keep the move; the idle claude
+/// child ends and Claude Code never gets the model. Reads, an inherited value and a model
+/// that the subscription does not list move nothing; after the first turn nothing moves.
+fn move_on_pick(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    scope: protocol.WriteScope,
+    pairs: []const files.Pair,
+) !void {
+    if (scope != .session or !runner.cold_claude()) return;
+    const picked = for (pairs) |pair| {
+        if (std.mem.eql(u8, pair.key, "model")) break subscription_model(pair.value);
+    } else false;
+    if (!picked) return;
+    try runner.store_setting_row(arena, BACKEND_KEY, @tagName(Backend.ymir));
+    runner.backend = .ymir;
+    runner.backend_sink.to_ymir();
 }
 
 /// model/list: the models that the agent lists, and the model that it runs.
@@ -5359,7 +5382,7 @@ fn model_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
         });
     }
     // A cold claude-code session lists the Claude subscription's models too: a pick of one
-    // moves it to ymir's agent (`select_in_force`).
+    // moves it to ymir's agent (`move_on_pick`).
     if (runner.cold_claude()) {
         for (descriptor_module.CATALOG) |model| {
             if (!std.mem.eql(u8, model.provider, SUBSCRIPTION_PROVIDER)) continue;
