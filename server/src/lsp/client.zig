@@ -61,6 +61,7 @@ const DOC_COMMENT_LINES_MAX: u32 = 8;
 const WORKSPACE_SYMBOLS_MAX: u32 = 50;
 const PROBE_ENTRIES_MAX: u32 = 2048;
 const PROBE_DEPTH_MAX: u32 = 2;
+const PREFERENCES_MAX: u32 = 1024;
 const WORKSPACE_SYMBOL_METHOD = "workspace/symbol";
 const FOLDER_ENTRIES_MAX: u32 = 2048;
 const SymbolView = enum { document, folder_member, symbol_home };
@@ -250,6 +251,8 @@ const Broken = error{ Closed, Timeout, WriteTimeout, BadMessage, NonJson, Missin
 pub const Client = struct {
     options: Options,
     sessions: std.ArrayList(Session) = .empty,
+    // The client belongs to one session; keep copies across calls and settings reloads.
+    preferences: std.array_hash_map.String([]const u8) = .empty,
     mutex: Io.Mutex = .init,
 
     pub fn init(options: Options) Client {
@@ -263,7 +266,13 @@ pub const Client = struct {
             client.options.servers.free(session.id);
             session.deinit(client.options.gpa);
         }
-        client.sessions.deinit(client.options.gpa);
+        const gpa = client.options.gpa;
+        client.sessions.deinit(gpa);
+        for (client.preferences.keys(), client.preferences.values()) |extension, server| {
+            gpa.free(extension);
+            gpa.free(server);
+        }
+        client.preferences.deinit(gpa);
         client.* = undefined;
     }
 
@@ -344,46 +353,22 @@ pub const Client = struct {
             ),
             else => return fail(arena, "lsp: cannot read {s}: {t}", .{ request.path, err }),
         };
-        const probe = search: {
-            if (absolute.len == 0) {
-                const inferred = try client.infer_workspace_server(arena, table) orelse
-                    return no_workspace_server();
-                if (request.server.len == 0) break :search inferred;
-            }
-            if (request.server.len > 0) switch (try client.explicit_probe(arena, table, absolute, request.server)) {
-                .probe => |selected| break :search selected,
-                .refused => |answer| return answer,
-            };
-            const config = switch (try config_module.of_path(arena, table, absolute)) {
-                .missing => |why| {
-                    if (data) |source| return client.fallback(arena, request, absolute, source, why);
-                    return client.no_file(arena, absolute);
-                },
-                .config => |config| config,
-            };
-            const program = try client.find_program(arena, config) orelse {
-                if (data) |source| return client.fallback(arena, request, absolute, source, try arena.print(
-                    "the language server {s} is not installed ({s} is not on PATH)",
-                    .{ config.server, config.command[0] },
-                ));
+        const path = if (absolute.len > 0) absolute else try client.infer_workspace_path(arena, table) orelse return no_workspace_server();
+        const probe = switch (try client.select_probe(arena, table, path, request.server)) {
+            .probe => |selected| selected,
+            .refused => |answer| return answer,
+            .missing => |why| {
+                if (data) |source| return client.fallback(arena, request, absolute, source, why);
                 return client.no_file(arena, absolute);
-            };
-            break :search Probe{ .config = config, .program = program, .priority = 0 };
+            },
         };
         const config = probe.config;
-        const root = if (absolute.len == 0) client.options.workspace else try root_of(
-            arena,
-            client.options.io,
-            client.options.workspace,
-            absolute,
-            config.markers,
-        );
         var notes: StartupNotes = .{};
         const index = try client.session_of(
             arena,
             config,
             probe.program,
-            root,
+            probe.root,
             deadline,
             &notes,
         ) orelse {
@@ -471,6 +456,7 @@ pub const Client = struct {
             const path = client.shown_path(home.path);
             var next = request;
             next.path = path;
+            next.server = ""; // The target file uses its own extension preference.
             next.line = home.line;
             next.column = 0;
             var answer = try client.ask_file(arena, table, next, home.path, .symbol_home, navigation_deadline);
@@ -648,40 +634,21 @@ pub const Client = struct {
         const stat = Io.Dir.cwd().statFile(client.options.io, absolute, .{}) catch null;
         if (stat == null and request.path.len > 0) return client.no_file(arena, absolute);
         const use_workspace = request.path.len == 0 or (stat != null and stat.?.kind == .directory);
-        const probe = probe: {
-            if (use_workspace) {
-                const inferred = try client.infer_workspace_server(arena, table) orelse
-                    return no_workspace_server();
-                if (request.server.len == 0) break :probe inferred;
-            }
-            if (request.server.len > 0) switch (try client.explicit_probe(arena, table, absolute, request.server)) {
-                .probe => |selected| break :probe selected,
-                .refused => |answer| return answer,
-            };
-            const config = switch (try config_module.of_path(arena, table, absolute)) {
-                .missing => |why| return fail(arena, "lsp: {s}", .{why}),
-                .config => |config| config,
-            };
-            const program = try client.find_program(arena, config) orelse
-                return fail(arena, "lsp: the language server {s} is not installed ({s} is not on PATH)", .{
-                    config.server, config.command[0],
-                });
-            break :probe Probe{ .config = config, .program = program, .priority = 0 };
+        const path = if (use_workspace)
+            try client.infer_workspace_path(arena, table) orelse return no_workspace_server()
+        else
+            absolute;
+        const probe = switch (try client.select_probe(arena, table, path, request.server)) {
+            .probe => |selected| selected,
+            .refused => |answer| return answer,
+            .missing => |why| return fail(arena, "lsp: {s}", .{why}),
         };
-        const workspace = client.options.workspace;
-        const root = if (use_workspace) workspace else try root_of(
-            arena,
-            client.options.io,
-            workspace,
-            absolute,
-            probe.config.markers,
-        );
         var notes: StartupNotes = .{};
         const index = try client.session_of(
             arena,
             probe.config,
             probe.program,
-            root,
+            probe.root,
             navigation_deadline,
             &notes,
         ) orelse return .{ .text = notes.text.items, .failed = true, .outcome = .startup };
@@ -714,16 +681,66 @@ pub const Client = struct {
         return answer;
     }
 
-    const Probe = struct { config: config_module.Config, program: []const u8, priority: usize };
+    const Probe = struct { config: config_module.Config, program: []const u8, root: []const u8 };
 
-    const ExplicitProbe = union(enum) {
+    const Selection = union(enum) {
         probe: Probe,
         refused: Answer,
+        missing: []const u8,
 
-        fn refuse(message: []const u8) ExplicitProbe {
+        fn refuse(message: []const u8) Selection {
             return .{ .refused = .{ .text = message, .failed = true } };
         }
     };
+
+    fn select_probe(
+        client: *Client,
+        arena: Allocator,
+        table: *const languages.Table,
+        path: []const u8,
+        want: []const u8,
+    ) Allocator.Error!Selection {
+        if (want.len > 0) return client.explicit_probe(arena, table, path, want);
+        const workspace = client.options.workspace;
+        const io = client.options.io;
+        const extension = std.fs.path.extension(path);
+        const preferred = client.preferences.get(extension) orelse "";
+        var best: ?Probe = null;
+        var nearest: usize = 0;
+        var tied: std.ArrayList([]const u8) = .empty;
+        for (try config_module.candidates(arena, table, path)) |candidate| {
+            const config = candidate.config;
+            const program = try client.find_program(arena, config) orelse continue;
+            const marker = try marked_root(arena, io, workspace, path, config.markers);
+            const probe: Probe = .{ .config = config, .program = program, .root = marker orelse workspace };
+            if (std.mem.eql(u8, config.server, preferred)) return .{ .probe = probe };
+            // All roots are ancestors of the same path. No marker ranks below any marker.
+            const marker_rank = if (marker) |dir| dir.len else 0;
+            if (best == null or marker_rank > nearest) {
+                best = probe;
+                nearest = marker_rank;
+                tied.clearRetainingCapacity();
+            }
+            if (marker_rank == nearest) try tied.append(arena, config.server);
+        }
+        if (best) |probe| {
+            if (tied.items.len == 1) return .{ .probe = probe };
+            return .refuse(try arena.print(
+                "lsp: {d} servers take {s} with equally near root markers: {s}. " ++
+                    "Name one: lsp{{..., server={f}}} (kept for *{s} this session), " ++
+                    "or set \"enabled\": false for the other in {s}.",
+                .{ tied.items.len, std.fs.path.basename(path), try std.mem.join(arena, ", ", tied.items), json_string(tied.items[0]), extension, try client.user_checks_path(arena) },
+            ));
+        }
+        // Keep the single-file fallback reason when no candidate can start.
+        return .{ .missing = switch (try config_module.of_path(arena, table, path)) {
+            .missing => |why| why,
+            .config => |config| try arena.print(
+                "the language server {s} is not installed ({s} is not on PATH)",
+                .{ config.server, config.command[0] },
+            ),
+        } };
+    }
 
     fn explicit_probe(
         client: *Client,
@@ -731,7 +748,7 @@ pub const Client = struct {
         table: *const languages.Table,
         path: []const u8,
         server: []const u8,
-    ) Allocator.Error!ExplicitProbe {
+    ) Allocator.Error!Selection {
         const config = switch (try config_module.of_server(arena, table, path, server)) {
             .config => |config| config,
             .disabled => return .refuse(try arena.print(
@@ -747,7 +764,35 @@ pub const Client = struct {
             "lsp: server {f} is not installed ({s} not found on PATH)",
             .{ json_string(server), config.command[0] },
         ));
-        return .{ .probe = .{ .config = config, .program = program, .priority = 0 } };
+        const root = try root_of(arena, client.options.io, client.options.workspace, path, config.markers);
+        try client.remember_server(std.fs.path.extension(path), config.server);
+        return .{ .probe = .{ .config = config, .program = program, .root = root } };
+    }
+
+    fn remember_server(client: *Client, extension: []const u8, server: []const u8) Allocator.Error!void {
+        if (extension.len == 0) return;
+        const gpa = client.options.gpa;
+        const preferences = &client.preferences;
+        if (preferences.getPtr(extension)) |saved| {
+            if (std.mem.eql(u8, saved.*, server)) return;
+            const replacement = try gpa.dupe(u8, server);
+            gpa.free(saved.*);
+            saved.* = replacement;
+            return;
+        }
+        const key = try gpa.dupe(u8, extension);
+        errdefer gpa.free(key);
+        const value = try gpa.dupe(u8, server);
+        errdefer gpa.free(value);
+        if (preferences.count() == PREFERENCES_MAX) {
+            // Bound storage even when explicit calls name files with arbitrary extensions.
+            const oldest_key = preferences.keys()[0];
+            const oldest_server = preferences.values()[0];
+            preferences.orderedRemoveAt(0);
+            gpa.free(oldest_key);
+            gpa.free(oldest_server);
+        } else try preferences.ensureUnusedCapacity(gpa, 1);
+        preferences.putAssumeCapacity(key, value);
     }
 
     fn user_checks_path(client: *Client, arena: Allocator) Allocator.Error![]const u8 {
@@ -760,9 +805,12 @@ pub const Client = struct {
         return arena.print("{s}/.ymir/checks.json", .{home});
     }
 
-    fn infer_workspace_server(client: *Client, arena: Allocator, table: *const languages.Table) Allocator.Error!?Probe {
+    fn infer_workspace_path(client: *Client, arena: Allocator, table: *const languages.Table) Allocator.Error!?[]const u8 {
         var count: u32 = 0;
-        return client.workspace_probe(arena, table, client.options.workspace, 0, &count);
+        const workspace = client.options.workspace;
+        const sample = try client.workspace_probe(arena, table, workspace, 0, &count) orelse return null;
+        // A workspace search ranks root markers from the workspace, not the sampled subfolder.
+        return try std.fs.path.join(arena, &.{ workspace, sample.name });
     }
 
     fn no_workspace_server() Answer {
@@ -773,7 +821,9 @@ pub const Client = struct {
         return config_module.find_program(arena, client.options.io, client.options.path_env, config.command[0]);
     }
 
-    /// Choose the first installed server in table order that reads a project file.
+    const WorkspaceProbe = struct { name: []const u8, priority: usize };
+
+    /// Find a file name read by the first installed server in table order.
     fn workspace_probe(
         client: *Client,
         arena: Allocator,
@@ -781,38 +831,36 @@ pub const Client = struct {
         folder: []const u8,
         depth: u32,
         count: *u32,
-    ) Allocator.Error!?Probe {
+    ) Allocator.Error!?WorkspaceProbe {
         assert(depth <= PROBE_DEPTH_MAX);
         const io = client.options.io;
         var dir = Io.Dir.cwd().openDir(io, folder, .{ .iterate = true, .follow_symlinks = false }) catch return null;
         defer dir.close(io);
         var it = dir.iterate();
-        var best: ?Probe = null;
+        var best: ?WorkspaceProbe = null;
         while (count.* < PROBE_ENTRIES_MAX) {
             const item = (it.next(io) catch break) orelse break;
             count.* += 1;
             if (std.mem.startsWith(u8, item.name, ".")) continue;
-            const found: Probe = switch (item.kind) {
+            const found: WorkspaceProbe = switch (item.kind) {
                 .directory => child: {
                     if (depth == PROBE_DEPTH_MAX) continue;
                     const path = try std.fs.path.join(arena, &.{ folder, item.name });
                     break :child try client.workspace_probe(arena, table, path, depth + 1, count) orelse continue;
                 },
                 .file => file: {
-                    const entry = try config_module.entry_of_path(arena, table, item.name) orelse continue;
-                    const priority = @divExact(
-                        @intFromPtr(entry) - @intFromPtr(table.entries.ptr),
-                        @sizeOf(languages.Entry),
-                    );
-                    if (best) |current| {
-                        if (priority >= current.priority) continue;
+                    for (try config_module.candidates(arena, table, item.name)) |candidate| {
+                        if (best) |current| {
+                            if (candidate.priority >= current.priority) break;
+                        }
+                        if (try client.find_program(arena, candidate.config) == null) continue;
+                        const name = if (candidate.suffix.len > 0)
+                            try arena.print("x{s}", .{candidate.suffix})
+                        else
+                            try arena.dupe(u8, item.name);
+                        break :file .{ .name = name, .priority = candidate.priority };
                     }
-                    const config = switch (try config_module.of_entry(arena, table, entry)) {
-                        .missing => continue,
-                        .config => |config| config,
-                    };
-                    const program = try client.find_program(arena, config) orelse continue;
-                    break :file .{ .config = config, .program = program, .priority = priority };
+                    continue;
                 },
                 else => continue,
             };
@@ -1860,7 +1908,18 @@ pub fn root_of(
     file: []const u8,
     markers: []const []const u8,
 ) Allocator.Error![]const u8 {
-    var folder = std.fs.path.dirname(file) orelse return workspace;
+    return try marked_root(arena, io, workspace, file, markers) orelse workspace;
+}
+
+fn marked_root(
+    arena: Allocator,
+    io: Io,
+    workspace: []const u8,
+    file: []const u8,
+    markers: []const []const u8,
+) Allocator.Error!?[]const u8 {
+    if (markers.len == 0) return null;
+    var folder = std.fs.path.dirname(file) orelse return null;
     var depth: u32 = 0;
     while (depth < ROOT_DEPTH_MAX and inside(folder, workspace)) : (depth += 1) {
         for (markers) |marker| {
@@ -1872,7 +1931,7 @@ pub fn root_of(
         if (folder.len <= workspace.len) break;
         folder = std.fs.path.dirname(folder) orelse break;
     }
-    return workspace;
+    return null;
 }
 
 const Position = definition_snapshot.Position;

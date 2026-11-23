@@ -752,6 +752,64 @@ test "lsp tool E13-E15: explicit server selection uses the settings table" {
     , "fake hover at 0:3 init=null");
 }
 
+test "lsp tool E16: equal markers ask for a choice and remember it per session and extension" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const executable = try Io.Dir.cwd().realPathFileAlloc(testing.io, FAKE_LSP, arena);
+    const fake = std.json.fmt(executable, .{});
+    const settings = try arena.print(
+        \\ [{{"id":"route-a","extensions":[".fk",".alt"],"lsp":{{"id":"first","markers":["first.json"],
+        \\   "command":[{f},"serve"],"init":{{"pick":1}}}}}},
+        \\  {{"id":"route-b","extensions":[".fk",".alt"],"lsp":{{"id":"second","markers":["second.json"],
+        \\   "command":[{f},"serve"],"init":{{"pick":2}}}}}}]
+    , .{ fake, fake });
+    var stack = layers.empty_stack();
+    stack.set(.session, .{ .members = &.{.{ .key = languages.KEY, .value = settings }} });
+    fixture.table = try languages.of_stack(arena, &stack);
+
+    try fixture.write("ws/sub/a.fk", SOURCE);
+    try fixture.write("ws/sub/second.json", "{}");
+    try fixture.write("ws/second.json", "{}");
+    try fixture.write("ws/first.json", "{}");
+    const implicit =
+        \\{"action":"hover","path":"sub/a.fk","line":1,"column":4}
+    ;
+    // The second candidate wins while its marker is nearer than the first candidate's.
+    try fixture.expect_tool_text(implicit, "fake hover at 0:3 init={\"pick\":2}");
+    try fixture.write("ws/sub/first.json", "{}");
+    const home = std.fs.path.dirname(fixture.workspace).?;
+    const ambiguity = "lsp: 2 servers take {s} with equally near root markers: first, second. " ++
+        "Name one: lsp{{..., server=\"first\"}} (kept for *{s} this session), " ++
+        "or set \"enabled\": false for the other in {s}/.ymir/checks.json.";
+    const tied_fk = try arena.print(ambiguity, .{ "a.fk", ".fk", home });
+    try fixture.expect_tool_failure(implicit, tied_fk);
+    try fixture.expect_tool_failure(
+        \\{"action":"symbols","query":"alpha"}
+    , try arena.print(ambiguity, .{ "x.fk", ".fk", home }));
+
+    try fixture.expect_tool_text(
+        \\{"action":"hover","path":"sub/a.fk","line":1,"column":4,"server":"second"}
+    , "fake hover at 0:3 init={\"pick\":2}");
+    try fixture.expect_tool_text(
+        \\{"action":"hover","path":"sub/b.fk","line":1,"column":4}
+    , "fake hover at 0:3 init={\"pick\":2}");
+    try fixture.write("ws/sub/a.alt", SOURCE);
+    try fixture.expect_tool_failure(
+        \\{"action":"hover","path":"sub/a.alt","line":1,"column":4}
+    , try arena.print(ambiguity, .{ "a.alt", ".alt", home }));
+
+    // A second session sees the same files and settings, but not the first session's choice.
+    var other_client: Client = .init(fixture.client.options);
+    defer other_client.deinit();
+    var other_tool: tool_module.LspTool = .{ .client = &other_client, .table = &fixture.table };
+    const answer = try other_tool.call(arena, implicit, false);
+    try testing.expect(answer.failed);
+    try testing.expectEqualStrings(tied_fk, answer.text);
+}
+
 test "lsp tool E08: a slow write does not shorten the reply wait" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
