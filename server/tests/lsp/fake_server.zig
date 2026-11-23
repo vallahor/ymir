@@ -97,15 +97,11 @@ pub fn main(init: std.process.Init) !u8 {
         const document = (params.object.get("textDocument") orelse .null);
         const uri = if (document == .object) document.object.get("uri").?.string else "";
         const result: []const u8 = if (std.mem.eql(u8, method, "textDocument/definition"))
-            try arena.print("[{{\"targetUri\":{f},\"targetRange\":{{\"start\":{{\"line\":0," ++
-                "\"character\":0}},\"end\":{{\"line\":2,\"character\":1}}}},\"targetSelectionR" ++
-                "ange\":{{\"start\":{{\"line\":0,\"character\":3}},\"end\":{{\"line\":0," ++
-                "\"character\":8}}}}}}]", .{std.json.fmt(uri, .{})})
+            try definition(arena, uri)
         else if (std.mem.eql(u8, method, "textDocument/references"))
-            try arena.print("[{{\"uri\":{f},\"range\":{{\"start\":{{\"line\":0," ++
-                "\"character\":3}},\"end\":{{\"line\":0,\"character\":8}}}}}},{{\"uri\":{f}," ++
-                "\"range\":{{\"start\":{{\"line\":1,\"character\":7}},\"end\":{{\"line\":1," ++
-                "\"character\":12}}}}}}]", .{ std.json.fmt(uri, .{}), std.json.fmt(uri, .{}) })
+            try references(arena, uri)
+        else if (std.mem.eql(u8, method, "workspace/symbol"))
+            try workspace_symbols(params)
         else if (std.mem.eql(u8, method, "textDocument/hover"))
             try arena.print(
                 "{{\"contents\":{{\"kind\":\"plaintext\",\"value\":{f}}}}}",
@@ -138,6 +134,33 @@ pub fn main(init: std.process.Init) !u8 {
 }
 
 /// The next message body, or null at the end of the input.
+fn definition(arena: std.mem.Allocator, uri: []const u8) ![]const u8 {
+    const long = std.mem.endsWith(u8, uri, "/long.zig");
+    const line: u32 = if (long) 1 else 0;
+    const last: u32 = if (long) 43 else 2;
+    return arena.print("[{{\"targetUri\":{f},\"targetRange\":{{\"start\":{{\"line\":{d}," ++
+        "\"character\":0}},\"end\":{{\"line\":{d},\"character\":1}}}},\"targetSelectionR" ++
+        "ange\":{{\"start\":{{\"line\":{d},\"character\":3}},\"end\":{{\"line\":{d}," ++
+        "\"character\":8}}}}}}]", .{ std.json.fmt(uri, .{}), line, last, line, line });
+}
+
+fn references(arena: std.mem.Allocator, uri: []const u8) ![]const u8 {
+    const decl = try arena.print("{{\"uri\":{f},\"range\":{{\"start\":{{\"line\":0," ++
+        "\"character\":3}},\"end\":{{\"line\":0,\"character\":8}}}}}}", .{std.json.fmt(uri, .{})});
+    const use = try arena.print("{{\"uri\":{f},\"range\":{{\"start\":{{\"line\":1," ++
+        "\"character\":7}},\"end\":{{\"line\":1,\"character\":12}}}}}}", .{std.json.fmt(uri, .{})});
+    if (std.mem.endsWith(u8, uri, "/decl.zig")) return arena.print("[{s}]", .{decl});
+    if (std.mem.endsWith(u8, uri, "/use.zig")) return arena.print("[{s}]", .{use});
+    return arena.print("[{s},{s}]", .{ decl, use });
+}
+
+fn workspace_symbols(params: std.json.Value) ![]const u8 {
+    const query = params.object.get("query") orelse return error.MissingQuery;
+    if (std.mem.eql(u8, query.string, "absent")) return "[]";
+    return "[{\"name\":\"outside\",\"kind\":12,\"location\":{\"uri\":\"file:///other/library.zig\"," ++
+        "\"range\":{\"start\":{\"line\":0,\"character\":3},\"end\":{\"line\":0,\"character\":10}}}}]";
+}
+
 fn read_message(arena: std.mem.Allocator, in: *std.Io.Reader) !?[]const u8 {
     var length: ?usize = null;
     var lines: u32 = 0;

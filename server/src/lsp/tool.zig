@@ -20,12 +20,12 @@ const Kind = client_module.Kind;
 pub const NAME = "lsp";
 
 pub const DESCRIPTION = "Navigate before reading or editing: definition (docs, body at " ++
-    "path:line), references (callers, uses), hover (types, docs), symbols (outline of path), " ++
+    "path:line), references (callers, uses), hover (types, docs), symbols (outline of path or project search by query), " ++
     "diagnostics (the server's errors and warnings of path). symbol: the name (its line with " ++
     "line=); without a symbol, line and column (1-based) give the place.";
 
 pub const SCHEMA =
-    \\{"type":"object","required":["action","path"],"properties":{"action":{"type":"string","enum":["definition","references","hover","symbols","diagnostics"]},"path":{"type":"string"},"line":{"type":"integer","description":"1-based (default: the symbol's first use)"},"symbol":{"type":"string"},"column":{"type":"integer","description":"1-based, without symbol"}}}
+    \\{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["definition","references","hover","symbols","diagnostics"]},"path":{"type":"string"},"query":{"type":"string","description":"Search project symbols by name"},"line":{"type":"integer","description":"1-based (default: the symbol's first use)"},"symbol":{"type":"string"},"column":{"type":"integer","description":"1-based, without symbol"}}}
 ;
 
 pub const TOOL: Tool = .{
@@ -33,12 +33,13 @@ pub const TOOL: Tool = .{
     .description = DESCRIPTION,
     .schema_json = SCHEMA,
     .effect = .read,
-    .fields = &.{ "action", "path", "line", "symbol", "column" },
+    .fields = &.{ "action", "path", "line", "symbol", "column", "query" },
 };
 
 const Args = struct {
     action: []const u8,
-    path: []const u8,
+    path: []const u8 = "",
+    query: []const u8 = "",
     line: u32 = 0,
     symbol: []const u8 = "",
     column: u32 = 0,
@@ -75,10 +76,12 @@ pub const LspTool = struct {
                 try arena.print("lsp: unknown action {s}; {s}", .{ args.action, USAGE }),
             );
         };
-        if (args.path.len == 0) return failure("lsp: a path is required; " ++ USAGE);
+        if (args.path.len == 0 and !(kind == .symbols and args.query.len > 0))
+            return failure("lsp: a path is required; " ++ USAGE);
         const answer = try tool.client.ask(arena, tool.table, .{
             .kind = kind,
             .path = args.path,
+            .query = args.query,
             .line = args.line,
             .symbol = args.symbol,
             .column = args.column,

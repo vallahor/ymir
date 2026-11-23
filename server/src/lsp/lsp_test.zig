@@ -122,6 +122,13 @@ const Fixture = struct {
         fixture.tmp.cleanup();
     }
 
+    fn expect_tool_text(fixture: *Fixture, args: []const u8, expected: []const u8) !void {
+        var tool: tool_module.LspTool = .{ .client = &fixture.client, .table = &fixture.table };
+        const result = try tool.call(fixture.arena_state.allocator(), args, false);
+        try testing.expectEqualStrings(expected, result.text);
+        try testing.expect(!result.failed);
+    }
+
     fn ask(fixture: *Fixture, request: Request) !client_module.Answer {
         return fixture.client.ask(fixture.arena_state.allocator(), &fixture.table, request);
     }
@@ -180,6 +187,77 @@ test "lsp client: definition, references, hover, symbols and diagnostics" {
     try expect_contains(diagnostics.text, "a.fk:2:3: warning: fake warning v1");
     // One server answered every call.
     try testing.expectEqual(@as(u32, 1), fixture.servers.count());
+}
+
+test "lsp tool D01: definition includes docs, body and a bounded read hint" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const body: [41][]const u8 = @splat("  beta();\n");
+    const visible: [40][]const u8 = @splat("      beta();\n");
+    const arena = fixture.arena_state.allocator();
+    const source = try std.mem.concat(arena, u8, &.{
+        "/// Explain alpha.\nfn alpha() void {\n",
+        try std.mem.concat(arena, u8, &body),
+        "}\n",
+    });
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "ws/long.zig", .data = source });
+    try fixture.expect_tool_text(
+        \\{"action":"definition","path":"long.zig","symbol":"alpha"}
+    , try std.mem.concat(arena, u8, &.{
+        "long.zig:2:4: fn alpha() void {\n    /// Explain alpha.\n",
+        try std.mem.concat(arena, u8, &visible),
+        "    … 2 more lines to 44 (read path=long.zig offset=43)",
+    }));
+}
+
+test "lsp tool D02: a reference shows its use kind and enclosing symbol" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "ws/use.zig",
+        .data = "fn alpha() void {\n  beta(alpha);\n}\n",
+    });
+    try fixture.expect_tool_text(
+        \\{"action":"references","path":"use.zig","symbol":"alpha"}
+    , "1 reference in 1 file (fake-zig)\nuse.zig\n  2:8 [use in alpha]: beta(alpha);");
+}
+
+test "lsp tool D03: a definition reference does not repeat its enclosing symbol" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "ws/decl.zig",
+        .data = "fn alpha() void {}\n",
+    });
+    try fixture.expect_tool_text(
+        \\{"action":"references","path":"decl.zig","symbol":"alpha"}
+    , "1 reference in 1 file (fake-zig)\ndecl.zig\n  1:4 [definition]: fn alpha() void {}");
+}
+
+test "lsp tool D04: a workspace query reports outside-only symbols" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.expect_tool_text(
+        \\{"action":"symbols","path":"a.fk","query":"outside"}
+    , "No symbols in the project match \"outside\" (1 outside it).");
+}
+
+test "lsp tool D05: a pathless workspace query reports no symbols" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.expect_tool_text(
+        \\{"action":"symbols","query":"absent"}
+    , "No symbols match \"absent\".");
 }
 
 test "lsp client: a crash is reported, and the next call starts a fresh server" {
