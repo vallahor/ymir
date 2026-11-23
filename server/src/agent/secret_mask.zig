@@ -567,7 +567,22 @@ fn stream_held(
     return .{ .text = out.items, .cut = scanned.cut };
 }
 
-const Match = struct { start: usize, end: usize, kind: []const u8 };
+const MatchKind = union(enum) {
+    shape: Kind,
+    known_label: []const u8,
+
+    fn label(kind: MatchKind) []const u8 {
+        return switch (kind) {
+            .shape => |shape| @tagName(shape),
+            .known_label => |name| name,
+        };
+    }
+};
+comptime {
+    assert(@sizeOf(MatchKind) == 3 * @sizeOf(usize));
+}
+
+const Match = struct { start: usize, end: usize, kind: MatchKind };
 const Scanned = struct { count: u32, cut: usize };
 
 /// Masks `s[from..]` into `out` (written only from the first secret on). `hold`: a secret that
@@ -601,7 +616,7 @@ fn scan(
         const start = @max(found.start, last);
         count += 1;
         try out.appendSlice(arena, t[last..start]);
-        try out.print(arena, "[secret: {s}]", .{found.kind});
+        try out.print(arena, "[secret: {s}]", .{found.kind.label()});
         last = found.end;
     }
     if (count > 0) try out.appendSlice(arena, s[last..cut]);
@@ -612,7 +627,11 @@ fn scan(
 fn find(s: []const u8, i: usize, known: ?*const Known) ?Match {
     if (known) |k| if (k.first[s[i]]) for (k.items.items) |item| {
         if (std.mem.startsWith(u8, s[i..], item.value))
-            return .{ .start = i, .end = i + item.value.len, .kind = item.kind };
+            return .{
+                .start = i,
+                .end = i + item.value.len,
+                .kind = .{ .known_label = item.kind },
+            };
     };
     if (s[i] == '=' or s[i] == ':') return assigned(s, i);
     return shape_at(s, i);
@@ -626,7 +645,7 @@ fn shape_at(s: []const u8, i: usize) ?Match {
             if (!std.mem.startsWith(u8, rest, PEM_BEGIN)) return null;
             const line = if (std.mem.findScalar(u8, rest, '\n')) |eol| rest[0..eol] else rest;
             if (std.mem.find(u8, line, PEM_PRIVATE) == null) return null;
-            const whole: Match = .{ .start = i, .end = s.len, .kind = @tagName(Kind.private_key) };
+            const whole: Match = .{ .start = i, .end = s.len, .kind = .{ .shape = .private_key } };
             const end_at = std.mem.find(u8, rest, PEM_END) orelse return whole;
             const close = std.mem.find(
                 u8,
@@ -636,7 +655,7 @@ fn shape_at(s: []const u8, i: usize) ?Match {
             return .{
                 .start = i,
                 .end = i + end_at + PEM_END.len + close + DASHES.len,
-                .kind = @tagName(Kind.private_key),
+                .kind = .{ .shape = .private_key },
             };
         },
         'b', 'B' => {
@@ -645,13 +664,13 @@ fn shape_at(s: []const u8, i: usize) ?Match {
                 return null;
             const run = key_run(s, i + 7, BEARER_EXTRA);
             if (run.mixed and run.end - i - 7 >= BEARER_MIN)
-                return .{ .start = i + 7, .end = run.end, .kind = @tagName(Kind.bearer_token) };
+                return .{ .start = i + 7, .end = run.end, .kind = .{ .shape = .bearer_token } };
             return null;
         },
         'e' => {
             if (!std.mem.startsWith(u8, rest, "eyJ") or !word_start(s, i)) return null;
             const end = jwt_end(s, i) orelse return null;
-            return .{ .start = i, .end = end, .kind = @tagName(Kind.jwt) };
+            return .{ .start = i, .end = end, .kind = .{ .shape = .jwt } };
         },
         'A' => if ((std.mem.startsWith(
             u8,
@@ -663,7 +682,7 @@ fn shape_at(s: []const u8, i: usize) ?Match {
             var e = i + 4;
             while (e < s.len and aws_char(s[e])) e += 1;
             if (e - i == AWS_LEN and (e == s.len or !key_char(s[e])))
-                return .{ .start = i, .end = e, .kind = @tagName(Kind.aws_access_key) };
+                return .{ .start = i, .end = e, .kind = .{ .shape = .aws_access_key } };
         },
         else => {},
     }
@@ -672,7 +691,7 @@ fn shape_at(s: []const u8, i: usize) ?Match {
         if (!std.mem.startsWith(u8, rest, p.prefix)) continue;
         const run = key_run(s, i + p.prefix.len, "");
         if (run.mixed and run.end - i - p.prefix.len >= p.min)
-            return .{ .start = i, .end = run.end, .kind = @tagName(p.kind) };
+            return .{ .start = i, .end = run.end, .kind = .{ .shape = p.kind } };
         return null;
     }
     return null;
@@ -689,7 +708,7 @@ fn assigned(s: []const u8, i: usize) ?Match {
     if (at.quote == 0 and run.end < s.len and (s[run.end] == '(' or s[run.end] == '[' or
         s[run.end] == '{')) return null;
     if (key_char(s[at.value]) and shape_at(s, at.value) != null) return null;
-    return .{ .start = at.value, .end = run.end, .kind = @tagName(at.kind) };
+    return .{ .start = at.value, .end = run.end, .kind = .{ .shape = at.kind } };
 }
 
 const Assigned = struct { value: usize, quote: u8, kind: Kind };
