@@ -1555,7 +1555,9 @@ pub const App = struct {
             if (center.notice) try app.draw_notice(ctx, center);
             if (center.status_lines > 0) try app.draw_status(ctx, center);
         }
-        if (popup != .none and !above) try app.draw_popup(ctx, popup, card_row);
+        const model_popup = popup == .palette and app.palette.level == .models and
+            pixels and app.popup_style == .modal;
+        if (popup != .none and !above and !model_popup) try app.draw_popup(ctx, popup, card_row);
         // The menu, the file list and the grammar notice float above the composer: its box is
         // their parent.
         const width = composer_file.Composer.card_width(&ctx.metrics, center.width);
@@ -1570,7 +1572,7 @@ pub const App = struct {
         });
         const caret_menu = above and popup == .menu and app.popup_style == .modal and
             ctx.metrics.unit == .pixel;
-        if (above and !caret_menu) try app.draw_popup(ctx, popup, card_row);
+        if (above and !caret_menu and !model_popup) try app.draw_popup(ctx, popup, card_row);
         const typed = try app.composer.draw(app.gpa, ctx, .{
             .allow_drop = popup == .none,
             .can_find_files = app.current() != null,
@@ -1585,7 +1587,8 @@ pub const App = struct {
             .width = width,
             .running = app.turn_running(),
         });
-        if (caret_menu and typed.focused) try app.draw_popup(ctx, popup, card_row);
+        // The model picker needs the chip ID declared by the composer footer.
+        if (model_popup or (caret_menu and typed.focused)) try app.draw_popup(ctx, popup, card_row);
         ymui.column_end(ctx);
         ymui.row_end(ctx);
         switch (typed.action) {
@@ -1788,6 +1791,14 @@ pub const App = struct {
 
     /// The popup in a layer (`modal`) or in a bordered box of the flow (`flow`).
     fn draw_popup(app: *App, ctx: *Context, popup: Popup, card_row: ?u32) Error!void {
+        if (popup == .palette and app.palette.level == .models and
+            ctx.metrics.unit == .pixel and app.popup_style == .modal)
+        {
+            if (try app.palette.draw_model_popup(ctx, &app.status)) |action| {
+                app.palette_action(action);
+            }
+            return;
+        }
         var options: ymui.layer.LayerOptions = switch (popup) {
             .none => return,
             .grammars => if (app.grammars.notice())
