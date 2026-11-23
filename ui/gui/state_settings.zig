@@ -122,6 +122,7 @@ pub const Settings = struct {
     tabs_wheel_reverse: bool = false,
     worker_bar_bottom: bool = false,
     reduce_motion: bool = false,
+    chat_rich_blocks: bool = true,
     vsync_off: bool = false,
     spacing: Spacing = .{},
     workers_budget: Budget = .{},

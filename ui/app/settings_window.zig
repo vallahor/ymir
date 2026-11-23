@@ -143,6 +143,7 @@ pub const Window = struct {
         ctx: *Context,
         palette: *Palette,
         status: *const Status,
+        chat_rich_blocks: *bool,
     ) Error!?Action {
         std.debug.assert(window.shown);
         if (window.revision != palette.schema_revision) {
@@ -231,7 +232,14 @@ pub const Window = struct {
             return null;
         }
         const restored = window.restore_next(palette);
-        const chosen = try window.content(ctx, palette, status, sizes, clipped != null);
+        const chosen = try window.content(
+            ctx,
+            palette,
+            status,
+            sizes,
+            clipped != null,
+            chat_rich_blocks,
+        );
         return restored orelse chosen;
     }
 
@@ -532,6 +540,7 @@ pub const Window = struct {
         status: *const Status,
         sizes: Sizes,
         tip: bool,
+        chat_rich_blocks: *bool,
     ) Error!?Action {
         const page = window.schema_page orelse {
             const reserve = sizes.row + (if (tip) sizes.row * 2 else 0);
@@ -556,10 +565,25 @@ pub const Window = struct {
         defer controls.page_column_end(ctx);
         ctx.tab_group_begin(2, false);
         defer ctx.tab_group_end();
+        if (page == .appearance and ctx.metrics.unit == .pixel) {
+            try rich_blocks_row(ctx, chat_rich_blocks);
+        }
         return switch (page) {
             .providers => try @import("settings_providers.zig").draw(ctx, palette, status),
             else => window.schema_rows(ctx, palette, status, page),
         };
+    }
+
+    fn rich_blocks_row(ctx: *Context, enabled: *bool) Error!void {
+        try controls.section_header(ctx, @src(), "Display", .{});
+        const row = try controls.settings_row_begin(ctx, @src(), .{
+            .title = "Rich blocks in chat",
+            .description = "Show charts, plots and tables instead of their source text.",
+            .dirty = !enabled.*,
+        });
+        defer controls.settings_row_end(ctx);
+        if (row.reset) enabled.* = true;
+        _ = try ymui.toggle(ctx, @src(), "", enabled, .{ .tag = "chat_rich_blocks" });
     }
 
     /// The sections and rows of the schema on `page`, or a line that says there are none.
