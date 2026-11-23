@@ -30,9 +30,6 @@ pub const FORK_JOBS = 4;
 pub const LIVE_BYTES: usize = frame.OUTPUT_BYTES_MAX;
 pub const LIVE_LINES: usize = 4096;
 pub const RETRY_MS = 200;
-/// Shutdown waits at most this many rounds of `WAIT_ROUND_NS` for jobs in flight.
-const WAIT_ROUNDS = 6000;
-const WAIT_ROUND_NS: u64 = 10 * std.time.ns_per_ms;
 const DONE_BATCH = 16;
 
 pub const State = enum { free, waiting_ready, running };
@@ -633,9 +630,12 @@ fn fork_write(job: *ForkJob) ForkError!void {
         else => |other| return other,
     };
     errdefer drop_dir(job.io, job.dir);
+    // The host's stop cancels this pool task; a long copy or write then stops too.
+    const interrupt: sqlite.Interrupt = .{ .io = job.io };
     if (job.side != .oracle) {
         var source = try sqlite.Db.open(job.from, .read_only);
         defer source.close();
+        source.interrupt_with(&interrupt);
         var statement = try source.prepare("VACUUM INTO ?");
         defer statement.finalize();
         try statement.bind_text(1, job.to);
@@ -644,6 +644,7 @@ fn fork_write(job: *ForkJob) ForkError!void {
     var refusal: store.Refusal = .{};
     var db = try store.open(.session, job.to, .read_write, &refusal);
     defer db.close();
+    db.interrupt_with(&interrupt);
     if (job.side == .oracle) try store.ensure(db, schema.in_place.agent_message, &refusal);
     try db.begin_immediate();
     errdefer db.rollback();
@@ -667,6 +668,7 @@ fn fork_write(job: *ForkJob) ForkError!void {
         // The oracle runs on main's agent backend (the runner's `backend` row).
         var source = try sqlite.Db.open(job.from, .read_only);
         defer source.close();
+        source.interrupt_with(&interrupt);
         var backend = try source.prepare("SELECT value, at FROM setting WHERE key = 'backend'");
         defer backend.finalize();
         if (try backend.step()) {
@@ -704,25 +706,18 @@ pub fn cancel_all(h: *Host) void {
     }
 }
 
-/// Waits for the jobs that pool threads still hold, then frees every job.
-pub fn wait_all(h: *Host) void {
-    var events: [16]host.Event = undefined;
-    var rounds: u32 = 0;
-    while (rounds < WAIT_ROUNDS and any_running(h)) : (rounds += 1) {
-        const ready = h.loop.wait(&events, WAIT_ROUND_NS) catch break;
-        for (ready) |ev| {
-            if (host.decode(ev.token).kind == .pool_signal) on_pool(h);
-        }
-    }
-    for (&h.jobs) |*job| {
-        if (job.state != .running and job.state != .free) job_free(h, job);
-    }
-}
+/// The time the pool's running jobs get to end after their cancelation at the host's stop.
+pub const POOL_STOP_TIMEOUT_MS = 5_000;
 
-fn any_running(h: *Host) bool {
-    for (&h.jobs) |*job| if (job.state == .running) return true;
-    for (&h.forks) |*job| if (job.state == .running) return true;
-    return host.workers.any_preparing(h);
+/// Cancels the jobs that pool threads still hold, waits for them up to
+/// POOL_STOP_TIMEOUT_MS, then frees every job. On error a pool task can still use its job:
+/// the caller frees nothing the pool can reach.
+pub fn wait_all(h: *Host) host.Pool.StopError!void {
+    try h.pool.stop_timeout(.{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(POOL_STOP_TIMEOUT_MS) } });
+    on_pool(h);
+    for (&h.jobs) |*job| {
+        if (job.state != .free) job_free(h, job);
+    }
 }
 
 const testing = std.testing;
@@ -1284,25 +1279,35 @@ test "host work: a read that waits for its runner and overflows the bridge frees
 test "host work: stopping cancels a running and a queued snapshot before their storage is released" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const t = try TestHost.create();
+    defer t.destroy();
     const ref: Ref = .{ .slot = 0, .gen = 1 };
     const Gate = struct {
         started: std.Io.Event = .unset,
+        /// Never set by the test: only the stop's cancelation ends the wait.
         release: std.Io.Event = .unset,
         timed_out: std.atomic.Value(bool) = .init(false),
         job: *SnapshotJob,
+        held_until_stop: bool = false,
 
         fn read(context: *anyopaque) void {
             const gate: *@This() = @ptrCast(@alignCast(context));
             gate.started.set(testing.io);
-            gate.release.waitTimeout(testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch {
-                gate.timed_out.store(true, .release);
-                return;
+            gate.release.waitTimeout(testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch |err| switch (err) {
+                error.Timeout => {
+                    gate.timed_out.store(true, .release);
+                    return;
+                },
+                error.Canceled => {
+                    // The loop cancelled the slot before the pool's stop reached this task.
+                    gate.held_until_stop = gate.job.cancelled.load(.acquire) and
+                        std.mem.eql(u8, gate.job.session, "s1");
+                },
             };
             snapshot_run(gate.job);
         }
     };
     var gate: Gate = .{ .job = &t.h.jobs[0] };
-    defer t.destroy();
+    // Before `t.destroy`: a failed check does not leave the task waiting.
     defer gate.release.set(testing.io);
     const first = try t.running_job(0, ref, "1");
     const second = try t.running_job(1, ref, "2");
@@ -1327,9 +1332,10 @@ test "host work: stopping cancels a running and a queued snapshot before their s
         try testing.expectEqual(State.running, job.state);
         try testing.expectEqualStrings("s1", job.session);
     }
-    gate.release.set(testing.io);
-    wait_all(&t.h);
+    // Both jobs were cancelled; draining their tokens cannot publish to the loop.
+    try wait_all(&t.h);
     try testing.expect(!gate.timed_out.load(.acquire));
+    try testing.expect(gate.held_until_stop);
     for (t.h.jobs) |job| try testing.expectEqual(State.free, job.state);
     try testing.expectEqual(0, t.pool.in_flight);
 }

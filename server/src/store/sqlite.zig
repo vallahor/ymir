@@ -94,6 +94,12 @@ const c = struct {
     extern fn sqlite3_db_mutex(db: *sqlite3) ?*anyopaque;
     extern fn sqlite3_mutex_enter(mutex: ?*anyopaque) void;
     extern fn sqlite3_mutex_leave(mutex: ?*anyopaque) void;
+    extern fn sqlite3_progress_handler(
+        db: *sqlite3,
+        instructions: c_int,
+        callback: ?*const fn (context: ?*anyopaque) callconv(.c) c_int,
+        context: ?*anyopaque,
+    ) void;
 };
 
 /// One error per primary result code that a caller can act on; the rest is `Sqlite`.
@@ -172,6 +178,37 @@ pub fn sleep_ms(ms: u31) void {
 /// The longest statement text `prepare` accepts; SQLite takes the length as a C int.
 pub const SQL_BYTES_MAX: u32 = std.math.maxInt(i32);
 
+/// The virtual machine instructions between two checks of an `Interrupt`.
+const INTERRUPT_INSTRUCTIONS: c_int = 1000;
+
+/// What stops a long statement from another thread. `io`: the cancelation of the task that
+/// runs the statement; `flag`: set by another thread. A stopped statement fails with
+/// error.Interrupted.
+pub const Interrupt = struct {
+    io: ?std.Io = null,
+    flag: ?*const std.atomic.Value(bool) = null,
+
+    pub fn requested(interrupt: *const Interrupt) bool {
+        if (interrupt.flag) |flag| {
+            if (flag.load(.acquire)) return true;
+        }
+        const io = interrupt.io orelse return false;
+        io.checkCancel() catch |err| switch (err) {
+            error.Canceled => {
+                // Keep the request: the task's next cancelation point sees it too.
+                io.recancel();
+                return true;
+            },
+        };
+        return false;
+    }
+
+    fn progress(context: ?*anyopaque) callconv(.c) c_int {
+        const interrupt: *const Interrupt = @ptrCast(@alignCast(context.?));
+        return @intFromBool(interrupt.requested());
+    }
+};
+
 pub const Db = struct {
     /// The C handle, owned by this value until `close`.
     handle: *c.sqlite3,
@@ -206,6 +243,12 @@ pub const Db = struct {
     /// The message of the last failed call on this connection. Valid until the next call.
     pub fn error_message(db: Db) []const u8 {
         return std.mem.span(c.sqlite3_errmsg(db.handle));
+    }
+
+    /// Statements on this connection stop when `interrupt` asks for it. `interrupt` must
+    /// stay valid until the connection closes.
+    pub fn interrupt_with(db: Db, interrupt: *const Interrupt) void {
+        c.sqlite3_progress_handler(db.handle, INTERRUPT_INSTRUCTIONS, Interrupt.progress, @constCast(interrupt));
     }
 
     pub fn busy_timeout(db: Db, timeout_ms: u31) Error!void {

@@ -34,6 +34,10 @@ pub const Pool = struct {
     /// The tasks; each runs jobs from the queue until it is empty.
     group: std.Io.Group = .init,
     tasks_max: u32,
+    /// The task that cancels and joins `group` for `stop_timeout`; null: none runs.
+    joiner: ?std.Io.Future(void) = null,
+    /// Set by the joiner when every task of `group` ended.
+    joined: std.Io.Event = .unset,
 
     mutex: std.Io.Mutex = .init,
     stopping: bool = false,
@@ -76,14 +80,50 @@ pub const Pool = struct {
         };
     }
 
-    /// Runs on the loop thread. Waits for the queued and running jobs to end.
-    pub fn deinit(self: *Pool) void {
+    pub const StopError = error{ Timeout, Canceled, ConcurrencyUnavailable };
+
+    /// Runs on the loop thread. Closes admission, cancels the running jobs and waits for all
+    /// tasks until `timeout`. Finished tokens remain available to the owner. On error a task
+    /// can still run: the pool and every job context stay in use. The owner can call it again
+    /// or end the process; it never frees them.
+    pub fn stop_timeout(self: *Pool, timeout: std.Io.Timeout) StopError!void {
         self.mutex.lockUncancelable(self.io);
         self.stopping = true;
         self.mutex.unlock(self.io);
+        if (self.joiner == null) {
+            if (self.group.token.load(.acquire) == null) return;
+            self.joined = .unset;
+            self.joiner = try self.io.concurrent(cancel_and_join, .{self});
+        }
+        try self.joined.waitTimeout(self.io, timeout);
+        self.joiner.?.await(self.io);
+        self.joiner = null;
+    }
+
+    fn cancel_and_join(self: *Pool) void {
+        self.group.cancel(self.io);
+        self.joined.set(self.io);
+    }
+
+    /// Closes admission and joins all tasks with no time limit. Finished tokens remain
+    /// available to the owner.
+    pub fn stop(self: *Pool) void {
+        self.mutex.lockUncancelable(self.io);
+        self.stopping = true;
+        self.mutex.unlock(self.io);
+        // A `stop_timeout` that timed out left its joiner: it ends when the tasks end.
+        if (self.joiner) |*joiner| {
+            joiner.await(self.io);
+            self.joiner = null;
+            return;
+        }
         self.group.await(self.io) catch |err| switch (err) {
             error.Canceled => self.io.recancel(),
         };
+    }
+
+    pub fn deinit(self: *Pool) void {
+        self.stop();
         self.loop.signal_unregister(self.signal_id) catch unreachable;
         self.gpa.free(self.jobs);
         self.gpa.free(self.done);
@@ -170,6 +210,70 @@ pub const Pool = struct {
 
 const testing = std.testing;
 const SystemClock = @import("../clock.zig").SystemClock;
+
+const Gate = struct {
+    started: std.Io.Event = .unset,
+    release: std.Io.Event = .unset,
+    cancelled: bool = false,
+
+    /// Waits for `release` at a cancelation point.
+    fn wait(context: *anyopaque) void {
+        const self: *Gate = @ptrCast(@alignCast(context));
+        self.started.set(testing.io);
+        self.release.waitTimeout(testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch |err| {
+            self.cancelled = err == error.Canceled;
+        };
+    }
+
+    /// Waits for `release` and ignores cancelation, as a blocking C call does.
+    fn hold(context: *anyopaque) void {
+        const self: *Gate = @ptrCast(@alignCast(context));
+        self.started.set(testing.io);
+        self.release.waitUncancelable(testing.io);
+    }
+};
+
+fn seconds(count: i64) std.Io.Timeout {
+    return .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(count) } };
+}
+
+test "loop pool: stop cancels an executing job before it returns the token" {
+    var system: SystemClock = .init(testing.io);
+    var loop = try Loop.init(testing.allocator, testing.io, system.clock(), .{});
+    defer loop.deinit();
+    var pool = try Pool.init(testing.allocator, testing.io, &loop, 100, .{});
+    defer pool.deinit();
+    var gate: Gate = .{};
+    try pool.submit(.{ .run = Gate.wait, .context = &gate, .token = 7 });
+    try gate.started.waitTimeout(testing.io, seconds(2));
+    try pool.stop_timeout(seconds(2));
+    try testing.expect(gate.cancelled);
+    var tokens: [1]Token = undefined;
+    try testing.expectEqualSlices(Token, &.{7}, pool.take_done(&tokens));
+    try testing.expectError(error.Stopping, pool.submit(.{ .run = Gate.wait, .context = &gate, .token = 8 }));
+}
+
+test "loop pool: a stop timeout keeps the context of a job that still runs" {
+    var system: SystemClock = .init(testing.io);
+    var loop = try Loop.init(testing.allocator, testing.io, system.clock(), .{});
+    defer loop.deinit();
+    var pool = try Pool.init(testing.allocator, testing.io, &loop, 100, .{});
+    defer pool.deinit();
+    var gate: Gate = .{};
+    // Before `pool.deinit`: a failed check does not leave the task blocked.
+    defer gate.release.set(testing.io);
+    try pool.submit(.{ .run = Gate.hold, .context = &gate, .token = 9 });
+    try gate.started.waitTimeout(testing.io, seconds(2));
+    const short: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(20) } };
+    try testing.expectError(error.Timeout, pool.stop_timeout(short));
+    // The job still owns its context and its token.
+    var tokens: [1]Token = undefined;
+    try testing.expectEqual(0, pool.take_done(&tokens).len);
+    try testing.expectEqual(1, pool.in_flight);
+    gate.release.set(testing.io);
+    try pool.stop_timeout(seconds(2));
+    try testing.expectEqualSlices(Token, &.{9}, pool.take_done(&tokens));
+}
 
 const Square = struct {
     input: u64,
