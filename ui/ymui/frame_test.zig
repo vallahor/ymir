@@ -269,6 +269,19 @@ test "ymui frame: round a no-wrap label once, not once per word" {
     try std.testing.expectApproxEqAbs(25.0, try first_text_width(words), 0.001);
 }
 
+test "ymui frame: a button fits its complete caption on the pixel grid" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var m: Metrics = .pixels(.{ .width = 200, .height = 60 }, 1);
+    m.density = 2;
+    var scaled: ScaledRenderer = .{ .t = .init(gpa, m), .factor = 1.025 };
+    defer scaled.t.deinit();
+    var clicks: u32 = 0;
+    const frame = try renderer.run_frame(ctx, &scaled, OneButton{ .clicks = &clicks });
+    // "go" advances 16.4 logical points before the completed caption is rounded.
+    try std.testing.expectApproxEqAbs(16.5, try first_text_width(frame), 0.001);
+}
+
 const OneButton = struct {
     clicks: *u32,
 
