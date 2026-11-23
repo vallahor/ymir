@@ -837,7 +837,6 @@ fn attempt(
     }
     var parser: adapter.Parser = .init(gpa, descriptor.wire);
     defer parser.deinit();
-    var forwarded: u32 = 0;
     // Each pass reads at least one byte or ends; the stream limit of the framer bounds it.
     while (true) {
         if (abort.is_set()) return cancel(&parser, sink, outcome);
@@ -851,13 +850,7 @@ fn attempt(
                 if (abort.is_set()) return cancel(&parser, sink, outcome);
                 http.rc = .receive;
                 const cause = response.bodyErr() orelse error.ReadFailed;
-                if (forwarded == 0) return transport_failure(arena, "read", cause);
-                sink.send(.{ .@"error" = .{
-                    .class = .permanent,
-                    .message = "the connection failed during the stream",
-                } });
-                outcome.failed = true;
-                return .done;
+                return transport_failure(arena, "read", cause);
             },
         };
         if (outcome.first_frame_ns == 0) outcome.first_frame_ns = elapsed(io, start);
@@ -872,7 +865,6 @@ fn attempt(
                     outcome.first_data_ns = elapsed(io, start);
                 if (event == .@"error") outcome.failed = true;
                 sink.send(named(event, request, descriptor));
-                forwarded += 1;
             }
         }
     }
@@ -881,7 +873,6 @@ fn attempt(
         for (events) |event| {
             if (event == .@"error") outcome.failed = true;
             sink.send(named(event, request, descriptor));
-            forwarded += 1;
         }
     }
     for (try parser.finish()) |event| {

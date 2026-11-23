@@ -919,7 +919,14 @@ fn call_fake(
     try detached.await(io);
     client.deinit();
     client = .{ .allocator = gpa, .io = io };
-    try serving.await(io);
+    if (outcome.attempts >= replies.len) {
+        try serving.await(io);
+    } else {
+        serving.cancel(io) catch |err| switch (err) {
+            error.Canceled => {},
+            else => |other| return other,
+        };
+    }
     var bodies_equal = true;
     for (server.bodies.items) |body| {
         if (!std.mem.eql(u8, body, server.bodies.items[0])) bodies_equal = false;
@@ -1057,6 +1064,29 @@ test "providers transport: a passing 503 is sent again after 2 s with the same b
     try testing.expectEqualStrings(
         "retry_start 1/4 2000ms transient \"HTTP 503: busy\"\n" ++ STREAMS[0].events ++
             "retry_end ok 1 transient\n",
+        collector.out.written(),
+    );
+}
+
+test "providers transport: a cut after a text delta sends the same request again" {
+    var collector: Collector = .{ .out = .init(testing.allocator) };
+    defer collector.out.deinit();
+    var pace: Pace = .{};
+    const replies: []const fake.Reply = &.{
+        .{ .cut = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"cut\"}}]}\n\n" },
+        .{ .recorded = STREAMS[3].bytes },
+    };
+    const target = descriptor.find("openai").?;
+    const result = try call_fake(replies, target, &collector, pace.options(.{}), 0);
+    try testing.expectEqual(2, result.requests);
+    try testing.expect(result.bodies_equal);
+    try testing.expectEqualSlices(u32, &.{2000}, pace.waited());
+    try testing.expect(!result.outcome.failed);
+    try testing.expectEqualStrings(
+        "text_delta \"cut\"\n" ++
+            "retry_start 1/4 2000ms transient " ++
+            "\"transport failure (read): HttpChunkTruncated\"\n" ++
+            STREAMS[3].events ++ "retry_end ok 1 transient\n",
         collector.out.written(),
     );
 }

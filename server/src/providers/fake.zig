@@ -99,6 +99,8 @@ pub const Reply = union(enum) {
     script: Script,
     /// Recorded stream bytes, sent as they are.
     recorded: []const u8,
+    /// An SSE body whose connection closes before the final HTTP chunk.
+    cut: []const u8,
     /// A failure: the status, its body and its headers (`retry-after`, a usage window).
     status: struct {
         code: u16,
@@ -279,7 +281,9 @@ pub const Server = struct {
             const has_result = std.mem.find(u8, body, "\"role\":\"tool\"") != null;
             const index = (try server.claim(io, gpa, body)) orelse return;
             defer server.responded(io);
-            try server.respond(io, gpa, &request, server.replies[index], has_result);
+            const reply = server.replies[index];
+            try server.respond(io, gpa, &request, reply, has_result);
+            if (reply == .cut) return;
         }
     }
 
@@ -359,11 +363,11 @@ pub const Server = struct {
                     error.ReadFailed => {},
                 };
             },
-            .script, .recorded => {
+            .script, .recorded, .cut => {
                 var stream_bytes: std.Io.Writer.Allocating = .init(gpa);
                 defer stream_bytes.deinit();
                 const bytes = switch (reply) {
-                    .recorded => |recorded| recorded,
+                    .recorded, .cut => |recorded| recorded,
                     .script => |script| blk: {
                         try write_script(&stream_bytes.writer, script, has_result);
                         break :blk stream_bytes.written();
@@ -388,6 +392,7 @@ pub const Server = struct {
                         try io.sleep(.fromMilliseconds(server.frame_delay_ms), .awake);
                     }
                 }
+                if (reply == .cut) return;
                 try out.end();
                 try request.server.out.flush();
             },
