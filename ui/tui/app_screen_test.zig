@@ -539,7 +539,7 @@ test "tui app: an approval card opens and y answers it; the gear opens settings"
     const click_gear = std.fmt.comptimePrint("\x1b[<0;1;{d}M\x1b[<0;1;{d}m", .{ ROWS, ROWS });
     try run.write(click_gear);
     // The gear opens the Settings window. `/` goes to its search; Enter jumps to the first hit.
-    try run.wait_for("Search  /");
+    try run.wait_for("Search settings");
     try run.write("/search");
     try run.wait_for("File search backend");
     try run.write("\r");

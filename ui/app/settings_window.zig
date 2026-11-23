@@ -370,7 +370,7 @@ pub const Window = struct {
         });
         defer ymui.box_end(ctx);
         const query = window.bytes[0..window.len];
-        const label = if (query.len > 0) query else if (focused) "Search settings" else "Search  /";
+        const label = if (query.len > 0) query else "Search settings";
         _ = try ymui.label(ctx, @src(), label, .{
             .color = if (query.len == 0) .muted else .strong,
             .wrap = .none,
@@ -613,10 +613,18 @@ pub const Window = struct {
                 },
             }
         }
-        if (!shown) _ = try ymui.label(ctx, @src(), EMPTY_PAGE, .{
-            .tag = "settings_empty",
-            .color = .muted,
-        });
+        if (!shown) {
+            // The reference's section of the page, with no rows under it until the server has keys.
+            const heading: ?[]const u8 = switch (page) {
+                .context => "Context summary",
+                else => null,
+            };
+            if (heading) |text| try controls.section_header(ctx, @src(), text, .{});
+            _ = try ymui.label(ctx, @src(), EMPTY_PAGE, .{
+                .tag = "settings_empty",
+                .color = .muted,
+            });
+        }
         return chosen;
     }
 
