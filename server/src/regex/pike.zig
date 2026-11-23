@@ -1795,6 +1795,7 @@ fn add_thread(gpa: Allocator, m: *Machine, p: *const Program, len: usize, saved_
         const top = m.stack.pop().?;
         var pc: usize = top.pc;
         var saved = top.saved;
+        // bounded: each pass marks a new pc in the busy map or ends
         resolve: while (true) {
             const slot = pc >> 6;
             const bit = @as(u64, 1) << @intCast(pc & 63);

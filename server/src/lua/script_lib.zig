@@ -324,6 +324,7 @@ fn fs_sha256(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     var buffer: [64 * 1024]u8 = undefined;
     var reader = file.readerStreaming(io, &.{});
     var total: u64 = 0;
+    // Bounded by SHA256_BYTES_MAX: a larger file fails.
     while (true) {
         const count = reader.interface.readSliceShort(&buffer) catch |e| return fail(ev, path, e);
         if (count == 0) break;
@@ -1071,6 +1072,7 @@ fn pty_kill(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
 fn env_extra(ev: *Eval, t: TableId, name_of_call: []const u8) Error![]const [2][]const u8 {
     var pairs: std.ArrayList([2][]const u8) = .empty;
     var key = NIL;
+    // Each pass takes one key of t: bounded by Child.ENV_MAX.
     while (true) {
         const n = value.table_next(&ev.o, t, key) orelse return lib.arg_error(ev, 1, name_of_call, "env changed during the call");
         if (n.k.kind == .nil) break;

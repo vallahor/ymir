@@ -3320,6 +3320,7 @@ fn wait_job(c: Call, t: TableId, seconds: i64, every: f64) LuaFailure![]const Va
     var extensions: i64 = 0;
     var first = true;
     var polls: u32 = 0;
+    // Bounded by WAIT_POLLS_MAX polls and max_secs.
     while (true) : (polls += 1) {
         elapsed = @max(elapsed, try seconds_since(c, job, start_ms));
         var log = try job_log(c, path, max_secs, elapsed);

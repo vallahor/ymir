@@ -121,6 +121,7 @@ fn lib_remove(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 fn collect(ev: *Eval, fv: Value) Error!Value {
     const list = try value.new_table(&ev.o, ev.arena, 0, .none);
     var n: i64 = 0;
+    // Bounded by TABLE_MAX: the item after it throws.
     while (true) : (n += 1) {
         const r = try eval.call_value(ev, fv, &.{});
         const v = if (r.len > 0) r[0] else NIL;
@@ -314,11 +315,13 @@ fn sort_partition(s: *const SortState, lo: i64, up: i64) Error!i64 {
     const p = sget(s, up - 1);
     // i only grows and j only falls, and each stops at a range end: bounded by up - lo.
     while (true) {
+        // i only grows; the throw at up - 1 ends it.
         while (true) {
             i += 1;
             if (!try sort_lt(s, sget(s, i), p)) break;
             if (i == up - 1) return eval.throw(s.ev, "invalid order function for sorting");
         }
+        // j only falls; the throw below i ends it.
         while (true) {
             j -= 1;
             if (!try sort_lt(s, p, sget(s, j))) break;
