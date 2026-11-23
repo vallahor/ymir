@@ -434,7 +434,7 @@ pub const Renderer = struct {
         };
         if (!cached) {
             try backend.clear(r.theme.rgba(.background));
-            try paint.paint(frame, &backend, resources, r.scale, r.theme.rgba(.text));
+            try paint.paint(frame, &backend, resources, r.scale, frame.caret_color);
         }
         r.zone_end(.paint, paint_start);
         if (cached) {
@@ -535,7 +535,7 @@ pub const Renderer = struct {
         r.primitives.reset(view);
         const hint = scroll_hint.resolve(frame, r.scale.density, view);
         var recorder: Recorder = .{ .list = &r.primitives, .backend = b, .hint = hint };
-        try paint.paint(frame, &recorder, resources, r.scale, r.theme.rgba(.text));
+        try paint.paint(frame, &recorder, resources, r.scale, frame.caret_color);
         if (r.atlas.coverage_generation != coverage_generation or r.primitives.overflow) {
             r.grid.invalidate();
             r.last_paint.fallback = true;

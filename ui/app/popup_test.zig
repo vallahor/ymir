@@ -592,6 +592,7 @@ test "app themes: the picker shows its chip and placeholder; names match in any 
     try screen.init(cells);
     defer screen.deinit();
     const app = &screen.app;
+    app.take_setting(.{ .key = "theme", .value = .{ .string = "catppuccin_mocha" } });
     try open_themes(&screen);
     try testing.expect(screen.ctx.find_tag("theme_chip") != null);
     try testing.expect(screen.ctx.find_tag("theme_placeholder") != null);
@@ -624,6 +625,7 @@ test "app themes: an arrow shows the theme at once; Escape shows the theme in fo
     try screen.init(cells);
     defer screen.deinit();
     const app = &screen.app;
+    app.take_setting(.{ .key = "theme", .value = .{ .string = "catppuccin_mocha" } });
     try open_themes(&screen);
     try testing.expectEqual(background_of(.catppuccin_mocha), background(&screen));
     try screen.t.press_key(.up, .{});
@@ -649,6 +651,7 @@ test "app themes: Enter writes the theme; the server's value keeps it" {
     try screen.init(cells);
     defer screen.deinit();
     const app = &screen.app;
+    app.take_setting(.{ .key = "theme", .value = .{ .string = "catppuccin_mocha" } });
     try open_themes(&screen);
     try screen.t.press_key(.up, .{});
     try screen.t.press_key(.enter, .{});
@@ -688,16 +691,16 @@ test "app themes: a theme this front end does not list shows the default and a n
     const app = &screen.app;
     app.take_setting(.{ .key = "theme", .value = .{ .string = "nope" } });
     try screen.settle();
-    try testing.expectEqual(ymui.themes.ThemeId.catppuccin_mocha, app.status.theme());
-    const unknown = "theme nope is not a theme here: Catppuccin Mocha shows";
+    try testing.expectEqual(ymui.themes.ThemeId.targino, app.status.theme());
+    const unknown = "theme nope is not a theme here: Targino shows";
     try testing.expectEqualStrings(unknown, app.composer.notice());
     // A window has no terminal colors.
     app.take_setting(.{ .key = "theme", .value = .{ .string = "terminal" } });
     try screen.settle();
-    try testing.expectEqual(ymui.themes.ThemeId.catppuccin_mocha, app.status.theme());
-    const terminal = "theme terminal is not a theme here: Catppuccin Mocha shows";
+    try testing.expectEqual(ymui.themes.ThemeId.targino, app.status.theme());
+    const terminal = "theme terminal is not a theme here: Targino shows";
     try testing.expectEqualStrings(terminal, app.composer.notice());
-    try testing.expectEqual(background_of(.catppuccin_mocha), background(&screen));
+    try testing.expectEqual(background_of(.targino), background(&screen));
     // A terminal has them; its default is its own colors.
     app.status.host = .terminal;
     try testing.expectEqual(ymui.themes.ThemeId.terminal, app.status.theme());

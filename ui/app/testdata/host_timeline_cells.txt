@@ -1,9 +1,9 @@
 frame cell 80x16
 rectangle 0,0 80x16 color=background radius=none tag=app
-scissor_start 33,0 13x1
-text 34,0 11x1 role=ui color=strong "New session"
+scissor_start 36,0 7x1
+text 37,0 5x1 role=ui color=strong "hello"
 scissor_end 0,0 0x0
-text 46,0 1x1 role=ui color=muted "⋯" icon=more
+text 43,0 1x1 role=ui color=muted "⋯" icon=more
 rectangle 77,0 2x1 color=surface radius=round tag=panel_pair
 text 77,0 1x1 role=ui color=muted "◧" icon=panel_left
 text 78,0 1x1 role=ui color=muted "◨" icon=panel_right

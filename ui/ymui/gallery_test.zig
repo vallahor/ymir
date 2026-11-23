@@ -51,9 +51,9 @@ test "ymui gallery: both text button hit boxes contain the full horizontal inset
         // The transparent controls have hit boxes even where they paint no background.
         const Target = struct { []const u8, f32, f32, f32, f32 };
         const controls = [_]Target{
-            .{ "save", 24, 122, 56, 28 },   .{ "cancel", 90, 122, 72, 28 },
-            .{ "off", 172, 122, 48, 28 },   .{ "add", 230, 122, 28, 28 },
-            .{ "wrap", 24, 168, 124, 20 },  .{ "compact", 158, 171, 69, 14 },
+            .{ "save", 24, 122, 56, 28 },  .{ "cancel", 90, 122, 72, 28 },
+            .{ "off", 172, 122, 48, 28 },  .{ "add", 230, 122, 28, 28 },
+            .{ "wrap", 24, 168, 124, 20 }, .{ "compact", 158, 171, 69, 14 },
             .{ "mode", 24, 202, 160, 28 },
         };
         // The field inset is 6 physical pixels, so the fields and the rows below them move.

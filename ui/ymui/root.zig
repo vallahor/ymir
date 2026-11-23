@@ -31,6 +31,7 @@ pub const scroll = @import("scroll.zig");
 pub const text_wrap = @import("text_wrap.zig");
 pub const toast_card = @import("toast_card.zig");
 pub const gallery = @import("gallery.zig");
+pub const GalleryKit = @import("gallery_kit.zig");
 pub const renderer = @import("renderer.zig");
 pub const cells = @import("cells.zig");
 pub const capture = @import("capture.zig");
