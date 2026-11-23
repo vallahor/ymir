@@ -41,7 +41,7 @@ text 272,66 176x16 role=ui color=muted "Send a prompt to start"
 composer_hill 563,168 32x18
 text 572,172 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
 scissor_start 268,186 622x100
-rectangle 268,186 622x100 color=background radius=pill tag=prompt_card
+rectangle 268,186 622x100 color=input radius=pill tag=prompt_card
 scissor_start 274,190 610x60
 text 280,196 56x16 role=ui color=text "Fix the"
 text 280,212 48x16 role=ui color=text "parser"

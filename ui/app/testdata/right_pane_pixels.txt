@@ -53,7 +53,7 @@ text 272,66 176x16 role=ui color=muted "Send a prompt to start"
 composer_hill 542,772 32x18
 text 551,776 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
 scissor_start 268,790 580x96
-rectangle 268,790 580x96 color=background radius=pill tag=prompt_card
+rectangle 268,790 580x96 color=input radius=pill tag=prompt_card
 scissor_start 274,794 568x56
 scissor_end 0,0 0x0
 scissor_start 268,850 580x36
@@ -67,7 +67,7 @@ scissor_start 773,850 28x28
 text 779,856 16x16 role=ui color=muted "♪" icon=mic
 scissor_end 0,0 0x0
 scissor_start 812,850 28x28
-rectangle 812,850 28x28 color=border radius=pill tag=send
+rectangle 812,850 28x28 color=off radius=pill tag=send
 text 818,856 16x16 role=ui color=surface "↑" icon=arrow_up
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0

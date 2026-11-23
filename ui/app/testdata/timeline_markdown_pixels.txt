@@ -71,7 +71,7 @@ scissor_end 0,0 0x0
 composer_hill 465,592 32x18
 text 474,596 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
 scissor_start 172,610 618x96
-rectangle 172,610 618x96 color=background radius=pill tag=prompt_card
+rectangle 172,610 618x96 color=input radius=pill tag=prompt_card
 scissor_start 178,614 606x56
 scissor_end 0,0 0x0
 scissor_start 172,670 618x36
@@ -85,7 +85,7 @@ scissor_start 715,670 28x28
 text 721,676 16x16 role=ui color=muted "♪" icon=mic
 scissor_end 0,0 0x0
 scissor_start 754,670 28x28
-rectangle 754,670 28x28 color=border radius=pill tag=send
+rectangle 754,670 28x28 color=off radius=pill tag=send
 text 760,676 16x16 role=ui color=surface "↑" icon=arrow_up
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0

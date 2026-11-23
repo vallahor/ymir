@@ -1636,7 +1636,7 @@ fn expect_toast_record(
                 found_fill = true;
             },
             .border => |border| if (std.meta.eql(item.box, card)) {
-                try testing.expectEqual(theme.colors.get(.focus), border.color);
+                try testing.expectEqual(theme.colors.get(.border_focus), border.color);
                 found_border = true;
             },
             .text => |label| {
@@ -1682,6 +1682,42 @@ test "app toasts: the card keeps text and the dismiss target inside both pixel s
         try expect_toast_record(.{ .gallery = &gallery }, density, "toast_close", "save", "Saved");
         try testing.expectEqualSlices(ymui.gallery.Action, &.{.toast_close}, gallery.log());
     }
+}
+
+test "app toasts: each card casts one shadow and only failures use a danger outline" {
+    var app: App = undefined;
+    try fixed_app(&app);
+    defer app.deinit();
+    app.toasts.push(.info, "Ready", toasts_file.FOREVER_MS);
+    app.toasts.observe_disk(15 << 30);
+    app.toasts.push_error("Failed", 0);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, pixels_wide);
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    const frame = try ymui.renderer.run_frame(ctx, &t, &app);
+    var shadows: u32 = 0;
+    var edges: u32 = 0;
+    for (frame.commands, 0..) |item, i| {
+        if (item.kind == .custom and item.kind.custom == .popup_shadow) {
+            const next = frame.commands[i + 1];
+            try testing.expect(next.kind == .rectangle);
+            try testing.expectEqual(item.box, next.box);
+            try testing.expectEqual(36, next.box.height);
+            try testing.expectEqual(8, item.kind.custom.popup_shadow.radius);
+            shadows += 1;
+        }
+        if (item.kind != .border) continue;
+        const data = frame.user_data(&item) orelse continue;
+        if (!std.mem.eql(u8, frame.bytes(data.tag), "toast")) continue;
+        const color: ymui.command.ColorToken = if (edges == 2) .danger else .border_focus;
+        try testing.expectEqual(color, data.border_color);
+        try testing.expectEqual(ctx.options.theme.rgba(color), item.kind.border.color);
+        edges += 1;
+    }
+    try testing.expectEqual(3, shadows);
+    try testing.expectEqual(3, edges);
 }
 
 test "app toasts: a repeat extends only the last matching failure" {

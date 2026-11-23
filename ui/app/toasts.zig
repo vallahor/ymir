@@ -204,8 +204,7 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
         if (toast.until_ms < FOREVER_MS) ctx.wake_at(toast.until_ms, @src());
         const border: ymui.command.ColorToken = switch (toast.kind) {
             .failure => .danger,
-            .info => if (pixel) .focus else .border,
-            .disk => .focus,
+            .info, .disk => .border_focus,
         };
         const key: ymui.id.Key = .{ .number = at };
         const card: ymui.element.BoxOptions = if (pixel)

@@ -44,7 +44,7 @@ scissor_end 0,0 0x0
 scissor_start 280,370 598x20
 scissor_end 0,0 0x0
 scissor_start 268,390 622x96
-rectangle 268,390 622x96 color=background radius=pill tag=prompt_card
+rectangle 268,390 622x96 color=input radius=pill tag=prompt_card
 scissor_start 274,394 610x56
 scissor_end 0,0 0x0
 scissor_start 268,450 622x36
@@ -58,7 +58,7 @@ scissor_start 815,450 28x28
 text 821,456 16x16 role=ui color=muted "♪" icon=mic
 scissor_end 0,0 0x0
 scissor_start 854,450 28x28
-rectangle 854,450 28x28 color=border radius=pill tag=send
+rectangle 854,450 28x28 color=off radius=pill tag=send
 text 860,456 16x16 role=ui color=surface "↑" icon=arrow_up
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0

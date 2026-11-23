@@ -62,6 +62,180 @@ const Screen = struct {
     }
 };
 
+fn expect_prompt_card(screen: *Screen, focused: bool) !void {
+    const ctx = screen.ctx;
+    const card = ctx.find_tag("prompt_card") orelse return error.MissingCard;
+    const edge_token: ymui.command.ColorToken = if (focused) .focus else .border;
+    const width: u16 = if (focused) 2 else 1;
+    var fill_seen = false;
+    var edge_seen = false;
+    for (ctx.commands.items) |cmd| {
+        if (cmd.data == .none) continue;
+        const data = ctx.data.items[@backingInt(cmd.data)];
+        if (data.id != card) continue;
+        switch (cmd.kind) {
+            .rectangle => |rect| {
+                try testing.expectEqual(.input, data.color);
+                try testing.expectEqual(ctx.options.theme.rgba(.input), rect.color);
+                fill_seen = true;
+            },
+            .border => |border| {
+                try testing.expectEqual(edge_token, data.border_color);
+                try testing.expectEqual(ctx.options.theme.rgba(edge_token), border.color);
+                try testing.expectEqual(ymui.command.Sides{
+                    .top = width,
+                    .bottom = width,
+                    .left = width,
+                    .right = width,
+                }, border.width);
+                edge_seen = true;
+            },
+            else => {},
+        }
+    }
+    try testing.expect(fill_seen and edge_seen);
+}
+
+fn hover(screen: *Screen, tag: []const u8) !void {
+    // Leave the last owner: a click mutes its tip until the next hover.
+    try screen.t.move_to(screen.ctx, "prompt");
+    try screen.settle();
+    try screen.t.move_to(screen.ctx, tag);
+    try screen.settle();
+    screen.t.clock_ms += 500;
+    try screen.settle();
+}
+
+fn expect_tip(screen: *Screen, tag: []const u8, tip: []const u8) !void {
+    try hover(screen, tag);
+    const ctx = screen.ctx;
+    const owner = ctx.box_of(ctx.find_tag(tag).?).?;
+    for (ctx.commands.items) |cmd| {
+        if (cmd.z != ymui.layer.Layer.tooltip.z() or cmd.kind != .text) continue;
+        try testing.expectEqualStrings(tip, ctx.event_text(cmd.kind.text.text));
+        try testing.expect(cmd.box.y + cmd.box.height <= owner.y);
+        return;
+    }
+    return error.MissingTooltip;
+}
+
+test "composer record: focus changes the ring; send explains and performs its action" {
+    for ([_]f32{ 1, 2 }) |density| {
+        var screen: Screen = .{};
+        try screen.init(pixels.with_density(density));
+        defer screen.deinit();
+        try expect_prompt_card(&screen, true);
+        try testing.expectEqual(screen.ctx.find_tag("prompt").?, screen.ctx.caret_owner);
+        const off = "color=off radius=pill tag=send";
+        try testing.expect(std.mem.find(u8, screen.t.recorded(), off) != null);
+        try expect_tip(&screen, "send", "Type a prompt to send it");
+        try screen.t.click_tag(screen.ctx, "send");
+        try screen.settle();
+        try testing.expectEqual(app_file.Intent.none, screen.app.take_intent());
+        screen.app.focus = .timeline;
+        try screen.settle();
+        try expect_prompt_card(&screen, false);
+        try testing.expectEqual(null, screen.ctx.extras.caret);
+        screen.app.composer.set_text("go");
+        try screen.settle();
+        try screen.t.click_tag(screen.ctx, "send");
+        try screen.settle();
+        try testing.expectEqual(app_file.Intent{ .submit = .queue }, screen.app.take_intent());
+    }
+}
+
+test "prompt footer: explain unavailable controls and distinguish queue, stop and shell" {
+    var screen: Screen = .{};
+    try screen.init(pixels);
+    defer screen.deinit();
+    const app = &screen.app;
+    for ([_][]const u8{ "attach", "mic" }, [_][]const u8{
+        "Attachments are unavailable", "Voice input is unavailable",
+    }) |tag, reason| {
+        try expect_tip(&screen, tag, reason);
+        try screen.t.click_tag(screen.ctx, tag);
+        try screen.settle();
+        try testing.expectEqual(app_file.Intent.none, app.take_intent());
+    }
+    app.composer.set_text("go");
+    try screen.settle();
+    try expect_tip(&screen, "send", "Send prompt");
+    app.timeline.turn_status = .running;
+    try screen.settle();
+    try expect_tip(&screen, "send", "Queue prompt for the running turn");
+    const hint = "role=small color=faint_text \"Send to queue\" tag=prompt_hint";
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), hint) != null);
+    try screen.t.click_tag(screen.ctx, "send");
+    try screen.settle();
+    try testing.expectEqual(app_file.Intent{ .submit = .queue }, app.take_intent());
+    // Only a typed prefix opens a shell line; set_text clears it.
+    app.composer.set_text("! ");
+    app.composer.typed_prefix = 1;
+    try screen.settle();
+    try expect_tip(&screen, "send", "Type a command after the prefix");
+    try screen.t.click_tag(screen.ctx, "send");
+    try screen.settle();
+    try testing.expectEqual(app_file.Intent.none, app.take_intent());
+    app.composer.set_text("!pwd");
+    app.composer.typed_prefix = 1;
+    try screen.settle();
+    try expect_tip(&screen, "send", "Run shell command");
+    try testing.expect(screen.ctx.find_tag("prompt_hint") == null);
+    app.composer.set_text("");
+    try screen.settle();
+    try expect_tip(&screen, "stop", "Interrupt the running turn");
+    try screen.t.click_tag(screen.ctx, "stop");
+    try screen.settle();
+    try testing.expectEqual(app_file.Intent.interrupt, app.take_intent());
+}
+
+test "prompt footer: only clipped model and access chips explain their full label" {
+    var screen: Screen = .{};
+    try screen.init(pixels);
+    defer screen.deinit();
+    const name = "a-long-configured-model-name-for-the-chip";
+    const app = &screen.app;
+    app.take_setting(.{ .key = "model", .value = .{ .string = name } });
+    app.take_setting(.{ .key = "mode", .value = .{ .string = "auto" } });
+    app.take_setting(.{ .key = "sandbox", .value = .{ .string = "on" } });
+    try screen.settle();
+    try hover(&screen, "access");
+    try testing.expectEqual(null, screen.ctx.tooltip_request);
+    screen.t.frame_metrics.size.width = 420;
+    try screen.settle();
+    try expect_tip(&screen, "model", name ++ " ▾");
+    try expect_tip(&screen, "access", "Auto · sandbox ▾");
+}
+
+test "app composer: a cut notice has its full tooltip and can be dismissed" {
+    const frame: Metrics = .pixels(.{ .width = 480, .height = 600 }, 1);
+    var screen: Screen = .{};
+    try screen.init(frame);
+    defer screen.deinit();
+    const app = &screen.app;
+    app.composer.set_text("!pwd");
+    app.composer.set_notice(.failure, "{s}", .{"Short reason"});
+    try screen.settle();
+    try hover(&screen, "notice_body");
+    try testing.expectEqual(null, screen.ctx.tooltip_request);
+    const reason = "The command could not start because another command is running";
+    app.composer.set_notice(.failure, "{s}", .{reason});
+    try screen.settle();
+    try expect_tip(&screen, "notice_body", reason);
+    const ctx = screen.ctx;
+    const close = ctx.box_of(ctx.find_tag("notice_close").?).?;
+    const body = ctx.box_of(ctx.find_tag("notice_body").?).?;
+    try testing.expectEqual(20, close.width);
+    try testing.expectEqual(20, close.height);
+    try testing.expectEqual(6, close.x - (body.x + body.width));
+    try expect_tip(&screen, "notice_close", "Dismiss notice");
+    try screen.t.click_tag(ctx, "notice_close");
+    try screen.settle();
+    try testing.expect(ctx.find_tag("notice") == null);
+    try testing.expectEqualStrings("!pwd", app.composer.text());
+    try testing.expectEqual(app_file.Intent.none, app.take_intent());
+}
+
 /// Three lines typed with Shift+Enter and Alt+Enter, then a refused send with its reason.
 fn composer_frames(
     frame_metrics: Metrics,
@@ -261,7 +435,7 @@ test "composer record: align the live footer controls at both densities" {
         // The testing font has a seven-point advance for the small role.
         try testing.expectEqual(16 + 7 * 26 + 2 / density, model.width);
         try testing.expectEqual(16 + 7 * 16 + 2 / density, access.width);
-        try expect_record(&screen, "color=border radius=pill tag=send");
+        try expect_record(&screen, "color=off radius=pill tag=send");
         for ([_]ComposerTag{ .attach, .mic, .send }) |disabled| {
             try screen.t.click_tag(ctx, @tagName(disabled));
             try screen.settle();
@@ -417,6 +591,28 @@ const history_json =
     \\  {"id":"i_5","kind":"user_message","status":"completed","data":{"text":"second\nline"}}
     \\ ]}
 ;
+
+test "prompt footer: recalling history shows how to return to the current draft" {
+    var screen: Screen = .{};
+    try screen.init(pixels);
+    defer screen.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, scratch, history_json, .{
+        .ignore_unknown_fields = true,
+    });
+    try screen.app.timeline.load(scratch, snapshot);
+    try screen.t.write_text("draft");
+    try screen.t.press_key(.up, .{});
+    try screen.settle();
+    const hint = "role=small color=faint_text \"Esc restores draft\" tag=prompt_hint";
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), hint) != null);
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("draft", screen.app.composer.text());
+    try testing.expect(screen.ctx.find_tag("prompt_hint") == null);
+}
 
 test "app composer: Up and Down step the history from the edge lines" {
     var screen: Screen = .{};

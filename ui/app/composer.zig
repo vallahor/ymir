@@ -533,6 +533,16 @@ pub const Composer = struct {
         return @intCast(@min(breaks + 1, LINES_MAX));
     }
 
+    fn footer_state(composer: *const Composer, running: bool) footer.Submission {
+        if (composer.shell() != null) {
+            return if (composer.shell_command().len == 0) .missing_command else .command;
+        }
+        if (std.mem.trim(u8, composer.text(), " \t\r\n").len == 0) {
+            return if (running) .stop else .empty;
+        }
+        return if (running) .queue else .send;
+    }
+
     /// The card stays centered when the timeline reaches its comfortable reading width.
     pub fn card_width(metrics: *const ymui.Metrics, pane: f32) f32 {
         const inset: f32 = @floatFromInt(metrics.space(.md));
@@ -598,6 +608,62 @@ pub const Composer = struct {
             @intFromBool(composer.shell() != null));
     }
 
+    fn draw_notice(composer: *Composer, ctx: *Context, width: f32) ymui.context.Error!void {
+        const pixels = ctx.metrics.unit == .pixel;
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .width = .grow,
+            .height = .{ .fixed = ctx.metrics.line },
+            .gap = if (pixels) .toolbar_pad else .none,
+            .align_y = .center,
+            .clip_x = true,
+        });
+        defer ymui.row_end(ctx);
+        const text_slot = if (pixels) try ymui.row_begin(ctx, @src(), .{
+            .width = .grow,
+            .clip_x = true,
+            .tag = "notice_body",
+        }) else ymui.Id.none;
+        _ = try ymui.label(ctx, @src(), composer.notice(), .{
+            .tag = "notice",
+            .color = switch (composer.notice_level) {
+                .info => .muted,
+                .failure => .danger,
+            },
+            .wrap = .none,
+        });
+        if (!pixels) return;
+        ymui.row_end(ctx);
+        const available = width - ctx.metrics.line - ctx.metrics.gap(.toolbar_pad);
+        if (ctx.text_size(.ui, composer.notice()).width > available) {
+            try ymui.tooltip(ctx, text_slot, composer.notice(), .above);
+        }
+        const id = try ctx.make_id(@src(), .none);
+        const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+        try ymui.element.box_open(ctx, id, .{
+            .tag = "notice_close",
+            .semantic = .button,
+            .accessible_label = "Dismiss notice",
+            .width = .{ .fixed = ctx.metrics.line },
+            .height = .grow,
+            .align_x = .center,
+            .align_y = .center,
+            .radius = .inner,
+            .fill = if (hit.hovered) .hover else .none,
+        });
+        _ = try ymui.label(ctx, @src(), ymui.command.Icon.close.glyph(), .{
+            .icon = .close,
+            .icon_size = .medium,
+            .color = if (hit.hovered) .text else .faint,
+            .wrap = .none,
+        });
+        ymui.box_end(ctx);
+        try ymui.tooltip(ctx, id, "Dismiss notice", .above);
+        if (hit.fired()) {
+            composer.clear_notice();
+            ctx.refresh(@src());
+        }
+    }
+
     pub fn exclude_focused(composer: *const Composer, ctx: *const Context) bool {
         return composer.exclude_id != .none and ctx.focus == composer.exclude_id;
     }
@@ -619,22 +685,7 @@ pub const Composer = struct {
             .height = .{ .fixed = options.height },
             .align_y = .end,
         });
-        if (composer.notice_len > 0) {
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .width = .grow,
-                .height = .{ .fixed = frame_metrics.line },
-                .clip_x = true,
-            });
-            _ = try ymui.label(ctx, @src(), composer.notice(), .{
-                .tag = "notice",
-                .color = switch (composer.notice_level) {
-                    .info => .muted,
-                    .failure => .danger,
-                },
-                .wrap = .none,
-            });
-            ymui.row_end(ctx);
-        }
+        if (composer.notice_len > 0) try composer.draw_notice(ctx, options.width);
         composer.exclude_id = .none;
         if (composer.shell()) |kind| {
             // The tag says what Enter does before the line goes.
@@ -682,7 +733,7 @@ pub const Composer = struct {
             .overlay_border = pixels,
             .border = if (editing) .focus else .thin,
             .border_color = if (editing) .focus else .border,
-            .fill = .background,
+            .fill = if (pixels) .input else .background,
             .radius = .pill,
             .clip_y = true,
         });
@@ -726,16 +777,16 @@ pub const Composer = struct {
             .paste_hook = .{ .context = &paste_chip, .function = PasteChip.hook },
         });
         if (pixels) ymui.column_end(ctx) else try ymui.spacer(ctx, @src(), .none);
+        if (paste_chip.failed) |err| return err;
+        composer.len = buffer.len;
         const action = try footer.draw(
             ctx,
             options.status,
             options.width,
-            options.running,
-            buffer.len > 0,
+            composer.footer_state(options.running),
+            input.focused and composer.history_cursor != null and !input.changed,
         );
         ymui.column_end(ctx);
-        if (paste_chip.failed) |err| return err;
-        composer.len = buffer.len;
         composer.typed_prefix = buffer.typed_prefix;
         composer.caret_to = buffer.caret_to;
         composer.undo_kept = buffer.undo_kept;

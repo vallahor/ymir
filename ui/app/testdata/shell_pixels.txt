@@ -46,7 +46,7 @@ text 270,373 245x14 role=small color=text "[ ] Exclude from model context (F6)"
 text 521,372 240x16 role=ui color=danger "!! no policy check, no sandbox" tag=shell_tag
 scissor_end 0,0 0x0
 scissor_start 268,390 622x96
-rectangle 268,390 622x96 color=background radius=pill tag=prompt_card
+rectangle 268,390 622x96 color=input radius=pill tag=prompt_card
 scissor_start 274,394 610x56
 text 280,400 64x16 role=ui color=text "!!ls -la"
 scissor_end 0,0 0x0

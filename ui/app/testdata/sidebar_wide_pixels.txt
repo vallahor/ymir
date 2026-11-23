@@ -46,7 +46,7 @@ rectangle 260,64 300x134 color=surface radius=card
 composer_hill 394,72 32x18
 text 403,76 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
 scissor_start 268,90 284x96
-rectangle 268,90 284x96 color=background radius=pill tag=prompt_card
+rectangle 268,90 284x96 color=input radius=pill tag=prompt_card
 scissor_start 274,94 272x56
 scissor_end 0,0 0x0
 scissor_start 268,150 284x36
@@ -60,7 +60,7 @@ scissor_start 477,150 28x28
 text 483,156 16x16 role=ui color=muted "♪" icon=mic
 scissor_end 0,0 0x0
 scissor_start 516,150 28x28
-rectangle 516,150 28x28 color=border radius=pill tag=send
+rectangle 516,150 28x28 color=off radius=pill tag=send
 text 522,156 16x16 role=ui color=surface "↑" icon=arrow_up
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
