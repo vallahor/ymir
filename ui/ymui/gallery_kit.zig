@@ -147,6 +147,7 @@ image_size: ?@import("metrics.zig").Size = null,
 
 // data: list and navigation examples.
 data_list_selection: @import("list.zig").Selection = .{},
+data_files_pinned: bool = false,
 data_tree_state: @import("tree.zig").State = .{},
 data_tree_loaded: bool = false,
 data_table_state: @import("data_table.zig").State = .{},
@@ -1713,7 +1714,13 @@ fn data_list(kit: *GalleryKit, ctx: *Context) Error!void {
     const lists = @import("list.zig");
     const rows: []const lists.Row = &.{
         .{ .kind = .section, .label = "Navigation" },
-        .{ .label = "Files" },
+        .{ .label = "Files", .actions = &.{
+            .{
+                .label = if (kit.data_files_pinned) "Unpin" else "Pin",
+                .tag = "data_files_pin",
+            },
+            .{ .label = "Copy", .tag = "data_files_copy" },
+        } },
         .{ .label = "Search" },
         .{ .label = "History", .disabled = true },
         .{ .kind = .section, .label = "Actions" },
@@ -1736,9 +1743,26 @@ fn data_list(kit: *GalleryKit, ctx: *Context) Error!void {
     for (window.first..window.end) |index| {
         const slot = try lists.row_begin(ctx, &window, rows, @intCast(index), selection, options);
         defer lists.row_end(ctx);
-        if (rows[index].kind == .item) {
-            _ = try element.label(ctx, @src(), rows[index].label, .{ .color = slot.color });
+        const row = rows[index];
+        if (row.kind != .item) continue;
+        if (row.actions.len == 0) {
+            _ = try element.label(ctx, @src(), row.label, .{ .color = slot.color });
+            continue;
         }
+        {
+            _ = try element.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
+            defer ctx.close();
+            _ = try element.label(ctx, @src(), row.label, .{ .color = slot.color });
+        }
+        try lists.row_actions(ctx, row, slot);
+        if (slot.action) |action| switch (action) {
+            0 => {
+                kit.data_files_pinned = !kit.data_files_pinned;
+                ctx.refresh(@src());
+            },
+            1 => try ctx.copy(row.label),
+            else => unreachable,
+        };
     }
 }
 fn data_tree(kit: *GalleryKit, ctx: *Context) Error!void {
