@@ -13,7 +13,7 @@ const db_module = @import("../workers/db.zig");
 const bell_module = @import("../workers/bell.zig");
 const bus_module = @import("../workers/bus.zig");
 const requests = @import("../workers/requests.zig");
-const tools = @import("../workers/tools.zig");
+const Coordinator = @import("../workers/tools.zig");
 const run_module = @import("../workers/run.zig");
 const planner = @import("../workers/planner.zig");
 const ymir_db_module = @import("../store/ymir_db.zig");
@@ -38,7 +38,7 @@ pub const Options = struct {
     project_db: [:0]const u8,
     planner_db: [:0]const u8,
     /// Who calls: a worker's run id, or `sup:<session>` for a session runner.
-    caller: tools.Caller,
+    caller: Coordinator.Caller,
     reply_timeout_ms: i64 = REPLY_TIMEOUT_MS,
     /// ymir.db, where decisions{} reads the user's earlier answers; null: none.
     ymir_db: ?[:0]const u8 = null,
@@ -61,8 +61,8 @@ pub const Coordination = struct {
     reply_timeout_ms: i64,
     root: []const u8,
     session_db: []const u8,
-    coordinator: tools.Coordinator,
-    coord: tools.CoordCatalog = undefined,
+    coordinator: Coordinator,
+    coord: Coordinator.CoordCatalog = undefined,
     coord_ready: bool = false,
     /// The user's question card of ask_user{}; null: this run has none (a worker).
     ask_card: ?*ask_card.Card = null,
@@ -298,7 +298,12 @@ pub const Coordination = struct {
     }
 
     /// A call of the coordinator; its text joins its details, the helper's result table.
-    fn forward(coordination: *Coordination, arena: Allocator, name: tools.Name, args: anytype) Allocator.Error!catalog_module.Result {
+    fn forward(
+        coordination: *Coordination,
+        arena: Allocator,
+        name: Coordinator.Name,
+        args: anytype,
+    ) Allocator.Error!catalog_module.Result {
         return coordination.coordinator.call(arena, name, try std.json.Stringify.valueAlloc(arena, args, .{}));
     }
 
@@ -1284,7 +1289,7 @@ pub const Coordination = struct {
     }
 
     /// The errors of the stores and the host requests that a helper call meets.
-    const FailError = tools.RequestError || planner.Error;
+    const FailError = Coordinator.RequestError || planner.Error;
 
     fn failed(arena: Allocator, name: []const u8, err: FailError) Allocator.Error!catalog_module.Result {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -1318,7 +1323,11 @@ pub const Coordination = struct {
 
     /// Writes the caller's context (its session.db history) as the session.db of run `id`, in
     /// the run's folder where the host starts its runner.
-    fn seed_context(context: *anyopaque, arena: Allocator, id: []const u8) tools.SeedError!void {
+    fn seed_context(
+        context: *anyopaque,
+        arena: Allocator,
+        id: []const u8,
+    ) Coordinator.SeedError!void {
         const coordination: *Coordination = @ptrCast(@alignCast(context));
         if (coordination.session_db.len == 0 or coordination.root.len == 0) return error.NoContext;
         const folder = try paths.run_file(arena, .native, coordination.root, .run, id);
@@ -1337,7 +1346,11 @@ pub const Coordination = struct {
     }
 
     /// Writes the request row, rings the host and waits for the reply row.
-    fn request(context: *anyopaque, arena: Allocator, req: requests.Request) tools.RequestError!requests.Reply {
+    fn request(
+        context: *anyopaque,
+        arena: Allocator,
+        req: requests.Request,
+    ) Coordinator.RequestError!requests.Reply {
         const coordination: *Coordination = @ptrCast(@alignCast(context));
         const call = try requests.send(coordination.db, arena, coordination.coordinator.caller.id, req, coordination.clock.wall_ms());
         var ports_buffer: [HOST_PORTS_MAX]u16 = undefined;

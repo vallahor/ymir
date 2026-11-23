@@ -6,6 +6,8 @@
 //! text becomes the run's worker-chain layer, joined to the caller's own chain, so a child
 //! is never wider than its parent.
 
+const Coordinator = @This();
+
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const catalog_module = @import("../codemode/catalog.zig");
@@ -24,6 +26,20 @@ const Tool = catalog_module.Tool;
 const Result = catalog_module.Result;
 const CallId = catalog_module.CallId;
 const Run = run_module.Run;
+
+db: db_module.Db,
+planner_db: db_module.Db,
+control: Control,
+clock: clock_module.Clock,
+caller: Caller,
+/// Seeds run ids: a run id is a hash of this, the time and a counter.
+seed: u64,
+counter: u64 = 0,
+ring: ?*const fn (who: []const u8) void = null,
+/// The text of the last refusal, in the arena of that call.
+last_refusal: []const u8 = "",
+/// The stop flag of the current call: a blocking tool ends when it is set.
+stop: ?*const std.atomic.Value(bool) = null,
 
 pub const Name = enum { start, worker_start, plan, close, review, msg, wait, consult, query, approval };
 
@@ -145,399 +161,712 @@ pub const Caller = struct {
     plan: i64 = 0,
 };
 
-pub const Coordinator = struct {
-    db: db_module.Db,
-    planner_db: db_module.Db,
-    control: Control,
-    clock: clock_module.Clock,
-    caller: Caller,
-    /// Seeds run ids: a run id is a hash of this, the time and a counter.
-    seed: u64,
-    counter: u64 = 0,
-    ring: ?*const fn (who: []const u8) void = null,
-    /// The text of the last refusal, in the arena of that call.
-    last_refusal: []const u8 = "",
-    /// The stop flag of the current call: a blocking tool ends when it is set.
-    stop: ?*const std.atomic.Value(bool) = null,
-
-    /// Runs one tool call; the texts go in `arena`.
-    pub fn call(coordinator: *Coordinator, arena: Allocator, name: Name, args_json: []const u8) Allocator.Error!Result {
-        return coordinator.dispatch(arena, name, args_json) catch |err| switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.Refused => .{ .text = coordinator.last_refusal, .failed = true },
-            error.UnknownField, error.MissingField, error.UnexpectedToken, error.InvalidCharacter, error.Overflow, error.InvalidNumber, error.InvalidEnumTag, error.SyntaxError, error.UnexpectedEndOfInput, error.DuplicateField, error.LengthMismatch => .{ .text = try std.fmt.allocPrint(arena, "{s} refused: bad arguments ({t})", .{ @tagName(name), err }), .failed = true },
-            // Every other failure is named by its error.
-            else => .{ .text = try std.fmt.allocPrint(arena, "{s} failed: {t}", .{ @tagName(name), err }), .failed = true },
-        };
-    }
-
-    fn refuse(coordinator: *Coordinator, arena: Allocator, comptime format: []const u8, args: anytype) error{ Refused, OutOfMemory } {
-        coordinator.last_refusal = try std.fmt.allocPrint(arena, format, args);
-        return error.Refused;
-    }
-
-    fn dispatch(coordinator: *Coordinator, arena: Allocator, name: Name, args_json: []const u8) CallError!Result {
-        return switch (name) {
-            .start, .worker_start => coordinator.start(arena, try parse(StartArgs, arena, args_json)),
-            .plan => coordinator.plan(arena, try parse(PlanArgs, arena, args_json)),
-            .close => coordinator.close(arena, try parse(CloseArgs, arena, args_json)),
-            .review => coordinator.review(arena, try parse(ReviewArgs, arena, args_json)),
-            .msg => coordinator.msg(arena, try parse(MsgArgs, arena, args_json)),
-            .wait => coordinator.wait(arena, try parse(WaitArgs, arena, args_json)),
-            .query => coordinator.query(arena, try parse(QueryArgs, arena, args_json)),
-            .consult => coordinator.consult(arena, try parse(ConsultArgs, arena, args_json)),
-            .approval => coordinator.approval(arena, try parse(ApprovalArgs, arena, args_json)),
-        };
-    }
-
-    /// Refuses a start of workers by a caller that may not start them.
-    fn may_start(coordinator: *Coordinator, arena: Allocator) error{ Refused, OutOfMemory }!void {
-        switch (coordinator.caller.role) {
-            .consultant => return coordinator.refuse(arena, "start refused: a consultant starts no workers", .{}),
-            .oracle => return coordinator.refuse(arena, "start refused: an oracle only answers the workers' calls; the main session starts workers", .{}),
-            .main, .worker, .reviewer => {},
-        }
-    }
-
-    const ConsultArgs = struct { question: []const u8, handoff: []const u8 = "", context: []const u8 = "", model: []const u8 = "" };
-
-    /// Starts a read-only consultant run, waits for its end and returns its answer. With
-    /// `context=full` the consultant's history is the caller's context, written before the start.
-    fn consult(coordinator: *Coordinator, arena: Allocator, args: ConsultArgs) CallError!Result {
-        switch (coordinator.caller.role) {
-            .oracle => return coordinator.refuse(arena, "consult: an oracle only answers the workers' calls", .{}),
-            .consultant => return coordinator.refuse(arena, "consult: a consultant asks no consultant (no recursion)", .{}),
-            .main, .worker, .reviewer => {},
-        }
-        const question = std.mem.trim(u8, args.question, " \t\r\n");
-        if (question.len == 0) return coordinator.refuse(arena, "consult: the question is empty", .{});
-        const mode: ConsultContext = if (args.context.len == 0) .handoff else std.meta.stringToEnum(ConsultContext, args.context) orelse
-            return coordinator.refuse(arena, "consult: context is handoff or full, not \"{s}\"", .{args.context});
-        const wait_fn = coordinator.control.wait_fn orelse return coordinator.refuse(arena, "consult: no host to wait on here", .{});
-        var task: std.Io.Writer.Allocating = .init(arena);
-        try task.writer.writeAll(CONSULT_BRIEF);
-        if (mode == .full) try task.writer.writeAll(CONSULT_FULL);
-        try task.writer.print("\n\nQuestion:\n{s}", .{question});
-        if (std.mem.trim(u8, args.handoff, " \t\r\n").len != 0) try task.writer.print("\n\nHandoff from the caller:\n{s}", .{args.handoff});
-        var buffer: [19]u8 = undefined;
-        const id = try arena.dupe(u8, coordinator.new_id(&buffer));
-        if (mode == .full) {
-            const seed_fn = coordinator.control.seed_fn orelse return coordinator.refuse(arena, "consult: the caller's context cannot be written for the consultant", .{});
-            seed_fn(coordinator.control.context, arena, id) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return coordinator.refuse(arena, "consult: the caller's context cannot be written for the consultant ({t})", .{err}),
-            };
-        }
-        const now = coordinator.clock.wall_ms();
-        const run: Run = .{
-            .id = id,
-            .parent = coordinator.caller.id,
-            .cwd = coordinator.caller.cwd,
-            .task = task.written(),
-            .agent = .consultant,
-            .model = args.model,
-            .policy = coordinator.caller.policy,
-            .security = .read_only,
-            // A death is the answer's failure, not a resume this wait would not see.
-            .restart = .temporary,
-            .created_ms = now,
-        };
-        const reply = try coordinator.control.request(arena, .{ .kind = .start, .run = run });
-        if (!reply.ok) return coordinator.refuse(arena, "consult: the consultant {s} did not start: {s}", .{ id, reply.@"error" });
-        var round: u32 = 0;
-        while (round < CONSULT_ROUNDS_MAX and coordinator.clock.wall_ms() - now < CONSULT_WAIT_MS) : (round += 1) {
-            if (coordinator.stop) |stop| if (stop.load(.acquire)) {
-                _ = coordinator.control.request(arena, .{ .kind = .cancel, .id = id }) catch |err|
-                    std.log.warn("coordination: the cancel of consultant {s} failed: {t}", .{ id, err });
-                return coordinator.refuse(arena, "consult: cancelled, the caller was stopped (consultant {s})", .{id});
-            };
-            if (try consult_end(coordinator.db, arena, id)) |result| return result;
-            wait_fn(coordinator.control.context, CONSULT_SLICE_MS);
-        }
-        return coordinator.refuse(arena, "consult: the consultant {s} did not end in time", .{id});
-    }
-
-    const StartArgs = struct {
-        task: []const u8,
-        name: []const u8 = "",
-        step: u32 = 0,
-        of: []const u8 = "",
-        policy: ?std.json.Value = null,
-        model: []const u8 = "",
-        worktree: bool = false,
-        group: []const u8 = "",
-        scout: ?std.json.Value = null,
-        scout_skip: []const u8 = "",
-        lessons: []const u8 = "",
+/// Runs one tool call; the texts go in `arena`.
+pub fn call(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    name: Name,
+    args_json: []const u8,
+) Allocator.Error!Result {
+    return coordinator.dispatch(arena, name, args_json) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Refused => .{ .text = coordinator.last_refusal, .failed = true },
+        error.UnknownField,
+        error.MissingField,
+        error.UnexpectedToken,
+        error.InvalidCharacter,
+        error.Overflow,
+        error.InvalidNumber,
+        error.InvalidEnumTag,
+        error.SyntaxError,
+        error.UnexpectedEndOfInput,
+        error.DuplicateField,
+        error.LengthMismatch,
+        => .{
+            .text = try std.fmt.allocPrint(
+                arena,
+                "{s} refused: bad arguments ({t})",
+                .{ @tagName(name), err },
+            ),
+            .failed = true,
+        },
+        // Every other failure is named by its error.
+        else => .{ .text = try std.fmt.allocPrint(
+            arena,
+            "{s} failed: {t}",
+            .{ @tagName(name), err },
+        ), .failed = true },
     };
+}
 
-    fn new_id(coordinator: *Coordinator, buffer: *[19]u8) []const u8 {
-        coordinator.counter += 1;
-        var hasher: std.hash.Wyhash = .init(coordinator.seed);
-        hasher.update(std.mem.asBytes(&coordinator.counter));
-        const now = coordinator.clock.wall_ms();
-        hasher.update(std.mem.asBytes(&now));
-        hasher.update(coordinator.caller.id);
-        return run_module.new_id(buffer, hasher.final());
-    }
+fn refuse(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    comptime format: []const u8,
+    args: anytype,
+) error{ Refused, OutOfMemory } {
+    coordinator.last_refusal = try std.fmt.allocPrint(arena, format, args);
+    return error.Refused;
+}
 
-    fn start(coordinator: *Coordinator, arena: Allocator, args: StartArgs) CallError!Result {
-        try coordinator.may_start(arena);
-        if (std.mem.trim(u8, args.task, " \t\r\n").len == 0) return coordinator.refuse(arena, "start needs a task", .{});
-        if (args.step == 0 and args.name.len == 0)
-            return coordinator.refuse(arena, "start{{}} without a step needs a name: start{{task=..., name=\"...\"}}", .{});
-        const policy_text = if (args.policy) |value| try std.json.Stringify.valueAlloc(arena, value, .{}) else "";
-        const chain = try chain_policy(arena, coordinator.caller.policy, policy_text);
-        var buffer: [19]u8 = undefined;
-        const id = coordinator.new_id(&buffer);
-        const run: Run = .{
-            .id = id,
-            .parent = coordinator.caller.id,
-            .name = args.name,
-            .cwd = coordinator.caller.cwd,
-            .task = args.task,
-            .lessons = args.lessons,
-            .model = args.model,
-            .policy = chain,
-            .worktree = args.worktree,
-            .group = args.group,
-            .of = args.of,
-            .agent = if (args.of.len != 0) .reviewer else .worker,
-            .plan = if (args.step != 0) coordinator.caller.plan else 0,
-            .step = args.step,
-            .created_ms = coordinator.clock.wall_ms(),
-        };
-        const reply = try coordinator.control.request(arena, .{ .kind = .start, .run = run });
-        if (!reply.ok) return coordinator.refuse(arena, "start refused: {s}", .{reply.@"error"});
-        if (args.step != 0 and coordinator.caller.plan != 0) {
-            _ = try planner.set_step(coordinator.planner_db, arena, coordinator.caller.plan, args.step, .{ .who = id }, coordinator.clock.wall_ms());
-        }
-        return .{
-            .text = try std.fmt.allocPrint(arena, "started {s}{s}{s}", .{ id, if (args.name.len != 0) " as " else "", args.name }),
-            .details_json = try std.fmt.allocPrint(arena, "{{\"run\":\"{s}\"}}", .{id}),
-        };
-    }
-
-    const StepArg = struct {
-        title: []const u8,
-        summary: []const u8 = "",
-        accept: []const []const u8 = &.{},
-        needs: []const u32 = &.{},
-        task: []const u8 = "",
-        name: []const u8 = "",
-        policy: ?std.json.Value = null,
+fn dispatch(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    name: Name,
+    args_json: []const u8,
+) CallError!Result {
+    return switch (name) {
+        .start, .worker_start => coordinator.start(arena, try parse(StartArgs, arena, args_json)),
+        .plan => coordinator.plan(arena, try parse(PlanArgs, arena, args_json)),
+        .close => coordinator.close(arena, try parse(CloseArgs, arena, args_json)),
+        .review => coordinator.review(arena, try parse(ReviewArgs, arena, args_json)),
+        .msg => coordinator.msg(arena, try parse(MsgArgs, arena, args_json)),
+        .wait => coordinator.wait(arena, try parse(WaitArgs, arena, args_json)),
+        .query => coordinator.query(arena, try parse(QueryArgs, arena, args_json)),
+        .consult => coordinator.consult(arena, try parse(ConsultArgs, arena, args_json)),
+        .approval => coordinator.approval(arena, try parse(ApprovalArgs, arena, args_json)),
     };
+}
 
-    const PlanArgs = struct {
-        title: []const u8 = "",
-        summary: []const u8 = "",
-        steps: []const StepArg = &.{},
-        step: u32 = 0,
-        state: []const u8 = "",
-        brief: []const u8 = "",
-    };
-
-    fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!Result {
-        const now = coordinator.clock.wall_ms();
-        if (args.steps.len != 0) {
-            try coordinator.may_start(arena);
-            const steps = try arena.alloc(planner.StepIn, args.steps.len);
-            for (args.steps, steps) |in, *out| out.* = .{ .title = in.title, .summary = in.summary, .accept = in.accept, .needs = in.needs };
-            const id = switch (try planner.create(coordinator.planner_db, coordinator.caller.cwd, coordinator.caller.session, args.title, args.summary, steps, now)) {
-                .ok => |id| id,
-                .refused => |why| return coordinator.refuse(arena, "plan refused: {t}", .{why}),
-            };
-            coordinator.caller.plan = id;
-            var started: std.ArrayList(u8) = .empty;
-            // The first step starts now when it has a task; the others start when they are active.
-            const first = args.steps[0];
-            if (first.task.len != 0 and first.needs.len == 0) {
-                const result = try coordinator.start(arena, .{ .task = first.task, .name = first.name, .step = 1, .policy = first.policy });
-                try started.appendSlice(arena, "; ");
-                try started.appendSlice(arena, result.text);
-            }
-            return .{ .text = try std.fmt.allocPrint(arena, "created P{d} with {d} steps{s}", .{ id, steps.len, started.items }) };
-        }
-        const id = coordinator.caller.plan;
-        if (id == 0) return coordinator.refuse(arena, "no plan: plan{{title=..., steps={{...}}}} creates one", .{});
-        if (args.step != 0) {
-            const state: ?planner.StepState = if (args.state.len == 0) null else std.meta.stringToEnum(planner.StepState, args.state) orelse
-                return coordinator.refuse(arena, "unknown state {s}: todo, active, done, skipped, blocked", .{args.state});
-            return switch (try planner.set_step(coordinator.planner_db, arena, id, args.step, .{ .state = state, .brief = args.brief, .checker = coordinator.caller.id, .owner = true }, now)) {
-                .ok => |changed| .{ .text = try std.fmt.allocPrint(arena, "P{d} step {d}: {t}{s}", .{ id, args.step, changed.state, if (changed.plan_ended) "; the plan ended" else "" }) },
-                .refused => |why| coordinator.refuse(arena, "step {d} refused: {t}", .{ args.step, why }),
-            };
-        }
-        const loaded = (try planner.load(coordinator.planner_db, arena, id)) orelse return coordinator.refuse(arena, "P{d} ended or does not exist", .{id});
-        var out: std.Io.Writer.Allocating = .init(arena);
-        try out.writer.print("P{d} \"{s}\" ({t})\n", .{ id, loaded.title, loaded.state });
-        for (loaded.steps) |step| {
-            var passed: u32 = 0;
-            for (step.criteria) |criterion| passed += @intFromBool(criterion.pass orelse false);
-            try out.writer.print("  {d} {s} [{t}] {s} {d}/{d} criteria passed\n", .{ step.n, step.title, step.state, step.who, passed, step.criteria.len });
-        }
-        return .{ .text = out.written() };
+/// Refuses a start of workers by a caller that may not start them.
+fn may_start(coordinator: *Coordinator, arena: Allocator) error{ Refused, OutOfMemory }!void {
+    switch (coordinator.caller.role) {
+        .consultant => return coordinator.refuse(
+            arena,
+            "start refused: a consultant starts no workers",
+            .{},
+        ),
+        .oracle => return coordinator.refuse(
+            arena,
+            "start refused: an oracle only answers the workers' calls; the main session starts " ++
+                "workers",
+            .{},
+        ),
+        .main, .worker, .reviewer => {},
     }
+}
 
-    const CheckArg = struct { n: u32, pass: bool, note: []const u8 = "" };
-    const CloseArgs = struct { step: u32, checks: []const CheckArg = &.{} };
-
-    fn close(coordinator: *Coordinator, arena: Allocator, args: CloseArgs) CallError!Result {
-        const id = coordinator.caller.plan;
-        if (id == 0) return coordinator.refuse(arena, "close needs a plan", .{});
-        const checks = try arena.alloc(planner.Check, args.checks.len);
-        for (args.checks, checks) |in, *out| out.* = .{ .k = in.n, .pass = in.pass, .note = in.note };
-        return switch (try planner.set_step(coordinator.planner_db, arena, id, args.step, .{ .state = .done, .checks = checks, .checker = coordinator.caller.id, .owner = true }, coordinator.clock.wall_ms())) {
-            .ok => |changed| .{ .text = try std.fmt.allocPrint(arena, "P{d} step {d} closed{s}", .{ id, args.step, if (changed.plan_ended) "; the plan ended" else "" }) },
-            .refused => |why| coordinator.refuse(arena, "close refused: {t}", .{why}),
-        };
-    }
-
-    const ReviewArgs = struct { verdict: []const u8, text: []const u8, step: u32 = 0 };
-
-    fn review(coordinator: *Coordinator, arena: Allocator, args: ReviewArgs) CallError!Result {
-        const verdict = std.meta.stringToEnum(planner.Verdict, args.verdict) orelse
-            return coordinator.refuse(arena, "verdict is approve or changes", .{});
-        if (verdict == .none) return coordinator.refuse(arena, "verdict is approve or changes", .{});
-        const id = coordinator.caller.plan;
-        if (id == 0 or args.step == 0) return coordinator.refuse(arena, "review needs a plan step", .{});
-        return switch (try planner.add_entry(coordinator.planner_db, id, args.step, .review, verdict, args.text, coordinator.caller.id, coordinator.clock.wall_ms())) {
-            .ok => .{ .text = try std.fmt.allocPrint(arena, "review of step {d}: {t}", .{ args.step, verdict }) },
-            .refused => |why| coordinator.refuse(arena, "review refused: {t}", .{why}),
-        };
-    }
-
-    const MsgArgs = struct { to: []const u8 = "", text: []const u8, call: bool = false, reply: i64 = 0, urgent: bool = false };
-
-    fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Result {
-        var to = args.to;
-        var asked: ?Call = null;
-        // Only ymir's code posts and answers approvals: a model's mail is never one.
-        if (approval_like(args.text)) return coordinator.refuse(arena, MSG_APPROVAL_REFUSED, .{});
-        if (args.reply != 0) {
-            asked = (try call_of(coordinator.db, arena, args.reply)) orelse return coordinator.refuse(arena, "no call {d}", .{args.reply});
-            if (approval_like(asked.?.text)) return coordinator.refuse(arena, MSG_APPROVAL_REFUSED, .{});
-            to = asked.?.sender;
-        }
-        if (to.len == 0) return coordinator.refuse(arena, "msg needs to= or reply=", .{});
-        // "supervisor" is the caller's parent; a session has none (04: msg recipients).
-        if (std.mem.eql(u8, to, SUPERVISOR)) {
-            to = (try parent_of(coordinator.db, arena, coordinator.caller.id)) orelse return coordinator.refuse(arena, "msg: {s} has no supervisor", .{coordinator.caller.id});
-        }
-        // A send to an ended child of the caller resumes it with the text (04: msg).
-        if (!args.call and args.reply == 0 and try ended_child(coordinator.db, arena, to, coordinator.caller.id)) {
-            try coordinator.may_start(arena);
-            const reply = try coordinator.control.request(arena, .{ .kind = .@"resume", .id = to, .text = args.text });
-            if (!reply.ok) return coordinator.refuse(arena, "resume refused: {s}", .{reply.@"error"});
-            // The resume line follows the text.
-            const text = try std.fmt.allocPrint(arena, "{s} had ended: resumed with the message. Done: resume {s}.", .{ to, to });
-            return .{ .text = text, .details_json = try std.json.Stringify.valueAlloc(arena, .{ .resumed = to, .text = text }, .{}) };
-        }
-        const now = coordinator.clock.wall_ms();
-        const mail: db_module.Mail = .{ .sender = coordinator.caller.id, .recipient = to, .text = args.text, .call = args.call, .reply_to = args.reply, .urgent = args.urgent };
-        // An oracle answers only the calls it handles: a newer oracle owns them.
-        const id = if (coordinator.caller.role == .oracle and args.reply != 0)
-            (try db_module.oracle_reply(coordinator.db, mail, coordinator.caller.session, now)) orelse
-                return coordinator.refuse(arena, "msg reply: routed to another handler", .{})
-        else
-            try db_module.mail_send(coordinator.db, mail, now);
-        if (coordinator.ring) |ring| ring(to);
-        // An oracle answers for main: main hears what it answered.
-        if (coordinator.caller.role == .oracle) if (asked) |question| {
-            const notice = try std.fmt.allocPrint(arena, ORACLE_PREFIX ++ "While you were busy, your oracle answered #{d} from {s}.\nQ: {s}\nA: {s}", .{ args.reply, question.sender, question.text, args.text });
-            _ = try db_module.mail_send(coordinator.db, .{ .sender = db_module.SENDER_YMIR, .recipient = coordinator.caller.id, .text = notice }, now);
-            if (coordinator.ring) |ring| ring(coordinator.caller.id);
-        };
-        const kind: db_module.MailKind = if (args.reply != 0) .reply else if (args.call) .call else .message;
-        return .{
-            .text = try std.fmt.allocPrint(arena, "{t} {d} queued to {s}", .{ kind, id, to }),
-            .details_json = try std.fmt.allocPrint(arena, "{{\"id\":{d},\"state\":\"queued\"}}", .{id}),
-        };
-    }
-
-    const WaitArgs = struct { ids: []const []const u8 = &.{}, mail: bool = false, seconds: i64 = 0 };
-
-    /// Ends the turn in a wait: the runner reads `details_json` and ends with it; the run
-    /// sleeps without a process.
-    fn wait(coordinator: *Coordinator, arena: Allocator, args: WaitArgs) CallError!Result {
-        const kind: run_module.WaitKind = if (args.mail) .message else if (args.ids.len == 1) .worker else if (args.seconds > 0 and args.ids.len == 0) .timer else .children;
-        const arg = if (kind == .worker) args.ids[0] else "";
-        const until = if (args.seconds > 0) coordinator.clock.wall_ms() + args.seconds * 1000 else 0;
-        return .{
-            .text = try std.fmt.allocPrint(arena, "waiting: {t}", .{kind}),
-            .details_json = try std.json.Stringify.valueAlloc(arena, .{ .wait = .{ .kind = kind, .arg = arg, .until_ms = until } }, .{}),
-        };
-    }
-
-    const ApprovalArgs = struct { id: i64, answer: []const u8, note: []const u8 = "" };
-
-    /// approval{id, answer, note?}: the caller's answer to a row that its `escalate` entry
-    /// handed to it. Only the row's holder answers, once.
-    fn approval(coordinator: *Coordinator, arena: Allocator, args: ApprovalArgs) CallError!Result {
-        const given = std.meta.stringToEnum(approval_module.ModelAnswer, args.answer) orelse
-            return coordinator.refuse(arena, "approval refused: answer is allow or deny, not \"{s}\"", .{args.answer});
-        const now = coordinator.clock.wall_ms();
-        const answered = approval_module.answer_held(coordinator.db, now, args.id, coordinator.caller.id, given, args.note) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return coordinator.refuse(arena, "approval failed: {t}", .{err}),
-        };
-        if (!answered) return coordinator.refuse(arena, "approval refused: #{d} is no open item of yours", .{args.id});
-        return .{ .text = try std.fmt.allocPrint(arena, "approval #{d}: {t}", .{ args.id, given }) };
-    }
-
-    const From = enum { runs, mail, plans };
-    const QueryArgs = struct { from: []const u8, limit: u32 = 20 };
-
-    fn query(coordinator: *Coordinator, arena: Allocator, args: QueryArgs) CallError!Result {
-        const from = std.meta.stringToEnum(From, args.from) orelse return coordinator.refuse(arena, "from is runs, mail or plans", .{});
-        const limit = @min(args.limit, 200);
-        var out: std.Io.Writer.Allocating = .init(arena);
-        var rows: std.Io.Writer.Allocating = .init(arena);
-        var count: u32 = 0;
-        // One row past the limit tells whether more rows match.
-        var more = false;
-        const columns: []const []const u8 = switch (from) {
-            .runs => &.{ "id", "name", "state", "parent" },
-            .mail => &.{ "id", "sender", "recipient", "read", "text" },
-            .plans => &.{ "id", "title", "state" },
-        };
-        var statement = switch (from) {
-            .runs => try coordinator.db.prepare("SELECT id, name, state, parent FROM run WHERE parent = ?1 OR id = ?1 ORDER BY created DESC LIMIT ?2"),
-            .mail => try coordinator.db.prepare("SELECT id, sender, recipient, read, text FROM mail WHERE sender = ?1 OR recipient = ?1 ORDER BY id DESC LIMIT ?2"),
-            .plans => try coordinator.planner_db.prepare("SELECT id, title, state FROM plan WHERE cwd = ?1 ORDER BY id DESC LIMIT ?2"),
-        };
-        defer statement.finalize();
-        try statement.bind_text(1, if (from == .plans) coordinator.caller.cwd else coordinator.caller.id);
-        try statement.bind_int(2, limit + 1);
-        while (try statement.step()) : (count += 1) {
-            if (count == limit) {
-                more = true;
-                break;
-            }
-            if (count > 0) try rows.writer.writeByte(',');
-            switch (from) {
-                .runs => {
-                    const row = .{ .id = statement.column_text(0), .name = statement.column_text(1), .state = statement.column_text(2), .parent = statement.column_text(3) };
-                    try out.writer.print("{s} {s} {s} parent={s}\n", .{ row.id, row.name, row.state, row.parent });
-                    try std.json.Stringify.value(row, .{}, &rows.writer);
-                },
-                .mail => {
-                    const row = .{ .id = statement.column_int(0), .sender = statement.column_text(1), .recipient = statement.column_text(2), .read = statement.column_int(3) != 0, .text = statement.column_text(4) };
-                    try out.writer.print("{d} {s} -> {s} read={d}: {s}\n", .{ row.id, row.sender, row.recipient, @intFromBool(row.read), row.text });
-                    try std.json.Stringify.value(row, .{}, &rows.writer);
-                },
-                .plans => {
-                    const row = .{ .id = statement.column_int(0), .title = statement.column_text(1), .state = statement.column_int(2) };
-                    try out.writer.print("P{d} {s} state={d}\n", .{ row.id, row.title, row.state });
-                    try std.json.Stringify.value(row, .{}, &rows.writer);
-                },
-            }
-        }
-        try out.writer.print("{d} rows", .{count});
-        const details = try std.fmt.allocPrint(arena, "{{\"columns\":{f},\"rows\":[{s}],\"count\":{d},\"more\":{},\"text\":{f}}}", .{ std.json.fmt(columns, .{}), rows.written(), count, more, std.json.fmt(out.written(), .{}) });
-        return .{ .text = out.written(), .details_json = details };
-    }
+const ConsultArgs = struct {
+    question: []const u8,
+    handoff: []const u8 = "",
+    context: []const u8 = "",
+    model: []const u8 = "",
 };
+
+/// Starts a read-only consultant run, waits for its end and returns its answer. With
+/// `context=full` the consultant's history is the caller's context, written before the start.
+fn consult(coordinator: *Coordinator, arena: Allocator, args: ConsultArgs) CallError!Result {
+    switch (coordinator.caller.role) {
+        .oracle => return coordinator.refuse(
+            arena,
+            "consult: an oracle only answers the workers' calls",
+            .{},
+        ),
+        .consultant => return coordinator.refuse(
+            arena,
+            "consult: a consultant asks no consultant (no recursion)",
+            .{},
+        ),
+        .main, .worker, .reviewer => {},
+    }
+    const question = std.mem.trim(u8, args.question, " \t\r\n");
+    if (question.len == 0) return coordinator.refuse(arena, "consult: the question is empty", .{});
+    const mode: ConsultContext = if (args.context.len == 0) .handoff else std.meta.stringToEnum(
+        ConsultContext,
+        args.context,
+    ) orelse
+        return coordinator.refuse(
+            arena,
+            "consult: context is handoff or full, not \"{s}\"",
+            .{args.context},
+        );
+    const wait_fn = coordinator.control.wait_fn orelse return coordinator.refuse(
+        arena,
+        "consult: no host to wait on here",
+        .{},
+    );
+    var task: std.Io.Writer.Allocating = .init(arena);
+    try task.writer.writeAll(CONSULT_BRIEF);
+    if (mode == .full) try task.writer.writeAll(CONSULT_FULL);
+    try task.writer.print("\n\nQuestion:\n{s}", .{question});
+    if (std.mem.trim(u8, args.handoff, " \t\r\n").len != 0) try task.writer.print(
+        "\n\nHandoff from the caller:\n{s}",
+        .{args.handoff},
+    );
+    var buffer: [19]u8 = undefined;
+    const id = try arena.dupe(u8, coordinator.new_id(&buffer));
+    if (mode == .full) {
+        const seed_fn = coordinator.control.seed_fn orelse return coordinator.refuse(
+            arena,
+            "consult: the caller's context cannot be written for the consultant",
+            .{},
+        );
+        seed_fn(coordinator.control.context, arena, id) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return coordinator.refuse(
+                arena,
+                "consult: the caller's context cannot be written for the consultant ({t})",
+                .{err},
+            ),
+        };
+    }
+    const now = coordinator.clock.wall_ms();
+    const run: Run = .{
+        .id = id,
+        .parent = coordinator.caller.id,
+        .cwd = coordinator.caller.cwd,
+        .task = task.written(),
+        .agent = .consultant,
+        .model = args.model,
+        .policy = coordinator.caller.policy,
+        .security = .read_only,
+        // A death is the answer's failure, not a resume this wait would not see.
+        .restart = .temporary,
+        .created_ms = now,
+    };
+    const reply = try coordinator.control.request(arena, .{ .kind = .start, .run = run });
+    if (!reply.ok) return coordinator.refuse(
+        arena,
+        "consult: the consultant {s} did not start: {s}",
+        .{ id, reply.@"error" },
+    );
+    var round: u32 = 0;
+    while (round < CONSULT_ROUNDS_MAX and
+        coordinator.clock.wall_ms() - now < CONSULT_WAIT_MS) : (round += 1)
+    {
+        if (coordinator.stop) |stop| if (stop.load(.acquire)) {
+            _ = coordinator.control.request(arena, .{ .kind = .cancel, .id = id }) catch |err|
+                std.log.warn(
+                    "coordination: the cancel of consultant {s} failed: {t}",
+                    .{ id, err },
+                );
+            return coordinator.refuse(
+                arena,
+                "consult: cancelled, the caller was stopped (consultant {s})",
+                .{id},
+            );
+        };
+        if (try consult_end(coordinator.db, arena, id)) |result| return result;
+        wait_fn(coordinator.control.context, CONSULT_SLICE_MS);
+    }
+    return coordinator.refuse(arena, "consult: the consultant {s} did not end in time", .{id});
+}
+
+const StartArgs = struct {
+    task: []const u8,
+    name: []const u8 = "",
+    step: u32 = 0,
+    of: []const u8 = "",
+    policy: ?std.json.Value = null,
+    model: []const u8 = "",
+    worktree: bool = false,
+    group: []const u8 = "",
+    scout: ?std.json.Value = null,
+    scout_skip: []const u8 = "",
+    lessons: []const u8 = "",
+};
+
+fn new_id(coordinator: *Coordinator, buffer: *[19]u8) []const u8 {
+    coordinator.counter += 1;
+    var hasher: std.hash.Wyhash = .init(coordinator.seed);
+    hasher.update(std.mem.asBytes(&coordinator.counter));
+    const now = coordinator.clock.wall_ms();
+    hasher.update(std.mem.asBytes(&now));
+    hasher.update(coordinator.caller.id);
+    return run_module.new_id(buffer, hasher.final());
+}
+
+fn start(coordinator: *Coordinator, arena: Allocator, args: StartArgs) CallError!Result {
+    try coordinator.may_start(arena);
+    if (std.mem.trim(
+        u8,
+        args.task,
+        " \t\r\n",
+    ).len == 0) return coordinator.refuse(arena, "start needs a task", .{});
+    if (args.step == 0 and args.name.len == 0)
+        return coordinator.refuse(
+            arena,
+            "start{{}} without a step needs a name: start{{task=..., name=\"...\"}}",
+            .{},
+        );
+    const policy_text = if (args.policy) |value| try std.json.Stringify.valueAlloc(
+        arena,
+        value,
+        .{},
+    ) else "";
+    const chain = try chain_policy(arena, coordinator.caller.policy, policy_text);
+    var buffer: [19]u8 = undefined;
+    const id = coordinator.new_id(&buffer);
+    const run: Run = .{
+        .id = id,
+        .parent = coordinator.caller.id,
+        .name = args.name,
+        .cwd = coordinator.caller.cwd,
+        .task = args.task,
+        .lessons = args.lessons,
+        .model = args.model,
+        .policy = chain,
+        .worktree = args.worktree,
+        .group = args.group,
+        .of = args.of,
+        .agent = if (args.of.len != 0) .reviewer else .worker,
+        .plan = if (args.step != 0) coordinator.caller.plan else 0,
+        .step = args.step,
+        .created_ms = coordinator.clock.wall_ms(),
+    };
+    const reply = try coordinator.control.request(arena, .{ .kind = .start, .run = run });
+    if (!reply.ok) return coordinator.refuse(arena, "start refused: {s}", .{reply.@"error"});
+    if (args.step != 0 and coordinator.caller.plan != 0) {
+        _ = try planner.set_step(
+            coordinator.planner_db,
+            arena,
+            coordinator.caller.plan,
+            args.step,
+            .{ .who = id },
+            coordinator.clock.wall_ms(),
+        );
+    }
+    return .{
+        .text = try std.fmt.allocPrint(arena, "started {s}{s}{s}", .{
+            id,
+            if (args.name.len != 0) " as " else "",
+            args.name,
+        }),
+        .details_json = try std.fmt.allocPrint(arena, "{{\"run\":\"{s}\"}}", .{id}),
+    };
+}
+
+const StepArg = struct {
+    title: []const u8,
+    summary: []const u8 = "",
+    accept: []const []const u8 = &.{},
+    needs: []const u32 = &.{},
+    task: []const u8 = "",
+    name: []const u8 = "",
+    policy: ?std.json.Value = null,
+};
+
+const PlanArgs = struct {
+    title: []const u8 = "",
+    summary: []const u8 = "",
+    steps: []const StepArg = &.{},
+    step: u32 = 0,
+    state: []const u8 = "",
+    brief: []const u8 = "",
+};
+
+fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!Result {
+    const now = coordinator.clock.wall_ms();
+    if (args.steps.len != 0) {
+        try coordinator.may_start(arena);
+        const steps = try arena.alloc(planner.StepIn, args.steps.len);
+        for (args.steps, steps) |in, *out| out.* = .{
+            .title = in.title,
+            .summary = in.summary,
+            .accept = in.accept,
+            .needs = in.needs,
+        };
+        const id = switch (try planner.create(
+            coordinator.planner_db,
+            coordinator.caller.cwd,
+            coordinator.caller.session,
+            args.title,
+            args.summary,
+            steps,
+            now,
+        )) {
+            .ok => |id| id,
+            .refused => |why| return coordinator.refuse(arena, "plan refused: {t}", .{why}),
+        };
+        coordinator.caller.plan = id;
+        var started: std.ArrayList(u8) = .empty;
+        // The first step starts now when it has a task; the others start when they are active.
+        const first = args.steps[0];
+        if (first.task.len != 0 and first.needs.len == 0) {
+            const result = try coordinator.start(arena, .{
+                .task = first.task,
+                .name = first.name,
+                .step = 1,
+                .policy = first.policy,
+            });
+            try started.appendSlice(arena, "; ");
+            try started.appendSlice(arena, result.text);
+        }
+        return .{ .text = try std.fmt.allocPrint(
+            arena,
+            "created P{d} with {d} steps{s}",
+            .{ id, steps.len, started.items },
+        ) };
+    }
+    const id = coordinator.caller.plan;
+    if (id == 0) return coordinator.refuse(
+        arena,
+        "no plan: plan{{title=..., steps={{...}}}} creates one",
+        .{},
+    );
+    if (args.step != 0) {
+        const state: ?planner.StepState = if (args.state.len == 0) null else std.meta.stringToEnum(
+            planner.StepState,
+            args.state,
+        ) orelse
+            return coordinator.refuse(
+                arena,
+                "unknown state {s}: todo, active, done, skipped, blocked",
+                .{args.state},
+            );
+        return switch (try planner.set_step(coordinator.planner_db, arena, id, args.step, .{
+            .state = state,
+            .brief = args.brief,
+            .checker = coordinator.caller.id,
+            .owner = true,
+        }, now)) {
+            .ok => |changed| .{ .text = try std.fmt.allocPrint(arena, "P{d} step {d}: {t}{s}", .{
+                id,
+                args.step,
+                changed.state,
+                if (changed.plan_ended) "; the plan ended" else "",
+            }) },
+            .refused => |why| coordinator.refuse(
+                arena,
+                "step {d} refused: {t}",
+                .{ args.step, why },
+            ),
+        };
+    }
+    const loaded = (try planner.load(
+        coordinator.planner_db,
+        arena,
+        id,
+    )) orelse return coordinator.refuse(arena, "P{d} ended or does not exist", .{id});
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try out.writer.print("P{d} \"{s}\" ({t})\n", .{ id, loaded.title, loaded.state });
+    for (loaded.steps) |step| {
+        var passed: u32 = 0;
+        for (step.criteria) |criterion| passed += @intFromBool(criterion.pass orelse false);
+        try out.writer.print(
+            "  {d} {s} [{t}] {s} {d}/{d} criteria passed\n",
+            .{ step.n, step.title, step.state, step.who, passed, step.criteria.len },
+        );
+    }
+    return .{ .text = out.written() };
+}
+
+const CheckArg = struct { n: u32, pass: bool, note: []const u8 = "" };
+const CloseArgs = struct { step: u32, checks: []const CheckArg = &.{} };
+
+fn close(coordinator: *Coordinator, arena: Allocator, args: CloseArgs) CallError!Result {
+    const id = coordinator.caller.plan;
+    if (id == 0) return coordinator.refuse(arena, "close needs a plan", .{});
+    const checks = try arena.alloc(planner.Check, args.checks.len);
+    for (args.checks, checks) |in, *out| out.* = .{ .k = in.n, .pass = in.pass, .note = in.note };
+    return switch (try planner.set_step(coordinator.planner_db, arena, id, args.step, .{
+        .state = .done,
+        .checks = checks,
+        .checker = coordinator.caller.id,
+        .owner = true,
+    }, coordinator.clock.wall_ms())) {
+        .ok => |changed| .{ .text = try std.fmt.allocPrint(
+            arena,
+            "P{d} step {d} closed{s}",
+            .{ id, args.step, if (changed.plan_ended) "; the plan ended" else "" },
+        ) },
+        .refused => |why| coordinator.refuse(arena, "close refused: {t}", .{why}),
+    };
+}
+
+const ReviewArgs = struct { verdict: []const u8, text: []const u8, step: u32 = 0 };
+
+fn review(coordinator: *Coordinator, arena: Allocator, args: ReviewArgs) CallError!Result {
+    const verdict = std.meta.stringToEnum(planner.Verdict, args.verdict) orelse
+        return coordinator.refuse(arena, "verdict is approve or changes", .{});
+    if (verdict == .none) return coordinator.refuse(arena, "verdict is approve or changes", .{});
+    const id = coordinator.caller.plan;
+    if (id == 0 or args.step == 0) return coordinator.refuse(
+        arena,
+        "review needs a plan step",
+        .{},
+    );
+    return switch (try planner.add_entry(
+        coordinator.planner_db,
+        id,
+        args.step,
+        .review,
+        verdict,
+        args.text,
+        coordinator.caller.id,
+        coordinator.clock.wall_ms(),
+    )) {
+        .ok => .{ .text = try std.fmt.allocPrint(
+            arena,
+            "review of step {d}: {t}",
+            .{ args.step, verdict },
+        ) },
+        .refused => |why| coordinator.refuse(arena, "review refused: {t}", .{why}),
+    };
+}
+
+const MsgArgs = struct {
+    to: []const u8 = "",
+    text: []const u8,
+    call: bool = false,
+    reply: i64 = 0,
+    urgent: bool = false,
+};
+
+fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Result {
+    var to = args.to;
+    var asked: ?Call = null;
+    // Only ymir's code posts and answers approvals: a model's mail is never one.
+    if (approval_like(args.text)) return coordinator.refuse(arena, MSG_APPROVAL_REFUSED, .{});
+    if (args.reply != 0) {
+        asked = (try call_of(
+            coordinator.db,
+            arena,
+            args.reply,
+        )) orelse return coordinator.refuse(arena, "no call {d}", .{args.reply});
+        if (approval_like(asked.?.text)) return coordinator.refuse(
+            arena,
+            MSG_APPROVAL_REFUSED,
+            .{},
+        );
+        to = asked.?.sender;
+    }
+    if (to.len == 0) return coordinator.refuse(arena, "msg needs to= or reply=", .{});
+    // "supervisor" is the caller's parent; a session has none (04: msg recipients).
+    if (std.mem.eql(u8, to, SUPERVISOR)) {
+        to = (try parent_of(
+            coordinator.db,
+            arena,
+            coordinator.caller.id,
+        )) orelse return coordinator.refuse(
+            arena,
+            "msg: {s} has no supervisor",
+            .{coordinator.caller.id},
+        );
+    }
+    // A send to an ended child of the caller resumes it with the text (04: msg).
+    if (!args.call and args.reply == 0 and try ended_child(
+        coordinator.db,
+        arena,
+        to,
+        coordinator.caller.id,
+    )) {
+        try coordinator.may_start(arena);
+        const reply = try coordinator.control.request(arena, .{
+            .kind = .@"resume",
+            .id = to,
+            .text = args.text,
+        });
+        if (!reply.ok) return coordinator.refuse(arena, "resume refused: {s}", .{reply.@"error"});
+        // The resume line follows the text.
+        const text = try std.fmt.allocPrint(
+            arena,
+            "{s} had ended: resumed with the message. Done: resume {s}.",
+            .{ to, to },
+        );
+        return .{ .text = text, .details_json = try std.json.Stringify.valueAlloc(
+            arena,
+            .{ .resumed = to, .text = text },
+            .{},
+        ) };
+    }
+    const now = coordinator.clock.wall_ms();
+    const mail: db_module.Mail = .{
+        .sender = coordinator.caller.id,
+        .recipient = to,
+        .text = args.text,
+        .call = args.call,
+        .reply_to = args.reply,
+        .urgent = args.urgent,
+    };
+    // An oracle answers only the calls it handles: a newer oracle owns them.
+    const id = if (coordinator.caller.role == .oracle and args.reply != 0)
+        (try db_module.oracle_reply(coordinator.db, mail, coordinator.caller.session, now)) orelse
+            return coordinator.refuse(arena, "msg reply: routed to another handler", .{})
+    else
+        try db_module.mail_send(coordinator.db, mail, now);
+    if (coordinator.ring) |ring| ring(to);
+    // An oracle answers for main: main hears what it answered.
+    if (coordinator.caller.role == .oracle) if (asked) |question| {
+        const notice = try std.fmt.allocPrint(
+            arena,
+            ORACLE_PREFIX ++ "While you were busy, your oracle answered #{d} from {s}.\nQ: " ++
+                "{s}\nA: {s}",
+            .{ args.reply, question.sender, question.text, args.text },
+        );
+        _ = try db_module.mail_send(coordinator.db, .{
+            .sender = db_module.SENDER_YMIR,
+            .recipient = coordinator.caller.id,
+            .text = notice,
+        }, now);
+        if (coordinator.ring) |ring| ring(coordinator.caller.id);
+    };
+    const kind: db_module.MailKind = if (args.reply != 0)
+        .reply
+    else if (args.call)
+        .call
+    else
+        .message;
+    return .{
+        .text = try std.fmt.allocPrint(arena, "{t} {d} queued to {s}", .{ kind, id, to }),
+        .details_json = try std.fmt.allocPrint(arena, "{{\"id\":{d},\"state\":\"queued\"}}", .{id}),
+    };
+}
+
+const WaitArgs = struct { ids: []const []const u8 = &.{}, mail: bool = false, seconds: i64 = 0 };
+
+/// Ends the turn in a wait: the runner reads `details_json` and ends with it; the run
+/// sleeps without a process.
+fn wait(coordinator: *Coordinator, arena: Allocator, args: WaitArgs) CallError!Result {
+    const kind: run_module.WaitKind = if (args.mail)
+        .message
+    else if (args.ids.len == 1)
+        .worker
+    else if (args.seconds > 0 and args.ids.len == 0)
+        .timer
+    else
+        .children;
+    const arg = if (kind == .worker) args.ids[0] else "";
+    const until = if (args.seconds > 0) coordinator.clock.wall_ms() + args.seconds * 1000 else 0;
+    return .{
+        .text = try std.fmt.allocPrint(arena, "waiting: {t}", .{kind}),
+        .details_json = try std.json.Stringify.valueAlloc(arena, .{
+            .wait = .{ .kind = kind, .arg = arg, .until_ms = until },
+        }, .{}),
+    };
+}
+
+const ApprovalArgs = struct { id: i64, answer: []const u8, note: []const u8 = "" };
+
+/// approval{id, answer, note?}: the caller's answer to a row that its `escalate` entry
+/// handed to it. Only the row's holder answers, once.
+fn approval(coordinator: *Coordinator, arena: Allocator, args: ApprovalArgs) CallError!Result {
+    const given = std.meta.stringToEnum(approval_module.ModelAnswer, args.answer) orelse
+        return coordinator.refuse(
+            arena,
+            "approval refused: answer is allow or deny, not \"{s}\"",
+            .{args.answer},
+        );
+    const now = coordinator.clock.wall_ms();
+    const answered = approval_module.answer_held(
+        coordinator.db,
+        now,
+        args.id,
+        coordinator.caller.id,
+        given,
+        args.note,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return coordinator.refuse(arena, "approval failed: {t}", .{err}),
+    };
+    if (!answered) return coordinator.refuse(
+        arena,
+        "approval refused: #{d} is no open item of yours",
+        .{args.id},
+    );
+    return .{ .text = try std.fmt.allocPrint(arena, "approval #{d}: {t}", .{ args.id, given }) };
+}
+
+const From = enum { runs, mail, plans };
+const QueryArgs = struct { from: []const u8, limit: u32 = 20 };
+
+fn query(coordinator: *Coordinator, arena: Allocator, args: QueryArgs) CallError!Result {
+    const from = std.meta.stringToEnum(
+        From,
+        args.from,
+    ) orelse return coordinator.refuse(arena, "from is runs, mail or plans", .{});
+    const limit = @min(args.limit, 200);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var rows: std.Io.Writer.Allocating = .init(arena);
+    var count: u32 = 0;
+    // One row past the limit tells whether more rows match.
+    var more = false;
+    const columns: []const []const u8 = switch (from) {
+        .runs => &.{ "id", "name", "state", "parent" },
+        .mail => &.{ "id", "sender", "recipient", "read", "text" },
+        .plans => &.{ "id", "title", "state" },
+    };
+    var statement = switch (from) {
+        .runs => try coordinator.db.prepare(
+            "SELECT id, name, state, parent FROM run WHERE parent = ?1 OR id = ?1 ORDER BY " ++
+                "created DESC LIMIT ?2",
+        ),
+        .mail => try coordinator.db.prepare(
+            "SELECT id, sender, recipient, read, text FROM mail WHERE sender = ?1 OR " ++
+                "recipient = ?1 ORDER BY id DESC LIMIT ?2",
+        ),
+        .plans => try coordinator.planner_db.prepare(
+            "SELECT id, title, state FROM plan WHERE cwd = ?1 ORDER BY id DESC LIMIT ?2",
+        ),
+    };
+    defer statement.finalize();
+    try statement.bind_text(
+        1,
+        if (from == .plans) coordinator.caller.cwd else coordinator.caller.id,
+    );
+    try statement.bind_int(2, limit + 1);
+    while (try statement.step()) : (count += 1) {
+        if (count == limit) {
+            more = true;
+            break;
+        }
+        if (count > 0) try rows.writer.writeByte(',');
+        switch (from) {
+            .runs => {
+                const row = .{
+                    .id = statement.column_text(0),
+                    .name = statement.column_text(1),
+                    .state = statement.column_text(2),
+                    .parent = statement.column_text(3),
+                };
+                try out.writer.print(
+                    "{s} {s} {s} parent={s}\n",
+                    .{ row.id, row.name, row.state, row.parent },
+                );
+                try std.json.Stringify.value(row, .{}, &rows.writer);
+            },
+            .mail => {
+                const row = .{
+                    .id = statement.column_int(0),
+                    .sender = statement.column_text(1),
+                    .recipient = statement.column_text(2),
+                    .read = statement.column_int(3) != 0,
+                    .text = statement.column_text(4),
+                };
+                try out.writer.print("{d} {s} -> {s} read={d}: {s}\n", .{
+                    row.id,
+                    row.sender,
+                    row.recipient,
+                    @intFromBool(row.read),
+                    row.text,
+                });
+                try std.json.Stringify.value(row, .{}, &rows.writer);
+            },
+            .plans => {
+                const row = .{
+                    .id = statement.column_int(0),
+                    .title = statement.column_text(1),
+                    .state = statement.column_int(2),
+                };
+                try out.writer.print("P{d} {s} state={d}\n", .{ row.id, row.title, row.state });
+                try std.json.Stringify.value(row, .{}, &rows.writer);
+            },
+        }
+    }
+    try out.writer.print("{d} rows", .{count});
+    const details = try std.fmt.allocPrint(
+        arena,
+        "{{\"columns\":{f},\"rows\":[{s}],\"count\":{d},\"more\":{},\"text\":{f}}}",
+        .{
+            std.json.fmt(columns, .{}),
+            rows.written(),
+            count,
+            more,
+            std.json.fmt(out.written(), .{}),
+        },
+    );
+    return .{ .text = out.written(), .details_json = details };
+}
 
 const Call = struct { sender: []const u8, text: []const u8 };
 
@@ -626,7 +955,11 @@ pub const CoordCatalog = struct {
         result: Result = .{ .text = "" },
     };
 
-    const VTABLE: Catalog.VTable = .{ .list = list, .start = start, .wait = wait };
+    const VTABLE: Catalog.VTable = .{
+        .list = list,
+        .start = CoordCatalog.start,
+        .wait = CoordCatalog.wait,
+    };
 
     pub fn init(gpa: Allocator, inner: Catalog, coordinator: *Coordinator) Allocator.Error!CoordCatalog {
         const inner_tools = inner.list();
