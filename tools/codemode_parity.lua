@@ -24,9 +24,18 @@
 -- prints `expected` with the reason and does not fail the run. Exit 0 when every other case is the same,
 -- 1 when one differs or did not run, 2 on a usage error.
 
--- The recorded text of each golden case, by name.
--- B5 removes parallel. No other result on this script has that exemption.
+-- 03 §7 excludes frozen prelude line numbers. Match only these error sites; the error
+-- message, report, guide and error status must still match.
+local prelude_site = { ["vm/45"] = 1851, ["vm/50"] = 878, ["vm/51"] = 2326 }
 local function expected_difference(id, ref, zig, vm_text, guide)
+  local line = prelude_site[id]
+  if line and ref.is_error and zig.is_error then
+    local old = ('[script error]\n[string "ymir-prelude"]:%d: '):format(line)
+    local new = '[script error]\n[string "codemode"]:1: '
+    if ref.text:sub(1, #old) == old and new .. ref.text:sub(#old + 1) == zig.text then
+      return "03 §7: the error names the script line instead of a frozen prelude site"
+    end
+  end
   if id == "vm/57" and ref.is_error and zig.is_error then
     -- B4 deletes the internal runner lookup, not the failed step or its later statements.
     local old = "summary: call 2 failed (line 14): bash; 1 ok; 9 not run\n" ..
