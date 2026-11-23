@@ -32,7 +32,10 @@ const Node = struct {
     b: u32,
 };
 
-pub const ParseError = scan.Error || error{ TrailingData, DocumentTooLarge } || std.mem.Allocator.Error;
+pub const ParseError = scan.Error || error{
+    TrailingData,
+    DocumentTooLarge,
+} || std.mem.Allocator.Error;
 
 pub const Member = struct {
     name: []const u8,
@@ -365,7 +368,10 @@ test "document: encode keeps member order and nesting" {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try document.encode(&out.writer, .root);
-    try testing.expectEqualStrings("{\"z\":{\"y\":[[{\"x\":[]}],{}],\"a\":\"\\n\"},\"b\":1.5e-07}", out.written());
+    try testing.expectEqualStrings(
+        "{\"z\":{\"y\":[[{\"x\":[]}],{}],\"a\":\"\\n\"},\"b\":1.5e-07}",
+        out.written(),
+    );
 }
 
 test "document: errors free everything" {

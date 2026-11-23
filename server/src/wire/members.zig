@@ -47,7 +47,12 @@ pub fn members(text: []const u8, out: []Member) Error![]Member {
             const kind = scan.kind_of(text[index]) orelse return error.SyntaxError;
             const end = try scan.value_end(text, index);
             if (count == out.len) return error.TooManyMembers;
-            out[count] = .{ .key = key_text, .value = text[index..end], .kind = kind, .escaped = key.escaped };
+            out[count] = .{
+                .key = key_text,
+                .value = text[index..end],
+                .kind = kind,
+                .escaped = key.escaped,
+            };
             count += 1;
             index = scan.skip_whitespace(text, end);
             if (index >= text.len) return error.SyntaxError;
@@ -140,7 +145,10 @@ test "members: find, read and forward" {
     try testing.expectEqual(@as(i64, 7), try integer(find(list, "id").?));
     try testing.expectEqualStrings("x", try string(find(list, "method").?, arena));
     try testing.expectEqual(scan.Kind.object, find(list, "params").?.kind);
-    try testing.expectEqualStrings("{\"input\":{\"text\":\"a\\nb\"}}", find(list, "params").?.value);
+    try testing.expectEqualStrings(
+        "{\"input\":{\"text\":\"a\\nb\"}}",
+        find(list, "params").?.value,
+    );
     try testing.expect(find(list, "nope") == null);
     try testing.expectError(error.WrongKind, integer(find(list, "params").?));
     const quoted = try string(find(list, "n").?, arena);
