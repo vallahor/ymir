@@ -670,6 +670,7 @@ fn app_loop(
                 if (frames >= limit) return;
             }
         }
+        app.toasts.live_ms = renderer.now_ms();
         if (try link.read_host(app, client, arena, project)) pending = .host;
         var handles: [1]u32 = undefined;
         var handle_count: usize = 0;
