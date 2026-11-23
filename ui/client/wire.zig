@@ -129,6 +129,7 @@ pub const Method = enum {
     @"x-ymir/grammars/install",
     @"x-ymir/providers/list",
     @"x-ymir/providers/key",
+    @"x-ymir/providers/signin",
     @"workers/list",
     @"workers/cancel",
 };
@@ -622,12 +623,38 @@ pub const ProviderInfo = struct {
     /// The variable of its key.
     key_env: []const u8 = "",
     key: KeySource = .none,
+    /// It signs in in the browser (`x-ymir/providers/signin`).
+    sign_in: bool = false,
+};
+
+/// The state of the browser sign-in.
+pub const SigninPhase = enum { none, waiting, signed_in, failed };
+
+pub const Signin = struct {
+    phase: SigninPhase = .none,
+    /// The outcome to show; empty while none.
+    message: []const u8 = "",
 };
 
 pub const ProvidersResult = struct {
     providers: []const ProviderInfo = &.{},
     /// ymir's env file, where a key set here goes.
     env_file: []const u8 = "",
+    signin: Signin = .{},
+};
+
+pub const SigninAction = enum { sign_in, cancel, sign_out };
+
+pub const ProviderSigninParams = struct {
+    session: []const u8,
+    provider: []const u8,
+    action: SigninAction,
+};
+
+pub const ProviderSigninResult = struct {
+    /// The sign-in page to open in the browser; null when none started.
+    url: ?[]const u8 = null,
+    list: ProvidersResult = .{},
 };
 
 pub const ProviderKeyParams = struct {
@@ -741,6 +768,7 @@ pub fn Params(comptime method: Method) type {
         .@"x-ymir/grammars/install" => GrammarsInstallParams,
         .@"x-ymir/providers/list" => SessionParams,
         .@"x-ymir/providers/key" => ProviderKeyParams,
+        .@"x-ymir/providers/signin" => ProviderSigninParams,
     };
 }
 
@@ -774,6 +802,7 @@ pub fn Result(comptime method: Method) type {
         .@"x-ymir/grammars/status" => GrammarsStatusResult,
         .@"x-ymir/grammars/install" => GrammarsInstallResult,
         .@"x-ymir/providers/list", .@"x-ymir/providers/key" => ProvidersResult,
+        .@"x-ymir/providers/signin" => ProviderSigninResult,
     };
 }
 

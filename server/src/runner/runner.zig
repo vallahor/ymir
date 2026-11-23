@@ -63,6 +63,7 @@ const Finds = @import("finds.zig");
 const symbols_module = @import("symbols.zig");
 const GrammarJobs = @import("grammar_jobs.zig");
 const provider_keys = @import("provider_keys.zig");
+const ChatgptSignin = @import("chatgpt_signin.zig");
 const descriptor_module = @import("../providers/descriptor.zig");
 const grammars = @import("../syntax/grammars.zig");
 const Store = @import("../syntax/installer.zig");
@@ -224,6 +225,8 @@ grammar_store: ?*Store = null,
 grammar_jobs: ?*GrammarJobs = null,
 /// The process supplies the shell and file provider keys. Null: no key store.
 keys: ?*provider_keys.Keys = null,
+/// The ChatGPT sign-in of the Providers page. Null: none here.
+signin: ?*ChatgptSignin = null,
 
 /// How long `open` waits for the writer lock of another runner that is ending.
 pub const LOCK_WAIT_MS: u32 = 15_000;
@@ -2728,6 +2731,7 @@ pub fn handle_line(runner: *Runner, line: []const u8) !void {
         .@"x-ymir/grammars/install" => runner.grammars_install(arena, message),
         .@"x-ymir/providers/list" => runner.providers_list(arena, message),
         .@"x-ymir/providers/key" => runner.provider_key(arena, message),
+        .@"x-ymir/providers/signin" => runner.provider_signin(arena, message),
         else => runner.reply_unsupported(
             message.id,
             message.method,
@@ -4995,6 +4999,7 @@ fn select_idle(runner: *Runner, arena: std.mem.Allocator) !void {
 /// model/list: the models that the agent lists, and the model that it runs.
 fn model_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
     _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
+    try runner.signin_sync(arena);
     try runner.select_idle(arena);
     var models: std.ArrayList(protocol.ModelInfo) = .empty;
     for (try runner.agent.models(arena)) |model| {
@@ -5026,7 +5031,8 @@ fn providers_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.M
     _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
     const keys = runner.keys orelse
         return runner.reply_unsupported(message.id, message.method, "no provider keys here");
-    try runner.reply(message.id, try providers_of(arena, keys));
+    try runner.signin_sync(arena);
+    try runner.reply(message.id, try runner.providers_of(arena, keys));
 }
 
 /// `x-ymir/providers/key`: writes or removes a built-in provider's key in ymir's env file.
@@ -5047,18 +5053,82 @@ fn provider_key(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mes
             return runner.reply_path(message.id, "key", text);
         }
     }
-    keys.set(arena, descriptor.key_env, params.key) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.FileSystem => return runner.reply_kind(
-            message.id,
+    keys.set(arena, descriptor.key_env, params.key) catch |err| {
+        return runner.reply_key_error(arena, message.id, keys, err);
+    };
+    try runner.reply(message.id, try runner.providers_of(arena, keys));
+}
+
+/// `x-ymir/providers/signin`: starts or cancels the ChatGPT sign-in in the browser, or signs
+/// out (the login's names leave ymir's env file). A started sign-in gives the URL that the
+/// client opens; `x-ymir/providers/list` shows its state until it ends.
+fn provider_signin(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    const params = try runner.params_of(protocol.XProviderSigninParams, arena, message) orelse
+        return;
+    const keys = runner.keys orelse
+        return runner.reply_unsupported(message.id, message.method, "no provider keys here");
+    const signin = runner.signin orelse
+        return runner.reply_unsupported(message.id, message.method, "no sign-in here");
+    const descriptor = descriptor_module.find(params.provider) orelse
+        return runner.reply_path(message.id, "provider", "not a built-in provider");
+    if (!std.mem.eql(u8, descriptor.id, ChatgptSignin.PROVIDER)) {
+        return runner.reply_path(message.id, "provider", "this provider has no sign-in here");
+    }
+    var url: ?[]const u8 = null;
+    switch (params.action) {
+        .sign_in => switch (try signin.start(arena)) {
+            .url => |link| url = link,
+            // The list's sign-in state shows why.
+            .failure => {},
+        },
+        .cancel => signin.stop(),
+        .sign_out => {
+            signin.reset();
+            keys.remove(arena, &ChatgptSignin.KEYS) catch |err| {
+                return runner.reply_key_error(arena, message.id, keys, err);
+            };
+            if (signin.login) |login| login.forget();
+        },
+    }
+    try runner.signin_sync(arena);
+    try runner.reply(message.id, protocol.XProviderSigninResult{
+        .url = url,
+        .list = try runner.providers_of(arena, keys),
+    });
+}
+
+/// After a sign-in saved its tokens, the keys read them from ymir's env file again.
+fn signin_sync(runner: *Runner, arena: std.mem.Allocator) error{OutOfMemory}!void {
+    const signin = runner.signin orelse return;
+    const keys = runner.keys orelse return;
+    if (signin.take_saved()) try keys.reload(arena, &ChatgptSignin.KEYS);
+}
+
+fn reply_key_error(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    id: codec.Raw,
+    keys: *const provider_keys.Keys,
+    err: provider_keys.SetError,
+) !void {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.FileSystem => runner.reply_kind(
+            id,
             .internal,
             try std.fmt.allocPrint(arena, "cannot write {s}", .{keys.path}),
         ),
+        error.LockTimeout => runner.reply_kind(id, .internal, "Could not lock env (timed out)"),
+        error.LockUnavailable => runner.reply_kind(
+            id,
+            .internal,
+            "Could not lock env (file error)",
+        ),
     };
-    try runner.reply(message.id, try providers_of(arena, keys));
 }
 
 fn providers_of(
+    runner: *Runner,
     arena: std.mem.Allocator,
     keys: *const provider_keys.Keys,
 ) error{OutOfMemory}!protocol.XProvidersResult {
@@ -5073,8 +5143,23 @@ fn providers_of(
             .shell => .shell,
             .file => .file,
         },
+        .sign_in = runner.signin != null and
+            std.mem.eql(u8, descriptor.id, ChatgptSignin.PROVIDER),
     };
-    return .{ .providers = listed, .env_file = keys.path };
+    var signin: protocol.XSignin = .{};
+    if (runner.signin) |own| {
+        const status = try own.status(arena);
+        signin = .{
+            .phase = switch (status.phase) {
+                .none => .none,
+                .waiting => .waiting,
+                .signed_in => .signed_in,
+                .failed => .failed,
+            },
+            .message = status.message,
+        };
+    }
+    return .{ .providers = listed, .env_file = keys.path, .signin = signin };
 }
 
 /// commands/list: the runner's own commands and the skills that the session sees.

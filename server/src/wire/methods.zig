@@ -143,6 +143,8 @@ pub const table = [_]Method{
     // The built-in providers with their key state; a key set or removed in ymir's env file.
     entry("x-ymir/providers/list", .view, .client, experimental, .runner),
     entry("x-ymir/providers/key", .admin, .client, experimental, .runner),
+    // The ChatGPT sign-in in the browser, and its sign-out: they write ymir's env file.
+    entry("x-ymir/providers/signin", .admin, .client, experimental, .runner),
 };
 
 /// A method of `table`: the tag is the method name and the value is its position in `table`.
@@ -199,7 +201,7 @@ comptime {
 
 test "methods: table lookups and the advertised list" {
     const testing = std.testing;
-    try testing.expectEqual(@as(usize, 83), table.len);
+    try testing.expectEqual(@as(usize, 84), table.len);
     const start = get(find("turn/start").?);
     try testing.expectEqual(Served.runner, start.served);
     try testing.expect(start.flags.mutating);
@@ -213,7 +215,7 @@ test "methods: table lookups and the advertised list" {
     try testing.expectEqual(Served.host, get(find("workers/start").?).served);
     try testing.expectEqual(Served.host, get(find("workers/cancel").?).served);
     try testing.expectEqual(Served.host, get(find("plan/read").?).served);
-    try testing.expectEqual(@as(usize, 54), advertised.len);
+    try testing.expectEqual(@as(usize, 55), advertised.len);
     try testing.expectEqual(Served.runner, get(find("settings/schema").?).served);
     const finder = get(find("x-ymir/files/find").?);
     try testing.expectEqual(Level.view, finder.level);
@@ -242,6 +244,7 @@ test "methods: table lookups and the advertised list" {
     // A key goes to the user's env file: admin, as a global settings write.
     try testing.expectEqual(Level.view, get(find("x-ymir/providers/list").?).level);
     try testing.expectEqual(Level.admin, get(find("x-ymir/providers/key").?).level);
+    try testing.expectEqual(Level.admin, get(find("x-ymir/providers/signin").?).level);
     try testing.expect(find("backlog/list") == null);
     const undo = get(find("files/undo").?);
     try testing.expectEqual(Level.drive, undo.level);

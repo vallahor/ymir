@@ -109,9 +109,60 @@ fn is_thinking(block: Block) bool {
     };
 }
 
+/// Who the body says the caller is: the API caller, or Claude Code (the Claude subscription
+/// login answers only Claude Code's requests).
+pub const Identity = enum { api, claude_code };
+
+/// Claude Code's system block, before ymir's system text.
+pub const CLAUDE_CODE_SYSTEM = "You are Claude Code, Anthropic's official CLI for Claude.";
+/// Claude Code's names of ymir's tools, on the wire only: a tool name that does not start
+/// with `MCP_PREFIX` gets it.
+pub const CLAUDE_CODE_TOOL_PREFIX = "mcp__ymir__";
+const MCP_PREFIX = "mcp__";
+
+/// The tool name that a call of the model names as `wire`: only the name of a tool that the
+/// request offered, else `wire` itself.
+pub fn tool_name_of(
+    identity: Identity,
+    tools: []const types.ToolSchema,
+    wire: []const u8,
+) []const u8 {
+    switch (identity) {
+        .api => return wire,
+        .claude_code => for (tools) |tool| {
+            if (std.mem.startsWith(u8, tool.name, MCP_PREFIX)) {
+                if (std.mem.eql(u8, wire, tool.name)) return tool.name;
+            } else if (wire.len == CLAUDE_CODE_TOOL_PREFIX.len + tool.name.len and
+                std.mem.startsWith(u8, wire, CLAUDE_CODE_TOOL_PREFIX) and
+                std.mem.endsWith(u8, wire, tool.name))
+            {
+                return tool.name;
+            }
+        },
+    }
+    return wire;
+}
+
+fn write_tool_name(w: *Writer, name: []const u8, identity: Identity) Writer.Error!void {
+    switch (identity) {
+        .api => try codec.write_string(w, name),
+        .claude_code => {
+            if (std.mem.startsWith(u8, name, MCP_PREFIX)) return codec.write_string(w, name);
+            try w.writeAll("\"" ++ CLAUDE_CODE_TOOL_PREFIX);
+            try codec.write_string_inner(w, name);
+            try w.writeByte('"');
+        },
+    }
+}
+
 /// Writes the request body in one pass, in a fixed member order: the same request gives the
 /// same bytes. `scratch` holds the turn layout and the strict schemas.
-pub fn build_body(w: *Writer, scratch: std.mem.Allocator, request: *const Request) BuildError!void {
+pub fn build_body(
+    w: *Writer,
+    scratch: std.mem.Allocator,
+    request: *const Request,
+    identity: Identity,
+) BuildError!void {
     const model = request.model;
     const is_adaptive = adaptive(model);
     const budget: u32 = if (is_adaptive or request.thinking == .off)
@@ -139,17 +190,33 @@ pub fn build_body(w: *Writer, scratch: std.mem.Allocator, request: *const Reques
         );
     }
     const cache = if (request.cache_long) CACHE_LONG else CACHE_SHORT;
-    try write_system(w, request.system, cache);
-    try write_tools(w, scratch, request, cache);
-    try write_messages(w, scratch, request, cache);
+    try write_system(w, request.system, cache, identity);
+    try write_tools(w, scratch, request, cache, identity);
+    try write_messages(w, scratch, request, cache, identity);
     try w.writeByte('}');
 }
 
-fn write_system(w: *Writer, system: types.System, cache: []const u8) Writer.Error!void {
-    if (system.is_empty()) return;
+fn write_system(
+    w: *Writer,
+    system: types.System,
+    cache: []const u8,
+    identity: Identity,
+) Writer.Error!void {
+    const identity_text = switch (identity) {
+        .api => "",
+        .claude_code => CLAUDE_CODE_SYSTEM,
+    };
+    if (system.is_empty() and identity_text.len == 0) return;
     // The breakpoint ends the stable head: the tail differs per session, and a breakpoint
     // after it would give every new session a full cache write.
     try w.writeAll(",\"system\":[");
+    if (identity_text.len > 0) {
+        try w.writeAll("{\"type\":\"text\",\"text\":");
+        try codec.write_string(w, identity_text);
+        if (system.is_empty()) try w.writeAll(cache);
+        try w.writeByte('}');
+        if (!system.is_empty()) try w.writeByte(',');
+    }
     if (system.head.len > 0) {
         try w.writeAll("{\"type\":\"text\",\"text\":");
         try codec.write_string(w, system.head);
@@ -171,8 +238,10 @@ fn write_tools(
     scratch: std.mem.Allocator,
     request: *const Request,
     cache: []const u8,
+    identity: Identity,
 ) BuildError!void {
     if (request.tools.len == 0) return;
+    const system_none = request.system.is_empty() and identity == .api;
     const model_strict = current(request.model);
     const eager = if (current(request.model)) "\"eager_input_streaming\":true," else "";
     var strict_count: u32 = 0;
@@ -191,13 +260,13 @@ fn write_tools(
         assert(strict_count <= STRICT_TOOLS_MAX);
         assert(strict_count <= index + 1);
         try w.writeAll("{\"name\":");
-        try codec.write_string(w, tool.name);
+        try write_tool_name(w, tool.name, identity);
         try w.writeAll(",\"description\":");
         try codec.write_string(w, tool.description);
         try w.print(",{s}{s}\"input_schema\":", .{ eager, if (strict) "\"strict\":true," else "" });
         try w.writeAll(schema);
         // With no system the last tool ends the stable prefix.
-        if (index == request.tools.len - 1 and request.system.is_empty()) try w.writeAll(cache);
+        if (index == request.tools.len - 1 and system_none) try w.writeAll(cache);
         try w.writeByte('}');
     }
     try w.writeByte(']');
@@ -208,6 +277,7 @@ fn write_messages(
     scratch: std.mem.Allocator,
     request: *const Request,
     cache: []const u8,
+    identity: Identity,
 ) BuildError!void {
     // Lay out the turns first: one message per role turn, so the marks can name a part.
     var parts: std.ArrayList(Part) = .empty;
@@ -272,7 +342,7 @@ fn write_messages(
             const message = request.messages[part.message];
             var marked = last_turn and offset == turn.count - 1;
             if (std.mem.findScalar(u32, marks[0..mark_count], part_index) != null) marked = true;
-            try write_block(w, message.blocks[part.block], if (marked) cache else "");
+            try write_block(w, message.blocks[part.block], if (marked) cache else "", identity);
         }
         try w.writeAll("]}");
     }
@@ -294,7 +364,12 @@ fn write_image(w: *Writer, image: types.Image) Writer.Error!void {
 }
 
 /// One content block; `cache` goes before its closing brace.
-fn write_block(w: *Writer, block: Block, cache: []const u8) Writer.Error!void {
+fn write_block(
+    w: *Writer,
+    block: Block,
+    cache: []const u8,
+    identity: Identity,
+) Writer.Error!void {
     switch (block.wire_text()) {
         .skill_text => unreachable,
         .text => |text| {
@@ -316,7 +391,7 @@ fn write_block(w: *Writer, block: Block, cache: []const u8) Writer.Error!void {
             try w.writeAll("{\"type\":\"tool_use\",\"id\":");
             try codec.write_string(w, call.id);
             try w.writeAll(",\"name\":");
-            try codec.write_string(w, call.name);
+            try write_tool_name(w, call.name, identity);
             try w.writeAll(",\"input\":");
             try w.writeAll(if (call.args_json.len > 0) call.args_json else "{}");
         },

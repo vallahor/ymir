@@ -50,6 +50,7 @@ pub const project = @import("platform/project.zig");
 pub const lifeline = @import("platform/lifeline.zig");
 /// Process hardening: no core files, no loader injection variables, no debugger in release.
 pub const harden = @import("platform/harden.zig");
+pub const file_lock = @import("platform/file_lock.zig");
 pub const settings = struct {
     pub const table = @import("settings/table.zig");
     pub const layers = @import("settings/layers.zig");
@@ -284,6 +285,7 @@ test {
     _ = plugin;
     _ = session;
     _ = session.lock;
+    _ = file_lock;
     _ = @import("session/session_test.zig");
     _ = @import("session/export.zig");
     _ = workers;
@@ -299,6 +301,12 @@ test {
     _ = runner.oracle_seed;
     _ = runner.skills;
     _ = runner.note_sources;
+    _ = @import("runner/env_file.zig");
+    _ = @import("runner/provider_keys.zig");
+    _ = @import("runner/chatgpt_login.zig");
+    _ = @import("runner/claude_login.zig");
+    _ = @import("runner/chatgpt_models.zig");
+    _ = @import("runner/chatgpt_signin.zig");
     _ = agent.history;
     _ = agent.fold;
     _ = agent.prompt;
