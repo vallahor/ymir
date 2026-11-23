@@ -234,8 +234,8 @@ pub const Stream = struct {
         const w = &input.writer;
         var frames: u32 = 0;
         w.print("{{\"version\":1,\"state\":{s},\"frames\":[", .{stream.state.items}) catch return error.OutOfMemory;
-        while (true) {
-            const frame = try stream.framer.next(stream.gpa) orelse break;
+        // Each frame uses buffered input, or consumes the one pending frame at end of input.
+        while (try stream.framer.next(stream.gpa)) |frame| {
             if (frames == FRAMES_PER_CALL_MAX) {
                 // Give the frames so far, then go on with the rest.
                 w.print("],\"final\":false}}", .{}) catch return error.OutOfMemory;

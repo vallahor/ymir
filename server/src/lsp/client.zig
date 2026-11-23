@@ -543,6 +543,7 @@ pub const Client = struct {
     fn receive(client: *Client, arena: Allocator, index: usize, deadline: u64) (Allocator.Error || Broken)!JsonValue {
         const session = &client.sessions.items[index];
         var buffer: [READ_CHUNK]u8 = undefined;
+        // Each read waits for data or the deadline; the inbox caps the message size.
         while (true) {
             const body = session.inbox.next(arena) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -1066,6 +1067,7 @@ fn write_all(clock: Clock, socket: Fd, bytes: []const u8, deadline: u64) Broken!
 
 fn read_some(clock: Clock, socket: Fd, buffer: []u8, deadline: u64) Broken!usize {
     if (IS_WINDOWS) return error.Closed;
+    // Wait for socket data or close. If the socket is not ready, poll to the deadline.
     while (true) {
         const n = std.c.read(socket, buffer.ptr, buffer.len);
         if (n > 0) return @intCast(n);

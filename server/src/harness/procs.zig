@@ -110,6 +110,7 @@ const GRACE_NS: u64 = 500 * std.time.ns_per_ms;
 const DRAIN_NS: u64 = 200 * std.time.ns_per_ms;
 /// A command write to a warm shell gives up after this.
 const SEND_TIMEOUT_S = 5;
+const SEND_ATTEMPTS_MAX: u32 = 2;
 /// Consecutive failed warm starts after which no more warm shells start.
 const WARM_FAILURES_MAX: u32 = 3;
 /// A caller's wait checks its stop flag this often.
@@ -1186,8 +1187,7 @@ fn spawn(
 fn send_command(procs: *Procs, index: usize) void {
     const slot = &procs.slots[index];
     if (!IS_WINDOWS) {
-        var attempt: u32 = 0;
-        while (true) : (attempt += 1) {
+        for (0..SEND_ATTEMPTS_MAX) |attempt| {
             if (slot.failed != null) return;
             const socket = slot.fds.get(.socket);
             if (slot.child_live and slot.child.end == null and socket >= 0) {
@@ -1197,7 +1197,7 @@ fn send_command(procs: *Procs, index: usize) void {
                     &.{ @tagName(slot.streams), "\x00", slot.command.items, "\x00" },
                 )) break;
             }
-            if (attempt == 1) {
+            if (attempt + 1 == SEND_ATTEMPTS_MAX) {
                 // A fresh shell refused the command too: it ends with its own end.
                 if (slot.child_live) slot.child.kill();
                 return;

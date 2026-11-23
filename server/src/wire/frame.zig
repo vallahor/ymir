@@ -214,8 +214,10 @@ const testing = std.testing;
 fn read_parts(reader: *LineReader, parts: []const []const u8, out: *std.ArrayList(u8)) !void {
     for (parts) |part| {
         var rest = part;
+        // The first feed may be empty. After each drain, the next feed consumes input.
         while (true) {
             rest = rest[try reader.feed(testing.allocator, rest)..];
+            // Each result before .more consumes buffered bytes.
             while (true) {
                 const result = reader.next();
                 switch (result.status) {
