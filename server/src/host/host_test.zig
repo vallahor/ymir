@@ -1171,6 +1171,131 @@ test "host: a second host for the same state folder stops before it listens; the
     var lock = try session_module.lock.WriterLock.acquire_file(gpa, lock_path);
     lock.release();
 }
+test "host workers: recover before a connection when the crash record names the root" {
+    try worker_recovery(true);
+}
+
+test "host workers: without the crash record recover on the first runner request" {
+    try worker_recovery(false);
+}
+
+fn worker_recovery(recorded: bool) !void {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    const cwd = std.Io.Dir.cwd();
+    const db_module = @import("../workers/db.zig");
+    const store = @import("../store/store.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = try @import("safe_root").create_host_root(arena, io);
+    defer cwd.deleteTree(io, base) catch |err| std.log.warn("cannot remove test folder: {t}", .{err});
+    const root = try paths.real_path(arena, io, base);
+    const listen_dir = try paths.join(arena, .native, &.{ root, "l" });
+    const records_dir = try paths.join(arena, .native, &.{ listen_dir, "procs" });
+    const roots_file = try paths.join(arena, .native, &.{ records_dir, "worker_roots" });
+    if (recorded) {
+        try cwd.createDirPath(io, records_dir);
+        try cwd.writeFile(io, .{ .sub_path = roots_file, .data = try arena.print("{s}\n", .{root}) });
+    }
+    const session_path = try session_module.db_path(arena, root, SESSION);
+    var session_writer = try session_module.Writer.open(arena, io, session_path, SESSION, 1);
+    session_writer.close();
+    const resolved = try project.resolve(arena, io, root, true);
+    const db_path = try paths.project_file(arena, .native, root, .project_db);
+    var refusal: store.Refusal = undefined;
+    var db = try store.open(.project, try arena.dupeSentinel(u8, db_path, 0), .read_write, &refusal);
+    defer db.close();
+    try db_module.run_put(db, arena, &.{
+        .id = "yw_recover",
+        .parent = "sup:" ++ SESSION,
+        .cwd = root,
+        .state = .running,
+        .attempts = 1,
+    }, SESSION, null);
+
+    const worker_exe = try arena.dupeSentinel(u8, try arena.print("{s}/worker", .{root}), 0);
+    try cwd.writeFile(io, .{ .sub_path = worker_exe, .data = "#!/bin/sh\nexec /bin/sleep 30\n" });
+    try testing.expectEqual(@as(c_int, 0), c.chmod(worker_exe, 0o755));
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .records_dir = records_dir,
+        .projects = &.{.{ .id = &resolved.id, .root = root }},
+        .starter = stub.starter(),
+        .clock = clock.clock(),
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .worker_exe = worker_exe,
+        .build = "test",
+    }, &code });
+    var joined = false;
+    defer if (!joined) {
+        host.request_stop();
+        thread.join();
+    };
+    for (0..500) |_| {
+        if (ready.done.load(.acquire)) break;
+        sleep_ms(10);
+    }
+    try testing.expect(ready.done.load(.acquire));
+    try expect_worker_recovery(db, recorded);
+
+    if (!recorded) {
+        const socket = try paths.join(arena, .native, &.{ listen_dir, host.SOCKET_FILE });
+        var client: LineIn = .{ .fd = try unix_socket.connect(socket) };
+        defer host.fd_module.close(client.fd);
+        var buffer: [1024]u8 = undefined;
+        _ = try send_request(&client, &buffer, 1, "initialize", "{\"protocol_version\":1}");
+        try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+        _ = try result_of(try send_request(
+            &client,
+            &buffer,
+            2,
+            "session/subscribe",
+            "{\"session\":\"" ++ SESSION ++ "\",\"snapshot\":\"none\"}",
+        ));
+        try expect_worker_recovery(db, false);
+        try testing.expectError(error.FileNotFound, cwd.access(io, roots_file, .{}));
+
+        try client.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/read\"," ++
+            "\"params\":{\"session\":\"" ++ SESSION ++ "\"}}\n");
+        for (0..500) |_| {
+            if (stub.runner_fd.load(.acquire) >= 0) break;
+            sleep_ms(10);
+        }
+        var runner: LineIn = .{ .fd = stub.runner_fd.load(.acquire) };
+        try testing.expect(runner.fd >= 0);
+        defer host.fd_module.close(runner.fd);
+        _ = try runner.expect("\"method\":\"session/read\"");
+        try expect_worker_recovery(db, true);
+    }
+    const roots = try cwd.readFileAlloc(io, roots_file, arena, .limited(std.fs.max_path_bytes + 1));
+    try testing.expectEqualStrings(try arena.print("{s}\n", .{root}), roots);
+    host.request_stop();
+    thread.join();
+    joined = true;
+    try testing.expectEqual(@as(u8, 0), code);
+    try testing.expectError(error.FileNotFound, cwd.access(io, roots_file, .{}));
+}
+
+fn expect_worker_recovery(db: @import("../workers/db.zig").Db, recovered: bool) !void {
+    const gpa = testing.allocator;
+    const rows = try @import("../workers/db.zig").run_load(db, gpa, true);
+    defer {
+        for (rows) |*row| row.deinit(gpa);
+        gpa.free(rows);
+    }
+    try testing.expectEqual(1, rows.len);
+    try testing.expectEqual(.running, rows[0].state);
+    try testing.expectEqual(@as(u32, if (recovered) 2 else 1), rows[0].attempts);
+    const cause = @import("../workers/run.zig").EndCause.host_restart;
+    try testing.expectEqual(@intFromBool(recovered), rows[0].retries.counts[@backingInt(cause)]);
+}
+
 test "host workers: a start request row gets its reply row through the host's bell" {
     try worker_start_and_mail(null);
 }
@@ -1257,7 +1382,10 @@ fn worker_start_and_mail(exit: ?WorkerExitFixture) !void {
         break :executable path;
     } else "";
 
-    // project.db exists before the host starts, so the host opens its scheduler at once.
+    // A crash record opens the scheduler before the test rings its bell.
+    const records_dir = try paths.join(arena, .native, &.{ listen_dir, "procs" });
+    try std.Io.Dir.cwd().createDirPath(io, records_dir);
+    try host.records.write_worker_roots(io, records_dir, &.{root});
     const db_path = try paths.project_file(gpa, .native, root, .project_db);
     defer gpa.free(db_path);
     try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(db_path).?);
@@ -1277,6 +1405,7 @@ fn worker_start_and_mail(exit: ?WorkerExitFixture) !void {
         .starter = stub.starter(),
         .clock = clock.clock(),
         .worker_exe = worker_exe,
+        .records_dir = records_dir,
         .build = "test",
         .ready = Ready.on_ready,
         .ready_context = &ready,
@@ -1734,6 +1863,11 @@ test "host workers: discard of a worker whose tree holds an uncommitted file rem
     var db = try store.open(.project, db_path_z, .read_write, &refusal);
     defer db.close();
 
+    const records_dir = try paths.join(gpa, .native, &.{ listen_dir, "procs" });
+    defer gpa.free(records_dir);
+    try std.Io.Dir.cwd().createDirPath(io, records_dir);
+    try host.records.write_worker_roots(io, records_dir, &.{root});
+
     // A run whose tree a person kept, and that runs again (as after a resume): the host's
     // restart queues it, and it runs with its cleanup done.
     const kept_tree = try paths.join(gpa, .native, &.{ root, Prep.TREES_DIR, "yw_kept" });
@@ -1758,6 +1892,7 @@ test "host workers: discard of a worker whose tree holds an uncommitted file rem
     var code: u8 = 99;
     const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
         .listen_dir = listen_dir,
+        .records_dir = records_dir,
         .projects = &.{.{ .id = &resolved.id, .root = root }},
         .starter = stub.starter(),
         .clock = system_clock.clock(),

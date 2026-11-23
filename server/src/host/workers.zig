@@ -140,7 +140,7 @@ pub fn start(h: *Host) void {
 }
 
 /// Closes every open project and the bell. Call it after the pool has no preparation left.
-/// A running worker runner is killed: its run is resumed by the next host.
+/// A running worker runner is killed. Its row stays for the next scheduler.
 pub fn stop(h: *Host) void {
     for (h.worker_procs) |*proc| proc_free(proc);
     for (h.workers) |*project| close(h, project);
@@ -154,15 +154,16 @@ pub fn stop(h: *Host) void {
     }
 }
 
-/// Opens the workers of project `index`: its project.db, its scheduler and the runs that
-/// were live when the last host stopped. `create`: make project.db when it is missing.
-/// False: the project has no workers now.
-pub fn open(h: *Host, index: u32, create: bool) bool {
+pub const Open = enum { recover, existing, create };
+
+/// Opens the scheduler of project `index`. Only `.create` makes a missing project.db.
+/// False: the project has no scheduler now.
+pub fn open(h: *Host, index: u32, mode: Open) bool {
     if (index >= h.workers.len or index >= h.projects.items.len) return false;
     const project = &h.workers[index];
     if (project.open) return true;
     const root = h.projects.items[index].root;
-    const db = (open_db(h, root, create) catch |err| {
+    const db = (open_db(h, root, mode == .create) catch |err| {
         std.log.warn("workers: project.db did not open: {t}", .{err});
         return false;
     }) orelse return false;
@@ -223,6 +224,8 @@ pub fn open(h: *Host, index: u32, create: bool) bool {
         std.log.warn("workers: the host bell row was not written: {t}", .{err});
     };
     pin_exe(h, project, root);
+    // Keep all recorded roots until startup has tried each one.
+    if (mode != .recover) record_open_roots(h);
     if (project.scheduler.recover()) |_| {} else |err| std.log.warn(
         "workers: the live runs were not recovered: {t}",
         .{err},
@@ -230,6 +233,21 @@ pub fn open(h: *Host, index: u32, create: bool) bool {
     serve(project);
     start_pending(h);
     return true;
+}
+
+fn record_open_roots(h: *Host) void {
+    if (h.config.records_dir.len == 0) return;
+    var roots: [host.PROJECTS_MAX][]const u8 = undefined;
+    var count: usize = 0;
+    const projects = @min(h.projects.items.len, h.workers.len);
+    for (h.projects.items[0..projects], 0..) |entry, index| {
+        if (!h.workers[index].open) continue;
+        roots[count] = entry.root;
+        count += 1;
+    }
+    host.records.write_worker_roots(h.io, h.config.records_dir, roots[0..count]) catch |err| {
+        std.log.warn("workers: the worker roots record was not written: {t}", .{err});
+    };
 }
 
 const OpenDbError = paths.Error || std.Io.Dir.StatFileError || std.Io.Dir.CreateDirPathError ||
@@ -468,7 +486,7 @@ pub fn start_run(
     step: u32,
     buffer: *[19]u8,
 ) StartError![]const u8 {
-    if (!open(h, index, true)) return error.NoWorkers;
+    if (!open(h, index, .create)) return error.NoWorkers;
     const project = &h.workers[index];
     var bytes: [8]u8 = undefined;
     h.io.random(&bytes);
@@ -623,7 +641,7 @@ fn find_run(h: *Host, id: []const u8) ?Found {
             const folder = paths.run_file(h.gpa, .native, entry.root, .run, id) catch continue;
             defer h.gpa.free(folder);
             std.Io.Dir.cwd().access(h.io, folder, .{}) catch continue;
-            if (!open(h, index, false)) continue;
+            if (!open(h, index, .existing)) continue;
         }
         const scheduler = &h.workers[index].scheduler;
         const run = scheduler.find_or_adopt(id) catch |err| {
