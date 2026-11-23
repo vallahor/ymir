@@ -143,7 +143,11 @@ pub fn sizing_axis_bounded(sizing: Sizing, min: f32, max: f32) clay.SizingAxis {
     std.debug.assert(max == 0 or max >= min);
     var axis = sizing_axis(sizing);
     switch (sizing) {
-        .fit, .grow => axis.size = .{ .min_max = .{ .min = min, .max = max } },
+        .fit, .grow => {
+            // A max of 0 keeps the axis's own max (no bound), not a size of 0.
+            axis.size.min_max.min = min;
+            if (max > 0) axis.size.min_max.max = max;
+        },
         .percent, .fixed => {},
     }
     return axis;
