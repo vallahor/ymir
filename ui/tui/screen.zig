@@ -358,6 +358,7 @@ fn layout_usage(lines: *Lines, usage: *const ProviderUsage) UsageError!void {
     try usage_line(lines, "Esc: close", .dim);
     if (usage.age(&buffer)) |text| try usage_line(lines, text, .dim);
     if (usage.notice()) |text| try usage_line(lines, text, .dim);
+    if (usage.website()) |url| try usage_line(lines, url, .normal);
     if (usage.snapshot) |*snapshot| {
         for (snapshot.rows()) |*row| {
             try usage_line(lines, ProviderUsage.row_title(row), .bold);
@@ -387,7 +388,8 @@ fn usage_footer(lines: *Lines, usage: *const ProviderUsage) UsageError!void {
             try lines.put(" | ", .dim, false);
         }
     }
-    try lines.put("F3: usage", .dim, false);
+    const hint = if (usage.website() != null) "F3: ChatGPT usage" else "F3: usage";
+    try lines.put(hint, .dim, false);
     try lines.newline();
 }
 
@@ -470,9 +472,10 @@ pub fn draw(
     var prompt = Lines.init(arena, width, method);
     var status = Lines.init(arena, width, method);
     try footer(&status, app);
-    if (app.status.usage.enabled) try usage_footer(&status, &app.status.usage);
+    const usage_available = app.status.usage.available();
+    if (usage_available) try usage_footer(&status, &app.status.usage);
     const cursor = try layout_prompt(&prompt, &app.editor);
-    const status_rows: u16 = if (app.status.usage.enabled and height > 2) 2 else 1;
+    const status_rows: u16 = if (usage_available and height > 2) 2 else 1;
     const text_rows = height - status_rows;
     const prompt_rows: u16 = @intCast(@min(prompt.lines.items.len, PROMPT_ROWS_MAX, text_rows));
     const prompt_start = @min(cursor.y -| (prompt_rows -| 1), prompt.lines.items.len - prompt_rows);

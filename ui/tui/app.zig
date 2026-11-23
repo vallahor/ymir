@@ -173,6 +173,7 @@ fn open(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void
     if (!same) {
         app.session_serial +%= 1;
         app.set_notice("");
+        app.status.usage.select(.quota);
         app.status.clear();
     }
     app.status.usage.enabled = client.serves(client_file.provider_usage.METHOD);
@@ -375,7 +376,7 @@ pub fn input(
         else => return false,
     };
     const usage = &app.status.usage;
-    if (key.code == .f3 and app.setting == null and usage.enabled) {
+    if (key.code == .f3 and app.setting == null and usage.available()) {
         if (key.action == .press) usage.shown = !usage.shown;
         return false;
     }

@@ -965,6 +965,9 @@ const Runner = struct {
         // Paste reads the script's clipboard, as the window reads the system's.
         runner.ctx.clipboard = .{ .memory = runner.screen.clipboard.items };
         const frame = try ymui.renderer.run_frame(runner.ctx, runner.screen, runner.app);
+        if (runner.app.status.usage.take_web_url()) |url| {
+            try runner.out.print("{s}\n", .{url});
+        }
         // As the window does after drawing: save the rich block the frame asked for, and log
         // the toast text, which names the file.
         const export_request = runner.app.view.take_rich_export();
