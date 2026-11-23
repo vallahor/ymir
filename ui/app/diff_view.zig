@@ -393,6 +393,7 @@ const CenterTab = struct {
     pinned: bool = false,
     icon_color: ColorToken = .muted,
     active: bool,
+    underlined: bool = false,
 };
 
 /// The hit box stays the full height, even when its background is the shorter hover pill.
@@ -446,6 +447,21 @@ fn center_tab(view: *DiffView, ctx: *Context, sizes: Sizes, tab: CenterTab) Erro
     }
     try space(ctx, @src(), if (tab.worker) sizes.tab_pad / 2 else sizes.tab_pad);
     ymui.row_end(ctx);
+    if (tab.underlined) {
+        const thickness: f32 = @floatFromInt(ctx.metrics.border(.thin));
+        _ = try ymui.box_begin(ctx, @src(), .{
+            .height = .{ .fixed = sizes.tab_height - sizes.hover_top -
+                sizes.hover_height - thickness },
+        });
+        ymui.box_end(ctx);
+        _ = try ymui.box_begin(ctx, @src(), .{
+            .tag = "active_tab_line",
+            .width = .grow,
+            .height = .{ .fixed = thickness },
+            .fill = .accent,
+        });
+        ymui.box_end(ctx);
+    }
     const pin = if (tab.worker) try worker_menu(view, ctx, id, hit, tab.pinned) else false;
     ymui.box_end(ctx);
     if (pin) return .pin;
@@ -497,7 +513,13 @@ fn worker_menu(
     return false;
 }
 
-pub fn main_strip(view: *DiffView, ctx: *Context, sizes: Sizes, app: *App) Error!bool {
+pub fn main_strip(
+    view: *DiffView,
+    ctx: *Context,
+    sizes: Sizes,
+    app: *App,
+    underlined: bool,
+) Error!bool {
     try strip_begin(ctx, sizes, "center_tabs");
     const active = app.active_worker_tab();
     const main = try center_tab(view, ctx, sizes, .{
@@ -505,6 +527,7 @@ pub fn main_strip(view: *DiffView, ctx: *Context, sizes: Sizes, app: *App) Error
         .tag = "main_tab",
         .label = "Main",
         .active = active == null,
+        .underlined = underlined,
     });
     if (main == .select and active != null) {
         app.activate_worker_tab(null);

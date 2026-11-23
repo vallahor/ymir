@@ -515,7 +515,7 @@ local function continue_setup(vars, work, project, other, socket)
   end
   seed(project, "old copper sample")
   seed(project, "new cobalt sample")
-  launch(other, { "-c" }, 'expect "=Open a session, or press n for a new one"\n' ..
+  launch(other, { "-c" }, 'expect "=Send a prompt to start"\n' ..
     'expect-not "=Recorded"\n', 0)
   seed(other, "foreign zinc sample")
   launch(project, { "--continue" }, 'expect "=new cobalt sample"\n', 0)

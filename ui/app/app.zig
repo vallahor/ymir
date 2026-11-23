@@ -1419,14 +1419,17 @@ pub const App = struct {
         const sizes: diff_view.Sizes = .of(&ctx.metrics);
         const before = app.active_worker_tab();
         if (pixels) {
-            if (try diff_view.main_strip(&app.diff, ctx, sizes, app)) {
+            const empty = app.timeline.row_count() == 0 and !app.timeline.busy();
+            const underlined = before == null and empty and
+                center.timeline_lines > center.flow_lines;
+            if (try diff_view.main_strip(&app.diff, ctx, sizes, app, underlined)) {
                 if (!app.panels.shown(.right)) app.toggle_side(.right);
             }
-            try frame_layout.body_begin(ctx, @src());
+            try frame_layout.pane_body_begin(ctx, @src(), !underlined);
             _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
         } else if (center.cell_tab) {
             if (app.worker_tab_count() > 0) {
-                if (try diff_view.main_strip(&app.diff, ctx, sizes, app)) {
+                if (try diff_view.main_strip(&app.diff, ctx, sizes, app, false)) {
                     if (!app.panels.shown(.right)) app.toggle_side(.right);
                 }
             } else try tabs.draw(ctx, sizes);

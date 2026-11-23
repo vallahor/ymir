@@ -1439,6 +1439,29 @@ fn vertical_gap(ctx: *Context, src: std.lang.SourceLocation, index: u32, height:
     ymui.box_end(ctx);
 }
 
+fn empty_hint(ctx: *Context, open: bool, height: f32) Error!void {
+    const cells = ctx.metrics.unit == .cell;
+    if (!cells) {
+        const gap = @min(2 * ctx.metrics.line, @max(0, height - ctx.metrics.line));
+        _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = gap } });
+        ymui.box_end(ctx);
+    }
+    const hint = if (cells and !open)
+        "Open a session, or press n for a new one"
+    else
+        "Send a prompt to start";
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .width = .grow,
+        .height = .{ .fixed = ctx.metrics.line },
+        .gap = if (cells) .sm else .none,
+        .align_y = .center,
+    });
+    defer ymui.row_end(ctx);
+    try ymui.spacer(ctx, @src(), .none);
+    _ = try ymui.label(ctx, @src(), hint, .{ .color = .muted, .wrap = .none });
+    try ymui.spacer(ctx, @src(), .none);
+}
+
 pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Context, options: DrawOptions) Error!void {
     assert(options.lines > 0);
     view.selection.begin(ctx);
@@ -1509,25 +1532,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             .tag = "timeline",
             .width = .grow,
             .height = .{ .fixed = height },
+            .direction = .column,
         });
-        const hint = if (options.open)
-            "Send a prompt to start"
-        else
-            "Open a session, or press n for a new one";
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .width = .grow,
-            .height = .{ .fixed = ctx.metrics.line },
-            .gap = .sm,
-            .align_y = .center,
-        });
-        if (cells) {
-            try ymui.spacer(ctx, @src(), .none);
-        } else {
-            try app_file.blank(ctx, @src(), app_file.OPEN_MARK);
-        }
-        _ = try ymui.label(ctx, @src(), hint, .{ .color = .muted, .wrap = .none });
-        if (cells) try ymui.spacer(ctx, @src(), .none);
-        ymui.row_end(ctx);
+        try empty_hint(ctx, options.open, height);
         ymui.box_end(ctx);
         return;
     }
