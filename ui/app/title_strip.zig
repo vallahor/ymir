@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const ymui = @import("ymui");
+const view_key = @import("view_key.zig");
 const frame_layout = @import("frame_layout.zig");
 
 const Context = ymui.Context;
@@ -39,39 +40,54 @@ pub fn draw(ctx: *Context, sizes: Sizes, crumbs: Crumbs, panels: *const Panels) 
         .height = .{ .fixed = sizes.title },
         .align_y = .center,
     });
-    try space(ctx, @src(), sizes.title_pad_left);
-    try ymui.spacer(ctx, @src(), .none);
-    if (crumbs.project.len > 0) {
-        try crumb_part(ctx, @src(), sizes, "crumb_project", crumbs.project, .muted);
-        try separator(ctx, sizes);
+    const key = view_key.hash(.{ .title = .{
+        .project = crumbs.project,
+        .session = crumbs.session,
+        .open = crumbs.session_open,
+        .left = panels.shown(.left),
+        .right = panels.shown(.right),
+    } });
+    if (try ymui.view.begin(ctx, @src(), key)) {
+        defer ymui.view.end(ctx);
+        try space(ctx, @src(), sizes.title_pad_left);
+        try ymui.spacer(ctx, @src(), .none);
+        if (crumbs.project.len > 0) {
+            try crumb_part(ctx, @src(), sizes, "crumb_project", crumbs.project, .muted);
+            try separator(ctx, sizes);
+        }
+        try crumb_part(ctx, @src(), sizes, "crumb_session", crumbs.session, .strong);
+        if (crumbs.session_open) {
+            try space(ctx, @src(), sizes.gap);
+            // The session's menu comes with the breadcrumb menus.
+            _ = try icon_box(ctx, @src(), .more, sizes.chip, false, "session_menu");
+        }
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .width = .grow,
+            .height = .grow,
+            .align_y = .center,
+        });
+        try ymui.spacer(ctx, @src(), .none);
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .tag = "panel_pair",
+            .height = .{ .fixed = sizes.chip },
+            .padding = .xs,
+            .gap = .xs,
+            .fill = .surface,
+            .radius = if (ctx.metrics.unit == .pixel) .group else .round,
+            .align_y = .center,
+        });
+        const left_shown = panels.shown(.left);
+        if (try icon_box(ctx, @src(), .panel_left, sizes.toggle, left_shown, "toggle_side")) {
+            toggled = .left;
+        }
+        const right_shown = panels.shown(.right);
+        if (try icon_box(ctx, @src(), .panel_right, sizes.toggle, right_shown, "toggle_diff")) {
+            toggled = .right;
+        }
+        ymui.row_end(ctx);
+        ymui.row_end(ctx);
+        try space(ctx, @src(), sizes.title_pad_right);
     }
-    try crumb_part(ctx, @src(), sizes, "crumb_session", crumbs.session, .strong);
-    if (crumbs.session_open) {
-        try space(ctx, @src(), sizes.gap);
-        // The session's menu comes with the breadcrumb menus.
-        _ = try icon_box(ctx, @src(), .more, sizes.chip, false, "session_menu");
-    }
-    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .grow, .align_y = .center });
-    try ymui.spacer(ctx, @src(), .none);
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = "panel_pair",
-        .height = .{ .fixed = sizes.chip },
-        .padding = .xs,
-        .gap = .xs,
-        .fill = .surface,
-        .radius = if (ctx.metrics.unit == .pixel) .group else .round,
-        .align_y = .center,
-    });
-    if (try icon_box(ctx, @src(), .panel_left, sizes.toggle, panels.shown(.left), "toggle_side")) {
-        toggled = .left;
-    }
-    const right_shown = panels.shown(.right);
-    if (try icon_box(ctx, @src(), .panel_right, sizes.toggle, right_shown, "toggle_diff")) {
-        toggled = .right;
-    }
-    ymui.row_end(ctx);
-    ymui.row_end(ctx);
-    try space(ctx, @src(), sizes.title_pad_right);
     ymui.row_end(ctx);
     return toggled;
 }

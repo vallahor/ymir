@@ -55,7 +55,7 @@ pub fn source(ctx: *Context, src: Source, target: context.Target, name: Name, ax
             state.* = .{};
             continue;
         }
-        if (ctx.match(event, target) != .yes) continue;
+        if (ctx.match(event, target, src) != .yes) continue;
         const armed = state.phase == .armed;
         switch (event.data) {
             .mouse => |mouse| {

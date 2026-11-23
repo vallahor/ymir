@@ -260,7 +260,7 @@ fn gallery(gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Envir
     try renderer.probe();
     const ctx = try ymui.Context.create(gpa, .{ .log_drag = environ.get("YMIR_LOG_DRAG") != null });
     defer ctx.destroy(gpa);
-    var screen: ymui.gallery.Gallery = .{};
+    var screen: ymui.gallery.Gallery = .{ .inspection_clock = io };
     try tui.renderer.run(&renderer, ctx, &screen);
 }
 

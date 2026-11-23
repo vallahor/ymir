@@ -25,11 +25,14 @@ pub const spin_angle = animation.spin_angle;
 pub const component = @import("component.zig");
 pub const text_input = @import("text_input.zig");
 pub const text_edit = @import("text_edit.zig");
+pub const view = @import("view.zig");
+pub const measured_list = @import("measured_list.zig");
 pub const scroll = @import("scroll.zig");
 pub const text_wrap = @import("text_wrap.zig");
 pub const gallery = @import("gallery.zig");
 pub const renderer = @import("renderer.zig");
 pub const cells = @import("cells.zig");
+pub const capture = @import("capture.zig");
 pub const testing = @import("testing.zig");
 pub const conformance = @import("conformance.zig");
 
@@ -63,6 +66,8 @@ pub const layer_end = layer.layer_end;
 test {
     std.testing.refAllDecls(@This());
     _ = @import("frame_test.zig");
+    _ = @import("view_test.zig");
+    _ = @import("capture_test.zig");
     _ = @import("component_test.zig");
     _ = @import("text_input_test.zig");
     _ = @import("gallery_test.zig");

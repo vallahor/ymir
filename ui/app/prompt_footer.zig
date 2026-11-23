@@ -1,6 +1,7 @@
 //! Controls inside the prompt card. The host supplies the model, access mode and sandbox.
 const std = @import("std");
 const ymui = @import("ymui");
+const view_key = @import("view_key.zig");
 const status_file = @import("status.zig");
 const menu = @import("slash_menu.zig");
 const Context = ymui.Context;
@@ -86,33 +87,46 @@ pub fn draw(
         .clip_x = true,
     });
     var action: Action = .none;
-    _ = try control(ctx, .attach, .paperclip, "", d, false);
-    if (pixels) try gap(ctx, .attach_model, scale);
-    const mode = status.access_label();
-    var access_buffer: [64]u8 = undefined;
-    const access = std.mem.print(&access_buffer, "{s} ▾", .{mode}) catch unreachable;
-    const model_name = status.model();
-    const name = if (model_name.len == 0) "no model" else model_name;
-    var model_buffer: [MODEL_LABEL_BYTES_MAX]u8 = undefined;
     var thinking: [status_file.THINKING_LABEL_BYTES_MAX]u8 = undefined;
-    const model = if (status.thinking_label(&thinking)) |level|
-        std.mem.print(&model_buffer, "{s} · {s} ▾", .{ name, level }) catch unreachable
-    else
-        std.mem.print(&model_buffer, "{s} ▾", .{name}) catch unreachable;
-    const widths = chip_widths(&ctx.metrics, width, .{
-        .model = ctx.text_size(.small, model).width,
-        .access = ctx.text_size(.small, access).width,
-    });
-    if (try control(ctx, .model, .none, model, widths.model, true)) action = .model;
-    try ymui.spacer(ctx, @src(), .none);
-    if (pixels) try gap(ctx, .hint_access, scale);
-    if (try control(ctx, .access, .none, access, widths.access, true)) action = .access;
-    if (pixels) try gap(ctx, .access_mic, scale);
-    _ = try control(ctx, .mic, .mic, "", d, false);
-    if (pixels) try gap(ctx, .mic_send, scale);
-    if (running and !has_text) {
-        if (try control(ctx, .stop, .square, "", d, true)) action = .stop;
-    } else if (try control(ctx, .send, .arrow_up, "", d, has_text)) action = .send;
+    const level = status.thinking_label(&thinking);
+    const key = view_key.hash(.{ .composer = .{
+        .width = width,
+        .model = status.model(),
+        .mode = status.current[status_file.MODE_SETTING],
+        .sandbox = status.current[status_file.SANDBOX_SETTING],
+        .thinking = @as([]const u8, level orelse ""),
+        .running = running,
+        .has_text = has_text,
+    } });
+    if (try ymui.view.begin(ctx, @src(), key)) {
+        defer ymui.view.end(ctx);
+        _ = try control(ctx, .attach, .paperclip, "", d, false);
+        if (pixels) try gap(ctx, .attach_model, scale);
+        const mode = status.access_label();
+        var access_buffer: [64]u8 = undefined;
+        const access = std.mem.print(&access_buffer, "{s} ▾", .{mode}) catch unreachable;
+        const model_name = status.model();
+        const name = if (model_name.len == 0) "no model" else model_name;
+        var model_buffer: [MODEL_LABEL_BYTES_MAX]u8 = undefined;
+        const model = if (level) |value|
+            std.mem.print(&model_buffer, "{s} · {s} ▾", .{ name, value }) catch unreachable
+        else
+            std.mem.print(&model_buffer, "{s} ▾", .{name}) catch unreachable;
+        const widths = chip_widths(&ctx.metrics, width, .{
+            .model = ctx.text_size(.small, model).width,
+            .access = ctx.text_size(.small, access).width,
+        });
+        if (try control(ctx, .model, .none, model, widths.model, true)) action = .model;
+        try ymui.spacer(ctx, @src(), .none);
+        if (pixels) try gap(ctx, .hint_access, scale);
+        if (try control(ctx, .access, .none, access, widths.access, true)) action = .access;
+        if (pixels) try gap(ctx, .access_mic, scale);
+        _ = try control(ctx, .mic, .mic, "", d, false);
+        if (pixels) try gap(ctx, .mic_send, scale);
+        if (running and !has_text) {
+            if (try control(ctx, .stop, .square, "", d, true)) action = .stop;
+        } else if (try control(ctx, .send, .arrow_up, "", d, has_text)) action = .send;
+    }
     ymui.row_end(ctx);
     return action;
 }

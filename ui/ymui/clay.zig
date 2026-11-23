@@ -280,7 +280,7 @@ pub extern fn Clay_SetMeasureTextFunction(function: MeasureTextFunction, user_da
 pub extern fn Clay__OpenElementWithId(id: ElementId) void;
 pub extern fn Clay__ConfigureOpenElementPtr(declaration: *const ElementDeclaration) void;
 pub extern fn Clay__CloseElement() void;
-pub extern fn Clay__OpenTextElement(text: String, config: TextElementConfig) void;
+pub extern fn ymui_open_text(text: String, config: TextElementConfig) u32;
 
 /// Sizes and offsets of the C types, in the order of the Zig list in the test below.
 extern const ymui_clay_layout: [20]u32;

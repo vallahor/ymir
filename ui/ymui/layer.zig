@@ -202,7 +202,8 @@ pub fn layer_begin(ctx: *Context, src: SourceLocation, options: LayerOptions) Er
             if (prior == null or parent == null) ctx.refresh(@src());
         }
         const tag = try ctx.add_tag(id, options.card.tag);
-        try ctx.open(id, declaration, card_data(options.card, tag, shadow));
+        const label = try ctx.add_text(options.card.accessible_label);
+        try ctx.open(id, declaration, card_data(options.card, tag, shadow, label));
         errdefer ctx.close();
         try ctx.layer_push(options.layer, id, 1, trap, options.occlusion);
         if (anchored) ctx.layer_ids.items[ctx.layer_ids.items.len - 1].anchor = .{
@@ -235,7 +236,8 @@ pub fn layer_begin(ctx: *Context, src: SourceLocation, options: LayerOptions) Er
     const id = try ctx.make_id(src, options.card.key);
     const tag = try ctx.add_tag(id, options.card.tag);
     const card = element.box_declaration(ctx, options.card);
-    try ctx.open(id, card, card_data(options.card, tag, shadow));
+    const label = try ctx.add_text(options.card.accessible_label);
+    try ctx.open(id, card, card_data(options.card, tag, shadow, label));
     errdefer ctx.close();
     try ctx.layer_push(options.layer, backdrop, 2, trap, options.occlusion);
     return id;
@@ -249,6 +251,7 @@ fn card_data(
     options: element.BoxOptions,
     tag: @import("event.zig").Span,
     shadow: bool,
+    label: @import("event.zig").Span,
 ) @import("command.zig").UserData {
     return .{
         .popup_shadow = shadow,
@@ -257,5 +260,8 @@ fn card_data(
         .border = options.border,
         .radius = options.radius,
         .tag = tag,
+        .semantic = options.semantic,
+        .states = options.states,
+        .label = label,
     };
 }
