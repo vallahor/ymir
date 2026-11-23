@@ -141,7 +141,11 @@ fn apply(arena: std.mem.Allocator, list: *std.ArrayList(Building), text: []const
         var entry: Building = if (found) |index| list.items[index] else .{ .id = try arena.dupe(u8, id), .fields = .empty };
         for (0..document.len(object)) |field| {
             const member = document.member(object, @intCast(field));
-            if (std.mem.eql(u8, member.name, "id") or std.mem.eql(u8, member.name, "remove")) continue;
+            const name = std.meta.stringToEnum(layers.LanguageField, member.name);
+            if (name) |known| switch (known) {
+                .id, .remove => continue,
+                else => {},
+            };
             try set_field(arena, &entry.fields, &document, member);
         }
         if (found) |index| {
