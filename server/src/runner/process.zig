@@ -2737,8 +2737,10 @@ const SessionTools = struct {
         session_tools.allowlist = try .init_default(gpa);
         errdefer session_tools.allowlist.deinit(gpa);
         // The list only grows: each layer's `net_allow` adds to the defaults.
+        var has_net_allow = false;
         for (inputs.stack.values) |values| {
             const json = values.get("net_allow") orelse continue;
+            has_net_allow = true;
             const texts = std.json.parseFromSliceLeaky(
                 []const []const u8,
                 arena,
@@ -2747,7 +2749,8 @@ const SessionTools = struct {
             ) catch continue;
             try session_tools.allowlist.add_texts(gpa, texts);
         }
-        const mode = net_mode_of(try settings_layers.merge(arena, inputs.stack, "sandbox_net"));
+        const net_setting = try settings_layers.merge(arena, inputs.stack, "sandbox_net");
+        const mode = net_mode_of(net_setting);
         session_tools.net_mode = mode;
         session_tools.proxy_on = false;
         if (mode == .allowlist) {
@@ -2805,7 +2808,18 @@ const SessionTools = struct {
             .worker_output = inputs.worker_output,
             .bash = inputs.bash,
             .sandbox = session_tools.sandbox.procs_switch(),
+            .allow_inherited_sandbox = net_setting.from == .default and !has_net_allow and
+                inputs.policy.mode != .read_only and !has_file_deny(inputs.policy),
         });
+    }
+
+    /// Do not substitute the unknown outer profile for a file rule the policy added.
+    fn has_file_deny(policy: *const policy_layers.Policy) bool {
+        for (policy.rules) |rule| {
+            if (rule.layer == .floor) continue;
+            if (rule.decision == .deny and policy_action.is_file(rule.kind)) return true;
+        }
+        return false;
     }
 
     /// The profile of a child that starts now and runs on (the claude child, an MCP server):
@@ -6104,6 +6118,8 @@ const PolicyCall = struct {
     value: []const u8 = "",
     args_json: []const u8 = "",
     mode: ?policy_layers.Mode = null,
+    sandbox_guard: ?guard_module.Guard = null,
+    sandbox_net: ?[]const u8 = null,
     /// Dispatch a complete call with the stop flag already set, without a model thread.
     stopped: bool = false,
 };
@@ -6132,12 +6148,13 @@ fn run_policy_call(
     const home = try std.fs.path.join(arena, &.{ base, "home" });
 
     var stack = settings_layers.empty_stack();
-    // The sandbox is off: the tests here check the policy, and a shell that runs needs no
-    // sandbox capabilities of the machine.
-    stack.set(.session, .{ .members = &.{
+    const sandbox = if (call.sandbox_guard == null) "\"off\"" else "\"on\"";
+    const settings = [_]settings_layers.Member{
         .{ .key = "policy", .value = policy },
-        .{ .key = "sandbox", .value = "\"off\"" },
-    } });
+        .{ .key = "sandbox", .value = sandbox },
+        .{ .key = "sandbox_net", .value = call.sandbox_net orelse "" },
+    };
+    stack.set(.session, .{ .members = settings[0..if (call.sandbox_net == null) 2 else 3] });
     const roots: PolicyGate.Roots = .{
         .home = home,
         .project = root,
@@ -6167,7 +6184,7 @@ fn run_policy_call(
         .stack = &stack,
         .spill_dir = try std.fs.path.join(arena, &.{ base, "spill" }),
         .spill_run = 1,
-        .guard = .{ .kind = .passthrough, .available = false },
+        .guard = call.sandbox_guard orelse .{ .kind = .passthrough, .available = false },
         .bash = "/bin/bash",
     });
     defer session_tools.deinit(gpa, io);
@@ -6295,6 +6312,145 @@ fn policy_audit_rows(arena: std.mem.Allocator, db: sqlite.Db) ![]const []const u
         }));
     }
     return rows.items;
+}
+
+test "runner process: bash inherits Seatbelt and keeps the outer denial" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const exe = @import("test_options").runner_exe;
+    if (exe.len == 0) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    if (!guard_module.detect(gpa, io, .seatbelt).available) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try safe_root.create(arena, io, null);
+    const dir = std.Io.Dir.cwd();
+    defer dir.deleteTree(io, root) catch |err| std.log.warn("Seatbelt fixture: {t}", .{err});
+    const home = try arena.print("{s}/home", .{root});
+    const state = try arena.print("{s}/state", .{root});
+    const temp = try arena.print("{s}/tmp", .{root});
+    for ([_][]const u8{ home, state, temp }) |path| try dir.createDir(io, path, .default_dir);
+    try safe_root.init_git(gpa, io, root, root);
+    const fixture_path = try arena.print("{s}/fixture.txt", .{root});
+    try dir.writeFile(io, .{ .sub_path = fixture_path, .data = "x" });
+    const blocked = try arena.print("{s}/blocked-by-outer", .{root});
+    const profile = try arena.print(
+        "(version 1)(allow default)(deny file-write* (literal \"{s}\"))",
+        .{blocked},
+    );
+    const fake = @import("../providers/fake.zig");
+    const code =
+        \\local first = tools.bash{command="ls fixture.txt"}
+        \\local notice = "ymir: no OS sandbox here (already inside a sandbox (its rules apply)): "
+        \\  .. "bash runs with the user's rights; the hard locks and the mode still apply.\n"
+        \\assert(first == "fixture.txt\n[stderr]\n" .. notice, first)
+        \\assert(tools.bash{command="ls fixture.txt"} == "fixture.txt\n")
+        \\local job = tools.bash({command="touch blocked-by-outer && exit 8; echo outer-denied",
+        \\  background=true}, {structured=true})
+        \\local result = tools.bash({job=job.job,wait=5}, {structured=true})
+        \\assert(result.exit == 0, result.text)
+        \\assert(result.text:find("outer-denied", 1, true), result.text)
+        \\assert(result.text:find("Operation not permitted", 1, true), result.text)
+        \\assert(not result.text:find(notice, 1, true), result.text)
+        \\return "seatbelt receiver passed"
+    ;
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .tool = code, .tool_name = "codemode", .tool_arg = "code" } },
+        .{ .script = .{ .text = "done" } },
+    };
+    var provider = try fake.Server.init(io, 0, &replies);
+    defer provider.deinit(io, gpa);
+    var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
+    defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var url: [64]u8 = undefined;
+    try env.put("HOME", home);
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("TMPDIR", temp);
+    try env.put("YMIR_STATE_DIR", state);
+    try env.put("YMIR_MODEL", "fake/m");
+    try env.put("YMIR_PROVIDER_FAKE_URL", provider.url(&url));
+    try env.put("YMIR_TRUST_ROOTS", root);
+    var child = try std.process.spawn(io, .{
+        .argv = &.{
+            "/usr/bin/sandbox-exec",                   "-p",        profile,
+            try dir.realPathFileAlloc(io, exe, arena), "--run",     "--root",
+            root,                                      "--session", "s_seatbelt",
+        },
+        .environ_map = &env,
+        .cwd = .{ .path = root },
+        .stdin = .pipe,
+        .stdout = .pipe,
+    });
+    defer child.kill(io);
+    try child.stdin.?.writeStreamingAll(
+        io,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":" ++
+            "{\"session\":\"s_seatbelt\",\"input\":{\"text\":\"run the fixture\"}}}\n",
+    );
+    const output = try read_worker_output(child.stdout.?, "\"type\":\"turn.completed\"");
+    defer gpa.free(output);
+    child.stdin.?.close(io);
+    child.stdin = null;
+    try testing.expect((try child.wait(io)).success());
+    try serving.await(io);
+    try testing.expectEqual(2, provider.bodies.items.len);
+    errdefer std.debug.print("runner output:\n{s}\n", .{output});
+    const Request = struct { messages: []const struct { role: []const u8, content: []const u8 } };
+    const received = try codec.decode(Request, arena, provider.bodies.items[1], null);
+    const result = received.messages[received.messages.len - 1];
+    try testing.expectEqualStrings("tool", result.role);
+    try testing.expect(std.mem.startsWith(u8, result.content, "seatbelt receiver passed"));
+    try testing.expectError(error.FileNotFound, dir.access(io, blocked, .{}));
+}
+
+test "runner process: bash inherits Seatbelt only for default policy settings" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root/locked");
+    try tmp.dir.createDirPath(io, "home");
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const nested: guard_module.Guard = .{ .kind = .seatbelt, .available = false, .nested = true };
+    const ordinary: guard_module.Guard = .{ .kind = .seatbelt, .available = false };
+    const cases = [_]struct {
+        guard: guard_module.Guard,
+        policy: []const u8 = "{}",
+        net: ?[]const u8 = null,
+        mode: ?policy_layers.Mode = null,
+        message: []const u8,
+    }{
+        .{ .guard = ordinary, .message = "it lacks 4 capabilities" },
+        .{ .guard = nested, .net = "\"off\"", .message = "it lacks 3 capabilities" },
+        .{ .guard = nested, .mode = .read_only, .message = "Blocked by ymir's read-only mode" },
+        .{
+            .guard = nested,
+            .policy = "{\"rules\":[{\"deny\":\"file.write locked/**\"}]}",
+            .message = "it lacks 4 capabilities",
+        },
+    };
+    for (cases) |case| {
+        const denied = try run_policy_call(arena, base, case.policy, .{
+            .name = "bash",
+            .arg = "command",
+            .value = "touch started.txt",
+            .mode = case.mode,
+            .sandbox_guard = case.guard,
+            .sandbox_net = case.net,
+        });
+        errdefer std.debug.print("expected {s}, got {s}\n", .{ case.message, denied.output });
+        try testing.expect(denied.is_error);
+        try testing.expect(std.mem.find(u8, denied.output, case.message) != null);
+        try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/started.txt", .{}));
+    }
 }
 
 test "runner process: a literal denied call refuses the script before it runs; one audit row" {
