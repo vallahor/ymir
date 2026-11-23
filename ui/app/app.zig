@@ -347,7 +347,8 @@ pub const App = struct {
         return .{
             .project = app.project_name(),
             .session = session,
-            .session_open = app.current() != null,
+            // A session that is not listed yet (it has not started) has no menu.
+            .session_open = if (app.current()) |id| app.find_session(id) != null else false,
             .can_pick = app.current() != null and !app.modal_shown,
             .main_note = @tagName(app.timeline.session_status),
         };

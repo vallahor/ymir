@@ -111,6 +111,8 @@ pub const Message = struct {
     /// A custom message's type and whether it shows.
     custom_type: Span = .empty,
     display: bool = true,
+    /// `ymirNotice`: the agent's own message in the user role, not a prompt.
+    notice: bool = false,
 };
 
 pub const Tool = struct {
@@ -144,6 +146,8 @@ pub const UiRequest = struct {
     options: Range = .{},
     /// `notify`'s level.
     notify_type: Span = .empty,
+    /// `notify`'s `keep`: a line of the run that stays in the timeline.
+    keep: bool = false,
     /// `setStatus`'s key and text.
     status_key: Span = .empty,
     status_text: Span = .empty,
@@ -376,6 +380,7 @@ pub fn decode_line(list: *EventList, gpa: Allocator, line: []const u8) DecodeErr
             .placeholder = try decoder.add(string_of(object.get("placeholder"))),
             .options = try decoder.strings(object.get("options")),
             .notify_type = try decoder.add(string_of(object.get("notifyType"))),
+            .keep = bool_of(object.get("keep")),
             .status_key = try decoder.add(string_of(object.get("statusKey"))),
             .status_text = try decoder.add(string_of(object.get("statusText"))),
         } },
@@ -494,6 +499,7 @@ const Decoder = struct {
             .error_message = try decoder.add(string_of(object.get("errorMessage"))),
             .custom_type = try decoder.add(string_of(object.get("customType"))),
             .display = if (object.get("display")) |shown| shown != .bool or shown.bool else true,
+            .notice = bool_of(object.get("ymirNotice")),
         };
     }
 
@@ -576,6 +582,8 @@ pub const Translator = struct {
     notices: u32 = 0,
     customs: u32 = 0,
     compactions: u32 = 0,
+    /// The seq of the last `queue.updated`: the app drops a queue update with none.
+    queue_seq: u32 = 0,
     /// The name, arguments and output of each call id, by `CallId`.
     tools: std.ArrayList(ToolState) = .empty,
     pub const ToolState = struct {
@@ -685,7 +693,9 @@ pub const Translator = struct {
                 try translator.notice(line, "error", text);
             },
             .ui_request => |request| try translator.ui_request(line, request),
-            .queue_update => {},
+            .queue_update => |queue| {
+                try translator.queue_update(line, queue.steering, queue.follow_up);
+            },
             .compaction_start => {},
             .compaction_end => |compaction| {
                 translator.compactions += 1;
@@ -784,7 +794,10 @@ pub const Translator = struct {
                 if (translator.users == 0) translator.users = 1;
                 const count = translator.users;
                 try line.item(.@"item.completed", "u", count, "user_message", "completed");
-                try w.print("{{\"text\":{f}}}", .{std.json.fmt(list.text(item.text), .{})});
+                try w.print("{{\"text\":{f},\"x-ymir/notice\":{}}}", .{
+                    std.json.fmt(list.text(item.text), .{}),
+                    item.notice,
+                });
                 try line.end_item();
             },
             .assistant => {
@@ -858,6 +871,42 @@ pub const Translator = struct {
         try line.end_item();
     }
 
+    /// The agent's pending messages as the host's queue: the steers, then the follow-ups.
+    fn queue_update(
+        translator: *Translator,
+        line: Line,
+        steering: Range,
+        follow_up: Range,
+    ) Error!void {
+        translator.queue_seq += 1;
+        const w = line.w;
+        try w.print("{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{{\"session\":{f}," ++
+            "\"type\":\"queue.updated\",\"seq\":{d},\"data\":[", .{
+            std.json.fmt(line.session, .{}),
+            translator.queue_seq,
+        });
+        const Part = struct { range: Range, mode: []const u8, prefix: u8 };
+        const parts = [_]Part{
+            .{ .range = steering, .mode = "steer", .prefix = 's' },
+            .{ .range = follow_up, .mode = "queue", .prefix = 'f' },
+        };
+        var first = true;
+        for (parts) |part| {
+            for (0..part.range.len) |index| {
+                if (!first) try w.writeByte(',');
+                first = false;
+                const text = line.list.string(part.range, @intCast(index));
+                try w.print("{{\"id\":\"{c}{d}\",\"text\":{f},\"mode\":\"{s}\"}}", .{
+                    part.prefix,
+                    index + 1,
+                    std.json.fmt(text, .{}),
+                    part.mode,
+                });
+            }
+        }
+        try w.writeAll("]}}\n");
+    }
+
     fn notice(translator: *Translator, line: Line, level: []const u8, text: []const u8) Error!void {
         translator.notices += 1;
         try line.item(.@"item.completed", "n", translator.notices, "notice", "completed");
@@ -876,7 +925,19 @@ pub const Translator = struct {
             .notify => {
                 const level = list.text(request.notify_type);
                 const known = std.meta.stringToEnum(NotifyLevel, level) orelse .info;
-                return translator.notice(line, @tagName(known), list.text(request.message));
+                const text = list.text(request.message);
+                // A kept line and a security decision stay in the timeline; any other
+                // notify shows only above the composer, as a status line.
+                const stays = request.keep or std.mem.startsWith(u8, text, "blocked: ") or
+                    std.mem.startsWith(u8, text, "allowed once: ");
+                if (stays) return translator.notice(line, @tagName(known), text);
+                try line.begin(.@"status.updated", null);
+                try w.print("{{\"busy\":{},\"status_line\":{f},\"x-ymir/level\":\"{s}\"}}", .{
+                    translator.turn_open,
+                    std.json.fmt(text, .{}),
+                    @tagName(known),
+                });
+                return line.end();
             },
             .setTitle => {
                 try line.begin(.@"session.updated", null);
@@ -920,6 +981,7 @@ const WireEvent = enum {
     @"item.completed",
     @"request.opened",
     @"request.resolved",
+    @"status.updated",
 };
 
 /// One notification line in the making.
@@ -961,10 +1023,13 @@ const Line = struct {
         item_kind: []const u8,
         status: []const u8,
     ) std.Io.Writer.Error!void {
-        try line.begin(kind, null);
-        try line.w.print("{{\"id\":\"{s}{d}\",\"kind\":\"{s}\",\"status\":\"{s}\"", .{
-            prefix,
-            number,
+        // The event names its item, as the host's do: a live notice finds its row by it.
+        var id_buffer: [32]u8 = undefined;
+        const id = std.mem.print(&id_buffer, "{s}{d}", .{ prefix, number }) catch
+            return error.WriteFailed;
+        try line.begin(kind, id);
+        try line.w.print("{{\"id\":\"{s}\",\"kind\":\"{s}\",\"status\":\"{s}\"", .{
+            id,
             item_kind,
             status,
         });
@@ -1008,10 +1073,10 @@ test "headless agent: a turn becomes wire session events" {
     const expected =
         \\{"jsonrpc":"2.0","method":"event","params":{"session":"s_1","type":"turn.started","turn":"t1","data":{"id":"t1","status":"running"}}}
         \\{"jsonrpc":"2.0","method":"event","params":{"session":"s_1","type":"session.updated","turn":"t1","data":{"status":"running"}}}
-        \\{"jsonrpc":"2.0","method":"event","params":{"session":"s_1","type":"item.started","turn":"t1","data":{"id":"a1","kind":"agent_message","status":"running","turn":"t1","data":{"text":""}}}}
+        \\{"jsonrpc":"2.0","method":"event","params":{"session":"s_1","type":"item.started","turn":"t1","item":"a1","data":{"id":"a1","kind":"agent_message","status":"running","turn":"t1","data":{"text":""}}}}
         \\{"jsonrpc":"2.0","method":"event","params":{"session":"s_1","type":"item.delta","turn":"t1","data":{"item":"a1","field":"text","offset":0,"text":"Hi"}}}
-        \\{"jsonrpc":"2.0","method":"event","params":{"session":"s_1","type":"item.started","turn":"t1","data":{"id":"c0","kind":"tool_call","status":"running","turn":"t1","data":{"tool":"bash","x-ymir/call_id":"t1","args":{"command":"ls"}}}}}
-        \\{"jsonrpc":"2.0","method":"event","params":{"session":"s_1","type":"item.completed","turn":"t1","data":{"id":"c0","kind":"tool_call","status":"completed","turn":"t1","data":{"tool":"bash","x-ymir/call_id":"t1","args":{"command":"ls"},"output":"ok"}}}}
+        \\{"jsonrpc":"2.0","method":"event","params":{"session":"s_1","type":"item.started","turn":"t1","item":"c0","data":{"id":"c0","kind":"tool_call","status":"running","turn":"t1","data":{"tool":"bash","x-ymir/call_id":"t1","args":{"command":"ls"}}}}}
+        \\{"jsonrpc":"2.0","method":"event","params":{"session":"s_1","type":"item.completed","turn":"t1","item":"c0","data":{"id":"c0","kind":"tool_call","status":"completed","turn":"t1","data":{"tool":"bash","x-ymir/call_id":"t1","args":{"command":"ls"},"output":"ok"}}}}
         \\{"jsonrpc":"2.0","method":"event","params":{"session":"s_1","type":"turn.completed","turn":"t1","data":{"status":"completed"}}}
         \\
     ;

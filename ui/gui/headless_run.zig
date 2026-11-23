@@ -347,6 +347,61 @@ test "headless run: a get_available_models response lists its models; other data
     try std.testing.expectEqual(0, (try models_of(arena, "{\"models\":7}")).models.len);
 }
 
+/// The commands and skills of a `get_commands` response's data (`{"commands":[...]}`): a
+/// command whose source is `skill` is a skill, named without its `skill:` prefix. Data that is
+/// not that shape lists none.
+fn commands_of(arena: Allocator, data: []const u8) Allocator.Error!wire.CommandsListResult {
+    const Listed = struct {
+        commands: []const struct {
+            name: []const u8,
+            description: []const u8 = "",
+            source: []const u8 = "",
+        } = &.{},
+    };
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const listed = std.json.parseFromSliceLeaky(Listed, arena, data, options) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{},
+        };
+    var commands: std.ArrayList(wire.CommandInfo) = .empty;
+    var skills: std.ArrayList(wire.SkillInfo) = .empty;
+    for (listed.commands) |command| {
+        if (std.mem.eql(u8, command.source, "skill")) {
+            const prefix = "skill:";
+            const name = if (std.mem.startsWith(u8, command.name, prefix))
+                command.name[prefix.len..]
+            else
+                command.name;
+            try skills.append(arena, .{ .name = name, .description = command.description });
+        } else {
+            try commands.append(arena, .{
+                .name = command.name,
+                .description = command.description,
+                .source = command.source,
+            });
+        }
+    }
+    return .{ .commands = commands.items, .skills = skills.items };
+}
+
+test "headless run: a get_commands response lists its commands and its skills" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const data =
+        \\{"commands":[{"name":"ymir-mode","source":"extension","description":"mode"},
+        \\{"name":"skill:pdf","source":"skill","description":"PDF files"}]}
+    ;
+    const listed = try commands_of(arena, data);
+    try std.testing.expectEqual(1, listed.commands.len);
+    try std.testing.expectEqualStrings("ymir-mode", listed.commands[0].name);
+    try std.testing.expectEqual(1, listed.skills.len);
+    try std.testing.expectEqualStrings("pdf", listed.skills[0].name);
+    try std.testing.expectEqualStrings("PDF files", listed.skills[0].description);
+    try std.testing.expectEqual(0, (try commands_of(arena, "[1]")).skills.len);
+}
+
 const Runner = struct {
     gpa: Allocator,
     io: std.Io,
@@ -378,6 +433,9 @@ const Runner = struct {
     /// The event of the last successful `get_available_models` response: the fake's palette
     /// lists its models. Null: none came.
     models_event: ?u32 = null,
+    /// The event of the last successful `get_commands` response: the fake's palette and skills
+    /// menu list its commands and skills. Null: none came.
+    commands_event: ?u32 = null,
 
     fn deinit(runner: *Runner) void {
         const slice = runner.scripted.slice();
@@ -548,6 +606,8 @@ const Runner = struct {
         try kept.appendSlice(runner.gpa, lines);
         try runner.take_updates(index, lines);
         const open = runner.scripted_current() orelse return;
+        // Live lines, as the window's: a completed notice or failure comes as a toast.
+        runner.app.toasts.live_ms = runner.screen.now_ms();
         if (open == index) try runner.apply_lines(lines);
     }
 
@@ -638,8 +698,11 @@ const Runner = struct {
         var host_changed = false;
         if (runner.real) |real| {
             const arena = runner.arena_state.allocator();
+            runner.app.toasts.live_ms = runner.screen.now_ms();
             host_changed = try link.read_host(runner.app, real.client, arena, real.project);
         }
+        // Paste reads the script's clipboard, as the window reads the system's.
+        runner.ctx.clipboard = .{ .memory = runner.screen.clipboard.items };
         const frame = try ymui.renderer.run_frame(runner.ctx, runner.screen, runner.app);
         const busy = host_changed or frame.refresh != null or runner.app.intent != .none;
         try runner.perform();
@@ -735,6 +798,10 @@ const Runner = struct {
             .interrupt => {
                 if (app.current() == null) return .{};
                 const command: CommandType = if (app.command_running()) .abort_bash else .abort;
+                // Stop takes back the pending steers first, as the agent's RPC clients do.
+                if (command == .abort) {
+                    try runner.log_sent(.clear_queue, "{\"type\":\"clear_queue\"}");
+                }
                 try runner.log_sent(command, try arena.print("{{\"type\":\"{t}\"}}", .{command}));
                 return .{ .command = command };
             },
@@ -773,9 +840,15 @@ const Runner = struct {
                 try runner.log_sent(.get_messages, "{\"type\":\"get_messages\"}");
                 return .{ .command = .get_messages };
             },
+            // The agent cannot hand one steer back: it gives back all of them.
+            .queue_action => |action| {
+                if (action.source != .remote or action.kind == .send) return .{};
+                if (app.current() == null) return .{};
+                try runner.log_sent(.clear_queue, "{\"type\":\"clear_queue\"}");
+                return .{ .command = .clear_queue };
+            },
             .none,
             .worker_read,
-            .queue_action,
             .create,
             .write_setting,
             .load_diff,
@@ -787,6 +860,29 @@ const Runner = struct {
             .grammars_never,
             => return .{},
         }
+    }
+
+    /// A pending steer the agent gave back, as after `queue/cancel`: Edit and Back to queue
+    /// keep it in the local queue (Edit also in the composer), Remove drops it.
+    fn take_back(runner: *Runner, action: @FieldType(ymir_app.app.Intent, "queue_action")) !void {
+        const app = runner.app;
+        const session = app.current() orelse return;
+        if (action.source != .remote or action.kind == .send) return;
+        const q = &app.pending;
+        const i = q.find(action.key) orelse return;
+        const body = q.text(i);
+        if (action.kind != .remove) {
+            if (q.modes[i] != .steer) return;
+            if (action.kind == .edit) try ymir_app.queue_link.prepare_edit(app, body);
+            const local = try app.queues.get(app.gpa, session);
+            try local.reserve_prompt(app.gpa, body);
+            const key = local.push_pulled(body);
+            if (action.kind == .edit) {
+                app.composer.begin_edit(.{ .steer = key }, body);
+                app.focus = .composer;
+            }
+        }
+        q.remove(i, .remote);
     }
 
     /// Logs what the frame asks as the agent command it stands for, then does it: on the real
@@ -809,7 +905,18 @@ const Runner = struct {
         _ = app.grammars.take_census_wanted();
         switch (intent) {
             .none, .worker_read, .grammars_status, .grammars_install, .grammars_never => {},
-            .write_setting, .interrupt, .load_diff, .queue_action, .trust => {},
+            .interrupt, .load_diff, .trust => {},
+            .queue_action => |action| try runner.take_back(action),
+            // The scripted host takes the write, as the real one takes a valid one.
+            .write_setting => |chosen| {
+                const write = app.palette.write_of(chosen) orelse return;
+                const key = try arena.dupe(u8, write.key);
+                const value: wire.Value = switch (write.value) {
+                    .string => |name| .{ .string = try arena.dupe(u8, name) },
+                    else => |other| other,
+                };
+                app.take_setting(.{ .key = key, .value = value, .scope = write.scope.layer() });
+            },
             .palette_load => try runner.fill_palette(),
             .list_paths => app.files.result = .{ .failed = .unavailable },
             .find_files => {
@@ -980,8 +1087,12 @@ const Runner = struct {
         try runner.deliver(index, lines.written());
         switch (runner.script.events.get(event)) {
             .response => |response| {
-                if (response.command != .get_available_models or !response.success) return;
-                runner.models_event = event;
+                if (!response.success) return;
+                switch (response.command) {
+                    .get_available_models => runner.models_event = event,
+                    .get_commands => runner.commands_event = event,
+                    else => return,
+                }
                 try runner.fill_palette();
             },
             else => {},
@@ -989,15 +1100,19 @@ const Runner = struct {
     }
 
     /// The palette's lists in the fake: the models of the last successful
-    /// `get_available_models` response.
+    /// `get_available_models` response, the commands of the last `get_commands` one.
     fn fill_palette(runner: *Runner) !void {
         const arena = runner.arena_state.allocator();
+        const list = &runner.script.events;
         var models: wire.ModelListResult = .{};
         if (runner.models_event) |event| {
-            const list = &runner.script.events;
             models = try models_of(arena, list.text(list.get(event).response.data));
         }
-        try runner.app.palette.fill(runner.gpa, .{}, models, &.{});
+        var commands: wire.CommandsListResult = .{};
+        if (runner.commands_event) |event| {
+            commands = try commands_of(arena, list.text(list.get(event).response.data));
+        }
+        try runner.app.palette.fill(runner.gpa, commands, models, &.{});
     }
 
     // Targets.

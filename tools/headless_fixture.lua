@@ -340,7 +340,8 @@ end
 -- The scripts of each builder.
 local USES = {
   sidebar_dots = { "sidebar_dots", "a11y_status", "host_stale", "qa2_bg_events", "qa_agent_exit",
-    "vis2_worker_result", "vis3_new", "vis3_sidebar", "reopen_sessions", "settings_leave" },
+    "vis2_worker_result", "vis3_new", "vis3_sidebar", "reopen_sessions", "settings_leave",
+    "menu_covers" },
   sidebar_menus = { "sidebar_menus", "a11y_keys_tips", "sidebar_hide", "wave2_menus",
     "wave3_end_shortcuts", "tooltip" },
   btw = { "btw", "btw_mode", "oracle", "tabs_follow", "queue_images_btw",
