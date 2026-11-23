@@ -215,6 +215,8 @@ pub const App = struct {
     pane_ids: std.EnumArray(Pane, ymui.Id) = .initFill(.none),
     /// The theme the context has; null: the app set none yet.
     contrast: i32 = 100,
+    window_themes: @import("WindowThemes.zig") = .{},
+    theme_preview_shown: bool = false,
     theme_shown: ?ymui.themes.ThemeId = null,
     contrast_shown: i32 = 100,
     /// The last frame showed a modal popup (the card or the palette in a layer): its box is
@@ -246,6 +248,7 @@ pub const App = struct {
         app.pending.deinit(app.gpa);
         app.composer.deinit(app.gpa);
         app.settings_window.deinit(app.gpa);
+        app.window_themes.deinit(app.gpa);
         app.palette.deinit(app.gpa);
         app.mention.deinit(app.gpa);
         app.* = undefined;
@@ -786,13 +789,22 @@ pub const App = struct {
 
     /// The theme of the palette's preview, else the theme in force, into the context.
     fn show_theme(app: *App, ctx: *Context) void {
-        const wanted = app.palette.preview(&app.status) orelse app.status.theme();
+        const preview = app.palette.preview(&app.status);
+        const wanted = preview orelse app.status.theme();
+        const local = &app.window_themes;
         if (app.theme_shown) |shown| {
-            if (shown == wanted and app.contrast_shown == app.contrast) return;
+            if (shown == wanted and app.contrast_shown == app.contrast and !local.changed and
+                app.theme_preview_shown == (preview != null)) return;
         }
         app.theme_shown = wanted;
+        app.theme_preview_shown = preview != null;
         app.contrast_shown = app.contrast;
-        const chosen = ymui.themes.theme_at_contrast(wanted, app.contrast);
+        local.changed = false;
+        const use_local = preview == null and ctx.metrics.unit == .pixel;
+        const chosen = if (use_local)
+            local.apply(wanted, app.contrast)
+        else
+            ymui.themes.theme_at_contrast(wanted, app.contrast);
         const theme = &ctx.options.theme;
         theme.colors = chosen.colors;
         theme.code = chosen.code;
@@ -801,6 +813,10 @@ pub const App = struct {
         theme.title_fill = chosen.title_fill;
         theme.diff_add_gutter = chosen.diff_add_gutter;
         theme.diff_remove_gutter = chosen.diff_remove_gutter;
+        theme.diff_selection_gutter = if (use_local and local.selected.get(.interface) != .inherit)
+            chosen.diff_selection_gutter
+        else
+            ymui.command.Theme.default.diff_selection_gutter;
     }
 
     /// Asks the server for `intent` unless the frame asked for another one first.
@@ -877,6 +893,7 @@ pub const App = struct {
     pub fn run(app: *App, ctx: *Context) Error!void {
         const frame_metrics = &ctx.metrics;
         if (frame_metrics.unit == .pixel) {
+            if (app.window_themes.reload_pending) try app.window_themes.reload(app.gpa);
             ctx.shadows = app.shadows;
             // A startup flag applies until the user makes a choice in Settings.
             ctx.reduce_motion = if (ctx.options.reduce_motion and !app.reduce_motion_changed)
@@ -935,6 +952,7 @@ pub const App = struct {
                     &app.status_format,
                     &app.spacing,
                     &app.code_font,
+                    &app.window_themes,
                 );
                 if (motion.enabled != ctx.reduce_motion) {
                     app.reduce_motion = motion.enabled;

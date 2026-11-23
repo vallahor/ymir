@@ -658,6 +658,7 @@ fn app_screen(
         // No state root means there is no default host socket either. Keep the window usable.
         var offline: App = .init(gpa);
         defer offline.deinit();
+        try offline.window_themes.start(gpa, io, init.environ_map.get("HOME"));
         offline.focus = .composer;
         offline.composer.set_notice(.failure, "No state folder. Offline; state not saved.", .{});
         return show(gpa, io, err_out, out, &offline, options, memory);
@@ -709,6 +710,7 @@ fn app_screen(
     app.focus = .composer;
     app.palette.skill_rows = false;
     app.system_reduce_motion = gui.settings.system_reduce_motion();
+    try app.window_themes.start(gpa, io, init.environ_map.get("HOME"));
     try persistence.restore(&app, project_folder);
     try link.start_sessions(&app, &client, arena_state.allocator(), project);
     if (options.startup.requested(&app)) |id| {

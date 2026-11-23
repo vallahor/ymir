@@ -12,6 +12,7 @@ const palette_file = @import("palette.zig");
 const status_file = @import("status.zig");
 const schema_file = @import("schema.zig");
 const model_tools = @import("model_tools.zig");
+const WindowThemes = @import("WindowThemes.zig");
 const Status = status_file.Status;
 const Palette = palette_file.Palette;
 const Action = palette_file.Action;
@@ -182,6 +183,7 @@ pub const Window = struct {
         status_format: *StatusFormat,
         spacing: *Spacing,
         code_font: *i32,
+        themes: *WindowThemes,
     ) Error!?Action {
         std.debug.assert(window.shown);
         try window.search_undo.reserve(gpa);
@@ -210,7 +212,9 @@ pub const Window = struct {
         const local_dirty = if (pixel_settings) switch (window.schema_page orelse .general) {
             .appearance => !shadows.* or motion.enabled != motion.system_default or
                 !std.meta.eql(spacing.*, Spacing.DEFAULT) or
-                code_font.* != Spacing.CODE_FONT_DEFAULT,
+                code_font.* != Spacing.CODE_FONT_DEFAULT or
+                themes.selected.get(.interface) != .inherit or
+                themes.selected.get(.code) != .inherit,
             .status_bar => status_format.value().len > 0,
             else => false,
         } else false;
@@ -224,6 +228,8 @@ pub const Window = struct {
                     motion.enabled = motion.system_default;
                     spacing.* = Spacing.DEFAULT;
                     code_font.* = Spacing.CODE_FONT_DEFAULT;
+                    themes.select(.interface, .inherit);
+                    themes.select(.code, .inherit);
                     ctx.refresh(@src());
                 },
                 .status_bar => status_format.* = .{},
@@ -312,6 +318,7 @@ pub const Window = struct {
             status_format,
             spacing,
             code_font,
+            themes,
         );
         return restored orelse chosen;
     }
@@ -666,6 +673,7 @@ pub const Window = struct {
         status_format: *StatusFormat,
         spacing: *Spacing,
         code_font: *i32,
+        themes: *WindowThemes,
     ) Error!?Action {
         const page = window.schema_page orelse {
             const reserve = sizes.row + (if (tip) sizes.row * 2 else 0);
@@ -700,6 +708,7 @@ pub const Window = struct {
             try shadows_row(ctx, shadows);
             try reduce_motion_row(ctx, motion);
             const action = try window.schema_rows(ctx, palette, status, page);
+            try @import("settings_themes.zig").draw(ctx, &window.select, themes);
             try @import("spacing_settings.zig").draw(ctx, spacing, code_font);
             return action;
         }
