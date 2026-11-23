@@ -712,7 +712,7 @@ test "status row and prompt footer: chips open their lists; send and stop use th
         .output = 1_100_000,
         .cost = 1.67,
     });
-    app.status.weekly_percent = 61;
+    try @import("usage_test_fixture.zig").weekly(&app.status.usage, "0.61");
     try app.palette.fill(gpa, .{}, .{ .models = &.{.{ .provider = "test", .id = "one" }} }, &.{});
     try screen.settle();
     try expect_golden("prompt_footer_cells.txt", screen.t.recorded());

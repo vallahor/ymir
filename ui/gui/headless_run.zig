@@ -22,6 +22,8 @@ const agent = gui.headless_agent;
 const Renderer = gui.window.Renderer;
 const App = ymir_app.App;
 const link = ymir_app.link;
+const ProviderUsage = ymir_app.ProviderUsage;
+const usage_wire = ymir_client.provider_usage;
 const card_file = ymir_app.card;
 const toasts = ymir_app.toasts;
 const rich_export = @import("rich_export.zig");
@@ -499,9 +501,22 @@ const Runner = struct {
     /// `--backends`: the launch session's agent backends; null: none.
     backends: ?std.json.Parsed(Backends) = null,
     backend: Backend = .claude_code_cold,
+    usage_host: ?UsageHost = null,
+
+    const UsageHost = struct {
+        clock: ProviderUsage.Clock,
+        client: Client,
+        peer: std.Io.net.Stream,
+
+        fn deinit(host: *UsageHost, io: std.Io) void {
+            host.peer.close(io);
+            host.client.deinit();
+        }
+    };
 
     fn deinit(runner: *Runner) void {
         if (runner.backends) |*parsed| parsed.deinit();
+        if (runner.usage_host) |*host| host.deinit(runner.io);
         const slice = runner.scripted.slice();
         for (slice.items(.translator), slice.items(.lines)) |*translator, *lines| {
             translator.deinit(runner.gpa);
@@ -827,6 +842,105 @@ const Runner = struct {
         try runner.setting_update(runner.launch.?, .session, "model", name);
     }
 
+    fn start_usage(runner: *Runner, unix_ms: i64, methods: []const u8) !void {
+        if (runner.real != null) return runner.fail("usage-host requires a scripted host");
+        if (runner.app.current() == null) try runner.new_session();
+        if (runner.usage_host) |*previous| previous.deinit(runner.io);
+        runner.usage_host = null;
+        const io = runner.io;
+        var listener = try std.Io.net.IpAddress.listen(&.{ .ip4 = .loopback(0) }, io, .{});
+        defer listener.deinit(io);
+        var client = try Client.init(runner.gpa, io, .{ .timeout_ms = 500 });
+        errdefer client.deinit();
+        // The listener is already bound on loopback and its queue is empty.
+        client.stream = try listener.socket.address.connect(io, .{ .mode = .stream });
+        const peer = try listener.accept(io);
+        errdefer peer.close(io);
+        var writer = peer.writer(io, &.{});
+        try writer.interface.print(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"protocol_version\":1," ++
+                "\"server_info\":{{\"name\":\"script\",\"version\":\"1\"}}," ++
+                "\"client\":{{\"id\":\"script\",\"level\":\"drive\"}}," ++
+                "\"capabilities\":{{\"methods\":{s}}}}}}}\n",
+            .{methods},
+        );
+        try writer.interface.flush();
+        _ = try client.handshake(runner.scratch());
+        runner.app.status.usage.connected(client.serves(usage_wire.METHOD));
+        runner.usage_host = .{
+            .clock = .{ .elapsed_ms = 0, .unix_ms = unix_ms },
+            .client = client,
+            .peer = peer,
+        };
+    }
+
+    fn reply_usage(runner: *Runner, relative: []const u8) !void {
+        if (runner.usage_host == null) return runner.fail("usage-reply requires a scripted host");
+        const host = &runner.usage_host.?;
+        const before = host.client.provider_usage.id orelse
+            return runner.fail("usage-reply has no pending request");
+        const folder = std.fs.path.dirname(runner.options.script) orelse ".";
+        const path = try std.fs.path.resolve(runner.scratch(), &.{ folder, relative });
+        const data = try std.Io.Dir.cwd().readFileAlloc(
+            runner.io,
+            path,
+            runner.scratch(),
+            .limited(usage_wire.REPLY_BYTES_MAX),
+        );
+        // The fixture is pretty-printed JSON. Put exactly one reply on the wire.
+        const line = try runner.scratch().alloc(u8, data.len + 1);
+        var used: u32 = 0;
+        for (data) |byte| {
+            if (byte == '\n' or byte == '\r') continue;
+            line[used] = byte;
+            used += 1;
+        }
+        line[used] = '\n';
+        var writer = host.peer.writer(runner.io, &.{});
+        try writer.interface.writeAll(line[0 .. used + 1]);
+        try writer.interface.flush();
+        for (0..headless.SETTLE_MS / SETTLE_POLL_MS + 1) |_| {
+            try runner.settle();
+            if (host.client.provider_usage.id != before) return;
+            try runner.sleep(SETTLE_POLL_MS);
+        }
+        return runner.fail("usage-reply did not match the pending request");
+    }
+
+    fn expect_usage_meter(runner: *Runner, used: u8, tick: u8) !void {
+        const id = runner.ctx.find_tag("usage_meter") orelse
+            return runner.fail("no usage meter");
+        const box = runner.ctx.box_of(id) orelse return runner.fail("no usage meter box");
+        var image = try runner.screen.inner.capture(runner.gpa);
+        defer image.deinit(runner.gpa);
+        const d = runner.density;
+        const x0: u32 = @intFromFloat(@round(@max(0, box.x * d)));
+        const y: u32 = @intFromFloat(@round(@max(0, box.center().y * d)));
+        const width: u32 = @intFromFloat(@round(box.width * d));
+        if (y >= image.height or width == 0 or x0 + width > image.width)
+            return runner.fail("usage meter is outside the image");
+        const red = rgb_of(runner.ctx.rgba_of(.danger));
+        const pace = rgb_of(runner.ctx.rgba_of(.strong));
+        var right: ?u32 = null;
+        var marker: ?u32 = null;
+        for (0..width) |index| {
+            const x: u32 = @intCast(index);
+            const rgb = image.pixel(x0 + x, y)[0..3];
+            if (std.mem.eql(u8, rgb, &red)) right = x + 1;
+            if (std.mem.eql(u8, rgb, &pace)) marker = x;
+        }
+        const used_x = right orelse return runner.fail("no red fill in the usage meter");
+        const tick_x = marker orelse return runner.fail("no pace tick in the usage meter");
+        // Allow raster rounding at the rounded fill edge and the one-device-pixel tick.
+        if (@abs(@as(i64, used_x) * 100 - @as(i64, width) * used) > 200 or
+            @abs(@as(i64, tick_x) * 100 - @as(i64, width) * tick) > 200)
+            return runner.fail("usage fill or pace tick has the wrong position");
+    }
+
+    fn rgb_of(color: ymui.clay.Color) [3]u8 {
+        return .{ @intFromFloat(color.r), @intFromFloat(color.g), @intFromFloat(color.b) };
+    }
+
     // Frames.
 
     /// One frame, then what it asked. True: the app wants another frame.
@@ -837,6 +951,16 @@ const Runner = struct {
             const arena = runner.arena_state.allocator();
             runner.app.toasts.live_ms = runner.screen.now_ms();
             host_changed = try link.read_host(runner.app, real.client, arena, real.project);
+            const clock = ProviderUsage.Clock.read(runner.io);
+            if (try link.update_usage(runner.app, real.client, arena, real.project, clock))
+                host_changed = true;
+        } else if (runner.usage_host) |*host| {
+            _ = try host.client.poll_message(runner.scratch());
+            host_changed = try runner.app.status.usage.update(
+                &host.client,
+                runner.app.current(),
+                host.clock,
+            );
         }
         // Paste reads the script's clipboard, as the window reads the system's.
         runner.ctx.clipboard = .{ .memory = runner.screen.clipboard.items };
@@ -2061,8 +2185,18 @@ const Runner = struct {
             .clip => try runner.out.print("{s}\n", .{runner.screen.clipboard.items}),
             .advance => |ms| {
                 runner.screen.skew_ms += ms;
+                if (runner.usage_host) |*host| {
+                    host.clock.unix_ms += ms;
+                    host.clock.elapsed_ms += ms;
+                }
                 try runner.settle();
             },
+            .usage_host => |host| {
+                try runner.start_usage(host.unix_ms, runner.text(host.methods));
+                try runner.settle();
+            },
+            .usage_reply => |span| try runner.reply_usage(runner.text(span)),
+            .expect_usage_meter => |meter| try runner.expect_usage_meter(meter.used, meter.tick),
             .fake_model => |model| try runner.fake_model(model.provider, model.model),
             .drop => |range| {
                 const spans = runner.script.spans.items[range.start..][0..range.len];

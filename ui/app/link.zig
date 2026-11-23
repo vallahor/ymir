@@ -12,6 +12,7 @@ const composer_file = @import("composer.zig");
 const card_file = @import("card.zig");
 const palette_file = @import("palette.zig");
 const status_file = @import("status.zig");
+const ProviderUsage = @import("ProviderUsage.zig");
 const mention_file = @import("mention.zig");
 const grammar_card_file = @import("grammar_card.zig");
 const schema_file = @import("schema.zig");
@@ -159,7 +160,9 @@ fn open_session(
             return error.NoSnapshot;
         }
     }
+    if (!std.mem.eql(u8, snapshot.session.id, id)) return error.BadMessage;
     try app.load_current(arena, id, &snapshot, kind);
+    app.status.usage.enabled = client.serves(ymir_client.provider_usage.METHOD);
     app.set_status(id, snapshot.session.status);
     try install_queue_snapshot(app, arena, snapshot);
     if (client.serves(.@"queue/list")) {
@@ -729,6 +732,10 @@ fn provider_call(
         error.Remote => return page.refused(client.last_error.message()),
         else => |other| return other,
     };
+    switch (call) {
+        .list, .cancel => {},
+        .set, .remove, .sign_in, .sign_out => app.status.usage.source_changed(),
+    }
     page.fill(result, call);
 }
 
@@ -1018,6 +1025,25 @@ fn apply_parked(app: *App, scratch: Allocator, event: wire.Event) Error!Change {
     return .applied;
 }
 
+pub const RelinkError = Error || ymir_client.client.ConnectError || error{HostGone};
+
+/// Process replies and start a due read only after the settings events for this pass.
+pub fn update_usage(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    project: Project,
+    clock: ProviderUsage.Clock,
+) RelinkError!bool {
+    return app.status.usage.update(client, app.current(), clock) catch |err| switch (err) {
+        error.Closed, error.NotConnected => {
+            try relink(app, client, arena, project);
+            return true;
+        },
+        else => |other| return other,
+    };
+}
+
 /// Reads what the host sent, with no wait, into the app: at most MESSAGES_PER_PASS_MAX
 /// messages. True when the app changed or more may wait.
 pub fn read_host(app: *App, client: *Client, arena: Allocator, project: Project) !bool {
@@ -1048,7 +1074,13 @@ pub fn read_host(app: *App, client: *Client, arena: Allocator, project: Project)
 /// After a link loss: connect to the same socket again and subscribe after the last seq the
 /// app got (the client's reconnect), then load the list again. The screen does not draw while
 /// it tries.
-pub fn relink(app: *App, client: *Client, arena: Allocator, project: Project) !void {
+pub fn relink(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    project: Project,
+) RelinkError!void {
+    app.status.usage.connected(false);
     // A runner can exit during the gap. Durable replay alone cannot account for a pending
     // steer. The active projection lives on App; parked projections live in their slots.
     for (app.queues.slots.items) |*slot| {
@@ -1064,6 +1096,7 @@ pub fn relink(app: *App, client: *Client, arena: Allocator, project: Project) !v
     }
     for (0..RECONNECT_TRIES_MAX) |_| {
         if (client.reconnect(arena)) |_| {
+            app.status.usage.connected(client.serves(ymir_client.provider_usage.METHOD));
             try start_sessions(app, client, arena, project);
             if (app.local_queue()) |q| if (q.needs_snapshot) {
                 const id = try arena.dupe(u8, app.current().?);

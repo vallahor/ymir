@@ -1,12 +1,22 @@
-# agent/ymir.ts' usage line: meters in the status row, the popover on hover.
+# The scripted host advertises the version 1 account view. Freeze its clock.
 wait "Send a prompt to start"
-agent {"type":"extension_ui_request","id":"u1","method":"setStatus","statusKey":"ymir-usage","statusText":"YMIR_USAGE_JSON:{\"provider\":\"anthropic\",\"at\":4102185600000,\"windows\":[{\"label\":\"5h\",\"pct\":13,\"resets_at\":4102193580000,\"mins\":300},{\"label\":\"wk\",\"pct\":41,\"resets_at\":4102459200000,\"mins\":10080}],\"stale\":false,\"error\":null}"}
-wait "41%"
-expect "5h"
-move "41%"
-wait "Weekly limit"
-expect "5-hour limit"
-expect "13% used"
-expect "41% used"
+usage-host 1795435201000 "[\"x-ymir/usage\"]"
+usage-reply usage_data/usage_1.json
+expect "=wk"
+expect "=90%"
+expect-usage-meter 90 92
+move "=90%"
+wait "=Claude usage"
+expect "=updated 1 s ago"
+expect "=Weekly limit"
+expect "=90% used"
+expect "=On pace"
+expect "=resets in 13h 32m"
 move 10 10
-wait-gone "Weekly limit"
+wait-gone "=Weekly limit"
+click "=90%"
+move 10 10
+expect "=Weekly limit"
+key escape
+wait-gone "=Weekly limit"
+quit

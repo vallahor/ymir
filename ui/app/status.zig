@@ -15,7 +15,9 @@ const markdown = @import("markdown.zig");
 const wire = ymir_client.wire;
 const themes = ymui.themes;
 const Context = ymui.Context;
-const Error = ymui.context.Error;
+const Usage = @import("ProviderUsage.zig");
+const usage_view = @import("usage_view.zig");
+const Error = usage_view.Error;
 const assert = std.debug.assert;
 
 /// A longer model name shows its start.
@@ -270,8 +272,8 @@ pub const Status = struct {
     context_window: i64 = 0,
     input: i64 = 0,
     output: i64 = 0,
-    /// No live quota window is sent by the host yet.
-    weekly_percent: ?u8 = null,
+    usage: Usage = .{},
+    usage_popover: usage_view.Popover = .{},
     cost: ?f64 = null,
     /// The terminal has the focus: the spinner turns only then.
     terminal_focused: bool = true,
@@ -280,7 +282,14 @@ pub const Status = struct {
 
     /// Forgets the session's values; the terminal's focus and the host stay.
     pub fn clear(status: *Status) void {
-        status.* = .{ .terminal_focused = status.terminal_focused, .host = status.host };
+        var usage = status.usage;
+        usage.source_changed();
+        usage.shown = false;
+        status.* = .{
+            .terminal_focused = status.terminal_focused,
+            .host = status.host,
+            .usage = usage,
+        };
     }
 
     /// The theme that shows: the setting's preset when this front end lists it, else the
@@ -397,17 +406,22 @@ pub const Status = struct {
     pub fn set_setting(status: *Status, setting: wire.SettingValue) void {
         const key = setting.key;
         const value = setting.value;
-        if (std.mem.eql(u8, key, "model")) {
+        const SourceKey = enum { model, @"x-ymir/state" };
+        const source_key = std.meta.stringToEnum(SourceKey, key);
+        if (source_key == .model) {
             const name = switch (value) {
                 .string => |text| markdown.clip_utf8(text, MODEL_BYTES_MAX),
                 else => "",
             };
+            if (!std.mem.eql(u8, status.model(), name)) status.usage.source_changed();
             @memcpy(status.model_bytes[0..name.len], name);
             status.model_len = @intCast(name.len);
             return;
         }
-        if (std.mem.eql(u8, key, "x-ymir/state")) {
-            status.no_key = !model_usable(value);
+        if (source_key == .@"x-ymir/state") {
+            const no_key = !model_usable(value);
+            if (status.no_key != no_key) status.usage.source_changed();
+            status.no_key = no_key;
             status.take_trust(value);
             return;
         }
@@ -516,20 +530,12 @@ pub const Status = struct {
             totals[count] = std.mem.print(&buffers[count], "${d:.2}", .{amount}) catch "$?";
             count += 1;
         }
-        var percent_buffer: [4]u8 = undefined;
-        const percent_text = if (status.weekly_percent) |percent|
-            std.mem.print(&percent_buffer, "{d}%", .{percent}) catch unreachable
-        else
-            "";
         var insert_at = count;
         var widths: [3]f32 = @splat(0);
         if (more_skills != null) {
             const room = StatusMore.flank(width, line / 20);
             var right: f32 = 2 * gap; // the grow spacer and the next field
-            if (status.weekly_percent != null) {
-                right += ctx.text_size(.small, "wk").width + 24 * line / 20 +
-                    ctx.text_size(.small, percent_text).width + 3 * gap;
-            }
+            right += usage_view.width_of(&status.usage, ctx);
             var left = leading;
             for (totals[0..count], widths[0..count]) |label, *w| {
                 w.* = ctx.text_size(.small, label).width + gap;
@@ -571,37 +577,13 @@ pub const Status = struct {
                 .on = button.open,
             })) action = .skills;
         };
-        if (status.weekly_percent) |percent| {
-            const meter_width = if (pixels) 24 * line / 20 else line * 3;
-            const height: f32 = @floatFromInt(@max(1, ctx.metrics.space(.sm)));
-            _ = try ymui.label(ctx, @src(), "wk", small);
-            _ = try ymui.row_begin(ctx, @src(), .{
-                .width = .{ .fixed = meter_width },
-                .height = .{ .fixed = height },
-                .fill = .border,
-                .radius = .round,
-            });
-            const fraction = @as(f32, @floatFromInt(percent)) / 100;
-            _ = try ymui.box_begin(ctx, @src(), .{
-                .width = if (pixels) .{ .fixed = if (percent > 0)
-                    @min(meter_width, @max(height, meter_width * fraction))
-                else
-                    0 } else .{ .percent = fraction },
-                .height = .grow,
-                .fill = if (!pixels)
-                    .accent
-                else if (percent < 70)
-                    .muted
-                else if (percent < 90)
-                    .warning
-                else
-                    .danger,
-                .radius = .round,
-            });
-            ymui.box_end(ctx);
-            ymui.row_end(ctx);
-            _ = try ymui.label(ctx, @src(), percent_text, small);
-        }
+        try usage_view.draw(
+            &status.usage_popover,
+            &status.usage,
+            ctx,
+            more_skills != null and action == .none and status.more.card == .none,
+            @max(0, StatusMore.flank(width, line / 20) - 2 * gap),
+        );
         ymui.row_end(ctx);
         return action;
     }
