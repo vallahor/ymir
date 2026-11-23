@@ -62,6 +62,11 @@ pub const Window = struct {
         window.* = .{ .shown = true };
     }
 
+    /// Opens Settings at `page` (the command palette's "Settings: PAGE" rows).
+    pub fn open_page(window: *Window, page: Page) void {
+        window.* = .{ .shown = true, .schema_page = page };
+    }
+
     fn close(window: *Window, ctx: *Context, palette: *Palette) void {
         window.shown = false;
         palette.close();
