@@ -240,6 +240,26 @@ pub fn allows_read(
     );
 }
 
+/// A Scout scan does not ask or write an audit row for each path it visits.
+/// If a hard lock refuses the path, Scout supplies its own result prefix.
+pub fn scout_read_refusal(
+    gate: *PolicyGate,
+    arena: std.mem.Allocator,
+    path: []const u8,
+) std.mem.Allocator.Error![]const u8 {
+    var memory: std.heap.ArenaAllocator = .init(gate.gpa);
+    defer memory.deinit();
+    gate.mutex.lockUncancelable(gate.io);
+    defer gate.mutex.unlock(gate.io);
+    const reason = try check_module.scout_read_lock(
+        memory.allocator(),
+        &gate.policy,
+        gate.resolver,
+        path,
+    );
+    return if (reason.len == 0) "" else arena.dupe(u8, reason);
+}
+
 fn check_call(context: ?*anyopaque, call: agent_module.ToolCall) agent_module.GateResult {
     const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
     return gate.decide(call, .model) catch .{ .deny = OUT_OF_MEMORY_TEXT };

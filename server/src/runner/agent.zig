@@ -20,6 +20,8 @@ const catalog_module = @import("../codemode/catalog.zig");
 pub const Notice = struct {
     text: []const u8,
     skill: ?@import("../providers/types.zig").SkillProvenance = null,
+    /// Data from the runner, not user input or a request to read other files.
+    literal: bool = false,
 };
 
 pub const Note = struct {

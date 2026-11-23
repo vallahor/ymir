@@ -20,9 +20,22 @@ pub const Read = struct {
     missing: bool = false,
 };
 
+/// An empty reason admits a canonical path. A denial is not a grant to reveal the path.
+pub const ReadScope = struct {
+    context: *anyopaque,
+    check: *const fn (*anyopaque, Allocator, []const u8) Allocator.Error![]const u8,
+};
+
 pub const Tree = struct {
     context: *anyopaque,
     vtable: *const VTable,
+    checkout: []const u8 = "",
+    read_scope: ?ReadScope = null,
+
+    pub fn denied(tree: Tree, arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
+        const scope = tree.read_scope orelse return "";
+        return scope.check(scope.context, arena, try canonical(arena, tree.checkout, path));
+    }
 
     pub const VTable = struct {
         /// What `path` is; null when it does not exist, is a link or is something else.
@@ -60,6 +73,14 @@ pub const Tree = struct {
     }
 };
 
+pub fn canonical(
+    arena: Allocator,
+    checkout: []const u8,
+    raw: []const u8,
+) Allocator.Error![]const u8 {
+    return std.fs.path.resolve(arena, &.{ checkout, raw });
+}
+
 /// The project folder on disk.
 pub const DiskTree = struct {
     io: std.Io,
@@ -71,11 +92,39 @@ pub const DiskTree = struct {
         return .{ .context = disk, .vtable = &VTABLE };
     }
 
+    const Parent = struct { dir: std.Io.Dir, name: []const u8, owned: bool };
+
+    // Do not follow links in any component, not just at the leaf.
+    fn parent(disk: *DiskTree, path: []const u8) ?Parent {
+        const absolute = std.fs.path.isAbsolute(path);
+        var dir = disk.root;
+        var owned = false;
+        if (absolute) {
+            dir = std.Io.Dir.openDirAbsolute(disk.io, "/", .{}) catch return null;
+            owned = true;
+        }
+        var parts = std.mem.tokenizeScalar(u8, path, '/');
+        while (parts.next()) |name| {
+            if (std.mem.eql(u8, name, "..")) {
+                if (owned) dir.close(disk.io);
+                return null;
+            }
+            if (parts.peek() == null) return .{ .dir = dir, .name = name, .owned = owned };
+            const next = dir.openDir(disk.io, name, .{ .follow_symlinks = false });
+            if (owned) dir.close(disk.io);
+            dir = next catch return null;
+            owned = true;
+        }
+        return .{ .dir = dir, .name = ".", .owned = owned };
+    }
+
     fn kind(context: *anyopaque, path: []const u8) ?Kind {
         const disk: *DiskTree = @ptrCast(@alignCast(context));
-        const stat = disk.root.statFile(
+        const directory = disk.parent(path) orelse return null;
+        defer if (directory.owned) directory.dir.close(disk.io);
+        const stat = directory.dir.statFile(
             disk.io,
-            path,
+            directory.name,
             .{ .follow_symlinks = false },
         ) catch return null;
         return switch (stat.kind) {
@@ -88,9 +137,11 @@ pub const DiskTree = struct {
     fn list(context: *anyopaque, arena: Allocator, path: []const u8) Allocator.Error![]const Entry {
         const disk: *DiskTree = @ptrCast(@alignCast(context));
         var out: std.ArrayList(Entry) = .empty;
-        var dir = disk.root.openDir(
+        const directory = disk.parent(path) orelse return out.items;
+        defer if (directory.owned) directory.dir.close(disk.io);
+        var dir = directory.dir.openDir(
             disk.io,
-            path,
+            directory.name,
             .{ .iterate = true, .follow_symlinks = false },
         ) catch return out.items;
         defer dir.close(disk.io);
@@ -113,9 +164,15 @@ pub const DiskTree = struct {
         bytes_max: u32,
     ) Allocator.Error!Read {
         const disk: *DiskTree = @ptrCast(@alignCast(context));
-        const data = disk.root.readFileAlloc(
-            disk.io,
-            path,
+        const directory = disk.parent(path) orelse return .{ .missing = true };
+        defer if (directory.owned) directory.dir.close(disk.io);
+        const file = directory.dir.openFile(disk.io, directory.name, .{
+            .allow_directory = false,
+            .follow_symlinks = false,
+        }) catch return .{ .missing = true };
+        defer file.close(disk.io);
+        var reader = file.reader(disk.io, &.{});
+        const data = reader.interface.allocRemaining(
             arena,
             .limited(@as(usize, bytes_max) + 1),
         ) catch |e| switch (e) {

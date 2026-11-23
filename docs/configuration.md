@@ -104,6 +104,7 @@ table.
 | `codemode_preferred` | true or false | `true` | global, project shared, project local, session | The codemode description starts with the line that prefers codemode for chains of calls, and bash's description ends with one. It is prompt text only: it allows or refuses no tool. |
 | `effort_escalate` | one of "off", "on", "force" | `"off"` | global, project shared, project local, session | After a structured failure, send the next request one effort level up: on where the prompt cache keeps, force always, off never. |
 | `session_start` | one of "launch_folder", "git_root" | `"launch_folder"` | global, project shared, project local | Where a new session starts: the folder where ymir was started (or the path given), or the project root (the first folder at or above it with a .git entry). |
+| `worker_start_context` | any JSON value | none | project local | Receiver-local files and role-specific signatures in a worker's first notice. |
 | `claim_policy` | any JSON value | none | global, project shared, project local | How workers claim files. |
 | `checks` | any JSON value | none | global, project shared, project local | The project's checks. |
 | `gate` | any JSON value | none | global, project shared, project local | The gate a worker's result passes before a merge. |

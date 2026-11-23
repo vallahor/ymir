@@ -197,6 +197,10 @@ pub const SessionCatalog = struct {
             .store = &session.recalls,
             .session = inputs.session,
             .semantic = session.lsp.semantic(),
+            .read_scope = if (inputs.policy) |gate| .{
+                .context = gate,
+                .check = scout_read_refusal,
+            } else null,
         };
         session.harness_view = try .init(gpa, inputs.harness.tool_catalog());
         errdefer session.harness_view.deinit(gpa);
@@ -646,7 +650,9 @@ const AgentTools = struct {
         if (agent_tools.host) |host| {
             // The agent's gate has checked the call as the action `mcp <plugin>/<tool>`.
             if (Registry.split_tool_name(call.name) != null) {
-                const outcome = host.call_tool(arena, call.name, call.args_json) catch return .{
+                const outcome = host.call_tool(arena, call.name, call.args_json, .{
+                    .stop = stop,
+                }) catch return .{
                     .text = "out of memory",
                     .is_error = true,
                 };
@@ -922,7 +928,7 @@ const PluginCatalog = struct {
             if (skills) |skill_session| {
                 slot.result = try skill_session.call(arena, args_json);
             } else {
-                const outcome = try host.?.call_tool(arena, name, args_json);
+                const outcome = try host.?.call_tool(arena, name, args_json, .{ .stop = stop });
                 slot.result = .{ .text = outcome.text, .failed = outcome.is_error };
             }
             slot.used = true;
@@ -974,6 +980,15 @@ const PolicyHooks = struct {
     }
 };
 
+fn scout_read_refusal(
+    context: *anyopaque,
+    arena: Allocator,
+    path: []const u8,
+) Allocator.Error![]const u8 {
+    const gate: *PolicyGate = @ptrCast(@alignCast(context));
+    return gate.scout_read_refusal(arena, path);
+}
+
 /// The session policy's verdict on `net host:port` for a grammar download: the rule that
 /// decides, or null when only the mode preset does (the proxy's rule input, net.RuleDecision).
 fn gate_net_rule(context: *anyopaque, host: []const u8, port: u16) net.RuleDecision {
@@ -1013,6 +1028,84 @@ test "session catalog: each catalog layer marks its call ids with its own bit" {
 }
 const Policy = @import("../policy/layers.zig").Policy;
 const FakeClock = @import("../clock.zig").FakeClock;
+
+test "session catalog: Scout expansion refuses a source under a hard lock" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/src");
+    try tmp.dir.createDirPath(io, "home/.ssh");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "home/.ssh/private.zig",
+        .data = "const secret_value = 912;\n",
+    });
+    const root = try tmp.dir.realPathFileAlloc(io, "repo", arena);
+    const home = try tmp.dir.realPathFileAlloc(io, "home", arena);
+    const grammar_root = try std.fs.path.join(arena, &.{ home, "grammars" });
+    const spill = try std.fs.path.join(arena, &.{ home, "spill" });
+    const guard: guard_module.Guard = .{ .kind = .passthrough, .available = false };
+    var clock: FakeClock = .{ .wall = 5 };
+    const policy = try Policy.load(gpa, &.{}, .{
+        .workspace = root,
+        .project = root,
+        .home = home,
+    });
+    var gate: PolicyGate = .init(gpa, io, policy, .main, clock.clock());
+    defer gate.deinit();
+    var harness: Harness = undefined;
+    try harness.init(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = clock.clock(),
+        .guard = guard,
+        .profiles = &.{null},
+        .root = root,
+        .home = home,
+        .env = &.{},
+        .spill_dir = spill,
+        .bash = "",
+    });
+    defer harness.deinit();
+    var mcp_set: mcp.tools.Set = try .build(
+        arena,
+        @import("../harness/agent_tools.zig").of(&harness),
+        &.{},
+    );
+    var session: SessionCatalog = undefined;
+    try session.start(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = clock.clock(),
+        .harness = &harness,
+        .mcp_set = &mcp_set,
+        .gate = gate.agent_gate(),
+        .root = root,
+        .grammar_root = grammar_root,
+        .env = &.{},
+        .path_env = "",
+        .guard = guard,
+        .profile = null,
+        .session = "s_scout",
+        .policy = &gate,
+    });
+    defer session.deinit();
+    const catalog = session.codemode.catalog;
+    var stop: std.atomic.Value(bool) = .init(false);
+    const source = try std.fs.path.join(arena, &.{ home, ".ssh", "private.zig" });
+    const args = try std.json.Stringify.valueAlloc(arena, .{
+        .path = source,
+        .expand = .{ .op = "body", .result_id = "expired", .targets = .{"t"} },
+    }, .{});
+    const call = try catalog.start(scout_tool.NAME, args, false, &stop);
+    const result = try catalog.wait(call, arena);
+    try testing.expect(result.failed);
+    try testing.expectEqualStrings("scout source blocked: reads ~/.ssh", result.text);
+}
 
 /// A catalog of MCP-named tools that answer with their name and arguments.
 const EchoCatalog = struct {
@@ -1181,6 +1274,7 @@ const PLUGIN_ENTRY =
     \\      {kind = "tool", id = "write", description = "Writes", input_schema = "{}"},
     \\      {kind = "tool", id = "fetch", description = "Fetches", input_schema = "{}"}}))
     \\  end
+    \\  if input == '"invalid output"' then return 'not JSON' end
     \\  return ymir.json.encode({ran = operation, args = ymir.json.decode(input)})
     \\end
 ;
@@ -1553,12 +1647,29 @@ test "session catalog: a direct plugin call joins the model's tools and passes t
         .name = greet.name,
         .args = greet.args_json,
     }) == .allow);
+    stop.store(true, .release);
+    const stopped = tools.run(arena, greet, &stop);
+    try testing.expect(stopped.is_error);
+    try testing.expectEqualStrings("plugin tool cancelled before dispatch", stopped.text);
+    stop.store(false, .release);
     const ran = tools.run(arena, greet, &stop);
     try testing.expect(!ran.is_error);
     try testing.expectEqualStrings(
         "{\"args\":{\"name\":\"Ada\"},\"ran\":\"tool.greet\"}",
         ran.text,
     );
+    var invalid = greet;
+    invalid.args_json = "{";
+    const invalid_input = tools.run(arena, invalid, &stop);
+    try testing.expect(invalid_input.is_error);
+    try testing.expectEqualStrings(
+        "plugin demo: plugin input is invalid or oversized JSON",
+        invalid_input.text,
+    );
+    invalid.args_json = "\"invalid output\"";
+    const invalid_output = tools.run(arena, invalid, &stop);
+    try testing.expect(invalid_output.is_error);
+    try testing.expectEqualStrings("plugin demo: plugin output is not valid JSON", invalid_output.text);
     // Ask: the approval names the action mcp demo/write.
     const asked = agent_gate.check(.{
         .id = "d2",
@@ -1572,10 +1683,16 @@ test "session catalog: a direct plugin call joins the model's tools and passes t
     // A direct call never reaches codemode's catalog.
     try testing.expectEqual(@as(u32, 0), echo.count);
 
-    // The reload that drops the plugin drops its tools.
+    // Revocation refuses calls from the previous catalog, even before a reload.
     try host.set(arena, "demo", .disable, null);
+    const revoked = tools.run(arena, greet, &stop);
+    try testing.expect(revoked.is_error);
+    try testing.expectEqualStrings("plugin tool is not active", revoked.text);
     try host.reload(arena, null);
     try testing.expectEqualStrings("codemode ", try schema_names(arena, tools.schemas()));
+    const gone = tools.run(arena, greet, &stop);
+    try testing.expect(gone.is_error);
+    try testing.expectEqualStrings("plugin tool is not active", gone.text);
 }
 
 /// The schemas the agent sends after `describe(options)`, with the project lines of a

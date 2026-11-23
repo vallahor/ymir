@@ -588,6 +588,10 @@ pub fn inspect(host: *Host, arena: Allocator) Allocator.Error![]const u8 {
     }, .{});
 }
 
+pub const ToolCallOptions = struct {
+    stop: ?*const std.atomic.Value(bool) = null,
+};
+
 /// Calls the published tool `plugin__<plugin>__<tool>` with its final arguments. The
 /// caller has passed the policy gate. A service tool's requests go out here, and only here;
 /// other calls wait for them.
@@ -596,28 +600,33 @@ pub fn call_tool(
     arena: Allocator,
     name: []const u8,
     args_json: []const u8,
+    options: ToolCallOptions,
 ) Allocator.Error!Outcome {
     host.mutex.lockUncancelable(host.io);
     defer host.mutex.unlock(host.io);
-    const entry = host.registry.find_tool(name) orelse
-        return .{ .is_error = true, .text = try arena.print(
-            "no plugin tool {s}",
-            .{name},
-        ) };
+    if (options.stop) |stop| {
+        if (stop.load(.acquire)) return .{
+            .is_error = true,
+            .text = "plugin tool cancelled before dispatch",
+        };
+    }
+    const inactive: Outcome = .{ .is_error = true, .text = "plugin tool is not active" };
+    const entry = host.registry.find_tool(name) orelse return inactive;
+    const plugin = host.active_plugin(entry.plugin) orelse return inactive;
     const tool = entry.descriptor.tool;
     if (tool.service) |service| {
         const services = host.services orelse return .{
             .is_error = true,
             .text = "this server sends no service requests for plugin tools",
         };
-        const plugin = switch (try host.active_plugin(arena, entry.plugin)) {
-            .plugin => |plugin| plugin,
-            .refused => |outcome| return outcome,
-        };
         return service_module.call(arena, plugin, tool.id, service, args_json, services);
     }
     const operation = try arena.print("tool.{s}", .{tool.id});
-    return host.call(arena, entry.plugin, operation, args_json);
+    var outcome = try host.call(arena, entry.plugin, operation, args_json);
+    if (outcome.is_error) {
+        outcome.text = try arena.print("plugin {s}: {s}", .{ entry.plugin, outcome.text });
+    }
+    return outcome;
 }
 
 pub const CONTEXT_BYTES_MAX = 64 * 1024;
@@ -717,28 +726,66 @@ fn call(
     operation: []const u8,
     input: []const u8,
 ) Allocator.Error!Outcome {
-    return switch (try host.active_plugin(arena, plugin)) {
-        .plugin => |active| active.invoke(arena, operation, input),
-        .refused => |outcome| outcome,
+    if (!try bounded_json(arena, input)) return .{
+        .is_error = true,
+        .text = "plugin input is invalid or oversized JSON",
     };
+    const active = host.active_plugin(plugin) orelse return .{
+        .is_error = true,
+        .text = "plugin is not active",
+    };
+    if (!host.registered_operation(plugin, operation)) return .{
+        .is_error = true,
+        .text = "plugin operation is not registered",
+    };
+    const outcome = try active.invoke(arena, operation, input);
+    if (outcome.is_error) return outcome;
+    if (!try bounded_json(arena, outcome.text)) return .{
+        .is_error = true,
+        .text = "plugin output is not valid JSON",
+        .log = outcome.log,
+    };
+    return outcome;
 }
 
-const Active = union(enum) { plugin: Plugin, refused: Outcome };
+const JSON_DEPTH_MAX = 64;
 
-/// The active, not disabled plugin `plugin`, or the error outcome of a call to it.
-fn active_plugin(host: *Host, arena: Allocator, plugin: []const u8) Allocator.Error!Active {
-    const index = host.active_index(plugin) orelse
-        return .{ .refused = .{ .is_error = true, .text = try arena.print(
-            "the plugin {s} is not active",
-            .{plugin},
-        ) } };
-    if (host.revoked.isSet(index)) {
-        return .{ .refused = .{ .is_error = true, .text = try arena.print(
-            "the plugin {s} is disabled",
-            .{plugin},
-        ) } };
+fn bounded_json(arena: Allocator, bytes: []const u8) Allocator.Error!bool {
+    if (bytes.len > Plugin.PAYLOAD_BYTES_MAX) return false;
+    var scanner: std.json.Scanner = .initCompleteInput(arena, bytes);
+    defer scanner.deinit();
+    while (true) {
+        const token = scanner.next() catch |err| switch (err) {
+            error.SyntaxError, error.UnexpectedEndOfInput => return false,
+            error.OutOfMemory => return error.OutOfMemory,
+            error.BufferUnderrun => unreachable, // Complete input, not a stream.
+        };
+        if (scanner.stackHeight() > JSON_DEPTH_MAX) return false;
+        if (token == .end_of_document) return true;
     }
-    return .{ .plugin = host.active[index].as_plugin() };
+}
+
+// Only these operations use this invocation path. A provider and a service response
+// run with their own published descriptor in the provider or service driver.
+fn registered_operation(host: *const Host, plugin: []const u8, operation: []const u8) bool {
+    const raw_kind, const id = std.mem.cutScalar(u8, operation, '.') orelse return false;
+    const kind = std.meta.stringToEnum(descriptor_module.Kind, raw_kind) orelse return false;
+    switch (kind) {
+        .tool, .context, .command => {},
+        .provider, .limit => return false,
+    }
+    for (host.registry.entries) |entry| {
+        if (entry.descriptor != kind) continue;
+        if (!std.mem.eql(u8, entry.plugin, plugin)) continue;
+        if (std.mem.eql(u8, entry.descriptor.id(), id)) return true;
+    }
+    return false;
+}
+
+fn active_plugin(host: *Host, plugin: []const u8) ?Plugin {
+    const index = host.active_index(plugin) orelse return null;
+    if (host.revoked.isSet(index)) return null;
+    return host.active[index].as_plugin();
 }
 
 /// The published tools: the entries of kind tool, in plugin id order.
@@ -1044,6 +1091,7 @@ test "plugin host: a trusted and enabled plugin loads and its tool runs" {
         fixture.arena(),
         "plugin__demo__greet",
         "{\"name\":\"Ada\"}",
+        .{},
     );
     try testing.expectEqualStrings("{\"text\":\"tool.greet Ada {}\"}", outcome.text);
 }
@@ -1060,6 +1108,31 @@ test "plugin host: a command runs command.<id> with its arguments" {
     try testing.expectEqualStrings("{\"text\":\"command.hello Bo {}\"}", outcome.text);
 }
 
+test "plugin host: an invocation refuses unregistered operations and inactive plugins" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    try fixture.activate(&host);
+    const arena = fixture.arena();
+    {
+        host.mutex.lockUncancelable(host.io);
+        defer host.mutex.unlock(host.io);
+        const unregistered = try host.call(arena, "demo", "tool.hello", "{}");
+        try testing.expect(unregistered.is_error);
+        try testing.expectEqualStrings("plugin operation is not registered", unregistered.text);
+        const absent = try host.call(arena, "gone", "tool.greet", "{}");
+        try testing.expect(absent.is_error);
+        try testing.expectEqualStrings("plugin is not active", absent.text);
+    }
+    try host.set(arena, "demo", .disable, null);
+    const revoked = try host.command(arena, "demo", "hello", "{}");
+    try testing.expect(revoked.is_error);
+    try testing.expectEqualStrings("plugin is not active", revoked.text);
+}
+
 test "plugin host: the configuration goes to each call" {
     try skip_on_windows();
     var fixture: Fixture = undefined;
@@ -1072,7 +1145,7 @@ test "plugin host: the configuration goes to each call" {
     try host.set(fixture.arena(), "demo", .trust, null);
     try host.set(fixture.arena(), "demo", .enable, null);
     try host.reload(fixture.arena(), null);
-    const outcome = try host.call_tool(fixture.arena(), "plugin__demo__greet", "{}");
+    const outcome = try host.call_tool(fixture.arena(), "plugin__demo__greet", "{}", .{});
     try testing.expectEqualStrings("{\"text\":\"tool.greet  {\\\"k\\\":1}\"}", outcome.text);
 }
 
@@ -1163,6 +1236,7 @@ test "plugin host: a failed reload keeps the old set and its plugins" {
         fixture.arena(),
         "plugin__demo__greet",
         "{\"name\":\"Ada\"}",
+        .{},
     );
     try testing.expect(!outcome.is_error);
 }
@@ -1176,8 +1250,120 @@ test "plugin host: a disabled plugin's tool runs no more" {
     defer host.deinit();
     try fixture.activate(&host);
     try host.set(fixture.arena(), "demo", .disable, null);
-    const outcome = try host.call_tool(fixture.arena(), "plugin__demo__greet", "{}");
-    try testing.expectEqualStrings("the plugin demo is disabled", outcome.text);
+    const outcome = try host.call_tool(fixture.arena(), "plugin__demo__greet", "{}", .{});
+    try testing.expectEqualStrings("plugin tool is not active", outcome.text);
+}
+
+const NativeTest = struct {
+    const Native = @import("native_plugin.zig");
+
+    const api: Native.Api = .{
+        .struct_size = @sizeOf(Native.Api),
+        .abi_major = Native.ABI_MAJOR,
+        .abi_minor = Native.ABI_MINOR,
+        .contract_major = Native.CONTRACT_MAJOR,
+        .create = create,
+        .invoke = invoke,
+        .destroy = destroy,
+    };
+
+    fn entry(_: u32, _: u32) callconv(.c) ?*const Native.Api {
+        return &api;
+    }
+
+    fn create(_: Native.String, context: ?*?*anyopaque) callconv(.c) i32 {
+        context.?.* = null;
+        return 0;
+    }
+
+    fn destroy(_: ?*anyopaque) callconv(.c) void {}
+
+    fn invoke(
+        _: ?*anyopaque,
+        _: Native.String,
+        input: Native.String,
+        _: Native.String,
+        emit: @import("ymir_plugin_h").ymir_plugin_emit,
+        receiver: ?*anyopaque,
+    ) callconv(.c) i32 {
+        const json: Native.String = .{ .data = "{}", .len = 2 };
+        switch (input.data[0]) {
+            '0' => return 0,
+            '1' => {
+                emit.?(receiver, 0, json);
+                return 5;
+            },
+            '2' => {
+                emit.?(receiver, 0, json);
+                emit.?(receiver, 0, json);
+            },
+            '3' => emit.?(receiver, 0, .{ .data = null, .len = 1 }),
+            '4' => emit.?(receiver, 0, .{ .data = json.data, .len = Plugin.PAYLOAD_BYTES_MAX + 1 }),
+            '5' => {
+                emit.?(receiver, 1, .{ .data = "refused", .len = 7 });
+                return 5;
+            },
+            else => emit.?(receiver, 0, json),
+        }
+        return 0;
+    }
+};
+
+test "plugin host: a tool reports the native call result and never reads an invalid value" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    const arena = fixture.arena();
+    {
+        const packages = try host.gpa.alloc(Package, 1);
+        errdefer host.gpa.free(packages);
+        var native: NativeTest.Native = undefined;
+        try native.start(host.gpa, NativeTest.entry, "{}", null);
+        packages[0] = .{
+            .arena = .init(host.gpa),
+            .manifest = .{
+                .id = "demo",
+                .version = "1",
+                .runtime = .native,
+                .entry = "unused",
+                .roles = .server,
+            },
+            .runtime = .{ .native = native },
+        };
+        host.active = packages;
+    }
+    try host.registry.publish(arena, &.{.{
+        .plugin = "demo",
+        .descriptors = &.{.{ .tool = .{
+            .id = "result",
+            .description = "Gets the result.",
+            .input_schema = "{}",
+        } }},
+    }}, null);
+    const expected = [_][]const u8{
+        "plugin demo: plugin must emit exactly one synchronous result",
+        "plugin demo: native plugin returned status 5",
+        "plugin demo: plugin must emit exactly one synchronous result",
+        "plugin demo: plugin result pointer or length invalid",
+        "plugin demo: plugin result pointer or length invalid",
+        "plugin demo: refused",
+    };
+    for (expected, 0..) |message, input| {
+        const outcome = try host.call_tool(
+            arena,
+            "plugin__demo__result",
+            try arena.print("{d}", .{input}),
+            .{},
+        );
+        try testing.expect(outcome.is_error);
+        try testing.expectEqualStrings(message, outcome.text);
+    }
+    const valid = try host.call_tool(arena, "plugin__demo__result", "6", .{});
+    try testing.expect(!valid.is_error);
+    try testing.expectEqualStrings("{}", valid.text);
 }
 
 test "plugin host: inspect lists the consent and makes no consent store" {
@@ -1304,6 +1490,7 @@ test "plugin host: a service tool sends its requests with the credential and map
         fixture.arena(),
         "plugin__demo__search",
         "{\"q\":\"a%20b\"}",
+        .{},
     );
     try testing.expect(!outcome.is_error);
     try testing.expectEqual(@as(u32, 2), fake.sends);
@@ -1329,7 +1516,7 @@ test "plugin host: a service envelope that leaves the origin sends nothing" {
     var fake: FakeTransport = .{};
     var host_state = try service_host(&fixture, &fake, &CREDENTIAL_SET);
     defer host_state.deinit();
-    const outcome = try host_state.call_tool(fixture.arena(), "plugin__demo__bad", "{}");
+    const outcome = try host_state.call_tool(fixture.arena(), "plugin__demo__bad", "{}", .{});
     try testing.expect(outcome.is_error);
     try testing.expect(std.mem.find(u8, outcome.text, "the path starts with //") != null);
     try testing.expectEqual(@as(u32, 0), fake.sends);
@@ -1347,6 +1534,7 @@ test "plugin host: a service tool with no credential sends nothing" {
         fixture.arena(),
         "plugin__demo__search",
         "{\"q\":\"a\"}",
+        .{},
     );
     try testing.expect(outcome.is_error);
     try testing.expect(std.mem.find(u8, outcome.text, service_module.NO_CREDENTIAL_TEXT) != null);
@@ -1365,6 +1553,7 @@ test "plugin host: a failed service request stops the operation and is not sent 
         fixture.arena(),
         "plugin__demo__search",
         "{\"q\":\"a\"}",
+        .{},
     );
     try testing.expect(outcome.is_error);
     try testing.expect(std.mem.find(u8, outcome.text, "request 1 failed (Transport)") != null);
@@ -1396,6 +1585,7 @@ test "plugin host: a service tool on a host with no service I/O fails" {
         fixture.arena(),
         "plugin__demo__search",
         "{\"q\":\"a\"}",
+        .{},
     );
     try testing.expect(outcome.is_error);
     try testing.expectEqualStrings(

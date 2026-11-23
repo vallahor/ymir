@@ -2558,7 +2558,7 @@ fn tool_part(name: []const u8) []const u8 {
 }
 
 /// Bare names prefer helpers. tools.NAME follows the tools table; async.NAME names a tool.
-fn lookup(c: Call, name: []const u8) Named {
+fn lookup(tools: []const catalog_module.Tool, name: []const u8) Named {
     const tool_name = tool_part(name);
     if (tool_name.len == name.len) {
         if (helper_of(name)) |helper| return .{ .helper = helper };
@@ -2566,7 +2566,7 @@ fn lookup(c: Call, name: []const u8) Named {
     // The plain tools.wait entry is always the helper, even with a wait tool in the catalog.
     const alias = if (std.mem.startsWith(u8, name, "tools.")) helper_of(tool_name) else null;
     if (alias == .wait) return .{ .helper = .wait };
-    for (c.context.catalog) |t| {
+    for (tools) |t| {
         if (std.mem.eql(u8, t.name, tool_name)) return .{ .tool = t };
     }
     if (alias) |helper| {
@@ -2578,18 +2578,19 @@ fn lookup(c: Call, name: []const u8) Named {
 /// The error of a name that is no tool or helper; a name with "model" in it also says where the
 /// model ids are. It has no position: a script that catches it reads the same text.
 fn unknown_tool(ev: *Eval, name: []const u8) LuaFailure {
+    return eval.throw(ev, try unknown_tool_text(ev.arena, name));
+}
+
+fn unknown_tool_text(arena: Allocator, name: []const u8) Allocator.Error![]const u8 {
     const models = if (std.ascii.findIgnoreCase(name, "model") != null)
         " No tool lists models: worker_start{model=\"provider/id\"} refuses an unknown id and " ++
             "names the connected ones."
     else
         "";
-    return eval.throw(
-        ev,
-        try ev.arena.print(
-            "unknown tool: {s}; ALL_TOOLS lists available tool names and TOOL_CATALOG has their " ++
-                "schemas.{s} This is a runtime discovery miss; do not replay earlier effects.",
-            .{ name, models },
-        ),
+    return arena.print(
+        "unknown tool: {s}; ALL_TOOLS lists available tool names and TOOL_CATALOG has their " ++
+            "schemas.{s} This is a runtime discovery miss; do not replay earlier effects.",
+        .{ name, models },
     );
 }
 
@@ -2655,17 +2656,28 @@ fn lua_signature(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const V
     const v = lib.arg(args, 0);
     if (v.kind != .string) return unknown_tool(ev, try text_of(ev, try meta.tostring_value(ev, v)));
     const name = try text_of(ev, v);
-    if (helper_of(tool_part(name)) == .parallel) {
-        return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, PARALLEL_HELP));
-    }
-    if (RE_NAMES.has(name)) return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, RE_SIGNATURE));
-    // string.format and fmt name the same formatter in library help.
+    return switch (try signature(ev.arena, c.context.catalog, name)) {
+        .text => |text| lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, text)),
+        .missing => |why| eval.throw(ev, why),
+    };
+}
+
+pub const Signature = union(enum) { text: []const u8, missing: []const u8 };
+
+/// The same signature as the script helper, without the script result envelope.
+pub fn signature(
+    arena: Allocator,
+    tools: []const catalog_module.Tool,
+    name: []const u8,
+) Allocator.Error!Signature {
+    if (helper_of(tool_part(name)) == .parallel) return .{ .text = PARALLEL_HELP };
+    if (RE_NAMES.has(name)) return .{ .text = RE_SIGNATURE };
     const named = if (std.mem.eql(u8, name, "string.format"))
         Named{ .helper = .fmt }
     else
-        lookup(c, name);
-    if (named == .none) return unknown_tool(ev, tool_part(name));
-    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, try signature_text(ev.arena, named)));
+        lookup(tools, name);
+    if (named == .none) return .{ .missing = try unknown_tool_text(arena, tool_part(name)) };
+    return .{ .text = try signature_text(arena, named) };
 }
 
 /// The names signature() takes for the re library: its call forms and the regex syntax, with
@@ -2723,7 +2735,7 @@ fn lua_contract(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
     if (v.kind != .string) return c.failf("{s}(\"read\"): give a tool or helper name", .{c.name()});
     const name = try text_of(ev, v);
     const out = try new_table(ev);
-    const named = lookup(c, name);
+    const named = lookup(c.context.catalog, name);
     if (helper_of(name) == .parallel) return unknown_contract(ev, out, name);
     const callable = switch (named) {
         .tool => |t| t.nested_refusal == null,
