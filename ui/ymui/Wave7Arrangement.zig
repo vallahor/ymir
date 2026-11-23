@@ -18,7 +18,12 @@ const SLIDES = [_][]const u8{ "Plan", "Build", "Review", "Release", "Publish" };
 const TILE_NAMES = [_][]const u8{ "Notes", "Tasks" };
 const QUESTIONS = [_]questionnaire.Question{
     .{ .prompt = "Which view do you prefer?", .input = .{ .choice = &.{ "List", "Tiles" } } },
-    .{ .prompt = "What would you change?", .input = .text, .allow_skip = true },
+    .{
+        .prompt = "What would you change?",
+        .input = .text,
+        .allow_skip = true,
+        .validate = validate_feedback,
+    },
 };
 
 pub fn draw(page: *Wave7Arrangement, ctx: *Context) Error!void {
@@ -26,9 +31,9 @@ pub fn draw(page: *Wave7Arrangement, ctx: *Context) Error!void {
         @as(f32, if (ctx.metrics.unit == .cell) 32 else 18) };
     _ = try element.box_begin(ctx, @src(), .{ .direction = .column, .gap = .sm });
     defer ctx.close();
-    _ = try element.label(ctx, @src(), "Carousel", .{ .role = .h3 });
+    _ = try element.label(ctx, @src(), "Carousel: swipe to turn a page", .{ .role = .h3 });
     try draw_slides(page, ctx, width);
-    _ = try element.label(ctx, @src(), "Tile grid: drag either handle", .{ .role = .h3 });
+    _ = try element.label(ctx, @src(), "Tile grid: drop over a tile to reflow", .{ .role = .h3 });
     try draw_grid(page, ctx);
     _ = try questionnaire.questionnaire(ctx, @src(), &page.questions, &QUESTIONS, &page.answers, .{
         .title = "Layout feedback",
@@ -40,6 +45,8 @@ fn draw_slides(page: *Wave7Arrangement, ctx: *Context, width: element.Sizing) Er
     const view = try carousel.carousel_begin(ctx, @src(), &page.slide, SLIDES.len, .{
         .per_view = 2,
         .loop = true,
+        .swipe = true,
+        .transition_ms = 180,
         .width = width,
     });
     defer carousel.carousel_end(ctx);
@@ -60,9 +67,17 @@ fn draw_slides(page: *Wave7Arrangement, ctx: *Context, width: element.Sizing) Er
     }
 }
 
+fn validate_feedback(answer: questionnaire.AnswerValue) ?[]const u8 {
+    return switch (answer) {
+        .text => |bytes| if (bytes.len >= 8) null else "Use at least eight bytes or Skip.",
+        .choice => unreachable,
+    };
+}
+
 fn draw_grid(page: *Wave7Arrangement, ctx: *Context) Error!void {
     const cells = ctx.metrics.unit == .cell;
     const board = try grid.grid_begin(ctx, @src(), .{
+        .collision = .reflow,
         .column_units = if (cells) 10 else 6,
         .row_units = if (cells) 5 else 4,
     });

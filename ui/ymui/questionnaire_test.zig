@@ -23,6 +23,7 @@ const Screen = struct {
     answers: [QUESTIONS.len]survey.Answer = @splat(.{}),
     submissions: u32 = 0,
     disabled: bool = false,
+    validate: ?survey.Validate = null,
 
     pub fn run(screen: *Screen, ctx: *context.Context) context.Error!void {
         const width = ctx.metrics.line * @as(f32, if (ctx.metrics.unit == .cell) 32 else 14);
@@ -35,11 +36,13 @@ const Screen = struct {
             .disabled = screen.disabled,
             .width = .{ .fixed = width },
         };
+        var questions = QUESTIONS[0..QUESTIONS.len].*;
+        questions[1].validate = screen.validate;
         const result = try survey.questionnaire(
             ctx,
             @src(),
             &screen.state,
-            QUESTIONS,
+            &questions,
             &screen.answers,
             options,
         );
@@ -112,4 +115,39 @@ test "ymui wave7 questionnaire: required answers, Back, keyboard submit and skip
         try equal(1, screen.submissions);
         try expect(std.mem.find(u8, driver.recorded(), "Complete") != null);
     }
+}
+
+test "ymui wave8 questionnaire: custom error blocks both Next and Enter until corrected" {
+    for (FRAMES) |frame| {
+        const ctx = try context.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var driver: Testing = .init(gpa, frame);
+        defer driver.deinit();
+        var screen: Screen = .{ .state = .{ .current = 1 }, .validate = minimum_length };
+        _ = try driver.settle(ctx, &screen);
+        try expect(std.mem.find(u8, driver.recorded(), "Answer required") != null);
+        try driver.click_tag(ctx, "answer");
+        try driver.type_char('a');
+        try driver.press_key(.enter, .{});
+        _ = try driver.settle(ctx, &screen);
+        try equal(1, screen.state.current);
+        try expect(std.mem.find(u8, driver.recorded(), "Use three letters") != null);
+        try driver.click_tag(ctx, "next");
+        _ = try driver.settle(ctx, &screen);
+        try equal(1, screen.state.current);
+        try driver.click_tag(ctx, "answer");
+        try driver.write_text("bc");
+        try driver.press_key(.enter, .{});
+        _ = try driver.settle(ctx, &screen);
+        try equal(2, screen.state.current);
+        try std.testing.expectEqualStrings("abc", screen.answers[1].text());
+        try expect(std.mem.find(u8, driver.recorded(), "Use three letters") == null);
+    }
+}
+
+fn minimum_length(answer: survey.AnswerValue) ?[]const u8 {
+    return switch (answer) {
+        .text => |text| if (text.len < 3) "Use three letters" else null,
+        .choice => unreachable,
+    };
 }

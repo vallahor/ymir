@@ -6,6 +6,7 @@ const element = @import("element.zig");
 const metrics = @import("metrics.zig");
 const ids = @import("id.zig");
 const command = @import("command.zig");
+const animation = @import("animation.zig");
 const Orientation = @import("component.zig").Orientation;
 const Context = context.Context;
 const Error = context.Error;
@@ -24,6 +25,11 @@ pub const Options = struct {
     per_view: u8 = 1,
     loop: bool = false,
     dots: bool = true,
+    /// Drag on passive slide content to change page. Child controls can capture their press.
+    swipe: bool = false,
+    /// Slide the new page into view in pixels. Zero disables the transition.
+    transition_ms: u16 = 0,
+    viewport_tag: []const u8 = "",
     size: metrics.ControlSize = .default,
     width: element.Sizing = .grow,
     height: element.Sizing = .fit,
@@ -59,17 +65,16 @@ pub fn carousel_begin(
         .width = options.width,
     });
     errdefer ctx.close();
-    var active = current;
-    if (pages > 1) active = try controls(ctx, src, current, last, options);
-    if (active != current) index.* = active * options.per_view;
-    _ = try element.box_begin(ctx, @src(), .{
-        .width = .grow,
-        .height = options.height,
-        .direction = if (options.orientation == .horizontal) .row else .column,
-        .gap = .sm,
-        .clip_x = true,
-        .clip_y = true,
-    });
+    const viewport = try ctx.make_id(@src(), .none);
+    const swipe = try read_swipe(ctx, src, viewport, pages, options);
+    var active = if (swipe) |direction| advance(current, last, direction, options.loop) else current;
+    if (pages > 1) active = try controls(ctx, src, active, last, options);
+    const offset = try page_offset(ctx, src, id, active, last, swipe, options);
+    try open_viewport(ctx, viewport, offset, options);
+    if (active != current) {
+        index.* = active * options.per_view;
+        ctx.refresh(src);
+    }
     const start = active * options.per_view;
     return .{
         .start = start,
@@ -81,6 +86,122 @@ pub fn carousel_begin(
 pub fn carousel_end(ctx: *Context) void {
     ctx.close();
     ctx.close();
+}
+
+fn open_viewport(ctx: *Context, id: ids.Id, offset: f32, options: Options) Error!void {
+    const horizontal = options.orientation == .horizontal;
+    var declaration = element.box_declaration(ctx, .{
+        .width = .grow,
+        .height = options.height,
+        .direction = if (horizontal) .row else .column,
+        .gap = .sm,
+        .clip_x = true,
+        .clip_y = true,
+    });
+    if (horizontal) declaration.clip.child_offset.x = offset else declaration.clip.child_offset.y = offset;
+    try ctx.open(id, declaration, .{ .tag = try ctx.add_tag(id, options.viewport_tag) });
+}
+
+const Swipe = struct { origin: ?metrics.Point = null };
+
+fn read_swipe(
+    ctx: *Context,
+    src: SourceLocation,
+    id: ids.Id,
+    pages: u32,
+    options: Options,
+) Error!?Direction {
+    if (!options.swipe or options.disabled or pages < 2) {
+        ctx.capture_release(id);
+        if (try ctx.store.find(Swipe, .{ .id = id })) |state| state.origin = null;
+        return null;
+    }
+    const target = ctx.target_of(id) orelse return null;
+    const state = try ctx.state(Swipe, id, 0, .{});
+    if (ctx.capture != .none and ctx.capture != id) state.origin = null;
+    var direction: ?Direction = null;
+    for (ctx.frame_events()) |*input| {
+        switch (input.data) {
+            .focus_lost => {
+                state.origin = null;
+                ctx.capture_release(id);
+            },
+            .mouse => |mouse| {
+                if (mouse.button != .left) continue;
+                switch (mouse.action) {
+                    .press => {
+                        state.origin = null;
+                        if (!mouse.mods.is_none()) continue;
+                        if (ctx.match(input, target, src) != .yes) continue;
+                        state.origin = mouse.position;
+                    },
+                    .release => {
+                        const origin = state.origin orelse continue;
+                        state.origin = null;
+                        if (ctx.capture == id or ctx.match(input, target, src) == .yes) {
+                            direction = swipe_direction(ctx, options, origin, mouse.position);
+                            if (direction != null or ctx.capture == id) ctx.handle(input, src);
+                        }
+                        ctx.capture_release(id);
+                    },
+                }
+            },
+            .motion => |motion| {
+                const origin = state.origin orelse continue;
+                if (ctx.capture == id) {
+                    ctx.handle(input, src);
+                } else if (ctx.match(input, target, src) == .yes) {
+                    if (swipe_direction(ctx, options, origin, motion.position) != null) {
+                        ctx.capture_set(id);
+                        ctx.handle(input, src);
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+    if (!ctx.pointer_down) state.origin = null;
+    return direction;
+}
+
+fn swipe_direction(
+    ctx: *const Context,
+    options: Options,
+    origin: metrics.Point,
+    end: metrics.Point,
+) ?Direction {
+    const x = end.x - origin.x;
+    const y = end.y - origin.y;
+    const along, const across = if (options.orientation == .horizontal) .{ x, y } else .{ y, x };
+    const threshold = if (ctx.metrics.unit == .pixel) ctx.metrics.line * 0.75 else 2;
+    if (@abs(along) < threshold or @abs(along) <= @abs(across)) return null;
+    return if (along < 0) .next else .previous;
+}
+
+fn page_offset(
+    ctx: *Context,
+    src: SourceLocation,
+    id: ids.Id,
+    active: u32,
+    last: u32,
+    swipe: ?Direction,
+    options: Options,
+) Error!f32 {
+    if (options.transition_ms == 0 or ctx.metrics.unit == .cell) return 0;
+    const shown = try ctx.state(u32, id, 0, active);
+    if (shown.* != active) {
+        const direction = swipe orelse if (options.loop and last > 1 and shown.* == last and
+            active == 0) Direction.next else if (options.loop and last > 1 and shown.* == 0 and
+            active == last) Direction.previous else if (active > shown.*) Direction.next else Direction.previous;
+        shown.* = active;
+        const sign: f32 = if (direction == .next) 1 else -1;
+        try animation.animate(ctx, src, id, 0, .{
+            .from = sign * ctx.metrics.line * 1.5,
+            .to = 0,
+            .duration_ms = options.transition_ms,
+        });
+    }
+    return (try animation.animation_value(ctx, src, id, 0)) orelse 0;
 }
 
 fn controls(

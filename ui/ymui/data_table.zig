@@ -31,6 +31,8 @@ pub const State = struct {
     /// Zero uses the column configuration. Remap these if columns change order.
     widths: [Table.COLUMNS_MAX]f32 = @splat(0),
     selection: lists.Selection = .{},
+    /// Reset when changing the data source or retrying a failed request.
+    requested_count: ?u32 = null,
 };
 
 pub const Options = struct {
@@ -45,6 +47,8 @@ pub const Options = struct {
     sort: ?Sort = null,
     filter: ?*input.TextBuffer = null,
     filter_tag: []const u8 = "",
+    /// While more rows are available, request once per count at the end of the window.
+    has_more: bool = false,
 };
 
 pub const Result = struct {
@@ -53,6 +57,7 @@ pub const Result = struct {
     filter_changed: bool = false,
     selection_changed: bool = false,
     activated: ?u32 = null,
+    load_more: bool = false,
 };
 
 const Grab = struct { x: f32 = 0, width: f32 = 0 };
@@ -119,6 +124,12 @@ pub fn data_table_begin(
     });
     frame.first = frame.body.first;
     frame.end = frame.body.end;
+    if (!options.has_more) {
+        state.requested_count = null;
+    } else if (!options.disabled and frame.end == count and state.requested_count != count) {
+        state.requested_count = count;
+        frame.result.load_more = true;
+    }
 }
 
 fn draw_columns(

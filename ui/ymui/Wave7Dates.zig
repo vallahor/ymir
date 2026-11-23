@@ -9,7 +9,13 @@ const element = @import("element.zig");
 const Context = context.Context;
 const Error = context.Error;
 
-month_day: ?calendar.Date = .{ .year = 2026, .month = 11, .day = 23 },
+const NOVEMBER: calendar.Date = .{ .year = 2026, .month = 11, .day = 23 };
+
+calendar_range: ?calendar.DateRange = .{
+    .start = NOVEMBER,
+    .end = .{ .year = 2026, .month = 12, .day = 4 },
+},
+trip: ?calendar.DateRange = null,
 appointment: ?calendar.Date = null,
 start: time_field.Time = .{ .hour = 14, .minute = 30 },
 
@@ -17,20 +23,27 @@ pub fn draw(page: *Wave7Dates, ctx: *Context) Error!void {
     _ = try element.box_begin(ctx, @src(), .{ .direction = .column, .gap = .md });
     defer ctx.close();
     _ = try element.label(ctx, @src(), "Date and time", .{ .role = .h2, .color = .strong });
+    var view: calendar.CalendarOptions = .{ .initial_date = NOVEMBER, .months = .two };
+    if (calendar.grid_size(&ctx.metrics, &view).width + 4 * ctx.metrics.gap(.md) >
+        ctx.metrics.size.width) view.months = .one;
     _ = try picker.date_picker(ctx, @src(), &page.appointment, .{
         .tag = "wave7_date_picker",
         .placeholder = "Appointment date",
         .cleanable = true,
-        .calendar = .{ .initial_date = .{ .year = 2026, .month = 11, .day = 23 } },
+        .calendar = .{ .initial_date = NOVEMBER },
+    });
+    _ = try picker.date_picker_range(ctx, @src(), &page.trip, .{
+        .tag = "wave8_trip_picker",
+        .placeholder = "Trip dates",
+        .cleanable = true,
+        .calendar = view,
     });
     _ = try time_field.time_field(ctx, @src(), &page.start, .{
         .tag = "wave7_time_field",
         .format = .hour_12,
         .seconds = true,
     });
-    _ = try element.label(ctx, @src(), "Calendar · weekdays only", .{ .color = .muted });
-    _ = try calendar.calendar(ctx, @src(), &page.month_day, .{
-        .tag = "wave7_calendar",
-        .weekdays_only = true,
-    });
+    _ = try element.label(ctx, @src(), "Calendar · pick a start and end date", .{ .color = .muted });
+    view.tag = "wave7_calendar";
+    _ = try calendar.calendar_range(ctx, @src(), &page.calendar_range, view);
 }

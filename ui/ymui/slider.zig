@@ -24,6 +24,9 @@ const SourceLocation = std.lang.SourceLocation;
 
 const assert = std.debug.assert;
 
+pub const Orientation = @import("component.zig").Orientation;
+pub const Scale = enum { linear, logarithmic };
+
 /// The sizes in logical pixels at scale 1 (a line of 20); they scale with `metrics.line`.
 const box_points: f32 = 20;
 const track_points: f32 = 4;
@@ -41,6 +44,11 @@ const continuous_steps: f64 = 100;
 const page_steps: f64 = 10;
 
 pub const SliderOptions = struct {
+    orientation: Orientation = .horizontal,
+    /// Vertical track height. Null uses the default track length.
+    height: ?element.Sizing = null,
+    /// Logarithmic tracks require a positive minimum.
+    scale: Scale = .linear,
     accessible_label: []const u8 = "",
     key: Key = .none,
     tag: []const u8 = "",
@@ -55,6 +63,11 @@ pub const SliderOptions = struct {
 };
 
 pub const SliderIntOptions = struct {
+    orientation: Orientation = .horizontal,
+    /// Vertical track height. Null uses the default track length.
+    height: ?element.Sizing = null,
+    /// Logarithmic tracks require a positive minimum.
+    scale: Scale = .linear,
     accessible_label: []const u8 = "",
     key: Key = .none,
     tag: []const u8 = "",
@@ -67,6 +80,11 @@ pub const SliderIntOptions = struct {
 };
 
 pub const RangeSliderOptions = struct {
+    orientation: Orientation = .horizontal,
+    /// Vertical track height. Null uses the default track length.
+    height: ?element.Sizing = null,
+    /// Logarithmic tracks require a positive minimum.
+    scale: Scale = .linear,
     accessible_label: []const u8 = "",
     key: Key = .none,
     tag: []const u8 = "",
@@ -86,7 +104,8 @@ const Common = struct {
     tag: []const u8,
     disabled: bool,
     tab_index: u16,
-    width: ?element.Sizing,
+    length: ?element.Sizing,
+    orientation: Orientation,
 };
 
 /// The values a slider takes: from `min` to `max`, on the steps of `step` (0: continuous).
@@ -94,18 +113,20 @@ const Range = struct {
     min: f64,
     max: f64,
     step: f64,
+    scale: Scale,
 
-    fn init(min: f64, max: f64, step: f64) Range {
+    fn init(min: f64, max: f64, step: f64, scale: Scale) Range {
         assert(max > min);
         assert(step >= 0);
-        return .{ .min = min, .max = max, .step = step };
+        if (scale == .logarithmic) assert(min > 0);
+        return .{ .min = min, .max = max, .step = step, .scale = scale };
     }
 
     /// The value in the range, on a step.
     fn fit(range: Range, value: f64) f64 {
         if (std.math.isNan(value)) return range.min;
         var result = std.math.clamp(value, range.min, range.max);
-        if (range.step > 0) {
+        if (range.step > 0 and result > range.min and result < range.max) {
             const steps = @round((result - range.min) / range.step);
             result = @min(range.min + steps * range.step, range.max);
         }
@@ -116,11 +137,23 @@ const Range = struct {
 
     /// Where `value` is on the track: 0 at `min`, 1 at `max`.
     fn part_of(range: Range, value: f64) f32 {
-        return @floatCast((range.fit(value) - range.min) / (range.max - range.min));
+        return @floatCast(range.track_part(range.fit(value)));
+    }
+
+    fn track_part(range: Range, value: f64) f64 {
+        return switch (range.scale) {
+            .linear => (value - range.min) / (range.max - range.min),
+            .logarithmic => @log(value / range.min) / @log(range.max / range.min),
+        };
     }
 
     fn at_part(range: Range, part: f64) f64 {
-        return range.fit(range.min + std.math.clamp(part, 0, 1) * (range.max - range.min));
+        if (part <= 0) return range.min;
+        if (part >= 1) return range.max;
+        return range.fit(switch (range.scale) {
+            .linear => range.min + part * (range.max - range.min),
+            .logarithmic => range.min * @exp(part * @log(range.max / range.min)),
+        });
     }
 
     fn key_step(range: Range) f64 {
@@ -128,6 +161,17 @@ const Range = struct {
     }
 
     fn moved(range: Range, value: f64, move: Move) f64 {
+        if (range.scale == .logarithmic and range.step == 0) {
+            const part = range.track_part(value);
+            return range.at_part(switch (move) {
+                .less => part - 1 / continuous_steps,
+                .more => part + 1 / continuous_steps,
+                .page_less => part - page_steps / continuous_steps,
+                .page_more => part + page_steps / continuous_steps,
+                .first => 0,
+                .last => 1,
+            });
+        }
         const step = range.key_step();
         return range.fit(switch (move) {
             .less => value - step,
@@ -166,8 +210,7 @@ fn take_key(ctx: *Context, src: SourceLocation, event: *event_file.Event) ?Move 
 
 /// What a pointer event does to the slider that `target` is.
 const PointerStep = union(enum) {
-    /// The value goes to the pointer x.
-    to: f32,
+    to: metrics.Point,
     release,
 };
 
@@ -188,7 +231,7 @@ fn take_pointer(
             switch (mouse.action) {
                 .press => {
                     ctx.capture_set(target.id);
-                    return .{ .to = mouse.position.x };
+                    return .{ .to = mouse.position };
                 },
                 .release => {
                     ctx.capture_release(target.id);
@@ -200,7 +243,7 @@ fn take_pointer(
             if (ctx.capture != target.id) return null;
             if (ctx.match(event, target, @src()) != .yes) return null;
             ctx.handle(event, src);
-            return .{ .to = motion.position.x };
+            return .{ .to = motion.position };
         },
         else => return null,
     }
@@ -208,14 +251,40 @@ fn take_pointer(
 
 /// The sizes of a slider in the frame's unit.
 const Geometry = struct {
-    width: f32,
-    height: f32,
+    orientation: Orientation,
+    length: f32,
+    cross: f32,
     track: f32,
     knob: f32,
 
+    fn along(geometry: Geometry, box: metrics.Rect, point: metrics.Point) f32 {
+        return switch (geometry.orientation) {
+            .horizontal => point.x - box.x,
+            .vertical => box.y + box.height - point.y,
+        };
+    }
+
+    fn layout(geometry: Geometry, box: *element.BoxOptions, sizing: ?element.Sizing) void {
+        const length = sizing orelse element.Sizing{ .fixed = geometry.length };
+        const cross: element.Sizing = .{ .fixed = geometry.cross };
+        switch (geometry.orientation) {
+            .horizontal => {
+                box.width = length;
+                box.height = cross;
+                box.align_y = .center;
+            },
+            .vertical => {
+                box.width = cross;
+                box.height = length;
+                box.align_x = .center;
+                box.direction = .column;
+            },
+        }
+    }
+
     /// The way of one knob: the width less the knobs.
     fn travel(geometry: Geometry, knobs: f32) f32 {
-        return @max(0, geometry.width - knobs * geometry.knob);
+        return @max(0, geometry.length - knobs * geometry.knob);
     }
 
     /// The part of the way at the pointer x; the knob center follows the pointer.
@@ -231,20 +300,29 @@ const Geometry = struct {
     }
 };
 
-fn geometry_of(ctx: *const Context, id: Id, width: ?element.Sizing) Geometry {
+fn geometry_of(
+    ctx: *const Context,
+    id: Id,
+    length: ?element.Sizing,
+    orientation: Orientation,
+) Geometry {
     const pixel = ctx.metrics.unit == .pixel;
     const scale = ctx.metrics.line / 20;
     const fallback = if (pixel) width_points * scale else width_columns;
-    const sizing = width orelse element.Sizing{ .fixed = fallback };
+    const sizing = length orelse element.Sizing{ .fixed = fallback };
     var whole = switch (sizing) {
         .fixed => |fixed| fixed,
-        else => if (ctx.box_of(id)) |box| box.width else fallback,
+        else => if (ctx.box_of(id)) |box| switch (orientation) {
+            .horizontal => box.width,
+            .vertical => box.height,
+        } else fallback,
     };
     if (!pixel) whole = std.math.clamp(@floor(whole), 1, columns_max);
     assert(whole >= 0);
     return .{
-        .width = whole,
-        .height = if (pixel) box_points * scale else ctx.metrics.line,
+        .orientation = orientation,
+        .length = whole,
+        .cross = if (pixel) box_points * scale else ctx.metrics.line,
         .track = if (pixel) track_points * scale else ctx.metrics.line,
         .knob = if (pixel) knob_points * scale else 1,
     };
@@ -293,11 +371,16 @@ fn draw(
 ) Error!void {
     assert(parts.len <= 5);
     var options = box;
-    options.width = sizing orelse .{ .fixed = geometry.width };
-    options.height = .{ .fixed = geometry.height };
-    options.align_y = .center;
+    geometry.layout(&options, sizing);
     try element.box_open(ctx, id, options);
-    for (parts, 0..) |part, index| {
+    defer ctx.close();
+    try draw_parts(ctx, geometry, parts);
+}
+
+fn draw_parts(ctx: *Context, geometry: Geometry, parts: []const Part) Error!void {
+    for (0..parts.len) |position| {
+        const index = if (geometry.orientation == .horizontal) position else parts.len - 1 - position;
+        const part = parts[index];
         switch (part) {
             .line => |line| try draw_line(ctx, geometry, line, index),
             .knob => |knob| {
@@ -306,7 +389,6 @@ fn draw(
             },
         }
     }
-    ctx.close();
 }
 
 fn draw_line(
@@ -319,11 +401,12 @@ fn draw_line(
     const color = line.color;
     if (length <= 0) return;
     const key: Key = .{ .number = index };
+    const vertical = geometry.orientation == .vertical;
     if (ctx.metrics.unit == .pixel) {
         _ = try element.box_begin(ctx, @src(), .{
             .key = key,
-            .width = .{ .fixed = length },
-            .height = .{ .fixed = geometry.track },
+            .width = .{ .fixed = if (vertical) geometry.track else length },
+            .height = .{ .fixed = if (vertical) length else geometry.track },
             .radius = .pill,
             .fill = color,
         });
@@ -332,6 +415,15 @@ fn draw_line(
     }
     const count: usize = @intFromFloat(@min(length, columns_max));
     assert(count <= columns_max);
+    if (vertical) {
+        const glyph = if (line.filled) "┃" else "│";
+        for (0..count) |row| _ = try element.label(ctx, @src(), glyph, .{
+            .key = .{ .number = index * columns_max + row },
+            .color = color,
+            .wrap = .none,
+        });
+        return;
+    }
     const glyph = if (line.filled) "━" else "─";
     var bytes: [columns_max * glyph_bytes]u8 = undefined;
     for (0..count) |at| @memcpy(bytes[at * glyph_bytes ..][0..glyph_bytes], glyph);
@@ -375,14 +467,15 @@ fn draw_knob(
 /// the range, on a step. True when the value changed.
 pub fn slider(ctx: *Context, src: SourceLocation, value: *f32, options: SliderOptions) Error!bool {
     var wide: f64 = value.*;
-    const range: Range = .init(options.min, options.max, options.step);
+    const range: Range = .init(options.min, options.max, options.step, options.scale);
     const changed = try slider_value(ctx, src, &wide, range, .{
         .accessible_label = options.accessible_label,
         .key = options.key,
         .tag = options.tag,
         .disabled = options.disabled,
         .tab_index = options.tab_index,
-        .width = options.width,
+        .length = if (options.orientation == .horizontal) options.width else options.height,
+        .orientation = options.orientation,
     });
     value.* = @floatCast(wide);
     return changed;
@@ -401,6 +494,7 @@ pub fn slider_int(
         @floatFromInt(options.min),
         @floatFromInt(options.max),
         @floatFromInt(options.step),
+        options.scale,
     );
     const changed = try slider_value(ctx, src, &wide, range, .{
         .accessible_label = options.accessible_label,
@@ -408,7 +502,8 @@ pub fn slider_int(
         .tag = options.tag,
         .disabled = options.disabled,
         .tab_index = options.tab_index,
-        .width = options.width,
+        .length = if (options.orientation == .horizontal) options.width else options.height,
+        .orientation = options.orientation,
     });
     value.* = @intFromFloat(@round(wide));
     return changed;
@@ -429,11 +524,14 @@ fn slider_value(
         .tab_index = options.tab_index,
         .click = false,
     });
-    const geometry = geometry_of(ctx, id, options.width);
+    const geometry = geometry_of(ctx, id, options.length, options.orientation);
     if (hit.target) |target| {
         for (ctx.frame_events()) |*event| {
             if (take_pointer(ctx, src, event, target)) |step| switch (step) {
-                .to => |x| value.* = range.at_part(geometry.part_at(x, target.box.x, 1)),
+                .to => |point| {
+                    const along = geometry.along(target.box, point);
+                    value.* = range.at_part(geometry.part_at(along, 0, 1));
+                },
                 .release => {},
             };
         }
@@ -461,13 +559,13 @@ fn slider_value(
         } },
         .{ .line = .{ .length = geometry.travel(1) - filled, .color = paint.track } },
     };
-    try draw(ctx, id, geometry, options.width, .{
+    try draw(ctx, id, geometry, options.length, .{
         .tag = options.tag,
         .semantic = .slider,
         .accessible_label = options.accessible_label,
         .states = states,
     }, &parts);
-    if (hit.target == null and options.width != null and options.width.? != .fixed) {
+    if (ctx.box_of(id) == null and options.length != null and options.length.? != .fixed) {
         // The first frame has no width yet: the next one places the knob.
         ctx.refresh(src);
     }
@@ -491,27 +589,27 @@ pub fn range_slider(
     high: *f32,
     options: RangeSliderOptions,
 ) Error!bool {
-    const range: Range = .init(options.min, options.max, options.step);
+    const range: Range = .init(options.min, options.max, options.step, options.scale);
     const before_low = low.*;
     const before_high = high.*;
     var low_value = range.fit(low.*);
     var high_value = @max(low_value, range.fit(high.*));
     const id = try ctx.make_id(src, options.key);
     const state = try ctx.state(RangeState, id, 0, .{});
-    const geometry = geometry_of(ctx, id, options.width);
+    const length = if (options.orientation == .horizontal) options.width else options.height;
+    const geometry = geometry_of(ctx, id, length, options.orientation);
     const target = if (options.disabled) null else ctx.target_of(id);
     const hovered = if (target) |box| ctx.hovered(box) else false;
     // The thumbs take their ids in the scope of the slider box: open it first.
-    const box: element.BoxOptions = .{
+    var box: element.BoxOptions = .{
         .tag = options.tag,
         .semantic = .group,
         .accessible_label = options.accessible_label,
         .states = .{ .hover = hovered, .disabled = options.disabled },
-        .width = options.width orelse .{ .fixed = geometry.width },
-        .height = .{ .fixed = geometry.height },
-        .align_y = .center,
     };
+    geometry.layout(&box, length);
     try element.box_open(ctx, id, box);
+    defer ctx.close();
     const low_id = try ctx.make_id(@src(), .none);
     const high_id = try ctx.make_id(@src(), .none);
     var low_ring = false;
@@ -521,12 +619,11 @@ pub fn range_slider(
         high_ring = (try ctx.tab_stop(high_id, .stop, options.tab_index)).ring;
     }
     if (target) |slider_box| {
-        if (first_press(ctx, slider_box)) |x| {
-            const low_center = slider_box.box.x + geometry.offset(range.part_of(low_value), 2) +
-                geometry.knob / 2;
-            const high_center = slider_box.box.x + geometry.knob +
-                geometry.offset(range.part_of(high_value), 2) + geometry.knob / 2;
-            state.dragged = if (x >= (low_center + high_center) / 2) .high else .low;
+        if (first_press(ctx, slider_box)) |point| {
+            const along = geometry.along(slider_box.box, point);
+            const low_center = geometry.offset(range.part_of(low_value), 2) + geometry.knob / 2;
+            const high_center = geometry.offset(range.part_of(high_value), 2) + 1.5 * geometry.knob;
+            state.dragged = if (along >= (low_center + high_center) / 2) .high else .low;
             const thumb_id = switch (state.dragged) {
                 .low => low_id,
                 .high => high_id,
@@ -542,17 +639,18 @@ pub fn range_slider(
             }
         }
         for (ctx.frame_events()) |*event| {
-            const x = switch (take_pointer(ctx, src, event, slider_box) orelse continue) {
-                .to => |x| x,
+            const point = switch (take_pointer(ctx, src, event, slider_box) orelse continue) {
+                .to => |point| point,
                 .release => continue,
             };
+            const along = geometry.along(slider_box.box, point);
             switch (state.dragged) {
                 .low => {
-                    const part = geometry.part_at(x, slider_box.box.x, 2);
+                    const part = geometry.part_at(along, 0, 2);
                     low_value = @min(range.at_part(part), high_value);
                 },
                 .high => {
-                    const part = geometry.part_at(x, slider_box.box.x + geometry.knob, 2);
+                    const part = geometry.part_at(along, geometry.knob, 2);
                     high_value = @max(range.at_part(part), low_value);
                 },
             }
@@ -606,22 +704,15 @@ pub fn range_slider(
             .color = paint.track,
         } },
     };
-    for (parts, 0..) |part, index| {
-        switch (part) {
-            .line => |line| try draw_line(ctx, geometry, line, index),
-            .knob => |knob| {
-                try draw_knob(ctx, geometry, knob.id.?, knob.color, knob.ring, knob.box);
-            },
-        }
-    }
-    ctx.close();
+    try draw_parts(ctx, geometry, &parts);
+    if (ctx.box_of(id) == null and length != null and length.? != .fixed) ctx.refresh(src);
     low.* = @floatCast(low_value);
     high.* = @floatCast(high_value);
     return low.* != before_low or high.* != before_high;
 }
 
-/// The x of the first unused left press on `target`; the event stays for the pointer loop.
-fn first_press(ctx: *Context, target: context.Target) ?f32 {
+/// The first unused left press on `target`; the event stays for the pointer loop.
+fn first_press(ctx: *Context, target: context.Target) ?metrics.Point {
     for (ctx.frame_events()) |*event| {
         const mouse = switch (event.data) {
             .mouse => |mouse| mouse,
@@ -629,7 +720,7 @@ fn first_press(ctx: *Context, target: context.Target) ?f32 {
         };
         if (mouse.button != .left or mouse.action != .press) continue;
         if (ctx.match(event, target, @src()) != .yes) continue;
-        return mouse.position.x;
+        return mouse.position;
     }
     return null;
 }

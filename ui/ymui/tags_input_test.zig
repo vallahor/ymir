@@ -107,3 +107,37 @@ test "ymui wave7 tags input: storage rejects invalid values without adding a tag
     try testing.expectError(error.LongTag, tags.add(&long));
     try testing.expectEqual(0, tags.count);
 }
+
+test "ymui wave8 tags input: arrows reach chips across rows and return to the draft" {
+    for ([_]Metrics{ .cells(24, 12), .pixels(.{ .width = 220, .height = 300 }, 1) }) |metrics| {
+        const ctx = try context.Context.create(gpa, .{ .reduce_motion = true });
+        defer ctx.destroy(gpa);
+        var frame: Testing = .init(gpa, metrics);
+        defer frame.deinit();
+        var bytes: [64]u8 = undefined;
+        var screen: Screen = .{ .draft = .init(&bytes) };
+        try screen.tags.add("long-first-tag");
+        try screen.tags.add("long-second-tag");
+        _ = try frame.settle(ctx, &screen);
+        const first = ctx.find_tag("remove-first").?;
+        const second = ctx.find_tag("remove-second").?;
+        const draft = ctx.find_tag("draft").?;
+        try testing.expect(ctx.box_of(first).?.y < ctx.box_of(second).?.y);
+        try frame.click_tag(ctx, "draft");
+        _ = try frame.settle(ctx, &screen);
+        try frame.press_key(.left, .none);
+        _ = try frame.settle(ctx, &screen);
+        try testing.expectEqual(second, ctx.focus);
+        try frame.press_key(.left, .none);
+        _ = try frame.settle(ctx, &screen);
+        try testing.expectEqual(first, ctx.focus);
+        try frame.press_key(.right, .none);
+        try frame.press_key(.right, .none);
+        _ = try frame.settle(ctx, &screen);
+        try testing.expectEqual(draft, ctx.focus);
+        try screen.draft.set("draft");
+        try frame.press_key(.left, .none);
+        _ = try frame.settle(ctx, &screen);
+        try testing.expectEqual(draft, ctx.focus);
+    }
+}

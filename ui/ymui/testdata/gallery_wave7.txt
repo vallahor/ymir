@@ -1,5 +1,5 @@
 editing|Code editor|Tags input|Design|Review
 navigation|People and navigation|Workspace|Release|Publish|★
 arrangement|Carousel|Tile grid|Notes|Layout feedback
-dates|Date and time|Appointment date|Calendar|Nov
+dates|Date and time|Appointment date|Trip dates|Calendar|Nov|Dec
 fields|One-time code|Type or paste six digits|Color

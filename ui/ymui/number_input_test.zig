@@ -295,3 +295,53 @@ test "ymui number_input: the focus ring of a button shows after Tab only" {
     try probe.key(.tab);
     try std.testing.expect(probe.has("border 0,0 28x28 color=focus kind=focus radius=group"));
 }
+
+fn input_step(value: f64, direction: number_file.Direction) f64 {
+    if (direction == .decrease) return 2;
+    return if (value < 10) 3 else 5;
+}
+
+fn print_ratio(bytes: *[number_file.text_bytes_max]u8, value: f64) ?u8 {
+    const result = std.mem.print(bytes, "{d:.0}%", .{value}) catch return null;
+    return @intCast(result.len);
+}
+
+fn parse_ratio(text: []const u8) ?f64 {
+    const number = std.mem.cutSuffix(u8, text, "%") orelse return null;
+    return std.fmt.parseFloat(f64, number) catch null;
+}
+
+test "ymui wave8 number_input: policy sets button and key steps, and a codec round trips" {
+    var value: f64 = 8;
+    var changed = false;
+    var probe: Probe = try .init(pixels, .{
+        .value = &value,
+        .changed = &changed,
+        .options = .{
+            .step_at = input_step,
+            .codec = .{ .print = print_ratio, .parse = parse_ratio },
+            .prefix = "Mix",
+            .suffix = "wet",
+            .size = .compact,
+        },
+    });
+    defer probe.deinit();
+    try std.testing.expectEqual(18, (try probe.bounds()).height);
+    try std.testing.expect(probe.has("\"Mix\""));
+    try std.testing.expect(probe.has("\"wet\""));
+    try std.testing.expect(probe.has("\"8%\""));
+    try probe.click(.more);
+    try std.testing.expectEqual(11, value);
+    try probe.click(.more);
+    try std.testing.expectEqual(16, value);
+    try probe.click(.less);
+    try std.testing.expectEqual(14, value);
+    try probe.click(.field);
+    try probe.key(.down);
+    try std.testing.expectEqual(12, value);
+    try probe.t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'a', .mods = .{ .ctrl = true } } });
+    try probe.write("27%");
+    try probe.key(.enter);
+    try std.testing.expectEqual(27, value);
+    try std.testing.expect(probe.has("\"27%\""));
+}
