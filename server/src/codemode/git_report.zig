@@ -86,9 +86,9 @@ pub fn append_file_log(arena: Allocator, out: *List, log: CommitLog) Allocator.E
     const model_text = @import("../harness/model_text.zig");
     for (log.commits) |*commit| {
         cells.clearRetainingCapacity();
-        try model_text.cell(&cells.writer, commit.hash);
-        try cells.writer.writeByte(',');
-        try model_text.cell(&cells.writer, commit.subject);
+        model_text.cell(&cells.writer, commit.hash) catch return error.OutOfMemory;
+        cells.writer.writeByte(',') catch return error.OutOfMemory;
+        model_text.cell(&cells.writer, commit.subject) catch return error.OutOfMemory;
         if (with_files) {
             files.clearRetainingCapacity();
             for (commit.files[0..@min(FILES_MAX, commit.total_files)], 0..) |path, i| {
@@ -98,8 +98,8 @@ pub fn append_file_log(arena: Allocator, out: *List, log: CommitLog) Allocator.E
             if (commit.total_files > FILES_MAX) {
                 try files.print(arena, " … {d} more", .{commit.total_files - FILES_MAX});
             }
-            try cells.writer.writeByte(',');
-            try model_text.cell(&cells.writer, files.items);
+            cells.writer.writeByte(',') catch return error.OutOfMemory;
+            model_text.cell(&cells.writer, files.items) catch return error.OutOfMemory;
         }
         try out.print(arena, "\n  {s}", .{cells.written()});
     }
