@@ -44,6 +44,11 @@ const REOPEN_NOTE = "On: a session goes on with the model picked in it. Off: eve
 const PROJECT_MODEL_KEY = 0x100;
 const REOPEN_KEY = 0x101;
 
+pub const Motion = struct {
+    enabled: bool,
+    system_default: bool,
+};
+
 const Sizes = struct {
     header: f32,
     row: f32,
@@ -169,6 +174,7 @@ pub const Window = struct {
         status: *const Status,
         chat_rich_blocks: *bool,
         shadows: *bool,
+        motion: *Motion,
     ) Error!?Action {
         std.debug.assert(window.shown);
         try window.search_undo.reserve(gpa);
@@ -193,12 +199,14 @@ pub const Window = struct {
         defer ctx.tab_group_end();
         // The menu takes its presses and keys before the rows under it.
         _ = window.field_menu.take_input(ctx, !palette.shown);
-        const restore = try window.title_bar(ctx, palette, sizes, editing, !shadows.*);
+        const display_dirty = !shadows.* or motion.enabled != motion.system_default;
+        const restore = try window.title_bar(ctx, palette, sizes, editing, display_dirty);
         if (!window.shown) return null;
         if (restore) {
             window.restoring = 0;
             if (window.schema_page == .appearance and ctx.metrics.unit == .pixel) {
                 shadows.* = true;
+                motion.enabled = motion.system_default;
             }
         }
         if (editing) {
@@ -279,6 +287,7 @@ pub const Window = struct {
             clipped != null,
             chat_rich_blocks,
             shadows,
+            motion,
         );
         return restored orelse chosen;
     }
@@ -290,7 +299,7 @@ pub const Window = struct {
         palette: *Palette,
         sizes: Sizes,
         editing: bool,
-        shadows_off: bool,
+        display_dirty: bool,
     ) Error!bool {
         _ = try ymui.row_begin(ctx, @src(), .{
             .tag = "settings_header",
@@ -318,10 +327,10 @@ pub const Window = struct {
         try ymui.spacer(ctx, @src(), .none);
         var restore = false;
         if (window.schema_page) |page| if (!editing) {
-            const display_dirty = page == .appearance and ctx.metrics.unit == .pixel and
-                shadows_off;
+            const local_dirty = display_dirty and page == .appearance and
+                ctx.metrics.unit == .pixel;
             const disabled = window.restoring != null or
-                (!display_dirty and !page_dirty(palette, page));
+                (!local_dirty and !page_dirty(palette, page));
             restore = if (sizes.narrow) try ymui.icon_button(ctx, @src(), controls.RESET_ICON, .{
                 .tip = "Restore defaults",
                 .tag = "settings_restore",
@@ -631,6 +640,7 @@ pub const Window = struct {
         tip: bool,
         chat_rich_blocks: *bool,
         shadows: *bool,
+        motion: *Motion,
     ) Error!?Action {
         const page = window.schema_page orelse {
             const reserve = sizes.row + (if (tip) sizes.row * 2 else 0);
@@ -659,6 +669,7 @@ pub const Window = struct {
             try controls.section_header(ctx, @src(), "Display", .{});
             try rich_blocks_row(ctx, chat_rich_blocks);
             try shadows_row(ctx, shadows);
+            try reduce_motion_row(ctx, motion);
         }
         return switch (page) {
             .providers => try @import("settings_providers.zig").draw(ctx, palette, status),
@@ -690,6 +701,23 @@ pub const Window = struct {
         defer controls.settings_row_end(ctx);
         if (row.reset) enabled.* = true;
         _ = try ymui.toggle(ctx, @src(), "", enabled, .{ .tag = "shadows" });
+    }
+
+    fn reduce_motion_row(ctx: *Context, motion: *Motion) Error!void {
+        const row = try controls.settings_row_begin(ctx, @src(), .{
+            .title = "Reduce motion",
+            .description = "No shimmer on running work, no pulsing dots, " ++
+                "jumps instead of animated scrolls. Starts as macOS's Reduce motion",
+            .dirty = motion.enabled != motion.system_default,
+        });
+        defer controls.settings_row_end(ctx);
+        if (row.reset) motion.enabled = motion.system_default;
+        _ = try ymui.toggle(ctx, @src(), "", &motion.enabled, .{ .tag = "reduce_motion" });
+        // The title and description also activate the switch. Its own control and the reset
+        // take presses first. Only the switch is a tab stop.
+        if (ctx.target_of(row.id)) |target| {
+            if (ymui.element.clicked(ctx, @src(), target)) motion.enabled = !motion.enabled;
+        }
     }
 
     fn context_rows(

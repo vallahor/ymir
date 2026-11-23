@@ -26,6 +26,7 @@ pub fn restore_with_images(
     std.debug.assert(app.current() == null and app.views.items.len == 0);
     app.contrast = state.settings.contrast;
     app.shadows = state.settings.shadows;
+    app.reduce_motion = state.settings.reduce_motion;
     app.panels.sidebar_w = state.layout.sidebar_w;
     app.panels.right_w = state.layout.right_w;
     app.panels.hidden.set(.left, state.layout.sidebar_hidden);
@@ -94,6 +95,7 @@ pub fn capture(
     var next = state.*;
     if (app.chat_rich_blocks_changed) next.settings.chat_rich_blocks = app.view.chat_rich_blocks;
     next.settings.shadows = app.shadows;
+    if (app.reduce_motion_changed) next.settings.reduce_motion = app.reduce_motion;
     next.layout.sidebar_w = app.panels.sidebar_w;
     next.layout.right_w = app.panels.right_w;
     next.layout.sidebar_hidden = app.panels.hidden.get(.left);
@@ -223,6 +225,30 @@ test "GUI state: save a rich block choice but not a startup override" {
     try capture(arena, &state, &app, "/project", 0);
     const reopened = try saved.decode(arena, try saved.encode(arena, &state));
     try std.testing.expect(!reopened.settings.chat_rich_blocks);
+}
+
+test "GUI state: Reduce motion stores an explicit choice, including off" {
+    const gpa = std.testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    var state: State = .{};
+    app.system_reduce_motion = true;
+    try capture(arena, &state, &app, "/project", 0);
+    const automatic = try saved.decode(arena, try saved.encode(arena, &state));
+    try std.testing.expectEqual(null, automatic.settings.reduce_motion);
+    for ([_]bool{ true, false }) |enabled| {
+        app.reduce_motion = enabled;
+        app.reduce_motion_changed = true;
+        try capture(arena, &state, &app, "/project", 0);
+        const reopened = try saved.decode(arena, try saved.encode(arena, &state));
+        var next: App = .init(gpa);
+        defer next.deinit();
+        try restore(&next, &reopened, "/project");
+        try std.testing.expectEqual(@as(?bool, enabled), next.reduce_motion);
+    }
 }
 
 test "app GUI state: restore a saved Shadows choice" {
