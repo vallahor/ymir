@@ -63,6 +63,7 @@ fn send(
 ) Error!void {
     // A refusal must not start an automatic retry loop.
     q.due = false;
+    if (q.needs_snapshot) return error.CheckDelivery;
     const body = q.text(i);
     const text = try app.composer.tokens.expand(arena, body);
     try q.hold.begin(client.io, app.gpa, body.len);
@@ -115,6 +116,7 @@ fn take_raced_prompt(
 
 pub fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode) Error!void {
     const q = try app.queues.get(app.gpa, app.current().?);
+    if (q.needs_snapshot) return error.CheckDelivery;
     const body = app.composer.text();
     const text = try app.composer.send_text(arena);
     // If an ordinary submit races another client's turn, a cancellation ACK returns it here.
@@ -192,7 +194,7 @@ pub fn act(app: *App, client: *Client, arena: Allocator, a: queue.Action) Error!
                 return err;
             };
             if (dest) |local| {
-                const key = local.push_first(body);
+                const key = local.push_pulled(body);
                 if (a.kind == .edit) {
                     app.composer.begin_edit(.{ .steer = key }, body);
                     app.focus = .composer;
@@ -208,7 +210,7 @@ pub fn act(app: *App, client: *Client, arena: Allocator, a: queue.Action) Error!
 /// Only one prompt advances per completion. Refusal leaves it in place without retry.
 pub fn advance_parked(app: *App, client: *Client, arena: Allocator) Error!void {
     for (app.queues.slots.items) |*slot| {
-        if (!slot.watching) continue;
+        if (!slot.watching or slot.queue.needs_snapshot) continue;
         const q = &slot.queue;
         if (q.count > 0 and q.due and q.hold.kind == .none) {
             try send(app, client, arena, slot.session(), &slot.pending, q, 0, .queue);

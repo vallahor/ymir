@@ -457,6 +457,14 @@ pub const App = struct {
         app.composer.end_edit();
     }
 
+    /// Admit the destination before subscribing. Otherwise a full parked store could leave
+    /// the open session with pending steers but nowhere to recover their text on exit.
+    pub fn reserve_session(app: *App, id: []const u8) (queue_file.Error || error{SessionIdTooLong})!void {
+        if (id.len == 0 or id.len > SESSION_ID_BYTES_MAX) return error.SessionIdTooLong;
+        const protect = app.pending.count != 0 or app.shell_item_len != 0;
+        _ = try app.queues.reserve(app.gpa, id, if (protect) app.current() else null);
+    }
+
     /// Marks `id` as the open session and selects it; the timeline view starts again.
     pub fn set_current(
         app: *App,
@@ -470,7 +478,7 @@ pub const App = struct {
         id: []const u8,
         kind: SessionKind,
     ) (queue_file.Error || error{SessionIdTooLong})!void {
-        if (id.len == 0 or id.len > SESSION_ID_BYTES_MAX) return error.SessionIdTooLong;
+        try app.reserve_session(id);
         // The composer keeps a draft per session.
         const same = if (app.current()) |old| std.mem.eql(u8, old, id) else false;
         if (!same) {
@@ -507,9 +515,11 @@ pub const App = struct {
             }
             app.views.insertAssumeCapacity(0, view);
             app.order_pending = view.order.items.len != 0;
+            app.shell_item_len = 0;
             app.composer.arrive(id);
             if (app.queues.slot_for(id)) |slot| {
                 slot.watching = false;
+                app.set_shell_item(slot.shell[0..slot.shell_len]);
                 std.mem.swap(queue_file.Queue, &slot.pending, &app.pending);
                 app.composer.restore(&slot.queue.recovered, &slot.queue.continuation);
             }
@@ -527,7 +537,6 @@ pub const App = struct {
         app.settings_window = .{};
         app.palette.forget();
         app.skills.close();
-        app.shell_item_len = 0;
     }
 
     /// Read the title from the same full snapshot as the timeline. A resync replaces both.
@@ -1144,24 +1153,25 @@ pub const App = struct {
             if (recover_lines != 0) {
                 if (q.hold.kind != .none) {
                     const hint = switch (q.hold.kind) {
+                        .gap => "Queue history incomplete. Review last known text before sending",
                         .clear => "Clear unconfirmed. Unseen rows may be missing. Review last known text",
                         .cancel => "Withdrawal unconfirmed. Check host history; recover saved text",
                         .send => "Delivery unconfirmed. Check host history; recover saved text",
                         .none => unreachable,
                     };
-                    if (try queue_file.control(ctx, @src(), hint, "queue_review")) {
+                    if (try queue_file.keyed_control(ctx, @src(), .{ .text = session }, hint, "queue_review")) {
                         if (app.composer.editing == .none) {
                             app.composer.restore(&q.hold.bytes, &q.hold.continuing);
                             if (q.hold.bytes.items.len == 0) q.hold.kind = .none;
                         }
                         ctx.refresh(@src());
                     }
-                } else if (try queue_file.control(ctx, @src(), "Restore more text", "queue_restore")) {
+                } else if (try queue_file.keyed_control(ctx, @src(), .{ .text = session }, "Restore more text", "queue_restore")) {
                     if (app.composer.editing == .none) app.composer.restore(&q.recovered, &q.continuation);
                     ctx.refresh(@src());
                 }
             }
-            if (q.due and q.hold.kind == .none and !app.turn_running() and q.count != 0 and popup == .none and
+            if (q.due and !q.needs_snapshot and q.hold.kind == .none and !app.turn_running() and q.count != 0 and popup == .none and
                 app.composer.editing == .none and !app.command_running())
                 app.ask(.{ .queue_action = .{ .source = .local, .key = q.keys[0], .kind = .send } });
         }

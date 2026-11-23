@@ -108,6 +108,7 @@ pub fn host_notice(app: *App, server_info: wire.ServerInfo, own_build: []const u
 fn report(app: *App, client: *const Client, action: []const u8, err: Error) LinkError!void {
     switch (err) {
         error.Closed, error.NotConnected => |lost| return lost,
+        error.QueueSessionsFull => app.composer.set_notice(.failure, "All queue slots are in use. Open a queued session and recover or remove its rows.", .{}),
         error.Remote => {
             const remote = &client.last_error;
             const method = if (remote.method) |called| @tagName(called) else action;
@@ -135,18 +136,24 @@ fn open_session(
         before_len = before.len;
         @memcpy(before_bytes[0..before_len], before);
     }
+    try app.reserve_session(id);
     const subscribed = try client.subscribe(arena, .{ .session = id, .snapshot = .full });
     const snapshot = subscribed.snapshot orelse return error.NoSnapshot;
+    if (app.queues.slot_for(id)) |slot| {
+        if (slot.queue.needs_snapshot and snapshot.snapshot_seq < slot.last_seq) {
+            return error.NoSnapshot;
+        }
+    }
     try app.load_current(arena, id, &snapshot, kind);
     app.set_status(id, snapshot.session.status);
-    try app.pending.load(app.gpa, snapshot.queue);
+    try install_queue_snapshot(app, arena, snapshot);
     if (client.serves(.@"queue/list")) {
         // The full snapshot already has a queue. A refusal must not interrupt session open.
         if (client.call(arena, .@"queue/list", .{ .session = id })) |list| {
             try app.pending.load(app.gpa, list.queue);
         } else |err| try report(app, client, "queue/list", err);
     }
-    if (app.local_queue()) |q| q.due = !app.turn_running();
+    if (app.local_queue()) |q| q.due = !app.turn_running() and !app.command_running();
     try read_session(app, client, arena, id);
     app.diff_pending = true;
     app.offer_grammars();
@@ -164,6 +171,36 @@ fn open_session(
     }
     if (app.workers.load(workers)) app.composer.set_notice(.info, "Worker list is partial", .{});
     app.restore_worker_order();
+}
+
+/// After a gap, a missing pending ID is not proof of either delivery or withdrawal.
+fn install_queue_snapshot(app: *App, arena: Allocator, snapshot: wire.Snapshot) Error!void {
+    const q = app.local_queue() orelse return app.pending.load(app.gpa, snapshot.queue);
+    var missing: std.ArrayList(u8) = .empty;
+    if (q.needs_snapshot) {
+        if (snapshot.queue.len > @import("queue.zig").ROWS_MAX) return error.QueueTooLarge;
+        for (0..app.pending.count) |i| {
+            const index: u32 = @intCast(i);
+            const id = app.pending.id(index);
+            if (app.timeline.find(id) != null) continue;
+            for (snapshot.queue) |row| {
+                if (std.mem.eql(u8, row.id, id)) break;
+            } else {
+                if (missing.items.len != 0 or q.hold.bytes.items.len != 0)
+                    try missing.appendSlice(arena, "\n\n");
+                try missing.appendSlice(arena, app.pending.text(index));
+            }
+        }
+        if (q.hold.bytes.items.len + missing.items.len > 3 * wire.MESSAGE_BYTES_MAX)
+            return error.QueueTooLarge;
+        try q.hold.bytes.ensureUnusedCapacity(app.gpa, missing.items.len);
+    }
+    try app.pending.load(app.gpa, snapshot.queue);
+    if (missing.items.len != 0) {
+        q.hold.bytes.appendSliceAssumeCapacity(missing.items);
+        if (q.hold.kind == .none) q.hold.kind = .gap;
+    }
+    q.needs_snapshot = false;
 }
 
 /// The model, the settings and the stats of the open session, for the status row and the
@@ -609,6 +646,13 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
         return .applied;
     }
     if (event.seq) |seq| if (seq <= app.timeline.last_seq) return .ignored;
+    if (app.local_queue()) |q| {
+        if (event.type == .resync) {
+            q.needs_snapshot = true;
+            app.queues.slot_for(id).?.last_seq = @max(app.timeline.last_seq, event.seq orelse 0);
+        }
+        if (q.needs_snapshot) return .resync;
+    }
     if (event.type == .@"queue.updated") {
         const seq = event.seq orelse return .ignored;
         if (seq < app.pending.floor_seq) return .ignored;
@@ -702,6 +746,10 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
 fn apply_parked(app: *App, scratch: Allocator, event: wire.Event) Error!Change {
     const slot = app.queues.slot_for(event.session) orelse return .ignored;
     if (!slot.watching) return .ignored;
+    if (slot.queue.needs_snapshot) {
+        slot.last_seq = @max(slot.last_seq, event.seq orelse 0);
+        return .ignored;
+    }
     if (event.seq) |seq| {
         if (seq <= slot.last_seq) return .ignored;
         slot.last_seq = seq;
@@ -730,6 +778,7 @@ fn apply_parked(app: *App, scratch: Allocator, event: wire.Event) Error!Change {
             };
         },
         .resync => {
+            q.needs_snapshot = true;
             q.due = false;
             app.composer.set_notice(.info, "Reopen {s} to check its queue", .{event.session});
         },
@@ -769,6 +818,11 @@ pub fn read_host(app: *App, client: *Client, arena: Allocator, project: Project)
 /// app got (the client's reconnect), then load the list again. The screen does not draw while
 /// it tries.
 pub fn relink(app: *App, client: *Client, arena: Allocator, project: Project) !void {
+    // Reconnect replays durable events, not ephemeral runner exits. A parked queue cannot
+    // advance from a prefix of that replay; reopening supplies its authoritative snapshot.
+    for (app.queues.slots.items) |*slot| {
+        if (slot.watching) slot.queue.needs_snapshot = true;
+    }
     for (0..RECONNECT_TRIES_MAX) |_| {
         if (client.reconnect(arena)) |_| {
             try start_sessions(app, client, arena, project);
