@@ -9,6 +9,7 @@ const event = @import("event.zig");
 const Id = @import("id.zig").Id;
 const style = @import("style.zig");
 const themes = @import("themes.zig");
+const cells = @import("cells.zig");
 
 const Rect = metrics.Rect;
 const Span = event.Span;
@@ -649,7 +650,17 @@ pub fn dispatch(frame: *const Frame, target: anytype) @TypeOf(target.*).Error!vo
     comptime if (missing_handler(Target)) |name| {
         @compileError("dispatch target " ++ @typeName(Target) ++ " has no `" ++ name ++ "`");
     };
-    for (frame.commands) |*command| {
+    const braille = !@hasDecl(Target, "shape") and frame.metrics.unit == .cell and
+        frame.shapes.len > 0;
+    var clips: cells.ShapeClips = .{};
+    var through: usize = 0;
+    for (frame.commands, 0..) |*command, i| {
+        if (i < through) continue;
+        if (braille) switch (command.kind) {
+            .scissor_start => clips.push(command.box),
+            .scissor_end => clips.pop(),
+            else => {},
+        };
         // Custom paint can add its own clips. Only this loop sees frame command boundaries.
         if (@hasDecl(Target, "frame_scissor")) switch (command.kind) {
             .scissor_start, .scissor_end => target.frame_scissor(),
@@ -658,6 +669,25 @@ pub fn dispatch(frame: *const Frame, target: anytype) @TypeOf(target.*).Error!vo
         switch (command.kind) {
             .shape => |index| if (@hasDecl(Target, "shape")) {
                 try target.shape(frame, command, index);
+            } else if (braille) {
+                var run = cells.Braille.init(frame, i, &clips);
+                through = run.through;
+                for (0..cells.Braille.GLYPHS_MAX) |_| {
+                    const glyph = run.next(frame, i, &clips) orelse break;
+                    var bytes: [3]u8 = undefined;
+                    const len = std.unicode.utf8Encode(glyph.codepoint, &bytes) catch unreachable;
+                    var label_frame = frame.*;
+                    label_frame.text = bytes[0..len];
+                    const label: Command = .{
+                        .box = .{ .x = glyph.point.x, .y = glyph.point.y, .width = 1, .height = 1 },
+                        .z = command.z,
+                        .kind = .{ .text = .{
+                            .text = .{ .start = 0, .len = len },
+                            .color = glyph.color,
+                        } },
+                    };
+                    try target.text(&label_frame, &label, label.kind.text);
+                }
             },
             inline else => |payload, tag| try @field(Target, @tagName(tag))(target, frame, command, payload),
         }

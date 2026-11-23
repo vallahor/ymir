@@ -118,6 +118,209 @@ pub fn run_frame(ctx: *context.Context, renderer: anytype, build: anytype) !comm
     return frame;
 }
 
+const Point = metrics.Point;
+const PathPaint = command.ShapePaint;
+const POINTS_MAX = @import("canvas.zig").POINTS_MAX;
+const SPANS_MAX = 3 * POINTS_MAX;
+
+pub const Interval = struct {
+    left: f32,
+    right: f32,
+
+    fn less(_: void, a: Interval, b: Interval) bool {
+        return a.left < b.left;
+    }
+};
+
+const Crossing = struct {
+    x: f32,
+    direction: i2,
+
+    fn less(_: void, a: Crossing, b: Crossing) bool {
+        return a.x < b.x;
+    }
+};
+
+/// Horizontal spans in shape-local units. The same fill and stroke rules serve both outputs.
+pub const ShapeRow = struct {
+    edges: [POINTS_MAX]Crossing = undefined,
+    spans: [SPANS_MAX]Interval = undefined,
+    len: u16 = 0,
+    clip: Interval = undefined,
+
+    fn add(row: *ShapeRow, left: f32, right: f32) void {
+        const first = @max(left, row.clip.left);
+        const end = @min(right, row.clip.right);
+        if (first >= end or row.len == SPANS_MAX) return;
+        row.spans[row.len] = .{ .left = first, .right = end };
+        row.len += 1;
+    }
+
+    pub fn fill(row: *ShapeRow, points: []const Point, y: f32, clip: Interval) []const Interval {
+        std.debug.assert(points.len <= POINTS_MAX);
+        row.len = 0;
+        row.clip = clip;
+        if (points.len < 3) return row.spans[0..0];
+        var count: u16 = 0;
+        var a = points[points.len - 1];
+        for (points) |b| {
+            if (crossing(a, b, y)) |x| {
+                row.edges[count] = .{ .x = x, .direction = if (a.y < b.y) 1 else -1 };
+                count += 1;
+            }
+            a = b;
+        }
+        const edges = row.edges[0..count];
+        std.mem.sortUnstable(Crossing, edges, {}, Crossing.less);
+        var winding: i16 = 0;
+        var start: f32 = 0;
+        for (edges) |edge| {
+            if (winding == 0) start = edge.x;
+            winding += edge.direction;
+            if (winding == 0) row.add(start, edge.x);
+        }
+        std.debug.assert(winding == 0);
+        return row.spans[0..row.len];
+    }
+
+    pub fn stroke(
+        row: *ShapeRow,
+        points: []const Point,
+        paint: PathPaint,
+        y: f32,
+        clip: Interval,
+        pitch: f32,
+    ) []const Interval {
+        std.debug.assert(points.len <= POINTS_MAX);
+        std.debug.assert(pitch > 0);
+        row.len = 0;
+        row.clip = clip;
+        if (points.len < 2 or paint.width <= 0) return row.spans[0..0];
+        const radius = paint.width / 2;
+        // Dashes smaller than a sample do not have stable visible gaps. Keep their line solid.
+        const dash: ?command.Dash = if (paint.dash) |dash|
+            if (dash.on + dash.off >= pitch) dash else null
+        else
+            null;
+        var phase: f64 = 0;
+        const segments = points.len - @intFromBool(!paint.closed);
+        for (0..segments) |i| {
+            const a = points[i];
+            const b = points[(i + 1) % points.len];
+            const dx = b.x - a.x;
+            const dy = b.y - a.y;
+            const length = @sqrt(dx * dx + dy * dy);
+            if (length <= 0) continue;
+            const ux = dx / length;
+            const uy = dy / length;
+            if (i > 0 and joined(dash, phase)) row.join(a, y, radius);
+            if (y >= @min(a.y, b.y) - radius and y < @max(a.y, b.y) + radius) {
+                const normal: Point = .{ .x = -uy * radius, .y = ux * radius };
+                if (quad_row(a, b, normal, y)) |span| {
+                    if (dash) |pattern| {
+                        row.dashed(span, a, ux, uy * (y - a.y), phase, pattern);
+                    } else row.add(span.left, span.right);
+                }
+            }
+            if (dash) |pattern| phase = @mod(phase + length, period(pattern));
+        }
+        if (paint.closed and (dash == null or joined(dash, phase))) row.join(points[0], y, radius);
+        return row.merge();
+    }
+
+    fn join(row: *ShapeRow, center: Point, y: f32, radius: f32) void {
+        const dy = y - center.y;
+        if (@abs(dy) >= radius) return;
+        const half = @sqrt(radius * radius - dy * dy);
+        row.add(center.x - half, center.x + half);
+    }
+
+    fn dashed(
+        row: *ShapeRow,
+        span: Interval,
+        a: Point,
+        ux: f32,
+        shift: f32,
+        phase: f64,
+        dash: command.Dash,
+    ) void {
+        const left = @max(span.left, row.clip.left);
+        const right = @min(span.right, row.clip.right);
+        if (left >= right) return;
+        const start = phase + @as(f64, ux) * (@as(f64, left) - a.x) + shift;
+        const end = phase + @as(f64, ux) * (@as(f64, right) - a.x) + shift;
+        const cycle = period(dash);
+        if (start == end) {
+            if (@mod(start, cycle) < dash.on) row.add(left, right);
+            return;
+        }
+        const lower = @min(start, end);
+        const upper = @max(start, end);
+        var band = lower - @mod(lower, cycle);
+        // At most one interval per sample pitch across the clip, plus the two edge intervals.
+        for (0..SPANS_MAX) |_| {
+            if (band >= upper or row.len == SPANS_MAX) break;
+            const on_end = @min(upper, band + dash.on);
+            const on_start = @max(lower, band);
+            if (on_start < on_end) {
+                const x0: f32 = @floatCast(left + (on_start - start) / ux);
+                const x1: f32 = @floatCast(left + (on_end - start) / ux);
+                row.add(@min(x0, x1), @max(x0, x1));
+            }
+            band += cycle;
+        }
+    }
+
+    fn merge(row: *ShapeRow) []const Interval {
+        const spans = row.spans[0..row.len];
+        std.mem.sortUnstable(Interval, spans, {}, Interval.less);
+        var count: u16 = 0;
+        for (spans) |span| {
+            if (count > 0 and span.left <= row.spans[count - 1].right) {
+                const prior = &row.spans[count - 1];
+                prior.right = @max(prior.right, span.right);
+            } else {
+                row.spans[count] = span;
+                count += 1;
+            }
+        }
+        return row.spans[0..count];
+    }
+};
+
+fn period(dash: command.Dash) f64 {
+    return @as(f64, dash.on) + dash.off;
+}
+
+fn joined(dash: ?command.Dash, phase: f64) bool {
+    const pattern = dash orelse return true;
+    return phase > 0 and phase < pattern.on;
+}
+
+fn crossing(a: Point, b: Point, y: f32) ?f32 {
+    const lo, const hi = if (a.y < b.y) .{ a, b } else .{ b, a };
+    if (y < lo.y or y >= hi.y) return null;
+    return lo.x + (hi.x - lo.x) * ((y - lo.y) / (hi.y - lo.y));
+}
+
+fn quad_row(a: Point, b: Point, n: Point, y: f32) ?Interval {
+    const vertices = [_]Point{
+        .{ .x = a.x - n.x, .y = a.y - n.y },
+        .{ .x = b.x - n.x, .y = b.y - n.y },
+        .{ .x = b.x + n.x, .y = b.y + n.y },
+        .{ .x = a.x + n.x, .y = a.y + n.y },
+    };
+    var left: f32 = std.math.inf(f32);
+    var right: f32 = -left;
+    for (vertices, 0..) |from, i| {
+        if (crossing(from, vertices[(i + 1) % vertices.len], y)) |x| {
+            left = @min(left, x);
+            right = @max(right, x);
+        }
+    }
+    return if (left < right) .{ .left = left, .right = right } else null;
+}
+
 test "ymui renderer: the check names a missing declaration" {
     const NoWait = struct {
         pub fn metrics() void {}

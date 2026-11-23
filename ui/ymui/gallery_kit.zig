@@ -20,7 +20,7 @@ const Context = context.Context;
 const Error = context.Error;
 
 /// The pages; `none` shows the main gallery screen.
-pub const Page = enum(u8) { none, forms, values, choices, actions };
+pub const Page = enum(u8) { none, forms, values, choices, actions, canvas };
 
 page: Page = .none,
 
@@ -63,6 +63,8 @@ locked: u32 = 1,
 /// The clicks and key activations of the buttons on the actions page.
 actions_fired: u32 = 0,
 
+// canvas: no interactive state.
+
 pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
     std.debug.assert(kit.page != .none);
     _ = try component.column_begin(ctx, @src(), .{
@@ -81,6 +83,11 @@ pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
         .values => try kit.values(ctx),
         .choices => try kit.choices(ctx),
         .actions => try kit.actions(ctx),
+        .canvas => canvas_page(ctx) catch |err| switch (err) {
+            error.OutOfMemory, error.CanvasFull => return error.CommandsFull,
+            error.InvalidGeometry => unreachable,
+            else => |context_error| return context_error,
+        },
     }
     component.column_end(ctx);
 }
@@ -365,4 +372,60 @@ fn actions(kit: *GalleryKit, ctx: *Context) Error!void {
         try progress.progress_bar(ctx, @src(), value, .{ .key = .{ .number = index } });
     }
     component.column_end(ctx);
+}
+/// Native rectangles and labels, geometry, a clipped group and a scaled group.
+fn canvas_page(ctx: *Context) @import("canvas.zig").Error!void {
+    const Canvas = @import("canvas.zig");
+    const unit: f32 = if (ctx.metrics.unit == .cell) 1 else 8 * ctx.metrics.line / 20;
+    const drawing = try Canvas.canvas_begin(ctx, @src(), .{
+        .tag = "canvas_example",
+        .height = .{ .fixed = 18 * unit },
+        .label = "Canvas shapes, a clip, a scaled group, and three arcs",
+    });
+    defer Canvas.canvas_end(ctx);
+    const box = drawing.rect() orelse return;
+    if (box.width <= 0 or box.height <= 0) return;
+    const step = @min(unit, box.width / 58);
+    try drawing.draw_rect(.{ .width = box.width, .height = box.height }, .{
+        .fill = .surface,
+        .radius = ctx.metrics.radius(.card),
+    });
+    try drawing.text(.{ .x = step, .y = step }, "Shapes and arcs", .{ .role = .small });
+    try drawing.scale(step, unit);
+    try drawing.draw_rect(.{ .x = 1, .y = 5, .width = 9, .height = 4 }, .{
+        .fill = .accent,
+        .radius = 1,
+    });
+    try drawing.circle(.{ .x = 16, .y = 7 }, 2.4, .{ .fill = .success });
+    try drawing.polygon(&.{
+        .{ .x = 21, .y = 9 }, .{ .x = 25, .y = 4 }, .{ .x = 29, .y = 9 },
+    }, .{ .fill = .warning, .alpha = 0.65, .stroke = .warning, .stroke_width = 0.18 });
+    try drawing.line(.{ .x = 1, .y = 11 }, .{ .x = 29, .y = 11 }, .{
+        .color = .accent,
+        .width = 0.45,
+        .dash = .{ .on = 1.75, .off = 0.7 },
+    });
+    try drawing.polyline(&.{
+        .{ .x = 1, .y = 16 },  .{ .x = 8, .y = 13 },  .{ .x = 15, .y = 16 },
+        .{ .x = 22, .y = 13 }, .{ .x = 29, .y = 16 },
+    }, .{ .color = .success, .width = 0.45 });
+    {
+        const clip: Canvas.Rect = .{ .x = 32, .y = 4, .width = 10, .height = 12 };
+        try drawing.draw_rect(clip, .{ .fill = .raised });
+        try drawing.clip_push(clip);
+        defer drawing.clip_pop();
+        try drawing.circle(.{ .x = 33, .y = 8 }, 4, .{ .fill = .danger });
+        try drawing.circle(.{ .x = 41, .y = 13 }, 4, .{ .fill = .accent });
+    }
+    try drawing.transform_push();
+    defer drawing.transform_pop();
+    try drawing.translate(50, 10);
+    try drawing.scale(1.25, 0.9);
+    for ([_]@import("command.zig").ColorToken{ .accent, .success, .warning }, 0..) |ink, i| {
+        const radius = 2 + @as(f32, @floatFromInt(i)) * 1.5;
+        try drawing.arc(.{ .x = 0, .y = 0 }, radius, -std.math.pi / 2.0, 4.6, .{
+            .color = ink,
+            .width = 0.55,
+        });
+    }
 }
