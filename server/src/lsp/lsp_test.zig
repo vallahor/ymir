@@ -190,6 +190,12 @@ test "lsp client: a crash is reported, and the next call starts a fresh server" 
     const first = try fixture.ask(.{ .kind = .definition, .path = "c.fkc", .symbol = "alpha" });
     try testing.expect(first.failed);
     try expect_contains(first.text, "fake-crash ended during textDocument/definition (exit 3)");
+    // The server thread frees the slot after the client reports the crash.
+    const poll_ms = 10;
+    for (0..WAIT_MS_MAX / poll_ms) |_| {
+        if (fixture.servers.count() == 0) break;
+        try testing.io.sleep(.fromMilliseconds(poll_ms), .awake);
+    }
     try testing.expectEqual(@as(u32, 0), fixture.servers.count());
     // The next call initializes a fresh server: it gets as far as the request again.
     const second = try fixture.ask(.{ .kind = .definition, .path = "c.fkc", .symbol = "alpha" });
