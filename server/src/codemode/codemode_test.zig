@@ -651,6 +651,31 @@ test "codemode: a read outcome field handles the failure; expect fail and any" {
     );
 }
 
+test "codemode: a successful read helper misses expect=fail" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go("tools.pick({expect='fail'},'path')\ntools.write{path='skipped'}", r.opts());
+    try testing.expect(std.mem.find(u8, r.result.text, "pick passed (expected fail)") != null);
+}
+
+test "codemode: a helper that raises returns its error under expect=any" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go("return type(pick{expect='any'})", r.opts());
+    try testing.expectEqualStrings("string", r.result.text);
+}
+
+test "codemode: a read helper accepts always=true after an outcome stop" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\tools.bash({command="x",fail=true}, {structured=true})
+        \\tools.write{path="skipped"}
+        \\print(type(pick({items={}, always=true}, "path")))
+    , r.opts());
+    try testing.expect(std.mem.find(u8, r.result.text, "\ntable\n") != null);
+}
+
 test "codemode: an explicit expect=ok failure stops even when read" {
     var r: Run = .init();
     defer r.deinit();

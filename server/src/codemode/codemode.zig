@@ -1182,65 +1182,74 @@ fn tools_alias(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Val
     return lib.ret1(ev, NIL);
 }
 
-/// Each helper with effects is bound through `lua_entry`: with a trace its call is a call of its
-/// statement's row, and the calls it makes are not named; its failed outcome is a call's.
+/// Wrap helpers for outcomes without adding read-only helpers to the effect trace.
 fn entry_helpers(ev: *Eval, table: TableId) LuaFailure!void {
-    var it = Trace.ENTRIES.iterator();
-    while (it.next()) |helper| {
-        const name = @tagName(helper);
-        const global = value.raw_get_str(&ev.o, ev.globals, name);
-        if (global.kind != .function) continue;
-        const f = try lib.builtin(ev, name, lua_entry);
-        const vals = try ev.arena.alloc(Value, 2);
-        vals[0] = value.int_value(@backingInt(helper));
-        vals[1] = global;
-        ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
-        try value.raw_set_str(&ev.o, ev.arena, ev.globals, name, f);
-        const listed = value.raw_get_str(&ev.o, table, name);
-        if (listed.kind == .function and listed.u.func == global.u.func) try value.raw_set_str(
-            &ev.o,
-            ev.arena,
-            table,
-            name,
-            f,
-        );
+    const enabled = runner_of(ev).options.outcome.contains(.expect);
+    for (std.enums.values(helpers.Helper)) |helper| {
+        if (enabled or Trace.ENTRIES.contains(helper)) {
+            try bind_entry(ev, table, @tagName(helper));
+        }
+    }
+    if (enabled) {
+        const Extra = enum { lsp, mark, revert };
+        for (std.enums.values(Extra)) |extra| try bind_entry(ev, table, @tagName(extra));
     }
 }
 
-/// A helper with effects: runs the helper it wraps as a call of the running statement. Called
-/// by the script, not by another helper, its failed outcome (a result whose ok is false) is
-/// a miss as a tool call's is: the next call with an effect stops the run unless the script
-/// reads an outcome field first.
+fn bind_entry(ev: *Eval, table: TableId, name: []const u8) LuaFailure!void {
+    const global = value.raw_get_str(&ev.o, ev.globals, name);
+    if (global.kind != .function) return;
+    const f = try lib.builtin(ev, name, lua_entry);
+    const vals = try ev.arena.alloc(Value, 2);
+    vals[0] = try value.str_copy(&ev.o, ev.arena, name);
+    vals[1] = global;
+    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
+    try value.raw_set_str(&ev.o, ev.arena, ev.globals, name, f);
+    const listed = value.raw_get_str(&ev.o, table, name);
+    if (listed.kind == .function and listed.u.func == global.u.func) {
+        try value.raw_set_str(&ev.o, ev.arena, table, name, f);
+    }
+}
+
+/// Report the helper's own outcome, not those of the calls it uses to make its result.
 fn lua_entry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const runner = runner_of(ev);
     const vals = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
-    const helper: helpers.Helper = @fromBackingInt(@intCast(vals[0].u.i));
+    const name = value.as_str(&ev.o, vals[0]);
+    const helper = helpers.helper_of(name);
     const inner = vals[1].u.func;
     const call = ev.o.natives.items(.builtin)[ev.o.native_index(@backingInt(inner))];
     const top = runner.helper_depth == 0;
     var form: CallForm = .{};
-    const noted = top and runner.options.outcome.contains(.expect);
-    const given = if (noted) try entry_expect(ev, helper, args, &form) else args;
+    const enabled = runner.options.outcome.contains(.expect);
+    const given = if (enabled) try entry_expect(ev, name, args, &form) else args;
     var index: ?u32 = null;
-    if (runner.trace) |*t| {
-        index = try t.entry_start(runner.arena, at_of(ev), helper);
-        t.inner += 1;
+    const traced = if (helper) |h| Trace.ENTRIES.contains(h) else false;
+    if (traced) {
+        if (runner.trace) |*t| {
+            index = try t.entry_start(runner.arena, at_of(ev), helper.?);
+            t.inner += 1;
+        }
     }
     runner.helper_depth += 1;
-    const out = call(ev, given, inner) catch |e| {
-        runner.helper_depth -= 1;
+    const result = call(ev, given, inner);
+    runner.helper_depth -= 1;
+    if (traced) {
         if (runner.trace) |*t| {
             t.inner -= 1;
-            if (index) |i| t.entry_end(i, true);
+            if (index) |i| {
+                t.entry_end(i, if (result) |out| entry_failed(ev, helper, out) else |_| true);
+            }
         }
-        return e;
-    };
-    runner.helper_depth -= 1;
-    if (runner.trace) |*t| {
-        t.inner -= 1;
-        if (index) |i| t.entry_end(i, entry_failed(ev, helper, out));
     }
-    if (noted) try entry_miss(ev, runner, helper, form, out);
+    const out = result catch |err| {
+        if (err != error.LuaError or ev.unsupported or runner.stop != null or !enabled) return err;
+        if (form.expect == .ok) return err;
+        const message = ev.err;
+        ev.err = NIL;
+        return lib.ret1(ev, message);
+    };
+    if (top and enabled) try entry_miss(ev, runner, name, helper, form, out);
     return out;
 }
 
@@ -1249,7 +1258,7 @@ fn lua_entry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
 /// replace_all and edit_files and stays.
 fn entry_expect(
     ev: *Eval,
-    helper: helpers.Helper,
+    name: []const u8,
     args: []const Value,
     form: *CallForm,
 ) LuaFailure![]const Value {
@@ -1263,7 +1272,7 @@ fn entry_expect(
         form.expect = std.meta.stringToEnum(Expect, text) orelse {
             return eval.throw_at_caller(ev, try ev.arena.print(
                 "{s}: expect is \"ok\", \"fail\" or \"any\", not \"{s}\"",
-                .{ @tagName(helper), text },
+                .{ name, text },
             ));
         };
         form.explicit = true;
@@ -1276,13 +1285,13 @@ fn entry_expect(
         if (next.k.kind == .nil) break;
         key = next.k;
         if (next.k.kind == .string) {
-            const name = value.as_str(&ev.o, next.k);
+            const key_name = value.as_str(&ev.o, next.k);
             const Field = enum { always, expect };
             const fields = std.StaticStringMap(Field).initComptime(.{
                 .{ "always", .always },
                 .{ "expect", .expect },
             });
-            if (fields.get(name)) |field| switch (field) {
+            if (fields.get(key_name)) |field| switch (field) {
                 .always => continue,
                 .expect => if (e.kind == .string) continue,
             };
@@ -1299,22 +1308,18 @@ fn entry_expect(
 fn entry_miss(
     ev: *Eval,
     runner: *Runner,
-    helper: helpers.Helper,
+    name: []const u8,
+    helper: ?helpers.Helper,
     form: CallForm,
     out: []const Value,
 ) LuaFailure!void {
     if (runner.miss.set) return;
-    if (out.len == 0) return;
-    const is_value = out[0].kind == .bool and helper == .check;
-    if (!is_value and out[0].kind != .table) return;
-    const t: TableId = if (is_value) .none else out[0].u.t;
-    const ok = if (is_value) out[0] else value.raw_get_str(&ev.o, t, "ok");
-    const has = ok.kind == .bool;
-    if (!has and form.expect != .fail) return;
-    const failed = has and !value.truthy(ok);
+    const first = lib.arg(out, 0);
+    const is_value = first.kind == .bool and helper == .check;
+    const t = if (first.kind == .table) first.u.t else .none;
+    const failed = entry_failed(ev, helper, out);
     const missed = (form.expect == .ok and failed) or (form.expect == .fail and !failed);
     if (!missed) return;
-    const name = @tagName(helper);
     runner.miss = .{
         .set = true,
         .line = @intCast(ev.stmt_line),
@@ -1349,7 +1354,7 @@ fn mark_read(runner: *Runner, t: TableId, key: Value, ev: *const Eval) void {
 }
 
 /// The helper's result says it failed: check's false, or a table whose ok is false.
-fn entry_failed(ev: *Eval, helper: helpers.Helper, out: []const Value) bool {
+fn entry_failed(ev: *Eval, helper: ?helpers.Helper, out: []const Value) bool {
     if (out.len == 0) return false;
     const v = out[0];
     if (v.kind == .bool and helper == .check) return !value.truthy(v);
@@ -2698,7 +2703,7 @@ fn give_result(
     }
     const missed =
         (form.expect == .ok and result.failed) or (form.expect == .fail and !result.failed);
-    if (missed and !runner.miss.set) {
+    if (missed and runner.helper_depth == 0 and !runner.miss.set) {
         runner.miss = .{
             .set = true,
             .line = @intCast(ev.stmt_line),
