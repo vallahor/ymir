@@ -257,7 +257,10 @@ test "composer hill: the face emits its custom command before the dots" {
             _ = try ymui.box_begin(ctx, @src(), .{
                 .width = .{ .fixed = 32 },
                 .height = .{ .fixed = 20 },
-                .composer_hill = .{ .scale = 1, .hot = false },
+                .composer_hill = .{
+                    .scale = 1,
+                    .color = .{ .r = 255, .g = 255, .b = 255, .a = 6 },
+                },
             });
             _ = try ymui.label(ctx, @src(), "…", .{});
             ymui.box_end(ctx);
@@ -283,7 +286,10 @@ test "composer hill: one clipped smooth union ends at the composer top" {
             .scissor_start = .{ .horizontal = true, .vertical = true },
         } },
         .{ .box = .{ .x = 24, .y = 20, .width = 32, .height = 20 }, .kind = .{
-            .custom = .{ .composer_hill = .{ .scale = 1, .hot = true } },
+            .custom = .{ .composer_hill = .{
+                .scale = 1,
+                .color = .{ .r = 255, .g = 255, .b = 255, .a = 12 },
+            } },
         } },
         .{ .box = .{}, .kind = .scissor_end },
     };
@@ -311,7 +317,7 @@ test "composer hill: one clipped smooth union ends at the composer top" {
         \\
     , recorder.written());
 
-    commands[1].kind.custom.composer_hill.hot = false;
+    commands[1].kind.custom.composer_hill.color.a = 6;
     commands[0].box = .{ .x = 39, .y = 19, .width = 2, .height = 2 };
     var normal: Recorder = .init();
     defer normal.deinit();

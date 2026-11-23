@@ -797,6 +797,7 @@ pub const App = struct {
         theme.colors = chosen.colors;
         theme.code = chosen.code;
         theme.source = chosen.source;
+        theme.tone = chosen.tone;
         theme.panel_fill = chosen.panel_fill;
         theme.title_fill = chosen.title_fill;
         theme.diff_add_gutter = chosen.diff_add_gutter;

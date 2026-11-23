@@ -1,6 +1,8 @@
 //! Compare the two production paint paths on SDL's software renderer. Each pass owns SDL
 //! from init through quit; only captured RGBA rows survive the first pass.
 const std = @import("std");
+const builtin = @import("builtin");
+const sdl = @import("sdl");
 const gui = @import("gui");
 const ymui = @import("ymui");
 const ymir_app = @import("ymir_app");
@@ -33,7 +35,7 @@ fn rect(x: f32, y: f32, width: f32, height: f32) Rect {
 
 // Append an overlay to the app frame. The second fill extends outside the inner clip
 // after its pop, but the outer clip still cuts it. Both fills cross tile edges.
-fn overlay(x: f32) [6]Command {
+fn overlay(x: f32) [7]Command {
     const clip: Command.Kind = .{ .scissor_start = .{ .horizontal = true, .vertical = true } };
     return .{
         .{ .box = rect(x, 87, 107, 83), .kind = clip },
@@ -42,6 +44,16 @@ fn overlay(x: f32) [6]Command {
             .color = .{ .r = 214, .g = 32, .b = 65, .a = 124 },
         } } },
         .{ .box = .{}, .kind = .scissor_end },
+        .{
+            .box = rect(x + 33, 77, 92, 76),
+            .z = ymui.layer.Layer.toast.z(),
+            .kind = .{ .custom = .{ .popup_shadow = .{
+                .color = .{ .a = 64 },
+                .blur = 4,
+                .offset_y = 2,
+                .radius = 8,
+            } } },
+        },
         .{ .box = rect(x + 33, 77, 92, 76), .kind = .{ .rectangle = .{
             .color = .{ .r = 40, .g = 92, .b = 232, .a = 176 },
         } } },
@@ -193,4 +205,90 @@ test "cached SDL frames match full paint through edits, overlays and target loss
         try testing.expectEqualSlices(u8, edited, reference[@backingInt(stage)].?.pixels);
     }
     try sequence(.cached, &reference);
+}
+
+// Opt in on a Mac with a display: SDL_RENDER_DRIVER=metal and -Dfilter="Metal toast".
+test "Metal toast shadow matches the software capture after a clipped repaint" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const driver = sdl.SDL_GetHint(sdl.SDL_HINT_RENDER_DRIVER) orelse return error.SkipZigTest;
+    if (!std.mem.eql(u8, std.mem.span(driver), "metal")) return error.SkipZigTest;
+    var renderer: Renderer = undefined;
+    try renderer.init(gpa, testing.io, .{ .width = 480, .height = 360 });
+    defer renderer.deinit();
+    try testing.expect(sdl.SDL_GetRenderMetalLayer(renderer.sdl_renderer) != null);
+
+    const background = renderer.theme.rgba(.background);
+    const size = renderer.scale.logical;
+    for ([_]f32{ 133, 149 }, 0..) |x, index| {
+        const card = rect(x, 100, 240, 36);
+        const shadow: Command = .{
+            .box = card,
+            .z = ymui.layer.Layer.toast.z(),
+            .kind = .{ .custom = .{ .popup_shadow = .{
+                .color = .{ .a = 64 },
+                .blur = 4,
+                .offset_y = 2,
+                .radius = 8,
+            } } },
+        };
+        const commands = [_]Command{
+            .{ .box = rect(100, 96, 320, 64), .kind = .{
+                .scissor_start = .{ .horizontal = true, .vertical = true },
+            } },
+            shadow,
+            .{ .box = card, .kind = .{ .rectangle = .{
+                .color = .{ .r = 210, .g = 220, .b = 230, .a = 255 },
+            } } },
+            .{ .box = .{}, .kind = .scissor_end },
+        };
+        const frame: ymui.Frame = .{
+            .commands = &commands,
+            .data = &.{},
+            .text = "",
+            .metrics = renderer.metrics(),
+        };
+        try renderer.begin_frame();
+        try renderer.end_frame(&frame);
+        try testing.expect(!renderer.last_paint.fallback);
+        if (index != 0) {
+            try testing.expect(renderer.last_paint.dirty_tiles > 0);
+            try testing.expect(renderer.last_paint.dirty_tiles < renderer.last_paint.total_tiles);
+        }
+        var expected = try renderer.capture_png(&frame, size, background);
+        defer expected.deinit(gpa);
+        const density = renderer.scale.density;
+        const sample_x: u32 = @intFromFloat((x + 120) * density);
+        const sample_y: u32 = @intFromFloat(137 * density);
+        try testing.expect(expected.pixel(sample_x, sample_y)[0] < background.r);
+        try expect_metal_pixels(&renderer, expected);
+    }
+}
+
+fn expect_metal_pixels(renderer: *Renderer, expected: gui.png.Image) !void {
+    const native = renderer.sdl_renderer;
+    try testing.expect(sdl.SDL_SetRenderTarget(native, renderer.target_texture));
+    const snapshot = sdl.SDL_RenderReadPixels(native, null) orelse return error.ReadPixels;
+    defer sdl.SDL_DestroySurface(snapshot);
+    try testing.expect(sdl.SDL_SetRenderTarget(native, null));
+    const rgba: *sdl.SDL_Surface = sdl.SDL_ConvertSurface(
+        snapshot,
+        sdl.SDL_PIXELFORMAT_RGBA32,
+    ) orelse return error.ConvertPixels;
+    defer sdl.SDL_DestroySurface(rgba);
+    try testing.expectEqual(expected.width, @as(u32, @intCast(rgba.w)));
+    try testing.expectEqual(expected.height, @as(u32, @intCast(rgba.h)));
+    try testing.expect(sdl.SDL_LockSurface(rgba));
+    defer sdl.SDL_UnlockSurface(rgba);
+    const pixels: [*]const u8 = @ptrCast(rgba.pixels orelse return error.NoPixels);
+    const stride: usize = @intCast(rgba.pitch);
+    const width = expected.width * 4;
+    var largest: u8 = 0;
+    for (0..expected.height) |row| {
+        for (expected.pixels[row * width ..][0..width], pixels[row * stride ..][0..width]) |a, b| {
+            largest = @max(largest, @max(a, b) - @min(a, b));
+        }
+    }
+    // SDL software blending and Metal UNORM blending can round differently by one step.
+    std.debug.print("Metal toast: largest GPU/software channel difference {d}\n", .{largest});
+    try testing.expect(largest <= 1);
 }

@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const popup_shadow = @import("popup_shadow.zig");
+const toast_shadow = @import("toast_shadow.zig");
 const ymui = @import("ymui");
 const font = @import("font.zig");
 const raster = @import("raster.zig");
@@ -817,7 +818,7 @@ pub fn Painter(comptime Backend: type) type {
             if (clip.is_empty()) return;
 
             // Emit disjoint runs of equal coverage through the normal fill and replay paths.
-            const alpha: f32 = if (hill.hot) 12 else 6;
+            const alpha: f32 = @floatFromInt(hill.color.a);
             const right = clip.x + clip.width;
             var y = clip.y;
             while (y < clip.y + clip.height) : (y += 1) {
@@ -832,12 +833,16 @@ pub fn Painter(comptime Backend: type) type {
                     const next: u8 = if (x == right) 0 else @intFromFloat(@round(alpha *
                         hill_coverage(px, y_top, y_base, hill.scale * density)));
                     if (next == ink) continue;
-                    if (ink != 0) try p.backend.fill(.{
-                        .x = first,
-                        .y = y,
-                        .width = x - first,
-                        .height = 1,
-                    }, .{ .r = 255, .g = 255, .b = 255, .a = ink });
+                    if (ink != 0) {
+                        var color = hill.color;
+                        color.a = ink;
+                        try p.backend.fill(.{
+                            .x = first,
+                            .y = y,
+                            .width = x - first,
+                            .height = 1,
+                        }, color);
+                    }
                     ink = next;
                     first = x;
                 }
@@ -884,7 +889,18 @@ pub fn Painter(comptime Backend: type) type {
                 .color => return, // Clay can emit a custom color with no drawing operation.
                 .composer_hill => |hill| return p.composer_hill(item.box, hill),
                 .shimmer => |shine| shine.bands(item.box, &storage),
-                .popup_shadow => |shadow| popup_shadow.bands(item.box, shadow, &storage),
+                .popup_shadow => |shadow| blk: {
+                    if (item.z == ymui.layer.Layer.toast.z()) {
+                        if (@hasDecl(Backend, "shadow")) {
+                            const density = p.scale.density;
+                            const box = pixel_rect(item.box, density);
+                            if (toast_shadow.Shape.from(box, shadow, density)) |geometry|
+                                try p.backend.shadow(geometry, geometry.bounds(), shadow.color);
+                        }
+                        return;
+                    }
+                    break :blk popup_shadow.bands(item.box, shadow, &storage);
+                },
             };
             for (bands) |part| switch (part) {
                 .fill => |fill| {
