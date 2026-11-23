@@ -191,6 +191,8 @@ pub const Row = struct {
     detail: Detail = .text,
     /// A user message that came into its running turn, after another row of the turn.
     steer: bool = false,
+    /// A user-role message the host added, not a prompt submitted by the user.
+    automatic: bool = false,
     /// The code spans of the body, the block and the patch.
     code: Code = .initFill(.{}),
     /// The timeline's revision at the last change of the row: a view keys its cache by it.
@@ -246,6 +248,7 @@ pub const RowView = struct {
     patch: []const u8,
     detail: Detail,
     steer: bool = false,
+    automatic: bool = false,
     /// The code spans of `body`, `block` and `patch`.
     body_code: []const CodeSpan,
     block_code: []const CodeSpan,
@@ -392,6 +395,7 @@ pub const Timeline = struct {
             .patch = if (data.detail == .tool) timeline.text(data.detail.tool.patch) else "",
             .detail = data.detail,
             .steer = data.steer,
+            .automatic = data.automatic,
             .body_code = timeline.code_of(data.code.get(.body)),
             .block_code = timeline.code_of(data.code.get(.block)),
             .patch_code = timeline.code_of(data.code.get(.patch)),
@@ -504,6 +508,7 @@ pub const Timeline = struct {
         var data = timeline.rows.get(index);
         try timeline.set(&data.turn, item.turn orelse "");
         data.kind = item.kind;
+        data.automatic = false;
         data.at_s = @import("time.zig").epoch_seconds(item.at);
         data.state = state_of(item.status);
         const detail_old = data.detail;
@@ -514,7 +519,8 @@ pub const Timeline = struct {
                 const fields = try decode(wire.UserMessageData, scratch, item.data);
                 try timeline.set(&data.body, fields.text);
                 data.detail = .text;
-                data.steer = !fields.@"x-ymir/notice" and timeline.in_turn(index, data.turn);
+                data.automatic = fields.@"x-ymir/notice";
+                data.steer = !data.automatic and timeline.in_turn(index, data.turn);
             },
             .reasoning => {
                 const fields = try decode(wire.TextData, scratch, item.data);

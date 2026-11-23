@@ -80,7 +80,6 @@ held_continue: UnknownEventType agent (line 7)
 host_stale: toasts: no older-host notice: does not draw "The session host runs an older build of Ymir" (line 9)
 human_agent_cards: needs host state: planner
 images: timeline: the tool-group row (N tools): does not draw "1 tools" (line 5)
-input_history_user_only: does not draw "[ymir wake] human steering" (line 14)
 jj_conflict: a git/jj view: stays skipped
 jj_diff_readonly: a git/jj view: stays skipped
 jj_flow: a git/jj view: stays skipped
@@ -162,7 +161,6 @@ select_bubble_clipped: the tool-group row (N tools): does not draw "1 tools" (li
 select_cite: the clipboard is "" (line 18)
 select_code_clipped: drawn 1 times, want none (line 18)
 select_units: the tool-group row (N tools): does not draw "1 tools" (line 16)
-send_keys: does not draw "Enter queues · ⌘Enter steers" (line 14)
 settings_plugins: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 settings_quota: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 settings_quota_migrate: needs host state: workers

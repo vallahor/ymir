@@ -520,7 +520,7 @@ pub const Composer = struct {
         composer.history_bytes.clearRetainingCapacity();
         for (0..timeline.row_count()) |index| {
             const row = timeline.row(@intCast(index));
-            if (row.kind != .user_message) continue;
+            if (row.kind != .user_message or row.automatic) continue;
             const prompt = std.mem.trim(u8, row.body, " \t\r\n");
             try composer.push_history(gpa, markdown.clip_utf8(prompt, TEXT_BYTES_MAX));
         }

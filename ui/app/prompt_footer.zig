@@ -152,7 +152,7 @@ pub fn draw(
         if (pixels and (recalled or submission == .queue)) {
             // The hint can shrink to nothing. It must not push either chip or the send target.
             _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
-            const hint = if (recalled) "Esc restores draft" else "Send to queue";
+            const hint = if (recalled) "Esc restores draft" else "Enter queues · ⌘Enter steers";
             _ = try ymui.label(ctx, @src(), hint, .{
                 .tag = "prompt_hint",
                 .role = .small,
