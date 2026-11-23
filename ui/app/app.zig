@@ -32,6 +32,8 @@ const crumb_menu_file = @import("crumb_menu.zig");
 const title_strip = @import("title_strip.zig");
 const diff_view = @import("diff_view.zig");
 const toasts_file = @import("toasts.zig");
+const worker_tabs = @import("worker_tabs.zig");
+const session_views = @import("session_views.zig");
 
 const wire = ymir_client.wire;
 const queue_file = @import("queue.zig");
@@ -165,7 +167,8 @@ pub const App = struct {
     crumb_title_bytes: [TITLE_BYTES_MAX]u8 = undefined,
     crumb_title_len: u32 = 0,
     crumb_menu: crumb_menu_file.Menu = .{},
-    workers: @import("worker_tabs.zig").Tabs = .{},
+    workers: worker_tabs.Tabs = .{},
+    workers_cleanup_s: i32 = @as(@import("state.zig").Settings, .{}).workers_cleanup_s,
     /// Which side cards show (Cmd+B, Cmd+D and the title strip's toggles).
     panels: frame_layout.Panels = .{},
     /// The project folder's name for the breadcrumb.
@@ -224,7 +227,7 @@ pub const App = struct {
     }
 
     pub fn deinit(app: *App) void {
-        for (app.views.items) |*view| view.order.deinit(app.gpa);
+        for (app.views.items) |*view| view.deinit(app.gpa);
         app.views.deinit(app.gpa);
         app.gpa.free(app.new_draft_key);
         app.diff.clear();
@@ -268,8 +271,112 @@ pub const App = struct {
 
     pub fn open_worker(app: *App, index: u32) void {
         if (index >= app.worker_count()) return;
+        if (app.current() != null) {
+            app.views.items[0].dismissed.show(app.workers.session_id(index));
+        }
+        app.workers.cleanup_at[index] = null;
         app.workers.open(index);
         app.intent = .worker_read;
+    }
+
+    pub fn worker_rows(app: *const App, owner: u32) worker_tabs.Range {
+        if (app.is_current(owner)) return .{ .count = app.worker_count() };
+        return app.side.background.range(app.session_id(owner));
+    }
+
+    fn worker_id(app: *const App, current_owner: bool, index: u32) []const u8 {
+        if (current_owner) return app.workers.session_id(index);
+        return app.side.background.ids[index].get();
+    }
+
+    pub fn worker_listed(app: *const App, owner: u32, index: u32) bool {
+        const view = app.view_index(app.session_id(owner)) orelse return true;
+        const id = app.worker_id(app.is_current(owner), index);
+        return !app.views.items[view].dismissed.hidden(id);
+    }
+
+    pub fn listed_worker_count(app: *const App, owner: u32) u32 {
+        const range = app.worker_rows(owner);
+        var count: u32 = 0;
+        for (range.start..range.start + range.count) |i| {
+            if (app.worker_listed(owner, @intCast(i))) count += 1;
+        }
+        return count;
+    }
+
+    pub fn dismiss_workers(app: *App, owner: u32) worker_tabs.Dismissals.ReserveError!void {
+        const count = app.listed_worker_count(owner);
+        if (count == 0) return;
+        const id = app.session_id(owner);
+        const index = app.view_index(id) orelse index: {
+            try app.views.ensureUnusedCapacity(app.gpa, 1);
+            app.trim_views();
+            app.views.appendAssumeCapacity(.{ .session = .of(id) });
+            break :index app.views.items.len - 1;
+        };
+        const range = app.worker_rows(owner);
+        const current_owner = app.is_current(owner);
+        const view = &app.views.items[index];
+        try view.dismissed.reserve(app.gpa, count);
+        for (range.start..range.start + range.count) |i| {
+            const worker = app.worker_id(current_owner, @intCast(i));
+            if (view.dismissed.hidden(worker)) continue;
+            const state = if (current_owner)
+                app.workers.states[i]
+            else
+                app.side.background.states[i];
+            view.dismissed.hide(worker, state);
+        }
+        view.order.clearRetainingCapacity();
+        if (current_owner) {
+            app.workers.open_count = 0;
+            app.workers.active = null;
+            app.order_pending = false;
+            if (app.intent == .worker_read) app.intent = .none;
+        }
+    }
+
+    pub fn load_workers(app: *App, rows: []const wire.WorkerInfo) bool {
+        const partial = app.workers.load(rows);
+        app.restore_worker_order();
+        app.views.items[0].dismissed.load(&app.workers, !partial);
+        return partial;
+    }
+
+    pub fn update_worker(app: *App, row: wire.WorkerUpdatedData) worker_tabs.Error!void {
+        try app.workers.update(row);
+        const worker = app.workers.find(row.session).?;
+        app.views.items[0].dismissed.update(&app.workers, worker);
+    }
+
+    fn sweep_workers(app: *App, ctx: *Context) Allocator.Error!void {
+        if (app.current() == null) return;
+        const list = &app.views.items[0].dismissed;
+        var tab: u32 = app.worker_tab_count();
+        while (tab > 0) {
+            tab -= 1;
+            const worker = app.workers.index_at(tab);
+            const deadline = &app.workers.cleanup_at[worker];
+            const state = app.workers.states[worker];
+            if (app.workers_cleanup_s < 0 or !state.known_end() or app.workers.active == tab) {
+                deadline.* = null;
+                continue;
+            }
+            const delay = @as(u64, @intCast(app.workers_cleanup_s)) * 1000;
+            const at = deadline.* orelse ctx.now_ms +| delay;
+            deadline.* = at;
+            if (ctx.now_ms < at) {
+                ctx.wake_at(at, @src());
+                continue;
+            }
+            list.reserve(app.gpa, 1) catch |err| switch (err) {
+                error.TooManyWorkers => continue,
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            list.hide(app.workers.session_id(worker), state);
+            app.close_worker_tab(tab);
+            deadline.* = null;
+        }
     }
 
     pub fn worker_tab_count(app: *const App) u32 {
@@ -451,11 +558,22 @@ pub const App = struct {
         return null;
     }
 
+    fn trim_views(app: *App) void {
+        if (app.views.items.len < SESSIONS_MAX) return;
+        var oldest = app.views.pop().?;
+        oldest.deinit(app.gpa);
+    }
+
     /// Apply an order once, after the host (or the script) supplies the roster.
     pub fn restore_worker_order(app: *App) void {
         if (!app.order_pending) return;
         app.order_pending = false;
-        for (app.views.items[0].order.items) |*tab| app.workers.restore(tab.id.text(), tab.pinned);
+        const view = &app.views.items[0];
+        for (view.order.items) |*tab| {
+            if (!view.dismissed.hidden(tab.id.text())) {
+                app.workers.restore(tab.id.text(), tab.pinned);
+            }
+        }
     }
 
     /// An involuntary leave is not Cancel. Keep the edited row before restoring its draft.
@@ -520,15 +638,12 @@ pub const App = struct {
             } else if (app.new_draft_key.len != 0 and kind == .existing) {
                 try app.composer.leave(app.gpa, app.new_draft_key);
             }
-            var view: @import("session_views.zig").View = if (at) |i|
+            var view: session_views.View = if (at) |i|
                 app.views.orderedRemove(i)
             else
                 .{ .session = .of(id) };
             view.visited = true;
-            if (app.views.items.len == SESSIONS_MAX) {
-                var oldest = app.views.pop().?;
-                oldest.order.deinit(app.gpa);
-            }
+            app.trim_views();
             app.views.insertAssumeCapacity(0, view);
             app.order_pending = view.order.items.len != 0;
             app.shell_item_len = 0;
@@ -746,6 +861,7 @@ pub const App = struct {
         try ctx.set_title(app.window_title());
         app.track_focus(ctx);
         app.dismiss_view_menu(ctx);
+        if (frame_metrics.unit == .pixel) try app.sweep_workers(ctx);
         const worker_view = app.active_worker_tab() != null;
         const edit = &app.composer.undo;
         const typing = edit.kind != .none and ctx.now_ms -| edit.kind_ms <=

@@ -392,15 +392,11 @@ pub fn plan(app: *App) void {
     }
 }
 
-fn child_range(app: *const App, owner: u32) workers.Range {
-    if (app.is_current(owner)) return .{ .start = 0, .count = app.worker_count() };
-    return app.side.background.range(app.session_id(owner));
-}
-
 fn add_children(app: *App, owner: u32, card: bool) void {
     if (app.side.folded_workers[owner]) return;
-    const range = child_range(app, owner);
+    const range = app.worker_rows(owner);
     for (range.start..range.start + range.count) |i| {
+        if (!app.worker_listed(owner, @intCast(i))) continue;
         app.side.add(.{
             .line = .{ .child = .{ .owner = owner, .index = @intCast(i) } },
             .card = card,
@@ -788,7 +784,7 @@ fn draw_session(
     frame: Frame,
 ) Error!void {
     const index = session.index;
-    const count = child_range(app, index).count;
+    const count = app.listed_worker_count(index);
     const fold_id = try ctx.make_id(@src(), .{ .text = app.session_id(index) });
     // The fold target consumes its click before the enclosing row sees it.
     if (count > 0) {
@@ -957,6 +953,7 @@ fn draw_child(app: *App, ctx: *Context, sizes: Sizes, child: Child) Error!void {
         .radius = .round,
         .clip_x = true,
     });
+    if (hit.hovered) try ymui.tooltip(ctx, id, "Click to open its transcript", .below);
     try space(ctx, @src(), sizes.row_left + 2 * sizes.card_indent);
     try icon_tile(ctx, @src(), sizes.icon_tile, .square, state.color());
     _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .padding_x = .sm, .clip_x = true });
@@ -986,7 +983,7 @@ fn session_menu(app: *App, ctx: *Context, hit: ymui.element.Interaction, index: 
         ctx.refresh(@src());
     };
     if (app.diff.launcher != .session or app.launcher_button != hit.id) return;
-    _ = try ymui.layer_begin(ctx, @src(), .{ .trap = true, .card = .{
+    const menu = try ymui.layer_begin(ctx, @src(), .{ .trap = true, .card = .{
         .tag = "view_menu",
         .direction = .column,
         .padding = .sm,
@@ -997,6 +994,24 @@ fn session_menu(app: *App, ctx: *Context, hit: ymui.element.Interaction, index: 
     defer ymui.layer_end(ctx);
     if (try ymui.list_item(ctx, @src(), "Copy ID", .{ .tag = "session_copy_id" })) {
         try ctx.copy(app.session_id(index));
+        app.diff.launcher = .closed;
+        ctx.refresh(@src());
+        return;
+    }
+    if (ctx.metrics.unit != .pixel or app.listed_worker_count(index) == 0) return;
+    const source = @src();
+    const dismiss = try ymui.list_item(ctx, source, "Dismiss workers", .{
+        .tag = "session_dismiss_workers",
+        .tab_index = 1,
+    });
+    const id = ymui.id.make(menu, source, .none);
+    const tip = "Remove this session's workers from the sidebar and close their tabs";
+    try ymui.tooltip(ctx, id, tip, .beside);
+    if (dismiss) {
+        app.dismiss_workers(index) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.TooManyWorkers => app.composer.set_notice(.info, "Worker list is full", .{}),
+        };
         app.diff.launcher = .closed;
         ctx.refresh(@src());
     }

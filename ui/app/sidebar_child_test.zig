@@ -36,6 +36,48 @@ const Screen = struct {
         try s.frame();
     }
 
+    fn open_menu(s: *Screen, tag: []const u8) !void {
+        const position = try Testing.center_of(s.ctx, tag);
+        try s.t.push(.{ .mouse = .{
+            .button = .right,
+            .action = .press,
+            .position = position,
+        } });
+        try s.frame();
+    }
+
+    fn dismiss(s: *Screen, tag: []const u8) !void {
+        try s.open_menu(tag);
+        try s.click("session_dismiss_workers");
+    }
+
+    fn shown(s: *const Screen, tag: []const u8) bool {
+        return s.ctx.find_tag(tag) != null;
+    }
+
+    fn tooltip(s: *const Screen, text: []const u8) bool {
+        for (s.ctx.commands.items) |cmd| {
+            if (cmd.z != ymui.layer.Layer.tooltip.z() or cmd.kind != .text) continue;
+            if (std.mem.eql(u8, text, s.ctx.event_text(cmd.kind.text.text))) return true;
+        }
+        return false;
+    }
+
+    fn load_workers(s: *Screen, rows: []const client.wire.WorkerInfo) !void {
+        try T.expect(!s.app.load_workers(rows));
+        try s.frame();
+    }
+
+    fn worker_update(s: *Screen, comptime data: []const u8) !void {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const json = "{\"session\":\"root\",\"type\":\"worker.updated\",\"data\":" ++ data ++ "}";
+        const event = try std.json.parseFromSliceLeaky(client.wire.Event, scratch, json, .{});
+        try T.expectEqual(.applied, try link.apply(&s.app, scratch, .{ .event = event }));
+        try s.frame();
+    }
+
     fn selected(s: *Screen, tag: []const u8) !bool {
         const id = s.ctx.find_tag(tag) orelse return error.TagNotFound;
         const box = s.ctx.box_of(id) orelse return error.TagNotFound;
@@ -206,4 +248,191 @@ test "sidebar children: switch owners by run id and show resumed state from the 
     try T.expectEqual(null, s.app.active_worker_tab());
     try T.expect(try s.selected("session_2"));
     try T.expect(!try s.selected("child_2_0"));
+}
+
+const RUNNING: client.wire.WorkerInfo = .{ .session = "work", .state = "running" };
+const DONE: client.wire.WorkerInfo = .{ .session = "review", .state = "done" };
+const OTHER: client.wire.WorkerInfo = .{ .session = "foreign", .state = "running" };
+
+fn dismiss_owner(s: *Screen) !void {
+    s.app.workers_cleanup_s = -1;
+    try s.app.set_sessions(&.{
+        .{ .id = "root", .title = "Root session", .status = .running },
+        .{ .id = "other", .title = "Other session", .status = .idle },
+    });
+    try s.app.set_current("root");
+}
+
+test "dismiss workers: the menu hides only this owner's rows and tabs, not its runs" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    try s.app.side.background.append("other", &.{OTHER});
+    try s.load_workers(&.{ RUNNING, DONE });
+    try s.click("child_0_1");
+    s.app.toggle_worker_tab_pin(0);
+    try s.click("child_0_0");
+    try T.expect(s.shown("worker_tab_0"));
+    try T.expect(s.shown("worker_tab_1"));
+    try T.expect(s.shown("worker_bar_title"));
+    try T.expectEqual(.worker_read, s.app.take_intent());
+    const revision = s.app.timeline.revision;
+
+    try s.open_menu("session_0");
+    try T.expect(std.mem.find(u8, s.t.recorded(), "\"Dismiss workers\"") != null);
+    try s.t.move_to(s.ctx, "session_dismiss_workers");
+    try s.frame();
+    s.t.clock_ms += 500;
+    try s.frame();
+    const tip = s.ctx.tooltip_request orelse return error.MissingTooltip;
+    try T.expectEqualStrings(
+        "Remove this session's workers from the sidebar and close their tabs",
+        s.ctx.event_text(tip.text),
+    );
+    try T.expect(tip.owner == s.ctx.find_tag("session_dismiss_workers").?);
+    try s.click("session_dismiss_workers");
+    try T.expect(!s.shown("child_0_0"));
+    try T.expect(!s.shown("child_0_1"));
+    try T.expect(!s.shown("worker_fold_0"));
+    try T.expect(!s.shown("worker_tab_0"));
+    try T.expect(!s.shown("worker_tab_1"));
+    try T.expect(!s.shown("worker_bar_title"));
+    try T.expect(s.shown("prompt"));
+    try T.expectEqual(null, s.app.active_worker_tab());
+    try T.expect(s.shown("child_1_0"));
+    try T.expectEqualStrings("root", s.app.current().?);
+    try T.expectEqual(revision, s.app.timeline.revision);
+    try T.expectEqual(.running, s.app.session_status(0));
+    try T.expectEqual(2, s.app.worker_count());
+    try T.expectEqual(.running, s.app.workers.states[0]);
+    try T.expectEqual(.done, s.app.workers.states[1]);
+    // The menu must not send an interrupt, a worker cancel, or any other command.
+    try T.expectEqual(.none, s.app.take_intent());
+    try s.open_menu("session_0");
+    try T.expect(!s.shown("session_dismiss_workers"));
+}
+
+test "dismiss workers: a background owner loses its parked tabs without changing Main" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    try s.app.set_current("other");
+    try s.load_workers(&.{OTHER});
+    try s.click("child_1_0");
+    s.app.toggle_worker_tab_pin(0);
+    try s.app.set_current("root");
+    try s.app.side.background.append("other", &.{OTHER});
+    try s.load_workers(&.{RUNNING});
+    try s.click("child_0_0");
+    try T.expectEqual(.worker_read, s.app.take_intent());
+    try s.dismiss("session_1");
+    try T.expect(!s.shown("child_1_0"));
+    try T.expect(s.shown("child_0_0"));
+    try T.expect(s.shown("worker_tab_0"));
+    try T.expect(s.shown("worker_bar_title"));
+    try T.expectEqualStrings("work", s.app.worker_tab_id(s.app.active_worker_tab().?));
+    try T.expectEqual(.none, s.app.take_intent());
+    try s.app.set_current("other");
+    try s.load_workers(&.{OTHER});
+    try T.expect(!s.shown("child_1_0"));
+    try T.expectEqual(0, s.app.worker_tab_count());
+    try T.expectEqual(.running, s.app.workers.states[0]);
+}
+
+test "dismiss workers: running and ambiguous failures stay hidden until a known end" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    try s.load_workers(&.{RUNNING});
+    try s.dismiss("session_0");
+    try s.worker_update("{\"session\":\"work\",\"state\":\"running\"}");
+    try T.expect(!s.shown("child_0_0"));
+    try s.worker_update("{\"session\":\"work\",\"state\":\"failed\"}");
+    try T.expectEqual(.failed, s.app.workers.states[0]);
+    try T.expect(!s.shown("child_0_0"));
+    try s.worker_update("{\"session\":\"work\",\"state\":\"running\"}");
+    try T.expect(!s.shown("child_0_0"));
+    try T.expectEqual(0, s.app.worker_tab_count());
+
+    try s.worker_update("{\"session\":\"work\",\"state\":\"done\"}");
+    try T.expect(!s.shown("child_0_0"));
+    try s.worker_update("{\"session\":\"work\",\"state\":\"queued\"}");
+    try T.expect(!s.shown("child_0_0"));
+    try s.worker_update("{\"session\":\"work\",\"state\":\"running\"}");
+    try T.expect(s.shown("child_0_0"));
+    try T.expect(s.shown("worker_tab_0"));
+    try T.expectEqual(null, s.app.active_worker_tab());
+    try T.expectEqual(.none, s.app.take_intent());
+}
+
+test "dismiss workers: full rosters drop absent ended entries, but hold live entries" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    try s.load_workers(&.{ RUNNING, DONE });
+    try s.dismiss("session_0");
+    try s.load_workers(&.{});
+    try s.load_workers(&.{ DONE, RUNNING });
+    try T.expect(s.shown("child_0_0"));
+    try T.expect(!s.shown("child_0_1"));
+    try T.expectEqual(0, s.app.worker_tab_count());
+
+    try s.click("crumb_worker");
+    try s.click("crumb_pick_work");
+    try T.expect(s.shown("child_0_1"));
+    try T.expect(s.shown("worker_tab_0"));
+    try T.expect(s.shown("worker_bar_title"));
+    try T.expectEqualStrings("work", s.app.worker_tab_id(s.app.active_worker_tab().?));
+    try T.expectEqual(.worker_read, s.app.take_intent());
+}
+
+test "dismiss workers: cleanup waits for the transcript to close and skips live runs" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    s.app.workers_cleanup_s = 1;
+    try s.load_workers(&.{ RUNNING, DONE });
+    try s.click("child_0_0");
+    s.app.toggle_worker_tab_pin(0);
+    try s.click("child_0_1");
+    s.t.clock_ms += 2000;
+    try s.frame();
+    try T.expect(s.shown("child_0_1"));
+    try T.expect(s.shown("worker_bar_title"));
+    try s.click("main_tab");
+    try T.expect(s.shown("child_0_1"));
+    try T.expect(s.shown("worker_tab_1"));
+    s.t.clock_ms += 1000;
+    try s.frame();
+    try T.expect(!s.shown("child_0_1"));
+    try T.expect(!s.shown("worker_tab_1"));
+    try T.expect(s.shown("child_0_0"));
+    try T.expect(s.shown("worker_tab_0"));
+    try T.expectEqual(.done, s.app.workers.states[1]);
+
+    try s.worker_update("{\"session\":\"review\",\"state\":\"running\"}");
+    try T.expect(s.shown("child_0_1"));
+    try T.expect(s.shown("worker_tab_1"));
+    try T.expectEqual(null, s.app.active_worker_tab());
+}
+
+test "dismiss workers: a worker tooltip appears on hover but not through the menu" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    try s.load_workers(&.{RUNNING});
+    try s.t.move_to(s.ctx, "child_0_0");
+    try s.frame();
+    s.t.clock_ms += 500;
+    try s.frame();
+    const tip = "Click to open its transcript";
+    try T.expect(s.tooltip(tip));
+
+    try s.open_menu("session_0");
+    try T.expect(s.shown("session_dismiss_workers"));
+    try s.t.move_to(s.ctx, "child_0_0");
+    try s.frame();
+    s.t.clock_ms += 500;
+    try s.frame();
+    try T.expect(!s.tooltip(tip));
 }
