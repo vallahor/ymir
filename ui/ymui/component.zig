@@ -225,6 +225,10 @@ pub const ToggleOptions = struct {
     tag: []const u8 = "",
     disabled: bool = false,
     tab_index: u16 = 0,
+    /// The switch uses these options. The checkbox keeps its own geometry.
+    label_placement: enum(u8) { before, after } = .after,
+    size: metrics.ControlSize = .default,
+    hint: []const u8 = "",
 };
 
 /// A checked setting: its box and label share one pointer and keyboard target.
@@ -283,9 +287,18 @@ pub fn checkbox(
 }
 
 /// A switch with a label. A click, Enter or Space flips `on`; true when it flipped.
-pub fn toggle(ctx: *Context, src: SourceLocation, text: []const u8, on: *bool, options: ToggleOptions) Error!bool {
+pub fn toggle(
+    ctx: *Context,
+    src: SourceLocation,
+    text: []const u8,
+    on: *bool,
+    options: ToggleOptions,
+) Error!bool {
     const id = try ctx.make_id(src, options.key);
-    const hit = try element.interact(ctx, src, id, .{ .disabled = options.disabled, .tab_index = options.tab_index });
+    const hit = try element.interact(ctx, src, id, .{
+        .disabled = options.disabled,
+        .tab_index = options.tab_index,
+    });
     const flipped = hit.fired();
     if (flipped) on.* = !on.*;
     var row = element.resolve(ctx, .subtle, .xs, hit.states(false, options.disabled));
@@ -299,6 +312,8 @@ pub fn toggle(ctx: *Context, src: SourceLocation, text: []const u8, on: *bool, o
         .semantic = .toggle,
         .accessible_label = text,
     });
+    if (options.hint.len > 0) try @import("tooltip.zig").request(ctx, id, options.hint, .below);
+    if (options.label_placement == .before) try switch_label(ctx, src, text, row);
     const track = element.resolve(ctx, .toggle, .none, .{
         .hover = hit.hovered,
         .on = on.*,
@@ -307,14 +322,20 @@ pub fn toggle(ctx: *Context, src: SourceLocation, text: []const u8, on: *bool, o
     const track_id = try ctx.make_id(src, .{ .text = "track" });
     const pixel = ctx.metrics.unit == .pixel;
     const scale = ctx.metrics.line / 20;
+    const height: f32 = switch (options.size) {
+        .compact => 16,
+        .default => 20,
+        .medium => 24,
+        .large => 28,
+    };
     try element.styled_open(ctx, track_id, track, .{
-        .width = .{ .fixed = if (pixel) 36 * scale else 2 },
-        .height = .{ .fixed = if (pixel) 20 * scale else 1 },
+        .width = .{ .fixed = if (pixel) (2 * height - 4) * scale else 2 },
+        .height = .{ .fixed = if (pixel) height * scale else 1 },
         .padding = .xs,
         .align_x = if (on.*) .end else .start,
         .align_y = .center,
     });
-    const knob: element.Sizing = .{ .fixed = if (pixel) 16 * scale else 1 };
+    const knob: element.Sizing = .{ .fixed = if (pixel) (height - 4) * scale else 1 };
     _ = try element.box_begin(ctx, @src(), .{
         .width = knob,
         .height = knob,
@@ -323,13 +344,22 @@ pub fn toggle(ctx: *Context, src: SourceLocation, text: []const u8, on: *bool, o
     });
     ctx.close();
     ctx.close();
+    if (options.label_placement == .after) try switch_label(ctx, src, text, row);
+    ctx.close();
+    return flipped;
+}
+
+fn switch_label(
+    ctx: *Context,
+    src: SourceLocation,
+    text: []const u8,
+    row: element.Resolved,
+) Error!void {
     _ = try element.label(ctx, src, text, .{
         .color = row.text(),
         .mods = row.focus_mark(&ctx.metrics),
         .wrap = .none,
     });
-    ctx.close();
-    return flipped;
 }
 
 pub const SegmentedOptions = struct {

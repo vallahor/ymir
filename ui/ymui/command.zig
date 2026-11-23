@@ -420,11 +420,14 @@ pub const ImageId = enum(u32) { _ };
 
 pub const FULL_UV: Rect = .{ .width = 1, .height = 1 };
 
+pub const ImageMask = enum(u8) { none, circle };
+
 pub const Image = struct {
     color: Rgba = .{},
     source: ?ImageId = null,
     /// The source crop in normalized coordinates, from the top left.
     uv: Rect = FULL_UV,
+    mask: ImageMask = .none,
     fallback: ?ImageFallback = null,
 };
 
@@ -691,12 +694,18 @@ pub fn dispatch(frame: *const Frame, target: anytype) @TypeOf(target.*).Error!vo
     const braille = !@hasDecl(Target, "shape") and frame.metrics.unit == .cell and
         frame.shapes.len > 0;
     var clips: cells.ShapeClips = .{};
+    var image_clips: ImageClips = .init(frame.metrics.size);
     var through: usize = 0;
     for (frame.commands, 0..) |*command, i| {
         if (i < through) continue;
         if (braille) switch (command.kind) {
             .scissor_start => clips.push(command.box),
             .scissor_end => clips.pop(),
+            else => {},
+        };
+        if (frame.metrics.unit == .pixel) switch (command.kind) {
+            .scissor_start => image_clips.push(command.box),
+            .scissor_end => image_clips.pop(),
             else => {},
         };
         // Custom paint can add its own clips. Only this loop sees frame command boundaries.
@@ -716,7 +725,29 @@ pub fn dispatch(frame: *const Frame, target: anytype) @TypeOf(target.*).Error!vo
                         continue;
                     }
                 }
-                try target.image(frame, command, image);
+                if (image.mask == .circle and frame.metrics.unit == .pixel) {
+                    const bands = renderer.CircleBands.init(command.box, frame.metrics.density);
+                    const viewport = image_clips.bounds();
+                    for (0..bands.count) |row| {
+                        const box = renderer.intersection(viewport, bands.at(@intCast(row)));
+                        if (box.width <= 0 or box.height <= 0) continue;
+                        // SDL software blits cannot scale a texture that still needs clipping.
+                        // Trim the source and destination together; the scissor masks fallback.
+                        var cropped = image;
+                        cropped.uv = renderer.crop_uv(image.uv, command.box, box);
+                        var item = command.*;
+                        item.box = box;
+                        item.kind = .{ .image = cropped };
+                        const clip: Command = .{ .box = box, .z = command.z, .kind = .{
+                            .scissor_start = .{ .horizontal = true, .vertical = true },
+                        } };
+                        try target.scissor_start(frame, &clip, clip.kind.scissor_start);
+                        try target.image(frame, &item, cropped);
+                        try target.scissor_end(frame, &clip, {});
+                    }
+                } else {
+                    try target.image(frame, command, image);
+                }
             },
             .shape => |index| if (@hasDecl(Target, "shape")) {
                 try target.shape(frame, command, index);
@@ -744,6 +775,35 @@ pub fn dispatch(frame: *const Frame, target: anytype) @TypeOf(target.*).Error!vo
         }
     }
 }
+
+const ImageClips = struct {
+    const DEPTH_MAX = 64;
+
+    stack: [DEPTH_MAX]Rect = undefined,
+    depth: u32 = 0,
+    viewport: Rect,
+
+    fn init(size: metrics.Size) ImageClips {
+        return .{ .viewport = .{ .width = size.width, .height = size.height } };
+    }
+
+    fn bounds(clips: *const ImageClips) Rect {
+        if (clips.depth == 0) return clips.viewport;
+        if (clips.depth > DEPTH_MAX) return .{};
+        return clips.stack[clips.depth - 1];
+    }
+
+    fn push(clips: *ImageClips, box: Rect) void {
+        if (clips.depth < DEPTH_MAX) {
+            clips.stack[clips.depth] = renderer.intersection(clips.bounds(), box);
+        }
+        clips.depth += 1;
+    }
+
+    fn pop(clips: *ImageClips) void {
+        clips.depth -|= 1;
+    }
+};
 
 const Counter = struct {
     counts: std.EnumArray(std.meta.Tag(Command.Kind), u32) = .initFill(0),

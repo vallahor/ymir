@@ -17,6 +17,8 @@ const assert = std.debug.assert;
 const MOTION_MS = 120;
 pub const ITEMS_MAX = 32;
 
+pub const Icons = struct { closed: command.Icon, open: command.Icon };
+
 pub const Options = struct {
     key: Key = .none,
     tag: []const u8 = "",
@@ -24,6 +26,7 @@ pub const Options = struct {
     tab_index: u16 = 0,
     width: element.Sizing = .grow,
     size: metrics.ControlSize = .medium,
+    icons: ?Icons = null,
 };
 
 pub const Result = struct { open: bool, changed: bool };
@@ -65,6 +68,7 @@ pub const AccordionOptions = struct {
     size: metrics.ControlSize = .medium,
     bordered: bool = false,
     disabled_items: ?[]const bool = null,
+    icons: ?Icons = null,
 };
 
 const Header = struct { id: id_file.Id, states: style.States };
@@ -75,6 +79,7 @@ pub const Accordion = struct {
     count: u32,
     headers: [ITEMS_MAX]Header = undefined,
     size: metrics.ControlSize,
+    icons: ?Icons,
 };
 
 /// Reads every header before any body draws. In single mode, give at most one open flag.
@@ -97,7 +102,11 @@ pub fn accordion_begin(
         .border = if (options.bordered) .thin else .none,
         .radius = .group,
     });
-    var accordion: Accordion = .{ .count = @intCast(open.len), .size = options.size };
+    var accordion: Accordion = .{
+        .count = @intCast(open.len),
+        .size = options.size,
+        .icons = options.icons,
+    };
     for (open, 0..) |*flag, index| {
         const id = try ctx.make_id(@src(), .{ .number = index });
         const off = if (options.disabled_items) |flags| flags[index] else false;
@@ -129,7 +138,11 @@ pub fn accordion_item_begin(
     assert(index < accordion.count);
     const section = try ctx.make_id(src, .{ .number = index });
     const header = accordion.headers[index];
-    try draw_section(ctx, section, title, header, open, .{ .tag = tag, .size = accordion.size });
+    try draw_section(ctx, section, title, header, open, .{
+        .tag = tag,
+        .size = accordion.size,
+        .icons = accordion.icons,
+    });
     return open;
 }
 
@@ -172,8 +185,13 @@ fn draw_section(
         .overlay_border = true,
         .gap = .sm,
     });
-    const part = try animation.fade(ctx, @src(), header.id, 0, open, MOTION_MS);
-    const icon: command.Icon = if (!pixel and part >= 0.5) .chevron_down else .chevron_right;
+    const part = if (options.icons == null)
+        try animation.fade(ctx, @src(), header.id, 0, open, MOTION_MS)
+    else
+        0;
+    const icon: command.Icon = if (options.icons) |icons|
+        (if (open) icons.open else icons.closed)
+    else if (!pixel and part >= 0.5) .chevron_down else .chevron_right;
     _ = try element.label(ctx, @src(), icon.glyph(), .{
         .icon = icon,
         .icon_size = .small,
