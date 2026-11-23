@@ -1105,10 +1105,11 @@ pub const App = struct {
                 .width = center.width,
             });
         }
-        if (try app.pending.draw(ctx, .remote, steers, steer_lines)) |action|
+        const session = app.current() orelse "";
+        if (try app.pending.draw(ctx, @src(), session, .remote, steers, steer_lines)) |action|
             app.ask(.{ .queue_action = action });
         if (local) |q| {
-            if (try q.draw(ctx, .local, rows, queue_lines)) |action|
+            if (try q.draw(ctx, @src(), session, .local, rows, queue_lines)) |action|
                 app.ask(.{ .queue_action = action });
             if (recover_lines != 0) {
                 if (try queue_file.control(ctx, @src(), "Restore more text", "queue_restore")) {
