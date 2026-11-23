@@ -6,7 +6,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const ast_mod = @import("ast.zig");
-const lexer = @import("lexer.zig");
+const Lexer = @import("lexer.zig");
 
 /// The C library's pow, as lvm.c luai_numpow.
 extern "c" fn pow(x: f64, y: f64) f64;
@@ -23,11 +23,10 @@ const Op = ast_mod.Op;
 const Attrib = ast_mod.Attrib;
 const UpvalDesc = ast_mod.UpvalDesc;
 const Options = ast_mod.Options;
-const Lexer = lexer.Lexer;
-const Token = lexer.Token;
-const Tk = lexer.Tk;
-const ch = lexer.ch;
-const Fail = lexer.Fail;
+const Token = Lexer.Token;
+const Tk = Lexer.Tk;
+const ch = Lexer.ch;
+const Fail = Lexer.Fail;
 
 const LUAI_MAXCCALLS = ast_mod.LUAI_MAXCCALLS;
 const MAXVARS = ast_mod.MAXVARS;
@@ -309,7 +308,7 @@ pub const Parser = struct {
 
     /// Starts the parse of a source that grows (engine.zig `run_streamed`): `stream_next`
     /// parses the main chunk's next statements. false: `p.err()` holds the message.
-    pub fn stream_begin(p: *Parser, source: lexer.Source, options: Options) Allocator.Error!bool {
+    pub fn stream_begin(p: *Parser, source: Lexer.Source, options: Options) Allocator.Error!bool {
         _ = p.arena_state.reset(.retain_capacity);
         p.arena = p.arena_state.allocator();
         try p.begin("", options);

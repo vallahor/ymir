@@ -7,11 +7,11 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
-const lexer = @import("../lua/lexer.zig");
+const Lexer = @import("../lua/lexer.zig");
 const Parser = @import("../lua/parser.zig").Parser;
-const Token = lexer.Token;
-const Tk = lexer.Tk;
-const ch = lexer.ch;
+const Token = Lexer.Token;
+const Tk = Lexer.Tk;
+const ch = Lexer.ch;
 
 /// The bytes of a text that a hint quotes; a longer text shows its ends.
 pub const SHOW_MAX: usize = 48;
@@ -156,7 +156,8 @@ fn quote_slip(slip: *Slip) Allocator.Error!?[]const u8 {
     if (q != '"' and q != '\'') return null;
     // a word, or a byte Lua has no token for (` $ @ ? and UTF-8): not an operator or a separator
     const kind = @backingInt(at.kind);
-    if (kind < lexer.FIRST_RESERVED and std.mem.findScalar(u8, "+-*/%^#&~|<>=(){}[];:,.\"'", @intCast(kind)) != null) return null;
+    if (kind < Lexer.FIRST_RESERVED and
+        std.mem.findScalar(u8, "+-*/%^#&~|<>=(){}[];:,.\"'", @intCast(kind)) != null) return null;
     if (at.kind == .eos or at.kind == .string) return null;
     if (kind >= @backingInt(Tk.idiv) and kind <= @backingInt(Tk.dbcolon)) return null;
     const other: u8 = if (q == '"') '\'' else '"';
@@ -301,7 +302,7 @@ fn closer_slip(slip: *Slip) Allocator.Error!?[]const u8 {
     // .field or :method after a closer: show the name too
     if (at.kind == ch('.') or at.kind == ch(':')) {
         var e: usize = at.end;
-        while (e < src.len and lexer.CHAR_CLASS[src[e]] & lexer.CC_ALNUM != 0) e += 1;
+        while (e < src.len and Lexer.CHAR_CLASS[src[e]] & Lexer.CC_ALNUM != 0) e += 1;
         where = try std.fmt.allocPrint(arena, "this {s}", .{try show(arena, src[at.start..e])});
     }
     const text = try std.fmt.allocPrint(arena, "line {d}: the {c} that opens at line {d} ({s}) is still open at {s}: close it with {c} {s} {s}, {s}", .{ at.line, byte_of(top.kind), top.line, src[name_start(src, top.start)..top.end], where, byte_of(want), after, try token_show(arena, src, scan.prev), try fix_view(arena, src, pos, with) });
@@ -317,7 +318,7 @@ fn closer_of(kind: Tk) Tk {
 /// The byte of a single-byte token.
 fn byte_of(kind: Tk) u8 {
     const value = @backingInt(kind);
-    assert(value < lexer.FIRST_RESERVED);
+    assert(value < Lexer.FIRST_RESERVED);
     return @intCast(value);
 }
 
@@ -360,7 +361,8 @@ fn escape_quote(arena: Allocator, text: []const u8, q: u8) Allocator.Error![]con
 /// The start of the dotted name (or method name) that ends at `end`.
 fn name_start(src: []const u8, end: usize) usize {
     var i = end;
-    while (i > 0 and (lexer.CHAR_CLASS[src[i - 1]] & lexer.CC_ALNUM != 0 or src[i - 1] == '.' or src[i - 1] == ':')) i -= 1;
+    while (i > 0 and (Lexer.CHAR_CLASS[src[i - 1]] & Lexer.CC_ALNUM != 0 or
+        src[i - 1] == '.' or src[i - 1] == ':')) i -= 1;
     return i;
 }
 

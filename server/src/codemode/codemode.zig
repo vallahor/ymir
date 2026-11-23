@@ -17,7 +17,7 @@ const Allocator = std.mem.Allocator;
 const ast_module = @import("../lua/ast.zig");
 const Parser = @import("../lua/parser.zig").Parser;
 const engine = @import("../lua/engine.zig");
-const lua_lexer = @import("../lua/lexer.zig");
+const Lexer = @import("../lua/lexer.zig");
 const lua_host = @import("../lua/host.zig");
 const value = @import("../lua/value.zig");
 const eval = @import("../lua/eval.zig");
@@ -621,7 +621,15 @@ pub const Streamed = struct {
 /// policy layer is set, the statements not run yet wait for the end of the source; then
 /// `options.prerun` checks their literal calls once and they run in order. The runner's texts
 /// live in `arena` until `stream_report`.
-pub fn stream_run(gpa: Allocator, arena: Allocator, catalog: Catalog, source: lua_lexer.Source, options: Options, hold: ?Hold, s: *Streamed) Allocator.Error!void {
+pub fn stream_run(
+    gpa: Allocator,
+    arena: Allocator,
+    catalog: Catalog,
+    source: Lexer.Source,
+    options: Options,
+    hold: ?Hold,
+    s: *Streamed,
+) Allocator.Error!void {
     const tools = catalog.list();
     const names = try arena.alloc([]const u8, tools.len);
     for (tools, names) |tool, *name| name.* = tool.name;
