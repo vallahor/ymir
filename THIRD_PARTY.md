@@ -54,14 +54,33 @@ package and its licence, and its table `NOT_LINKED` gives the reason for each pa
 | Tokyo Night palette (the Night, Storm and Day colors in `ui/ymui/themes.zig`) | https://github.com/folke/tokyonight.nvim/blob/cdc07ac78467a233fd62c493de29a17e0cf2b2b6/extras/lua/tokyonight_night.lua, `tokyonight_storm.lua` and `tokyonight_day.lua` | ymir-tui, ymir (the GUI) | Apache-2.0 (the repository has no NOTICE file) | `licenses/tokyonight-nvim-LICENSE` |
 | Gruvbox palette (the dark and light colors in `ui/ymui/themes.zig`) | https://github.com/gruvbox-community/gruvbox/blob/180ad85971343df68be3422a5630fa84e45a9ab2/colors/gruvbox.vim | ymir-tui, ymir (the GUI) | MIT | `licenses/gruvbox-LICENSE` |
 | Ayu palette (Dark and Light, Zed Industries) | [gpui-kit data from Zed](https://github.com/zed-industries/zed/tree/e62dd2a0e584154886ff86cc1e9e3e060558b977/assets/themes/ayu) | ymir-tui, ymir (the GUI) | MIT | `licenses/ayu-LICENSE` |
+| Alduin (Alessandro Yorba) palette | https://github.com/AlessandroYorba/Alduin/blob/master/colors/alduin.vim | ymir-tui, ymir (the GUI) | MIT | `licenses/alduin-LICENSE` |
+| Asciinema (asciinema.org) palette | https://github.com/asciinema/asciinema-player | ymir-tui, ymir (the GUI) | Apache-2.0 | `licenses/asciinema-LICENSE` |
+| Aurora Light (Longbridge) palette | https://github.com/longbridge/gpui-kit/blob/main/themes/aurora.json | ymir-tui, ymir (the GUI) | Apache-2.0 | `licenses/aurora-LICENSE` |
+| Everforest Light (sainnhe) palette | https://github.com/sainnhe/everforest | ymir-tui, ymir (the GUI) | MIT | `licenses/everforest-LICENSE` |
+| Fahrenheit (fcpg; iTerm2-Color-Schemes) palette | https://github.com/fcpg/vim-fahrenheit | ymir-tui, ymir (the GUI) | CC BY-SA 4.0 (palette) | `licenses/fahrenheit-LICENSE` |
+| Flexoki (Steph Ango) palette | https://github.com/kepano/flexoki | ymir-tui, ymir (the GUI) | MIT | `licenses/flexoki-LICENSE` |
+| Harper (Jan T. Sott; iTerm2-Color-Schemes) palette | https://github.com/idleberg/Harper-iTerm2 | ymir-tui, ymir (the GUI) | CC BY-SA 4.0 (palette) | `licenses/harper-LICENSE` |
+| Hybrid (Andrew Wong) palette | https://github.com/w0ng/vim-hybrid/blob/master/colors/hybrid.vim | ymir-tui, ymir (the GUI) | MIT | `licenses/hybrid-LICENSE` |
+| Jellybeans (NanoTech) palette | https://github.com/nanotech/jellybeans.vim/blob/master/colors/jellybeans.vim | ymir-tui, ymir (the GUI) | MIT | `licenses/jellybeans-LICENSE` |
+| macOS Classic (huacnlee) palette | https://github.com/huacnlee/zed-theme-macos-classic | ymir-tui, ymir (the GUI) | MIT | `licenses/macos-classic-LICENSE` |
+| Mellifluous (Ramojus Lapinskas) palette | https://github.com/ramojus/mellifluous.nvim | ymir-tui, ymir (the GUI) | MIT | `licenses/mellifluous-LICENSE` |
+| Molokai (Tomas Restrepo) palette | https://github.com/tomasr/molokai | ymir-tui, ymir (the GUI) | MIT | `licenses/molokai-LICENSE` |
+| Spaceduck (Guillermo Rodriguez) palette | https://github.com/pineapplegiant/spaceduck | ymir-tui, ymir (the GUI) | MIT | `licenses/spaceduck-LICENSE` |
+| Tokyo Moon (Folke Lemaitre) palette | https://github.com/folke/tokyonight.nvim | ymir-tui, ymir (the GUI) | Apache-2.0 | `licenses/tokyonight-nvim-LICENSE` |
+| Twilight (MacroMates; theme by Michael Sheets) palette | https://github.com/textmate/themes.tmbundle/blob/master/Themes/Twilight.tmTheme | ymir-tui, ymir (the GUI) | TextMate bundle licence | `licenses/twilight-LICENSE` |
 
 A release has ymir-server and ymir-tui (ymir-server only on Windows). `tools/release.lua --gui` also ships ymir,
 the GUI, and puts the licences of clay, SDL, stb_truetype, Source Sans 3 and Source Code Pro into the release's
 `licenses/` folder (`clay-LICENSE.md`, `SDL-LICENSE.txt`, `stb_truetype-LICENSE`, `SourceSans3-LICENSE.md`,
 `SourceCodePro-LICENSE.md`); clay's licence ships also on Windows, where no ymir-tui ships. `zig build gui -Dgui`
 installs the same files in `share/licenses/ymir/`. Both forms also ship the three icon notices listed above.
-The licences of the theme palettes go into `licenses/` with
-ymir-tui or ymir; the install puts them beside each client's other licences.
+The install and release use explicit lists for the theme licences. When packaging
+new presets, include each notice listed above in the package's `licenses/` folder.
+The Fahrenheit and Harper palette adaptations remain under CC BY-SA 4.0.
+
+Adventure, Adventure Time, and Kibble are not included. The iTerm2-Color-Schemes
+licence applies to its collection, and its per-theme list marks these three as unknown.
 
 ## Used by the build only
 

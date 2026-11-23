@@ -332,3 +332,120 @@ test "ymui themes: Ayu Dark has readable text, complete roles and a setting id" 
 test "ymui themes: Ayu Light has readable text, complete roles and a setting id" {
     try expect_gpui_preset(.ayu_light, "Ayu Light", .light);
 }
+
+test "ymui themes: Alduin has readable text, complete roles and a setting id" {
+    try expect_gpui_preset(.alduin, "Alduin", .dark);
+}
+
+test "ymui themes: Asciinema has readable text, complete roles and a setting id" {
+    try expect_gpui_preset(.asciinema, "Asciinema", .dark);
+}
+
+test "ymui themes: Aurora Light has readable text, complete roles and a setting id" {
+    try expect_gpui_preset(.aurora_light, "Aurora Light", .light);
+}
+
+test "ymui themes: Everforest Light has readable text, complete roles and a setting id" {
+    try expect_gpui_preset(.everforest_light, "Everforest Light", .light);
+}
+
+test "ymui themes: Fahrenheit has readable text, complete roles and a setting id" {
+    try expect_gpui_preset(.fahrenheit, "Fahrenheit", .dark);
+}
+
+test "ymui themes: Flexoki Dark has readable text, complete roles and a setting id" {
+    try expect_gpui_preset(.flexoki_dark, "Flexoki Dark", .dark);
+}
+
+test "ymui themes: Flexoki Light has readable text, complete roles and a setting id" {
+    try expect_gpui_preset(.flexoki_light, "Flexoki Light", .light);
+}
+
+test "ymui themes: Harper has readable text, complete roles and a setting id" {
+    try expect_gpui_preset(.harper, "Harper", .dark);
+}
+
+test "ymui themes: Hybrid Dark has readable text, complete roles and a setting id" {
+    try expect_gpui_preset(.hybrid_dark, "Hybrid Dark", .dark);
+}
+
+test "ymui themes: Hybrid Light has readable text, complete roles and a setting id" {
+    try expect_gpui_preset(.hybrid_light, "Hybrid Light", .light);
+}
+
+test "ymui themes: Jellybeans has readable text, complete roles and a setting id" {
+    try expect_gpui_preset(.jellybeans, "Jellybeans", .dark);
+}
+
+test "ymui themes: macOS Classic Dark has readable text, complete roles and a setting id" {
+    try expect_gpui_preset(.macos_classic_dark, "macOS Classic Dark", .dark);
+}
+
+test "ymui themes: macOS Classic Light has readable text, complete roles and a setting id" {
+    try expect_gpui_preset(.macos_classic_light, "macOS Classic Light", .light);
+}
+
+test "ymui themes: Mellifluous Dark has readable text, complete roles and a setting id" {
+    try expect_gpui_preset(.mellifluous_dark, "Mellifluous Dark", .dark);
+}
+
+test "ymui themes: Mellifluous Light has readable text, complete roles and a setting id" {
+    try expect_gpui_preset(.mellifluous_light, "Mellifluous Light", .light);
+}
+
+test "ymui themes: Molokai Dark has readable text, complete roles and a setting id" {
+    try expect_gpui_preset(.molokai_dark, "Molokai Dark", .dark);
+}
+
+test "ymui themes: Molokai Light has readable text, complete roles and a setting id" {
+    try expect_gpui_preset(.molokai_light, "Molokai Light", .light);
+}
+
+test "ymui themes: Spaceduck has readable text, complete roles and a setting id" {
+    try expect_gpui_preset(.spaceduck, "Spaceduck", .dark);
+}
+
+test "ymui themes: Tokyo Moon has readable text, complete roles and a setting id" {
+    try expect_gpui_preset(.tokyo_moon, "Tokyo Moon", .dark);
+}
+
+test "ymui themes: Twilight has readable text, complete roles and a setting id" {
+    try expect_gpui_preset(.twilight, "Twilight", .dark);
+}
+
+test "ymui themes: the gallery shows preset swatches and switches the preview" {
+    const GalleryKit = @import("gallery_kit.zig");
+    const Metrics = @import("metrics.zig").Metrics;
+    const modes = [_]Metrics{ .cells(112, 32), .pixels(.{ .width = 1120, .height = 720 }, 1) };
+    for (modes) |mode| {
+        const gpa = testing.allocator;
+        const ctx = try context.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var view: Testing = .init(gpa, mode);
+        defer view.deinit();
+        var kit: GalleryKit = .{ .page = .themes };
+        try testing.expectEqual(themes.ThemeId.targino, kit.themes_active);
+        _ = try view.settle(ctx, &kit);
+        const frame = try renderer.run_frame(ctx, &view, &kit);
+        const mocha = themes.theme(.catppuccin_mocha);
+        const chip_color = mocha.rgba(.background);
+        try testing.expect(!std.meta.eql(chip_color, ctx.options.theme.rgba(.background)));
+        try testing.expect(frame.commands.len <= ctx.options.commands_max);
+        var found_chip = false;
+        for (frame.commands) |command_item| {
+            if (command_item.kind != .rectangle) continue;
+            if (!std.meta.eql(command_item.kind.rectangle.color, chip_color)) continue;
+            try testing.expect(command_item.box.width > 0);
+            try testing.expectEqual(mode.line, command_item.box.height);
+            found_chip = true;
+            break;
+        }
+        try testing.expect(found_chip);
+        try view.click_tag(ctx, "catppuccin_mocha");
+        _ = try view.settle(ctx, &kit);
+        try testing.expectEqual(themes.ThemeId.catppuccin_mocha, kit.themes_active);
+        try testing.expectEqualDeep(mocha, ctx.options.theme);
+        const active_label = "\"Catppuccin Mocha\" tag=theme_active";
+        try testing.expect(std.mem.find(u8, view.recorded(), active_label) != null);
+    }
+}
