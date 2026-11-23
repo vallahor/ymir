@@ -30,13 +30,15 @@ pub const ID_OVERHEAD_BYTES: u32 = 64;
 pub const TAG_BYTES: u32 = 2;
 /// The cited files a result tracks for freshness.
 pub const FILES_MAX: u32 = 64;
+/// Extra cited paths with no content hash. Recall and clone still check their access.
+pub const ACCESS_PATHS_MAX: u32 = 1024;
 /// The longest session, scope or path a record keeps.
 pub const LABEL_BYTES_MAX: u32 = 4096;
 
-/// A cited file and the hash of its content as scout read it (0: not read).
+/// A cited path. Null means access only; 0 means the file had no readable baseline.
 pub const File = struct {
     path: []const u8,
-    version: u64,
+    version: ?u64,
 };
 
 pub const Investigation = struct {
@@ -126,11 +128,10 @@ pub fn put(
         if (entry.recipe_json.len == 0 or entry.recipe_json.len > RECIPE_BYTES_MAX) return null;
     } else if (record.text.len == 0 and record.targets.len == 0) return null;
     if (record.targets.len > TARGETS_MAX) return null;
-    if (record.files.len > FILES_MAX) return null;
+    if (!valid_citations(record.files)) return null;
     const root = if (record.root.len == 0) store.root else record.root;
     if (root.len > LABEL_BYTES_MAX) return null;
     if (record.session.len > LABEL_BYTES_MAX or record.scope.len > LABEL_BYTES_MAX) return null;
-    for (record.files) |f| if (f.path.len > LABEL_BYTES_MAX) return null;
     store.expire(now_ms);
     const slot = store.victim();
     _ = slot.memory.reset(.retain_capacity);
@@ -169,6 +170,17 @@ pub fn put(
         @memcpy(slot.recipe_buffer[0..entry.recipe_json.len], entry.recipe_json);
     }
     return try arena.dupe(u8, slot.record.short);
+}
+
+fn valid_citations(files: []const File) bool {
+    if (files.len > FILES_MAX + ACCESS_PATHS_MAX) return false;
+    var tracked: u32 = 0;
+    var access_only: u32 = 0;
+    for (files) |file| {
+        if (file.path.len == 0 or file.path.len > LABEL_BYTES_MAX) return false;
+        if (file.version != null) tracked += 1 else access_only += 1;
+    }
+    return tracked <= FILES_MAX and access_only <= ACCESS_PATHS_MAX;
 }
 
 fn copy_evidence(
@@ -302,6 +314,7 @@ pub fn put_evidence(
     record: Record,
     now_ms: i64,
 ) Allocator.Error!?[]const u8 {
+    if (!valid_citations(record.files)) return null;
     if (record.result_id.len > 0) {
         if (store.by_handle(record.result_id, now_ms)) |slot| {
             if (slot.record.text.len == 0 and store.owned(&slot.record, record.session)) {

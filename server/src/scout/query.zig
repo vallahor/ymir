@@ -1518,26 +1518,94 @@ pub const Outcome = union(enum) {
 
 pub const Result = struct {
     packet: Packet,
-    /// The files the rows cite, with a version of their content, at most store.FILES_MAX.
-    files: []Store.File,
-    /// More files were cited than `files` holds.
-    files_cut: bool,
+    /// Source bytes measured in this call. They stay in the request arena, not in the store.
+    sources: []const Source = &.{},
+
+    pub fn source_version(result: *const Result, path: []const u8) ?u64 {
+        const index = find_source(result.sources, path) orelse return null;
+        const source = &result.sources[index];
+        if (!source.measured) return null;
+        return std.hash.Fnv1a_64.hash(source.data);
+    }
+
+    /// Collect only the selected queries, after an investigation drops its dependencies.
+    /// If any citation cannot be kept, keep no recall id rather than skip the access check.
+    pub fn citations(result: *const Result, arena: Allocator) Allocator.Error!?Citations {
+        var cited: Citations = .{};
+        for (result.packet.queries.items) |item| for (item.groups.items) |group| {
+            if (!try cited.add(arena, result, group.path, group.kind == .file)) return null;
+            for (group.symbols.items) |symbol| {
+                if (!try cited.add(arena, result, symbol.path, true)) return null;
+            }
+            for (group.ranges.items) |span| {
+                if (!try cited.add(arena, result, span.path, true)) return null;
+            }
+        };
+        for (result.packet.queries.items) |item| {
+            if (item.seed) |symbol| {
+                if (!try cited.add_summary(arena, result, symbol.path)) return null;
+            }
+            if (item.lsp) |row| {
+                if (!try cited.add_summary(arena, result, row.path)) return null;
+            }
+            if (item.stop.any()) {
+                if (!try cited.add_summary(arena, result, item.focus)) return null;
+                for (item.unsearched.items) |entry| {
+                    if (!try cited.add_summary(arena, result, entry.path)) return null;
+                }
+            }
+            for (item.rest.items) |entry| {
+                if (!try cited.add_summary(arena, result, entry.path)) return null;
+            }
+            for (item.tests.items) |entry| {
+                if (!try cited.add_summary(arena, result, entry.path)) return null;
+            }
+        }
+        return cited;
+    }
 };
 
-/// After a registry cut, only the evidence the caller selected can name a file.
-pub fn filter_files(result: *Result) void {
-    var count: usize = 0;
-    for (result.files) |file| {
-        var visible = false;
-        for (result.packet.queries.items) |item| for (item.groups.items) |group| {
-            if (std.mem.eql(u8, file.path, group.path)) visible = true;
-        };
-        if (!visible) continue;
-        result.files[count] = file;
-        count += 1;
+pub const Citations = struct {
+    paths: std.ArrayList(Store.File) = .empty,
+    files_cut: bool = false,
+    seen: std.StringHashMapUnmanaged(void) = .empty,
+    tracked: u32 = 0,
+    access_only: u32 = 0,
+
+    fn add(
+        cited: *Citations,
+        arena: Allocator,
+        result: *const Result,
+        path: []const u8,
+        hash_file: bool,
+    ) Allocator.Error!bool {
+        if (path.len == 0 or cited.seen.contains(path)) return true;
+        if (path.len > Store.LABEL_BYTES_MAX) return false;
+        const tracked = hash_file and cited.tracked < Store.FILES_MAX;
+        var version: ?u64 = null;
+        if (tracked) {
+            version = result.source_version(path) orelse 0;
+            cited.tracked += 1;
+        } else {
+            if (cited.access_only == Store.ACCESS_PATHS_MAX) return false;
+            cited.access_only += 1;
+            if (hash_file) cited.files_cut = true;
+        }
+        try cited.seen.put(arena, path, {});
+        try cited.paths.append(arena, .{ .path = path, .version = version });
+        return true;
     }
-    result.files = result.files[0..count];
-}
+
+    fn add_summary(
+        cited: *Citations,
+        arena: Allocator,
+        result: *const Result,
+        path: []const u8,
+    ) Allocator.Error!bool {
+        if (std.mem.eql(u8, path, "…")) return true;
+        return cited.add(arena, result, path, false);
+    }
+};
 
 /// Runs a parsed request over `tree`, reading definitions through `finder` and references
 /// through `semantic` when given.
@@ -1658,22 +1726,5 @@ fn run_queries(scan: *Scan, request: Request, sources: []Source) Allocator.Error
     }
     try name_hits(scan, &packet, sources);
     packet.partial = packet.partial or scan.partial;
-    var files: std.ArrayList(Store.File) = .empty;
-    var files_cut = false;
-    for (packet.queries.items) |q| for (q.groups.items) |g| {
-        const index = find_source(sources, g.path) orelse continue;
-        if (sources[index].kind != .file) continue;
-        var listed = false;
-        for (files.items) |f| listed = listed or std.mem.eql(u8, f.path, g.path);
-        if (listed) continue;
-        if (files.items.len >= Store.FILES_MAX) {
-            files_cut = true;
-            continue;
-        }
-        try files.append(
-            arena,
-            .{ .path = g.path, .version = std.hash.Fnv1a_64.hash(sources[index].data) },
-        );
-    };
-    return .{ .packet = packet, .files = files.items, .files_cut = files_cut };
+    return .{ .packet = packet, .sources = sources };
 }

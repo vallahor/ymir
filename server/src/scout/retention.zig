@@ -41,7 +41,7 @@ pub fn retain(
     const identities = try arena.alloc(packet.RetainedTarget, count);
     var targets: [Store.TARGETS_MAX]Store.Target = undefined;
     var bytes = 2 * session.len + store.root.len + Store.ID_OVERHEAD_BYTES;
-    for (symbols[0..count], identities, targets[0..count], 1..) |symbol, *identity, *target, index| {
+    for (symbols[0..count], identities, targets[0..count], 0..) |symbol, *identity, *target, index| {
         if (symbol.path.len > Store.LABEL_BYTES_MAX) {
             result.packet.retention = .{ .unavailable = "retention path limit" };
             return;
@@ -52,13 +52,8 @@ pub fn retain(
             result.packet.retention = .{ .unavailable = "retention metadata limit" };
             return;
         }
-        const id = try arena.print("{s}:t{d}", .{ result_id, index });
-        var version: u64 = 0;
-        for (result.files) |file| {
-            if (!std.mem.eql(u8, file.path, symbol.path)) continue;
-            version = file.version;
-            break;
-        }
+        const id = try arena.print("{s}:t{d}", .{ result_id, index + 1 });
+        const version = result.source_version(symbol.path) orelse 0;
         identity.* = .{
             .id = id,
             .path = symbol.path,

@@ -210,7 +210,7 @@ test "scout query: symbols list identities and a full body is numbered source" {
     try testing.expect(std.mem.find(u8, out.text, "b (body): ok\n") != null);
     try testing.expect(std.mem.find(u8, out.text, "function helper:7-10\n") != null);
     try testing.expect(std.mem.find(u8, out.text, "7: fn helper(n: u32) void {\n") != null);
-    try testing.expectEqual(@as(usize, 2), out.result.files.len);
+    try testing.expectEqual(2, (try out.result.citations(arena)).?.paths.items.len);
 }
 
 test "scout query: occurrences hide test files and hidden folders, and name the enclosing definition" {
@@ -993,4 +993,95 @@ test "scout tool: recall keeps its text after the retained target expires" {
         recalled.text,
     );
     try testing.expectEqual(0, fixture.memory.reads);
+}
+
+test "scout tool: recall checks access beyond the hash limit" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const tail = "src/z.zig";
+    const source = "pub fn only_tail() u32 {\n    return 814;\n}\n";
+    var files: [Store.FILES_MAX + 1]File = undefined;
+    for (files[0..Store.FILES_MAX], 0..) |*file, index| file.* = .{
+        .path = try arena.print("src/a{d:0>2}.zig", .{index}),
+        .data = "// cover\n",
+    };
+    files[Store.FILES_MAX] = .{ .path = tail, .data = source };
+    var fixture: Fixture = undefined;
+    fixture.init(&files);
+    defer fixture.deinit();
+    // Leave room for all 64 prefix rows in the first query's byte share.
+    fixture.scout.bounds.packet_bytes_max = 32 * 1024;
+    var denied: Denied = .{ .path = "/not-this-source" };
+    fixture.scout.read_scope = .{ .context = &denied, .check = deny };
+
+    const first = try fixture.scout.call(arena,
+        \\{"path":"src","queries":[{"id":"prefix","op":"occurrences","pattern":"cover","limit":64},
+        \\{"id":"tail","op":"symbols","symbol":"only_tail","path":"src/z.zig"}]}
+    , true);
+    try testing.expect(!first.failed);
+    try testing.expect(std.mem.find(u8, first.text, "only_tail") != null);
+    const details = try object(arena, first.details_json);
+    const recall_args = try std.json.Stringify.valueAlloc(arena, .{
+        .recall = details.get("recall").?.string,
+    }, .{});
+    const before_recall = fixture.memory.reads;
+    const recalled = try fixture.scout.call(arena, recall_args, false);
+    try testing.expect(!recalled.failed);
+    try expect_line(recalled.text, "Source: unchanged since (64 files checked; only the first 64 cited files are tracked).");
+    try testing.expectEqual(Store.FILES_MAX, fixture.memory.reads - before_recall);
+
+    const retention = details.get("retention").?.object;
+    const handle = retention.get("result_id").?.string;
+    const target = retention.get("targets").?.array.items[0].object;
+    try expect_text(tail, target.get("path").?.string);
+    const args = try expand_args(arena, "src", handle, target.get("id").?.string, "body", false);
+    const expanded = try fixture.scout.call(arena, args, false);
+    try testing.expect(!expanded.failed);
+    try expect_line(expanded.text, "2:     return 814;");
+    files[Store.FILES_MAX].data = "pub fn only_tail() u32 { return 228; }\n";
+    try expect_refusal(&fixture.scout, arena, args, "retained target is stale; rerun scout discovery");
+
+    denied.path = "/checkout/" ++ tail;
+    const reads = fixture.memory.reads;
+    try expect_refusal(&fixture.scout, arena, recall_args, "recall blocked: private source");
+    try testing.expectEqual(reads, fixture.memory.reads);
+}
+
+test "scout tool: recall checks directory citations without hashing them" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fixture: Fixture = undefined;
+    fixture.init(&.{.{ .path = "src/nested/item.zig", .data = "const item = 1;\n" }});
+    defer fixture.deinit();
+    var denied: Denied = .{ .path = "/not-this-source" };
+    fixture.scout.read_scope = .{ .context = &denied, .check = deny };
+    const result = try fixture.scout.call(arena,
+        \\{"path":"src","queries":[{"id":"o","op":"orient"}]}
+    , false);
+    try testing.expect(!result.failed);
+    try testing.expect(std.mem.find(u8, result.text, "nested") != null);
+    denied.path = "/checkout/src/nested";
+    try expect_refusal(&fixture.scout, arena, "{\"recall\":\"s1-ab\"}", "recall blocked: private source");
+    try testing.expectEqual(0, fixture.memory.reads);
+}
+
+test "scout tool: no recall id when a cited path cannot fit" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const name = try arena.alloc(u8, Store.LABEL_BYTES_MAX);
+    @memset(name, 'x');
+    const path = try arena.print("src/{s}.zig", .{name});
+    var fixture: Fixture = undefined;
+    fixture.init(&.{.{ .path = path, .data = "" }});
+    defer fixture.deinit();
+    const result = try fixture.scout.call(arena,
+        \\{"path":"src","queries":[{"id":"f","op":"files"}]}
+    , true);
+    try testing.expect(!result.failed);
+    try testing.expect(std.mem.find(u8, result.text, path) != null);
+    try expect_text("", (try object(arena, result.details_json)).get("recall").?.string);
+    try expect_refusal(&fixture.scout, arena, "{\"recall\":\"s1-ab\"}", "unknown or expired scout id; rerun the query");
 }

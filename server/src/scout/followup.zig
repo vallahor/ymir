@@ -184,8 +184,6 @@ pub fn investigate(context: *const Context, arena: Allocator, request: Value) Al
         if (get(request, "queries") != null) return .{ .failure = "listing cannot update query definitions" };
         if (try listing_denied(arena, context.tree, parsed)) |reason| return .{ .failure = reason };
         const result: query.Result = .{
-            .files = &.{},
-            .files_cut = false,
             .packet = .{ .investigation = .{ .id = id, .mode = .{ .listing = try arena.dupe(Value, specs.items) } } },
         };
         return .{ .ready = .{ .result = result, .roots = roots, .json = json } };
@@ -292,7 +290,6 @@ fn run_investigation(context: *const Context, arena: Allocator, run: RegistryRun
         if (found.more) try next_specs.append(arena, run.specs[index]);
     }
     result.packet.queries.shrinkRetainingCapacity(visible);
-    query.filter_files(&result);
     result.packet.retention = .recipe;
     const retained_id, const reason = try save_registry(context, arena, run.id, encoded);
     result.packet.investigation = .{

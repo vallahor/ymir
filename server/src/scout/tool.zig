@@ -206,6 +206,7 @@ pub const Scout = struct {
         if (scout.session.len == 0) return "";
         if (rows.len + RECALL_FRAME_BYTES > scout.bounds.packet_bytes_max) return "";
         const result = &ready.result;
+        const citations = try result.citations(arena) orelse return "";
         const result_id = if (result.packet.retention == .available)
             result.packet.retention.available.result_id
         else
@@ -220,9 +221,9 @@ pub const Scout = struct {
             .session = scout.session,
             .scope = try request_scope(arena, request, ready.roots),
             .text = rows,
-            .files = result.files,
+            .files = citations.paths.items,
             .roots = ready.roots,
-            .files_cut = result.files_cut,
+            .files_cut = citations.files_cut,
             .result_id = result_id,
             .handle = handle,
             .request_json = if (encoded.len <= Store.LABEL_BYTES_MAX) encoded else "",
@@ -257,6 +258,8 @@ pub const Scout = struct {
         for (r.files) |file| {
             const reason = try tree.denied(arena, file.path);
             if (reason.len > 0) return failure(try arena.print("recall blocked: {s}", .{reason}));
+            if (tree.read_scope == null and std.fs.path.isAbsolute(file.path))
+                return failure("external source requires read_scope");
         }
         var out: std.Io.Writer.Allocating = .init(arena);
         const w = &out.writer;
@@ -329,45 +332,42 @@ pub const Scout = struct {
         arena: Allocator,
         r: Store.Record,
     ) (std.Io.Writer.Error || Allocator.Error)!void {
-        if (r.files.len == 0) {
-            try w.writeAll(
-                "Source: not tracked for this result (no cited files recorded); rerun the query " ++
-                    "to check freshness.\n",
-            );
-        } else {
-            var changed: std.ArrayList([]const u8) = .empty;
-            var changed_count: u32 = 0;
-            for (r.files) |f| {
-                const read = try scout.tree.read(arena, f.path, scout.bounds.file_bytes_max);
-                const fresh = !read.too_big and !read.missing and std.hash.Fnv1a_64.hash(
-                    read.data,
-                ) == f.version;
-                if (fresh) continue;
-                changed_count += 1;
-                if (changed.items.len < CHANGED_MAX) try changed.append(arena, f.path);
-            }
-            const note = if (r.files_cut) try arena.print(
-                "; only the first {d} cited files are tracked",
-                .{r.files.len},
-            ) else "";
-            if (changed_count == 0) {
-                try w.print(
-                    "Source: unchanged since ({d} {s} checked{s}).\n",
-                    .{ r.files.len, if (r.files.len == 1) "file" else "files", note },
-                );
-            } else {
-                try w.writeAll("Source: changed or unreadable since: ");
-                try write_label(w, arena, try std.mem.join(arena, ", ", changed.items));
-                if (changed_count > changed.items.len) try w.print(
-                    " (+{d} more)",
-                    .{changed_count - changed.items.len},
-                );
-                try w.print(
-                    "{s}. Rerun the query or read these files before citing them.\n",
-                    .{note},
-                );
-            }
+        var checked: u32 = 0;
+        var changed: std.ArrayList([]const u8) = .empty;
+        var changed_count: u32 = 0;
+        for (r.files) |file| {
+            const version = file.version orelse continue;
+            checked += 1;
+            const read = try scout.tree.read(arena, file.path, scout.bounds.file_bytes_max);
+            const fresh = !read.too_big and !read.missing and std.hash.Fnv1a_64.hash(
+                read.data,
+            ) == version;
+            if (fresh) continue;
+            changed_count += 1;
+            if (changed.items.len < CHANGED_MAX) try changed.append(arena, file.path);
         }
+        if (checked == 0) return w.writeAll(
+            "Source: not tracked for this result (no cited files recorded); rerun the query " ++
+                "to check freshness.\n",
+        );
+        const note = if (r.files_cut) try arena.print(
+            "; only the first {d} cited files are tracked",
+            .{checked},
+        ) else "";
+        if (changed_count == 0) return w.print(
+            "Source: unchanged since ({d} {s} checked{s}).\n",
+            .{ checked, if (checked == 1) "file" else "files", note },
+        );
+        try w.writeAll("Source: changed or unreadable since: ");
+        try write_label(w, arena, try std.mem.join(arena, ", ", changed.items));
+        if (changed_count > changed.items.len) try w.print(
+            " (+{d} more)",
+            .{changed_count - changed.items.len},
+        );
+        try w.print(
+            "{s}. Rerun the query or read these files before citing them.\n",
+            .{note},
+        );
     }
 };
 
