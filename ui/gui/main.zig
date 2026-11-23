@@ -708,7 +708,7 @@ fn app_screen(
     try link.start_sessions(&app, &client, arena_state.allocator(), project);
     if (options.startup.requested(&app)) |id| {
         try link.open(&app, &client, arena_state.allocator(), id);
-    }
+    } else try link.load_project_access(&app, &client, arena_state.allocator(), project);
     _ = arena_state.reset(.retain_capacity);
 
     var renderer: Renderer = undefined;

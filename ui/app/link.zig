@@ -102,6 +102,31 @@ pub fn start_sessions(
         return report(app, client, "project/sessions", err);
 }
 
+/// The new chat's settings before the host has a session. Older hosts leave the default chip.
+pub fn load_project_access(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    project: Project,
+) LinkError!void {
+    if (!client.serves(.@"settings/read")) return;
+    const keys = &.{ "mode", "sandbox" };
+    const params: wire.SettingsReadParams = switch (project) {
+        .id => |id| .{ .session = "", .project = id, .keys = keys },
+        .root => |root| .{ .session = "", .root = root, .keys = keys },
+    };
+    const read = client.call(arena, .@"settings/read", params) catch |err| switch (err) {
+        error.Remote => {
+            // Older hosts route an empty session to the session lookup.
+            const kind = client.last_error.kind;
+            if (kind == .method_not_found or kind == .not_found) return;
+            return report(app, client, "settings/read", err);
+        },
+        else => |other| return report(app, client, "settings/read", other),
+    };
+    for (read.settings) |setting| app.take_setting(setting);
+}
+
 /// One line on the host when it is not of the client's build `own_build` (the app passes
 /// `ymir_client.client.BUILD_ID`): its name, version and build.
 pub fn host_notice(app: *App, server_info: wire.ServerInfo, own_build: []const u8) void {
@@ -288,7 +313,11 @@ fn perform_intent(
         .load_diff => try load_diff(app, client, arena),
         .trust => try trust(app, client, arena),
         .palette_load => try load_palette(app, client, arena),
-        .write_setting => |chosen| try write_setting(app, client, arena, chosen),
+        .write_setting => |chosen| {
+            if (app.current() == null) {
+                try write_project_mode(app, client, arena, project, chosen);
+            } else try write_setting(app, client, arena, chosen);
+        },
         .find_files => try find_files(app, client, arena),
         .list_paths => |owner| try list_paths(app, client, arena, owner.text()),
         .find_symbols => try find_symbols(app, client, arena),
@@ -585,8 +614,33 @@ fn write_context(
     app.take_setting(.{ .key = "context", .value = value, .scope = .global });
 }
 
-/// `settings/write` of the palette's choice at the scope of its key. The value counts at once;
-/// the notice says what was set and where.
+/// Save the draft mode at project scope, then read the effective mode and sandbox.
+fn write_project_mode(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    project: Project,
+    chosen: palette_file.Chosen,
+) Error!void {
+    if (chosen != .setting or chosen.setting.setting != status_file.MODE_SETTING) return;
+    const entry = &status_file.SETTINGS[status_file.MODE_SETTING];
+    const value = status_file.value_json(entry, chosen.setting.value);
+    var params: wire.SettingsWriteParams = .{
+        .session = "",
+        .key = entry.key,
+        .scope = .project,
+        .value = value,
+    };
+    switch (project) {
+        .id => |id| params.project = id,
+        .root => |root| params.root = root,
+    }
+    _ = try client.call(arena, .@"settings/write", params);
+    try load_project_access(app, client, arena, project);
+}
+
+/// `settings/write` of the palette's choice at the scope of its key. The notice says what was
+/// set and where.
 fn write_setting(
     app: *App,
     client: *Client,
