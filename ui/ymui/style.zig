@@ -152,7 +152,8 @@ pub const defaults: std.EnumArray(StyleId, Style) = .init(.{
             .hover = .{ .border = .strong },
             .active = .{ .fill = .focus },
             .focus = .{ .border = .strong },
-            .disabled = .{ .fill = .off, .text = .faint },
+            // Keep the tint low and the label readable when the primary action is off.
+            .disabled = .{ .fill = .selection, .text = .text },
         }),
         .radius = .round,
     },
