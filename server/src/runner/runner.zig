@@ -39,6 +39,7 @@ const files = @import("../settings/files.zig");
 const languages_module = @import("../settings/languages.zig");
 const Clock = @import("../clock.zig").Clock;
 const agent_module = @import("agent.zig");
+const provider_types = @import("../providers/types.zig");
 const Folders = @import("folders.zig");
 const audit = @import("../policy/audit.zig");
 const approval_module = @import("../policy/approval.zig");
@@ -1412,6 +1413,10 @@ fn publish_notice_item(runner: *Runner, text: []const u8) !void {
 /// The agent's warning as a completed `notice` item of the running turn: level warning,
 /// code `notify`.
 fn publish_warning_item(runner: *Runner, text: []const u8) !void {
+    return runner.publish_notice(.{ .level = .warning, .text = text, .code = "notify" });
+}
+
+fn publish_notice(runner: *Runner, data: protocol.NoticeData) !void {
     var id_buffer: [ID_BYTES]u8 = undefined;
     const id = runner.new_id(&id_buffer, "i");
     var time_buffer: [24]u8 = undefined;
@@ -1422,7 +1427,7 @@ fn publish_warning_item(runner: *Runner, text: []const u8) !void {
         .kind = .notice,
         .status = .completed,
         .at = runner.now_text(&time_buffer),
-        .data = .{ .level = .warning, .text = text, .code = "notify" },
+        .data = data,
     };
     _ = try runner.publish(.@"item.completed", runner.turn.items, id, null, item, item);
 }
@@ -1454,6 +1459,48 @@ fn publish_compaction(runner: *Runner, compaction: agent_module.Compaction) !voi
     item.data.tokens_after = compaction.tokens_after;
     item.data.@"x-ymir/reduction_kind" = "history_summary";
     _ = try runner.publish(.@"item.completed", turn, id, null, item, item);
+}
+
+/// The provider waits before it sends the failed request again: the status carries the retry,
+/// so a client counts the wait down.
+fn publish_retry(runner: *Runner, retry: provider_types.Retry) !void {
+    _ = try runner.publish(.@"status.updated", runner.turn_or_null(), null, null, protocol
+        .StatusUpdatedData{ .busy = runner.busy(), .retry = .{
+        .attempt = retry.attempt,
+        .max = retry.max,
+        .delay_ms = retry.delay_ms,
+        .@"x-ymir/error" = retry.message,
+        .@"x-ymir/cause" = @tagName(retry.class),
+    } }, null);
+}
+
+/// A series of retries ended: a notice says the retry went through, or why the retries
+/// stopped (a usage limit in its own words).
+fn publish_retry_end(runner: *Runner, end: provider_types.RetryEnd) !void {
+    if (end.success) {
+        const ok: protocol.NoticeData = .{
+            .level = .info,
+            .text = "retry succeeded",
+            .code = "retry_ok",
+        };
+        return runner.publish_notice(ok);
+    }
+    var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text = switch (end.class) {
+        .quota => try arena.print("usage limit reached: {s}", .{end.message}),
+        .transient, .auth, .permanent => try arena.print(
+            "retries exhausted ({t}): {s}",
+            .{ end.class, end.message },
+        ),
+    };
+    return runner.publish_notice(.{
+        .level = .@"error",
+        .text = text,
+        .code = "retry_exhausted",
+        .@"x-ymir/args" = &.{end.message},
+    });
 }
 
 fn publish_user_item(
@@ -1829,6 +1876,8 @@ pub fn step(runner: *Runner) !void {
         .notice => |text| try runner.publish_notice_item(text),
         .warning => |text| try runner.publish_warning_item(text),
         .compaction => |compaction| try runner.publish_compaction(compaction),
+        .retry_start => |retry| try runner.publish_retry(retry),
+        .retry_end => |end| try runner.publish_retry_end(end),
         .failure, .ended => |text| {
             runner.last_text.clearRetainingCapacity();
             try runner.last_text.appendSlice(runner.gpa, text);

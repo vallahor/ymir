@@ -393,7 +393,7 @@ pub const Stream = struct {
                     .signature => .{ .signature = delta },
                     .@"error" => blk: {
                         stream.stopped = true;
-                        break :blk .{ .@"error" = .{ .class = .fatal, .message = delta } };
+                        break :blk .{ .@"error" = .{ .class = .permanent, .message = delta } };
                     },
                     else => unreachable,
                 } };

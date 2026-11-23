@@ -1253,7 +1253,7 @@ test "workers scheduler: a provider 429 ends the run with an error the parent se
     const w = try s.start(try new_run("yw_w", "sup:s1", false));
     try testing.expectEqual(run_module.State.running, s.actor.get(w).state);
     const failure: @import("../providers/types.zig").Failure = .{
-        .class = .retryable,
+        .class = .quota,
         .message = "HTTP 429: usage limit reached",
     };
     try s.send(.{ .turn_ended = .{ .run = w, .end = .{ .failed = .{

@@ -79,6 +79,23 @@ pub const Read = union(enum) {
 /// A generic password by its service name; empty when there is none or it is not allowed.
 pub const SecretRead = *const fn (scratch: Allocator, io: std.Io, service: []const u8) []const u8;
 
+/// The renewal command: runs `argv` in folder `cwd`; true when it ended with success.
+pub const RenewRun = struct {
+    context: ?*anyopaque = null,
+    run_fn: *const fn (
+        context: ?*anyopaque,
+        scratch: Allocator,
+        io: std.Io,
+        argv: []const []const u8,
+        cwd: []const u8,
+    ) bool,
+};
+
+/// The system Keychain reads and renewal runs that a test build refused: a test never reads
+/// the user's Keychain and never starts `claude` (a paid call). Each test gives its fakes.
+pub var test_refused_reads: std.atomic.Value(u32) = .init(0);
+pub var test_refused_runs: std.atomic.Value(u32) = .init(0);
+
 /// Where the login is read.
 pub const Source = struct {
     /// `$CLAUDE_CONFIG_DIR`; empty: the Keychain, then `<home>/.claude`.
@@ -92,6 +109,7 @@ io: std.Io,
 source: Source,
 /// `$YMIR_CLAUDE_EXE`; empty: `claude` on PATH.
 exe: []const u8,
+renew_run: RenewRun = .{ .run_fn = run_command },
 path_env: []const u8,
 /// The renewal's working folder and the folder of its lock.
 temp_dir: []const u8,
@@ -259,7 +277,13 @@ pub fn renew_login(claude: *ClaudeLogin, refused: bool) bool {
     else
         which(arena, io, claude.path_env, "claude") catch return false;
     if (exe.len == 0) return false;
-    const ran = claude.run_renewal(arena, exe);
+    const ran = claude.renew_run.run_fn(
+        claude.renew_run.context,
+        arena,
+        io,
+        &renewal_argv(exe),
+        claude.temp_dir,
+    );
     // A failed run may still find the login renewed by another process meanwhile.
     return claude.settle(ran or (!refused and claude.valid()));
 }
@@ -269,12 +293,9 @@ fn settle(claude: *ClaudeLogin, ok: bool) bool {
     return ok;
 }
 
-fn run_renewal(claude: *ClaudeLogin, scratch: Allocator, exe: []const u8) bool {
-    const timeout: std.Io.Timeout = .{ .duration = .{
-        .raw = .fromMilliseconds(RUN_TIMEOUT_MS),
-        .clock = .awake,
-    } };
-    const argv = [_][]const u8{
+/// A minimal `claude -p` run on haiku: it renews the login before its request.
+fn renewal_argv(exe: []const u8) [8][]const u8 {
+    return .{
         exe,
         "-p",
         "--model",
@@ -284,12 +305,30 @@ fn run_renewal(claude: *ClaudeLogin, scratch: Allocator, exe: []const u8) bool {
         "",
         "Reply with OK.",
     };
-    const result = std.process.run(scratch, claude.io, .{
-        .argv = &argv,
-        .cwd = .{ .path = claude.temp_dir },
+}
+
+/// The system run of the renewal. A test build refuses it and counts the refusal.
+fn run_command(
+    _: ?*anyopaque,
+    scratch: Allocator,
+    io: std.Io,
+    argv: []const []const u8,
+    cwd: []const u8,
+) bool {
+    if (builtin.is_test) {
+        _ = test_refused_runs.fetchAdd(1, .monotonic);
+        return false;
+    }
+    const timeout: std.Io.Timeout = .{ .duration = .{
+        .raw = .fromMilliseconds(RUN_TIMEOUT_MS),
+        .clock = .awake,
+    } };
+    const result = std.process.run(scratch, io, .{
+        .argv = argv,
+        .cwd = .{ .path = cwd },
         .stdout_limit = .limited(OUTPUT_BYTES_MAX),
         .stderr_limit = .limited(OUTPUT_BYTES_MAX),
-        .timeout = timeout.toDeadline(claude.io),
+        .timeout = timeout.toDeadline(io),
     }) catch return false;
     return result.term.success();
 }
@@ -341,8 +380,12 @@ pub fn parse(scratch: Allocator, credentials: []const u8, now: i64) Allocator.Er
 }
 
 /// The Keychain item on macOS (`security find-generic-password -s NAME -w`); elsewhere none:
-/// Claude Code keeps its file there.
+/// Claude Code keeps its file there. A test build refuses the read and counts the refusal.
 fn keychain_read(scratch: Allocator, io: std.Io, service: []const u8) []const u8 {
+    if (builtin.is_test) {
+        _ = test_refused_reads.fetchAdd(1, .monotonic);
+        return "";
+    }
     if (builtin.os.tag != .macos) return "";
     const timeout: std.Io.Timeout = .{ .duration = .{
         .raw = .fromMilliseconds(RUN_TIMEOUT_MS),
@@ -537,38 +580,64 @@ test "claude login: the config folder wins, then a nonempty Keychain secret, the
         "or set YMIR_CLAUDE_ACCESS_TOKEN in Settings → Providers", Failure.unavailable.text());
 }
 
-/// A login of `base/config` whose renewal runs a script that writes `fresh` there, logs its
-/// arguments and folder to `base/ran`, and exits with `code`.
-fn fake_login(arena: Allocator, base: []const u8, fresh: []const u8, code: u8) !ClaudeLogin {
-    const io = testing.io;
-    const config = try std.fs.path.join(arena, &.{ base, "config" });
-    const ran = try std.fs.path.join(arena, &.{ base, "ran" });
-    const script = try arena.print(
-        "#!/bin/sh\nprintf '%s|' \"$@\" > '{s}'\npwd >> '{s}'\n" ++
-            "printf '%s' '{s}' > '{s}/.credentials.json'\nexit {d}\n",
-        .{ ran, ran, fresh, config, code },
-    );
-    const exe = try std.fs.path.join(arena, &.{ base, "claude" });
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = exe, .data = script });
-    const exe_z = try arena.dupeSentinel(u8, exe, 0);
-    try testing.expectEqual(@as(c_int, 0), std.c.chmod(exe_z, 0o755));
+/// The renewal run of a test: it writes `fresh` as the login of `config`, keeps its arguments
+/// and folder, and succeeds unless `code` is not 0. No process starts.
+const FakeRun = struct {
+    config: []const u8,
+    fresh: []const u8,
+    code: u8 = 0,
+    runs: u32 = 0,
+    /// The last run's arguments after the program, each followed by `|`.
+    args: std.ArrayList(u8) = .empty,
+    cwd: []const u8 = "",
+    arena: Allocator,
+
+    fn renew_run(fake: *FakeRun) RenewRun {
+        return .{ .context = fake, .run_fn = run };
+    }
+
+    fn run(
+        context: ?*anyopaque,
+        _: Allocator,
+        io: std.Io,
+        argv: []const []const u8,
+        cwd: []const u8,
+    ) bool {
+        const fake: *FakeRun = @ptrCast(@alignCast(context.?));
+        fake.runs += 1;
+        fake.args.clearRetainingCapacity();
+        for (argv[1..]) |arg| {
+            fake.args.appendSlice(fake.arena, arg) catch return false;
+            fake.args.append(fake.arena, '|') catch return false;
+        }
+        fake.cwd = fake.arena.dupe(u8, cwd) catch return false;
+        const file = std.fs.path.join(fake.arena, &.{ fake.config, ".credentials.json" }) catch
+            return false;
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = fake.fresh }) catch
+            return false;
+        return fake.code == 0;
+    }
+};
+
+/// A login of `base/config` whose renewal is `fake`'s run.
+fn fake_login(base: []const u8, fake: *FakeRun) ClaudeLogin {
     return .{
         .gpa = testing.allocator,
-        .io = io,
-        .source = .{ .config_dir = config, .home = base, .secret_read = no_secret },
-        .exe = exe,
+        .io = testing.io,
+        .source = .{ .config_dir = fake.config, .home = base, .secret_read = no_secret },
+        .exe = "claude-fake",
+        .renew_run = fake.renew_run(),
         .path_env = "",
         .temp_dir = base,
     };
 }
 
-fn ran_text(arena: Allocator, base: []const u8) ![]u8 {
-    const ran = try std.fs.path.join(arena, &.{ base, "ran" });
-    return std.Io.Dir.cwd().readFileAlloc(testing.io, ran, arena, .limited(4096));
+fn fake_run(arena: Allocator, base: []const u8, fresh: []const u8, code: u8) !FakeRun {
+    const config = try std.fs.path.join(arena, &.{ base, "config" });
+    return .{ .config = config, .fresh = fresh, .code = code, .arena = arena };
 }
 
 test "claude login: an expired login runs claude -p in the temp folder, then reads the new one" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -577,24 +646,21 @@ test "claude login: an expired login runs claude -p in the temp folder, then rea
     defer tmp.cleanup();
     const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
     _ = try credentials_in(arena, base, "config", PAST);
-    var claude = try fake_login(arena, base, FUTURE, 0);
+    var fake = try fake_run(arena, base, FUTURE, 0);
+    var claude = fake_login(base, &fake);
     const found = try claude.credential(arena);
     try testing.expectEqualStrings("file-token", found.token);
     // The arguments, then the working folder: the temp folder.
-    const ran = try ran_text(arena, base);
+    try testing.expectEqual(@as(u32, 1), fake.runs);
     const argv_text = "-p|--model|haiku|--no-session-persistence|--tools||Reply with OK.|";
-    try testing.expect(std.mem.startsWith(u8, ran, argv_text));
-    const real_base = try std.Io.Dir.cwd().realPathFileAlloc(io, base, arena);
-    const folder = std.mem.trimEnd(u8, ran[argv_text.len..], "\n");
-    const real_folder = try std.Io.Dir.cwd().realPathFileAlloc(io, folder, arena);
-    try testing.expectEqualStrings(real_base, real_folder);
+    try testing.expectEqualStrings(argv_text, fake.args.items);
+    try testing.expectEqualStrings(base, fake.cwd);
     // The lock is the reference's writer lock of `<temp>/ymir-claude-login.lock`.
     const lock_file = try std.fs.path.join(arena, &.{ base, LOCK_NAME ++ ".writer-lock" });
     _ = try std.Io.Dir.cwd().statFile(io, lock_file, .{});
 }
 
 test "claude login: a valid login is not renewed unless refused; a renewal waits its gap" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -604,22 +670,21 @@ test "claude login: a valid login is not renewed unless refused; a renewal waits
     const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
     _ = try credentials_in(arena, base, "config", FUTURE);
     const renewed = "{\"claudeAiOauth\":{\"accessToken\":\"renewed-token\"}}";
-    var claude = try fake_login(arena, base, renewed, 0);
+    var fake = try fake_run(arena, base, renewed, 0);
+    var claude = fake_login(base, &fake);
     // Expired only: a valid login needs no run.
     try testing.expect(claude.renew_login(false));
-    try testing.expectError(error.FileNotFound, ran_text(arena, base));
+    try testing.expectEqual(@as(u32, 0), fake.runs);
     // Refused: the run renews the login.
     try testing.expect(claude.renew_login(true));
-    _ = try ran_text(arena, base);
+    try testing.expectEqual(@as(u32, 1), fake.runs);
     try testing.expectEqualStrings("renewed-token", (try claude.read(arena)).token);
     // A second refusal within the gap gets no run.
-    try std.Io.Dir.cwd().deleteFile(io, try std.fs.path.join(arena, &.{ base, "ran" }));
     try testing.expect(!claude.renew_login(true));
-    try testing.expectError(error.FileNotFound, ran_text(arena, base));
+    try testing.expectEqual(@as(u32, 1), fake.runs);
 }
 
 test "claude login: a failed run is a failed renewal; a missing login fails before a send" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -627,15 +692,44 @@ test "claude login: a failed run is a failed renewal; a missing login fails befo
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    var claude = try fake_login(arena, base, "{}", 1);
+    var fake = try fake_run(arena, base, "{}", 1);
+    var claude = fake_login(base, &fake);
     // No credentials file yet: the prepare step fails with the reference's text.
     const login_value = claude.login();
     var buffer: [adapter.CREDENTIAL_BYTES_MAX]u8 = undefined;
     const link: transport.Link = undefined;
     const prepared = login_value.prepare_fn(login_value.context, link, .{}, &buffer);
     try testing.expectEqualStrings(Failure.unavailable.text(), prepared.failure.?);
-    // Refused, and the run exits 1: no credential.
+    // Refused, and the run fails: no credential.
     _ = try credentials_in(arena, base, "config", FUTURE);
     try testing.expect(login_value.renew_fn(login_value.context, link, .{}, &buffer) == null);
-    _ = try ran_text(arena, base);
+    try testing.expectEqual(@as(u32, 1), fake.runs);
+}
+
+test "claude login: a test build never reads the Keychain and never starts claude" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    // The process's own login, as a runner makes it: an empty HOME, no config folder, and a
+    // `claude` on PATH that would renew.
+    var environ: std.process.Environ.Map = .init(testing.allocator);
+    defer environ.deinit();
+    try environ.put("HOME", base);
+    try environ.put("TMPDIR", base);
+    try environ.put("PATH", base);
+    const claude_exe = try std.fs.path.join(arena, &.{ base, "claude" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = claude_exe, .data = "#!/bin/sh\nexit 0\n" });
+    var claude: ClaudeLogin = .init(testing.allocator, io, &environ);
+    const reads = test_refused_reads.load(.monotonic);
+    const runs = test_refused_runs.load(.monotonic);
+    // The Keychain read is refused: the home file decides (there is none).
+    try expect_failure(.unavailable, try claude.read(arena));
+    try testing.expectEqual(reads + 1, test_refused_reads.load(.monotonic));
+    // A refused login asks for a renewal: the run of `claude` is refused, so it fails.
+    try testing.expect(!claude.renew_login(true));
+    try testing.expectEqual(runs + 1, test_refused_runs.load(.monotonic));
 }

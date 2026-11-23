@@ -62,6 +62,13 @@ a cold cache.
 Each turn runs the `model` in force; when no layer sets `model`, the environment variable
 `YMIR_MODEL` gives it.
 
+For a native session, `YMIR_MODEL_FALLBACK=provider/id` names the model to use once after
+transient or login recovery ends. A quota or permanent error does not use this route.
+`YMIR_PREWALK=provider/id` keeps the session on its initial model for planning. The request
+after the first batch with `edit` or `write` uses the specified Worker model.
+`YMIR_FALLBACK_THINKING` and `YMIR_PREWALK_THINKING` can set the thinking level for their routes.
+Each route uses the named provider's own credential. The session keeps its history and policy.
+
 `settings/write` changes one layer the same way: the new set replaces the old one whole. It
 reads the file again only when the file's modification time or size changed since the last
 read.

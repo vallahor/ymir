@@ -13,6 +13,7 @@ const assert = std.debug.assert;
 const protocol = @import("../wire/protocol.zig");
 const settings_layers = @import("../settings/layers.zig");
 const payload_module = @import("../agent/payload.zig");
+const provider_types = @import("../providers/types.zig");
 
 pub const Notice = struct {
     text: []const u8,
@@ -49,6 +50,11 @@ pub const Output = union(enum) {
     /// A warning for the user: a `notice` item with code `notify`; the turn goes on. Valid
     /// until the next call.
     warning: []const u8,
+    /// The provider call waits, then sends the failed request again; the turn goes on. The
+    /// text is valid until the next call.
+    retry_start: provider_types.Retry,
+    /// The provider call's series of retries ended. The text is valid until the next call.
+    retry_end: provider_types.RetryEnd,
     /// A fold completed during the turn. The summary is valid until the next call.
     compaction: Compaction,
 };
