@@ -195,7 +195,7 @@ pub const Stream = struct {
     operation: []u8,
     /// The names of the offered tools: a started tool must be one of them.
     offered: []const []const u8,
-    framer: sse.Framer,
+    framer: sse,
     /// The state the last call returned, as JSON text.
     state: std.ArrayList(u8) = .empty,
     stopped: bool = false,

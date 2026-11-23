@@ -134,7 +134,7 @@ pub fn account_of(arena: std.mem.Allocator, token: []const u8) std.mem.Allocator
 /// The parser of one response stream: bytes in, normalized events out.
 pub const Parser = struct {
     wire: descriptor_mod.Wire,
-    framer: sse.Framer,
+    framer: sse,
     state: stream.State,
     finished: bool = false,
 
