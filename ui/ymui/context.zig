@@ -901,7 +901,8 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
             ctx.commands.appendAssumeCapacity(shadow);
         }
         if (ctx.commands.items.len >= ctx.options.commands_max) return error.CommandsFull;
-        ctx.commands.appendAssumeCapacity(item);        if (viewport) |box| {
+        ctx.commands.appendAssumeCapacity(item);
+        if (viewport) |box| {
             if (item.kind == .scissor_start and std.meta.eql(box, item.box))
                 hint = .{ .box = box, .offset_y = ctx.scroll_viewport.?.offset_y };
         }

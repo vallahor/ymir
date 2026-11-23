@@ -508,6 +508,11 @@ pub fn dispatch(frame: *const Frame, target: anytype) @TypeOf(target.*).Error!vo
         @compileError("dispatch target " ++ @typeName(Target) ++ " has no `" ++ name ++ "`");
     };
     for (frame.commands) |*command| {
+        // Custom paint can add its own clips. Only this loop sees frame command boundaries.
+        if (@hasDecl(Target, "frame_scissor")) switch (command.kind) {
+            .scissor_start, .scissor_end => target.frame_scissor(),
+            else => {},
+        };
         switch (command.kind) {
             inline else => |payload, tag| try @field(Target, @tagName(tag))(target, frame, command, payload),
         }

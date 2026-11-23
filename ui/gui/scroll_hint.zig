@@ -8,7 +8,7 @@ const Rect = paint.PixelRect;
 pub const Pixels = struct {
     box: Rect,
     offset_y: i32,
-    // One-based clip callback ordinals. Each balanced push/pop calls Recorder.clip once.
+    // One-based frame scissor ordinals. Internal painter clips do not count.
     push: usize,
     pop: usize,
 };

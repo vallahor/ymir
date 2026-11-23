@@ -940,6 +940,8 @@ const Recorder = struct {
     pub const Error = Backend.Error;
     pub fn clip(r: *Recorder, rect: ?PixelRect) Recorder.Error!void {
         r.list.set_clip(rect);
+    }
+    pub fn frame_scissor(r: *Recorder) void {
         if (r.hint) |h| {
             r.ordinal += 1;
             if (r.ordinal == h.push) r.first = r.list.op_count;
