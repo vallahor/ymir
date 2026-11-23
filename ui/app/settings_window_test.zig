@@ -339,6 +339,84 @@ test "settings window: Escape cancels the nested selector before the page" {
     try testing.expect(!s.has("settings_window"));
 }
 
+test "settings window: gear writes at project scope and reopen reads the host value" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const client_file = @import("ymir_client");
+    const link = @import("link.zig");
+    const io = testing.io;
+    var fixture: client_file.fixture.Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(gpa, io, &.{ "--text", "ok" });
+    var client: client_file.Client = try .init(gpa, io, .{
+        .name = "settings-test",
+        .timeout_ms = client_file.fixture.TIMEOUT_MS,
+    });
+    defer client.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try client.connect(fixture.host.?.socket_path());
+    const hello = try client.handshake(arena);
+    const project: link.Project = .{ .id = hello.host.?.projects[0].id };
+    const created = try client.call(arena, .@"session/create", .{ .project = project.id });
+    const session = created.session.id;
+
+    var s: Screen = undefined;
+    try s.workspace();
+    defer s.deinit();
+    try link.load_sessions(&s.app, &client, arena, project);
+    try link.open(&s.app, &client, arena, session);
+    try s.settle();
+    try s.click("side_settings");
+    try testing.expectEqual(.palette_load, s.app.intent);
+    try link.perform(&s.app, &client, arena, project);
+    try s.settle();
+    try s.click("advanced");
+    try s.click("grammar_offer");
+    try testing.expectEqualStrings("ask", s.app.palette.filter());
+    try s.renderer.write_text("-cancelled");
+    try s.press(.escape);
+    try testing.expectEqual(.none, s.app.take_intent());
+    try testing.expect(s.has("grammar_offer") and s.shows("\"ask\""));
+    try s.click("grammar_offer");
+    for ("ask") |_| try s.renderer.press_key(.backspace, .{});
+    try s.renderer.write_text("never");
+    try s.press(.enter);
+    try testing.expect(s.app.intent == .write_setting);
+    try link.perform(&s.app, &client, arena, project);
+    const params: client_file.wire.SettingsReadParams = .{
+        .session = session,
+        .keys = &.{"grammar_offer"},
+    };
+    const after = try client.call(arena, .@"settings/read", params);
+    try testing.expectEqual(1, after.settings.len);
+    try testing.expectEqualStrings("never", after.settings[0].value.string);
+    try testing.expectEqual(.project, after.settings[0].scope.?);
+
+    // Reload through the gear, with no cached palette. A local optimistic value cannot pass.
+    try s.click("settings_close");
+    try link.open(&s.app, &client, arena, session);
+    try s.settle();
+    try s.click("side_settings");
+    try link.perform(&s.app, &client, arena, project);
+    try s.settle();
+    try s.click("advanced");
+    try s.click("grammar_offer");
+    try testing.expectEqualStrings("never", s.app.palette.filter());
+    try s.renderer.write_text("-invalid");
+    try s.press(.enter);
+    try link.perform(&s.app, &client, arena, project);
+    try testing.expectEqual(.failure, s.app.composer.notice_level);
+    try testing.expect(s.app.composer.notice().len > 0);
+    try s.settle();
+    try testing.expect(s.has("grammar_offer") and s.shows("\"never\""));
+    const refused = try client.call(arena, .@"settings/read", params);
+    try testing.expectEqualStrings("never", refused.settings[0].value.string);
+    try s.click("settings_close");
+    try testing.expect(s.has("side_settings"));
+    try testing.expect(s.app.composer.notice().len > 0);
+}
+
 test "settings window: page edits keep boolean number text model theme and choice write contracts" {
     var s: Screen = undefined;
     try s.init();
