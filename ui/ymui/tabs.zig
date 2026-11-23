@@ -1,0 +1,379 @@
+//! A scrolling tab strip with a single focus stop and a helper for the selected panel.
+
+const std = @import("std");
+const context = @import("context.zig");
+const element = @import("element.zig");
+const command = @import("command.zig");
+const id_file = @import("id.zig");
+const metrics = @import("metrics.zig");
+const radio = @import("radio.zig");
+const scroll = @import("scroll.zig");
+const style = @import("style.zig");
+
+const Context = context.Context;
+const Error = context.Error;
+const Id = id_file.Id;
+const Key = id_file.Key;
+const SourceLocation = std.lang.SourceLocation;
+const assert = std.debug.assert;
+
+pub const ITEMS_MAX = radio.items_max;
+const TAG_BYTES_MAX = 64;
+
+pub const Variant = enum(u8) { underline, pill };
+
+pub const TabsOptions = struct {
+    key: Key = .none,
+    tag: []const u8 = "",
+    disabled: bool = false,
+    tab_index: u16 = 0,
+    accessible_label: []const u8 = "",
+    variant: Variant = .underline,
+    width: element.Sizing = .grow,
+    size: metrics.ControlSize = .medium,
+    /// If present, each flag slice has one entry per item.
+    disabled_items: ?[]const bool = null,
+    closable_items: ?[]const bool = null,
+};
+
+pub const Result = struct {
+    changed: bool = false,
+    /// A request to remove an item. The caller owns the list and repairs its selection.
+    closed: ?u32 = null,
+};
+
+const ScrollState = struct {
+    offset: f32 = 0,
+    remainder: f32 = 0,
+    selected: ?u32 = null,
+    viewport_width: f32 = 0,
+    strip_width: f32 = 0,
+};
+
+fn flag(flags: ?[]const bool, index: u32) bool {
+    return if (flags) |items| items[index] else false;
+}
+
+/// Left/Right wrap over enabled tabs; Home/End choose the ends. Delete requests to close
+/// the selected tab if it has a close button. A horizontal wheel (or Shift + wheel) scrolls
+/// the strip without changing `selected`. Changing the selection reveals it again.
+/// A selection outside `items` shows no active tab. With a tag, items are `TAG.N` and
+/// close buttons are `TAG.N.close`.
+pub fn tabs(
+    ctx: *Context,
+    src: SourceLocation,
+    selected: *u32,
+    items: []const []const u8,
+    options: TabsOptions,
+) Error!Result {
+    assert(items.len <= ITEMS_MAX);
+    if (options.disabled_items) |flags| assert(flags.len == items.len);
+    if (options.closable_items) |flags| assert(flags.len == items.len);
+    const count: u32 = @intCast(items.len);
+    const id = try ctx.make_id(src, options.key);
+    const enabled = if (count > 0)
+        radio.step_to(count, count, .next, options.disabled_items)
+    else
+        null;
+    const hit = try element.interact(ctx, src, id, .{
+        .disabled = options.disabled or enabled == null,
+        .tab_index = options.tab_index,
+        .tab = .field,
+        .click = false,
+    });
+    const before = selected.*;
+    var result: Result = .{};
+    if (hit.focused) read_keys(ctx, src, selected, count, options, &result);
+    try element.box_open(ctx, id, .{
+        .tag = options.tag,
+        .width = options.width,
+        .semantic = .group,
+        .accessible_label = options.accessible_label,
+    });
+    defer ctx.close();
+
+    const strip = try ctx.state(ScrollState, id, 0, .{});
+    const strip_box = ctx.box_of(id);
+    var faces: [ITEMS_MAX]Face = undefined;
+    var strip_width: f32 = 0;
+    for (items, 0..) |text, index| {
+        const number: u32 = @intCast(index);
+        const off = options.disabled or flag(options.disabled_items, number);
+        const close_id = if (flag(options.closable_items, number))
+            try ctx.make_id(@src(), .{ .number = index })
+        else
+            .none;
+        const item_id = try ctx.make_id(@src(), .{ .number = index });
+        const close_hit: element.Interaction = if (!off and close_id != .none)
+            pointer_hit(ctx, src, close_id, strip_box)
+        else
+            .{ .id = close_id };
+        const item_hit: element.Interaction = if (!off)
+            pointer_hit(ctx, src, item_id, strip_box)
+        else
+            .{ .id = item_id };
+        if (close_hit.clicked) result.closed = number;
+        if (item_hit.clicked) selected.* = number;
+        const width = item_width(ctx, text, close_id != .none, options.size);
+        faces[index] = .{ .item = item_hit, .close = close_hit, .x = strip_width, .width = width };
+        strip_width += width;
+    }
+    result.changed = before != selected.*;
+    const selected_index: ?u32 = if (selected.* < count) selected.* else null;
+    const ring_index = if (selected_index) |index|
+        if (flag(options.disabled_items, index)) enabled else selected_index
+    else
+        enabled;
+    const viewport_width = if (strip_box) |box| box.width else switch (options.width) {
+        .fixed => |width| width,
+        else => strip_width,
+    };
+    const reveal_index = if (hit.ring) ring_index else selected_index;
+    const reveal = if (reveal_index) |index| faces[index] else null;
+    read_scroll(ctx, src, id, strip, viewport_width, strip_width, reveal_index, reveal, options);
+    const clip_id = try ctx.make_id(@src(), .none);
+    var clip = element.box_declaration(ctx, .{ .width = .grow, .clip_x = true });
+    clip.clip.child_offset.x = -strip.offset;
+    try ctx.open(clip_id, clip, .{});
+    defer ctx.close();
+    for (items, faces[0..count], 0..) |text, face, index| {
+        const number: u32 = @intCast(index);
+        try draw_tab(ctx, text, face, number, options, .{
+            .on = selected_index == number,
+            .focus = hit.ring and ring_index == number,
+            .hover = face.item.hovered,
+            .active = face.item.pressed,
+            .disabled = options.disabled or flag(options.disabled_items, number),
+        });
+    }
+    return result;
+}
+
+const Face = struct {
+    item: element.Interaction,
+    close: element.Interaction,
+    x: f32,
+    width: f32,
+};
+
+fn read_keys(
+    ctx: *Context,
+    src: SourceLocation,
+    selected: *u32,
+    count: u32,
+    options: TabsOptions,
+    result: *Result,
+) void {
+    assert(count > 0);
+    const events = ctx.frame_events();
+    assert(events.len <= ctx.options.events_max);
+    for (events) |*event| {
+        if (event.handled) continue;
+        const key = switch (event.data) {
+            .key => |key| key,
+            else => continue,
+        };
+        if (!key.mods.is_none()) continue;
+        const from, const step: radio.Step = switch (key.code) {
+            .left => .{ selected.*, .previous },
+            .right => .{ selected.*, .next },
+            .home => .{ count, .next },
+            .end => .{ count, .previous },
+            .delete => {
+                const index = selected.*;
+                if (index >= count) continue;
+                if (flag(options.disabled_items, index)) continue;
+                if (!flag(options.closable_items, index)) continue;
+                result.closed = index;
+                ctx.handle(event, src);
+                continue;
+            },
+            else => continue,
+        };
+        selected.* = radio.step_to(from, count, step, options.disabled_items) orelse selected.*;
+        ctx.handle(event, src);
+    }
+}
+
+fn read_scroll(
+    ctx: *Context,
+    src: SourceLocation,
+    id: Id,
+    state: *ScrollState,
+    viewport_width: f32,
+    strip_width: f32,
+    selected: ?u32,
+    reveal: ?Face,
+    options: TabsOptions,
+) void {
+    const max = @max(0, strip_width - viewport_width);
+    if (state.selected != selected or state.viewport_width != viewport_width or
+        state.strip_width != strip_width)
+    {
+        if (reveal) |face| {
+            const first = @min(face.x, face.x + face.width - viewport_width);
+            const last = face.x;
+            state.offset = std.math.clamp(state.offset, first, last);
+        }
+    }
+    state.selected = selected;
+    state.viewport_width = viewport_width;
+    state.strip_width = strip_width;
+    state.offset = std.math.clamp(state.offset, 0, max);
+    if (options.disabled or max == 0) return;
+    const target = ctx.target_of(id) orelse return;
+    const events = ctx.frame_events();
+    assert(events.len <= ctx.options.events_max);
+    for (events) |*event| {
+        const wheel = switch (event.data) {
+            .wheel => |wheel| wheel,
+            else => continue,
+        };
+        if (ctx.match(event, target, src) != .yes) continue;
+        const sideways = scroll.wheel_axes(wheel)[1];
+        if (!std.math.isFinite(sideways) or sideways == 0) continue;
+        if (sideways < 0 and state.offset == 0) continue;
+        if (sideways > 0 and state.offset == max) continue;
+        const lines: f32 = @floatFromInt(scroll.wheel_rows(&state.remainder, sideways));
+        state.offset = std.math.clamp(state.offset + lines * ctx.metrics.line, 0, max);
+        if (state.offset == 0 or state.offset == max) state.remainder = 0;
+        ctx.handle(event, src);
+    }
+}
+
+fn pointer_hit(
+    ctx: *Context,
+    src: SourceLocation,
+    id: Id,
+    clip: ?metrics.Rect,
+) element.Interaction {
+    var hit: element.Interaction = .{ .id = id };
+    var target = ctx.target_of(id) orelse return hit;
+    // Clip the target itself so even a captured release must land inside the strip.
+    if (clip) |box| {
+        const x = @max(target.box.x, box.x);
+        const y = @max(target.box.y, box.y);
+        const right = @min(target.box.x + target.box.width, box.x + box.width);
+        const bottom = @min(target.box.y + target.box.height, box.y + box.height);
+        target.box = .{
+            .x = x,
+            .y = y,
+            .width = @max(0, right - x),
+            .height = @max(0, bottom - y),
+        };
+    }
+    hit.clicked = element.clicked(ctx, src, target);
+    hit.hovered = ctx.hovered(target);
+    hit.pressed = ctx.capture == id and ctx.pointer_down;
+    return hit;
+}
+
+fn item_width(ctx: *const Context, text: []const u8, close: bool, size: metrics.ControlSize) f32 {
+    const label = ctx.measure.?.label(.{}, text).width;
+    const padding: f32 = @floatFromInt(ctx.metrics.space(.md));
+    const close_width = if (ctx.metrics.unit == .cell) 1 else ctx.metrics.control_height(size);
+    return @ceil(label) + 2 * padding + (if (close) close_width else 0);
+}
+
+fn draw_tab(
+    ctx: *Context,
+    text: []const u8,
+    face: Face,
+    index: u32,
+    options: TabsOptions,
+    states: style.States,
+) Error!void {
+    const pixel = ctx.metrics.unit == .pixel;
+    var look = element.resolve(ctx, if (options.variant == .pill) .subtle else .tab, .none, states);
+    look.radius = if (options.variant == .pill) .pill else .none;
+    look.border = if (pixel and states.focus) .focus else .none;
+    if (states.focus) look.look.border = .focus;
+    var tag_bytes: [TAG_BYTES_MAX]u8 = undefined;
+    const tag = if (options.tag.len == 0)
+        ""
+    else
+        std.mem.print(&tag_bytes, "{s}.{d}", .{ options.tag, index }) catch "";
+    try element.styled_open(ctx, face.item.id, look, .{
+        .tag = tag,
+        .semantic = .tab,
+        .accessible_label = text,
+        .direction = .column,
+        .overlay_border = true,
+        .width = .{ .fixed = face.width },
+        .height = .{ .fixed = ctx.metrics.control_height(options.size) },
+    });
+    defer ctx.close();
+    const underline = options.variant == .underline and states.on and !states.disabled;
+    _ = try element.box_begin(ctx, @src(), .{
+        .width = .grow,
+        .height = .grow,
+        .align_y = .center,
+        .padding_x = .md,
+    });
+    _ = try element.label(ctx, @src(), text, .{
+        .color = look.text(),
+        .mods = .{ .underline = !pixel and (underline or states.focus) },
+        .wrap = .none,
+    });
+    if (face.close.id != .none) try draw_close(ctx, face.close, tag, options, states.disabled);
+    ctx.close();
+    if (pixel and underline) {
+        _ = try element.box_begin(ctx, @src(), .{
+            .width = .grow,
+            .height = .{ .fixed = @floatFromInt(ctx.metrics.border(.focus)) },
+            .fill = .accent,
+        });
+        ctx.close();
+    }
+}
+
+fn draw_close(
+    ctx: *Context,
+    hit: element.Interaction,
+    tab_tag: []const u8,
+    options: TabsOptions,
+    disabled: bool,
+) Error!void {
+    const close: command.Icon = .close;
+    var tag_bytes: [TAG_BYTES_MAX]u8 = undefined;
+    const tag = if (tab_tag.len == 0)
+        ""
+    else
+        std.mem.print(&tag_bytes, "{s}.close", .{tab_tag}) catch "";
+    const look = element.resolve(ctx, .icon, .none, hit.states(false, disabled));
+    try element.styled_open(ctx, hit.id, look, .{
+        .tag = tag,
+        .semantic = .button,
+        .accessible_label = "Close tab",
+        .width = .{ .fixed = ctx.metrics.control_height(options.size) },
+        .height = .grow,
+        .align_x = .center,
+        .align_y = .center,
+    });
+    _ = try element.label(ctx, @src(), close.glyph(), .{
+        .icon = close,
+        .color = look.text(),
+        .icon_size = .small,
+        .wrap = .none,
+    });
+    ctx.close();
+}
+
+/// Opens a named panel only for `index == selected`. Call `tab_panel_end` only on true.
+pub fn tab_panel_begin(
+    ctx: *Context,
+    src: SourceLocation,
+    selected: u32,
+    index: u32,
+    options: element.BoxOptions,
+) Error!bool {
+    if (index != selected) return false;
+    var panel = options;
+    if (panel.key == .none) panel.key = .{ .number = index };
+    panel.semantic = .group;
+    panel.direction = .column;
+    _ = try element.box_begin(ctx, src, panel);
+    return true;
+}
+
+pub const tab_panel_end = element.box_end;

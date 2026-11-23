@@ -1,0 +1,309 @@
+const std = @import("std");
+const chart = @import("chart.zig");
+const Canvas = @import("canvas.zig");
+const command = @import("command.zig");
+const context = @import("context.zig");
+const renderer = @import("renderer.zig");
+const Metrics = @import("metrics.zig").Metrics;
+const Testing = @import("testing.zig").Testing;
+const gpa = std.testing.allocator;
+const expect = std.testing.expect;
+const equal = std.testing.expectEqual;
+
+const FRAMES = [_]Metrics{ .cells(40, 20), .pixels(.{ .width = 400, .height = 300 }, 1) };
+const SERIES: []const chart.Series = &.{
+    .{ .name = "Apples", .y = &.{ 1, 3, 2 } },
+    .{ .name = "Pears", .y = &.{ 2, 4, 1 } },
+};
+const PIE: chart.Series = .{ .y = &.{ 5, 4, 1 } };
+
+const Screen = struct {
+    data: chart.Data,
+    options: chart.Options = .{ .axes = false },
+    result: chart.Result = .{},
+
+    pub fn run(screen: *Screen, ctx: *context.Context) chart.Error!void {
+        var options = screen.options;
+        options.tag = "chart";
+        screen.result = try chart.chart(ctx, @src(), screen.data, options);
+    }
+};
+
+fn has(record: []const u8, bytes: []const u8) bool {
+    return std.mem.find(u8, record, bytes) != null;
+}
+
+fn shape_commands(frame: command.Frame) usize {
+    var count: usize = 0;
+    for (frame.commands) |cmd| {
+        if (cmd.kind == .shape) count += 1;
+    }
+    return count;
+}
+
+test "ymui chart: all kinds record the expected marks and clip in cells and pixels" {
+    const cases = [_]struct {
+        screen: Screen,
+        count: usize,
+        kind: command.ShapeKind,
+        first_points: usize,
+    }{
+        .{
+            .screen = .{ .data = .{ .line = SERIES } },
+            .count = 2,
+            .kind = .polyline,
+            .first_points = 3,
+        },
+        .{
+            .screen = .{
+                .data = .{ .line = SERIES },
+                .options = .{ .axes = false, .smooth = true },
+            },
+            .count = 2,
+            .kind = .polyline,
+            .first_points = 9,
+        },
+        .{
+            .screen = .{ .data = .{ .area = SERIES } },
+            .count = 2,
+            .kind = .polygon,
+            .first_points = 6,
+        },
+        .{
+            .screen = .{
+                .data = .{ .area = SERIES },
+                .options = .{ .axes = false, .stacked = true },
+            },
+            .count = 2,
+            .kind = .polygon,
+            .first_points = 6,
+        },
+        .{
+            .screen = .{ .data = .{ .bar = SERIES } },
+            .count = 6,
+            .kind = .polygon,
+            .first_points = 4,
+        },
+        .{ .screen = .{ .data = .{ .bar = SERIES }, .options = .{
+            .axes = false,
+            .orientation = .horizontal,
+            .stacked = true,
+        } }, .count = 6, .kind = .polygon, .first_points = 4 },
+        .{
+            .screen = .{ .data = .{ .scatter = SERIES } },
+            .count = 6,
+            .kind = .circle,
+            .first_points = 0,
+        },
+        .{ .screen = .{ .data = .{ .scatter = SERIES }, .options = .{
+            .axes = false,
+            .point_mark = .square,
+        } }, .count = 6, .kind = .polygon, .first_points = 4 },
+        .{ .screen = .{ .data = .{ .scatter = SERIES }, .options = .{
+            .axes = false,
+            .point_mark = .triangle,
+        } }, .count = 6, .kind = .polygon, .first_points = 3 },
+        .{
+            .screen = .{ .data = .{ .pie = PIE } },
+            .count = 3,
+            .kind = .polygon,
+            .first_points = 18,
+        },
+        .{
+            .screen = .{ .data = .{ .donut = PIE } },
+            .count = 3,
+            .kind = .polygon,
+            .first_points = 34,
+        },
+        .{
+            .screen = .{ .data = .{ .sparkline = SERIES } },
+            .count = 2,
+            .kind = .polyline,
+            .first_points = 3,
+        },
+        .{
+            .screen = .{ .data = .{ .histogram = .{ .values = &.{ 0, 0.4, 2, 3 } } } },
+            .count = 2,
+            .kind = .polygon,
+            .first_points = 4,
+        },
+        .{ .screen = .{ .data = .{ .histogram = .{
+            .values = &.{ -5, 0, 1, 3 },
+            .edges = &.{ 0, 1, 3 },
+        } } }, .count = 2, .kind = .polygon, .first_points = 4 },
+        .{ .screen = .{ .data = .{ .heatmap = .{
+            .columns = 2,
+            .rows = 2,
+            .values = &.{ 0, 1, 2, 4 },
+        } } }, .count = 3, .kind = .polygon, .first_points = 4 },
+    };
+    for (FRAMES) |m| {
+        for (cases) |case| {
+            const ctx = try context.Context.create(gpa, .{});
+            defer ctx.destroy(gpa);
+            var testing: Testing = .init(gpa, m);
+            defer testing.deinit();
+            var screen = case.screen;
+            _ = try testing.settle(ctx, &screen);
+            const frame = try renderer.run_frame(ctx, &testing, &screen);
+            try equal(case.count, shape_commands(frame));
+            const area = screen.result.area;
+            const owner = ctx.box_of(ctx.find_tag("chart").?).?;
+            try expect(area.width > 0 and area.height > 0);
+            try expect(area.width <= owner.width and area.height <= owner.height);
+            try expect(has(testing.recorded(), "scissor_start"));
+            for (frame.commands) |cmd| {
+                if (cmd.kind != .shape) continue;
+                const shape = frame.shape(cmd.kind.shape);
+                try equal(case.kind, shape.kind);
+                const r: f32 = 3.01; // The pen and scatter markers can overlap the plot clip.
+                try expect(cmd.box.x >= owner.x + area.x - r);
+                try expect(cmd.box.y >= owner.y + area.y - r);
+                try expect(cmd.box.x + cmd.box.width <= owner.x + area.x + area.width + r);
+                try expect(cmd.box.y + cmd.box.height <= owner.y + area.y + area.height + r);
+            }
+            if (case.first_points != 0) try equal(case.first_points, frame.shapes[0].points.len);
+            if (screen.data == .area) {
+                try equal(screen.options.area_alpha, frame.shapes[0].paint.alpha);
+            }
+            if (screen.data == .sparkline) try equal(2 * m.line, area.height);
+            if (screen.data == .heatmap) {
+                try equal(0.25, frame.shapes[0].paint.alpha);
+                try equal(0.5, frame.shapes[1].paint.alpha);
+                try equal(1, frame.shapes[2].paint.alpha);
+            }
+        }
+    }
+}
+
+test "ymui chart: hover breaks ties by y, and one tab stop steps points in x order" {
+    const ctx = try context.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var testing: Testing = .init(gpa, FRAMES[1]);
+    defer testing.deinit();
+    testing.frame_ms = 0;
+    var screen: Screen = .{ .data = .{ .line = SERIES }, .options = .{
+        .title = "Fruit shipments",
+        .legend = .show,
+    } };
+    _ = try testing.settle(ctx, &screen);
+    const area = screen.result.area;
+    const id = ctx.find_tag("chart").?;
+    const owner = ctx.box_of(id).?;
+    try testing.push(.{ .motion = .{ .position = .{
+        .x = owner.x + area.x + area.width / 2 - 0.1,
+        .y = owner.y + area.y + 1,
+    } } });
+    const hovered = try renderer.run_frame(ctx, &testing, &screen);
+    try equal(chart.Hit{ .series = 1, .point = 1 }, screen.result.hovered.?);
+    try equal(500, hovered.wake_at_ms.?);
+    testing.clock_ms = 500;
+    _ = try renderer.run_frame(ctx, &testing, &screen);
+    try expect(has(testing.recorded(), "Pears: 4"));
+    try expect(has(testing.recorded(), "stroke=focus"));
+    try testing.press_key(.tab, .{});
+    _ = try renderer.run_frame(ctx, &testing, &screen);
+    try equal(id, ctx.focus);
+    try testing.press_key(.right, .{});
+    _ = try renderer.run_frame(ctx, &testing, &screen);
+    try equal(chart.Hit{ .series = 1, .point = 2 }, screen.result.hovered.?);
+    try testing.press_key(.left, .{});
+    _ = try renderer.run_frame(ctx, &testing, &screen);
+    try equal(chart.Hit{ .series = 1, .point = 1 }, screen.result.hovered.?);
+    try testing.push(.{ .motion = .{ .position = .{ .x = owner.x + 2, .y = owner.y } } });
+    _ = try renderer.run_frame(ctx, &testing, &screen);
+    try equal(null, screen.result.hovered);
+    screen.options.disabled = true;
+    try testing.move_to(ctx, "chart");
+    try testing.press_key(.right, .{});
+    _ = try renderer.run_frame(ctx, &testing, &screen);
+    try equal(null, screen.result.hovered);
+    try expect(!has(testing.recorded(), "stroke=focus"));
+}
+
+test "ymui chart: decimation keeps both extrema and records points in screen x order" {
+    var values: [chart.POINTS_PER_SERIES_MAX]f64 = @splat(0);
+    values[100] = 20;
+    values[101] = -20;
+    const series: [chart.SERIES_MAX]chart.Series = @splat(.{ .y = &values });
+    const ctx = try context.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var testing: Testing = .init(gpa, FRAMES[0]);
+    defer testing.deinit();
+    var screen: Screen = .{ .data = .{ .line = &series } };
+    _ = try testing.settle(ctx, &screen);
+    const frame = try renderer.run_frame(ctx, &testing, &screen);
+    try equal(chart.SERIES_MAX, shape_commands(frame));
+    try expect(frame.shape_points.len <= Canvas.POINTS_MAX);
+    for (frame.commands) |cmd| {
+        if (cmd.kind != .shape) continue;
+        const points = frame.points(frame.shape(cmd.kind.shape).points);
+        try expect(points.len <= 2 * 40);
+        var low = std.math.inf(f32);
+        var high = -low;
+        for (points, 0..) |point, i| {
+            low = @min(low, point.y);
+            high = @max(high, point.y);
+            if (i > 0) try expect(points[i - 1].x <= point.x);
+        }
+        try std.testing.expectApproxEqAbs(screen.result.area.height, high - low, 0.001);
+    }
+}
+
+test "ymui chart: a full heatmap keeps tiles beyond the first canvas" {
+    var values: [chart.SIDE_MAX * chart.SIDE_MAX]f64 = @splat(1);
+    values[0] = 0;
+    values[values.len - 1] = 0.5;
+    const ctx = try context.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var testing: Testing = .init(gpa, FRAMES[1]);
+    defer testing.deinit();
+    var screen: Screen = .{ .data = .{ .heatmap = .{
+        .columns = chart.SIDE_MAX,
+        .rows = chart.SIDE_MAX,
+        .values = &values,
+    } } };
+    _ = try testing.settle(ctx, &screen);
+    const frame = try renderer.run_frame(ctx, &testing, &screen);
+    try equal(values.len - 1, shape_commands(frame));
+    const area = screen.result.area;
+    const owner = ctx.box_of(ctx.find_tag("chart").?).?;
+    var found_corner = false;
+    for (frame.commands) |cmd| {
+        if (cmd.kind != .shape) continue;
+        const shape = frame.shape(cmd.kind.shape);
+        if (shape.paint.alpha != 0.5) continue;
+        found_corner = true;
+        try std.testing.expectApproxEqAbs(owner.y + area.y, cmd.box.y, 0.001);
+        try std.testing.expectApproxEqAbs(
+            owner.x + area.x + area.width,
+            cmd.box.x + cmd.box.width,
+            0.001,
+        );
+    }
+    try expect(found_corner);
+}
+
+test "ymui chart: empty charts describe themselves and take no focus" {
+    for (FRAMES) |m| {
+        const ctx = try context.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var testing: Testing = .init(gpa, m);
+        defer testing.deinit();
+        var screen: Screen = .{ .data = .{ .line = &.{.{ .y = &.{} }} } };
+        _ = try testing.settle(ctx, &screen);
+        try testing.press_key(.tab, .{});
+        const frame = try renderer.run_frame(ctx, &testing, &screen);
+        try expect(has(testing.recorded(), "No data"));
+        try equal(0, shape_commands(frame));
+        try equal(null, screen.result.hovered);
+        const id = ctx.find_tag("chart").?;
+        try expect(ctx.focus != id);
+        for (frame.data) |data| {
+            if (data.id != id) continue;
+            try equal(command.Semantic.image, data.semantic);
+            try expect(has(frame.bytes(data.label), "1 series; No data"));
+            break;
+        } else return error.MissingChartSemantics;
+    }
+}

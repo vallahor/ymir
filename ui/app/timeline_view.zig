@@ -43,6 +43,8 @@ const find_file = @import("timeline_find.zig");
 const Marks = find_file.Marks;
 pub const Find = find_file.Find;
 const markdown = @import("markdown.zig");
+const rich_block = @import("rich_block.zig");
+const rich_view = @import("rich_block_view.zig");
 
 const wire = ymir_client.wire;
 const timeline_file = ymir_client.timeline;
@@ -93,6 +95,8 @@ pub const LineKind = enum(u8) {
     quote,
     table_head,
     table_body,
+    rich_block,
+    rich_failure,
     work,
     /// The one line of a tool call, a command or a file change.
     tool,
@@ -139,6 +143,11 @@ pub const Line = struct {
     cell_width: f32 = 0,
     /// Source offset of the opening fence or the table header.
     block_start: u32 = 0,
+    rich: union(enum) {
+        none,
+        block: struct { info: rich_block.Info, index: u8 },
+        failure: struct { info: rich_block.Info, reason: rich_block.Reason },
+    } = .none,
 };
 
 /// What the wrap of a message needs.
@@ -157,6 +166,7 @@ pub const Layout = struct {
 const RowLines = struct {
     /// The row's revision in the timeline.
     revision: u32 = 0,
+    rich_hash: ?u64 = null,
     fence_changed: bool = false,
     bubble_text_width: f32 = 0,
     start: u32 = 0,
@@ -234,6 +244,14 @@ pub const View = struct {
     web_bytes: [markdown.WebUrl.BYTES_MAX + 1]u8 = undefined,
     web_len: u16 = 0,
     copied_fence: ?struct { key: BlockKey, until_ms: u64 } = null,
+    chat_rich_blocks: bool = true,
+    rich_enabled: bool = true,
+    rich_cache: rich_view.Cache = .{},
+    rich_export_enabled: bool = false,
+    rich_export: ?rich_view.ExportRequest = null,
+    rich_wheels: rich_view.WheelRouter = .{},
+    rich_reset: bool = false,
+    rich_count: u32 = 0,
     stats: FrameStats = .{},
     working_since_ms: ?u64 = null,
     follow_requested: bool = false,
@@ -260,7 +278,15 @@ pub const View = struct {
         return view.web_bytes[0..len :0];
     }
 
+    /// Consume once after the frame, before its text is released.
+    pub fn take_rich_export(view: *View) ?rich_view.ExportRequest {
+        const request = view.rich_export;
+        view.rich_export = null;
+        return request;
+    }
+
     pub fn deinit(view: *View, gpa: Allocator) void {
+        view.rich_cache.clear(gpa);
         view.unwrapped.deinit(gpa);
         view.grids.deinit(gpa);
         view.rows.deinit(gpa);
@@ -282,6 +308,7 @@ pub const View = struct {
         view.copy_pending = false;
         view.copied_fence = null;
         view.link_epoch +%= 1;
+        view.rich_reset = true;
         view.web_len = 0;
         view.shift = 0;
         view.forget();
@@ -292,6 +319,7 @@ pub const View = struct {
         view.last_list = .none;
         view.pixel_first = 0;
         view.pixel_offset = 0;
+        view.rich_count = 0;
         view.rows.clearRetainingCapacity();
         view.line_starts.clearRetainingCapacity();
         view.starts_valid = 0;
@@ -410,6 +438,8 @@ pub const View = struct {
             .quote,
             .table_head,
             .table_body,
+            .rich_block,
+            .rich_failure,
             => false,
         };
     }
@@ -452,12 +482,19 @@ pub const View = struct {
         layout: Layout,
     ) Allocator.Error!void {
         view.stats = .{};
+        if (view.rich_reset) {
+            view.rich_cache.clear(gpa);
+            view.rich_reset = false;
+        }
         // A half-built cache is not right: the next frame lays out every row.
         errdefer view.forget();
         const count = timeline.row_count();
         const measure_changed = layout.measure.generation != view.measure_generation or
             layout.user_mark != view.user_mark or layout.pixel_scale != view.pixel_scale;
-        if (layout.width != view.wrap_width or measure_changed or view.rows.items.len > count) {
+        if (layout.width != view.wrap_width or measure_changed or view.rows.items.len > count or
+            view.rich_enabled != view.chat_rich_blocks)
+        {
+            view.rich_enabled = view.chat_rich_blocks;
             view.forget();
             view.wrap_width = layout.width;
             view.user_mark = layout.user_mark;
@@ -552,6 +589,7 @@ pub const View = struct {
         view.rows.items[index] = .{};
         if (old.laid) {
             for (view.cached.items[old.start..][0..old.count]) |line| {
+                if (line.kind == .rich_block) view.rich_count -= 1;
                 if (line.kind == .table_head) {
                     _ = view.grids.remove(.{ .row = index, .start = line.start });
                 }
@@ -571,6 +609,10 @@ pub const View = struct {
             view.cached.shrinkRetainingCapacity(start + LINES_MAX);
         }
         var entry = fresh_key;
+        entry.rich_hash = view.rows.items[index].rich_hash;
+        for (view.cached.items[start..]) |line| {
+            if (line.kind == .rich_block) view.rich_count += 1;
+        }
         entry.foldable = row.kind == .tool_call and row.state != .failed and row.patch.len == 0;
         entry.empty_message = row.kind == .agent_message and row.body.len == 0 and
             row.extra.len == 0;
@@ -649,7 +691,10 @@ pub const View = struct {
     }
 
     fn content_offset(view: *View, ctx: *const Context, first: u32) f32 {
-        if (ctx.metrics.unit == .cell) return @as(f32, @floatFromInt(first)) * ctx.metrics.line;
+        const cells = ctx.metrics.unit == .cell;
+        if (cells and view.rich_count == 0) {
+            return @as(f32, @floatFromInt(first)) * ctx.metrics.line;
+        }
         if (!std.meta.eql(view.pixel_chat, ctx.metrics.chat)) {
             view.invalidate_offset(0);
             view.pixel_chat = ctx.metrics.chat;
@@ -662,7 +707,7 @@ pub const View = struct {
         }
         // Anchor the following content, not the outline of a truncated bubble.
         // Its first remaining line gets a new top edge that was not in the prefix sum.
-        const leading_edge: f32 = if (first < view.line_count()) edge: {
+        const leading_edge: f32 = if (!cells and first < view.line_count()) edge: {
             const line = view.line_at(first);
             if (line.kind == .user and !line.first) break :edge bubble_edge(ctx, false);
             break :edge 0;
@@ -750,6 +795,8 @@ pub const View = struct {
         var block_start: u32 = 0;
         var cell_width: f32 = 0;
         var lines: markdown.Lines = .init(row.body, !user);
+        var block_index: u8 = 0;
+        var diagnostic: ?Line = null;
         while (lines.next()) |line| {
             if (view.cached.items.len - before >= LINES_MAX) break;
             const part = lines.bytes(line);
@@ -763,10 +810,51 @@ pub const View = struct {
             var width = layout.width;
             const runs: []const text_wrap.Run = switch (line.kind) {
                 .fence => {
-                    if (!lines.in_code) continue;
+                    if (!lines.in_code) {
+                        if (diagnostic) |failure| try view.cached.append(gpa, failure);
+                        diagnostic = null;
+                        continue;
+                    }
                     const language = std.mem.trim(u8, part, " `\t");
                     block_start = line.start;
                     base.block_start = block_start;
+                    if (view.rich_enabled and block_index < rich_view.BLOCKS_PER_ROW_MAX) {
+                        const word = std.mem.trim(u8, std.mem.trimStart(u8, part, " `"), " \t");
+                        if (rich_block.info_of(word)) |info| {
+                            if (lines.closed_fence(LINES_MAX)) |fence| {
+                                const from = lines.position;
+                                base.start = from;
+                                base.len = fence.end - from;
+                                base.rich = .{ .block = .{ .info = info, .index = block_index } };
+                                block_index += 1;
+                                const entry = &view.rows.items[row.index];
+                                if (entry.rich_hash == null) {
+                                    entry.rich_hash = std.hash.Wyhash.hash(0, row.body);
+                                }
+                                const parsed = view.rich_result(gpa, row, base);
+                                if (parsed.* == .failed) {
+                                    const failure = parsed.failed;
+                                    diagnostic = .{
+                                        .row = row.index,
+                                        .kind = .rich_failure,
+                                        .start = failure.line,
+                                        .len = failure.column,
+                                        .rich = .{ .failure = .{
+                                            .info = failure.info,
+                                            .reason = failure.reason,
+                                        } },
+                                    };
+                                    base.start = line.start;
+                                    base.rich = .none;
+                                } else {
+                                    base.kind = .rich_block;
+                                    try view.cached.append(gpa, base);
+                                    lines = fence.after;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     base.kind = .language;
                     base.fence_icon = fence_icon(language);
                     base.start += @intCast(language.ptr - part.ptr);
@@ -891,6 +979,20 @@ pub const View = struct {
     }
 
     /// The lines of `content` wrapped at `width`: `base` with each piece.
+    fn rich_result(
+        view: *View,
+        gpa: Allocator,
+        row: RowView,
+        line: Line,
+    ) *const rich_block.Result {
+        const block = line.rich.block;
+        return view.rich_cache.get(gpa, .{
+            .row = row.index,
+            .text_hash = view.rows.items[row.index].rich_hash.?,
+            .block = block.index,
+        }, block.info, row.body[line.start..][0..line.len]);
+    }
+
     fn add_pieces(
         view: *View,
         gpa: Allocator,
@@ -1190,10 +1292,17 @@ const Band = struct {
 /// separator before a message has no ink; the preceding action row or run owns its gap.
 fn band(view: *const View, ctx: *const Context, index: u32) Band {
     const n = view.line_count();
-    if (ctx.metrics.unit == .cell or index == n) return .{ .body = ctx.metrics.line };
+    if (index == n) return .{ .body = ctx.metrics.line };
+    const line = view.line_at(index);
+    const rich_height = if (line.kind == .rich_block)
+        rich_view.height(ctx, view.wrap_width, line.rich.block.info)
+    else
+        0;
+    if (ctx.metrics.unit == .cell) {
+        return .{ .body = if (rich_height > 0) rich_height else ctx.metrics.line };
+    }
     const s = &ctx.metrics.chat;
     const scale = rich_scale(ctx);
-    const line = view.line_at(index);
     const prev: ?Line = if (index > 0) view.line_at(index - 1) else null;
     const next: ?Line = if (index + 1 < n) view.line_at(index + 1) else null;
     const new_row = prev == null or prev.?.row != line.row;
@@ -1223,6 +1332,7 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
         },
         .language => b.body = rich.FENCE_HEADER * scale,
         .code => b.body = rich.MONO_PITCH * scale,
+        .rich_block => b.body = rich_height,
         .table_head, .table_body => b.body += 2 * rich.TABLE_PAD_Y * scale,
         .note => b.after = s.notice,
         .heading => {
@@ -1236,6 +1346,7 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
     }
     const message = switch (line.kind) {
         .text, .list, .rule, .heading, .code, .language, .quote, .table_head, .table_body => true,
+        .rich_block, .rich_failure => true,
         else => false,
     };
     if (message) {
@@ -1383,18 +1494,23 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         null
     else
         view.reveal(count);
-    var window = try ymui.scroll.scroll_list_begin(ctx, @src(), count, .{
-        .tag = "timeline",
-        .rows = row_budget,
-        .row_height = height / @as(f32, @floatFromInt(row_budget)),
-        .width = .{ .fixed = width },
-        .force_reveal = view.follow_requested or force,
-        .reveal = reveal,
-        .measured = if (cells) null else .{
-            .last_first = first_ending_at(view, ctx, count - 1, height),
-            .reveal_first = if (reveal) |r| first_ending_at(view, ctx, r, height) else 0,
-        },
-    });
+    const measured_rows = !cells or view.rich_count > 0;
+    const wheel_mask = view.rich_wheels.mask_outer(ctx, view.last_list);
+    var window = window: {
+        defer rich_view.WheelRouter.unmask_inner(ctx, wheel_mask);
+        break :window try ymui.scroll.scroll_list_begin(ctx, @src(), count, .{
+            .tag = "timeline",
+            .rows = row_budget,
+            .row_height = height / @as(f32, @floatFromInt(row_budget)),
+            .width = .{ .fixed = width },
+            .force_reveal = view.follow_requested or force,
+            .reveal = reveal,
+            .measured = if (!measured_rows) null else .{
+                .last_first = first_ending_at(view, ctx, count - 1, height),
+                .reveal_first = if (reveal) |r| first_ending_at(view, ctx, r, height) else 0,
+            },
+        });
+    };
     const measured = view.content_offset(ctx, window.first);
     const density = ctx.metrics.density;
     const snap = !cells and density > 0;
@@ -1415,7 +1531,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         try ctx.open(try ctx.make_id(@src(), .none), content, .{});
     }
     view.follow_requested = false;
-    if (!cells) {
+    if (measured_rows) {
         window.end = window.first;
         var used = view.drawn_origin;
         while (window.end < count and used < height) : (window.end += 1)
@@ -1466,6 +1582,41 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         const b = band(view, ctx, index);
         try vertical_gap(ctx, @src(), index, b.before);
         if (b.body == 0) {
+            try vertical_gap(ctx, @src(), index, b.after);
+            continue;
+        }
+        if (line.kind == .rich_block) {
+            const parsed = view.rich_result(gpa, row, line);
+            const key = (@as(u64, row.index) << 32) | line.block_start;
+            view.rich_wheels.add(try rich_view.draw(ctx, @src(), parsed, .{
+                .key = .{ .number = key ^ (view.link_epoch *% 0x9e3779b97f4a7c15) },
+                .width = width,
+                .height = b.body,
+                .source = row.body[line.start..][0..line.len],
+                .focus = options.focused and view.cursor == line.row,
+                .export_request = if (view.rich_export_enabled and ctx.metrics.unit == .pixel)
+                    &view.rich_export
+                else
+                    null,
+            }));
+            try vertical_gap(ctx, @src(), index, b.after);
+            continue;
+        }
+        if (line.kind == .rich_failure) {
+            const failure: rich_block.Failure = .{
+                .info = line.rich.failure.info,
+                .reason = line.rich.failure.reason,
+                .line = line.start,
+                .column = line.len,
+            };
+            var bytes: [128]u8 = undefined;
+            var writer: std.Io.Writer = .fixed(&bytes);
+            failure.write(&writer) catch unreachable;
+            _ = try ymui.label(ctx, @src(), writer.buffered(), .{
+                .key = .{ .number = index },
+                .color = .muted,
+                .wrap = .none,
+            });
             try vertical_gap(ctx, @src(), index, b.after);
             continue;
         }
@@ -1987,7 +2138,7 @@ fn part_of(line: Line, row: RowView) []const u8 {
         => block_of(row)[line.start..][0..line.len],
         .failure => row.extra[line.start..][0..line.len],
         // A count, not a part of a text.
-        .more => "",
+        .more, .rich_failure => "",
         else => row.body[line.start..][0..line.len],
     };
 }
@@ -2204,6 +2355,7 @@ fn draw_line(
             }
         },
         .user => unreachable, // A bubble holds all its visible lines.
+        .rich_block, .rich_failure => unreachable, // The list draws these bands directly.
         .quote => {
             _ = try ymui.label(ctx, @src(), "│ ", .{ .color = .faint, .wrap = .none });
             try draw_inline(marks, ctx, site, diff, part, line.piece_start, line.piece_end);

@@ -13,6 +13,7 @@ pub const Display = struct {
     reduce_motion: bool = false,
     log_drag: bool = false,
     hover_fades: bool = false,
+    chat_rich_blocks: bool = true,
     font_scale_percent: u16 = 100,
 
     /// The options of the ymui context: reduced motion.

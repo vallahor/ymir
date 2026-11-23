@@ -11,6 +11,8 @@ const std = @import("std");
 const popup_shadow = @import("popup_shadow.zig");
 const ymui = @import("ymui");
 const font = @import("font.zig");
+const raster = @import("raster.zig");
+pub const ImageStore = @import("image_store.zig");
 
 const assert = std.debug.assert;
 const Frame = ymui.Frame;
@@ -24,6 +26,11 @@ const Area = font.Area;
 
 /// The deepest nesting of clips: Clay nests one per scroll area.
 pub const CLIP_DEPTH_MAX = 32;
+const SHAPE_TILES_MAX = 512;
+const SHAPE_WORK_MAX = 32 * 1024 * 1024;
+comptime {
+    assert(raster.SIDE_MAX <= font.GLYPH_SIDE_MAX);
+}
 /// The width of a bar caret and the height of an underline caret, in logical pixels.
 pub const CARET_PIXELS: f32 = 2;
 const UI_LEADING_POINTS: f32 = 5;
@@ -72,6 +79,15 @@ pub const PixelRect = struct {
 
 fn to_pixel(value: f32, density: f32) i32 {
     return @intFromFloat(@round(std.math.clamp(value * density, -COORDINATE_MAX, COORDINATE_MAX)));
+}
+
+/// The nearest turn step of the atlas to a clockwise rotation in radians.
+pub fn turn_of(rotation: f32) u5 {
+    if (!std.math.isFinite(rotation)) return 0;
+    const steps = @as(f32, font.TURN_STEPS);
+    const turns = @mod(@round(rotation / (2 * std.math.pi) * steps), steps);
+    assert(turns >= 0 and turns < steps);
+    return @intFromFloat(turns);
 }
 
 /// Round the baseline, not the slot edges. An odd spare pixel goes below the capitals.
@@ -190,7 +206,30 @@ pub const Resources = struct {
     atlas: *font.Atlas,
     /// Counts the missing-glyph boxes (tofu) drawn, when set: a check of the fonts.
     notdef_drawn: ?*u32 = null,
+    images: ?Images = null,
 };
+
+/// One store borrowed during paint. Backends resolve and consume images synchronously.
+pub const Images = struct { store: *ImageStore, gpa: std.mem.Allocator };
+
+/// Convert a normalized crop into source pixels. An empty or non-finite crop cannot draw.
+pub fn source_rect(size: ImageStore.Dimensions, uv: Rect) ?Rect {
+    if (!std.math.isFinite(uv.x) or !std.math.isFinite(uv.y)) return null;
+    if (!std.math.isFinite(uv.width) or !std.math.isFinite(uv.height)) return null;
+    const width: f32 = @floatFromInt(size.width);
+    const height: f32 = @floatFromInt(size.height);
+    const left = std.math.clamp(uv.x, 0, 1);
+    const top = std.math.clamp(uv.y, 0, 1);
+    const right = std.math.clamp(uv.x + uv.width, 0, 1);
+    const bottom = std.math.clamp(uv.y + uv.height, 0, 1);
+    if (right <= left or bottom <= top) return null;
+    return .{
+        .x = left * width,
+        .y = top * height,
+        .width = (right - left) * width,
+        .height = (bottom - top) * height,
+    };
+}
 
 /// Paints `frame` and its caret on `backend`, which has `fill(PixelRect, Rgba)`,
 /// `clip(?PixelRect)`, `upload(*const font.Atlas, font.Area)` (the atlas area changed),
@@ -258,6 +297,8 @@ pub fn Painter(comptime Backend: type) type {
         scale: Scale,
         clips: [CLIP_DEPTH_MAX]PixelRect = undefined,
         depth: u8 = 0,
+        shape_tiles: u16 = 0,
+        shape_work: u32 = 0,
 
         pub const Error = Backend.Error || error{ ClipTooDeep, ClipUnbalanced };
 
@@ -508,7 +549,7 @@ pub fn Painter(comptime Backend: type) type {
                     for (span.first..@as(usize, span.first) + span.count) |k| {
                         const rgba = layers.COLORS[k];
                         const cp = layers.FIRST + @as(u21, @intCast(k));
-                        try p.icon_layer(command.box, .files, cp, px, 0, .{
+                        try p.icon_layer(command.box, .files, cp, px, 0, 0, .{
                             .r = @truncate(rgba >> 24),
                             .g = @truncate(rgba >> 16),
                             .b = @truncate(rgba >> 8),
@@ -521,7 +562,8 @@ pub fn Painter(comptime Backend: type) type {
                         break :bias @max(0, small.cap - small.x_height) / 4;
                     } else 0;
                     const cp = @import("icon.zig").codepoint(item.icon);
-                    try p.icon_layer(command.box, .lucide, cp, px, bias, payload.color);
+                    const turn = turn_of(item.rotation);
+                    try p.icon_layer(command.box, .lucide, cp, px, bias, turn, payload.color);
                 }
                 return;
             };
@@ -579,14 +621,23 @@ pub fn Painter(comptime Backend: type) type {
             codepoint: u21,
             px: u16,
             bias: f32,
+            /// Of font.TURN_STEPS, clockwise; only a thin icon turns.
+            turn: u5,
             color: Rgba,
         ) Error!void {
+            if (turn != 0) assert(face == .lucide);
             const density = p.scale.density;
             const em: f32 = @floatFromInt(px);
             const x = (slot.x + slot.width / 2) * density - em / 2;
             const pen = font.GlyphPen.at(std.math.clamp(x, -COORDINATE_MAX, COORDINATE_MAX));
             const fonts = p.resources.fonts;
-            const entry = p.resources.atlas.icon_at(fonts, face, codepoint, px, pen.phase);
+            const atlas = p.resources.atlas;
+            // A turned bitmap has no subpixel phases: it starts at the nearest pixel.
+            const entry = if (turn == 0)
+                atlas.icon_at(fonts, face, codepoint, px, pen.phase)
+            else
+                atlas.icon_turned(fonts, codepoint, px, turn);
+            const pen_x = if (turn == 0) pen.x else pen.nearest;
             if (entry.area.is_empty()) return;
             const middle = (slot.y + slot.height / 2) * density;
             const y = switch (face) {
@@ -596,18 +647,122 @@ pub fn Painter(comptime Backend: type) type {
             const origin: i32 = @intFromFloat(std.math.clamp(y, -COORDINATE_MAX, COORDINATE_MAX));
             try p.upload();
             try p.backend.image(entry.area, .{
-                .x = pen.x + entry.offset_x,
+                .x = pen_x + entry.offset_x,
                 .y = origin + entry.offset_y,
                 .width = entry.area.width,
                 .height = entry.area.height,
             }, color);
         }
 
-        /// No images yet: the box shows its color.
-        pub fn image(p: *P, _: *const Frame, command: *const Command, payload: anytype) Error!void {
+        pub fn shape(
+            p: *P,
+            frame: *const Frame,
+            item: *const Command,
+            index: ymui.command.ShapeIndex,
+        ) Error!void {
+            const density = p.scale.density;
+            const origin: ymui.metrics.Point = .{
+                .x = item.box.x * density,
+                .y = item.box.y * density,
+            };
+            var visible = shape_pixels(item.box, density);
+            const size = p.scale.logical;
+            const window: Rect = .{ .width = size.width, .height = size.height };
+            visible = visible.intersect(pixel_rect(window, density));
+            if (p.depth > 0) visible = visible.intersect(p.clips[p.depth - 1]);
+            if (visible.is_empty()) return;
+            const path = frame.shape(index);
+            const points = frame.points(path.points);
+            if (path.fill.a > 0) try p.shape_pass(visible, origin, path, points, .fill);
+            if (path.stroke.a > 0 and path.paint.width > 0)
+                try p.shape_pass(visible, origin, path, points, .stroke);
+        }
+
+        fn shape_pass(
+            p: *P,
+            visible: PixelRect,
+            origin: ymui.metrics.Point,
+            path: ymui.command.Shape,
+            points: []const ymui.metrics.Point,
+            pass: raster.Pass,
+        ) Error!void {
+            const right = visible.x + visible.width;
+            const bottom = visible.y + visible.height;
+            const color = if (pass == .fill) path.fill else path.stroke;
+            var x = visible.x;
+            var y = visible.y;
+            for (0..SHAPE_TILES_MAX) |_| {
+                if (p.shape_tiles == SHAPE_TILES_MAX or y >= bottom) return;
+                p.shape_tiles += 1;
+                const tile: raster.Tile = .{
+                    .origin = .{
+                        .x = @as(f32, @floatFromInt(x)) - origin.x,
+                        .y = @as(f32, @floatFromInt(y)) - origin.y,
+                    },
+                    .width = @intCast(@min(right - x, raster.SIDE_MAX)),
+                    .height = @intCast(@min(bottom - y, raster.SIDE_MAX)),
+                    .density = p.scale.density,
+                };
+                if (p.shape_tile(points, path.paint, pass, tile)) |area| {
+                    try p.upload();
+                    try p.backend.image(area, .{
+                        .x = x,
+                        .y = y,
+                        .width = tile.width,
+                        .height = tile.height,
+                    }, color);
+                }
+                x += tile.width;
+                if (x == right) {
+                    x = visible.x;
+                    y += tile.height;
+                }
+            }
+        }
+
+        noinline fn shape_tile(
+            p: *P,
+            points: []const ymui.metrics.Point,
+            ink: ymui.command.ShapePaint,
+            pass: raster.Pass,
+            tile: raster.Tile,
+        ) ?Area {
+            const atlas = p.resources.atlas;
+            const key = raster.key(points, ink, pass, tile);
+            if (atlas.entries.get(.{ .canvas_tile = key })) |entry| return entry.area;
+            const cost = @as(usize, tile.height) * raster.SAMPLES * (points.len + tile.width);
+            if (cost > SHAPE_WORK_MAX - p.shape_work) return null;
+            p.shape_work += @intCast(cost);
+            var mask: raster.Mask = undefined;
+            var scan: ymui.renderer.ShapeRow = .{};
+            const alpha = raster.coverage(&mask, &scan, points, ink, pass, tile);
+            return atlas.store_canvas_tile(key, tile.width, tile.height, alpha);
+        }
+
+        pub fn image(
+            p: *P,
+            frame: *const Frame,
+            command: *const Command,
+            payload: ymui.command.Image,
+        ) Error!void {
             const rect = pixel_rect(command.box, p.scale.density);
-            if (rect.is_empty() or payload.color.a == 0) return;
-            try p.backend.fill(rect, payload.color);
+            const visible = if (p.depth == 0) rect else rect.intersect(p.clips[p.depth - 1]);
+            if (@hasDecl(Backend, "draw_source")) {
+                if (!visible.is_empty()) if (p.resources.images) |images| {
+                    if (payload.source) |source| {
+                        if (try p.backend.draw_source(images, source, payload.uv, rect)) return;
+                    }
+                };
+            }
+            if (ymui.renderer.image_fallback(command, payload, .pixel)) |fallback| {
+                const axes = fallback.clip.kind.scissor_start;
+                try p.rectangle(frame, &fallback.fill, fallback.fill.kind.rectangle);
+                try p.scissor_start(frame, &fallback.clip, axes);
+                try p.text(frame, &fallback.caption, fallback.caption.kind.text);
+                try p.scissor_end(frame, &fallback.clip, {});
+            } else if (!visible.is_empty() and payload.color.a != 0) {
+                try p.backend.fill(rect, payload.color);
+            }
         }
 
         fn composer_hill(p: *P, box: Rect, hill: ymui.command.ComposerHill) Error!void {
@@ -726,6 +881,14 @@ pub fn Painter(comptime Backend: type) type {
             };
         }
     };
+}
+
+fn shape_pixels(box: Rect, density: f32) PixelRect {
+    const left = to_pixel(@floor(box.x * density), 1);
+    const top = to_pixel(@floor(box.y * density), 1);
+    const right = to_pixel(@ceil((box.x + box.width) * density), 1);
+    const bottom = to_pixel(@ceil((box.y + box.height) * density), 1);
+    return .{ .x = left, .y = top, .width = right - left, .height = bottom - top };
 }
 
 fn is_hairline(frame: *const Frame, command: *const Command) bool {

@@ -34,8 +34,11 @@ const Driver = ymui.testing.Driver(Renderer);
 const Image = gui.png.Image;
 const discover = ymir_client.discover;
 const link = ymir_app.link;
+const rich_view = ymir_app.rich_block_view;
+const toasts = ymir_app.toasts;
 const wire = ymir_client.wire;
 const headless_run = @import("headless_run.zig");
+const rich_export = @import("rich_export.zig");
 const Startup = @import("startup.zig").Session;
 
 /// The debug log of a Debug build (ymui logs each handled key) is noise for a window.
@@ -49,12 +52,15 @@ const USAGE =
     \\       ymir (--gallery | --fixture FILE) [--frames N] [--metrics] [--size WxH] [DISPLAY]
     \\       ymir (--gallery | --fixture FILE) --capture FILE [--size WxH] [--scale N] [--frames N]
     \\            [DISPLAY]
-    \\       --gallery takes [--page NAME]: one kit page (forms, values, choices, actions)
+    \\       --gallery takes [--page NAME]: one kit page (forms, values, choices, actions, canvas,
+    \\       tables, charts, plots, themes, overlays, chat, content, structure, images,
+    \\       data, shell, panels)
     \\       ymir --conformance [--size WxH] [--scale N]
     \\       ymir --diff A B [--out FILE] [--tolerance N] [--changed-max N]
     \\       ymir --headless SCRIPT [-c | --new | --session ID] [--fixture FILE] [DISPLAY] [FOLDER]
     \\-c, --continue: open the most recent session in FOLDER, if one exists.
     \\DISPLAY: [--reduce-motion] [--hover-fades] [--font-scale PERCENT]
+    \\         [--no-rich-blocks]
     \\
 ;
 /// The project folder and the server binary's path.
@@ -282,6 +288,8 @@ fn options_of(args: []const []const u8) error{Usage}!Arguments {
             options.paint_mode = .full;
         } else if (std.mem.eql(u8, arg, "--hover-fades")) {
             options.display.hover_fades = true;
+        } else if (std.mem.eql(u8, arg, "--no-rich-blocks")) {
+            options.display.chat_rich_blocks = false;
         } else if (std.mem.eql(u8, arg, "--reduce-motion")) {
             options.display.reduce_motion = true;
         } else if (!folder_given and !std.mem.startsWith(u8, arg, "-")) {
@@ -344,6 +352,9 @@ fn show(
         var renderer: Renderer = undefined;
         try renderer.init(gpa, io, window_options(title, options));
         defer renderer.deinit();
+        if (@TypeOf(screen) == *ymui.gallery.Gallery) {
+            try prepare_gallery_image(&renderer, &screen.kit);
+        }
         const ctx = try ymui.Context.create(gpa, options.display.context_options());
         defer ctx.destroy(gpa);
         var report: gui.frame_stats.Report = .{ .out = err_out, .memory = memory };
@@ -354,6 +365,9 @@ fn show(
     };
     var driver: Driver = try offscreen(gpa, io, title, options);
     defer close_offscreen(&driver);
+    if (@TypeOf(screen) == *ymui.gallery.Gallery) {
+        try prepare_gallery_image(&driver.inner, &screen.kit);
+    }
     const ctx = try ymui.Context.create(gpa, options.display.context_options());
     defer ctx.destroy(gpa);
     var frames: u32 = 0;
@@ -379,6 +393,29 @@ fn show(
     return 0;
 }
 
+fn prepare_gallery_image(renderer: *Renderer, kit: *ymui.GalleryKit) !void {
+    if (kit.page != .images) return;
+    const gpa = renderer.gpa;
+    const colors = [3][4]u8{
+        .{ 36, 114, 174, 255 }, .{ 255, 177, 78, 255 }, .{ 67, 178, 143, 255 },
+    };
+    var sample: Image = try .init(gpa, 120, 60);
+    defer sample.deinit(gpa);
+    for (0..60) |y| {
+        for (0..120) |x| {
+            const band = @mod(@divFloor(x + 2 * y, 40), colors.len);
+            sample.pixel(@intCast(x), @intCast(y)).* = colors[band];
+        }
+    }
+    var encoded: std.Io.Writer.Allocating = .init(gpa);
+    defer encoded.deinit();
+    try gui.png.encode(gpa, sample, &encoded.writer);
+    const id = try renderer.register_image(encoded.written());
+    kit.image_source = id;
+    const info = renderer.images.info(id).?;
+    if (info == .ready) kit.image_size = info.ready.size();
+}
+
 /// The real renderer offscreen, with scripted events and the frame clock.
 fn offscreen(gpa: std.mem.Allocator, io: std.Io, title: [:0]const u8, options: Arguments) !Driver {
     var driver: Driver = .{ .inner = undefined, .script = .{ .gpa = gpa } };
@@ -402,10 +439,7 @@ fn close_offscreen(driver: *Driver) void {
 fn write_png(gpa: std.mem.Allocator, io: std.Io, path: []const u8, image: Image) !void {
     const file = try std.Io.Dir.cwd().createFile(io, path, .{});
     defer file.close(io);
-    var buffer: [64 << 10]u8 = undefined;
-    var file_writer = file.writer(io, &buffer);
-    try gui.png.encode(gpa, image, &file_writer.interface);
-    try file_writer.interface.flush();
+    try rich_export.write_png_file(gpa, io, file, image);
 }
 
 fn read_png(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Image {
@@ -633,6 +667,9 @@ fn app_screen(
         .{ .root = project_folder };
     var app: App = .init(gpa);
     defer app.deinit();
+    app.view.chat_rich_blocks = options.display.chat_rich_blocks and
+        persistence.state.settings.chat_rich_blocks;
+    app.view.rich_export_enabled = true;
     app.set_project(std.fs.path.basename(project_folder));
     link.host_notice(&app, hello.server_info, ymir_client.client.BUILD_ID);
     // The window starts with the keys in the prompt; its skills have their own menu.
@@ -656,6 +693,7 @@ fn app_screen(
     try app_loop(&renderer, ctx, &app, &client, &arena_state, project, .{
         .frames_max = options.frames_max,
         .report = report_or_null,
+        .project_folder = project_folder,
     });
     persistence.save_on_exit(io, gpa, &app, project_folder);
     try report.finish();
@@ -665,6 +703,7 @@ fn app_screen(
 const Loop = struct {
     frames_max: ?u32,
     report: ?*gui.frame_stats.Report,
+    project_folder: []const u8,
 };
 
 /// The frame loop of the app screen. It draws when an event came, a timer is due or the host
@@ -700,8 +739,17 @@ fn app_loop(
                     std.log.warn("Could not open web link: {s}", .{sdl_error});
                 }
             }
+            const export_request = app.view.take_rich_export();
+            if (export_request) |request| {
+                var path: [toasts.PATH_BYTES_MAX]u8 = undefined;
+                _ = rich_export.export_block(renderer, ctx, app, &frame, request, .{
+                    .project_folder = loop.project_folder,
+                    .now_ms = renderer.now_ms(),
+                    .path = &path,
+                });
+            }
             schedule = .after_frame(&frame, renderer.now_ms());
-            pending = if (app.intent != .none)
+            pending = if (app.intent != .none or export_request != null)
                 .intent
             else if (frames_max != null) .forced else null;
             frames += 1;
