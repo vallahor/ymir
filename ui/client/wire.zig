@@ -110,7 +110,6 @@ pub const Method = enum {
     @"session/read",
     @"turn/start",
     @"turn/interrupt",
-    @"context/compact",
     @"queue/list",
     @"queue/cancel",
     @"queue/clear",
