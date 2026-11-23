@@ -42,6 +42,7 @@ const PolicyGate = @import("../policy/gate.zig");
 const PluginHost = @import("../plugin/host.zig");
 const ScoutStore = @import("../scout/store.zig");
 const prompt = @import("prompt.zig");
+const mention = @import("mention.zig");
 const tools_module = @import("tools.zig");
 const catalog = @import("../harness/catalog.zig");
 const Keepwarm = @import("keepwarm.zig");
@@ -624,7 +625,13 @@ fn vt_prompt(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!void
         native.running = true;
         return native.push_text(.failure, why) catch error.OutOfMemory;
     };
-    native.append_user_input(input) catch |err| switch (err) {
+    // The previous turn's stop must not end this prompt's mention reads.
+    native.stop.store(false, .release);
+    var mention_arena: std.heap.ArenaAllocator = .init(native.gpa);
+    defer mention_arena.deinit();
+    var expanded = input;
+    expanded.text = try native.expand_mentions(mention_arena.allocator(), input.text);
+    native.append_user_input(expanded) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.HistoryFull => {
             native.running = true;
@@ -1154,13 +1161,58 @@ fn take_steers(native: *Native) TurnError!void {
                 .text = input.text,
                 .provenance = origin,
             } });
-        } else if (input.images.len == 0) {
-            try native.append_user_text(input.text);
         } else {
-            try native.append_user_input(input);
+            var mention_arena: std.heap.ArenaAllocator = .init(native.gpa);
+            defer mention_arena.deinit();
+            var expanded = input;
+            expanded.text = try native.expand_mentions(mention_arena.allocator(), input.text);
+            if (input.images.len == 0) {
+                try native.append_user_text(expanded.text);
+            } else {
+                try native.append_user_input(expanded);
+            }
         }
     }
     native.clear_steers();
+}
+
+/// The user's text with its eager @mentions expanded (mention.zig), in `arena`.
+fn expand_mentions(
+    native: *Native,
+    arena: Allocator,
+    text: []const u8,
+) error{OutOfMemory}![]const u8 {
+    const reader: mention.Reader = .{ .context = native, .read_fn = mention_read };
+    return (try mention.expand(arena, text, reader)) orelse text;
+}
+
+const MENTION_CALL_ID = "mention";
+const MENTION_ASK = "the read needs approval: an eager mention does not ask; source not supplied";
+
+/// A mention's read: the gate first, as for the model's calls, then the read tool.
+fn mention_read(
+    context: *anyopaque,
+    arena: Allocator,
+    args_json: []const u8,
+) Allocator.Error!mention.Read {
+    const native = from(context);
+    if (native.stopped()) return .{ .text = "stopped before mention read", .failed = true };
+    switch (native.gate.check(.{
+        .id = MENTION_CALL_ID,
+        .name = "read",
+        .args = args_json,
+        .stop = &native.stop,
+    })) {
+        .allow => {},
+        .deny => |why| return .{ .text = try arena.dupe(u8, why), .failed = true },
+        .ask => return .{ .text = MENTION_ASK, .failed = true },
+    }
+    const result = native.tools.run(arena, .{
+        .id = MENTION_CALL_ID,
+        .name = "read",
+        .args_json = args_json,
+    }, &native.stop);
+    return .{ .text = result.text, .failed = result.is_error };
 }
 
 fn append_user_input(

@@ -1582,6 +1582,47 @@ test "agent core: the provider gets the system text of each role byte-equal to t
     }
 }
 
+test "agent core: an eager mention reaches the provider expanded; a refused read gives no body" {
+    const DenyRead = struct {
+        fn check(_: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
+            if (std.mem.eql(u8, call.name, "read")) return .{ .deny = "Blocked by the test probe" };
+            return .allow;
+        }
+    };
+    const read_json = "{\"items\":[{\"path\":\"a.zig\",\"name\":\"first\",\"kind\":\"function\"," ++
+        "\"first\":1,\"last\":3,\"depth\":0,\"text\":\"fn first() u32 {\\n    return 1; " ++
+        "// FIRST_BODY\\n}\"}]}";
+    const prompt_text = "Read @a.zig:first@";
+    for ([_]bool{ false, true }) |deny| {
+        const replies = [_]fake.Reply{.{ .script = .{ .text = "a" } }};
+        var h: Harness = undefined;
+        try h.start(&replies, false);
+        defer h.close();
+        var t: TestTools = .{ .text = read_json };
+        defer t.runs.deinit(testing.allocator);
+        h.native.tools = t.tools();
+        if (deny) h.native.gate = .{ .check_fn = DenyRead.check };
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try h.native.agent().prompt(.{ .text = prompt_text });
+        try pull(&h.native, &out, null);
+        try h.finish();
+        try testing.expectEqual(@as(usize, 1), h.server.bodies.items.len);
+        const body = h.server.bodies.items[0];
+        const expanded = prompt_text ++ "\\n\\nYmir mention expansion (JSON metadata";
+        try testing.expect(std.mem.find(u8, body, expanded) != null);
+        if (deny) {
+            try testing.expectEqualStrings("", t.runs.items);
+            try testing.expect(std.mem.find(u8, body, "Blocked by the test probe") != null);
+            try testing.expect(std.mem.find(u8, body, "FIRST_BODY") == null);
+        } else {
+            try testing.expectEqualStrings("read ", t.runs.items);
+            try testing.expect(std.mem.find(u8, body, "\\\"status\\\":\\\"resolved\\\"") != null);
+            try testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "FIRST_BODY"));
+        }
+    }
+}
+
 test "agent core: N turns keep the cached prefix byte-equal; the policy goes after the pin" {
     const replies = [_]fake.Reply{
         .{ .script = .{ .text = "a" } },
