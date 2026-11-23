@@ -716,20 +716,7 @@ fn attempt(
 ) Error!Attempt {
     const io = client.io;
     var header_buffer: [adapter.HEADERS_MAX]adapter.Header = undefined;
-    const all = try adapter.headers(arena, &header_buffer, request, descriptor, credential);
-    // content-type is a standard header of the client; the rest go as they are.
-    var extra_buffer: [adapter.HEADERS_MAX]std.http.Header = undefined;
-    var extra_count: u32 = 0;
-    var user_agent: std.http.Client.Request.Headers.Value = .default;
-    for (all) |header| {
-        if (std.mem.eql(u8, header.name, "content-type")) continue;
-        if (std.mem.eql(u8, header.name, "user-agent")) {
-            user_agent = .{ .override = header.value };
-            continue;
-        }
-        extra_buffer[extra_count] = header;
-        extra_count += 1;
-    }
+    const headers = try adapter.headers(arena, &header_buffer, request, descriptor, credential);
     const attempt_start = std.Io.Timestamp.now(io, .awake);
     var http: telemetry.Http = .{ .origin = telemetry.origin_of(url) };
     defer if (http_log.len > 0) log_http(io, http_log, &http, attempt_start, abort);
@@ -765,10 +752,14 @@ fn attempt(
     var http_request = client.request(.POST, uri, .{
         .redirect_behavior = .not_allowed,
         .headers = .{
-            .content_type = .{ .override = "application/json" },
-            .user_agent = user_agent,
+            // The adapter supplies the content type and any user agent.
+            .content_type = .omit,
+            .user_agent = .omit,
+            // The reference does not send Accept-Encoding. Zig 0.17.1 also writes a
+            // colonless line if its default writer has only identity enabled.
+            .accept_encoding = .omit,
         },
-        .extra_headers = extra_buffer[0..extra_count],
+        .extra_headers = headers,
         .connection = connection,
     }) catch |err| {
         http.rc = .connect;
