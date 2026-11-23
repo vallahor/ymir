@@ -1306,6 +1306,8 @@ fn pair_surfaces(commands: []Command, slots: []PendingSurface, clips: []u32) voi
                 if (slot.rectangle == none or slot.clip != clip) continue;
                 const fill = &commands[slot.rectangle];
                 if (fill.z != item.z or !std.meta.eql(fill.box, item.box)) continue;
+                // Do not put a translucent stroke under a translucent interior.
+                if (fill.kind.rectangle.color.a < 255 and border.color.a < 255) continue;
                 fill.surface_distance = index - slot.rectangle;
                 item.surface_distance = fill.surface_distance;
                 slot.rectangle = none;
