@@ -2,6 +2,7 @@
 //! capability flags. A new provider on a known wire is one more descriptor, not new code.
 
 const std = @import("std");
+const NATIVE_SUBSCRIPTION = @import("native_subscription").NATIVE_SUBSCRIPTION;
 const assert = std.debug.assert;
 const codec = @import("../wire/codec.zig");
 
@@ -104,12 +105,12 @@ pub const BUILT_IN = [_]Descriptor{
         },
     },
     .{
-        .id = "claude-subscription",
-        .name = "Claude Subscription (native)",
+        .id = NATIVE_SUBSCRIPTION.id,
+        .name = NATIVE_SUBSCRIPTION.name,
         .base_url = "https://api.anthropic.com/v1",
         .auth = .subscription,
         .wire = .anthropic,
-        .key_env = "YMIR_CLAUDE_ACCESS_TOKEN",
+        .key_env = NATIVE_SUBSCRIPTION.key_env,
         .quirks = .{ .claude_code = true },
         .flags = .{
             .thinking_in_history = true,

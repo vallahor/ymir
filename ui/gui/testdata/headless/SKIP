@@ -26,7 +26,6 @@ btw_mode: composer: the mode picker: does not draw "=Full access · sandbox ▾"
 btw_tabs: needs host state: workers
 center_tabs: needs host state: workers
 claim_notices: does not draw "Working on it." (line 12)
-claude_subscription: the session … menu: does not draw "<Ellipsis>" (line 3)
 code_blocks: drawn 1 times, want none (line 18)
 code_checks: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 code_run: does not draw "<Play>" (line 11)
