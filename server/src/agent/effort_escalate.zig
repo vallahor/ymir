@@ -109,9 +109,9 @@ fn above(level: Effort) Effort {
 }
 
 const testing = std.testing;
-const guide_module = @import("guide.zig");
+const Guide = @import("guide.zig");
 
-const Call = guide_module.Call;
+const Call = Guide.Call;
 
 const CHECK_FAIL: Call = .{ .name = "check", .args = "{\"paths\":[\"src\"]}", .text = "src/a.zig:3:5: error: x", .failed = true };
 const CHECK_PASS: Call = .{ .name = "check", .args = "{\"paths\":[\"src\"]}", .text = "clean" };
@@ -128,7 +128,7 @@ const GREP_MISS: Call = .{ .name = "bash", .args = "{\"command\":\"grep -q x a.t
 
 /// One session's guide and escalation state, and the descriptor and model of its requests.
 const Fixture = struct {
-    guide: guide_module.Guide,
+    guide: Guide,
     state: State,
     descriptor: Descriptor,
     model: []const u8,

@@ -33,7 +33,7 @@ const prompt = @import("prompt.zig");
 const tools_module = @import("tools.zig");
 const catalog = @import("../harness/catalog.zig");
 const Keepwarm = @import("keepwarm.zig");
-const guide_module = @import("guide.zig");
+const Guide = @import("guide.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
 pub const effort_escalate = @import("effort_escalate.zig");
 pub const thinking_module = @import("thinking.zig");
@@ -92,7 +92,7 @@ capture_row: std.atomic.Value(i64) = .init(0),
 /// The tokens of the last request and its answer.
 context_tokens: u64 = 0,
 keepwarm: Keepwarm = .{},
-guide: guide_module.Guide,
+guide: Guide,
 effort: effort_escalate.State,
 /// The thinking level and the tools mode in force: a settings change sets them from the
 /// runner's thread; the next request reads them.
@@ -1532,9 +1532,9 @@ fn run_batch(native: *Native) TurnError!void {
             @intCast(slot.result.nested.len),
         );
     }
-    var guide_calls: [CALLS_MAX]guide_module.Call = undefined;
+    var guide_calls: [CALLS_MAX]Guide.Call = undefined;
     for (slots[0..count_calls], 0..) |slot, index| {
-        const nested = try arena.alloc(guide_module.Call, slot.result.nested.len);
+        const nested = try arena.alloc(Guide.Call, slot.result.nested.len);
         for (nested, slot.result.nested) |*call, made| call.* = .{
             .name = made.name,
             .args = made.args_json,
@@ -1555,7 +1555,13 @@ fn run_batch(native: *Native) TurnError!void {
     for (last.blocks) |block| if (block == .text) try answer.append(arena, block.text);
     const texts = try arena.alloc([]const u8, count_calls);
     for (slots[0..count_calls], texts) |slot, *text| text.* = slot.result.text;
-    const context: guide_module.Context = .{ .io = native.io, .cwd = native.config.parts.cwd, .answer = answer.items, .revert = offers_revert(native.tools.schemas()), .results = texts };
+    const context: Guide.Context = .{
+        .io = native.io,
+        .cwd = native.config.parts.cwd,
+        .answer = answer.items,
+        .revert = offers_revert(native.tools.schemas()),
+        .results = texts,
+    };
     // A result with the explore block holds the next script: the guide adds no hint.
     const explored = for (texts) |text| {
         if (std.mem.find(u8, text, explore.HEAD) != null) break true;
