@@ -193,6 +193,7 @@ pub const App = struct {
     reduce_motion: ?bool = null,
     system_reduce_motion: bool = false,
     reduce_motion_changed: bool = false,
+    status_format: settings_file.StatusFormat = .{},
     menu: slash_menu_file.SlashMenu = .{},
     mention: mention_file.Menu = .{},
     skills: skills_menu_file.SkillsMenu = .{},
@@ -929,6 +930,7 @@ pub const App = struct {
                     &app.view.chat_rich_blocks,
                     &app.shadows,
                     &motion,
+                    &app.status_format,
                 );
                 if (motion.enabled != ctx.reduce_motion) {
                     app.reduce_motion = motion.enabled;
@@ -1641,7 +1643,14 @@ pub const App = struct {
             _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_x = .center });
         }
         defer if (pixels) ymui.row_end(ctx);
-        const action = try app.status.draw(ctx, app.turn_running(), button, width, availability);
+        const action = try app.status.draw_format(
+            ctx,
+            app.turn_running(),
+            button,
+            width,
+            availability,
+            app.status_format.value(),
+        );
         switch (action) {
             .none => {},
             .opened => {
