@@ -932,7 +932,7 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
     try testing.expectEqual(number, passed);
 }
 
-test "codemode vm_golden: a missing helper fails; only an intended difference's own text passes" {
+test "codemode vm_golden: a missing helper fails the comparison" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -951,28 +951,6 @@ test "codemode vm_golden: a missing helper fails; only an intended difference's 
     const missing = try codemode.run(testing.allocator, arena, fake.catalog(), row.code, options);
     try testing.expect(has(missing.text, "no_such_helper"));
     try testing.expect(!case_passes(row, missing.text, fake.calls.items));
-    // Case 17: `parallel` is an unknown name by decision; the recorded text is the one exemption.
-    var lines = std.mem.splitScalar(u8, GOLDEN, '\n');
-    for (0..16) |_| _ = lines.next();
-    const parsing: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
-    const parallel = try std.json.parseFromSliceLeaky(Row, arena, lines.next().?, parsing);
-    const b5 = "B5: this server has no parallel helper";
-    try testing.expect(std.mem.startsWith(u8, parallel.reason, b5));
-    var fake_17: Fake = .{
-        .arena = arena,
-        .tools = try tools_of(arena, parallel.catalog),
-        .files = parallel.files,
-    };
-    var desk_17: Desk = .{ .fake = &fake_17 };
-    var options_17 = options;
-    options_17.coordination = desk_17.coordination();
-    const got =
-        try codemode.run(testing.allocator, arena, fake_17.catalog(), parallel.code, options_17);
-    try testing.expect(case_passes(parallel, got.text, fake_17.calls.items));
-    try testing.expect(has(got.text, "attempt to call a nil value (global 'parallel')"));
-    // Another nil global in the same case is no exemption.
-    const other = try std.mem.replaceOwned(u8, arena, got.text, "'parallel'", "'edit_files'");
-    try testing.expect(!case_passes(parallel, other, fake_17.calls.items));
 }
 
 test "codemode vm_golden: gate names a job that did not start and the state of a job that did not end" {

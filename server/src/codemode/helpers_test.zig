@@ -1617,19 +1617,31 @@ test "codemode helpers: tail, wait_for and procs read a log and the processes" {
     });
 }
 
-test "codemode helpers: parallel and await are unknown names; outcome" {
+test "codemode helpers: parallel discovery matches the compatibility help and contract" {
+    const help = "parallel is gone: call tools directly; independent calls already run in parallel.";
+    const unknown = "parallel args: unknown (signature(\"parallel\") describes them)\n" ++
+        "parallel returns: unknown (signature(\"parallel\") describes it)";
     try expect_cases(&.{
-        .{ .source = "return type(parallel)..' '..type(_G.parallel)", .text = "nil nil" },
+        .{ .source = "return signature('parallel')", .text = help },
+        .{ .source = "return signature('tools.parallel')", .text = help },
+        .{ .source = "return signature('async.parallel')", .text = help },
+        .{ .source = "return tostring(contract('parallel'))", .text = unknown },
         .{
-            .source = "return select(2, pcall(signature, 'parallel'))",
-            .text = "unknown tool: parallel; ALL_TOOLS lists available tool names and " ++
-                "TOOL_CATALOG has their schemas. This is a runtime discovery miss; do not " ++
-                "replay earlier effects.",
+            .source = "return json.encode(contract('parallel'))",
+            .text = "{\"args\":{\"unknown\":true},\"kind\":\"helper\",\"name\":\"parallel\"," ++
+                "\"returns\":[{\"unknown\":true}],\"text\":\"parallel args: unknown " ++
+                "(signature(\\\"parallel\\\") describes them)\\nparallel returns: unknown " ++
+                "(signature(\\\"parallel\\\") describes it)\"}",
         },
         .{
-            .source = "return select(2, pcall(function() return parallel{} end))",
-            .text = "[string \"codemode\"]:1: attempt to call a nil value (global 'parallel')",
+            .source = "return select(2, pcall(contract, 'tools.parallel'))",
+            .text = "contract: unknown tool tools.parallel; ALL_TOOLS lists the tools",
         },
+    });
+}
+
+test "codemode helpers: await is an unknown name; outcome" {
+    try expect_cases(&.{
         .{ .source = "return type(await)..' '..type(_G.await)", .text = "nil nil" },
         .{ .source = "return tostring(outcome())", .text = "nil" },
         .{ .source = "tools.bash{command='make'} return outcome().exit", .text = "0" },

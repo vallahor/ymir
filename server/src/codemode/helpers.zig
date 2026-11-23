@@ -65,6 +65,7 @@ pub const Helper = enum {
     lesson,
     // flow
     outcome,
+    parallel,
     // coordination (the Coordination interface)
     wait,
     start,
@@ -153,6 +154,9 @@ pub const CLAIM_USAGE = "claim{paths={\"src/a.odin\"}}";
 pub const PICK_USAGE = "pick(r, {\"path\",\"line\"}, max?): r is a structured result, a list of " ++
     "item tables or one record";
 
+// The compatibility name is callable but discovery recommends direct calls.
+const PARALLEL_HELP = "parallel is gone: call tools directly; independent calls already run in parallel.";
+
 pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     .pick = .{
         .fields = null,
@@ -210,6 +214,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .usage = "fmt(format, ...)",
         .returns = "string.format of the values",
     },
+    .parallel = .{ .fields = null, .usage = PARALLEL_HELP, .returns = "unknown" },
     .signature = .{
         .fields = null,
         .usage = "signature(name): a tool or helper name",
@@ -612,6 +617,7 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .read_json = lua_read_json,
     .jsonl = lua_jsonl,
     .fmt = null,
+    .parallel = null,
     .signature = lua_signature,
     .contract = lua_contract,
     .replace_all = null,
@@ -697,6 +703,7 @@ pub fn setup(
         try value.raw_set_str(&ev.o, ev.arena, ev.globals, @tagName(helper), f);
     }
     for (std.enums.values(Helper)) |helper| {
+        if (helper == .parallel) continue;
         const name = @tagName(helper);
         if (value.raw_get_str(&ev.o, tools, name).kind != .nil) continue;
         const global = value.raw_get_str(&ev.o, ev.globals, name);
@@ -2516,7 +2523,9 @@ fn lookup(c: Call, name: []const u8) Named {
     for (c.context.catalog) |t| {
         if (std.mem.eql(u8, t.name, tool_name)) return .{ .tool = t };
     }
-    if (alias) |helper| return .{ .helper = helper };
+    if (alias) |helper| {
+        if (helper != .parallel) return .{ .helper = helper };
+    }
     return .none;
 }
 
@@ -2600,6 +2609,9 @@ fn lua_signature(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const V
     const v = lib.arg(args, 0);
     if (v.kind != .string) return unknown_tool(ev, try text_of(ev, try meta.tostring_value(ev, v)));
     const name = try text_of(ev, v);
+    if (helper_of(tool_part(name)) == .parallel) {
+        return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, PARALLEL_HELP));
+    }
     if (RE_NAMES.has(name)) return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, RE_SIGNATURE));
     // string.format and fmt name the same formatter in library help.
     const named = if (std.mem.eql(u8, name, "string.format"))
@@ -2662,31 +2674,15 @@ fn lua_contract(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
     const name = try text_of(ev, v);
     const out = try new_table(ev);
     const named = lookup(c, name);
+    if (helper_of(name) == .parallel) return unknown_contract(ev, out, name);
     const callable = switch (named) {
         .tool => |t| t.nested_refusal == null,
         .helper => true,
         .none => false,
     };
     if (!callable) {
-        // json is a library, not a callable tool with a schema. Its contract says what is unknown.
-        if (std.mem.eql(u8, name, "json")) {
-            const unknown = try new_table(ev);
-            try put(ev, unknown, "unknown", bool_value(true));
-            const returns = try new_list(ev);
-            try set_at(ev, returns, 1, value.table_value(unknown));
-            try put_text(ev, out, "name", name);
-            try put_text(ev, out, "kind", "helper");
-            try put(ev, out, "args", value.table_value(unknown));
-            try put(ev, out, "returns", value.table_value(returns));
-            try put_text(
-                ev,
-                out,
-                "text",
-                "json args: unknown (signature(\"json\") describes them)\n" ++
-                    "json returns: unknown (signature(\"json\") describes it)",
-            );
-            return lib.ret1(ev, text_result(ev, out));
-        }
+        // json is a library, not a callable tool with a schema.
+        if (std.mem.eql(u8, name, "json")) return unknown_contract(ev, out, name);
         const tool_name = tool_part(name);
         if (tool_name.len < name.len) return eval.throw(
             ev,
@@ -2725,6 +2721,24 @@ fn lua_contract(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
         },
     }
     try put_text(ev, out, "text", try signature_text(ev.arena, named));
+    return lib.ret1(ev, text_result(ev, out));
+}
+
+/// A known name with no argument or return schema.
+fn unknown_contract(ev: *Eval, out: TableId, name: []const u8) LuaFailure![]const Value {
+    const unknown = try new_table(ev);
+    try put(ev, unknown, "unknown", bool_value(true));
+    const returns = try new_list(ev);
+    try set_at(ev, returns, 1, value.table_value(unknown));
+    try put_text(ev, out, "name", name);
+    try put_text(ev, out, "kind", "helper");
+    try put(ev, out, "args", value.table_value(unknown));
+    try put(ev, out, "returns", value.table_value(returns));
+    try put_text(ev, out, "text", try ev.arena.print(
+        "{s} args: unknown (signature(\"{s}\") describes them)\n" ++
+            "{s} returns: unknown (signature(\"{s}\") describes it)",
+        .{ name, name, name, name },
+    ));
     return lib.ret1(ev, text_result(ev, out));
 }
 
