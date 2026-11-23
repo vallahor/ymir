@@ -133,6 +133,9 @@ pub const Body = struct {
         y: f32,
     ) Error!void {
         const row = store.row(i);
+        if (row.kind == .gap and ctx.metrics.unit == .pixel) {
+            return draw_gap(ctx, g.pitch, i);
+        }
         const gutter = g.gutter(store.section(file).digits);
         const pixels = ctx.metrics.unit == .pixel;
         const neutral: Color = if (pixels) .faint_text else .faint;
@@ -217,6 +220,39 @@ pub const Body = struct {
         }
     }
 };
+
+fn draw_gap(ctx: *Context, pitch: f32, index: u32) Error!void {
+    var tag_buffer: [24]u8 = undefined;
+    const tag = std.mem.print(&tag_buffer, "diff_line_{d}", .{index}) catch unreachable;
+    _ = try ymui.column_begin(ctx, @src(), .{
+        .key = .{ .number = index },
+        .tag = tag,
+        .width = .{ .percent = 1 },
+        .height = .{ .fixed = pitch },
+        .fill = .code,
+        .clip_x = true,
+        .clip_y = true,
+    });
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .width = .grow,
+        .height = .grow,
+        .align_x = .center,
+        .align_y = .center,
+    });
+    _ = try ymui.label(ctx, @src(), "⋯", .{
+        .role = .small,
+        .color = .faint_text,
+        .wrap = .none,
+    });
+    ymui.row_end(ctx);
+    _ = try ymui.box_begin(ctx, @src(), .{
+        .width = .grow,
+        .height = .{ .fixed = @floatFromInt(ctx.metrics.border(.thin)) },
+        .fill = .border,
+    });
+    ymui.box_end(ctx);
+    ymui.column_end(ctx);
+}
 
 const Rgba = ymui.command.Rgba;
 const ChangeTints = struct { fill: Rgba, bar: Rgba };
