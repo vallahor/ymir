@@ -1662,6 +1662,47 @@ test "workers scheduler: a tick adopts the live rows that no entry holds; a runn
     try testing.expectEqual(@as(i64, 4), try adopted_events(rig.t.db));
 }
 
+test "workers scheduler: recover live rows with blank defaults" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var scheduler = rig.scheduler(NoticeHook.none);
+    defer scheduler.deinit();
+    // Insert the stored JSON directly. The current writer uses names for these defaults.
+    try rig.t.db.exec(
+        \\INSERT INTO run (id, parent, state, created, data) VALUES
+        \\('yw_r', 'sup:s1', 'running', 1, '{"id":"yw_r","parent":"sup:s1","cwd":".",
+        \\ "agent":"worker","thinking":"high","thinking_from":"worker_start",
+        \\ "state":"running","created_ms":1,"security":"full","restart":"","wait_kind":"",
+        \\ "strategy":"","cleanup":"","held":"","cause":"none","retries":{"none":0,
+        \\ "done":0,"login":0,"connection":0,"overload":0,"context_limit":0,"start":0,
+        \\ "tool":0,"crash":0,"cancelled":0,"host_restart":0,"provider":0,"limit":0,
+        \\ "quota":0,"other":0},"activity":"requesting"}'),
+        \\('yw_d', 'sup:s1', 'done', 2, '{"id":"yw_d","parent":"sup:s1",
+        \\ "state":"done","created_ms":2,"cleanup":"waiting","activity":""}');
+    );
+    const rows = try db_module.run_load(rig.t.db, testing.allocator, true);
+    defer {
+        for (rows) |*row| row.deinit(testing.allocator);
+        testing.allocator.free(rows);
+    }
+    try testing.expectEqual(2, rows.len);
+    try testing.expectEqual(run_module.Activity.requesting, rows[0].activity);
+    try testing.expectEqual(run_module.Restart.transient, rows[0].restart);
+    try testing.expectEqual(run_module.WaitKind.none, rows[0].wait_kind);
+    try testing.expectEqual(run_module.Strategy.one_for_all, rows[0].strategy);
+    try testing.expectEqual(run_module.Cleanup.none, rows[0].cleanup);
+    try testing.expectEqual(run_module.Held.none, rows[0].held);
+    try testing.expectEqual(run_module.Cleanup.waiting, rows[1].cleanup);
+    try testing.expectEqual(run_module.Activity.unknown, rows[1].activity);
+
+    try testing.expectEqual(2, try scheduler.recover());
+    const recovered = scheduler.actor.get(scheduler.actor.find("yw_r").?);
+    const host_restart = @backingInt(run_module.EndCause.host_restart);
+    try testing.expectEqual(1, recovered.retries.counts[host_restart]);
+    try testing.expectEqual(1, rig.runners.spawned.items.len);
+    try testing.expectEqualStrings("yw_r", rig.runners.spawned.items[0]);
+}
+
 test "workers scheduler: recovered host loss tells the parent why the process is gone" {
     var rig = try Rig.init();
     defer rig.deinit();
