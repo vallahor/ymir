@@ -243,6 +243,45 @@ test "popup drag: the GUI shadow paints outside the card before the fill" {
     try std.testing.expect(shadow < card);
 }
 
+test "gui paint: only crossed text fills the span midpoint under the active clip" {
+    const box: ymui.metrics.Rect = .{ .x = 2, .y = 4, .width = 30, .height = 10.5 };
+    const clip: ymui.metrics.Rect = .{ .x = 5, .y = 4, .width = 15, .height = 12 };
+    const crossed: Command = .{
+        .box = box,
+        .data = @fromBackingInt(0),
+        .kind = .{ .text = .{ .text = .{ .start = 0, .len = 1 }, .color = RED } },
+    };
+    var plain = crossed;
+    plain.data = .none;
+    const frame: Frame = .{
+        .metrics = .pixels(.{ .width = 400, .height = 300 }, 1),
+        .commands = &.{
+            .{
+                .box = clip,
+                .kind = .{ .scissor_start = .{ .horizontal = true, .vertical = true } },
+            },
+            crossed,
+            .{ .box = clip, .kind = .scissor_end },
+            plain,
+        },
+        .data = &.{.{ .mods = .{ .strike = true } }},
+        .text = "x",
+    };
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    var recorder: Recorder = .init();
+    defer recorder.deinit();
+    recorder.images = false;
+    try paint.paint(&frame, &recorder, fixture.resources(), scale_of(2), WHITE);
+    try std.testing.expectEqual(2, recorder.image_count);
+    try std.testing.expectEqualStrings(
+        \\clip 10,8 30x24
+        \\fill 4,18 60x2 #ff0000ff
+        \\clip none
+        \\
+    , recorder.written());
+}
+
 test "gui paint: a scissor end with no start and a clip past the depth limit are errors" {
     var fixture: Fixture = try .init();
     defer fixture.deinit();

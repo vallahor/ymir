@@ -487,6 +487,14 @@ pub fn Painter(comptime Backend: type) type {
                     .height = target.height,
                 }, payload.color);
             }
+            if (data) |item| {
+                if (item.mods.strike and !box.is_empty()) try p.backend.fill(.{
+                    .x = box.x,
+                    .y = box.y + @divFloor(box.height, 2),
+                    .width = box.width,
+                    .height = @max(1, to_pixel(1, p.scale.density)),
+                }, payload.color);
+            }
         }
 
         fn icon_layer(
