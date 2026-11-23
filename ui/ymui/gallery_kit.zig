@@ -1257,6 +1257,17 @@ fn chat(kit: *GalleryKit, ctx: *Context) ChatError!void {
 const CHAT_COPY_COMMAND: chat_text.CodeAction = @fromBackingInt(0);
 const CHAT_BUILD_RESULT: chat_text.CustomId = @fromBackingInt(0);
 const CHAT_RENDERER: chat_text.CustomRenderer = .{ .draw = chat_build_result };
+const CHAT_BLOCK_PARSERS: []const chat_text.BlockParser = &.{chat_parse_build_result};
+const ChatFence = enum { @"build-result" };
+
+fn chat_parse_build_result(block: chat_text.Block) ?chat_text.CustomBlock {
+    if (block != .code) return null;
+    const code = block.code;
+    const fence = std.meta.stringToEnum(ChatFence, code.language) orelse return null;
+    return switch (fence) {
+        .@"build-result" => .{ .id = CHAT_BUILD_RESULT, .lines = 2, .fallback = code.text },
+    };
+}
 
 fn chat_code_example(ctx: *Context, width: f32) ChatError!void {
     const code = "zig build check";
@@ -1271,10 +1282,15 @@ fn chat_code_example(ctx: *Context, width: f32) ChatError!void {
         .radius = .inner,
     });
     defer element.box_end(ctx);
-    const result = try chat_text.text_view(ctx, @src(), &.{
+    const command_block = try chat_text.parse_block(
         .{ .code = .{ .text = code } },
-        .{ .custom = .{ .id = CHAT_BUILD_RESULT, .lines = 2, .fallback = "Build passed" } },
-    }, .{
+        CHAT_BLOCK_PARSERS,
+    );
+    const result_block = try chat_text.parse_block(.{ .code = .{
+        .language = "build-result",
+        .text = "Build check passed",
+    } }, CHAT_BLOCK_PARSERS);
+    const result = try chat_text.text_view(ctx, @src(), &.{ command_block, result_block }, .{
         .width = card_width,
         .code_actions = chat_code_actions,
         .custom_renderer = &CHAT_RENDERER,
@@ -1316,7 +1332,7 @@ fn chat_build_result(
     });
     defer component.row_end(ctx);
     try badges.badge(ctx, @src(), "Success", .{ .tone = .success, .disabled = slot.disabled });
-    _ = try element.label(ctx, @src(), "Build passed", .{ .color = .muted, .wrap = .none });
+    _ = try element.label(ctx, @src(), block.fallback, .{ .color = .muted, .wrap = .none });
 }
 
 fn chat_code_actions(

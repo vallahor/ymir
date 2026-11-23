@@ -254,7 +254,7 @@ test "ymui gallery chat: the command card frames the right action and result" {
         const copy = try tagged_box(ctx, "chat_copy_command");
         const code = try label_box(ctx, "zig build check");
         const success = try label_box(ctx, "Success");
-        const status = try label_box(ctx, "Build passed");
+        const status = try label_box(ctx, "Build check passed");
         const inset = ctx.metrics.gap(.sm);
         try std.testing.expectEqual(inset, card.x + card.width - copy.x - copy.width);
         try std.testing.expectEqual(inset, code.x - card.x);
