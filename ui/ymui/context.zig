@@ -1417,10 +1417,14 @@ fn convert(ctx: *const Context, source: *const clay.RenderCommand) ?Command {
             },
             .radius = render.border.corner_radius.top_left,
         } },
-        .text => .{ .text = .{
-            .text = ctx.span_of(render.text.string_contents),
-            .color = theme.text_rgba(data.color, data.code),
-        } },
+        .text => painted: {
+            var color = theme.text_rgba(data.color, data.code);
+            color.a = @intCast(@divTrunc(@as(u16, color.a) * data.text_opacity + 127, 255));
+            break :painted .{ .text = .{
+                .text = ctx.span_of(render.text.string_contents),
+                .color = color,
+            } };
+        },
         .image => .{ .image = image_data(ctx, render.image, &box) },
         .scissor_start => .{ .scissor_start = .{
             .horizontal = render.clip.horizontal,

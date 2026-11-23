@@ -150,6 +150,72 @@ test "ymui text_view: custom code actions activate only their own block" {
     try std.testing.expectEqual(null, result.code_action);
 }
 
+const Stream = struct {
+    fade: text.StreamFade = .{ .start = 4, .since_ms = 0, .duration_ms = 160 },
+
+    pub fn run(screen: Stream, ctx: *context.Context) text.Error!void {
+        _ = try text.text_view(ctx, @src(), &.{.{ .paragraph = .{
+            .text = "Old new",
+            .stream_fade = screen.fade,
+            .highlights = &.{.{ .start = 0, .end = 7 }},
+        } }}, .{ .width = ctx.metrics.line * 12 });
+    }
+};
+
+fn stream_run(frame: *const @import("command.zig").Frame, bytes: []const u8) !struct {
+    metrics.Rect,
+    u8,
+} {
+    for (frame.commands) |command| {
+        if (command.kind != .text) continue;
+        if (std.mem.eql(u8, frame.bytes(command.kind.text.text), bytes)) {
+            return .{ command.box, command.kind.text.color.a };
+        }
+    }
+    return error.LabelNotFound;
+}
+
+test "ymui text_view: just the appended suffix fades without moving" {
+    const ctx = try context.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var setup: Testing = .init(gpa, .pixels(.{ .width = 480, .height = 300 }, 1));
+    defer setup.deinit();
+    const run_frame = @import("renderer.zig").run_frame;
+    const first = try run_frame(ctx, &setup, Stream{});
+    try std.testing.expect(first.wake_at_ms != null);
+    _, const prefix_alpha = try stream_run(&first, "Old ");
+    const initial_box, const initial_alpha = try stream_run(&first, "new");
+    try std.testing.expectEqual(255, prefix_alpha);
+    try std.testing.expectEqual(0, initial_alpha);
+    setup.clock_ms = 70;
+    const middle = try run_frame(ctx, &setup, Stream{});
+    const middle_box, const alpha = try stream_run(&middle, "new");
+    try std.testing.expectEqual(initial_box, middle_box);
+    try std.testing.expect(alpha > 0 and alpha < 255);
+    setup.clock_ms = 160;
+    const last = try run_frame(ctx, &setup, Stream{});
+    const final_box, const final_alpha = try stream_run(&last, "new");
+    try std.testing.expectEqual(initial_box, final_box);
+    try std.testing.expectEqual(255, final_alpha);
+    try std.testing.expectEqual(null, last.wake_at_ms);
+}
+
+test "ymui text_view: streamed text is opaque in cells and with reduced motion" {
+    const modes: []const metrics.Metrics = &.{
+        .cells(48, 18), .pixels(.{ .width = 480, .height = 300 }, 1),
+    };
+    for (modes) |mode| {
+        const ctx = try context.Context.create(gpa, .{ .reduce_motion = mode.unit == .pixel });
+        defer ctx.destroy(gpa);
+        var setup: Testing = .init(gpa, mode);
+        defer setup.deinit();
+        const frame = try @import("renderer.zig").run_frame(ctx, &setup, Stream{});
+        _, const alpha = try stream_run(&frame, "new");
+        try std.testing.expectEqual(255, alpha);
+        try std.testing.expectEqual(null, frame.wake_at_ms);
+    }
+}
+
 const CustomBlock = struct {
     const model: text.CustomRenderer = .{ .draw = draw };
     const block_id: text.CustomId = @fromBackingInt(42);

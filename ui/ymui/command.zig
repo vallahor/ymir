@@ -387,6 +387,7 @@ pub const UserData = struct {
     color: ColorToken = .none,
     /// The code role of a text: its color comes from the theme's code colors.
     code: CodeRole = .none,
+    text_opacity: u8 = 255,
     border_color: ColorToken = .none,
     border: metrics.BorderKind = .none,
     radius: metrics.Radius = .none,
