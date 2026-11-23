@@ -65,6 +65,8 @@ pub const Flags = struct {
 pub const Descriptor = struct {
     /// The `provider` part of `provider/model`.
     id: []const u8,
+    /// The name a client shows; empty: the id.
+    name: []const u8 = "",
     /// The endpoint base; the adapter appends its path.
     base_url: []const u8,
     auth: Auth,
@@ -81,6 +83,7 @@ const CHAT_FLAGS: Flags = .{ .effort_cache_safe = .unknown };
 pub const BUILT_IN = [_]Descriptor{
     .{
         .id = "anthropic",
+        .name = "Anthropic",
         .base_url = "https://api.anthropic.com/v1",
         .auth = .api_key_header,
         .wire = .anthropic,
@@ -96,6 +99,7 @@ pub const BUILT_IN = [_]Descriptor{
     },
     .{
         .id = "openai-chatgpt",
+        .name = "ChatGPT Subscription (direct API)",
         .base_url = "https://api.openai.com/v1",
         .auth = .subscription,
         .wire = .responses,
@@ -105,6 +109,7 @@ pub const BUILT_IN = [_]Descriptor{
     },
     .{
         .id = "openai",
+        .name = "OpenAI",
         .base_url = "https://api.openai.com/v1",
         .auth = .bearer,
         .wire = .chat,
@@ -112,29 +117,66 @@ pub const BUILT_IN = [_]Descriptor{
         .quirks = .{ .completion_tokens_field = true },
         .flags = .{ .effort_cache_safe = .yes },
     },
-    chat("openrouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", .{ .router_headers = true }),
-    chat("google", "https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY", .{}),
-    chat("deepseek", "https://api.deepseek.com", "DEEPSEEK_API_KEY", .{ .images = .none }),
-    chat("mistral", "https://api.mistral.ai/v1", "MISTRAL_API_KEY", .{}),
-    chat("groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY", .{}),
-    chat("cerebras", "https://api.cerebras.ai/v1", "CEREBRAS_API_KEY", .{}),
-    chat("fireworks", "https://api.fireworks.ai/inference/v1", "FIREWORKS_API_KEY", .{}),
-    chat("together", "https://api.together.xyz/v1", "TOGETHER_API_KEY", .{}),
-    chat("xai", "https://api.x.ai/v1", "XAI_API_KEY", .{}),
-    chat("nvidia", "https://integrate.api.nvidia.com/v1", "NVIDIA_API_KEY", .{}),
-    chat("vercel-ai-gateway", "https://ai-gateway.vercel.sh/v1", "AI_GATEWAY_API_KEY", .{}),
-    chat("moonshotai", "https://api.moonshot.ai/v1", "MOONSHOT_API_KEY", .{}),
-    glm("zai", "https://api.z.ai/api/coding/paas/v4", "ZAI_API_KEY"),
-    glm("zai-api", "https://api.z.ai/api/paas/v4", "ZAI_GENERAL_API_KEY"),
+    chat(
+        "openrouter",
+        "OpenRouter",
+        "https://openrouter.ai/api/v1",
+        "OPENROUTER_API_KEY",
+        .{ .router_headers = true },
+    ),
+    chat(
+        "google",
+        "Google AI Studio",
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+        "GEMINI_API_KEY",
+        .{},
+    ),
+    chat(
+        "deepseek",
+        "DeepSeek",
+        "https://api.deepseek.com",
+        "DEEPSEEK_API_KEY",
+        .{ .images = .none },
+    ),
+    chat("mistral", "Mistral", "https://api.mistral.ai/v1", "MISTRAL_API_KEY", .{}),
+    chat("groq", "Groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY", .{}),
+    chat("cerebras", "Cerebras", "https://api.cerebras.ai/v1", "CEREBRAS_API_KEY", .{}),
+    chat(
+        "fireworks",
+        "Fireworks",
+        "https://api.fireworks.ai/inference/v1",
+        "FIREWORKS_API_KEY",
+        .{},
+    ),
+    chat("together", "Together AI", "https://api.together.xyz/v1", "TOGETHER_API_KEY", .{}),
+    chat("xai", "xAI", "https://api.x.ai/v1", "XAI_API_KEY", .{}),
+    chat("nvidia", "NVIDIA", "https://integrate.api.nvidia.com/v1", "NVIDIA_API_KEY", .{}),
+    chat(
+        "vercel-ai-gateway",
+        "Vercel AI Gateway",
+        "https://ai-gateway.vercel.sh/v1",
+        "AI_GATEWAY_API_KEY",
+        .{},
+    ),
+    chat("moonshotai", "Moonshot", "https://api.moonshot.ai/v1", "MOONSHOT_API_KEY", .{}),
+    glm("zai", "Z.ai Coding Plan", "https://api.z.ai/api/coding/paas/v4", "ZAI_API_KEY"),
+    glm("zai-api", "Z.ai API", "https://api.z.ai/api/paas/v4", "ZAI_GENERAL_API_KEY"),
 };
 
-fn chat(id: []const u8, base_url: []const u8, key_env: []const u8, quirks: Quirks) Descriptor {
-    return .{ .id = id, .base_url = base_url, .auth = .bearer, .wire = .chat, .key_env = key_env, .quirks = quirks, .flags = CHAT_FLAGS };
+fn chat(
+    id: []const u8,
+    name: []const u8,
+    base_url: []const u8,
+    key_env: []const u8,
+    quirks: Quirks,
+) Descriptor {
+    return .{ .id = id, .name = name, .base_url = base_url, .auth = .bearer, .wire = .chat, .key_env = key_env, .quirks = quirks, .flags = CHAT_FLAGS };
 }
 
-fn glm(id: []const u8, base_url: []const u8, key_env: []const u8) Descriptor {
+fn glm(id: []const u8, name: []const u8, base_url: []const u8, key_env: []const u8) Descriptor {
     return .{
         .id = id,
+        .name = name,
         .base_url = base_url,
         .auth = .bearer,
         .wire = .chat,

@@ -61,6 +61,8 @@ const confine = @import("../search/confine.zig");
 const finds_module = @import("finds.zig");
 const symbols_module = @import("symbols.zig");
 const grammar_jobs = @import("grammar_jobs.zig");
+const provider_keys = @import("provider_keys.zig");
+const descriptor_module = @import("../providers/descriptor.zig");
 const grammars = @import("../syntax/grammars.zig");
 const installer = @import("../syntax/installer.zig");
 const file_undo = @import("../agent/file_undo.zig");
@@ -504,6 +506,8 @@ pub const Runner = struct {
     grammar_store: ?*installer.Store = null,
     /// The grammar census and installs, made at the first need; null: none yet.
     grammar_jobs: ?*grammar_jobs.Jobs = null,
+    /// The provider keys of the shell and ymir's env file (set by the process); null: none.
+    keys: ?*provider_keys.Keys = null,
 
     /// A tool item that runs: its item id and what its events repeat. Owned by `gpa`.
     const OpenTool = struct {
@@ -2207,6 +2211,8 @@ pub const Runner = struct {
             .@"x-ymir/symbols/find" => runner.symbols_find(arena, message),
             .@"x-ymir/grammars/status" => runner.grammars_status(arena, message),
             .@"x-ymir/grammars/install" => runner.grammars_install(arena, message),
+            .@"x-ymir/providers/list" => runner.providers_list(arena, message),
+            .@"x-ymir/providers/key" => runner.provider_key(arena, message),
             else => runner.reply_unsupported(message.id, message.method, "not served by the fake agent"),
         };
     }
@@ -4000,6 +4006,60 @@ pub const Runner = struct {
             if (!listed) try models.append(arena, .{ .provider = of.provider, .id = of.model, .name = of.model, .context_window = @intCast(of.context_window) });
         }
         try runner.reply(message.id, protocol.ModelListResult{ .models = models.items });
+    }
+
+    /// `x-ymir/providers/list`: the built-in providers, each with where its key comes from.
+    fn providers_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
+        const keys = runner.keys orelse
+            return runner.reply_unsupported(message.id, message.method, "no provider keys here");
+        try runner.reply(message.id, try providers_of(arena, keys));
+    }
+
+    /// `x-ymir/providers/key`: writes or removes a built-in provider's key in ymir's env file.
+    /// The next model selection reads it; the reply is the new list.
+    fn provider_key(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+        const params = try runner.params_of(protocol.XProviderKeyParams, arena, message) orelse
+            return;
+        const keys = runner.keys orelse
+            return runner.reply_unsupported(message.id, message.method, "no provider keys here");
+        const descriptor = descriptor_module.find(params.provider) orelse
+            return runner.reply_path(message.id, "provider", "not a built-in provider");
+        if (descriptor.key_env.len == 0) {
+            return runner.reply_path(message.id, "provider", "this provider takes no key");
+        }
+        if (params.key) |key| if (!provider_keys.valid_key(key)) {
+            const text = "one line of printable ASCII with no space or quote";
+            return runner.reply_path(message.id, "key", text);
+        };
+        keys.set(arena, descriptor.key_env, params.key) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.FileSystem => return runner.reply_kind(
+                message.id,
+                .internal,
+                try std.fmt.allocPrint(arena, "cannot write {s}", .{keys.path}),
+            ),
+        };
+        try runner.reply(message.id, try providers_of(arena, keys));
+    }
+
+    fn providers_of(
+        arena: std.mem.Allocator,
+        keys: *const provider_keys.Keys,
+    ) error{OutOfMemory}!protocol.XProvidersResult {
+        const BUILT_IN = descriptor_module.BUILT_IN;
+        const listed = try arena.alloc(protocol.XProvider, BUILT_IN.len);
+        for (BUILT_IN, listed) |descriptor, *out| out.* = .{
+            .id = descriptor.id,
+            .name = if (descriptor.name.len > 0) descriptor.name else descriptor.id,
+            .key_env = descriptor.key_env,
+            .key = switch (keys.source(descriptor.key_env)) {
+                .none => .none,
+                .shell => .shell,
+                .file => .file,
+            },
+        };
+        return .{ .providers = listed, .env_file = keys.path };
     }
 
     /// commands/list: the runner's own commands and the skills that the session sees.

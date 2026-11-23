@@ -23,6 +23,7 @@ const prompt = @import("../agent/prompt.zig");
 const transcript = @import("../agent/transcript.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
 const descriptor_module = @import("../providers/descriptor.zig");
+const provider_keys = @import("provider_keys.zig");
 const sqlite = @import("../store/sqlite.zig");
 const MessageLog = @import("message_log.zig").MessageLog;
 const policy_section = @import("../policy/section.zig");
@@ -654,7 +655,10 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     // A batch that runs with a background job makes its files uncertain.
     if (session_tools.harness.shells()) |shells| undo.jobs = .{ .context = shells, .running_fn = jobs_running };
     const bench_files: telemetry.Files = .of_env(init.environ_map);
-    var models: Models = .init(gpa, io, system_clock.clock(), init.environ_map, wants_fake, .{
+    // The models read the provider keys of the shell and of ymir's env file.
+    var keys: provider_keys.Keys = try .init(gpa, io, init.environ_map, secrets.env_file);
+    defer keys.deinit();
+    var models: Models = .init(gpa, io, system_clock.clock(), &keys.env, wants_fake, .{
         .descriptor = undefined,
         .model = "",
         .session = session_id,
@@ -682,6 +686,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     models.set_fold_at(try settings_layers.context_at(arena, &loaded.stack));
     models.hooks = undo.hooks();
     models.registry = &plugins.registry;
+    models.keys = &keys;
     models.tools = session_catalog.tools();
     models.catalog = &session_catalog;
     models.set_gate(gate.agent_gate());
@@ -828,6 +833,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     }
     var message_log: MessageLog = .{ .db = runner.writer.db };
     models.set_log(message_log.log());
+    runner.keys = &keys;
     try runner.write_ready();
     try out.flush();
 
@@ -1452,6 +1458,9 @@ const Models = struct {
     registry: ?*const plugin.registry.Registry = null,
     /// The registry generation of `selected`; a new one selects again.
     generation: u32 = 0,
+    /// The provider keys that `env` reads; a changed key selects again.
+    keys: ?*const provider_keys.Keys = null,
+    keys_generation: u32 = 0,
     /// The session's tools: the codemode description follows the tools mode.
     catalog: ?*SessionCatalog = null,
     /// The `tools_mode` and `tools_mode_models` members of each layer (in `tools_arena`):
@@ -1607,6 +1616,14 @@ const Models = struct {
             if (models.generation != registry.generation) {
                 models.generation = registry.generation;
                 models.selected.clearRetainingCapacity();
+            }
+        }
+        if (models.keys) |keys| {
+            // A key was set or removed: the same model may run now, or no more.
+            if (models.keys_generation != keys.generation) {
+                models.keys_generation = keys.generation;
+                models.selected.clearRetainingCapacity();
+                models.selected_once = false;
             }
         }
         const full = if (setting.len > 0) setting else models.env.get("YMIR_MODEL") orelse "";
