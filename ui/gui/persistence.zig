@@ -6,6 +6,8 @@ const storage = @import("state_store.zig");
 const draft_images = @import("draft_images.zig");
 const DRAFTS_MAX = @import("ymir_app").composer.DRAFTS_MAX;
 const App = @import("ymir_app").App;
+const workers = @import("ymir_app").workers;
+const storage_scan = @import("storage_scan.zig");
 const Io = std.Io;
 const Dir = Io.Dir;
 
@@ -97,6 +99,24 @@ pub const Persistence = struct {
         }
     }
 
+    pub fn directory(p: *const Persistence) ?Dir {
+        return if (p.store) |store| store.dir else null;
+    }
+
+    pub fn restore_workers(p: *const Persistence, io: Io, app: *App) Allocator.Error!void {
+        const dir = p.directory() orelse return;
+        try workers.load(&app.worker_profiles.config, io, dir, workers.FILE);
+    }
+
+    pub fn refresh_storage(io: Io, app: *App, directory_handle: ?Dir) bool {
+        if (app.storage_page.state != .requested) return false;
+        app.storage_page.state = .{ .ready = if (directory_handle) |dir| .{
+            .state = storage_scan.measure(io, dir, "."),
+            .pastes = storage_scan.measure(io, dir, "pastes"),
+        } else .{ .state = .unreadable, .pastes = .unreadable } };
+        return true;
+    }
+
     pub fn save(
         p: *Persistence,
         io: Io,
@@ -144,6 +164,12 @@ pub const Persistence = struct {
         project: []const u8,
     ) void {
         p.save(io, gpa, app, project) catch |err| std.log.warn("GUI state not saved: {t}", .{err});
+        if (app.worker_profiles.changed) {
+            const dir = p.directory() orelse return;
+            if (!workers.save(&app.worker_profiles.config, io, dir)) {
+                std.log.warn("Worker profiles not saved.", .{});
+            }
+        }
     }
 };
 

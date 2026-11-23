@@ -1012,3 +1012,45 @@ test "settings window: a click on a segment writes the setting" {
         try testing.expectEqualStrings("builtin", write.value.string);
     }
 }
+
+test "Settings text controls: duplicate the selected profile and stack narrow choices" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 1000 }, 1);
+    s.app.settings_window.open_page(.workers);
+    try s.settle();
+    try s.click("worker_profile_1");
+    try s.click("worker_profile_duplicate");
+    const profiles = &s.app.worker_profiles;
+    const items = profiles.config.profiles.items;
+    try testing.expectEqual(5, items.len);
+    try testing.expectEqual(4, @backingInt(profiles.selected));
+    try testing.expectEqualStrings("Save Claude 2", items[4].name);
+    try testing.expectEqualDeep(items[1].routes, items[4].routes);
+    try testing.expect(profiles.changed);
+    s.renderer.frame_metrics = .pixels(.{ .width = 560, .height = 1000 }, 1);
+    try s.settle();
+    const first = try s.rect("worker_profile_0");
+    const second = try s.rect("worker_profile_1");
+    try testing.expectEqual(first.x, second.x);
+    try testing.expect(first.y + first.height <= second.y);
+}
+
+test "Settings text controls: Storage requests new sizes when Refresh sizes fires" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.app.settings_window.open_page(.storage);
+    try s.settle();
+    try testing.expect(s.app.storage_page.state == .requested);
+    s.app.storage_page.state = .{ .ready = .{
+        .state = .{ .bytes = 0 },
+        .pastes = .missing,
+    } };
+    try s.settle();
+    try testing.expect(s.shows("Not on disk"));
+    try s.click("storage_refresh");
+    try testing.expect(s.app.storage_page.state == .requested);
+    try testing.expect(s.shows("Measuring"));
+}

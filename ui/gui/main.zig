@@ -713,6 +713,7 @@ fn app_screen(
     app.system_reduce_motion = gui.settings.system_reduce_motion();
     try app.window_themes.start(gpa, io, init.environ_map.get("HOME"));
     try persistence.restore(&app, project_folder);
+    try persistence.restore_workers(io, &app);
     try link.start_sessions(&app, &client, arena_state.allocator(), project);
     if (options.startup.requested(&app)) |id| {
         try link.open(&app, &client, arena_state.allocator(), id);
@@ -731,6 +732,7 @@ fn app_screen(
         .frames_max = options.frames_max,
         .report = report_or_null,
         .project_folder = project_folder,
+        .state_dir = persistence.directory(),
     });
     persistence.save_on_exit(io, gpa, &app, project_folder);
     try report.finish();
@@ -741,6 +743,7 @@ const Loop = struct {
     frames_max: ?u32,
     report: ?*gui.frame_stats.Report,
     project_folder: []const u8,
+    state_dir: ?std.Io.Dir,
 };
 
 fn reveal_file(io: std.Io, arena: std.mem.Allocator, root: []const u8, relative: []const u8) void {
@@ -818,8 +821,10 @@ fn app_loop(
                 arena,
                 loop.project_folder,
             );
+            const storage_changed = @import("state_store").Persistence
+                .refresh_storage(renderer.io, app, loop.state_dir);
             pending = if (app.intent != .none or export_request != null or
-                image_opened or files_changed)
+                image_opened or files_changed or storage_changed)
                 .intent
             else if (frames_max != null) .forced else null;
             frames += 1;

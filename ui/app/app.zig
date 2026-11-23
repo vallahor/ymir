@@ -169,6 +169,8 @@ pub const App = struct {
     crumb_title_len: u32 = 0,
     crumb_menu: crumb_menu_file.Menu = .{},
     workers: worker_tabs.Tabs = .{},
+    worker_profiles: @import("WorkerProfiles.zig"),
+    storage_page: @import("StoragePage.zig") = .{},
     workers_cleanup_s: i32 = @as(@import("state.zig").Settings, .{}).workers_cleanup_s,
     /// Which side cards show (Cmd+B, Cmd+D and the title strip's toggles).
     panels: frame_layout.Panels = .{},
@@ -232,7 +234,12 @@ pub const App = struct {
     worker_bar_bottom: bool = false,
 
     pub fn init(gpa: Allocator) App {
-        return .{ .gpa = gpa, .timeline = .init(gpa), .diff = .{ .gpa = gpa } };
+        return .{
+            .gpa = gpa,
+            .timeline = .init(gpa),
+            .diff = .{ .gpa = gpa },
+            .worker_profiles = .init(gpa),
+        };
     }
 
     pub fn deinit(app: *App) void {
@@ -249,6 +256,7 @@ pub const App = struct {
         app.composer.deinit(app.gpa);
         app.files.deinit(app.gpa);
         app.settings_window.deinit(app.gpa);
+        app.worker_profiles.deinit();
         app.window_themes.deinit(app.gpa);
         app.palette.deinit(app.gpa);
         app.mention.deinit(app.gpa);
@@ -810,6 +818,7 @@ pub const App = struct {
         theme.colors = chosen.colors;
         theme.code = chosen.code;
         theme.source = chosen.source;
+        theme.styles.set(.filled, chosen.styles.get(.filled));
         theme.panel_fill = chosen.panel_fill;
         theme.title_fill = chosen.title_fill;
         theme.diff_add_gutter = chosen.diff_add_gutter;
@@ -959,6 +968,8 @@ pub const App = struct {
                     &app.spacing,
                     &app.code_font,
                     &app.window_themes,
+                    &app.worker_profiles,
+                    &app.storage_page,
                 );
                 if (motion.enabled != ctx.reduce_motion) {
                     app.reduce_motion = motion.enabled;

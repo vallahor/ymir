@@ -431,6 +431,20 @@ function builders.themes_custom(fx)
   builders.themes_matrix(fx)
 end
 
+function builders.theme_accent(fx)
+  local case = path.dir(fx.base)
+  local home = assert(env.get("HOME"))
+  assert(home == path.join(case, "home"))
+  local dir = path.join(home, ".ymir", "themes")
+  assert(safe_root.check(case, nil, dir))
+  assert(fs.mkdir(dir))
+  local repo_dir = path.dir(path.dir(arg[0]))
+  local sample = "examples/themes/accent-buttons.json"
+  local data = assert(fs.read(path.join(repo_dir, sample)))
+  assert(fs.write(path.join(dir, path.base(sample)), data))
+  builders.themes_matrix(fx)
+end
+
 -- Start with the same two palette choices as the matrix, not the window's own defaults.
 function builders.themes_matrix(fx)
   write(fx, "state.json", json.encode({ version = 1,
@@ -546,6 +560,7 @@ local USES = {
   fixture_sessions = { "fixture_sessions" },
   claude_subscription = { "claude_subscription_models" },
   themes_custom = { "themes_custom" },
+  theme_accent = { "wave1_text_btns" },
   themes_diff = { "themes_diff" },
   themes_matrix = { "themes_matrix" },
   files_tree = { "files_chip", "files_tree", "files_view", "wave1_files_btns" },

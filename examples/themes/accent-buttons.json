@@ -1,0 +1,7 @@
+{
+  "version": 2,
+  "name": "Accent buttons",
+  "extends": "classic",
+  "ui": { "accent": "#e07a5f", "hover": "#2a3436" },
+  "styles": { "panel_btn": { "hover": { "bg": "accent", "fg": "canvas" } } }
+}
