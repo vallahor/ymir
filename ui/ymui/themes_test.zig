@@ -234,7 +234,8 @@ test "themes: all presets supply chrome roles and contrast keeps unset edges and
         if (base.source == .terminal) {
             try testing.expectEqualDeep(base, half);
         } else {
-            try testing.expectEqual(themes.mix(base.rgba(.surface), base.rgba(.text), 50), half.text_rgba(.text, .none));
+            const mid = themes.mix(base.rgba(.surface), base.rgba(.text), 50);
+            try testing.expectEqual(mid, half.text_rgba(.text, .none));
         }
     }
     const boosted = themes.theme_at_contrast(.catppuccin_mocha, 150);

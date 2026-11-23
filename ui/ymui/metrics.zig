@@ -34,7 +34,18 @@ pub const Space = enum(u8) {
 pub const BorderKind = enum(u8) { none, thin, focus, hairline };
 
 /// Corners: square, or round (╭ ╮ ╰ ╯ in cells).
-pub const Radius = enum(u8) { none, round, card, group, inner, pill, bubble, chip, checkbox, field };
+pub const Radius = enum(u8) {
+    none,
+    round,
+    card,
+    group,
+    inner,
+    pill,
+    bubble,
+    chip,
+    checkbox,
+    field,
+};
 
 /// The text role picks a font in pixels and SGR attributes in cells.
 pub const TextRole = enum(u8) { ui, mono, small, bold, h1, h2, h3, medium };
