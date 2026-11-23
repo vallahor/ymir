@@ -100,7 +100,7 @@ const Screen = struct {
         try s.frame();
     }
 
-    fn visible(s: *const Screen, body: []const u8) bool {
+    fn visible(s: *Screen, body: []const u8) bool {
         return std.mem.find(u8, s.view.recorded(), body) != null;
     }
 
@@ -256,6 +256,35 @@ test "queue controls: send now retains a refused row and steers only after accep
     try t.expectEqual(0, s.app.local_queue().?.count);
     const call: []const []const u8 = &.{ "turn/start", "\"mode\":\"steer\"", "one" };
     try s.requests(&.{ call, call });
+}
+
+test "queue controls: a press in one session cannot send a row in the next session" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.enqueue("stay in A");
+    try s.app.set_current("s_2");
+    try s.enqueue("stay in B");
+    try s.app.set_current("s_1");
+    try s.frame();
+    const button_a = s.ctx.find_tag("queue_send").?;
+    const point = try Testing.center_of(s.ctx, "queue_send");
+    try s.view.push(.{ .mouse = .{ .action = .press, .button = .left, .position = point } });
+    try s.frame();
+    try t.expectEqual(button_a, s.ctx.capture);
+    try s.app.set_current("s_2");
+    try s.frame();
+    try t.expect(s.ctx.find_tag("queue_send").? != button_a);
+    try s.view.push(.{ .mouse = .{
+        .action = .release,
+        .button = .left,
+        .position = try Testing.center_of(s.ctx, "queue_send"),
+    } });
+    try s.dispatch();
+    try t.expectEqualStrings("stay in B", s.app.local_queue().?.text(0));
+    try s.app.set_current("s_1");
+    try t.expectEqualStrings("stay in A", s.app.local_queue().?.text(0));
+    try s.requests(&.{});
 }
 
 test "queue controls: Command Shift Enter steers the first item only with an empty draft" {

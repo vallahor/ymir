@@ -196,21 +196,23 @@ pub const Queue = struct {
     pub fn draw(
         q: *Queue,
         ctx: *ymui.Context,
+        src: std.lang.SourceLocation,
+        session: []const u8,
         source: Source,
         lines: u32,
         budget: u16,
     ) ymui.context.Error!?Action {
         if (budget == 0) return null;
-        const window = try ymui.scroll.scroll_list_begin(ctx, @src(), lines, .{
+        const window = try ymui.scroll.scroll_list_begin(ctx, src, lines, .{
             .tag = if (source == .local) "queue_list" else "pending_list",
-            .key = .{ .number = @backingInt(source) },
+            .key = .{ .text = session },
             .rows = budget,
         });
         var action: ?Action = null;
         var cursor: u32 = 0;
         if (q.count > GROUP_LIMIT) {
             if (window.first == 0) {
-                const title = if (q.all) "Show fewer queued messages" else "Show all queued messages";
+                const title = if (q.all) "Show fewer queued messages" else "Show all messages";
                 if (try control(ctx, @src(), title, "queue_group")) {
                     q.all = !q.all;
                     ctx.refresh(@src());
