@@ -52,6 +52,13 @@ pub const Entry = struct {
     value_bytes: [VALUE_BYTES_MAX]u8 = @splat(0),
     /// null: the value in force is not known (or the key has none).
     value_len: ?u8 = null,
+    default_bytes: [VALUE_BYTES_MAX]u8 = @splat(0),
+    /// null: the key has no default, or the schema did not give it.
+    default_len: ?u8 = null,
+    /// The schema gave the key's default (null included): `dirty` can compare with it.
+    default_known: bool = false,
+    /// The layer of the value in force; null: not known.
+    layer: ?wire.SettingLayer = null,
 
     pub fn key(entry: *const Entry) []const u8 {
         return entry.key_bytes[0..entry.key_len];
@@ -62,24 +69,41 @@ pub const Entry = struct {
         return entry.value_bytes[0..len];
     }
 
+    /// The default as a text, as `value`; null: none.
+    pub fn default(entry: *const Entry) ?[]const u8 {
+        const len = entry.default_len orelse return null;
+        return entry.default_bytes[0..len];
+    }
+
+    /// The value in force is known and is not the key's default.
+    pub fn dirty(entry: *const Entry) bool {
+        if (!entry.default_known) return false;
+        const value_text = entry.value() orelse return false;
+        const default_text = entry.default() orelse return true;
+        return !std.mem.eql(u8, value_text, default_text);
+    }
+
     /// The value as a text: a string, true or false, a number; null and other JSON: unknown.
     fn set_value(entry: *Entry, json: wire.Value) void {
-        var w: std.Io.Writer = .fixed(&entry.value_bytes);
+        entry.value_len = text_of(json, &entry.value_bytes);
+    }
+
+    fn set_default(entry: *Entry, json: wire.Value) void {
+        entry.default_len = text_of(json, &entry.default_bytes);
+        entry.default_known = true;
+    }
+
+    fn text_of(json: wire.Value, bytes: *[VALUE_BYTES_MAX]u8) ?u8 {
+        var w: std.Io.Writer = .fixed(bytes);
         const fits = switch (json) {
             .string, .number_string => |text| w.writeAll(markdown.clip_utf8(text, VALUE_BYTES_MAX)),
             .bool => |on| w.writeAll(if (on) "true" else "false"),
             .integer => |number| w.print("{d}", .{number}),
             .float => |number| w.print("{d}", .{number}),
-            .null, .array, .object => {
-                entry.value_len = null;
-                return;
-            },
+            .null, .array, .object => return null,
         };
-        fits catch {
-            entry.value_len = null;
-            return;
-        };
-        entry.value_len = @intCast(w.buffered().len);
+        fits catch return null;
+        return @intCast(w.buffered().len);
     }
 };
 
@@ -110,6 +134,19 @@ pub const Schema = struct {
     pub fn take(schema: *Schema, key: []const u8, json: wire.Value) void {
         const index = schema.find(key) orelse return;
         schema.entries[index].set_value(json);
+        if (json == .null) schema.entries[index].layer = null;
+    }
+
+    /// `take`, with the layer that gave the value in force.
+    pub fn take_layer(
+        schema: *Schema,
+        key: []const u8,
+        json: wire.Value,
+        layer: ?wire.SettingLayer,
+    ) void {
+        const index = schema.find(key) orelse return;
+        schema.entries[index].set_value(json);
+        schema.entries[index].layer = if (json == .null) null else layer;
     }
 
     /// The keys of `settings/schema` that a palette can set, in their order. A value the list
@@ -123,11 +160,13 @@ pub const Schema = struct {
             if (setting.key.len == 0 or setting.key.len > KEY_BYTES_MAX) continue;
             const entry = next.add(setting.key, edit, scope);
             entry.set_value(setting.default);
+            entry.set_default(setting.default);
             if (schema.find(setting.key)) |old| {
                 const kept = &schema.entries[old];
                 if (kept.value_len != null) {
                     entry.value_bytes = kept.value_bytes;
                     entry.value_len = kept.value_len;
+                    entry.layer = kept.layer;
                 }
             }
         }
@@ -286,4 +325,33 @@ test "schema: the known list holds the model and every status setting" {
     try testing.expectEqual(Edit.toggle, KNOWN.entries[KNOWN.find("codemode_preferred").?].edit);
     try testing.expectEqual(Edit.themes, KNOWN.entries[KNOWN.find("theme").?].edit);
     try testing.expectEqual(Edit.choices, KNOWN.entries[KNOWN.find("mode").?].edit);
+}
+
+test "schema: dirty needs a known value and default; take_layer keeps the layer" {
+    var schema: Schema = KNOWN;
+    schema.take("mode", .{ .string = "full" });
+    try testing.expect(!schema.entries[schema.find("mode").?].dirty());
+    schema.fill(&.{
+        .{
+            .key = "mode",
+            .type = .string,
+            .scopes = &.{.session},
+            .default = .{ .string = "auto" },
+        },
+        .{ .key = "model", .type = .string, .scopes = &.{.session} },
+    });
+    const mode = &schema.entries[schema.find("mode").?];
+    try testing.expectEqualStrings("auto", mode.default().?);
+    try testing.expect(mode.dirty());
+    schema.take_layer("mode", .{ .string = "auto" }, .global);
+    try testing.expect(!mode.dirty());
+    try testing.expectEqual(wire.SettingLayer.global, mode.layer.?);
+    const model = &schema.entries[schema.find("model").?];
+    try testing.expect(!model.dirty());
+    schema.take_layer("model", .{ .string = "fake/one" }, .project);
+    try testing.expect(model.dirty());
+    try testing.expectEqual(wire.SettingLayer.project, model.layer.?);
+    schema.take_layer("model", .null, .project);
+    try testing.expect(!model.dirty());
+    try testing.expectEqual(null, model.layer);
 }
