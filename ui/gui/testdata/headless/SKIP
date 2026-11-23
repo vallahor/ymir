@@ -197,7 +197,6 @@ tool_output: drawn 1 times, want none (line 16)
 tool_running: does not draw "1 running shown" (line 13)
 tooltip: sidebar: the session … menu: does not draw "<Ellipsis>" (line 6)
 usage_gpt: needs host state: usage
-usage_gpt_direct: needs host state: usage
 usage_gpt_error: needs host state: usage
 user_more: does not draw "Show more" (line 8)
 view_keep: right pane: no Git panel: does not draw "<Plus>" (line 13)
