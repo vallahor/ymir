@@ -360,6 +360,10 @@ pub const Renderer = struct {
         return ymui.Metrics.pixels(r.scale.logical, r.scale.ui).with_density(r.scale.density);
     }
 
+    pub fn cap_ink(r: *const Renderer, role: ymui.metrics.TextRole, slot: ymui.metrics.Rect) ?ymui.context.InkBand {
+        return paint.cap_ink(&r.fonts, role, slot, r.scale);
+    }
+
     pub fn measure_text(
         r: *Renderer,
         role: ymui.metrics.TextRole,

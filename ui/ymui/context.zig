@@ -68,10 +68,14 @@ pub const Options = struct {
     zone_io: ?std.Io = null,
 };
 
+/// Cap band in logical pixels relative to the top of the supplied line slot.
+pub const InkBand = struct { top: f32, bottom: f32 };
+
 /// The renderer's text measure in the frame's unit. It is the Clay measure callback, so the
 /// context holds it from `begin` to `end` only.
 pub const MeasureText = struct {
     function: *const fn (renderer: *anyopaque, role: TextRole, text: []const u8) Size,
+    cap_function: ?*const fn (*anyopaque, TextRole, Rect) ?InkBand = null,
     label_function: ?*const fn (*anyopaque, metrics_file.LabelType, []const u8) Size = null,
     renderer: *anyopaque,
     /// Changes when the measure of a text changes (a new density, ui scale or font): a cache
@@ -88,6 +92,10 @@ pub const MeasureText = struct {
     pub fn of(renderer: anytype) MeasureText {
         const R = @TypeOf(renderer.*);
         const Adapter = struct {
+            fn cap(raw: *anyopaque, role: TextRole, slot: Rect) ?InkBand {
+                const typed: *R = @ptrCast(@alignCast(raw));
+                return typed.cap_ink(role, slot);
+            }
             fn label(
                 opaque_renderer: *anyopaque,
                 kind: metrics_file.LabelType,
@@ -105,6 +113,7 @@ pub const MeasureText = struct {
         const generation = if (has_generation) renderer.measure_generation() else 0;
         return .{
             .function = Adapter.measure,
+            .cap_function = if (@hasDecl(R, "cap_ink")) Adapter.cap else null,
             .label_function = if (@hasDecl(R, "measure_label")) Adapter.label else null,
             .renderer = renderer,
             .generation = generation,
@@ -529,6 +538,15 @@ pub const Context = struct {
         var size = measure.function(measure.renderer, role, bytes);
         size.width = ctx.metrics.text_width(size.width);
         return size;
+    }
+
+    /// A line box includes leading. Use its cap band to align gaps between visible text;
+    /// a size-only renderer has no band and the caller can use the slot as a fallback.
+    pub fn cap_ink(ctx: *const Context, role: TextRole, slot: Rect) ?InkBand {
+        assert(ctx.in_frame);
+        const m = ctx.measure.?;
+        const cap = m.cap_function orelse return null;
+        return cap(m.renderer, role, slot);
     }
 
     /// The same type and advances as the corresponding label command.
@@ -1219,6 +1237,16 @@ fn pair_surfaces(commands: []Command, slots: []PendingSurface, clips: []u32) voi
             else => {},
         }
     }
+}
+
+test "cap ink: a size-only renderer does not report the line box as ink" {
+    const SizeOnly = struct {
+        pub fn measure_text(_: *@This(), _: TextRole, _: []const u8) Size {
+            return .{ .height = 20 };
+        }
+    };
+    var measure: SizeOnly = .{};
+    try std.testing.expect(MeasureText.of(&measure).cap_function == null);
 }
 
 test "surface pairing: equal sibling bounds do not join owners or clip scopes" {
