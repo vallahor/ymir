@@ -239,7 +239,7 @@ const Session = struct {
 };
 
 /// Why an exchange ended early.
-const Broken = error{ Closed, Timeout, BadMessage };
+const Broken = error{ Closed, Timeout, BadMessage, NonJson, MissingResult };
 
 pub const Client = struct {
     options: Options,
@@ -379,7 +379,7 @@ pub const Client = struct {
             break :answer client.exchange(arena, index, config, request, absolute, data.?, view, position);
         } catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.Closed, error.Timeout, error.BadMessage => |broken_err| {
+            error.Closed, error.Timeout, error.BadMessage, error.NonJson, error.MissingResult => |broken_err| {
                 const line = try client.broken(arena, index, broken_err, method);
                 const outcome: Outcome = if (broken_err == error.Timeout) .timeout else .failed;
                 return .{ .text = try std.mem.concat(
@@ -411,7 +411,11 @@ pub const Client = struct {
         }
         const name = last_part(request.symbol);
         const params = try arena.print("{{\"query\":{f}}}", .{json_string(name)});
-        const result = try client.call(arena, index, WORKSPACE_SYMBOL_METHOD, params, deadline);
+        const reply = try client.call_reply(arena, index, WORKSPACE_SYMBOL_METHOD, params, deadline);
+        const result = switch (reply) {
+            .result => |value| value,
+            .rejected => |message| return rpc_rejected(arena, WORKSPACE_SYMBOL_METHOD, message),
+        };
         const home = try client.symbol_home(arena, result, name);
         if (home.count > 1) return .{ .text = try arena.print(
             "lsp: {f} is in several files; ask again with one path:\n{s}",
@@ -637,9 +641,9 @@ pub const Client = struct {
             request.within_ns,
         );
         const params = try arena.print("{{\"query\":{f}}}", .{json_string(request.query)});
-        const result = client.call(arena, index, WORKSPACE_SYMBOL_METHOD, params, deadline) catch |err| switch (err) {
+        const reply = client.call_reply(arena, index, WORKSPACE_SYMBOL_METHOD, params, deadline) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.Closed, error.Timeout, error.BadMessage => |broken_err| {
+            error.Closed, error.Timeout, error.BadMessage, error.NonJson, error.MissingResult => |broken_err| {
                 const line = try client.broken(arena, index, broken_err, WORKSPACE_SYMBOL_METHOD);
                 return .{
                     .text = try std.mem.concat(arena, u8, &.{ notes.items, line }),
@@ -649,7 +653,10 @@ pub const Client = struct {
             },
         };
         var rows: Rows = .{ .client = client, .arena = arena };
-        var answer = try rows.workspace_symbols(result, request.query);
+        var answer = switch (reply) {
+            .result => |value| try rows.workspace_symbols(value, request.query),
+            .rejected => |message| try rpc_rejected(arena, WORKSPACE_SYMBOL_METHOD, message),
+        };
         if (notes.items.len > 0)
             answer.text = try std.mem.concat(arena, u8, &.{ notes.items, answer.text });
         return answer;
@@ -785,7 +792,7 @@ pub const Client = struct {
         const index = client.sessions.items.len - 1;
         client.initialize(arena, index, config, init_ns) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.Closed, error.Timeout, error.BadMessage => |broken_err| {
+            error.Closed, error.Timeout, error.BadMessage, error.NonJson, error.MissingResult => |broken_err| {
                 try notes.appendSlice(
                     arena,
                     try client.broken(arena, index, broken_err, "initialize"),
@@ -862,14 +869,12 @@ pub const Client = struct {
                     "{{\"textDocument\":{{\"uri\":{f}}}}}",
                     .{json_string(uri)},
                 );
-                const result = try client.call(
-                    arena,
-                    index,
-                    METHODS.get(.symbols),
-                    params,
-                    deadline,
-                );
-                return rows.symbols(shown, request.path, result, view);
+                const method = METHODS.get(.symbols);
+                const reply = try client.call_reply(arena, index, method, params, deadline);
+                return switch (reply) {
+                    .result => |value| rows.symbols(shown, request.path, value, view),
+                    .rejected => |message| rpc_rejected(arena, method, message),
+                };
             },
             .definition, .references, .hover => {
                 const position = found.?;
@@ -882,13 +887,12 @@ pub const Client = struct {
                         "\"character\":{d}}}{s}}}",
                     .{ json_string(uri), position.line, position.character, context },
                 );
-                const result = try client.call(
-                    arena,
-                    index,
-                    METHODS.get(request.kind),
-                    params,
-                    deadline,
-                );
+                const method = METHODS.get(request.kind);
+                const reply = try client.call_reply(arena, index, method, params, deadline);
+                const result = switch (reply) {
+                    .result => |value| value,
+                    .rejected => |message| return rpc_rejected(arena, method, message),
+                };
                 if (request.kind == .hover) {
                     return client.hover_answer(arena, index, .{
                         .request = request,
@@ -917,7 +921,7 @@ pub const Client = struct {
         const started = clock.monotonic_ns();
         const synced = client.sync(arena, index, config.language, uri, source, deadline) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.Closed, error.Timeout, error.BadMessage => {
+            error.Closed, error.Timeout, error.BadMessage, error.NonJson, error.MissingResult => {
                 client.drop(index);
                 return .{
                     .text = try arena.print("lsp {s}: {s} did not take {s}", .{ config.server, config.server, absolute }),
@@ -966,7 +970,7 @@ pub const Client = struct {
             } else |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 // Hover already answered; a failed definition is not a failed hover.
-                error.Closed, error.Timeout, error.BadMessage => client.drop(index),
+                error.Closed, error.Timeout, error.BadMessage, error.NonJson, error.MissingResult => client.drop(index),
             }
         }
         try append_moved(arena, &out, site.request, site.position.line);
@@ -1237,7 +1241,7 @@ pub const Client = struct {
         try client.send(arena, index, body, deadline);
     }
 
-    /// One request and its result (null for a JSON null or an error response).
+    /// Best-effort requests can ignore a valid server rejection without losing the session.
     fn call(
         client: *Client,
         arena: Allocator,
@@ -1246,6 +1250,20 @@ pub const Client = struct {
         params: []const u8,
         deadline: u64,
     ) (Allocator.Error || Broken)!JsonValue {
+        return switch (try client.call_reply(arena, index, method, params, deadline)) {
+            .result => |value| value,
+            .rejected => .null,
+        };
+    }
+
+    fn call_reply(
+        client: *Client,
+        arena: Allocator,
+        index: usize,
+        method: []const u8,
+        params: []const u8,
+        deadline: u64,
+    ) (Allocator.Error || Broken)!Reply {
         const session = &client.sessions.items[index];
         const id = session.next_id;
         session.next_id += 1;
@@ -1259,7 +1277,7 @@ pub const Client = struct {
             const message = try client.receive(arena, index, deadline);
             if (try client.handle(arena, index, message, deadline)) |response| {
                 if (response.id != id) continue;
-                return response.result;
+                return response.reply orelse return error.MissingResult;
             }
         }
         return error.BadMessage;
@@ -1282,7 +1300,8 @@ pub const Client = struct {
         return error.BadMessage;
     }
 
-    const Response = struct { id: i64, result: JsonValue };
+    const Reply = union(enum) { result: JsonValue, rejected: []const u8 };
+    const Response = struct { id: i64, reply: ?Reply };
 
     /// A response is returned; a server request gets its reply; diagnostics are kept.
     fn handle(
@@ -1302,8 +1321,17 @@ pub const Client = struct {
         if (method == null) {
             const number = id orelse return null;
             if (number != .integer) return null;
-            const result = object.get("result") orelse .null;
-            return .{ .id = number.integer, .result = result };
+            const reply: ?Reply = reply: {
+                if (object.get("error")) |failure| {
+                    if (failure != .null) {
+                        const message_value = field(failure, "message") orelse .null;
+                        break :reply .{ .rejected = if (message_value == .string) message_value.string else "" };
+                    }
+                }
+                if (object.get("result")) |value| break :reply .{ .result = value };
+                break :reply null;
+            };
+            return .{ .id = number.integer, .reply = reply };
         }
         if (id) |request_id| {
             // A server request: configuration items get nulls, the rest a null result.
@@ -1366,7 +1394,10 @@ pub const Client = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.BadHeader, error.TooLarge => return error.BadMessage,
             };
-            if (body) |text| return parse(arena, text) catch error.BadMessage;
+            if (body) |text| return parse(arena, text) catch |err| switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.BadMessage => error.NonJson,
+            };
             const n = try read_some(client.options.clock, session.socket, &buffer, deadline);
             session.inbox.push(client.options.gpa, buffer[0..n]) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -1398,6 +1429,8 @@ pub const Client = struct {
                     .{ server, method, EndText{ .end = end } },
                 );
             },
+            error.NonJson => "lsp: a reply that is not JSON",
+            error.MissingResult => "lsp: a reply without a result or error",
             error.BadMessage => try arena.print("lsp: {s} sent a message that is not valid " ++
                 "JSON-RPC during {s}; it was stopped; the next call starts a fresh server.\n", .{
                 server,
@@ -1542,6 +1575,14 @@ fn no_position(arena: Allocator, request: Request, nearby: []const u8) Allocator
 fn last_part(name: []const u8) []const u8 {
     const cut = std.mem.findLastAny(u8, name, ".:") orelse return name;
     return name[cut + 1 ..];
+}
+
+fn rpc_rejected(arena: Allocator, method: []const u8, message: []const u8) Allocator.Error!Answer {
+    return .{
+        .text = try arena.print("lsp: {s}: {s}", .{ method, message }),
+        .failed = true,
+        .outcome = .failed,
+    };
 }
 
 fn parse(arena: Allocator, text: []const u8) error{ OutOfMemory, BadMessage }!JsonValue {
@@ -1886,7 +1927,7 @@ const Rows = struct {
                     if (outline_failed) null else deadline,
                 ) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    error.Closed, error.Timeout, error.BadMessage => failed: {
+                    error.Closed, error.Timeout, error.BadMessage, error.NonJson, error.MissingResult => failed: {
                         outline_failed = true;
                         break :failed true;
                     },
