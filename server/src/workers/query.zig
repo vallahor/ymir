@@ -220,7 +220,12 @@ const entities = std.EnumArray(From, Entity).init(.{
             .{ .name = .stop, .kind = .text, .column = "data", .path = "$.stopReason" },
             .{ .name = .input, .kind = .integer, .column = "data", .path = "$.usage.input" },
             .{ .name = .output, .kind = .integer, .column = "data", .path = "$.usage.output" },
-            .{ .name = .cache_read, .kind = .integer, .column = "data", .path = "$.usage.cacheRead" },
+            .{
+                .name = .cache_read,
+                .kind = .integer,
+                .column = "data",
+                .path = "$.usage.cacheRead",
+            },
         },
         .shown = &.{ .n, .at, .role, .tool, .model },
         .order = .{ .field = .n, .descending = true },
@@ -361,7 +366,10 @@ const entities = std.EnumArray(From, Entity).init(.{
             .{ .name = .author, .kind = .text },
             .{ .name = .created, .kind = .integer },
         },
-        .relations = &.{ .{ .name = .plan, .target = .plans }, .{ .name = .author, .target = .runs } },
+        .relations = &.{
+            .{ .name = .plan, .target = .plans },
+            .{ .name = .author, .target = .runs },
+        },
         .shown = &.{ .id, .plan, .n, .what, .author },
         .order = .{ .field = .id, .descending = true },
     },
@@ -467,7 +475,10 @@ fn scope(from: From, alias: []const u8, arena: Allocator) Allocator.Error!?[]con
             alias, TREE, alias, TREE,
         }),
         .plans => try arena.print("{s}.id IN ({s})", .{ alias, PLAN_SCOPE }),
-        .steps, .criteria, .entries, .decisions, .plan_runs, .plan_sessions => try arena.print("{s}.plan IN ({s})", .{ alias, PLAN_SCOPE }),
+        .steps, .criteria, .entries, .decisions, .plan_runs, .plan_sessions => try arena.print(
+            "{s}.plan IN ({s})",
+            .{ alias, PLAN_SCOPE },
+        ),
         .kv => try arena.print("(instr({s}.key,'yw_')=0 OR EXISTS (SELECT 1 FROM tree " ++
             "WHERE substr(tree.id,1,3)='yw_' AND instr({s}.key,tree.id)>0))", .{ alias, alias }),
         .messages, .session_settings, .settings, .lessons => null,
@@ -581,10 +592,21 @@ const Builder = struct {
                 const column = find_column(relation.target, parts[1]) orelse
                     return builder.invalid(try arena.print(
                         "query: unknown field {s} in {t} ({t}.{t} -> {t}); fields: {s}",
-                        .{ parts[1], relation.target, from, relation.name, relation.target, try builder.fields(relation.target) },
+                        .{
+                            parts[1],
+                            relation.target,
+                            from,
+                            relation.name,
+                            relation.target,
+                            try builder.fields(relation.target),
+                        },
                     ));
                 builder.used.insert(relation.name);
-                return .{ .owner = relation.target, .column = column, .alias = try arena.print("r_{t}", .{relation.name}) };
+                return .{
+                    .owner = relation.target,
+                    .column = column,
+                    .alias = try arena.print("r_{t}", .{relation.name}),
+                };
             }
             return builder.invalid(try arena.print(
                 "query: unknown relation {s} in {t}; relations: {s}",
@@ -598,7 +620,10 @@ const Builder = struct {
             "; relations: {s}",
             .{try builder.relations(from)},
         );
-        return builder.invalid(try arena.print("query: unknown field {s} in {t}; fields: {s}{s}", .{ name, from, try builder.fields(from), suffix }));
+        return builder.invalid(try arena.print(
+            "query: unknown field {s} in {t}; fields: {s}{s}",
+            .{ name, from, try builder.fields(from), suffix },
+        ));
     }
 
     fn bind(builder: *Builder, value: Value) Allocator.Error!void {
@@ -617,7 +642,12 @@ const Builder = struct {
             for (names, coded.names()) |*destination, source| destination.* = source;
             return builder.invalid(try builder.arena.print(
                 "query: {t}.{t} is one of {s}; got {s}",
-                .{ ref.owner, column.name, try std.mem.join(builder.arena, ", ", names), try describe_value(builder.arena, value) },
+                .{
+                    ref.owner,
+                    column.name,
+                    try std.mem.join(builder.arena, ", ", names),
+                    try describe_value(builder.arena, value),
+                },
             ));
         };
         switch (column.kind) {
@@ -702,13 +732,23 @@ fn condition(builder: *Builder, out: *Writer, name: []const u8, input: Value) Bu
     }
 }
 
-fn operator(builder: *Builder, out: *Writer, ref: Reference, raw: []const u8, op: Operator, value: Value) BuildError!void {
+fn operator(
+    builder: *Builder,
+    out: *Writer,
+    ref: Reference,
+    raw: []const u8,
+    op: Operator,
+    value: Value,
+) BuildError!void {
     const arena = builder.arena;
     const column = ref.column;
     switch (op) {
         .gt, .lt, .ge, .le => {
             if (column.kind == .boolean or column.coded != null) return builder.invalid(
-                try arena.print("query: {t}.{t} does not compare with {t}; use a value or in", .{ ref.owner, column.name, op }),
+                try arena.print(
+                    "query: {t}.{t} does not compare with {t}; use a value or in",
+                    .{ ref.owner, column.name, op },
+                ),
             );
             try builder.where_value(ref, value, false);
             const sign = switch (op) {
@@ -751,18 +791,29 @@ fn operator(builder: *Builder, out: *Writer, ref: Reference, raw: []const u8, op
     }
 }
 
-fn caller_value(builder: *Builder, ref: Reference, name: []const u8, value: Value) BuildError!Value {
+fn caller_value(
+    builder: *Builder,
+    ref: Reference,
+    name: []const u8,
+    value: Value,
+) BuildError!Value {
     if (value != .string or std.mem.findScalar(u8, name, '.') != null) return value;
     const word = std.meta.stringToEnum(enum { me, mine }, value.string) orelse return value;
     return switch (word) {
         .me => if (ref.column.kind != .text) value else .{ .string = if (builder.from == .mail or
             builder.caller.role != .main) builder.caller.id else builder.caller.session },
         .mine => switch (ref.column.name) {
-            .plan => if (builder.caller.plan != 0) .{ .integer = builder.caller.plan } else builder.invalid("query: plan=\"mine\": you work on no plan"),
-            .n, .step => if (builder.step != 0) .{ .integer = builder.step } else builder.invalid(try builder.arena.print(
-                "query: {t}=\"mine\": you work on no step",
-                .{ref.column.name},
-            )),
+            .plan => if (builder.caller.plan != 0)
+                .{ .integer = builder.caller.plan }
+            else
+                builder.invalid("query: plan=\"mine\": you work on no plan"),
+            .n, .step => if (builder.step != 0)
+                .{ .integer = builder.step }
+            else
+                builder.invalid(try builder.arena.print(
+                    "query: {t}=\"mine\": you work on no step",
+                    .{ref.column.name},
+                )),
             else => value,
         },
     };
@@ -859,7 +910,16 @@ fn defaults(builder: *Builder, out: *Writer, where: std.json.ObjectMap) BuildErr
                 builder.scope_text, caller.id,
             });
         },
-        .runs, .plans, .messages, .session_settings, .lessons, .settings, .kv, .reports, .checks => {},
+        .runs,
+        .plans,
+        .messages,
+        .session_settings,
+        .lessons,
+        .settings,
+        .kv,
+        .reports,
+        .checks,
+        => {},
     }
 }
 
@@ -909,7 +969,22 @@ fn build(builder: *Builder, args: Args, limit: u32) BuildError![]const u8 {
     switch (builder.from) {
         .plan_runs => try sql.writer.writeAll(" FROM (" ++ SCOPED_PLAN_RUNS ++ ") AS t"),
         .plan_sessions => try sql.writer.writeAll(" FROM (" ++ PLAN_SESSIONS ++ ") AS t"),
-        .runs, .events, .mail, .messages, .settings, .session_settings, .kv, .lessons, .plans, .steps, .criteria, .entries, .decisions, .reports, .checks => try sql.writer.print(" FROM {s}.\"{s}\" AS t", .{
+        .runs,
+        .events,
+        .mail,
+        .messages,
+        .settings,
+        .session_settings,
+        .kv,
+        .lessons,
+        .plans,
+        .steps,
+        .criteria,
+        .entries,
+        .decisions,
+        .reports,
+        .checks,
+        => try sql.writer.print(" FROM {s}.\"{s}\" AS t", .{
             database_name(entity.database), entity.table,
         }),
     }
@@ -939,7 +1014,11 @@ fn build(builder: *Builder, args: Args, limit: u32) BuildError![]const u8 {
     for (entity.relations) |relation| {
         if (!builder.used.contains(relation.name)) continue;
         const target = entities.get(relation.target);
-        const local: Reference = .{ .owner = builder.from, .column = entity.column(relation.name).?, .alias = "t" };
+        const local: Reference = .{
+            .owner = builder.from,
+            .column = entity.column(relation.name).?,
+            .alias = "t",
+        };
         const alias = try arena.print("r_{t}", .{relation.name});
         try sql.writer.print(" LEFT JOIN {s}.\"{s}\" AS {s} ON {s}.id = {s}", .{
             database_name(target.database),    target.table, alias, alias,
@@ -955,7 +1034,13 @@ fn build(builder: *Builder, args: Args, limit: u32) BuildError![]const u8 {
     return sql.written();
 }
 
-fn ordering(builder: *Builder, out: *Writer, order: ?Value, group: *const NameList, aggregate: bool) BuildError!void {
+fn ordering(
+    builder: *Builder,
+    out: *Writer,
+    order: ?Value,
+    group: *const NameList,
+    aggregate: bool,
+) BuildError!void {
     var names: NameList = .{};
     if (order) |value| {
         try names.parse(builder, value, "order");
@@ -1037,7 +1122,8 @@ pub fn valid_id(id: []const u8) bool {
 pub fn session_path(place: Place, arena: Allocator, id: []const u8) Allocator.Error![]const u8 {
     if (id.len == 0 or std.mem.eql(u8, id, place.caller.id)) return place.session;
     const folder = std.fs.path.dirname(place.project.filename()) orelse return "";
-    return std.fs.path.join(arena, &.{ folder, if (std.mem.startsWith(u8, id, "yw_")) "runs" else "sessions", id, "session.db" });
+    const kind = if (std.mem.startsWith(u8, id, "yw_")) "runs" else "sessions";
+    return std.fs.path.join(arena, &.{ folder, kind, id, "session.db" });
 }
 
 fn read(place: Place, builder: *Builder, args: Args, sql: []const u8, limit: u32) ReadError!Result {
@@ -1058,17 +1144,41 @@ fn read(place: Place, builder: *Builder, args: Args, sql: []const u8, limit: u32
             std.mem.eql(u8, db.error_message(), "no such table: conversation.agent_message"))
         {
             try db.exec("CREATE TEMP TABLE empty_messages (n, at, data)");
-            const empty = try std.mem.replaceOwned(u8, arena, sql, "conversation.\"agent_message\"", "temp.empty_messages");
+            const empty = try std.mem.replaceOwned(
+                u8,
+                arena,
+                sql,
+                "conversation.\"agent_message\"",
+                "temp.empty_messages",
+            );
             return read_sql(db, builder, empty, limit);
         }
         const empty_definition = switch (builder.from) {
             .lessons => "id,topic,title,symptom,cause,fix,paths,created,updated,verified_commit",
             .reports, .checks => "run,at,data",
-            .runs, .events, .mail, .messages, .settings, .session_settings, .kv, .plans, .steps, .criteria, .entries, .decisions, .plan_runs, .plan_sessions => "",
+            .runs,
+            .events,
+            .mail,
+            .messages,
+            .settings,
+            .session_settings,
+            .kv,
+            .plans,
+            .steps,
+            .criteria,
+            .entries,
+            .decisions,
+            .plan_runs,
+            .plan_sessions,
+            => "",
         };
         const table = entities.get(builder.from).table;
         if (empty_definition.len != 0 and err == error.Sqlite and
-            std.mem.eql(u8, db.error_message(), try arena.print("no such table: main.{s}", .{table})))
+            std.mem.eql(
+                u8,
+                db.error_message(),
+                try arena.print("no such table: main.{s}", .{table}),
+            ))
         {
             try db.exec(try arena.printSentinel(
                 "CREATE TEMP TABLE empty_entity ({s})",
@@ -1122,10 +1232,13 @@ pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
     };
     const limit: u32 = @intCast(cap.integer);
     if (args.of) |value| {
-        if (entities.get(from).database != .session) return .{ .failed = true, .text = try arena.print(
-            "query: of is for messages and session_settings; {t} is in the {t} database",
-            .{ from, entities.get(from).database },
-        ) };
+        if (entities.get(from).database != .session) return .{
+            .failed = true,
+            .text = try arena.print(
+                "query: of is for messages and session_settings; {t} is in the {t} database",
+                .{ from, entities.get(from).database },
+            ),
+        };
         if (value != .string or !valid_id(value.string)) return .{
             .failed = true,
             .text = "query: of is a session or run id (s_... or yw_...)",
@@ -1150,7 +1263,9 @@ pub fn run(place: Place, arena: Allocator, args: Args) Allocator.Error!Result {
 
 fn caller_step(place: Place, builder: *Builder) sqlite.Error!void {
     if (place.caller.role != .main) {
-        var row = try place.project.prepare("SELECT CAST(plan AS INTEGER), step FROM run WHERE id=?");
+        var row = try place.project.prepare(
+            "SELECT CAST(plan AS INTEGER), step FROM run WHERE id=?",
+        );
         defer row.finalize();
         try row.bind_text(1, place.caller.id);
         if (try row.step()) {
@@ -1176,7 +1291,12 @@ const CELL_BYTES_MAX = 4_000;
 const ROW_BYTES_MAX = 1 << 20;
 const COLUMNS_MAX = 256;
 
-pub fn render(arena: Allocator, statement: sqlite.Statement, limit: u32, scope_text: []const u8) ReadError!Result {
+pub fn render(
+    arena: Allocator,
+    statement: sqlite.Statement,
+    limit: u32,
+    scope_text: []const u8,
+) ReadError!Result {
     const columns = statement.column_count();
     if (columns > COLUMNS_MAX) return error.TooBig;
     var header: [COLUMNS_MAX][]const u8 = undefined;
@@ -1228,7 +1348,13 @@ pub fn render(arena: Allocator, statement: sqlite.Statement, limit: u32, scope_t
     return .{ .text = text.written(), .details_json = details.written() };
 }
 
-fn cell(arena: Allocator, json: *Writer, text: *Writer, statement: sqlite.Statement, index: u32) WriteError!void {
+fn cell(
+    arena: Allocator,
+    json: *Writer,
+    text: *Writer,
+    statement: sqlite.Statement,
+    index: u32,
+) WriteError!void {
     const string = switch (statement.column_type(index)) {
         .integer => {
             const value = statement.column_int(index);

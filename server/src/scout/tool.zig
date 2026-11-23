@@ -203,7 +203,10 @@ pub const Scout = struct {
         if (short) |id| {
             try w.print("Evidence {s} (scope: ", .{id});
             try write_label(w, arena, r.scope);
-            try w.print("; clone of parent {s}, not rerun). Recall: tools.scout{{recall={f}}}.\n", .{ r.short, std.json.fmt(id, .{}) });
+            try w.print(
+                "; clone of parent {s}, not rerun). Recall: tools.scout{{recall={f}}}.\n",
+                .{ r.short, std.json.fmt(id, .{}) },
+            );
         } else {
             try w.print("Evidence clone of parent {s} (scope: ", .{r.short});
             try write_label(w, arena, r.scope);

@@ -626,8 +626,10 @@ fn start(coordinator: *Coordinator, arena: Allocator, args: StartArgs) CallError
     else
         "";
     return .{
-        .text = try arena.print("Started {s} ({t}) {s}. " ++
-            "You get a message when it ends; keep working meanwhile.{s}", .{ id, run.agent, tree, note }),
+        .text = try arena.print(
+            "Started {s} ({t}) {s}. You get a message when it ends; keep working meanwhile.{s}",
+            .{ id, run.agent, tree, note },
+        ),
         .details_json = try arena.print("{{\"run\":\"{s}\"}}", .{id}),
     };
 }
@@ -638,7 +640,9 @@ fn check_start_step(
     n: u32,
     name: *[]const u8,
 ) planner.Error!?[]const u8 {
-    const current = (try planner.load(coordinator.planner_db, arena, coordinator.caller.plan)) orelse return "no open plan: the step was not given to it";
+    const current = (try planner.load(coordinator.planner_db, arena, coordinator.caller.plan)) orelse {
+        return "no open plan: the step was not given to it";
+    };
     if (current.state != .open) return "the plan is not open";
     if (n > current.steps.len) return "there is no such step";
     const step = current.steps[n - 1];
@@ -650,7 +654,12 @@ fn check_start_step(
 
 fn worktree_base(coordinator: *Coordinator, arena: Allocator) Allocator.Error!?[]const u8 {
     const io = coordinator.io orelse return null;
-    const output = (try git(arena, io, coordinator.caller.cwd, &.{ "rev-parse", "--verify", "HEAD^{commit}" })) orelse return null;
+    const output = (try git(
+        arena,
+        io,
+        coordinator.caller.cwd,
+        &.{ "rev-parse", "--verify", "HEAD^{commit}" },
+    )) orelse return null;
     const hash = std.mem.trim(u8, output, "\r\n");
     if (hash.len != 40 and hash.len != 64) return null;
     for (hash) |byte| if (!std.ascii.isHex(byte)) return null;
@@ -811,7 +820,11 @@ fn start_steps(
     }
     return .{
         .text = text.written(),
-        .details_json = try std.json.Stringify.valueAlloc(arena, items[0..len], .{ .emit_null_optional_fields = false }),
+        .details_json = try std.json.Stringify.valueAlloc(
+            arena,
+            items[0..len],
+            .{ .emit_null_optional_fields = false },
+        ),
     };
 }
 

@@ -173,7 +173,9 @@ test "workers tools: start without a step needs a name; with a name it starts" {
     const refused = try rig.go("return tools.start({task=\"build it\"}, {expect=\"fail\"})");
     try testing.expect(std.mem.find(u8, refused.text, "without a step needs a name") != null);
     try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
-    const ok = try rig.go("return tools.start{task='build it', name='builder', scout_skip='no files'}");
+    const ok = try rig.go(
+        "return tools.start{task='build it', name='builder', scout_skip='no files'}",
+    );
     try testing.expect(!ok.failed);
     try testing.expect(std.mem.find(u8, ok.text, "Scout skipped:") != null);
     const run = rig.scheduler.actor.get(0);
@@ -186,7 +188,8 @@ test "workers tools: start refuses unknown fields without starting a child" {
     try rig.init();
     defer rig.deinit();
     const arena = rig.arena.allocator();
-    const fields = "task, step, plan, of, scout, scout_skip, name, model, effort, worktree, lessons";
+    const fields = "task, step, plan, of, scout, scout_skip, name, model, effort, " ++
+        "worktree, lessons";
     const budget = try rig.go(
         "local ok, why = pcall(tools.start, {task='x', name='builder', " ++
             "scout_skip='no files', budget=3}); assert(not ok); return why",
@@ -310,7 +313,11 @@ test "workers tools: stopped consult cancels the child; a failed child returns i
     rig.coordinator.stop = &rig.stop;
     const stopped = try rig.coordinator.call(arena, .consult, args);
     try testing.expect(stopped.failed);
-    try testing.expect(std.mem.startsWith(u8, stopped.text, "consult: cancelled, the caller was stopped"));
+    try testing.expect(std.mem.startsWith(
+        u8,
+        stopped.text,
+        "consult: cancelled, the caller was stopped",
+    ));
     try testing.expectEqual(run_module.State.cancelled, rig.scheduler.actor.get(0).state);
 
     rig.stop.store(false, .release);
@@ -318,7 +325,8 @@ test "workers tools: stopped consult cancels the child; a failed child returns i
     rig.direct.end = .{ .failed = .{ .cause = .provider, .@"error" = "provider refused" } };
     const failed = try rig.coordinator.call(arena, .consult, args);
     try testing.expect(failed.failed);
-    try testing.expect(std.mem.find(u8, failed.text, "ended failed: provider refused\n[consultant ") != null);
+    const child_error = "ended failed: provider refused\n[consultant ";
+    try testing.expect(std.mem.find(u8, failed.text, child_error) != null);
     try testing.expectEqual(run_module.State.failed, rig.scheduler.actor.get(1).state);
 }
 
@@ -391,9 +399,12 @@ test "workers tools: start, worker_start and plan steps pass the same policy; th
         \\{"rules":[{"deny":"exec rm *"}]}
     ;
     _ = try rig.go(
-        \\tools.start{task="a", name="one", scout_skip="no files", policy={rules={{deny="exec git push *"}}}}
-        \\tools.worker_start{task="b", name="two", scout_skip="no files", policy={rules={{deny="exec git push *"}}}}
-        \\tools.plan{title="P", steps={{title="s1", task="c", scout_skip="no files", policy={rules={{deny="exec git push *"}}}}}}
+        \\tools.start{task="a", name="one", scout_skip="no files",
+        \\  policy={rules={{deny="exec git push *"}}}}
+        \\tools.worker_start{task="b", name="two", scout_skip="no files",
+        \\  policy={rules={{deny="exec git push *"}}}}
+        \\tools.plan{title="P", steps={{title="s1", task="c", scout_skip="no files",
+        \\  policy={rules={{deny="exec git push *"}}}}}}
     );
     try testing.expectEqual(@as(usize, 3), rig.scheduler.actor.entries.items.len);
     const roots: policy_module.Roots = .{

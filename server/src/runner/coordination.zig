@@ -476,9 +476,11 @@ fn forward(
     args: ForwardArgs,
 ) Allocator.Error!catalog_module.Result {
     const json = switch (args) {
-        inline .start, .plan_create => |payload| try std.json.Stringify.valueAlloc(arena, payload, .{
-            .emit_null_optional_fields = false,
-        }),
+        inline .start, .plan_create => |payload| try std.json.Stringify.valueAlloc(
+            arena,
+            payload,
+            .{ .emit_null_optional_fields = false },
+        ),
         inline else => |payload| try std.json.Stringify.valueAlloc(arena, payload, .{}),
     };
     return coordination.coordinator.call(arena, args.name(), json);
@@ -1759,7 +1761,9 @@ fn decisions(
     for (found.entries) |hit| {
         const pin = pin: {
             if (!hit.pin) break :pin "unknown/not-pinned";
-            if (now -| hit.at >= ask_card_module.REMEMBER_MS) break :pin "explicit-user-pin/expired";
+            if (now -| hit.at >= ask_card_module.REMEMBER_MS) {
+                break :pin "explicit-user-pin/expired";
+            }
             break :pin "explicit-user-pin/historical";
         };
         const row = try arena.print("id={s} status=historical/unverified pin={s} at_ms={d} " ++
@@ -1793,7 +1797,8 @@ fn decision_original(
     args: DecisionsArgs,
 ) Allocator.Error!catalog_module.Result {
     const unavailable: catalog_module.Result = .{
-        .text = "Original unavailable, wrong project, changed identity, or invalid UTF-8 byte offset.",
+        .text = "Original unavailable, wrong project, changed identity, " ++
+            "or invalid UTF-8 byte offset.",
         .failed = true,
     };
     const db = maybe_db orelse return unavailable;

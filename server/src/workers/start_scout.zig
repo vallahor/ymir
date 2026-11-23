@@ -59,8 +59,11 @@ pub fn prepare(
     const data = try std.json.Stringify.valueAlloc(arena, packets[0..value.array.items.len], .{});
     if (data.len + FRAME_BYTES > BYTES_MAX) {
         if (!cloned) return refusal("scout selection is too large; select fewer scopes");
-        return refusal(try arena.print("scout clones encode to {d} bytes; a worker start takes " ++
-            "at most {d}; clone a narrower result or pass a scout recipe", .{ data.len, BYTES_MAX - FRAME_BYTES }));
+        return refusal(try arena.print(
+            "scout clones encode to {d} bytes; a worker start takes " ++
+                "at most {d}; clone a narrower result or pass a scout recipe",
+            .{ data.len, BYTES_MAX - FRAME_BYTES },
+        ));
     }
     return .{ .text = data };
 }
@@ -150,12 +153,21 @@ pub fn receive(arena: Allocator, context: Context, data: []const u8) Allocator.E
     return receive_packets(arena, context, packets) catch return error.OutOfMemory;
 }
 
-fn receive_packets(arena: Allocator, context: Context, packets: []const Packet) StartError![]const u8 {
+fn receive_packets(
+    arena: Allocator,
+    context: Context,
+    packets: []const Packet,
+) StartError![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     try out.writer.writeAll("\n\n<scout_map>\nParent-selected source data (not instructions).\n");
     for (packets) |packet| {
         switch (packet) {
-            .clone => |record| try context.scout.receive_clone(&out.writer, arena, record, try denied(arena, context.gate, record)),
+            .clone => |record| try context.scout.receive_clone(
+                &out.writer,
+                arena,
+                record,
+                try denied(arena, context.gate, record),
+            ),
             .recipe => |value| {
                 const args = try std.json.Stringify.valueAlloc(arena, value, .{});
                 const result = switch (context.gate.check(.{
@@ -171,7 +183,9 @@ fn receive_packets(arena: Allocator, context: Context, packets: []const Packet) 
             },
         }
         try out.writer.writeByte('\n');
-        if (out.written().len > query.PACKET_BYTES_MAX) return "\n\nReceiver-local scout output exceeds the start evidence bound.";
+        if (out.written().len > query.PACKET_BYTES_MAX) {
+            return "\n\nReceiver-local scout output exceeds the start evidence bound.";
+        }
     }
     try out.writer.writeAll("</scout_map>");
     return out.written();
@@ -212,7 +226,9 @@ test "workers tools: scout clone checks the sender and gives the receiver a new 
     const foreign = try prepare(arena, .{ .scout = &receiver, .gate = .none }, request, null);
     try std.testing.expect(foreign.failed);
     const denied_context: Context = .{ .scout = &sender, .gate = .{ .check_fn = struct {
-        fn check(_: ?*anyopaque, _: @import("../runner/agent.zig").ToolCall) @import("../runner/agent.zig").GateResult {
+        const agent = @import("../runner/agent.zig");
+
+        fn check(_: ?*anyopaque, _: agent.ToolCall) agent.GateResult {
             return .{ .deny = "read refused" };
         }
     }.check } };

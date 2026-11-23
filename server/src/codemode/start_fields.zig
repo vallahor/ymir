@@ -28,11 +28,36 @@ pub fn unknown(
     if (args != .object) return null;
     var fields: std.ArrayList([]const u8) = .empty;
     for (args.object.keys()) |key| {
-        const Known = enum { task, step, plan, of, scout, scout_skip, name, model, effort, worktree, lessons, policy, group };
+        const Known = enum {
+            task,
+            step,
+            plan,
+            of,
+            scout,
+            scout_skip,
+            name,
+            model,
+            effort,
+            worktree,
+            lessons,
+            policy,
+            group,
+        };
         if (std.meta.stringToEnum(Known, key)) |field| switch (field) {
             .plan => if (form == .coordination) continue,
             .group => if (form != .coordination) continue,
-            .task, .step, .of, .scout, .scout_skip, .name, .model, .effort, .worktree, .lessons, .policy => continue,
+            .task,
+            .step,
+            .of,
+            .scout,
+            .scout_skip,
+            .name,
+            .model,
+            .effort,
+            .worktree,
+            .lessons,
+            .policy,
+            => continue,
         };
         try fields.append(arena, key);
     }
