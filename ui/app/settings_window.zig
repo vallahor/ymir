@@ -400,8 +400,7 @@ pub const Window = struct {
             .width = .grow,
             .height = .{ .fixed = if (pixels) 32 * scale else sizes.row },
             .align_y = .center,
-            .padding_left = if (pixels) .md else .sm,
-            .padding_right = if (pixels) .toolbar_pad else .sm,
+            .padding_x = if (pixels) .md else .sm,
             .gap = if (pixels) .xs else .none,
             .fill = if (pixels) ctx.options.theme.title_fill else .surface,
             .border = .thin,
@@ -414,7 +413,7 @@ pub const Window = struct {
         if (pixels) {
             _ = try ymui.box_begin(ctx, @src(), .{
                 .width = .{ .fixed = 14 * scale },
-                .align_x = .center,
+                .align_x = .start,
                 .align_y = .center,
             });
             _ = try ymui.label(ctx, @src(), ymui.command.Icon.search.glyph(), .{

@@ -907,7 +907,7 @@ fn file_row(view: *DiffView, ctx: *Context, sizes: Sizes, index: u32, percent: u
     var tag_buffer: [TAG_BYTES_MAX]u8 = undefined;
     const theme = &ctx.options.theme;
     const pixels = ctx.metrics.unit == .pixel;
-    const fill: ColorToken = if (pixels) .code else .raised;
+    const fill: ColorToken = if (pixels) theme.panel_fill else .raised;
     try ymui.element.styled_open(ctx, id, .{
         .states = .{},
         .look = .{ .fill = fill },

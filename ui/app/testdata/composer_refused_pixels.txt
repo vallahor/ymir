@@ -1,6 +1,6 @@
 frame pixel 900x300
 rectangle 0,0 900x300 color=background radius=none tag=app
-rectangle 2,2 896x30 color=surface radius=none tag=title
+rectangle 2,2 896x30 color=code radius=none tag=title
 scissor_start 378.5,5 122x24
 text 382.5,9 112x16 role=ui color=strong "Fix the parser"
 scissor_end 0,0 0x0
@@ -10,8 +10,8 @@ rectangle 851,7 20x20 color=selection radius=inner tag=toggle_side
 text 853,9 16x16 role=ui color=strong "◧" icon=panel_left
 text 875,9 16x16 role=ui color=muted "◨" icon=panel_right
 scissor_start 2,32 256x266
-rectangle 2,34 256x264 color=background radius=card
-rectangle 14,46 130x32 color=surface radius=round tag=side_search
+rectangle 2,34 256x264 color=surface radius=card
+rectangle 14,46 130x32 color=code radius=round tag=side_search
 text 25,55 14x14 role=ui color=muted "⌕" icon=oct_search
 text 48,54 48x16 role=ui color=muted "Search"
 text 155,55 14x14 role=ui color=muted "◉" icon=eye
@@ -35,10 +35,10 @@ text 19,269 14x14 role=ui color=muted "⚙" icon=oct_gear
 scissor_end 0,0 0x0
 scissor_start 260,32 638x266
 rectangle 260,32 638x32 color=background radius=none tag=center_tabs
-rectangle 260,34 48x30 color=background radius=round tag=main_tab
+rectangle 260,34 48x30 color=surface radius=round tag=main_tab
 text 270,41.5 28x14 role=small color=text "Main"
 text 316,41.5 14x14 role=ui color=muted "+" icon=plus
-rectangle 260,64 638x234 color=background radius=card
+rectangle 260,64 638x234 color=surface radius=card
 text 272,66 176x16 role=ui color=muted "Send a prompt to start"
 scissor_start 280,148 572x16
 text 280,148 192x16 role=ui color=danger "conflict: a command runs" tag=notice
@@ -47,7 +47,7 @@ text 861,149 14x14 role=ui color=faint "×" icon=close
 composer_hill 563,168 32x18
 text 572,172 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
 scissor_start 268,186 622x100
-rectangle 268,186 622x100 color=surface radius=pill tag=prompt_card
+rectangle 268,186 622x100 color=code radius=pill tag=prompt_card
 scissor_start 274,190 610x60
 text 280,196 56x16 role=ui color=text "Fix the"
 text 280,212 48x16 role=ui color=text "parser"

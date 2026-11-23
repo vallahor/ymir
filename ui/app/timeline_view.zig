@@ -1651,7 +1651,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             .fill = if (selected and !keeps_fill(line.kind))
                 .selection
             else
-                fill_of(line.kind, cells),
+                fill_of(line.kind, ctx),
         });
         try draw_line(
             view,
@@ -1830,7 +1830,7 @@ fn draw_fence(
     const card = try ymui.column_begin(ctx, @src(), .{
         .key = .{ .number = first },
         .tag = "markdown_fence",
-        .fill = .code,
+        .fill = ctx.options.theme.title_fill,
         .radius = .card,
         .width = .{ .fixed = width },
         .clip_x = true,
@@ -2113,10 +2113,12 @@ fn draw_grid(
     return stop - 1;
 }
 
-fn fill_of(kind: LineKind, cells: bool) ColorToken {
+fn fill_of(kind: LineKind, ctx: *const Context) ColorToken {
+    const cells = ctx.metrics.unit == .cell;
+    const inset = ctx.options.theme.title_fill;
     return switch (kind) {
-        .code, .language => if (cells) .raised else .code,
-        .script, .output => if (cells) .none else .code,
+        .code, .language => if (cells) .raised else inset,
+        .script, .output => if (cells) .none else inset,
         .diff_add => .diff_add,
         .diff_remove => .diff_remove,
         else => .none,
@@ -2266,7 +2268,7 @@ fn bubble(
         .width = .{ .fixed = width },
         .padding_x = .lg,
         .border = .thin,
-        .fill = .bubble,
+        .fill = ctx.options.theme.title_fill,
         .radius = .bubble,
         .tag = "user_bubble",
     });

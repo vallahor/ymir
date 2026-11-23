@@ -186,6 +186,7 @@ pub const Card = struct {
             };
             const typed = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
                 .tag = "card_input",
+                .fill = if (ctx.metrics.unit == .pixel) ctx.options.theme.title_fill else null,
                 .multiline = kind == .editor,
                 .enter = .submit,
                 .focus = true,

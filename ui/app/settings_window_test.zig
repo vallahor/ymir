@@ -239,10 +239,14 @@ test "settings window: search pixel geometry and slash shortcut" {
         const icon = try s.rect("settings_search_icon");
         const placeholder = try s.text_rect("Search settings", field);
         const hint = try s.rect("settings_search_hint");
+        const left_inset = icon.x - field.x;
+        const right_inset = field.x + field.width - (hint.x + hint.width);
+        try testing.expectEqual(8, left_inset);
+        try testing.expectEqual(left_inset, right_inset);
         const Rect = ymui.metrics.Rect;
         const Point = ymui.metrics.Point;
         try testing.expectEqual(Rect{
-            .x = field.x + 9,
+            .x = field.x + 8,
             .y = field.y + 10,
             .width = 12,
             .height = 12,
@@ -254,16 +258,16 @@ test "settings window: search pixel geometry and slash shortcut" {
             .height = 16,
         }, placeholder);
         try testing.expectEqual(Rect{
-            .x = field.x + 178,
+            .x = field.x + 176,
             .y = field.y + 8,
             .width = 8,
             .height = 16,
         }, hint);
-        // Center the icon in its 14 px slot and all three commands on the field's centerline.
+        // All three commands stay on the field's centerline.
         const center_y = field.center().y;
-        try testing.expectEqual(Point{ .x = field.x + 15, .y = center_y }, icon.center());
+        try testing.expectEqual(Point{ .x = field.x + 14, .y = center_y }, icon.center());
         try testing.expectEqual(Point{ .x = field.x + 90, .y = center_y }, placeholder.center());
-        try testing.expectEqual(Point{ .x = field.x + 182, .y = center_y }, hint.center());
+        try testing.expectEqual(Point{ .x = field.x + 180, .y = center_y }, hint.center());
         try testing.expect(s.shows("icon=search tag=settings_search_icon"));
         try testing.expect(s.shows("\"/\" tag=settings_search_hint"));
 
