@@ -311,6 +311,30 @@ test "codemode check: both helpers apply user and project overrides by id" {
     );
 }
 
+test "codemode check: format on check keeps the lines from the last commit" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const fixture = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{".ymir/checks.json":"{checks:[{id:'fixture',include:['*.fixture'],run:['true'],format:['sed','s/^ *//'],format_on:true,format_stdin:true}]}",
+        \\ "a.fixture":"  first\n  original\n  last\n"}
+    , .{});
+    const got = try run_case(arena, fixture.object,
+        \\tools.write{path="a.fixture",content="  first\n    edited\n  last\n"}
+        \\local ok, report = check{"a.fixture"}
+        \\text(tostring(ok)); text(report)
+        \\text(tostring(read_all("a.fixture") == "  first\nedited\n  last\n"))
+    , "/usr/bin:/bin:/usr/sbin:/sbin");
+    try testing.expect(!got.is_error);
+    try expect_check_report(got.text,
+        \\true
+        \\formatted a.fixture (1 lines)
+        \\fixture .: no problems (<seconds> s)
+        \\true
+    );
+}
+
 test "codemode check: the fake provider gets a TypeScript error and a clean report" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);

@@ -28,10 +28,18 @@ const RESERVE_BYTES: u32 = 96;
 /// reader skips a line that starts with `\`.
 pub const CUT_MARK = "\\ patch cut: {d} more lines not shown\n";
 
-const OpKind = enum(u8) { equal, delete, insert };
+pub const OpKind = enum(u8) { equal, delete, insert };
 
 /// One line of the edit script: `equal` and `delete` name an old line, `insert` a new line.
-const Op = struct { kind: OpKind, line: u32 };
+pub const Op = struct { kind: OpKind, line: u32 };
+
+/// Compare complete lines so a change to the final newline is also an edit.
+pub fn edits(arena: Allocator, old: []const []const u8, new: []const []const u8) Allocator.Error!?[]const Op {
+    if (old.len > LINES_MAX or new.len > LINES_MAX) return null;
+    const made = try script(arena, old, new, COMPARES_MAX);
+    // Without precise matches, formatting could change lines that were not edited.
+    return if (made.coarse) null else made.ops;
+}
 
 /// A patch and how it was made.
 pub const Patch = struct {
