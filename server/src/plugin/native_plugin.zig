@@ -4,14 +4,24 @@
 //! on another ABI major, a later minor than the server reads, a table smaller than the ABI's,
 //! another contract major or a null function. Native plugins are trusted in-process code; they
 //! are not sandboxed.
+
+const NativePlugin = @This();
+
 const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const c = @import("ymir_plugin_h");
-const invoke_module = @import("invoke.zig");
+const Plugin = @import("invoke.zig");
 
-const Outcome = invoke_module.Outcome;
+const Outcome = Plugin.Outcome;
+
+gpa: Allocator,
+/// Null for a table the caller gave (tests and statically linked plugins).
+library: ?Library,
+api: *const Api,
+context: ?*anyopaque,
+config: []u8,
 
 pub const Api = c.ymir_plugin_api;
 pub const String = c.ymir_plugin_string;
@@ -29,7 +39,16 @@ comptime {
 }
 
 /// Why a table, a start or a library is refused.
-pub const ApiError = error{ EntryNull, TableSize, AbiMajor, AbiMinor, ContractMajor, NoCreate, NoInvoke, NoDestroy };
+pub const ApiError = error{
+    EntryNull,
+    TableSize,
+    AbiMajor,
+    AbiMinor,
+    ContractMajor,
+    NoCreate,
+    NoInvoke,
+    NoDestroy,
+};
 pub const StartError = ApiError || error{CreateFailed};
 pub const LoadError = StartError || error{ LibraryOpen, EntryMissing };
 
@@ -43,20 +62,42 @@ pub const Diagnostics = struct {
 };
 
 /// The refusal line of `err`, in `arena`.
-pub fn describe(arena: Allocator, err: LoadError, diagnostics: Diagnostics) Allocator.Error![]const u8 {
+pub fn describe(
+    arena: Allocator,
+    err: LoadError,
+    diagnostics: Diagnostics,
+) Allocator.Error![]const u8 {
     const d = diagnostics;
     return switch (err) {
-        error.EntryNull => std.fmt.comptimePrint(ENTRY ++ " returned NULL: the plugin does not support ABI {d}.{d}", .{ ABI_MAJOR, ABI_MINOR }),
-        error.TableSize => std.fmt.allocPrint(arena, "the api table is {d} bytes; ABI {d}.{d} needs {d}", .{ d.number, ABI_MAJOR, ABI_MINOR, @sizeOf(Api) }),
-        error.AbiMajor => std.fmt.allocPrint(arena, "the plugin is built for ABI major {d}; the server reads {d}", .{ d.number, ABI_MAJOR }),
-        error.AbiMinor => std.fmt.allocPrint(arena, "the plugin reports ABI minor {d}; the server reads at most {d}", .{ d.number, ABI_MINOR }),
-        error.ContractMajor => std.fmt.allocPrint(arena, "the plugin is built for contract {d}; the server reads {d}", .{ d.number, CONTRACT_MAJOR }),
+        error.EntryNull => std.fmt.comptimePrint(
+            ENTRY ++ " returned NULL: the plugin does not support ABI {d}.{d}",
+            .{ ABI_MAJOR, ABI_MINOR },
+        ),
+        error.TableSize => arena.print(
+            "the api table is {d} bytes; ABI {d}.{d} needs {d}",
+            .{ d.number, ABI_MAJOR, ABI_MINOR, @sizeOf(Api) },
+        ),
+        error.AbiMajor => arena.print(
+            "the plugin is built for ABI major {d}; the server reads {d}",
+            .{ d.number, ABI_MAJOR },
+        ),
+        error.AbiMinor => arena.print(
+            "the plugin reports ABI minor {d}; the server reads at most {d}",
+            .{ d.number, ABI_MINOR },
+        ),
+        error.ContractMajor => arena.print(
+            "the plugin is built for contract {d}; the server reads {d}",
+            .{ d.number, CONTRACT_MAJOR },
+        ),
         error.NoCreate => "the api table has no create function",
         error.NoInvoke => "the api table has no invoke function",
         error.NoDestroy => "the api table has no destroy function",
-        error.CreateFailed => std.fmt.allocPrint(arena, "create returned {d}", .{d.number}),
-        error.LibraryOpen => std.fmt.allocPrint(arena, "{s}: the library does not load ({s})", .{ d.path, d.cause }),
-        error.EntryMissing => std.fmt.allocPrint(arena, "{s}: the library exports no " ++ ENTRY, .{d.path}),
+        error.CreateFailed => arena.print("create returned {d}", .{d.number}),
+        error.LibraryOpen => arena.print(
+            "{s}: the library does not load ({s})",
+            .{ d.path, d.cause },
+        ),
+        error.EntryMissing => arena.print("{s}: the library exports no " ++ ENTRY, .{d.path}),
     };
 }
 
@@ -95,7 +136,10 @@ pub const Library = if (builtin.os.tag == .windows) struct {
     handle: *anyopaque,
 
     extern "kernel32" fn LoadLibraryW(name: [*:0]const u16) callconv(.winapi) ?*anyopaque;
-    extern "kernel32" fn GetProcAddress(module: *anyopaque, name: [*:0]const u8) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn GetProcAddress(
+        module: *anyopaque,
+        name: [*:0]const u8,
+    ) callconv(.winapi) ?*anyopaque;
     extern "kernel32" fn FreeLibrary(module: *anyopaque) callconv(.winapi) c_int;
 
     pub fn open(scratch: Allocator, path: []const u8) !@This() {
@@ -137,88 +181,116 @@ pub const Library = if (builtin.os.tag == .windows) struct {
     }
 };
 
-pub const NativePlugin = struct {
+/// Opens the library at `path`, negotiates the version and creates the instance. On a
+/// refusal nothing stays open, and `diagnostics` gets the detail.
+pub fn load(
+    plugin: *NativePlugin,
     gpa: Allocator,
-    /// Null for a table the caller gave (tests and statically linked plugins).
-    library: ?Library,
-    api: *const Api,
-    context: ?*anyopaque,
-    config: []u8,
+    scratch: Allocator,
+    path: []const u8,
+    config: []const u8,
+    diagnostics: ?*Diagnostics,
+) (LoadError || Allocator.Error)!void {
+    var library = Library.open(scratch, path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => |open_error| {
+            if (diagnostics) |out| out.* = .{ .path = path, .cause = @errorName(open_error) };
+            return error.LibraryOpen;
+        },
+    };
+    errdefer library.close();
+    const entry = library.lookup(EntryFn, ENTRY) orelse {
+        if (diagnostics) |out| out.* = .{ .path = path };
+        return error.EntryMissing;
+    };
+    try plugin.start(gpa, entry, config, diagnostics);
+    plugin.library = library;
+}
 
-    /// Opens the library at `path`, negotiates the version and creates the instance. On a
-    /// refusal nothing stays open, and `diagnostics` gets the detail.
-    pub fn load(plugin: *NativePlugin, gpa: Allocator, scratch: Allocator, path: []const u8, config: []const u8, diagnostics: ?*Diagnostics) (LoadError || Allocator.Error)!void {
-        var library = Library.open(scratch, path) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => |open_error| {
-                if (diagnostics) |out| out.* = .{ .path = path, .cause = @errorName(open_error) };
-                return error.LibraryOpen;
-            },
-        };
-        errdefer library.close();
-        const entry = library.lookup(EntryFn, ENTRY) orelse {
-            if (diagnostics) |out| out.* = .{ .path = path };
-            return error.EntryMissing;
-        };
-        try plugin.start(gpa, entry, config, diagnostics);
-        plugin.library = library;
+/// Negotiates with `entry` and creates the instance, with no library to close.
+pub fn start(
+    plugin: *NativePlugin,
+    gpa: Allocator,
+    entry: EntryFn,
+    config: []const u8,
+    diagnostics: ?*Diagnostics,
+) (StartError || Allocator.Error)!void {
+    const api = try check_api(entry(ABI_MAJOR, ABI_MINOR), diagnostics);
+    const owned_config = try gpa.dupe(u8, config);
+    errdefer gpa.free(owned_config);
+    var context: ?*anyopaque = null;
+    const created = api.create.?(string_of(owned_config), &context);
+    if (created != 0) {
+        note_number(diagnostics, created);
+        return error.CreateFailed;
     }
+    plugin.* = .{
+        .gpa = gpa,
+        .library = null,
+        .api = api,
+        .context = context,
+        .config = owned_config,
+    };
+}
 
-    /// Negotiates with `entry` and creates the instance, with no library to close.
-    pub fn start(plugin: *NativePlugin, gpa: Allocator, entry: EntryFn, config: []const u8, diagnostics: ?*Diagnostics) (StartError || Allocator.Error)!void {
-        const api = try check_api(entry(ABI_MAJOR, ABI_MINOR), diagnostics);
-        const owned_config = try gpa.dupe(u8, config);
-        errdefer gpa.free(owned_config);
-        var context: ?*anyopaque = null;
-        const created = api.create.?(string_of(owned_config), &context);
-        if (created != 0) {
-            note_number(diagnostics, created);
-            return error.CreateFailed;
-        }
-        plugin.* = .{ .gpa = gpa, .library = null, .api = api, .context = context, .config = owned_config };
-    }
+pub fn deinit(plugin: *NativePlugin) void {
+    plugin.api.destroy.?(plugin.context);
+    plugin.gpa.free(plugin.config);
+    if (plugin.library) |*library| library.close();
+    plugin.* = undefined;
+}
 
-    pub fn deinit(plugin: *NativePlugin) void {
-        plugin.api.destroy.?(plugin.context);
-        plugin.gpa.free(plugin.config);
-        if (plugin.library) |*library| library.close();
-        plugin.* = undefined;
-    }
+/// True when the library's entry returns NULL for `major`: a plugin must refuse an ABI it
+/// was not built for. False for a table with no library.
+pub fn refuses_major(plugin: *NativePlugin, major: u32) bool {
+    assert(major != ABI_MAJOR);
+    const library = if (plugin.library) |*library| library else return false;
+    const entry = library.lookup(EntryFn, ENTRY) orelse return false;
+    return entry(major, ABI_MINOR) == null;
+}
 
-    /// True when the library's entry returns NULL for `major`: a plugin must refuse an ABI it
-    /// was not built for. False for a table with no library.
-    pub fn refuses_major(plugin: *NativePlugin, major: u32) bool {
-        assert(major != ABI_MAJOR);
-        const library = if (plugin.library) |*library| library else return false;
-        const entry = library.lookup(EntryFn, ENTRY) orelse return false;
-        return entry(major, ABI_MINOR) == null;
-    }
+pub fn as_plugin(native: *NativePlugin) Plugin {
+    return .{ .context = native, .invoke_fn = invoke_erased };
+}
 
-    pub fn as_plugin(native: *NativePlugin) invoke_module {
-        return .{ .context = native, .invoke_fn = invoke_erased };
-    }
+fn invoke_erased(
+    context: *anyopaque,
+    arena: Allocator,
+    operation: []const u8,
+    input: []const u8,
+) Allocator.Error!Outcome {
+    const native: *NativePlugin = @ptrCast(@alignCast(context));
+    return native.invoke(arena, operation, input);
+}
 
-    fn invoke_erased(context: *anyopaque, arena: Allocator, operation: []const u8, input: []const u8) Allocator.Error!Outcome {
-        const native: *NativePlugin = @ptrCast(@alignCast(context));
-        return native.invoke(arena, operation, input);
+/// One call. The plugin emits exactly once; zero or two emits, a nonzero return or an
+/// output over the limit fail the call. The caller calls one instance at a time.
+pub fn invoke(
+    native: *const NativePlugin,
+    arena: Allocator,
+    operation: []const u8,
+    input: []const u8,
+) Allocator.Error!Outcome {
+    var sink: Sink = .{ .arena = arena };
+    const code = native.api.invoke.?(native.context, string_of(
+        operation,
+    ), string_of(input), string_of(native.config), emit, &sink);
+    if (sink.out_of_memory) return error.OutOfMemory;
+    if (sink.count != 1) {
+        return .{ .is_error = true, .text = try arena.print(
+            "the plugin emitted {d} times; the contract is exactly once",
+            .{sink.count},
+        ) };
     }
-
-    /// One call. The plugin emits exactly once; zero or two emits, a nonzero return or an
-    /// output over the limit fail the call. The caller calls one instance at a time.
-    pub fn invoke(native: *const NativePlugin, arena: Allocator, operation: []const u8, input: []const u8) Allocator.Error!Outcome {
-        var sink: Sink = .{ .arena = arena };
-        const code = native.api.invoke.?(native.context, string_of(operation), string_of(input), string_of(native.config), emit, &sink);
-        if (sink.out_of_memory) return error.OutOfMemory;
-        if (sink.count != 1) {
-            return .{ .is_error = true, .text = try std.fmt.allocPrint(arena, "the plugin emitted {d} times; the contract is exactly once", .{sink.count}) };
-        }
-        if (sink.too_large) return .{ .is_error = true, .text = "the plugin's output is over 1 MiB" };
-        if (code != 0 and !sink.is_error) {
-            return .{ .is_error = true, .text = try std.fmt.allocPrint(arena, "invoke returned {d}", .{code}) };
-        }
-        return .{ .is_error = sink.is_error, .text = sink.text };
+    if (sink.too_large) return .{ .is_error = true, .text = "the plugin's output is over 1 MiB" };
+    if (code != 0 and !sink.is_error) {
+        return .{ .is_error = true, .text = try arena.print(
+            "invoke returned {d}",
+            .{code},
+        ) };
     }
-};
+    return .{ .is_error = sink.is_error, .text = sink.text };
+}
 
 fn string_of(text: []const u8) String {
     return .{ .data = text.ptr, .len = text.len };
@@ -239,7 +311,7 @@ fn emit(context: ?*anyopaque, is_error: i32, text: String) callconv(.c) void {
     sink.count +|= 1;
     if (sink.count != 1) return;
     sink.is_error = is_error != 0;
-    if (text.len > invoke_module.PAYLOAD_BYTES_MAX) {
+    if (text.len > Plugin.PAYLOAD_BYTES_MAX) {
         sink.too_large = true;
         return;
     }
@@ -265,7 +337,7 @@ const Fake = struct {
             .abi_minor = ABI_MINOR,
             .contract_major = CONTRACT_MAJOR,
             .create = create,
-            .invoke = invoke,
+            .invoke = Fake.invoke,
             .destroy = destroy,
         };
     }
@@ -288,7 +360,14 @@ const Fake = struct {
         return 0;
     }
 
-    fn invoke(context: ?*anyopaque, operation: String, input: String, config: String, emit_fn: c.ymir_plugin_emit, emit_context: ?*anyopaque) callconv(.c) i32 {
+    fn invoke(
+        context: ?*anyopaque,
+        operation: String,
+        input: String,
+        config: String,
+        emit_fn: c.ymir_plugin_emit,
+        emit_context: ?*anyopaque,
+    ) callconv(.c) i32 {
         _ = context;
         _ = input;
         _ = config;
@@ -350,7 +429,10 @@ test "native plugin: a null function is refused" {
 test "native plugin: a NULL entry result is refused" {
     var plugin: NativePlugin = undefined;
     var diagnostics: Diagnostics = .{};
-    try testing.expectError(error.EntryNull, plugin.start(testing.allocator, Fake.null_entry, "{}", &diagnostics));
+    try testing.expectError(
+        error.EntryNull,
+        plugin.start(testing.allocator, Fake.null_entry, "{}", &diagnostics),
+    );
     const why = try describe(testing.allocator, error.EntryNull, diagnostics);
     try testing.expect(std.mem.startsWith(u8, why, ENTRY ++ " returned NULL"));
 }
@@ -363,7 +445,10 @@ test "native plugin: an invoke emits exactly once" {
     var plugin: NativePlugin = undefined;
     try plugin.start(testing.allocator, Fake.entry, "{}", null);
     defer plugin.deinit();
-    try testing.expectEqualStrings("register", (try plugin.invoke(arena.allocator(), "register", "{}")).text);
+    try testing.expectEqualStrings(
+        "register",
+        (try plugin.invoke(arena.allocator(), "register", "{}")).text,
+    );
 }
 
 test "native plugin: two emits fail the call" {
@@ -394,5 +479,8 @@ test "native plugin: a library with no entry is refused" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var plugin: NativePlugin = undefined;
-    try testing.expectError(error.LibraryOpen, plugin.load(testing.allocator, arena.allocator(), "/nonexistent/plugin.so", "{}", null));
+    try testing.expectError(
+        error.LibraryOpen,
+        plugin.load(testing.allocator, arena.allocator(), "/nonexistent/plugin.so", "{}", null),
+    );
 }

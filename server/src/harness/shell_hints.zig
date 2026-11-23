@@ -17,13 +17,32 @@ pub const LOG_BYTES_MAX: u32 = 256;
 /// The segments, pipeline parts and words of one command the hints look at.
 const PARTS_MAX: u32 = 256;
 
+const ShellCommand = enum { tail, head, cat, grep, less, wc, sed, awk, echo, other };
+const SHELL_COMMANDS = std.StaticStringMap(ShellCommand).initComptime(.{
+    .{ "tail", .tail },
+    .{ "head", .head },
+    .{ "cat", .cat },
+    .{ "grep", .grep },
+    .{ "less", .less },
+    .{ "wc", .wc },
+    .{ "sed", .sed },
+    .{ "awk", .awk },
+    .{ "echo", .echo },
+});
+
 pub const Habit = enum { none, log_file, pipe_tail, echo_exit };
 
 pub const HABIT_TEXT = std.enums.EnumArray(Habit, []const u8).init(.{
     .none = "",
-    .log_file = "hint: no log file needed: local r=tools.bash({command=...},{structured=true}) gives r.exit, r.tail and r.spill (the whole output when cut: for l in lines(r.spill) do ... end); a chain that stops at the first failure: steps{{name, command}, ...}",
-    .pipe_tail = "hint: | tail hides the exit (the pipe gives tail's) and drops what is above it: tools.bash({command=...},{structured=true}) gives r.exit, r.tail (the last 30 lines) and r.spill (the whole output when cut)",
-    .echo_exit = "hint: echo $? is not needed: the result has the exit ([exit N]; r.exit with tools.bash(args,{structured=true})), and steps{{name, command}, ...} names the step that failed",
+    .log_file = "hint: no log file needed: local r=tools.bash({command=...},{structured=true}) " ++
+        "gives r.exit, r.tail and r.spill (the whole output when cut: for l in lines(r.spill) " ++
+        "do ... end); a chain that stops at the first failure: steps{{name, command}, ...}",
+    .pipe_tail = "hint: | tail hides the exit (the pipe gives tail's) and drops what is above " ++
+        "it: tools.bash({command=...},{structured=true}) gives r.exit, r.tail (the last 30 " ++
+        "lines) and r.spill (the whole output when cut)",
+    .echo_exit = "hint: echo $? is not needed: the result has the exit ([exit N]; r.exit with " ++
+        "tools.bash(args,{structured=true})), and steps{{name, command}, ...} names the step " ++
+        "that failed",
 });
 
 /// The habit lines a harness showed and the files its bash calls wrote. Shared by the calls of
@@ -39,7 +58,14 @@ pub const Shell = struct {
 
     /// The hint lines of bash command `command`, "\n"-joined; "" none. A failed call gets only
     /// its habit line. `checks`: the project's runners, read again for the runner line.
-    pub fn hint(shell: *Shell, io: Io, arena: Allocator, command: []const u8, failed: bool, checks: checks_config.Config) Allocator.Error![]const u8 {
+    pub fn hint(
+        shell: *Shell,
+        io: Io,
+        arena: Allocator,
+        command: []const u8,
+        failed: bool,
+        checks: checks_config.Config,
+    ) Allocator.Error![]const u8 {
         var line = try shell.habit_line(io, arena, command);
         if (failed) return line;
         if (line.len == 0) line = try shell.runner_once(io, arena, command, checks);
@@ -50,7 +76,12 @@ pub const Shell = struct {
     }
 
     /// The habit line of `command`, once per kind; keeps the files it writes.
-    fn habit_line(shell: *Shell, io: Io, arena: Allocator, command: []const u8) Allocator.Error![]const u8 {
+    fn habit_line(
+        shell: *Shell,
+        io: Io,
+        arena: Allocator,
+        command: []const u8,
+    ) Allocator.Error![]const u8 {
         shell.mutex.lockUncancelable(io);
         defer shell.mutex.unlock(io);
         var logs: [LOGS_MAX][]const u8 = undefined;
@@ -78,7 +109,13 @@ pub const Shell = struct {
     }
 
     /// The runner line of `command`, once per shell.
-    fn runner_once(shell: *Shell, io: Io, arena: Allocator, command: []const u8, checks: checks_config.Config) Allocator.Error![]const u8 {
+    fn runner_once(
+        shell: *Shell,
+        io: Io,
+        arena: Allocator,
+        command: []const u8,
+        checks: checks_config.Config,
+    ) Allocator.Error![]const u8 {
         {
             shell.mutex.lockUncancelable(io);
             defer shell.mutex.unlock(io);
@@ -100,7 +137,11 @@ pub const Shell = struct {
 /// that runs it and returns the failures as data. The command's words start with the runner's
 /// words before its first placeholder; the words after them at `{args}` are its packages or
 /// scripts. "" none.
-pub fn runner_line(arena: Allocator, command: []const u8, runners: []const checks_config.Runner) Allocator.Error![]const u8 {
+pub fn runner_line(
+    arena: Allocator,
+    command: []const u8,
+    runners: []const checks_config.Runner,
+) Allocator.Error![]const u8 {
     var start: usize = 0;
     var segments: u32 = 0;
     while (segments < PARTS_MAX) : (segments += 1) {
@@ -142,7 +183,10 @@ fn segment_end(command: []const u8, start: usize) SegmentEnd {
             '&' => {
                 if (i + 1 < command.len and command[i + 1] == '&') return .{ .end = i, .width = 2 };
             },
-            '|' => return .{ .end = i, .width = if (i + 1 < command.len and command[i + 1] == '|') 2 else 1 },
+            '|' => return .{ .end = i, .width = if (i + 1 < command.len and command[i + 1] == '|')
+                2
+            else
+                1 },
             else => {},
         }
     }
@@ -164,7 +208,11 @@ fn runner_items(words: []const []const u8, run: []const []const u8) ?[]const []c
     return words[fixed..end];
 }
 
-fn runner_text(arena: Allocator, kind: checks_config.Kind, items: []const []const u8) Allocator.Error![]const u8 {
+fn runner_text(
+    arena: Allocator,
+    kind: checks_config.Kind,
+    items: []const []const u8,
+) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(arena, switch (kind) {
         .tests => "hint: this is the project's tests runner: tests{",
@@ -181,7 +229,10 @@ fn runner_text(arena: Allocator, kind: checks_config.Kind, items: []const []cons
         }
         try out.append(arena, '}');
     }
-    try out.appendSlice(arena, "} runs it and returns the failures as data (name, path, line, message) with its exit");
+    try out.appendSlice(
+        arena,
+        "} runs it and returns the failures as data (name, path, line, message) with its exit",
+    );
     return out.items;
 }
 
@@ -209,22 +260,28 @@ pub fn bash_nav(arena: Allocator, command: []const u8) Allocator.Error![]const u
 fn segment_nav(arena: Allocator, segment: []const u8) Allocator.Error![]const u8 {
     const w = try nav_words(arena, segment);
     if (w.len < 2) return "";
-    const Command = enum { sed, cat, head, tail, grep };
-    const name = std.meta.stringToEnum(Command, w[0]) orelse return "";
+    const name = SHELL_COMMANDS.get(w[0]) orelse .other;
     switch (name) {
         .sed => {
             // sed -n A,Bp FILE
-            if (w.len != 4 or !std.mem.eql(u8, w[1], "-n") or !std.mem.endsWith(u8, w[2], "p") or !code_file(w[3])) return "";
+            if (w.len != 4 or !std.mem.eql(u8, w[1], "-n") or !std.mem.endsWith(u8, w[2], "p") or
+                !code_file(w[3])) return "";
             const range = w[2][0 .. w[2].len - 1];
             const comma = std.mem.findScalar(u8, range, ',');
             const a = std.fmt.parseInt(i64, range[0 .. comma orelse range.len], 10) catch return "";
-            const b = if (comma) |at| std.fmt.parseInt(i64, range[at + 1 ..], 10) catch return "" else a;
+            const b = if (comma) |at|
+                std.fmt.parseInt(i64, range[at + 1 ..], 10) catch return ""
+            else
+                a;
             if (b < a) return "";
-            return std.fmt.allocPrint(arena, "hint: read{{path={f}, offset={d}, limit={d}}}", .{ std.json.fmt(w[3], .{}), a, b - a + 1 });
+            return arena.print(
+                "hint: read{{path={f}, offset={d}, limit={d}}}",
+                .{ std.json.fmt(w[3], .{}), a, b - a + 1 },
+            );
         },
         .cat => {
             if (w.len != 2 or !code_file(w[1])) return "";
-            return std.fmt.allocPrint(arena, "hint: read{{path={f}}}", .{std.json.fmt(w[1], .{})});
+            return arena.print("hint: read{{path={f}}}", .{std.json.fmt(w[1], .{})});
         },
         .head, .tail => {
             var file: []const u8 = "";
@@ -242,8 +299,14 @@ fn segment_nav(arena: Allocator, segment: []const u8) Allocator.Error![]const u8
                 } else file = x;
             }
             if (file.len == 0 or !code_file(file)) return "";
-            if (name == .head) return std.fmt.allocPrint(arena, "hint: read{{path={f}, limit={d}}}", .{ std.json.fmt(file, .{}), @max(n, 1) });
-            return std.fmt.allocPrint(arena, "hint: read{{path={f}, offset=N, limit={d}}}", .{ std.json.fmt(file, .{}), @max(n, 1) });
+            if (name == .head) return arena.print(
+                "hint: read{{path={f}, limit={d}}}",
+                .{ std.json.fmt(file, .{}), @max(n, 1) },
+            );
+            return arena.print(
+                "hint: read{{path={f}, offset=N, limit={d}}}",
+                .{ std.json.fmt(file, .{}), @max(n, 1) },
+            );
         },
         .grep => {
             var recursive = false;
@@ -253,7 +316,11 @@ fn segment_nav(arena: Allocator, segment: []const u8) Allocator.Error![]const u8
             for (w[1..]) |x| {
                 if (std.mem.startsWith(u8, x, "--include=")) {
                     extension = x["--include=".len..];
-                } else if (std.mem.startsWith(u8, x, "--")) {} else if (std.mem.startsWith(u8, x, "-")) {
+                } else if (std.mem.startsWith(
+                    u8,
+                    x,
+                    "--",
+                )) {} else if (std.mem.startsWith(u8, x, "-")) {
                     if (std.mem.findAny(u8, x, "rR") != null) recursive = true;
                 } else if (pattern.len == 0) {
                     pattern = x;
@@ -263,8 +330,13 @@ fn segment_nav(arena: Allocator, segment: []const u8) Allocator.Error![]const u8
             }
             if (!recursive or extension.len == 0 or !code_file(extension)) return "";
             if (dir.len == 0) dir = ".";
-            return std.fmt.allocPrint(arena, "hint: grep{{pattern=..., path={f}, glob={f}}} finds the same; expand=\"definition\" names each hit's definition", .{ std.json.fmt(dir, .{}), std.json.fmt(extension, .{}) });
+            return arena.print(
+                "hint: grep{{pattern=..., path={f}, glob={f}}} finds the same; expand=\"definiti" ++
+                    "on\" names each hit's definition",
+                .{ std.json.fmt(dir, .{}), std.json.fmt(extension, .{}) },
+            );
         },
+        .less, .wc, .awk, .echo, .other => return "",
     }
 }
 
@@ -294,7 +366,9 @@ fn nav_words(arena: Allocator, segment: []const u8) Allocator.Error![]const []co
             if (quote == '"') {
                 if (c == '"') {
                     quote = 0;
-                } else if (c == '\\' and i + 1 < segment.len and std.mem.findScalar(u8, "\"\\$`", segment[i + 1]) != null) {
+                } else if (c == '\\' and i + 1 < segment.len and
+                    std.mem.findScalar(u8, "\"\\$`", segment[i + 1]) != null)
+                {
                     i += 1;
                     try word.append(arena, segment[i]);
                 } else {
@@ -343,11 +417,20 @@ fn unquoted_gt(word: []const u8, quote: *u8) ?usize {
 
 /// The habit `command` shows and the files it writes with >. `logs`: files earlier calls wrote,
 /// so a read of one in a later call is a log file too. A > to /dev/null or to a stream is no log.
-pub fn habit_of(arena: Allocator, command: []const u8, logs: []const []const u8) Allocator.Error!Found {
+pub fn habit_of(
+    arena: Allocator,
+    command: []const u8,
+    logs: []const []const u8,
+) Allocator.Error!Found {
     var written: std.ArrayList([]const u8) = .empty;
     var habit: Habit = .none;
-    const flat = try std.mem.replaceOwned(u8, arena, try std.mem.replaceOwned(u8, arena, command, "||", ";"), "&&", ";");
-    const READS = [_][]const u8{ "tail", "head", "cat", "grep", "less", "wc", "sed", "awk" };
+    const flat = try std.mem.replaceOwned(
+        u8,
+        arena,
+        try std.mem.replaceOwned(u8, arena, command, "||", ";"),
+        "&&",
+        ";",
+    );
     var pipelines = std.mem.tokenizeAny(u8, flat, ";\n");
     var pipeline_count: u32 = 0;
     while (pipelines.next()) |pipeline| : (pipeline_count += 1) {
@@ -367,34 +450,53 @@ pub fn habit_of(arena: Allocator, command: []const u8, logs: []const []const u8)
             }
             const w = words.items;
             if (w.len == 0) continue;
-            const name = std.mem.trim(u8, w[0], "'\"(");
-            const pipe_reader = std.mem.eql(u8, name, "tail") or std.mem.eql(u8, name, "head");
+            const name = SHELL_COMMANDS.get(std.mem.trim(u8, w[0], "'\"(")) orelse .other;
+            const pipe_reader = switch (name) {
+                .tail, .head => true,
+                else => false,
+            };
             // The files read: a read command's arguments that are not flags; grep, sed and awk
             // take the pattern first.
             if (part_index == 0 or !pipe_reader) {
-                for (READS) |reader| {
-                    if (!std.mem.eql(u8, name, reader)) continue;
-                    var skip: u32 = if (std.mem.eql(u8, name, "grep") or std.mem.eql(u8, name, "sed") or std.mem.eql(u8, name, "awk")) 1 else 0;
-                    for (w[1..]) |x| {
-                        if (std.mem.startsWith(u8, x, "-") or std.mem.findAny(u8, x, "<>") != null) continue;
-                        if (skip > 0) {
-                            skip -= 1;
-                            continue;
+                switch (name) {
+                    .tail, .head, .cat, .grep, .less, .wc, .sed, .awk => {
+                        var skip: u32 = switch (name) {
+                            .grep, .sed, .awk => 1,
+                            else => 0,
+                        };
+                        for (w[1..]) |x| {
+                            if (std.mem.startsWith(u8, x, "-")) continue;
+                            if (std.mem.findAny(u8, x, "<>") != null) continue;
+                            if (skip > 0) {
+                                skip -= 1;
+                                continue;
+                            }
+                            const file = std.mem.trim(u8, x, "'\"");
+                            for (written.items) |log| {
+                                if (std.mem.eql(u8, log, file)) habit = .log_file;
+                            }
+                            for (logs) |log| {
+                                if (std.mem.eql(u8, log, file)) habit = .log_file;
+                            }
                         }
-                        const file = std.mem.trim(u8, x, "'\"");
-                        for (written.items) |log| {
-                            if (std.mem.eql(u8, log, file)) habit = .log_file;
-                        }
-                        for (logs) |log| {
-                            if (std.mem.eql(u8, log, file)) habit = .log_file;
-                        }
-                    }
+                    },
+                    .echo, .other => {},
                 }
             }
             if (habit == .log_file) continue;
             // cmd 2>&1 | tail -N: the exit is tail's.
-            if (part_index > 0 and pipe_reader and std.mem.find(u8, parts.items[part_index - 1], "2>&1") != null and habit == .none) habit = .pipe_tail;
-            if (std.mem.eql(u8, name, "echo") and std.mem.findAny(u8, part, "<>") == null and (std.mem.find(u8, part, "$?") != null or std.mem.find(u8, part, "PIPESTATUS") != null) and habit == .none) habit = .echo_exit;
+            if (part_index > 0 and pipe_reader and std.mem.find(
+                u8,
+                parts.items[part_index - 1],
+                "2>&1",
+            ) != null and habit == .none) habit = .pipe_tail;
+            if (name == .echo and std.mem.findAny(u8, part, "<>") == null and habit == .none) {
+                if (std.mem.find(u8, part, "$?") != null or
+                    std.mem.find(u8, part, "PIPESTATUS") != null)
+                {
+                    habit = .echo_exit;
+                }
+            }
             // The files written: > F, >> F, &> F, >F, 1>F; not 2>&1, >&2 or /dev/null, and not
             // a '>' in quoted text (echo "a>b").
             var quote: u8 = 0;
@@ -404,7 +506,8 @@ pub fn habit_of(arena: Allocator, command: []const u8, logs: []const []const u8)
                 if (std.mem.startsWith(u8, target, "&")) continue;
                 if (target.len == 0 and i + 1 < w.len) target = w[i + 1];
                 target = std.mem.trim(u8, target, "'\"");
-                if (target.len == 0 or std.mem.eql(u8, target, "/dev/null") or std.mem.startsWith(u8, target, "&")) continue;
+                if (target.len == 0 or std.mem.eql(u8, target, "/dev/null") or
+                    std.mem.startsWith(u8, target, "&")) continue;
                 try written.append(arena, target);
             }
         }
@@ -418,11 +521,27 @@ test "shell hints: a bash read or search of code files names its read or grep ca
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try testing.expectEqualStrings("hint: read{path=\"src/a.zig\", offset=10, limit=11}", try bash_nav(arena, "sed -n 10,20p src/a.zig"));
-    try testing.expectEqualStrings("hint: read{path=\"src/a.zig\"}", try bash_nav(arena, "cd x && cat src/a.zig"));
-    try testing.expectEqualStrings("hint: read{path=\"a.go\", limit=40}", try bash_nav(arena, "head -n 40 a.go"));
-    try testing.expectEqualStrings("hint: read{path=\"a.go\", offset=N, limit=10}", try bash_nav(arena, "tail a.go"));
-    try testing.expectEqualStrings("hint: grep{pattern=..., path=\"src\", glob=\"*.zig\"} finds the same; expand=\"definition\" names each hit's definition", try bash_nav(arena, "grep -rn --include=*.zig foo src"));
+    try testing.expectEqualStrings(
+        "hint: read{path=\"src/a.zig\", offset=10, limit=11}",
+        try bash_nav(arena, "sed -n 10,20p src/a.zig"),
+    );
+    try testing.expectEqualStrings(
+        "hint: read{path=\"src/a.zig\"}",
+        try bash_nav(arena, "cd x && cat src/a.zig"),
+    );
+    try testing.expectEqualStrings(
+        "hint: read{path=\"a.go\", limit=40}",
+        try bash_nav(arena, "head -n 40 a.go"),
+    );
+    try testing.expectEqualStrings(
+        "hint: read{path=\"a.go\", offset=N, limit=10}",
+        try bash_nav(arena, "tail a.go"),
+    );
+    try testing.expectEqualStrings(
+        "hint: grep{pattern=..., path=\"src\", glob=\"*.zig\"} finds the same; expand=\"definiti" ++
+            "on\" names each hit's definition",
+        try bash_nav(arena, "grep -rn --include=*.zig foo src"),
+    );
     // A grep without -r searches no tree; a file with no definitions gets none.
     try testing.expectEqualStrings("", try bash_nav(arena, "grep -n --include=*.zig foo src"));
     try testing.expectEqualStrings("", try bash_nav(arena, "cat README.md"));
@@ -435,17 +554,36 @@ test "shell hints: a bash command's words keep the blanks and separators inside 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const grep_hint = "hint: grep{{pattern=..., path=\"{s}\", glob=\"{s}\"}} finds the same; expand=\"definition\" names each hit's definition";
+    const grep_hint = "hint: grep{{pattern=..., path=\"{s}\", glob=\"{s}\"}} finds the same; " ++
+        "expand=\"definition\" names each hit's definition";
     // A quoted pattern with a blank is one word: the folder after it is the path.
-    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, grep_hint, .{ ".", "*.odin" }), try bash_nav(arena, "grep -rn --include=*.odin -l 'ymir status\\]' ."));
-    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, grep_hint, .{ "src", "*.zig" }), try bash_nav(arena, "grep -rn \"a b\" src --include=\"*.zig\""));
+    try testing.expectEqualStrings(
+        try arena.print(grep_hint, .{ ".", "*.odin" }),
+        try bash_nav(arena, "grep -rn --include=*.odin -l 'ymir status\\]' ."),
+    );
+    try testing.expectEqualStrings(
+        try arena.print(grep_hint, .{ "src", "*.zig" }),
+        try bash_nav(arena, "grep -rn \"a b\" src --include=\"*.zig\""),
+    );
     // A separator inside quotes does not end the segment.
-    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, grep_hint, .{ "src", "*.zig" }), try bash_nav(arena, "grep -rn 'a|b; c && d' --include=*.zig src"));
+    try testing.expectEqualStrings(
+        try arena.print(grep_hint, .{ "src", "*.zig" }),
+        try bash_nav(arena, "grep -rn 'a|b; c && d' --include=*.zig src"),
+    );
     // A leading assignment is left out.
-    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, grep_hint, .{ "src", "*.zig" }), try bash_nav(arena, "LC_ALL=\"C x\" grep -rn x --include=*.zig src"));
+    try testing.expectEqualStrings(
+        try arena.print(grep_hint, .{ "src", "*.zig" }),
+        try bash_nav(arena, "LC_ALL=\"C x\" grep -rn x --include=*.zig src"),
+    );
     // A quoted or escaped blank stays in a file name.
-    try testing.expectEqualStrings("hint: read{path=\"my file.zig\"}", try bash_nav(arena, "cat 'my file.zig'"));
-    try testing.expectEqualStrings("hint: read{path=\"a b.zig\"}", try bash_nav(arena, "cat a\\ b.zig"));
+    try testing.expectEqualStrings(
+        "hint: read{path=\"my file.zig\"}",
+        try bash_nav(arena, "cat 'my file.zig'"),
+    );
+    try testing.expectEqualStrings(
+        "hint: read{path=\"a b.zig\"}",
+        try bash_nav(arena, "cat a\\ b.zig"),
+    );
     // In double quotes a backslash keeps " and \; in single quotes it is a byte; a quoted >
     // is no redirection; a quote that is not closed runs to the end.
     const words = try nav_words(arena, "grep -e \"x \\\"y\\\" \\n\" 'a>b\\' 2>&1 \"open end");
@@ -462,8 +600,14 @@ test "shell hints: the habits a result covers" {
     const same = try habit_of(arena, "make > build.log 2>&1; tail -20 build.log", &.{});
     try testing.expectEqual(Habit.log_file, same.habit);
     try testing.expectEqualStrings("build.log", same.written[0]);
-    try testing.expectEqual(Habit.log_file, (try habit_of(arena, "grep error build.log", &.{"build.log"})).habit);
-    try testing.expectEqual(Habit.pipe_tail, (try habit_of(arena, "make 2>&1 | tail -5", &.{})).habit);
+    try testing.expectEqual(
+        Habit.log_file,
+        (try habit_of(arena, "grep error build.log", &.{"build.log"})).habit,
+    );
+    try testing.expectEqual(
+        Habit.pipe_tail,
+        (try habit_of(arena, "make 2>&1 | tail -5", &.{})).habit,
+    );
     try testing.expectEqual(Habit.echo_exit, (try habit_of(arena, "make; echo $?", &.{})).habit);
     // /dev/null and a stream are no logs.
     const quiet = try habit_of(arena, "make >/dev/null 2>&1 >&2", &.{});
@@ -488,11 +632,23 @@ test "shell hints: each habit line once per shell; a failed call gets no navigat
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var shell: Shell = .{};
-    try testing.expectEqualStrings("", try shell.hint(testing.io, arena, "make > out.log", false, .{}));
+    try testing.expectEqualStrings(
+        "",
+        try shell.hint(testing.io, arena, "make > out.log", false, .{}),
+    );
     // The file the earlier call wrote, read back.
-    try testing.expectEqualStrings(HABIT_TEXT.get(.log_file), try shell.hint(testing.io, arena, "cat out.log", false, .{}));
-    try testing.expectEqualStrings("", try shell.hint(testing.io, arena, "cat out.log", false, .{}));
-    try testing.expectEqualStrings(comptime HABIT_TEXT.get(.pipe_tail) ++ "\nhint: read{path=\"a.zig\"}", try shell.hint(testing.io, arena, "make 2>&1 | tail; cat a.zig", false, .{}));
+    try testing.expectEqualStrings(
+        HABIT_TEXT.get(.log_file),
+        try shell.hint(testing.io, arena, "cat out.log", false, .{}),
+    );
+    try testing.expectEqualStrings(
+        "",
+        try shell.hint(testing.io, arena, "cat out.log", false, .{}),
+    );
+    try testing.expectEqualStrings(
+        comptime HABIT_TEXT.get(.pipe_tail) ++ "\nhint: read{path=\"a.zig\"}",
+        try shell.hint(testing.io, arena, "make 2>&1 | tail; cat a.zig", false, .{}),
+    );
     try testing.expectEqualStrings("", try shell.hint(testing.io, arena, "cat a.zig", true, .{}));
 }
 
@@ -506,32 +662,51 @@ test "shell hints: a run of the project's tests runner names tests{} with its pa
         .{ .id = "lint", .run = &.{"golint"} },
     };
     try testing.expectEqualStrings(
-        "hint: this is the project's tests runner: tests{packages={\"./a\",\"./b\"}} runs it and returns the failures as data (name, path, line, message) with its exit",
+        "hint: this is the project's tests runner: tests{packages={\"./a\",\"./b\"}} runs it " ++
+            "and returns the failures as data (name, path, line, message) with its exit",
         try runner_line(arena, "cd x && go test ./a ./b -run TestX", &runners),
     );
     try testing.expectEqualStrings(
-        "hint: this is the project's tests runner: tests{} runs it and returns the failures as data (name, path, line, message) with its exit",
+        "hint: this is the project's tests runner: tests{} runs it and returns the failures as " ++
+            "data (name, path, line, message) with its exit",
         try runner_line(arena, "GOFLAGS=-v go test", &runners),
     );
     try testing.expectEqualStrings(
-        "hint: this is the project's headless runner: headless{scripts={\"smoke\"}} runs it and returns the failures as data (name, path, line, message) with its exit",
+        "hint: this is the project's headless runner: headless{scripts={\"smoke\"}} runs it and " ++
+            "returns the failures as data (name, path, line, message) with its exit",
         try runner_line(arena, "./headless.sh smoke", &runners),
     );
     // Another command, another runner id, a runner without a fixed word: none.
     try testing.expectEqualStrings("", try runner_line(arena, "go build ./...", &runners));
     try testing.expectEqualStrings("", try runner_line(arena, "golint", &runners));
-    try testing.expectEqualStrings("", try runner_line(arena, "anything", &.{.{ .id = "tests", .run = &.{"{args}"} }}));
+    try testing.expectEqualStrings(
+        "",
+        try runner_line(arena, "anything", &.{.{ .id = "tests", .run = &.{"{args}"} }}),
+    );
 }
 
 test "shell hints: the runner line comes once per shell, for a call that worked and has no habit line" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const checks: checks_config.Config = .{ .runners = &.{.{ .id = "tests", .run = &.{ "zig", "build", "test" } }} };
+    const checks: checks_config.Config = .{
+        .runners = &.{.{ .id = "tests", .run = &.{ "zig", "build", "test" } }},
+    };
     var shell: Shell = .{};
-    try testing.expectEqualStrings("", try shell.hint(testing.io, arena, "zig build test", true, checks));
-    try testing.expectEqualStrings(comptime HABIT_TEXT.get(.pipe_tail), try shell.hint(testing.io, arena, "zig build test 2>&1 | tail", false, checks));
+    try testing.expectEqualStrings(
+        "",
+        try shell.hint(testing.io, arena, "zig build test", true, checks),
+    );
+    try testing.expectEqualStrings(
+        comptime HABIT_TEXT.get(.pipe_tail),
+        try shell.hint(testing.io, arena, "zig build test 2>&1 | tail", false, checks),
+    );
     const line = try shell.hint(testing.io, arena, "zig build test", false, checks);
-    try testing.expect(std.mem.startsWith(u8, line, "hint: this is the project's tests runner: tests{} runs it"));
-    try testing.expectEqualStrings("", try shell.hint(testing.io, arena, "zig build test", false, checks));
+    try testing.expect(
+        std.mem.startsWith(u8, line, "hint: this is the project's tests runner: tests{} runs it"),
+    );
+    try testing.expectEqualStrings(
+        "",
+        try shell.hint(testing.io, arena, "zig build test", false, checks),
+    );
 }

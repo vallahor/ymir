@@ -9,7 +9,10 @@
 //!
 //! Every outside effect goes through an interface given to `init`, so tests pass fakes.
 
+const Scheduler = @This();
+
 const std = @import("std");
+const assert = std.debug.assert;
 const clock_module = @import("../clock.zig");
 const run_module = @import("run.zig");
 const actor_module = @import("actor.zig");
@@ -27,6 +30,24 @@ const Effect = actor_module.Effect;
 const Effects = actor_module.Effects;
 const Run = run_module.Run;
 const Db = db_module.Db;
+
+gpa: std.mem.Allocator,
+actor: Actor,
+db: Db,
+clock: clock_module.Clock,
+options: Options,
+/// Runs whose end notice the hook holds.
+held: std.ArrayList(u32) = .empty,
+/// The reasons of the last start that a limit refused (`error.LimitRefused`).
+refused_buffer: [limit_module.REASON_BYTES_MAX]u8 = undefined,
+refused_len: u32 = 0,
+/// The arena of the limit calls of usage events, kept from one event to the next: a fresh
+/// arena takes each of its blocks from `gpa` again at every model call.
+usage_arena: std.heap.ArenaAllocator,
+/// A usage event uses `usage_arena` now; a nested one takes its own arena.
+usage_arena_busy: bool = false,
+/// The wall time of the next adoption check (`ADOPT_CHECK_MS`).
+adopt_at_ms: i64 = 0,
 
 /// Starts and ends runner processes.
 pub const Runners = struct {
@@ -131,7 +152,13 @@ pub const LIMIT_PREFIX = "[ymir limit] ";
 /// "(runId `": keep the text byte for byte. `answer` is the run's full last answer.
 /// `subtree`: the totals of the run and every run under it; the token count and the
 /// subtree cost come from them, the own cost from the run.
-pub fn end_text(gpa: std.mem.Allocator, run: *const Run, subtree: run_module.Usage, answer: []const u8, config: actor_module.Config) error{OutOfMemory}![]u8 {
+pub fn end_text(
+    gpa: std.mem.Allocator,
+    run: *const Run,
+    subtree: run_module.Usage,
+    answer: []const u8,
+    config: actor_module.Config,
+) error{OutOfMemory}![]u8 {
     var review_arena: std.heap.ArenaAllocator = .init(gpa);
     defer review_arena.deinit();
     const review = try risk_review.notice_of(review_arena.allocator(), run);
@@ -166,9 +193,13 @@ fn end_text_write(
         .queued, .running, .sleeping, .failed, .died => "FAILED",
     };
     const code: u8 = if (run.state == .done) 0 else 1;
-    try w.print("[ymir_worker {s}] **{t}** (runId `{s}`, exit {d})", .{ head, run.agent, run.id, code });
+    try w.print(
+        "[ymir_worker {s}] **{t}** (runId `{s}`, exit {d})",
+        .{ head, run.agent, run.id, code },
+    );
     if (run.name.len != 0) try w.print(" {s}", .{run.name});
-    if (run.state != .done and run.@"error".len != 0) try w.print(" ({t}: {s})", .{ run.state, run.@"error" });
+    if (run.state != .done and
+        run.@"error".len != 0) try w.print(" ({t}: {s})", .{ run.state, run.@"error" });
     if (run.attempts > 1) try w.print(" · attempt {d}", .{run.attempts});
     if (run.state != .done and run.cause != .none and run.cause != .cancelled) {
         try w.print(" · cause {t}", .{run.cause});
@@ -177,11 +208,19 @@ fn end_text_write(
     }
     if (run.state == .died) switch (run.restart) {
         .temporary => try w.writeAll("\n\nIt was temporary: not restarted."),
-        .transient => try w.print("\n\nIt crashed again after {d} automatic restart(s) (at most {d} in {d} min): it stays down. Resume it (worker resume) once what kills it is fixed, or do its task another way.", .{ run.restarts, config.restart_max, @divTrunc(config.restart_window_ms, 60_000) }),
+        .transient => try w.print(
+            "\n\nIt crashed again after {d} automatic restart(s) (at most {d} in {d} min): it " ++
+                "stays down. Resume it (worker resume) once what kills it is fixed, or do its " ++
+                "task another way.",
+            .{ run.restarts, config.restart_max, @divTrunc(config.restart_window_ms, 60_000) },
+        ),
     };
     if (run.group.len != 0) try w.print("\n\nGroup \"{s}\" ({t}).", .{ run.group, run.strategy });
     const active_s = @divTrunc(@max(run.ended_ms - run.started_ms, 0), 1000);
-    try w.print("\nUsage: {d} turns, {d} tokens, {d} s active; answer cost own: ", .{ run.turns, subtree.input + subtree.output, active_s });
+    try w.print(
+        "\nUsage: {d} turns, {d} tokens, {d} s active; answer cost own: ",
+        .{ run.turns, subtree.input + subtree.output, active_s },
+    );
     try cost_text(w, run.cost);
     try w.writeAll("; subtree: ");
     try cost_text(w, subtree.cost);
@@ -202,16 +241,34 @@ pub fn cost_text(w: *std.Io.Writer, cost: f64) std.Io.Writer.Error!void {
 
 /// The parent's notice of a nudge (04 §2.4): the end notice's header form, the status, what
 /// the parent can do, and the run's last text.
-pub fn nudge_text(gpa: std.mem.Allocator, run: *const Run, last: []const u8) error{OutOfMemory}![]u8 {
+pub fn nudge_text(
+    gpa: std.mem.Allocator,
+    run: *const Run,
+    last: []const u8,
+) error{OutOfMemory}![]u8 {
     const name_space: []const u8 = if (run.name.len != 0) " " else "";
-    return std.fmt.allocPrint(gpa, "[ymir_worker no_report] **{t}** (runId `{s}`){s}{s}\n\nStatus: queued: report_nudge\n" ++
-        "Its turn ended without report{{}}; the host asked it once to call report{{}}. Next: wait for its end (it comes next), or steer or cancel it.\n\nLast text:\n{s}", .{ run.agent, run.id, name_space, run.name, last });
+    return gpa.print("[ymir_worker no_report] **{t}** (runId `{s}`){s}{s}\n\nStatus: queued: " ++
+        "report_nudge\n" ++
+        "Its turn ended without report{{}}; the host asked it once to call report{{}}. Next: " ++
+        "wait for its end (it comes next), or steer or cancel it.\n\nLast text:\n{s}", .{
+        run.agent,
+        run.id,
+        name_space,
+        run.name,
+        last,
+    });
 }
 
 /// The mail a `monitor` link sends when the watched run ends.
 pub fn down_text(gpa: std.mem.Allocator, run: *const Run) error{OutOfMemory}![]u8 {
-    if (run.@"error".len == 0) return std.fmt.allocPrint(gpa, "[ymir down] {s} ({t}) ended: {t}", .{ run.id, run.agent, run.state });
-    return std.fmt.allocPrint(gpa, "[ymir down] {s} ({t}) ended: {t} — {s}", .{ run.id, run.agent, run.state, run.@"error" });
+    if (run.@"error".len == 0) return gpa.print(
+        "[ymir down] {s} ({t}) ended: {t}",
+        .{ run.id, run.agent, run.state },
+    );
+    return gpa.print(
+        "[ymir down] {s} ({t}) ended: {t} — {s}",
+        .{ run.id, run.agent, run.state, run.@"error" },
+    );
 }
 
 /// The error of a running row that no entry held when the scheduler adopted it: no process
@@ -246,579 +303,699 @@ pub const CLEANUP_ASK_PREFIX = "[ymir cleanup] ";
 /// of a UTF-8 character.
 fn answer_kept_len(answer: []const u8) usize {
     if (answer.len <= ANSWER_KEPT_BYTES_MAX) return answer.len;
+    comptime assert(ANSWER_KEPT_BYTES_MAX >= 3);
     var len: usize = ANSWER_KEPT_BYTES_MAX;
     // A UTF-8 character has at most 3 continuation bytes.
     for (0..3) |_| {
         if ((answer[len] & 0xC0) != 0x80) break;
         len -= 1;
     }
+    assert(len <= ANSWER_KEPT_BYTES_MAX);
     return len;
 }
 
-fn count_of(usage: run_module.Usage) protocol.UsageCount {
+fn count_of(counts: run_module.Usage) protocol.UsageCount {
     return .{
-        .input = usage.input,
-        .output = usage.output,
-        .cache_read = usage.cache_read,
-        .cache_write = usage.cache_write,
-        .cost = if (usage.cost > 0) usage.cost else null,
-        .calls = usage.calls,
+        .input = counts.input,
+        .output = counts.output,
+        .cache_read = counts.cache_read,
+        .cache_write = counts.cache_write,
+        .cost = if (counts.cost > 0) counts.cost else null,
+        .calls = counts.calls,
     };
 }
 
-pub const Scheduler = struct {
-    gpa: std.mem.Allocator,
-    actor: Actor,
-    db: Db,
-    clock: clock_module.Clock,
-    options: Options,
-    /// Runs whose end notice the hook holds.
-    held: std.ArrayList(u32) = .empty,
-    /// The reasons of the last start that a limit refused (`error.LimitRefused`).
-    refused_buffer: [limit_module.REASON_BYTES_MAX]u8 = undefined,
-    refused_len: u32 = 0,
-    /// The arena of the limit calls of usage events, kept from one event to the next: a fresh
-    /// arena takes each of its blocks from `gpa` again at every model call.
-    usage_arena: std.heap.ArenaAllocator,
-    /// A usage event uses `usage_arena` now; a nested one takes its own arena.
-    usage_arena_busy: bool = false,
-    /// The wall time of the next adoption check (`ADOPT_CHECK_MS`).
-    adopt_at_ms: i64 = 0,
+pub fn init(gpa: std.mem.Allocator, db: Db, clock: clock_module.Clock, options: Options) Scheduler {
+    return .{
+        .gpa = gpa,
+        .actor = .init(gpa, options.config),
+        .db = db,
+        .clock = clock,
+        .options = options,
+        .usage_arena = .init(gpa),
+    };
+}
 
-    pub fn init(gpa: std.mem.Allocator, db: Db, clock: clock_module.Clock, options: Options) Scheduler {
-        return .{ .gpa = gpa, .actor = .init(gpa, options.config), .db = db, .clock = clock, .options = options, .usage_arena = .init(gpa) };
+/// A row or answer that still waits for its write gets one last try; one that fails again
+/// is lost, with a log line. project.db must still be open.
+pub fn deinit(scheduler: *Scheduler) void {
+    scheduler.save_unsaved();
+    for (scheduler.actor.entries.items) |entry| {
+        if (!entry.unsaved and entry.answer_unsaved == null) continue;
+        const what = if (entry.answer_unsaved != null)
+            "its last change and its answer are"
+        else
+            "its last change is";
+        std.log.warn(
+            "workers: run {s} did not reach project.db before the close: {s} lost",
+            .{ entry.run.id, what },
+        );
     }
+    scheduler.usage_arena.deinit();
+    scheduler.actor.deinit();
+    scheduler.held.deinit(scheduler.gpa);
+    scheduler.* = undefined;
+}
 
-    /// A row or answer that still waits for its write gets one last try; one that fails again
-    /// is lost, with a log line. project.db must still be open.
-    pub fn deinit(scheduler: *Scheduler) void {
+pub const Error = actor_module.Error || db_module.Error || error{ LimitRefused, Injected };
+
+/// The reasons of the last start that a limit refused.
+pub fn refused(scheduler: *const Scheduler) []const u8 {
+    assert(scheduler.refused_len <= scheduler.refused_buffer.len);
+    return scheduler.refused_buffer[0..scheduler.refused_len];
+}
+
+/// Takes one message and runs its effects; effects may feed more messages (a told
+/// notice), which run before this returns. A tick first writes again the rows that did
+/// not reach project.db, and adopts the lost live rows when the check is due.
+pub fn send(scheduler: *Scheduler, msg: Msg) Error!void {
+    if (msg == .tick) {
         scheduler.save_unsaved();
-        for (scheduler.actor.entries.items) |entry| {
-            if (!entry.unsaved and entry.answer_unsaved == null) continue;
-            const what = if (entry.answer_unsaved != null) "its last change and its answer are" else "its last change is";
-            std.log.warn("workers: run {s} did not reach project.db before the close: {s} lost", .{ entry.run.id, what });
-        }
-        scheduler.usage_arena.deinit();
-        scheduler.actor.deinit();
-        scheduler.held.deinit(scheduler.gpa);
-        scheduler.* = undefined;
+        scheduler.adopt_due();
     }
+    // The full last answer goes on the row before the end notice reads it.
+    // A failed write keeps the answer for a later tick (`answer_put`): the run still takes
+    // the message.
+    if (msg == .turn_ended and msg.turn_ended.end == .done) scheduler.answer_put(
+        msg.turn_ended.run,
+        msg.turn_ended.end.done,
+    );
+    var effects: Effects = .{};
+    try scheduler.actor.receive(msg, scheduler.clock.wall_ms(), &effects);
+    try scheduler.run_effects(&effects);
+}
 
-    pub const Error = actor_module.Error || db_module.Error || error{ LimitRefused, Injected };
-
-    /// The reasons of the last start that a limit refused.
-    pub fn refused(scheduler: *const Scheduler) []const u8 {
-        return scheduler.refused_buffer[0..scheduler.refused_len];
-    }
-
-    /// Takes one message and runs its effects; effects may feed more messages (a told
-    /// notice), which run before this returns. A tick first writes again the rows that did
-    /// not reach project.db, and adopts the lost live rows when the check is due.
-    pub fn send(scheduler: *Scheduler, msg: Msg) Error!void {
-        if (msg == .tick) {
-            scheduler.save_unsaved();
-            scheduler.adopt_due();
-        }
-        // The full last answer goes on the row before the end notice reads it.
-        // A failed write keeps the answer for a later tick (`answer_put`): the run still takes
-        // the message.
-        if (msg == .turn_ended and msg.turn_ended.end == .done) scheduler.answer_put(msg.turn_ended.run, msg.turn_ended.end.done);
-        var effects: Effects = .{};
-        try scheduler.actor.receive(msg, scheduler.clock.wall_ms(), &effects);
-        try scheduler.run_effects(&effects);
-    }
-
-    /// Runs the effects in order. A row write that fails does not stop the rest: `persist`
-    /// marked the run unsaved, and a later tick writes it again. Any other failure stops here.
-    fn run_effects(scheduler: *Scheduler, effects: *const Effects) Error!void {
-        for (effects.slice()) |effect| {
-            scheduler.run_effect(effect) catch |err| {
-                if (effect == .persist) continue;
-                return err;
-            };
-        }
-    }
-
-    /// Writes again each run whose last row write or answer write failed. A write that fails
-    /// again keeps the mark and the answer (and logs nothing more): the next tick tries again.
-    fn save_unsaved(scheduler: *Scheduler) void {
-        for (0..scheduler.actor.entries.items.len) |i| {
-            const entry = &scheduler.actor.entries.items[i];
-            if (!entry.unsaved and entry.answer_unsaved == null) continue;
-            scheduler.persist(@intCast(i)) catch continue;
-        }
-    }
-
-    /// Takes a message whose loss leaves a run stuck: a turn end, a runner exit or the `told`
-    /// of an end notice. It has no error path. The actor's step comes first, so a failed row write cannot keep the run
-    /// running; then the full answer goes on the row (`answer_put`: a failed write keeps it for
-    /// a later tick); then every effect runs, also after one
-    /// fails, so the end notice and the parent's wake still go. Each failure is logged. When
-    /// the actor's own step fails (out of memory), the effects it made so far still run.
-    pub fn send_end(scheduler: *Scheduler, msg: Msg) void {
-        const index = switch (msg) {
-            .turn_ended => |t| t.run,
-            .exited => |e| e.run,
-            .told => |t| t.run,
-            // A programmer error: the other messages go through `send`.
-            else => unreachable,
-        };
-        var effects: Effects = .{};
-        scheduler.actor.receive(msg, scheduler.clock.wall_ms(), &effects) catch |err| {
-            std.log.warn("workers: the end of run {d} was not fully taken: {t}", .{ index, err });
-        };
-        if (msg == .turn_ended and msg.turn_ended.end == .done) scheduler.answer_put(index, msg.turn_ended.end.done);
-        for (effects.slice()) |effect| {
-            scheduler.run_effect(effect) catch |err| {
-                // A failed row write was logged once and marked unsaved by `persist`.
-                if (effect == .persist) continue;
-                std.log.warn("workers: an effect of the end of run {d} failed: {t}", .{ index, err });
-            };
-        }
-    }
-
-    /// Writes the full last answer of `index`. When the write fails, or the row itself waits
-    /// for a write, the entry keeps the answer (its first `ANSWER_KEPT_BYTES_MAX` bytes), with
-    /// one log line until a write reaches project.db: `persist` writes it with the row, so the
-    /// row's `ended` and its answer arrive together. A newer answer replaces a kept one.
-    fn answer_put(scheduler: *Scheduler, index: u32, answer: []const u8) void {
-        const gpa = scheduler.actor.gpa;
-        const entry = &scheduler.actor.entries.items[index];
-        const logged = entry.answer_unsaved != null or entry.unsaved;
-        // A row that waits for its write may not exist yet: an update would write nothing.
-        const written = if (entry.unsaved) false else if (db_module.run_answer_put(scheduler.db, entry.run.id, answer)) |_| true else |err| written: {
-            if (!logged) std.log.warn("workers: the answer of run {s} did not reach project.db: {t}; it is written again on a later tick", .{ entry.run.id, err });
-            break :written false;
-        };
-        // A kept older answer must not overwrite the newer one.
-        if (entry.answer_unsaved) |old| gpa.free(old);
-        entry.answer_unsaved = null;
-        if (written) return;
-        entry.answer_unsaved = gpa.dupe(u8, answer[0..answer_kept_len(answer)]) catch |err| {
-            std.log.warn("workers: the answer of run {s} is lost: {t}", .{ entry.run.id, err });
-            return;
-        };
-    }
-
-    /// The full last answer of `index` (owned by `gpa`): the kept one whose write failed, else
-    /// the row's; null when there is no row.
-    pub fn answer_read(scheduler: *Scheduler, gpa: std.mem.Allocator, index: u32) Error!?[]u8 {
-        const entry = &scheduler.actor.entries.items[index];
-        if (entry.answer_unsaved) |answer| return try gpa.dupe(u8, answer);
-        return db_module.run_answer(scheduler.db, gpa, entry.run.id);
-    }
-
-    /// Admits a start request: the run is written queued before the reply goes. The actor
-    /// owns `run` from here, on an error too. A run the actor took whose admission failed
-    /// ends failed with cause `start`: it never runs without its reply.
-    /// Each limit plugin first decides: `refuse` (or `stop`) frees the run and returns
-    /// `error.LimitRefused` (the reasons: `refused`); `hold` admits it queued, with no process,
-    /// asked again every `limit_recheck_ms` as a held run is.
-    pub fn start(scheduler: *Scheduler, run: Run) Error!u32 {
-        var gated = run;
-        scheduler.start_gate(&gated) catch |err| {
-            gated.deinit(scheduler.gpa);
+/// Runs the effects in order. A row write that fails does not stop the rest: `persist`
+/// marked the run unsaved, and a later tick writes it again. Any other failure stops here.
+fn run_effects(scheduler: *Scheduler, effects: *const Effects) Error!void {
+    for (effects.slice()) |effect| {
+        scheduler.run_effect(effect) catch |err| {
+            if (effect == .persist) continue;
             return err;
         };
-        const index: u32 = @intCast(scheduler.actor.entries.items.len);
-        scheduler.admit(gated) catch |err| {
-            if (scheduler.actor.entries.items.len > index) {
-                var buffer: [64]u8 = undefined;
-                const text = std.fmt.bufPrint(&buffer, "the start was not admitted: {t}", .{err}) catch unreachable;
-                scheduler.send(.{ .start_failed = .{ .run = index, .@"error" = text } }) catch |send_err|
-                    std.log.warn("workers: the start failure of run {d} was not sent: {t}", .{ index, send_err });
-            }
-            return err;
+    }
+}
+
+/// Writes again each run whose last row write or answer write failed. A write that fails
+/// again keeps the mark and the answer (and logs nothing more): the next tick tries again.
+fn save_unsaved(scheduler: *Scheduler) void {
+    for (0..scheduler.actor.entries.items.len) |i| {
+        const entry = &scheduler.actor.entries.items[i];
+        if (!entry.unsaved and entry.answer_unsaved == null) continue;
+        scheduler.persist(@intCast(i)) catch continue;
+    }
+}
+
+/// Takes a message whose loss leaves a run stuck: a turn end, a runner exit or the `told`
+/// of an end notice. It has no error path. The actor's step comes first, so a failed row write
+/// cannot keep the run
+/// running; then the full answer goes on the row (`answer_put`: a failed write keeps it for
+/// a later tick); then every effect runs, also after one
+/// fails, so the end notice and the parent's wake still go. Each failure is logged. When
+/// the actor's own step fails (out of memory), the effects it made so far still run.
+pub fn send_end(scheduler: *Scheduler, msg: Msg) void {
+    const index = switch (msg) {
+        .turn_ended => |t| t.run,
+        .exited => |e| e.run,
+        .told => |t| t.run,
+        // A programmer error: the other messages go through `send`.
+        else => unreachable,
+    };
+    var effects: Effects = .{};
+    scheduler.actor.receive(msg, scheduler.clock.wall_ms(), &effects) catch |err| {
+        std.log.warn("workers: the end of run {d} was not fully taken: {t}", .{ index, err });
+    };
+    if (msg == .turn_ended and msg.turn_ended.end == .done) scheduler.answer_put(
+        index,
+        msg.turn_ended.end.done,
+    );
+    for (effects.slice()) |effect| {
+        scheduler.run_effect(effect) catch |err| {
+            // A failed row write was logged once and marked unsaved by `persist`.
+            if (effect == .persist) continue;
+            std.log.warn("workers: an effect of the end of run {d} failed: {t}", .{ index, err });
         };
-        return index;
     }
+}
 
-    /// Admits `run` and stops at the first failed effect: a start whose row was not written
-    /// gets no runner, and `start` ends it.
-    fn admit(scheduler: *Scheduler, run: Run) Error!void {
-        var effects: Effects = .{};
-        try scheduler.actor.receive(.{ .admit = run }, scheduler.clock.wall_ms(), &effects);
-        for (effects.slice()) |effect| try scheduler.run_effect(effect);
+/// Writes the full last answer of `index`. When the write fails, or the row itself waits
+/// for a write, the entry keeps the answer (its first `ANSWER_KEPT_BYTES_MAX` bytes), with
+/// one log line until a write reaches project.db: `persist` writes it with the row, so the
+/// row's `ended` and its answer arrive together. A newer answer replaces a kept one.
+fn answer_put(scheduler: *Scheduler, index: u32, answer: []const u8) void {
+    assert(index < scheduler.actor.entries.items.len);
+    const gpa = scheduler.actor.gpa;
+    const entry = &scheduler.actor.entries.items[index];
+    const logged = entry.answer_unsaved != null or entry.unsaved;
+    // A row that waits for its write may not exist yet: an update would write nothing.
+    const written = if (entry.unsaved) false else if (db_module.run_answer_put(
+        scheduler.db,
+        entry.run.id,
+        answer,
+    )) |_| true else |err| written: {
+        if (!logged) std.log.warn(
+            "workers: the answer of run {s} did not reach project.db: {t}; it is written again " ++
+                "on a later tick",
+            .{ entry.run.id, err },
+        );
+        break :written false;
+    };
+    // A kept older answer must not overwrite the newer one.
+    if (entry.answer_unsaved) |old| gpa.free(old);
+    entry.answer_unsaved = null;
+    if (written) return;
+    entry.answer_unsaved = gpa.dupe(u8, answer[0..answer_kept_len(answer)]) catch |err| {
+        std.log.warn("workers: the answer of run {s} is lost: {t}", .{ entry.run.id, err });
+        return;
+    };
+}
+
+/// The full last answer of `index` (owned by `gpa`): the kept one whose write failed, else
+/// the row's; null when there is no row.
+pub fn answer_read(scheduler: *Scheduler, gpa: std.mem.Allocator, index: u32) Error!?[]u8 {
+    assert(index < scheduler.actor.entries.items.len);
+    const entry = &scheduler.actor.entries.items[index];
+    if (entry.answer_unsaved) |answer| {
+        assert(answer.len <= ANSWER_KEPT_BYTES_MAX);
+        return try gpa.dupe(u8, answer);
     }
+    return db_module.run_answer(scheduler.db, gpa, entry.run.id);
+}
 
-    fn run_effect(scheduler: *Scheduler, effect: Effect) Error!void {
-        switch (effect) {
-            .persist => |index| {
-                defer if (scheduler.options.updated) |sink| {
-                    sink.publish(scheduler.actor.get(index), scheduler.actor.session_of(index));
-                };
-                try scheduler.persist(index);
-            },
-            .prepare => |index| scheduler.options.preparer.begin(index, scheduler.actor.get(index)),
-            .spawn => |index| scheduler.options.runners.spawn(scheduler.actor.get(index)),
-            .kill => |index| scheduler.options.runners.kill(scheduler.actor.get(index)),
-            .end_notice => |index| {
-                // First: every end lets its claims go, so the next in line gets them.
-                try scheduler.release_claims(index);
-                const decision: NoticeHook.Decision = if (scheduler.options.notice) |hook| hook.decide(scheduler.actor.get(index)) else .send;
-                switch (decision) {
-                    .send => try scheduler.tell(index),
-                    .hold => try scheduler.held.append(scheduler.gpa, index),
-                }
-            },
-            .nudge_notice => |index| try scheduler.tell_nudge(index),
-            .cleanup_ask => |index| try scheduler.ask_cleanup(index),
-            .usage => |u| try scheduler.usage(u.run, u.point),
-        }
-    }
-
-    /// Asks the limit plugins about a start. A run its session starts is `run_start`; a run
-    /// that another run starts is `worker_start`. A `stop` at a start is a `refuse`.
-    fn start_gate(scheduler: *Scheduler, run: *Run) Error!void {
-        const hook = scheduler.options.limit orelse return;
-        var arena_state: std.heap.ArenaAllocator = .init(scheduler.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        const by_session = std.mem.startsWith(u8, run.parent, actor_module.SESSION_PREFIX);
-        const kind: limit_module.RequestKind = if (by_session) .run_start else .worker_start;
-        const session = if (by_session) run.parent[actor_module.SESSION_PREFIX.len..] else if (scheduler.actor.find(run.parent)) |parent| scheduler.actor.session_of(parent) else "";
-        const input = try limit_module.input_of(arena, kind, .{
-            .run = run.id,
-            .session = session,
-            .parent = run.parent,
-            .worker = run.name,
-            .model = run.model,
-            .task = run.task,
-        }, null);
-        const answers = try hook.ask(arena, input);
-        const reasons = try scheduler.limit_record(arena, run.id, run.parent, kind, answers);
-        switch (limit_module.strictest(answers)) {
-            .@"continue" => {},
-            .hold => {
-                run.wait_kind = .limit;
-                try run.set(scheduler.gpa, "error", reasons);
-            },
-            .stop, .refuse => {
-                const len = @min(reasons.len, scheduler.refused_buffer.len);
-                @memcpy(scheduler.refused_buffer[0..len], reasons[0..len]);
-                scheduler.refused_len = @intCast(len);
-                return error.LimitRefused;
-            },
-        }
-    }
-
-    /// Publishes the usage event of `index` and asks the limit plugins; after a model call a
-    /// `stop` or `hold` goes to the actor, and at the re-check of a held run a `stop` or a
-    /// `continue` (its release).
-    fn usage(scheduler: *Scheduler, index: u32, point: actor_module.UsagePoint) Error!void {
-        const run = scheduler.actor.get(index);
-        const call: run_module.Usage = switch (point) {
-            .call => scheduler.actor.entries.items[index].last_call,
-            .end, .hold => .{},
-        };
-        const now = scheduler.clock.wall_ms();
-        const data: protocol.UsageData = .{
-            .run = run.id,
-            .session = scheduler.actor.session_of(index),
-            .parent = run.parent,
-            .worker = run.name,
-            .model = run.model,
-            .point = switch (point) {
-                .call => .call,
-                .end => .end,
-                .hold => .hold,
-            },
-            .call = count_of(call),
-            .turns = run.turns,
-            .wall_ms = if (run.started_ms > 0) @max(now - run.started_ms, 0) else 0,
-            .run_total = count_of(run.usage()),
-            .tree_total = count_of(scheduler.actor.tree_usage(index)),
-        };
-        if (scheduler.options.usage) |sink| sink.publish(&data);
-        const hook = scheduler.options.limit orelse return;
-        var nested_arena: std.heap.ArenaAllocator = .init(scheduler.gpa);
-        defer nested_arena.deinit();
-        const kept = !scheduler.usage_arena_busy;
-        scheduler.usage_arena_busy = true;
-        defer if (kept) {
-            _ = scheduler.usage_arena.reset(.{ .retain_with_limit = USAGE_ARENA_KEPT_BYTES_MAX });
-            scheduler.usage_arena_busy = false;
-        };
-        const arena = if (kept) scheduler.usage_arena.allocator() else nested_arena.allocator();
-        const input = try limit_module.input_of(arena, .usage, null, &data);
-        const answers = try hook.ask(arena, input);
-        const reasons = try scheduler.limit_record(arena, run.id, run.parent, .usage, answers);
-        if (point == .end) return;
-        // A held run is released by a `continue` and stays held by a `hold`.
-        const act: actor_module.LimitAct = switch (limit_module.strictest(answers)) {
-            .@"continue" => if (point == .hold) .release else return,
-            .hold => if (point == .hold) return else .hold,
-            .stop, .refuse => .stop,
-        };
-        try scheduler.send(.{ .limit = .{ .run = index, .act = act, .reason = reasons } });
-    }
-
-    /// Writes one audit row per answer and mails the parent every reason that is not a plain
-    /// `continue`. Returns those reasons, in `arena`.
-    fn limit_record(scheduler: *Scheduler, arena: std.mem.Allocator, run_id: []const u8, parent: []const u8, kind: limit_module.RequestKind, answers: []const limit_module.Answer) Error![]const u8 {
-        const now = scheduler.clock.wall_ms();
-        for (answers) |answer| try limit_module.audit_write(scheduler.db, arena, now, run_id, kind, answer);
-        const reasons = try limit_module.reasons_text(arena, answers);
-        if (reasons.len == 0) return reasons;
-        const text = try std.fmt.allocPrint(arena, LIMIT_PREFIX ++ "{s} {t}: {s}", .{ run_id, kind, reasons });
-        _ = try db_module.mail_send(scheduler.db, .{ .sender = db_module.SENDER_YMIR, .recipient = parent, .text = text }, now);
-        if (scheduler.options.ring) |r| r.ring(parent);
-        return reasons;
-    }
-
-    /// Mails the parent that the run's cleanup waits for its approval, and rings it.
-    fn ask_cleanup(scheduler: *Scheduler, index: u32) Error!void {
-        const run = scheduler.actor.get(index);
-        var arena_state: std.heap.ArenaAllocator = .init(scheduler.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        const text = try std.fmt.allocPrint(arena, CLEANUP_ASK_PREFIX ++ "{s} ({d} of {d}): {s}. Merge {s}, or approve the removal of {s}: a request of kind cleanup, how approve. Then a person decides.", .{
-            run.id, run.cleanup_asks, run_module.CLEANUP_ASKS, run.cleanup_why, try risk_review.merge_text(arena, run), run.wt_path,
-        });
-        _ = try db_module.mail_send(scheduler.db, .{ .sender = db_module.SENDER_YMIR, .recipient = run.parent, .text = text }, scheduler.clock.wall_ms());
-        if (scheduler.options.ring) |r| r.ring(run.parent);
-    }
-
-    /// Lets every claim of the ended run `index` go (kv `bus`) and rings the runs that its
-    /// release told: the next holders.
-    fn release_claims(scheduler: *Scheduler, index: u32) Error!void {
-        var arena_state: std.heap.ArenaAllocator = .init(scheduler.gpa);
-        defer arena_state.deinit();
-        const released = try db_module.claim_release(scheduler.db, arena_state.allocator(), scheduler.actor.get(index).id, "", scheduler.clock.wall_ms());
-        if (scheduler.options.ring) |r| for (released.notes) |note| r.ring(note.to);
-    }
-
-    /// Writes the run row, with the kept answer whose write failed. A write that fails marks
-    /// the run unsaved, with one log line until a write reaches project.db again; the caller
-    /// gets the error.
-    pub fn persist(scheduler: *Scheduler, index: u32) Error!void {
-        const entry = &scheduler.actor.entries.items[index];
-        db_module.run_put(scheduler.db, scheduler.gpa, &entry.run, scheduler.actor.session_of(index), entry.answer_unsaved) catch |err| {
-            if (!entry.unsaved) std.log.warn("workers: run {s} ({t}) did not reach project.db: {t}; it is written again on a later tick", .{ entry.run.id, entry.run.state, err });
-            entry.unsaved = true;
-            return err;
-        };
-        entry.unsaved = false;
-        if (entry.answer_unsaved) |answer| scheduler.actor.gpa.free(answer);
-        entry.answer_unsaved = null;
-    }
-
-    /// Sends the end notice of `index` to its parent as mail from `ymir`, a down notice to
-    /// each run that monitors it, rings them, and feeds `told` back to the actor.
-    fn tell(scheduler: *Scheduler, index: u32) Error!void {
-        const gpa = scheduler.gpa;
-        const run = scheduler.actor.get(index);
-        // The parent is a run id or `sup:<session>`: the session's own workers report to it.
-        const recipient = run.parent;
-        // An answer that cannot be read does not stop the notice: it then has the result line.
-        const stored = scheduler.answer_read(gpa, index) catch |err| stored: {
-            std.log.warn("workers: the answer of run {s} was not read: {t}", .{ run.id, err });
-            break :stored null;
-        };
-        const answer = stored orelse try gpa.dupe(u8, "");
-        defer gpa.free(answer);
-        const text = try end_text(gpa, run, scheduler.actor.subtree_usage(index), if (answer.len != 0) answer else run.result, scheduler.actor.config);
-        defer gpa.free(text);
-        const now = scheduler.clock.wall_ms();
-        // A consultant's answer is its caller's tool result: the notice is read history, and
-        // the ring still ends the caller's wait. A risk reviewer's answer is its parent's
-        // verdict, which goes in the parent's own end notice.
-        const read = run.agent == .consultant or risk_review.is_reviewer(run);
-        const watchers = try db_module.monitors_of(scheduler.db, gpa, run.id);
-        defer {
-            for (watchers) |watcher| gpa.free(watcher);
-            gpa.free(watchers);
-        }
-        const down = if (watchers.len != 0) try down_text(gpa, run) else "";
-        defer if (watchers.len != 0) gpa.free(down);
-        // The notices and the told mark go in one transaction: a crash between the mail and
-        // the mark rolls the mail back, and the restart sends the notice once. A run that a
-        // restart holds again while its row is not told (`held_on_load`) needs the mark: when
-        // it does not write, the notice rolls back too and `release` holds it for a later try,
-        // so no restart sends it a second time. For any other run a restart never sends the
-        // notice again: a mark that does not write does not stop it, and the run row with
-        // `told` is written again with the run's other unsaved changes.
-        const mark_needed = db_module.held_on_load(run);
-        try scheduler.db.begin_immediate();
-        {
-            errdefer scheduler.db.rollback();
-            const notice: db_module.Mail = .{
-                .sender = db_module.SENDER_YMIR,
-                .recipient = recipient,
-                .text = text,
-                .read = read,
-            };
-            _ = try db_module.mail_send(scheduler.db, notice, now);
-            for (watchers) |watcher| {
-                _ = try db_module.mail_send(scheduler.db, .{ .sender = db_module.SENDER_YMIR, .recipient = watcher, .text = down }, now);
-            }
-            try fail_points.check(.notice_before_told);
-            told_mark(scheduler.db, run.id) catch |err| {
-                const warning = "workers: the told mark of run {s} did not reach project.db: {t}";
-                std.log.warn(warning, .{ run.id, err });
-                if (mark_needed) return err;
-            };
-        }
-        try scheduler.db.commit();
-        // The rings follow the commit: a ring before the rows is a lost wake.
-        if (scheduler.options.ring) |r| {
-            r.ring(run.parent);
-            for (watchers) |watcher| r.ring(watcher);
-        }
-        scheduler.send_end(.{ .told = .{ .run = index } });
-    }
-
-    /// The told mark of run `id` on its row (the `told_write` fail point fails it).
-    fn told_mark(db: db_module.Db, id: []const u8) (db_module.Error || error{Injected})!void {
-        try fail_points.check(.told_write);
-        try db_module.run_told_mark(db, id);
-    }
-
-    /// Sends the nudge notice of `index` to its parent as mail from `ymir` and rings it. Not
-    /// urgent: the nudged turn may settle it.
-    fn tell_nudge(scheduler: *Scheduler, index: u32) Error!void {
-        const gpa = scheduler.gpa;
-        const run = scheduler.actor.get(index);
-        const answer = (try scheduler.answer_read(gpa, index)) orelse try gpa.dupe(u8, "");
-        defer gpa.free(answer);
-        const trimmed = std.mem.trim(u8, answer, " \t\r\n");
-        const text = try nudge_text(gpa, run, if (trimmed.len != 0) trimmed else "(no answer text)");
-        defer gpa.free(text);
-        _ = try db_module.mail_send(scheduler.db, .{ .sender = db_module.SENDER_YMIR, .recipient = run.parent, .text = text }, scheduler.clock.wall_ms());
-        if (scheduler.options.ring) |r| r.ring(run.parent);
-    }
-
-    /// Sends a notice the hook held. False when it is not held. A notice that did not go
-    /// stays held: the next step tries again.
-    pub fn release(scheduler: *Scheduler, index: u32) Error!bool {
-        for (scheduler.held.items, 0..) |held, i| {
-            if (held != index) continue;
-            _ = scheduler.held.orderedRemove(i);
-            scheduler.tell(index) catch |err| {
-                scheduler.held.insertAssumeCapacity(i, index);
-                return err;
-            };
-            return true;
-        }
-        return false;
-    }
-
-    /// After a bell ring (or a slice): each sleeping run whose mail wait has a row wakes.
-    pub fn check_mail(scheduler: *Scheduler) Error!void {
-        var buffer: [256]u8 = undefined;
-        for (0..scheduler.actor.entries.items.len) |i| {
-            const index: u32 = @intCast(i);
-            const run = scheduler.actor.get(index);
-            if (run.state != .sleeping) continue;
-            const reply_to: i64 = switch (run.wait_kind) {
-                .message => 0,
-                .reply => std.fmt.parseInt(i64, run.wait_arg, 10) catch continue,
-                .none, .worker, .children, .timer, .paused, .limit => continue,
-            };
-            const sender_filter = if (run.wait_kind == .message) run.wait_arg else "";
-            const sender = (try db_module.mail_pending(scheduler.db, &buffer, run.id, sender_filter, reply_to)) orelse continue;
-            try scheduler.send(.{ .mail = .{ .run = index, .sender = sender, .reply_to = reply_to } });
-        }
-    }
-
-    /// Every `ADOPT_CHECK_MS`: adopts the live rows that no entry holds.
-    fn adopt_due(scheduler: *Scheduler) void {
-        const now = scheduler.clock.wall_ms();
-        if (now < scheduler.adopt_at_ms) return;
-        scheduler.adopt_at_ms = now + ADOPT_CHECK_MS;
-        if (scheduler.adopt()) |_| {} else |err| std.log.warn("workers: the live rows were not adopted: {t}", .{err});
-    }
-
-    /// The entry of run `id`. A live row that no entry holds is adopted first, so a cancel or
-    /// a resume finds it. Null: no live run has this id.
-    pub fn find_or_adopt(scheduler: *Scheduler, id: []const u8) Error!?u32 {
-        if (scheduler.actor.find(id)) |index| return index;
-        _ = try scheduler.adopt();
-        return scheduler.actor.find(id);
-    }
-
-    /// Adopts each live row (`queued`, `running`, `sleeping`) that no entry holds: an entry
-    /// that was never loaded, or a row that another writer left live. Each adoption writes an
-    /// `adopted` event. A running one has no process here: it exits with `LOST` (cause
-    /// `crash`), and its parent gets the end notice. A queued or sleeping one goes on as an
-    /// entry. Returns how many rows it adopted.
-    pub fn adopt(scheduler: *Scheduler) Error!u32 {
-        const gpa = scheduler.gpa;
-        const rows = try db_module.run_load(scheduler.db, gpa, true);
-        defer gpa.free(rows);
-        var taken: usize = 0;
-        errdefer for (rows[taken..]) |*row| row.deinit(gpa);
-        const now = scheduler.clock.wall_ms();
-        var adopted: u32 = 0;
-        for (rows) |*row| {
-            if (!row.state.live() or scheduler.actor.find(row.id) != null) {
-                row.deinit(gpa);
-                taken += 1;
-                continue;
-            }
-            if (scheduler.actor.entries.items.len >= actor_module.RUNS_MAX) return error.RunsFull;
-            try scheduler.actor.entries.append(gpa, .{ .run = row.* });
-            taken += 1;
-            adopted += 1;
-            const index: u32 = @intCast(scheduler.actor.entries.items.len - 1);
-            const run = scheduler.actor.get(index);
+/// Admits a start request: the run is written queued before the reply goes. The actor
+/// owns `run` from here, on an error too. A run the actor took whose admission failed
+/// ends failed with cause `start`: it never runs without its reply.
+/// Each limit plugin first decides: `refuse` (or `stop`) frees the run and returns
+/// `error.LimitRefused` (the reasons: `refused`); `hold` admits it queued, with no process,
+/// asked again every `limit_recheck_ms` as a held run is.
+pub fn start(scheduler: *Scheduler, run: Run) Error!u32 {
+    var gated = run;
+    scheduler.start_gate(&gated) catch |err| {
+        gated.deinit(scheduler.gpa);
+        return err;
+    };
+    const index: u32 = @intCast(scheduler.actor.entries.items.len);
+    scheduler.admit(gated) catch |err| {
+        if (scheduler.actor.entries.items.len > index) {
             var buffer: [64]u8 = undefined;
-            const text = std.fmt.bufPrint(&buffer, "no scheduler held its live row ({t})", .{run.state}) catch unreachable;
-            db_module.event_add(scheduler.db, now, run.id, .adopted, text) catch |err| {
-                std.log.warn("workers: the adopted event of run {s} was not written: {t}", .{ run.id, err });
-            };
-            if (run.state == .running) scheduler.send_end(.{ .exited = .{ .run = index, .why = LOST } });
+            const text = std.mem.print(
+                &buffer,
+                "the start was not admitted: {t}",
+                .{err},
+            ) catch unreachable;
+            scheduler.send(.{ .start_failed = .{
+                .run = index,
+                .@"error" = text,
+            } }) catch |send_err|
+                std.log.warn(
+                    "workers: the start failure of run {d} was not sent: {t}",
+                    .{ index, send_err },
+                );
         }
-        if (adopted == 0) return 0;
-        // Queued runs take free slots; timers that passed end.
-        var effects: Effects = .{};
-        try scheduler.actor.receive(.tick, now, &effects);
-        try scheduler.run_effects(&effects);
-        return adopted;
-    }
+        return err;
+    };
+    assert(index < scheduler.actor.entries.items.len);
+    return index;
+}
 
-    /// Loads the live runs after a restart. A run that was running lost its process with
-    /// the old host: it is queued again with the cause `host_restart`. Sleeping runs keep
-    /// sleeping (they have no process); queued runs take slots again. A done run whose end
-    /// notice a risk review held is held again: the review's step goes on and releases it.
-    pub fn recover(scheduler: *Scheduler) Error!u32 {
-        const gpa = scheduler.gpa;
-        const live = try db_module.run_load(scheduler.db, gpa, true);
-        defer gpa.free(live);
-        var live_taken: usize = 0;
-        errdefer for (live[live_taken..]) |*run| run.deinit(gpa);
-        const held = try db_module.run_load_held(scheduler.db, gpa);
-        defer gpa.free(held);
-        var held_taken: usize = 0;
-        errdefer for (held[held_taken..]) |*run| run.deinit(gpa);
-        for (live) |run| {
-            var moved = run;
-            if (moved.state == .running) {
-                moved.state = .queued;
-                moved.cause = .host_restart;
+/// Admits `run` and stops at the first failed effect: a start whose row was not written
+/// gets no runner, and `start` ends it.
+fn admit(scheduler: *Scheduler, run: Run) Error!void {
+    var effects: Effects = .{};
+    try scheduler.actor.receive(.{ .admit = run }, scheduler.clock.wall_ms(), &effects);
+    for (effects.slice()) |effect| try scheduler.run_effect(effect);
+}
+
+fn run_effect(scheduler: *Scheduler, effect: Effect) Error!void {
+    switch (effect) {
+        .persist => |index| {
+            defer if (scheduler.options.updated) |sink| {
+                sink.publish(scheduler.actor.get(index), scheduler.actor.session_of(index));
+            };
+            try scheduler.persist(index);
+        },
+        .prepare => |index| scheduler.options.preparer.begin(index, scheduler.actor.get(index)),
+        .spawn => |index| scheduler.options.runners.spawn(scheduler.actor.get(index)),
+        .kill => |index| scheduler.options.runners.kill(scheduler.actor.get(index)),
+        .end_notice => |index| {
+            // First: every end lets its claims go, so the next in line gets them.
+            try scheduler.release_claims(index);
+            const decision: NoticeHook.Decision = if (scheduler.options.notice) |hook| hook.decide(
+                scheduler.actor.get(index),
+            ) else .send;
+            switch (decision) {
+                .send => try scheduler.tell(index),
+                .hold => try scheduler.held.append(scheduler.gpa, index),
             }
-            try scheduler.actor.entries.append(gpa, .{ .run = moved });
-            live_taken += 1;
-        }
-        for (held) |*run| {
-            // A run whose cleanup waits is live too: it is loaded once.
-            if (scheduler.actor.find(run.id)) |index| {
-                run.deinit(gpa);
-                held_taken += 1;
-                try scheduler.held.append(gpa, index);
-                continue;
-            }
-            if (scheduler.actor.entries.items.len >= actor_module.RUNS_MAX) return error.RunsFull;
-            try scheduler.actor.entries.append(gpa, .{ .run = run.* });
-            held_taken += 1;
-            try scheduler.held.append(gpa, @intCast(scheduler.actor.entries.items.len - 1));
-        }
-        var effects: Effects = .{};
-        try scheduler.actor.receive(.tick, scheduler.clock.wall_ms(), &effects);
-        try scheduler.run_effects(&effects);
-        return @intCast(live.len + held.len);
+        },
+        .nudge_notice => |index| try scheduler.tell_nudge(index),
+        .cleanup_ask => |index| try scheduler.ask_cleanup(index),
+        .usage => |u| try scheduler.usage(u.run, u.point),
     }
-};
+}
+
+/// Asks the limit plugins about a start. A run its session starts is `run_start`; a run
+/// that another run starts is `worker_start`. A `stop` at a start is a `refuse`.
+fn start_gate(scheduler: *Scheduler, run: *Run) Error!void {
+    const hook = scheduler.options.limit orelse return;
+    var arena_state: std.heap.ArenaAllocator = .init(scheduler.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const by_session = std.mem.startsWith(u8, run.parent, actor_module.SESSION_PREFIX);
+    const kind: limit_module.RequestKind = if (by_session) .run_start else .worker_start;
+    const session = if (by_session)
+        run.parent[actor_module.SESSION_PREFIX.len..]
+    else if (scheduler.actor.find(run.parent)) |parent|
+        scheduler.actor.session_of(parent)
+    else
+        "";
+    const input = try limit_module.input_of(arena, kind, .{
+        .run = run.id,
+        .session = session,
+        .parent = run.parent,
+        .worker = run.name,
+        .model = run.model,
+        .task = run.task,
+    }, null);
+    const answers = try hook.ask(arena, input);
+    const reasons = try scheduler.limit_record(arena, run.id, run.parent, kind, answers);
+    switch (limit_module.strictest(answers)) {
+        .@"continue" => {},
+        .hold => {
+            run.wait_kind = .limit;
+            try run.set(scheduler.gpa, "error", reasons);
+        },
+        .stop, .refuse => {
+            const len = @min(reasons.len, scheduler.refused_buffer.len);
+            @memcpy(scheduler.refused_buffer[0..len], reasons[0..len]);
+            scheduler.refused_len = @intCast(len);
+            return error.LimitRefused;
+        },
+    }
+}
+
+/// Publishes the usage event of `index` and asks the limit plugins; after a model call a
+/// `stop` or `hold` goes to the actor, and at the re-check of a held run a `stop` or a
+/// `continue` (its release).
+fn usage(scheduler: *Scheduler, index: u32, point: actor_module.UsagePoint) Error!void {
+    const run = scheduler.actor.get(index);
+    const call: run_module.Usage = switch (point) {
+        .call => scheduler.actor.entries.items[index].last_call,
+        .end, .hold => .{},
+    };
+    const now = scheduler.clock.wall_ms();
+    const data: protocol.UsageData = .{
+        .run = run.id,
+        .session = scheduler.actor.session_of(index),
+        .parent = run.parent,
+        .worker = run.name,
+        .model = run.model,
+        .point = switch (point) {
+            .call => .call,
+            .end => .end,
+            .hold => .hold,
+        },
+        .call = count_of(call),
+        .turns = run.turns,
+        .wall_ms = if (run.started_ms > 0) @max(now - run.started_ms, 0) else 0,
+        .run_total = count_of(run.usage()),
+        .tree_total = count_of(scheduler.actor.tree_usage(index)),
+    };
+    if (scheduler.options.usage) |sink| sink.publish(&data);
+    const hook = scheduler.options.limit orelse return;
+    var nested_arena: std.heap.ArenaAllocator = .init(scheduler.gpa);
+    defer nested_arena.deinit();
+    const kept = !scheduler.usage_arena_busy;
+    scheduler.usage_arena_busy = true;
+    defer if (kept) {
+        _ = scheduler.usage_arena.reset(.{ .retain_with_limit = USAGE_ARENA_KEPT_BYTES_MAX });
+        scheduler.usage_arena_busy = false;
+    };
+    const arena = if (kept) scheduler.usage_arena.allocator() else nested_arena.allocator();
+    const input = try limit_module.input_of(arena, .usage, null, &data);
+    const answers = try hook.ask(arena, input);
+    const reasons = try scheduler.limit_record(arena, run.id, run.parent, .usage, answers);
+    if (point == .end) return;
+    // A held run is released by a `continue` and stays held by a `hold`.
+    const act: actor_module.LimitAct = switch (limit_module.strictest(answers)) {
+        .@"continue" => if (point == .hold) .release else return,
+        .hold => if (point == .hold) return else .hold,
+        .stop, .refuse => .stop,
+    };
+    try scheduler.send(.{ .limit = .{ .run = index, .act = act, .reason = reasons } });
+}
+
+/// Writes one audit row per answer and mails the parent every reason that is not a plain
+/// `continue`. Returns those reasons, in `arena`.
+fn limit_record(
+    scheduler: *Scheduler,
+    arena: std.mem.Allocator,
+    run_id: []const u8,
+    parent: []const u8,
+    kind: limit_module.RequestKind,
+    answers: []const limit_module.Answer,
+) Error![]const u8 {
+    const now = scheduler.clock.wall_ms();
+    for (answers) |answer| try limit_module.audit_write(
+        scheduler.db,
+        arena,
+        now,
+        run_id,
+        kind,
+        answer,
+    );
+    const reasons = try limit_module.reasons_text(arena, answers);
+    if (reasons.len == 0) return reasons;
+    const text = try arena.print(
+        LIMIT_PREFIX ++ "{s} {t}: {s}",
+        .{ run_id, kind, reasons },
+    );
+    _ = try db_module.mail_send(scheduler.db, .{
+        .sender = db_module.SENDER_YMIR,
+        .recipient = parent,
+        .text = text,
+    }, now);
+    if (scheduler.options.ring) |r| r.ring(parent);
+    return reasons;
+}
+
+/// Mails the parent that the run's cleanup waits for its approval, and rings it.
+fn ask_cleanup(scheduler: *Scheduler, index: u32) Error!void {
+    const run = scheduler.actor.get(index);
+    var arena_state: std.heap.ArenaAllocator = .init(scheduler.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text = try arena.print(CLEANUP_ASK_PREFIX ++
+        "{s} ({d} of {d}): {s}. Merge {s}, or approve the removal of {s}: " ++
+        "a request of kind cleanup, how approve. Then a person decides.", .{
+        run.id,      run.cleanup_asks, run_module.CLEANUP_ASKS, run.cleanup_why,
+        try risk_review.merge_text(
+            arena,
+            run,
+        ),
+        run.wt_path,
+    });
+    _ = try db_module.mail_send(scheduler.db, .{
+        .sender = db_module.SENDER_YMIR,
+        .recipient = run.parent,
+        .text = text,
+    }, scheduler.clock.wall_ms());
+    if (scheduler.options.ring) |r| r.ring(run.parent);
+}
+
+/// Lets every claim of the ended run `index` go (kv `bus`) and rings the runs that its
+/// release told: the next holders.
+fn release_claims(scheduler: *Scheduler, index: u32) Error!void {
+    var arena_state: std.heap.ArenaAllocator = .init(scheduler.gpa);
+    defer arena_state.deinit();
+    const released = try db_module.claim_release(
+        scheduler.db,
+        arena_state.allocator(),
+        scheduler.actor.get(index).id,
+        "",
+        scheduler.clock.wall_ms(),
+    );
+    if (scheduler.options.ring) |r| for (released.notes) |note| r.ring(note.to);
+}
+
+/// Writes the run row, with the kept answer whose write failed. A write that fails marks
+/// the run unsaved, with one log line until a write reaches project.db again; the caller
+/// gets the error.
+pub fn persist(scheduler: *Scheduler, index: u32) Error!void {
+    assert(index < scheduler.actor.entries.items.len);
+    const entry = &scheduler.actor.entries.items[index];
+    if (entry.answer_unsaved) |answer| assert(answer.len <= ANSWER_KEPT_BYTES_MAX);
+    db_module.run_put(
+        scheduler.db,
+        scheduler.gpa,
+        &entry.run,
+        scheduler.actor.session_of(index),
+        entry.answer_unsaved,
+    ) catch |err| {
+        if (!entry.unsaved) std.log.warn(
+            "workers: run {s} ({t}) did not reach project.db: {t}; it is written again on a " ++
+                "later tick",
+            .{ entry.run.id, entry.run.state, err },
+        );
+        entry.unsaved = true;
+        return err;
+    };
+    entry.unsaved = false;
+    if (entry.answer_unsaved) |answer| scheduler.actor.gpa.free(answer);
+    entry.answer_unsaved = null;
+}
+
+/// Sends the end notice of `index` to its parent as mail from `ymir`, a down notice to
+/// each run that monitors it, rings them, and feeds `told` back to the actor.
+fn tell(scheduler: *Scheduler, index: u32) Error!void {
+    const gpa = scheduler.gpa;
+    const run = scheduler.actor.get(index);
+    // The parent is a run id or `sup:<session>`: the session's own workers report to it.
+    const recipient = run.parent;
+    // An answer that cannot be read does not stop the notice: it then has the result line.
+    const stored = scheduler.answer_read(gpa, index) catch |err| stored: {
+        std.log.warn("workers: the answer of run {s} was not read: {t}", .{ run.id, err });
+        break :stored null;
+    };
+    const answer = stored orelse try gpa.dupe(u8, "");
+    defer gpa.free(answer);
+    const text = try end_text(
+        gpa,
+        run,
+        scheduler.actor.subtree_usage(index),
+        if (answer.len != 0) answer else run.result,
+        scheduler.actor.config,
+    );
+    defer gpa.free(text);
+    const now = scheduler.clock.wall_ms();
+    // A consultant's answer is its caller's tool result: the notice is read history, and
+    // the ring still ends the caller's wait. A risk reviewer's answer is its parent's
+    // verdict, which goes in the parent's own end notice.
+    const read = run.agent == .consultant or risk_review.is_reviewer(run);
+    const watchers = try db_module.monitors_of(scheduler.db, gpa, run.id);
+    defer {
+        for (watchers) |watcher| gpa.free(watcher);
+        gpa.free(watchers);
+    }
+    const down = if (watchers.len != 0) try down_text(gpa, run) else "";
+    defer if (watchers.len != 0) gpa.free(down);
+    // The notices and the told mark go in one transaction: a crash between the mail and
+    // the mark rolls the mail back, and the restart sends the notice once. A run that a
+    // restart holds again while its row is not told (`held_on_load`) needs the mark: when
+    // it does not write, the notice rolls back too and `release` holds it for a later try,
+    // so no restart sends it a second time. For any other run a restart never sends the
+    // notice again: a mark that does not write does not stop it, and the run row with
+    // `told` is written again with the run's other unsaved changes.
+    const mark_needed = db_module.held_on_load(run);
+    try scheduler.db.begin_immediate();
+    {
+        errdefer scheduler.db.rollback();
+        const notice: db_module.Mail = .{
+            .sender = db_module.SENDER_YMIR,
+            .recipient = recipient,
+            .text = text,
+            .read = read,
+        };
+        _ = try db_module.mail_send(scheduler.db, notice, now);
+        for (watchers) |watcher| {
+            _ = try db_module.mail_send(scheduler.db, .{
+                .sender = db_module.SENDER_YMIR,
+                .recipient = watcher,
+                .text = down,
+            }, now);
+        }
+        try fail_points.check(.notice_before_told);
+        told_mark(scheduler.db, run.id) catch |err| {
+            const warning = "workers: the told mark of run {s} did not reach project.db: {t}";
+            std.log.warn(warning, .{ run.id, err });
+            if (mark_needed) return err;
+        };
+    }
+    try scheduler.db.commit();
+    // The rings follow the commit: a ring before the rows is a lost wake.
+    if (scheduler.options.ring) |r| {
+        r.ring(run.parent);
+        for (watchers) |watcher| r.ring(watcher);
+    }
+    scheduler.send_end(.{ .told = .{ .run = index } });
+}
+
+/// The told mark of run `id` on its row (the `told_write` fail point fails it).
+fn told_mark(db: db_module.Db, id: []const u8) (db_module.Error || error{Injected})!void {
+    try fail_points.check(.told_write);
+    try db_module.run_told_mark(db, id);
+}
+
+/// Sends the nudge notice of `index` to its parent as mail from `ymir` and rings it. Not
+/// urgent: the nudged turn may settle it.
+fn tell_nudge(scheduler: *Scheduler, index: u32) Error!void {
+    const gpa = scheduler.gpa;
+    const run = scheduler.actor.get(index);
+    const answer = (try scheduler.answer_read(gpa, index)) orelse try gpa.dupe(u8, "");
+    defer gpa.free(answer);
+    const trimmed = std.mem.trim(u8, answer, " \t\r\n");
+    const text = try nudge_text(gpa, run, if (trimmed.len != 0) trimmed else "(no answer text)");
+    defer gpa.free(text);
+    _ = try db_module.mail_send(scheduler.db, .{
+        .sender = db_module.SENDER_YMIR,
+        .recipient = run.parent,
+        .text = text,
+    }, scheduler.clock.wall_ms());
+    if (scheduler.options.ring) |r| r.ring(run.parent);
+}
+
+/// Sends a notice the hook held. False when it is not held. A notice that did not go
+/// stays held: the next step tries again.
+pub fn release(scheduler: *Scheduler, index: u32) Error!bool {
+    for (scheduler.held.items, 0..) |held, i| {
+        if (held != index) continue;
+        _ = scheduler.held.orderedRemove(i);
+        scheduler.tell(index) catch |err| {
+            scheduler.held.insertAssumeCapacity(i, index);
+            return err;
+        };
+        return true;
+    }
+    return false;
+}
+
+/// After a bell ring (or a slice): each sleeping run whose mail wait has a row wakes.
+pub fn check_mail(scheduler: *Scheduler) Error!void {
+    var buffer: [256]u8 = undefined;
+    for (0..scheduler.actor.entries.items.len) |i| {
+        const index: u32 = @intCast(i);
+        const run = scheduler.actor.get(index);
+        if (run.state != .sleeping) continue;
+        const reply_to: i64 = switch (run.wait_kind) {
+            .message => 0,
+            .reply => std.fmt.parseInt(i64, run.wait_arg, 10) catch continue,
+            .none, .worker, .children, .timer, .paused, .limit => continue,
+        };
+        const sender_filter = if (run.wait_kind == .message) run.wait_arg else "";
+        const sender = (try db_module.mail_pending(
+            scheduler.db,
+            &buffer,
+            run.id,
+            sender_filter,
+            reply_to,
+        )) orelse continue;
+        try scheduler.send(.{ .mail = .{ .run = index, .sender = sender, .reply_to = reply_to } });
+    }
+}
+
+/// Every `ADOPT_CHECK_MS`: adopts the live rows that no entry holds.
+fn adopt_due(scheduler: *Scheduler) void {
+    const now = scheduler.clock.wall_ms();
+    if (now < scheduler.adopt_at_ms) return;
+    scheduler.adopt_at_ms = now + ADOPT_CHECK_MS;
+    if (scheduler.adopt()) |_| {} else |err| std.log.warn(
+        "workers: the live rows were not adopted: {t}",
+        .{err},
+    );
+}
+
+/// The entry of run `id`. A live row that no entry holds is adopted first, so a cancel or
+/// a resume finds it. Null: no live run has this id.
+pub fn find_or_adopt(scheduler: *Scheduler, id: []const u8) Error!?u32 {
+    if (scheduler.actor.find(id)) |index| return index;
+    _ = try scheduler.adopt();
+    return scheduler.actor.find(id);
+}
+
+/// Adopts each live row (`queued`, `running`, `sleeping`) that no entry holds: an entry
+/// that was never loaded, or a row that another writer left live. Each adoption writes an
+/// `adopted` event. A running one has no process here: it exits with `LOST` (cause
+/// `crash`), and its parent gets the end notice. A queued or sleeping one goes on as an
+/// entry. Returns how many rows it adopted.
+pub fn adopt(scheduler: *Scheduler) Error!u32 {
+    const gpa = scheduler.gpa;
+    const rows = try db_module.run_load(scheduler.db, gpa, true);
+    defer gpa.free(rows);
+    var taken: usize = 0;
+    errdefer for (rows[taken..]) |*row| row.deinit(gpa);
+    const now = scheduler.clock.wall_ms();
+    var adopted: u32 = 0;
+    for (rows) |*row| {
+        if (!row.state.live() or scheduler.actor.find(row.id) != null) {
+            row.deinit(gpa);
+            taken += 1;
+            continue;
+        }
+        if (scheduler.actor.entries.items.len >= actor_module.RUNS_MAX) return error.RunsFull;
+        try scheduler.actor.entries.append(gpa, .{ .run = row.* });
+        taken += 1;
+        adopted += 1;
+        const index: u32 = @intCast(scheduler.actor.entries.items.len - 1);
+        const run = scheduler.actor.get(index);
+        var buffer: [64]u8 = undefined;
+        const text = std.mem.print(
+            &buffer,
+            "no scheduler held its live row ({t})",
+            .{run.state},
+        ) catch unreachable;
+        db_module.event_add(scheduler.db, now, run.id, .adopted, text) catch |err| {
+            std.log.warn(
+                "workers: the adopted event of run {s} was not written: {t}",
+                .{ run.id, err },
+            );
+        };
+        if (run.state == .running) scheduler.send_end(.{
+            .exited = .{ .run = index, .why = LOST },
+        });
+    }
+    assert(taken == rows.len);
+    assert(adopted <= taken);
+    if (adopted == 0) return 0;
+    // Queued runs take free slots; timers that passed end.
+    var effects: Effects = .{};
+    try scheduler.actor.receive(.tick, now, &effects);
+    try scheduler.run_effects(&effects);
+    return adopted;
+}
+
+/// Loads the live runs after a restart. A run that was running lost its process with
+/// the old host: it is queued again with the cause `host_restart`. Sleeping runs keep
+/// sleeping (they have no process); queued runs take slots again. A done run whose end
+/// notice a risk review held is held again: the review's step goes on and releases it.
+pub fn recover(scheduler: *Scheduler) Error!u32 {
+    const gpa = scheduler.gpa;
+    const live = try db_module.run_load(scheduler.db, gpa, true);
+    defer gpa.free(live);
+    var live_taken: usize = 0;
+    errdefer for (live[live_taken..]) |*run| run.deinit(gpa);
+    const held = try db_module.run_load_held(scheduler.db, gpa);
+    defer gpa.free(held);
+    var held_taken: usize = 0;
+    errdefer for (held[held_taken..]) |*run| run.deinit(gpa);
+    for (live) |run| {
+        var moved = run;
+        if (moved.state == .running) {
+            moved.state = .queued;
+            moved.cause = .host_restart;
+        }
+        try scheduler.actor.entries.append(gpa, .{ .run = moved });
+        live_taken += 1;
+    }
+    for (held) |*run| {
+        // A run whose cleanup waits is live too: it is loaded once.
+        if (scheduler.actor.find(run.id)) |index| {
+            run.deinit(gpa);
+            held_taken += 1;
+            try scheduler.held.append(gpa, index);
+            continue;
+        }
+        if (scheduler.actor.entries.items.len >= actor_module.RUNS_MAX) return error.RunsFull;
+        try scheduler.actor.entries.append(gpa, .{ .run = run.* });
+        held_taken += 1;
+        try scheduler.held.append(gpa, @intCast(scheduler.actor.entries.items.len - 1));
+    }
+    var effects: Effects = .{};
+    try scheduler.actor.receive(.tick, scheduler.clock.wall_ms(), &effects);
+    try scheduler.run_effects(&effects);
+    assert(live_taken == live.len);
+    assert(held_taken == held.len);
+    return @intCast(live.len + held.len);
+}
 
 const testing = std.testing;
 
@@ -832,12 +1009,18 @@ const FakeRunners = struct {
 
     fn spawn(context: *anyopaque, run: *const Run) void {
         const fake: *FakeRunners = @ptrCast(@alignCast(context));
-        fake.spawned.append(testing.allocator, testing.allocator.dupe(u8, run.id) catch unreachable) catch unreachable;
+        fake.spawned.append(
+            testing.allocator,
+            testing.allocator.dupe(u8, run.id) catch unreachable,
+        ) catch unreachable;
     }
 
     fn kill(context: *anyopaque, run: *const Run) void {
         const fake: *FakeRunners = @ptrCast(@alignCast(context));
-        fake.killed.append(testing.allocator, testing.allocator.dupe(u8, run.id) catch unreachable) catch unreachable;
+        fake.killed.append(
+            testing.allocator,
+            testing.allocator.dupe(u8, run.id) catch unreachable,
+        ) catch unreachable;
     }
 
     fn deinit(fake: *FakeRunners) void {
@@ -909,7 +1092,10 @@ test "workers scheduler: runs a request; the end notice is mail to the parent" {
     const p = try s.start(try new_run("yw_p", "sup:s1", false));
     const c = try s.start(try new_run("yw_c", "yw_p", false));
     try testing.expectEqual(@as(usize, 2), rig.runners.spawned.items.len);
-    try s.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .worker, .arg = "yw_c" } } } });
+    try s.send(.{ .turn_ended = .{
+        .run = p,
+        .end = .{ .wait = .{ .kind = .worker, .arg = "yw_c" } },
+    } });
     try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "child result" } } });
     // The parent heard the end: its wait ended and a new runner started from its session.
     try testing.expectEqual(run_module.State.running, s.actor.get(p).state);
@@ -919,7 +1105,9 @@ test "workers scheduler: runs a request; the end notice is mail to the parent" {
     try testing.expectEqual(@as(usize, 1), mails.len);
     try testing.expectEqualStrings("ymir", mails[0].sender);
     try testing.expectEqual(db_module.MailKind.notice, mails[0].kind());
-    try testing.expectEqualStrings("[ymir_worker completed] **worker** (runId `yw_c`, exit 0)\nUsage: 1 turns, 0 tokens, 0 s active; answer cost own: cost unknown; subtree: cost unknown (excludes summaries and keepwarm)\n\nchild result", mails[0].text);
+    try testing.expectEqualStrings("[ymir_worker completed] **worker** (runId `yw_c`, exit 0)\n" ++
+        "Usage: 1 turns, 0 tokens, 0 s active; answer cost own: cost unknown; subtree: cost " ++
+        "unknown (excludes summaries and keepwarm)\n\nchild result", mails[0].text);
 }
 
 test "workers scheduler: the end notice's subtree cost and tokens add the child runs; own is the run's" {
@@ -931,10 +1119,22 @@ test "workers scheduler: the end notice's subtree cost and tokens add the child 
     const c = try s.start(try new_run("yw_c", "yw_p", false));
     const g = try s.start(try new_run("yw_g", "yw_c", false));
     const other = try s.start(try new_run("yw_o", "sup:s1", false));
-    try s.send(.{ .usage = .{ .run = p, .call = .{ .input = 10, .output = 5, .cost = 0.25, .calls = 1 } } });
-    try s.send(.{ .usage = .{ .run = c, .call = .{ .input = 100, .output = 20, .cost = 0.5, .calls = 1 } } });
-    try s.send(.{ .usage = .{ .run = g, .call = .{ .input = 1, .output = 1, .cost = 1.0, .calls = 1 } } });
-    try s.send(.{ .usage = .{ .run = other, .call = .{ .input = 1000, .output = 1000, .cost = 8.0, .calls = 1 } } });
+    try s.send(.{ .usage = .{
+        .run = p,
+        .call = .{ .input = 10, .output = 5, .cost = 0.25, .calls = 1 },
+    } });
+    try s.send(.{ .usage = .{
+        .run = c,
+        .call = .{ .input = 100, .output = 20, .cost = 0.5, .calls = 1 },
+    } });
+    try s.send(.{ .usage = .{
+        .run = g,
+        .call = .{ .input = 1, .output = 1, .cost = 1.0, .calls = 1 },
+    } });
+    try s.send(.{ .usage = .{
+        .run = other,
+        .call = .{ .input = 1000, .output = 1000, .cost = 8.0, .calls = 1 },
+    } });
     try s.send(.{ .turn_ended = .{ .run = g, .end = .{ .done = "g" } } });
     try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "c" } } });
     try s.send(.{ .turn_ended = .{ .run = p, .end = .{ .done = "p" } } });
@@ -943,7 +1143,11 @@ test "workers scheduler: the end notice's subtree cost and tokens add the child 
     try testing.expectEqual(@as(usize, 1), mails.len);
     // Own: the run's cost. Subtree: the run and its child and grandchild, not the sibling.
     try testing.expect(std.mem.find(u8, mails[0].text, "answer cost own: reported $0.25;") != null);
-    try testing.expect(std.mem.find(u8, mails[0].text, "subtree: reported $1.75 (excludes summaries and keepwarm)") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        mails[0].text,
+        "subtree: reported $1.75 (excludes summaries and keepwarm)",
+    ) != null);
     // The token count is the subtree's: 15 + 120 + 2.
     try testing.expect(std.mem.find(u8, mails[0].text, "Usage: 1 turns, 137 tokens,") != null);
 }
@@ -957,8 +1161,22 @@ test "workers scheduler: a run's end lets its claims go; the next in line gets t
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const a = try s.start(try new_run("yw_a", "sup:s1", false));
-    try testing.expect((try db_module.claim_take(rig.t.db, arena, "yw_a", "/p/src/", 0, 1)).granted);
-    try testing.expect(!(try db_module.claim_take(rig.t.db, arena, "yw_b", "/p/src/a.zig", 0, 2)).granted);
+    try testing.expect((try db_module.claim_take(
+        rig.t.db,
+        arena,
+        "yw_a",
+        "/p/src/",
+        0,
+        1,
+    )).granted);
+    try testing.expect(!(try db_module.claim_take(
+        rig.t.db,
+        arena,
+        "yw_b",
+        "/p/src/a.zig",
+        0,
+        2,
+    )).granted);
     try s.send(.{ .turn_ended = .{ .run = a, .end = .{ .done = "done" } } });
     const bus = try db_module.bus_load(rig.t.db, arena);
     try testing.expectEqual(@as(usize, 1), bus.holds.items.len);
@@ -983,14 +1201,21 @@ test "workers scheduler: a turn without report tells the parent its last text, t
         defer db_module.Mail.free_all(testing.allocator, mails);
         try testing.expectEqual(@as(usize, 1), mails.len);
         try testing.expectEqual(db_module.MailKind.notice, mails[0].kind());
-        try testing.expectEqualStrings("[ymir_worker no_report] **worker** (runId `yw_w`) wa\n\nStatus: queued: report_nudge\nIts turn ended without report{}; the host asked it once to call report{}. Next: wait for its end (it comes next), or steer or cancel it.\n\nLast text:\nREPORT ALPHA", mails[0].text);
+        try testing.expectEqualStrings("[ymir_worker no_report] **worker** (runId `yw_w`) wa\n\n" ++
+            "Status: queued: report_nudge\nIts turn ended without report{}; the host asked it " ++
+            "once to call report{}. Next: wait for its end (it comes next), or steer or " ++
+            "cancel it.\n\nLast text:\nREPORT ALPHA", mails[0].text);
     }
     // The nudged turn ends: the end notice follows; no second nudge.
     try s.send(.{ .turn_ended = .{ .run = w, .end = .{ .done = "ok" } } });
     const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
     defer db_module.Mail.free_all(testing.allocator, mails);
     try testing.expectEqual(@as(usize, 1), mails.len);
-    try testing.expect(std.mem.startsWith(u8, mails[0].text, "[ymir_worker completed] **worker** (runId `yw_w`, exit 0) wa"));
+    try testing.expect(std.mem.startsWith(
+        u8,
+        mails[0].text,
+        "[ymir_worker completed] **worker** (runId `yw_w`, exit 0) wa",
+    ));
 }
 
 test "workers scheduler: a start whose row is not written ends failed with cause start; nothing leaks" {
@@ -1027,8 +1252,14 @@ test "workers scheduler: a provider 429 ends the run with an error the parent se
     // A start needs no confirm at any quota percentage: quota is data only.
     const w = try s.start(try new_run("yw_w", "sup:s1", false));
     try testing.expectEqual(run_module.State.running, s.actor.get(w).state);
-    const failure: @import("../providers/types.zig").Failure = .{ .class = .retryable, .message = "HTTP 429: usage limit reached" };
-    try s.send(.{ .turn_ended = .{ .run = w, .end = .{ .failed = .{ .cause = run_module.cause_of_failure(failure), .@"error" = failure.message } } } });
+    const failure: @import("../providers/types.zig").Failure = .{
+        .class = .retryable,
+        .message = "HTTP 429: usage limit reached",
+    };
+    try s.send(.{ .turn_ended = .{ .run = w, .end = .{ .failed = .{
+        .cause = run_module.cause_of_failure(failure),
+        .@"error" = failure.message,
+    } } } });
     const run = s.actor.get(w);
     try testing.expectEqual(run_module.State.failed, run.state);
     try testing.expectEqual(run_module.EndCause.quota, run.cause);
@@ -1039,7 +1270,8 @@ test "workers scheduler: a provider 429 ends the run with an error the parent se
     const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
     defer db_module.Mail.free_all(testing.allocator, mails);
     try testing.expectEqual(@as(usize, 1), mails.len);
-    try testing.expect(std.mem.startsWith(u8, mails[0].text, "[ymir_worker FAILED] **worker** (runId `yw_w`, exit 1) (failed: HTTP 429: usage limit reached) · cause quota\n"));
+    try testing.expect(std.mem.startsWith(u8, mails[0].text, "[ymir_worker FAILED] **worker** " ++
+        "(runId `yw_w`, exit 1) (failed: HTTP 429: usage limit reached) · cause quota\n"));
     // The run row keeps the error for every client that reads it.
     const rows = try db_module.run_load(rig.t.db, testing.allocator, false);
     defer {
@@ -1069,7 +1301,10 @@ test "workers scheduler: a turn end whose row writes fail still ends the run and
     // The parent heard the end: its notice is mail, and a new runner started from its session.
     try testing.expectEqual(@as(u32, 1), try db_module.mail_unread(rig.t.db, "yw_p"));
     try testing.expectEqual(run_module.State.running, s.actor.get(p).state);
-    try testing.expectEqualStrings("yw_p", rig.runners.spawned.items[rig.runners.spawned.items.len - 1]);
+    try testing.expectEqualStrings(
+        "yw_p",
+        rig.runners.spawned.items[rig.runners.spawned.items.len - 1],
+    );
 }
 
 /// The state of run `id` in its row.
@@ -1090,7 +1325,8 @@ test "workers scheduler: a row write that fails keeps the change; a later tick w
     testing.log_level = .err;
     defer testing.log_level = .warn;
     const w = try s.start(try new_run("yw_w", "sup:s1", false));
-    try rig.t.db.exec("CREATE TRIGGER no_end BEFORE UPDATE ON run WHEN NEW.state <> 'running' BEGIN SELECT RAISE(ABORT, 'test'); END");
+    try rig.t.db.exec("CREATE TRIGGER no_end BEFORE UPDATE ON run WHEN NEW.state <> 'running' " ++
+        "BEGIN SELECT RAISE(ABORT, 'test'); END");
     // The cancel holds in memory and the parent hears it; the row still says running.
     try s.send(.{ .cancel = .{ .run = w } });
     try testing.expectEqual(run_module.State.cancelled, s.actor.get(w).state);
@@ -1119,14 +1355,16 @@ test "workers scheduler: an answer write that fails keeps the answer; a later ti
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
     defer s.deinit();
-    // The warnings of the unsaved answer and row are expected here: only errors go to the test output.
+    // The warnings of the unsaved answer and row are expected here: only errors go to the test
+    // output.
     testing.log_level = .err;
     defer testing.log_level = .warn;
     const search = @import("../search/search.zig");
     const index = try search.prepare(testing.allocator, rig.t.db);
     const w = try s.start(try new_run("yw_w", "sup:s1", false));
     const o = try s.start(try new_run("yw_o", "sup:s2", false));
-    try rig.t.db.exec("CREATE TRIGGER no_answer BEFORE UPDATE OF answer ON run WHEN NEW.id = 'yw_w' AND NEW.answer <> OLD.answer BEGIN SELECT RAISE(ABORT, 'test'); END");
+    try rig.t.db.exec("CREATE TRIGGER no_answer BEFORE UPDATE OF answer ON run WHEN NEW.id = " ++
+        "'yw_w' AND NEW.answer <> OLD.answer BEGIN SELECT RAISE(ABORT, 'test'); END");
     s.send_end(.{ .turn_ended = .{ .run = w, .end = .{ .done = "The wombat report." } } });
     // The run ended in memory and keeps its answer; the row has none.
     try testing.expectEqual(run_module.State.done, s.actor.get(w).state);
@@ -1146,7 +1384,10 @@ test "workers scheduler: an answer write that fails keeps the answer; a later ti
     // Another run ends later and the report scan marks its time.
     rig.fake_clock.set_wall_ms(2_000);
     try s.send(.{ .turn_ended = .{ .run = o, .end = .{ .done = "The emu report." } } });
-    try testing.expectEqual(sources.Synced{ .written = 1, .scanned = 1 }, try sources.sync_reports(testing.allocator, index));
+    try testing.expectEqual(
+        sources.Synced{ .written = 1, .scanned = 1 },
+        try sources.sync_reports(testing.allocator, index),
+    );
     // A tick while the store refuses keeps the answer.
     try s.send(.tick);
     try testing.expectEqualStrings("The wombat report.", s.actor.entries.items[w].answer_unsaved.?);
@@ -1167,10 +1408,16 @@ test "workers scheduler: an answer write that fails keeps the answer; a later ti
         try testing.expectEqualStrings("The wombat report.", answer);
     }
     // The row ended before the scan's mark: the scan reads the rows again and indexes it.
-    try testing.expectEqual(sources.Synced{ .written = 1, .scanned = 2 }, try sources.sync_reports(testing.allocator, index));
+    try testing.expectEqual(
+        sources.Synced{ .written = 1, .scanned = 2 },
+        try sources.sync_reports(testing.allocator, index),
+    );
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    try testing.expectEqual(1, (try search.query(arena.allocator(), index, .{ .text = "wombat" })).len);
+    try testing.expectEqual(
+        1,
+        (try search.query(arena.allocator(), index, .{ .text = "wombat" })).len,
+    );
     // No second end notice.
     try testing.expectEqual(@as(u32, 0), try db_module.mail_unread(rig.t.db, "sup:s1"));
 }
@@ -1185,7 +1432,8 @@ test "workers scheduler: the close writes a waiting answer with its row once mor
     var closed = false;
     defer if (!closed) s.deinit();
     const w = try s.start(try new_run("yw_w", "sup:s1", false));
-    try rig.t.db.exec("CREATE TRIGGER no_answer BEFORE UPDATE OF answer ON run WHEN NEW.id = 'yw_w' AND NEW.answer <> OLD.answer BEGIN SELECT RAISE(ABORT, 'test'); END");
+    try rig.t.db.exec("CREATE TRIGGER no_answer BEFORE UPDATE OF answer ON run WHEN NEW.id = " ++
+        "'yw_w' AND NEW.answer <> OLD.answer BEGIN SELECT RAISE(ABORT, 'test'); END");
     s.send_end(.{ .turn_ended = .{ .run = w, .end = .{ .done = "The wombat report." } } });
     try testing.expect(s.actor.entries.items[w].answer_unsaved != null);
     try rig.t.db.exec("DROP TRIGGER no_answer");
@@ -1202,7 +1450,10 @@ test "workers scheduler: a kept answer is cut at the limit, at the start of a UT
     defer testing.allocator.free(answer);
     @memset(answer, 'a');
     try testing.expectEqual(ANSWER_KEPT_BYTES_MAX, answer_kept_len(answer));
-    try testing.expectEqual(ANSWER_KEPT_BYTES_MAX, answer_kept_len(answer[0..ANSWER_KEPT_BYTES_MAX]));
+    try testing.expectEqual(
+        ANSWER_KEPT_BYTES_MAX,
+        answer_kept_len(answer[0..ANSWER_KEPT_BYTES_MAX]),
+    );
     // A 3-byte character across the limit is left out whole.
     @memcpy(answer[ANSWER_KEPT_BYTES_MAX - 1 ..][0..3], "\u{20ac}");
     try testing.expectEqual(ANSWER_KEPT_BYTES_MAX - 1, answer_kept_len(answer));
@@ -1247,7 +1498,9 @@ test "workers scheduler: a tick adopts the live rows that no entry holds; a runn
         const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
         defer db_module.Mail.free_all(testing.allocator, mails);
         try testing.expectEqual(@as(usize, 1), mails.len);
-        try testing.expect(std.mem.startsWith(u8, mails[0].text, "[ymir_worker FAILED] **worker** (runId `yw_r`, exit 1) (died: no scheduler held it (its record was lost); its agent is gone) · cause crash"));
+        try testing.expect(std.mem.startsWith(u8, mails[0].text, "[ymir_worker FAILED] " ++
+            "**worker** (runId `yw_r`, exit 1) (died: no scheduler held it (its record was " ++
+            "lost); its agent is gone) · cause crash"));
     }
     // The queued one runs; the sleeping one sleeps on.
     try testing.expectEqual(run_module.State.running, s.actor.get(s.actor.find("yw_q").?).state);
@@ -1272,11 +1525,17 @@ test "workers scheduler: a monitor gets the down notice; there is no other end t
     const w = try s.start(try new_run("yw_w", "sup:s1", false));
     try db_module.link_add(rig.t.db, "yw_m", "yw_w", .monitor);
     try db_module.link_add(rig.t.db, "yw_x", "yw_w", .link);
-    try s.send(.{ .turn_ended = .{ .run = w, .end = .{ .failed = .{ .cause = .tool, .@"error" = "bad tool" } } } });
+    try s.send(.{ .turn_ended = .{
+        .run = w,
+        .end = .{ .failed = .{ .cause = .tool, .@"error" = "bad tool" } },
+    } });
     const mails = try db_module.mail_take(rig.t.db, testing.allocator, "yw_m", 10);
     defer db_module.Mail.free_all(testing.allocator, mails);
     try testing.expectEqual(@as(usize, 1), mails.len);
-    try testing.expectEqualStrings("[ymir down] yw_w (worker) ended: failed — bad tool", mails[0].text);
+    try testing.expectEqualStrings(
+        "[ymir down] yw_w (worker) ended: failed — bad tool",
+        mails[0].text,
+    );
     try testing.expectEqual(@as(u32, 0), try db_module.mail_unread(rig.t.db, "yw_x"));
     var old = try rig.t.db.prepare("SELECT count(*) FROM mail WHERE text LIKE '%[ymir end]%'");
     defer old.finalize();
@@ -1311,13 +1570,20 @@ test "workers scheduler: a mail row wakes a sleeping run; worktrees are prepared
     try s.send(.{ .turn_ended = .{ .run = a, .end = .{ .wait = .{ .kind = .message } } } });
     try s.check_mail();
     try testing.expectEqual(run_module.State.sleeping, s.actor.get(a).state);
-    _ = try db_module.mail_send(rig.t.db, .{ .sender = "main", .recipient = "yw_a", .text = "go" }, 5);
+    _ = try db_module.mail_send(
+        rig.t.db,
+        .{ .sender = "main", .recipient = "yw_a", .text = "go" },
+        5,
+    );
     try s.check_mail();
     try testing.expectEqual(run_module.State.running, s.actor.get(a).state);
     const w = try s.start(try new_run("yw_w", "sup:s1", true));
     try testing.expectEqualSlices(u32, &.{w}, rig.preparer.begun.items);
     try testing.expectEqual(run_module.State.queued, s.actor.get(w).state);
-    try s.send(.{ .prepared = .{ .run = w, .outcome = .{ .ready = .{ .path = "/wt", .branch = "ymir/yw_w" } } } });
+    try s.send(.{ .prepared = .{
+        .run = w,
+        .outcome = .{ .ready = .{ .path = "/wt", .branch = "ymir/yw_w" } },
+    } });
     try testing.expectEqual(run_module.State.running, s.actor.get(w).state);
 }
 
@@ -1353,7 +1619,10 @@ test "workers scheduler: cancel and reload after a restart" {
         const c = try s.start(try new_run("yw_c", "sup:s1", false));
         try s.send(.{ .cancel = .{ .run = a } });
         try testing.expectEqualStrings("yw_a", rig.runners.killed.items[0]);
-        try s.send(.{ .turn_ended = .{ .run = b, .end = .{ .wait = .{ .kind = .timer, .until_ms = 99_999 } } } });
+        try s.send(.{ .turn_ended = .{
+            .run = b,
+            .end = .{ .wait = .{ .kind = .timer, .until_ms = 99_999 } },
+        } });
         _ = c;
     }
     var s = rig.scheduler(NoticeHook.none);

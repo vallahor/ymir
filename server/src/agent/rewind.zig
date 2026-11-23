@@ -22,18 +22,29 @@ pub fn name_of(name: []const u8) ?Name {
 pub const SCHEMAS = [_]types.ToolSchema{
     .{
         .name = "checkpoint",
-        .description = "Mark a checkpoint before an exploration whose details you will not need afterwards. Then call rewind with a short report: everything since the checkpoint leaves your context and the report stays. One at a time. It also saves the files' state for rewind's files: true.",
-        .schema = "{\"type\":\"object\",\"required\":[\"goal\"],\"properties\":{\"goal\":{\"type\":\"string\",\"description\":\"what the exploration should find out\"}}}",
+        .description = "Mark a checkpoint before an exploration whose details you will not need " ++
+            "afterwards. Then call rewind with a short report: everything since the " ++
+            "checkpoint leaves your context and the report stays. One at a time. It also " ++
+            "saves the files' state for rewind's files: true.",
+        .schema = "{\"type\":\"object\",\"required\":[\"goal\"],\"properties\":{\"goal\":{\"type" ++
+            "\":\"string\",\"description\":\"what the exploration should find out\"}}}",
     },
     .{
         .name = "rewind",
-        .description = "End the exploration since the last checkpoint: those messages leave your context and the report replaces them. Put in it all you will need: findings, file:line, decisions, what failed.",
-        .schema = "{\"type\":\"object\",\"required\":[\"report\"],\"properties\":{\"report\":{\"type\":\"string\",\"description\":\"what the exploration found, compact\"},\"files\":{\"type\":\"boolean\",\"description\":\"also put back the files changed since the checkpoint\"},\"force\":{\"type\":\"boolean\",\"description\":\"files: even over changes made outside ymir\"}}}",
+        .description = "End the exploration since the last checkpoint: those messages leave " ++
+            "your context and the report replaces them. Put in it all you will need: findings," ++
+            " file:line, decisions, what failed.",
+        .schema = "{\"type\":\"object\",\"required\":[\"report\"],\"properties\":{\"report\":{\"" ++
+            "type\":\"string\",\"description\":\"what the exploration found, compact\"}," ++
+            "\"files\":{\"type\":\"boolean\",\"description\":\"also put back the files " ++
+            "changed since the checkpoint\"},\"force\":{\"type\":\"boolean\"," ++
+            "\"description\":\"files: even over changes made outside ymir\"}}}",
     },
 };
 
 comptime {
-    for (SCHEMAS, std.enums.values(Name)) |schema, name| assert(std.mem.eql(u8, schema.name, @tagName(name)));
+    for (SCHEMAS, std.enums.values(Name)) |schema, name|
+        assert(std.mem.eql(u8, schema.name, @tagName(name)));
 }
 
 /// The longest report a rewind keeps.
@@ -78,33 +89,57 @@ pub const State = struct {
 
     /// Runs one call: it records what the agent does after the batch. The result text lives in
     /// `arena`.
-    pub fn call(state: *State, gpa: std.mem.Allocator, arena: std.mem.Allocator, name: Name, args_json: []const u8) error{OutOfMemory}!Result {
+    pub fn call(
+        state: *State,
+        gpa: std.mem.Allocator,
+        arena: std.mem.Allocator,
+        name: Name,
+        args_json: []const u8,
+    ) error{OutOfMemory}!Result {
         const args = try object_of(arena, args_json);
         switch (name) {
             .checkpoint => {
                 const goal = string_of(args.get("goal"));
                 state.pending = true;
                 state.rewound = false;
-                return .{ .text = try std.fmt.allocPrint(arena, "Checkpoint set ({s}). Explore, then call rewind with a report.", .{goal[0..@min(goal.len, GOAL_BYTES_MAX)]}) };
+                return .{ .text = try arena.print(
+                    "Checkpoint set ({s}). Explore, then call rewind with a report.",
+                    .{goal[0..@min(goal.len, GOAL_BYTES_MAX)]},
+                ) };
             },
             .rewind => {
                 if (state.mark == .none and !state.pending) {
                     // The rewind's own call left the context with the exploration: a model that
                     // did not see it calls it again.
-                    if (state.rewound) return .{ .text = "Already rewound: the report is in the note above; go on with the work (checkpoint again for a new exploration)." };
-                    return .{ .text = "rewind: no checkpoint (call checkpoint first)", .is_error = true };
+                    if (state.rewound) return .{ .text = "Already rewound: the report is in the " ++
+                        "note above; go on with the work (checkpoint again for a new " ++
+                        "exploration)." };
+                    return .{
+                        .text = "rewind: no checkpoint (call checkpoint first)",
+                        .is_error = true,
+                    };
                 }
                 var report = string_of(args.get("report"));
                 // A model that names the field otherwise: its one text is the report.
                 if (report.len == 0 and args.count() == 1) report = string_of(args.values()[0]);
-                if (report.len == 0) return .{ .text = "rewind: the report is empty (pass {\"report\": \"...\"})", .is_error = true };
-                if (report.len > REPORT_BYTES_MAX) return .{ .text = try std.fmt.allocPrint(arena, "rewind: the report has {d} bytes, over the limit of {d}: make it shorter", .{ report.len, REPORT_BYTES_MAX }), .is_error = true };
+                if (report.len == 0) return .{
+                    .text = "rewind: the report is empty (pass {\"report\": \"...\"})",
+                    .is_error = true,
+                };
+                if (report.len > REPORT_BYTES_MAX) return .{ .text = try arena.print(
+                    "rewind: the report has {d} bytes, over the limit of {d}: make it shorter",
+                    .{ report.len, REPORT_BYTES_MAX },
+                ), .is_error = true };
                 state.report.clearRetainingCapacity();
                 try state.report.appendSlice(gpa, report);
                 state.files = bool_of(args.get("files"));
                 state.force = bool_of(args.get("force"));
-                if (state.files) return .{ .text = "Rewound to the checkpoint: the report replaces the exploration; the files go back after this batch (the note lists them)." };
-                return .{ .text = "Rewound to the checkpoint: the report replaces the exploration." };
+                if (state.files) return .{ .text = "Rewound to the checkpoint: the report " ++
+                    "replaces the exploration; the files go back after this batch (the note " ++
+                    "lists them)." };
+                return .{
+                    .text = "Rewound to the checkpoint: the report replaces the exploration.",
+                };
             },
         }
     }
@@ -117,15 +152,28 @@ pub const State = struct {
 
 /// The note that replaces the exploration. `dropped`: the messages that left the context; null:
 /// a fold came after the checkpoint and they stay. `files`: the files line, or "".
-pub fn note(arena: std.mem.Allocator, dropped: ?usize, report: []const u8, files: []const u8) error{OutOfMemory}![]const u8 {
+pub fn note(
+    arena: std.mem.Allocator,
+    dropped: ?usize,
+    report: []const u8,
+    files: []const u8,
+) error{OutOfMemory}![]const u8 {
     const separator: []const u8 = if (files.len > 0) "\n" else "";
     const tail = "\n(Rewind done: do not call rewind again.)";
-    if (dropped) |count| return std.fmt.allocPrint(arena, "[ymir rewind] Exploration report (the {d} messages since the checkpoint left the context):\n{s}{s}{s}" ++ tail, .{ count, report, separator, files });
-    return std.fmt.allocPrint(arena, "[ymir rewind] Exploration report (kept):\n{s}{s}{s}" ++ tail, .{ report, separator, files });
+    if (dropped) |count| return arena.print("[ymir rewind] Exploration report (the {d} messages " ++
+        "since the checkpoint left the context):\n{s}{s}{s}" ++
+        tail, .{ count, report, separator, files });
+    return arena.print(
+        "[ymir rewind] Exploration report (kept):\n{s}{s}{s}" ++ tail,
+        .{ report, separator, files },
+    );
 }
 
 /// The notice for the client after a rewind dropped `messages`: their count and size.
-pub fn notice(arena: std.mem.Allocator, messages: []const types.Message) error{OutOfMemory}![]const u8 {
+pub fn notice(
+    arena: std.mem.Allocator,
+    messages: []const types.Message,
+) error{OutOfMemory}![]const u8 {
     var chars: usize = 0;
     for (messages) |message| for (message.blocks) |block| {
         chars += switch (block) {
@@ -144,14 +192,25 @@ pub fn notice(arena: std.mem.Allocator, messages: []const types.Message) error{O
         };
     };
     // About 4 characters a token.
-    return std.fmt.allocPrint(arena, "Rewound {d} messages (~{d}K tokens) into a report", .{ messages.len, chars / 4000 });
+    return arena.print(
+        "Rewound {d} messages (~{d}K tokens) into a report",
+        .{ messages.len, chars / 4000 },
+    );
 }
 
 const EMPTY: std.json.ObjectMap = .empty;
 
 /// The arguments' object; an empty one when they are not a JSON object.
-fn object_of(arena: std.mem.Allocator, args_json: []const u8) error{OutOfMemory}!std.json.ObjectMap {
-    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err| switch (err) {
+fn object_of(
+    arena: std.mem.Allocator,
+    args_json: []const u8,
+) error{OutOfMemory}!std.json.ObjectMap {
+    const value = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        args_json,
+        .{},
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return EMPTY,
     };
@@ -180,16 +239,37 @@ test "rewind: no checkpoint, a checkpoint, an empty report and a report over the
     const none = try state.call(testing.allocator, arena, .rewind, "{\"report\":\"x\"}");
     try testing.expect(none.is_error);
     try testing.expectEqualStrings("rewind: no checkpoint (call checkpoint first)", none.text);
-    const set = try state.call(testing.allocator, arena, .checkpoint, "{\"goal\":\" where is it \"}");
+    const set = try state.call(
+        testing.allocator,
+        arena,
+        .checkpoint,
+        "{\"goal\":\" where is it \"}",
+    );
     try testing.expect(!set.is_error);
-    try testing.expectEqualStrings("Checkpoint set (where is it). Explore, then call rewind with a report.", set.text);
+    try testing.expectEqualStrings(
+        "Checkpoint set (where is it). Explore, then call rewind with a report.",
+        set.text,
+    );
     try testing.expect(state.pending);
-    const empty = try state.call(testing.allocator, arena, .rewind, "{\"report\":\"  \",\"files\":true}");
+    const empty = try state.call(
+        testing.allocator,
+        arena,
+        .rewind,
+        "{\"report\":\"  \",\"files\":true}",
+    );
     try testing.expect(empty.is_error);
-    try testing.expectEqualStrings("rewind: the report is empty (pass {\"report\": \"...\"})", empty.text);
+    try testing.expectEqualStrings(
+        "rewind: the report is empty (pass {\"report\": \"...\"})",
+        empty.text,
+    );
     const long = try arena.alloc(u8, REPORT_BYTES_MAX + 1);
     @memset(long, 'a');
-    const over = try state.call(testing.allocator, arena, .rewind, try std.fmt.allocPrint(arena, "{{\"report\":\"{s}\"}}", .{long}));
+    const over = try state.call(
+        testing.allocator,
+        arena,
+        .rewind,
+        try arena.print("{{\"report\":\"{s}\"}}", .{long}),
+    );
     try testing.expect(over.is_error);
     try testing.expectEqual(@as(usize, 0), state.report.items.len);
 }
@@ -200,14 +280,32 @@ test "rewind: the report, its files and force flags, and a field named otherwise
     const arena = arena_state.allocator();
     var state: State = .{ .mark = .{ .at = 3 } };
     defer state.deinit(testing.allocator);
-    const plain = try state.call(testing.allocator, arena, .rewind, "{\"report\":\"bug at parse.zig:42\"}");
-    try testing.expectEqualStrings("Rewound to the checkpoint: the report replaces the exploration.", plain.text);
+    const plain = try state.call(
+        testing.allocator,
+        arena,
+        .rewind,
+        "{\"report\":\"bug at parse.zig:42\"}",
+    );
+    try testing.expectEqualStrings(
+        "Rewound to the checkpoint: the report replaces the exploration.",
+        plain.text,
+    );
     try testing.expectEqualStrings("bug at parse.zig:42", state.report.items);
     try testing.expect(!state.files and !state.force);
-    const files = try state.call(testing.allocator, arena, .rewind, "{\"report\":\"it failed\",\"files\":true,\"force\":true}");
+    const files = try state.call(
+        testing.allocator,
+        arena,
+        .rewind,
+        "{\"report\":\"it failed\",\"files\":true,\"force\":true}",
+    );
     try testing.expect(std.mem.find(u8, files.text, "the files go back after this batch") != null);
     try testing.expect(state.files and state.force);
-    const other = try state.call(testing.allocator, arena, .rewind, "{\"what\":\"found it in a.zig:7\"}");
+    const other = try state.call(
+        testing.allocator,
+        arena,
+        .rewind,
+        "{\"what\":\"found it in a.zig:7\"}",
+    );
     try testing.expect(!other.is_error);
     try testing.expectEqualStrings("found it in a.zig:7", state.report.items);
     try testing.expect(!state.files);
@@ -234,15 +332,23 @@ test "rewind: the note says how many messages left, or that they stay; the notic
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try testing.expectEqualStrings(
-        "[ymir rewind] Exploration report (the 6 messages since the checkpoint left the context):\nr\nFiles: nothing to restore.\n(Rewind done: do not call rewind again.)",
+        "[ymir rewind] Exploration report (the 6 messages since the checkpoint left the " ++
+            "context):\nr\nFiles: nothing to restore.\n(Rewind done: do not call rewind " ++
+            "again.)",
         try note(arena, 6, "r", "Files: nothing to restore."),
     );
-    try testing.expectEqualStrings("[ymir rewind] Exploration report (kept):\nr\n(Rewind done: do not call rewind again.)", try note(arena, null, "r", ""));
+    try testing.expectEqualStrings(
+        "[ymir rewind] Exploration report (kept):\nr\n(Rewind done: do not call rewind again.)",
+        try note(arena, null, "r", ""),
+    );
     const big = try arena.alloc(u8, 8000);
     @memset(big, 'x');
     const messages = [_]types.Message{
         .{ .role = .assistant, .blocks = &.{.{ .text = big }} },
         .{ .role = .user, .blocks = &.{.{ .text = "y" }} },
     };
-    try testing.expectEqualStrings("Rewound 2 messages (~2K tokens) into a report", try notice(arena, &messages));
+    try testing.expectEqualStrings(
+        "Rewound 2 messages (~2K tokens) into a report",
+        try notice(arena, &messages),
+    );
 }

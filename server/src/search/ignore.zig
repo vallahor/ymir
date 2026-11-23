@@ -8,12 +8,20 @@
 //! Bounded: at most IGNORE_FILES_MAX files a walk, FILE_BYTES_MAX bytes and LINES_MAX lines a
 //! file, PATTERN_BYTES_MAX bytes a pattern. A longer pattern is left out, the lines and files
 //! after their limit are not read, and a larger file is not read.
+//!
+//! The ignore rules one walk read: every file's rules in one list, a level per file.
+
+const Ignore = @This();
 
 const std = @import("std");
 const assert = std.debug.assert;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const Stop = @import("stop.zig").Stop;
+const Stop = @import("stop.zig");
+
+rules: std.ArrayList(Rule) = .empty,
+levels: std.ArrayList(LevelData) = .empty,
+files_read: u32 = 0,
 
 /// The ignore files one walk reads at most.
 pub const IGNORE_FILES_MAX: u32 = 1_000;
@@ -217,165 +225,191 @@ fn class_match(glob: []const u8, start: usize, byte: ?u8) ?Class {
 /// The rules of one folder's ignore file, chained to the folder above.
 pub const Level = enum(u32) { none = std.math.maxInt(u32), _ };
 
-/// The ignore rules one walk read: every file's rules in one list, a level per file.
-pub const Ignore = struct {
-    rules: std.ArrayList(Rule) = .empty,
-    levels: std.ArrayList(LevelData) = .empty,
-    files_read: u32 = 0,
-
-    const LevelData = struct {
-        parent: Level,
-        /// The folder of the file, from the walk's top; "": the top.
-        base: []const u8,
-        first: u32,
-        count: u32,
-    };
-
-    /// The level of `.git/info/exclude` of `top` (a worktree's `.git` file leads to its common
-    /// folder): the level under the top's `.gitignore`. `.none`: no such file or no rule.
-    pub fn exclude(ignore: *Ignore, arena: Allocator, io: Io, top: []const u8) Allocator.Error!Level {
-        const path = try exclude_path(arena, io, top) orelse return .none;
-        return ignore.enter(arena, io, path, "", .none);
-    }
-
-    /// The level of the folder `scope` (from `top`, `/` separators; "": the top itself) before
-    /// its own file: `.git/info/exclude` of the top, then the `.gitignore` files of the folders
-    /// from the top down to the one above `scope`.
-    pub fn above(ignore: *Ignore, arena: Allocator, io: Io, top: []const u8, scope: []const u8) Allocator.Error!Level {
-        var level = try ignore.exclude(arena, io, top);
-        if (scope.len == 0) return level;
-        level = try ignore.enter(arena, io, try std.fs.path.join(arena, &.{ top, FILE_NAME }), "", level);
-        var from: usize = 0;
-        while (std.mem.findScalarPos(u8, scope, from, '/')) |slash| {
-            const base = scope[0..slash];
-            level = try ignore.enter(arena, io, try std.fs.path.join(arena, &.{ top, base, FILE_NAME }), base, level);
-            from = slash + 1;
-        }
-        return level;
-    }
-
-    /// The level of the folder `base` (from the top) whose ignore file is `file`, under
-    /// `parent`; `parent` when the file is missing, has no rule or is past a limit.
-    pub fn enter(ignore: *Ignore, arena: Allocator, io: Io, file: []const u8, base: []const u8, parent: Level) Allocator.Error!Level {
-        if (ignore.files_read >= IGNORE_FILES_MAX) return parent;
-        ignore.files_read += 1;
-        const text = Io.Dir.cwd().readFileAlloc(io, file, arena, .limited(FILE_BYTES_MAX)) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return parent,
-        };
-        return ignore.add_rules(arena, text, base, parent, null) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            // No stop is given: the parse never ends early.
-            error.Canceled, error.Timeout => unreachable,
-        };
-    }
-
-    /// Takes one of the IGNORE_FILES_MAX slots before an ignore file opens, so the limit bounds
-    /// the opens and the reads; false: no slot is left.
-    pub fn reserve(ignore: *Ignore) bool {
-        if (ignore.files_read >= IGNORE_FILES_MAX) return false;
-        ignore.files_read += 1;
-        return true;
-    }
-
-    /// Gives back the slot of an ignore file that is missing.
-    pub fn release(ignore: *Ignore) void {
-        assert(ignore.files_read > 0);
-        ignore.files_read -= 1;
-    }
-
-    /// The level of the folder `base` from the whole `text` of its ignore file, which the caller
-    /// read from a folder handle in a slot from `reserve`. null: the text has more than
-    /// LINES_MAX lines, so its rules are not used (a part of them would keep a path that a
-    /// later line hides). `stop` is checked every STOP_CHECK_ITEMS lines.
-    pub fn enter_text(
-        ignore: *Ignore,
-        arena: Allocator,
-        text: []const u8,
-        base: []const u8,
-        parent: Level,
-        stop: Stop,
-    ) (Allocator.Error || Stop.Error)!?Level {
-        assert(ignore.files_read > 0);
-        // n lines hold n - 1 separators past a last newline.
-        const body = if (std.mem.endsWith(u8, text, "\n")) text[0 .. text.len - 1] else text;
-        if (std.mem.countScalar(u8, body, '\n') >= LINES_MAX) return null;
-        return try ignore.add_rules(arena, text, base, parent, stop);
-    }
-
-    fn add_rules(
-        ignore: *Ignore,
-        arena: Allocator,
-        text: []const u8,
-        base: []const u8,
-        parent: Level,
-        stop: ?Stop,
-    ) (Allocator.Error || Stop.Error)!Level {
-        const first: u32 = @intCast(ignore.rules.items.len);
-        var lines = std.mem.splitScalar(u8, text, '\n');
-        var count: u32 = 0;
-        while (lines.next()) |line| : (count += 1) {
-            if (count >= LINES_MAX) break;
-            if (stop) |held| {
-                if (count % STOP_CHECK_ITEMS == 0) try held.check();
-            }
-            if (parse_line(line)) |rule| try ignore.rules.append(arena, rule);
-        }
-        const added: u32 = @as(u32, @intCast(ignore.rules.items.len)) - first;
-        if (added == 0) return parent;
-        try ignore.levels.append(arena, .{ .parent = parent, .base = base, .first = first, .count = added });
-        return @fromBackingInt(@as(u32, @intCast(ignore.levels.items.len - 1)));
-    }
-
-    /// `path` (from the top) is ignored at `level`: the deepest file's last matching rule
-    /// decides; a `!` rule keeps the path.
-    pub fn ignored(ignore: *const Ignore, level: Level, path: []const u8, folder: bool) bool {
-        return ignore.matched(level, path, folder, null) catch |err| switch (err) {
-            // No stop is given: the match never ends early.
-            error.Canceled, error.Timeout => unreachable,
-        };
-    }
-
-    /// `ignored` with `stop` checked every STOP_CHECK_ITEMS rules.
-    pub fn ignored_until(
-        ignore: *const Ignore,
-        level: Level,
-        path: []const u8,
-        folder: bool,
-        stop: Stop,
-    ) Stop.Error!bool {
-        return ignore.matched(level, path, folder, stop);
-    }
-
-    fn matched(
-        ignore: *const Ignore,
-        level: Level,
-        path: []const u8,
-        folder: bool,
-        stop: ?Stop,
-    ) Stop.Error!bool {
-        var current = level;
-        var hops: usize = 0;
-        var checked: u32 = 0;
-        while (current != .none) : (hops += 1) {
-            assert(hops < ignore.levels.items.len);
-            const data = ignore.levels.items[@backingInt(current)];
-            const relative = if (data.base.len == 0) path else path[data.base.len + 1 ..];
-            assert(data.base.len == 0 or (std.mem.startsWith(u8, path, data.base) and path[data.base.len] == '/'));
-            var index = data.count;
-            while (index > 0) : (checked += 1) {
-                if (stop) |held| {
-                    if (checked % STOP_CHECK_ITEMS == 0) try held.check();
-                }
-                index -= 1;
-                const rule = ignore.rules.items[data.first + index];
-                if (rule_matches(rule, relative, folder)) return !rule.negate;
-            }
-            current = data.parent;
-        }
-        return false;
-    }
+const LevelData = struct {
+    parent: Level,
+    /// The folder of the file, from the walk's top; "": the top.
+    base: []const u8,
+    first: u32,
+    count: u32,
 };
+
+/// The level of `.git/info/exclude` of `top` (a worktree's `.git` file leads to its common
+/// folder): the level under the top's `.gitignore`. `.none`: no such file or no rule.
+pub fn exclude(ignore: *Ignore, arena: Allocator, io: Io, top: []const u8) Allocator.Error!Level {
+    const path = try exclude_path(arena, io, top) orelse return .none;
+    return ignore.enter(arena, io, path, "", .none);
+}
+
+/// The level of the folder `scope` (from `top`, `/` separators; "": the top itself) before
+/// its own file: `.git/info/exclude` of the top, then the `.gitignore` files of the folders
+/// from the top down to the one above `scope`.
+pub fn above(
+    ignore: *Ignore,
+    arena: Allocator,
+    io: Io,
+    top: []const u8,
+    scope: []const u8,
+) Allocator.Error!Level {
+    var level = try ignore.exclude(arena, io, top);
+    if (scope.len == 0) return level;
+    level = try ignore.enter(arena, io, try std.fs.path.join(
+        arena,
+        &.{ top, FILE_NAME },
+    ), "", level);
+    var from: usize = 0;
+    while (std.mem.findScalarPos(u8, scope, from, '/')) |slash| {
+        const base = scope[0..slash];
+        level = try ignore.enter(arena, io, try std.fs.path.join(
+            arena,
+            &.{ top, base, FILE_NAME },
+        ), base, level);
+        from = slash + 1;
+    }
+    return level;
+}
+
+/// The level of the folder `base` (from the top) whose ignore file is `file`, under
+/// `parent`; `parent` when the file is missing, has no rule or is past a limit.
+pub fn enter(
+    ignore: *Ignore,
+    arena: Allocator,
+    io: Io,
+    file: []const u8,
+    base: []const u8,
+    parent: Level,
+) Allocator.Error!Level {
+    if (ignore.files_read >= IGNORE_FILES_MAX) return parent;
+    ignore.files_read += 1;
+    const text = Io.Dir.cwd().readFileAlloc(
+        io,
+        file,
+        arena,
+        .limited(FILE_BYTES_MAX),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return parent,
+    };
+    return ignore.add_rules(arena, text, base, parent, null) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // No stop is given: the parse never ends early.
+        error.Canceled, error.Timeout => unreachable,
+    };
+}
+
+/// Takes one of the IGNORE_FILES_MAX slots before an ignore file opens, so the limit bounds
+/// the opens and the reads; false: no slot is left.
+pub fn reserve(ignore: *Ignore) bool {
+    if (ignore.files_read >= IGNORE_FILES_MAX) return false;
+    ignore.files_read += 1;
+    return true;
+}
+
+/// Gives back the slot of an ignore file that is missing.
+pub fn release(ignore: *Ignore) void {
+    assert(ignore.files_read > 0);
+    ignore.files_read -= 1;
+}
+
+/// The level of the folder `base` from the whole `text` of its ignore file, which the caller
+/// read from a folder handle in a slot from `reserve`. null: the text has more than
+/// LINES_MAX lines, so its rules are not used (a part of them would keep a path that a
+/// later line hides). `stop` is checked every STOP_CHECK_ITEMS lines.
+pub fn enter_text(
+    ignore: *Ignore,
+    arena: Allocator,
+    text: []const u8,
+    base: []const u8,
+    parent: Level,
+    stop: Stop,
+) (Allocator.Error || Stop.Error)!?Level {
+    assert(ignore.files_read > 0);
+    // n lines hold n - 1 separators past a last newline.
+    const body = if (std.mem.endsWith(u8, text, "\n")) text[0 .. text.len - 1] else text;
+    if (std.mem.countScalar(u8, body, '\n') >= LINES_MAX) return null;
+    return try ignore.add_rules(arena, text, base, parent, stop);
+}
+
+fn add_rules(
+    ignore: *Ignore,
+    arena: Allocator,
+    text: []const u8,
+    base: []const u8,
+    parent: Level,
+    stop: ?Stop,
+) (Allocator.Error || Stop.Error)!Level {
+    const first: u32 = @intCast(ignore.rules.items.len);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var count: u32 = 0;
+    while (lines.next()) |line| : (count += 1) {
+        if (count >= LINES_MAX) break;
+        if (stop) |held| {
+            if (count % STOP_CHECK_ITEMS == 0) try held.check();
+        }
+        if (parse_line(line)) |rule| try ignore.rules.append(arena, rule);
+    }
+    const added: u32 = @as(u32, @intCast(ignore.rules.items.len)) - first;
+    if (added == 0) return parent;
+    try ignore.levels.append(arena, .{
+        .parent = parent,
+        .base = base,
+        .first = first,
+        .count = added,
+    });
+    return @fromBackingInt(@as(u32, @intCast(ignore.levels.items.len - 1)));
+}
+
+/// `path` (from the top) is ignored at `level`: the deepest file's last matching rule
+/// decides; a `!` rule keeps the path.
+pub fn ignored(ignore: *const Ignore, level: Level, path: []const u8, folder: bool) bool {
+    return ignore.matched(level, path, folder, null) catch |err| switch (err) {
+        // No stop is given: the match never ends early.
+        error.Canceled, error.Timeout => unreachable,
+    };
+}
+
+/// `ignored` with `stop` checked every STOP_CHECK_ITEMS rules.
+pub fn ignored_until(
+    ignore: *const Ignore,
+    level: Level,
+    path: []const u8,
+    folder: bool,
+    stop: Stop,
+) Stop.Error!bool {
+    return ignore.matched(level, path, folder, stop);
+}
+
+fn matched(
+    ignore: *const Ignore,
+    level: Level,
+    path: []const u8,
+    folder: bool,
+    stop: ?Stop,
+) Stop.Error!bool {
+    var current = level;
+    var hops: usize = 0;
+    var checked: u32 = 0;
+    while (current != .none) : (hops += 1) {
+        assert(hops < ignore.levels.items.len);
+        const data = ignore.levels.items[@backingInt(current)];
+        const relative = if (data.base.len == 0) path else path[data.base.len + 1 ..];
+        assert(data.base.len == 0 or (std.mem.startsWith(
+            u8,
+            path,
+            data.base,
+        ) and path[data.base.len] == '/'));
+        var index = data.count;
+        while (index > 0) : (checked += 1) {
+            if (stop) |held| {
+                if (checked % STOP_CHECK_ITEMS == 0) try held.check();
+            }
+            index -= 1;
+            const rule = ignore.rules.items[data.first + index];
+            if (rule_matches(rule, relative, folder)) return !rule.negate;
+        }
+        current = data.parent;
+    }
+    return false;
+}
 
 /// `<top>/.git/info/exclude`, or for a `.git` file (a worktree, a submodule) the `info/exclude`
 /// of the folder it names, or of that folder's `commondir`; null: no git folder.
@@ -392,17 +426,31 @@ pub fn exclude_path(arena: Allocator, io: Io, top: []const u8) Allocator.Error!?
     if (!std.mem.startsWith(u8, named, "gitdir:")) return null;
     const folder_text = std.mem.trim(u8, named["gitdir:".len..], " \t");
     if (folder_text.len == 0) return null;
-    const folder = if (std.fs.path.isAbsolute(folder_text)) folder_text else try std.fs.path.join(arena, &.{ top, folder_text });
+    const folder = if (std.fs.path.isAbsolute(folder_text)) folder_text else try std.fs.path.join(
+        arena,
+        &.{ top, folder_text },
+    );
     const common_file = try std.fs.path.join(arena, &.{ folder, "commondir" });
-    const common_text = try read_small(arena, io, common_file) orelse return try std.fs.path.join(arena, &.{ folder, "info", "exclude" });
+    const common_text = try read_small(arena, io, common_file) orelse return try std.fs.path.join(
+        arena,
+        &.{ folder, "info", "exclude" },
+    );
     const common = std.mem.trim(u8, common_text, " \t\r\n");
     if (common.len == 0) return null;
-    const common_folder = if (std.fs.path.isAbsolute(common)) common else try std.fs.path.join(arena, &.{ folder, common });
+    const common_folder = if (std.fs.path.isAbsolute(common)) common else try std.fs.path.join(
+        arena,
+        &.{ folder, common },
+    );
     return try std.fs.path.join(arena, &.{ common_folder, "info", "exclude" });
 }
 
 fn read_small(arena: Allocator, io: Io, path: []const u8) Allocator.Error!?[]const u8 {
-    return Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(GIT_LINK_BYTES_MAX)) catch |err| switch (err) {
+    return Io.Dir.cwd().readFileAlloc(
+        io,
+        path,
+        arena,
+        .limited(GIT_LINK_BYTES_MAX),
+    ) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => null,
     };
@@ -490,13 +538,31 @@ test "ignore: a deeper file and a later line win; a negation keeps the path" {
     try tmp.dir.createDirPath(testing.io, "sub");
     try tmp.dir.createDirPath(testing.io, ".git/info");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = ".git/info/exclude", .data = "*.tmp\n" });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".gitignore", .data = "*.log\n!keep.log\n*.tmp\n!top.tmp\n" });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "sub/.gitignore", .data = "!sub.log\nkeep.log\n" });
+    try tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = ".gitignore", .data = "*.log\n!keep.log\n*.tmp\n!top.tmp\n" },
+    );
+    try tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "sub/.gitignore", .data = "!sub.log\nkeep.log\n" },
+    );
     var ignore: Ignore = .{};
     const excluded = try ignore.exclude(arena, testing.io, top);
     try testing.expect(excluded != .none);
-    const root = try ignore.enter(arena, testing.io, try std.fs.path.join(arena, &.{ top, FILE_NAME }), "", excluded);
-    const sub = try ignore.enter(arena, testing.io, try std.fs.path.join(arena, &.{ top, "sub", FILE_NAME }), "sub", root);
+    const root = try ignore.enter(
+        arena,
+        testing.io,
+        try std.fs.path.join(arena, &.{ top, FILE_NAME }),
+        "",
+        excluded,
+    );
+    const sub = try ignore.enter(
+        arena,
+        testing.io,
+        try std.fs.path.join(arena, &.{ top, "sub", FILE_NAME }),
+        "sub",
+        root,
+    );
     try testing.expect(ignore.ignored(root, "a.log", false));
     try testing.expect(!ignore.ignored(root, "keep.log", false));
     try testing.expect(!ignore.ignored(root, "top.tmp", false));
@@ -507,7 +573,13 @@ test "ignore: a deeper file and a later line win; a negation keeps the path" {
     // Negative: a path no rule names stays.
     try testing.expect(!ignore.ignored(sub, "sub/a.zig", false));
     // A missing file adds no level.
-    const missing = try ignore.enter(arena, testing.io, try std.fs.path.join(arena, &.{ top, "none", FILE_NAME }), "none", root);
+    const missing = try ignore.enter(
+        arena,
+        testing.io,
+        try std.fs.path.join(arena, &.{ top, "none", FILE_NAME }),
+        "none",
+        root,
+    );
     try testing.expectEqual(root, missing);
 }
 
@@ -521,12 +593,22 @@ test "ignore: a worktree's .git file leads to the common folder's exclude" {
     try tmp.dir.createDirPath(testing.io, "main/.git/info");
     try tmp.dir.createDirPath(testing.io, "main/.git/worktrees/w");
     try tmp.dir.createDirPath(testing.io, "w");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "main/.git/info/exclude", .data = "secret.txt\n" });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "main/.git/worktrees/w/commondir", .data = "../..\n" });
+    try tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "main/.git/info/exclude", .data = "secret.txt\n" },
+    );
+    try tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "main/.git/worktrees/w/commondir", .data = "../..\n" },
+    );
     const gitdir = try std.mem.concat(arena, u8, &.{ "gitdir: ", top, "/main/.git/worktrees/w\n" });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "w/.git", .data = gitdir });
     var ignore: Ignore = .{};
-    const level = try ignore.exclude(arena, testing.io, try std.fs.path.join(arena, &.{ top, "w" }));
+    const level = try ignore.exclude(
+        arena,
+        testing.io,
+        try std.fs.path.join(arena, &.{ top, "w" }),
+    );
     try testing.expect(level != .none);
     try testing.expect(ignore.ignored(level, "secret.txt", false));
     try testing.expect(!ignore.ignored(level, "open.txt", false));
@@ -541,7 +623,13 @@ test "ignore: the files past IGNORE_FILES_MAX are not read" {
     const top = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
     try tmp.dir.writeFile(testing.io, .{ .sub_path = FILE_NAME, .data = "*.log\n" });
     var ignore: Ignore = .{ .files_read = IGNORE_FILES_MAX };
-    const level = try ignore.enter(arena, testing.io, try std.fs.path.join(arena, &.{ top, FILE_NAME }), "", .none);
+    const level = try ignore.enter(
+        arena,
+        testing.io,
+        try std.fs.path.join(arena, &.{ top, FILE_NAME }),
+        "",
+        .none,
+    );
     try testing.expectEqual(Level.none, level);
     try testing.expect(!ignore.ignored(level, "a.log", false));
     // A slot is taken before an open: at the limit there is none, and a missing file gives one

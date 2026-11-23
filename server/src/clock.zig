@@ -36,7 +36,10 @@ pub const SystemClock = struct {
         return .{ .context = self, .vtable = &vtable };
     }
 
-    const vtable: Clock.VTable = .{ .monotonic_ns = system_monotonic_ns, .wall_ms = system_wall_ms };
+    const vtable: Clock.VTable = .{
+        .monotonic_ns = system_monotonic_ns,
+        .wall_ms = system_wall_ms,
+    };
 
     fn system_monotonic_ns(context: *anyopaque) u64 {
         const self: *SystemClock = @ptrCast(@alignCast(context));

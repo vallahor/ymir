@@ -4,6 +4,8 @@
 //! The codemode surface's JSON texts are defined by this set. Generated data: do not edit by
 //! hand.
 
+const assert = @import("std").debug.assert;
+
 pub const NOT_PRINT = [_][2]u21{
     .{ 0x0, 0x1F },
     .{ 0x7F, 0xA0 },
@@ -824,7 +826,16 @@ pub fn is_print(r: u21) bool {
             return false;
         }
     }
+    assert(lo == hi);
     return true;
+}
+
+comptime {
+    @setEvalBranchQuota(10_000);
+    // The binary search in is_print needs sorted ranges that do not overlap.
+    for (NOT_PRINT[0 .. NOT_PRINT.len - 1], NOT_PRINT[1..]) |before, range| {
+        assert(before[1] < range[0]);
+    }
 }
 
 test "is_print follows the table" {

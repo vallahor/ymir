@@ -184,7 +184,7 @@ pub const HttpSource = struct {
                 return .{ .done = .{ .failure = "a redirect of the download names no location" } };
             if (!redirect_allowed(location)) {
                 const text = "the download redirects outside GitHub's file hosts: {s}";
-                const why = try std.fmt.allocPrint(arena, text, .{location});
+                const why = try arena.print(text, .{location});
                 return .{ .done = .{ .failure = why } };
             }
             return .{ .redirect = try arena.dupe(u8, location) };
@@ -197,7 +197,7 @@ pub const HttpSource = struct {
             } } },
             else => {
                 const text = "GitHub answered HTTP {d}";
-                const why = try std.fmt.allocPrint(arena, text, .{@backingInt(status)});
+                const why = try arena.print(text, .{@backingInt(status)});
                 return .{ .done = .{ .failure = why } };
             },
         }
@@ -224,7 +224,7 @@ pub const HttpSource = struct {
 
     /// `why`: the name of the error.
     fn reach_failure(arena: Allocator, why: []const u8) Allocator.Error!Source.Fetched {
-        return .{ .failure = try std.fmt.allocPrint(arena, "cannot reach GitHub: {s}", .{why}) };
+        return .{ .failure = try arena.print("cannot reach GitHub: {s}", .{why}) };
     }
 
     /// A failed exchange: the deadline when the watch ended it.

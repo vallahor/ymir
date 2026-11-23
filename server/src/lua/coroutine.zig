@@ -1,8 +1,9 @@
-//! Coroutines (Lua 5.4 manual §2.6, lcorolib.c). The walker keeps its state on the Zig stack, so a coroutine
-//! cannot be a saved continuation: each started coroutine runs on its own stack, and control
-//! passes by a strict handoff, so one side runs at a time and the run arena and the object arrays
-//! see one sequential run. On aarch64 and x86_64 the stack is a mapped region of the one OS
-//! thread and the handoff is a stack switch (`hand_off`); on other targets the stack is an OS thread's and the handoff is two semaphores (`go`, `back`).
+//! Coroutines (Lua 5.4 manual §2.6, lcorolib.c). The walker keeps its state on the Zig stack, so a
+//! coroutine cannot be a saved continuation: each started coroutine runs on its own stack, and
+//! control passes by a strict handoff, so one side runs at a time and the run arena and the object
+//! arrays see one sequential run. On aarch64 and x86_64 the stack is a mapped region of the one OS
+//! thread and the handoff is a stack switch (`hand_off`); on other targets the stack is an OS
+//! thread's and the handoff is two semaphores (`go`, `back`).
 //! - resume swaps the walker state (the call stack, depth, chunk, xpcall handlers, pcall count)
 //!   with the coroutine's and passes control to the body; yield and the body's end pass it back.
 //!   A yield inside pcall, a metamethod, a for iterator or a built-in's Lua callback
@@ -295,7 +296,14 @@ fn thread_main(ev: *Eval, id: CoId) void {
 /// Maps a lane's stack with a guard page at its low end. False: the system has no memory left.
 fn map_stack(lane: *Lane) bool {
     if (lane.stack.len != 0) return true;
-    const stack = std.posix.mmap(null, THREAD_STACK_SIZE, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch return false;
+    const stack = std.posix.mmap(
+        null,
+        THREAD_STACK_SIZE,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+        -1,
+        0,
+    ) catch return false;
     if (std.c.mprotect(stack.ptr, std.heap.page_size_min, .{}) != 0) {
         std.posix.munmap(stack);
         return false;
@@ -364,7 +372,9 @@ fn body_main(ev: *Eval, id: CoId) void {
         }
     } else |e| {
         ev.co.list.items(.ok)[i] = false;
-        if (e == error.LuaError) ev.co.list.items(.err)[i] = ev.err else ev.co.list.items(.failure)[i] = e;
+        if (e == error.LuaError) ev.co.list.items(.err)[i] = ev.err else ev.co.list.items(
+            .failure,
+        )[i] = e;
     }
     ev.co.list.items(.done)[i] = true;
 }
@@ -376,12 +386,22 @@ fn resume_co(ev: *Eval, id: CoId, args: []const Value) Error![]const Value {
     const i = index(ev, id);
     const st = s.list.items(.status)[i];
     if (st != .suspended) {
-        return eval.throw(ev, if (st == .dead) "cannot resume dead coroutine" else "cannot resume non-suspended coroutine");
+        return eval.throw(
+            ev,
+            if (st == .dead) "cannot resume dead coroutine" else "cannot resume non-suspended " ++
+                "coroutine",
+        );
     }
     if (ev.depth >= eval.CALL_DEPTH_MAX) return eval.throw(ev, "C stack overflow");
     const started = s.list.items(.lane)[i] != .none;
     if (!started and s.live >= CO_LIVE_MAX) {
-        return eval.throw(ev, std.fmt.comptimePrint("too many unfinished coroutines (at most {d} at once)", .{CO_LIVE_MAX}));
+        return eval.throw(
+            ev,
+            std.fmt.comptimePrint(
+                "too many unfinished coroutines (at most {d} at once)",
+                .{CO_LIVE_MAX},
+            ),
+        );
     }
     const xfer = try ev.arena.dupe(Value, args);
     const lane: LaneId = if (started) s.list.items(.lane)[i] else try take_lane(ev) orelse
@@ -613,7 +633,12 @@ fn lib_close(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     const st = status_of(ev, id);
     const i = index(ev, id);
     switch (st) {
-        .running, .normal => return eval.rt_errorf(ev, eval.current_line(ev), "cannot close a {s} coroutine", .{STATUS_NAMES[@backingInt(st)]}),
+        .running, .normal => return eval.rt_errorf(
+            ev,
+            eval.current_line(ev),
+            "cannot close a {s} coroutine",
+            .{STATUS_NAMES[@backingInt(st)]},
+        ),
         .suspended => {
             if (ev.co.list.items(.lane)[i] != .none) kill(ev, id);
             ev.co.list.items(.status)[i] = .dead;

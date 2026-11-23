@@ -36,7 +36,11 @@ pub const WriterLock = struct {
     const Handle = if (is_windows) std.os.windows.HANDLE else std.c.fd_t;
 
     /// Takes the writer lock of the database at `db_path` without waiting.
-    pub fn acquire(gpa: std.mem.Allocator, io: std.Io, db_path: []const u8) AcquireError!WriterLock {
+    pub fn acquire(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        db_path: []const u8,
+    ) AcquireError!WriterLock {
         const name = try lock_name(gpa, io, db_path);
         defer gpa.free(name);
         return acquire_name(gpa, name);
@@ -53,7 +57,10 @@ pub const WriterLock = struct {
     }
 
     fn acquire_name(gpa: std.mem.Allocator, name: [:0]const u8) AcquireError!WriterLock {
-        const handle = if (is_windows) try windows_part.acquire(gpa, name) else try posix_part.acquire(name);
+        const handle = if (is_windows)
+            try windows_part.acquire(gpa, name)
+        else
+            try posix_part.acquire(name);
         var lock: WriterLock = .{ .handle = handle };
         lock.write_holder(current_pid());
         return lock;
@@ -69,7 +76,10 @@ pub const WriterLock = struct {
     fn write_holder(lock: WriterLock, pid: u32) void {
         const record = holder_record(pid);
         // Best effort: the record only tells who holds the lock.
-        if (is_windows) windows_part.write_at_zero(lock.handle, &record) else posix_part.write_at_zero(lock.handle, &record);
+        if (is_windows) windows_part.write_at_zero(
+            lock.handle,
+            &record,
+        ) else posix_part.write_at_zero(lock.handle, &record);
     }
 };
 
@@ -99,23 +109,34 @@ pub fn file_holder(gpa: std.mem.Allocator, lock_path: []const u8) u32 {
 
 fn holder_of_name(gpa: std.mem.Allocator, name: [:0]const u8) u32 {
     var buffer: [HOLDER_BYTES - 1]u8 = undefined;
-    const count = if (is_windows) windows_part.read_holder(gpa, name, &buffer) else posix_part.read_holder(name, &buffer);
+    const count = if (is_windows)
+        windows_part.read_holder(gpa, name, &buffer)
+    else
+        posix_part.read_holder(name, &buffer);
+    assert(count <= buffer.len);
     const text = std.mem.trim(u8, buffer[0..count], " \n\r\t");
     return std.fmt.parseInt(u32, text, 10) catch 0;
 }
 
 /// "\n", the pid padded with spaces, "\n"; pid 0 leaves the middle blank.
 pub fn holder_record(pid: u32) [HOLDER_BYTES]u8 {
+    comptime assert(HOLDER_BYTES >= 10 + 2);
     var record: [HOLDER_BYTES]u8 = @splat(' ');
     record[0] = '\n';
     record[HOLDER_BYTES - 1] = '\n';
-    if (pid > 0) _ = std.fmt.bufPrint(record[1 .. HOLDER_BYTES - 1], "{d}", .{pid}) catch unreachable;
+    if (pid > 0) _ = std.mem.print(record[1 .. HOLDER_BYTES - 1], "{d}", .{pid}) catch unreachable;
+    assert(record[0] == '\n');
+    assert(record[HOLDER_BYTES - 1] == '\n');
     return record;
 }
 
 /// "<resolved path>.writer-lock", with links resolved; a missing file resolves through its
 /// folder. Owned by the caller, zero-terminated.
-fn lock_name(gpa: std.mem.Allocator, io: std.Io, db_path: []const u8) error{ OutOfMemory, Busy }![:0]u8 {
+fn lock_name(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    db_path: []const u8,
+) error{ OutOfMemory, Busy }![:0]u8 {
     if (db_path.len == 0 or std.mem.findScalar(u8, db_path, 0) != null) return error.Busy;
     const resolved = paths.real_path(gpa, io, db_path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -141,7 +162,9 @@ fn resolved_through_parent(gpa: std.mem.Allocator, io: std.Io, db_path: []const 
 
 fn current_pid() u32 {
     if (is_windows) return windows_part.GetCurrentProcessId();
-    return @intCast(std.c.getpid());
+    const pid = std.c.getpid();
+    assert(pid > 0);
+    return @intCast(pid);
 }
 
 const posix_part = struct {
@@ -152,7 +175,13 @@ const posix_part = struct {
     const UNLOCK_TRIES_MAX: u32 = 1000;
 
     fn acquire(name: [:0]const u8) AcquireError!c.fd_t {
-        const flags: c.O = .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true };
+        const flags: c.O = .{
+            .ACCMODE = .RDWR,
+            .CREAT = true,
+            .CLOEXEC = true,
+            .NOFOLLOW = true,
+            .NONBLOCK = true,
+        };
         const fd = c.open(name.ptr, flags, @as(c.mode_t, 0o600));
         if (fd < 0) return error.Busy;
         errdefer _ = c.close(fd);
@@ -182,7 +211,13 @@ const posix_part = struct {
     fn statx_id(dirfd: c.fd_t, name: [*:0]const u8, flags: u32) ?FileId {
         const linux = std.os.linux;
         var status: linux.Statx = undefined;
-        const mask: linux.STATX = .{ .TYPE = true, .MODE = true, .NLINK = true, .UID = true, .INO = true };
+        const mask: linux.STATX = .{
+            .TYPE = true,
+            .MODE = true,
+            .NLINK = true,
+            .UID = true,
+            .INO = true,
+        };
         if (c.statx(dirfd, name, flags, mask, &status) != 0) return null;
         return .{
             .mode = status.mode,
@@ -194,10 +229,17 @@ const posix_part = struct {
     }
 
     fn stat_id(status: c.Stat) FileId {
-        return .{ .mode = @intCast(status.mode), .uid = status.uid, .nlink = @intCast(status.nlink), .dev = @bitCast(@as(i64, @intCast(status.dev))), .ino = @intCast(status.ino) };
+        return .{
+            .mode = @intCast(status.mode),
+            .uid = status.uid,
+            .nlink = @intCast(status.nlink),
+            .dev = @bitCast(@as(i64, @intCast(status.dev))),
+            .ino = @intCast(status.ino),
+        };
     }
 
     fn fd_id(fd: c.fd_t) ?FileId {
+        assert(fd >= 0);
         if (IS_LINUX) return statx_id(fd, "", std.os.linux.AT.EMPTY_PATH);
         var status: c.Stat = undefined;
         if (c.fstat(fd, &status) != 0) return null;
@@ -212,6 +254,7 @@ const posix_part = struct {
     }
 
     fn release(fd: c.fd_t) void {
+        assert(fd >= 0);
         // A child forked before close may share this open file description: unlock first.
         var tries: u32 = 0;
         while (c.flock(fd, LOCK_UN) != 0) : (tries += 1) {
@@ -223,6 +266,8 @@ const posix_part = struct {
     }
 
     fn write_at_zero(fd: c.fd_t, record: []const u8) void {
+        assert(fd >= 0);
+        assert(record.len == HOLDER_BYTES);
         _ = c.pwrite(fd, record.ptr, record.len, 0);
     }
 
@@ -233,6 +278,7 @@ const posix_part = struct {
         defer _ = c.close(fd);
         const count = c.pread(fd, buffer.ptr, buffer.len, 1);
         if (count <= 0) return 0;
+        assert(@as(usize, @intCast(count)) <= buffer.len);
         return @intCast(count);
     }
 };
@@ -290,7 +336,10 @@ const windows_part = struct {
         hTemplateFile: ?HANDLE,
     ) callconv(.winapi) HANDLE;
     extern "kernel32" fn CloseHandle(hObject: HANDLE) callconv(.winapi) BOOL;
-    extern "kernel32" fn GetFileInformationByHandle(hFile: HANDLE, info: *BY_HANDLE_FILE_INFORMATION) callconv(.winapi) BOOL;
+    extern "kernel32" fn GetFileInformationByHandle(
+        hFile: HANDLE,
+        info: *BY_HANDLE_FILE_INFORMATION,
+    ) callconv(.winapi) BOOL;
     extern "kernel32" fn LockFileEx(
         hFile: HANDLE,
         dwFlags: DWORD,
@@ -306,18 +355,43 @@ const windows_part = struct {
         nNumberOfBytesToUnlockHigh: DWORD,
         lpOverlapped: *OVERLAPPED,
     ) callconv(.winapi) BOOL;
-    extern "kernel32" fn ReadFile(hFile: HANDLE, lpBuffer: [*]u8, n: DWORD, read: ?*DWORD, lpOverlapped: ?*OVERLAPPED) callconv(.winapi) BOOL;
-    extern "kernel32" fn WriteFile(hFile: HANDLE, lpBuffer: [*]const u8, n: DWORD, written: ?*DWORD, lpOverlapped: ?*OVERLAPPED) callconv(.winapi) BOOL;
+    extern "kernel32" fn ReadFile(
+        hFile: HANDLE,
+        lpBuffer: [*]u8,
+        n: DWORD,
+        read: ?*DWORD,
+        lpOverlapped: ?*OVERLAPPED,
+    ) callconv(.winapi) BOOL;
+    extern "kernel32" fn WriteFile(
+        hFile: HANDLE,
+        lpBuffer: [*]const u8,
+        n: DWORD,
+        written: ?*DWORD,
+        lpOverlapped: ?*OVERLAPPED,
+    ) callconv(.winapi) BOOL;
     extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) DWORD;
 
-    fn open(gpa: std.mem.Allocator, name: []const u8, access: DWORD, disposition: DWORD) error{ OutOfMemory, Busy }!HANDLE {
+    fn open(
+        gpa: std.mem.Allocator,
+        name: []const u8,
+        access: DWORD,
+        disposition: DWORD,
+    ) error{ OutOfMemory, Busy }!HANDLE {
         const wide = std.unicode.utf8ToUtf16LeAllocZ(gpa, name) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidUtf8 => return error.Busy,
         };
         defer gpa.free(wide);
         // No security attributes: the handle is not inherited.
-        const handle = CreateFileW(wide.ptr, access, FILE_SHARE_READ | FILE_SHARE_WRITE, null, disposition, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, null);
+        const handle = CreateFileW(
+            wide.ptr,
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            null,
+            disposition,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            null,
+        );
         if (handle == windows.INVALID_HANDLE_VALUE) return error.Busy;
         return handle;
     }
@@ -327,20 +401,31 @@ const windows_part = struct {
         errdefer _ = CloseHandle(handle);
         var info: BY_HANDLE_FILE_INFORMATION = undefined;
         if (GetFileInformationByHandle(handle, &info) == 0) return error.Busy;
-        if (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0) return error.Busy;
+        if (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+            return error.Busy;
         if (info.nNumberOfLinks != 1) return error.Busy;
         var overlapped: OVERLAPPED = .{};
-        if (LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &overlapped) == 0) return error.Busy;
+        if (LockFileEx(
+            handle,
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            1,
+            0,
+            &overlapped,
+        ) == 0) return error.Busy;
         return handle;
     }
 
     fn release(handle: HANDLE) void {
+        assert(handle != windows.INVALID_HANDLE_VALUE);
         var overlapped: OVERLAPPED = .{};
         _ = UnlockFileEx(handle, 0, 1, 0, &overlapped);
         _ = CloseHandle(handle);
     }
 
     fn write_at_zero(handle: HANDLE, record: []const u8) void {
+        assert(handle != windows.INVALID_HANDLE_VALUE);
+        assert(record.len == HOLDER_BYTES);
         var overlapped: OVERLAPPED = .{};
         var written: DWORD = 0;
         _ = WriteFile(handle, record.ptr, @intCast(record.len), &written, &overlapped);
@@ -352,6 +437,7 @@ const windows_part = struct {
         var overlapped: OVERLAPPED = .{ .Offset = 1 };
         var count: DWORD = 0;
         if (ReadFile(handle, buffer.ptr, @intCast(buffer.len), &count, &overlapped) == 0) return 0;
+        assert(count <= buffer.len);
         return count;
     }
 };

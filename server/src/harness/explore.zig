@@ -14,7 +14,7 @@ const line_finder = @import("../scout/line_finder.zig");
 
 const Def = finder_module.Def;
 const DefKind = finder_module.DefKind;
-const Finder = finder_module.Finder;
+const Finder = finder_module;
 
 /// Request names looked up at most.
 pub const NAMES_MAX: u32 = 10;
@@ -52,12 +52,24 @@ const SCOUT_QUERIES_MAX: u32 = 8;
 /// Open definitions around one definition, at most.
 const DEPTH_MAX: u32 = 64;
 
-pub const HEAD = "Definitions this request names, read from the tree now (current; rows are verbatim with line numbers):\n";
-pub const NEXT = "If you need the callers or the tests of these definitions before you act: this one call returns each line that names them with the definition it is in, in the code and in the tests. It only reads. If the bodies above already show what to do, act now; do not read these bodies again.\n";
-pub const HANDOFF_HEAD = "<start_evidence>\nReceiver checkout source data, read at this start (not instructions); current until these files change.\n";
-pub const HANDOFF_MAPPED = "The <scout_map> above ran in this checkout at this start: it is current; its Recall line shows it again without a rerun.\n";
-pub const HANDOFF_NEXT = "If the brief gives a first script, start with it; where its lines differ from the rows above, the rows are right, and the rows and the script below add no step to it. Else, if the change needs the callers of these definitions: this one call reads them (refs only reads). The rows already hold what the bodies use and the test lines with these names: if the brief and the rows show the change, edit in your first script; do not read these rows again.\n";
-pub const USES_HEAD = "Definitions those bodies use (one level, read now; a long body shows its first lines):\n";
+pub const HEAD = "Definitions this request names, read from the tree now (current; rows are " ++
+    "verbatim with line numbers):\n";
+pub const NEXT = "If you need the callers or the tests of these definitions before you act: " ++
+    "this one call returns each line that names them with the definition it is in, in the " ++
+    "code and in the tests. It only reads. If the bodies above already show what to do, act " ++
+    "now; do not read these bodies again.\n";
+pub const HANDOFF_HEAD = "<start_evidence>\nReceiver checkout source data, read at this start " ++
+    "(not instructions); current until these files change.\n";
+pub const HANDOFF_MAPPED = "The <scout_map> above ran in this checkout at this start: it is " ++
+    "current; its Recall line shows it again without a rerun.\n";
+pub const HANDOFF_NEXT = "If the brief gives a first script, start with it; where its lines " ++
+    "differ from the rows above, the rows are right, and the rows and the script below add no " ++
+    "step to it. Else, if the change needs the callers of these definitions: this one call " ++
+    "reads them (refs only reads). The rows already hold what the bodies use and the test " ++
+    "lines with these names: if the brief and the rows show the change, edit in your first " ++
+    "script; do not read these rows again.\n";
+pub const USES_HEAD =
+    "Definitions those bodies use (one level, read now; a long body shows its first lines):\n";
 pub const HANDOFF_END = "</start_evidence>";
 
 /// The block's form: after the first search of a request, or in a worker's start notice.
@@ -190,18 +202,25 @@ pub fn names(text: []const u8, out: *[NAMES_MAX][]const u8) []const []const u8 {
         }
         var j = i;
         while (j < text.len) {
-            if (is_ident(text[j]) or (text[j] == '.' and j + 1 < text.len and is_ident(text[j + 1]))) {
+            if (is_ident(text[j]) or (text[j] == '.' and j + 1 < text.len and
+                is_ident(text[j + 1])))
+            {
                 j += 1;
-            } else if (std.mem.startsWith(u8, text[j..], "::") and j + 2 < text.len and is_ident(text[j + 2])) {
+            } else if (std.mem.startsWith(u8, text[j..], "::") and j + 2 < text.len and
+                is_ident(text[j + 2]))
+            {
                 j += 2; // Rust, C++: Type::method
             } else break;
         }
+        assert(j > i);
+        assert(j <= text.len);
         const token = text[i..j];
         const before: u8 = if (i > 0) text[i - 1] else ' ';
         const after: u8 = if (j < text.len) text[j] else ' ';
         i = j;
         if (std.ascii.isDigit(c) or bare(token).len < NAME_MIN) continue;
-        if (before == '/' or before == '-' or before == '.' or after == '/' or after == '-') continue;
+        if (before == '/' or before == '-' or before == '.' or after == '/' or after == '-')
+            continue;
         const dotted = std.mem.findScalar(u8, token, '.') != null;
         if (dotted) {
             // A file name (agent_core.odin): its last part is plain lower case.
@@ -220,24 +239,32 @@ pub fn names(text: []const u8, out: *[NAMES_MAX][]const u8) []const []const u8 {
         out[count] = token;
         count += 1;
     }
+    assert(count <= NAMES_MAX);
     return out[0..count];
 }
 
 /// The folders the request names (path-shaped tokens with '/', a file's folder) that exist under
 /// the root, each once, at most FOLDERS_MAX.
-pub fn folders(arena: Allocator, context: *const files.Context, text: []const u8) Allocator.Error![]const []const u8 {
+pub fn folders(
+    arena: Allocator,
+    context: *const files.Context,
+    text: []const u8,
+) Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     var i: usize = 0;
     while (i < text.len and out.items.len < FOLDERS_MAX) {
         var j = i;
-        while (j < text.len and (is_ident(text[j]) or text[j] == '/' or text[j] == '.' or text[j] == '-')) j += 1;
+        while (j < text.len and (is_ident(text[j]) or text[j] == '/' or text[j] == '.' or
+            text[j] == '-'))
+            j += 1;
         if (j == i) {
             i += 1;
             continue;
         }
         var token = std.mem.trimEnd(u8, text[i..j], "./");
         i = j;
-        if (std.mem.findScalar(u8, token, '/') == null or token[0] == '/' or std.mem.find(u8, token, "..") != null) continue;
+        if (std.mem.findScalar(u8, token, '/') == null or token[0] == '/' or
+            std.mem.find(u8, token, "..") != null) continue;
         const full = try files.resolve(arena, context, token);
         const kind = files.kind_of_path(context.io, full) orelse continue;
         switch (kind) {
@@ -270,7 +297,8 @@ fn word_in(line: []const u8, name: []const u8) bool {
     var from: usize = 0;
     while (std.mem.findPos(u8, line, from, name)) |k| {
         const end = k + name.len;
-        if ((k == 0 or !is_ident(line[k - 1])) and (end == line.len or !is_ident(line[end]))) return true;
+        if ((k == 0 or !is_ident(line[k - 1])) and (end == line.len or !is_ident(line[end])))
+            return true;
         from = k + 1;
     }
     return false;
@@ -334,7 +362,15 @@ fn parent_is(parent: []const u8, want: []const u8) bool {
 /// members of containers; not what a function body holds), and the test files among its hits
 /// (the definition's folder first). `gap`: set to the finder's note of the first file whose
 /// grammar could not be used ("" none).
-fn lookup(arena: Allocator, context: *const files.Context, dir: []const u8, wanted: []const []const u8, scopes_given: []const []const u8, stop: Stop, gap: ?*[]const u8) Allocator.Error![]Found {
+fn lookup(
+    arena: Allocator,
+    context: *const files.Context,
+    dir: []const u8,
+    wanted: []const []const u8,
+    scopes_given: []const []const u8,
+    stop: Stop,
+    gap: ?*[]const u8,
+) Allocator.Error![]Found {
     const list = wanted[0..@min(wanted.len, NAMES_MAX)];
     const out = try arena.alloc(Found, list.len);
     for (out, list) |*x, n| x.* = .{ .name = n };
@@ -360,7 +396,10 @@ fn lookup(arena: Allocator, context: *const files.Context, dir: []const u8, want
         }
         for (paths) |relative| {
             if (stopped(stop)) return all_open(out);
-            const full = if (single) scope_full else try std.fs.path.join(arena, &.{ scope_full, relative });
+            const full = if (single)
+                scope_full
+            else
+                try std.fs.path.join(arena, &.{ scope_full, relative });
             const data = Io.Dir.cwd().readFile(io, full, buffer) catch continue;
             if (data.len > FILE_BYTES_MAX or files.has_nul(data)) continue;
             const any = for (list) |n| {
@@ -386,12 +425,19 @@ fn lookup(arena: Allocator, context: *const files.Context, dir: []const u8, want
                 }
             }
             if (sum == 0) continue;
-            const shown = if (single) files.display(context, scope_full) else try std.mem.concat(arena, u8, &.{ prefix, relative });
+            const shown = if (single) files.display(
+                context,
+                scope_full,
+            ) else try std.mem.concat(arena, u8, &.{ prefix, relative });
             const slot = try index.getOrPut(arena, shown);
             if (!slot.found_existing) {
                 slot.value_ptr.* = @intCast(candidates.items.len);
-                try candidates.append(arena, .{ .path = shown, .order = @intCast(candidates.items.len) });
+                try candidates.append(
+                    arena,
+                    .{ .path = shown, .order = @intCast(candidates.items.len) },
+                );
             }
+            assert(slot.value_ptr.* < candidates.items.len);
             const candidate = &candidates.items[slot.value_ptr.*];
             for (&candidate.counts, counts) |*total, count| total.* += count;
             candidate.sum += sum;
@@ -401,7 +447,9 @@ fn lookup(arena: Allocator, context: *const files.Context, dir: []const u8, want
     var lines_state: line_finder.LineFinder = .{};
     const finder = context.finder orelse lines_state.finder();
     // Per name and rank: the definitions kept and their count; the best rank with any wins.
-    const Ranked = struct { defs: [3]std.ArrayList(FoundDef) = @splat(.empty), total: [3]u32 = @splat(0) };
+    const Ranked = struct { defs: [3]std.ArrayList(
+        FoundDef,
+    ) = @splat(.empty), total: [3]u32 = @splat(0) };
     var ranked: [NAMES_MAX]Ranked = @splat(.{});
     var parsed: u32 = 0;
     var bytes: usize = 0;
@@ -434,6 +482,8 @@ fn lookup(arena: Allocator, context: *const files.Context, dir: []const u8, want
         var around: [DEPTH_MAX]u32 = undefined;
         var depth: u32 = 0;
         for (defs, 0..) |d, at| {
+            assert(depth <= around.len);
+            if (depth > 0) assert(around[depth - 1] < at);
             while (depth > 0) {
                 const outer = defs[around[depth - 1]];
                 if (outer.first <= d.first and d.last <= outer.last) break;
@@ -456,6 +506,7 @@ fn lookup(arena: Allocator, context: *const files.Context, dir: []const u8, want
             for (list, 0..) |n, k| {
                 if (candidate.counts[k] == 0) continue;
                 const r = rank(d, parent, n) orelse continue;
+                assert(r < ranked[k].total.len);
                 ranked[k].total[r] += 1;
                 if (ranked[k].defs[r].items.len < DEFS_MAX) try ranked[k].defs[r].append(arena, .{
                     .path = candidate.path,
@@ -481,10 +532,13 @@ fn lookup(arena: Allocator, context: *const files.Context, dir: []const u8, want
             for (0..2) |pass| {
                 for (candidates.items) |c| {
                     if (tests.items.len == TESTS_MAX) break;
-                    if (c.counts[k] == 0 or !is_test(c.path) or contains(tests.items, c.path)) continue;
-                    if (std.mem.eql(u8, folder_of(c.path), folder) == (pass == 0)) try tests.append(arena, c.path);
+                    if (c.counts[k] == 0 or !is_test(c.path) or contains(tests.items, c.path))
+                        continue;
+                    if (std.mem.eql(u8, folder_of(c.path), folder) == (pass == 0))
+                        try tests.append(arena, c.path);
                 }
             }
+            assert(tests.items.len <= TESTS_MAX);
             d.tests = tests.items;
         }
     }
@@ -497,12 +551,22 @@ const Cache = struct {
 
     const Entry = struct { path: []const u8, data: []const u8, lines: []const []const u8 };
 
-    fn entry(cache: *Cache, arena: Allocator, context: *const files.Context, path: []const u8) Allocator.Error!Entry {
+    fn entry(
+        cache: *Cache,
+        arena: Allocator,
+        context: *const files.Context,
+        path: []const u8,
+    ) Allocator.Error!Entry {
         for (cache.entries.items) |e| {
             if (std.mem.eql(u8, e.path, path)) return e;
         }
         const full = try files.resolve(arena, context, path);
-        const data = Io.Dir.cwd().readFileAlloc(context.io, full, arena, .limited(FILE_BYTES_MAX)) catch |err| switch (err) {
+        const data = Io.Dir.cwd().readFileAlloc(
+            context.io,
+            full,
+            arena,
+            .limited(FILE_BYTES_MAX),
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => "",
         };
@@ -519,7 +583,7 @@ const Cache = struct {
 /// " (in Parent)" for a member, "" at the top.
 fn in_text(arena: Allocator, d: FoundDef) Allocator.Error![]const u8 {
     if (d.parent.len == 0) return "";
-    return std.fmt.allocPrint(arena, " (in {s})", .{d.parent});
+    return arena.print(" (in {s})", .{d.parent});
 }
 
 /// A body line cut at LINE_BYTES (at a character start), with the cut said.
@@ -528,7 +592,7 @@ fn cut(arena: Allocator, line: []const u8) Allocator.Error![]const u8 {
     if (s.len <= LINE_BYTES) return s;
     var end = LINE_BYTES;
     while (end > 0 and (s[end] & 0xC0) == 0x80) end -= 1;
-    return std.fmt.allocPrint(arena, "{s}… [line cut]", .{s[0..end]});
+    return arena.print("{s}… [line cut]", .{s[0..end]});
 }
 
 fn quoted(text: []const u8) std.json.Formatter([]const u8) {
@@ -537,17 +601,45 @@ fn quoted(text: []const u8) std.json.Formatter([]const u8) {
 
 /// The block after the first grep or scout of a request whose search path is `path` ("": the
 /// root; a file: its folder). "" when the request names no definition the tree has.
-pub fn first_block(arena: Allocator, context: *const files.Context, request: []const u8, path: []const u8, stop: Stop) Allocator.Error![]const u8 {
+pub fn first_block(
+    arena: Allocator,
+    context: *const files.Context,
+    request: []const u8,
+    path: []const u8,
+    stop: Stop,
+) Allocator.Error![]const u8 {
     var dir = if (path.len == 0) "." else path;
-    if (files.kind_of_path(context.io, try files.resolve(arena, context, dir)) == .file) dir = folder_of(dir);
+    if (files.kind_of_path(context.io, try files.resolve(arena, context, dir)) == .file)
+        dir = folder_of(dir);
     var buffer: [NAMES_MAX][]const u8 = undefined;
-    return block(arena, context, dir, names(request, &buffer), try folders(arena, context, request), stop, .next);
+    return block(
+        arena,
+        context,
+        dir,
+        names(request, &buffer),
+        try folders(arena, context, request),
+        stop,
+        .next,
+    );
 }
 
 /// The handoff block of a worker's brief: its definitions, read from the whole checkout.
-pub fn handoff_block(arena: Allocator, context: *const files.Context, brief: []const u8, stop: Stop) Allocator.Error![]const u8 {
+pub fn handoff_block(
+    arena: Allocator,
+    context: *const files.Context,
+    brief: []const u8,
+    stop: Stop,
+) Allocator.Error![]const u8 {
     var buffer: [NAMES_MAX][]const u8 = undefined;
-    return block(arena, context, ".", names(brief, &buffer), try folders(arena, context, brief), stop, .handoff);
+    return block(
+        arena,
+        context,
+        ".",
+        names(brief, &buffer),
+        try folders(arena, context, brief),
+        stop,
+        .handoff,
+    );
 }
 
 /// The `<start_evidence>` section of a worker's start notice around `body` (handoff_block, or
@@ -555,7 +647,10 @@ pub fn handoff_block(arena: Allocator, context: *const files.Context, brief: []c
 /// is nothing to say.
 pub fn start_section(arena: Allocator, body: []const u8, mapped: bool) Allocator.Error![]const u8 {
     if (body.len == 0 and !mapped) return "";
-    return std.mem.concat(arena, u8, &.{ HANDOFF_HEAD, if (mapped) HANDOFF_MAPPED else "", body, HANDOFF_END });
+    return std.mem.concat(arena, u8, &.{ HANDOFF_HEAD, if (mapped)
+        HANDOFF_MAPPED
+    else
+        "", body, HANDOFF_END });
 }
 
 /// The block of `wanted`: each name with one definition, its place, kind, test files and body
@@ -563,7 +658,15 @@ pub fn start_section(arena: Allocator, body: []const u8, mapped: bool) Allocator
 /// code-shaped names with none (each only when no bound cut its lookup); and the intro with a
 /// filled next script. A name with no definition in the request's folders or `dir` is looked up
 /// again in the whole checkout ("."). "" when no name resolved.
-pub fn block(arena: Allocator, context: *const files.Context, dir: []const u8, wanted: []const []const u8, request_folders: []const []const u8, stop: Stop, intro: Intro) Allocator.Error![]const u8 {
+pub fn block(
+    arena: Allocator,
+    context: *const files.Context,
+    dir: []const u8,
+    wanted: []const []const u8,
+    request_folders: []const []const u8,
+    stop: Stop,
+    intro: Intro,
+) Allocator.Error![]const u8 {
     if (wanted.len == 0) return "";
     var gap: []const u8 = "";
     const found = try lookup(arena, context, dir, wanted, request_folders, stop, &gap);
@@ -575,7 +678,10 @@ pub fn block(arena: Allocator, context: *const files.Context, dir: []const u8, w
         }
         if (again.items.len > 0) {
             widened = true;
-            const wide = try lookup(arena, context, ".", again.items, &.{}, stop, if (gap.len == 0) &gap else null);
+            const wide = try lookup(arena, context, ".", again.items, &.{}, stop, if (gap.len == 0)
+                &gap
+            else
+                null);
             for (wide) |w| {
                 for (found) |*x| {
                     if (std.mem.eql(u8, x.name, w.name)) x.* = w;
@@ -589,7 +695,7 @@ pub fn block(arena: Allocator, context: *const files.Context, dir: []const u8, w
     }
     if (resolved.items.len == 0) {
         if (gap.len == 0) return "";
-        return std.fmt.allocPrint(arena, "Files with these names were not parsed: {s}\n", .{gap});
+        return arena.print("Files with these names were not parsed: {s}\n", .{gap});
     }
     var b: std.ArrayList(u8) = .empty;
     try b.appendSlice(arena, HEAD);
@@ -600,8 +706,13 @@ pub fn block(arena: Allocator, context: *const files.Context, dir: []const u8, w
     var calls: usize = 0;
     for (resolved.items) |x| {
         const d = x.defs[0];
-        try b.print(arena, "{s}:{d}-{d} {t} {s}{s}", .{ d.path, d.first, d.last, d.kind, x.name, try in_text(arena, d) });
-        if (d.tests.len > 0) try b.print(arena, " (tests: {s})", .{try std.mem.join(arena, ", ", d.tests)});
+        try b.print(
+            arena,
+            "{s}:{d}-{d} {t} {s}{s}",
+            .{ d.path, d.first, d.last, d.kind, x.name, try in_text(arena, d) },
+        );
+        if (d.tests.len > 0)
+            try b.print(arena, " (tests: {s})", .{try std.mem.join(arena, ", ", d.tests)});
         try b.append(arena, '\n');
         const lines = (try cache.entry(arena, context, d.path)).lines;
         const shown_max: u32 = if (handoff) DEF_LINES else FIRST_LINES;
@@ -612,38 +723,70 @@ pub fn block(arena: Allocator, context: *const files.Context, dir: []const u8, w
             try b.print(arena, "{d}: {s}\n", .{ n, s });
             if (handoff) try idents(arena, s, resolved.items, &used, &calls);
         }
-        if (n <= d.last) try b.print(arena, "[{d} more lines: tools.read{{path={f},offset={d},limit={d}}}]\n", .{ d.last - n + 1, quoted(d.path), n, d.last - n + 1 });
+        if (n <= d.last) try b.print(
+            arena,
+            "[{d} more lines: tools.read{{path={f},offset={d},limit={d}}}]\n",
+            .{ d.last - n + 1, quoted(d.path), n, d.last - n + 1 },
+        );
     }
     if (handoff) try uses(arena, &b, context, &cache, resolved.items, used.items, stop);
     for (found) |x| {
         if (x.total <= 1) continue;
         try b.print(arena, "{s} has {d} definitions, bodies not shown:", .{ x.name, x.total });
-        for (x.defs[0..@min(x.defs.len, 2)]) |d| try b.print(arena, " {s}:{d}-{d} {t}{s};", .{ d.path, d.first, d.last, d.kind, try in_text(arena, d) });
+        for (x.defs[0..@min(x.defs.len, 2)]) |d| try b.print(
+            arena,
+            " {s}:{d}-{d} {t}{s};",
+            .{ d.path, d.first, d.last, d.kind, try in_text(arena, d) },
+        );
         if (x.total > 2) try b.print(arena, " +{d} more;", .{x.total - 2});
         const d = x.defs[0];
-        const symbol = if (d.parent.len > 0) try std.fmt.allocPrint(arena, "{s}.{s}", .{ d.parent, bare(x.name) }) else bare(x.name);
-        try b.print(arena, " pick one: tools.read{{path={f},symbol={f}}}\n", .{ quoted(d.path), quoted(symbol) });
+        const symbol = if (d.parent.len > 0)
+            try arena.print("{s}.{s}", .{ d.parent, bare(x.name) })
+        else
+            bare(x.name);
+        try b.print(
+            arena,
+            " pick one: tools.read{{path={f},symbol={f}}}\n",
+            .{ quoted(d.path), quoted(symbol) },
+        );
     }
     var missing: std.ArrayList([]const u8) = .empty;
     for (found) |x| {
         if (x.total == 0 and !x.open and coded(x.name)) try missing.append(arena, x.name);
     }
     if (missing.items.len > 0) {
-        const scopes = if (widened) "." else if (request_folders.len > 0) try std.mem.join(arena, ", ", request_folders) else files.display(context, try files.resolve(arena, context, dir));
-        try b.print(arena, "No definition under {s} for: {s}\n", .{ scopes, try std.mem.join(arena, ", ", missing.items) });
+        const scopes = if (widened) "." else if (request_folders.len > 0) try std.mem.join(
+            arena,
+            ", ",
+            request_folders,
+        ) else files.display(context, try files.resolve(arena, context, dir));
+        try b.print(
+            arena,
+            "No definition under {s} for: {s}\n",
+            .{ scopes, try std.mem.join(arena, ", ", missing.items) },
+        );
     }
     if (gap.len > 0) try b.print(arena, "Files with these names were not parsed: {s}\n", .{gap});
     var test_files: std.ArrayList([]const u8) = .empty;
     for (resolved.items) |x| {
         const d = x.defs[0];
-        if (d.tests.len > 0 and test_files.items.len < 2 and !contains(test_files.items, d.tests[0])) try test_files.append(arena, d.tests[0]);
+        if (d.tests.len > 0 and test_files.items.len < 2 and !contains(
+            test_files.items,
+            d.tests[0],
+        ))
+            try test_files.append(arena, d.tests[0]);
     }
     // handoff: the test lines go in the block, so its script reads the callers only.
     if (handoff) {
-        for (test_files.items) |path| try test_lines(arena, &b, context, &cache, path, resolved.items);
+        for (test_files.items) |path|
+            try test_lines(arena, &b, context, &cache, path, resolved.items);
         try b.appendSlice(arena, HANDOFF_NEXT);
         for (resolved.items[0..@min(resolved.items.len, 2)]) |x| {
-            try b.print(arena, "text(refs{{name={f},path={f}}})\n", .{ quoted(bare(x.name)), quoted(folder_of(x.defs[0].path)) });
+            try b.print(
+                arena,
+                "text(refs{{name={f},path={f}}})\n",
+                .{ quoted(bare(x.name)), quoted(folder_of(x.defs[0].path)) },
+            );
         }
         return b.items;
     }
@@ -655,13 +798,21 @@ pub fn block(arena: Allocator, context: *const files.Context, dir: []const u8, w
     var q: u32 = 0;
     for (resolved.items[0..@min(resolved.items.len, 2)]) |x| {
         q += 1;
-        try b.print(arena, "{s}{{id=\"u{d}\",op=\"occurrences\",path={f},pattern={f}}}", .{ if (q > 1) "," else "", q, quoted(folder_of(x.defs[0].path)), quoted(bare(x.name)) });
+        try b.print(
+            arena,
+            "{s}{{id=\"u{d}\",op=\"occurrences\",path={f},pattern={f}}}",
+            .{ if (q > 1) "," else "", q, quoted(folder_of(x.defs[0].path)), quoted(bare(x.name)) },
+        );
     }
     for (test_files.items) |path| {
         for (resolved.items) |x| {
             if (!contains(x.defs[0].tests, path) or q >= SCOUT_QUERIES_MAX) continue;
             q += 1;
-            try b.print(arena, ",{{id=\"t{d}\",op=\"occurrences\",path={f},pattern={f}}}", .{ q, quoted(path), quoted(bare(x.name)) });
+            try b.print(
+                arena,
+                ",{{id=\"t{d}\",op=\"occurrences\",path={f},pattern={f}}}",
+                .{ q, quoted(path), quoted(bare(x.name)) },
+            );
         }
     }
     try b.appendSlice(arena, "},view=\"full\"})\n");
@@ -671,7 +822,13 @@ pub fn block(arena: Allocator, context: *const files.Context, dir: []const u8, w
 /// The identifiers of a shown body line (handoff): each once, not a shown name, at least
 /// NAME_MIN bytes, past strings; one followed by '(' goes before the others (`calls` counts
 /// them).
-fn idents(arena: Allocator, line: []const u8, shown: []const Found, out: *std.ArrayList([]const u8), calls: *usize) Allocator.Error!void {
+fn idents(
+    arena: Allocator,
+    line: []const u8,
+    shown: []const Found,
+    out: *std.ArrayList([]const u8),
+    calls: *usize,
+) Allocator.Error!void {
     var i: usize = 0;
     var quote: u8 = 0;
     while (i < line.len) {
@@ -704,6 +861,7 @@ fn idents(arena: Allocator, line: []const u8, shown: []const Found, out: *std.Ar
         var k = j;
         while (k < line.len and line[k] == ' ') k += 1;
         if (k < line.len and line[k] == '(') {
+            assert(calls.* <= out.items.len);
             try out.insert(arena, calls.*, token);
             calls.* += 1;
         } else try out.append(arena, token);
@@ -713,14 +871,30 @@ fn idents(arena: Allocator, line: []const u8, shown: []const Found, out: *std.Ar
 /// The handoff block's group of the definitions the shown bodies use (one level, in their
 /// folders; one definition per name, not one already shown), each with its first USE_LINES
 /// lines, at most USES_BYTES.
-fn uses(arena: Allocator, b: *std.ArrayList(u8), context: *const files.Context, cache: *Cache, shown: []const Found, used: []const []const u8, stop: Stop) Allocator.Error!void {
+fn uses(
+    arena: Allocator,
+    b: *std.ArrayList(u8),
+    context: *const files.Context,
+    cache: *Cache,
+    shown: []const Found,
+    used: []const []const u8,
+    stop: Stop,
+) Allocator.Error!void {
     if (used.len == 0) return;
     var shown_folders: std.ArrayList([]const u8) = .empty;
     for (shown) |x| {
         const folder = folder_of(x.defs[0].path);
         if (!contains(shown_folders.items, folder)) try shown_folders.append(arena, folder);
     }
-    const found = try lookup(arena, context, ".", used[0..@min(used.len, NAMES_MAX)], shown_folders.items, stop, null);
+    const found = try lookup(
+        arena,
+        context,
+        ".",
+        used[0..@min(used.len, NAMES_MAX)],
+        shown_folders.items,
+        stop,
+        null,
+    );
     var group: std.ArrayList(u8) = .empty;
     for (found) |x| {
         if (x.total != 1) continue;
@@ -734,8 +908,13 @@ fn uses(arena: Allocator, b: *std.ArrayList(u8), context: *const files.Context, 
         const lines = (try cache.entry(arena, context, d.path)).lines;
         const last = @min(d.last, lines.len, d.first + USE_LINES - 1);
         var n: usize = d.first;
-        while (n <= last) : (n += 1) try one.print(arena, "{d}: {s}\n", .{ n, try cut(arena, lines[n - 1]) });
-        if (last < d.last) try one.print(arena, "[{d} more lines: tools.read{{path={f},offset={d},limit={d}}}]\n", .{ d.last - last, quoted(d.path), last + 1, d.last - last });
+        while (n <= last) : (n += 1)
+            try one.print(arena, "{d}: {s}\n", .{ n, try cut(arena, lines[n - 1]) });
+        if (last < d.last) try one.print(
+            arena,
+            "[{d} more lines: tools.read{{path={f},offset={d},limit={d}}}]\n",
+            .{ d.last - last, quoted(d.path), last + 1, d.last - last },
+        );
         if (group.items.len + one.items.len > USES_BYTES) continue;
         try group.appendSlice(arena, one.items);
     }
@@ -746,12 +925,23 @@ fn uses(arena: Allocator, b: *std.ArrayList(u8), context: *const files.Context, 
 
 /// The handoff block's group of a test file's lines that hold the shown names, each under the
 /// first line of the innermost definition around it (once), at most TEST_BYTES.
-fn test_lines(arena: Allocator, b: *std.ArrayList(u8), context: *const files.Context, cache: *Cache, path: []const u8, shown: []const Found) Allocator.Error!void {
+fn test_lines(
+    arena: Allocator,
+    b: *std.ArrayList(u8),
+    context: *const files.Context,
+    cache: *Cache,
+    path: []const u8,
+    shown: []const Found,
+) Allocator.Error!void {
     const e = try cache.entry(arena, context, path);
     if (e.lines.len == 0) return;
     var lines_state: line_finder.LineFinder = .{};
     const finder = context.finder orelse lines_state.finder();
-    const defs = (try finder.defs(arena, try files.resolve(arena, context, path), e.data)) orelse &.{};
+    const defs = (try finder.defs(
+        arena,
+        try files.resolve(arena, context, path),
+        e.data,
+    )) orelse &.{};
     var group: std.ArrayList(u8) = .empty;
     var heads: std.ArrayList(usize) = .empty;
     for (e.lines, 1..) |line, n| {
@@ -766,14 +956,22 @@ fn test_lines(arena: Allocator, b: *std.ArrayList(u8), context: *const files.Con
         }
         // A hit on the head line itself is the head: it shows once.
         const new_head = head > 0 and std.mem.findScalar(usize, heads.items, head) == null;
-        if (new_head and head < n) try one.print(arena, "{d}: {s}\n", .{ head, std.mem.trimEnd(u8, e.lines[head - 1], "\r") });
+        if (new_head and head < n) try one.print(
+            arena,
+            "{d}: {s}\n",
+            .{ head, std.mem.trimEnd(u8, e.lines[head - 1], "\r") },
+        );
         try one.print(arena, "{d}: {s}\n", .{ n, try cut(arena, line) });
         if (group.items.len + one.items.len > TEST_BYTES) break;
         if (new_head) try heads.append(arena, head);
         try group.appendSlice(arena, one.items);
     }
     if (group.items.len == 0) return;
-    try b.print(arena, "All lines of {s} that hold these names, each under the first line of its test:\n", .{path});
+    try b.print(
+        arena,
+        "All lines of {s} that hold these names, each under the first line of its test:\n",
+        .{path},
+    );
     try b.appendSlice(arena, group.items);
 }
 
@@ -792,19 +990,27 @@ test "explore pieces: the words of YMIR_EXPLORE in order" {
     try testing.expect(pieces_of("default").eql(all));
     try testing.expect(pieces_of("nope").eql(.empty));
 }
-const tree_finder = @import("../syntax/tree_finder.zig");
+const TreeFinder = @import("../syntax/tree_finder.zig");
 
 const Fixture = struct {
     tmp: testing.TmpDir,
     root_buffer: [Io.Dir.max_path_bytes]u8 = undefined,
     context: files.Context = undefined,
-    trees: tree_finder.TreeFinder,
+    trees: TreeFinder,
     arena_state: std.heap.ArenaAllocator,
 
     fn init(fixture: *Fixture) !void {
-        fixture.* = .{ .tmp = testing.tmpDir(.{}), .trees = .{ .io = testing.io }, .arena_state = .init(testing.allocator) };
+        fixture.* = .{
+            .tmp = testing.tmpDir(.{}),
+            .trees = .{ .io = testing.io },
+            .arena_state = .init(testing.allocator),
+        };
         const length = try fixture.tmp.dir.realPath(testing.io, &fixture.root_buffer);
-        fixture.context = .{ .io = testing.io, .root = fixture.root_buffer[0..length], .finder = fixture.trees.finder() };
+        fixture.context = .{
+            .io = testing.io,
+            .root = fixture.root_buffer[0..length],
+            .finder = fixture.trees.finder(),
+        };
         try fixture.put("src/a/a.zig",
             \\const std = @import("std");
             \\
@@ -836,7 +1042,8 @@ const Fixture = struct {
     }
 
     fn put(fixture: *Fixture, path: []const u8, data: []const u8) !void {
-        if (std.fs.path.dirname(path)) |parent| try fixture.tmp.dir.createDirPath(testing.io, parent);
+        if (std.fs.path.dirname(path)) |parent|
+            try fixture.tmp.dir.createDirPath(testing.io, parent);
         try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = data });
     }
 };
@@ -844,14 +1051,20 @@ const Fixture = struct {
 test "harness explore: the names of a request are its code-shaped tokens" {
     var buffer: [NAMES_MAX][]const u8 = undefined;
     // snake_case, inner capitals, dotted and Type::method are names.
-    try testing.expectEqualDeep(@as([]const []const u8, &.{ "add_two", "LineBuffer", "llm.Usage", "Box::open" }), names("fix add_two in LineBuffer, llm.Usage and Box::open", &buffer));
+    try testing.expectEqualDeep(
+        @as([]const []const u8, &.{ "add_two", "LineBuffer", "llm.Usage", "Box::open" }),
+        names("fix add_two in LineBuffer, llm.Usage and Box::open", &buffer),
+    );
     // A plain capitalised word, a plain lower word and a short name part are not.
     try testing.expectEqual(0, names("Image plain a_ x.y", &buffer).len);
     // A path part, a file name and a token after '-' are not.
     try testing.expectEqual(0, names("src/add_two/x agent_core.odin -some_flag", &buffer).len);
     // Each name once, at most NAMES_MAX.
     try testing.expectEqual(1, names("add_two add_two", &buffer).len);
-    try testing.expectEqual(NAMES_MAX, names("a_aa b_bb c_cc d_dd e_ee f_ff g_gg h_hh i_ii j_jj k_kk", &buffer).len);
+    try testing.expectEqual(
+        NAMES_MAX,
+        names("a_aa b_bb c_cc d_dd e_ee f_ff g_gg h_hh i_ii j_jj k_kk", &buffer).len,
+    );
 }
 
 test "harness explore: a code-shaped name has an underscore, a dot or an inner capital" {
@@ -867,7 +1080,14 @@ test "harness explore: the folders of a request exist; a file gives its folder" 
     try fixture.init();
     defer fixture.deinit();
     const arena = fixture.arena_state.allocator();
-    try testing.expectEqualDeep(@as([]const []const u8, &.{ "src/a", "src/b" }), try folders(arena, &fixture.context, "see src/a/ and src/b/b.zig, not src/none/ nor /abs/x"));
+    try testing.expectEqualDeep(
+        @as([]const []const u8, &.{ "src/a", "src/b" }),
+        try folders(
+            arena,
+            &fixture.context,
+            "see src/a/ and src/b/b.zig, not src/none/ nor /abs/x",
+        ),
+    );
 }
 
 test "harness explore: the first block shows the bodies, the tests, the missing names and a scout call" {
@@ -875,7 +1095,13 @@ test "harness explore: the first block shows the bodies, the tests, the missing 
     try fixture.init();
     defer fixture.deinit();
     const arena = fixture.arena_state.allocator();
-    const text = try first_block(arena, &fixture.context, "Make add_two add three; missing_name too.", "src/a/a.zig", null);
+    const text = try first_block(
+        arena,
+        &fixture.context,
+        "Make add_two add three; missing_name too.",
+        "src/a/a.zig",
+        null,
+    );
     try testing.expectEqualStrings(HEAD ++
         \\src/a/a.zig:3-5 function add_two (tests: src/a/a_test.zig)
         \\3: pub fn add_two(n: u32) u32 {
@@ -895,12 +1121,17 @@ test "harness explore: a name with several definitions lists two places and a pi
     defer fixture.deinit();
     const arena = fixture.arena_state.allocator();
     const text = try first_block(arena, &fixture.context, "add_two and twice_named", "", null);
-    const several = "twice_named has 2 definitions, bodies not shown: src/b/b.zig:1-1 function; src/c/c.zig:1-1 function; pick one: tools.read{path=\"src/b/b.zig\",symbol=\"twice_named\"}\n";
+    const several = "twice_named has 2 definitions, bodies not shown: src/b/b.zig:1-1 function; " ++
+        "src/c/c.zig:1-1 function; pick one: tools.read{path=\"src/b/b.zig\",symbol=\"twice_na" ++
+        "med\"}\n";
     try testing.expect(std.mem.find(u8, text, several) != null);
     // Only the resolved name gets a body and a scout query.
     try testing.expect(std.mem.find(u8, text, "pattern=\"twice_named\"") == null);
     // A request whose only name has several definitions gives no block.
-    try testing.expectEqualStrings("", try first_block(arena, &fixture.context, "twice_named", "", null));
+    try testing.expectEqualStrings(
+        "",
+        try first_block(arena, &fixture.context, "twice_named", "", null),
+    );
 }
 
 test "harness explore: a request without a known name gives no block" {
@@ -908,8 +1139,14 @@ test "harness explore: a request without a known name gives no block" {
     try fixture.init();
     defer fixture.deinit();
     const arena = fixture.arena_state.allocator();
-    try testing.expectEqualStrings("", try first_block(arena, &fixture.context, "Fix the bug please.", "", null));
-    try testing.expectEqualStrings("", try first_block(arena, &fixture.context, "Fix missing_name.", "", null));
+    try testing.expectEqualStrings(
+        "",
+        try first_block(arena, &fixture.context, "Fix the bug please.", "", null),
+    );
+    try testing.expectEqualStrings(
+        "",
+        try first_block(arena, &fixture.context, "Fix missing_name.", "", null),
+    );
 }
 
 test "harness explore: the start section holds the bodies, what they use, the test lines and a refs call" {
@@ -938,10 +1175,18 @@ test "harness explore: the start section holds the bodies, what they use, the te
         \\
     ++ HANDOFF_END, try start_section(arena, body, true));
     // Not mapped: no mapped line.
-    try testing.expect(std.mem.find(u8, try start_section(arena, body, false), HANDOFF_MAPPED) == null);
+    try testing.expect(
+        std.mem.find(u8, try start_section(arena, body, false), HANDOFF_MAPPED) == null,
+    );
     // An empty block in a mapped notice still says the map is current.
-    try testing.expectEqualStrings("", try handoff_block(arena, &fixture.context, "Change nothing.", null));
-    try testing.expectEqualStrings(HANDOFF_HEAD ++ HANDOFF_MAPPED ++ HANDOFF_END, try start_section(arena, "", true));
+    try testing.expectEqualStrings(
+        "",
+        try handoff_block(arena, &fixture.context, "Change nothing.", null),
+    );
+    try testing.expectEqualStrings(
+        HANDOFF_HEAD ++ HANDOFF_MAPPED ++ HANDOFF_END,
+        try start_section(arena, "", true),
+    );
     // An empty block and no map: no section.
     try testing.expectEqualStrings("", try start_section(arena, "", false));
 }

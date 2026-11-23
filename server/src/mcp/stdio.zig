@@ -8,15 +8,14 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
-const loop_module = @import("../loop/loop.zig");
-const Loop = loop_module.Loop;
-const Event = loop_module.Event;
-const Token = loop_module.Token;
+const Loop = @import("../loop/loop.zig");
+const Event = Loop.Event;
+const Token = Loop.Token;
 const process = @import("../process/root.zig");
 const Child = process.Child;
 const fd_module = @import("../loop/fd.zig");
 const guard_module = @import("../sandbox/guard.zig");
-const Profile = @import("../sandbox/profile.zig").Profile;
+const Profile = @import("../sandbox/profile.zig");
 const Clock = @import("../clock.zig").Clock;
 const client_module = @import("client.zig");
 const protocol = @import("protocol.zig");
@@ -30,10 +29,10 @@ pub const SERVERS_MAX: u32 = 16;
 /// A waiting read or write checks its stop flag this often.
 pub const POLL_MS: u32 = 10;
 const READ_CHUNK = 64 * 1024;
-const TOKEN_QUIT: Token = SERVERS_MAX * process.child.TOKEN_SPAN;
+const TOKEN_QUIT: Token = SERVERS_MAX * process.Child.TOKEN_SPAN;
 
 comptime {
-    assert(TOKEN_QUIT <= loop_module.TOKEN_MAX);
+    assert(TOKEN_QUIT <= Loop.TOKEN_MAX);
 }
 
 pub const Spawn = struct {
@@ -71,7 +70,14 @@ pub const Host = struct {
 
     /// Starts every server and returns when each one started or failed. `host` must not move
     /// until `deinit`; `spawns` is read only during this call.
-    pub fn start(host: *Host, gpa: std.mem.Allocator, io: std.Io, clock: Clock, spawns: []const Spawn, sandbox: ?Sandbox) error{SystemResources}!void {
+    pub fn start(
+        host: *Host,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        clock: Clock,
+        spawns: []const Spawn,
+        sandbox: ?Sandbox,
+    ) error{SystemResources}!void {
         assert(spawns.len <= SERVERS_MAX);
         host.* = .{ .gpa = gpa, .io = io, .clock = clock, .spawns = spawns, .sandbox = sandbox };
         if (IS_WINDOWS or spawns.len == 0) return;
@@ -126,7 +132,7 @@ pub const Host = struct {
                     running = false;
                     continue;
                 }
-                const index = ev.token / process.child.TOKEN_SPAN;
+                const index = ev.token / process.Child.TOKEN_SPAN;
                 if (index < SERVERS_MAX and host.child_live[index]) host.children[index].handle(ev);
             }
         }
@@ -140,7 +146,7 @@ pub const Host = struct {
         const pair = socket_pair() orelse return;
         var arena_state: std.heap.ArenaAllocator = .init(host.gpa);
         defer arena_state.deinit();
-        var options: process.child.Options = .{
+        var options: process.Child.Options = .{
             .argv = spawn.argv,
             .env = spawn.env,
             .cwd = spawn.cwd,
@@ -159,7 +165,7 @@ pub const Host = struct {
             };
         }
         const child = &host.children[index];
-        child.start(host.gpa, &host.loop, options, @intCast(index * process.child.TOKEN_SPAN));
+        child.start(host.gpa, &host.loop, options, @intCast(index * process.Child.TOKEN_SPAN));
         host.child_live[index] = true;
         fd_module.close(pair[1]);
         if (child.end) |end| {
@@ -228,7 +234,12 @@ pub const LineChannel = struct {
         return @intCast(@min(left, POLL_MS));
     }
 
-    fn send(context: *anyopaque, bytes: []const u8, _: protocol.Outgoing, deadline_ns: u64) Error!void {
+    fn send(
+        context: *anyopaque,
+        bytes: []const u8,
+        _: protocol.Outgoing,
+        deadline_ns: u64,
+    ) Error!void {
         if (IS_WINDOWS) return error.Unsupported;
         const line: *LineChannel = @ptrCast(@alignCast(context));
         if (line.closed) return error.Closed;
@@ -250,7 +261,9 @@ pub const LineChannel = struct {
                     .AGAIN => {
                         const wait = line.wait_ms(deadline_ns);
                         if (wait == 0) return error.Timeout;
-                        var poll_fd = [1]std.c.pollfd{.{ .fd = line.fd, .events = std.c.POLL.OUT, .revents = 0 }};
+                        var poll_fd = [1]std.c.pollfd{
+                            .{ .fd = line.fd, .events = std.c.POLL.OUT, .revents = 0 },
+                        };
                         _ = std.c.poll(&poll_fd, 1, wait);
                     },
                     else => {
@@ -262,7 +275,12 @@ pub const LineChannel = struct {
         }
     }
 
-    fn receive(context: *anyopaque, arena: std.mem.Allocator, deadline_ns: u64, stop: *const std.atomic.Value(bool)) Error![]const u8 {
+    fn receive(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        deadline_ns: u64,
+        stop: *const std.atomic.Value(bool),
+    ) Error![]const u8 {
         if (IS_WINDOWS) return error.Unsupported;
         const line: *LineChannel = @ptrCast(@alignCast(context));
         while (true) {
@@ -278,7 +296,9 @@ pub const LineChannel = struct {
             const wait = line.wait_ms(deadline_ns);
             if (wait == 0) return error.Timeout;
             if (stop.load(.acquire)) return error.Interrupted;
-            var poll_fd = [1]std.c.pollfd{.{ .fd = line.fd, .events = std.c.POLL.IN, .revents = 0 }};
+            var poll_fd = [1]std.c.pollfd{
+                .{ .fd = line.fd, .events = std.c.POLL.IN, .revents = 0 },
+            };
             if (std.c.poll(&poll_fd, 1, wait) <= 0) continue;
             try line.pending.ensureUnusedCapacity(line.gpa, READ_CHUNK);
             const free = line.pending.unusedCapacitySlice();
@@ -304,7 +324,7 @@ pub const LineChannel = struct {
         if (text.len > 0 and text[text.len - 1] == '\r') text = text[0 .. text.len - 1];
         const copy = arena.dupe(u8, text) catch return error.OutOfMemory;
         const rest = items.len - end - 1;
-        std.mem.copyForwards(u8, items[0..rest], items[end + 1 ..]);
+        @memmove(items[0..rest], items[end + 1 ..]);
         line.pending.shrinkRetainingCapacity(rest);
         return copy;
     }

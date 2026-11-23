@@ -11,7 +11,8 @@
 //! - the child starts under the shells' sandbox profile, with the network on and Claude's own
 //!   config trees writable.
 //! The child starts at the session's open; a start failure is kept, and the next prompt tries
-//! one new start: the prompt fails only when that start fails too. Claude's session id is kept (the `SessionKeep` seam) and given back with
+//! one new start: the prompt fails only when that start fails too. Claude's session id is kept (the
+//! `SessionKeep` seam) and given back with
 //! `--resume` to the next child: a crash ends the child, and the next prompt starts a new one.
 //! A cancel sends Claude's interrupt control request; only a child that does not end its turn
 //! within `interrupt_wait_ms` is ended.
@@ -27,7 +28,7 @@ const policy_layers = @import("../policy/layers.zig");
 const Clock = @import("../clock.zig").Clock;
 const secret_mask = @import("../agent/secret_mask.zig");
 const claude_settings = @import("claude_settings.zig");
-const plugin_registry = @import("../plugin/registry.zig");
+const Registry = @import("../plugin/registry.zig");
 
 const IS_WINDOWS = builtin.os.tag == .windows;
 const Fd = stdio.Fd;
@@ -54,9 +55,24 @@ pub const PROVIDER = "claude-code";
 pub const WINDOW: i64 = 200_000;
 /// The models that Claude Code runs (`claude-code/<id>`): the aliases of its `--model`.
 pub const MODELS = [_]agent_module.Model{
-    .{ .provider = PROVIDER, .id = "sonnet", .name = "Claude Sonnet (Claude Code)", .context_window = WINDOW },
-    .{ .provider = PROVIDER, .id = "opus", .name = "Claude Opus (Claude Code)", .context_window = WINDOW },
-    .{ .provider = PROVIDER, .id = "haiku", .name = "Claude Haiku (Claude Code)", .context_window = WINDOW },
+    .{
+        .provider = PROVIDER,
+        .id = "sonnet",
+        .name = "Claude Sonnet (Claude Code)",
+        .context_window = WINDOW,
+    },
+    .{
+        .provider = PROVIDER,
+        .id = "opus",
+        .name = "Claude Opus (Claude Code)",
+        .context_window = WINDOW,
+    },
+    .{
+        .provider = PROVIDER,
+        .id = "haiku",
+        .name = "Claude Haiku (Claude Code)",
+        .context_window = WINDOW,
+    },
 };
 /// The model id that a claude-code session shows before Claude names its own: Claude's
 /// `--model` alias of its default.
@@ -65,7 +81,8 @@ pub const MISSING_TEXT = "Claude Code did not start: Claude Code (claude) is not
     "Install it and log in (claude auth login), then send the prompt again.";
 const START_FAILED_TEXT = "Claude Code did not start";
 const UNSUPPORTED_TEXT = "Claude Code did not start: this system cannot run the claude child yet";
-const SETTINGS_FAILED_TEXT = "Claude Code did not start: ymir's policy settings file was not written";
+const SETTINGS_FAILED_TEXT =
+    "Claude Code did not start: ymir's policy settings file was not written";
 const ENDED_TEXT = "Claude Code ended before the turn was done";
 const WRITE_FAILED_TEXT = "Claude Code did not take the input: its stdin is closed";
 const LINE_LIMIT_TEXT = "Claude Code sent a line over the size limit";
@@ -115,12 +132,33 @@ pub fn permission_mode_of(mode: policy_layers.Mode, bypass_off: bool) Permission
 /// The argv of the claude child, in Claude's flag order. `exe`: the program; `settings`: the
 /// settings file (empty: none); `bypass_off`: the settings disable the bypass mode;
 /// `tree_trusted`: false reads only the user's settings and no MCP config of the tree.
-pub fn claude_argv(buffer: *[ARGV_MAX][]const u8, exe: []const u8, settings: []const u8, bypass_off: bool, mode: ?PermissionMode, model: []const u8, resume_id: []const u8, tree_trusted: bool) []const []const u8 {
+pub fn claude_argv(
+    buffer: *[ARGV_MAX][]const u8,
+    exe: []const u8,
+    settings: []const u8,
+    bypass_off: bool,
+    mode: ?PermissionMode,
+    model: []const u8,
+    resume_id: []const u8,
+    tree_trusted: bool,
+) []const []const u8 {
     var list: std.ArrayList([]const u8) = .initBuffer(buffer);
-    list.appendSliceAssumeCapacity(&.{ exe, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-prompt-tool", "stdio" });
+    list.appendSliceAssumeCapacity(&.{
+        exe,
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--permission-prompt-tool",
+        "stdio",
+    });
     // An untrusted tree's project and local Claude settings (their hooks run commands), its
     // CLAUDE.md and its .mcp.json do not load.
-    if (!tree_trusted) list.appendSliceAssumeCapacity(&.{ "--setting-sources", "user", "--strict-mcp-config" });
+    if (!tree_trusted)
+        list.appendSliceAssumeCapacity(&.{ "--setting-sources", "user", "--strict-mcp-config" });
     if (settings.len > 0) list.appendSliceAssumeCapacity(&.{ "--settings", settings });
     if (!bypass_off) list.appendAssumeCapacity("--allow-dangerously-skip-permissions");
     if (mode) |value| list.appendSliceAssumeCapacity(&.{ "--permission-mode", @tagName(value) });
@@ -135,7 +173,7 @@ pub const Route = enum { native, child };
 
 /// The route of a claude-code session with the published plugin set `entries`: native when an
 /// enabled provider plugin has the `claude-subscription` strategy.
-pub fn route_of(entries: []const plugin_registry.Entry) Route {
+pub fn route_of(entries: []const Registry.Entry) Route {
     for (entries) |entry| {
         if (entry.descriptor != .provider) continue;
         const strategy = entry.descriptor.provider.credential_strategy orelse continue;
@@ -155,7 +193,7 @@ pub const BackendAgent = struct {
     native: agent_module.Agent,
     claude: *ClaudeAgent,
     /// The published plugin set; null: no plugins, so the child route.
-    registry: ?*const plugin_registry.Registry = null,
+    registry: ?*const Registry = null,
     /// The registry generation of `route`; null: not settled yet.
     generation: ?u32 = null,
 
@@ -183,7 +221,21 @@ pub const BackendAgent = struct {
         }
     }
 
-    const vtable: agent_module.Agent.VTable = .{ .prompt = forward_prompt, .steer = forward_steer, .abort = forward_abort, .next = forward_next, .answer = forward_answer, .stats = forward_stats, .select_model = forward_select_model, .models = forward_models, .usable = forward_usable, .selected = forward_selected, .capture = forward_capture, .payload = forward_payload, .notice = forward_notice };
+    const vtable: agent_module.Agent.VTable = .{
+        .prompt = forward_prompt,
+        .steer = forward_steer,
+        .abort = forward_abort,
+        .next = forward_next,
+        .answer = forward_answer,
+        .stats = forward_stats,
+        .select_model = forward_select_model,
+        .models = forward_models,
+        .usable = forward_usable,
+        .selected = forward_selected,
+        .capture = forward_capture,
+        .payload = forward_payload,
+        .notice = forward_notice,
+    };
 
     fn from(context: *anyopaque) *BackendAgent {
         return @ptrCast(@alignCast(context));
@@ -227,7 +279,10 @@ pub const BackendAgent = struct {
         return from(context).current().capture();
     }
 
-    fn forward_payload(context: *anyopaque, arena: std.mem.Allocator) error{OutOfMemory}![]const u8 {
+    fn forward_payload(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+    ) error{OutOfMemory}![]const u8 {
         return from(context).current().payload(arena);
     }
 
@@ -243,7 +298,10 @@ pub const BackendAgent = struct {
     }
 
     /// A claude-code session lists Claude's models on both routes.
-    fn forward_models(context: *anyopaque, arena: std.mem.Allocator) error{OutOfMemory}![]const agent_module.Model {
+    fn forward_models(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+    ) error{OutOfMemory}![]const agent_module.Model {
         const backend_agent = from(context);
         return switch (backend_agent.backend) {
             .ymir, .fake => backend_agent.native.models(arena),
@@ -251,7 +309,11 @@ pub const BackendAgent = struct {
         };
     }
 
-    fn forward_usable(context: *anyopaque, arena: std.mem.Allocator, model: []const u8) error{OutOfMemory}!bool {
+    fn forward_usable(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        model: []const u8,
+    ) error{OutOfMemory}!bool {
         const backend_agent = from(context);
         return switch (backend_agent.backend) {
             .ymir, .fake => backend_agent.native.usable(arena, model),
@@ -421,7 +483,12 @@ pub const ClaudeAgent = struct {
         claude.mode = next_mode;
         if (!claude.live) return;
         var buffer: [256]u8 = undefined;
-        const line = std.fmt.bufPrint(&buffer, "{{\"type\":\"control_request\",\"request_id\":\"ymir-mode-{d}\",\"request\":{{\"subtype\":\"set_permission_mode\",\"mode\":\"{s}\"}}}}", .{ claude.clock.wall_ms(), @tagName(next_mode) }) catch unreachable;
+        const line = std.mem.print(
+            &buffer,
+            "{{\"type\":\"control_request\",\"request_id\":\"ymir-mode-{d}\",\"request\":{{\"sub" ++
+                "type\":\"set_permission_mode\",\"mode\":\"{s}\"}}}}",
+            .{ claude.clock.wall_ms(), @tagName(next_mode) },
+        ) catch unreachable;
         claude.send(line) catch |err| switch (err) {
             error.Closed => {},
         };
@@ -448,7 +515,15 @@ pub const ClaudeAgent = struct {
         claude.stop_child();
     }
 
-    const vtable: agent_module.Agent.VTable = .{ .prompt = prompt, .steer = steer, .abort = abort, .next = next, .answer = answer, .stats = stats, .select_model = select_model };
+    const vtable: agent_module.Agent.VTable = .{
+        .prompt = prompt,
+        .steer = steer,
+        .abort = abort,
+        .next = next,
+        .answer = answer,
+        .stats = stats,
+        .select_model = select_model,
+    };
 
     fn from(context: *anyopaque) *ClaudeAgent {
         return @ptrCast(@alignCast(context));
@@ -470,7 +545,11 @@ pub const ClaudeAgent = struct {
         if (!claude.live or id.len == 0) return;
         var line: std.Io.Writer.Allocating = .init(claude.gpa);
         defer line.deinit();
-        line.writer.print("{{\"type\":\"control_request\",\"request_id\":\"ymir-model-{d}\",\"request\":{{\"subtype\":\"set_model\",\"model\":{f}}}}}", .{ claude.clock.wall_ms(), std.json.fmt(id, .{}) }) catch return error.OutOfMemory;
+        line.writer.print(
+            "{{\"type\":\"control_request\",\"request_id\":\"ymir-model-{d}\",\"request\":{{\"su" ++
+                "btype\":\"set_model\",\"model\":{f}}}}}",
+            .{ claude.clock.wall_ms(), std.json.fmt(id, .{}) },
+        ) catch return error.OutOfMemory;
         claude.send(line.written()) catch |err| switch (err) {
             error.Closed => {},
         };
@@ -478,7 +557,10 @@ pub const ClaudeAgent = struct {
 
     fn stats(context: *anyopaque) agent_module.Stats {
         const claude = from(context);
-        const model = if (claude.model.items.len > 0) claude.model.items else claude.init_model.items;
+        const model = if (claude.model.items.len > 0)
+            claude.model.items
+        else
+            claude.init_model.items;
         return .{ .provider = PROVIDER, .model = model, .context_window = WINDOW };
     }
 
@@ -535,7 +617,7 @@ pub const ClaudeAgent = struct {
         if (claude.steer_count == 0) return;
         const size = 2 + claude.first_steer().len;
         const rest = claude.steers.items.len - size;
-        std.mem.copyForwards(u8, claude.steers.items[0..rest], claude.steers.items[size..]);
+        @memmove(claude.steers.items[0..rest], claude.steers.items[size..]);
         claude.steers.shrinkRetainingCapacity(rest);
         claude.steer_count -= 1;
     }
@@ -551,7 +633,11 @@ pub const ClaudeAgent = struct {
     fn warn_steers(claude: *ClaudeAgent) error{OutOfMemory}!void {
         const arena = claude.arena.allocator();
         while (claude.steer_count > 0) {
-            claude.push(.{ .warning = try std.mem.concat(arena, u8, &.{ STEER_LOST_TEXT, claude.first_steer() }) });
+            claude.push(.{ .warning = try std.mem.concat(
+                arena,
+                u8,
+                &.{ STEER_LOST_TEXT, claude.first_steer() },
+            ) });
             claude.drop_steer();
         }
     }
@@ -569,7 +655,12 @@ pub const ClaudeAgent = struct {
         claude.stop_check();
         if (!claude.live) return true;
         var buffer: [160]u8 = undefined;
-        const line = std.fmt.bufPrint(&buffer, "{{\"type\":\"control_request\",\"request_id\":\"ymir-interrupt-{d}\",\"request\":{{\"subtype\":\"interrupt\"}}}}", .{claude.clock.wall_ms()}) catch unreachable;
+        const line = std.mem.print(
+            &buffer,
+            "{{\"type\":\"control_request\",\"request_id\":\"ymir-interrupt-{d}\",\"request\":{" ++
+                "{\"subtype\":\"interrupt\"}}}}",
+            .{claude.clock.wall_ms()},
+        ) catch unreachable;
         claude.send(line) catch {
             claude.stop_child();
             return true;
@@ -590,7 +681,11 @@ pub const ClaudeAgent = struct {
                 return;
             }
             if (IS_WINDOWS or !claude.live or claude.clock.wall_ms() >= deadline) break;
-            var poll_fd = [1]std.c.pollfd{.{ .fd = claude.fd, .events = std.c.POLL.IN, .revents = 0 }};
+            var poll_fd = [1]std.c.pollfd{.{
+                .fd = claude.fd,
+                .events = std.c.POLL.IN,
+                .revents = 0,
+            }};
             _ = std.c.poll(&poll_fd, 1, POLL_MS);
         }
         claude.stop_child();
@@ -606,21 +701,36 @@ pub const ClaudeAgent = struct {
             const line = try claude.take_line(arena) orelse break;
             if (try claude.drop_line(arena, line)) return true;
         }
-        if (claude.pending.items.len > LINE_BYTES_MAX or (lines == 0 and claude.closed)) claude.stop_child();
+        if (claude.pending.items.len > LINE_BYTES_MAX or (lines == 0 and
+            claude.closed)) claude.stop_child();
         return false;
     }
 
     /// One line of an interrupted turn: the session id is kept, a permission prompt is
     /// denied, the rest is dropped. True: Claude's result line, the end of the turn.
-    fn drop_line(claude: *ClaudeAgent, arena: std.mem.Allocator, line: []const u8) error{OutOfMemory}!bool {
-        const value = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch |err| switch (err) {
+    fn drop_line(
+        claude: *ClaudeAgent,
+        arena: std.mem.Allocator,
+        line: []const u8,
+    ) error{OutOfMemory}!bool {
+        const value = std.json.parseFromSliceLeaky(
+            std.json.Value,
+            arena,
+            line,
+            .{},
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return false,
         };
         const object = object_of(value) orelse return false;
-        const line_type = std.meta.stringToEnum(LineType, string_of(object.get("type")) orelse return false) orelse return false;
+        const line_type = std.meta.stringToEnum(
+            LineType,
+            string_of(object.get("type")) orelse return false,
+        ) orelse return false;
         switch (line_type) {
-            .system => try claude.keep_session(string_of(object.get("session_id")) orelse return false),
+            .system => try claude.keep_session(
+                string_of(object.get("session_id")) orelse return false,
+            ),
             .result => return true,
             .control_request => {
                 const request_id = string_of(object.get("request_id")) orelse return false;
@@ -641,7 +751,12 @@ pub const ClaudeAgent = struct {
         const claude = from(context);
         if (!std.mem.eql(u8, call_id, claude.ask_call.items)) return;
         const behavior: Behavior = if (allow) .allow else .deny;
-        claude.send_permission(claude.ask_request.items, behavior, claude.ask_input.items, USER_DENIED_TEXT) catch |err| std.log.warn("claude: the answer was not sent: {t}", .{err});
+        claude.send_permission(
+            claude.ask_request.items,
+            behavior,
+            claude.ask_input.items,
+            USER_DENIED_TEXT,
+        ) catch |err| std.log.warn("claude: the answer was not sent: {t}", .{err});
         claude.clear_ask();
     }
 
@@ -716,7 +831,7 @@ pub const ClaudeAgent = struct {
         const end = std.mem.findScalar(u8, claude.pending.items, '\n') orelse return null;
         const line = try arena.dupe(u8, std.mem.trimEnd(u8, claude.pending.items[0..end], "\r"));
         const rest = claude.pending.items.len - end - 1;
-        std.mem.copyForwards(u8, claude.pending.items[0..rest], claude.pending.items[end + 1 ..]);
+        @memmove(claude.pending.items[0..rest], claude.pending.items[end + 1 ..]);
         claude.pending.shrinkRetainingCapacity(rest);
         return line;
     }
@@ -743,14 +858,26 @@ pub const ClaudeAgent = struct {
         }
     }
 
-    fn handle_line(claude: *ClaudeAgent, arena: std.mem.Allocator, line: []const u8) error{OutOfMemory}!void {
-        const value = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch |err| switch (err) {
+    fn handle_line(
+        claude: *ClaudeAgent,
+        arena: std.mem.Allocator,
+        line: []const u8,
+    ) error{OutOfMemory}!void {
+        const value = std.json.parseFromSliceLeaky(
+            std.json.Value,
+            arena,
+            line,
+            .{},
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             // Not JSON: Claude's own log text; nothing for the session.
             else => return,
         };
         const object = object_of(value) orelse return;
-        const line_type = std.meta.stringToEnum(LineType, string_of(object.get("type")) orelse return) orelse return;
+        const line_type = std.meta.stringToEnum(
+            LineType,
+            string_of(object.get("type")) orelse return,
+        ) orelse return;
         switch (line_type) {
             .system => {
                 if (string_of(object.get("model"))) |model| {
@@ -776,7 +903,8 @@ pub const ClaudeAgent = struct {
                 // Claude answers in order: the prompt first, then each steer.
                 if (claude.prompt_answered) claude.drop_steer() else claude.prompt_answered = true;
                 if (object.get("is_error")) |flag| if (flag == .bool and flag.bool) {
-                    const text = string_of(object.get("result")) orelse string_of(object.get("subtype")) orelse "Claude Code failed";
+                    const text = string_of(object.get("result")) orelse
+                        string_of(object.get("subtype")) orelse "Claude Code failed";
                     claude.push(.{ .failure = text });
                     return;
                 };
@@ -792,13 +920,20 @@ pub const ClaudeAgent = struct {
         claude.keep.keep(id);
     }
 
-    fn assistant_message(claude: *ClaudeAgent, arena: std.mem.Allocator, object: std.json.ObjectMap) error{OutOfMemory}!void {
+    fn assistant_message(
+        claude: *ClaudeAgent,
+        arena: std.mem.Allocator,
+        object: std.json.ObjectMap,
+    ) error{OutOfMemory}!void {
         const message = object_of(object.get("message") orelse return) orelse return;
         const content = message.get("content") orelse return;
         if (content != .array) return;
         for (content.array.items) |item| {
             const block = object_of(item) orelse continue;
-            const block_type = std.meta.stringToEnum(BlockType, string_of(block.get("type")) orelse continue) orelse continue;
+            const block_type = std.meta.stringToEnum(
+                BlockType,
+                string_of(block.get("type")) orelse continue,
+            ) orelse continue;
             switch (block_type) {
                 .text => {
                     const text = string_of(block.get("text")) orelse continue;
@@ -809,41 +944,76 @@ pub const ClaudeAgent = struct {
                 .tool_use => claude.push(.{ .tool_start = .{
                     .call_id = string_of(block.get("id")) orelse "",
                     .name = string_of(block.get("name")) orelse "",
-                    .args = try std.json.Stringify.valueAlloc(arena, block.get("input") orelse .null, .{}),
+                    .args = try std.json.Stringify.valueAlloc(
+                        arena,
+                        block.get("input") orelse .null,
+                        .{},
+                    ),
                 } }),
                 .tool_result => {},
             }
         }
     }
 
-    fn tool_results(claude: *ClaudeAgent, arena: std.mem.Allocator, object: std.json.ObjectMap) error{OutOfMemory}!void {
+    fn tool_results(
+        claude: *ClaudeAgent,
+        arena: std.mem.Allocator,
+        object: std.json.ObjectMap,
+    ) error{OutOfMemory}!void {
         const message = object_of(object.get("message") orelse return) orelse return;
         const content = message.get("content") orelse return;
         if (content != .array) return;
         claude.config.secrets_refresh.run();
         for (content.array.items) |item| {
             const block = object_of(item) orelse continue;
-            const block_type = std.meta.stringToEnum(BlockType, string_of(block.get("type")) orelse continue) orelse continue;
+            const block_type = std.meta.stringToEnum(
+                BlockType,
+                string_of(block.get("type")) orelse continue,
+            ) orelse continue;
             if (block_type != .tool_result) continue;
             const result = block.get("content") orelse .null;
-            const raw = string_of(result) orelse try std.json.Stringify.valueAlloc(arena, result, .{});
+            const raw = string_of(result) orelse try std.json.Stringify.valueAlloc(
+                arena,
+                result,
+                .{},
+            );
             // Claude's own model saw the result; the session and the event log get it masked.
             const output = (try secret_mask.mask(arena, raw, claude.config.secrets)).text;
-            const is_error = if (block.get("is_error")) |flag| flag == .bool and flag.bool else false;
-            claude.push(.{ .tool_end = .{ .call_id = string_of(block.get("tool_use_id")) orelse "", .output = output, .is_error = is_error } });
+            const is_error = if (block.get("is_error")) |flag| flag == .bool and
+                flag.bool else false;
+            claude.push(.{ .tool_end = .{
+                .call_id = string_of(block.get("tool_use_id")) orelse "",
+                .output = output,
+                .is_error = is_error,
+            } });
         }
     }
 
     /// Claude's permission prompt: the policy check answers it, or the user does.
-    fn control_request(claude: *ClaudeAgent, arena: std.mem.Allocator, object: std.json.ObjectMap) error{OutOfMemory}!void {
+    fn control_request(
+        claude: *ClaudeAgent,
+        arena: std.mem.Allocator,
+        object: std.json.ObjectMap,
+    ) error{OutOfMemory}!void {
         const request_id = string_of(object.get("request_id")) orelse return;
         const request = object_of(object.get("request") orelse return) orelse return;
         const Subtype = enum { can_use_tool };
-        _ = std.meta.stringToEnum(Subtype, string_of(request.get("subtype")) orelse return) orelse return;
+        _ = std.meta.stringToEnum(
+            Subtype,
+            string_of(request.get("subtype")) orelse return,
+        ) orelse return;
         const tool_name = string_of(request.get("tool_name")) orelse "";
         const tool_use_id = string_of(request.get("tool_use_id")) orelse request_id;
-        const input = if (request.get("input")) |value| try std.json.Stringify.valueAlloc(arena, value, .{}) else "{}";
-        const mapped = try tool_call_of(arena, tool_name, tool_use_id, request.get("input") orelse .null);
+        const input = if (request.get("input")) |value|
+            try std.json.Stringify.valueAlloc(arena, value, .{})
+        else
+            "{}";
+        const mapped = try tool_call_of(
+            arena,
+            tool_name,
+            tool_use_id,
+            request.get("input") orelse .null,
+        );
         if (mapped.checked) return claude.start_check(arena, request_id, input, mapped.call);
         const ask: agent_module.GateResult = .{ .ask = .{
             .call_id = tool_use_id,
@@ -952,14 +1122,30 @@ pub const ClaudeAgent = struct {
 
     /// The control response to permission prompt `request_id`. A failed write shows as the
     /// end of the stream.
-    fn send_permission(claude: *ClaudeAgent, request_id: []const u8, behavior: Behavior, input: []const u8, message: []const u8) error{OutOfMemory}!void {
+    fn send_permission(
+        claude: *ClaudeAgent,
+        request_id: []const u8,
+        behavior: Behavior,
+        input: []const u8,
+        message: []const u8,
+    ) error{OutOfMemory}!void {
         var line: std.Io.Writer.Allocating = .init(claude.gpa);
         defer line.deinit();
         const writer = &line.writer;
-        writer.print("{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":{f},\"response\":{{\"behavior\":\"{s}\"", .{ std.json.fmt(request_id, .{}), @tagName(behavior) }) catch return error.OutOfMemory;
+        writer.print(
+            "{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id" ++
+                "\":{f},\"response\":{{\"behavior\":\"{s}\"",
+            .{ std.json.fmt(request_id, .{}), @tagName(behavior) },
+        ) catch return error.OutOfMemory;
         switch (behavior) {
-            .allow => writer.print(",\"updatedInput\":{s}", .{if (input.len > 0) input else "{}"}) catch return error.OutOfMemory,
-            .deny => writer.print(",\"message\":{f}", .{std.json.fmt(message, .{})}) catch return error.OutOfMemory,
+            .allow => writer.print(
+                ",\"updatedInput\":{s}",
+                .{if (input.len > 0) input else "{}"},
+            ) catch return error.OutOfMemory,
+            .deny => writer.print(
+                ",\"message\":{f}",
+                .{std.json.fmt(message, .{})},
+            ) catch return error.OutOfMemory,
         }
         writer.writeAll("}}}") catch return error.OutOfMemory;
         claude.send(line.written()) catch |err| switch (err) {
@@ -970,7 +1156,10 @@ pub const ClaudeAgent = struct {
     fn send_user(claude: *ClaudeAgent, text: []const u8) error{OutOfMemory}!void {
         var line: std.Io.Writer.Allocating = .init(claude.gpa);
         defer line.deinit();
-        line.writer.print("{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":{f}}}}}", .{std.json.fmt(text, .{})}) catch return error.OutOfMemory;
+        line.writer.print(
+            "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":{f}}}}}",
+            .{std.json.fmt(text, .{})},
+        ) catch return error.OutOfMemory;
         claude.send(line.written()) catch {
             claude.stop_child();
             return claude.fail(WRITE_FAILED_TEXT);
@@ -998,7 +1187,11 @@ pub const ClaudeAgent = struct {
                     .AGAIN => {
                         waits += 1;
                         if (waits * POLL_MS > SEND_WAIT_MS) return error.Closed;
-                        var poll_fd = [1]std.c.pollfd{.{ .fd = claude.fd, .events = std.c.POLL.OUT, .revents = 0 }};
+                        var poll_fd = [1]std.c.pollfd{.{
+                            .fd = claude.fd,
+                            .events = std.c.POLL.OUT,
+                            .revents = 0,
+                        }};
                         _ = std.c.poll(&poll_fd, 1, POLL_MS);
                     },
                     else => return error.Closed,
@@ -1016,15 +1209,42 @@ pub const ClaudeAgent = struct {
         const arena = scratch.allocator();
         // Under the sandbox wrapper a missing program would start (the wrapper) and end at
         // once: look for it first.
-        const exe = try lsp_config.find_program(arena, claude.io, claude.config.path_env, claude.config.exe) orelse return MISSING_TEXT;
+        const exe = try lsp_config.find_program(
+            arena,
+            claude.io,
+            claude.config.path_env,
+            claude.config.exe,
+        ) orelse return MISSING_TEXT;
         const settings_path = if (claude.settings.len > 0) claude.config.settings_path else "";
         if (settings_path.len > 0) {
-            std.Io.Dir.cwd().writeFile(claude.io, .{ .sub_path = settings_path, .data = claude.settings }) catch return SETTINGS_FAILED_TEXT;
+            std.Io.Dir.cwd().writeFile(
+                claude.io,
+                .{ .sub_path = settings_path, .data = claude.settings },
+            ) catch return SETTINGS_FAILED_TEXT;
         }
         var argv_buffer: [ARGV_MAX][]const u8 = undefined;
-        const argv = claude_argv(&argv_buffer, exe, settings_path, claude.bypass_off, claude.mode, claude.model.items, claude.session_id.items, claude.tree_trusted);
-        const spawn: stdio.Spawn = .{ .argv = argv, .env = claude.config.env, .cwd = claude.config.cwd };
-        claude.host.start(claude.gpa, claude.io, claude.clock, &.{spawn}, claude.config.sandbox) catch return START_FAILED_TEXT;
+        const argv = claude_argv(
+            &argv_buffer,
+            exe,
+            settings_path,
+            claude.bypass_off,
+            claude.mode,
+            claude.model.items,
+            claude.session_id.items,
+            claude.tree_trusted,
+        );
+        const spawn: stdio.Spawn = .{
+            .argv = argv,
+            .env = claude.config.env,
+            .cwd = claude.config.cwd,
+        };
+        claude.host.start(
+            claude.gpa,
+            claude.io,
+            claude.clock,
+            &.{spawn},
+            claude.config.sandbox,
+        ) catch return START_FAILED_TEXT;
         const fd = claude.host.socket(0) orelse {
             claude.host.deinit();
             return START_FAILED_TEXT;
@@ -1057,7 +1277,11 @@ const Check = struct {
     call_id: []const u8,
 };
 
-fn replace(gpa: std.mem.Allocator, list: *std.ArrayList(u8), text: []const u8) error{OutOfMemory}!void {
+fn replace(
+    gpa: std.mem.Allocator,
+    list: *std.ArrayList(u8),
+    text: []const u8,
+) error{OutOfMemory}!void {
     list.clearRetainingCapacity();
     try list.appendSlice(gpa, text);
 }
@@ -1084,25 +1308,41 @@ const Mapped = struct { call: agent_module.ToolCall, checked: bool };
 /// The ymir form of a Claude tool call: Read, Write, Edit, MultiEdit, Bash, Grep, Glob and LS
 /// become ymir's tools for the policy check; Task and Agent become `subagent`; any other tool
 /// keeps Claude's name and raw input.
-fn tool_call_of(arena: std.mem.Allocator, name: []const u8, id: []const u8, input: std.json.Value) error{OutOfMemory}!Mapped {
-    const raw: Mapped = .{ .call = .{ .id = id, .name = name, .args = try std.json.Stringify.valueAlloc(arena, input, .{}) }, .checked = false };
+fn tool_call_of(
+    arena: std.mem.Allocator,
+    name: []const u8,
+    id: []const u8,
+    input: std.json.Value,
+) error{OutOfMemory}!Mapped {
+    const raw: Mapped = .{ .call = .{
+        .id = id,
+        .name = name,
+        .args = try std.json.Stringify.valueAlloc(arena, input, .{}),
+    }, .checked = false };
     const tool = std.meta.stringToEnum(ClaudeTool, name) orelse return raw;
     const fields = object_of(input) orelse return raw;
     const ymir_name: []const u8, const key: []const u8, const value: []const u8 = switch (tool) {
         .Bash => .{ "bash", "command", string_of(fields.get("command")) orelse return raw },
         .Read => .{ "read", "path", string_of(fields.get("file_path")) orelse return raw },
-        .Edit, .MultiEdit => .{ "edit", "path", string_of(fields.get("file_path")) orelse return raw },
+        .Edit, .MultiEdit => .{
+            "edit",
+            "path",
+            string_of(fields.get("file_path")) orelse return raw,
+        },
         .Write => .{ "write", "path", string_of(fields.get("file_path")) orelse return raw },
         .Glob => .{ "find", "path", string_of(fields.get("path")) orelse "." },
         .Grep => .{ "grep", "path", string_of(fields.get("path")) orelse "." },
         .LS => .{ "ls", "path", string_of(fields.get("path")) orelse "." },
         .Task, .Agent => {
             // Claude's subagents are not ymir's workers: no rule applies to them.
-            const args = try std.fmt.allocPrint(arena, "{{\"task\":{f},\"agent\":{f}}}", .{ std.json.fmt(string_of(fields.get("prompt")) orelse "", .{}), std.json.fmt(string_of(fields.get("subagent_type")) orelse "", .{}) });
+            const args = try arena.print("{{\"task\":{f},\"agent\":{f}}}", .{ std.json.fmt(
+                string_of(fields.get("prompt")) orelse "",
+                .{},
+            ), std.json.fmt(string_of(fields.get("subagent_type")) orelse "", .{}) });
             return .{ .call = .{ .id = id, .name = "subagent", .args = args }, .checked = false };
         },
     };
-    const args = try std.fmt.allocPrint(arena, "{{\"{s}\":{f}}}", .{ key, std.json.fmt(value, .{}) });
+    const args = try arena.print("{{\"{s}\":{f}}}", .{ key, std.json.fmt(value, .{}) });
     return .{ .call = .{ .id = id, .name = ymir_name, .args = args }, .checked = true };
 }
 
@@ -1110,45 +1350,89 @@ fn tool_call_of(arena: std.mem.Allocator, name: []const u8, id: []const u8, inpu
 fn mapped_test(arena: std.mem.Allocator, name: []const u8, input_json: []const u8) ![]const u8 {
     const input = try std.json.parseFromSliceLeaky(std.json.Value, arena, input_json, .{});
     const mapped = try tool_call_of(arena, name, "t1", input);
-    return std.fmt.allocPrint(arena, "{s} {s} {}", .{ mapped.call.name, mapped.call.args, mapped.checked });
+    return arena.print("{s} {s} {}", .{ mapped.call.name, mapped.call.args, mapped.checked });
 }
 
 test "runner claude: tool map: Task becomes subagent with its task and agent" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
-    try std.testing.expectEqualStrings("subagent {\"task\":\"find x\",\"agent\":\"Explore\"} false", try mapped_test(arena_state.allocator(), "Task", "{\"prompt\":\"find x\",\"subagent_type\":\"Explore\"}"));
+    try std.testing.expectEqualStrings(
+        "subagent {\"task\":\"find x\",\"agent\":\"Explore\"} false",
+        try mapped_test(
+            arena_state.allocator(),
+            "Task",
+            "{\"prompt\":\"find x\",\"subagent_type\":\"Explore\"}",
+        ),
+    );
 }
 
 test "runner claude: tool map: Agent becomes subagent" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
-    try std.testing.expectEqualStrings("subagent {\"task\":\"go\",\"agent\":\"\"} false", try mapped_test(arena_state.allocator(), "Agent", "{\"prompt\":\"go\"}"));
+    try std.testing.expectEqualStrings(
+        "subagent {\"task\":\"go\",\"agent\":\"\"} false",
+        try mapped_test(arena_state.allocator(), "Agent", "{\"prompt\":\"go\"}"),
+    );
 }
 
 test "runner claude: tool map: NotebookEdit is not mapped: it keeps its name and raw input" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
-    try std.testing.expectEqualStrings("NotebookEdit {\"notebook_path\":\"/p/a.ipynb\"} false", try mapped_test(arena_state.allocator(), "NotebookEdit", "{\"notebook_path\":\"/p/a.ipynb\"}"));
+    try std.testing.expectEqualStrings(
+        "NotebookEdit {\"notebook_path\":\"/p/a.ipynb\"} false",
+        try mapped_test(
+            arena_state.allocator(),
+            "NotebookEdit",
+            "{\"notebook_path\":\"/p/a.ipynb\"}",
+        ),
+    );
 }
 
 test "runner claude: tool map: another tool keeps its name and raw input" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
-    try std.testing.expectEqualStrings("WebFetch {\"url\":\"https://a\"} false", try mapped_test(arena_state.allocator(), "WebFetch", "{\"url\":\"https://a\"}"));
+    try std.testing.expectEqualStrings(
+        "WebFetch {\"url\":\"https://a\"} false",
+        try mapped_test(arena_state.allocator(), "WebFetch", "{\"url\":\"https://a\"}"),
+    );
 }
 
 test "runner claude: tool map: Read, Write, Edit, MultiEdit, Bash, Grep, Glob and LS go to the policy check" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try std.testing.expectEqualStrings("read {\"path\":\"/p/a\"} true", try mapped_test(arena, "Read", "{\"file_path\":\"/p/a\"}"));
-    try std.testing.expectEqualStrings("write {\"path\":\"/p/a\"} true", try mapped_test(arena, "Write", "{\"file_path\":\"/p/a\"}"));
-    try std.testing.expectEqualStrings("edit {\"path\":\"/p/a\"} true", try mapped_test(arena, "Edit", "{\"file_path\":\"/p/a\"}"));
-    try std.testing.expectEqualStrings("edit {\"path\":\"/p/a\"} true", try mapped_test(arena, "MultiEdit", "{\"file_path\":\"/p/a\"}"));
-    try std.testing.expectEqualStrings("bash {\"command\":\"ls\"} true", try mapped_test(arena, "Bash", "{\"command\":\"ls\"}"));
-    try std.testing.expectEqualStrings("grep {\"path\":\".\"} true", try mapped_test(arena, "Grep", "{\"pattern\":\"x\"}"));
-    try std.testing.expectEqualStrings("find {\"path\":\"/p\"} true", try mapped_test(arena, "Glob", "{\"path\":\"/p\"}"));
-    try std.testing.expectEqualStrings("ls {\"path\":\"/p\"} true", try mapped_test(arena, "LS", "{\"path\":\"/p\"}"));
+    try std.testing.expectEqualStrings(
+        "read {\"path\":\"/p/a\"} true",
+        try mapped_test(arena, "Read", "{\"file_path\":\"/p/a\"}"),
+    );
+    try std.testing.expectEqualStrings(
+        "write {\"path\":\"/p/a\"} true",
+        try mapped_test(arena, "Write", "{\"file_path\":\"/p/a\"}"),
+    );
+    try std.testing.expectEqualStrings(
+        "edit {\"path\":\"/p/a\"} true",
+        try mapped_test(arena, "Edit", "{\"file_path\":\"/p/a\"}"),
+    );
+    try std.testing.expectEqualStrings(
+        "edit {\"path\":\"/p/a\"} true",
+        try mapped_test(arena, "MultiEdit", "{\"file_path\":\"/p/a\"}"),
+    );
+    try std.testing.expectEqualStrings(
+        "bash {\"command\":\"ls\"} true",
+        try mapped_test(arena, "Bash", "{\"command\":\"ls\"}"),
+    );
+    try std.testing.expectEqualStrings(
+        "grep {\"path\":\".\"} true",
+        try mapped_test(arena, "Grep", "{\"pattern\":\"x\"}"),
+    );
+    try std.testing.expectEqualStrings(
+        "find {\"path\":\"/p\"} true",
+        try mapped_test(arena, "Glob", "{\"path\":\"/p\"}"),
+    );
+    try std.testing.expectEqualStrings(
+        "ls {\"path\":\"/p\"} true",
+        try mapped_test(arena, "LS", "{\"path\":\"/p\"}"),
+    );
 }
 
 test "runner claude: model: no setting takes the default model (YMIR_MODEL); a setting comes first" {
@@ -1206,12 +1490,17 @@ test "runner claude: tool results: the known values are built again for the line
     });
     defer claude.deinit();
     const token = "ghp" ++ "_ab12ab12ab12ab12ab12";
-    try claude.handle_line(claude.arena.allocator(), "{\"type\":\"user\",\"message\":{\"content\":[" ++
+    try claude.handle_line(claude.arena.allocator(), "{\"type\":\"user\",\"message\":{\"content" ++
+        "\":[" ++
         "{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"cat: fresh1value\"}," ++
-        "{\"type\":\"tool_result\",\"tool_use_id\":\"t2\",\"content\":[{\"type\":\"text\",\"text\":\"" ++ token ++ "\"}]}]}}");
+        "{\"type\":\"tool_result\",\"tool_use_id\":\"t2\",\"content\":[{\"type\":\"text\",\"text" ++
+        "\":\"" ++ token ++ "\"}]}]}}");
     try testing.expectEqual(@as(u32, 1), rebuild.count);
     try testing.expectEqual(@as(usize, 2), claude.outputs.items.len);
-    try testing.expectEqualStrings("cat: [secret: fresh_key]\n[ymir: 1 secret masked]", claude.outputs.items[0].tool_end.output);
+    try testing.expectEqualStrings(
+        "cat: [secret: fresh_key]\n[ymir: 1 secret masked]",
+        claude.outputs.items[0].tool_end.output,
+    );
     const second = claude.outputs.items[1].tool_end.output;
     try testing.expect(std.mem.find(u8, second, "[secret: github_token]") != null);
     try testing.expect(std.mem.find(u8, second, token) == null);

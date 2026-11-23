@@ -49,7 +49,8 @@ pub const PredicateStep = extern struct {
     value_id: u32,
 };
 
-pub const QueryError = enum(c_int) { none = 0, syntax, node_type, field, capture, structure, language, _ };
+pub const QueryError =
+    enum(c_int) { none = 0, syntax, node_type, field, capture, structure, language, _ };
 
 pub const InputEncoding = enum(c_int) { utf8 = 0, utf16le, utf16be, custom };
 
@@ -92,7 +93,12 @@ pub extern fn ts_parser_new() ?*Parser;
 pub extern fn ts_parser_delete(self: *Parser) void;
 pub extern fn ts_parser_set_language(self: *Parser, language: *const Language) bool;
 pub extern fn ts_parser_reset(self: *Parser) void;
-pub extern fn ts_parser_parse_string(self: *Parser, old_tree: ?*const Tree, string: [*]const u8, length: u32) ?*Tree;
+pub extern fn ts_parser_parse_string(
+    self: *Parser,
+    old_tree: ?*const Tree,
+    string: [*]const u8,
+    length: u32,
+) ?*Tree;
 pub extern fn ts_parser_parse_with_options(
     self: *Parser,
     old_tree: ?*const Tree,
@@ -124,14 +130,32 @@ pub extern fn ts_tree_cursor_goto_parent(self: *TreeCursor) bool;
 pub extern fn ts_tree_cursor_goto_next_sibling(self: *TreeCursor) bool;
 pub extern fn ts_tree_cursor_goto_first_child(self: *TreeCursor) bool;
 
-pub extern fn ts_query_new(language: *const Language, source: [*]const u8, source_len: u32, error_offset: *u32, error_type: *QueryError) ?*Query;
+pub extern fn ts_query_new(
+    language: *const Language,
+    source: [*]const u8,
+    source_len: u32,
+    error_offset: *u32,
+    error_type: *QueryError,
+) ?*Query;
 pub extern fn ts_query_delete(self: *Query) void;
 pub extern fn ts_query_capture_count(self: *const Query) u32;
 pub extern fn ts_query_pattern_count(self: *const Query) u32;
 pub extern fn ts_query_string_count(self: *const Query) u32;
-pub extern fn ts_query_capture_name_for_id(self: *const Query, index: u32, length: *u32) [*]const u8;
-pub extern fn ts_query_string_value_for_id(self: *const Query, index: u32, length: *u32) [*]const u8;
-pub extern fn ts_query_predicates_for_pattern(self: *const Query, pattern_index: u32, step_count: *u32) [*]const PredicateStep;
+pub extern fn ts_query_capture_name_for_id(
+    self: *const Query,
+    index: u32,
+    length: *u32,
+) [*]const u8;
+pub extern fn ts_query_string_value_for_id(
+    self: *const Query,
+    index: u32,
+    length: *u32,
+) [*]const u8;
+pub extern fn ts_query_predicates_for_pattern(
+    self: *const Query,
+    pattern_index: u32,
+    step_count: *u32,
+) [*]const PredicateStep;
 pub extern fn ts_query_cursor_new() ?*QueryCursor;
 pub extern fn ts_query_cursor_delete(self: *QueryCursor) void;
 pub extern fn ts_query_cursor_exec(self: *QueryCursor, query: *const Query, node: Node) void;

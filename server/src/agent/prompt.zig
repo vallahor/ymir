@@ -8,7 +8,8 @@
 //! requests send the same prefix and the provider's cache keeps it. The pin adopts a fresh
 //! prefix only when the tools, a user part, the codemode preference or the model change, after a
 //! fold or a rewind, when the cache went cold, or when there is no pin. A change of code text
-//! alone (a tool description, the head text, the date line) keeps the pin. Text after the pin (the policy
+//! alone (a tool description, the head text, the date line) keeps the pin. Text after the pin (the
+//! policy
 //! block, context plugin text, notices) never enters the cached head.
 
 const std = @import("std");
@@ -98,9 +99,13 @@ pub fn write_tail(w: *Writer, parts: Parts) Writer.Error!void {
     if (parts.untrusted_root.len > 0) try w.print(UNTRUSTED_NOTICE, .{parts.untrusted_root});
     for (parts.instructions, 0..) |instruction, index| {
         var seen = false;
-        for (parts.instructions[0..index]) |earlier| seen = seen or std.mem.eql(u8, earlier.text, instruction.text);
+        for (parts.instructions[0..index]) |earlier|
+            seen = seen or std.mem.eql(u8, earlier.text, instruction.text);
         if (seen) continue;
-        try w.print("\n<project_instructions path=\"{s}\">\n{s}\n</project_instructions>\n", .{ instruction.path, instruction.text });
+        try w.print(
+            "\n<project_instructions path=\"{s}\">\n{s}\n</project_instructions>\n",
+            .{ instruction.path, instruction.text },
+        );
     }
 }
 
@@ -176,7 +181,8 @@ pub const Prefix = struct {
 /// direct clause from its middle. False without a codemode tool.
 pub fn preferred_of(tools: []const types.ToolSchema) bool {
     for (tools) |tool| {
-        if (std.mem.eql(u8, tool.name, "codemode")) return std.mem.startsWith(u8, tool.description, description.PREFERENCE_HEAD);
+        if (std.mem.eql(u8, tool.name, "codemode"))
+            return std.mem.startsWith(u8, tool.description, description.PREFERENCE_HEAD);
     }
     return false;
 }
@@ -219,7 +225,11 @@ pub const Pin = struct {
 
     pub fn write_record(pin: *const Pin, w: *Writer) codec.EncodeError!void {
         var tools_buffer: [PIN_TOOLS_MAX]PinTool = undefined;
-        for (pin.tools, 0..) |tool, index| tools_buffer[index] = .{ .name = tool.name, .description = tool.description, .schema = tool.schema };
+        for (pin.tools, 0..) |tool, index| tools_buffer[index] = .{
+            .name = tool.name,
+            .description = tool.description,
+            .schema = tool.schema,
+        };
         var hex = std.fmt.bytesToHex(pin.user, .lower);
         try codec.encode(w, Record{
             .v = PIN_VERSION,
@@ -237,7 +247,12 @@ pub const Pin = struct {
         if (text.len > PIN_BYTES_MAX) return null;
         var scratch: std.heap.ArenaAllocator = .init(gpa);
         defer scratch.deinit();
-        const record = codec.decode(Record, scratch.allocator(), text, null) catch |err| switch (err) {
+        const record = codec.decode(
+            Record,
+            scratch.allocator(),
+            text,
+            null,
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.SyntaxError,
             error.TooDeep,
@@ -255,7 +270,11 @@ pub const Pin = struct {
             error.InvalidCharacter, error.InvalidLength, error.NoSpaceLeft => return null,
         };
         var tools_buffer: [PIN_TOOLS_MAX]types.ToolSchema = undefined;
-        for (record.tools, 0..) |tool, index| tools_buffer[index] = .{ .name = tool.name, .description = tool.description, .schema = tool.schema };
+        for (record.tools, 0..) |tool, index| tools_buffer[index] = .{
+            .name = tool.name,
+            .description = tool.description,
+            .schema = tool.schema,
+        };
         return try Pin.of(gpa, .{
             .model = record.model,
             .user = user,
@@ -279,7 +298,8 @@ pub const Facts = struct {
 pub fn decide(pin: ?*const Pin, fresh: Prefix, facts: Facts) ?Why {
     const held = pin orelse return .new;
     if (!same_tools(held.tools, fresh.tools)) return .tools;
-    if (!std.mem.eql(u8, &held.user, &fresh.user) or held.preferred != fresh.preferred) return .user;
+    if (!std.mem.eql(u8, &held.user, &fresh.user) or held.preferred != fresh.preferred)
+        return .user;
     if (!std.mem.eql(u8, held.model, fresh.model)) return .model;
     if (facts.rewritten) return .rewrite;
     if (facts.since_last_ms) |since| {
@@ -302,11 +322,15 @@ const testing = std.testing;
 test "agent prompt: tail parts, user digest and the head holds no session text" {
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    const instructions = [_]Instruction{ .{ .path = "/h/AGENTS.md", .text = "rule" }, .{ .path = "/p/CLAUDE.md", .text = "rule" } };
+    const instructions = [_]Instruction{
+        .{ .path = "/h/AGENTS.md", .text = "rule" },
+        .{ .path = "/p/CLAUDE.md", .text = "rule" },
+    };
     const parts: Parts = .{ .cwd = "/p", .date = "2026-11-21", .instructions = &instructions };
     try write_tail(&out.writer, parts);
     try testing.expectEqualStrings(
-        "Working directory: /p\nDate: 2026-11-21\n\n<project_instructions path=\"/h/AGENTS.md\">\nrule\n</project_instructions>\n",
+        "Working directory: /p\nDate: 2026-11-21\n\n<project_instructions path=\"/h/AGENTS.md\">" ++
+            "\nrule\n</project_instructions>\n",
         out.written(),
     );
     try testing.expect(std.mem.find(u8, HEAD_MAIN, "Working directory") == null);
@@ -324,7 +348,9 @@ test "agent prompt: an untrusted tree's tail has one notice with its root and ho
     const parts: Parts = .{ .cwd = "/r/sub", .date = "2026-11-21", .untrusted_root = "/r" };
     try write_tail(&out.writer, parts);
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.written(), "<workspace_trust>"));
-    try testing.expect(std.mem.find(u8, out.written(), "The working tree /r is not trusted yet") != null);
+    try testing.expect(
+        std.mem.find(u8, out.written(), "The working tree /r is not trusted yet") != null,
+    );
     try testing.expect(std.mem.find(u8, out.written(), "/ymir-trust") != null);
     const trusted: Parts = .{ .cwd = "/r/sub", .date = "2026-11-21" };
     try testing.expect(!std.mem.eql(u8, &user_digest(parts), &user_digest(trusted)));
@@ -333,17 +359,27 @@ test "agent prompt: an untrusted tree's tail has one notice with its root and ho
 test "agent prompt: the pin keeps code text changes and adopts the six causes" {
     const tools = [_]types.ToolSchema{.{ .name = "bash", .description = "Run.", .schema = "{}" }};
     const parts: Parts = .{ .cwd = "/p", .date = "2026-11-21" };
-    const fresh: Prefix = .{ .model = "m", .user = user_digest(parts), .head = "H", .tail = "T", .tools = &tools };
+    const fresh: Prefix = .{
+        .model = "m",
+        .user = user_digest(parts),
+        .head = "H",
+        .tail = "T",
+        .tools = &tools,
+    };
     try testing.expectEqual(Why.new, decide(null, fresh, .{}).?);
     var pin = try Pin.of(testing.allocator, fresh);
     defer pin.deinit();
     var changed = fresh;
     changed.head = "H2";
     changed.tail = "T2";
-    const described = [_]types.ToolSchema{.{ .name = "bash", .description = "Run a command.", .schema = "{}" }};
+    const described = [_]types.ToolSchema{
+        .{ .name = "bash", .description = "Run a command.", .schema = "{}" },
+    };
     changed.tools = &described;
     try testing.expect(decide(&pin, changed, .{ .since_last_ms = 1000 }) == null);
-    const schema = [_]types.ToolSchema{.{ .name = "bash", .description = "Run.", .schema = "{\"a\":1}" }};
+    const schema = [_]types.ToolSchema{
+        .{ .name = "bash", .description = "Run.", .schema = "{\"a\":1}" },
+    };
     changed.tools = &schema;
     try testing.expectEqual(Why.tools, decide(&pin, changed, .{}).?);
     changed = fresh;
@@ -363,7 +399,9 @@ test "agent prompt: the pin keeps code text changes and adopts the six causes" {
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try pin.write_record(&out.writer);
-    try testing.expect(std.mem.startsWith(u8, out.written(), "{\"v\":2,\"model\":\"m\",\"user\":\""));
+    try testing.expect(
+        std.mem.startsWith(u8, out.written(), "{\"v\":2,\"model\":\"m\",\"user\":\""),
+    );
     var loaded = (try Pin.of_record(testing.allocator, out.written())).?;
     defer loaded.deinit();
     try testing.expectEqualStrings("H", loaded.head);
@@ -386,8 +424,13 @@ test "agent prompt: the pin keeps code text changes and adopts the six causes" {
 }
 
 test "agent prompt: the preference is read from the head of the codemode description" {
-    const on = [_]types.ToolSchema{ .{ .name = "bash", .description = description.PREFERENCE_HEAD, .schema = "{}" }, .{ .name = "codemode", .description = description.PREFERENCE_HEAD ++ "Harness", .schema = "{}" } };
-    const off = [_]types.ToolSchema{.{ .name = "codemode", .description = "Harness: " ++ description.PREFERENCE_HEAD, .schema = "{}" }};
+    const on = [_]types.ToolSchema{
+        .{ .name = "bash", .description = description.PREFERENCE_HEAD, .schema = "{}" },
+        .{ .name = "codemode", .description = description.PREFERENCE_HEAD ++
+            "Harness", .schema = "{}" },
+    };
+    const off = [_]types.ToolSchema{.{ .name = "codemode", .description = "Harness: " ++
+        description.PREFERENCE_HEAD, .schema = "{}" }};
     try testing.expect(preferred_of(&on));
     try testing.expect(!preferred_of(&off));
     try testing.expect(!preferred_of(on[0..1]));

@@ -3,13 +3,24 @@
 //! statements with effects that did not run, the net change of each file since the run first
 //! changed it, and whether the last verification still holds. An edit or write reads its file
 //! before and after the call, so the trace needs no version control.
+
+const Trace = @This();
+
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const model_text = @import("../harness/model_text.zig");
 const Helper = @import("helpers.zig").Helper;
+const CallName = @import("catalog.zig").CallName;
 const harness_files = @import("../harness/files.zig");
+
+files_io: Files,
+ops: std.ArrayList(Op) = .empty,
+files: std.ArrayList(File) = .empty,
+seq: u32 = 0,
+/// Helper calls in progress: the calls they make are not named in the rows.
+inner: u32 = 0,
 
 /// The call labels a row names; past it, a count.
 pub const CALLS_SHOWN: u32 = 3;
@@ -25,7 +36,30 @@ pub const FILE_BYTES_MAX: usize = 4 << 20;
 pub const OPS_MAX: u32 = 1 << 18;
 
 /// The helpers with effects: a call of one by the script is a call of its statement's row.
-pub const ENTRIES: std.EnumSet(Helper) = .initMany(&.{ .replace_all, .edit_files, .lesson, .check, .claim, .plan, .start, .done, .close, .review, .msg, .worker, .wait, .tests, .headless, .steps, .gate, .tail, .wait_for, .procs });
+pub const ENTRIES: std.EnumSet(Helper) = .initMany(
+    &.{
+        .replace_all,
+        .edit_files,
+        .lesson,
+        .check,
+        .claim,
+        .plan,
+        .start,
+        .done,
+        .close,
+        .review,
+        .msg,
+        .worker,
+        .wait,
+        .tests,
+        .headless,
+        .steps,
+        .gate,
+        .tail,
+        .wait_for,
+        .procs,
+    },
+);
 /// The verifications: a later change makes their result stale.
 pub const VERIFY: std.EnumSet(Helper) = .initMany(&.{ .check, .tests, .headless, .steps, .gate });
 
@@ -40,12 +74,20 @@ pub const Snapshot = union(enum) {
 /// The workspace files the trace reads.
 pub const Files = struct {
     context: *anyopaque,
-    read: *const fn (context: *anyopaque, arena: Allocator, path: []const u8) Allocator.Error!Snapshot,
+    read: *const fn (
+        context: *anyopaque,
+        arena: Allocator,
+        path: []const u8,
+    ) Allocator.Error!Snapshot,
     /// The path as the rows show it: relative to the workspace when it is inside it.
     display: *const fn (context: *anyopaque, path: []const u8) []const u8,
     /// The files under a folder, each as `path/name`; null: `path` is no folder. A null
     /// function lists no folder.
-    list: ?*const fn (context: *anyopaque, arena: Allocator, path: []const u8) Allocator.Error!?Listing = null,
+    list: ?*const fn (
+        context: *anyopaque,
+        arena: Allocator,
+        path: []const u8,
+    ) Allocator.Error!?Listing = null,
 };
 
 /// The files under a folder.
@@ -66,20 +108,34 @@ pub const Workspace = struct {
 
     fn list(context: *anyopaque, arena: Allocator, path: []const u8) Allocator.Error!?Listing {
         const workspace: *Workspace = @ptrCast(@alignCast(context));
-        const full = if (std.fs.path.isAbsolute(path)) path else try std.fs.path.join(arena, &.{ workspace.root, path });
+        const full = if (std.fs.path.isAbsolute(path)) path else try std.fs.path.join(
+            arena,
+            &.{ workspace.root, path },
+        );
         var dir = std.Io.Dir.cwd().openDir(workspace.io, full, .{}) catch return null;
         dir.close(workspace.io);
         const walked = try harness_files.walk(arena, workspace.io, full);
         const paths = try arena.alloc([]const u8, walked.files.items.len);
         const base = std.mem.trimEnd(u8, path, "/");
-        for (walked.files.items, paths) |name, *joined| joined.* = try std.fmt.allocPrint(arena, "{s}/{s}", .{ base, name });
+        for (walked.files.items, paths) |name, *joined| joined.* = try arena.print(
+            "{s}/{s}",
+            .{ base, name },
+        );
         return .{ .paths = paths, .truncated = walked.truncated };
     }
 
     fn read(context: *anyopaque, arena: Allocator, path: []const u8) Allocator.Error!Snapshot {
         const workspace: *Workspace = @ptrCast(@alignCast(context));
-        const full = if (std.fs.path.isAbsolute(path)) path else try std.fs.path.join(arena, &.{ workspace.root, path });
-        const content = std.Io.Dir.cwd().readFileAlloc(workspace.io, full, arena, .limited(FILE_BYTES_MAX + 1)) catch |e| switch (e) {
+        const full = if (std.fs.path.isAbsolute(path)) path else try std.fs.path.join(
+            arena,
+            &.{ workspace.root, path },
+        );
+        const content = std.Io.Dir.cwd().readFileAlloc(
+            workspace.io,
+            full,
+            arena,
+            .limited(FILE_BYTES_MAX + 1),
+        ) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.StreamTooLong => return .too_large,
             // A file the trace cannot read counts as absent.
@@ -180,216 +236,259 @@ pub const Ending = struct {
     not_run: []const NotRun = &.{},
 };
 
-pub const Trace = struct {
-    files_io: Files,
-    ops: std.ArrayList(Op) = .empty,
-    files: std.ArrayList(File) = .empty,
-    seq: u32 = 0,
-    /// Helper calls in progress: the calls they make are not named in the rows.
-    inner: u32 = 0,
-
-    /// A catalog call starts: an edit or write reads its file first. A read, or a call without
-    /// effects a helper makes, is not traced (null).
-    pub fn call_start(t: *Trace, arena: Allocator, at: At, name: []const u8, path: []const u8, read_only: bool) Allocator.Error!?u32 {
-        const file = path.len > 0 and (std.mem.eql(u8, name, "edit") or std.mem.eql(u8, name, "write"));
-        const process = std.mem.eql(u8, name, "bash") or std.mem.startsWith(u8, name, "mcp__");
-        if (!file and !process and (t.inner > 0 or read_only)) return null;
-        if (t.ops.items.len >= OPS_MAX) return null;
-        var op: Op = .{ .at = at };
-        const shown = if (path.len > 0) try arena.dupe(u8, t.files_io.display(t.files_io.context, path)) else "";
-        if (t.inner == 0) {
-            op.label = if (shown.len > 0) try std.fmt.allocPrint(arena, "{s} {s}", .{ name, shown }) else try arena.dupe(u8, name);
-        }
-        if (file) {
-            op.path = try arena.dupe(u8, path);
-            op.shown = shown;
-            switch (try t.files_io.read(t.files_io.context, arena, path)) {
-                .too_large => {},
-                .absent => op.snap = true,
-                .content => |content| {
-                    op.snap = true;
-                    op.had = true;
-                    op.before = content;
-                },
-            }
-            if (op.snap) try t.keep_file(arena, op);
-        }
-        try t.ops.append(arena, op);
-        return @intCast(t.ops.items.len - 1);
+/// A catalog call starts: an edit or write reads its file first. A read, or a call without
+/// effects a helper makes, is not traced (null).
+pub fn call_start(
+    t: *Trace,
+    arena: Allocator,
+    at: At,
+    target: CallName,
+    path: []const u8,
+    read_only: bool,
+) Allocator.Error!?u32 {
+    const file = path.len > 0 and target.is_patch();
+    const process = switch (target) {
+        .builtin => |kind| kind == .bash,
+        .mcp => true,
+        .scout, .other => false,
+    };
+    if (!file and !process and (t.inner > 0 or read_only)) return null;
+    if (t.ops.items.len >= OPS_MAX) return null;
+    var op: Op = .{ .at = at };
+    const shown = if (path.len > 0) try arena.dupe(
+        u8,
+        t.files_io.display(t.files_io.context, path),
+    ) else "";
+    if (t.inner == 0) {
+        const name = target.spelling();
+        op.label = if (shown.len > 0) try arena.print(
+            "{s} {s}",
+            .{ name, shown },
+        ) else try arena.dupe(u8, name);
     }
-
-    fn keep_file(t: *Trace, arena: Allocator, op: Op) Allocator.Error!void {
-        for (t.files.items) |f| {
-            if (std.mem.eql(u8, f.shown, op.shown)) return;
+    if (file) {
+        op.path = try arena.dupe(u8, path);
+        op.shown = shown;
+        switch (try t.files_io.read(t.files_io.context, arena, path)) {
+            .too_large => {},
+            .absent => op.snap = true,
+            .content => |content| {
+                op.snap = true;
+                op.had = true;
+                op.before = content;
+            },
         }
-        try t.files.append(arena, .{ .path = op.path, .shown = op.shown, .orig = op.before, .had = op.had });
+        if (op.snap) try t.keep_file(arena, op);
     }
+    try t.ops.append(arena, op);
+    return @intCast(t.ops.items.len - 1);
+}
 
-    /// Call `index` ended: an edit or write reads its file again.
-    pub fn call_end(t: *Trace, arena: Allocator, index: u32, failed: bool) Allocator.Error!void {
-        const op = &t.ops.items[index];
-        assert(!op.done);
-        t.end(op, failed);
-        if (!op.snap) return;
-        const after: Snapshot = try t.files_io.read(t.files_io.context, arena, op.path);
-        const there, const content = switch (after) {
-            .too_large => return,
+fn keep_file(t: *Trace, arena: Allocator, op: Op) Allocator.Error!void {
+    for (t.files.items) |f| {
+        if (std.mem.eql(u8, f.shown, op.shown)) return;
+    }
+    try t.files.append(
+        arena,
+        .{ .path = op.path, .shown = op.shown, .orig = op.before, .had = op.had },
+    );
+}
+
+/// Call `index` ended: an edit or write reads its file again.
+pub fn call_end(t: *Trace, arena: Allocator, index: u32, failed: bool) Allocator.Error!void {
+    const op = &t.ops.items[index];
+    assert(!op.done);
+    t.end(op, failed);
+    if (!op.snap) return;
+    const after: Snapshot = try t.files_io.read(t.files_io.context, arena, op.path);
+    const there, const content = switch (after) {
+        .too_large => return,
+        .absent => .{ false, "" },
+        .content => |content| .{ true, content },
+    };
+    const counts = try diff(arena, op.before, content);
+    op.add = counts.add;
+    op.del = counts.del;
+    op.created = !op.had and there;
+    op.deleted = op.had and !there;
+    op.changed = op.created or op.deleted or !std.mem.eql(u8, content, op.before);
+}
+
+/// How many files of the workspace the script's own writes found there and replaced whole,
+/// each file once. A write a helper made does not count.
+pub fn overwritten(t: *const Trace, arena: Allocator) Allocator.Error!u32 {
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    for (t.ops.items) |op| {
+        if (!op.done or op.failed or !op.had) continue;
+        if (!std.mem.startsWith(u8, op.label, "write ")) continue;
+        // A file outside the workspace is shown with its whole path.
+        if (std.fs.path.isAbsolute(op.shown) or std.mem.startsWith(u8, op.shown, "..")) continue;
+        try seen.put(arena, op.shown, {});
+    }
+    return seen.count();
+}
+
+/// Call `index` failed as its expect="fail" or "any" asked.
+pub fn expected(t: *Trace, index: u32) void {
+    t.ops.items[index].failed = true;
+    t.ops.items[index].expected = true;
+}
+
+/// The script calls `helper`: a helper with effects is a call of the statement's row.
+pub fn entry_start(t: *Trace, arena: Allocator, at: At, helper: Helper) Allocator.Error!?u32 {
+    if (t.inner > 0 or !ENTRIES.contains(helper)) return null;
+    if (t.ops.items.len >= OPS_MAX) return null;
+    try t.ops.append(
+        arena,
+        .{ .at = at, .label = @tagName(helper), .verify = VERIFY.contains(helper) },
+    );
+    return @intCast(t.ops.items.len - 1);
+}
+
+/// A row call that no helper names (a revert): its label as given.
+pub fn label_start(t: *Trace, arena: Allocator, at: At, label: []const u8) Allocator.Error!?u32 {
+    if (t.inner > 0 or t.ops.items.len >= OPS_MAX) return null;
+    try t.ops.append(arena, .{ .at = at, .label = try arena.dupe(u8, label) });
+    return @intCast(t.ops.items.len - 1);
+}
+
+pub fn entry_end(t: *Trace, index: u32, failed: bool) void {
+    t.end(&t.ops.items[index], failed);
+}
+
+fn end(t: *Trace, op: *Op, failed: bool) void {
+    t.seq += 1;
+    op.done = true;
+    op.failed = failed;
+    op.seq = t.seq;
+}
+
+/// The trace text; "" when nothing was traced.
+pub fn text(t: *Trace, arena: Allocator, ending: Ending) Allocator.Error![]const u8 {
+    if (t.ops.items.len == 0) return "";
+    var shown: Text = .{ .summary = ending.summary, .why = ending.why, .not_run = ending.not_run };
+    try t.make_rows(arena, &shown);
+    var net: std.ArrayList(NetFile) = .empty;
+    for (t.files.items) |f| {
+        const there, const content = switch (try t.files_io.read(
+            t.files_io.context,
+            arena,
+            f.path,
+        )) {
+            .too_large => continue,
             .absent => .{ false, "" },
             .content => |content| .{ true, content },
         };
-        const counts = try diff(arena, op.before, content);
-        op.add = counts.add;
-        op.del = counts.del;
-        op.created = !op.had and there;
-        op.deleted = op.had and !there;
-        op.changed = op.created or op.deleted or !std.mem.eql(u8, content, op.before);
+        if (there == f.had and std.mem.eql(u8, content, f.orig)) continue;
+        const counts = try diff(arena, f.orig, content);
+        try net.append(arena, .{
+            .path = f.shown,
+            .add = counts.add,
+            .del = counts.del,
+            .created = !f.had and there,
+            .deleted = f.had and !there,
+        });
     }
-
-    /// How many files of the workspace the script's own writes found there and replaced whole,
-    /// each file once. A write a helper made does not count.
-    pub fn overwritten(t: *const Trace, arena: Allocator) Allocator.Error!u32 {
-        var seen: std.StringHashMapUnmanaged(void) = .empty;
+    shown.net = net.items;
+    // The last verification and the first change after it.
+    var last: ?*const Op = null;
+    for (t.ops.items) |*op| {
+        if (op.verify and op.done and (last == null or op.seq > last.?.seq)) last = op;
+    }
+    if (last) |v| {
+        shown.verified = try arena.print(
+            "{s} (line {d}) {s}",
+            .{ v.label, v.at.line, if (v.failed) "failed" else "ok" },
+        );
+        var first: u32 = 0;
         for (t.ops.items) |op| {
-            if (!op.done or op.failed or !op.had) continue;
-            if (!std.mem.startsWith(u8, op.label, "write ")) continue;
-            // A file outside the workspace is shown with its whole path.
-            if (std.fs.path.isAbsolute(op.shown) or std.mem.startsWith(u8, op.shown, "..")) continue;
-            try seen.put(arena, op.shown, {});
-        }
-        return seen.count();
-    }
-
-    /// Call `index` failed as its expect="fail" or "any" asked.
-    pub fn expected(t: *Trace, index: u32) void {
-        t.ops.items[index].failed = true;
-        t.ops.items[index].expected = true;
-    }
-
-    /// The script calls `helper`: a helper with effects is a call of the statement's row.
-    pub fn entry_start(t: *Trace, arena: Allocator, at: At, helper: Helper) Allocator.Error!?u32 {
-        if (t.inner > 0 or !ENTRIES.contains(helper)) return null;
-        if (t.ops.items.len >= OPS_MAX) return null;
-        try t.ops.append(arena, .{ .at = at, .label = @tagName(helper), .verify = VERIFY.contains(helper) });
-        return @intCast(t.ops.items.len - 1);
-    }
-
-    /// A row call that no helper names (a revert): its label as given.
-    pub fn label_start(t: *Trace, arena: Allocator, at: At, label: []const u8) Allocator.Error!?u32 {
-        if (t.inner > 0 or t.ops.items.len >= OPS_MAX) return null;
-        try t.ops.append(arena, .{ .at = at, .label = try arena.dupe(u8, label) });
-        return @intCast(t.ops.items.len - 1);
-    }
-
-    pub fn entry_end(t: *Trace, index: u32, failed: bool) void {
-        t.end(&t.ops.items[index], failed);
-    }
-
-    fn end(t: *Trace, op: *Op, failed: bool) void {
-        t.seq += 1;
-        op.done = true;
-        op.failed = failed;
-        op.seq = t.seq;
-    }
-
-    /// The trace text; "" when nothing was traced.
-    pub fn text(t: *Trace, arena: Allocator, ending: Ending) Allocator.Error![]const u8 {
-        if (t.ops.items.len == 0) return "";
-        var shown: Text = .{ .summary = ending.summary, .why = ending.why, .not_run = ending.not_run };
-        try t.make_rows(arena, &shown);
-        var net: std.ArrayList(NetFile) = .empty;
-        for (t.files.items) |f| {
-            const there, const content = switch (try t.files_io.read(t.files_io.context, arena, f.path)) {
-                .too_large => continue,
-                .absent => .{ false, "" },
-                .content => |content| .{ true, content },
-            };
-            if (there == f.had and std.mem.eql(u8, content, f.orig)) continue;
-            const counts = try diff(arena, f.orig, content);
-            try net.append(arena, .{ .path = f.shown, .add = counts.add, .del = counts.del, .created = !f.had and there, .deleted = f.had and !there });
-        }
-        shown.net = net.items;
-        // The last verification and the first change after it.
-        var last: ?*const Op = null;
-        for (t.ops.items) |*op| {
-            if (op.verify and op.done and (last == null or op.seq > last.?.seq)) last = op;
-        }
-        if (last) |v| {
-            shown.verified = try std.fmt.allocPrint(arena, "{s} (line {d}) {s}", .{ v.label, v.at.line, if (v.failed) "failed" else "ok" });
-            var first: u32 = 0;
-            for (t.ops.items) |op| {
-                if (!op.done or op.seq <= v.seq or !op.changed) continue;
-                if (first == 0 or op.seq < first) {
-                    first = op.seq;
-                    shown.stale = op.at.line;
-                }
+            if (!op.done or op.seq <= v.seq or !op.changed) continue;
+            if (first == 0 or op.seq < first) {
+                first = op.seq;
+                shown.stale = op.at.line;
             }
         }
-        var out: Writer.Allocating = .init(arena);
-        render(&out.writer, shown) catch return error.OutOfMemory;
-        return out.written();
     }
+    var out: Writer.Allocating = .init(arena);
+    render(&out.writer, shown) catch return error.OutOfMemory;
+    return out.written();
+}
 
-    /// One row per statement, in the order of its first call.
-    fn make_rows(t: *Trace, arena: Allocator, shown: *Text) Allocator.Error!void {
-        const Acc = struct {
-            at: At,
-            calls: std.ArrayList([]const u8) = .empty,
-            effect: std.ArrayList(u8) = .empty,
-            failed: bool = false,
-            expected: bool = false,
-            open: bool = false,
-            verify: bool = false,
-        };
-        var accs: std.ArrayList(Acc) = .empty;
-        var of_stmt: std.AutoHashMapUnmanaged(u32, u32) = .empty;
-        for (t.ops.items) |op| {
-            const slot = try of_stmt.getOrPut(arena, op.at.stmt);
-            if (!slot.found_existing) {
-                slot.value_ptr.* = @intCast(accs.items.len);
-                try accs.append(arena, .{ .at = op.at });
-            }
-            const acc = &accs.items[slot.value_ptr.*];
-            if (op.label.len > 0) {
-                for (acc.calls.items) |call| {
-                    if (std.mem.eql(u8, call, op.label)) break;
-                } else try acc.calls.append(arena, op.label);
-            }
-            if (!op.done) acc.open = true;
-            if (op.failed and op.expected) acc.expected = true else if (op.failed) acc.failed = true;
-            if (op.verify) acc.verify = true;
-            const before = acc.effect.items.len;
-            if (before > 0 and op.snap and (op.created or op.deleted or op.changed)) try acc.effect.appendSlice(arena, "; ");
-            if (!op.snap) continue;
-            if (op.created) {
-                try acc.effect.print(arena, "{s} created +{d}", .{ op.shown, op.add });
-            } else if (op.deleted) {
-                try acc.effect.print(arena, "{s} deleted -{d}", .{ op.shown, op.del });
-            } else if (op.changed) {
-                try acc.effect.print(arena, "{s} +{d} -{d}", .{ op.shown, op.add, op.del });
-            }
+/// One row per statement, in the order of its first call.
+fn make_rows(t: *Trace, arena: Allocator, shown: *Text) Allocator.Error!void {
+    const Acc = struct {
+        at: At,
+        calls: std.ArrayList([]const u8) = .empty,
+        effect: std.ArrayList(u8) = .empty,
+        failed: bool = false,
+        expected: bool = false,
+        open: bool = false,
+        verify: bool = false,
+    };
+    var accs: std.ArrayList(Acc) = .empty;
+    var of_stmt: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    for (t.ops.items) |op| {
+        const slot = try of_stmt.getOrPut(arena, op.at.stmt);
+        if (!slot.found_existing) {
+            slot.value_ptr.* = @intCast(accs.items.len);
+            try accs.append(arena, .{ .at = op.at });
         }
-        var rows: std.ArrayList(Row) = .empty;
-        for (accs.items) |acc| {
-            if (shown.summary and acc.effect.items.len == 0 and !acc.verify) {
-                shown.in_summary += 1;
-                continue;
-            }
-            var calls: std.ArrayList(u8) = .empty;
-            for (acc.calls.items[0..@min(acc.calls.items.len, CALLS_SHOWN)], 0..) |call, i| {
-                if (i > 0) try calls.appendSlice(arena, ", ");
-                try calls.appendSlice(arena, call);
-            }
-            if (acc.calls.items.len > CALLS_SHOWN) try calls.print(arena, " and {d} more", .{acc.calls.items.len - CALLS_SHOWN});
-            const outcome: Outcome = if (acc.failed) .failed else if (acc.expected) .@"expected fail" else if (acc.open) .@"not finished" else .ok;
-            try rows.append(arena, .{ .line = acc.at.line, .calls = calls.items, .outcome = outcome, .effect = acc.effect.items });
+        const acc = &accs.items[slot.value_ptr.*];
+        if (op.label.len > 0) {
+            for (acc.calls.items) |call| {
+                if (std.mem.eql(u8, call, op.label)) break;
+            } else try acc.calls.append(arena, op.label);
         }
-        shown.rows = rows.items;
+        if (!op.done) acc.open = true;
+        if (op.failed and op.expected) acc.expected = true else if (op.failed) acc.failed = true;
+        if (op.verify) acc.verify = true;
+        const before = acc.effect.items.len;
+        if (before > 0 and op.snap and (op.created or op.deleted or op.changed))
+            try acc.effect.appendSlice(arena, "; ");
+        if (!op.snap) continue;
+        if (op.created) {
+            try acc.effect.print(arena, "{s} created +{d}", .{ op.shown, op.add });
+        } else if (op.deleted) {
+            try acc.effect.print(arena, "{s} deleted -{d}", .{ op.shown, op.del });
+        } else if (op.changed) {
+            try acc.effect.print(arena, "{s} +{d} -{d}", .{ op.shown, op.add, op.del });
+        }
     }
-};
+    var rows: std.ArrayList(Row) = .empty;
+    for (accs.items) |acc| {
+        if (shown.summary and acc.effect.items.len == 0 and !acc.verify) {
+            shown.in_summary += 1;
+            continue;
+        }
+        var calls: std.ArrayList(u8) = .empty;
+        for (acc.calls.items[0..@min(acc.calls.items.len, CALLS_SHOWN)], 0..) |call, i| {
+            if (i > 0) try calls.appendSlice(arena, ", ");
+            try calls.appendSlice(arena, call);
+        }
+        if (acc.calls.items.len > CALLS_SHOWN) try calls.print(
+            arena,
+            " and {d} more",
+            .{acc.calls.items.len - CALLS_SHOWN},
+        );
+        const outcome: Outcome = if (acc.failed) .failed else if (acc.expected)
+            .@"expected fail"
+        else if (acc.open) .@"not finished" else .ok;
+        try rows.append(arena, .{
+            .line = acc.at.line,
+            .calls = calls.items,
+            .outcome = outcome,
+            .effect = acc.effect.items,
+        });
+    }
+    shown.rows = rows.items;
+}
 
 /// The lines `b` added to `a` and removed from it: the common head and tail are skipped, the
 /// lines between are matched as a multiset (a moved line counts as kept).
-pub fn diff(scratch: Allocator, a: []const u8, b: []const u8) Allocator.Error!struct { add: u32, del: u32 } {
+pub fn diff(scratch: Allocator, a: []const u8, b: []const u8) Allocator.Error!struct {
+    add: u32,
+    del: u32,
+} {
     var x = try split(scratch, a);
     var y = try split(scratch, b);
     while (x.len > 0 and y.len > 0 and std.mem.eql(u8, x[0], y[0])) {
@@ -417,10 +516,10 @@ pub fn diff(scratch: Allocator, a: []const u8, b: []const u8) Allocator.Error!st
 }
 
 /// The lines of `text` without the last line end; none for "".
-fn split(scratch: Allocator, text: []const u8) Allocator.Error![]const []const u8 {
-    if (text.len == 0) return &.{};
-    assert(text.len <= FILE_BYTES_MAX + 1);
-    const body = if (text[text.len - 1] == '\n') text[0 .. text.len - 1] else text;
+fn split(scratch: Allocator, source: []const u8) Allocator.Error![]const []const u8 {
+    if (source.len == 0) return &.{};
+    assert(source.len <= FILE_BYTES_MAX + 1);
+    const body = if (source[source.len - 1] == '\n') source[0 .. source.len - 1] else source;
     var lines: std.ArrayList([]const u8) = .empty;
     var it = std.mem.splitScalar(u8, body, '\n');
     while (it.next()) |line| try lines.append(scratch, line);
@@ -446,19 +545,28 @@ pub fn render(w: *Writer, t: Text) Writer.Error!void {
             try w.writeByte(',');
             try model_text.raw(w, if (r.effect.len > 0) r.effect else "-");
         }
-        if (k < t.rows.len) try w.print("\nshown: {d} of {d} statements with effects", .{ k, t.rows.len });
+        if (k < t.rows.len) try w.print(
+            "\nshown: {d} of {d} statements with effects",
+            .{ k, t.rows.len },
+        );
         any = true;
     }
     if (t.in_summary > 0) {
         if (any) try w.writeByte('\n');
-        try w.print("trace: {d} {s} without changes (in the summary above)", .{ t.in_summary, plural(t.in_summary, "statement", "statements") });
+        try w.print(
+            "trace: {d} {s} without changes (in the summary above)",
+            .{ t.in_summary, plural(t.in_summary, "statement", "statements") },
+        );
         any = true;
     }
     if (t.not_run.len > 0) {
         const n = t.not_run.len;
         if (any) try w.writeByte('\n');
         if (t.summary) {
-            try w.print("not run: {d} {s} with effects (in the summary above)", .{ n, plural(n, "statement", "statements") });
+            try w.print(
+                "not run: {d} {s} with effects (in the summary above)",
+                .{ n, plural(n, "statement", "statements") },
+            );
         } else {
             const k = @min(n, NOT_RUN_SHOWN);
             try w.print("not_run[{d}]{{line,code:raw}}:", .{k});
@@ -484,7 +592,10 @@ pub fn render(w: *Writer, t: Text) Writer.Error!void {
             add += f.add;
             del += f.del;
         }
-        try w.print("net: {d} {s} +{d} -{d}: ", .{ t.net.len, plural(t.net.len, "file", "files"), add, del });
+        try w.print(
+            "net: {d} {s} +{d} -{d}: ",
+            .{ t.net.len, plural(t.net.len, "file", "files"), add, del },
+        );
         for (t.net[0..@min(t.net.len, FILES_SHOWN)], 0..) |f, i| {
             if (i > 0) try w.writeAll(", ");
             try w.writeAll(f.path);
@@ -555,11 +666,27 @@ test "codemode trace: a bash call is one row without effect; no file changed" {
     const arena = arena_state.allocator();
     var fake: FakeFiles = .{};
     var t: Trace = .{ .files_io = fake.files() };
-    const read = try t.call_start(arena, .{ .stmt = 0, .line = 1 }, "read", "a.txt", true);
+    const read = try t.call_start(
+        arena,
+        .{ .stmt = 0, .line = 1 },
+        CallName.decode("read"),
+        "a.txt",
+        true,
+    );
     try testing.expectEqual(null, read);
-    const i = (try t.call_start(arena, .{ .stmt = 0, .line = 1 }, "bash", "", false)).?;
+    const i = (try t.call_start(
+        arena,
+        .{ .stmt = 0, .line = 1 },
+        CallName.decode("bash"),
+        "",
+        false,
+    )).?;
     try t.call_end(arena, i, false);
-    try testing.expectEqualStrings("trace[1]{line,call,outcome,effect:raw}:\n  1,bash,ok,-\nnet: no file changed\nverified: none in this run", try t.text(arena, .{}));
+    try testing.expectEqualStrings(
+        "trace[1]{line,call,outcome,effect:raw}:\n  1,bash,ok,-\nnet: no file " ++
+            "changed\nverified: none in this run",
+        try t.text(arena, .{}),
+    );
 }
 
 test "codemode trace: an edit row counts its lines; a write that creates a file says created" {
@@ -568,17 +695,37 @@ test "codemode trace: an edit row counts its lines; a write that creates a file 
     const arena = arena_state.allocator();
     var fake: FakeFiles = .{ .content = "a\nb\n", .there = true };
     var t: Trace = .{ .files_io = fake.files() };
-    const i = (try t.call_start(arena, .{ .stmt = 0, .line = 1 }, "edit", "src/b.zig", false)).?;
+    const i = (try t.call_start(
+        arena,
+        .{ .stmt = 0, .line = 1 },
+        CallName.decode("edit"),
+        "src/b.zig",
+        false,
+    )).?;
     fake.content = "a\nc\n";
     try t.call_end(arena, i, false);
-    try testing.expectEqualStrings("trace[1]{line,call,outcome,effect:raw}:\n  1,edit src/b.zig,ok,src/b.zig +1 -1\nnet: 1 file +1 -1: src/b.zig +1 -1\nverified: none in this run", try t.text(arena, .{}));
+    try testing.expectEqualStrings(
+        "trace[1]{line,call,outcome,effect:raw}:\n  1,edit src/b.zig,ok,src/b.zig +1 -1\nnet: 1 " ++
+            "file +1 -1: src/b.zig +1 -1\nverified: none in this run",
+        try t.text(arena, .{}),
+    );
 
     var none: FakeFiles = .{};
     var w: Trace = .{ .files_io = none.files() };
-    const j = (try w.call_start(arena, .{ .stmt = 0, .line = 2 }, "write", "c.zig", false)).?;
+    const j = (try w.call_start(
+        arena,
+        .{ .stmt = 0, .line = 2 },
+        CallName.decode("write"),
+        "c.zig",
+        false,
+    )).?;
     none = .{ .content = "x\ny\nz\n", .there = true };
     try w.call_end(arena, j, false);
-    try testing.expectEqualStrings("trace[1]{line,call,outcome,effect:raw}:\n  2,write c.zig,ok,c.zig created +3\nnet: 1 file +3 -0: c.zig created +3 -0\nverified: none in this run", try w.text(arena, .{}));
+    try testing.expectEqualStrings(
+        "trace[1]{line,call,outcome,effect:raw}:\n  2,write c.zig,ok,c.zig created +3\nnet: 1 " ++
+            "file +3 -0: c.zig created +3 -0\nverified: none in this run",
+        try w.text(arena, .{}),
+    );
 }
 
 test "codemode trace: the outcomes failed, expected fail and not finished" {
@@ -587,13 +734,29 @@ test "codemode trace: the outcomes failed, expected fail and not finished" {
     const arena = arena_state.allocator();
     var fake: FakeFiles = .{};
     var t: Trace = .{ .files_io = fake.files() };
-    const a = (try t.call_start(arena, .{ .stmt = 0, .line = 1 }, "bash", "", false)).?;
+    const a = (try t.call_start(
+        arena,
+        .{ .stmt = 0, .line = 1 },
+        CallName.decode("bash"),
+        "",
+        false,
+    )).?;
     try t.call_end(arena, a, true);
-    const b = (try t.call_start(arena, .{ .stmt = 1, .line = 2 }, "bash", "", false)).?;
+    const b = (try t.call_start(
+        arena,
+        .{ .stmt = 1, .line = 2 },
+        CallName.decode("bash"),
+        "",
+        false,
+    )).?;
     try t.call_end(arena, b, true);
     t.expected(b);
-    _ = try t.call_start(arena, .{ .stmt = 2, .line = 3 }, "mcp__x__y", "", false);
-    try testing.expectEqualStrings("trace[3]{line,call,outcome,effect:raw}:\n  1,bash,failed,-\n  2,bash,expected fail,-\n  3,mcp__x__y,not finished,-\nnet: no file changed\nverified: none in this run", try t.text(arena, .{}));
+    _ = try t.call_start(arena, .{ .stmt = 2, .line = 3 }, CallName.decode("mcp__x__y"), "", false);
+    try testing.expectEqualStrings(
+        "trace[3]{line,call,outcome,effect:raw}:\n  1,bash,failed,-\n  2,bash,expected fail,-\n " ++
+            " 3,mcp__x__y,not finished,-\nnet: no file changed\nverified: none in this run",
+        try t.text(arena, .{}),
+    );
 }
 
 test "codemode trace: more than 3 calls in a row end with a count; the summary counts rows without changes" {
@@ -603,11 +766,25 @@ test "codemode trace: more than 3 calls in a row end with a count; the summary c
     var fake: FakeFiles = .{};
     var t: Trace = .{ .files_io = fake.files() };
     for ([_][]const u8{ "bash", "mcp__a", "mcp__b", "mcp__c", "mcp__d" }) |name| {
-        const i = (try t.call_start(arena, .{ .stmt = 0, .line = 4 }, name, "", false)).?;
+        const i = (try t.call_start(
+            arena,
+            .{ .stmt = 0, .line = 4 },
+            CallName.decode(name),
+            "",
+            false,
+        )).?;
         try t.call_end(arena, i, false);
     }
-    try testing.expectEqualStrings("trace[1]{line,call,outcome,effect:raw}:\n  4,\"bash, mcp__a, mcp__b and 2 more\",ok,-\nnet: no file changed\nverified: none in this run", try t.text(arena, .{}));
-    try testing.expectEqualStrings("trace: 1 statement without changes (in the summary above)\nnet: no file changed\nverified: none in this run", try t.text(arena, .{ .summary = true }));
+    try testing.expectEqualStrings(
+        "trace[1]{line,call,outcome,effect:raw}:\n  4,\"bash, mcp__a, mcp__b and 2 " ++
+            "more\",ok,-\nnet: no file changed\nverified: none in this run",
+        try t.text(arena, .{}),
+    );
+    try testing.expectEqualStrings(
+        "trace: 1 statement without changes (in the summary above)\nnet: no file " ++
+            "changed\nverified: none in this run",
+        try t.text(arena, .{ .summary = true }),
+    );
 }
 
 test "codemode trace: the last verification is still valid, then stale since a later change" {
@@ -622,11 +799,25 @@ test "codemode trace: the last verification is still valid, then stale since a l
     t.inner -= 1;
     t.entry_end(check, false);
     try testing.expectEqual(null, try t.entry_start(arena, .{ .stmt = 1, .line = 2 }, .pick));
-    try testing.expectEqualStrings("trace[1]{line,call,outcome,effect:raw}:\n  1,check,ok,-\nnet: no file changed\nverified: check (line 1) ok; still valid", try t.text(arena, .{}));
-    const i = (try t.call_start(arena, .{ .stmt = 2, .line = 3 }, "edit", "a.zig", false)).?;
+    try testing.expectEqualStrings(
+        "trace[1]{line,call,outcome,effect:raw}:\n  1,check,ok,-\nnet: no file " ++
+            "changed\nverified: check (line 1) ok; still valid",
+        try t.text(arena, .{}),
+    );
+    const i = (try t.call_start(
+        arena,
+        .{ .stmt = 2, .line = 3 },
+        CallName.decode("edit"),
+        "a.zig",
+        false,
+    )).?;
     fake.content = "b\n";
     try t.call_end(arena, i, false);
-    try testing.expectEqualStrings("trace[2]{line,call,outcome,effect:raw}:\n  1,check,ok,-\n  3,edit a.zig,ok,a.zig +1 -1\nnet: 1 file +1 -1: a.zig +1 -1\nverified: check (line 1) ok; stale since line 3", try t.text(arena, .{}));
+    try testing.expectEqualStrings(
+        "trace[2]{line,call,outcome,effect:raw}:\n  1,check,ok,-\n  3,edit a.zig,ok,a.zig +1 " ++
+            "-1\nnet: 1 file +1 -1: a.zig +1 -1\nverified: check (line 1) ok; stale since line 3",
+        try t.text(arena, .{}),
+    );
 }
 
 test "codemode trace: the statements not run are rows with the reason, or a count beside the summary" {
@@ -634,8 +825,16 @@ test "codemode trace: the statements not run are rows with the reason, or a coun
     var w: Writer = .fixed(&buffer);
     const not_run = [_]NotRun{.{ .line = 3, .code = "tools.edit{path=\"a\"}" }};
     try render(&w, .{ .not_run = &not_run, .why = "the run was stopped" });
-    try testing.expectEqualStrings("not_run[1]{line,code:raw}:\n  3,tools.edit{path=\"a\"}\nwhy not run: the run was stopped\nnet: no file changed\nverified: none in this run", w.buffered());
+    try testing.expectEqualStrings(
+        "not_run[1]{line,code:raw}:\n  3,tools.edit{path=\"a\"}\nwhy not run: the run was " ++
+            "stopped\nnet: no file changed\nverified: none in this run",
+        w.buffered(),
+    );
     w = .fixed(&buffer);
     try render(&w, .{ .not_run = &not_run, .summary = true, .why = "x", .tree = &.{ 2, 5 } });
-    try testing.expectEqualStrings("not run: 1 statement with effects (in the summary above)\nnet: no file changed\ntree: changed by the bash or MCP calls at line 2, 5\nverified: none in this run", w.buffered());
+    try testing.expectEqualStrings(
+        "not run: 1 statement with effects (in the summary above)\nnet: no file changed\ntree: " ++
+            "changed by the bash or MCP calls at line 2, 5\nverified: none in this run",
+        w.buffered(),
+    );
 }

@@ -54,14 +54,31 @@ pub const Host = struct {
         stop: *const fn (ctx: *anyopaque) bool,
         /// Starts tool `name` with its arguments as a JSON object: the call's id. Null: the
         /// host has no tools.
-        call: ?*const fn (ctx: *anyopaque, name: []const u8, args_json: []const u8) CallError!u32 = null,
+        call: ?*const fn (
+            ctx: *anyopaque,
+            name: []const u8,
+            args_json: []const u8,
+        ) CallError!u32 = null,
         /// Waits until each call of `ids` has ended; `results[i]` is the result of `ids[i]`,
         /// its text in `arena`.
-        wait: ?*const fn (ctx: *anyopaque, ids: []const u32, arena: Allocator, results: []CallResult) CallError!void = null,
+        wait: ?*const fn (
+            ctx: *anyopaque,
+            ids: []const u32,
+            arena: Allocator,
+            results: []CallResult,
+        ) CallError!void = null,
         /// The session store: the JSON text stored under `key` (in `arena`), or null.
-        load: ?*const fn (ctx: *anyopaque, key: []const u8, arena: Allocator) Allocator.Error!?[]const u8 = null,
+        load: ?*const fn (
+            ctx: *anyopaque,
+            key: []const u8,
+            arena: Allocator,
+        ) Allocator.Error!?[]const u8 = null,
         /// Stores the JSON text under `key` for the session: "" when kept, else why not.
-        store: ?*const fn (ctx: *anyopaque, key: []const u8, json_text: []const u8) Allocator.Error![]const u8 = null,
+        store: ?*const fn (
+            ctx: *anyopaque,
+            key: []const u8,
+            json_text: []const u8,
+        ) Allocator.Error![]const u8 = null,
     };
 
     pub fn out(h: Host, kind: Kind, text: []const u8) std.Io.Writer.Error!void {
@@ -114,9 +131,18 @@ fn send_out(ev: *Eval, kind: Kind, s: []const u8) Error!void {
     assert(ev.output <= OUTPUT_LIMIT);
     if (s.len + 1 > OUTPUT_LIMIT - ev.output) {
         @branchHint(.cold);
-        return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "output limit (4 MiB): {s} went out in {d} outputs before this one of {s}; print counts, pick fields or a part (s:sub(i, j)), or write the rest to a file", .{ try size_text(ev, ev.output), ev.outputs, try size_text(ev, s.len) }));
+        return eval.throw(
+            ev,
+            try ev.arena.print(
+                "output limit (4 MiB): {s} went out in {d} outputs before this one of {s}; " ++
+                    "print counts, pick fields or a part (s:sub(i, j)), or write the rest to a " ++
+                    "file",
+                .{ try size_text(ev, ev.output), ev.outputs, try size_text(ev, s.len) },
+            ),
+        );
     }
-    ev.output += s.len + 1;
+    // The check above keeps output at most OUTPUT_LIMIT, so the sum fits u32.
+    ev.output += @intCast(s.len + 1);
     ev.outputs += 1;
     try ev.host.out(kind, s);
 }
@@ -127,7 +153,10 @@ fn cut_out(ev: *Eval, s: []const u8) Error![]const u8 {
         @branchHint(.likely);
         return s;
     }
-    const note = try std.fmt.allocPrint(ev.arena, "\n… (cut: {s} in all; print parts: {s})", .{ try size_text(ev, s.len), try parts_hint(ev, s.len) });
+    const note = try ev.arena.print(
+        "\n… (cut: {s} in all; print parts: {s})",
+        .{ try size_text(ev, s.len), try parts_hint(ev, s.len) },
+    );
     return std.mem.concat(ev.arena, u8, &.{ s[0..utf8_floor(s, VALUE_LIMIT - note.len)], note });
 }
 
@@ -140,14 +169,17 @@ fn utf8_floor(s: []const u8, n: usize) usize {
 
 /// n bytes as text: "N bytes" under 1 MiB, else "N.N MiB".
 pub fn size_text(ev: *Eval, n: usize) Error![]const u8 {
-    if (n < MIB) return std.fmt.allocPrint(ev.arena, "{d} bytes", .{n});
+    if (n < MIB) return ev.arena.print("{d} bytes", .{n});
     const f: f64 = @as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(MIB));
-    return std.fmt.allocPrint(ev.arena, "{d:.1} MiB", .{f});
+    return ev.arena.print("{d:.1} MiB", .{f});
 }
 
 /// How to print a text of n bytes in parts of 1 MiB.
 pub fn parts_hint(ev: *Eval, n: usize) Error![]const u8 {
-    return std.fmt.allocPrint(ev.arena, "s:sub(1, {d}), s:sub({d}, {d}), ... ({d} parts)", .{ MIB, MIB + 1, 2 * MIB, (n + MIB - 1) / MIB });
+    return ev.arena.print(
+        "s:sub(1, {d}), s:sub({d}, {d}), ... ({d} parts)",
+        .{ MIB, MIB + 1, 2 * MIB, (n + MIB - 1) / MIB },
+    );
 }
 
 /// A string as it is, nil as "nil", a text-like table by its text, a table with __tostring or
@@ -160,10 +192,16 @@ pub fn show(ev: *Eval, v: Value, buf: *[value.NUMBER_TEXT_MAX]u8) Error![]const 
         .nil => return "nil",
         .bool => return if (v.u.b) "true" else "false",
         .int => return value.int_text(buf, v.u.i),
-        .float => return cm_json.json_float_text(buf, v.u.f) orelse eval.throw(ev, "non-finite JSON number"),
+        .float => return cm_json.json_float_text(buf, v.u.f) orelse eval.throw(
+            ev,
+            "non-finite JSON number",
+        ),
         .function => return eval.throw_at_caller(ev, "json.encode: function is not a JSON value"),
         .table => {
-            if (ev.o.tables.items(.meta)[@backingInt(v.u.t)] == .text) return value.as_str(&ev.o, try meta.tostring_value(ev, v));
+            if (ev.o.tables.items(.meta)[@backingInt(v.u.t)] == .text) return value.as_str(
+                &ev.o,
+                try meta.tostring_value(ev, v),
+            );
             if (meta.has_tostring(ev, v)) return value.as_str(&ev.o, try meta.tostring_meta(ev, v));
         },
         .thread, .pending => return json.encode(ev, &.{v}),
@@ -174,7 +212,9 @@ pub fn show(ev: *Eval, v: Value, buf: *[value.NUMBER_TEXT_MAX]u8) Error![]const 
     };
     if (ev.o.tables.items(.meta)[@backingInt(v.u.t)] != .object) {
         const first = value.raw_get(&ev.o, v.u.t, value.int_value(1));
-        if (first.kind == .table and first.u.t != ev.json_null and ev.o.tables.items(.meta)[@backingInt(first.u.t)] != .text) {
+        if (first.kind == .table and first.u.t != ev.json_null and
+            ev.o.tables.items(.meta)[@backingInt(first.u.t)] != .text)
+        {
             if (tabular(&ev.o, ev.json_null, v.u.t)) {
                 if (try @import("toon.zig").show_table(ev, v.u.t)) |t| return t;
             }
@@ -184,7 +224,7 @@ pub fn show(ev: *Eval, v: Value, buf: *[value.NUMBER_TEXT_MAX]u8) Error![]const 
 }
 
 /// The deepest nesting the TOON shape check follows.
-const TOON_DEPTH_MAX = 256;
+pub const TOON_DEPTH_MAX = 256;
 
 const JsonKind = enum { primitive, array, object };
 
@@ -216,7 +256,11 @@ fn tabular(o: *const value.Objects, null_table: TableId, t: TableId) bool {
 /// TOON_DEPTH_MAX (and by json.DEPTH_MAX, as json.encode accepted the value).
 fn same_shape(o: *const value.Objects, null_table: TableId, t: Value, c: Value, depth: u32) bool {
     if (depth > TOON_DEPTH_MAX) return false;
-    if (json_kind(o, null_table, t) != .object or json_kind(o, null_table, c) != .object) return false;
+    if (json_kind(o, null_table, t) != .object or json_kind(
+        o,
+        null_table,
+        c,
+    ) != .object) return false;
     const n = entry_count(o, t.u.t);
     if (n == 0 or entry_count(o, c.u.t) != n) return false;
     var it: json.Entries = .{};
@@ -270,7 +314,11 @@ fn show_copy(ev: *Eval, c: *Cut, v: Value, depth: u32) Error!Value {
         .string => {
             if (v.n <= c.chars) return v;
             const s = value.as_str(&ev.o, v);
-            return eval.str_fmt(ev, "{s}… ({s} in all)", .{ s[0..utf8_floor(s, c.chars)], try size_text(ev, s.len) });
+            return eval.str_fmt(
+                ev,
+                "{s}… ({s} in all)",
+                .{ s[0..utf8_floor(s, c.chars)], try size_text(ev, s.len) },
+            );
         },
         .function, .pending => return eval.str_fmt(ev, "<{s}>", .{value.type_name(v)}),
         .table => {},
@@ -305,11 +353,19 @@ fn show_copy(ev: *Eval, c: *Cut, v: Value, depth: u32) Error!Value {
         if (kept == c.items or c.nodes <= 0) break;
         kept += 1;
         var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
-        const key = if (e.k.kind == .string) e.k else try value.str_copy(&ev.o, ev.arena, value.basic_tostring(&ev.o, &buf, e.k));
+        const key = if (e.k.kind == .string) e.k else try value.str_copy(
+            &ev.o,
+            ev.arena,
+            value.basic_tostring(&ev.o, &buf, e.k),
+        );
         try value.raw_set(&ev.o, ev.arena, copy, key, try show_copy(ev, c, e.v, depth + 1));
     }
     if (kept < count) {
-        const note = try eval.str_fmt(ev, "{d} more keys ({d} in all): pick fields", .{ count - kept, count });
+        const note = try eval.str_fmt(
+            ev,
+            "{d} more keys ({d} in all): pick fields",
+            .{ count - kept, count },
+        );
         try value.raw_set_str(&ev.o, ev.arena, copy, "…", note);
     }
     return value.table_value(copy);
@@ -322,10 +378,20 @@ fn copy_array(ev: *Eval, c: *Cut, t: TableId, count: u32, depth: u32) Error!Valu
         if (kept == c.items or c.nodes <= 0) break;
         kept += 1;
         const item = value.raw_get(&ev.o, t, value.int_value(@intCast(n)));
-        try value.raw_set(&ev.o, ev.arena, copy, value.int_value(@intCast(n)), try show_copy(ev, c, item, depth + 1));
+        try value.raw_set(
+            &ev.o,
+            ev.arena,
+            copy,
+            value.int_value(@intCast(n)),
+            try show_copy(ev, c, item, depth + 1),
+        );
     }
     if (kept < count) {
-        const note = try eval.str_fmt(ev, "… {d} more items ({d} in all): print a part or pick fields", .{ count - kept, count });
+        const note = try eval.str_fmt(
+            ev,
+            "… {d} more items ({d} in all): print a part or pick fields",
+            .{ count - kept, count },
+        );
         try value.raw_set(&ev.o, ev.arena, copy, value.int_value(@as(i64, kept) + 1), note);
     }
     return value.table_value(copy);

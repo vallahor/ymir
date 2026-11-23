@@ -82,7 +82,11 @@ pub const Retries = struct {
         try writer.endObject();
     }
 
-    pub fn jsonParse(arena: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !Retries {
+    pub fn jsonParse(
+        arena: std.mem.Allocator,
+        source: anytype,
+        options: std.json.ParseOptions,
+    ) !Retries {
         var retries: Retries = .{};
         switch (try std.json.innerParse(std.json.Value, arena, source, options)) {
             .object => |object| {
@@ -121,12 +125,66 @@ pub fn cause_of_failure(failure: provider_types.Failure) EndCause {
 
 /// The keys of `cause_of_text`, in match order: the first class with a key in the text wins.
 const CAUSE_KEYS = [_]struct { cause: EndCause, keys: []const []const u8 }{
-    .{ .cause = .quota, .keys = &.{ "[quota:", "usage limit", "usage_limit", "insufficient_quota", "quota", "credit balance" } },
-    .{ .cause = .login, .keys = &.{ "credential", "access token", "sign in", "log in", "login", "oauth", "unauthorized", "authentication", "401", "credentials", "api key" } },
-    .{ .cause = .context_limit, .keys = &.{ "prompt is too long", "context window", "context length", "context_length", "maximum context", "too many tokens", "exceeds the context" } },
-    .{ .cause = .overload, .keys = &.{ "overloaded", "rate limit", "rate_limit", "too many requests", "429", "529", "capacity" } },
-    .{ .cause = .connection, .keys = &.{ "connection", "network", "timed out", "timeout", "econnreset", "econnrefused", "socket", "fetch failed", "unreachable", "dns", "502", "503", "504", "stream ended", "unexpected eof" } },
-    .{ .cause = .tool, .keys = &.{ "tool_use", "tool use", "tool call", "tool result", "tool_result" } },
+    .{ .cause = .quota, .keys = &.{
+        "[quota:",
+        "usage limit",
+        "usage_limit",
+        "insufficient_quota",
+        "quota",
+        "credit balance",
+    } },
+    .{ .cause = .login, .keys = &.{
+        "credential",
+        "access token",
+        "sign in",
+        "log in",
+        "login",
+        "oauth",
+        "unauthorized",
+        "authentication",
+        "401",
+        "credentials",
+        "api key",
+    } },
+    .{ .cause = .context_limit, .keys = &.{
+        "prompt is too long",
+        "context window",
+        "context length",
+        "context_length",
+        "maximum context",
+        "too many tokens",
+        "exceeds the context",
+    } },
+    .{ .cause = .overload, .keys = &.{
+        "overloaded",
+        "rate limit",
+        "rate_limit",
+        "too many requests",
+        "429",
+        "529",
+        "capacity",
+    } },
+    .{ .cause = .connection, .keys = &.{
+        "connection",
+        "network",
+        "timed out",
+        "timeout",
+        "econnreset",
+        "econnrefused",
+        "socket",
+        "fetch failed",
+        "unreachable",
+        "dns",
+        "502",
+        "503",
+        "504",
+        "stream ended",
+        "unexpected eof",
+    } },
+    .{
+        .cause = .tool,
+        .keys = &.{ "tool_use", "tool use", "tool call", "tool result", "tool_result" },
+    },
 };
 
 /// The cause of a failed turn from the provider's or the agent's error text, without case:
@@ -151,28 +209,67 @@ pub fn cause_of_death(why: []const u8) EndCause {
 }
 
 test "workers run: end causes from a text follow the match order; a death keeps crash" {
-    try std.testing.expectEqual(EndCause.quota, cause_of_text("You have hit your USAGE LIMIT", .provider));
-    try std.testing.expectEqual(EndCause.login, cause_of_text("OAuth token has expired", .provider));
-    try std.testing.expectEqual(EndCause.context_limit, cause_of_text("prompt is too long: 210000 tokens", .provider));
-    try std.testing.expectEqual(EndCause.overload, cause_of_text("HTTP 529: Overloaded", .provider));
-    try std.testing.expectEqual(EndCause.connection, cause_of_text("ECONNRESET while streaming", .provider));
-    try std.testing.expectEqual(EndCause.tool, cause_of_text("a tool_result block is missing", .provider));
-    try std.testing.expectEqual(EndCause.provider, cause_of_text("HTTP 400: bad request", .provider));
+    try std.testing.expectEqual(
+        EndCause.quota,
+        cause_of_text("You have hit your USAGE LIMIT", .provider),
+    );
+    try std.testing.expectEqual(
+        EndCause.login,
+        cause_of_text("OAuth token has expired", .provider),
+    );
+    try std.testing.expectEqual(
+        EndCause.context_limit,
+        cause_of_text("prompt is too long: 210000 tokens", .provider),
+    );
+    try std.testing.expectEqual(
+        EndCause.overload,
+        cause_of_text("HTTP 529: Overloaded", .provider),
+    );
+    try std.testing.expectEqual(
+        EndCause.connection,
+        cause_of_text("ECONNRESET while streaming", .provider),
+    );
+    try std.testing.expectEqual(
+        EndCause.tool,
+        cause_of_text("a tool_result block is missing", .provider),
+    );
+    try std.testing.expectEqual(
+        EndCause.provider,
+        cause_of_text("HTTP 400: bad request", .provider),
+    );
     // First match wins: quota before overload ("429").
-    try std.testing.expectEqual(EndCause.quota, cause_of_text("HTTP 429: quota exceeded", .provider));
+    try std.testing.expectEqual(
+        EndCause.quota,
+        cause_of_text("HTTP 429: quota exceeded", .provider),
+    );
     // First match wins: login before connection ("401" and "timeout").
     try std.testing.expectEqual(EndCause.login, cause_of_text("401 after a timeout", .provider));
     try std.testing.expectEqual(EndCause.crash, cause_of_death(""));
-    try std.testing.expectEqual(EndCause.connection, cause_of_death("killed by signal 9 · socket closed"));
+    try std.testing.expectEqual(
+        EndCause.connection,
+        cause_of_death("killed by signal 9 · socket closed"),
+    );
     try std.testing.expectEqual(EndCause.crash, cause_of_death("tool call panicked"));
     try std.testing.expectEqual(EndCause.crash, cause_of_death("context window full"));
 }
 
 test "workers run: a provider 429 is the quota cause; other failures keep their class" {
-    try std.testing.expectEqual(EndCause.quota, cause_of_failure(.{ .class = .retryable, .message = "HTTP 429: slow down" }));
-    try std.testing.expectEqual(EndCause.overload, cause_of_failure(.{ .class = .retryable, .message = "HTTP 529: Overloaded" }));
-    try std.testing.expectEqual(EndCause.login, cause_of_failure(.{ .class = .auth_renew, .message = "HTTP 401" }));
-    try std.testing.expectEqual(EndCause.provider, cause_of_failure(.{ .class = .fatal, .message = "HTTP 400: bad" }));
+    try std.testing.expectEqual(
+        EndCause.quota,
+        cause_of_failure(.{ .class = .retryable, .message = "HTTP 429: slow down" }),
+    );
+    try std.testing.expectEqual(
+        EndCause.overload,
+        cause_of_failure(.{ .class = .retryable, .message = "HTTP 529: Overloaded" }),
+    );
+    try std.testing.expectEqual(
+        EndCause.login,
+        cause_of_failure(.{ .class = .auth_renew, .message = "HTTP 401" }),
+    );
+    try std.testing.expectEqual(
+        EndCause.provider,
+        cause_of_failure(.{ .class = .fatal, .message = "HTTP 400: bad" }),
+    );
 }
 
 /// What a sleeping run waits for.
@@ -260,7 +357,11 @@ pub const Cleanup = enum {
         try writer.write(cleanup.text());
     }
 
-    pub fn jsonParse(gpa: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !Cleanup {
+    pub fn jsonParse(
+        gpa: std.mem.Allocator,
+        source: anytype,
+        options: std.json.ParseOptions,
+    ) !Cleanup {
         const name = try std.json.innerParse([]const u8, gpa, source, options);
         return NAMES.get(name) orelse error.InvalidEnumTag;
     }
@@ -337,7 +438,11 @@ pub const Security = enum {
         try writer.write(if (security.mode()) |forced| forced.text() else "");
     }
 
-    pub fn jsonParse(arena: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !Security {
+    pub fn jsonParse(
+        arena: std.mem.Allocator,
+        source: anytype,
+        options: std.json.ParseOptions,
+    ) !Security {
         const word = try std.json.innerParse([]const u8, arena, source, options);
         if (word.len == 0) return .default;
         return switch (Mode.parse(word) orelse return error.InvalidEnumTag) {
@@ -367,7 +472,8 @@ pub const Run = struct {
     /// The security mode of its agent.
     security: Security = .default,
     worktree: bool = false,
-    /// What the worktree-include copy skipped or could not do; its first prompt says it. Empty: all copied.
+    /// What the worktree-include copy skipped or could not do; its first prompt says it. Empty: all
+    /// copied.
     wt_notice: []const u8 = "",
     wt_path: []const u8 = "",
     wt_branch: []const u8 = "",
@@ -446,7 +552,14 @@ pub const Run = struct {
 
     /// Its token and cost totals over every attempt.
     pub fn usage(run: *const Run) Usage {
-        return .{ .input = run.input, .output = run.output, .cache_read = run.cache_read, .cache_write = run.cache_write, .cost = run.cost, .calls = run.calls };
+        return .{
+            .input = run.input,
+            .output = run.output,
+            .cache_read = run.cache_read,
+            .cache_write = run.cache_write,
+            .cost = run.cost,
+            .calls = run.calls,
+        };
     }
 
     /// Adds one model call (or a sum of calls) to its totals.
@@ -463,7 +576,8 @@ pub const Run = struct {
 
     /// Its cleanup waits for a person.
     pub fn needs_you(run: *const Run) bool {
-        return run.cleanup != .done and run.cleanup != .deleted and std.mem.startsWith(u8, run.cleanup_why, CleanupWhy.NEEDS_YOU);
+        return run.cleanup != .done and run.cleanup != .deleted and
+            std.mem.startsWith(u8, run.cleanup_why, CleanupWhy.NEEDS_YOU);
     }
 
     /// Frees every owned string.
@@ -482,14 +596,27 @@ pub const Run = struct {
         }
         errdefer out.deinit(gpa);
         inline for (INFO.field_names, INFO.field_types) |name, Field| {
-            if (Field == []const u8) @field(out, name) = try gpa.dupe(u8, @field(run, name));
+            if (Field == []const u8) {
+                const source = @field(run, name);
+                const copy = try gpa.dupe(u8, source);
+                assert(copy.len == source.len);
+                if (source.len > 0) assert(copy.ptr != source.ptr);
+                @field(out, name) = copy;
+            }
         }
         return out;
     }
 
     /// Replaces one owned string field.
-    pub fn set(run: *Run, gpa: std.mem.Allocator, comptime field: []const u8, value: []const u8) error{OutOfMemory}!void {
+    pub fn set(
+        run: *Run,
+        gpa: std.mem.Allocator,
+        comptime field: []const u8,
+        value: []const u8,
+    ) error{OutOfMemory}!void {
+        comptime assert(@TypeOf(@field(run, field)) == []const u8);
         const copy = try gpa.dupe(u8, value);
+        if (value.len > 0) assert(copy.ptr != value.ptr);
         gpa.free(@field(run, field));
         @field(run, field) = copy;
     }
@@ -509,7 +636,12 @@ pub const Run = struct {
     pub fn decode(gpa: std.mem.Allocator, data: []const u8) error{ OutOfMemory, BadRow }!Run {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
-        const parsed = std.json.parseFromSliceLeaky(Run, arena.allocator(), data, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        const parsed = std.json.parseFromSliceLeaky(
+            Run,
+            arena.allocator(),
+            data,
+            .{ .ignore_unknown_fields = true },
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.BadRow,
         };
@@ -527,6 +659,8 @@ pub const Run = struct {
             if (line.len <= RESULT_MAX) return line;
             var cut: usize = RESULT_MAX;
             while (cut > 0 and line[cut] & 0xC0 == 0x80) cut -= 1;
+            assert(cut <= RESULT_MAX);
+            if (cut > 0) assert(line[cut] & 0xC0 != 0x80);
             return line[0..cut];
         }
         return "";
@@ -535,7 +669,9 @@ pub const Run = struct {
 
 /// A run id: `yw_` and 16 hex digits.
 pub fn new_id(buffer: *[19]u8, random: u64) []const u8 {
-    return std.fmt.bufPrint(buffer, "yw_{x:0>16}", .{random}) catch unreachable;
+    const id = std.mem.print(buffer, "yw_{x:0>16}", .{random}) catch unreachable;
+    assert(id.len == buffer.len);
+    return id;
 }
 
 const testing = std.testing;
@@ -555,7 +691,11 @@ test "workers run: the row round trips with enum names, an unknown name is refus
     try testing.expect(std.mem.find(u8, data, "\"state\":\"sleeping\"") != null);
     try testing.expect(std.mem.find(u8, data, "\"wait_kind\":\"reply\"") != null);
     // The retries are an object keyed by the cause name, the form the app decodes.
-    try testing.expect(std.mem.find(u8, data, "\"retries\":{\"none\":0,\"done\":0,\"login\":0,\"connection\":0,\"overload\":1,") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        data,
+        "\"retries\":{\"none\":0,\"done\":0,\"login\":0,\"connection\":0,\"overload\":1,",
+    ) != null);
     var back = try Run.decode(gpa, data);
     defer back.deinit(gpa);
     try testing.expectEqual(State.sleeping, back.state);

@@ -20,7 +20,7 @@ const line_finder = @import("../scout/line_finder.zig");
 
 const Def = finder_module.Def;
 const DefKind = finder_module.DefKind;
-const Finder = finder_module.Finder;
+const Finder = finder_module;
 const Result = catalog.Result;
 const Args = files.Args;
 
@@ -105,23 +105,40 @@ fn items_of(arena: Allocator, entries: []const Entry) Allocator.Error![]const It
     return items;
 }
 
-fn to_json(arena: Allocator, value: anytype) Allocator.Error![]const u8 {
-    return std.json.Stringify.valueAlloc(arena, value, .{ .emit_null_optional_fields = false }) catch |err| switch (err) {
+fn to_json(
+    arena: Allocator,
+    // TODO: Outline and lookup shapes differ. Give each a named response type.
+    value: anytype,
+) Allocator.Error![]const u8 {
+    return std.json.Stringify.valueAlloc(
+        arena,
+        value,
+        .{ .emit_null_optional_fields = false },
+    ) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
     };
 }
 
 /// The read call asks for a definition form.
 pub fn wanted(args: Args) bool {
-    return args.get("symbol") != null or args.get("symbols") != null or args.boolean("outline") or args.get("region") != null;
+    return args.get("symbol") != null or args.get(
+        "symbols",
+    ) != null or args.boolean("outline") or args.get("region") != null;
 }
 
 /// The definitions of `defs` (in line order) with their parents and depths.
-fn entries_of(arena: Allocator, shown: []const u8, defs: []const Def, source: u32) Allocator.Error![]const Entry {
+fn entries_of(
+    arena: Allocator,
+    shown: []const u8,
+    defs: []const Def,
+    source: u32,
+) Allocator.Error![]const Entry {
     const out = try arena.alloc(Entry, defs.len);
     var stack: [DEPTH_MAX]u32 = undefined;
     var depth: u32 = 0;
     for (defs, out, 0..) |d, *entry, index| {
+        assert(depth <= stack.len);
+        if (depth > 0) assert(stack[depth - 1] < index);
         while (depth > 0) {
             const top = defs[stack[depth - 1]];
             if (top.first <= d.first and d.last <= top.last) break;
@@ -146,7 +163,14 @@ fn entries_of(arena: Allocator, shown: []const u8, defs: []const Def, source: u3
     return out;
 }
 
-fn source_of(arena: Allocator, finder: Finder, full: []const u8, shown: []const u8, data: []const u8, index: u32) Allocator.Error!?Source {
+fn source_of(
+    arena: Allocator,
+    finder: Finder,
+    full: []const u8,
+    shown: []const u8,
+    data: []const u8,
+    index: u32,
+) Allocator.Error!?Source {
     const defs = (try finder.defs(arena, full, data)) orelse return null;
     return .{
         .shown = shown,
@@ -172,8 +196,12 @@ fn write_entry(w: *Writer, entry: Entry) Writer.Error!void {
 fn write_head(w: *Writer, entry: Entry) Writer.Error!void {
     const count = entry.last - entry.first + 1;
     try write_qualified(w, entry);
-    try w.print(" · {s}:{d}-{d} · {d} {s}", .{ entry.path, entry.first, entry.last, count, if (count == 1) "line" else "lines" });
-    if (entry.doc > 0) try w.print(" + {d} doc {s}", .{ entry.doc, if (entry.doc == 1) "line" else "lines" });
+    try w.print(
+        " · {s}:{d}-{d} · {d} {s}",
+        .{ entry.path, entry.first, entry.last, count, if (count == 1) "line" else "lines" },
+    );
+    if (entry.doc > 0)
+        try w.print(" + {d} doc {s}", .{ entry.doc, if (entry.doc == 1) "line" else "lines" });
 }
 
 /// The declaration line of a definition, trimmed, without a last `{`.
@@ -216,7 +244,11 @@ fn find(arena: Allocator, all: []const Entry, symbol: []const u8) Allocator.Erro
     const dot = std.mem.findScalarLast(u8, symbol, '.');
     for (all, 0..) |entry, index| {
         const hit = if (dot) |d|
-            std.mem.eql(u8, entry.name, symbol[d + 1 ..]) and std.mem.eql(u8, entry.parent, symbol[0..d])
+            std.mem.eql(
+                u8,
+                entry.name,
+                symbol[d + 1 ..],
+            ) and std.mem.eql(u8, entry.parent, symbol[0..d])
         else
             std.mem.eql(u8, entry.name, symbol);
         if (hit) try at.append(arena, @intCast(index));
@@ -242,7 +274,8 @@ fn nearest(arena: Allocator, all: []const Entry, symbol: []const u8) Allocator.E
     if (at.items.len > 0 or bare.len < 2) return at.items;
     for (all, 0..) |entry, index| {
         if (at.items.len >= NEAREST_MAX) break;
-        if (entry.name.len >= 2 and std.ascii.eqlIgnoreCase(entry.name[0..2], bare[0..2])) try at.append(arena, @intCast(index));
+        if (entry.name.len >= 2 and std.ascii.eqlIgnoreCase(entry.name[0..2], bare[0..2]))
+            try at.append(arena, @intCast(index));
     }
     return at.items;
 }
@@ -272,7 +305,11 @@ fn names_of(arena: Allocator, args: Args) Allocator.Error!?[]const []const u8 {
     return names.items;
 }
 
-fn add_name(arena: Allocator, names: *std.ArrayList([]const u8), text: []const u8) Allocator.Error!void {
+fn add_name(
+    arena: Allocator,
+    names: *std.ArrayList([]const u8),
+    text: []const u8,
+) Allocator.Error!void {
     const trimmed = std.mem.trim(u8, text, " \t");
     if (trimmed.len == 0) return;
     for (names.items) |name| {
@@ -281,10 +318,19 @@ fn add_name(arena: Allocator, names: *std.ArrayList([]const u8), text: []const u
     try names.append(arena, trimmed);
 }
 
-pub fn read(arena: Allocator, context: *const files.Context, args: Args, structured: bool) Allocator.Error!Result {
+pub fn read(
+    arena: Allocator,
+    context: *const files.Context,
+    args: Args,
+    structured: bool,
+) Allocator.Error!Result {
     var lines_state: line_finder.LineFinder = .{};
     const finder = context.finder orelse lines_state.finder();
-    const names = (try names_of(arena, args)) orelse return files.fail(arena, "read takes at most {d} symbols", .{NAMES_MAX});
+    const names = (try names_of(arena, args)) orelse return files.fail(
+        arena,
+        "read takes at most {d} symbols",
+        .{NAMES_MAX},
+    );
     const full = try files.resolve(arena, context, args.string("path") orelse ".");
     const shown = files.display(context, full);
     const stat = Io.Dir.cwd().statFile(context.io, full, .{}) catch |err|
@@ -298,18 +344,41 @@ pub fn read(arena: Allocator, context: *const files.Context, args: Args, structu
     );
     const callers = args.boolean("callers");
     if (kind == .directory) {
-        if (names.len > 0) return name_search(arena, context, finder, full, names, callers, structured);
-        if (region != null) return files.fail(arena, "{s} is a folder: region needs a file; outline=true lists its files' definitions, symbol= searches it", .{shown});
+        if (names.len > 0)
+            return name_search(arena, context, finder, full, names, callers, structured);
+        if (region != null) return files.fail(arena, "{s} is a folder: region needs a file; " ++
+            "outline=true lists its files' definitions, symbol= searches it", .{shown});
         return folder_outline(arena, context, finder, full, kinds, structured);
     }
-    const data = files.load(arena, context, full, files.FILE_BYTES_MAX) catch |err| return files.file_error(arena, shown, err);
+    const data = files.load(
+        arena,
+        context,
+        full,
+        files.FILE_BYTES_MAX,
+    ) catch |err| return files.file_error(arena, shown, err);
     if (data.len > files.FILE_BYTES_MAX) return files.file_error(arena, shown, error.FileTooBig);
-    if (try files.is_binary(arena, data)) return files.fail(arena, "{s} is a binary file ({d} bytes)", .{ shown, data.len });
+    if (try files.is_binary(arena, data))
+        return files.fail(arena, "{s} is a binary file ({d} bytes)", .{ shown, data.len });
     const source = (try source_of(arena, finder, full, shown, data, 0)) orelse
-        return files.fail(arena, "{s}: no definitions are known for this kind of file; read it without symbol, outline or region", .{shown});
+        return files.fail(
+            arena,
+            "{s}: no definitions are known for this kind of file; read it without symbol, " ++
+                "outline or region",
+            .{shown},
+        );
     if (names.len > 0) {
         const sources = try arena.dupe(Source, &.{source});
-        return answer(arena, context, finder, names, sources, source.entries, shown, callers, structured);
+        return answer(
+            arena,
+            context,
+            finder,
+            names,
+            sources,
+            source.entries,
+            shown,
+            callers,
+            structured,
+        );
     }
     if (region) |line| return region_answer(arena, source, line, structured);
     var outline = source;
@@ -320,10 +389,16 @@ pub fn read(arena: Allocator, context: *const files.Context, args: Args, structu
 // outline -------------------------------------------------------------------------------------
 
 const KindSet = std.EnumSet(DefKind);
+const OUTLINE_KINDS = kinds: {
+    const tags = std.enums.values(DefKind);
+    var pairs: [tags.len + 1]struct { []const u8, DefKind } = undefined;
+    for (tags, pairs[0..tags.len]) |tag, *pair| pair.* = .{ @tagName(tag), tag };
+    pairs[tags.len] = .{ "proc", .procedure };
+    break :kinds std.StaticStringMap(DefKind).initComptime(pairs);
+};
 
 fn outline_kind(s: []const u8) ?DefKind {
-    if (std.mem.eql(u8, s, "proc")) return .procedure;
-    return std.meta.stringToEnum(DefKind, s);
+    return OUTLINE_KINDS.get(s);
 }
 
 fn outline_kinds(args: Args) ?KindSet {
@@ -367,11 +442,21 @@ fn outline_file(arena: Allocator, source: Source, structured: bool) Allocator.Er
     var out: Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
     const count = source.entries.len;
-    w.print("summary: {d} {s} in {s} (", .{ count, if (count == 1) "definition" else "definitions", source.shown }) catch return error.OutOfMemory;
-    if (source.lines.len > 0) w.print("{d} lines, ", .{source.lines.len}) catch return error.OutOfMemory;
-    w.print("{s})\nshown: all\nsymbols[{d}]{{lines,kind,name}}:\n", .{ source.language orelse NO_GRAMMAR_LABEL, count }) catch return error.OutOfMemory;
+    w.print("summary: {d} {s} in {s} (", .{ count, if (count == 1)
+        "definition"
+    else
+        "definitions", source.shown }) catch return error.OutOfMemory;
+    if (source.lines.len > 0)
+        w.print("{d} lines, ", .{source.lines.len}) catch return error.OutOfMemory;
+    w.print(
+        "{s})\nshown: all\nsymbols[{d}]{{lines,kind,name}}:\n",
+        .{ source.language orelse NO_GRAMMAR_LABEL, count },
+    ) catch return error.OutOfMemory;
     write_rows(w, source.entries) catch return error.OutOfMemory;
-    const details = if (structured) try to_json(arena, .{ .path = source.shown, .items = try items_of(arena, source.entries) }) else "";
+    const details = if (structured) try to_json(
+        arena,
+        .{ .path = source.shown, .items = try items_of(arena, source.entries) },
+    ) else "";
     return .{ .text = out.written(), .details_json = details };
 }
 
@@ -403,7 +488,12 @@ fn folder_outline(
         defer scratch_state.deinit();
         const scratch = scratch_state.allocator();
         const file_full = try std.fs.path.join(scratch, &.{ full, relative });
-        const data = files.load(scratch, context, file_full, files.GREP_FILE_BYTES_MAX) catch continue;
+        const data = files.load(
+            scratch,
+            context,
+            file_full,
+            files.GREP_FILE_BYTES_MAX,
+        ) catch continue;
         if (data.len > files.GREP_FILE_BYTES_MAX or files.has_nul(data)) continue;
         const defs = (try finder.defs(scratch, file_full, data)) orelse continue;
         read_count += 1;
@@ -426,19 +516,44 @@ fn folder_outline(
     const shown_dir = files.display(context, full);
     var out: Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
-    write_folder_outline(w, shown_dir, shown_files.items, all.items.len, read_count, code_total) catch return error.OutOfMemory;
-    const details = if (structured) try to_json(arena, .{ .path = shown_dir, .items = try items_of(arena, all.items), .truncated = walked.truncated or code_total > read_count }) else "";
+    write_folder_outline(
+        w,
+        shown_dir,
+        shown_files.items,
+        all.items.len,
+        read_count,
+        code_total,
+    ) catch return error.OutOfMemory;
+    const details = if (structured) try to_json(arena, .{ .path = shown_dir, .items = try items_of(
+        arena,
+        all.items,
+    ), .truncated = walked.truncated or code_total > read_count }) else "";
     return .{ .text = out.written(), .details_json = details };
 }
 
 /// `read_count`: the code files read; `code_total`: the code files under the folder when a cap
 /// stopped the reads, else 0.
-fn write_folder_outline(w: *Writer, shown_dir: []const u8, groups: []const []const Entry, total: usize, read_count: usize, code_total: usize) Writer.Error!void {
+fn write_folder_outline(
+    w: *Writer,
+    shown_dir: []const u8,
+    groups: []const []const Entry,
+    total: usize,
+    read_count: usize,
+    code_total: usize,
+) Writer.Error!void {
     try w.print("summary: {d} {s} in {d} {s} under {s}\n", .{
-        total, if (total == 1) "definition" else "definitions", groups.len, if (groups.len == 1) "file" else "files", shown_dir,
+        total,     if (total == 1) "definition" else "definitions", groups.len,
+        if (groups.len == 1)
+            "file"
+        else
+            "files",
+        shown_dir,
     });
     if (code_total > read_count) {
-        try w.print("shown: {d} of {d} code files (path= a subfolder or a file narrows)\n", .{ read_count, code_total });
+        try w.print(
+            "shown: {d} of {d} code files (path= a subfolder or a file narrows)\n",
+            .{ read_count, code_total },
+        );
     } else try w.writeAll("shown: all\n");
     for (groups, 0..) |entries, index| {
         try model_text.key(w, entries[0].path);
@@ -451,22 +566,42 @@ fn write_folder_outline(w: *Writer, shown_dir: []const u8, groups: []const []con
 
 // region --------------------------------------------------------------------------------------
 
-fn region_answer(arena: Allocator, source: Source, line: i64, structured: bool) Allocator.Error!Result {
+fn region_answer(
+    arena: Allocator,
+    source: Source,
+    line: i64,
+    structured: bool,
+) Allocator.Error!Result {
     const at: u32 = if (line < 1) 0 else @intCast(@min(line, std.math.maxInt(u32)));
     const found = innermost(source.entries, at, false);
     var out: Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
     if (found) |entry| {
         write_head(w, entry) catch return error.OutOfMemory;
-        w.print("{s}\n  {s}\n", .{ if (source.language == null) NO_GRAMMAR_NOTE else "", signature(source.lines, entry.first) }) catch return error.OutOfMemory;
+        w.print("{s}\n  {s}\n", .{ if (source.language == null)
+            NO_GRAMMAR_NOTE
+        else
+            "", signature(
+            source.lines,
+            entry.first,
+        ) }) catch return error.OutOfMemory;
     } else if (source.language == null) {
-        w.print("{s}:{d} is outside the line-based guesses; absence is not established\n", .{ source.shown, at }) catch return error.OutOfMemory;
+        w.print(
+            "{s}:{d} is outside the line-based guesses; absence is not established\n",
+            .{ source.shown, at },
+        ) catch return error.OutOfMemory;
     } else {
-        w.print("{s}:{d} is outside every definition ({d} in the file; outline=true lists them)\n", .{ source.shown, at, source.entries.len }) catch return error.OutOfMemory;
+        w.print(
+            "{s}:{d} is outside every definition ({d} in the file; outline=true lists them)\n",
+            .{ source.shown, at, source.entries.len },
+        ) catch return error.OutOfMemory;
     }
     var details: []const u8 = "";
     if (structured) {
-        const items: []const Item = if (found) |entry| try arena.dupe(Item, &.{item_of(entry, null)}) else &.{};
+        const items: []const Item = if (found) |entry|
+            try arena.dupe(Item, &.{item_of(entry, null)})
+        else
+            &.{};
         details = try to_json(arena, .{ .path = source.shown, .items = items });
     }
     return .{ .text = out.written(), .details_json = details };
@@ -475,7 +610,15 @@ fn region_answer(arena: Allocator, source: Source, line: i64, structured: bool) 
 // symbols -------------------------------------------------------------------------------------
 
 /// The files under `full` (a folder) that hold one of the names, each read by the finder.
-fn name_search(arena: Allocator, context: *const files.Context, finder: Finder, full: []const u8, names: []const []const u8, callers: bool, structured: bool) Allocator.Error!Result {
+fn name_search(
+    arena: Allocator,
+    context: *const files.Context,
+    finder: Finder,
+    full: []const u8,
+    names: []const []const u8,
+    callers: bool,
+    structured: bool,
+) Allocator.Error!Result {
     const walked = try files.walk(arena, context.io, full);
     const prefix = try files.walk_prefix(arena, context, full);
     var sources: std.ArrayList(Source) = .empty;
@@ -485,21 +628,52 @@ fn name_search(arena: Allocator, context: *const files.Context, finder: Finder, 
         defer scratch_state.deinit();
         const scratch = scratch_state.allocator();
         const file_full = try std.fs.path.join(arena, &.{ full, relative });
-        const probe = files.load(scratch, context, file_full, files.GREP_FILE_BYTES_MAX) catch continue;
+        const probe = files.load(
+            scratch,
+            context,
+            file_full,
+            files.GREP_FILE_BYTES_MAX,
+        ) catch continue;
         if (probe.len > files.GREP_FILE_BYTES_MAX or files.has_nul(probe)) continue;
         if (!holds_any(probe, names)) continue;
         if (sources.items.len >= CANDIDATES_MAX) {
-            return files.fail(arena, "incomplete search: more than {d} candidate files; narrow the path or symbols", .{CANDIDATES_MAX});
+            return files.fail(
+                arena,
+                "incomplete search: more than {d} candidate files; narrow the path or symbols",
+                .{CANDIDATES_MAX},
+            );
         }
         const data = try arena.dupe(u8, probe);
         const shown = try std.mem.concat(arena, u8, &.{ prefix, relative });
-        const source = (try source_of(arena, finder, file_full, shown, data, @intCast(sources.items.len))) orelse continue;
+        const source = (try source_of(
+            arena,
+            finder,
+            file_full,
+            shown,
+            data,
+            @intCast(sources.items.len),
+        )) orelse continue;
         try sources.append(arena, source);
         try all.appendSlice(arena, source.entries);
     }
     var where: Io.Writer.Allocating = .init(arena);
-    write_where(&where.writer, files.display(context, full), sources.items.len, names) catch return error.OutOfMemory;
-    return answer(arena, context, finder, names, sources.items, all.items, where.written(), callers, structured);
+    write_where(
+        &where.writer,
+        files.display(context, full),
+        sources.items.len,
+        names,
+    ) catch return error.OutOfMemory;
+    return answer(
+        arena,
+        context,
+        finder,
+        names,
+        sources.items,
+        all.items,
+        where.written(),
+        callers,
+        structured,
+    );
 }
 
 fn holds_any(data: []const u8, names: []const []const u8) bool {
@@ -509,10 +683,18 @@ fn holds_any(data: []const u8, names: []const []const u8) bool {
     return false;
 }
 
-fn write_where(w: *Writer, shown_dir: []const u8, count: usize, names: []const []const u8) Writer.Error!void {
+fn write_where(
+    w: *Writer,
+    shown_dir: []const u8,
+    count: usize,
+    names: []const []const u8,
+) Writer.Error!void {
     if (count == 0) {
         try w.print("{s} (no file holds ", .{shown_dir});
-    } else try w.print("the {d} {s} under {s} that hold ", .{ count, if (count == 1) "file" else "files", shown_dir });
+    } else try w.print("the {d} {s} under {s} that hold ", .{ count, if (count == 1)
+        "file"
+    else
+        "files", shown_dir });
     for (names, 0..) |name, index| {
         if (index > 0) try w.writeAll(" or ");
         try w.print("\"{s}\"", .{bare_of(name)});
@@ -551,24 +733,58 @@ fn answer(
     next: for (names) |name| {
         const found = try find(arena, all, name);
         switch (found.at.len) {
-            0 => try missing.append(arena, .{ .name = name, .near = try nearest(arena, all, name), .total = all.len, .partial = false }),
+            0 => try missing.append(arena, .{ .name = name, .near = try nearest(
+                arena,
+                all,
+                name,
+            ), .total = all.len, .partial = false }),
             1 => {
                 const entry = all[found.at[0]];
                 for (picks.items) |pick| {
-                    if (pick.entry.source == entry.source and pick.entry.first == entry.first and std.mem.eql(u8, pick.entry.name, entry.name)) continue :next;
+                    if (pick.entry.source == entry.source and pick.entry.first == entry.first and
+                        std.mem.eql(u8, pick.entry.name, entry.name)) continue :next;
                 }
-                try picks.append(arena, .{ .entry = entry, .asked = if (found.partial) name else "" });
+                try picks.append(arena, .{ .entry = entry, .asked = if (found.partial)
+                    name
+                else
+                    "" });
             },
-            else => try many.append(arena, .{ .name = name, .near = found.at[0..@min(found.at.len, LIST_MAX)], .total = found.at.len, .partial = found.partial }),
+            else => try many.append(arena, .{ .name = name, .near = found.at[0..@min(
+                found.at.len,
+                LIST_MAX,
+            )], .total = found.at.len, .partial = found.partial }),
         }
     }
-    const caller_list: ?Callers = if (callers and picks.items.len == 1) try find_callers(arena, context, finder, picks.items[0].entry.name) else null;
-    if (structured) return answer_json(arena, sources, all, picks.items, many.items, missing.items, caller_list);
+    const caller_list: ?Callers = if (callers and picks.items.len == 1)
+        try find_callers(arena, context, finder, picks.items[0].entry.name)
+    else
+        null;
+    if (caller_list != null) assert(picks.items.len == 1);
+    assert(picks.items.len + many.items.len + missing.items.len <= names.len);
+    if (structured)
+        return answer_json(
+            arena,
+            sources,
+            all,
+            picks.items,
+            many.items,
+            missing.items,
+            caller_list,
+        );
 
     var out: Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
-    write_answer(w, sources, all, picks.items, many.items, missing.items, where) catch return error.OutOfMemory;
-    if (caller_list) |found| write_callers(w, found, picks.items[0].entry.name) catch return error.OutOfMemory;
+    write_answer(
+        w,
+        sources,
+        all,
+        picks.items,
+        many.items,
+        missing.items,
+        where,
+    ) catch return error.OutOfMemory;
+    if (caller_list) |found|
+        write_callers(w, found, picks.items[0].entry.name) catch return error.OutOfMemory;
     return .{ .text = out.written(), .failed = picks.items.len == 0 and many.items.len == 0 };
 }
 
@@ -590,16 +806,21 @@ fn write_body(w: *Writer, source: Source, pick: Pick, budget: usize) Writer.Erro
         used += length;
         last += 1;
     }
+    if (last >= first) assert(last <= end);
     var line = first;
     while (line <= last) : (line += 1) {
         const text = std.mem.trimEnd(u8, source.lines[line - 1], "\r");
         try w.print("{d:>6}\t", .{line});
         if (text.len > files.LINE_BYTES_MAX) {
-            try w.print("{s}… [line cut: {d} of {d} bytes shown]\n", .{ files.utf8_prefix(text, files.LINE_BYTES_MAX), files.LINE_BYTES_MAX, text.len });
+            try w.print(
+                "{s}… [line cut: {d} of {d} bytes shown]\n",
+                .{ files.utf8_prefix(text, files.LINE_BYTES_MAX), files.LINE_BYTES_MAX, text.len },
+            );
         } else try w.print("{s}\n", .{text});
     }
     if (last < end) {
-        try w.print("[cut at the {d} KB read cap: lines {d}-{d} shown, {d} of {d} left out; read on with offset={d}]\n", .{
+        try w.print("[cut at the {d} KB read cap: lines {d}-{d} shown, {d} of {d} left out; " ++
+            "read on with offset={d}]\n", .{
             files.READ_TEXT_MAX / 1024, first, last, end - last, end - first + 1, last + 1,
         });
     }
@@ -608,11 +829,25 @@ fn write_body(w: *Writer, source: Source, pick: Pick, budget: usize) Writer.Erro
 
 fn many_head(w: *Writer, miss: Miss) Writer.Error!void {
     if (miss.partial) {
-        try w.print("no definition named \"{s}\"; {d} names hold it (symbol= one of them):\n", .{ miss.name, miss.total });
-    } else try w.print("{d} definitions of \"{s}\"; name one with Parent.Name or path=\n", .{ miss.total, miss.name });
+        try w.print(
+            "no definition named \"{s}\"; {d} names hold it (symbol= one of them):\n",
+            .{ miss.name, miss.total },
+        );
+    } else try w.print(
+        "{d} definitions of \"{s}\"; name one with Parent.Name or path=\n",
+        .{ miss.total, miss.name },
+    );
 }
 
-fn write_answer(w: *Writer, sources: []const Source, all: []const Entry, picks: []const Pick, many: []const Miss, missing: []const Miss, where: []const u8) Writer.Error!void {
+fn write_answer(
+    w: *Writer,
+    sources: []const Source,
+    all: []const Entry,
+    picks: []const Pick,
+    many: []const Miss,
+    missing: []const Miss,
+    where: []const u8,
+) Writer.Error!void {
     var used: usize = 0;
     var cut = picks.len;
     for (picks, 0..) |pick, index| {
@@ -627,7 +862,11 @@ fn write_answer(w: *Writer, sources: []const Source, all: []const Entry, picks: 
         used += lines_bytes;
     }
     if (cut < picks.len) {
-        try w.print("\n[{d} more definitions over the {d} KB read cap: read them with symbols=[...] or offset/limit]\n", .{ picks.len - cut, files.READ_TEXT_MAX / 1024 });
+        try w.print(
+            "\n[{d} more definitions over the {d} KB read cap: read them with symbols=[...] or " ++
+                "offset/limit]\n",
+            .{ picks.len - cut, files.READ_TEXT_MAX / 1024 },
+        );
         for (picks[cut..]) |pick| {
             try write_entry(w, pick.entry);
             try w.writeByte('\n');
@@ -649,8 +888,15 @@ fn write_answer(w: *Writer, sources: []const Source, all: []const Entry, picks: 
         wrote = true;
         const guessed = guessed_only(sources);
         if (guessed) {
-            try w.print("symbol \"{s}\" not resolved by line-based guesses in {s} ({d} guesses; absence is not established)", .{ miss.name, where, miss.total });
-        } else try w.print("no definition \"{s}\" in {s} ({d} definitions)", .{ miss.name, where, miss.total });
+            try w.print(
+                "symbol \"{s}\" not resolved by line-based guesses in {s} ({d} guesses; absence " ++
+                    "is not established)",
+                .{ miss.name, where, miss.total },
+            );
+        } else try w.print(
+            "no definition \"{s}\" in {s} ({d} definitions)",
+            .{ miss.name, where, miss.total },
+        );
         if (miss.near.len > 0) {
             try w.writeAll("; nearest:");
             for (miss.near) |at| {
@@ -675,11 +921,20 @@ fn body_bytes(source: Source, entry: Entry) usize {
     var total: usize = 0;
     const end = @min(entry.last, source.lines.len);
     var line = entry.first;
-    while (line >= 1 and line <= end) : (line += 1) total += @min(source.lines[line - 1].len, files.LINE_BYTES_MAX) + 8;
+    while (line >= 1 and line <= end) : (line += 1)
+        total += @min(source.lines[line - 1].len, files.LINE_BYTES_MAX) + 8;
     return total;
 }
 
-fn answer_json(arena: Allocator, sources: []const Source, all: []const Entry, picks: []const Pick, many: []const Miss, missing: []const Miss, callers: ?Callers) Allocator.Error!Result {
+fn answer_json(
+    arena: Allocator,
+    sources: []const Source,
+    all: []const Entry,
+    picks: []const Pick,
+    many: []const Miss,
+    missing: []const Miss,
+    callers: ?Callers,
+) Allocator.Error!Result {
     var items: std.ArrayList(Item) = .empty;
     var more: std.ArrayList(Item) = .empty;
     var used: usize = 0;
@@ -693,15 +948,20 @@ fn answer_json(arena: Allocator, sources: []const Source, all: []const Entry, pi
         }
         used += bytes;
         const end: u32 = @intCast(@min(entry.last, source.lines.len));
-        const text = if (entry.first >= 1 and entry.first <= end) try std.mem.join(arena, "\n", source.lines[entry.first - 1 .. end]) else "";
+        const text = if (entry.first >= 1 and entry.first <= end)
+            try std.mem.join(arena, "\n", source.lines[entry.first - 1 .. end])
+        else
+            "";
         try items.append(arena, item_of(entry, text));
     }
     const Named = struct { name: []const u8, items: []const Item };
     const ambiguous = try arena.alloc(Named, many.len);
-    for (many, ambiguous) |miss, *named| named.* = .{ .name = miss.name, .items = try picked(arena, all, miss.near) };
+    for (many, ambiguous) |miss, *named|
+        named.* = .{ .name = miss.name, .items = try picked(arena, all, miss.near) };
     const Nearest = struct { name: []const u8, nearest: []const Item };
     const absent = try arena.alloc(Nearest, missing.len);
-    for (missing, absent) |miss, *named| named.* = .{ .name = miss.name, .nearest = try picked(arena, all, miss.near) };
+    for (missing, absent) |miss, *named|
+        named.* = .{ .name = miss.name, .nearest = try picked(arena, all, miss.near) };
     const details = try to_json(arena, .{
         .items = items.items,
         .more = if (more.items.len > 0) more.items else null,
@@ -710,8 +970,12 @@ fn answer_json(arena: Allocator, sources: []const Source, all: []const Entry, pi
         .callers = if (callers) |found| try callers_json(arena, found) else null,
     });
     var summary: Io.Writer.Allocating = .init(arena);
-    summary.writer.print("{d} definitions, {d} ambiguous, {d} missing\n", .{ items.items.len + more.items.len, many.len, missing.len }) catch return error.OutOfMemory;
-    return .{ .text = summary.written(), .details_json = details, .failed = picks.len == 0 and many.len == 0 };
+    summary.writer.print(
+        "{d} definitions, {d} ambiguous, {d} missing\n",
+        .{ items.items.len + more.items.len, many.len, missing.len },
+    ) catch return error.OutOfMemory;
+    return .{ .text = summary.written(), .details_json = details, .failed = picks.len == 0 and
+        many.len == 0 };
 }
 
 fn picked(arena: Allocator, all: []const Entry, at: []const u32) Allocator.Error![]const Item {
@@ -743,11 +1007,26 @@ const Callers = struct {
 /// The definitions under the working folder that call `name`: the files that hold the name
 /// (the first CANDIDATES_MAX are searched), their call references (by name), grouped by the
 /// enclosing definition. Calls outside every definition group under the file's top level.
-fn find_callers(arena: Allocator, context: *const files.Context, finder: Finder, name: []const u8) Allocator.Error!Callers {
+fn find_callers(
+    arena: Allocator,
+    context: *const files.Context,
+    finder: Finder,
+    name: []const u8,
+) Allocator.Error!Callers {
     const walked = try files.walk(arena, context.io, context.root);
-    var found: Callers = .{ .list = &.{}, .calls = 0, .candidates = 0, .searched = 0, .partial = false };
+    var found: Callers = .{
+        .list = &.{},
+        .calls = 0,
+        .candidates = 0,
+        .searched = 0,
+        .partial = false,
+    };
     if (walked.truncated) {
-        found.failure = try std.fmt.allocPrint(arena, "incomplete candidate search: the walk stopped at {d} files; narrow the path or symbols", .{files.WALK_FILES_MAX});
+        found.failure = try arena.print(
+            "incomplete candidate search: the walk stopped at {d} files; narrow the path or " ++
+                "symbols",
+            .{files.WALK_FILES_MAX},
+        );
         return found;
     }
     var list: std.ArrayList(Caller) = .empty;
@@ -756,7 +1035,12 @@ fn find_callers(arena: Allocator, context: *const files.Context, finder: Finder,
         defer scratch_state.deinit();
         const scratch = scratch_state.allocator();
         const file_full = try std.fs.path.join(scratch, &.{ context.root, relative });
-        const data = files.load(scratch, context, file_full, files.GREP_FILE_BYTES_MAX) catch continue;
+        const data = files.load(
+            scratch,
+            context,
+            file_full,
+            files.GREP_FILE_BYTES_MAX,
+        ) catch continue;
         if (data.len > files.GREP_FILE_BYTES_MAX or files.has_nul(data)) continue;
         if (std.mem.find(u8, data, name) == null) continue;
         found.candidates += 1;
@@ -781,7 +1065,8 @@ fn find_callers(arena: Allocator, context: *const files.Context, finder: Finder,
                 if (!std.mem.eql(u8, caller.path, path)) continue;
                 if (at) |entry| {
                     const known = caller.entry orelse continue;
-                    if (known.first == entry.first and std.mem.eql(u8, known.name, entry.name)) break caller;
+                    if (known.first == entry.first and std.mem.eql(u8, known.name, entry.name))
+                        break caller;
                 } else if (caller.entry == null) break caller;
             } else blk: {
                 var entry = at;
@@ -805,15 +1090,27 @@ fn write_callers(w: *Writer, found: Callers, name: []const u8) Writer.Error!void
         return;
     }
     if (found.partial) {
-        try w.print("caller search partial: {d} of {d} candidate files support call references; candidate/reference limits or missing call captures can hide callers; outlines alone cannot prove callers absent; use a configured LSP for semantic navigation\n", .{ found.searched, found.candidates });
+        try w.print("caller search partial: {d} of {d} candidate files support call references; " ++
+            "candidate/reference limits or missing call captures can hide callers; outlines " ++
+            "alone cannot prove callers absent; use a configured LSP for semantic navigation\n", .{
+            found.searched,
+            found.candidates,
+        });
     }
     if (found.calls == 0) {
-        if (!found.partial) try w.print("no calls of {s} found (by name, in {d} {s} holding it)\n", .{ name, found.candidates, if (found.candidates == 1) "file" else "files" });
+        if (!found.partial) try w.print(
+            "no calls of {s} found (by name, in {d} {s} holding it)\n",
+            .{ name, found.candidates, if (found.candidates == 1) "file" else "files" },
+        );
         return;
     }
     try w.print("callers of {s}: {d} {s} in {d} {s} (by name, tree-sitter):\n", .{
-        name,                                                     found.calls, if (found.calls == 1) "call" else "calls", found.list.len,
-        if (found.list.len == 1) "definition" else "definitions",
+        name,           found.calls,
+        if (found.calls == 1)
+            "call"
+        else
+            "calls",
+        found.list.len, if (found.list.len == 1) "definition" else "definitions",
     });
     for (found.list, 0..) |caller, index| {
         if (index == CALLERS_MAX) {
@@ -822,7 +1119,10 @@ fn write_callers(w: *Writer, found: Callers, name: []const u8) Writer.Error!void
         }
         try w.writeAll("  ");
         // The top level reads as a definition entry over the lines of its calls.
-        if (caller.entry) |entry| try write_entry(w, entry) else try w.print("(top level) (file) {s}:{d}-{d}", .{ caller.path, caller.lines.items[0], caller.lines.items[caller.lines.items.len - 1] });
+        if (caller.entry) |entry| try write_entry(w, entry) else try w.print(
+            "(top level) (file) {s}:{d}-{d}",
+            .{ caller.path, caller.lines.items[0], caller.lines.items[caller.lines.items.len - 1] },
+        );
         try w.writeAll(": line ");
         for (caller.lines.items, 0..) |line, at| {
             if (at > 0) try w.writeAll(", ");
@@ -835,7 +1135,10 @@ fn write_callers(w: *Writer, found: Callers, name: []const u8) Writer.Error!void
 fn callers_json(arena: Allocator, found: Callers) Allocator.Error![]const CallerItem {
     const items = try arena.alloc(CallerItem, @min(found.list.len, CALLERS_MAX));
     for (items, found.list[0..items.len]) |*item, caller| {
-        item.* = .{ .path = caller.path, .def = if (caller.entry) |entry| item_of(entry, null) else null, .lines = caller.lines.items };
+        item.* = .{ .path = caller.path, .def = if (caller.entry) |entry|
+            item_of(entry, null)
+        else
+            null, .lines = caller.lines.items };
     }
     return items;
 }
@@ -851,9 +1154,19 @@ pub const FileDefs = struct {
 };
 
 /// The definitions of a file for grep's expand; null when the finder does not know the file.
-pub fn file_defs(scratch: Allocator, finder: Finder, full: []const u8, data: []const u8) Allocator.Error!?FileDefs {
+pub fn file_defs(
+    scratch: Allocator,
+    finder: Finder,
+    full: []const u8,
+    data: []const u8,
+) Allocator.Error!?FileDefs {
     const defs = (try finder.defs(scratch, full, data)) orelse return null;
-    return .{ .entries = try entries_of(scratch, "", defs, 0), .lines = try line_finder.split_lines(scratch, data) };
+    return .{ .entries = try entries_of(
+        scratch,
+        "",
+        defs,
+        0,
+    ), .lines = try line_finder.split_lines(scratch, data) };
 }
 
 /// The largest file whose references refs reads.
@@ -864,7 +1177,12 @@ pub const RefsSkip = enum { no_grammar, too_large, unreadable, binary, parse_ref
 
 /// Why refs skips the file `full`; null: a grammar reads it and its parse succeeds. The checks
 /// in order: a grammar, the size, the read, a NUL in the first bytes, the parse.
-pub fn refs_skip(scratch: Allocator, context: *const files.Context, finder: Finder, full: []const u8) Allocator.Error!?RefsSkip {
+pub fn refs_skip(
+    scratch: Allocator,
+    context: *const files.Context,
+    finder: Finder,
+    full: []const u8,
+) Allocator.Error!?RefsSkip {
     if (finder.language(full) == null) return .no_grammar;
     const stat = Io.Dir.cwd().statFile(context.io, full, .{}) catch return .unreadable;
     if (stat.size > REFS_FILE_BYTES_MAX) return .too_large;
@@ -880,7 +1198,8 @@ pub fn refs_skip(scratch: Allocator, context: *const files.Context, finder: Find
 }
 
 /// A grep row's enclosing definition, its texts in `arena`.
-pub const Enclosing = struct { name: []const u8, kind: DefKind, first: u32, last: u32, signature: []const u8 };
+pub const Enclosing =
+    struct { name: []const u8, kind: DefKind, first: u32, last: u32, signature: []const u8 };
 
 pub const Expanded = struct { suffix: []const u8, def: Enclosing };
 
@@ -893,10 +1212,16 @@ pub fn enclosing(arena: Allocator, defs: FileDefs, line: u32) Allocator.Error!?E
     const qualified = name.written();
     const text = signature(defs.lines, entry.first);
     const suffix = if (text.len > 0 and !std.mem.eql(u8, text, qualified))
-        try std.fmt.allocPrint(arena, "  [in {s} {d}-{d}: {s}]", .{ qualified, entry.first, entry.last, text })
+        try arena.print("  [in {s} {d}-{d}: {s}]", .{ qualified, entry.first, entry.last, text })
     else
-        try std.fmt.allocPrint(arena, "  [in {s} {d}-{d}]", .{ qualified, entry.first, entry.last });
-    return .{ .suffix = suffix, .def = .{ .name = qualified, .kind = entry.kind, .first = entry.first, .last = entry.last, .signature = try arena.dupe(u8, text) } };
+        try arena.print("  [in {s} {d}-{d}]", .{ qualified, entry.first, entry.last });
+    return .{ .suffix = suffix, .def = .{
+        .name = qualified,
+        .kind = entry.kind,
+        .first = entry.first,
+        .last = entry.last,
+        .signature = try arena.dupe(u8, text),
+    } };
 }
 
 /// The row suffix `  [in Name first-last]` of a match line; null: the line is outside every
@@ -918,19 +1243,27 @@ pub fn nav_line(arena: Allocator, defs: FileDefs, line: u32) Allocator.Error!?[]
 }
 
 const testing = std.testing;
-const tree_finder = @import("../syntax/tree_finder.zig");
+const TreeFinder = @import("../syntax/tree_finder.zig");
 
 const Fixture = struct {
     tmp: testing.TmpDir,
     root_buffer: [Io.Dir.max_path_bytes]u8 = undefined,
     context: files.Context = undefined,
-    trees: tree_finder.TreeFinder,
+    trees: TreeFinder,
     arena_state: std.heap.ArenaAllocator,
 
     fn init(fixture: *Fixture) !void {
-        fixture.* = .{ .tmp = testing.tmpDir(.{}), .trees = .{ .io = testing.io }, .arena_state = .init(testing.allocator) };
+        fixture.* = .{
+            .tmp = testing.tmpDir(.{}),
+            .trees = .{ .io = testing.io },
+            .arena_state = .init(testing.allocator),
+        };
         const length = try fixture.tmp.dir.realPath(testing.io, &fixture.root_buffer);
-        fixture.context = .{ .io = testing.io, .root = fixture.root_buffer[0..length], .finder = fixture.trees.finder() };
+        fixture.context = .{
+            .io = testing.io,
+            .root = fixture.root_buffer[0..length],
+            .finder = fixture.trees.finder(),
+        };
         try fixture.put("src/a.zig",
             \\const std = @import("std");
             \\
@@ -954,16 +1287,30 @@ const Fixture = struct {
         fixture.tmp.cleanup();
     }
 
-    fn call(fixture: *Fixture, comptime tool: anytype, args_json: []const u8, structured: bool) !Result {
+    const Tool = fn (Allocator, *const files.Context, Args, bool) Allocator.Error!Result;
+
+    fn call(
+        fixture: *Fixture,
+        comptime tool: Tool,
+        args_json: []const u8,
+        structured: bool,
+    ) !Result {
+        const arena = fixture.arena_state.allocator();
+        return tool(arena, &fixture.context, Args.parse(arena, args_json), structured);
+    }
+
+    fn grep(fixture: *Fixture, args_json: []const u8, structured: bool) !Result {
         const arena = fixture.arena_state.allocator();
         const args = Args.parse(arena, args_json);
         // grep and find take a search: the walk alone here.
-        if (@typeInfo(@TypeOf(tool)).@"fn".param_types.len == 5) return tool(arena, &fixture.context, args, structured, .{ .stop = .{ .io = testing.io } });
-        return tool(arena, &fixture.context, args, structured);
+        const Search = @typeInfo(@TypeOf(files.grep)).@"fn".param_types[4].?;
+        const search: Search = .{ .stop = .{ .io = testing.io } };
+        return files.grep(arena, &fixture.context, args, structured, search);
     }
 
     fn put(fixture: *Fixture, path: []const u8, data: []const u8) !void {
-        if (std.fs.path.dirname(path)) |parent| try fixture.tmp.dir.createDirPath(testing.io, parent);
+        if (std.fs.path.dirname(path)) |parent|
+            try fixture.tmp.dir.createDirPath(testing.io, parent);
         try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = data });
     }
 };
@@ -1039,16 +1386,25 @@ test "read defs: outline=true on a folder groups the definitions per file" {
     // A file with no definitions is read but has no group.
     try fixture.put("src/c.zig", "\n");
     const empty = try fixture.call(files.read, "{\"path\":\"src/c.zig\",\"outline\":true}", false);
-    try testing.expectEqualStrings("summary: 0 definitions in src/c.zig (1 lines, zig)\nshown: all\nsymbols[0]{lines,kind,name}:\n", empty.text);
+    try testing.expectEqualStrings(
+        "summary: 0 definitions in src/c.zig (1 lines, zig)\nshown: " ++
+            "all\nsymbols[0]{lines,kind,name}:\n",
+        empty.text,
+    );
     // Past 20 code files: the files read of all the code files, and no group for a file the
     // finder does not read.
     for (0..22) |index| {
         var path_buffer: [32]u8 = undefined;
-        try fixture.put(try std.fmt.bufPrint(&path_buffer, "src/d{d:0>2}.zig", .{index}), "fn d() void {}\n");
+        try fixture.put(
+            try std.mem.print(&path_buffer, "src/d{d:0>2}.zig", .{index}),
+            "fn d() void {}\n",
+        );
     }
     try fixture.put("src/notes.bin", "x\n");
     const capped = try fixture.call(files.read, "{\"path\":\"src\",\"outline\":true}", false);
-    try testing.expect(std.mem.startsWith(u8, capped.text, "summary: 22 definitions in 19 files under src\nshown: 20 of 25 code files (path= a subfolder or a file narrows)\n\"src/a.zig\"[4]{lines,kind,name}:\n"));
+    try testing.expect(std.mem.startsWith(u8, capped.text, "summary: 22 definitions in 19 files " ++
+        "under src\nshown: 20 of 25 code files (path= a subfolder or a file narrows)\n\"src/a." ++
+        "zig\"[4]{lines,kind,name}:\n"));
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, capped.text, "{lines,kind,name}"));
 }
 
@@ -1056,15 +1412,24 @@ test "read defs: symbol= shows the definition's numbered lines" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    const result = try fixture.call(files.read, "{\"path\":\"src/a.zig\",\"symbol\":\"S.go\"}", false);
-    try testing.expectEqualStrings("S.go · src/a.zig:8-10 · 3 lines\n     8\t    fn go() u32 {\n     9\t        return run(1);\n    10\t    }\n", result.text);
+    const result = try fixture.call(
+        files.read,
+        "{\"path\":\"src/a.zig\",\"symbol\":\"S.go\"}",
+        false,
+    );
+    try testing.expectEqualStrings("S.go · src/a.zig:8-10 · 3 lines\n     8\t    fn go() u32 " ++
+        "{\n     9\t        return run(1);\n    10\t    }\n", result.text);
 }
 
 test "read defs: a range read names the definition it starts in, a whole read names none" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    const ranged = try fixture.call(files.read, "{\"path\":\"src/a.zig\",\"offset\":9,\"limit\":1}", false);
+    const ranged = try fixture.call(
+        files.read,
+        "{\"path\":\"src/a.zig\",\"offset\":9,\"limit\":1}",
+        false,
+    );
     try testing.expectEqualStrings("[in S.go 8-10]", ranged.nav);
     const whole = try fixture.call(files.read, "{\"path\":\"src/a.zig\"}", false);
     try testing.expectEqualStrings("", whole.nav);
@@ -1074,7 +1439,11 @@ test "read defs: symbols= on a folder finds each name in the files that hold it"
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    const result = try fixture.call(files.read, "{\"path\":\"src\",\"symbols\":[\"caller\",\"S.go\"]}", true);
+    const result = try fixture.call(
+        files.read,
+        "{\"path\":\"src\",\"symbols\":[\"caller\",\"S.go\"]}",
+        true,
+    );
     try testing.expectEqualStrings(
         \\{"items":[{"path":"src/b.zig","name":"caller","kind":"function","first":1,"last":3,"depth":0,"text":"fn caller() void {\n    _ = run(2);\n}"},{"path":"src/a.zig","name":"go","kind":"method","first":8,"last":10,"parent":"S","depth":1,"text":"    fn go() u32 {\n        return run(1);\n    }"}]}
     , result.details_json);
@@ -1084,9 +1453,17 @@ test "read defs: a missing symbol fails with the nearest names" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    const result = try fixture.call(files.read, "{\"path\":\"src/a.zig\",\"symbol\":\"runner\"}", false);
+    const result = try fixture.call(
+        files.read,
+        "{\"path\":\"src/a.zig\",\"symbol\":\"runner\"}",
+        false,
+    );
     try testing.expect(result.failed);
-    try testing.expectEqualStrings("no definition \"runner\" in src/a.zig (4 definitions); nearest:\nrun (function) src/a.zig:3-5\n", result.text);
+    try testing.expectEqualStrings(
+        "no definition \"runner\" in src/a.zig (4 definitions); nearest:\nrun (function) " ++
+            "src/a.zig:3-5\n",
+        result.text,
+    );
 }
 
 test "read defs: region=N names the innermost definition that holds the line" {
@@ -1094,14 +1471,21 @@ test "read defs: region=N names the innermost definition that holds the line" {
     try fixture.init();
     defer fixture.deinit();
     const result = try fixture.call(files.read, "{\"path\":\"src/a.zig\",\"region\":9}", false);
-    try testing.expectEqualStrings("S.go · src/a.zig:8-10 · 3 lines\n  fn go() u32\n", result.text);
+    try testing.expectEqualStrings(
+        "S.go · src/a.zig:8-10 · 3 lines\n  fn go() u32\n",
+        result.text,
+    );
 }
 
 test "read defs: callers=true lists the definitions that call the symbol" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    const result = try fixture.call(files.read, "{\"path\":\"src/a.zig\",\"symbol\":\"run\",\"callers\":true}", false);
+    const result = try fixture.call(
+        files.read,
+        "{\"path\":\"src/a.zig\",\"symbol\":\"run\",\"callers\":true}",
+        false,
+    );
     try testing.expect(std.mem.endsWith(u8, result.text,
         \\callers of run: 2 calls in 2 definitions (by name, tree-sitter):
         \\  S.go (method) src/a.zig:8-10: line 9
@@ -1116,40 +1500,85 @@ test "read defs: callers=true follows the doc formats for the top level, no call
     defer fixture.deinit();
     // A call outside every definition counts under (top level).
     try fixture.put("src/c.zig", "comptime {\n    _ = run(3);\n    _ = run(4);\n}\n");
-    const top = try fixture.call(files.read, "{\"path\":\"src/a.zig\",\"symbol\":\"run\",\"callers\":true}", false);
-    try testing.expect(std.mem.endsWith(u8, top.text, "  (top level) (file) src/c.zig:2-3: line 2, 3\n"));
+    const top = try fixture.call(
+        files.read,
+        "{\"path\":\"src/a.zig\",\"symbol\":\"run\",\"callers\":true}",
+        false,
+    );
+    try testing.expect(
+        std.mem.endsWith(u8, top.text, "  (top level) (file) src/c.zig:2-3: line 2, 3\n"),
+    );
     // No call: the no-calls line, with the count of the files that hold the name.
-    const none = try fixture.call(files.read, "{\"path\":\"src/b.zig\",\"symbol\":\"caller\",\"callers\":true}", false);
-    try testing.expect(std.mem.endsWith(u8, none.text, "no calls of caller found (by name, in 1 file holding it)\n"));
+    const none = try fixture.call(
+        files.read,
+        "{\"path\":\"src/b.zig\",\"symbol\":\"caller\",\"callers\":true}",
+        false,
+    );
+    try testing.expect(
+        std.mem.endsWith(
+            u8,
+            none.text,
+            "no calls of caller found (by name, in 1 file holding it)\n",
+        ),
+    );
     // More than 30 calling definitions: 30 rows, then [K more].
     var many: std.ArrayList(u8) = .empty;
     defer many.deinit(testing.allocator);
-    for (0..32) |index| try many.print(testing.allocator, "fn f{d}() void {{\n    caller();\n}}\n", .{index});
+    for (0..32) |index|
+        try many.print(testing.allocator, "fn f{d}() void {{\n    caller();\n}}\n", .{index});
     try fixture.put("src/many.zig", many.items);
-    const capped = try fixture.call(files.read, "{\"path\":\"src/b.zig\",\"symbol\":\"caller\",\"callers\":true}", false);
-    try testing.expect(std.mem.find(u8, capped.text, "callers of caller: 32 calls in 32 definitions (by name, tree-sitter):\n") != null);
-    try testing.expect(std.mem.endsWith(u8, capped.text, "  f29 (function) src/many.zig:88-90: line 89\n[2 more]\n"));
+    const capped = try fixture.call(
+        files.read,
+        "{\"path\":\"src/b.zig\",\"symbol\":\"caller\",\"callers\":true}",
+        false,
+    );
+    try testing.expect(std.mem.find(
+        u8,
+        capped.text,
+        "callers of caller: 32 calls in 32 definitions (by name, tree-sitter):\n",
+    ) != null);
+    try testing.expect(
+        std.mem.endsWith(
+            u8,
+            capped.text,
+            "  f29 (function) src/many.zig:88-90: line 89\n[2 more]\n",
+        ),
+    );
     // More than 200 files hold the name: the first 200 are searched, and the partial line says so.
     for (0..CANDIDATES_MAX) |index| {
         var path_buffer: [32]u8 = undefined;
-        try fixture.put(try std.fmt.bufPrint(&path_buffer, "many/{d:0>4}.zig", .{index}), "fn w() void {\n    caller();\n}\n");
+        try fixture.put(
+            try std.mem.print(&path_buffer, "many/{d:0>4}.zig", .{index}),
+            "fn w() void {\n    caller();\n}\n",
+        );
     }
-    const partial = try fixture.call(files.read, "{\"path\":\"src/b.zig\",\"symbol\":\"caller\",\"callers\":true}", false);
-    try testing.expect(std.mem.find(u8, partial.text, "caller search partial: 200 of 202 candidate files support call references; candidate/reference limits or missing call captures can hide callers; outlines alone cannot prove callers absent; use a configured LSP for semantic navigation\n") != null);
+    const partial = try fixture.call(
+        files.read,
+        "{\"path\":\"src/b.zig\",\"symbol\":\"caller\",\"callers\":true}",
+        false,
+    );
+    try testing.expect(std.mem.find(u8, partial.text, "caller search partial: 200 of 202 " ++
+        "candidate files support call references; candidate/reference limits or missing call " ++
+        "captures can hide callers; outlines alone cannot prove callers absent; use a " ++
+        "configured LSP for semantic navigation\n") != null);
 }
 
 test "read defs: grep expand=definition ends each row with its enclosing definition" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    const result = try fixture.call(files.grep, "{\"pattern\":\"run(\",\"literal\":true,\"expand\":\"definition\"}", true);
+    const result = try fixture.grep(
+        "{\"pattern\":\"run(\",\"literal\":true,\"expand\":\"definition\"}",
+        true,
+    );
     try testing.expectEqualStrings(
         \\src/a.zig:3:pub fn run(a: u32) u32 {  [in run 3-5: pub fn run(a: u32) u32]
         \\src/a.zig:9:        return run(1);  [in S.go 8-10: fn go() u32]
         \\src/b.zig:2:    _ = run(2);  [in caller 1-3: fn caller() void]
         \\
     , result.text);
-    try testing.expect(std.mem.find(u8, result.details_json, "\"def\":{\"name\":\"S.go\",\"kind\":\"method\",\"first\":8,\"last\":10,\"signature\":\"fn go() u32\"}") != null);
+    try testing.expect(std.mem.find(u8, result.details_json, "\"def\":{\"name\":\"S.go\"," ++
+        "\"kind\":\"method\",\"first\":8,\"last\":10,\"signature\":\"fn go() u32\"}") != null);
 }
 
 test "read defs: grep expand=definition writes a match outside every definition without a tag, its JSON lists 20" {
@@ -1161,13 +1590,22 @@ test "read defs: grep expand=definition writes a match outside every definition 
     try text.appendSlice(testing.allocator, "fn inside() void {\n    // mark\n}\n");
     for (0..22) |_| try text.appendSlice(testing.allocator, "// mark\n");
     try fixture.put("src/m.zig", text.items);
-    const result = try fixture.call(files.grep, "{\"pattern\":\"mark\",\"literal\":true,\"path\":\"src/m.zig\",\"expand\":\"definition\"}", true);
+    const result = try fixture.grep(
+        "{\"pattern\":\"mark\",\"literal\":true,\"path\":\"src/m.zig\",\"expand\":\"definition\"}",
+        true,
+    );
     // One file: the lines carry no path; only the match inside a definition has a tag.
-    try testing.expect(std.mem.startsWith(u8, result.text, "2:    // mark  [in inside 1-3: fn inside() void]\n4:// mark\n"));
+    try testing.expect(std.mem.startsWith(
+        u8,
+        result.text,
+        "2:    // mark  [in inside 1-3: fn inside() void]\n4:// mark\n",
+    ));
     try testing.expectEqual(@as(usize, 23), std.mem.count(u8, result.text, "// mark"));
     try testing.expect(std.mem.endsWith(u8, result.text, "\n25:// mark\n"));
     // JSON: an outside array of 20 next to items.
-    try testing.expect(std.mem.find(u8, result.details_json, "\"outside\":[\"src/m.zig:4:// mark\",") != null);
+    try testing.expect(
+        std.mem.find(u8, result.details_json, "\"outside\":[\"src/m.zig:4:// mark\",") != null,
+    );
     try testing.expectEqual(@as(usize, 20), std.mem.count(u8, result.details_json, "\"src/m.zig:"));
 }
 
@@ -1176,14 +1614,28 @@ const RefusingFinder = struct {
     var state: u8 = 0;
 
     fn finder() Finder {
-        return .{ .context = &state, .vtable = &.{ .defs = defs, .refs = refs, .language = language, .parses = parses } };
+        return .{
+            .context = &state,
+            .vtable = &.{ .defs = defs, .refs = refs, .language = language, .parses = parses },
+        };
     }
 
-    fn defs(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8) Allocator.Error!?[]const Def {
+    fn defs(
+        _: *anyopaque,
+        _: Allocator,
+        _: []const u8,
+        _: []const u8,
+    ) Allocator.Error!?[]const Def {
         return null;
     }
 
-    fn refs(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: []const u8) Allocator.Error!?[]const finder_module.Ref {
+    fn refs(
+        _: *anyopaque,
+        _: Allocator,
+        _: []const u8,
+        _: []const u8,
+        _: []const u8,
+    ) Allocator.Error!?[]const finder_module.Ref {
         return null;
     }
 
@@ -1198,7 +1650,12 @@ const RefusingFinder = struct {
 
 fn skip_of(fixture: *Fixture, finder: Finder, path: []const u8) !?RefsSkip {
     const arena = fixture.arena_state.allocator();
-    return refs_skip(arena, &fixture.context, finder, try std.fs.path.join(arena, &.{ fixture.context.root, path }));
+    return refs_skip(
+        arena,
+        &fixture.context,
+        finder,
+        try std.fs.path.join(arena, &.{ fixture.context.root, path }),
+    );
 }
 
 test "read defs: refs_skip is null for a file a grammar parses" {
@@ -1219,7 +1676,10 @@ test "read defs: refs_skip of a file with no grammar" {
     try fixture.init();
     defer fixture.deinit();
     try fixture.put("notes.txt", "run\n");
-    try testing.expectEqual(RefsSkip.no_grammar, (try skip_of(&fixture, fixture.context.finder.?, "notes.txt")).?);
+    try testing.expectEqual(
+        RefsSkip.no_grammar,
+        (try skip_of(&fixture, fixture.context.finder.?, "notes.txt")).?,
+    );
 }
 
 test "read defs: refs_skip of a file over 4 MiB" {
@@ -1229,20 +1689,32 @@ test "read defs: refs_skip of a file over 4 MiB" {
     const big = try fixture.arena_state.allocator().alloc(u8, REFS_FILE_BYTES_MAX + 1);
     @memset(big, 'a');
     try fixture.put("big.zig", big);
-    try testing.expectEqual(RefsSkip.too_large, (try skip_of(&fixture, fixture.context.finder.?, "big.zig")).?);
+    try testing.expectEqual(
+        RefsSkip.too_large,
+        (try skip_of(&fixture, fixture.context.finder.?, "big.zig")).?,
+    );
     // A file of exactly 4 MiB is read: its NUL is the next check.
     big[0] = 0;
     try fixture.put("limit.zig", big[0..REFS_FILE_BYTES_MAX]);
-    try testing.expectEqual(RefsSkip.binary, (try skip_of(&fixture, fixture.context.finder.?, "limit.zig")).?);
+    try testing.expectEqual(
+        RefsSkip.binary,
+        (try skip_of(&fixture, fixture.context.finder.?, "limit.zig")).?,
+    );
 }
 
 test "read defs: refs_skip of a file that cannot be read" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    try testing.expectEqual(RefsSkip.unreadable, (try skip_of(&fixture, fixture.context.finder.?, "src/missing.zig")).?);
+    try testing.expectEqual(
+        RefsSkip.unreadable,
+        (try skip_of(&fixture, fixture.context.finder.?, "src/missing.zig")).?,
+    );
     try fixture.tmp.dir.createDirPath(testing.io, "folder.zig");
-    try testing.expectEqual(RefsSkip.unreadable, (try skip_of(&fixture, fixture.context.finder.?, "folder.zig")).?);
+    try testing.expectEqual(
+        RefsSkip.unreadable,
+        (try skip_of(&fixture, fixture.context.finder.?, "folder.zig")).?,
+    );
 }
 
 test "read defs: refs_skip of a file with a NUL in its first 8192 bytes" {
@@ -1250,14 +1722,20 @@ test "read defs: refs_skip of a file with a NUL in its first 8192 bytes" {
     try fixture.init();
     defer fixture.deinit();
     try fixture.put("bin.zig", "const a = 1;\x00");
-    try testing.expectEqual(RefsSkip.binary, (try skip_of(&fixture, fixture.context.finder.?, "bin.zig")).?);
+    try testing.expectEqual(
+        RefsSkip.binary,
+        (try skip_of(&fixture, fixture.context.finder.?, "bin.zig")).?,
+    );
 }
 
 test "read defs: refs_skip of a file the parser refuses" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    try testing.expectEqual(RefsSkip.parse_refused, (try skip_of(&fixture, RefusingFinder.finder(), "src/a.zig")).?);
+    try testing.expectEqual(
+        RefsSkip.parse_refused,
+        (try skip_of(&fixture, RefusingFinder.finder(), "src/a.zig")).?,
+    );
 }
 
 test "read defs: grep expand=definition names the matched files refs cannot parse" {
@@ -1265,6 +1743,11 @@ test "read defs: grep expand=definition names the matched files refs cannot pars
     try fixture.init();
     defer fixture.deinit();
     try fixture.put("src/notes.txt", "run here\n");
-    const result = try fixture.call(files.grep, "{\"pattern\":\"run\",\"path\":\"src\",\"expand\":\"definition\"}", true);
-    try testing.expect(std.mem.find(u8, result.details_json, "\"unparsed\":[\"src/notes.txt\"]") != null);
+    const result = try fixture.grep(
+        "{\"pattern\":\"run\",\"path\":\"src\",\"expand\":\"definition\"}",
+        true,
+    );
+    try testing.expect(
+        std.mem.find(u8, result.details_json, "\"unparsed\":[\"src/notes.txt\"]") != null,
+    );
 }

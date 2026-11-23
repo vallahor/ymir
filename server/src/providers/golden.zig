@@ -6,6 +6,7 @@
 //! difference, then copy the file over the golden in `testdata/`.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const metric = @import("../metric.zig");
 const testing = std.testing;
 const types = @import("types.zig");
@@ -15,7 +16,7 @@ const anthropic = @import("anthropic.zig");
 const chat = @import("chat.zig");
 const transport = @import("transport.zig");
 const fake = @import("fake.zig");
-const document = @import("../wire/document.zig");
+const Document = @import("../wire/document.zig");
 
 const Block = types.Block;
 const Message = types.Message;
@@ -28,7 +29,7 @@ fn golden_matches(name: []const u8, expected: []const u8, actual: []const u8) !b
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, ".zig-cache/golden");
     var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/golden/{s}", .{name});
+    const path = try std.mem.print(&path_buffer, ".zig-cache/golden/{s}", .{name});
     try cwd.writeFile(io, .{ .sub_path = path, .data = actual });
     std.debug.print("golden {s} differs; the actual bytes are in {s}\n", .{ name, path });
     return false;
@@ -51,10 +52,18 @@ const READ_SCHEMA =
     \\{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}
 ;
 const TOOLS = [_]types.ToolSchema{
-    .{ .name = "bash", .description = "Run a shell command.", .schema = BASH_SCHEMA, .strict = true },
+    .{
+        .name = "bash",
+        .description = "Run a shell command.",
+        .schema = BASH_SCHEMA,
+        .strict = true,
+    },
     .{ .name = "read", .description = "Read a file.", .schema = READ_SCHEMA, .strict = true },
 };
-const SYSTEM: types.System = .{ .head = "You are ymir, a coding agent.\n", .tail = "Working directory: /work\n" };
+const SYSTEM: types.System = .{
+    .head = "You are ymir, a coding agent.\n",
+    .tail = "Working directory: /work\n",
+};
 /// A Responses reasoning item; other wires carry it as an opaque signature.
 const REASONING_ITEM =
     \\{"type":"reasoning","id":"rs_1","encrypted_content":"gAAAAB-x","summary":[]}
@@ -71,7 +80,11 @@ fn text_result(id: []const u8, comptime text: []const u8) Block {
 
 const LOOP = [_]Message{
     .{ .role = .user, .blocks = &.{.{ .text = "List the files, then read a.txt." }} },
-    .{ .role = .assistant, .blocks = &.{ .{ .text = "Listing." }, tool_call("call_1", "bash", "{\"command\":\"ls\"}") } },
+    .{ .role = .assistant, .blocks = &.{ .{ .text = "Listing." }, tool_call(
+        "call_1",
+        "bash",
+        "{\"command\":\"ls\"}",
+    ) } },
     .{ .role = .user, .blocks = &.{text_result("call_1", "a.txt\nb.txt")} },
     .{ .role = .assistant, .blocks = &.{tool_call("call_2", "read", "{\"path\":\"a.txt\"}")} },
     .{ .role = .user, .blocks = &.{text_result("call_2", "hello \"world\"")} },
@@ -96,7 +109,12 @@ const IMAGE = [_]Message{
 };
 
 const FOLD = [_]Message{
-    .{ .role = .user, .blocks = &.{.{ .text = "Summary of the earlier work: the tests pass; the docs are open." }} },
+    .{
+        .role = .user,
+        .blocks = &.{
+            .{ .text = "Summary of the earlier work: the tests pass; the docs are open." },
+        },
+    },
     .{ .role = .assistant, .blocks = &.{.{ .text = "Understood. I continue with the docs." }} },
     .{ .role = .user, .blocks = &.{.{ .text = "Write the providers doc." }} },
 };
@@ -119,14 +137,22 @@ const FIXTURES = [_]Fixture{
 
 fn model_of(id: []const u8) []const u8 {
     const models = [_][2][]const u8{
-        .{ "anthropic", "claude-opus-4-7" },      .{ "openai-chatgpt", "gpt-5.1-codex" },
-        .{ "openai", "gpt-4.1" },                 .{ "openrouter", "anthropic/claude-sonnet-4.5" },
-        .{ "google", "gemini-2.5-pro" },          .{ "deepseek", "deepseek-chat" },
-        .{ "mistral", "mistral-large-latest" },   .{ "groq", "llama-3.3-70b-versatile" },
-        .{ "cerebras", "gpt-oss-120b" },          .{ "fireworks", "accounts/fireworks/models/kimi-k2" },
-        .{ "together", "Qwen/Qwen3-Coder-480B" }, .{ "xai", "grok-4" },
-        .{ "nvidia", "nvidia/nemotron-super" },   .{ "vercel-ai-gateway", "openai/gpt-5" },
-        .{ "moonshotai", "kimi-k2-turbo" },       .{ "zai", "glm-5.3" },
+        .{ "anthropic", "claude-opus-4-7" },
+        .{ "openai-chatgpt", "gpt-5.1-codex" },
+        .{ "openai", "gpt-4.1" },
+        .{ "openrouter", "anthropic/claude-sonnet-4.5" },
+        .{ "google", "gemini-2.5-pro" },
+        .{ "deepseek", "deepseek-chat" },
+        .{ "mistral", "mistral-large-latest" },
+        .{ "groq", "llama-3.3-70b-versatile" },
+        .{ "cerebras", "gpt-oss-120b" },
+        .{ "fireworks", "accounts/fireworks/models/kimi-k2" },
+        .{ "together", "Qwen/Qwen3-Coder-480B" },
+        .{ "xai", "grok-4" },
+        .{ "nvidia", "nvidia/nemotron-super" },
+        .{ "vercel-ai-gateway", "openai/gpt-5" },
+        .{ "moonshotai", "kimi-k2-turbo" },
+        .{ "zai", "glm-5.3" },
         .{ "zai-api", "glm-5.3" },
     };
     for (models) |pair| {
@@ -165,10 +191,11 @@ test "providers golden 1: request bodies are byte-equal for every provider and f
             defer gpa.free(body);
             try out.writer.print("== {s}\n{s}\n", .{ fixture.name, body });
             // Every body is valid JSON.
-            var doc = try document.Document.parse(gpa, body);
+            var doc = try Document.parse(gpa, body);
             doc.deinit(gpa);
         }
-        if (!try golden_matches("bodies_" ++ entry.id ++ ".txt", expected, out.written())) all_match = false;
+        if (!try golden_matches("bodies_" ++ entry.id ++ ".txt", expected, out.written()))
+            all_match = false;
     }
     try testing.expect(all_match);
 }
@@ -201,12 +228,21 @@ const Loop = struct {
         loop.blocks[0][0] = .{ .text = "Run the checks until they pass." };
         loop.messages[0] = .{ .role = .user, .blocks = &loop.blocks[0] };
         for (0..TURNS_MAX) |turn| {
-            const id = try std.fmt.bufPrint(&loop.ids[turn], "call_{d}", .{turn});
-            const text = try std.fmt.bufPrint(&loop.texts[turn], "result of turn {d}", .{turn});
+            const id = try std.mem.print(&loop.ids[turn], "call_{d}", .{turn});
+            const text = try std.mem.print(&loop.texts[turn], "result of turn {d}", .{turn});
             loop.parts[turn][0] = .{ .text = text };
-            loop.blocks[1 + 2 * turn][0] = tool_call(id, "bash", "{\"command\":\"zig build check\"}");
-            loop.blocks[2 + 2 * turn][0] = .{ .tool_result = .{ .call_id = id, .parts = &loop.parts[turn] } };
-            loop.messages[1 + 2 * turn] = .{ .role = .assistant, .blocks = &loop.blocks[1 + 2 * turn] };
+            loop.blocks[1 + 2 * turn][0] = tool_call(
+                id,
+                "bash",
+                "{\"command\":\"zig build check\"}",
+            );
+            loop.blocks[2 + 2 * turn][0] = .{
+                .tool_result = .{ .call_id = id, .parts = &loop.parts[turn] },
+            };
+            loop.messages[1 + 2 * turn] = .{
+                .role = .assistant,
+                .blocks = &loop.blocks[1 + 2 * turn],
+            };
             loop.messages[2 + 2 * turn] = .{ .role = .user, .blocks = &loop.blocks[2 + 2 * turn] };
         }
     }
@@ -214,7 +250,10 @@ const Loop = struct {
     /// The request after `turns` tool turns. The mark goes on the last message of the turn
     /// before, where the last request's final breakpoint was.
     fn request(loop: *const Loop, entry: *const Descriptor, turns: usize, mark: *[1]u32) Request {
-        var out = request_of(entry, .{ .name = "loop", .messages = loop.messages[0 .. 1 + 2 * turns] });
+        var out = request_of(
+            entry,
+            .{ .name = "loop", .messages = loop.messages[0 .. 1 + 2 * turns] },
+        );
         if (turns > 1) {
             mark[0] = @intCast(2 * (turns - 1));
             out.cache_marks = mark;
@@ -228,8 +267,15 @@ const Loop = struct {
 /// older ones move to newer messages.
 fn without_marks(gpa: std.mem.Allocator, body: []u8) ![]u8 {
     defer gpa.free(body);
-    const long = try std.mem.replaceOwned(u8, gpa, body, ",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}", "");
+    const long = try std.mem.replaceOwned(
+        u8,
+        gpa,
+        body,
+        ",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}",
+        "",
+    );
     defer gpa.free(long);
+    assert(long.len <= body.len);
     return std.mem.replaceOwned(u8, gpa, long, ",\"cache_control\":{\"type\":\"ephemeral\"}", "");
 }
 
@@ -241,16 +287,25 @@ test "providers golden 2: body N+1 starts with body N up to its last cache mark"
         for (1..TURNS_MAX) |turns| {
             var mark_now: [1]u32 = undefined;
             var mark_next: [1]u32 = undefined;
-            const now = try without_marks(gpa, try body_of(gpa, loop.request(entry, turns, &mark_now), entry));
+            const now = try without_marks(
+                gpa,
+                try body_of(gpa, loop.request(entry, turns, &mark_now), entry),
+            );
             defer gpa.free(now);
-            const next = try without_marks(gpa, try body_of(gpa, loop.request(entry, turns + 1, &mark_next), entry));
+            const next = try without_marks(
+                gpa,
+                try body_of(gpa, loop.request(entry, turns + 1, &mark_next), entry),
+            );
             defer gpa.free(next);
             // The last breakpoint of body N sits on its last part, the last result.
             const text = loop.texts[turns - 1][0 .. "result of turn ".len + 1];
             const stable_end = std.mem.findLast(u8, now, text).? + text.len;
             const common = std.mem.findDiff(u8, now, next) orelse now.len;
             if (common < stable_end) {
-                std.debug.print("{s}: turn {d} breaks the prefix at byte {d} of {d}\n", .{ entry.id, turns, common, stable_end });
+                std.debug.print(
+                    "{s}: turn {d} breaks the prefix at byte {d} of {d}\n",
+                    .{ entry.id, turns, common, stable_end },
+                );
                 return error.PrefixBreak;
             }
         }
@@ -259,7 +314,8 @@ test "providers golden 2: body N+1 starts with body N up to its last cache mark"
 
 // 3. Stream replays
 
-const Stream = struct { name: []const u8, wire: descriptor.Wire, bytes: []const u8, events: []const u8 };
+const Stream =
+    struct { name: []const u8, wire: descriptor.Wire, bytes: []const u8, events: []const u8 };
 
 fn recorded(comptime name: []const u8, wire: descriptor.Wire) Stream {
     return .{
@@ -293,6 +349,7 @@ fn replay(gpa: std.mem.Allocator, wire: descriptor.Wire, bytes: []const u8, spli
     defer out.deinit();
     var parser: adapter.Parser = .init(gpa, wire);
     defer parser.deinit();
+    assert(split <= bytes.len);
     try parser.push(bytes[0..split]);
     try drain(&parser, &out.writer);
     try parser.push(bytes[split..]);
@@ -314,7 +371,7 @@ test "providers golden 3: recorded streams give the stored events" {
         const events = try events_of(gpa, entry.wire, entry.bytes);
         defer gpa.free(events);
         var name_buffer: [64]u8 = undefined;
-        const name = try std.fmt.bufPrint(&name_buffer, "events_{s}.txt", .{entry.name});
+        const name = try std.mem.print(&name_buffer, "events_{s}.txt", .{entry.name});
         if (!try golden_matches(name, entry.events, events)) all_match = false;
     }
     try testing.expect(all_match);
@@ -356,10 +413,13 @@ test "providers golden 4: Anthropic usage: message_start plus message_delta" {
         \\data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":42}}
         \\
         \\
-    , "usage input=12 output=42 cache_read=3000 cache_write=500 cache_write_1h=500\nstop end_turn\n");
+    , "usage input=12 output=42 cache_read=3000 cache_write=500 cache_write_1h=500\nstop " ++
+        "end_turn\n");
 }
 
-const CHUNK_HEAD = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n";
+const CHUNK_HEAD =
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}" ++
+    "]}\n\n";
 
 test "providers golden 4: OpenAI chat usage: prompt_tokens_details.cached_tokens" {
     try expect_events(.chat, CHUNK_HEAD ++
@@ -432,13 +492,24 @@ test "providers golden 5: HTTP status classes on every wire" {
         const limited = try adapter.failure_of(arena.allocator(), 429, body, entry.auth);
         try testing.expectEqual(types.ErrorClass.retryable, limited.class);
         try testing.expectEqualStrings("HTTP 429: slow down", limited.message);
-        try testing.expectEqual(types.ErrorClass.retryable, adapter.class_of_status(529, entry.auth));
-        try testing.expectEqual(types.ErrorClass.retryable, adapter.class_of_status(500, entry.auth));
+        try testing.expectEqual(
+            types.ErrorClass.retryable,
+            adapter.class_of_status(529, entry.auth),
+        );
+        try testing.expectEqual(
+            types.ErrorClass.retryable,
+            adapter.class_of_status(500, entry.auth),
+        );
         try testing.expectEqual(types.ErrorClass.fatal, adapter.class_of_status(400, entry.auth));
         const renew: types.ErrorClass = if (entry.auth == .subscription) .auth_renew else .fatal;
         try testing.expectEqual(renew, adapter.class_of_status(401, entry.auth));
     }
-    const plain = try adapter.failure_of(arena.allocator(), 502, "<html>Bad gateway</html>", .bearer);
+    const plain = try adapter.failure_of(
+        arena.allocator(),
+        502,
+        "<html>Bad gateway</html>",
+        .bearer,
+    );
     try testing.expectEqualStrings("HTTP 502: <html>Bad gateway</html>", plain.message);
 }
 
@@ -488,7 +559,11 @@ test "providers golden 5: a stream without a terminal event is fatal on every wi
         \\
         \\
     , "text_delta \"Hel\"\n" ++ missing);
-    try expect_events(.chat, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hel\"}}]}\n\n", "text_delta \"Hel\"\n" ++ missing);
+    try expect_events(
+        .chat,
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hel\"}}]}\n\n",
+        "text_delta \"Hel\"\n" ++ missing,
+    );
     try expect_events(.responses,
         \\data: {"type":"response.output_text.delta","delta":"Hel"}
         \\
@@ -499,7 +574,8 @@ test "providers golden 5: a stream without a terminal event is fatal on every wi
 test "providers golden 5: a cancel ends with one stop and nothing after it" {
     var parser: adapter.Parser = .init(testing.allocator, .anthropic);
     defer parser.deinit();
-    try parser.push("data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"a\"}}\n\n");
+    try parser.push("data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"t" ++
+        "ext_delta\",\"text\":\"a\"}}\n\n");
     try testing.expect((try parser.next()) != null);
     const events = try parser.cancel();
     try testing.expectEqual(@as(usize, 1), events.len);
@@ -508,7 +584,12 @@ test "providers golden 5: a cancel ends with one stop and nothing after it" {
 
 // 6. Quirks and flags
 
-fn fixture_body(gpa: std.mem.Allocator, entry: *const Descriptor, fixture_index: usize, model: []const u8) ![]u8 {
+fn fixture_body(
+    gpa: std.mem.Allocator,
+    entry: *const Descriptor,
+    fixture_index: usize,
+    model: []const u8,
+) ![]u8 {
     var request = request_of(entry, FIXTURES[fixture_index]);
     request.model = model;
     return body_of(gpa, request, entry);
@@ -524,7 +605,9 @@ test "providers golden 6: glm: thinking with clear_thinking false, tool_stream, 
     request.effort = .high;
     const body = try body_of(gpa, request, entry);
     defer gpa.free(body);
-    try testing.expect(contains(body, "\"thinking\":{\"type\":\"enabled\",\"clear_thinking\":false}"));
+    try testing.expect(
+        contains(body, "\"thinking\":{\"type\":\"enabled\",\"clear_thinking\":false}"),
+    );
     try testing.expect(contains(body, "\"tool_stream\":true"));
     try testing.expect(contains(body, "\"reasoning_content\":\"I list the folder first.\""));
     try testing.expect(contains(body, "\"max_tokens\":65536"));
@@ -545,7 +628,11 @@ test "providers golden 6: completion_tokens_field" {
     try testing.expect(contains(groq, "\"max_tokens\":8192"));
 }
 
-fn headers_text(arena: std.mem.Allocator, entry: *const Descriptor, secret: []const u8) ![]const u8 {
+fn headers_text(
+    arena: std.mem.Allocator,
+    entry: *const Descriptor,
+    secret: []const u8,
+) ![]const u8 {
     var buffer: [adapter.HEADERS_MAX]adapter.Header = undefined;
     const request = request_of(entry, FIXTURES[0]);
     const list = try adapter.headers(arena, &buffer, &request, entry, .{ .secret = secret });
@@ -574,7 +661,7 @@ test "providers golden 6: router_headers, session_header and codex_headers" {
     const payload = "{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct_9\"}}";
     var encoded: [std.base64.url_safe_no_pad.Encoder.calcSize(payload.len)]u8 = undefined;
     _ = std.base64.url_safe_no_pad.Encoder.encode(&encoded, payload);
-    const token = try std.fmt.allocPrint(a, "e30.{s}.sig", .{encoded});
+    const token = try a.print("e30.{s}.sig", .{encoded});
     var codex = descriptor.find("openai-chatgpt").?.*;
     codex.quirks.codex_headers = true;
     const codex_text = try headers_text(a, &codex, token);
@@ -634,7 +721,10 @@ test "providers golden 6: strict tools on Anthropic, at most four" {
     request.tools = &many;
     const six = try body_of(gpa, request, entry);
     defer gpa.free(six);
-    try testing.expectEqual(@as(usize, anthropic.STRICT_TOOLS_MAX), count_of(six, "\"strict\":true"));
+    try testing.expectEqual(
+        @as(usize, anthropic.STRICT_TOOLS_MAX),
+        count_of(six, "\"strict\":true"),
+    );
     // Responses sends tools non-strict.
     const responses_body = try fixture_body(gpa, descriptor.find("openai-chatgpt").?, 0, "gpt-5.1");
     defer gpa.free(responses_body);
@@ -646,7 +736,9 @@ test "providers golden 6: adaptive thinking, budget models and side calls off" {
     const claude = descriptor.find("anthropic").?;
     const adaptive = try fixture_body(gpa, claude, 0, "claude-opus-4-7");
     defer gpa.free(adaptive);
-    try testing.expect(contains(adaptive, "\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"}"));
+    try testing.expect(
+        contains(adaptive, "\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"}"),
+    );
     try testing.expect(!contains(adaptive, "budget_tokens"));
     const budget = try fixture_body(gpa, claude, 0, "claude-sonnet-4-5");
     defer gpa.free(budget);
@@ -660,7 +752,9 @@ test "providers golden 6: adaptive thinking, budget models and side calls off" {
         const body = try body_of(gpa, request, entry);
         defer gpa.free(body);
         switch (entry.wire) {
-            .anthropic => try testing.expect(!contains(body, "\"thinking\"") and !contains(body, "effort")),
+            .anthropic => try testing.expect(
+                !contains(body, "\"thinking\"") and !contains(body, "effort"),
+            ),
             .responses => try testing.expect(!contains(body, "\"reasoning\"")),
             .chat => if (entry.quirks.glm) {
                 try testing.expect(contains(body, "\"thinking\":{\"type\":\"disabled\""));
@@ -678,7 +772,10 @@ test "providers golden 6: keepwarm only where the descriptor sets it" {
     try testing.expectEqual(request.messages.len, ping.messages.len);
     for (&descriptor.BUILT_IN) |*entry| {
         if (entry.flags.keepwarm) continue;
-        try testing.expectError(error.KeepwarmNotOffered, transport.request_for(&request, entry, .ping));
+        try testing.expectError(
+            error.KeepwarmNotOffered,
+            transport.request_for(&request, entry, .ping),
+        );
     }
 }
 
@@ -696,7 +793,8 @@ test "providers bench: the body of a long session builds in under 13 ms at p50" 
     const io = testing.io;
     const result_text = try gpa.alloc(u8, LONG_RESULT_BYTES);
     defer gpa.free(result_text);
-    for (result_text, 0..) |*byte, index| byte.* = if (index % 64 == 63) '\n' else 'a' + @as(u8, @intCast(index % 26));
+    for (result_text, 0..) |*byte, index|
+        byte.* = if (index % 64 == 63) '\n' else 'a' + @as(u8, @intCast(index % 26));
     const parts = [_]types.ResultPart{.{ .text = result_text }};
     var blocks: [2 * LONG_TURNS + 1][1]Block = undefined;
     var messages: [2 * LONG_TURNS + 1]Message = undefined;
@@ -710,7 +808,10 @@ test "providers bench: the body of a long session builds in under 13 ms at p50" 
     }
     for ([_][]const u8{ "anthropic", "openai-chatgpt", "openai", "zai" }) |id| {
         const entry = descriptor.find(id).?;
-        var request = request_of(entry, .{ .name = "long", .messages = &messages, .cache_marks = &.{ 200, 398 } });
+        var request = request_of(
+            entry,
+            .{ .name = "long", .messages = &messages, .cache_marks = &.{ 200, 398 } },
+        );
         request.cache_long = true;
         var times: [BUILD_RUNS]u64 = undefined;
         var bytes: usize = 0;
@@ -748,7 +849,10 @@ const Collector = struct {
 
     fn receive(context: *anyopaque, event: types.Event) void {
         const collector: *Collector = @ptrCast(@alignCast(context));
-        collector.out.writer.print("{f}\n", .{event}) catch @panic("the test collector ran out of memory");
+        collector.out.writer.print(
+            "{f}\n",
+            .{event},
+        ) catch @panic("the test collector ran out of memory");
         if (!event.is_content()) return;
         collector.content += 1;
         if (collector.content == collector.abort_after) collector.abort.set(testing.io);
@@ -791,7 +895,18 @@ fn call_fake(
     var call_options = options;
     call_options.base_url = server.url(&url_buffer);
     const request = request_of(entry, FIXTURES[1]);
-    const outcome = try transport.call(&client, &detached, &lookups, gpa, &request, entry, .{ .secret = "test-key" }, &collector.abort, collector.sink(), call_options);
+    const outcome = try transport.call(
+        &client,
+        &detached,
+        &lookups,
+        gpa,
+        &request,
+        entry,
+        .{ .secret = "test-key" },
+        &collector.abort,
+        collector.sink(),
+        call_options,
+    );
     // The client keeps the connection open: close it so the server's last read ends.
     try detached.await(io);
     try detached.await(io);
@@ -836,10 +951,20 @@ test "providers transport: a retryable status is sent again with the same body" 
     var collector: Collector = .{ .out = .init(gpa) };
     defer collector.out.deinit();
     const replies = [_]fake.Reply{
-        .{ .status = .{ .code = 529, .body = "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}" } },
+        .{ .status = .{
+            .code = 529,
+            .body = "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"," ++
+                "\"message\":\"Overloaded\"}}",
+        } },
         .{ .recorded = STREAMS[0].bytes },
     };
-    const result = try call_fake(&replies, descriptor.find("anthropic").?, &collector, .{ .backoff_ms_first = 1 }, 0);
+    const result = try call_fake(
+        &replies,
+        descriptor.find("anthropic").?,
+        &collector,
+        .{ .backoff_ms_first = 1 },
+        0,
+    );
     try testing.expectEqual(@as(u32, 2), result.outcome.attempts);
     try testing.expect(result.bodies_equal);
     try testing.expectEqualStrings(STREAMS[0].events, collector.out.written());
@@ -849,9 +974,17 @@ test "providers transport: retries stop at the limit with the last error" {
     const gpa = testing.allocator;
     var collector: Collector = .{ .out = .init(gpa) };
     defer collector.out.deinit();
-    const busy: fake.Reply = .{ .status = .{ .code = 503, .body = "{\"error\":{\"message\":\"busy\"}}" } };
+    const busy: fake.Reply = .{
+        .status = .{ .code = 503, .body = "{\"error\":{\"message\":\"busy\"}}" },
+    };
     const replies = [_]fake.Reply{ busy, busy, busy };
-    const result = try call_fake(&replies, descriptor.find("openai").?, &collector, .{ .retry_max = 2, .backoff_ms_first = 1 }, 0);
+    const result = try call_fake(
+        &replies,
+        descriptor.find("openai").?,
+        &collector,
+        .{ .retry_max = 2, .backoff_ms_first = 1 },
+        0,
+    );
     try testing.expectEqual(@as(u32, 3), result.outcome.attempts);
     try testing.expect(result.outcome.failed);
     try testing.expectEqualStrings("error retryable \"HTTP 503: busy\"\n", collector.out.written());
@@ -861,10 +994,21 @@ test "providers transport: a fatal status is not sent again" {
     const gpa = testing.allocator;
     var collector: Collector = .{ .out = .init(gpa) };
     defer collector.out.deinit();
-    const replies = [_]fake.Reply{.{ .status = .{ .code = 401, .body = "{\"error\":{\"message\":\"invalid x-api-key\"}}" } }};
-    const result = try call_fake(&replies, descriptor.find("anthropic").?, &collector, .{ .backoff_ms_first = 1 }, 0);
+    const replies = [_]fake.Reply{
+        .{ .status = .{ .code = 401, .body = "{\"error\":{\"message\":\"invalid x-api-key\"}}" } },
+    };
+    const result = try call_fake(
+        &replies,
+        descriptor.find("anthropic").?,
+        &collector,
+        .{ .backoff_ms_first = 1 },
+        0,
+    );
     try testing.expectEqual(@as(u32, 1), result.outcome.attempts);
-    try testing.expectEqualStrings("error fatal \"HTTP 401: invalid x-api-key\"\n", collector.out.written());
+    try testing.expectEqualStrings(
+        "error fatal \"HTTP 401: invalid x-api-key\"\n",
+        collector.out.written(),
+    );
 }
 
 const Renewer = struct {
@@ -914,17 +1058,42 @@ const READY_MS_MAX: u32 = 5_000;
 const CallFuture = std.Io.Future(transport.Error!transport.Outcome);
 
 /// One call of FIXTURES[1], as a request task runs it.
-fn call_task(client: *std.http.Client, detached: *std.Io.Group, entry: *const Descriptor, collector: *Collector, options: transport.Options) transport.Error!transport.Outcome {
+fn call_task(
+    client: *std.http.Client,
+    detached: *std.Io.Group,
+    entry: *const Descriptor,
+    collector: *Collector,
+    options: transport.Options,
+) transport.Error!transport.Outcome {
     const request = request_of(entry, FIXTURES[1]);
     // The fake server's URL is an IP address: no lookup task starts, so the table may end here.
     var lookups: transport.Lookups = .{};
-    return transport.call(client, detached, &lookups, testing.allocator, &request, entry, .{ .secret = "test-key" }, &collector.abort, collector.sink(), options);
+    return transport.call(
+        client,
+        detached,
+        &lookups,
+        testing.allocator,
+        &request,
+        entry,
+        .{ .secret = "test-key" },
+        &collector.abort,
+        collector.sink(),
+        options,
+    );
 }
 
 /// Cancels a call from this thread when `ready` is set and checks that the call ends within
 /// CANCEL_NS_MAX with one `stop cancelled` and no event after it.
-fn expect_cancel(io: std.Io, calling: *CallFuture, collector: *Collector, ready: *std.Io.Event) !void {
-    try ready.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(READY_MS_MAX), .clock = .awake } });
+fn expect_cancel(
+    io: std.Io,
+    calling: *CallFuture,
+    collector: *Collector,
+    ready: *std.Io.Event,
+) !void {
+    try ready.waitTimeout(
+        io,
+        .{ .duration = .{ .raw = .fromMilliseconds(READY_MS_MAX), .clock = .awake } },
+    );
     const start = std.Io.Timestamp.now(io, .awake);
     collector.abort.set(io);
     const outcome = try calling.await(io);
@@ -951,7 +1120,9 @@ test "providers transport: a cancel during a blocked read stops the call within 
     var collector: Collector = .{ .out = .init(gpa) };
     defer collector.out.deinit();
     var url_buffer: [64]u8 = undefined;
-    var calling: CallFuture = try io.concurrent(call_task, .{ &client, &detached, descriptor.find("openai").?, &collector, transport.Options{ .base_url = server.url(&url_buffer) } });
+    var calling: CallFuture = try io.concurrent(call_task, .{ &client, &detached, descriptor.find(
+        "openai",
+    ).?, &collector, transport.Options{ .base_url = server.url(&url_buffer) } });
     defer if (calling.cancel(io)) |_| {} else |err| std.log.debug("call: {t}", .{err});
     try expect_cancel(io, &calling, &collector, &server.hanging);
     try testing.expectEqualStrings("stop cancelled\n", collector.out.written());
@@ -975,7 +1146,9 @@ test "providers transport: a cancel mid-stream stops the call within 100 ms" {
     var collector: Collector = .{ .out = .init(gpa), .signal_after = 1 };
     defer collector.out.deinit();
     var url_buffer: [64]u8 = undefined;
-    var calling: CallFuture = try io.concurrent(call_task, .{ &client, &detached, descriptor.find("anthropic").?, &collector, transport.Options{ .base_url = server.url(&url_buffer) } });
+    var calling: CallFuture = try io.concurrent(call_task, .{ &client, &detached, descriptor.find(
+        "anthropic",
+    ).?, &collector, transport.Options{ .base_url = server.url(&url_buffer) } });
     defer if (calling.cancel(io)) |_| {} else |err| std.log.debug("call: {t}", .{err});
     try expect_cancel(io, &calling, &collector, &collector.signal);
     try testing.expectEqual(@as(u32, 1), collector.content);
@@ -1000,7 +1173,13 @@ test "providers transport: 40 sequential calls on one client open one connection
     for (0..CALLS) |_| {
         var collector: Collector = .{ .out = .init(gpa) };
         defer collector.out.deinit();
-        const outcome = try call_task(&client, &detached, descriptor.find("openai").?, &collector, options);
+        const outcome = try call_task(
+            &client,
+            &detached,
+            descriptor.find("openai").?,
+            &collector,
+            options,
+        );
         try testing.expect(!outcome.failed);
         try testing.expectEqualStrings(STREAMS[3].events, collector.out.written());
     }
@@ -1030,7 +1209,10 @@ test "providers transport: a cancelled connection is not reused" {
     const entry = descriptor.find("openai").?;
     var first: Collector = .{ .out = .init(gpa) };
     defer first.out.deinit();
-    var calling: CallFuture = try io.concurrent(call_task, .{ &client, &detached, entry, &first, options });
+    var calling: CallFuture = try io.concurrent(
+        call_task,
+        .{ &client, &detached, entry, &first, options },
+    );
     defer if (calling.cancel(io)) |_| {} else |err| std.log.debug("call: {t}", .{err});
     try expect_cancel(io, &calling, &first, &server.hanging);
     try testing.expectEqual(@as(usize, 0), client.connection_pool.free_len);
@@ -1056,7 +1238,11 @@ const CALL_NS_MAX: u64 = 150 * std.time.ns_per_ms;
 /// The test's connect timeout: short, so that the detached task ends soon.
 const CONNECT_TIMEOUT_MS_TEST: u32 = 1_000;
 
-fn filler_connect(io: std.Io, address: *const std.Io.net.IpAddress, done: *std.Io.Event) !std.Io.net.Stream {
+fn filler_connect(
+    io: std.Io,
+    address: *const std.Io.net.IpAddress,
+    done: *std.Io.Event,
+) !std.Io.net.Stream {
     defer done.set(io);
     return address.connect(io, .{ .mode = .stream });
 }
@@ -1077,7 +1263,10 @@ test "providers transport: a cancel during the connect returns at once and the d
     while (!full and filled < FILLERS_MAX) {
         var done: std.Io.Event = .unset;
         var connecting = try io.concurrent(filler_connect, .{ io, &bound, &done });
-        done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(FILL_WAIT_MS), .clock = .awake } }) catch |err| switch (err) {
+        done.waitTimeout(
+            io,
+            .{ .duration = .{ .raw = .fromMilliseconds(FILL_WAIT_MS), .clock = .awake } },
+        ) catch |err| switch (err) {
             error.Timeout => full = true,
             error.Canceled => return error.Canceled,
         };
@@ -1097,11 +1286,14 @@ test "providers transport: a cancel during the connect returns at once and the d
     defer collector.out.deinit();
     var url_buffer: [64]u8 = undefined;
     const options: transport.Options = .{
-        .base_url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}", .{bound.getPort()}),
+        .base_url = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}", .{bound.getPort()}),
         .connect_timeout_ms = CONNECT_TIMEOUT_MS_TEST,
     };
     const start = std.Io.Timestamp.now(io, .awake);
-    var calling: CallFuture = try io.concurrent(call_task, .{ &client, &detached, descriptor.find("openai").?, &collector, options });
+    var calling: CallFuture = try io.concurrent(
+        call_task,
+        .{ &client, &detached, descriptor.find("openai").?, &collector, options },
+    );
     defer if (calling.cancel(io)) |_| {} else |err| std.log.debug("call: {t}", .{err});
     try io.sleep(.fromMilliseconds(CANCEL_AT_MS), .awake);
     const cancelled_at = std.Io.Timestamp.now(io, .awake);

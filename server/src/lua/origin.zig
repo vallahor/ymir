@@ -93,7 +93,11 @@ fn describe_value(ev: *Eval, w: *Out, id: NodeId, v: Value) Allocator.Error!void
     const name = try expr_text(arena, c, id);
     if (name.len == 0) return;
     switch (n.kind) {
-        .call, .method_call => return w.print(arena, "{s} returned {s}\n", .{ name, try value_desc(arena, ev, v) }),
+        .call, .method_call => return w.print(
+            arena,
+            "{s} returned {s}\n",
+            .{ name, try value_desc(arena, ev, v) },
+        ),
         .local, .upvalue, .global => return, // the message names it and its type
         else => {},
     }
@@ -124,7 +128,14 @@ fn describe_value(ev: *Eval, w: *Out, id: NodeId, v: Value) Allocator.Error!void
 /// "r is nil: the result of s:find(...) at line 3 (no match)" (one line), for the variable at the
 /// root of the failing expression (`v`: its value when known); when it was set from another
 /// variable or field, that value and its origin too (one level: `depth` 0 or 1).
-fn describe_origin(ev: *Eval, w: *Out, root: NodeId, line: i32, depth: u32, v: ?Value) Allocator.Error!void {
+fn describe_origin(
+    ev: *Eval,
+    w: *Out,
+    root: NodeId,
+    line: i32,
+    depth: u32,
+    v: ?Value,
+) Allocator.Error!void {
     assert(depth <= 1);
     const c = ev.cur();
     const arena = ev.arena;
@@ -144,7 +155,11 @@ fn describe_origin(ev: *Eval, w: *Out, root: NodeId, line: i32, depth: u32, v: ?
     const o = find_origin(c, variable, if (variable == 0) n.name else 0, line);
     if (o.kind == .func or (o.kind == .none and variable != 0)) return;
     const x = v orelse peek(ev, root, 0);
-    try w.print(arena, "{s} is {s}: ", .{ name, if (x) |known| try value_desc(arena, ev, known) else "set" });
+    try w.print(
+        arena,
+        "{s} is {s}: ",
+        .{ name, if (x) |known| try value_desc(arena, ev, known) else "set" },
+    );
     switch (o.kind) {
         .none => {
             try w.appendSlice(arena, "never set in this script");
@@ -158,7 +173,11 @@ fn describe_origin(ev: *Eval, w: *Out, root: NodeId, line: i32, depth: u32, v: ?
                 try w.print(arena, "the result of {s} at line {d}", .{ callee, o.line });
                 if (o.pos > 0) try w.print(arena, " (its value {d})", .{o.pos + 1});
                 const why = nil_reason(c, r);
-                if (x != null and x.?.kind == .nil and why.len > 0) try w.print(arena, " ({s})", .{why});
+                if (x != null and x.?.kind == .nil and why.len > 0) try w.print(
+                    arena,
+                    " ({s})",
+                    .{why},
+                );
             } else {
                 const s = try expr_text(arena, c, o.rhs);
                 if (s.len == 0) {
@@ -173,7 +192,11 @@ fn describe_origin(ev: *Eval, w: *Out, root: NodeId, line: i32, depth: u32, v: ?
             }
         },
         .empty => try w.print(arena, "declared at line {d} without a value", .{o.line}),
-        .param => try w.print(arena, "parameter {d} of the function at line {d}", .{ o.pos + 1, o.line }),
+        .param => try w.print(
+            arena,
+            "parameter {d} of the function at line {d}",
+            .{ o.pos + 1, o.line },
+        ),
         .loop => try w.print(arena, "a loop variable of the for at line {d}", .{o.line}),
         .func => unreachable,
     }
@@ -209,7 +232,14 @@ fn nil_reason(c: *const Code, call: ast.Full) []const u8 {
 
 /// ">    4 | text(r.items[1])" and a caret line under the expression when its text is found on
 /// the line. Codemode's own excerpt leaves the line to this note when the note has it.
-fn source_line(arena: Allocator, w: *Out, c: *const Code, line: i32, id: NodeId, follow: []const u8) Allocator.Error!void {
+fn source_line(
+    arena: Allocator,
+    w: *Out,
+    c: *const Code,
+    line: i32,
+    id: NodeId,
+    follow: []const u8,
+) Allocator.Error!void {
     if (line < 1) return;
     const src = c.tree.source;
     var at: i32 = 1;
@@ -226,7 +256,10 @@ fn source_line(arena: Allocator, w: *Out, c: *const Code, line: i32, id: NodeId,
     const n = eval_ast.full(c, id);
     const what = switch (n.kind) {
         .call => try expr_text(arena, c, n.a),
-        .method_call => try std.fmt.allocPrint(arena, "{s}:{s}", .{ try expr_text(arena, c, n.a), eval_ast.name_text(c, n.name) }),
+        .method_call => try arena.print(
+            "{s}:{s}",
+            .{ try expr_text(arena, c, n.a), eval_ast.name_text(c, n.name) },
+        ),
         else => try expr_text(arena, c, id),
     };
     if (what.len == 0) return;
@@ -253,11 +286,17 @@ fn find_use(text: []const u8, what: []const u8, follow: []const u8) ?usize {
         const at = from + i;
         const end = at + what.len;
         from = at + 1;
-        if (at > 0 and (is_word(text[at - 1]) or text[at - 1] == '.' or text[at - 1] == ':')) continue;
+        if (at > 0 and (is_word(
+            text[at - 1],
+        ) or text[at - 1] == '.' or text[at - 1] == ':')) continue;
         if (end < text.len and is_word(text[end - 1]) and is_word(text[end])) continue;
         if (first == null) first = at;
         const rest = std.mem.trimStart(u8, text[end..], " ");
-        if (follow.len > 0 and rest.len > 0 and std.mem.findScalar(u8, follow, rest[0]) != null) return at;
+        if (follow.len > 0 and rest.len > 0 and std.mem.findScalar(
+            u8,
+            follow,
+            rest[0],
+        ) != null) return at;
     }
     return first;
 }
@@ -299,7 +338,12 @@ fn value_at(c: *const Code, vals: []const NodeId, i: usize, line: i32) Origin {
     if (vals.len > 0) {
         const last = vals[vals.len - 1];
         const k = c.nodes.items(.kind)[last];
-        if (k == .call or k == .method_call) return .{ .kind = .value, .rhs = last, .line = line, .pos = i - vals.len + 1 };
+        if (k == .call or k == .method_call) return .{
+            .kind = .value,
+            .rhs = last,
+            .line = line,
+            .pos = i - vals.len + 1,
+        };
     }
     return .{ .kind = .empty, .line = line };
 }
@@ -315,7 +359,11 @@ fn find_origin(c: *const Code, variable: u32, name: ast.NameId, line: i32) Origi
             .local_decl => {
                 if (variable == 0) continue;
                 for (c.tree.span_ids(n.vars), 0..) |v, i| {
-                    if (v == variable) take(&best, value_at(c, eval_ast.kids(c, n.list), i, n.line), line);
+                    if (v == variable) take(
+                        &best,
+                        value_at(c, eval_ast.kids(c, n.list), i, n.line),
+                        line,
+                    );
                 }
             },
             .assign => {
@@ -324,7 +372,11 @@ fn find_origin(c: *const Code, variable: u32, name: ast.NameId, line: i32) Origi
                     const hit = if (variable != 0)
                         tk == .local and eval_ast.field(c, t, .v) == variable
                     else
-                        tk == .global and eval_ast.field(c, t, .a) == 0 and eval_ast.field(c, t, .name) == name;
+                        tk == .global and eval_ast.field(c, t, .a) == 0 and eval_ast.field(
+                            c,
+                            t,
+                            .name,
+                        ) == name;
                     if (hit) take(&best, value_at(c, eval_ast.kids(c, n.list), i, n.line), line);
                 }
             },
@@ -336,7 +388,11 @@ fn find_origin(c: *const Code, variable: u32, name: ast.NameId, line: i32) Origi
             },
             .local_function => {
                 const vars = c.tree.span_ids(n.vars);
-                if (variable != 0 and vars.len > 0 and vars[0] == variable) take(&best, .{ .kind = .func, .line = n.line }, line);
+                if (variable != 0 and vars.len > 0 and vars[0] == variable) take(
+                    &best,
+                    .{ .kind = .func, .line = n.line },
+                    line,
+                );
             },
             else => {},
         }
@@ -426,7 +482,13 @@ fn expr_text(arena: Allocator, c: *const Code, id: NodeId) Allocator.Error![]con
     return w.items;
 }
 
-fn write_expr(arena: Allocator, w: *Out, c: *const Code, id: NodeId, depth: u32) Allocator.Error!bool {
+fn write_expr(
+    arena: Allocator,
+    w: *Out,
+    c: *const Code,
+    id: NodeId,
+    depth: u32,
+) Allocator.Error!bool {
     if (depth > DEPTH_MAX) return false;
     const n = eval_ast.full(c, id);
     switch (n.kind) {
@@ -479,14 +541,15 @@ fn value_desc(arena: Allocator, ev: *const Eval, v: Value) Allocator.Error![]con
     return switch (v.kind) {
         .nil => "nil",
         .bool => if (v.u.b) "true" else "false",
-        .int => std.fmt.allocPrint(arena, "the number {d}", .{v.u.i}),
+        .int => arena.print("the number {d}", .{v.u.i}),
         .float => blk: {
             var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
-            break :blk std.fmt.allocPrint(arena, "the number {s}", .{value.fmt_float(&buf, v.u.f)});
+            break :blk arena.print("the number {s}", .{value.fmt_float(&buf, v.u.f)});
         },
         .string => "a string",
         .function => "a function",
-        .table => if (ev.o.tables.items(.meta)[@backingInt(v.u.t)] == .text) "a text result" else "a table",
+        .table => if (ev.o.tables.items(.meta)[@backingInt(v.u.t)] == .text) "a text " ++
+            "result" else "a table",
         else => value.type_name(v),
     };
 }
@@ -507,7 +570,11 @@ fn table_desc(arena: Allocator, ev: *const Eval, t: value.TableId) Allocator.Err
     }
     if (entries == 0 and names == 0) return "is empty";
     var w: Out = .empty;
-    if (entries > 0) try w.print(arena, "is a list of {d} entr{s}", .{ entries, if (entries == 1) "y" else "ies" });
+    if (entries > 0) try w.print(
+        arena,
+        "is a list of {d} entr{s}",
+        .{ entries, if (entries == 1) "y" else "ies" },
+    );
     if (names > 0) {
         try w.appendSlice(arena, if (entries > 0) " and has fields " else "has fields ");
         var shown: usize = 0;

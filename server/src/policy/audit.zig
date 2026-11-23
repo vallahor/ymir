@@ -15,7 +15,8 @@ pub const READ_LIMIT_MAX: u32 = 1000;
 
 pub const Decision = enum { deny, ask, sandbox_deny };
 
-pub const Answer = enum { none, allow_once, allow_session, allow_project, deny, timeout, unattended };
+pub const Answer =
+    enum { none, allow_once, allow_session, allow_project, deny, timeout, unattended };
 
 pub fn answer_text(given: Answer) []const u8 {
     return switch (given) {
@@ -71,8 +72,16 @@ pub fn write(db: sqlite.Db, row: Row) sqlite.Error!i64 {
 }
 
 /// Records the answer to an ask row.
-pub fn write_answer(db: sqlite.Db, id: i64, given: Answer, by: []const u8, at_ms: i64) sqlite.Error!void {
-    var statement = try db.prepare("UPDATE policy_event SET answer = ?1, answered_by = ?2, answered_at = ?3 WHERE id = ?4");
+pub fn write_answer(
+    db: sqlite.Db,
+    id: i64,
+    given: Answer,
+    by: []const u8,
+    at_ms: i64,
+) sqlite.Error!void {
+    var statement = try db.prepare(
+        "UPDATE policy_event SET answer = ?1, answered_by = ?2, answered_at = ?3 WHERE id = ?4",
+    );
     defer statement.finalize();
     try statement.bind_text(1, answer_text(given));
     try statement.bind_text(2, cut(by));
@@ -98,7 +107,8 @@ pub const BypassRow = struct {
 /// Writes one `user_bypass` row with no end yet; the command is redacted first. The id of
 /// the row. The caller makes the table first.
 pub fn write_bypass(db: sqlite.Db, row: BypassRow) sqlite.Error!i64 {
-    var statement = try db.prepare("INSERT INTO user_bypass (at, item, author, client, cwd, command) VALUES (?1, ?2, ?3, ?4, ?5, ?6)");
+    var statement = try db.prepare("INSERT INTO user_bypass (at, item, author, client, cwd, " ++
+        "command) VALUES (?1, ?2, ?3, ?4, ?5, ?6)");
     defer statement.finalize();
     var command_buffer: [TEXT_BYTES_MAX]u8 = undefined;
     try statement.bind_int(1, row.at_ms);
@@ -156,23 +166,33 @@ const LOG_ORDER = " ORDER BY 3 DESC, 1, 2 DESC LIMIT ?1";
 
 /// The newest `limit` rows of `policy_event` and of `user_bypass` (when the session has it),
 /// merged by time, newest first. The texts are in `arena`.
-pub fn read_log(arena: std.mem.Allocator, db: sqlite.Db, limit: u32) (sqlite.Error || error{OutOfMemory})![]LogRow {
+pub fn read_log(
+    arena: std.mem.Allocator,
+    db: sqlite.Db,
+    limit: u32,
+) (sqlite.Error || error{OutOfMemory})![]LogRow {
     assert(limit <= READ_LIMIT_MAX);
     const has_bypass = has_table: {
-        var statement = try db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'user_bypass'");
+        var statement = try db.prepare(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'user_bypass'",
+        );
         defer statement.finalize();
         break :has_table try statement.step();
     };
-    var statement = try db.prepare(if (has_bypass) LOG_POLICY ++ LOG_BYPASS ++ LOG_ORDER else LOG_POLICY ++ LOG_ORDER);
+    var statement = try db.prepare(if (has_bypass) LOG_POLICY ++ LOG_BYPASS ++
+        LOG_ORDER else LOG_POLICY ++ LOG_ORDER);
     defer statement.finalize();
     try statement.bind_int(1, limit);
     var rows: std.ArrayList(LogRow) = .empty;
     while (rows.items.len < limit and try statement.step()) {
         const bypass = statement.column_int(0) == 1;
-        const decision: LogDecision = if (bypass) .user_bypass else decision_of(std.meta.stringToEnum(Decision, statement.column_text(7)) orelse {
-            std.log.warn("audit: a policy_event row has an unknown decision", .{});
-            continue;
-        });
+        const decision: LogDecision = if (bypass)
+            .user_bypass
+        else
+            decision_of(std.meta.stringToEnum(Decision, statement.column_text(7)) orelse {
+                std.log.warn("audit: a policy_event row has an unknown decision", .{});
+                continue;
+            });
         const note = if (bypass) try std.json.Stringify.valueAlloc(arena, .{
             .author = statement.column_text(11),
             .exit = if (statement.column_type(13) == .integer) statement.column_int(13) else null,
@@ -209,10 +229,21 @@ fn cut(text: []const u8) []const u8 {
 }
 
 /// Key prefixes whose rest is a secret.
-const SECRET_PREFIXES = [_][]const u8{ "sk-", "ghp_", "gho_", "ghs_", "github_pat_", "xoxb-", "xoxp-", "AKIA", "glpat-" };
+const SECRET_PREFIXES = [_][]const u8{
+    "sk-",
+    "ghp_",
+    "gho_",
+    "ghs_",
+    "github_pat_",
+    "xoxb-",
+    "xoxp-",
+    "AKIA",
+    "glpat-",
+};
 
 fn token_byte(byte: u8) bool {
-    return std.ascii.isAlphanumeric(byte) or byte == '-' or byte == '_' or byte == '.' or byte == '/' or byte == '+' or byte == '=';
+    return std.ascii.isAlphanumeric(byte) or byte == '-' or byte == '_' or byte == '.' or
+        byte == '/' or byte == '+' or byte == '=';
 }
 
 /// `text` with the secret part of each key and each `Bearer` token replaced by `***`, cut to
@@ -281,12 +312,26 @@ test "policy_audit_rows: one row per refusal, redacted, with its answer" {
         .rule = "ask exec curl *",
         .layer = "global",
     });
-    _ = try write(db, .{ .at_ms = 11, .run = "w1", .call_id = "c2", .tool = "write", .action = "file.write /h/.ymir/project.db", .decision = .deny, .rule = "deny file.write @ymir_state", .layer = "floor" });
+    _ = try write(db, .{
+        .at_ms = 11,
+        .run = "w1",
+        .call_id = "c2",
+        .tool = "write",
+        .action = "file.write /h/.ymir/project.db",
+        .decision = .deny,
+        .rule = "deny file.write @ymir_state",
+        .layer = "floor",
+    });
     try write_answer(db, id, .allow_once, "user", 12);
-    var statement = try db.prepare("SELECT action, decision, answer, answered_by, layer, run FROM policy_event ORDER BY id");
+    var statement = try db.prepare(
+        "SELECT action, decision, answer, answered_by, layer, run FROM policy_event ORDER BY id",
+    );
     defer statement.finalize();
     try testing.expect(try statement.step());
-    try testing.expectEqualStrings("exec curl -H Authorization: Bearer *** https://x", statement.column_text(0));
+    try testing.expectEqualStrings(
+        "exec curl -H Authorization: Bearer *** https://x",
+        statement.column_text(0),
+    );
     try testing.expectEqualStrings("ask", statement.column_text(1));
     try testing.expectEqualStrings("allow_once", statement.column_text(2));
     try testing.expectEqualStrings("user", statement.column_text(3));
@@ -300,7 +345,14 @@ test "policy_audit_rows: one row per refusal, redacted, with its answer" {
 test "policy_audit_chain_action: sandbox rows and key prefixes" {
     var db = try open_memory();
     defer db.close();
-    _ = try write(db, .{ .at_ms = 1, .call_id = "c", .tool = "bash", .action = "exec env OPENAI=sk-proj-XYZ make", .decision = .sandbox_deny, .layer = "sandbox" });
+    _ = try write(db, .{
+        .at_ms = 1,
+        .call_id = "c",
+        .tool = "bash",
+        .action = "exec env OPENAI=sk-proj-XYZ make",
+        .decision = .sandbox_deny,
+        .layer = "sandbox",
+    });
     var statement = try db.prepare("SELECT action, decision FROM policy_event");
     defer statement.finalize();
     try testing.expect(try statement.step());
@@ -312,7 +364,7 @@ test "policy log: a new session file has the table; reads are newest first with 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(
+    const path = try std.mem.printSentinel(
         &buffer,
         ".zig-cache/tmp/{s}/session.db",
         .{&tmp.sub_path},
@@ -353,6 +405,9 @@ test "policy log: a new session file has the table; reads are newest first with 
 
 test "redact keeps plain text" {
     var buffer: [TEXT_BYTES_MAX]u8 = undefined;
-    try testing.expectEqualStrings("exec git push origin task-sk-1", redact("exec git push origin task-sk-1", &buffer));
+    try testing.expectEqualStrings(
+        "exec git push origin task-sk-1",
+        redact("exec git push origin task-sk-1", &buffer),
+    );
     try testing.expectEqualStrings("bearer", redact("bearer", &buffer));
 }

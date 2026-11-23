@@ -13,9 +13,12 @@ const DEFAULT_PATH = "zig-out/metrics.log";
 /// Appends one line to the metric file.
 pub fn line(comptime format: []const u8, args: anytype) !void {
     var buffer: [LINE_BYTES_MAX]u8 = undefined;
-    const text = std.fmt.bufPrint(&buffer, format ++ "\n", args) catch return error.MetricTooLong;
+    const text = std.mem.print(&buffer, format ++ "\n", args) catch return error.MetricTooLong;
     const io = testing.io;
-    const configured: ?[]u8 = testing.environ.getAlloc(testing.allocator, "YMIR_METRIC_FILE") catch |e| switch (e) {
+    const configured: ?[]u8 = testing.environ.getAlloc(
+        testing.allocator,
+        "YMIR_METRIC_FILE",
+    ) catch |e| switch (e) {
         error.EnvironmentVariableMissing => null,
         else => return e,
     };

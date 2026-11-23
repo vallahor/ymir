@@ -75,6 +75,9 @@ pub const wire = struct {
     pub const event = @import("wire/event.zig");
     pub const envelope = @import("wire/envelope.zig");
 };
+comptime {
+    @import("std").debug.assert(wire.frame.OUTPUT_BYTES_MAX > wire.frame.MESSAGE_BYTES_MAX);
+}
 pub const script = @import("script.zig");
 /// The policy: actions, rules, layers, the floor, the check and the audit log.
 pub const policy = @import("policy/root.zig");
@@ -135,7 +138,7 @@ pub const agent = struct {
 pub const lsp = struct {
     pub const rpc = @import("lsp/rpc.zig");
     pub const config = @import("lsp/config.zig");
-    pub const servers = @import("lsp/servers.zig");
+    pub const Servers = @import("lsp/servers.zig");
     pub const client = @import("lsp/client.zig");
     pub const tool = @import("lsp/tool.zig");
 };
@@ -259,7 +262,7 @@ test {
     _ = @import("scout/scout_test.zig");
     _ = lsp.rpc;
     _ = lsp.config;
-    _ = lsp.servers;
+    _ = lsp.Servers;
     _ = lsp.client;
     _ = lsp.tool;
     _ = @import("lsp/lsp_test.zig");
@@ -284,7 +287,7 @@ test {
     _ = @import("session/session_test.zig");
     _ = @import("session/export.zig");
     _ = workers;
-    @import("std").testing.refAllDecls(runner.runner.Runner);
+    @import("std").testing.refAllDecls(runner.runner);
     _ = runner.runner;
     _ = runner.queue;
     _ = runner.agent;

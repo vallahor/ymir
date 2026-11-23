@@ -99,7 +99,10 @@ pub fn day(arena: Allocator, ms: i64) Allocator.Error![]const u8 {
     const seconds: std.time.epoch.EpochSeconds = .{ .secs = @intCast(@divFloor(ms, 1000)) };
     const year_day = seconds.getEpochDay().calculateYearDay();
     const month_day = year_day.calculateMonthDay();
-    return arena.print("{d:0>4}-{d:0>2}-{d:0>2}", .{ year_day.year, month_day.month.numeric(), month_day.day_index + 1 });
+    return arena.print(
+        "{d:0>4}-{d:0>2}-{d:0>2}",
+        .{ year_day.year, month_day.month.numeric(), month_day.day_index + 1 },
+    );
 }
 
 /// The milliseconds of "2026-11-09" (UTC midnight); 0 when the text is not a date.
@@ -118,7 +121,10 @@ pub fn parse_day(text: []const u8) i64 {
     const year_of_era = y - era * 400;
     const shifted_month = if (month > 2) month - 3 else month + 9;
     const day_of_year = @divFloor(153 * shifted_month + 2, 5) + d - 1;
-    const day_of_era = year_of_era * 365 + @divFloor(year_of_era, 4) - @divFloor(year_of_era, 100) + day_of_year;
+    const day_of_era = year_of_era * 365 + @divFloor(
+        year_of_era,
+        4,
+    ) - @divFloor(year_of_era, 100) + day_of_year;
     return (era * 146_097 + day_of_era - 719_468) * MS_PER_DAY;
 }
 
@@ -152,13 +158,17 @@ fn has(text: []const u8, word: []const u8) bool {
 fn field_of(label: []const u8) FieldOf {
     const symptom = has(label, "symptom") or has(label, "problem");
     const cause = has(label, "cause");
-    var fix = has(label, "repair") or has(label, "fix") or std.ascii.startsWithIgnoreCase(label, "rule") or has(label, "solution");
+    var fix = has(label, "repair") or has(
+        label,
+        "fix",
+    ) or std.ascii.startsWithIgnoreCase(label, "rule") or has(label, "solution");
     // "Failed fixes", "Rejected solutions": what did not work is no fix.
     if (has(label, "failed") or has(label, "rejected")) fix = false;
     if (symptom) return .{ .field = .symptom, .both = cause };
     if (cause) return .{ .field = .cause };
     if (fix) return .{ .field = .fix };
-    if (std.ascii.eqlIgnoreCase(label, "where") or std.ascii.eqlIgnoreCase(label, "cites")) return .{ .field = .where };
+    if (std.ascii.eqlIgnoreCase(label, "where") or std.ascii.eqlIgnoreCase(label, "cites"))
+        return .{ .field = .where };
     if (std.ascii.eqlIgnoreCase(label, "notes")) return .{ .field = .notes };
     return .{ .field = .none };
 }
@@ -186,13 +196,15 @@ fn flow(arena: Allocator, lines: []const []const u8) Allocator.Error![]const []c
             try push(arena, &out, &current);
             continue;
         }
-        if (fence != null or std.mem.startsWith(u8, t, ">") or std.mem.startsWith(u8, t, "|")) continue;
+        if (fence != null or std.mem.startsWith(u8, t, ">") or std.mem.startsWith(u8, t, "|"))
+            continue;
         if (t.len == 0) {
             try push(arena, &out, &current);
             continue;
         }
         const numbered = t.len > 2 and std.ascii.isDigit(t[0]) and (t[1] == '.' or t[1] == ')');
-        if (std.mem.startsWith(u8, t, "- ") or std.mem.startsWith(u8, t, "* ") or numbered) try push(arena, &out, &current);
+        if (std.mem.startsWith(u8, t, "- ") or std.mem.startsWith(u8, t, "* ") or numbered)
+            try push(arena, &out, &current);
         if (current.items.len > 0) try current.append(arena, ' ');
         try current.appendSlice(arena, t);
     }
@@ -200,7 +212,11 @@ fn flow(arena: Allocator, lines: []const []const u8) Allocator.Error![]const []c
     return out.items;
 }
 
-fn push(arena: Allocator, out: *std.ArrayList([]const u8), current: *std.ArrayList(u8)) Allocator.Error!void {
+fn push(
+    arena: Allocator,
+    out: *std.ArrayList([]const u8),
+    current: *std.ArrayList(u8),
+) Allocator.Error!void {
     if (current.items.len == 0) return;
     try out.append(arena, try arena.dupe(u8, current.items));
     current.clearRetainingCapacity();
@@ -274,11 +290,19 @@ pub fn clip(arena: Allocator, s: []const u8, n: usize) Allocator.Error!Clip {
     while (end > 0 and t[end] != ' ') end -= 1;
     if (end == 0) end = n - 3;
     while (end > 0 and (t[end] & 0xc0) == 0x80) end -= 1;
-    return .{ .text = try arena.print("{s}…", .{std.mem.trim(u8, t[0..end], SPACE)}), .cut = true };
+    return .{ .text = try arena.print(
+        "{s}…",
+        .{std.mem.trim(u8, t[0..end], SPACE)},
+    ), .cut = true };
 }
 
 /// At most `k` lines of at most `n` bytes in all.
-fn clip_lines(arena: Allocator, lines: []const []const u8, k: usize, n: usize) Allocator.Error!Clip {
+fn clip_lines(
+    arena: Allocator,
+    lines: []const []const u8,
+    k: usize,
+    n: usize,
+) Allocator.Error!Clip {
     var out: std.ArrayList(u8) = .empty;
     var cut = false;
     for (lines, 0..) |line, i| {
@@ -316,7 +340,8 @@ fn heading_of(line: []const u8) ?Heading {
     var name = std.mem.trim(u8, rest[level..], SPACE);
     // A closing sequence of '#' after a space is no part of the text.
     const closed = std.mem.trimEnd(u8, name, "#");
-    if (closed.len < name.len and (closed.len == 0 or closed[closed.len - 1] == ' ')) name = std.mem.trim(u8, closed, SPACE);
+    if (closed.len < name.len and (closed.len == 0 or closed[closed.len - 1] == ' '))
+        name = std.mem.trim(u8, closed, SPACE);
     return .{ .name = name, .line = 0, .level = @intCast(level) };
 }
 
@@ -418,11 +443,13 @@ pub fn parse(arena: Allocator, md: []const u8, rel: []const u8) Allocator.Error!
             continue;
         }
         if (std.ascii.eqlIgnoreCase(label.label, "verified")) {
-            if (!std.mem.startsWith(u8, label.rest, "not")) l.verified = std.mem.trim(u8, label.rest, SPACE);
+            if (!std.mem.startsWith(u8, label.rest, "not"))
+                l.verified = std.mem.trim(u8, label.rest, SPACE);
             continue;
         }
         switch (field_of(label.label).field) {
-            .symptom, .cause, .fix => |f| if (label.rest.len > 0) try texts.getPtr(f).append(arena, label.rest),
+            .symptom, .cause, .fix => |f| if (label.rest.len > 0)
+                try texts.getPtr(f).append(arena, label.rest),
             .none, .where, .notes => {},
         }
     }
@@ -453,7 +480,8 @@ pub fn parse(arena: Allocator, md: []const u8, rel: []const u8) Allocator.Error!
             const label = label_of(p) orelse continue;
             if (label.rest.len == 0) continue;
             switch (field_of(label.label).field) {
-                .symptom, .cause, .fix => |f| if (texts.get(f).items.len == 0) try texts.getPtr(f).append(arena, label.rest),
+                .symptom, .cause, .fix => |f| if (texts.get(f).items.len == 0)
+                    try texts.getPtr(f).append(arena, label.rest),
                 .none, .where, .notes => {},
             }
         }
@@ -514,7 +542,10 @@ pub fn render(arena: Allocator, l: Lesson) Allocator.Error![]const u8 {
         while (it.next()) |line| {
             const t = std.mem.trim(u8, line, SPACE);
             if (t.len == 0) continue;
-            try lines.print(arena, "{s}{s}\n", .{ if (std.mem.startsWith(u8, t, "- ")) "" else "- ", t });
+            try lines.print(arena, "{s}{s}\n", .{ if (std.mem.startsWith(u8, t, "- "))
+                ""
+            else
+                "- ", t });
         }
         fix = lines.items;
     }
@@ -538,7 +569,12 @@ pub fn render(arena: Allocator, l: Lesson) Allocator.Error![]const u8 {
     return out.items;
 }
 
-fn section(arena: Allocator, out: *std.ArrayList(u8), name: []const u8, text: []const u8) Allocator.Error!void {
+fn section(
+    arena: Allocator,
+    out: *std.ArrayList(u8),
+    name: []const u8,
+    text: []const u8,
+) Allocator.Error!void {
     const t = std.mem.trim(u8, text, SPACE);
     if (t.len == 0) return;
     try out.print(arena, "\n## {s}\n\n{s}\n", .{ name, t });
@@ -548,7 +584,11 @@ pub const Symbol = struct { path: []const u8, name: []const u8 };
 
 /// The parts of "path#Name" or "path#?Name".
 pub fn symbol_split(s: []const u8) Symbol {
-    const at = std.mem.findScalarLast(u8, s, '#') orelse return .{ .path = "", .name = std.mem.cutPrefix(u8, s, "?") orelse s };
+    const at = std.mem.findScalarLast(
+        u8,
+        s,
+        '#',
+    ) orelse return .{ .path = "", .name = std.mem.cutPrefix(u8, s, "?") orelse s };
     const name = s[at + 1 ..];
     return .{ .path = s[0..at], .name = std.mem.cutPrefix(u8, name, "?") orelse name };
 }
@@ -566,7 +606,12 @@ fn path_byte(c: u8) bool {
 /// The repository paths a text names: tokens of path bytes whose first part is a top-level
 /// folder of the tree (`server/src/a.zig`, `tools/x.lua:12` as `tools/x.lua`), the lessons
 /// folder left out. At most PATHS_MAX.
-pub fn cited_paths(arena: Allocator, text: []const u8, tops: []const []const u8, lessons_dir: []const u8) Allocator.Error![]const []const u8 {
+pub fn cited_paths(
+    arena: Allocator,
+    text: []const u8,
+    tops: []const []const u8,
+    lessons_dir: []const u8,
+) Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     var i: usize = 0;
     while (i < text.len and out.items.len < PATHS_MAX) {
@@ -597,7 +642,10 @@ pub fn contains(list: []const []const u8, item: []const u8) bool {
 }
 
 /// The names in backticks of a text (and their dotted parts), SYMBOL_MIN bytes or more.
-pub fn backtick_words(arena: Allocator, text: []const u8) Allocator.Error!std.StringHashMapUnmanaged(void) {
+pub fn backtick_words(
+    arena: Allocator,
+    text: []const u8,
+) Allocator.Error!std.StringHashMapUnmanaged(void) {
     var words: std.StringHashMapUnmanaged(void) = .empty;
     var rest = text;
     while (std.mem.findScalar(u8, rest, '`')) |a| {
@@ -622,7 +670,8 @@ pub fn backtick_words(arena: Allocator, text: []const u8) Allocator.Error!std.St
 /// The caps of a compact lesson: null when `l` fits, else the text naming the field to cut and
 /// its size.
 pub fn check_caps(arena: Allocator, l: Lesson) Allocator.Error!?[]const u8 {
-    const cut = "a lesson is a note for another model: symptom and cause one or two lines each, at most {d} bytes in all";
+    const cut = "a lesson is a note for another model: symptom and cause one or two lines each, " ++
+        "at most {d} bytes in all";
     const Cap = struct { name: []const u8, text: []const u8, bytes: usize, lines: usize };
     const caps = [_]Cap{
         .{ .name = "title", .text = l.title, .bytes = TITLE_CAP, .lines = 1 },
@@ -632,9 +681,15 @@ pub fn check_caps(arena: Allocator, l: Lesson) Allocator.Error!?[]const u8 {
         .{ .name = "body", .text = l.body, .bytes = BODY_CAP, .lines = 6 },
     };
     for (caps) |c| {
-        if (c.text.len > c.bytes) return try arena.print("lesson: {s} is {d} bytes, at most {d}: cut {s} (" ++ cut ++ ")", .{ c.name, c.text.len, c.bytes, c.name, CAP });
+        if (c.text.len > c.bytes) return try arena.print(
+            "lesson: {s} is {d} bytes, at most {d}: cut {s} (" ++ cut ++ ")",
+            .{ c.name, c.text.len, c.bytes, c.name, CAP },
+        );
         const n = line_count(c.text);
-        if (n > c.lines) return try arena.print("lesson: {s} has {d} lines, at most {d}: cut {s} (" ++ cut ++ ")", .{ c.name, n, c.lines, c.name, CAP });
+        if (n > c.lines) return try arena.print(
+            "lesson: {s} has {d} lines, at most {d}: cut {s} (" ++ cut ++ ")",
+            .{ c.name, n, c.lines, c.name, CAP },
+        );
     }
     const n = compact_size(l);
     if (n > CAP) {
@@ -650,7 +705,10 @@ pub fn check_caps(arena: Allocator, l: Lesson) Allocator.Error!?[]const u8 {
                 size = c.text.len;
             }
         }
-        return try arena.print("lesson: {d} bytes in all, at most {d}: cut {s} ({d} bytes) (" ++ cut ++ ")", .{ n, CAP, big, size, CAP });
+        return try arena.print(
+            "lesson: {d} bytes in all, at most {d}: cut {s} ({d} bytes) (" ++ cut ++ ")",
+            .{ n, CAP, big, size, CAP },
+        );
     }
     return null;
 }
@@ -684,7 +742,11 @@ pub fn slug_of(arena: Allocator, title: []const u8) Allocator.Error![]const u8 {
 }
 
 /// `md` with its "- Verified: X" line set (after the title when it has none).
-pub fn stamp_verified(arena: Allocator, md: []const u8, commit: []const u8) Allocator.Error![]const u8 {
+pub fn stamp_verified(
+    arena: Allocator,
+    md: []const u8,
+    commit: []const u8,
+) Allocator.Error![]const u8 {
     const lines = try split_lines(arena, md);
     for (lines, 0..) |line, i| {
         const t = std.mem.trimStart(u8, line, "-* ");
@@ -715,7 +777,11 @@ pub fn cites_line(arena: Allocator, l: Lesson) Allocator.Error![]const u8 {
         if (names.items.len == 1) {
             try out.print(arena, "symbol {s} no longer exists", .{names.items[0]});
         } else {
-            try out.print(arena, "symbols {s} no longer exist", .{try std.mem.join(arena, ", ", names.items)});
+            try out.print(
+                arena,
+                "symbols {s} no longer exist",
+                .{try std.mem.join(arena, ", ", names.items)},
+            );
         }
         try out.appendSlice(arena, "; ");
     }
@@ -724,7 +790,11 @@ pub fn cites_line(arena: Allocator, l: Lesson) Allocator.Error![]const u8 {
     if (n == 0) {
         try out.appendSlice(arena, "cites no files");
     } else if (l.missing_paths.len > 0) {
-        try out.print(arena, "cites {d} {s}, {d} missing: {s}", .{ n, files, l.missing_paths.len, try short_list(arena, l.missing_paths) });
+        try out.print(
+            arena,
+            "cites {d} {s}, {d} missing: {s}",
+            .{ n, files, l.missing_paths.len, try short_list(arena, l.missing_paths) },
+        );
     } else {
         try out.print(arena, "cites {d} {s}: {s}", .{ n, files, try short_list(arena, l.paths) });
     }
@@ -733,7 +803,10 @@ pub fn cites_line(arena: Allocator, l: Lesson) Allocator.Error![]const u8 {
 
 fn short_list(arena: Allocator, list: []const []const u8) Allocator.Error![]const u8 {
     if (list.len <= CITES_SHOWN) return std.mem.join(arena, ", ", list);
-    return arena.print("{s}, … ({d} more)", .{ try std.mem.join(arena, ", ", list[0..CITES_SHOWN]), list.len - CITES_SHOWN });
+    return arena.print(
+        "{s}, … ({d} more)",
+        .{ try std.mem.join(arena, ", ", list[0..CITES_SHOWN]), list.len - CITES_SHOWN },
+    );
 }
 
 fn first_line(s: []const u8) []const u8 {
@@ -748,8 +821,15 @@ fn first_line(s: []const u8) []const u8 {
 pub fn block(arena: Allocator, l: Lesson, whole: bool) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.print(arena, "lesson {d} [{s}] {s}\n", .{ l.id, l.topic, l.title });
-    const verified = if (l.verified.len > 0) try arena.print("verified {s}", .{l.verified}) else "not verified";
-    try out.print(arena, "  created {s} · updated {s} · {s}\n", .{ try day(arena, l.created), try day(arena, l.updated), verified });
+    const verified = if (l.verified.len > 0)
+        try arena.print("verified {s}", .{l.verified})
+    else
+        "not verified";
+    try out.print(
+        arena,
+        "  created {s} · updated {s} · {s}\n",
+        .{ try day(arena, l.created), try day(arena, l.updated), verified },
+    );
     try field(arena, &out, "symptom", if (whole) l.symptom else first_line(l.symptom), whole, 1);
     try field(arena, &out, "cause", if (whole) l.cause else first_line(l.cause), whole, 1);
     try field(arena, &out, "fix", l.fix, whole, FIX_SHOWN);
@@ -772,7 +852,14 @@ pub fn block(arena: Allocator, l: Lesson, whole: bool) Allocator.Error![]const u
     return out.items;
 }
 
-fn field(arena: Allocator, out: *std.ArrayList(u8), name: []const u8, text: []const u8, whole: bool, lines_max: usize) Allocator.Error!void {
+fn field(
+    arena: Allocator,
+    out: *std.ArrayList(u8),
+    name: []const u8,
+    text: []const u8,
+    whole: bool,
+    lines_max: usize,
+) Allocator.Error!void {
     const t = std.mem.trim(u8, text, SPACE);
     if (t.len == 0) return;
     const pad_len = name.len + 4;
@@ -873,7 +960,10 @@ test "lesson: a record's title, symptom, cause and fix come from its sections" {
     try testing.expectEqualStrings("fold", l.slug);
     try testing.expectEqualStrings("Fold loses the brief", l.title);
     try testing.expectEqualStrings("After a fold the worker forgets its task.", l.symptom);
-    try testing.expectEqualStrings("The fold summary drops the brief: `fold_brief` in src/a.zig is not called.", l.cause);
+    try testing.expectEqualStrings(
+        "The fold summary drops the brief: `fold_brief` in src/a.zig is not called.",
+        l.cause,
+    );
     try testing.expectEqualStrings("Call `fold_brief` before the summary.", l.fix);
     try testing.expect(!l.needs_trim);
 }
@@ -888,7 +978,9 @@ test "lesson: a failed approach is no fix" {
 test "lesson: headings inside a code fence are no sections" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const md = "# Quokka\r\n\r\n~~~md\r\n## Fix\r\nnot the fix\r\n~~~\r\n\r\n## Symptom\r\n\r\nA leak.\r\n\r\n## Cause\r\n\r\nMissing defer.\r\n\r\n## Fix\r\n\r\nFree the pool.\r\n";
+    const md = "# Quokka\r\n\r\n~~~md\r\n## Fix\r\nnot the fix\r\n~~~\r\n\r\n## " ++
+        "Symptom\r\n\r\nA leak.\r\n\r\n## Cause\r\n\r\nMissing defer.\r\n\r\n## " ++
+        "Fix\r\n\r\nFree the pool.\r\n";
     const l = try parse(arena_state.allocator(), md, "docs/lessons/testing/quokka.md");
     try testing.expectEqualStrings("A leak.", l.symptom);
     try testing.expectEqualStrings("Missing defer.", l.cause);
@@ -927,7 +1019,11 @@ test "lesson: a rendered lesson parses back to the same fields" {
 test "lesson: a file without clear sections keeps its first lines and needs trimming" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const l = try parse(arena_state.allocator(), "# Loose note\n\nSome words without sections about quokka.\n\nA second paragraph.\n", "docs/lessons/misc/loose.md");
+    const l = try parse(
+        arena_state.allocator(),
+        "# Loose note\n\nSome words without sections about quokka.\n\nA second paragraph.\n",
+        "docs/lessons/misc/loose.md",
+    );
     try testing.expectEqualStrings("Some words without sections about quokka.", l.symptom);
     try testing.expectEqualStrings("A second paragraph.", l.body);
     try testing.expect(l.needs_trim);
@@ -936,7 +1032,8 @@ test "lesson: a file without clear sections keeps its first lines and needs trim
 test "lesson: bold and plain labels name fields; dates and the verified commit are read" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const md = "# T\n\n- Created: 2026-11-01\n\n**Symptom:** it hangs.\n\n**Cause**: a lock.\n\nFix: drop the lock.\n\nVerified: abc12345\n\n- Note: a plain list item\n";
+    const md = "# T\n\n- Created: 2026-11-01\n\n**Symptom:** it hangs.\n\n**Cause**: a " ++
+        "lock.\n\nFix: drop the lock.\n\nVerified: abc12345\n\n- Note: a plain list item\n";
     const l = try parse(arena_state.allocator(), md, "docs/lessons/t.md");
     try testing.expectEqualStrings("it hangs.", l.symptom);
     try testing.expectEqualStrings("a lock.", l.cause);
@@ -966,7 +1063,11 @@ test "lesson: a long clip ends at a sentence end, else at a word with an ellipsi
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const at_sentence = try clip(arena, "The first sentence is here. The second one is long enough.", 40);
+    const at_sentence = try clip(
+        arena,
+        "The first sentence is here. The second one is long enough.",
+        40,
+    );
     try testing.expectEqualStrings("The first sentence is here.", at_sentence.text);
     try testing.expect(at_sentence.cut);
     const at_word = try clip(arena, "one two three four five six seven", 20);
@@ -978,18 +1079,34 @@ test "lesson: the caps name the field to cut" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const long: [400]u8 = @splat('x');
-    const over = (try check_caps(arena, .{ .title = "t", .symptom = &long, .cause = "c", .fix = "f" })).?;
-    try testing.expect(std.mem.startsWith(u8, over, "lesson: symptom is 400 bytes, at most 300: cut symptom ("));
-    const lines = (try check_caps(arena, .{ .title = "t", .symptom = "a\nb\nc", .cause = "c", .fix = "f" })).?;
-    try testing.expect(std.mem.startsWith(u8, lines, "lesson: symptom has 3 lines, at most 2: cut symptom ("));
-    try testing.expectEqual(null, try check_caps(arena, .{ .title = "t", .symptom = "s", .cause = "c", .fix = "f" }));
+    const over = (try check_caps(
+        arena,
+        .{ .title = "t", .symptom = &long, .cause = "c", .fix = "f" },
+    )).?;
+    try testing.expect(
+        std.mem.startsWith(u8, over, "lesson: symptom is 400 bytes, at most 300: cut symptom ("),
+    );
+    const lines = (try check_caps(
+        arena,
+        .{ .title = "t", .symptom = "a\nb\nc", .cause = "c", .fix = "f" },
+    )).?;
+    try testing.expect(
+        std.mem.startsWith(u8, lines, "lesson: symptom has 3 lines, at most 2: cut symptom ("),
+    );
+    try testing.expectEqual(
+        null,
+        try check_caps(arena, .{ .title = "t", .symptom = "s", .cause = "c", .fix = "f" }),
+    );
 }
 
 test "lesson: a slug is the title's lowercase words joined by dashes" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try testing.expectEqualStrings("quokka-leaks-2-times", try slug_of(arena, "Quokka leaks: 2 times!"));
+    try testing.expectEqualStrings(
+        "quokka-leaks-2-times",
+        try slug_of(arena, "Quokka leaks: 2 times!"),
+    );
     try testing.expectEqualStrings("lesson", try slug_of(arena, "!!"));
 }
 
@@ -997,16 +1114,32 @@ test "lesson: the verified line is set in place, or added after the title" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try testing.expectEqualStrings("# T\n- Verified: abc\nx", try stamp_verified(arena, "# T\n- Verified: not yet\nx", "abc"));
-    try testing.expectEqualStrings("# T\n\n- Verified: abc\nbody", try stamp_verified(arena, "# T\nbody", "abc"));
-    try testing.expectEqualStrings("- Verified: abc\n\nbody", try stamp_verified(arena, "body", "abc"));
+    try testing.expectEqualStrings(
+        "# T\n- Verified: abc\nx",
+        try stamp_verified(arena, "# T\n- Verified: not yet\nx", "abc"),
+    );
+    try testing.expectEqualStrings(
+        "# T\n\n- Verified: abc\nbody",
+        try stamp_verified(arena, "# T\nbody", "abc"),
+    );
+    try testing.expectEqualStrings(
+        "- Verified: abc\n\nbody",
+        try stamp_verified(arena, "body", "abc"),
+    );
 }
 
 test "lesson: cited paths start with a top folder; the lessons folder and nested tokens are left out" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const text = "See src/a.zig:12, `src/b.zig`, docs/lessons/x.md, http://src/c.zig, other/d.zig and src/a.zig.";
-    const found = try cited_paths(arena_state.allocator(), text, &.{ "src", "docs" }, "docs/lessons");
+    const text =
+        "See src/a.zig:12, `src/b.zig`, docs/lessons/x.md, http://src/c.zig, other/d.zig and " ++
+        "src/a.zig.";
+    const found = try cited_paths(
+        arena_state.allocator(),
+        text,
+        &.{ "src", "docs" },
+        "docs/lessons",
+    );
     try testing.expectEqual(2, found.len);
     try testing.expectEqualStrings("src/a.zig", found[0]);
     try testing.expectEqualStrings("src/b.zig", found[1]);
@@ -1017,18 +1150,37 @@ test "lesson: the cites line names missing paths and symbols" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try testing.expectEqualStrings("cites no files", try cites_line(arena, .{}));
-    try testing.expectEqualStrings("cites 1 file: src/a.zig", try cites_line(arena, .{ .paths = &.{"src/a.zig"} }));
+    try testing.expectEqualStrings(
+        "cites 1 file: src/a.zig",
+        try cites_line(arena, .{ .paths = &.{"src/a.zig"} }),
+    );
     try testing.expectEqualStrings(
         "symbol fold_brief (src/a.zig) no longer exists; cites 1 file, 1 missing: src/a.zig",
-        try cites_line(arena, .{ .paths = &.{"src/a.zig"}, .missing_paths = &.{"src/a.zig"}, .missing_symbols = &.{"src/a.zig#fold_brief"} }),
+        try cites_line(arena, .{
+            .paths = &.{"src/a.zig"},
+            .missing_paths = &.{"src/a.zig"},
+            .missing_symbols = &.{"src/a.zig#fold_brief"},
+        }),
     );
-    try testing.expectEqualStrings("cites 4 files: a/1, a/2, a/3, … (1 more)", try cites_line(arena, .{ .paths = &.{ "a/1", "a/2", "a/3", "a/4" } }));
+    try testing.expectEqualStrings(
+        "cites 4 files: a/1, a/2, a/3, … (1 more)",
+        try cites_line(arena, .{ .paths = &.{ "a/1", "a/2", "a/3", "a/4" } }),
+    );
 }
 
 test "lesson: a block shows the first lines and points to the whole lesson" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const l: Lesson = .{ .id = 3, .topic = "testing", .title = "Quokka", .symptom = "it leaks\nmore", .cause = "no defer", .fix = "a\nb\nc\nd\ne", .created = parse_day("2026-11-09"), .updated = parse_day("2026-11-10") };
+    const l: Lesson = .{
+        .id = 3,
+        .topic = "testing",
+        .title = "Quokka",
+        .symptom = "it leaks\nmore",
+        .cause = "no defer",
+        .fix = "a\nb\nc\nd\ne",
+        .created = parse_day("2026-11-09"),
+        .updated = parse_day("2026-11-10"),
+    };
     const expected =
         \\lesson 3 [testing] Quokka
         \\  created 2026-11-09 · updated 2026-11-10 · not verified

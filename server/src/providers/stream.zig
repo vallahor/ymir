@@ -4,10 +4,8 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const types = @import("types.zig");
-const document = @import("../wire/document.zig");
-
-const Document = document.Document;
-pub const Index = document.Index;
+const Document = @import("../wire/document.zig");
+pub const Index = Document.Index;
 const Event = types.Event;
 
 /// The most tool calls one answer opens.
@@ -16,7 +14,7 @@ pub const TOOLS_MAX: u32 = 128;
 pub const TOOL_ARGS_BYTES_MAX: u32 = 4 * 1024 * 1024;
 
 pub const Error = error{ TooManyEvents, TooManyTools, ToolArgsTooLarge } ||
-    document.ParseError || std.mem.Allocator.Error;
+    Document.ParseError || std.mem.Allocator.Error;
 
 const OpenTool = struct {
     index: u32,
@@ -89,7 +87,7 @@ pub const State = struct {
     }
 
     pub fn print(state: *State, comptime format: []const u8, args: anytype) Error![]const u8 {
-        return std.fmt.allocPrint(state.arena(), format, args);
+        return state.arena().print(format, args);
     }
 
     fn find_tool(state: *State, index: u32) ?*OpenTool {

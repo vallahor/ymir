@@ -15,7 +15,8 @@ const lifeline = @import("../platform/lifeline.zig");
 const spill = @import("../harness/spill.zig");
 const SystemClock = @import("../clock.zig").SystemClock;
 
-pub const USAGE = "usage: ymir-server --host [--listen unix:DIR] [--project DIR]... [--state DIR]\n";
+pub const USAGE =
+    "usage: ymir-server --host [--listen unix:DIR] [--project DIR]... [--state DIR]\n";
 const IDLE_ENV = "YMIR_HOST_RUNNER_IDLE_S";
 const OUT_LIMIT_ENV = "YMIR_HOST_OUT_LIMIT";
 const ENV_MAX = 4096;
@@ -88,8 +89,16 @@ fn install_signals() void {
     std.posix.sigaction(.PIPE, &action, null);
 }
 
+/// The options of `--host`; each takes one value.
+const Flag = enum { @"--listen", @"--project", @"--state" };
+
 /// Runs the host until a stop signal. `args` follow `--host`. Returns the exit code.
-pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer, err_out: *std.Io.Writer) !u8 {
+pub fn run(
+    init: std.process.Init,
+    args: []const []const u8,
+    out: *std.Io.Writer,
+    err_out: *std.Io.Writer,
+) !u8 {
     const gpa = init.gpa;
     const io = init.io;
     const arena = init.arena.allocator();
@@ -103,25 +112,27 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
             try err_out.writeAll(USAGE);
             return 2;
         }
-        const name = args[index];
-        const value = args[index + 1];
-        if (std.mem.eql(u8, name, "--listen")) {
-            if (!std.mem.startsWith(u8, value, "unix:") or value.len == "unix:".len) {
-                try err_out.writeAll("ymir-server --host: --listen takes unix:DIR\n");
-                return 2;
-            }
-            listen = value["unix:".len..];
-        } else if (std.mem.eql(u8, name, "--project")) {
-            if (roots.items.len >= host.PROJECTS_MAX) {
-                try err_out.writeAll("ymir-server --host: too many projects\n");
-                return 2;
-            }
-            try roots.append(arena, value);
-        } else if (std.mem.eql(u8, name, "--state")) {
-            state = value;
-        } else {
+        const flag = std.meta.stringToEnum(Flag, args[index]) orelse {
             try err_out.writeAll(USAGE);
             return 2;
+        };
+        const value = args[index + 1];
+        switch (flag) {
+            .@"--listen" => {
+                if (!std.mem.startsWith(u8, value, "unix:") or value.len == "unix:".len) {
+                    try err_out.writeAll("ymir-server --host: --listen takes unix:DIR\n");
+                    return 2;
+                }
+                listen = value["unix:".len..];
+            },
+            .@"--project" => {
+                if (roots.items.len >= host.PROJECTS_MAX) {
+                    try err_out.writeAll("ymir-server --host: too many projects\n");
+                    return 2;
+                }
+                try roots.append(arena, value);
+            },
+            .@"--state" => state = value,
         }
     }
 
@@ -135,12 +146,23 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         try err_out.writeAll("ymir-server --host: no home folder\n");
         return 1;
     };
-    var layout = paths.state_layout(gpa, os, folders, paths.state_override(state, init.environ_map), current) catch {
+    var layout = paths.state_layout(
+        gpa,
+        os,
+        folders,
+        paths.state_override(state, init.environ_map),
+        current,
+    ) catch {
         try err_out.writeAll("ymir-server --host: no state folder\n");
         return 1;
     };
     defer layout.deinit(gpa);
-    const listen_dir = if (listen) |dir| try paths.absolute(arena, os, current, dir) else try paths.join(arena, os, &.{ layout.root, "run", "host" });
+    const listen_dir = if (listen) |dir| try paths.absolute(
+        arena,
+        os,
+        current,
+        dir,
+    ) else try paths.join(arena, os, &.{ layout.root, "run", "host" });
     const records_dir = try paths.join(arena, os, &.{ listen_dir, "procs" });
     // The spill folders of sessions not used for SPILL_DAYS go. No temp folder: nothing spills.
     if (paths.temp_folder(arena, os, init.environ_map, folders)) |temp| {
@@ -161,11 +183,17 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         };
         project.check_root(resolved.root, home_real, state_real) catch |refusal| switch (refusal) {
             error.HomeFolder, error.StateFolder => {
-                try err_out.print("ymir-server --host: {s}: a project may not be the home or state folder\n", .{root});
+                try err_out.print(
+                    "ymir-server --host: {s}: a project may not be the home or state folder\n",
+                    .{root},
+                );
                 return 1;
             },
         };
-        try projects.append(arena, .{ .id = try arena.dupe(u8, &resolved.id), .root = resolved.root });
+        try projects.append(
+            arena,
+            .{ .id = try arena.dupe(u8, &resolved.id), .root = resolved.root },
+        );
     }
 
     const exe = std.process.executablePathAlloc(io, arena) catch {
@@ -177,11 +205,14 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     while (iterator.next()) |entry| {
         if (env.items.len >= ENV_MAX - 1) break;
         if (std.mem.eql(u8, entry.key_ptr.*, lifeline.OWNER_ENV)) continue;
-        try env.append(arena, try std.fmt.allocPrint(arena, "{s}={s}", .{ entry.key_ptr.*, entry.value_ptr.* }));
+        try env.append(arena, try arena.print("{s}={s}", .{ entry.key_ptr.*, entry.value_ptr.* }));
     }
     if (lifeline.self(io)) |me| {
         var ident_buffer: [lifeline.IDENT_BYTES_MAX]u8 = undefined;
-        try env.append(arena, try std.fmt.allocPrint(arena, "{s}={s}", .{ lifeline.OWNER_ENV, me.write(&ident_buffer) }));
+        try env.append(arena, try arena.print(
+            "{s}={s}",
+            .{ lifeline.OWNER_ENV, me.write(&ident_buffer) },
+        ));
     }
     var starter: runners.ProcessStarter = .{
         .exe = exe,

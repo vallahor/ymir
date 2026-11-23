@@ -19,6 +19,8 @@
 //!
 //! Every output line goes to `out` with its LF; the caller flushes it.
 
+const Runner = @This();
+
 const std = @import("std");
 const assert = std.debug.assert;
 const session = @import("../session/session.zig");
@@ -34,15 +36,14 @@ const table = @import("../settings/table.zig");
 const SecurityMode = @import("../policy/layers.zig").Mode;
 const layers = @import("../settings/layers.zig");
 const files = @import("../settings/files.zig");
-const languages = @import("../settings/languages.zig");
+const languages_module = @import("../settings/languages.zig");
 const Clock = @import("../clock.zig").Clock;
-const queue_module = @import("queue.zig");
 const agent_module = @import("agent.zig");
-const folders_module = @import("folders.zig");
+const Folders = @import("folders.zig");
 const audit = @import("../policy/audit.zig");
 const approval_module = @import("../policy/approval.zig");
 const GRANTS_MAX = @import("../policy/check.zig").GRANTS_MAX;
-const plugin_host = @import("../plugin/host.zig");
+const Host = @import("../plugin/host.zig");
 const limit_module = @import("../workers/limit.zig");
 const SESSION_PREFIX = @import("../workers/actor.zig").SESSION_PREFIX;
 const worker_db = @import("../workers/db.zig");
@@ -51,21 +52,21 @@ const oracle_seed = @import("oracle_seed.zig");
 const skills_module = @import("skills.zig");
 const trust_module = @import("../settings/trust.zig");
 const checks_config = @import("../codemode/checks_config.zig");
-const procs_module = @import("../harness/procs.zig");
+const Procs = @import("../harness/procs.zig");
 const bash_tool = @import("../harness/bash.zig");
 const Spill = @import("../harness/spill.zig").Spill;
 const harness_files = @import("../harness/files.zig");
-const backends = @import("../search/backends.zig");
+const Searcher = @import("../search/backends.zig");
 const search_rank = @import("../search/rank.zig");
 const confine = @import("../search/confine.zig");
-const finds_module = @import("finds.zig");
+const Finds = @import("finds.zig");
 const symbols_module = @import("symbols.zig");
-const grammar_jobs = @import("grammar_jobs.zig");
+const GrammarJobs = @import("grammar_jobs.zig");
 const provider_keys = @import("provider_keys.zig");
 const descriptor_module = @import("../providers/descriptor.zig");
 const grammars = @import("../syntax/grammars.zig");
-const installer = @import("../syntax/installer.zig");
-const file_undo = @import("../agent/file_undo.zig");
+const Store = @import("../syntax/installer.zig");
+const Undo = @import("../agent/file_undo.zig");
 const highlight = @import("../syntax/highlight.zig");
 const guard_module = @import("../sandbox/guard.zig");
 
@@ -74,8 +75,155 @@ const claude_module = @import("claude.zig");
 const ask_card_module = @import("ask_card.zig");
 const backlog_module = @import("../workers/backlog.zig");
 pub const Backend = claude_module.Backend;
-pub const Queue = queue_module.Queue;
-pub const QUEUE_MAX = queue_module.QUEUE_MAX;
+pub const Queue = @import("queue.zig");
+pub const QUEUE_MAX = Queue.QUEUE_MAX;
+
+gpa: std.mem.Allocator,
+io: std.Io,
+clock: Clock,
+out: *std.Io.Writer,
+agent: Agent,
+grants: agent_module.GrantSink,
+policy: agent_module.PolicySink,
+trust: agent_module.TrustSink,
+writer: session.Writer,
+project_db: store.Db,
+session_id: []u8,
+root: []u8,
+work: []u8,
+home: []u8,
+/// `Options.state_root`.
+state_root: []u8,
+/// The project id from `<root>/.ymir/local/project.json`; empty when the project has none.
+project_id: []u8,
+settings_files: files.Files,
+/// Copies of `Options.checks_files`, in `settings_arena`.
+checks_files: []const []const u8 = &.{},
+/// `Options.untrusted_root`, in `settings_arena`.
+untrusted_root: ?[]const u8 = null,
+settings_arena: std.heap.ArenaAllocator,
+/// `Options.trust_hosts`, in `settings_arena`.
+trust_hosts: ?[]const []const u8 = null,
+settings_rev: i64 = 0,
+/// The settings in force. A reload or a write builds a whole new set in a new arena and
+/// swaps it in, so every reader (a turn too) sees the old set or the new one, never a mix.
+settings: files.Loaded,
+settings_set_arena: std.heap.ArenaAllocator,
+/// The file stamps of the last hand edit that a check refused: the same files are not read
+/// again until one changes. Null: none.
+refused_stamps: ?files.Stamps = null,
+/// The language table of `settings`, built from the layers on every load. It is built again
+/// only when the layers' `languages` values change: `languages_texts` holds them.
+languages: languages_module.Table = .{},
+languages_texts: languages_module.Texts = .{},
+languages_arena: std.heap.ArenaAllocator,
+queue: Queue = .{},
+/// The running turn's id; empty when idle.
+turn: std.ArrayList(u8) = .empty,
+turns: i64 = 0,
+/// The session's agent backend, settled at open.
+backend: Backend = .ymir,
+/// The open agent message: its id (empty: none) and its text so far.
+message_id: std.ArrayList(u8) = .empty,
+message_text: std.ArrayList(u8) = .empty,
+/// Ids are `<prefix><epoch>.<n>`: the open time and a counter, unique across opens.
+id_epoch: i64,
+id_count: u64 = 0,
+/// The open approval: its request id (empty: none), the tool call that waits, its audit
+/// row (0: none) and the id of the `request/approval` call to the host.
+approval_request: std.ArrayList(u8) = .empty,
+approval_call: std.ArrayList(u8) = .empty,
+approval_audit: i64 = 0,
+approval_rpc: u64 = 0,
+/// The asked actions of the open approval, each ended by a 0 byte: a session or project
+/// answer grants them.
+approval_asked: std.ArrayList(u8) = .empty,
+/// The open request is a policy rule's card (`request/dialog`, a select), not the mode's
+/// `request/approval`.
+approval_dialog: bool = false,
+/// Serves the worker approvals this session holds; null: none.
+approvals: ?approval_module.Server = null,
+/// The worker's approval row that the open card answers; 0: the card is the agent's own.
+approval_row: i64 = 0,
+approval_checked_ms: i64 = 0,
+/// The last resolved request: a later answer to it gets conflict.
+resolved_request: std.ArrayList(u8) = .empty,
+/// The user's question card of ask_user{} (ask_card.zig); null: this runner has none.
+ask_card: ?*ask_card_module.Card = null,
+/// The open question card: its request id (empty: none) and its `request/dialog` call id.
+ask_request: std.ArrayList(u8) = .empty,
+ask_rpc: u64 = 0,
+/// The ids of the runner's calls to the host.
+rpc_count: u64 = 0,
+/// The agent said `pending`: no step until its wake (or the loop's fallback timeout).
+agent_waiting: bool = false,
+/// The tool calls that started and have not ended, in start order.
+open_tools: std.ArrayList(OpenTool) = .empty,
+/// How the last turn ended and the agent's last text in it (a worker's answer).
+last_status: protocol.TurnStatus = .running,
+last_text: std.ArrayList(u8) = .empty,
+plugins: ?*Host,
+limit: ?limit_module.Hook,
+shells: ?*Procs,
+gate: agent_module.Gate,
+undo: ?*Undo,
+search: ?*Searcher,
+highlighter: ?*highlight.Highlighter,
+/// When the streaming agent message is highlighted again.
+message_throttle: highlight.Throttle = .{},
+/// The user's shell line that waits for its card or runs; null: none.
+user_command: ?UserCommand = null,
+/// The user's ended shell lines that the next turn's prompt starts with; at most
+/// COMMAND_CONTEXT_BYTES_MAX.
+command_context: std.ArrayList(u8) = .empty,
+/// Never set: the wait on an ended shell line has no stop.
+command_stop: std.atomic.Value(bool) = .init(false),
+/// The skills that `/ymir-skill` put in the context; the names are owned.
+skill_states: std.StringHashMapUnmanaged(SkillState) = .empty,
+/// The agent's totals at the last usage report.
+calls_seen: agent_module.Stats = .{},
+/// The model calls of the last usage report, and the reports so far (a worker runner sends
+/// each one to the host).
+last_call: protocol.UsageCount = .{
+    .input = 0,
+    .output = 0,
+    .cache_read = 0,
+    .cache_write = 0,
+    .calls = 0,
+},
+call_reports: u32 = 0,
+/// A limit `hold` ended a turn: the next turn asks the limit again before its first call.
+limit_held: bool = false,
+turn_started_ms: i64 = 0,
+/// The agent's totals when the running turn began: `turn.completed` reports the difference.
+turn_from: agent_module.Stats = .{},
+/// The oracle cycle of a main session (`workers/oracle.zig`), and the wall ms of the last
+/// check (0: none yet).
+oracle_cycle: oracle_module.Cycle = .{},
+oracle_checked_ms: i64 = 0,
+/// The last check saw an oracle that handles main's calls.
+oracle_open: bool = false,
+/// The path of main's newest seed file. The next ask, the end of the cycle and the close
+/// remove it: no fork can take an older capture. Length 0: none.
+oracle_seed_path: [oracle_seed.SEED_PATH_BYTES_MAX]u8 = undefined,
+oracle_seed_path_len: u16 = 0,
+/// The wall ms of the last mail watch (0: none yet).
+mail_checked_ms: i64 = 0,
+/// An oracle session: main's session id; empty: not an oracle. Owned by `gpa`.
+oracle_source: []u8 = &.{},
+/// An oracle session: its `oracleImport` as JSON. Owned by `gpa`.
+oracle_import: []u8 = &.{},
+/// planner.db for the backlog methods, opened at the first call; null: not yet.
+backlog_db: ?store.Db = null,
+/// The running `x-ymir/files/find` searches, made at the first one; null: none yet.
+finds: ?*Finds = null,
+/// How an ended find wakes the loop (set by the process); none: the loop polls.
+find_wake: agent_module.Wake = .none,
+grammar_store: ?*Store = null,
+/// The grammar census and installs, made at the first need; null: none yet.
+grammar_jobs: ?*GrammarJobs = null,
+/// The process supplies the shell and file provider keys. Null: no key store.
+keys: ?*provider_keys.Keys = null,
 
 /// How long `open` waits for the writer lock of another runner that is ending.
 pub const LOCK_WAIT_MS: u32 = 15_000;
@@ -89,7 +237,8 @@ pub const SESSION_ID_BYTES_MAX = 128;
 pub const WORK_DIR_KEY = "x-ymir/work_dir";
 pub const PROJECT_ROOT_KEY = "x-ymir/project_root";
 /// session.db settings row of the session's agent backend, a JSON string: the first open of a
-/// new session stores it, later opens keep it; a session with events and no row runs ymir. The app reads the same row to pick a session's agent.
+/// new session stores it, later opens keep it; a session with events and no row runs ymir. The app
+/// reads the same row to pick a session's agent.
 pub const BACKEND_KEY = "backend";
 /// The author of what the runner does on its own (and of requests without a host author).
 pub const LOCAL_AUTHOR: protocol.Author = .{ .id = "local", .name = "", .via = "local" };
@@ -103,7 +252,9 @@ const ORACLE_CALLS_MAX = 32;
 /// `sup:<session>`: the mail recipient of a session.
 const RECIPIENT_BYTES = SESSION_PREFIX.len + SESSION_ID_BYTES_MAX;
 /// The head of an oracle's turn: what it is and how it answers.
-pub const ORACLE_INTRO = "[ymir oracle] Main is busy; answer its workers from this conversation with msg reply (id=#number). Use the user's words, plan and decisions; ask_user if only the user can decide. No edits or new workers. Main receives your answers.";
+pub const ORACLE_INTRO = "[ymir oracle] Main is busy; answer its workers from this conversation " ++
+    "with msg reply (id=#number). Use the user's words, plan and decisions; ask_user if only " ++
+    "the user can decide. No edits or new workers. Main receives your answers.";
 /// The client of an item that the agent itself puts in the user role.
 const NOTICE_CLIENT = "ymir";
 const PROJECT_FILE_BYTES_MAX = 4096;
@@ -149,7 +300,8 @@ const TRUST_COMMAND = "/ymir-trust";
 /// `/reload_settings` as a whole `turn/start` text, idle only: the settings files and
 /// checks.json are read again, as `x-ymir/settings/reload` does. No turn and no user item.
 const RELOAD_COMMAND = "/reload_settings";
-const SKILL_OFF_TEXT = "Stop using the {s} skill: disregard its instructions from now on, unless it is loaded again.";
+const SKILL_OFF_TEXT =
+    "Stop using the {s} skill: disregard its instructions from now on, unless it is loaded again.";
 const SKILL_AGAIN_TEXT = "Use the {s} skill again: its instructions above apply again.";
 /// A skill's place in the agent's context: `active` is in use; `pending` was taken out with a
 /// stop text, but its text is still in the context. A skill with no state is not in it.
@@ -166,7 +318,17 @@ pub const HostNote = enum {
     @"host/worker.updated",
 };
 /// Words of an x-ymir/start environment name that may hold a credential.
-const START_SECRET_WORDS = [_][]const u8{ "KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH", "COOKIE", "SESSION_ID" };
+const START_SECRET_WORDS = [_][]const u8{
+    "KEY",
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "CREDENTIAL",
+    "AUTH",
+    "COOKIE",
+    "SESSION_ID",
+};
 /// x-ymir/start environment names that the host sets for a runner.
 const START_HOST_OWNED = [_][]const u8{"YMIR_WORKERS_DIR"};
 
@@ -199,7 +361,8 @@ fn command_rest(text: []const u8, command: []const u8) ?[]const u8 {
 
 /// An agent wrote the text: a worker's task, or a message of another session.
 fn agent_author(author: protocol.Author) bool {
-    return std.mem.eql(u8, author.via, AGENT_VIA) or std.mem.startsWith(u8, author.via, SESSION_VIA_PREFIX);
+    return std.mem.eql(u8, author.via, AGENT_VIA) or
+        std.mem.startsWith(u8, author.via, SESSION_VIA_PREFIX);
 }
 
 pub const OpenError = error{
@@ -244,7 +407,7 @@ pub const Options = struct {
     db_path: ?[]const u8 = null,
     /// The plugins of the session's working tree; it outlives the runner. Null: the plugin
     /// methods are unsupported.
-    plugins: ?*plugin_host.Host = null,
+    plugins: ?*Host = null,
     /// The backend that session/create named; null: none (ymir). A session keeps the backend of
     /// its first open.
     backend: ?Backend = null,
@@ -255,20 +418,20 @@ pub const Options = struct {
     limit: ?limit_module.Hook = null,
     /// The session's shells: x-ymir/start's `env` goes to the next ones, and the user's shell
     /// lines (`command/exec`) run there. Null: nowhere, and `command/exec` is unsupported.
-    shells: ?*procs_module.Procs = null,
+    shells: ?*Procs = null,
     /// The policy check of the user's shell lines, the one of the agent's bash; none: each
     /// line runs.
     gate: agent_module.Gate = .none,
     /// The agent's file undo (`files/history`, `files/undo`); it outlives the runner. Null:
     /// the session takes no snapshots.
-    undo: ?*file_undo.Undo = null,
+    undo: ?*Undo = null,
     /// The backends of `x-ymir/files/find`; null: the walk alone.
-    search: ?*backends.Searcher = null,
+    search: ?*Searcher = null,
     /// Colours the code of the items; null: no item gets highlights.
     highlighter: ?*highlight.Highlighter = null,
     /// The grammar store of the session's tools (`x-ymir/grammars/*`); it outlives the runner.
     /// Null: no grammar counts as installed and `x-ymir/grammars/install` is unsupported.
-    grammars: ?*installer.Store = null,
+    grammars: ?*Store = null,
     /// The global state folder: an oracle's seed file goes in its `oracle` folder. Empty: no
     /// seed file, so a main session asks for no oracle.
     state_root: []const u8 = "",
@@ -321,20 +484,41 @@ pub fn valid_session_id(id: []const u8) bool {
 }
 
 /// The text of an open failure, for `runner/failed` and the log.
-pub fn open_error_text(buffer: []u8, session_id: []const u8, err: OpenError, holder_pid: u32) []const u8 {
+pub fn open_error_text(
+    buffer: []u8,
+    session_id: []const u8,
+    err: OpenError,
+    holder_pid: u32,
+) []const u8 {
     const result = switch (err) {
         error.Busy => if (holder_pid > 0)
-            std.fmt.bufPrint(buffer, "session {s} is busy: another ymir process (pid {d}) writes its session.db", .{ session_id, holder_pid })
+            std.mem.print(
+                buffer,
+                "session {s} is busy: another ymir process (pid {d}) writes its session.db",
+                .{ session_id, holder_pid },
+            )
         else
-            std.fmt.bufPrint(buffer, "session {s} is busy: another ymir process writes its session.db", .{session_id}),
-        error.Backend => std.fmt.bufPrint(buffer, "the session runner did not open: this build has no such backend", .{}),
-        else => std.fmt.bufPrint(buffer, "the session runner did not open: {s}", .{@errorName(err)}),
+            std.mem.print(
+                buffer,
+                "session {s} is busy: another ymir process writes its session.db",
+                .{session_id},
+            ),
+        error.Backend => std.mem.print(
+            buffer,
+            "the session runner did not open: this build has no such backend",
+            .{},
+        ),
+        else => std.mem.print(buffer, "the session runner did not open: {s}", .{@errorName(err)}),
     };
     return result catch buffer[0..0];
 }
 
 /// Writes the `runner/failed` line (with its LF).
-pub fn write_failed(out: *std.Io.Writer, session_id: []const u8, message: []const u8) std.Io.Writer.Error!void {
+pub fn write_failed(
+    out: *std.Io.Writer,
+    session_id: []const u8,
+    message: []const u8,
+) std.Io.Writer.Error!void {
     try out.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"runner/failed\",\"params\":{\"session\":");
     try codec.write_string(out, session_id);
     try out.writeAll(",\"message\":");
@@ -367,3766 +551,4568 @@ const Caller = struct {
     }
 };
 
-pub const Runner = struct {
+/// A tool item that runs: its item id and what its events repeat. Owned by `gpa`.
+const OpenTool = struct {
+    item: []u8,
+    call_id: []u8,
+    name: []u8,
+    args: []u8,
+    /// The item of the tool call that runs this one; empty: none.
+    parent: []u8 = &.{},
+    /// The model asked for the call and it has not started.
+    pending: bool = false,
+
+    fn free(tool: *OpenTool, gpa: std.mem.Allocator) void {
+        gpa.free(tool.item);
+        gpa.free(tool.call_id);
+        gpa.free(tool.name);
+        gpa.free(tool.args);
+        gpa.free(tool.parent);
+        tool.* = undefined;
+    }
+};
+
+/// A user's shell line from `command/exec`. Owned by `gpa`.
+const UserCommand = struct {
+    item: []u8,
+    command: []u8,
+    author_id: []u8,
+    author_name: []u8,
+    author_via: []u8,
+    exclude: bool,
+    /// `!!`: a plain child, no policy check; it gets a `user_bypass` audit row.
+    bypass: bool,
+    /// The id of its `user_bypass` row; 0: none.
+    bypass_row: i64 = 0,
+    /// The running command; null while its card waits.
+    slot: ?Procs.SlotId = null,
+    /// The output bytes that went out as `item.delta`.
+    sent: u64 = 0,
+
+    fn author(command: *const UserCommand) protocol.Author {
+        return .{ .id = command.author_id, .name = command.author_name, .via = command.author_via };
+    }
+
+    fn free(command: *UserCommand, gpa: std.mem.Allocator) void {
+        gpa.free(command.item);
+        gpa.free(command.command);
+        gpa.free(command.author_id);
+        gpa.free(command.author_name);
+        gpa.free(command.author_via);
+        command.* = undefined;
+    }
+};
+
+/// A user's shell line runs at most as long as the bash tool's longest time limit.
+const COMMAND_TIMEOUT_S: u32 = bash_tool.TIMEOUT_S_MAX;
+/// The most bytes of shell lines that wait for the next turn: a few lines at the bash
+/// tool's cap.
+const COMMAND_CONTEXT_BYTES_MAX: u32 = 4 * @import("../harness/cap.zig").CAP;
+/// The head of each shell line in the next prompt.
+pub const COMMAND_CONTEXT_HEAD = "[the user ran a shell line]\n$ ";
+/// The output of a shell line whose card the user denied.
+pub const COMMAND_DENIED = "the user denied it";
+
+/// The most tool calls open at once (the agent's batch limit).
+const OPEN_TOOLS_MAX = 64;
+/// The error of a tool call that the end of its turn stopped.
+pub const TOOL_INTERRUPTED = "interrupted";
+
+/// Opens the session. `out` takes every line the runner writes.
+pub fn open(
     gpa: std.mem.Allocator,
     io: std.Io,
-    clock: Clock,
     out: *std.Io.Writer,
-    agent: Agent,
-    grants: agent_module.GrantSink,
-    policy: agent_module.PolicySink,
-    trust: agent_module.TrustSink,
-    writer: session.Writer,
-    project_db: store.Db,
-    session_id: []u8,
-    root: []u8,
-    work: []u8,
-    home: []u8,
-    /// `Options.state_root`.
-    state_root: []u8,
-    /// The project id from `<root>/.ymir/local/project.json`; empty when the project has none.
-    project_id: []u8,
-    settings_files: files.Files,
-    /// Copies of `Options.checks_files`, in `settings_arena`.
-    checks_files: []const []const u8 = &.{},
-    /// `Options.untrusted_root`, in `settings_arena`.
-    untrusted_root: ?[]const u8 = null,
-    settings_arena: std.heap.ArenaAllocator,
-    /// `Options.trust_hosts`, in `settings_arena`.
-    trust_hosts: ?[]const []const u8 = null,
-    settings_rev: i64 = 0,
-    /// The settings in force. A reload or a write builds a whole new set in a new arena and
-    /// swaps it in, so every reader (a turn too) sees the old set or the new one, never a mix.
-    settings: files.Loaded,
-    settings_set_arena: std.heap.ArenaAllocator,
-    /// The file stamps of the last hand edit that a check refused: the same files are not read
-    /// again until one changes. Null: none.
-    refused_stamps: ?files.Stamps = null,
-    /// The language table of `settings`, built from the layers on every load. It is built again
-    /// only when the layers' `languages` values change: `languages_texts` holds them.
-    languages: languages.Table = .{},
-    languages_texts: languages.Texts = .{},
-    languages_arena: std.heap.ArenaAllocator,
-    queue: Queue = .{},
-    /// The running turn's id; empty when idle.
-    turn: std.ArrayList(u8) = .empty,
-    turns: i64 = 0,
-    /// The session's agent backend, settled at open.
-    backend: Backend = .ymir,
-    /// The open agent message: its id (empty: none) and its text so far.
-    message_id: std.ArrayList(u8) = .empty,
-    message_text: std.ArrayList(u8) = .empty,
-    /// Ids are `<prefix><epoch>.<n>`: the open time and a counter, unique across opens.
-    id_epoch: i64,
-    id_count: u64 = 0,
-    /// The open approval: its request id (empty: none), the tool call that waits, its audit
-    /// row (0: none) and the id of the `request/approval` call to the host.
-    approval_request: std.ArrayList(u8) = .empty,
-    approval_call: std.ArrayList(u8) = .empty,
-    approval_audit: i64 = 0,
-    approval_rpc: u64 = 0,
-    /// The asked actions of the open approval, each ended by a 0 byte: a session or project
-    /// answer grants them.
-    approval_asked: std.ArrayList(u8) = .empty,
-    /// The open request is a policy rule's card (`request/dialog`, a select), not the mode's
-    /// `request/approval`.
-    approval_dialog: bool = false,
-    /// Serves the worker approvals this session holds; null: none.
-    approvals: ?approval_module.Server = null,
-    /// The worker's approval row that the open card answers; 0: the card is the agent's own.
-    approval_row: i64 = 0,
-    approval_checked_ms: i64 = 0,
-    /// The last resolved request: a later answer to it gets conflict.
-    resolved_request: std.ArrayList(u8) = .empty,
-    /// The user's question card of ask_user{} (ask_card.zig); null: this runner has none.
-    ask_card: ?*ask_card_module.Card = null,
-    /// The open question card: its request id (empty: none) and its `request/dialog` call id.
-    ask_request: std.ArrayList(u8) = .empty,
-    ask_rpc: u64 = 0,
-    /// The ids of the runner's calls to the host.
-    rpc_count: u64 = 0,
-    /// The agent said `pending`: no step until its wake (or the loop's fallback timeout).
-    agent_waiting: bool = false,
-    /// The tool calls that started and have not ended, in start order.
-    open_tools: std.ArrayList(OpenTool) = .empty,
-    /// How the last turn ended and the agent's last text in it (a worker's answer).
-    last_status: protocol.TurnStatus = .running,
-    last_text: std.ArrayList(u8) = .empty,
-    plugins: ?*plugin_host.Host,
-    limit: ?limit_module.Hook,
-    shells: ?*procs_module.Procs,
-    gate: agent_module.Gate,
-    undo: ?*file_undo.Undo,
-    search: ?*backends.Searcher,
-    highlighter: ?*highlight.Highlighter,
-    /// When the streaming agent message is highlighted again.
-    message_throttle: highlight.Throttle = .{},
-    /// The user's shell line that waits for its card or runs; null: none.
-    user_command: ?UserCommand = null,
-    /// The user's ended shell lines that the next turn's prompt starts with; at most
-    /// COMMAND_CONTEXT_BYTES_MAX.
-    command_context: std.ArrayList(u8) = .empty,
-    /// Never set: the wait on an ended shell line has no stop.
-    command_stop: std.atomic.Value(bool) = .init(false),
-    /// The skills that `/ymir-skill` put in the context; the names are owned.
-    skill_states: std.StringHashMapUnmanaged(SkillState) = .empty,
-    /// The agent's totals at the last usage report.
-    calls_seen: agent_module.Stats = .{},
-    /// The model calls of the last usage report, and the reports so far (a worker runner sends
-    /// each one to the host).
-    last_call: protocol.UsageCount = .{ .input = 0, .output = 0, .cache_read = 0, .cache_write = 0, .calls = 0 },
-    call_reports: u32 = 0,
-    /// A limit `hold` ended a turn: the next turn asks the limit again before its first call.
-    limit_held: bool = false,
-    turn_started_ms: i64 = 0,
-    /// The agent's totals when the running turn began: `turn.completed` reports the difference.
-    turn_from: agent_module.Stats = .{},
-    /// The oracle cycle of a main session (`workers/oracle.zig`), and the wall ms of the last
-    /// check (0: none yet).
-    oracle_cycle: oracle_module.Cycle = .{},
-    oracle_checked_ms: i64 = 0,
-    /// The last check saw an oracle that handles main's calls.
-    oracle_open: bool = false,
-    /// The path of main's newest seed file. The next ask, the end of the cycle and the close
-    /// remove it: no fork can take an older capture. Length 0: none.
-    oracle_seed_path: [oracle_seed.SEED_PATH_BYTES_MAX]u8 = undefined,
-    oracle_seed_path_len: u16 = 0,
-    /// The wall ms of the last mail watch (0: none yet).
-    mail_checked_ms: i64 = 0,
-    /// An oracle session: main's session id; empty: not an oracle. Owned by `gpa`.
-    oracle_source: []u8 = &.{},
-    /// An oracle session: its `oracleImport` as JSON. Owned by `gpa`.
-    oracle_import: []u8 = &.{},
-    /// planner.db for the backlog methods, opened at the first call; null: not yet.
-    backlog_db: ?store.Db = null,
-    /// The running `x-ymir/files/find` searches, made at the first one; null: none yet.
-    finds: ?*finds_module.Finds = null,
-    /// How an ended find wakes the loop (set by the process); none: the loop polls.
-    find_wake: agent_module.Wake = .none,
-    grammar_store: ?*installer.Store = null,
-    /// The grammar census and installs, made at the first need; null: none yet.
-    grammar_jobs: ?*grammar_jobs.Jobs = null,
-    /// The provider keys of the shell and ymir's env file (set by the process); null: none.
-    keys: ?*provider_keys.Keys = null,
-
-    /// A tool item that runs: its item id and what its events repeat. Owned by `gpa`.
-    const OpenTool = struct {
-        item: []u8,
-        call_id: []u8,
-        name: []u8,
-        args: []u8,
-        /// The item of the tool call that runs this one; empty: none.
-        parent: []u8 = &.{},
-        /// The model asked for the call and it has not started.
-        pending: bool = false,
-
-        fn free(tool: *OpenTool, gpa: std.mem.Allocator) void {
-            gpa.free(tool.item);
-            gpa.free(tool.call_id);
-            gpa.free(tool.name);
-            gpa.free(tool.args);
-            gpa.free(tool.parent);
-            tool.* = undefined;
-        }
-    };
-
-    /// A user's shell line from `command/exec`. Owned by `gpa`.
-    const UserCommand = struct {
-        item: []u8,
-        command: []u8,
-        author_id: []u8,
-        author_name: []u8,
-        author_via: []u8,
-        exclude: bool,
-        /// `!!`: a plain child, no policy check; it gets a `user_bypass` audit row.
-        bypass: bool,
-        /// The id of its `user_bypass` row; 0: none.
-        bypass_row: i64 = 0,
-        /// The running command; null while its card waits.
-        slot: ?procs_module.SlotId = null,
-        /// The output bytes that went out as `item.delta`.
-        sent: u64 = 0,
-
-        fn author(command: *const UserCommand) protocol.Author {
-            return .{ .id = command.author_id, .name = command.author_name, .via = command.author_via };
-        }
-
-        fn free(command: *UserCommand, gpa: std.mem.Allocator) void {
-            gpa.free(command.item);
-            gpa.free(command.command);
-            gpa.free(command.author_id);
-            gpa.free(command.author_name);
-            gpa.free(command.author_via);
-            command.* = undefined;
-        }
-    };
-
-    /// A user's shell line runs at most as long as the bash tool's longest time limit.
-    const COMMAND_TIMEOUT_S: u32 = bash_tool.TIMEOUT_S_MAX;
-    /// The most bytes of shell lines that wait for the next turn: a few lines at the bash
-    /// tool's cap.
-    const COMMAND_CONTEXT_BYTES_MAX: u32 = 4 * @import("../harness/cap.zig").CAP;
-    /// The head of each shell line in the next prompt.
-    pub const COMMAND_CONTEXT_HEAD = "[the user ran a shell line]\n$ ";
-    /// The output of a shell line whose card the user denied.
-    pub const COMMAND_DENIED = "the user denied it";
-
-    /// The most tool calls open at once (the agent's batch limit).
-    const OPEN_TOOLS_MAX = 64;
-    /// The error of a tool call that the end of its turn stopped.
-    pub const TOOL_INTERRUPTED = "interrupted";
-
-    /// Opens the session. `out` takes every line the runner writes.
-    pub fn open(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, options: Options) OpenError!Runner {
-        assert(valid_session_id(options.session));
-        const now_ms = options.clock.wall_ms();
-        const db_path = if (options.db_path) |path| try gpa.dupeSentinel(u8, path, 0) else session.db_path(gpa, options.root, options.session) catch |err| switch (err) {
+    options: Options,
+) OpenError!Runner {
+    assert(valid_session_id(options.session));
+    const now_ms = options.clock.wall_ms();
+    const db_path = if (options.db_path) |path|
+        try gpa.dupeSentinel(u8, path, 0)
+    else
+        session.db_path(gpa, options.root, options.session) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.Session,
         };
-        defer gpa.free(db_path);
+    defer gpa.free(db_path);
 
-        var project_db = try open_project_db(gpa, io, options.root);
-        errdefer project_db.close();
-        var writer = try open_writer(gpa, io, db_path, options, now_ms);
-        errdefer writer.close();
+    var project_db = try open_project_db(gpa, io, options.root);
+    errdefer project_db.close();
+    var writer = try open_writer(gpa, io, db_path, options, now_ms);
+    errdefer writer.close();
 
-        const session_id = try gpa.dupe(u8, options.session);
-        errdefer gpa.free(session_id);
-        const root = try gpa.dupe(u8, options.root);
-        errdefer gpa.free(root);
-        const state_root = try gpa.dupe(u8, options.state_root);
-        errdefer gpa.free(state_root);
-        const project_id = try read_project_id(gpa, io, options.root);
-        errdefer gpa.free(project_id);
+    const session_id = try gpa.dupe(u8, options.session);
+    errdefer gpa.free(session_id);
+    const root = try gpa.dupe(u8, options.root);
+    errdefer gpa.free(root);
+    const state_root = try gpa.dupe(u8, options.state_root);
+    errdefer gpa.free(state_root);
+    const project_id = try read_project_id(gpa, io, options.root);
+    errdefer gpa.free(project_id);
 
-        var runner: Runner = .{
-            .gpa = gpa,
-            .io = io,
-            .plugins = options.plugins,
-            .limit = options.limit,
-            .shells = options.shells,
-            .gate = options.gate,
-            .undo = options.undo,
-            .search = options.search,
-            .highlighter = options.highlighter,
-            .grammar_store = options.grammars,
-            .clock = options.clock,
-            .out = out,
-            .agent = options.agent,
-            .grants = options.grants,
-            .policy = options.policy,
-            .trust = options.trust,
-            .writer = writer,
-            .project_db = project_db,
-            .session_id = session_id,
-            .root = root,
-            .state_root = state_root,
-            .approvals = options.approvals,
-            .work = &.{},
-            .home = &.{},
-            .project_id = project_id,
-            .settings_files = .{},
-            .settings_arena = .init(gpa),
-            .settings = undefined,
-            .settings_set_arena = .init(gpa),
-            .languages_arena = .init(gpa),
-            .id_epoch = now_ms,
-        };
-        errdefer runner.settings_arena.deinit();
-        errdefer runner.settings_set_arena.deinit();
-        errdefer runner.languages_arena.deinit();
-        runner.settings_files = try copy_files(runner.settings_arena.allocator(), options.settings_files);
-        {
-            const checks_files = try runner.settings_arena.allocator().alloc([]const u8, options.checks_files.len);
-            for (checks_files, options.checks_files) |*to, from| to.* = try runner.settings_arena.allocator().dupe(u8, from);
-            runner.checks_files = checks_files;
-        }
-        if (options.untrusted_root) |tree| runner.untrusted_root = try runner.settings_arena.allocator().dupe(u8, tree);
-        if (options.trust_hosts) |hosts| runner.trust_hosts = try dupe_all(runner.settings_arena.allocator(), hosts);
-        {
-            var read_arena: std.heap.ArenaAllocator = .init(gpa);
-            defer read_arena.deinit();
-            const raw = files.read_all(read_arena.allocator(), io, std.Io.Dir.cwd(), runner.settings_files) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Canceled => return error.Session,
-            };
-            // The first set: a bad file or value is named by the set and refused per value.
-            var built = try runner.build_settings(&runner.settings_set_arena, &raw, true);
-            runner.commit_languages(&built);
-            runner.settings = built.loaded;
-        }
-        runner.work = try runner.settle_folders(options.launch_folder);
-        errdefer gpa.free(runner.work);
-        runner.home = try gpa.dupe(u8, options.home);
-        errdefer gpa.free(runner.home);
-        runner.backend = try runner.settle_backend(options.backend);
-        runner.turns = runner.count_turns() catch return error.Session;
-        runner.end_stale_turn() catch |err| switch (err) {
+    var runner: Runner = .{
+        .gpa = gpa,
+        .io = io,
+        .plugins = options.plugins,
+        .limit = options.limit,
+        .shells = options.shells,
+        .gate = options.gate,
+        .undo = options.undo,
+        .search = options.search,
+        .highlighter = options.highlighter,
+        .grammar_store = options.grammars,
+        .clock = options.clock,
+        .out = out,
+        .agent = options.agent,
+        .grants = options.grants,
+        .policy = options.policy,
+        .trust = options.trust,
+        .writer = writer,
+        .project_db = project_db,
+        .session_id = session_id,
+        .root = root,
+        .state_root = state_root,
+        .approvals = options.approvals,
+        .work = &.{},
+        .home = &.{},
+        .project_id = project_id,
+        .settings_files = .{},
+        .settings_arena = .init(gpa),
+        .settings = undefined,
+        .settings_set_arena = .init(gpa),
+        .languages_arena = .init(gpa),
+        .id_epoch = now_ms,
+    };
+    errdefer runner.settings_arena.deinit();
+    errdefer runner.settings_set_arena.deinit();
+    errdefer runner.languages_arena.deinit();
+    runner.settings_files = try copy_files(
+        runner.settings_arena.allocator(),
+        options.settings_files,
+    );
+    {
+        const checks_files = try runner.settings_arena.allocator().alloc(
+            []const u8,
+            options.checks_files.len,
+        );
+        for (checks_files, options.checks_files) |*to, from| to.* =
+            try runner.settings_arena.allocator().dupe(u8, from);
+        runner.checks_files = checks_files;
+    }
+    if (options.untrusted_root) |tree|
+        runner.untrusted_root = try runner.settings_arena.allocator().dupe(u8, tree);
+    if (options.trust_hosts) |hosts| runner.trust_hosts = try dupe_all(
+        runner.settings_arena.allocator(),
+        hosts,
+    );
+    {
+        var read_arena: std.heap.ArenaAllocator = .init(gpa);
+        defer read_arena.deinit();
+        const raw = files.read_all(
+            read_arena.allocator(),
+            io,
+            std.Io.Dir.cwd(),
+            runner.settings_files,
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return error.Session,
+            error.Canceled => return error.Session,
         };
-        try runner.open_oracle();
-        return runner;
+        // The first set: a bad file or value is named by the set and refused per value.
+        var built = try runner.build_settings(&runner.settings_set_arena, &raw, true);
+        runner.commit_languages(&built);
+        runner.settings = built.loaded;
     }
+    runner.work = try runner.settle_folders(options.launch_folder);
+    errdefer gpa.free(runner.work);
+    runner.home = try gpa.dupe(u8, options.home);
+    errdefer gpa.free(runner.home);
+    runner.backend = try runner.settle_backend(options.backend);
+    runner.turns = runner.count_turns() catch return error.Session;
+    runner.end_stale_turn() catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.Session,
+    };
+    try runner.open_oracle();
+    return runner;
+}
 
-    /// An oracle session (its `x-ymir/oracle` setting row) reads its own history rows, which
-    /// the fork wrote; it never reads the seed. Before its first turn it takes main's calls.
-    /// Its report is the `oracleImport` of `session/read`.
-    fn open_oracle(runner: *Runner) error{OutOfMemory}!void {
-        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        const setting = (oracle_seed.setting_of(arena, runner.writer.db) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Unreadable => return,
-        }) orelse return;
-        var json: std.Io.Writer.Allocating = .init(arena);
-        codec.encode(&json.writer, setting) catch return error.OutOfMemory;
-        const report = try runner.gpa.dupe(u8, json.written());
-        errdefer runner.gpa.free(report);
-        const source = try runner.gpa.dupe(u8, setting.source);
-        runner.oracle_import = report;
-        runner.oracle_source = source;
-        // A reopen after a turn does not take the calls back from main.
-        if (runner.turns > 0) return;
-        if (!valid_session_id(source)) return;
-        var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
-        // A failure leaves main's calls with main: the oracle has nothing to answer.
-        if (worker_db.oracle_set(runner.project_db, recipient_of(&recipient_buffer, source), runner.session_id, "")) |_| {} else |err| {
-            std.log.warn("runner: main's calls stay with main: {t}", .{err});
-        }
+/// An oracle session (its `x-ymir/oracle` setting row) reads its own history rows, which
+/// the fork wrote; it never reads the seed. Before its first turn it takes main's calls.
+/// Its report is the `oracleImport` of `session/read`.
+fn open_oracle(runner: *Runner) error{OutOfMemory}!void {
+    var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const setting = (oracle_seed.setting_of(arena, runner.writer.db) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Unreadable => return,
+    }) orelse return;
+    var json: std.Io.Writer.Allocating = .init(arena);
+    codec.encode(&json.writer, setting) catch return error.OutOfMemory;
+    const report = try runner.gpa.dupe(u8, json.written());
+    errdefer runner.gpa.free(report);
+    const source = try runner.gpa.dupe(u8, setting.source);
+    runner.oracle_import = report;
+    runner.oracle_source = source;
+    // A reopen after a turn does not take the calls back from main.
+    if (runner.turns > 0) return;
+    if (!valid_session_id(source)) return;
+    var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
+    // A failure leaves main's calls with main: the oracle has nothing to answer.
+    if (worker_db.oracle_set(
+        runner.project_db,
+        recipient_of(&recipient_buffer, source),
+        runner.session_id,
+        "",
+    )) |_| {} else |err| {
+        std.log.warn("runner: main's calls stay with main: {t}", .{err});
     }
+}
 
-    fn recipient_of(buffer: *[RECIPIENT_BYTES]u8, session_id: []const u8) []const u8 {
-        return std.fmt.bufPrint(buffer, SESSION_PREFIX ++ "{s}", .{session_id}) catch unreachable;
-    }
+fn recipient_of(buffer: *[RECIPIENT_BYTES]u8, session_id: []const u8) []const u8 {
+    return std.mem.print(buffer, SESSION_PREFIX ++ "{s}", .{session_id}) catch unreachable;
+}
 
-    fn open_project_db(gpa: std.mem.Allocator, io: std.Io, root: []const u8) OpenError!store.Db {
-        const state = paths.project_file(gpa, paths.Os.native, root, .state) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.Project,
-        };
-        defer gpa.free(state);
-        std.Io.Dir.cwd().createDirPath(io, state) catch return error.Project;
-        const path = paths.project_file(gpa, paths.Os.native, root, .project_db) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.Project,
-        };
-        defer gpa.free(path);
-        const path_z = try gpa.dupeSentinel(u8, path, 0);
-        defer gpa.free(path_z);
-        var refusal: store.Refusal = .{};
-        return store.open(.project, path_z, .read_write, &refusal) catch |err| switch (err) {
-            error.NoMemory => error.OutOfMemory,
-            else => error.Project,
-        };
-    }
+fn open_project_db(gpa: std.mem.Allocator, io: std.Io, root: []const u8) OpenError!store.Db {
+    const state = paths.project_file(gpa, paths.Os.native, root, .state) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.Project,
+    };
+    defer gpa.free(state);
+    std.Io.Dir.cwd().createDirPath(io, state) catch return error.Project;
+    const path = paths.project_file(
+        gpa,
+        paths.Os.native,
+        root,
+        .project_db,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.Project,
+    };
+    defer gpa.free(path);
+    const path_z = try gpa.dupeSentinel(u8, path, 0);
+    defer gpa.free(path_z);
+    var refusal: store.Refusal = .{};
+    return store.open(.project, path_z, .read_write, &refusal) catch |err| switch (err) {
+        error.NoMemory => error.OutOfMemory,
+        else => error.Project,
+    };
+}
 
-    /// Takes the writer lock first: a second writer must never read MAX(seq) (lesson 275).
-    fn open_writer(gpa: std.mem.Allocator, io: std.Io, db_path: [:0]const u8, options: Options, now_ms: i64) OpenError!session.Writer {
-        const tries_max = options.lock_wait_ms / LOCK_RETRY_MS + 1;
-        var tries: u32 = 0;
-        while (true) : (tries += 1) {
-            return session.Writer.open(gpa, io, db_path, options.session, now_ms) catch |err| switch (err) {
-                error.Busy => {
-                    if (tries + 1 >= tries_max) return error.Busy;
-                    io.sleep(.fromMilliseconds(LOCK_RETRY_MS), .awake) catch return error.Busy;
-                    continue;
-                },
-                error.Newer => error.Newer,
-                error.Session => error.Session,
-                error.OutOfMemory => error.OutOfMemory,
-            };
-        }
-    }
-
-    fn read_project_id(gpa: std.mem.Allocator, io: std.Io, root: []const u8) error{OutOfMemory}![]u8 {
-        const state = paths.project_file(gpa, paths.Os.native, root, .state) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return gpa.dupe(u8, ""),
-        };
-        defer gpa.free(state);
-        const path = paths.join(gpa, paths.Os.native, &.{ state, "project.json" }) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return gpa.dupe(u8, ""),
-        };
-        defer gpa.free(path);
-        var arena_state: std.heap.ArenaAllocator = .init(gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        const text = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(PROJECT_FILE_BYTES_MAX)) catch return gpa.dupe(u8, "");
-        const File = struct { id: []const u8 = "" };
-        const file = codec.decode(File, arena, text, null) catch return gpa.dupe(u8, "");
-        return gpa.dupe(u8, file.id);
-    }
-
-    fn dupe_all(arena: std.mem.Allocator, from: []const []const u8) error{OutOfMemory}![]const []const u8 {
-        const out = try arena.alloc([]const u8, from.len);
-        for (out, from) |*to, text| to.* = try arena.dupe(u8, text);
-        return out;
-    }
-
-    fn copy_files(arena: std.mem.Allocator, from: files.Files) error{OutOfMemory}!files.Files {
-        var to: files.Files = .{};
-        if (from.global) |path| to.global = try arena.dupe(u8, path);
-        if (from.shared) |path| to.shared = try arena.dupe(u8, path);
-        if (from.local) |path| to.local = try arena.dupe(u8, path);
-        if (from.session) |path| to.session = try arena.dupe(u8, path);
-        return to;
-    }
-
-    /// The session's working folder: its stored row, else (a new session) the folder that
-    /// `session_start` picks, stored with the project root. A session with events and no row
-    /// works in its project root.
-    fn settle_folders(runner: *Runner, launch_folder: []const u8) OpenError![]u8 {
-        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        if (runner.setting_row(arena, WORK_DIR_KEY) catch return error.Session) |text| {
-            if (layers.plain_string(text)) |path| return runner.gpa.dupe(u8, path);
-        }
-        if (runner.writer.last_seq > 0) return runner.gpa.dupe(u8, runner.root);
-        const start = folders_module.SessionStart.of((try layers.merge(arena, &runner.settings.stack, "session_start")).value);
-        const work = if (start == .git_root) runner.root else launch_folder;
-        runner.store_setting_row(arena, WORK_DIR_KEY, work) catch return error.Session;
-        runner.store_setting_row(arena, PROJECT_ROOT_KEY, runner.root) catch return error.Session;
-        return runner.gpa.dupe(u8, work);
-    }
-
-    /// The session's backend: the stored one; at the first open of a new session the given one
-    /// (else ymir) is stored. A session with events and no row (another server wrote it) runs
-    /// ymir and gets no row: an open that reads a session writes nothing. A stored name that
-    /// this build does not know is an error.
-    fn settle_backend(runner: *Runner, given: ?Backend) OpenError!Backend {
-        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        if (runner.setting_row(arena, BACKEND_KEY) catch return error.Session) |text| {
-            return claude_module.backend_of(layers.plain_string(text) orelse return error.Backend);
-        }
-        if (runner.writer.last_seq > 0) return .ymir;
-        const backend = given orelse .ymir;
-        runner.store_setting_row(arena, BACKEND_KEY, @tagName(backend)) catch return error.Session;
-        return backend;
-    }
-
-    fn setting_row(runner: *Runner, arena: std.mem.Allocator, key: []const u8) !?[]const u8 {
-        var statement = try runner.writer.db.prepare("SELECT value FROM setting WHERE key = ?");
-        defer statement.finalize();
-        try statement.bind_text(1, key);
-        if (!try statement.step()) return null;
-        return try arena.dupe(u8, statement.column_text(0));
-    }
-
-    fn store_setting_row(runner: *Runner, arena: std.mem.Allocator, key: []const u8, path: []const u8) !void {
-        var text: std.Io.Writer.Allocating = .init(arena);
-        try codec.write_string(&text.writer, path);
-        var statement = try runner.writer.db.prepare("INSERT OR REPLACE INTO setting (key, value, author, at) VALUES (?, ?, 'local', ?)");
-        defer statement.finalize();
-        try statement.bind_text(1, key);
-        try statement.bind_text(2, text.written());
-        try statement.bind_int(3, runner.clock.wall_ms());
-        _ = try statement.step();
-    }
-
-    fn count_turns(runner: *Runner) !i64 {
-        var statement = try runner.writer.db.prepare("SELECT COUNT(*) FROM event WHERE type = 'turn.started'");
-        defer statement.finalize();
-        _ = try statement.step();
-        return statement.column_int(0);
-    }
-
-    fn end_stale_turn(runner: *Runner) !void {
-        var buffer: [256]u8 = undefined;
-        const turn = try runner.writer.stale_turn(&buffer) orelse return;
-        var copy: [256]u8 = undefined;
-        @memcpy(copy[0..turn.len], turn);
-        _ = try runner.publish(.@"turn.completed", copy[0..turn.len], null, null, protocol.TurnCompletedData{
-            .status = .interrupted,
-            .usage = zero_usage,
-        }, null);
-    }
-
-    /// Ends the finds and the grammar jobs and waits for their threads. Call it before the
-    /// loop that their wakes post to goes; `close` calls it too.
-    pub fn end_jobs(runner: *Runner) void {
-        if (runner.finds) |finds| finds.destroy();
-        runner.finds = null;
-        if (runner.grammar_jobs) |jobs| jobs.destroy();
-        runner.grammar_jobs = null;
-    }
-
-    /// Ends a running turn as interrupted, then writes nothing more and releases the lock.
-    pub fn close(runner: *Runner) void {
-        if (runner.turn.items.len > 0) {
-            _ = runner.agent.abort();
-            runner.cancel_approval() catch |err| std.log.warn("runner: the approval was not cancelled at close: {t}", .{err});
-            runner.end_turn(.interrupted, false) catch |err| std.log.warn("runner: the turn did not end at close: {t}", .{err});
-        }
-        if (runner.user_command) |command| {
-            if (command.slot) |id| runner.shells.?.cancel(id, .kill);
-            runner.finish_command(.failed, TOOL_INTERRUPTED, null) catch |err| std.log.warn("runner: the shell line did not end at close: {t}", .{err});
-        }
-        // The finds and the grammar jobs end before the root and the searcher go.
-        runner.end_jobs();
-        for (runner.open_tools.items) |*tool| tool.free(runner.gpa);
-        runner.open_tools.deinit(runner.gpa);
-        runner.approval_request.deinit(runner.gpa);
-        runner.approval_call.deinit(runner.gpa);
-        runner.approval_asked.deinit(runner.gpa);
-        runner.resolved_request.deinit(runner.gpa);
-        runner.ask_request.deinit(runner.gpa);
-        // A closing oracle gives main's calls back; it cannot end a later oracle.
-        if (runner.oracle_source.len > 0 and valid_session_id(runner.oracle_source)) {
-            var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
-            if (worker_db.oracle_set(runner.project_db, recipient_of(&recipient_buffer, runner.oracle_source), "", runner.session_id)) |_| {} else |err| {
-                std.log.warn("runner: main's calls were not given back: {t}", .{err});
-            }
-        }
-        runner.drop_seed_file();
-        runner.gpa.free(runner.oracle_source);
-        runner.gpa.free(runner.oracle_import);
-        runner.writer.close();
-        runner.project_db.close();
-        if (runner.backlog_db) |*db| db.close();
-        runner.queue.deinit(runner.gpa);
-        runner.command_context.deinit(runner.gpa);
-        runner.turn.deinit(runner.gpa);
-        runner.message_id.deinit(runner.gpa);
-        runner.message_text.deinit(runner.gpa);
-        runner.last_text.deinit(runner.gpa);
-        var skill_names = runner.skill_states.keyIterator();
-        while (skill_names.next()) |name| runner.gpa.free(name.*);
-        runner.skill_states.deinit(runner.gpa);
-        runner.settings_arena.deinit();
-        runner.settings_set_arena.deinit();
-        runner.languages_arena.deinit();
-        runner.gpa.free(runner.session_id);
-        runner.gpa.free(runner.root);
-        runner.gpa.free(runner.state_root);
-        runner.gpa.free(runner.work);
-        runner.gpa.free(runner.home);
-        runner.gpa.free(runner.project_id);
-        runner.* = undefined;
-    }
-
-    pub fn last_seq(runner: *const Runner) i64 {
-        return runner.writer.last_seq;
-    }
-
-    pub fn busy(runner: *const Runner) bool {
-        return runner.turn.items.len > 0;
-    }
-
-    /// The loop has an oracle check to make: an oracle session, a busy main, an open cycle,
-    /// or the first check after the open.
-    pub fn oracle_wants_check(runner: *const Runner) bool {
-        if (runner.oracle_source.len > 0 or runner.busy()) return true;
-        return runner.oracle_cycle.asked_ms != 0 or runner.oracle_open or runner.oracle_checked_ms == 0;
-    }
-
-    /// One oracle check, at most once per `ORACLE_CHECK_MS`. Main: reads its calls and its
-    /// handler row, asks `oracle.check` and publishes `x-ymir/oracle` for an ask or an end.
-    /// An oracle: an idle one takes the calls that wait into a turn. A failed read changes
-    /// nothing: the next check reads again.
-    pub fn oracle_check(runner: *Runner) !void {
-        const now = runner.clock.wall_ms();
-        if (runner.oracle_checked_ms != 0 and now - runner.oracle_checked_ms < ORACLE_CHECK_MS) return;
-        runner.oracle_checked_ms = now;
-        if (runner.oracle_source.len > 0) return runner.oracle_answer();
-        var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
-        const recipient = recipient_of(&recipient_buffer, runner.session_id);
-        const db = runner.project_db;
-        var ids: [ORACLE_CALLS_MAX]i64 = undefined;
-        const waiting = worker_db.calls_waiting(db, recipient, &ids) catch return;
-        var handler_buffer: [SESSION_ID_BYTES_MAX]u8 = undefined;
-        const handler = (worker_db.oracle_handler(db, &handler_buffer, recipient) catch return) orelse "";
-        const routed: u32 = if (handler.len > 0) worker_db.oracle_routed_open(db, recipient, handler) catch return else 0;
-        runner.oracle_open = handler.len > 0;
-        const input: oracle_module.Input = .{
-            .busy = oracle_module.busy(runner.busy(), .disabled),
-            .asking = runner.approval_request.items.len > 0,
-            .waiting = @intCast(waiting.ids.len),
-            .oldest_at_ms = waiting.oldest_at_ms,
-            .oracle_open = handler.len > 0,
-            .routed_open = routed,
-        };
-        const decision = oracle_module.check(runner.oracle_cycle, input, now);
-        switch (decision) {
-            .none => return,
-            .ask => {
-                const generation = runner.oracle_cycle.generation + 1;
-                // The seed is the path of a new seed file of the capture of the last provider
-                // request: the host gets it with the capture row in its note, the clients get
-                // it in the event. No request yet or no file: no oracle; the cycle waits
-                // ORACLE_AGAIN_MS.
-                const row = runner.agent.capture();
-                var seed_buffer: [oracle_seed.SEED_PATH_BYTES_MAX]u8 = undefined;
-                const seed_file: ?[]const u8 = if (row > 0) try runner.oracle_seed_file(&seed_buffer, generation, row) else null;
-                if (seed_file) |seed| {
-                    runner.drop_seed_file();
-                    @memcpy(runner.oracle_seed_path[0..seed.len], seed);
-                    runner.oracle_seed_path_len = @intCast(seed.len);
-                    try oracle_seed.write_note(runner.out, .{ .seed = seed, .generation = generation, .row = row });
-                    _ = try runner.publish(.@"x-ymir/oracle", null, null, null, protocol.XOracleData{
-                        .end = false,
-                        .session = runner.session_id,
-                        .seed = seed,
-                        .generation = generation,
-                        .asking = input.asking,
-                        .calls = waiting.ids,
-                    }, null);
-                }
+/// Takes the writer lock first: a second writer must never read MAX(seq) (lesson 275).
+fn open_writer(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    db_path: [:0]const u8,
+    options: Options,
+    now_ms: i64,
+) OpenError!session.Writer {
+    const tries_max = @divFloor(options.lock_wait_ms, LOCK_RETRY_MS) + 1;
+    for (0..tries_max) |attempt| {
+        const writer = session.Writer.open(gpa, io, db_path, options.session, now_ms);
+        return writer catch |err| switch (err) {
+            error.Busy => {
+                if (attempt + 1 == tries_max) break;
+                io.sleep(.fromMilliseconds(LOCK_RETRY_MS), .awake) catch return error.Busy;
+                continue;
             },
-            .end => {
-                // The unanswered calls of the oracle are main's again.
-                if (handler.len > 0) _ = worker_db.oracle_set(db, recipient, "", handler) catch return;
-                runner.oracle_open = false;
+            error.Newer => error.Newer,
+            error.Session => error.Session,
+            error.OutOfMemory => error.OutOfMemory,
+        };
+    }
+    return error.Busy;
+}
+
+fn read_project_id(gpa: std.mem.Allocator, io: std.Io, root: []const u8) error{OutOfMemory}![]u8 {
+    const state = paths.project_file(gpa, paths.Os.native, root, .state) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return gpa.dupe(u8, ""),
+    };
+    defer gpa.free(state);
+    const path = paths.join(
+        gpa,
+        paths.Os.native,
+        &.{ state, "project.json" },
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return gpa.dupe(u8, ""),
+    };
+    defer gpa.free(path);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text = std.Io.Dir.cwd().readFileAlloc(
+        io,
+        path,
+        arena,
+        .limited(PROJECT_FILE_BYTES_MAX),
+    ) catch return gpa.dupe(u8, "");
+    const File = struct { id: []const u8 = "" };
+    const file = codec.decode(File, arena, text, null) catch return gpa.dupe(u8, "");
+    return gpa.dupe(u8, file.id);
+}
+
+fn dupe_all(
+    arena: std.mem.Allocator,
+    from: []const []const u8,
+) error{OutOfMemory}![]const []const u8 {
+    const out = try arena.alloc([]const u8, from.len);
+    for (out, from) |*to, text| to.* = try arena.dupe(u8, text);
+    return out;
+}
+
+fn copy_files(arena: std.mem.Allocator, from: files.Files) error{OutOfMemory}!files.Files {
+    var to: files.Files = .{};
+    if (from.global) |path| to.global = try arena.dupe(u8, path);
+    if (from.shared) |path| to.shared = try arena.dupe(u8, path);
+    if (from.local) |path| to.local = try arena.dupe(u8, path);
+    if (from.session) |path| to.session = try arena.dupe(u8, path);
+    return to;
+}
+
+/// The session's working folder: its stored row, else (a new session) the folder that
+/// `session_start` picks, stored with the project root. A session with events and no row
+/// works in its project root.
+fn settle_folders(runner: *Runner, launch_folder: []const u8) OpenError![]u8 {
+    var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    if (runner.setting_row(arena, WORK_DIR_KEY) catch return error.Session) |text| {
+        if (layers.plain_string(text)) |path| return runner.gpa.dupe(u8, path);
+    }
+    if (runner.writer.last_seq > 0) return runner.gpa.dupe(u8, runner.root);
+    const start = Folders.SessionStart.of((try layers.merge(
+        arena,
+        &runner.settings.stack,
+        "session_start",
+    )).value);
+    const work = if (start == .git_root) runner.root else launch_folder;
+    runner.store_setting_row(arena, WORK_DIR_KEY, work) catch return error.Session;
+    runner.store_setting_row(arena, PROJECT_ROOT_KEY, runner.root) catch return error.Session;
+    return runner.gpa.dupe(u8, work);
+}
+
+/// The session's backend: the stored one; at the first open of a new session the given one
+/// (else ymir) is stored. A session with events and no row (another server wrote it) runs
+/// ymir and gets no row: an open that reads a session writes nothing. A stored name that
+/// this build does not know is an error.
+fn settle_backend(runner: *Runner, given: ?Backend) OpenError!Backend {
+    var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    if (runner.setting_row(arena, BACKEND_KEY) catch return error.Session) |text| {
+        return claude_module.backend_of(layers.plain_string(text) orelse return error.Backend);
+    }
+    if (runner.writer.last_seq > 0) return .ymir;
+    const backend = given orelse .ymir;
+    runner.store_setting_row(arena, BACKEND_KEY, @tagName(backend)) catch return error.Session;
+    return backend;
+}
+
+fn setting_row(runner: *Runner, arena: std.mem.Allocator, key: []const u8) !?[]const u8 {
+    var statement = try runner.writer.db.prepare("SELECT value FROM setting WHERE key = ?");
+    defer statement.finalize();
+    try statement.bind_text(1, key);
+    if (!try statement.step()) return null;
+    return try arena.dupe(u8, statement.column_text(0));
+}
+
+fn store_setting_row(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    key: []const u8,
+    path: []const u8,
+) !void {
+    var text: std.Io.Writer.Allocating = .init(arena);
+    try codec.write_string(&text.writer, path);
+    var statement = try runner.writer.db.prepare(
+        "INSERT OR REPLACE INTO setting (key, value, author, at) VALUES (?, ?, 'local', ?)",
+    );
+    defer statement.finalize();
+    try statement.bind_text(1, key);
+    try statement.bind_text(2, text.written());
+    try statement.bind_int(3, runner.clock.wall_ms());
+    _ = try statement.step();
+}
+
+fn count_turns(runner: *Runner) !i64 {
+    var statement = try runner.writer.db.prepare(
+        "SELECT COUNT(*) FROM event WHERE type = 'turn.started'",
+    );
+    defer statement.finalize();
+    _ = try statement.step();
+    return statement.column_int(0);
+}
+
+fn end_stale_turn(runner: *Runner) !void {
+    var buffer: [256]u8 = undefined;
+    const turn = try runner.writer.stale_turn(&buffer) orelse return;
+    var copy: [256]u8 = undefined;
+    @memcpy(copy[0..turn.len], turn);
+    _ = try runner.publish(.@"turn.completed", copy[0..turn.len], null, null, protocol
+        .TurnCompletedData{
+        .status = .interrupted,
+        .usage = zero_usage,
+    }, null);
+}
+
+/// Ends the finds and the grammar jobs and waits for their threads. Call it before the
+/// loop that their wakes post to goes; `close` calls it too.
+pub fn end_jobs(runner: *Runner) void {
+    if (runner.finds) |finds| finds.destroy();
+    runner.finds = null;
+    if (runner.grammar_jobs) |jobs| jobs.destroy();
+    runner.grammar_jobs = null;
+}
+
+/// Ends a running turn as interrupted, then writes nothing more and releases the lock.
+pub fn close(runner: *Runner) void {
+    if (runner.turn.items.len > 0) {
+        _ = runner.agent.abort();
+        runner.cancel_approval() catch |err| std.log.warn(
+            "runner: the approval was not cancelled at close: {t}",
+            .{err},
+        );
+        runner.end_turn(.interrupted, false) catch |err| std.log.warn(
+            "runner: the turn did not end at close: {t}",
+            .{err},
+        );
+    }
+    if (runner.user_command) |command| {
+        if (command.slot) |id| runner.shells.?.cancel(id, .kill);
+        runner.finish_command(.failed, TOOL_INTERRUPTED, null) catch |err| std.log.warn(
+            "runner: the shell line did not end at close: {t}",
+            .{err},
+        );
+    }
+    // The finds and the grammar jobs end before the root and the searcher go.
+    runner.end_jobs();
+    for (runner.open_tools.items) |*tool| tool.free(runner.gpa);
+    runner.open_tools.deinit(runner.gpa);
+    runner.approval_request.deinit(runner.gpa);
+    runner.approval_call.deinit(runner.gpa);
+    runner.approval_asked.deinit(runner.gpa);
+    runner.resolved_request.deinit(runner.gpa);
+    runner.ask_request.deinit(runner.gpa);
+    // A closing oracle gives main's calls back; it cannot end a later oracle.
+    if (runner.oracle_source.len > 0 and valid_session_id(runner.oracle_source)) {
+        var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
+        if (worker_db.oracle_set(
+            runner.project_db,
+            recipient_of(&recipient_buffer, runner.oracle_source),
+            "",
+            runner.session_id,
+        )) |_| {} else |err| {
+            std.log.warn("runner: main's calls were not given back: {t}", .{err});
+        }
+    }
+    runner.drop_seed_file();
+    runner.gpa.free(runner.oracle_source);
+    runner.gpa.free(runner.oracle_import);
+    runner.writer.close();
+    runner.project_db.close();
+    if (runner.backlog_db) |*db| db.close();
+    runner.queue.deinit(runner.gpa);
+    runner.command_context.deinit(runner.gpa);
+    runner.turn.deinit(runner.gpa);
+    runner.message_id.deinit(runner.gpa);
+    runner.message_text.deinit(runner.gpa);
+    runner.last_text.deinit(runner.gpa);
+    var skill_names = runner.skill_states.keyIterator();
+    while (skill_names.next()) |name| runner.gpa.free(name.*);
+    runner.skill_states.deinit(runner.gpa);
+    runner.settings_arena.deinit();
+    runner.settings_set_arena.deinit();
+    runner.languages_arena.deinit();
+    runner.gpa.free(runner.session_id);
+    runner.gpa.free(runner.root);
+    runner.gpa.free(runner.state_root);
+    runner.gpa.free(runner.work);
+    runner.gpa.free(runner.home);
+    runner.gpa.free(runner.project_id);
+    runner.* = undefined;
+}
+
+pub fn last_seq(runner: *const Runner) i64 {
+    return runner.writer.last_seq;
+}
+
+pub fn busy(runner: *const Runner) bool {
+    return runner.turn.items.len > 0;
+}
+
+/// The loop has an oracle check to make: an oracle session, a busy main, an open cycle,
+/// or the first check after the open.
+pub fn oracle_wants_check(runner: *const Runner) bool {
+    if (runner.oracle_source.len > 0 or runner.busy()) return true;
+    return runner.oracle_cycle.asked_ms != 0 or runner.oracle_open or runner.oracle_checked_ms == 0;
+}
+
+/// One oracle check, at most once per `ORACLE_CHECK_MS`. Main: reads its calls and its
+/// handler row, asks `oracle.check` and publishes `x-ymir/oracle` for an ask or an end.
+/// An oracle: an idle one takes the calls that wait into a turn. A failed read changes
+/// nothing: the next check reads again.
+pub fn oracle_check(runner: *Runner) !void {
+    const now = runner.clock.wall_ms();
+    if (runner.oracle_checked_ms != 0 and now - runner.oracle_checked_ms < ORACLE_CHECK_MS) return;
+    runner.oracle_checked_ms = now;
+    if (runner.oracle_source.len > 0) return runner.oracle_answer();
+    var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
+    const recipient = recipient_of(&recipient_buffer, runner.session_id);
+    const db = runner.project_db;
+    var ids: [ORACLE_CALLS_MAX]i64 = undefined;
+    const waiting = worker_db.calls_waiting(db, recipient, &ids) catch return;
+    var handler_buffer: [SESSION_ID_BYTES_MAX]u8 = undefined;
+    const handler = (worker_db.oracle_handler(
+        db,
+        &handler_buffer,
+        recipient,
+    ) catch return) orelse "";
+    const routed: u32 = if (handler.len > 0)
+        worker_db.oracle_routed_open(db, recipient, handler) catch return
+    else
+        0;
+    runner.oracle_open = handler.len > 0;
+    const input: oracle_module.Input = .{
+        .busy = oracle_module.busy(runner.busy(), .disabled),
+        .asking = runner.approval_request.items.len > 0,
+        .waiting = @intCast(waiting.ids.len),
+        .oldest_at_ms = waiting.oldest_at_ms,
+        .oracle_open = handler.len > 0,
+        .routed_open = routed,
+    };
+    const decision = oracle_module.check(runner.oracle_cycle, input, now);
+    switch (decision) {
+        .none => return,
+        .ask => {
+            const generation = runner.oracle_cycle.generation + 1;
+            // The seed is the path of a new seed file of the capture of the last provider
+            // request: the host gets it with the capture row in its note, the clients get
+            // it in the event. No request yet or no file: no oracle; the cycle waits
+            // ORACLE_AGAIN_MS.
+            const row = runner.agent.capture();
+            var seed_buffer: [oracle_seed.SEED_PATH_BYTES_MAX]u8 = undefined;
+            const seed_file: ?[]const u8 = if (row > 0)
+                try runner.oracle_seed_file(&seed_buffer, generation, row)
+            else
+                null;
+            if (seed_file) |seed| {
                 runner.drop_seed_file();
+                @memcpy(runner.oracle_seed_path[0..seed.len], seed);
+                runner.oracle_seed_path_len = @intCast(seed.len);
+                try oracle_seed.write_note(
+                    runner.out,
+                    .{ .seed = seed, .generation = generation, .row = row },
+                );
                 _ = try runner.publish(.@"x-ymir/oracle", null, null, null, protocol.XOracleData{
-                    .end = true,
+                    .end = false,
                     .session = runner.session_id,
-                    .seed = "",
-                    .generation = runner.oracle_cycle.generation,
-                    .asking = false,
-                    .calls = &.{},
+                    .seed = seed,
+                    .generation = generation,
+                    .asking = input.asking,
+                    .calls = waiting.ids,
                 }, null);
-            },
-        }
-        runner.oracle_cycle = oracle_module.apply(runner.oracle_cycle, decision, now);
-    }
-
-    /// Removes main's newest seed file, if any.
-    fn drop_seed_file(runner: *Runner) void {
-        if (runner.oracle_seed_path_len == 0) return;
-        oracle_seed.remove_seed_file(runner.io, runner.oracle_seed_path[0..runner.oracle_seed_path_len]);
-        runner.oracle_seed_path_len = 0;
-    }
-
-    /// Writes the seed file of capture row `row` for the ask of `generation`, with a new
-    /// capture id. Returns its path in `buffer`; null: no state folder, or the history or the
-    /// file failed (logged).
-    fn oracle_seed_file(runner: *Runner, buffer: *[oracle_seed.SEED_PATH_BYTES_MAX]u8, generation: u32, row: i64) error{OutOfMemory}!?[]const u8 {
-        assert(row > 0);
-        if (runner.state_root.len == 0) return null;
-        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        const rows = oracle_seed.capture_rows(arena, runner.writer.db, row, runner.clock.wall_ms()) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => |rest| {
-                std.log.warn("oracle: the capture of row {d} was not read: {t}", .{ row, rest });
-                return null;
-            },
-        };
-        // The capture id and the folder's name: two version 4 UUIDs.
-        var random: [32]u8 = undefined;
-        runner.io.random(&random);
-        const id = oracle_seed.capture_id(random[0..16].*);
-        var text: std.Io.Writer.Allocating = .init(arena);
-        oracle_seed.encode_seed(&text, .{ .source = runner.session_id, .generation = generation, .id = &id, .cache_key = runner.session_id }, rows) catch return error.OutOfMemory;
-        return oracle_seed.write_seed_file(runner.io, buffer, runner.state_root, oracle_seed.capture_id(random[16..32].*), text.written()) catch |err| {
-            std.log.warn("oracle: the seed file was not written: {t}", .{err});
-            return null;
-        };
-    }
-
-    /// An idle oracle takes the calls that wait for main (only calls, only while it is their
-    /// handler) and answers them in one turn.
-    fn oracle_answer(runner: *Runner) !void {
-        if (runner.busy()) return;
-        if (!valid_session_id(runner.oracle_source)) return;
-        var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
-        const recipient = recipient_of(&recipient_buffer, runner.oracle_source);
-        const mails = worker_db.oracle_take(runner.project_db, runner.gpa, recipient, runner.session_id, ORACLE_CALLS_MAX) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return,
-        };
-        defer worker_db.Mail.free_all(runner.gpa, mails);
-        if (mails.len == 0) return;
-        var text: std.Io.Writer.Allocating = .init(runner.gpa);
-        defer text.deinit();
-        text.writer.writeAll(ORACLE_INTRO) catch return error.OutOfMemory;
-        for (mails) |*mail| {
-            text.writer.writeAll("\n\n") catch return error.OutOfMemory;
-            mail.write_prompt(&text.writer) catch return error.OutOfMemory;
-        }
-        var id_buffer: [ID_BYTES]u8 = undefined;
-        const user_id = runner.new_id(&id_buffer, "u");
-        try runner.begin_turn(user_id, text.written(), .steer, LOCAL_AUTHOR);
-    }
-
-    /// Main's mail watch, at most once per `ORACLE_CHECK_MS`: an idle main takes the mail for
-    /// `sup:<session>` into a new turn. Busy, its mail waits (a call may go to an oracle);
-    /// while an oracle cycle is open (an ask or a handler row), the calls wait for its end:
-    /// the oracle check ends it first. A failed read changes nothing.
-    pub fn mail_watch(runner: *Runner) !void {
-        if (runner.oracle_source.len > 0 or runner.busy() or runner.oracle_open) return;
-        if (runner.user_command != null) return;
-        if (runner.oracle_cycle.asked_ms != 0) return;
-        const now = runner.clock.wall_ms();
-        if (runner.mail_checked_ms != 0 and now - runner.mail_checked_ms < ORACLE_CHECK_MS) return;
-        runner.mail_checked_ms = now;
-        var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
-        const recipient = recipient_of(&recipient_buffer, runner.session_id);
-        // The handler row of an oracle that opened after the last oracle check.
-        var handler_buffer: [SESSION_ID_BYTES_MAX]u8 = undefined;
-        const handler = worker_db.oracle_handler(runner.project_db, &handler_buffer, recipient) catch return;
-        if (handler != null and handler.?.len > 0) return;
-        const mails = worker_db.mail_take(runner.project_db, runner.gpa, recipient, ORACLE_CALLS_MAX) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return,
-        };
-        defer worker_db.Mail.free_all(runner.gpa, mails);
-        if (mails.len == 0) return;
-        var text: std.Io.Writer.Allocating = .init(runner.gpa);
-        defer text.deinit();
-        for (mails, 0..) |*mail, index| {
-            if (index > 0) text.writer.writeAll("\n\n") catch return error.OutOfMemory;
-            mail.write_prompt(&text.writer) catch return error.OutOfMemory;
-        }
-        var id_buffer: [ID_BYTES]u8 = undefined;
-        const user_id = runner.new_id(&id_buffer, "u");
-        try runner.begin_turn(user_id, text.written(), .steer, LOCAL_AUTHOR);
-    }
-
-    /// The running turn has output to pull: call `step`. An open approval waits for its answer.
-    pub fn wants_step(runner: *const Runner) bool {
-        return runner.busy() and runner.approval_request.items.len == 0 and !runner.agent_waiting;
-    }
-
-    /// The running turn waits for the agent's own thread: the loop waits for its wake.
-    pub fn waits_for_agent(runner: *const Runner) bool {
-        return runner.busy() and runner.agent_waiting;
-    }
-
-    /// The agent's wake came (or the loop's fallback timeout passed): pull again.
-    pub fn agent_woke(runner: *Runner) void {
-        runner.agent_waiting = false;
-    }
-
-    /// The id of the open approval request; empty: none.
-    pub fn open_request(runner: *const Runner) []const u8 {
-        return runner.approval_request.items;
-    }
-
-    /// Writes the `runner/ready` line.
-    pub fn write_ready(runner: *Runner) std.Io.Writer.Error!void {
-        try runner.out.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"runner/ready\",\"params\":{\"session\":");
-        try codec.write_string(runner.out, runner.session_id);
-        try runner.out.print(",\"last_seq\":{d}}}}}\n", .{runner.writer.last_seq});
-    }
-
-    // Events
-
-    const zero_usage: protocol.Usage = .{ .input = 0, .output = 0, .cache_read = 0, .cache_write = 0, .cost = 0 };
-
-    fn new_id(runner: *Runner, buffer: *[ID_BYTES]u8, prefix: []const u8) []const u8 {
-        runner.id_count += 1;
-        return std.fmt.bufPrint(buffer, "{s}{d}.{d}", .{ prefix, runner.id_epoch, runner.id_count }) catch unreachable;
-    }
-
-    fn now_text(runner: *Runner, buffer: *[24]u8) []const u8 {
-        return session.rfc3339_ms(buffer, runner.clock.wall_ms());
-    }
-
-    /// Publishes one event: a durable one is stored first (with `item` when it is not null),
-    /// then its line goes out. Returns its seq (0: not durable). An event that is not stored
-    /// goes out without a seq, then an error `status.updated`, and the call fails.
-    fn publish(
-        runner: *Runner,
-        comptime event_type: protocol.EventType,
-        turn: ?[]const u8,
-        item_id: ?[]const u8,
-        author: ?protocol.Author,
-        data: anytype,
-        item: anytype,
-    ) !i64 {
-        var time_buffer: [24]u8 = undefined;
-        const at_ms = runner.clock.wall_ms();
-        const params: protocol.EventOf(@TypeOf(data)) = .{
-            .session = runner.session_id,
-            .turn = turn,
-            .item = item_id,
-            .type = event_type,
-            .author = author,
-            .at = session.rfc3339_ms(&time_buffer, at_ms),
-            .data = data,
-        };
-        if (!comptime event_type.durable()) {
-            try event.write_event(runner.out, params);
-            try runner.out.writeByte('\n');
-            return 0;
-        }
-        const seq = runner.writer.append(at_ms, params, item) catch |err| switch (err) {
-            error.Store => {
-                try runner.out.writeAll(session.EVENT_PREFIX);
-                try codec.encode(runner.out, params);
-                try runner.out.writeAll("}\n");
-                _ = try runner.publish(.@"status.updated", runner.turn_or_null(), null, null, protocol.StatusUpdatedData{
-                    .busy = runner.busy(),
-                    .status_line = "session.db: an event was not stored",
-                    .@"x-ymir/level" = .@"error",
-                }, null);
-                return error.Store;
-            },
-            else => |e| return e,
-        };
-        try runner.out.writeAll(session.EVENT_PREFIX);
-        try runner.out.writeAll(runner.writer.params_json());
-        try runner.out.writeAll("}\n");
-        return seq;
-    }
-
-    /// The Install notice of a missing grammar (not stored).
-    pub fn publish_grammar_notice(runner: *Runner, data: protocol.XGrammarNoticeData) !void {
-        _ = try runner.publish(.@"x-ymir/grammar.notice", null, null, null, data, null);
-    }
-
-    fn turn_or_null(runner: *const Runner) ?[]const u8 {
-        return if (runner.turn.items.len > 0) runner.turn.items else null;
-    }
-
-    fn publish_queue(runner: *Runner, arena: std.mem.Allocator) !i64 {
-        return runner.publish(.@"queue.updated", runner.turn_or_null(), null, null, try runner.queue.view(arena), null);
-    }
-
-    /// The user's text as an item of the running turn: item.started, then item.completed. The
-    /// text is whole when it comes, so both events carry the completed item.
-    /// The agent's notice in the user role as a completed item of the running turn: a resume
-    /// reads it from the session, so it is neither lost nor sent again.
-    fn publish_notice_item(runner: *Runner, text: []const u8) !void {
-        var id_buffer: [ID_BYTES]u8 = undefined;
-        const id = runner.new_id(&id_buffer, "u");
-        var time_buffer: [24]u8 = undefined;
-        const Item = protocol.ItemOf(protocol.UserMessageData);
-        const item: Item = .{
-            .id = id,
-            .turn = runner.turn.items,
-            .kind = .user_message,
-            .status = .completed,
-            .at = runner.now_text(&time_buffer),
-            .data = .{ .text = text, .mode = .steer, .client = NOTICE_CLIENT, .@"x-ymir/notice" = true },
-        };
-        _ = try runner.publish(.@"item.completed", runner.turn.items, id, null, item, item);
-    }
-
-    /// The agent's warning as a completed `notice` item of the running turn: level warning,
-    /// code `notify`.
-    fn publish_warning_item(runner: *Runner, text: []const u8) !void {
-        var id_buffer: [ID_BYTES]u8 = undefined;
-        const id = runner.new_id(&id_buffer, "i");
-        var time_buffer: [24]u8 = undefined;
-        const Item = protocol.ItemOf(protocol.NoticeData);
-        const item: Item = .{
-            .id = id,
-            .turn = runner.turn.items,
-            .kind = .notice,
-            .status = .completed,
-            .at = runner.now_text(&time_buffer),
-            .data = .{ .level = .warning, .text = text, .code = "notify" },
-        };
-        _ = try runner.publish(.@"item.completed", runner.turn.items, id, null, item, item);
-    }
-
-    fn publish_user_item(runner: *Runner, id: []const u8, text: []const u8, mode: protocol.TurnMode, author: protocol.Author) !void {
-        var time_buffer: [24]u8 = undefined;
-        const Item = protocol.ItemOf(protocol.UserMessageData);
-        const item: Item = .{
-            .id = id,
-            .turn = runner.turn.items,
-            .kind = .user_message,
-            .author = author,
-            .status = .completed,
-            .at = runner.now_text(&time_buffer),
-            .data = .{ .text = text, .mode = mode, .client = USER_CLIENT },
-        };
-        _ = try runner.publish(.@"item.started", runner.turn.items, id, author, item, item);
-        _ = try runner.publish(.@"item.completed", runner.turn.items, id, author, item, item);
-    }
-
-    /// The agent's run ended; the turn is still busy until `end_turn` completes it.
-    fn publish_run_ended(runner: *Runner) !void {
-        _ = try runner.publish(.@"status.updated", runner.turn_or_null(), null, null, protocol.StatusUpdatedData{ .busy = runner.busy(), .@"x-ymir/running" = false }, null);
-    }
-
-    fn publish_busy(runner: *Runner) !void {
-        _ = try runner.publish(.@"status.updated", runner.turn_or_null(), null, null, protocol.StatusUpdatedData{ .busy = runner.busy() }, null);
-    }
-
-    fn publish_agent_item(runner: *Runner, comptime event_type: protocol.EventType, status: protocol.ItemStatus) !void {
-        return runner.publish_agent_item_error(event_type, status, "");
-    }
-
-    fn publish_agent_item_error(runner: *Runner, comptime event_type: protocol.EventType, status: protocol.ItemStatus, error_text: []const u8) !void {
-        var time_buffer: [24]u8 = undefined;
-        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
-        defer arena_state.deinit();
-        // A finished message is highlighted once; a running one gets `item.updated` spans.
-        const message_text = runner.message_text.items;
-        const highlighter = if (event_type == .@"item.completed") runner.highlighter else null;
-        const highlights: []const protocol.Highlight = if (highlighter) |active|
-            try highlight.message_highlights(active, arena_state.allocator(), message_text)
-        else
-            &.{};
-        const Item = protocol.ItemOf(protocol.AgentMessageData);
-        const item: Item = .{
-            .id = runner.message_id.items,
-            .turn = runner.turn.items,
-            .kind = .agent_message,
-            .status = status,
-            .at = runner.now_text(&time_buffer),
-            .data = .{
-                .text = message_text,
-                .@"x-ymir/error" = error_text,
-                .@"x-ymir/highlight" = highlights,
-            },
-        };
-        _ = try runner.publish(event_type, runner.turn.items, runner.message_id.items, null, item, item);
-    }
-
-    /// The spans of the streaming agent message's fenced blocks, at most once per
-    /// `highlight.STREAM_INTERVAL_NS`; the text after the last highlight stays plain.
-    fn publish_message_highlights(runner: *Runner) !void {
-        const highlighter = runner.highlighter orelse return;
-        if (!runner.message_throttle.due(runner.clock.monotonic_ns())) return;
-        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
-        defer arena_state.deinit();
-        const message_text = runner.message_text.items;
-        const scratch = arena_state.allocator();
-        const highlights = try highlight.message_highlights(highlighter, scratch, message_text);
-        if (highlights.len == 0) return;
-        const id = runner.message_id.items;
-        const update: protocol.ItemUpdatedData = .{ .item = id, .@"x-ymir/highlight" = highlights };
-        _ = try runner.publish(.@"item.updated", runner.turn.items, id, null, update, null);
-    }
-
-    /// What a tool item carries when its call ends; empty while the call runs.
-    const ToolOutput = struct {
-        output: []const u8 = "",
-        error_text: ?[]const u8 = null,
-        details: []const u8 = "",
-        /// The `x-ymir/nested` JSON of a script.
-        nested: []const u8 = "",
-    };
-
-    fn publish_tool_item(
-        runner: *Runner,
-        comptime event_type: protocol.EventType,
-        tool: *const OpenTool,
-        status: protocol.ItemStatus,
-        out: ToolOutput,
-    ) !void {
-        var time_buffer: [24]u8 = undefined;
-        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
-        defer arena_state.deinit();
-        const tool_item: highlight.ToolItem = .{
-            .tool = tool.name,
-            .args = tool.args,
-            .output = out.output,
-            .details = out.details,
-            .nested = out.nested,
-        };
-        const highlights: []const protocol.Highlight = if (runner.highlighter) |highlighter|
-            try highlight.tool_highlights(highlighter, arena_state.allocator(), tool_item)
-        else
-            &.{};
-        const Item = protocol.ItemOf(protocol.ToolCallData);
-        const item: Item = .{
-            .id = tool.item,
-            .turn = runner.turn.items,
-            .kind = .tool_call,
-            .status = status,
-            .at = runner.now_text(&time_buffer),
-            .data = .{
-                .tool = tool.name,
-                .args = .{ .json = if (tool.args.len > 0) tool.args else "{}" },
-                .output = out.output,
-                .result = .{ .json = out.details },
-                .@"error" = out.error_text,
-                .parent = if (tool.parent.len > 0) tool.parent else null,
-                .@"x-ymir/pending" = event_type == .@"item.started" and tool.pending,
-                .@"x-ymir/call_id" = tool.call_id,
-                .@"x-ymir/nested" = .{ .json = out.nested },
-                .@"x-ymir/highlight" = highlights,
-            },
-        };
-        _ = try runner.publish(event_type, runner.turn.items, tool.item, null, item, item);
-    }
-
-    fn tool_started(runner: *Runner, start: agent_module.ToolStart) !void {
-        if (!start.pending) {
-            for (runner.open_tools.items) |*open_tool| {
-                if (!open_tool.pending or !std.mem.eql(u8, open_tool.call_id, start.call_id)) continue;
-                // The call the model asked for runs now: its item starts.
-                open_tool.pending = false;
-                return runner.publish_tool_item(.@"item.started", open_tool, .running, .{});
             }
-        }
-        if (runner.open_tools.items.len >= OPEN_TOOLS_MAX) return;
-        var id_buffer: [ID_BYTES]u8 = undefined;
-        const gpa = runner.gpa;
-        var tool: OpenTool = .{ .item = &.{}, .call_id = &.{}, .name = &.{}, .args = &.{} };
-        errdefer tool.free(gpa);
-        tool.item = try gpa.dupe(u8, runner.new_id(&id_buffer, "t"));
-        tool.call_id = try gpa.dupe(u8, start.call_id);
-        tool.name = try gpa.dupe(u8, start.name);
-        tool.args = try gpa.dupe(u8, start.args);
-        tool.pending = start.pending;
-        if (start.parent.len > 0) {
-            if (runner.open_tool_item(start.parent)) |parent| tool.parent = try gpa.dupe(u8, parent);
-        }
-        try runner.open_tools.append(gpa, tool);
-        const opened = &runner.open_tools.items[runner.open_tools.items.len - 1];
-        try runner.publish_tool_item(.@"item.started", opened, .running, .{});
+        },
+        .end => {
+            // The unanswered calls of the oracle are main's again.
+            if (handler.len > 0) _ = worker_db.oracle_set(db, recipient, "", handler) catch return;
+            runner.oracle_open = false;
+            runner.drop_seed_file();
+            _ = try runner.publish(.@"x-ymir/oracle", null, null, null, protocol.XOracleData{
+                .end = true,
+                .session = runner.session_id,
+                .seed = "",
+                .generation = runner.oracle_cycle.generation,
+                .asking = false,
+                .calls = &.{},
+            }, null);
+        },
     }
+    runner.oracle_cycle = oracle_module.apply(runner.oracle_cycle, decision, now);
+}
 
-    /// The item id of the open tool call `call_id`; null: no such call runs.
-    fn open_tool_item(runner: *const Runner, call_id: []const u8) ?[]const u8 {
-        for (runner.open_tools.items) |open_tool| {
-            if (std.mem.eql(u8, open_tool.call_id, call_id)) return open_tool.item;
-        }
+/// Removes main's newest seed file, if any.
+fn drop_seed_file(runner: *Runner) void {
+    if (runner.oracle_seed_path_len == 0) return;
+    oracle_seed.remove_seed_file(
+        runner.io,
+        runner.oracle_seed_path[0..runner.oracle_seed_path_len],
+    );
+    runner.oracle_seed_path_len = 0;
+}
+
+/// Writes the seed file of capture row `row` for the ask of `generation`, with a new
+/// capture id. Returns its path in `buffer`; null: no state folder, or the history or the
+/// file failed (logged).
+fn oracle_seed_file(
+    runner: *Runner,
+    buffer: *[oracle_seed.SEED_PATH_BYTES_MAX]u8,
+    generation: u32,
+    row: i64,
+) error{OutOfMemory}!?[]const u8 {
+    assert(row > 0);
+    if (runner.state_root.len == 0) return null;
+    var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const rows = oracle_seed.capture_rows(
+        arena,
+        runner.writer.db,
+        row,
+        runner.clock.wall_ms(),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => |rest| {
+            std.log.warn("oracle: the capture of row {d} was not read: {t}", .{ row, rest });
+            return null;
+        },
+    };
+    // The capture id and the folder's name: two version 4 UUIDs.
+    var random: [32]u8 = undefined;
+    runner.io.random(&random);
+    const id = oracle_seed.capture_id(random[0..16].*);
+    var text: std.Io.Writer.Allocating = .init(arena);
+    oracle_seed.encode_seed(&text, .{
+        .source = runner.session_id,
+        .generation = generation,
+        .id = &id,
+        .cache_key = runner.session_id,
+    }, rows) catch return error.OutOfMemory;
+    return oracle_seed.write_seed_file(
+        runner.io,
+        buffer,
+        runner.state_root,
+        oracle_seed.capture_id(random[16..32].*),
+        text.written(),
+    ) catch |err| {
+        std.log.warn("oracle: the seed file was not written: {t}", .{err});
         return null;
-    }
+    };
+}
 
-    fn tool_ended(runner: *Runner, end: agent_module.ToolEnd) !void {
-        for (runner.open_tools.items, 0..) |*tool, index| {
-            if (!std.mem.eql(u8, tool.call_id, end.call_id)) continue;
-            var taken = runner.open_tools.orderedRemove(index);
-            defer taken.free(runner.gpa);
-            const status: protocol.ItemStatus = if (end.is_error) .failed else .completed;
-            return runner.publish_tool_item(.@"item.completed", &taken, status, .{
-                .output = end.output,
-                .error_text = if (end.is_error) end.output else null,
-                .details = end.details,
-                .nested = end.nested,
-            });
+/// An idle oracle takes the calls that wait for main (only calls, only while it is their
+/// handler) and answers them in one turn.
+fn oracle_answer(runner: *Runner) !void {
+    if (runner.busy()) return;
+    if (!valid_session_id(runner.oracle_source)) return;
+    var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
+    const recipient = recipient_of(&recipient_buffer, runner.oracle_source);
+    const mails = worker_db.oracle_take(
+        runner.project_db,
+        runner.gpa,
+        recipient,
+        runner.session_id,
+        ORACLE_CALLS_MAX,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return,
+    };
+    defer worker_db.Mail.free_all(runner.gpa, mails);
+    if (mails.len == 0) return;
+    var text: std.Io.Writer.Allocating = .init(runner.gpa);
+    defer text.deinit();
+    text.writer.writeAll(ORACLE_INTRO) catch return error.OutOfMemory;
+    for (mails) |*mail| {
+        text.writer.writeAll("\n\n") catch return error.OutOfMemory;
+        mail.write_prompt(&text.writer) catch return error.OutOfMemory;
+    }
+    var id_buffer: [ID_BYTES]u8 = undefined;
+    const user_id = runner.new_id(&id_buffer, "u");
+    try runner.begin_turn(user_id, text.written(), .steer, LOCAL_AUTHOR);
+}
+
+/// Main's mail watch, at most once per `ORACLE_CHECK_MS`: an idle main takes the mail for
+/// `sup:<session>` into a new turn. Busy, its mail waits (a call may go to an oracle);
+/// while an oracle cycle is open (an ask or a handler row), the calls wait for its end:
+/// the oracle check ends it first. A failed read changes nothing.
+pub fn mail_watch(runner: *Runner) !void {
+    if (runner.oracle_source.len > 0 or runner.busy() or runner.oracle_open) return;
+    if (runner.user_command != null) return;
+    if (runner.oracle_cycle.asked_ms != 0) return;
+    const now = runner.clock.wall_ms();
+    if (runner.mail_checked_ms != 0 and now - runner.mail_checked_ms < ORACLE_CHECK_MS) return;
+    runner.mail_checked_ms = now;
+    var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
+    const recipient = recipient_of(&recipient_buffer, runner.session_id);
+    // The handler row of an oracle that opened after the last oracle check.
+    var handler_buffer: [SESSION_ID_BYTES_MAX]u8 = undefined;
+    const handler = worker_db.oracle_handler(
+        runner.project_db,
+        &handler_buffer,
+        recipient,
+    ) catch return;
+    if (handler != null and handler.?.len > 0) return;
+    const mails = worker_db.mail_take(
+        runner.project_db,
+        runner.gpa,
+        recipient,
+        ORACLE_CALLS_MAX,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return,
+    };
+    defer worker_db.Mail.free_all(runner.gpa, mails);
+    if (mails.len == 0) return;
+    var text: std.Io.Writer.Allocating = .init(runner.gpa);
+    defer text.deinit();
+    for (mails, 0..) |*mail, index| {
+        if (index > 0) text.writer.writeAll("\n\n") catch return error.OutOfMemory;
+        mail.write_prompt(&text.writer) catch return error.OutOfMemory;
+    }
+    var id_buffer: [ID_BYTES]u8 = undefined;
+    const user_id = runner.new_id(&id_buffer, "u");
+    try runner.begin_turn(user_id, text.written(), .steer, LOCAL_AUTHOR);
+}
+
+/// The running turn has output to pull: call `step`. An open approval waits for its answer.
+pub fn wants_step(runner: *const Runner) bool {
+    return runner.busy() and runner.approval_request.items.len == 0 and !runner.agent_waiting;
+}
+
+/// The running turn waits for the agent's own thread: the loop waits for its wake.
+pub fn waits_for_agent(runner: *const Runner) bool {
+    return runner.busy() and runner.agent_waiting;
+}
+
+/// The agent's wake came (or the loop's fallback timeout passed): pull again.
+pub fn agent_woke(runner: *Runner) void {
+    runner.agent_waiting = false;
+}
+
+/// The id of the open approval request; empty: none.
+pub fn open_request(runner: *const Runner) []const u8 {
+    return runner.approval_request.items;
+}
+
+/// Writes the `runner/ready` line.
+pub fn write_ready(runner: *Runner) std.Io.Writer.Error!void {
+    try runner.out.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"runner/ready\",\"params\":{\"session\":",
+    );
+    try codec.write_string(runner.out, runner.session_id);
+    try runner.out.print(",\"last_seq\":{d}}}}}\n", .{runner.writer.last_seq});
+}
+
+// Events
+
+const zero_usage: protocol.Usage = .{
+    .input = 0,
+    .output = 0,
+    .cache_read = 0,
+    .cache_write = 0,
+    .cost = 0,
+};
+
+fn new_id(runner: *Runner, buffer: *[ID_BYTES]u8, prefix: []const u8) []const u8 {
+    runner.id_count += 1;
+    return std.mem.print(
+        buffer,
+        "{s}{d}.{d}",
+        .{ prefix, runner.id_epoch, runner.id_count },
+    ) catch unreachable;
+}
+
+fn now_text(runner: *Runner, buffer: *[24]u8) []const u8 {
+    return session.rfc3339_ms(buffer, runner.clock.wall_ms());
+}
+
+/// Publishes one event: a durable one is stored first (with `item` when it is not null),
+/// then its line goes out. Returns its seq (0: not durable). An event that is not stored
+/// goes out without a seq, then an error `status.updated`, and the call fails.
+fn publish(
+    runner: *Runner,
+    comptime event_type: protocol.EventType,
+    turn: ?[]const u8,
+    item_id: ?[]const u8,
+    author: ?protocol.Author,
+    // TODO: Event payloads vary by type; derive the payload type from the event tag.
+    data: anytype,
+    // TODO: Items vary by kind or are absent; use typed item envelopes.
+    item: anytype,
+) !i64 {
+    var time_buffer: [24]u8 = undefined;
+    const at_ms = runner.clock.wall_ms();
+    const params: protocol.EventOf(@TypeOf(data)) = .{
+        .session = runner.session_id,
+        .turn = turn,
+        .item = item_id,
+        .type = event_type,
+        .author = author,
+        .at = session.rfc3339_ms(&time_buffer, at_ms),
+        .data = data,
+    };
+    if (!comptime event_type.durable()) {
+        try event.write_event(runner.out, params);
+        try runner.out.writeByte('\n');
+        return 0;
+    }
+    const seq = runner.writer.append(at_ms, params, item) catch |err| switch (err) {
+        error.Store => {
+            try runner.out.writeAll(session.EVENT_PREFIX);
+            try codec.encode(runner.out, params);
+            try runner.out.writeAll("}\n");
+            _ = try runner.publish(.@"status.updated", runner.turn_or_null(), null, null, protocol
+                .StatusUpdatedData{
+                .busy = runner.busy(),
+                .status_line = "session.db: an event was not stored",
+                .@"x-ymir/level" = .@"error",
+            }, null);
+            return error.Store;
+        },
+        else => |e| return e,
+    };
+    try runner.out.writeAll(session.EVENT_PREFIX);
+    try runner.out.writeAll(runner.writer.params_json());
+    try runner.out.writeAll("}\n");
+    return seq;
+}
+
+/// The Install notice of a missing grammar (not stored).
+pub fn publish_grammar_notice(runner: *Runner, data: protocol.XGrammarNoticeData) !void {
+    _ = try runner.publish(.@"x-ymir/grammar.notice", null, null, null, data, null);
+}
+
+fn turn_or_null(runner: *const Runner) ?[]const u8 {
+    return if (runner.turn.items.len > 0) runner.turn.items else null;
+}
+
+fn publish_queue(runner: *Runner, arena: std.mem.Allocator) !i64 {
+    return runner.publish(
+        .@"queue.updated",
+        runner.turn_or_null(),
+        null,
+        null,
+        try runner.queue.view(arena),
+        null,
+    );
+}
+
+/// The user's text as an item of the running turn: item.started, then item.completed. The
+/// text is whole when it comes, so both events carry the completed item.
+/// The agent's notice in the user role as a completed item of the running turn: a resume
+/// reads it from the session, so it is neither lost nor sent again.
+fn publish_notice_item(runner: *Runner, text: []const u8) !void {
+    var id_buffer: [ID_BYTES]u8 = undefined;
+    const id = runner.new_id(&id_buffer, "u");
+    var time_buffer: [24]u8 = undefined;
+    const Item = protocol.ItemOf(protocol.UserMessageData);
+    const item: Item = .{
+        .id = id,
+        .turn = runner.turn.items,
+        .kind = .user_message,
+        .status = .completed,
+        .at = runner.now_text(&time_buffer),
+        .data = .{
+            .text = text,
+            .mode = .steer,
+            .client = NOTICE_CLIENT,
+            .@"x-ymir/notice" = true,
+        },
+    };
+    _ = try runner.publish(.@"item.completed", runner.turn.items, id, null, item, item);
+}
+
+/// The agent's warning as a completed `notice` item of the running turn: level warning,
+/// code `notify`.
+fn publish_warning_item(runner: *Runner, text: []const u8) !void {
+    var id_buffer: [ID_BYTES]u8 = undefined;
+    const id = runner.new_id(&id_buffer, "i");
+    var time_buffer: [24]u8 = undefined;
+    const Item = protocol.ItemOf(protocol.NoticeData);
+    const item: Item = .{
+        .id = id,
+        .turn = runner.turn.items,
+        .kind = .notice,
+        .status = .completed,
+        .at = runner.now_text(&time_buffer),
+        .data = .{ .level = .warning, .text = text, .code = "notify" },
+    };
+    _ = try runner.publish(.@"item.completed", runner.turn.items, id, null, item, item);
+}
+
+fn publish_user_item(
+    runner: *Runner,
+    id: []const u8,
+    text: []const u8,
+    mode: protocol.TurnMode,
+    author: protocol.Author,
+) !void {
+    var time_buffer: [24]u8 = undefined;
+    const Item = protocol.ItemOf(protocol.UserMessageData);
+    const item: Item = .{
+        .id = id,
+        .turn = runner.turn.items,
+        .kind = .user_message,
+        .author = author,
+        .status = .completed,
+        .at = runner.now_text(&time_buffer),
+        .data = .{ .text = text, .mode = mode, .client = USER_CLIENT },
+    };
+    _ = try runner.publish(.@"item.started", runner.turn.items, id, author, item, item);
+    _ = try runner.publish(.@"item.completed", runner.turn.items, id, author, item, item);
+}
+
+/// The agent's run ended; the turn is still busy until `end_turn` completes it.
+fn publish_run_ended(runner: *Runner) !void {
+    _ = try runner.publish(
+        .@"status.updated",
+        runner.turn_or_null(),
+        null,
+        null,
+        protocol.StatusUpdatedData{ .busy = runner.busy(), .@"x-ymir/running" = false },
+        null,
+    );
+}
+
+fn publish_busy(runner: *Runner) !void {
+    _ = try runner.publish(
+        .@"status.updated",
+        runner.turn_or_null(),
+        null,
+        null,
+        protocol.StatusUpdatedData{ .busy = runner.busy() },
+        null,
+    );
+}
+
+fn publish_agent_item(
+    runner: *Runner,
+    comptime event_type: protocol.EventType,
+    status: protocol.ItemStatus,
+) !void {
+    return runner.publish_agent_item_error(event_type, status, "");
+}
+
+fn publish_agent_item_error(
+    runner: *Runner,
+    comptime event_type: protocol.EventType,
+    status: protocol.ItemStatus,
+    error_text: []const u8,
+) !void {
+    var time_buffer: [24]u8 = undefined;
+    var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+    defer arena_state.deinit();
+    // A finished message is highlighted once; a running one gets `item.updated` spans.
+    const message_text = runner.message_text.items;
+    const highlighter = if (event_type == .@"item.completed") runner.highlighter else null;
+    const highlights: []const protocol.Highlight = if (highlighter) |active|
+        try highlight.message_highlights(active, arena_state.allocator(), message_text)
+    else
+        &.{};
+    const Item = protocol.ItemOf(protocol.AgentMessageData);
+    const item: Item = .{
+        .id = runner.message_id.items,
+        .turn = runner.turn.items,
+        .kind = .agent_message,
+        .status = status,
+        .at = runner.now_text(&time_buffer),
+        .data = .{
+            .text = message_text,
+            .@"x-ymir/error" = error_text,
+            .@"x-ymir/highlight" = highlights,
+        },
+    };
+    _ = try runner.publish(
+        event_type,
+        runner.turn.items,
+        runner.message_id.items,
+        null,
+        item,
+        item,
+    );
+}
+
+/// The spans of the streaming agent message's fenced blocks, at most once per
+/// `highlight.STREAM_INTERVAL_NS`; the text after the last highlight stays plain.
+fn publish_message_highlights(runner: *Runner) !void {
+    const highlighter = runner.highlighter orelse return;
+    if (!runner.message_throttle.due(runner.clock.monotonic_ns())) return;
+    var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+    defer arena_state.deinit();
+    const message_text = runner.message_text.items;
+    const scratch = arena_state.allocator();
+    const highlights = try highlight.message_highlights(highlighter, scratch, message_text);
+    if (highlights.len == 0) return;
+    const id = runner.message_id.items;
+    const update: protocol.ItemUpdatedData = .{ .item = id, .@"x-ymir/highlight" = highlights };
+    _ = try runner.publish(.@"item.updated", runner.turn.items, id, null, update, null);
+}
+
+/// What a tool item carries when its call ends; empty while the call runs.
+const ToolOutput = struct {
+    output: []const u8 = "",
+    error_text: ?[]const u8 = null,
+    details: []const u8 = "",
+    /// The `x-ymir/nested` JSON of a script.
+    nested: []const u8 = "",
+};
+
+fn publish_tool_item(
+    runner: *Runner,
+    comptime event_type: protocol.EventType,
+    tool: *const OpenTool,
+    status: protocol.ItemStatus,
+    out: ToolOutput,
+) !void {
+    var time_buffer: [24]u8 = undefined;
+    var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+    defer arena_state.deinit();
+    const tool_item: highlight.ToolItem = .{
+        .tool = tool.name,
+        .args = tool.args,
+        .output = out.output,
+        .details = out.details,
+        .nested = out.nested,
+    };
+    const highlights: []const protocol.Highlight = if (runner.highlighter) |highlighter|
+        try highlight.tool_highlights(highlighter, arena_state.allocator(), tool_item)
+    else
+        &.{};
+    const Item = protocol.ItemOf(protocol.ToolCallData);
+    const item: Item = .{
+        .id = tool.item,
+        .turn = runner.turn.items,
+        .kind = .tool_call,
+        .status = status,
+        .at = runner.now_text(&time_buffer),
+        .data = .{
+            .tool = tool.name,
+            .args = .{ .json = if (tool.args.len > 0) tool.args else "{}" },
+            .output = out.output,
+            .result = .{ .json = out.details },
+            .@"error" = out.error_text,
+            .parent = if (tool.parent.len > 0) tool.parent else null,
+            .@"x-ymir/pending" = event_type == .@"item.started" and tool.pending,
+            .@"x-ymir/call_id" = tool.call_id,
+            .@"x-ymir/nested" = .{ .json = out.nested },
+            .@"x-ymir/highlight" = highlights,
+        },
+    };
+    _ = try runner.publish(event_type, runner.turn.items, tool.item, null, item, item);
+}
+
+fn tool_started(runner: *Runner, start: agent_module.ToolStart) !void {
+    if (!start.pending) {
+        for (runner.open_tools.items) |*open_tool| {
+            if (!open_tool.pending or !std.mem.eql(u8, open_tool.call_id, start.call_id)) continue;
+            // The call the model asked for runs now: its item starts.
+            open_tool.pending = false;
+            return runner.publish_tool_item(.@"item.started", open_tool, .running, .{});
         }
     }
+    if (runner.open_tools.items.len >= OPEN_TOOLS_MAX) return;
+    var id_buffer: [ID_BYTES]u8 = undefined;
+    const gpa = runner.gpa;
+    var tool: OpenTool = .{ .item = &.{}, .call_id = &.{}, .name = &.{}, .args = &.{} };
+    errdefer tool.free(gpa);
+    tool.item = try gpa.dupe(u8, runner.new_id(&id_buffer, "t"));
+    tool.call_id = try gpa.dupe(u8, start.call_id);
+    tool.name = try gpa.dupe(u8, start.name);
+    tool.args = try gpa.dupe(u8, start.args);
+    tool.pending = start.pending;
+    if (start.parent.len > 0) {
+        if (runner.open_tool_item(start.parent)) |parent| tool.parent = try gpa.dupe(u8, parent);
+    }
+    try runner.open_tools.append(gpa, tool);
+    const opened = &runner.open_tools.items[runner.open_tools.items.len - 1];
+    try runner.publish_tool_item(.@"item.started", opened, .running, .{});
+}
 
-    /// The turn ends before its tool calls: each open one ends failed with "interrupted".
-    fn fail_open_tools(runner: *Runner) !void {
-        while (runner.open_tools.items.len > 0) {
-            var taken = runner.open_tools.orderedRemove(0);
-            defer taken.free(runner.gpa);
-            const interrupted: ToolOutput = .{ .error_text = TOOL_INTERRUPTED };
-            try runner.publish_tool_item(.@"item.completed", &taken, .failed, interrupted);
+/// The item id of the open tool call `call_id`; null: no such call runs.
+fn open_tool_item(runner: *const Runner, call_id: []const u8) ?[]const u8 {
+    for (runner.open_tools.items) |open_tool| {
+        if (std.mem.eql(u8, open_tool.call_id, call_id)) return open_tool.item;
+    }
+    return null;
+}
+
+fn tool_ended(runner: *Runner, end: agent_module.ToolEnd) !void {
+    for (runner.open_tools.items, 0..) |*tool, index| {
+        if (!std.mem.eql(u8, tool.call_id, end.call_id)) continue;
+        var taken = runner.open_tools.orderedRemove(index);
+        defer taken.free(runner.gpa);
+        const status: protocol.ItemStatus = if (end.is_error) .failed else .completed;
+        return runner.publish_tool_item(.@"item.completed", &taken, status, .{
+            .output = end.output,
+            .error_text = if (end.is_error) end.output else null,
+            .details = end.details,
+            .nested = end.nested,
+        });
+    }
+}
+
+/// The turn ends before its tool calls: each open one ends failed with "interrupted".
+fn fail_open_tools(runner: *Runner) !void {
+    while (runner.open_tools.items.len > 0) {
+        var taken = runner.open_tools.orderedRemove(0);
+        defer taken.free(runner.gpa);
+        const interrupted: ToolOutput = .{ .error_text = TOOL_INTERRUPTED };
+        try runner.publish_tool_item(.@"item.completed", &taken, .failed, interrupted);
+    }
+}
+
+// Turns
+
+fn begin_turn(
+    runner: *Runner,
+    user_id: []const u8,
+    text: []const u8,
+    mode: protocol.TurnMode,
+    author: protocol.Author,
+) !void {
+    assert(!runner.busy());
+    var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+    defer arena_state.deinit();
+    // The turn runs with the files as they are now and the model of that set.
+    try runner.refresh_settings(arena_state.allocator());
+    try runner.agent.select_model(try runner.model_in_force(arena_state.allocator()));
+    var id_buffer: [ID_BYTES]u8 = undefined;
+    const turn_id = runner.new_id(&id_buffer, "t");
+    try runner.turn.appendSlice(runner.gpa, turn_id);
+    errdefer runner.turn.clearRetainingCapacity();
+    var time_buffer: [24]u8 = undefined;
+    _ = try runner.publish(.@"turn.started", runner.turn.items, null, author, protocol.Turn{
+        .id = runner.turn.items,
+        .started_seq = runner.writer.last_seq + 1,
+        .status = .running,
+        .input_item = user_id,
+        .author = author,
+        .started_at = runner.now_text(&time_buffer),
+    }, null);
+    runner.turns += 1;
+    runner.turn_started_ms = runner.clock.wall_ms();
+    runner.turn_from = runner.agent.stats();
+    try runner.publish_busy();
+    _ = try runner.publish_queue(arena_state.allocator());
+    try runner.publish_user_item(user_id, text, mode, author);
+    if (runner.command_context.items.len == 0) return runner.agent.prompt(text);
+    // The model sees the user's shell lines first, in the user message; the user item
+    // keeps the user's own text.
+    defer runner.command_context.clearRetainingCapacity();
+    try runner.agent.prompt(try std.mem.concat(
+        arena_state.allocator(),
+        u8,
+        &.{ runner.command_context.items, text },
+    ));
+}
+
+/// Ends the running turn. `drain`: the first queued prompt starts the next turn.
+fn end_turn(runner: *Runner, status: protocol.TurnStatus, drain: bool) !void {
+    assert(runner.busy());
+    runner.agent_waiting = false;
+    try runner.fail_open_tools();
+    if (runner.message_id.items.len > 0) {
+        try runner.publish_agent_item(
+            .@"item.completed",
+            if (status == .completed) .completed else .failed,
+        );
+        runner.message_id.clearRetainingCapacity();
+        runner.message_text.clearRetainingCapacity();
+    }
+    var id_buffer: [ID_BYTES]u8 = undefined;
+    const turn = id_buffer[0..runner.turn.items.len];
+    @memcpy(turn, runner.turn.items);
+    runner.turn.clearRetainingCapacity();
+    runner.last_status = status;
+    _ = try runner.publish(
+        .@"turn.completed",
+        turn,
+        null,
+        null,
+        protocol.TurnCompletedData{ .status = status, .usage = runner.turn_usage() },
+        null,
+    );
+    try runner.publish_busy();
+    if (!drain) return;
+    var entry = runner.queue.take(null) orelse return;
+    defer entry.deinit(runner.gpa);
+    // begin_turn publishes the queue without the entry.
+    try runner.begin_turn(entry.id, entry.text, entry.mode, entry.author);
+}
+
+/// Moves the running turn one agent output forward. A queued steer goes in at a message
+/// boundary first.
+pub fn step(runner: *Runner) !void {
+    if (!runner.busy()) return;
+    // A held session asks its limit again before the turn's first model call.
+    if (runner.limit_held) try runner.recheck_limit();
+    if (!runner.busy()) return;
+    // The calls before this output: a limit may end the turn here.
+    try runner.report_calls();
+    if (!runner.busy()) return;
+    if (runner.approval_request.items.len > 0) return;
+    if (runner.message_id.items.len == 0) {
+        if (runner.queue.take(.steer)) |taken| {
+            var entry = taken;
+            defer entry.deinit(runner.gpa);
+            try runner.publish_user_item(entry.id, entry.text, entry.mode, entry.author);
+            try runner.agent.steer(entry.text);
+            var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+            defer arena_state.deinit();
+            _ = try runner.publish_queue(arena_state.allocator());
+            return;
         }
     }
-
-    // Turns
-
-    fn begin_turn(runner: *Runner, user_id: []const u8, text: []const u8, mode: protocol.TurnMode, author: protocol.Author) !void {
-        assert(!runner.busy());
-        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
-        defer arena_state.deinit();
-        // The turn runs with the files as they are now and the model of that set.
-        try runner.refresh_settings(arena_state.allocator());
-        try runner.agent.select_model(try runner.model_in_force(arena_state.allocator()));
-        var id_buffer: [ID_BYTES]u8 = undefined;
-        const turn_id = runner.new_id(&id_buffer, "t");
-        try runner.turn.appendSlice(runner.gpa, turn_id);
-        errdefer runner.turn.clearRetainingCapacity();
-        var time_buffer: [24]u8 = undefined;
-        _ = try runner.publish(.@"turn.started", runner.turn.items, null, author, protocol.Turn{
-            .id = runner.turn.items,
-            .started_seq = runner.writer.last_seq + 1,
-            .status = .running,
-            .input_item = user_id,
-            .author = author,
-            .started_at = runner.now_text(&time_buffer),
-        }, null);
-        runner.turns += 1;
-        runner.turn_started_ms = runner.clock.wall_ms();
-        runner.turn_from = runner.agent.stats();
-        try runner.publish_busy();
-        _ = try runner.publish_queue(arena_state.allocator());
-        try runner.publish_user_item(user_id, text, mode, author);
-        if (runner.command_context.items.len == 0) return runner.agent.prompt(text);
-        // The model sees the user's shell lines first, in the user message; the user item
-        // keeps the user's own text.
-        defer runner.command_context.clearRetainingCapacity();
-        try runner.agent.prompt(try std.mem.concat(arena_state.allocator(), u8, &.{ runner.command_context.items, text }));
-    }
-
-    /// Ends the running turn. `drain`: the first queued prompt starts the next turn.
-    fn end_turn(runner: *Runner, status: protocol.TurnStatus, drain: bool) !void {
-        assert(runner.busy());
-        runner.agent_waiting = false;
-        try runner.fail_open_tools();
-        if (runner.message_id.items.len > 0) {
-            try runner.publish_agent_item(.@"item.completed", if (status == .completed) .completed else .failed);
+    const output = runner.agent.next() orelse return runner.end_turn(.completed, true);
+    switch (output) {
+        .message_start => {
+            var id_buffer: [ID_BYTES]u8 = undefined;
+            try runner.message_id.appendSlice(runner.gpa, runner.new_id(&id_buffer, "a"));
+            runner.message_text.clearRetainingCapacity();
+            runner.message_throttle = .{};
+            try runner.publish_agent_item(.@"item.started", .running);
+        },
+        .delta => |text| {
+            const offset: i64 = @intCast(runner.message_text.items.len);
+            try runner.message_text.appendSlice(runner.gpa, text);
+            _ = try runner.publish(.@"item.delta", runner.turn.items, runner.message_id
+                .items, null, protocol.ItemDeltaData{
+                .item = runner.message_id.items,
+                .field = "text",
+                .offset = offset,
+                .text = text,
+            }, null);
+            try runner.publish_message_highlights();
+        },
+        .message_end => |text| {
+            runner.last_text.clearRetainingCapacity();
+            try runner.last_text.appendSlice(runner.gpa, text);
+            runner.message_text.clearRetainingCapacity();
+            try runner.message_text.appendSlice(runner.gpa, text);
+            try runner.publish_agent_item(.@"item.completed", .completed);
             runner.message_id.clearRetainingCapacity();
             runner.message_text.clearRetainingCapacity();
-        }
-        var id_buffer: [ID_BYTES]u8 = undefined;
-        const turn = id_buffer[0..runner.turn.items.len];
-        @memcpy(turn, runner.turn.items);
-        runner.turn.clearRetainingCapacity();
-        runner.last_status = status;
-        _ = try runner.publish(.@"turn.completed", turn, null, null, protocol.TurnCompletedData{ .status = status, .usage = runner.turn_usage() }, null);
-        try runner.publish_busy();
-        if (!drain) return;
-        var entry = runner.queue.take(null) orelse return;
-        defer entry.deinit(runner.gpa);
-        // begin_turn publishes the queue without the entry.
-        try runner.begin_turn(entry.id, entry.text, entry.mode, entry.author);
-    }
-
-    /// Moves the running turn one agent output forward. A queued steer goes in at a message
-    /// boundary first.
-    pub fn step(runner: *Runner) !void {
-        if (!runner.busy()) return;
-        // A held session asks its limit again before the turn's first model call.
-        if (runner.limit_held) try runner.recheck_limit();
-        if (!runner.busy()) return;
-        // The calls before this output: a limit may end the turn here.
-        try runner.report_calls();
-        if (!runner.busy()) return;
-        if (runner.approval_request.items.len > 0) return;
-        if (runner.message_id.items.len == 0) {
-            if (runner.queue.take(.steer)) |taken| {
-                var entry = taken;
-                defer entry.deinit(runner.gpa);
-                try runner.publish_user_item(entry.id, entry.text, entry.mode, entry.author);
-                try runner.agent.steer(entry.text);
-                var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
-                defer arena_state.deinit();
-                _ = try runner.publish_queue(arena_state.allocator());
-                return;
-            }
-        }
-        const output = runner.agent.next() orelse return runner.end_turn(.completed, true);
-        switch (output) {
-            .message_start => {
+        },
+        .done => {
+            try runner.publish_run_ended();
+            try runner.end_turn(.completed, true);
+        },
+        .approval => |approval| try runner.open_approval(approval),
+        .pending => runner.agent_waiting = true,
+        .tool_start => |start| try runner.tool_started(start),
+        .tool_end => |end| try runner.tool_ended(end),
+        .notice => |text| try runner.publish_notice_item(text),
+        .warning => |text| try runner.publish_warning_item(text),
+        .failure, .ended => |text| {
+            runner.last_text.clearRetainingCapacity();
+            try runner.last_text.appendSlice(runner.gpa, text);
+            if (runner.message_id.items.len == 0) {
                 var id_buffer: [ID_BYTES]u8 = undefined;
                 try runner.message_id.appendSlice(runner.gpa, runner.new_id(&id_buffer, "a"));
                 runner.message_text.clearRetainingCapacity();
-                runner.message_throttle = .{};
                 try runner.publish_agent_item(.@"item.started", .running);
-            },
-            .delta => |text| {
-                const offset: i64 = @intCast(runner.message_text.items.len);
-                try runner.message_text.appendSlice(runner.gpa, text);
-                _ = try runner.publish(.@"item.delta", runner.turn.items, runner.message_id.items, null, protocol.ItemDeltaData{
-                    .item = runner.message_id.items,
-                    .field = "text",
-                    .offset = offset,
-                    .text = text,
-                }, null);
-                try runner.publish_message_highlights();
-            },
-            .message_end => |text| {
-                runner.last_text.clearRetainingCapacity();
-                try runner.last_text.appendSlice(runner.gpa, text);
-                runner.message_text.clearRetainingCapacity();
-                try runner.message_text.appendSlice(runner.gpa, text);
-                try runner.publish_agent_item(.@"item.completed", .completed);
-                runner.message_id.clearRetainingCapacity();
-                runner.message_text.clearRetainingCapacity();
-            },
-            .done => {
-                try runner.publish_run_ended();
-                try runner.end_turn(.completed, true);
-            },
-            .approval => |approval| try runner.open_approval(approval),
-            .pending => runner.agent_waiting = true,
-            .tool_start => |start| try runner.tool_started(start),
-            .tool_end => |end| try runner.tool_ended(end),
-            .notice => |text| try runner.publish_notice_item(text),
-            .warning => |text| try runner.publish_warning_item(text),
-            .failure, .ended => |text| {
-                runner.last_text.clearRetainingCapacity();
-                try runner.last_text.appendSlice(runner.gpa, text);
-                if (runner.message_id.items.len == 0) {
-                    var id_buffer: [ID_BYTES]u8 = undefined;
-                    try runner.message_id.appendSlice(runner.gpa, runner.new_id(&id_buffer, "a"));
-                    runner.message_text.clearRetainingCapacity();
-                    try runner.publish_agent_item(.@"item.started", .running);
-                }
-                try runner.publish_agent_item_error(.@"item.completed", .failed, text);
-                runner.message_id.clearRetainingCapacity();
-                runner.message_text.clearRetainingCapacity();
-                try runner.publish_run_ended();
-                try runner.end_turn(if (output == .ended) .interrupted else .failed, true);
-            },
-        }
+            }
+            try runner.publish_agent_item_error(.@"item.completed", .failed, text);
+            runner.message_id.clearRetainingCapacity();
+            runner.message_text.clearRetainingCapacity();
+            try runner.publish_run_ended();
+            try runner.end_turn(if (output == .ended) .interrupted else .failed, true);
+        },
     }
+}
 
-    /// Publishes one `usage` event for the model calls that the agent counted since the last
-    /// report (none: nothing), then asks the limit. A `hold`, `stop` or `refuse` ends the
-    /// running turn as interrupted with the reasons in a notice; the session has no process
-    /// to hold, so a hold ends its turn too.
-    pub fn report_calls(runner: *Runner) !void {
-        const of = runner.agent.stats();
-        const seen = runner.calls_seen;
-        const calls = calls_of(of) - calls_of(seen);
-        if (calls <= 0) return;
-        runner.calls_seen = of;
-        const priced = (of.reported + of.estimates) - (seen.reported + seen.estimates);
-        runner.last_call = .{
-            .input = of.input - seen.input,
-            .output = of.output - seen.output,
-            .cache_read = of.cache_read - seen.cache_read,
-            .cache_write = of.cache_write - seen.cache_write,
-            .cost = if (priced > 0) of.cost - seen.cost else null,
-            .calls = calls,
+/// Publishes one `usage` event for the model calls that the agent counted since the last
+/// report (none: nothing), then asks the limit. A `hold`, `stop` or `refuse` ends the
+/// running turn as interrupted with the reasons in a notice; the session has no process
+/// to hold, so a hold ends its turn too.
+pub fn report_calls(runner: *Runner) !void {
+    const of = runner.agent.stats();
+    const seen = runner.calls_seen;
+    const calls = calls_of(of) - calls_of(seen);
+    if (calls <= 0) return;
+    runner.calls_seen = of;
+    const priced = (of.reported + of.estimates) - (seen.reported + seen.estimates);
+    runner.last_call = .{
+        .input = of.input - seen.input,
+        .output = of.output - seen.output,
+        .cache_read = of.cache_read - seen.cache_read,
+        .cache_write = of.cache_write - seen.cache_write,
+        .cost = if (priced > 0) of.cost - seen.cost else null,
+        .calls = calls,
+    };
+    runner.call_reports += 1;
+    const now = runner.clock.wall_ms();
+    var run_buffer: [SESSION_PREFIX.len + SESSION_ID_BYTES_MAX]u8 = undefined;
+    const run_id = std.mem.print(&run_buffer, SESSION_PREFIX ++
+        "{s}", .{runner.session_id}) catch unreachable;
+    // The runner sees its own calls only: the session's tree total is its own.
+    const total = count_of(of);
+    const data: protocol.UsageData = .{
+        .run = run_id,
+        .session = runner.session_id,
+        .parent = "",
+        .worker = "",
+        .model = of.model,
+        .point = .call,
+        .call = runner.last_call,
+        .turns = runner.turns,
+        .wall_ms = if (runner.turn_started_ms > 0) @max(now - runner.turn_started_ms, 0) else 0,
+        .run_total = total,
+        .tree_total = total,
+    };
+    _ = try runner.publish(.@"x-ymir/usage", runner.turn_or_null(), null, null, data, null);
+    try runner.ask_limit(&data, now);
+}
+
+/// The re-check of a held session at the start of a turn: one `usage` event of point
+/// `hold` with a zero call. `continue` lets the turn go on; another decision ends it.
+fn recheck_limit(runner: *Runner) !void {
+    assert(runner.limit_held);
+    const of = runner.agent.stats();
+    const now = runner.clock.wall_ms();
+    var run_buffer: [SESSION_PREFIX.len + SESSION_ID_BYTES_MAX]u8 = undefined;
+    const run_id = std.mem.print(&run_buffer, SESSION_PREFIX ++
+        "{s}", .{runner.session_id}) catch unreachable;
+    const total = count_of(of);
+    const data: protocol.UsageData = .{
+        .run = run_id,
+        .session = runner.session_id,
+        .parent = "",
+        .worker = "",
+        .model = of.model,
+        .point = .hold,
+        .call = .{ .input = 0, .output = 0, .cache_read = 0, .cache_write = 0, .calls = 0 },
+        .turns = runner.turns,
+        .wall_ms = 0,
+        .run_total = total,
+        .tree_total = total,
+    };
+    _ = try runner.publish(.@"x-ymir/usage", runner.turn_or_null(), null, null, data, null);
+    try runner.ask_limit(&data, now);
+}
+
+/// Asks the session's limit about `data` and writes one audit row per answer. `continue`
+/// does nothing; `hold`, `stop` or `refuse` ends the running turn as interrupted with the
+/// reasons in a notice, and only `hold` makes the next turn ask again.
+fn ask_limit(runner: *Runner, data: *const protocol.UsageData, now: i64) !void {
+    const hook = runner.limit orelse {
+        runner.limit_held = false;
+        return;
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const answers = try hook.ask(arena, try limit_module.input_of(arena, .usage, null, data));
+    for (answers) |answer| {
+        limit_module.audit_write(
+            runner.project_db,
+            arena,
+            now,
+            data.run,
+            .usage,
+            answer,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => std.log.warn(
+                "limit: the audit row of {s} was not written: {t}",
+                .{ data.run, err },
+            ),
         };
-        runner.call_reports += 1;
-        const now = runner.clock.wall_ms();
-        var run_buffer: [SESSION_PREFIX.len + SESSION_ID_BYTES_MAX]u8 = undefined;
-        const run_id = std.fmt.bufPrint(&run_buffer, SESSION_PREFIX ++ "{s}", .{runner.session_id}) catch unreachable;
-        // The runner sees its own calls only: the session's tree total is its own.
-        const total = count_of(of);
-        const data: protocol.UsageData = .{
-            .run = run_id,
-            .session = runner.session_id,
-            .parent = "",
-            .worker = "",
-            .model = of.model,
-            .point = .call,
-            .call = runner.last_call,
-            .turns = runner.turns,
-            .wall_ms = if (runner.turn_started_ms > 0) @max(now - runner.turn_started_ms, 0) else 0,
-            .run_total = total,
-            .tree_total = total,
-        };
-        _ = try runner.publish(.@"x-ymir/usage", runner.turn_or_null(), null, null, data, null);
-        try runner.ask_limit(&data, now);
     }
-
-    /// The re-check of a held session at the start of a turn: one `usage` event of point
-    /// `hold` with a zero call. `continue` lets the turn go on; another decision ends it.
-    fn recheck_limit(runner: *Runner) !void {
-        assert(runner.limit_held);
-        const of = runner.agent.stats();
-        const now = runner.clock.wall_ms();
-        var run_buffer: [SESSION_PREFIX.len + SESSION_ID_BYTES_MAX]u8 = undefined;
-        const run_id = std.fmt.bufPrint(&run_buffer, SESSION_PREFIX ++ "{s}", .{runner.session_id}) catch unreachable;
-        const total = count_of(of);
-        const data: protocol.UsageData = .{
-            .run = run_id,
-            .session = runner.session_id,
-            .parent = "",
-            .worker = "",
-            .model = of.model,
-            .point = .hold,
-            .call = .{ .input = 0, .output = 0, .cache_read = 0, .cache_write = 0, .calls = 0 },
-            .turns = runner.turns,
-            .wall_ms = 0,
-            .run_total = total,
-            .tree_total = total,
-        };
-        _ = try runner.publish(.@"x-ymir/usage", runner.turn_or_null(), null, null, data, null);
-        try runner.ask_limit(&data, now);
+    const decision = limit_module.strictest(answers);
+    runner.limit_held = decision == .hold;
+    switch (decision) {
+        .@"continue" => return,
+        .hold, .stop, .refuse => {},
     }
+    if (!runner.busy() or !runner.agent.abort()) return;
+    try runner.cancel_approval();
+    const text = try arena.print(
+        "[ymir limit] {s}",
+        .{try limit_module.reasons_text(arena, answers)},
+    );
+    try runner.publish_notice_item(text);
+    runner.last_text.clearRetainingCapacity();
+    try runner.last_text.appendSlice(runner.gpa, text);
+    try runner.end_turn(.interrupted, true);
+}
 
-    /// Asks the session's limit about `data` and writes one audit row per answer. `continue`
-    /// does nothing; `hold`, `stop` or `refuse` ends the running turn as interrupted with the
-    /// reasons in a notice, and only `hold` makes the next turn ask again.
-    fn ask_limit(runner: *Runner, data: *const protocol.UsageData, now: i64) !void {
-        const hook = runner.limit orelse {
-            runner.limit_held = false;
-            return;
-        };
-        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        const answers = try hook.ask(arena, try limit_module.input_of(arena, .usage, null, data));
-        for (answers) |answer| {
-            limit_module.audit_write(runner.project_db, arena, now, data.run, .usage, answer) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => std.log.warn("limit: the audit row of {s} was not written: {t}", .{ data.run, err }),
-            };
-        }
-        const decision = limit_module.strictest(answers);
-        runner.limit_held = decision == .hold;
-        switch (decision) {
-            .@"continue" => return,
-            .hold, .stop, .refuse => {},
-        }
-        if (!runner.busy() or !runner.agent.abort()) return;
-        try runner.cancel_approval();
-        const text = try std.fmt.allocPrint(arena, "[ymir limit] {s}", .{try limit_module.reasons_text(arena, answers)});
-        try runner.publish_notice_item(text);
-        runner.last_text.clearRetainingCapacity();
-        try runner.last_text.appendSlice(runner.gpa, text);
-        try runner.end_turn(.interrupted, true);
-    }
+// Approvals
 
-    // Approvals
+const TITLE_BYTES_MAX = 128;
+/// The mode's card: the call runs once or not.
+const APPROVAL_DECISIONS = [_]protocol.ApprovalDecision{ .once, .deny };
+/// A policy rule's card: a select of these options, each with its decision.
+const POLICY_OPTIONS = [_][]const u8{
+    "Allow once",
+    "Allow for this session",
+    "Always in this project",
+    "Deny",
+};
+const POLICY_DECISIONS = [_]protocol.ApprovalDecision{ .once, .session, .project, .deny };
+comptime {
+    assert(POLICY_OPTIONS.len == POLICY_DECISIONS.len);
+}
+/// The bytes of the asked actions that one card keeps.
+const ASKED_BYTES_MAX = 64 << 10;
 
-    const TITLE_BYTES_MAX = 128;
-    /// The mode's card: the call runs once or not.
-    const APPROVAL_DECISIONS = [_]protocol.ApprovalDecision{ .once, .deny };
-    /// A policy rule's card: a select of these options, each with its decision.
-    const POLICY_OPTIONS = [_][]const u8{ "Allow once", "Allow for this session", "Always in this project", "Deny" };
-    const POLICY_DECISIONS = [_]protocol.ApprovalDecision{ .once, .session, .project, .deny };
-    comptime {
-        assert(POLICY_OPTIONS.len == POLICY_DECISIONS.len);
-    }
-    /// The bytes of the asked actions that one card keeps.
-    const ASKED_BYTES_MAX = 64 << 10;
-
-    /// Opens the user's card for a tool call: `request.opened`, then a request to the host,
-    /// which sends it to the drive clients. The mode's ask is `request/approval` (once or
-    /// deny); a policy rule's ask is a `request/dialog` select that also offers the session
-    /// and project grants.
-    fn open_approval(runner: *Runner, approval: agent_module.Approval) !void {
-        assert(runner.approval_request.items.len == 0);
-        var id_buffer: [ID_BYTES]u8 = undefined;
-        try runner.approval_request.appendSlice(runner.gpa, runner.new_id(&id_buffer, "rq"));
-        errdefer runner.approval_request.clearRetainingCapacity();
-        runner.approval_call.clearRetainingCapacity();
-        try runner.approval_call.appendSlice(runner.gpa, approval.call_id);
-        runner.approval_audit = approval.audit_id;
-        runner.approval_dialog = approval.policy.len > 0;
-        runner.approval_asked.clearRetainingCapacity();
-        if (approval.asked.len <= ASKED_BYTES_MAX) try runner.approval_asked.appendSlice(runner.gpa, approval.asked);
-        runner.rpc_count += 1;
-        runner.approval_rpc = runner.rpc_count;
-        // The card's title names the tool, as clients show it ("Allow write?").
-        var title_buffer: [TITLE_BYTES_MAX]u8 = undefined;
-        const title = if (approval.tool.len > 0)
-            std.fmt.bufPrint(&title_buffer, "Allow {s}?", .{approval.tool}) catch "Allow the tool call?"
-        else
-            "Allow the tool call?";
-        // The card names the tool item that waits on it (null: the call has no item).
-        const item = runner.open_tool_item(approval.call_id);
-        if (!runner.approval_dialog) {
-            const request: protocol.Request = .{
-                .request = runner.approval_request.items,
-                .session = runner.session_id,
-                .item = item,
-                .kind = .tool,
-                .reason = approval.what,
-                .title = title,
-                .message = approval.what,
-                .available_decisions = &APPROVAL_DECISIONS,
-            };
-            _ = try runner.publish(.@"request.opened", runner.turn_or_null(), item, null, request, null);
-            try event.write_request(runner.out, runner.approval_rpc, "request/approval", request);
-            try runner.out.writeByte('\n');
-            return;
-        }
-        const text = try std.fmt.allocPrint(runner.gpa, "{s}\n\n{s}\n\n{s}", .{ title, approval.what, approval.policy });
-        defer runner.gpa.free(text);
+/// Opens the user's card for a tool call: `request.opened`, then a request to the host,
+/// which sends it to the drive clients. The mode's ask is `request/approval` (once or
+/// deny); a policy rule's ask is a `request/dialog` select that also offers the session
+/// and project grants.
+fn open_approval(runner: *Runner, approval: agent_module.Approval) !void {
+    assert(runner.approval_request.items.len == 0);
+    var id_buffer: [ID_BYTES]u8 = undefined;
+    try runner.approval_request.appendSlice(runner.gpa, runner.new_id(&id_buffer, "rq"));
+    errdefer runner.approval_request.clearRetainingCapacity();
+    runner.approval_call.clearRetainingCapacity();
+    try runner.approval_call.appendSlice(runner.gpa, approval.call_id);
+    runner.approval_audit = approval.audit_id;
+    runner.approval_dialog = approval.policy.len > 0;
+    runner.approval_asked.clearRetainingCapacity();
+    if (approval.asked.len <= ASKED_BYTES_MAX)
+        try runner.approval_asked.appendSlice(runner.gpa, approval.asked);
+    runner.rpc_count += 1;
+    runner.approval_rpc = runner.rpc_count;
+    // The card's title names the tool, as clients show it ("Allow write?").
+    var title_buffer: [TITLE_BYTES_MAX]u8 = undefined;
+    const title = if (approval.tool.len > 0)
+        std.mem.print(&title_buffer, "Allow {s}?", .{approval.tool}) catch "Allow the tool call?"
+    else
+        "Allow the tool call?";
+    // The card names the tool item that waits on it (null: the call has no item).
+    const item = runner.open_tool_item(approval.call_id);
+    if (!runner.approval_dialog) {
         const request: protocol.Request = .{
             .request = runner.approval_request.items,
             .session = runner.session_id,
             .item = item,
-            .kind = .select,
-            .title = text,
-            .options = &POLICY_OPTIONS,
+            .kind = .tool,
+            .reason = approval.what,
+            .title = title,
+            .message = approval.what,
+            .available_decisions = &APPROVAL_DECISIONS,
         };
-        _ = try runner.publish(.@"request.opened", runner.turn_or_null(), item, null, request, null);
-        try event.write_request(runner.out, runner.approval_rpc, "request/dialog", request);
+        _ = try runner.publish(
+            .@"request.opened",
+            runner.turn_or_null(),
+            item,
+            null,
+            request,
+            null,
+        );
+        try event.write_request(runner.out, runner.approval_rpc, "request/approval", request);
         try runner.out.writeByte('\n');
+        return;
     }
+    const text = try runner.gpa.print(
+        "{s}\n\n{s}\n\n{s}",
+        .{ title, approval.what, approval.policy },
+    );
+    defer runner.gpa.free(text);
+    const request: protocol.Request = .{
+        .request = runner.approval_request.items,
+        .session = runner.session_id,
+        .item = item,
+        .kind = .select,
+        .title = text,
+        .options = &POLICY_OPTIONS,
+    };
+    _ = try runner.publish(.@"request.opened", runner.turn_or_null(), item, null, request, null);
+    try event.write_request(runner.out, runner.approval_rpc, "request/dialog", request);
+    try runner.out.writeByte('\n');
+}
 
-    /// The decision of a policy card's option; null: not an option.
-    fn option_decision(option: []const u8) ?protocol.ApprovalDecision {
-        for (POLICY_OPTIONS, POLICY_DECISIONS) |item, decision| {
-            if (std.mem.eql(u8, item, option)) return decision;
-        }
+/// The decision of a policy card's option; null: not an option.
+fn option_decision(option: []const u8) ?protocol.ApprovalDecision {
+    for (POLICY_OPTIONS, POLICY_DECISIONS) |item, decision| {
+        if (std.mem.eql(u8, item, option)) return decision;
+    }
+    return null;
+}
+
+/// The answer to a policy card: a `DialogResult` (a cancelled select is a deny) or a
+/// decision name. Null: neither.
+fn dialog_decision(arena: std.mem.Allocator, json: []const u8) ?protocol.ApprovalDecision {
+    if (codec.decode(
+        protocol.ApprovalDecision,
+        arena,
+        json,
+        null,
+    )) |decision| return decision else |_| {}
+    const Answer = struct { value: ?[]const u8 = null, cancelled: bool = false };
+    const answer = codec.decode(Answer, arena, json, null) catch return null;
+    if (answer.cancelled) return .deny;
+    return option_decision(answer.value orelse return null);
+}
+
+/// Resolves the open approval: `request.resolved`, the audit answer, then the agent goes
+/// on. Returns the event's seq.
+fn resolve_approval(
+    runner: *Runner,
+    decision: protocol.ApprovalDecision,
+    author: protocol.Author,
+    answer_agent: bool,
+) !i64 {
+    assert(runner.approval_request.items.len > 0);
+    if (!runner.approval_dialog) assert(decision != .session and decision != .project);
+    // An approval resolves with the decision's name, a dialog with its `DialogResult`.
+    var decision_buffer: [64]u8 = undefined;
+    const decision_json = if (!runner.approval_dialog)
+        std.mem.print(&decision_buffer, "\"{s}\"", .{@tagName(decision)}) catch unreachable
+    else if (decision == .cancel)
+        "{\"cancelled\":true}"
+    else
+        std.mem.print(
+            &decision_buffer,
+            "{{\"value\":\"{s}\"}}",
+            .{dialog_option(decision)},
+        ) catch unreachable;
+    const seq = try runner.publish(.@"request.resolved", runner
+        .turn_or_null(), null, author, protocol.RequestResolvedData{
+        .request = runner.approval_request.items,
+        .decision = .{ .json = decision_json },
+        .author = author,
+    }, null);
+    if (runner.approval_audit != 0) {
+        // Best effort, as every audit write: a lost answer loses nothing else.
+        audit.write_answer(
+            runner.writer.db,
+            runner.approval_audit,
+            audit_answer(decision),
+            author.id,
+            runner.clock.wall_ms(),
+        ) catch |err| std.log.warn("runner: the audit answer was not written: {t}", .{err});
+    }
+    runner.resolved_request.clearRetainingCapacity();
+    try runner.resolved_request.appendSlice(runner.gpa, runner.approval_request.items);
+    runner.approval_request.clearRetainingCapacity();
+    runner.approval_audit = 0;
+    if (decision == .session or decision == .project) try runner.store_grants(decision, author);
+    runner.approval_asked.clearRetainingCapacity();
+    if (runner.approval_row != 0) {
+        runner.answer_row(decision);
+        return seq;
+    }
+    const allow = decision == .once or decision == .session or decision == .project;
+    // A user's shell line waits for this card: it runs, or it ends denied.
+    if (runner.user_command) |command| if (command.slot == null) {
+        if (allow)
+            try runner.start_command()
+        else
+            try runner.end_command(.failed, COMMAND_DENIED, null);
+        return seq;
+    };
+    if (answer_agent) runner.agent.answer(runner.approval_call.items, allow);
+    return seq;
+}
+
+/// A session or project answer: the asked actions go to the policy check at once, then to
+/// `policy_grants` in the session or the project local settings file, so a later runner
+/// keeps them. A file that does not load or write keeps the grants for this runner only.
+fn store_grants(
+    runner: *Runner,
+    decision: protocol.ApprovalDecision,
+    author: protocol.Author,
+) !void {
+    assert(decision == .session or decision == .project);
+    var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var asked: std.ArrayList([]const u8) = .empty;
+    var parts = std.mem.tokenizeScalar(u8, runner.approval_asked.items, 0);
+    while (parts.next()) |entry| {
+        if (asked.items.len >= GRANTS_MAX) break;
+        try runner.grants.grant(entry);
+        try asked.append(arena, entry);
+    }
+    if (asked.items.len == 0) return;
+    const layer: table.Layer = if (decision == .project) .project else .session;
+    const path = runner.settings_files.of(layer) orelse return;
+    // The layer's own list first, then the new entries, each once.
+    var own = layers.empty_stack();
+    own.set(layer, runner.settings.stack.get(layer));
+    var entries: std.ArrayList([]const u8) = .empty;
+    try entries.appendSlice(arena, try layers.grants_of(arena, &own, GRANTS_KEY));
+    for (asked.items) |entry| {
+        if (entries.items.len >= GRANTS_MAX) break;
+        var known = false;
+        for (entries.items) |item| known = known or std.mem.eql(u8, item, entry);
+        if (!known) try entries.append(arena, entry);
+    }
+    var json: std.Io.Writer.Allocating = .init(arena);
+    try json.writer.writeByte('[');
+    for (entries.items, 0..) |entry, index| {
+        if (index > 0) try json.writer.writeByte(',');
+        try codec.write_string(&json.writer, entry);
+    }
+    try json.writer.writeByte(']');
+    const pairs = [_]files.Pair{.{ .key = GRANTS_KEY, .value = json.written() }};
+    switch (try files.write_checked(arena, runner.io, std.Io.Dir.cwd(), path, &pairs, null)) {
+        .refused, .unchanged => return,
+        .written => |members| try runner.settings_written(layer, path, members, false),
+    }
+    runner.settings_rev += 1;
+    _ = try runner.publish(.@"settings.updated", runner.turn_or_null(), null, author, protocol
+        .SettingsUpdatedData{
+        .scope = if (layer == .project) .project else .session,
+        .key = GRANTS_KEY,
+        .value = .{ .json = json.written() },
+        .rev = runner.settings_rev,
+        .stored = true,
+    }, null);
+}
+
+fn dialog_option(decision: protocol.ApprovalDecision) []const u8 {
+    for (POLICY_OPTIONS, POLICY_DECISIONS) |item, known| {
+        if (known == decision) return item;
+    }
+    unreachable;
+}
+
+/// The user's answer to the worker's row of the open card: once allows the call, deny
+/// denies it; a cancel gives the row back, so the next watch opens a new card.
+fn answer_row(runner: *Runner, decision: protocol.ApprovalDecision) void {
+    const id = runner.approval_row;
+    assert(id != 0);
+    runner.approval_row = 0;
+    var holder_buffer: [RECIPIENT_BYTES]u8 = undefined;
+    const holder = recipient_of(&holder_buffer, runner.session_id);
+    const done = switch (decision) {
+        .cancel => approval_module.release(runner.project_db, id, holder),
+        .once => approval_module.answer(
+            runner.project_db,
+            runner.clock.wall_ms(),
+            id,
+            holder,
+            .allow_once,
+            "",
+            .user,
+        ),
+        .deny, .session, .project => approval_module.answer(
+            runner.project_db,
+            runner.clock.wall_ms(),
+            id,
+            holder,
+            .deny,
+            "",
+            .user,
+        ),
+    };
+    if (done) |_| {} else |err| std.log.warn(
+        "runner: the answer to approval {d} was not written: {t}",
+        .{ id, err },
+    );
+}
+
+/// Serves the worker approvals this session holds, at most once per `ORACLE_CHECK_MS`:
+/// its policy answers them, an ask goes on up the chain, and at the top a row only the
+/// user can answer opens the card (one at a time). A failed read changes nothing.
+pub fn approval_watch(runner: *Runner) !void {
+    const server = runner.approvals orelse return;
+    if (runner.oracle_source.len > 0 or runner.approval_request.items.len > 0) return;
+    const now = runner.clock.wall_ms();
+    if (runner.approval_checked_ms != 0 and
+        now - runner.approval_checked_ms < ORACLE_CHECK_MS) return;
+    runner.approval_checked_ms = now;
+    var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A worker holds as its run id under its parent; a session as `sup:<id>`, at the top.
+    var parent_buffer: [approval_module.ID_BYTES_MAX]u8 = undefined;
+    const parent = approval_module.parent_of(
+        runner.project_db,
+        &parent_buffer,
+        runner.session_id,
+    ) catch return;
+    var holder_buffer: [RECIPIENT_BYTES]u8 = undefined;
+    const holder = if (parent != null)
+        runner.session_id
+    else
+        recipient_of(&holder_buffer, runner.session_id);
+    const for_user = server.serve_rows(
+        runner.project_db,
+        arena,
+        now,
+        holder,
+        parent orelse "",
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return,
+    };
+    if (for_user.len == 0) return;
+    for (for_user[1..]) |item| {
+        if (approval_module.release(
+            runner.project_db,
+            item.row.id,
+            holder,
+        )) |_| {} else |err| std.log.warn(
+            "runner: approval {d} was not given back: {t}",
+            .{ item.row.id, err },
+        );
+    }
+    const first = for_user[0];
+    try runner.open_approval(.{
+        .call_id = first.body.call,
+        .tool = first.body.tool,
+        .what = try approval_module.card_text(arena, first.row.origin, first.body, first.rule),
+    });
+    runner.approval_row = first.row.id;
+}
+
+/// The turn ends while its approval is open: the request resolves as cancelled. The
+/// agent's turn is already aborted, so it gets no answer.
+fn cancel_approval(runner: *Runner) !void {
+    if (runner.approval_request.items.len == 0) return;
+    _ = try runner.resolve_approval(.cancel, LOCAL_AUTHOR, false);
+}
+
+fn audit_answer(decision: protocol.ApprovalDecision) audit.Answer {
+    return switch (decision) {
+        .once => .allow_once,
+        .session => .allow_session,
+        .project => .allow_project,
+        .deny, .cancel => .deny,
+    };
+}
+
+/// The host's reply to `request/approval`: the first client answer, with its author. An
+/// error reply cancels the request.
+fn approval_reply(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    if (runner.approval_request.items.len == 0) return;
+    const id = std.fmt.parseInt(u64, message.id.json, 10) catch return;
+    if (id != runner.approval_rpc) return;
+    if (message.@"error" != null or message.result.json.len == 0) {
+        _ = try runner.resolve_approval(.cancel, LOCAL_AUTHOR, true);
+        return;
+    }
+    if (runner.approval_dialog) {
+        // A select's answer: an option; any other value is a deny, as a cancelled select.
+        const Answer = struct { value: ?[]const u8 = null, cancelled: bool =
+            false,
+            author: ?protocol.Author = null };
+        const answer = codec.decode(
+            Answer,
+            arena,
+            message.result.json,
+            null,
+        ) catch Answer{ .cancelled = true };
+        const decision = if (answer.value) |value| option_decision(value) orelse .deny else .deny;
+        _ = try runner.resolve_approval(decision, answer.author orelse LOCAL_AUTHOR, true);
+        return;
+    }
+    const Answer = struct { decision: protocol.ApprovalDecision, author: ?protocol.Author = null };
+    const answer = codec.decode(
+        Answer,
+        arena,
+        message.result.json,
+        null,
+    ) catch Answer{ .decision = .cancel };
+    // The mode's card offers no grant: a session or project answer is a deny.
+    const decision: protocol.ApprovalDecision = switch (answer.decision) {
+        .session, .project => .deny,
+        else => answer.decision,
+    };
+    _ = try runner.resolve_approval(decision, answer.author orelse LOCAL_AUTHOR, true);
+}
+
+// The question card
+
+/// ask_user{}'s card: a posted card opens as a `request/dialog` select whose title is
+/// ASK_TITLE and the questions; a card whose call stopped waiting resolves as cancelled.
+pub fn ask_poll(runner: *Runner) !void {
+    const card = runner.ask_card orelse return;
+    var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    if (card.take_withdrawn()) {
+        if (runner.ask_request.items.len > 0)
+            _ = try runner.resolve_ask(arena, .{ .value = null }, LOCAL_AUTHOR);
+        return;
+    }
+    if (runner.ask_request.items.len > 0) return;
+    const questions = try card.take_posted(arena) orelse return;
+    var id_buffer: [ID_BYTES]u8 = undefined;
+    try runner.ask_request.appendSlice(runner.gpa, runner.new_id(&id_buffer, "rq"));
+    runner.rpc_count += 1;
+    runner.ask_rpc = runner.rpc_count;
+    const request: protocol.Request = .{
+        .request = runner.ask_request.items,
+        .session = runner.session_id,
+        .kind = .select,
+        .title = try std.mem.concat(arena, u8, &.{ ask_card_module.ASK_TITLE, questions }),
+    };
+    _ = try runner.publish(.@"request.opened", runner.turn_or_null(), null, null, request, null);
+    try event.write_request(runner.out, runner.ask_rpc, "request/dialog", request);
+    try runner.out.writeByte('\n');
+}
+
+/// A select's answer to the card: the answers (the value as sent, or the text of a string
+/// value); null value: cancelled.
+const AskAnswer = struct { value: ?[]const u8, author: ?protocol.Author = null };
+
+/// The answer of a `DialogResult`; null: not one.
+fn ask_answer_of(arena: std.mem.Allocator, json: []const u8) ?AskAnswer {
+    const Result = struct { value: codec.Raw = .{}, cancelled: bool =
+        false,
+        author: ?protocol.Author = null };
+    const result = codec.decode(Result, arena, json, null) catch return null;
+    const value = result.value.json;
+    if (result.cancelled or value.len == 0 or
+        std.mem.eql(u8, value, "null")) return .{ .value = null, .author = result.author };
+    if (value[0] != '"') return .{ .value = value, .author = result.author };
+    const text = codec.decode([]const u8, arena, value, null) catch return null;
+    return .{ .value = text, .author = result.author };
+}
+
+fn is_ask_reply(runner: *const Runner, message: envelope.Message) bool {
+    if (runner.ask_request.items.len == 0) return false;
+    const id = std.fmt.parseInt(u64, message.id.json, 10) catch return false;
+    return id == runner.ask_rpc;
+}
+
+/// The host's reply to the card's `request/dialog`; an error reply cancels it.
+fn ask_reply(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    const failed = message.@"error" != null or message.result.json.len == 0;
+    const answer = if (failed) AskAnswer{ .value = null } else ask_answer_of(
+        arena,
+        message.result.json,
+    ) orelse AskAnswer{ .value = null };
+    _ = try runner.resolve_ask(arena, answer, answer.author orelse LOCAL_AUTHOR);
+}
+
+/// Resolves the open card: `request.resolved`, then the waiting call gets the answer.
+/// Returns the event's seq.
+fn resolve_ask(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    answer: AskAnswer,
+    author: protocol.Author,
+) !i64 {
+    assert(runner.ask_request.items.len > 0);
+    var decision: std.Io.Writer.Allocating = .init(arena);
+    if (answer.value) |value| {
+        try decision.writer.writeAll("{\"value\":");
+        try codec.write_string(&decision.writer, value);
+        try decision.writer.writeByte('}');
+    } else try decision.writer.writeAll("{\"cancelled\":true}");
+    const seq = try runner.publish(.@"request.resolved", runner
+        .turn_or_null(), null, author, protocol.RequestResolvedData{
+        .request = runner.ask_request.items,
+        .decision = .{ .json = decision.written() },
+        .author = author,
+    }, null);
+    runner.resolved_request.clearRetainingCapacity();
+    try runner.resolved_request.appendSlice(runner.gpa, runner.ask_request.items);
+    runner.ask_request.clearRetainingCapacity();
+    const card = runner.ask_card orelse return seq;
+    const value = answer.value orelse {
+        try card.resolve(null);
+        return seq;
+    };
+    try card.resolve(if (value.len <= ask_card_module.ANSWER_BYTES_MAX) value else null);
+    return seq;
+}
+
+// The backlog
+
+/// The backlog's project key: the project id, or the root when the project has none.
+pub fn backlog_project(runner: *const Runner) []const u8 {
+    return if (runner.project_id.len > 0) runner.project_id else runner.root;
+}
+
+/// planner.db of the state folder, opened at the first backlog call; null after an error
+/// reply.
+fn backlog_open(runner: *Runner, arena: std.mem.Allocator, id: codec.Raw) !?store.Db {
+    if (runner.backlog_db) |db| return db;
+    if (runner.state_root.len == 0) {
+        try runner.reply_unsupported(id, "x-ymir/backlog", "this runner has no state folder");
         return null;
     }
+    const path = try arena.dupeSentinel(u8, try std.fs.path.join(
+        arena,
+        &.{ runner.state_root, "planner.db" },
+    ), 0);
+    var refusal: store.Refusal = .{};
+    runner.backlog_db = store.open(.planner, path, .read_write, &refusal) catch |err| {
+        try runner.reply_kind(id, .internal, try arena.print(
+            "backlog: planner.db did not open: {t}",
+            .{err},
+        ));
+        return null;
+    };
+    return runner.backlog_db;
+}
 
-    /// The answer to a policy card: a `DialogResult` (a cancelled select is a deny) or a
-    /// decision name. Null: neither.
-    fn dialog_decision(arena: std.mem.Allocator, json: []const u8) ?protocol.ApprovalDecision {
-        if (codec.decode(protocol.ApprovalDecision, arena, json, null)) |decision| return decision else |_| {}
-        const Answer = struct { value: ?[]const u8 = null, cancelled: bool = false };
-        const answer = codec.decode(Answer, arena, json, null) catch return null;
-        if (answer.cancelled) return .deny;
-        return option_decision(answer.value orelse return null);
+fn backlog_failed(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    id: codec.Raw,
+    err: backlog_module.Error,
+) !void {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    return runner.reply_kind(id, .internal, try arena.print("backlog: {t}", .{err}));
+}
+
+fn backlog_refused(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    id: codec.Raw,
+    refusal: backlog_module.Refusal,
+    item: i64,
+) !void {
+    return switch (refusal) {
+        .no_item => runner.reply_kind(id, .not_found, try arena.print("no backlog item #{d}; " ++
+            "x-ymir/backlog/list gives the items (state open, approved, rejected, done, blocked " ++
+            "or all)", .{item})),
+        .empty_text, .too_long => runner.reply_kind(id, .invalid_params, refusal.text()),
+    };
+}
+
+/// `x-ymir/backlog/list`: one item by id, or the items of a state (default: open and
+/// approved), newest first.
+fn backlog_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    const params = try runner.params_of(protocol.XBacklogListParams, arena, message) orelse return;
+    const db = try runner.backlog_open(arena, message.id) orelse return;
+    const project = runner.backlog_project();
+    if (params.id) |item_id| {
+        const found = backlog_module.get(db, arena, project, item_id) catch |err|
+            return runner.backlog_failed(arena, message.id, err);
+        const item = found orelse return runner.backlog_refused(
+            arena,
+            message.id,
+            .no_item,
+            item_id,
+        );
+        return runner.reply(message.id, protocol.XBacklogListResult{ .items = &.{item} });
     }
+    const asked = params.limit orelse backlog_module.LIST_MAX;
+    if (asked < 1) return runner.reply_path(message.id, "limit", "limit: at least 1");
+    const limit: u32 = @intCast(@min(asked, backlog_module.LIST_MAX));
+    const items = backlog_module.list(
+        db,
+        arena,
+        project,
+        params.state,
+        limit,
+    ) catch |err| return runner.backlog_failed(arena, message.id, err);
+    try runner.reply(message.id, protocol.XBacklogListResult{ .items = items });
+}
 
-    /// Resolves the open approval: `request.resolved`, the audit answer, then the agent goes
-    /// on. Returns the event's seq.
-    fn resolve_approval(runner: *Runner, decision: protocol.ApprovalDecision, author: protocol.Author, answer_agent: bool) !i64 {
-        assert(runner.approval_request.items.len > 0);
-        if (!runner.approval_dialog) assert(decision != .session and decision != .project);
-        // An approval resolves with the decision's name, a dialog with its `DialogResult`.
-        var decision_buffer: [64]u8 = undefined;
-        const decision_json = if (!runner.approval_dialog)
-            std.fmt.bufPrint(&decision_buffer, "\"{s}\"", .{@tagName(decision)}) catch unreachable
-        else if (decision == .cancel)
-            "{\"cancelled\":true}"
-        else
-            std.fmt.bufPrint(&decision_buffer, "{{\"value\":\"{s}\"}}", .{dialog_option(decision)}) catch unreachable;
-        const seq = try runner.publish(.@"request.resolved", runner.turn_or_null(), null, author, protocol.RequestResolvedData{
-            .request = runner.approval_request.items,
-            .decision = .{ .json = decision_json },
-            .author = author,
-        }, null);
-        if (runner.approval_audit != 0) {
-            // Best effort, as every audit write: a lost answer loses nothing else.
-            audit.write_answer(runner.writer.db, runner.approval_audit, audit_answer(decision), author.id, runner.clock.wall_ms()) catch |err| std.log.warn("runner: the audit answer was not written: {t}", .{err});
-        }
-        runner.resolved_request.clearRetainingCapacity();
-        try runner.resolved_request.appendSlice(runner.gpa, runner.approval_request.items);
-        runner.approval_request.clearRetainingCapacity();
-        runner.approval_audit = 0;
-        if (decision == .session or decision == .project) try runner.store_grants(decision, author);
-        runner.approval_asked.clearRetainingCapacity();
-        if (runner.approval_row != 0) {
-            runner.answer_row(decision);
-            return seq;
-        }
-        const allow = decision == .once or decision == .session or decision == .project;
-        // A user's shell line waits for this card: it runs, or it ends denied.
-        if (runner.user_command) |command| if (command.slot == null) {
-            if (allow) try runner.start_command() else try runner.end_command(.failed, COMMAND_DENIED, null);
-            return seq;
-        };
-        if (answer_agent) runner.agent.answer(runner.approval_call.items, allow);
-        return seq;
-    }
+/// `x-ymir/backlog/answer`: the user's verdict and answer. Only a client sends it; no agent
+/// tool sets an answer.
+fn backlog_answer(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    const params = try runner.params_of(
+        protocol.XBacklogAnswerParams,
+        arena,
+        message,
+    ) orelse return;
+    const db = try runner.backlog_open(arena, message.id) orelse return;
+    const given: backlog_module.Answer = .{
+        .verdict = params.state,
+        .text = params.answer,
+        .ref = params.answer_ref,
+    };
+    const result = backlog_module.answer(
+        db,
+        runner.backlog_project(),
+        params.id,
+        given,
+        runner.clock.wall_ms(),
+    ) catch |err| return runner.backlog_failed(arena, message.id, err);
+    if (result == .refused)
+        return runner.backlog_refused(arena, message.id, result.refused, params.id);
+    return runner.backlog_changed(arena, message.id, .answered, params.id);
+}
 
-    /// A session or project answer: the asked actions go to the policy check at once, then to
-    /// `policy_grants` in the session or the project local settings file, so a later runner
-    /// keeps them. A file that does not load or write keeps the grants for this runner only.
-    fn store_grants(runner: *Runner, decision: protocol.ApprovalDecision, author: protocol.Author) !void {
-        assert(decision == .session or decision == .project);
-        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        var asked: std.ArrayList([]const u8) = .empty;
-        var parts = std.mem.tokenizeScalar(u8, runner.approval_asked.items, 0);
-        while (parts.next()) |entry| {
-            if (asked.items.len >= GRANTS_MAX) break;
-            try runner.grants.grant(entry);
-            try asked.append(arena, entry);
-        }
-        if (asked.items.len == 0) return;
-        const layer: table.Layer = if (decision == .project) .project else .session;
-        const path = runner.settings_files.of(layer) orelse return;
-        // The layer's own list first, then the new entries, each once.
-        var own = layers.empty_stack();
-        own.set(layer, runner.settings.stack.get(layer));
-        var entries: std.ArrayList([]const u8) = .empty;
-        try entries.appendSlice(arena, try layers.grants_of(arena, &own, GRANTS_KEY));
-        for (asked.items) |entry| {
-            if (entries.items.len >= GRANTS_MAX) break;
-            var known = false;
-            for (entries.items) |item| known = known or std.mem.eql(u8, item, entry);
-            if (!known) try entries.append(arena, entry);
-        }
-        var json: std.Io.Writer.Allocating = .init(arena);
-        try json.writer.writeByte('[');
-        for (entries.items, 0..) |entry, index| {
-            if (index > 0) try json.writer.writeByte(',');
-            try codec.write_string(&json.writer, entry);
-        }
-        try json.writer.writeByte(']');
-        const pairs = [_]files.Pair{.{ .key = GRANTS_KEY, .value = json.written() }};
-        switch (try files.write_checked(arena, runner.io, std.Io.Dir.cwd(), path, &pairs, null)) {
-            .refused, .unchanged => return,
-            .written => |members| try runner.settings_written(layer, path, members, false),
-        }
-        runner.settings_rev += 1;
-        _ = try runner.publish(.@"settings.updated", runner.turn_or_null(), null, author, protocol.SettingsUpdatedData{
-            .scope = if (layer == .project) .project else .session,
-            .key = GRANTS_KEY,
-            .value = .{ .json = json.written() },
-            .rev = runner.settings_rev,
-            .stored = true,
-        }, null);
-    }
-
-    fn dialog_option(decision: protocol.ApprovalDecision) []const u8 {
-        for (POLICY_OPTIONS, POLICY_DECISIONS) |item, known| {
-            if (known == decision) return item;
-        }
-        unreachable;
-    }
-
-    /// The user's answer to the worker's row of the open card: once allows the call, deny
-    /// denies it; a cancel gives the row back, so the next watch opens a new card.
-    fn answer_row(runner: *Runner, decision: protocol.ApprovalDecision) void {
-        const id = runner.approval_row;
-        assert(id != 0);
-        runner.approval_row = 0;
-        var holder_buffer: [RECIPIENT_BYTES]u8 = undefined;
-        const holder = recipient_of(&holder_buffer, runner.session_id);
-        const done = switch (decision) {
-            .cancel => approval_module.release(runner.project_db, id, holder),
-            .once => approval_module.answer(runner.project_db, runner.clock.wall_ms(), id, holder, .allow_once, "", .user),
-            .deny, .session, .project => approval_module.answer(runner.project_db, runner.clock.wall_ms(), id, holder, .deny, "", .user),
-        };
-        if (done) |_| {} else |err| std.log.warn("runner: the answer to approval {d} was not written: {t}", .{ id, err });
-    }
-
-    /// Serves the worker approvals this session holds, at most once per `ORACLE_CHECK_MS`:
-    /// its policy answers them, an ask goes on up the chain, and at the top a row only the
-    /// user can answer opens the card (one at a time). A failed read changes nothing.
-    pub fn approval_watch(runner: *Runner) !void {
-        const server = runner.approvals orelse return;
-        if (runner.oracle_source.len > 0 or runner.approval_request.items.len > 0) return;
-        const now = runner.clock.wall_ms();
-        if (runner.approval_checked_ms != 0 and now - runner.approval_checked_ms < ORACLE_CHECK_MS) return;
-        runner.approval_checked_ms = now;
-        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        // A worker holds as its run id under its parent; a session as `sup:<id>`, at the top.
-        var parent_buffer: [approval_module.ID_BYTES_MAX]u8 = undefined;
-        const parent = approval_module.parent_of(runner.project_db, &parent_buffer, runner.session_id) catch return;
-        var holder_buffer: [RECIPIENT_BYTES]u8 = undefined;
-        const holder = if (parent != null) runner.session_id else recipient_of(&holder_buffer, runner.session_id);
-        const for_user = server.serve_rows(runner.project_db, arena, now, holder, parent orelse "") catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return,
-        };
-        if (for_user.len == 0) return;
-        for (for_user[1..]) |item| {
-            if (approval_module.release(runner.project_db, item.row.id, holder)) |_| {} else |err| std.log.warn("runner: approval {d} was not given back: {t}", .{ item.row.id, err });
-        }
-        const first = for_user[0];
-        try runner.open_approval(.{
-            .call_id = first.body.call,
-            .tool = first.body.tool,
-            .what = try approval_module.card_text(arena, first.row.origin, first.body, first.rule),
-        });
-        runner.approval_row = first.row.id;
-    }
-
-    /// The turn ends while its approval is open: the request resolves as cancelled. The
-    /// agent's turn is already aborted, so it gets no answer.
-    fn cancel_approval(runner: *Runner) !void {
-        if (runner.approval_request.items.len == 0) return;
-        _ = try runner.resolve_approval(.cancel, LOCAL_AUTHOR, false);
-    }
-
-    fn audit_answer(decision: protocol.ApprovalDecision) audit.Answer {
-        return switch (decision) {
-            .once => .allow_once,
-            .session => .allow_session,
-            .project => .allow_project,
-            .deny, .cancel => .deny,
-        };
-    }
-
-    /// The host's reply to `request/approval`: the first client answer, with its author. An
-    /// error reply cancels the request.
-    fn approval_reply(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        if (runner.approval_request.items.len == 0) return;
-        const id = std.fmt.parseInt(u64, message.id.json, 10) catch return;
-        if (id != runner.approval_rpc) return;
-        if (message.@"error" != null or message.result.json.len == 0) {
-            _ = try runner.resolve_approval(.cancel, LOCAL_AUTHOR, true);
-            return;
-        }
-        if (runner.approval_dialog) {
-            // A select's answer: an option; any other value is a deny, as a cancelled select.
-            const Answer = struct { value: ?[]const u8 = null, cancelled: bool = false, author: ?protocol.Author = null };
-            const answer = codec.decode(Answer, arena, message.result.json, null) catch Answer{ .cancelled = true };
-            const decision = if (answer.value) |value| option_decision(value) orelse .deny else .deny;
-            _ = try runner.resolve_approval(decision, answer.author orelse LOCAL_AUTHOR, true);
-            return;
-        }
-        const Answer = struct { decision: protocol.ApprovalDecision, author: ?protocol.Author = null };
-        const answer = codec.decode(Answer, arena, message.result.json, null) catch Answer{ .decision = .cancel };
-        // The mode's card offers no grant: a session or project answer is a deny.
-        const decision: protocol.ApprovalDecision = switch (answer.decision) {
-            .session, .project => .deny,
-            else => answer.decision,
-        };
-        _ = try runner.resolve_approval(decision, answer.author orelse LOCAL_AUTHOR, true);
-    }
-
-    // The question card
-
-    /// ask_user{}'s card: a posted card opens as a `request/dialog` select whose title is
-    /// ASK_TITLE and the questions; a card whose call stopped waiting resolves as cancelled.
-    pub fn ask_poll(runner: *Runner) !void {
-        const card = runner.ask_card orelse return;
-        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        if (card.take_withdrawn()) {
-            if (runner.ask_request.items.len > 0) _ = try runner.resolve_ask(arena, .{ .value = null }, LOCAL_AUTHOR);
-            return;
-        }
-        if (runner.ask_request.items.len > 0) return;
-        const questions = try card.take_posted(arena) orelse return;
-        var id_buffer: [ID_BYTES]u8 = undefined;
-        try runner.ask_request.appendSlice(runner.gpa, runner.new_id(&id_buffer, "rq"));
-        runner.rpc_count += 1;
-        runner.ask_rpc = runner.rpc_count;
-        const request: protocol.Request = .{
-            .request = runner.ask_request.items,
-            .session = runner.session_id,
-            .kind = .select,
-            .title = try std.mem.concat(arena, u8, &.{ ask_card_module.ASK_TITLE, questions }),
-        };
-        _ = try runner.publish(.@"request.opened", runner.turn_or_null(), null, null, request, null);
-        try event.write_request(runner.out, runner.ask_rpc, "request/dialog", request);
-        try runner.out.writeByte('\n');
-    }
-
-    /// A select's answer to the card: the answers (the value as sent, or the text of a string
-    /// value); null value: cancelled.
-    const AskAnswer = struct { value: ?[]const u8, author: ?protocol.Author = null };
-
-    /// The answer of a `DialogResult`; null: not one.
-    fn ask_answer_of(arena: std.mem.Allocator, json: []const u8) ?AskAnswer {
-        const Result = struct { value: codec.Raw = .{}, cancelled: bool = false, author: ?protocol.Author = null };
-        const result = codec.decode(Result, arena, json, null) catch return null;
-        const value = result.value.json;
-        if (result.cancelled or value.len == 0 or std.mem.eql(u8, value, "null")) return .{ .value = null, .author = result.author };
-        if (value[0] != '"') return .{ .value = value, .author = result.author };
-        const text = codec.decode([]const u8, arena, value, null) catch return null;
-        return .{ .value = text, .author = result.author };
-    }
-
-    fn is_ask_reply(runner: *const Runner, message: envelope.Message) bool {
-        if (runner.ask_request.items.len == 0) return false;
-        const id = std.fmt.parseInt(u64, message.id.json, 10) catch return false;
-        return id == runner.ask_rpc;
-    }
-
-    /// The host's reply to the card's `request/dialog`; an error reply cancels it.
-    fn ask_reply(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        const failed = message.@"error" != null or message.result.json.len == 0;
-        const answer = if (failed) AskAnswer{ .value = null } else ask_answer_of(arena, message.result.json) orelse AskAnswer{ .value = null };
-        _ = try runner.resolve_ask(arena, answer, answer.author orelse LOCAL_AUTHOR);
-    }
-
-    /// Resolves the open card: `request.resolved`, then the waiting call gets the answer.
-    /// Returns the event's seq.
-    fn resolve_ask(runner: *Runner, arena: std.mem.Allocator, answer: AskAnswer, author: protocol.Author) !i64 {
-        assert(runner.ask_request.items.len > 0);
-        var decision: std.Io.Writer.Allocating = .init(arena);
-        if (answer.value) |value| {
-            try decision.writer.writeAll("{\"value\":");
-            try codec.write_string(&decision.writer, value);
-            try decision.writer.writeByte('}');
-        } else try decision.writer.writeAll("{\"cancelled\":true}");
-        const seq = try runner.publish(.@"request.resolved", runner.turn_or_null(), null, author, protocol.RequestResolvedData{
-            .request = runner.ask_request.items,
-            .decision = .{ .json = decision.written() },
-            .author = author,
-        }, null);
-        runner.resolved_request.clearRetainingCapacity();
-        try runner.resolved_request.appendSlice(runner.gpa, runner.ask_request.items);
-        runner.ask_request.clearRetainingCapacity();
-        const card = runner.ask_card orelse return seq;
-        const value = answer.value orelse {
-            try card.resolve(null);
-            return seq;
-        };
-        try card.resolve(if (value.len <= ask_card_module.ANSWER_BYTES_MAX) value else null);
-        return seq;
-    }
-
-    // The backlog
-
-    /// The backlog's project key: the project id, or the root when the project has none.
-    pub fn backlog_project(runner: *const Runner) []const u8 {
-        return if (runner.project_id.len > 0) runner.project_id else runner.root;
-    }
-
-    /// planner.db of the state folder, opened at the first backlog call; null after an error
-    /// reply.
-    fn backlog_open(runner: *Runner, arena: std.mem.Allocator, id: codec.Raw) !?store.Db {
-        if (runner.backlog_db) |db| return db;
-        if (runner.state_root.len == 0) {
-            try runner.reply_unsupported(id, "x-ymir/backlog", "this runner has no state folder");
-            return null;
-        }
-        const path = try arena.dupeSentinel(u8, try std.fs.path.join(arena, &.{ runner.state_root, "planner.db" }), 0);
-        var refusal: store.Refusal = .{};
-        runner.backlog_db = store.open(.planner, path, .read_write, &refusal) catch |err| {
-            try runner.reply_kind(id, .internal, try std.fmt.allocPrint(arena, "backlog: planner.db did not open: {t}", .{err}));
-            return null;
-        };
-        return runner.backlog_db;
-    }
-
-    fn backlog_failed(runner: *Runner, arena: std.mem.Allocator, id: codec.Raw, err: backlog_module.Error) !void {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        return runner.reply_kind(id, .internal, try std.fmt.allocPrint(arena, "backlog: {t}", .{err}));
-    }
-
-    fn backlog_refused(runner: *Runner, arena: std.mem.Allocator, id: codec.Raw, refusal: backlog_module.Refusal, item: i64) !void {
-        return switch (refusal) {
-            .no_item => runner.reply_kind(id, .not_found, try std.fmt.allocPrint(arena, "no backlog item #{d}; x-ymir/backlog/list gives the items (state open, approved, rejected, done, blocked or all)", .{item})),
-            .empty_text, .too_long => runner.reply_kind(id, .invalid_params, refusal.text()),
-        };
-    }
-
-    /// `x-ymir/backlog/list`: one item by id, or the items of a state (default: open and
-    /// approved), newest first.
-    fn backlog_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        const params = try runner.params_of(protocol.XBacklogListParams, arena, message) orelse return;
-        const db = try runner.backlog_open(arena, message.id) orelse return;
-        const project = runner.backlog_project();
-        if (params.id) |item_id| {
-            const found = backlog_module.get(db, arena, project, item_id) catch |err| return runner.backlog_failed(arena, message.id, err);
-            const item = found orelse return runner.backlog_refused(arena, message.id, .no_item, item_id);
-            return runner.reply(message.id, protocol.XBacklogListResult{ .items = &.{item} });
-        }
-        const asked = params.limit orelse backlog_module.LIST_MAX;
-        if (asked < 1) return runner.reply_path(message.id, "limit", "limit: at least 1");
-        const limit: u32 = @intCast(@min(asked, backlog_module.LIST_MAX));
-        const items = backlog_module.list(db, arena, project, params.state, limit) catch |err| return runner.backlog_failed(arena, message.id, err);
-        try runner.reply(message.id, protocol.XBacklogListResult{ .items = items });
-    }
-
-    /// `x-ymir/backlog/answer`: the user's verdict and answer. Only a client sends it; no agent
-    /// tool sets an answer.
-    fn backlog_answer(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        const params = try runner.params_of(protocol.XBacklogAnswerParams, arena, message) orelse return;
-        const db = try runner.backlog_open(arena, message.id) orelse return;
-        const given: backlog_module.Answer = .{ .verdict = params.state, .text = params.answer, .ref = params.answer_ref };
-        const result = backlog_module.answer(db, runner.backlog_project(), params.id, given, runner.clock.wall_ms()) catch |err| return runner.backlog_failed(arena, message.id, err);
-        if (result == .refused) return runner.backlog_refused(arena, message.id, result.refused, params.id);
-        return runner.backlog_changed(arena, message.id, .answered, params.id);
-    }
-
-    /// `x-ymir/backlog/set`: add, edit, done, blocked or open.
-    fn backlog_set(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        const params = try runner.params_of(protocol.XBacklogSetParams, arena, message) orelse return;
-        const db = try runner.backlog_open(arena, message.id) orelse return;
-        const project = runner.backlog_project();
-        const now = runner.clock.wall_ms();
-        const change: backlog_module.Change = switch (params.op) {
-            .add => {
-                const new: backlog_module.New = .{ .kind = params.kind orelse .task, .text = params.text, .source = runner.session_id };
-                const added = backlog_module.add(db, project, new, now) catch |err| return runner.backlog_failed(arena, message.id, err);
-                return switch (added) {
-                    .ok => |item_id| runner.backlog_changed(arena, message.id, .added, item_id),
-                    .refused => |refusal| runner.backlog_refused(arena, message.id, refusal, 0),
-                };
-            },
-            .edit => .{ .edit = params.text },
-            .done => .{ .done = params.ref },
-            .blocked => .{ .blocked = params.need },
-            .open => .open,
-        };
-        const item_id = params.id orelse return runner.reply_path(message.id, "id", "id: required for edit, done, blocked and open");
-        const result = backlog_module.set(db, project, item_id, change, now) catch |err| return runner.backlog_failed(arena, message.id, err);
-        if (result == .refused) return runner.backlog_refused(arena, message.id, result.refused, item_id);
-        return runner.backlog_changed(arena, message.id, .set, item_id);
-    }
-
-    /// `x-ymir/backlog/clear`: by default the done and rejected items; one state, one id, or
-    /// every item with `confirm`. Only a client sends it.
-    fn backlog_clear(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        const params = try runner.params_of(protocol.XBacklogClearParams, arena, message) orelse return;
-        if (params.id != null and params.state != null) return runner.reply_path(message.id, "id", "give id or state, not both");
-        const what: backlog_module.Clear = if (params.id) |item_id| .{ .id = item_id } else if (params.state) |state| switch (state) {
-            .all => if (params.confirm) .all else return runner.reply_path(message.id, "confirm", "clear all removes every item of the project: send confirm true"),
-            inline else => |tag| .{ .state = @field(backlog_module.State, @tagName(tag)) },
-        } else .finished;
-        const db = try runner.backlog_open(arena, message.id) orelse return;
-        const removed = backlog_module.clear(db, runner.backlog_project(), what) catch |err| return runner.backlog_failed(arena, message.id, err);
-        if (what == .id and removed == 0) return runner.backlog_refused(arena, message.id, .no_item, what.id);
-        _ = try runner.publish(.@"x-ymir/backlog.changed", null, null, null, protocol.XBacklogChangedData{ .change = .cleared, .removed = removed }, null);
-        if (removed > 0) try runner.agent.notice(try std.fmt.allocPrint(arena, "[ymir backlog] The user removed {d} backlog item{s}.", .{ removed, if (removed == 1) "" else "s" }));
-        try runner.reply(message.id, protocol.XBacklogClearResult{ .removed = removed });
-    }
-
-    /// After a change of one item: `x-ymir/backlog.changed`, one notice line for the agent, and
-    /// the item as the reply.
-    fn backlog_changed(runner: *Runner, arena: std.mem.Allocator, id: codec.Raw, change: protocol.BacklogChange, item_id: i64) !void {
-        const db = runner.backlog_db.?;
-        const found = backlog_module.get(db, arena, runner.backlog_project(), item_id) catch |err| return runner.backlog_failed(arena, id, err);
-        const item = found orelse return runner.backlog_refused(arena, id, .no_item, item_id);
-        _ = try runner.publish(.@"x-ymir/backlog.changed", null, null, null, protocol.XBacklogChangedData{ .change = change, .id = item_id }, null);
-        try runner.agent.notice(try backlog_module.notice_line(arena, change, item));
-        try runner.reply(id, protocol.XBacklogItemResult{ .item = item });
-    }
-
-    // Requests
-
-    /// Serves one line from the host. Replies and events go to `out`.
-    pub fn handle_line(runner: *Runner, line: []const u8) !void {
-        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        const message = switch (try envelope.parse(line, arena)) {
-            .failure => |failure| return runner.reply_error(failure.id, failure.rpc_error),
-            .message => |message| message,
-        };
-        // Notifications get no reply; a reply answers the runner's own call.
-        if (message.kind == .reply) {
-            if (runner.is_ask_reply(message)) return runner.ask_reply(arena, message);
-            return runner.approval_reply(arena, message);
-        }
-        if (message.kind == .notification) {
-            const note = std.meta.stringToEnum(HostNote, message.method) orelse return;
-            return switch (note) {
-                .@"host/worker.updated" => runner.worker_updated(arena, message),
+/// `x-ymir/backlog/set`: add, edit, done, blocked or open.
+fn backlog_set(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    const params = try runner.params_of(protocol.XBacklogSetParams, arena, message) orelse return;
+    const db = try runner.backlog_open(arena, message.id) orelse return;
+    const project = runner.backlog_project();
+    const now = runner.clock.wall_ms();
+    const change: backlog_module.Change = switch (params.op) {
+        .add => {
+            const new: backlog_module.New = .{
+                .kind = params.kind orelse .task,
+                .text = params.text,
+                .source = runner.session_id,
             };
-        }
-        if (message.kind != .request) return;
-        const index = methods.find(message.method) orelse {
-            return runner.reply_error(message.id, envelope.method_not_found(message.method));
+            const added = backlog_module.add(db, project, new, now) catch |err|
+                return runner.backlog_failed(arena, message.id, err);
+            return switch (added) {
+                .ok => |item_id| runner.backlog_changed(arena, message.id, .added, item_id),
+                .refused => |refusal| runner.backlog_refused(arena, message.id, refusal, 0),
+            };
+        },
+        .edit => .{ .edit = params.text },
+        .done => .{ .done = params.ref },
+        .blocked => .{ .blocked = params.need },
+        .open => .open,
+    };
+    const item_id = params.id orelse return runner.reply_path(
+        message.id,
+        "id",
+        "id: required for edit, done, blocked and open",
+    );
+    const result = backlog_module.set(db, project, item_id, change, now) catch |err|
+        return runner.backlog_failed(arena, message.id, err);
+    if (result == .refused)
+        return runner.backlog_refused(arena, message.id, result.refused, item_id);
+    return runner.backlog_changed(arena, message.id, .set, item_id);
+}
+
+/// `x-ymir/backlog/clear`: by default the done and rejected items; one state, one id, or
+/// every item with `confirm`. Only a client sends it.
+fn backlog_clear(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    const params = try runner.params_of(protocol.XBacklogClearParams, arena, message) orelse return;
+    if (params.id != null and params.state != null)
+        return runner.reply_path(message.id, "id", "give id or state, not both");
+    const what: backlog_module.Clear = if (params.id) |item_id|
+        .{ .id = item_id }
+    else if (params.state) |state| switch (state) {
+        .all => if (params.confirm) .all else return runner.reply_path(
+            message.id,
+            "confirm",
+            "clear all removes every item of the project: send confirm true",
+        ),
+        inline else => |tag| .{ .state = @field(backlog_module.State, @tagName(tag)) },
+    } else .finished;
+    const db = try runner.backlog_open(arena, message.id) orelse return;
+    const removed = backlog_module.clear(
+        db,
+        runner.backlog_project(),
+        what,
+    ) catch |err| return runner.backlog_failed(arena, message.id, err);
+    if (what == .id and
+        removed == 0) return runner.backlog_refused(arena, message.id, .no_item, what.id);
+    _ = try runner.publish(
+        .@"x-ymir/backlog.changed",
+        null,
+        null,
+        null,
+        protocol.XBacklogChangedData{ .change = .cleared, .removed = removed },
+        null,
+    );
+    if (removed > 0) try runner.agent.notice(try arena.print(
+        "[ymir backlog] The user removed {d} backlog item{s}.",
+        .{ removed, if (removed == 1) "" else "s" },
+    ));
+    try runner.reply(message.id, protocol.XBacklogClearResult{ .removed = removed });
+}
+
+/// After a change of one item: `x-ymir/backlog.changed`, one notice line for the agent, and
+/// the item as the reply.
+fn backlog_changed(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    id: codec.Raw,
+    change: protocol.BacklogChange,
+    item_id: i64,
+) !void {
+    const db = runner.backlog_db.?;
+    const found = backlog_module.get(
+        db,
+        arena,
+        runner.backlog_project(),
+        item_id,
+    ) catch |err| return runner.backlog_failed(arena, id, err);
+    const item = found orelse return runner.backlog_refused(arena, id, .no_item, item_id);
+    _ = try runner.publish(
+        .@"x-ymir/backlog.changed",
+        null,
+        null,
+        null,
+        protocol.XBacklogChangedData{ .change = change, .id = item_id },
+        null,
+    );
+    try runner.agent.notice(try backlog_module.notice_line(arena, change, item));
+    try runner.reply(id, protocol.XBacklogItemResult{ .item = item });
+}
+
+// Requests
+
+/// Serves one line from the host. Replies and events go to `out`.
+pub fn handle_line(runner: *Runner, line: []const u8) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const message = switch (try envelope.parse(line, arena)) {
+        .failure => |failure| return runner.reply_error(failure.id, failure.rpc_error),
+        .message => |message| message,
+    };
+    // Notifications get no reply; a reply answers the runner's own call.
+    if (message.kind == .reply) {
+        if (runner.is_ask_reply(message)) return runner.ask_reply(arena, message);
+        return runner.approval_reply(arena, message);
+    }
+    if (message.kind == .notification) {
+        const note = std.meta.stringToEnum(HostNote, message.method) orelse return;
+        return switch (note) {
+            .@"host/worker.updated" => runner.worker_updated(arena, message),
         };
-        const method = methods.get(index);
-        if (method.served != .runner or method.side != .client) {
-            return runner.reply_unsupported(message.id, message.method, "not served by the runner");
-        }
-        const forwarded = codec.decode(Forwarded, arena, if (message.params.json.len == 0) "{}" else message.params.json, null) catch Forwarded{};
-        const caller: Caller = .{
-            .author = forwarded.author orelse LOCAL_AUTHOR,
-            .named = forwarded.author != null,
-            .level = forwarded.level,
-        };
-        return switch (index) {
-            .@"vcs/diff" => runner.vcs_diff(arena, message),
-            .@"session/read" => runner.session_read(arena, message),
-            .@"session/stats" => runner.session_stats(arena, message),
-            .@"session/update" => runner.session_update(arena, message),
-            .@"turn/start" => runner.turn_start(arena, message, caller),
-            .@"turn/interrupt" => runner.turn_interrupt(arena, message, caller),
-            .@"session/policy_log" => runner.policy_log(arena, message),
-            .@"command/exec" => runner.command_exec(arena, message, caller),
-            .@"command/interrupt" => runner.command_interrupt(arena, message),
-            .@"queue/list" => runner.queue_list(arena, message),
-            .@"queue/cancel" => runner.queue_cancel(arena, message, caller),
-            .@"queue/clear" => runner.queue_clear(arena, message),
-            .@"request/respond" => runner.request_respond(arena, message, caller),
-            .@"settings/read" => runner.settings_read(arena, message),
-            .@"settings/write" => runner.settings_write(arena, message, caller),
-            .@"settings/schema" => runner.settings_schema(arena, message),
-            .@"x-ymir/settings/reload" => runner.settings_reload(arena, message),
-            .@"x-ymir/plugin/inspect" => runner.plugin_inspect(arena, message),
-            .@"x-ymir/plugin/reload" => runner.plugin_reload(arena, message),
-            .@"x-ymir/plugin/command" => runner.plugin_command(arena, message),
-            .@"model/list" => runner.model_list(arena, message),
-            .@"commands/list" => runner.commands_list(arena, message),
-            .@"files/history" => runner.files_history(arena, message),
-            .@"files/undo" => runner.files_undo(arena, message, caller),
-            .@"x-ymir/payload" => runner.payload(arena, message),
-            .@"x-ymir/backlog/list" => runner.backlog_list(arena, message),
-            .@"x-ymir/backlog/answer" => runner.backlog_answer(arena, message),
-            .@"x-ymir/backlog/set" => runner.backlog_set(arena, message),
-            .@"x-ymir/backlog/clear" => runner.backlog_clear(arena, message),
-            .@"x-ymir/files/find" => runner.files_find(arena, message),
-            .@"x-ymir/symbols/find" => runner.symbols_find(arena, message),
-            .@"x-ymir/grammars/status" => runner.grammars_status(arena, message),
-            .@"x-ymir/grammars/install" => runner.grammars_install(arena, message),
-            .@"x-ymir/providers/list" => runner.providers_list(arena, message),
-            .@"x-ymir/providers/key" => runner.provider_key(arena, message),
-            else => runner.reply_unsupported(message.id, message.method, "not served by the fake agent"),
-        };
     }
-
-    /// The host's note of a worker change: the `worker.updated` event is stored and goes out
-    /// with its seq. A note that does not decode is dropped.
-    fn worker_updated(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        const Note = struct { data: protocol.WorkerUpdatedData };
-        const note = codec.decode(Note, arena, message.params.json, null) catch return;
-        _ = try runner.publish(.@"worker.updated", null, null, null, note.data, null);
+    if (message.kind != .request) return;
+    const index = methods.find(message.method) orelse {
+        return runner.reply_error(message.id, envelope.method_not_found(message.method));
+    };
+    const method = methods.get(index);
+    if (method.served != .runner or method.side != .client) {
+        return runner.reply_unsupported(message.id, message.method, "not served by the runner");
     }
+    const forwarded = codec.decode(Forwarded, arena, if (message.params.json.len == 0)
+        "{}"
+    else
+        message.params.json, null) catch Forwarded{};
+    const caller: Caller = .{
+        .author = forwarded.author orelse LOCAL_AUTHOR,
+        .named = forwarded.author != null,
+        .level = forwarded.level,
+    };
+    return switch (index) {
+        .@"vcs/diff" => runner.vcs_diff(arena, message),
+        .@"session/read" => runner.session_read(arena, message),
+        .@"session/stats" => runner.session_stats(arena, message),
+        .@"session/update" => runner.session_update(arena, message),
+        .@"turn/start" => runner.turn_start(arena, message, caller),
+        .@"turn/interrupt" => runner.turn_interrupt(arena, message, caller),
+        .@"session/policy_log" => runner.policy_log(arena, message),
+        .@"command/exec" => runner.command_exec(arena, message, caller),
+        .@"command/interrupt" => runner.command_interrupt(arena, message),
+        .@"queue/list" => runner.queue_list(arena, message),
+        .@"queue/cancel" => runner.queue_cancel(arena, message, caller),
+        .@"queue/clear" => runner.queue_clear(arena, message),
+        .@"request/respond" => runner.request_respond(arena, message, caller),
+        .@"settings/read" => runner.settings_read(arena, message),
+        .@"settings/write" => runner.settings_write(arena, message, caller),
+        .@"settings/schema" => runner.settings_schema(arena, message),
+        .@"x-ymir/settings/reload" => runner.settings_reload(arena, message),
+        .@"x-ymir/plugin/inspect" => runner.plugin_inspect(arena, message),
+        .@"x-ymir/plugin/reload" => runner.plugin_reload(arena, message),
+        .@"x-ymir/plugin/command" => runner.plugin_command(arena, message),
+        .@"model/list" => runner.model_list(arena, message),
+        .@"commands/list" => runner.commands_list(arena, message),
+        .@"files/history" => runner.files_history(arena, message),
+        .@"files/undo" => runner.files_undo(arena, message, caller),
+        .@"x-ymir/payload" => runner.payload(arena, message),
+        .@"x-ymir/backlog/list" => runner.backlog_list(arena, message),
+        .@"x-ymir/backlog/answer" => runner.backlog_answer(arena, message),
+        .@"x-ymir/backlog/set" => runner.backlog_set(arena, message),
+        .@"x-ymir/backlog/clear" => runner.backlog_clear(arena, message),
+        .@"x-ymir/files/find" => runner.files_find(arena, message),
+        .@"x-ymir/symbols/find" => runner.symbols_find(arena, message),
+        .@"x-ymir/grammars/status" => runner.grammars_status(arena, message),
+        .@"x-ymir/grammars/install" => runner.grammars_install(arena, message),
+        .@"x-ymir/providers/list" => runner.providers_list(arena, message),
+        .@"x-ymir/providers/key" => runner.provider_key(arena, message),
+        else => runner.reply_unsupported(
+            message.id,
+            message.method,
+            "not served by the fake agent",
+        ),
+    };
+}
 
-    fn reply(runner: *Runner, id: codec.Raw, result: anytype) !void {
-        try event.write_result(runner.out, id, result);
-        try runner.out.writeByte('\n');
-    }
+/// The host's note of a worker change: the `worker.updated` event is stored and goes out
+/// with its seq. A note that does not decode is dropped.
+fn worker_updated(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    const Note = struct { data: protocol.WorkerUpdatedData };
+    const note = codec.decode(Note, arena, message.params.json, null) catch return;
+    _ = try runner.publish(.@"worker.updated", null, null, null, note.data, null);
+}
 
-    fn reply_error(runner: *Runner, id: codec.Raw, rpc_error: errors.RpcError) !void {
-        try event.write_error(runner.out, id, rpc_error);
-        try runner.out.writeByte('\n');
-    }
+fn reply(
+    runner: *Runner,
+    id: codec.Raw,
+    // TODO: Result types vary by RPC; derive the type from the method tag.
+    result: anytype,
+) !void {
+    try event.write_result(runner.out, id, result);
+    try runner.out.writeByte('\n');
+}
 
-    fn reply_kind(runner: *Runner, id: codec.Raw, kind: errors.ErrorKind, text: []const u8) !void {
-        return runner.reply_error(id, errors.rpc_error(kind, text));
-    }
+fn reply_error(runner: *Runner, id: codec.Raw, rpc_error: errors.RpcError) !void {
+    try event.write_error(runner.out, id, rpc_error);
+    try runner.out.writeByte('\n');
+}
 
-    /// An `invalid_params` error of the member `path`.
-    fn reply_path(runner: *Runner, id: codec.Raw, path: []const u8, text: []const u8) !void {
-        var rpc_error = errors.rpc_error(.invalid_params, text);
-        rpc_error.data.?.path = path;
-        return runner.reply_error(id, rpc_error);
-    }
+fn reply_kind(runner: *Runner, id: codec.Raw, kind: errors.ErrorKind, text: []const u8) !void {
+    return runner.reply_error(id, errors.rpc_error(kind, text));
+}
 
-    fn reply_unsupported(runner: *Runner, id: codec.Raw, method: []const u8, text: []const u8) !void {
-        var rpc_error = errors.rpc_error(.unsupported, text);
-        rpc_error.data.?.capability = method;
-        return runner.reply_error(id, rpc_error);
-    }
+/// An `invalid_params` error of the member `path`.
+fn reply_path(runner: *Runner, id: codec.Raw, path: []const u8, text: []const u8) !void {
+    var rpc_error = errors.rpc_error(.invalid_params, text);
+    rpc_error.data.?.path = path;
+    return runner.reply_error(id, rpc_error);
+}
 
-    /// The params as a `T`, or null after an error reply (bad params, another session).
-    fn params_of(runner: *Runner, comptime T: type, arena: std.mem.Allocator, message: envelope.Message) !?T {
-        const params = switch (try envelope.decode_params(T, message, arena)) {
-            .failure => |rpc_error| {
-                try runner.reply_error(message.id, rpc_error);
-                return null;
-            },
-            .params => |params| params,
-        };
-        if (!std.mem.eql(u8, params.session, runner.session_id)) {
-            try runner.reply_kind(message.id, .not_found, "not this runner's session");
+fn reply_unsupported(runner: *Runner, id: codec.Raw, method: []const u8, text: []const u8) !void {
+    var rpc_error = errors.rpc_error(.unsupported, text);
+    rpc_error.data.?.capability = method;
+    return runner.reply_error(id, rpc_error);
+}
+
+/// The params as a `T`, or null after an error reply (bad params, another session).
+fn params_of(
+    runner: *Runner,
+    comptime T: type,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+) !?T {
+    const params = switch (try envelope.decode_params(T, message, arena)) {
+        .failure => |rpc_error| {
+            try runner.reply_error(message.id, rpc_error);
             return null;
-        }
-        return params;
+        },
+        .params => |params| params,
+    };
+    if (!std.mem.eql(u8, params.session, runner.session_id)) {
+        try runner.reply_kind(message.id, .not_found, "not this runner's session");
+        return null;
     }
+    return params;
+}
 
-    fn session_info(runner: *Runner, buffer: *[24]u8) protocol.Session {
-        return .{
-            .id = runner.session_id,
-            .project = runner.project_id,
-            .title = runner.writer.title,
-            .created_at = session.rfc3339_ms(buffer, runner.writer.created_ms),
-            .status = if (runner.busy()) .running else .idle,
-            .settings_rev = runner.settings_rev,
-            .last_seq = runner.writer.last_seq,
+fn session_info(runner: *Runner, buffer: *[24]u8) protocol.Session {
+    return .{
+        .id = runner.session_id,
+        .project = runner.project_id,
+        .title = runner.writer.title,
+        .created_at = session.rfc3339_ms(buffer, runner.writer.created_ms),
+        .status = if (runner.busy()) .running else .idle,
+        .settings_rev = runner.settings_rev,
+        .last_seq = runner.writer.last_seq,
+    };
+}
+
+/// The tokens and cost of the model calls since the running turn began.
+fn turn_usage(runner: *Runner) protocol.Usage {
+    const of = runner.agent.stats();
+    const from = runner.turn_from;
+    return .{
+        .input = of.input - from.input,
+        .output = of.output - from.output,
+        .cache_read = of.cache_read - from.cache_read,
+        .cache_write = of.cache_write - from.cache_write,
+        .cost = of.cost - from.cost,
+    };
+}
+
+/// The model calls the agent counted: with a reported cost, priced or unknown.
+fn calls_of(of: agent_module.Stats) i64 {
+    return of.reported + of.estimates + of.unknown;
+}
+
+/// The wire count of the agent's totals; the cost is null when no call has one.
+fn count_of(of: agent_module.Stats) protocol.UsageCount {
+    return .{
+        .input = of.input,
+        .output = of.output,
+        .cache_read = of.cache_read,
+        .cache_write = of.cache_write,
+        .cost = if (of.reported + of.estimates > 0) of.cost else null,
+        .calls = calls_of(of),
+    };
+}
+
+fn stats(runner: *const Runner) protocol.SessionStats {
+    const of = runner.agent.stats();
+    var out: protocol.SessionStats = .{
+        .tokens = of.input + of.output + of.cache_read + of.cache_write,
+        .cost = of.cost,
+        .context_tokens = of.context_tokens,
+        .context_window = of.context_window,
+        .input = of.input,
+        .output = of.output,
+        .cache_read = of.cache_read,
+        .cache_write = of.cache_write,
+        .turns = runner.turns,
+    };
+    if (of.model.len > 0) out.cost_accounting = .{
+        .reported = of.cost - of.estimated,
+        .estimated = of.estimated,
+        .known = of.reported,
+        .estimates = of.estimates,
+        .unknown = of.unknown,
+        .input_usd = 0,
+        .output_usd = 0,
+        .cache_read_usd = 0,
+        .cache_write_usd = 0,
+    };
+    return out;
+}
+
+/// The `model` and `x-ymir/state` settings of an agent with a model: JSON values. Not
+/// `usable`: the agent cannot run the model (no key), and the state's model says so.
+fn model_settings(
+    runner: *const Runner,
+    arena: std.mem.Allocator,
+    of: agent_module.Stats,
+    usable: bool,
+) !struct { model: []const u8, state: []const u8 } {
+    var model: std.Io.Writer.Allocating = .init(arena);
+    const full = try arena.print("{s}/{s}", .{ of.provider, of.model });
+    try codec.write_string(&model.writer, full);
+    var state: std.Io.Writer.Allocating = .init(arena);
+    const w = &state.writer;
+    try w.writeAll("{\"continuation\":{\"accepted\":true,\"cause\":\"None\",\"first\":0,\"genera" ++
+        "tion\":1,\"last\":0,\"plan\":0,\"remaining\":0,\"state\":\"Disabled\",\"text\":\"Contin" ++
+        "uation: Disabled, cause None, plan 0, steps 0\u{2013}0, remaining 0, generation 1\"}");
+    try w.print(",\"display_description\":\"\",\"display_title\":\"\",\"isStreaming\":{},\"model" ++
+        "\":{{\"contextWindow\":{d},\"id\":", .{ of.streaming, of.context_window });
+    try codec.write_string(w, of.model);
+    try w.writeAll(",\"name\":");
+    try codec.write_string(w, of.model);
+    try w.writeAll(",\"provider\":");
+    try codec.write_string(w, of.provider);
+    if (!usable) try w.writeAll(",\"x-ymir/usable\":false");
+    try w.writeAll("},\"oracleImport\":");
+    if (runner.oracle_import.len > 0)
+        try w.writeAll(runner.oracle_import)
+    else
+        try codec.encode(w, oracle_seed.Import{});
+    try w.writeAll(",\"sessionFile\":");
+    try codec.write_string(w, runner.session_id);
+    try w.writeAll(",\"sessionId\":");
+    try codec.write_string(w, runner.session_id);
+    try w.writeAll(",\"thinkingLevel\":\"adaptive\",\"thinkingSource\":\"default\",\"workspaceTr" ++
+        "ust\":{\"root\":");
+    try codec.write_string(w, runner.untrusted_root orelse "");
+    try w.print(",\"trusted\":{}", .{runner.untrusted_root == null});
+    const pending = try runner.pending_hosts(arena);
+    if (pending.len > 0) {
+        try w.writeAll(",\"x-ymir/hosts_pending\":");
+        try codec.encode(w, pending);
+    }
+    try w.writeAll("}}");
+    return .{ .model = model.written(), .state = state.written() };
+}
+
+/// The model that `session/read` shows: the one the agent runs; with none yet, the one it is
+/// set to run (before Claude's first init line, or a model with no key); in a claude-code
+/// session with neither, Claude's own default. Empty model: none.
+fn shown_model(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+) !struct { stats: agent_module.Stats, usable: bool } {
+    var of = runner.agent.stats();
+    if (of.model.len > 0) return .{ .stats = of, .usable = true };
+    const chosen = try runner.agent.selected(arena);
+    if (chosen.len == 0 and runner.backend == .@"claude-code") {
+        // Claude runs its own default when it is given no model.
+        of.provider = claude_module.PROVIDER;
+        of.model = claude_module.DEFAULT_MODEL;
+        return .{ .stats = of, .usable = true };
+    }
+    const slash = std.mem.findScalar(u8, chosen, '/') orelse
+        return .{ .stats = of, .usable = true };
+    if (slash == 0 or slash + 1 == chosen.len) return .{ .stats = of, .usable = true };
+    of.provider = chosen[0..slash];
+    of.model = chosen[slash + 1 ..];
+    return .{ .stats = of, .usable = try runner.agent.usable(arena, chosen) };
+}
+
+fn session_read(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
+    var time_buffer: [24]u8 = undefined;
+    var work: std.Io.Writer.Allocating = .init(arena);
+    try codec.write_string(&work.writer, runner.work);
+    var root: std.Io.Writer.Allocating = .init(arena);
+    try codec.write_string(&root.writer, runner.root);
+    var settings = [_]protocol.SettingValue{
+        .{ .key = WORK_DIR_KEY, .value = .{ .json = work.written() }, .scope = .session },
+        .{ .key = PROJECT_ROOT_KEY, .value = .{ .json = root.written() }, .scope = .session },
+        undefined,
+        undefined,
+    };
+    var setting_count: usize = 2;
+    try runner.select_idle(arena);
+    const shown = try runner.shown_model(arena);
+    if (shown.stats.model.len > 0) {
+        const values = try runner.model_settings(arena, shown.stats, shown.usable);
+        settings[2] = .{ .key = "model", .value = .{ .json = values.model }, .scope = .session };
+        settings[3] = .{
+            .key = "x-ymir/state",
+            .value = .{ .json = values.state },
+            .scope = .session,
         };
+        setting_count = 4;
     }
+    try runner.reply(message.id, protocol.SessionReadResult{
+        .session = runner.session_info(&time_buffer),
+        .settings = settings[0..setting_count],
+        .stats = runner.stats(),
+    });
+}
 
-    /// The tokens and cost of the model calls since the running turn began.
-    fn turn_usage(runner: *Runner) protocol.Usage {
-        const of = runner.agent.stats();
-        const from = runner.turn_from;
-        return .{
-            .input = of.input - from.input,
-            .output = of.output - from.output,
-            .cache_read = of.cache_read - from.cache_read,
-            .cache_write = of.cache_write - from.cache_write,
-            .cost = of.cost - from.cost,
-        };
+/// What the last request sent, by segment (the app's Payload list).
+fn payload(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    _ = try runner.params_of(protocol.XParams, arena, message) orelse return;
+    try runner.reply(
+        message.id,
+        protocol.XResult{ .value = .{ .json = try runner.agent.payload(arena) } },
+    );
+}
+
+/// `session/policy_log`: the audit rows of the session, newest first: the policy's deny and
+/// ask rows and the `!!` lines (decision `user_bypass`), merged by time.
+fn policy_log(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    const params = try runner.params_of(protocol.PolicyLogParams, arena, message) orelse return;
+    const asked = params.limit orelse audit.READ_LIMIT_DEFAULT;
+    if (asked < 1) return runner.reply_kind(message.id, .invalid_params, "limit: at least 1");
+    const limit: u32 = @intCast(@min(asked, audit.READ_LIMIT_MAX));
+    const rows = try audit.read_log(arena, runner.writer.db, limit);
+    const events = try arena.alloc(protocol.PolicyEvent, rows.len);
+    for (rows, events) |row, *out| out.* = .{
+        .id = row.id,
+        .at = row.at,
+        .run = row.run,
+        .call_id = row.call_id,
+        .tool = row.tool,
+        .action = row.action,
+        .decision = @tagName(row.decision),
+        .rule = row.rule,
+        .layer = row.layer,
+        .answer = row.answer,
+        .answered_by = row.answered_by,
+        .answered_at = row.answered_at,
+        .note = row.note,
+    };
+    try runner.reply(message.id, protocol.PolicyLogResult{ .events = events });
+}
+
+fn session_stats(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
+    try runner.reply(message.id, runner.stats());
+}
+
+/// The rename is the runner's own event: its author is `LOCAL_AUTHOR`, whoever asked.
+fn session_update(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    const params = try runner.params_of(protocol.SessionUpdateParams, arena, message) orelse return;
+    var seq = runner.writer.last_seq;
+    if (params.title) |title| {
+        var statement = try runner.writer.db.prepare("UPDATE meta SET title = ? WHERE k = 0");
+        defer statement.finalize();
+        try statement.bind_text(1, title);
+        _ = try statement.step();
+        const copy = try runner.gpa.dupe(u8, title);
+        runner.gpa.free(runner.writer.title);
+        runner.writer.title = copy;
+        seq = try runner.publish(
+            .@"session.updated",
+            null,
+            null,
+            LOCAL_AUTHOR,
+            protocol.SessionUpdatedData{ .title = title },
+            null,
+        );
     }
+    var time_buffer: [24]u8 = undefined;
+    try runner.reply(
+        message.id,
+        protocol.SessionUpdateResult{ .session = runner.session_info(&time_buffer), .seq = seq },
+    );
+}
 
-    /// The model calls the agent counted: with a reported cost, priced or unknown.
-    fn calls_of(of: agent_module.Stats) i64 {
-        return of.reported + of.estimates + of.unknown;
+fn turn_start(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    caller: Caller,
+) !void {
+    const params = try runner.params_of(protocol.TurnStartParams, arena, message) orelse return;
+    if (params.input.text.len == 0)
+        return runner.reply_kind(message.id, .invalid_params, "input.text: empty");
+    if (undo_words(params.input.text)) |words|
+        return runner.undo_command(arena, message, caller, words);
+    if (command_rest(params.input.text, SANDBOX_COMMAND)) |rest| {
+        return runner.sandbox_command(arena, message, caller, std.mem.trim(u8, rest, " \t\r\n"));
     }
-
-    /// The wire count of the agent's totals; the cost is null when no call has one.
-    fn count_of(of: agent_module.Stats) protocol.UsageCount {
-        return .{
-            .input = of.input,
-            .output = of.output,
-            .cache_read = of.cache_read,
-            .cache_write = of.cache_write,
-            .cost = if (of.reported + of.estimates > 0) of.cost else null,
-            .calls = calls_of(of),
-        };
+    if (std.mem.startsWith(u8, params.input.text, MODE_COMMAND)) {
+        const word = std.mem.trim(u8, params.input.text[MODE_COMMAND.len..], " \t\r\n");
+        return runner.mode_command(arena, message, caller, word);
     }
-
-    fn stats(runner: *const Runner) protocol.SessionStats {
-        const of = runner.agent.stats();
-        var out: protocol.SessionStats = .{
-            .tokens = of.input + of.output + of.cache_read + of.cache_write,
-            .cost = of.cost,
-            .context_tokens = of.context_tokens,
-            .context_window = of.context_window,
-            .input = of.input,
-            .output = of.output,
-            .cache_read = of.cache_read,
-            .cache_write = of.cache_write,
-            .turns = runner.turns,
-        };
-        if (of.model.len > 0) out.cost_accounting = .{
-            .reported = of.cost - of.estimated,
-            .estimated = of.estimated,
-            .known = of.reported,
-            .estimates = of.estimates,
-            .unknown = of.unknown,
-            .input_usd = 0,
-            .output_usd = 0,
-            .cache_read_usd = 0,
-            .cache_write_usd = 0,
-        };
-        return out;
+    if (std.mem.startsWith(u8, params.input.text, SKILL_COMMAND)) {
+        return runner.skill_command(arena, message, false, params.input.text[SKILL_COMMAND.len..]);
     }
-
-    /// The `model` and `x-ymir/state` settings of an agent with a model: JSON values. Not
-    /// `usable`: the agent cannot run the model (no key), and the state's model says so.
-    fn model_settings(
-        runner: *const Runner,
-        arena: std.mem.Allocator,
-        of: agent_module.Stats,
-        usable: bool,
-    ) !struct { model: []const u8, state: []const u8 } {
-        var model: std.Io.Writer.Allocating = .init(arena);
-        const full = try std.fmt.allocPrint(arena, "{s}/{s}", .{ of.provider, of.model });
-        try codec.write_string(&model.writer, full);
-        var state: std.Io.Writer.Allocating = .init(arena);
-        const w = &state.writer;
-        try w.writeAll("{\"continuation\":{\"accepted\":true,\"cause\":\"None\",\"first\":0,\"generation\":1,\"last\":0,\"plan\":0,\"remaining\":0,\"state\":\"Disabled\",\"text\":\"Continuation: Disabled, cause None, plan 0, steps 0\u{2013}0, remaining 0, generation 1\"}");
-        try w.print(",\"display_description\":\"\",\"display_title\":\"\",\"isStreaming\":{},\"model\":{{\"contextWindow\":{d},\"id\":", .{ of.streaming, of.context_window });
-        try codec.write_string(w, of.model);
-        try w.writeAll(",\"name\":");
-        try codec.write_string(w, of.model);
-        try w.writeAll(",\"provider\":");
-        try codec.write_string(w, of.provider);
-        if (!usable) try w.writeAll(",\"x-ymir/usable\":false");
-        try w.writeAll("},\"oracleImport\":");
-        if (runner.oracle_import.len > 0) try w.writeAll(runner.oracle_import) else try codec.encode(w, oracle_seed.Import{});
-        try w.writeAll(",\"sessionFile\":");
-        try codec.write_string(w, runner.session_id);
-        try w.writeAll(",\"sessionId\":");
-        try codec.write_string(w, runner.session_id);
-        try w.writeAll(",\"thinkingLevel\":\"adaptive\",\"thinkingSource\":\"default\",\"workspaceTrust\":{\"root\":");
-        try codec.write_string(w, runner.untrusted_root orelse "");
-        try w.print(",\"trusted\":{}", .{runner.untrusted_root == null});
-        const pending = try runner.pending_hosts(arena);
-        if (pending.len > 0) {
-            try w.writeAll(",\"x-ymir/hosts_pending\":");
-            try codec.encode(w, pending);
-        }
-        try w.writeAll("}}");
-        return .{ .model = model.written(), .state = state.written() };
+    if (std.mem.startsWith(u8, params.input.text, SKILL_OFF_COMMAND)) {
+        return runner.skill_command(
+            arena,
+            message,
+            true,
+            params.input.text[SKILL_OFF_COMMAND.len..],
+        );
     }
-
-    /// The model that `session/read` shows: the one the agent runs; with none yet, the one it is
-    /// set to run (before Claude's first init line, or a model with no key); in a claude-code
-    /// session with neither, Claude's own default. Empty model: none.
-    fn shown_model(
-        runner: *Runner,
-        arena: std.mem.Allocator,
-    ) !struct { stats: agent_module.Stats, usable: bool } {
-        var of = runner.agent.stats();
-        if (of.model.len > 0) return .{ .stats = of, .usable = true };
-        const chosen = try runner.agent.selected(arena);
-        if (chosen.len == 0 and runner.backend == .@"claude-code") {
-            // Claude runs its own default when it is given no model.
-            of.provider = claude_module.PROVIDER;
-            of.model = claude_module.DEFAULT_MODEL;
-            return .{ .stats = of, .usable = true };
-        }
-        const slash = std.mem.findScalar(u8, chosen, '/') orelse
-            return .{ .stats = of, .usable = true };
-        if (slash == 0 or slash + 1 == chosen.len) return .{ .stats = of, .usable = true };
-        of.provider = chosen[0..slash];
-        of.model = chosen[slash + 1 ..];
-        return .{ .stats = of, .usable = try runner.agent.usable(arena, chosen) };
+    if (std.mem.eql(u8, std.mem.trim(u8, params.input.text, " \t\r\n"), TRUST_COMMAND)) {
+        return runner.trust_command(arena, message);
     }
-
-    fn session_read(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
+    if (std.mem.eql(u8, std.mem.trim(u8, params.input.text, " \t\r\n"), RELOAD_COMMAND)) {
+        return runner.reload_command(arena, message);
+    }
+    if (std.mem.startsWith(u8, params.input.text, CLIENT_COMMAND)) {
+        return runner.reply(
+            message.id,
+            protocol.TurnStartResult{ .item = "", .queued = false, .seq = runner.writer.last_seq },
+        );
+    }
+    // A prompt waits for a user's shell line as for a turn.
+    const was_busy = runner.busy() or runner.user_command != null;
+    if (was_busy and runner.queue.full()) {
+        var rpc_error = errors.rpc_error(.overloaded, "the queue is full; retry later");
+        rpc_error.data.?.retry_after_ms = RETRY_AFTER_MS;
+        return runner.reply_error(message.id, rpc_error);
+    }
+    var id_buffer: [ID_BYTES]u8 = undefined;
+    const user_id = runner.new_id(&id_buffer, "u");
+    const mode = params.mode orelse .steer;
+    if (was_busy) {
         var time_buffer: [24]u8 = undefined;
-        var work: std.Io.Writer.Allocating = .init(arena);
-        try codec.write_string(&work.writer, runner.work);
-        var root: std.Io.Writer.Allocating = .init(arena);
-        try codec.write_string(&root.writer, runner.root);
-        var settings = [_]protocol.SettingValue{
-            .{ .key = WORK_DIR_KEY, .value = .{ .json = work.written() }, .scope = .session },
-            .{ .key = PROJECT_ROOT_KEY, .value = .{ .json = root.written() }, .scope = .session },
-            undefined,
-            undefined,
-        };
-        var setting_count: usize = 2;
-        try runner.select_idle(arena);
-        const shown = try runner.shown_model(arena);
-        if (shown.stats.model.len > 0) {
-            const values = try runner.model_settings(arena, shown.stats, shown.usable);
-            settings[2] = .{ .key = "model", .value = .{ .json = values.model }, .scope = .session };
-            settings[3] = .{ .key = "x-ymir/state", .value = .{ .json = values.state }, .scope = .session };
-            setting_count = 4;
-        }
-        try runner.reply(message.id, protocol.SessionReadResult{
-            .session = runner.session_info(&time_buffer),
-            .settings = settings[0..setting_count],
-            .stats = runner.stats(),
-        });
+        try runner.queue.push(
+            runner.gpa,
+            user_id,
+            caller.author,
+            params.input.text,
+            mode,
+            runner.now_text(&time_buffer),
+        );
+        _ = try runner.publish_queue(arena);
+    } else {
+        try runner.begin_turn(user_id, params.input.text, mode, caller.author);
     }
+    try runner.reply(message.id, protocol.TurnStartResult{
+        .item = user_id,
+        .queued = was_busy,
+        .seq = runner.writer.last_seq,
+    });
+}
 
-    /// What the last request sent, by segment (the app's Payload list).
-    fn payload(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        _ = try runner.params_of(protocol.XParams, arena, message) orelse return;
-        try runner.reply(message.id, protocol.XResult{ .value = .{ .json = try runner.agent.payload(arena) } });
+/// `/ymir-mode WORD`: a session settings write of `mode`, idle or busy; no turn and no
+/// user item. The policy check uses the mode from its next call.
+fn mode_command(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    caller: Caller,
+    word: []const u8,
+) !void {
+    if (SecurityMode.parse(word) == null) {
+        return runner.reply_kind(message.id, .invalid_params, try arena.print(
+            "unknown security mode \"{s}\": one of read-only, ask, auto, full",
+            .{word},
+        ));
     }
-
-    /// `session/policy_log`: the audit rows of the session, newest first: the policy's deny and
-    /// ask rows and the `!!` lines (decision `user_bypass`), merged by time.
-    fn policy_log(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        const params = try runner.params_of(protocol.PolicyLogParams, arena, message) orelse return;
-        const asked = params.limit orelse audit.READ_LIMIT_DEFAULT;
-        if (asked < 1) return runner.reply_kind(message.id, .invalid_params, "limit: at least 1");
-        const limit: u32 = @intCast(@min(asked, audit.READ_LIMIT_MAX));
-        const rows = try audit.read_log(arena, runner.writer.db, limit);
-        const events = try arena.alloc(protocol.PolicyEvent, rows.len);
-        for (rows, events) |row, *out| out.* = .{
-            .id = row.id,
-            .at = row.at,
-            .run = row.run,
-            .call_id = row.call_id,
-            .tool = row.tool,
-            .action = row.action,
-            .decision = @tagName(row.decision),
-            .rule = row.rule,
-            .layer = row.layer,
-            .answer = row.answer,
-            .answered_by = row.answered_by,
-            .answered_at = row.answered_at,
-            .note = row.note,
-        };
-        try runner.reply(message.id, protocol.PolicyLogResult{ .events = events });
+    var value: std.Io.Writer.Allocating = .init(arena);
+    try codec.write_string(&value.writer, word);
+    const pairs = [_]files.Pair{.{ .key = "mode", .value = value.written() }};
+    switch (try runner.store_settings(arena, .session, &pairs, caller.author)) {
+        .refused => |refused| return runner.reply_kind(message.id, refused.kind, refused.text),
+        .seq => |seq| {
+            try runner.publish_switches(arena);
+            return runner.reply(
+                message.id,
+                protocol.TurnStartResult{ .item = "", .queued = false, .seq = seq },
+            );
+        },
     }
+}
 
-    fn session_stats(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
-        try runner.reply(message.id, runner.stats());
+/// `/ymir-sandbox on|off`: a session settings write of `sandbox`, idle or busy; no turn and
+/// no user item. The shells read it at their next command. Only the user turns the sandbox
+/// off: an agent's text (a worker's task, a session's message) is refused.
+fn sandbox_command(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    caller: Caller,
+    word: []const u8,
+) !void {
+    const value = std.meta.stringToEnum(guard_module.SandboxSwitch, word) orelse {
+        return runner.reply_kind(message.id, .invalid_params, try arena.print(
+            "/ymir-sandbox on|off, not \"{s}\"",
+            .{word},
+        ));
+    };
+    if (value == .off and agent_author(caller.author)) {
+        return runner.reply_kind(message.id, .forbidden, "only the user turns the sandbox off");
     }
-
-    /// The rename is the runner's own event: its author is `LOCAL_AUTHOR`, whoever asked.
-    fn session_update(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        const params = try runner.params_of(protocol.SessionUpdateParams, arena, message) orelse return;
-        var seq = runner.writer.last_seq;
-        if (params.title) |title| {
-            var statement = try runner.writer.db.prepare("UPDATE meta SET title = ? WHERE k = 0");
-            defer statement.finalize();
-            try statement.bind_text(1, title);
-            _ = try statement.step();
-            const copy = try runner.gpa.dupe(u8, title);
-            runner.gpa.free(runner.writer.title);
-            runner.writer.title = copy;
-            seq = try runner.publish(.@"session.updated", null, null, LOCAL_AUTHOR, protocol.SessionUpdatedData{ .title = title }, null);
-        }
-        var time_buffer: [24]u8 = undefined;
-        try runner.reply(message.id, protocol.SessionUpdateResult{ .session = runner.session_info(&time_buffer), .seq = seq });
+    const json = switch (value) {
+        .on => "\"on\"",
+        .off => "\"off\"",
+    };
+    const pairs = [_]files.Pair{.{ .key = "sandbox", .value = json }};
+    switch (try runner.store_settings(arena, .session, &pairs, caller.author)) {
+        .refused => |refused| return runner.reply_kind(message.id, refused.kind, refused.text),
+        .seq => |seq| {
+            try runner.publish_switches(arena);
+            return runner.reply(
+                message.id,
+                protocol.TurnStartResult{ .item = "", .queued = false, .seq = seq },
+            );
+        },
     }
+}
 
-    fn turn_start(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller) !void {
-        const params = try runner.params_of(protocol.TurnStartParams, arena, message) orelse return;
-        if (params.input.text.len == 0) return runner.reply_kind(message.id, .invalid_params, "input.text: empty");
-        if (undo_words(params.input.text)) |words| return runner.undo_command(arena, message, caller, words);
-        if (command_rest(params.input.text, SANDBOX_COMMAND)) |rest| {
-            return runner.sandbox_command(arena, message, caller, std.mem.trim(u8, rest, " \t\r\n"));
-        }
-        if (std.mem.startsWith(u8, params.input.text, MODE_COMMAND)) {
-            const word = std.mem.trim(u8, params.input.text[MODE_COMMAND.len..], " \t\r\n");
-            return runner.mode_command(arena, message, caller, word);
-        }
-        if (std.mem.startsWith(u8, params.input.text, SKILL_COMMAND)) {
-            return runner.skill_command(arena, message, false, params.input.text[SKILL_COMMAND.len..]);
-        }
-        if (std.mem.startsWith(u8, params.input.text, SKILL_OFF_COMMAND)) {
-            return runner.skill_command(arena, message, true, params.input.text[SKILL_OFF_COMMAND.len..]);
-        }
-        if (std.mem.eql(u8, std.mem.trim(u8, params.input.text, " \t\r\n"), TRUST_COMMAND)) {
-            return runner.trust_command(arena, message);
-        }
-        if (std.mem.eql(u8, std.mem.trim(u8, params.input.text, " \t\r\n"), RELOAD_COMMAND)) {
-            return runner.reload_command(arena, message);
-        }
-        if (std.mem.startsWith(u8, params.input.text, CLIENT_COMMAND)) {
-            return runner.reply(message.id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = runner.writer.last_seq });
-        }
-        // A prompt waits for a user's shell line as for a turn.
-        const was_busy = runner.busy() or runner.user_command != null;
-        if (was_busy and runner.queue.full()) {
-            var rpc_error = errors.rpc_error(.overloaded, "the queue is full; retry later");
-            rpc_error.data.?.retry_after_ms = RETRY_AFTER_MS;
-            return runner.reply_error(message.id, rpc_error);
-        }
-        var id_buffer: [ID_BYTES]u8 = undefined;
-        const user_id = runner.new_id(&id_buffer, "u");
-        const mode = params.mode orelse .steer;
-        if (was_busy) {
-            var time_buffer: [24]u8 = undefined;
-            try runner.queue.push(runner.gpa, user_id, caller.author, params.input.text, mode, runner.now_text(&time_buffer));
-            _ = try runner.publish_queue(arena);
-        } else {
-            try runner.begin_turn(user_id, params.input.text, mode, caller.author);
-        }
-        try runner.reply(message.id, protocol.TurnStartResult{ .item = user_id, .queued = was_busy, .seq = runner.writer.last_seq });
+/// The session header of the two switches in force, as a `status.updated` line:
+/// `auto · sandbox` or `auto · no sandbox`.
+fn publish_switches(runner: *Runner, arena: std.mem.Allocator) !void {
+    const mode_value = try layers.merge(arena, &runner.settings.stack, "mode");
+    const mode_word = if (mode_value.value) |json| layers.plain_string(json) orelse "" else "";
+    const mode = SecurityMode.parse(mode_word) orelse .auto;
+    const sandbox_value = try layers.merge(arena, &runner.settings.stack, "sandbox");
+    var buffer: [guard_module.SWITCH_HEADER_MAX]u8 = undefined;
+    _ = try runner.publish(.@"status.updated", runner.turn_or_null(), null, null, protocol
+        .StatusUpdatedData{
+        .busy = runner.busy(),
+        .status_line = guard_module.switch_header(
+            &buffer,
+            mode.text(),
+            guard_module.sandbox_on(sandbox_value.value orelse "\"on\""),
+        ),
+        .@"x-ymir/status_key" = SWITCHES_STATUS_KEY,
+    }, null);
+}
+
+/// `/ymir-trust`, idle only: the trust store records the session's working tree with the
+/// hosts of its shared settings file. The shared settings file then applies whole,
+/// commands/list lists the tree's skills and the next request has its instruction files
+/// (the trust sink). A trusted tree with no pending hosts changes nothing. The sandbox's
+/// host list is built at the session start: new hosts reach the shell from the next one.
+fn trust_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    const handled: protocol.TurnStartResult = .{
+        .item = "",
+        .queued = false,
+        .seq = runner.writer.last_seq,
+    };
+    const was_untrusted = runner.untrusted_root != null;
+    if (!was_untrusted and
+        (try runner.pending_hosts(arena)).len == 0) return runner.reply(message.id, handled);
+    if (runner.busy() or runner.user_command != null) return runner.reply_kind(
+        message.id,
+        .conflict,
+        "busy: trust the working tree when the agent is idle",
+    );
+    if (runner.state_root.len == 0) return runner.reply_kind(
+        message.id,
+        .unsupported,
+        "workspace trust: the session has no state folder",
+    );
+    const store_path = try std.fs.path.join(
+        arena,
+        &.{ runner.state_root, trust_module.STORE_FILE },
+    );
+    const folder = runner.untrusted_root orelse runner.root;
+    const recorded = trust_module.trust(
+        arena,
+        runner.io,
+        store_path,
+        folder,
+        runner.clock.wall_ms() * std.time.ns_per_ms,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => |other| return runner.reply_kind(message.id, .internal, try arena.print(
+            "workspace trust: the store did not record the tree: {t}",
+            .{other},
+        )),
+    };
+    runner.untrusted_root = null;
+    runner.trust_hosts = try dupe_all(
+        runner.settings_arena.allocator(),
+        recorded.hosts orelse &.{},
+    );
+    const checks_files: []const []const u8 = if (was_untrusted)
+        try runner.trust.trusted()
+    else
+        &.{};
+    if (checks_files.len > 0) {
+        const kept = try runner.settings_arena.allocator().alloc([]const u8, checks_files.len);
+        for (kept, checks_files) |*to, from| to.* = try runner.settings_arena.allocator().dupe(
+            u8,
+            from,
+        );
+        runner.checks_files = kept;
     }
-
-    /// `/ymir-mode WORD`: a session settings write of `mode`, idle or busy; no turn and no
-    /// user item. The policy check uses the mode from its next call.
-    fn mode_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller, word: []const u8) !void {
-        if (SecurityMode.parse(word) == null) {
-            return runner.reply_kind(message.id, .invalid_params, try std.fmt.allocPrint(arena, "unknown security mode \"{s}\": one of read-only, ask, auto, full", .{word}));
-        }
-        var value: std.Io.Writer.Allocating = .init(arena);
-        try codec.write_string(&value.writer, word);
-        const pairs = [_]files.Pair{.{ .key = "mode", .value = value.written() }};
-        switch (try runner.store_settings(arena, .session, &pairs, caller.author)) {
-            .refused => |refused| return runner.reply_kind(message.id, refused.kind, refused.text),
-            .seq => |seq| {
-                try runner.publish_switches(arena);
-                return runner.reply(message.id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = seq });
-            },
-        }
-    }
-
-    /// `/ymir-sandbox on|off`: a session settings write of `sandbox`, idle or busy; no turn and
-    /// no user item. The shells read it at their next command. Only the user turns the sandbox
-    /// off: an agent's text (a worker's task, a session's message) is refused.
-    fn sandbox_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller, word: []const u8) !void {
-        const value = std.meta.stringToEnum(guard_module.SandboxSwitch, word) orelse {
-            return runner.reply_kind(message.id, .invalid_params, try std.fmt.allocPrint(arena, "/ymir-sandbox on|off, not \"{s}\"", .{word}));
-        };
-        if (value == .off and agent_author(caller.author)) {
-            return runner.reply_kind(message.id, .forbidden, "only the user turns the sandbox off");
-        }
-        const json = switch (value) {
-            .on => "\"on\"",
-            .off => "\"off\"",
-        };
-        const pairs = [_]files.Pair{.{ .key = "sandbox", .value = json }};
-        switch (try runner.store_settings(arena, .session, &pairs, caller.author)) {
-            .refused => |refused| return runner.reply_kind(message.id, refused.kind, refused.text),
-            .seq => |seq| {
-                try runner.publish_switches(arena);
-                return runner.reply(message.id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = seq });
-            },
-        }
-    }
-
-    /// The session header of the two switches in force, as a `status.updated` line:
-    /// `auto · sandbox` or `auto · no sandbox`.
-    fn publish_switches(runner: *Runner, arena: std.mem.Allocator) !void {
-        const mode_value = try layers.merge(arena, &runner.settings.stack, "mode");
-        const mode_word = if (mode_value.value) |json| layers.plain_string(json) orelse "" else "";
-        const mode = SecurityMode.parse(mode_word) orelse .auto;
-        const sandbox_value = try layers.merge(arena, &runner.settings.stack, "sandbox");
-        var buffer: [guard_module.SWITCH_HEADER_MAX]u8 = undefined;
-        _ = try runner.publish(.@"status.updated", runner.turn_or_null(), null, null, protocol.StatusUpdatedData{
-            .busy = runner.busy(),
-            .status_line = guard_module.switch_header(&buffer, mode.text(), guard_module.sandbox_on(sandbox_value.value orelse "\"on\"")),
-            .@"x-ymir/status_key" = SWITCHES_STATUS_KEY,
-        }, null);
-    }
-
-    /// `/ymir-trust`, idle only: the trust store records the session's working tree with the
-    /// hosts of its shared settings file. The shared settings file then applies whole,
-    /// commands/list lists the tree's skills and the next request has its instruction files
-    /// (the trust sink). A trusted tree with no pending hosts changes nothing. The sandbox's
-    /// host list is built at the session start: new hosts reach the shell from the next one.
-    fn trust_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        const handled: protocol.TurnStartResult = .{ .item = "", .queued = false, .seq = runner.writer.last_seq };
-        const was_untrusted = runner.untrusted_root != null;
-        if (!was_untrusted and (try runner.pending_hosts(arena)).len == 0) return runner.reply(message.id, handled);
-        if (runner.busy() or runner.user_command != null) return runner.reply_kind(message.id, .conflict, "busy: trust the working tree when the agent is idle");
-        if (runner.state_root.len == 0) return runner.reply_kind(message.id, .unsupported, "workspace trust: the session has no state folder");
-        const store_path = try std.fs.path.join(arena, &.{ runner.state_root, trust_module.STORE_FILE });
-        const folder = runner.untrusted_root orelse runner.root;
-        const recorded = trust_module.trust(arena, runner.io, store_path, folder, runner.clock.wall_ms() * std.time.ns_per_ms) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => |other| return runner.reply_kind(message.id, .internal, try std.fmt.allocPrint(arena, "workspace trust: the store did not record the tree: {t}", .{other})),
-        };
-        runner.untrusted_root = null;
-        runner.trust_hosts = try dupe_all(runner.settings_arena.allocator(), recorded.hosts orelse &.{});
-        const checks_files: []const []const u8 = if (was_untrusted) try runner.trust.trusted() else &.{};
-        if (checks_files.len > 0) {
-            const kept = try runner.settings_arena.allocator().alloc([]const u8, checks_files.len);
-            for (kept, checks_files) |*to, from| to.* = try runner.settings_arena.allocator().dupe(u8, from);
-            runner.checks_files = kept;
-        }
-        // The shared settings file applies whole from now on; a bad file keeps the set in force.
-        switch (try runner.reload_checked(arena)) {
-            // The files are the same, the set in force is not: a new revision.
-            .changed => |changed| if (!changed) {
-                runner.settings_rev += 1;
-            },
-            .refused => |text| _ = try runner.publish(.@"status.updated", null, null, null, protocol.StatusUpdatedData{
+    // The shared settings file applies whole from now on; a bad file keeps the set in force.
+    switch (try runner.reload_checked(arena)) {
+        // The files are the same, the set in force is not: a new revision.
+        .changed => |changed| if (!changed) {
+            runner.settings_rev += 1;
+        },
+        .refused => |text| _ = try runner.publish(
+            .@"status.updated",
+            null,
+            null,
+            null,
+            protocol.StatusUpdatedData{
                 .busy = false,
                 .status_line = text,
                 .@"x-ymir/status_key" = "settings",
                 .@"x-ymir/level" = .warning,
-            }, null),
-        }
-        try runner.reply(message.id, handled);
-    }
-
-    /// The `net_allow` hosts of the shared settings file that do not apply for want of the
-    /// trust: all of them in an untrusted tree, else those not accepted with the trust.
-    fn pending_hosts(runner: *const Runner, arena: std.mem.Allocator) ![]const []const u8 {
-        const text = runner.settings.raw.values.get(.project_shared).get("net_allow") orelse return &.{};
-        const hosts = std.json.parseFromSliceLeaky([]const []const u8, arena, text, .{}) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return &.{},
-        };
-        const read = hosts[0..@min(hosts.len, layers.SHARED_HOSTS_MAX)];
-        if (runner.untrusted_root != null) return read;
-        const accepted = runner.trust_hosts orelse return &.{};
-        var pending: std.ArrayList([]const u8) = .empty;
-        for (read) |host| {
-            for (accepted) |known| {
-                if (std.mem.eql(u8, known, host)) break;
-            } else try pending.append(arena, host);
-        }
-        return pending.items;
-    }
-
-    // File undo
-
-    /// `files/history`: the session's turns that wrote and its undos, newest first.
-    /// `x-ymir/files/find`: the project's files for a client's file finder, best first. The
-    /// backends go in the order of the `search` setting. The search runs on its own thread
-    /// (finds.zig); `find_poll` sends the reply at its end.
-    fn files_find(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        const params = try runner.params_of(protocol.XFilesFindParams, arena, message) orelse return;
-        const query = params.query orelse "";
-        if (query.len > search_rank.QUERY_BYTES_MAX) return runner.reply_path(message.id, "query", "query: at most 256 bytes");
-        const asked = params.limit orelse FIND_LIMIT_DEFAULT;
-        if (asked < 1) return runner.reply_path(message.id, "limit", "limit: at least 1");
-        const limit: u32 = @intCast(@min(asked, FIND_LIMIT_MAX));
-        const finds = try runner.finds_of();
-        finds.start(.{ .id = message.id.json, .query = query, .limit = limit }, runner.find_wake) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Busy => return runner.reply_find_overloaded(message.id, "Too many file searches run: ask again."),
-        };
-    }
-
-    fn finds_of(runner: *Runner) error{OutOfMemory}!*finds_module.Finds {
-        if (runner.finds) |finds| return finds;
-        const made = try finds_module.Finds.create(
-            runner.gpa,
-            runner.io,
-            runner.search,
-            runner.grammar_store,
-            runner.root,
-        );
-        runner.finds = made;
-        return made;
-    }
-
-    /// `x-ymir/symbols/find`: the definitions that a client's `@path:symbol` mention can name,
-    /// best first (symbols.zig). It shares the find threads of `x-ymir/files/find`.
-    fn symbols_find(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        const params = try runner.params_of(
-            protocol.XSymbolsFindParams,
-            arena,
-            message,
-        ) orelse return;
-        const query = params.query orelse "";
-        if (query.len > symbols_module.QUERY_BYTES_MAX) return runner.reply_path(
-            message.id,
-            "query",
-            "query: at most 256 bytes",
-        );
-        const path = params.path orelse "";
-        confine.check_text(path) catch return runner.reply_path(
-            message.id,
-            "path",
-            "path: relative to the project root, without .., at most 1024 bytes",
-        );
-        const finds = try runner.finds_of();
-        finds.start(
-            .{
-                .id = message.id.json,
-                .kind = .symbols,
-                .query = query,
-                .limit = symbols_module.ROWS_MAX,
-                .path = path,
             },
-            runner.find_wake,
-        ) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Busy => return runner.reply_find_overloaded(
-                message.id,
-                "Too many file searches run: ask again.",
-            ),
-        };
-    }
-
-    fn reply_find_overloaded(runner: *Runner, id: codec.Raw, text: []const u8) !void {
-        var rpc_error = errors.rpc_error(.overloaded, text);
-        rpc_error.data.?.retry_after_ms = FIND_RETRY_AFTER_MS;
-        return runner.reply_error(id, rpc_error);
-    }
-
-    /// Replies to each ended `x-ymir/files/find`. The loop calls it at each pass.
-    pub fn find_poll(runner: *Runner) !void {
-        const finds = runner.finds orelse return;
-        for (0..finds_module.SLOTS_MAX) |_| {
-            const index = finds.ended() orelse return;
-            defer finds.release(index);
-            const id: codec.Raw = .{ .json = finds.request_of(index).id };
-            switch (finds.outcome_of(index)) {
-                .out_of_memory => try runner.reply_kind(id, .internal, "The file search ran out of memory."),
-                .stopped => try runner.reply_find_overloaded(id, "The file search did not end in time (the first scan of a large project): ask again."),
-                .symbols => |found| {
-                    const rows = try runner.gpa.alloc(protocol.XSymbol, found.entries.len);
-                    defer runner.gpa.free(rows);
-                    for (rows, found.entries) |*row, entry| row.* = .{
-                        .path = entry.path,
-                        .name = entry.name,
-                        .kind = switch (entry.kind) {
-                            inline else => |kind| @field(protocol.XSymbolKind, @tagName(kind)),
-                        },
-                        .signature = entry.signature,
-                        .line = entry.line,
-                    };
-                    try runner.reply(id, protocol.XSymbolsFindResult{
-                        .symbols = rows,
-                        .state = switch (found.state) {
-                            inline else => |state| @field(protocol.XSymbolsState, @tagName(state)),
-                        },
-                        .bind_path = found.bind_path,
-                    });
-                },
-                .found => |found| try runner.reply(id, protocol.XFilesFindResult{
-                    .paths = found.paths,
-                    .backend = switch (found.backend) {
-                        .fff => .fff,
-                        .rg => .rg,
-                        .builtin => .builtin,
-                    },
-                }),
-            }
-        }
-    }
-
-    // Grammars
-
-    fn jobs_of(runner: *Runner) error{OutOfMemory}!*grammar_jobs.Jobs {
-        if (runner.grammar_jobs) |jobs| return jobs;
-        const jobs = try grammar_jobs.Jobs.create(
-            runner.gpa,
-            runner.io,
-            runner.search,
-            runner.grammar_store,
-            runner.root,
-            runner.find_wake,
-        );
-        runner.grammar_jobs = jobs;
-        return jobs;
-    }
-
-    /// The census of the project's languages starts at the session's open, so the first
-    /// `x-ymir/grammars/status` finds it done. No thread: the first status request tries again.
-    pub fn grammars_census_start(runner: *Runner) error{OutOfMemory}!void {
-        const jobs = try runner.jobs_of();
-        jobs.start_census() catch |err| switch (err) {
-            error.Busy => std.log.info("grammar census: no thread started", .{}),
-        };
-    }
-
-    /// `x-ymir/grammars/status`: the project's languages, each with its file count and its
-    /// grammar's status. Before the census ends the reply waits for it (`grammar_poll`).
-    fn grammars_status(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
-        const jobs = try runner.jobs_of();
-        if (jobs.census_of()) |census| return runner.reply_census(arena, message.id, census);
-        jobs.wait_census(message.id.json) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Busy => return runner.reply_find_overloaded(
-                message.id,
-                "The language census is busy: ask again.",
-            ),
-        };
-    }
-
-    fn reply_census(
-        runner: *Runner,
-        arena: std.mem.Allocator,
-        id: codec.Raw,
-        census: *const grammar_jobs.Census,
-    ) !void {
-        const listed = try arena.alloc(protocol.XGrammarLanguage, census.languages.len);
-        for (census.languages, listed) |language, *out| out.* = .{
-            .name = language.name,
-            .status = switch (language.status) {
-                .builtin => .builtin,
-                .installed => .installed,
-                .missing => .missing,
-                .unknown => .unknown,
-            },
-            .files = language.files,
-            .version = if (language.version.len > 0) language.version else null,
-            .bytes = if (language.bytes > 0) language.bytes else null,
-        };
-        try runner.reply(id, protocol.XGrammarsStatusResult{
-            .languages = listed,
-            .files = census.files,
-            .truncated = census.truncated,
-        });
-    }
-
-    /// `x-ymir/grammars/install`: the user's install of pinned grammars. It runs on its own
-    /// thread with the store's network and compiler checks; `auto_download` does not apply. The
-    /// reply names the ids taken; `x-ymir/grammar.progress` and `x-ymir/grammars.installed`
-    /// follow.
-    fn grammars_install(
-        runner: *Runner,
-        arena: std.mem.Allocator,
-        message: envelope.Message,
-    ) !void {
-        const params =
-            try runner.params_of(protocol.XGrammarsInstallParams, arena, message) orelse return;
-        if (runner.grammar_store == null) {
-            return runner.reply_unsupported(
-                message.id,
-                message.method,
-                "this session has no grammar store",
-            );
-        }
-        if (params.ids.len == 0) return runner.reply_path(message.id, "ids", "ids: at least one");
-        if (params.ids.len > grammar_jobs.DOWNLOADS_MAX) {
-            return runner.reply_path(message.id, "ids", "ids: each pinned grammar at most once");
-        }
-        var ids: [grammar_jobs.DOWNLOADS_MAX]grammars.Download = undefined;
-        for (params.ids, 0..) |name, index| {
-            const download = std.meta.stringToEnum(grammars.Download, name) orelse
-                return runner.reply_path(message.id, "ids", "ids: not a pinned grammar");
-            if (std.mem.findScalar(grammars.Download, ids[0..index], download) != null) {
-                return runner.reply_path(
-                    message.id,
-                    "ids",
-                    "ids: each pinned grammar at most once",
-                );
-            }
-            ids[index] = download;
-        }
-        const jobs = try runner.jobs_of();
-        jobs.start_install(ids[0..params.ids.len]) catch |err| switch (err) {
-            error.Busy => return runner.reply_find_overloaded(
-                message.id,
-                "A grammar install runs: ask again at its end.",
-            ),
-        };
-        try runner.reply(message.id, protocol.XGrammarsInstallResult{ .ids = params.ids });
-    }
-
-    /// Replies to the status requests that waited for the census, and publishes the steps and
-    /// the end of a running install. The loop calls it at each pass.
-    pub fn grammar_poll(runner: *Runner) !void {
-        const jobs = runner.grammar_jobs orelse return;
-        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        const waiting = jobs.waiting_ready();
-        if (waiting.len > 0) {
-            defer jobs.release_waiting();
-            for (waiting) |id| try runner.reply_census(arena, .{ .json = id }, jobs.census_of().?);
-        }
-        if (jobs.install_count == 0) return;
-        // The end is read first: then every step below is final.
-        const ended = jobs.install_ended();
-        for (0..jobs.install_count) |index| {
-            const grammar_step = jobs.step_of(@intCast(index));
-            if (grammar_step == jobs.published[index] or grammar_step == .queued) continue;
-            jobs.published[index] = grammar_step;
-            const id = @tagName(jobs.install_ids[index]);
-            const data: protocol.XGrammarProgressData = switch (grammar_step) {
-                .queued => unreachable,
-                .running => .{ .id = id, .state = .running },
-                .installed => .{ .id = id, .state = .installed },
-                .failed => .{ .id = id, .state = .failed, .note = jobs.notes[index] },
-            };
-            if (grammar_step == .installed) jobs.mark_installed(id);
-            _ = try runner.publish(.@"x-ymir/grammar.progress", null, null, null, data, null);
-        }
-        if (!ended) return;
-        var installed: std.ArrayList([]const u8) = .empty;
-        var failed: std.ArrayList(protocol.XGrammarFailure) = .empty;
-        for (jobs.install_ids[0..jobs.install_count], 0..) |download, index| {
-            switch (jobs.step_of(@intCast(index))) {
-                .installed => try installed.append(arena, @tagName(download)),
-                .failed => try failed.append(arena, .{
-                    .id = @tagName(download),
-                    .note = jobs.notes[index],
-                }),
-                .queued, .running => unreachable,
-            }
-        }
-        jobs.install_count = 0;
-        jobs.release_install();
-        const installed_data: protocol.XGrammarsInstalledData = .{
-            .installed = installed.items,
-            .failed = failed.items,
-        };
-        _ = try runner.publish(
-            .@"x-ymir/grammars.installed",
             null,
-            null,
-            null,
-            installed_data,
-            null,
-        );
+        ),
     }
+    try runner.reply(message.id, handled);
+}
 
-    fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        const params = try runner.params_of(protocol.VcsDiffParams, arena, message) orelse return;
-        // A repository's local config can name filters. Never run Git in an untrusted tree.
-        if (runner.untrusted_root != null) return runner.reply_kind(
+/// The `net_allow` hosts of the shared settings file that do not apply for want of the
+/// trust: all of them in an untrusted tree, else those not accepted with the trust.
+fn pending_hosts(runner: *const Runner, arena: std.mem.Allocator) ![]const []const u8 {
+    const text = runner.settings.raw.values.get(.project_shared).get("net_allow") orelse
+        return &.{};
+    const hosts = std.json.parseFromSliceLeaky(
+        []const []const u8,
+        arena,
+        text,
+        .{},
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return &.{},
+    };
+    const read = hosts[0..@min(hosts.len, layers.SHARED_HOSTS_MAX)];
+    if (runner.untrusted_root != null) return read;
+    const accepted = runner.trust_hosts orelse return &.{};
+    var pending: std.ArrayList([]const u8) = .empty;
+    for (read) |host| {
+        for (accepted) |known| {
+            if (std.mem.eql(u8, known, host)) break;
+        } else try pending.append(arena, host);
+    }
+    return pending.items;
+}
+
+// File undo
+
+/// `files/history`: the session's turns that wrote and its undos, newest first.
+/// `x-ymir/files/find`: the project's files for a client's file finder, best first. The
+/// backends go in the order of the `search` setting. The search runs on its own thread
+/// (finds.zig); `find_poll` sends the reply at its end.
+fn files_find(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    const params = try runner.params_of(protocol.XFilesFindParams, arena, message) orelse return;
+    const query = params.query orelse "";
+    if (query.len > search_rank.QUERY_BYTES_MAX)
+        return runner.reply_path(message.id, "query", "query: at most 256 bytes");
+    const asked = params.limit orelse FIND_LIMIT_DEFAULT;
+    if (asked < 1) return runner.reply_path(message.id, "limit", "limit: at least 1");
+    const limit: u32 = @intCast(@min(asked, FIND_LIMIT_MAX));
+    const finds = try runner.finds_of();
+    finds.start(
+        .{ .id = message.id.json, .query = query, .limit = limit },
+        runner.find_wake,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Busy => return runner.reply_find_overloaded(
             message.id,
-            .forbidden,
-            "Trust the working tree before reading its Git diff.",
-        );
-        if (params.path) |path| {
-            if (path.len == 0 or path.len > std.fs.max_path_bytes or std.fs.path.isAbsolute(path) or
-                std.mem.findAny(u8, path, "\\:\x00") != null)
-            {
-                return runner.reply_path(message.id, "path", "expected a relative Git path");
-            }
-            var parts = std.mem.splitScalar(u8, path, '/');
-            while (parts.next()) |part| if (std.mem.eql(u8, part, ".."))
-                return runner.reply_path(message.id, "path", "path leaves the working folder");
-        }
-        const fixed = [_][]const u8{
-            "git",
-            "--no-optional-locks",
-            "--literal-pathspecs",
-            "-C",
-            runner.work,
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.quotePath=false",
-            if (params.against == null) "diff-files" else "diff-index",
-            "--patch",
-            "--relative",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-renames",
-            "--ignore-submodules=all",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            "--output-indicator-new=+",
-            "--output-indicator-old=-",
-            "--output-indicator-context= ",
-        };
-        var args: [fixed.len + 3][]const u8 = undefined;
-        @memcpy(args[0..fixed.len], &fixed);
-        var len: usize = fixed.len;
-        if (params.against) |base| {
-            if (base.len == 0 or base.len > 255 or base[0] == '-' or
-                std.mem.find(u8, base, "..") != null)
-                return runner.reply_path(message.id, "against", "expected a commit or ref name");
-            for (base) |c| {
-                const allowed = std.ascii.isAlphanumeric(c) or
-                    std.mem.findScalar(u8, "_./-", c) != null;
-                if (!allowed) return runner.reply_path(
-                    message.id,
-                    "against",
-                    "expected a commit or ref name",
-                );
-            }
-            args[len] = base;
-            len += 1;
-        }
-        args[len..][0..2].* = .{ "--", params.path orelse "." };
-        len += 2;
-        // Leave room for the JSON envelope even if each byte needs a six-byte escape.
-        const timeout: std.Io.Timeout = .{ .duration = .{
-            .raw = .fromMilliseconds(2000),
-            .clock = .awake,
-        } };
-        const out = std.process.run(arena, runner.io, .{
-            .argv = args[0..len],
-            .stdout_limit = .limited(512 * 1024),
-            .stderr_limit = .limited(4096),
-            .timeout = timeout.toDeadline(runner.io),
-        }) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return runner.reply_kind(
-                message.id,
+            "Too many file searches run: ask again.",
+        ),
+    };
+}
+
+fn finds_of(runner: *Runner) error{OutOfMemory}!*Finds {
+    if (runner.finds) |finds| return finds;
+    const made = try Finds.create(
+        runner.gpa,
+        runner.io,
+        runner.search,
+        runner.grammar_store,
+        runner.root,
+    );
+    runner.finds = made;
+    return made;
+}
+
+/// `x-ymir/symbols/find`: the definitions that a client's `@path:symbol` mention can name,
+/// best first (symbols.zig). It shares the find threads of `x-ymir/files/find`.
+fn symbols_find(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    const params = try runner.params_of(
+        protocol.XSymbolsFindParams,
+        arena,
+        message,
+    ) orelse return;
+    const query = params.query orelse "";
+    if (query.len > symbols_module.QUERY_BYTES_MAX) return runner.reply_path(
+        message.id,
+        "query",
+        "query: at most 256 bytes",
+    );
+    const path = params.path orelse "";
+    confine.check_text(path) catch return runner.reply_path(
+        message.id,
+        "path",
+        "path: relative to the project root, without .., at most 1024 bytes",
+    );
+    const finds = try runner.finds_of();
+    finds.start(
+        .{
+            .id = message.id.json,
+            .kind = .symbols,
+            .query = query,
+            .limit = symbols_module.ROWS_MAX,
+            .path = path,
+        },
+        runner.find_wake,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Busy => return runner.reply_find_overloaded(
+            message.id,
+            "Too many file searches run: ask again.",
+        ),
+    };
+}
+
+fn reply_find_overloaded(runner: *Runner, id: codec.Raw, text: []const u8) !void {
+    var rpc_error = errors.rpc_error(.overloaded, text);
+    rpc_error.data.?.retry_after_ms = FIND_RETRY_AFTER_MS;
+    return runner.reply_error(id, rpc_error);
+}
+
+/// Replies to each ended `x-ymir/files/find`. The loop calls it at each pass.
+pub fn find_poll(runner: *Runner) !void {
+    const finds = runner.finds orelse return;
+    for (0..Finds.SLOTS_MAX) |_| {
+        const index = finds.ended() orelse return;
+        defer finds.release(index);
+        const id: codec.Raw = .{ .json = finds.request_of(index).id };
+        switch (finds.outcome_of(index)) {
+            .out_of_memory => try runner.reply_kind(
+                id,
                 .internal,
-                "Git diff failed, timed out, or exceeded its output limit.",
+                "The file search ran out of memory.",
             ),
-        };
-        if (!out.term.success()) return runner.reply_kind(
+            .stopped => try runner.reply_find_overloaded(id, "The file search did not end in " ++
+                "time (the first scan of a large project): ask again."),
+            .symbols => |found| {
+                const rows = try runner.gpa.alloc(protocol.XSymbol, found.entries.len);
+                defer runner.gpa.free(rows);
+                for (rows, found.entries) |*row, entry| row.* = .{
+                    .path = entry.path,
+                    .name = entry.name,
+                    .kind = switch (entry.kind) {
+                        inline else => |kind| @field(protocol.XSymbolKind, @tagName(kind)),
+                    },
+                    .signature = entry.signature,
+                    .line = entry.line,
+                };
+                try runner.reply(id, protocol.XSymbolsFindResult{
+                    .symbols = rows,
+                    .state = switch (found.state) {
+                        inline else => |state| @field(protocol.XSymbolsState, @tagName(state)),
+                    },
+                    .bind_path = found.bind_path,
+                });
+            },
+            .found => |found| try runner.reply(id, protocol.XFilesFindResult{
+                .paths = found.paths,
+                .backend = switch (found.backend) {
+                    .fff => .fff,
+                    .rg => .rg,
+                    .builtin => .builtin,
+                },
+            }),
+        }
+    }
+}
+
+// Grammars
+
+fn jobs_of(runner: *Runner) error{OutOfMemory}!*GrammarJobs {
+    if (runner.grammar_jobs) |jobs| return jobs;
+    const jobs = try GrammarJobs.create(
+        runner.gpa,
+        runner.io,
+        runner.search,
+        runner.grammar_store,
+        runner.root,
+        runner.find_wake,
+    );
+    runner.grammar_jobs = jobs;
+    return jobs;
+}
+
+/// The census of the project's languages starts at the session's open, so the first
+/// `x-ymir/grammars/status` finds it done. No thread: the first status request tries again.
+pub fn grammars_census_start(runner: *Runner) error{OutOfMemory}!void {
+    const jobs = try runner.jobs_of();
+    jobs.start_census() catch |err| switch (err) {
+        error.Busy => std.log.info("grammar census: no thread started", .{}),
+    };
+}
+
+/// `x-ymir/grammars/status`: the project's languages, each with its file count and its
+/// grammar's status. Before the census ends the reply waits for it (`grammar_poll`).
+fn grammars_status(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
+    const jobs = try runner.jobs_of();
+    if (jobs.census_of()) |census| return runner.reply_census(arena, message.id, census);
+    jobs.wait_census(message.id.json) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Busy => return runner.reply_find_overloaded(
             message.id,
-            .not_found,
-            "The working tree or comparison revision is unavailable.",
-        );
-        if (!std.unicode.utf8ValidateSlice(out.stdout)) return runner.reply_unsupported(
+            "The language census is busy: ask again.",
+        ),
+    };
+}
+
+fn reply_census(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    id: codec.Raw,
+    census: *const GrammarJobs.Census,
+) !void {
+    const listed = try arena.alloc(protocol.XGrammarLanguage, census.languages.len);
+    for (census.languages, listed) |language, *out| out.* = .{
+        .name = language.name,
+        .status = switch (language.status) {
+            .builtin => .builtin,
+            .installed => .installed,
+            .missing => .missing,
+            .unknown => .unknown,
+        },
+        .files = language.files,
+        .version = if (language.version.len > 0) language.version else null,
+        .bytes = if (language.bytes > 0) language.bytes else null,
+    };
+    try runner.reply(id, protocol.XGrammarsStatusResult{
+        .languages = listed,
+        .files = census.files,
+        .truncated = census.truncated,
+    });
+}
+
+/// `x-ymir/grammars/install`: the user's install of pinned grammars. It runs on its own
+/// thread with the store's network and compiler checks; `auto_download` does not apply. The
+/// reply names the ids taken; `x-ymir/grammar.progress` and `x-ymir/grammars.installed`
+/// follow.
+fn grammars_install(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+) !void {
+    const params =
+        try runner.params_of(protocol.XGrammarsInstallParams, arena, message) orelse return;
+    if (runner.grammar_store == null) {
+        return runner.reply_unsupported(
             message.id,
             message.method,
-            "diff is not UTF-8",
+            "this session has no grammar store",
         );
-        try runner.reply(message.id, protocol.VcsDiffResult{ .diff = out.stdout });
     }
-
-    fn files_history(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        const params = try runner.params_of(protocol.FilesHistoryParams, arena, message) orelse return;
-        const asked = params.limit orelse HISTORY_LIMIT_DEFAULT;
-        if (asked < 1) return runner.reply_path(message.id, "limit", "limit: at least 1");
-        const limit: u32 = @intCast(@min(asked, HISTORY_LIMIT_MAX));
-        const off: protocol.FilesHistoryResult = .{ .on = false, .entries = &.{} };
-        const undo = runner.undo orelse return runner.reply(message.id, off);
-        const entries = switch (try undo.history(arena, limit)) {
-            .off => return runner.reply(message.id, off),
-            .failed => |reason| return runner.reply_kind(message.id, .internal, try std.fmt.allocPrint(arena, "File history not read: {s}", .{reason})),
-            .entries => |entries| entries,
-        };
-        const out = try arena.alloc(protocol.HistoryEntry, entries.len);
-        for (entries, out) |entry, *to| {
-            const entry_files = try arena.alloc(protocol.HistoryFile, entry.files.len);
-            for (entry.files, entry_files) |file, *file_to| file_to.* = .{
-                .path = file.path,
-                .change = switch (file.status) {
-                    .added => .A,
-                    .modified => .M,
-                    .deleted => .D,
-                },
-                .uncertain = file.uncertain,
-            };
-            to.* = .{
-                .id = try std.fmt.allocPrint(arena, "{d}", .{entry.group_ns}),
-                .kind = switch (entry.kind) {
-                    .turn => .turn,
-                    .undo => .undo,
-                },
-                .at = @intCast(entry.group_ns / std.time.ns_per_ms),
-                .files = entry_files,
-            };
+    if (params.ids.len == 0) return runner.reply_path(message.id, "ids", "ids: at least one");
+    if (params.ids.len > GrammarJobs.DOWNLOADS_MAX) {
+        return runner.reply_path(message.id, "ids", "ids: each pinned grammar at most once");
+    }
+    var ids: [GrammarJobs.DOWNLOADS_MAX]grammars.Download = undefined;
+    for (params.ids, 0..) |name, index| {
+        const download = std.meta.stringToEnum(grammars.Download, name) orelse
+            return runner.reply_path(message.id, "ids", "ids: not a pinned grammar");
+        if (std.mem.findScalar(grammars.Download, ids[0..index], download) != null) {
+            return runner.reply_path(
+                message.id,
+                "ids",
+                "ids: each pinned grammar at most once",
+            );
         }
-        try runner.reply(message.id, protocol.FilesHistoryResult{ .on = true, .entries = out });
+        ids[index] = download;
     }
+    const jobs = try runner.jobs_of();
+    jobs.start_install(ids[0..params.ids.len]) catch |err| switch (err) {
+        error.Busy => return runner.reply_find_overloaded(
+            message.id,
+            "A grammar install runs: ask again at its end.",
+        ),
+    };
+    try runner.reply(message.id, protocol.XGrammarsInstallResult{ .ids = params.ids });
+}
 
-    /// `files/undo`: the newest turn's files go back (see `file_undo.Undo.undo_files`).
-    fn files_undo(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller) !void {
-        const params = try runner.params_of(protocol.FilesUndoParams, arena, message) orelse return;
-        if (params.files.len > UNDO_FILES_MAX) return runner.reply_path(message.id, "files", std.fmt.comptimePrint("files: at most {d}", .{UNDO_FILES_MAX}));
-        const request: file_undo.Request = .{ .redo = params.redo, .force = params.force, .files = params.files };
-        return runner.run_undo(arena, message.id, request, .files_undo, caller.author);
+/// Replies to the status requests that waited for the census, and publishes the steps and
+/// the end of a running install. The loop calls it at each pass.
+pub fn grammar_poll(runner: *Runner) !void {
+    const jobs = runner.grammar_jobs orelse return;
+    var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const waiting = jobs.waiting_ready();
+    if (waiting.len > 0) {
+        defer jobs.release_waiting();
+        for (waiting) |id| try runner.reply_census(arena, .{ .json = id }, jobs.census_of().?);
     }
+    if (jobs.install_count == 0) return;
+    // The end is read first: then every step below is final.
+    const ended = jobs.install_ended();
+    for (0..jobs.install_count) |index| {
+        const grammar_step = jobs.step_of(@intCast(index));
+        if (grammar_step == jobs.published[index] or grammar_step == .queued) continue;
+        jobs.published[index] = grammar_step;
+        const id = @tagName(jobs.install_ids[index]);
+        const data: protocol.XGrammarProgressData = switch (grammar_step) {
+            .queued => unreachable,
+            .running => .{ .id = id, .state = .running },
+            .installed => .{ .id = id, .state = .installed },
+            .failed => .{ .id = id, .state = .failed, .note = jobs.notes[index] },
+        };
+        if (grammar_step == .installed) jobs.mark_installed(id);
+        _ = try runner.publish(.@"x-ymir/grammar.progress", null, null, null, data, null);
+    }
+    if (!ended) return;
+    var installed: std.ArrayList([]const u8) = .empty;
+    var failed: std.ArrayList(protocol.XGrammarFailure) = .empty;
+    for (jobs.install_ids[0..jobs.install_count], 0..) |download, index| {
+        switch (jobs.step_of(@intCast(index))) {
+            .installed => try installed.append(arena, @tagName(download)),
+            .failed => try failed.append(arena, .{
+                .id = @tagName(download),
+                .note = jobs.notes[index],
+            }),
+            .queued, .running => unreachable,
+        }
+    }
+    jobs.install_count = 0;
+    jobs.release_install();
+    const installed_data: protocol.XGrammarsInstalledData = .{
+        .installed = installed.items,
+        .failed = failed.items,
+    };
+    _ = try runner.publish(
+        .@"x-ymir/grammars.installed",
+        null,
+        null,
+        null,
+        installed_data,
+        null,
+    );
+}
 
-    /// `/ymir-undo [force] [redo] [FILE...]`: `files/undo` with the reply of a `turn/start`.
-    fn undo_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller, words: []const u8) !void {
-        var request: file_undo.Request = .{};
-        var names: std.ArrayList([]const u8) = .empty;
-        var tokens = std.mem.tokenizeAny(u8, words, " \t\r\n");
-        while (tokens.next()) |word| {
-            if (std.mem.eql(u8, word, "force")) {
-                request.force = true;
-            } else if (std.mem.eql(u8, word, "redo")) {
-                request.redo = true;
-            } else {
-                if (names.items.len >= UNDO_FILES_MAX) return runner.reply_path(message.id, "files", std.fmt.comptimePrint("files: at most {d}", .{UNDO_FILES_MAX}));
-                try names.append(arena, word);
+fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    const params = try runner.params_of(protocol.VcsDiffParams, arena, message) orelse return;
+    // A repository's local config can name filters. Never run Git in an untrusted tree.
+    if (runner.untrusted_root != null) return runner.reply_kind(
+        message.id,
+        .forbidden,
+        "Trust the working tree before reading its Git diff.",
+    );
+    if (params.path) |path| {
+        if (path.len == 0 or path.len > std.fs.max_path_bytes or std.fs.path.isAbsolute(path) or
+            std.mem.findAny(u8, path, "\\:\x00") != null)
+        {
+            return runner.reply_path(message.id, "path", "expected a relative Git path");
+        }
+        var parts = std.mem.splitScalar(u8, path, '/');
+        while (parts.next()) |part| if (std.mem.eql(u8, part, ".."))
+            return runner.reply_path(message.id, "path", "path leaves the working folder");
+    }
+    const fixed = [_][]const u8{
+        "git",
+        "--no-optional-locks",
+        "--literal-pathspecs",
+        "-C",
+        runner.work,
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.quotePath=false",
+        if (params.against == null) "diff-files" else "diff-index",
+        "--patch",
+        "--relative",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--ignore-submodules=all",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--output-indicator-new=+",
+        "--output-indicator-old=-",
+        "--output-indicator-context= ",
+    };
+    var args: [fixed.len + 3][]const u8 = undefined;
+    @memcpy(args[0..fixed.len], &fixed);
+    var len: usize = fixed.len;
+    if (params.against) |base| {
+        if (base.len == 0 or base.len > 255 or base[0] == '-' or
+            std.mem.find(u8, base, "..") != null)
+            return runner.reply_path(message.id, "against", "expected a commit or ref name");
+        for (base) |c| {
+            const allowed = std.ascii.isAlphanumeric(c) or
+                std.mem.findScalar(u8, "_./-", c) != null;
+            if (!allowed) return runner.reply_path(
+                message.id,
+                "against",
+                "expected a commit or ref name",
+            );
+        }
+        args[len] = base;
+        len += 1;
+    }
+    args[len..][0..2].* = .{ "--", params.path orelse "." };
+    len += 2;
+    // Leave room for the JSON envelope even if each byte needs a six-byte escape.
+    const timeout: std.Io.Timeout = .{ .duration = .{
+        .raw = .fromMilliseconds(2000),
+        .clock = .awake,
+    } };
+    const out = std.process.run(arena, runner.io, .{
+        .argv = args[0..len],
+        .stdout_limit = .limited(512 * 1024),
+        .stderr_limit = .limited(4096),
+        .timeout = timeout.toDeadline(runner.io),
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return runner.reply_kind(
+            message.id,
+            .internal,
+            "Git diff failed, timed out, or exceeded its output limit.",
+        ),
+    };
+    if (!out.term.success()) return runner.reply_kind(
+        message.id,
+        .not_found,
+        "The working tree or comparison revision is unavailable.",
+    );
+    if (!std.unicode.utf8ValidateSlice(out.stdout)) return runner.reply_unsupported(
+        message.id,
+        message.method,
+        "diff is not UTF-8",
+    );
+    try runner.reply(message.id, protocol.VcsDiffResult{ .diff = out.stdout });
+}
+
+fn files_history(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    const params = try runner.params_of(protocol.FilesHistoryParams, arena, message) orelse return;
+    const asked = params.limit orelse HISTORY_LIMIT_DEFAULT;
+    if (asked < 1) return runner.reply_path(message.id, "limit", "limit: at least 1");
+    const limit: u32 = @intCast(@min(asked, HISTORY_LIMIT_MAX));
+    const off: protocol.FilesHistoryResult = .{ .on = false, .entries = &.{} };
+    const undo = runner.undo orelse return runner.reply(message.id, off);
+    const entries = switch (try undo.history(arena, limit)) {
+        .off => return runner.reply(message.id, off),
+        .failed => |reason| return runner.reply_kind(
+            message.id,
+            .internal,
+            try arena.print("File history not read: {s}", .{reason}),
+        ),
+        .entries => |entries| entries,
+    };
+    const out = try arena.alloc(protocol.HistoryEntry, entries.len);
+    for (entries, out) |entry, *to| {
+        const entry_files = try arena.alloc(protocol.HistoryFile, entry.files.len);
+        for (entry.files, entry_files) |file, *file_to| file_to.* = .{
+            .path = file.path,
+            .change = switch (file.status) {
+                .added => .A,
+                .modified => .M,
+                .deleted => .D,
+            },
+            .uncertain = file.uncertain,
+        };
+        to.* = .{
+            .id = try arena.print("{d}", .{entry.group_ns}),
+            .kind = switch (entry.kind) {
+                .turn => .turn,
+                .undo => .undo,
+            },
+            .at = @intCast(entry.group_ns / std.time.ns_per_ms),
+            .files = entry_files,
+        };
+    }
+    try runner.reply(message.id, protocol.FilesHistoryResult{ .on = true, .entries = out });
+}
+
+/// `files/undo`: the newest turn's files go back (see `Undo.undo_files`).
+fn files_undo(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    caller: Caller,
+) !void {
+    const params = try runner.params_of(protocol.FilesUndoParams, arena, message) orelse return;
+    if (params.files.len > UNDO_FILES_MAX) return runner.reply_path(
+        message.id,
+        "files",
+        std.fmt.comptimePrint("files: at most {d}", .{UNDO_FILES_MAX}),
+    );
+    const request: Undo.Request = .{
+        .redo = params.redo,
+        .force = params.force,
+        .files = params.files,
+    };
+    return runner.run_undo(arena, message.id, request, .files_undo, caller.author);
+}
+
+/// The option words of `/ymir-undo`; another word is a file.
+const UndoWord = enum { force, redo };
+
+/// `/ymir-undo [force] [redo] [FILE...]`: `files/undo` with the reply of a `turn/start`.
+fn undo_command(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    caller: Caller,
+    words: []const u8,
+) !void {
+    var request: Undo.Request = .{};
+    var names: std.ArrayList([]const u8) = .empty;
+    var tokens = std.mem.tokenizeAny(u8, words, " \t\r\n");
+    while (tokens.next()) |word| {
+        if (std.meta.stringToEnum(UndoWord, word)) |undo_word| switch (undo_word) {
+            .force => request.force = true,
+            .redo => request.redo = true,
+        } else {
+            if (names.items.len >= UNDO_FILES_MAX) return runner.reply_path(
+                message.id,
+                "files",
+                std.fmt.comptimePrint("files: at most {d}", .{UNDO_FILES_MAX}),
+            );
+            try names.append(arena, word);
+        }
+    }
+    request.files = names.items;
+    return runner.run_undo(arena, message.id, request, .turn_start, caller.author);
+}
+
+const UndoReply = enum { files_undo, turn_start };
+
+/// Runs an undo between turns; its report goes to the log as a note. An error restores
+/// nothing.
+fn run_undo(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    id: codec.Raw,
+    request: Undo.Request,
+    reply_as: UndoReply,
+    author: protocol.Author,
+) !void {
+    if (runner.busy() or runner.user_command != null) {
+        var rpc_error = errors.rpc_error(.conflict, "a turn is running; undo after it ends");
+        rpc_error.data.?.reason = .busy;
+        return runner.reply_error(id, rpc_error);
+    }
+    const outcome: Undo.Outcome = if (runner.undo) |undo|
+        try undo.undo_files(arena, request)
+    else
+        .off;
+    const done = switch (outcome) {
+        .done => |done| done,
+        .off => {
+            var rpc_error = errors.rpc_error(.unsupported, try outcome.refusal(arena));
+            rpc_error.data.?.capability = "file_undo";
+            return runner.reply_error(id, rpc_error);
+        },
+        .no_turn, .no_undo => return runner.reply_kind(id, .not_found, try outcome.refusal(arena)),
+        .redo_with_files, .not_uncertain => return runner.reply_path(
+            id,
+            "files",
+            try outcome.refusal(arena),
+        ),
+        .changed_outside => |conflict| {
+            var rpc_error = errors.rpc_error(.conflict, try outcome.refusal(arena));
+            rpc_error.data.?.reason = .changed_outside;
+            rpc_error.data.?.files = conflict.files;
+            return runner.reply_error(id, rpc_error);
+        },
+        .failed => return runner.reply_kind(id, .internal, try outcome.refusal(arena)),
+    };
+    const seq = try runner.publish_undo_note(done.text, author);
+    switch (reply_as) {
+        .files_undo => try runner.reply(id, protocol.FilesUndoResult{
+            .restored = done.restored,
+            .left = done.left,
+            .text = done.text,
+            .seq = seq,
+        }),
+        .turn_start => try runner.reply(
+            id,
+            protocol.TurnStartResult{ .item = "", .queued = false, .seq = seq },
+        ),
+    }
+}
+
+/// An undo's report as a completed `notice` item outside any turn: other clients see it.
+fn publish_undo_note(runner: *Runner, text: []const u8, author: protocol.Author) !i64 {
+    var id_buffer: [ID_BYTES]u8 = undefined;
+    const id = runner.new_id(&id_buffer, "i");
+    var time_buffer: [24]u8 = undefined;
+    const Item = protocol.ItemOf(protocol.NoticeData);
+    const item: Item = .{
+        .id = id,
+        .kind = .notice,
+        .author = author,
+        .status = .completed,
+        .at = runner.now_text(&time_buffer),
+        .data = .{ .level = .info, .text = text, .code = UNDO_NOTE_CODE },
+    };
+    return runner.publish(.@"item.completed", null, id, author, item, item);
+}
+
+/// `/ymir-skill` and `/ymir-skill-off`: the hidden text goes to the agent, idle or busy. A
+/// skill already active adds nothing; a skill taken out adds only a short text when it is
+/// loaded again (its text is still in the context); an off of a skill not active adds nothing.
+fn skill_command(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    off: bool,
+    value: []const u8,
+) !void {
+    const Skill = struct { name: []const u8 = "", path: []const u8 = "" };
+    const skill = codec.decode(Skill, arena, value, null) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return runner.reply_kind(
+            message.id,
+            .invalid_params,
+            "the skill command takes {\"name\",\"path\"}",
+        ),
+    };
+    if (skill.name.len == 0) return runner.reply_kind(message.id, .invalid_params, "no skill name");
+    const state = runner.skill_states.get(skill.name);
+    const unchanged = if (off) state != .active else state == .active;
+    if (unchanged) return runner.reply(
+        message.id,
+        protocol.TurnStartResult{ .item = "", .queued = false, .seq = runner.writer.last_seq },
+    );
+    const text = if (off) try arena.print(SKILL_OFF_TEXT, .{skill.name}) else if (state == .pending)
+        try arena.print(SKILL_AGAIN_TEXT, .{skill.name})
+    else load: {
+        const file = std.Io.Dir.cwd().readFileAlloc(
+            runner.io,
+            skill.path,
+            arena,
+            .limited(skills_module.FILE_BYTES_MAX),
+        ) catch {
+            return runner.reply_kind(
+                message.id,
+                .invalid_params,
+                try arena.print("cannot read the skill {s}", .{skill.name}),
+            );
+        };
+        break :load try skills_module.load_text(arena, skill.name, skill.path, file);
+    };
+    try runner.agent.notice(text);
+    const entry = try runner.skill_states.getOrPut(runner.gpa, skill.name);
+    if (!entry.found_existing) {
+        entry.key_ptr.* = runner.gpa.dupe(u8, skill.name) catch |err| {
+            runner.skill_states.removeByPtr(entry.key_ptr);
+            return err;
+        };
+    }
+    entry.value_ptr.* = if (off) .pending else .active;
+    try runner.reply(
+        message.id,
+        protocol.TurnStartResult{ .item = "", .queued = false, .seq = runner.writer.last_seq },
+    );
+}
+
+fn turn_interrupt(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    caller: Caller,
+) !void {
+    const params = try runner.params_of(protocol.TurnInterruptParams, arena, message) orelse return;
+    if (!runner.busy() or !runner.agent.abort()) {
+        return runner.reply_kind(message.id, .conflict, "nothing to abort: no turn runs");
+    }
+    try runner.cancel_approval();
+    const then = params.then;
+    const has_then = then != null and then.?.text.len > 0;
+    try runner.end_turn(.interrupted, !has_then);
+    if (has_then) {
+        var id_buffer: [ID_BYTES]u8 = undefined;
+        const user_id = runner.new_id(&id_buffer, "u");
+        try runner.begin_turn(user_id, then.?.text, .steer, caller.author);
+    }
+    try runner.reply(message.id, protocol.SeqResult{ .seq = runner.writer.last_seq });
+}
+
+// User shell lines
+
+/// `command/exec`: the user's shell line runs in the session's working folder, on the
+/// agent's bash route: the policy check (the hard locks too) first, then a shell of the
+/// session's sandbox profile, whose network goes through the allowlist proxy. A deny ends
+/// the item failed with the rule and its layer; an ask opens the card first. Refused while
+/// a turn or another line runs.
+fn command_exec(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    caller: Caller,
+) !void {
+    const params = try runner.params_of(protocol.CommandExecParams, arena, message) orelse return;
+    const bypass = params.@"x-ymir/bypass";
+    // A share must not give an unsandboxed shell on the host; a line with no author is
+    // not known to be local.
+    if (bypass and !caller.named) {
+        return runner.reply_kind(message.id, .forbidden, "a !! shell line needs its author");
+    }
+    if (bypass and !std.mem.eql(u8, caller.author.via, LOCAL_AUTHOR.via)) {
+        return runner.reply_kind(message.id, .forbidden, "a !! shell line needs a local client");
+    }
+    if (runner.busy()) return runner.reply_kind(
+        message.id,
+        .conflict,
+        "a turn runs: a shell line waits for its end",
+    );
+    if (runner.user_command != null)
+        return runner.reply_kind(message.id, .conflict, "a shell line runs: interrupt it first");
+    if (std.mem.trim(u8, params.command, " \t\r\n").len == 0)
+        return runner.reply_kind(message.id, .invalid_params, "command: empty");
+    if (runner.shells == null)
+        return runner.reply_unsupported(message.id, message.method, "this runner has no shell");
+    var id_buffer: [ID_BYTES]u8 = undefined;
+    const item = runner.new_id(&id_buffer, "c");
+    // Fail closed: no audit row, no run.
+    const bypass_row = if (bypass)
+        runner.audit_bypass(item, params.command, caller.author) catch |err| {
+            const text = try arena.print(
+                "the !! line did not run: its user_bypass audit row was not written ({t})",
+                .{err},
+            );
+            return runner.reply_kind(message.id, .internal, text);
+        }
+    else
+        0;
+    try runner.begin_command(item, params.command, params.exclude, bypass, caller.author);
+    runner.user_command.?.bypass_row = bypass_row;
+    try runner.publish_command_item(.@"item.started", .running, "", null);
+    if (bypass) {
+        try runner.start_command();
+        return runner.reply(
+            message.id,
+            protocol.ItemResult{ .item = item, .seq = runner.writer.last_seq },
+        );
+    }
+    var args: std.Io.Writer.Allocating = .init(arena);
+    try args.writer.writeAll("{\"command\":");
+    try codec.write_string(&args.writer, params.command);
+    try args.writer.writeByte('}');
+    switch (runner.gate.check(.{ .id = item, .name = "bash", .args = args.written() })) {
+        .allow => try runner.start_command(),
+        .deny => |text| try runner.end_command(.failed, text, null),
+        .ask => |approval| try runner.open_approval(approval),
+    }
+    try runner.reply(
+        message.id,
+        protocol.ItemResult{ .item = item, .seq = runner.writer.last_seq },
+    );
+}
+
+/// `command/interrupt`: the running line ends interrupted at its next poll; a line whose
+/// card waits ends at once (the card resolves as cancelled).
+fn command_interrupt(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    const params = try runner.params_of(
+        protocol.CommandInterruptParams,
+        arena,
+        message,
+    ) orelse return;
+    if (runner.busy())
+        return runner.reply_kind(message.id, .conflict, "a turn runs: no shell line to interrupt");
+    const command = if (runner.user_command) |*command| command else null;
+    if (command == null or !std.mem.eql(u8, command.?.item, params.item)) {
+        return runner.reply_kind(message.id, .not_found, "no shell line with this item runs");
+    }
+    if (command.?.slot) |id| {
+        runner.shells.?.cancel(id, .interrupt);
+    } else {
+        _ = try runner.resolve_approval(.cancel, LOCAL_AUTHOR, false);
+    }
+    try runner.reply(message.id, protocol.SeqResult{ .seq = runner.writer.last_seq });
+}
+
+fn begin_command(
+    runner: *Runner,
+    item: []const u8,
+    command: []const u8,
+    exclude: bool,
+    bypass: bool,
+    author: protocol.Author,
+) !void {
+    assert(runner.user_command == null);
+    const gpa = runner.gpa;
+    var taken: UserCommand = .{
+        .item = &.{},
+        .command = &.{},
+        .author_id = &.{},
+        .author_name = &.{},
+        .author_via = &.{},
+        .exclude = exclude,
+        .bypass = bypass,
+    };
+    errdefer taken.free(gpa);
+    taken.item = try gpa.dupe(u8, item);
+    taken.command = try gpa.dupe(u8, command);
+    taken.author_id = try gpa.dupe(u8, author.id);
+    taken.author_name = try gpa.dupe(u8, author.name);
+    taken.author_via = try gpa.dupe(u8, author.via);
+    runner.user_command = taken;
+}
+
+fn drop_command(runner: *Runner) void {
+    if (runner.user_command) |*command| command.free(runner.gpa);
+    runner.user_command = null;
+}
+
+fn publish_command_item(
+    runner: *Runner,
+    comptime event_type: protocol.EventType,
+    status: protocol.ItemStatus,
+    output: []const u8,
+    exit: ?i64,
+) !void {
+    const command = &runner.user_command.?;
+    var time_buffer: [24]u8 = undefined;
+    const Item = protocol.ItemOf(protocol.CommandData);
+    const item: Item = .{
+        .id = command.item,
+        .kind = .command,
+        .author = command.author(),
+        .status = status,
+        .at = runner.now_text(&time_buffer),
+        .data = .{
+            .command = command.command,
+            .exclude = command.exclude,
+            .output = output,
+            .exit = exit,
+            .@"x-ymir/bypass" = command.bypass,
+        },
+    };
+    _ = try runner.publish(event_type, null, command.item, command.author(), item, item);
+}
+
+/// Hands the line to the shells. The shells start in the project root, so a line of a
+/// session with another working folder goes there first.
+fn start_command(runner: *Runner) !void {
+    const command = &runner.user_command.?;
+    assert(command.slot == null);
+    const shells = runner.shells.?;
+    var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+    defer arena_state.deinit();
+    const text = if (std.mem.eql(u8, runner.work, shells.root))
+        command.command
+    else
+        try in_folder(arena_state.allocator(), runner.work, command.command);
+    command.slot = shells.submit(.{
+        .command = text,
+        .timeout_ns = @as(u64, COMMAND_TIMEOUT_S) * std.time.ns_per_s,
+        .plain = command.bypass,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Busy => return runner.end_command(
+            .failed,
+            "the shells are busy: too many shells and jobs run",
+            null,
+        ),
+        error.CommandTooLong => return runner.end_command(.failed, "the command is too long", null),
+        error.BadCommand => return runner.end_command(.failed, "the command has a NUL byte", null),
+        // A shell line is no background job.
+        error.TooManyJobs => unreachable,
+    };
+}
+
+/// Ends the user's shell line with `item.completed`; then a prompt that waited for it
+/// starts its turn.
+fn end_command(runner: *Runner, status: protocol.ItemStatus, output: []const u8, exit: ?i64) !void {
+    try runner.finish_command(status, output, exit);
+    if (runner.busy()) return;
+    var entry = runner.queue.take(null) orelse return;
+    defer entry.deinit(runner.gpa);
+    try runner.begin_turn(entry.id, entry.text, entry.mode, entry.author);
+}
+
+/// Ends the user's shell line: `item.completed`, the `user_bypass` row of a `!!` line,
+/// then the line is gone even when the publish failed.
+fn finish_command(
+    runner: *Runner,
+    status: protocol.ItemStatus,
+    output: []const u8,
+    exit: ?i64,
+) !void {
+    defer runner.drop_command();
+    const bypass_row = runner.user_command.?.bypass_row;
+    if (bypass_row != 0) {
+        // Best effort, as every audit write: the row of the start is there.
+        audit.end_bypass(runner.writer.db, bypass_row, exit, runner.clock.wall_ms()) catch |err|
+            std.log.warn("runner: the end of a user_bypass row was not written: {t}", .{err});
+    }
+    try runner.keep_command_context(output);
+    try runner.publish_command_item(.@"item.completed", status, output, exit);
+}
+
+/// Keeps the ended line for the next turn's prompt, unless it has `exclude`. A line past
+/// COMMAND_CONTEXT_BYTES_MAX is left out.
+fn keep_command_context(runner: *Runner, output: []const u8) !void {
+    const command = &runner.user_command.?;
+    if (command.exclude) return;
+    const context = &runner.command_context;
+    const size = COMMAND_CONTEXT_HEAD.len + command.command.len + output.len + 3;
+    if (context.items.len + size > COMMAND_CONTEXT_BYTES_MAX) return;
+    try context.ensureUnusedCapacity(runner.gpa, size);
+    context.appendSliceAssumeCapacity(COMMAND_CONTEXT_HEAD);
+    context.appendSliceAssumeCapacity(command.command);
+    context.appendAssumeCapacity('\n');
+    context.appendSliceAssumeCapacity(output);
+    if (output.len > 0 and output[output.len - 1] != '\n') context.appendAssumeCapacity('\n');
+    context.appendAssumeCapacity('\n');
+}
+
+/// Writes the `user_bypass` row of a `!!` line before it starts, and makes the table at
+/// the session's first one. The id of the row.
+fn audit_bypass(
+    runner: *Runner,
+    item: []const u8,
+    command: []const u8,
+    author: protocol.Author,
+) store.OpenError!i64 {
+    const db = runner.writer.db;
+    var refusal: store.Refusal = .{};
+    try store.ensure(db, @import("../store/schema.zig").in_place.user_bypass, &refusal);
+    return audit.write_bypass(db, .{
+        .at_ms = runner.clock.wall_ms(),
+        .item = item,
+        .author = author.id,
+        .client = author.via,
+        .cwd = runner.work,
+        .command = command,
+    });
+}
+
+/// A user's shell line runs: the loop calls `command_poll` until it ends.
+pub fn command_runs(runner: *const Runner) bool {
+    const command = runner.user_command orelse return false;
+    return command.slot != null;
+}
+
+/// Sends the new output of the running shell line as `item.delta`; at its end, the item
+/// completes with the bash tool's text. The deltas stop at the bash tool's cap (the bytes
+/// the process thread keeps first); the item keeps the cut end.
+pub fn command_poll(runner: *Runner) !void {
+    const command = if (runner.user_command) |*command| command else return;
+    const id = command.slot orelse return;
+    const shells = runner.shells.?;
+    var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const peek = try shells.peek(id, arena);
+    const until = utf8_end(peek.head, command.sent);
+    if (until > command.sent) {
+        const from: usize = @intCast(command.sent);
+        _ = try runner.publish(.@"item.delta", null, command.item, null, protocol.ItemDeltaData{
+            .item = command.item,
+            .field = "output",
+            .offset = @intCast(from),
+            .text = peek.head[from..until],
+        }, null);
+        command.sent = until;
+    }
+    if (peek.end == null) return;
+    if (!shells.wait(id, &runner.command_stop, 0, false)) return;
+    const finished = try shells.take(id, arena);
+    var spill: Spill = .{ .io = runner.io, .dir = shells.spill_dir, .run = shells.spill_run };
+    const end = try bash_tool.user_end(arena, &spill, finished, COMMAND_TIMEOUT_S, shells.root);
+    try runner.end_command(if (end.failed)
+        .failed
+    else
+        .completed, end.text, if (end.exit) |code| code else null);
+}
+
+fn queue_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
+    try runner.reply(message.id, protocol.QueueResult{ .queue = try runner.queue.view(arena) });
+}
+
+fn queue_cancel(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    caller: Caller,
+) !void {
+    const params = try runner.params_of(protocol.QueueCancelParams, arena, message) orelse return;
+    const index = runner.queue.find(params.id) orelse {
+        return runner.reply_kind(message.id, .not_found, "no queued prompt with this id");
+    };
+    const entry = &runner.queue.entries.items[index];
+    if (!std.mem.eql(u8, entry.author.id, caller.author.id) and !caller.admin()) {
+        return runner.reply_kind(
+            message.id,
+            .forbidden,
+            "only its author or an admin cancels a queued prompt",
+        );
+    }
+    runner.queue.remove(runner.gpa, index);
+    const seq = try runner.publish_queue(arena);
+    try runner.reply(message.id, protocol.SeqResult{ .seq = seq });
+}
+
+fn queue_clear(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    _ = try runner.params_of(protocol.MutateParams, arena, message) orelse return;
+    const withdrawn = try arena.alloc(protocol.QueueEntry, runner.queue.len());
+    for (runner.queue.entries.items, withdrawn) |entry, *out| {
+        out.* = .{
+            .id = try arena.dupe(u8, entry.id),
+            .author = .{
+                .id = try arena.dupe(u8, entry.author.id),
+                .name = try arena.dupe(u8, entry.author.name),
+                .via = try arena.dupe(u8, entry.author.via),
+            },
+            .text = try arena.dupe(u8, entry.text),
+            .mode = entry.mode,
+            .at = try arena.dupe(u8, entry.at),
+        };
+    }
+    while (runner.queue.len() > 0) runner.queue.remove(runner.gpa, runner.queue.len() - 1);
+    const seq = try runner.publish_queue(arena);
+    try runner.reply(message.id, protocol.QueueClearResult{ .withdrawn = withdrawn, .seq = seq });
+}
+
+/// An answer by `request/respond`: the open request resolves; a resolved one gets conflict.
+fn request_respond(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    caller: Caller,
+) !void {
+    const params = try runner.params_of(protocol.RespondParams, arena, message) orelse return;
+    if (runner.ask_request.items.len > 0 and
+        std.mem.eql(u8, params.request, runner.ask_request.items))
+    {
+        const answer = ask_answer_of(arena, params.decision.json) orelse {
+            return runner.reply_kind(
+                message.id,
+                .invalid_params,
+                "decision: {\"value\": the answers} or {\"cancelled\": true}",
+            );
+        };
+        const seq = try runner.resolve_ask(arena, answer, caller.author);
+        return runner.reply(message.id, protocol.SeqResult{ .seq = seq });
+    }
+    if (runner.approval_request.items.len == 0 or
+        !std.mem.eql(u8, params.request, runner.approval_request.items))
+    {
+        if (std.mem.eql(u8, params.request, runner.resolved_request.items) and
+            params.request.len > 0)
+        {
+            return runner.reply_kind(message.id, .conflict, "the request is resolved");
+        }
+        return runner.reply_kind(message.id, .not_found, "no such open request");
+    }
+    if (runner.approval_dialog) {
+        const decision = dialog_decision(arena, params.decision.json) orelse {
+            return runner.reply_kind(
+                message.id,
+                .invalid_params,
+                "decision: an option of the select, or once, session, project, deny or cancel",
+            );
+        };
+        const seq = try runner.resolve_approval(decision, caller.author, true);
+        return runner.reply(message.id, protocol.SeqResult{ .seq = seq });
+    }
+    const decision = codec.decode(
+        protocol.ApprovalDecision,
+        arena,
+        params.decision.json,
+        null,
+    ) catch {
+        return runner.reply_kind(message.id, .invalid_params, "decision: once, deny or cancel");
+    };
+    if (decision == .session or decision == .project) {
+        return runner.reply_kind(message.id, .invalid_params, "decision: once, deny or cancel");
+    }
+    const seq = try runner.resolve_approval(decision, caller.author, true);
+    try runner.reply(message.id, protocol.SeqResult{ .seq = seq });
+}
+
+// Settings
+
+fn api_layer(layer: table.Layer) protocol.SettingLayer {
+    return switch (layer) {
+        .default => .default,
+        .global => .global,
+        .project_shared => .project_shared,
+        .project => .project,
+        .session => .session,
+    };
+}
+
+/// The JSON type of a setting kind on the wire. The wire has no type for any JSON value:
+/// those keys (`secrets`, `checks`, `gate`, `claim_policy`, `share_policy`) take objects.
+fn api_type(kind: table.Kind) protocol.SettingType {
+    return switch (kind) {
+        .choice, .model, .file => .string,
+        .object, .tools_models, .policy, .test_parsers, .any => .object,
+        .paths, .grants, .languages, .hosts => .array,
+        .positive_integer => .integer,
+        .boolean => .boolean,
+    };
+}
+
+/// The `settings/schema` entries, in the order of the settings table.
+const SETTINGS_SCHEMA: [table.SETTINGS.len]protocol.SettingSchema = schema: {
+    @setEvalBranchQuota(20_000);
+    var entries: [table.SETTINGS.len]protocol.SettingSchema = undefined;
+    for (table.SETTINGS, &entries) |setting, *entry| {
+        var scopes: []const protocol.SettingLayer = &.{};
+        for (std.enums.values(table.Layer)) |layer| {
+            if (!setting.layers.contains(layer)) continue;
+            scopes = scopes ++ &[_]protocol.SettingLayer{api_layer(layer)};
+        }
+        entry.* = .{
+            .key = setting.name,
+            .type = api_type(setting.kind),
+            .scopes = scopes,
+            .default = .{ .json = setting.default },
+        };
+    }
+    const final = entries;
+    break :schema final;
+};
+
+fn write_layer(scope: protocol.WriteScope) table.Layer {
+    return switch (scope) {
+        .session => .session,
+        .project => .project,
+        .global => .global,
+    };
+}
+
+fn wanted(keys: []const []const u8, key: []const u8) bool {
+    if (keys.len == 0) return true;
+    for (keys) |name| {
+        if (std.mem.eql(u8, name, key)) return true;
+    }
+    return false;
+}
+
+fn raw_or_null(text: ?[]const u8) codec.Raw {
+    return .{ .json = text orelse "" };
+}
+
+/// A set built and not yet in force.
+const Built = struct {
+    loaded: files.Loaded,
+    /// The new language table in its own arena; null: the table in force stays.
+    languages_next: ?LanguagesNext = null,
+};
+
+const LanguagesNext = struct {
+    arena: std.heap.ArenaAllocator,
+    table: languages_module.Table,
+    texts: languages_module.Texts,
+};
+
+/// Builds the set of `raw` in `set_arena` with its language table: a new table only when
+/// the `languages` values changed (or `first`). Nothing is in force yet.
+fn build_settings(
+    runner: *Runner,
+    set_arena: *std.heap.ArenaAllocator,
+    raw: *const files.Raw,
+    first: bool,
+) !Built {
+    const arena = set_arena.allocator();
+    const loaded = try files.build(
+        arena,
+        try raw.copy(arena),
+        runner.settings_files,
+        runner.shared_trust(),
+    );
+    const texts = try languages_module.texts_of(arena, &loaded.stack);
+    if (!first and same_texts(&texts, &runner.languages_texts)) return .{ .loaded = loaded };
+    var next: std.heap.ArenaAllocator = .init(runner.gpa);
+    errdefer next.deinit();
+    const languages_arena = next.allocator();
+    var kept: languages_module.Texts = .{ .len = texts.len };
+    for (texts.slice(), 0..) |text, index| kept.items[index] = try languages_arena.dupe(u8, text);
+    const table_of = try languages_module.merge(languages_arena, kept.slice());
+    return .{
+        .loaded = loaded,
+        .languages_next = .{ .arena = next, .table = table_of, .texts = kept },
+    };
+}
+
+fn commit_languages(runner: *Runner, built: *Built) void {
+    const next = built.languages_next orelse return;
+    runner.languages_arena.deinit();
+    runner.languages_arena = next.arena;
+    runner.languages = next.table;
+    runner.languages_texts = next.texts;
+    built.languages_next = null;
+}
+
+fn same_texts(a: *const languages_module.Texts, b: *const languages_module.Texts) bool {
+    if (a.len != b.len) return false;
+    for (a.slice(), b.slice()) |x, y| {
+        if (!std.mem.eql(u8, x, y)) return false;
+    }
+    return true;
+}
+
+/// Builds the set of `raw` in a new arena and swaps it in whole, with the policy of the
+/// new set: a failure before the swap keeps the old set and the old policy.
+/// `mode_written`: see `PolicySink.swap`.
+fn install_settings(runner: *Runner, raw: *const files.Raw, mode_written: bool) !void {
+    var next: std.heap.ArenaAllocator = .init(runner.gpa);
+    errdefer next.deinit();
+    var built = try runner.build_settings(&next, raw, false);
+    errdefer if (built.languages_next) |*languages_next| languages_next.arena.deinit();
+    try runner.policy.swap(&built.loaded.stack, mode_written);
+    errdefer comptime unreachable;
+    runner.commit_languages(&built);
+    runner.settings_set_arena.deinit();
+    runner.settings_set_arena = next;
+    runner.settings = built.loaded;
+}
+
+/// The file of `layer` now holds `members`: the set in force takes them, with no file read.
+fn settings_written(
+    runner: *Runner,
+    layer: table.Layer,
+    path: []const u8,
+    members: []const layers.Member,
+    mode_written: bool,
+) !void {
+    var raw = runner.settings.raw;
+    raw.values.set(layer, .{ .members = members });
+    raw.failures.set(layer, null);
+    raw.stamps.set(layer, try files.stamp(runner.io, std.Io.Dir.cwd(), path));
+    try runner.install_settings(&raw, mode_written);
+}
+
+/// The members of `layer` in force when its file did not change since they were read; null:
+/// read the file again.
+fn layer_in_force(runner: *Runner, layer: table.Layer, path: []const u8) !?[]const layers.Member {
+    const raw = &runner.settings.raw;
+    if (raw.failures.get(layer) != null) return null;
+    const now = try files.stamp(runner.io, std.Io.Dir.cwd(), path);
+    const then = raw.stamps.get(layer);
+    if (now.mtime_ns != then.mtime_ns or now.size != then.size) return null;
+    return raw.values.get(layer).members;
+}
+
+fn same_raw(a: *const files.Raw, b: *const files.Raw) bool {
+    for (std.enums.values(table.Layer)) |layer| {
+        const fa = a.failures.get(layer);
+        const fb = b.failures.get(layer);
+        if ((fa == null) != (fb == null)) return false;
+        if (fa != null and !std.mem.eql(u8, fa.?, fb.?)) return false;
+        const ma = a.values.get(layer).members;
+        const mb = b.values.get(layer).members;
+        if (ma.len != mb.len) return false;
+        for (ma, mb) |x, y| {
+            if (!std.mem.eql(u8, x.key, y.key) or !std.mem.eql(u8, x.value, y.value)) return false;
+        }
+    }
+    return true;
+}
+
+/// x-ymir/plugin/inspect: the installed plugins, their consent and the published set.
+/// Runs no plugin code.
+fn plugin_inspect(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
+    const host = runner.plugins orelse return runner.reply_unsupported(
+        message.id,
+        message.method,
+        "this runner has no plugins",
+    );
+    try runner.reply(message.id, protocol.XResult{ .value = .{ .json = try host.inspect(arena) } });
+}
+
+/// x-ymir/plugin/reload: loads, registers and publishes the plugins again, at an idle point
+/// only. A failed reload keeps the old set and names why.
+fn plugin_reload(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
+    const host = runner.plugins orelse return runner.reply_unsupported(
+        message.id,
+        message.method,
+        "this runner has no plugins",
+    );
+    if (runner.turn.items.len > 0) return runner.reply_kind(
+        message.id,
+        .conflict,
+        "a plugin reload waits for an idle point: a turn runs",
+    );
+    var refused: Host.Diagnostics = .{};
+    host.reload(arena, &refused) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => |refusal| return runner.reply_kind(
+            message.id,
+            .invalid_params,
+            try Host.describe(arena, refusal, refused),
+        ),
+    };
+    try runner.reply(message.id, protocol.XResult{ .value = .{ .json = try host.inspect(arena) } });
+}
+
+/// x-ymir/plugin/command: runs `command.<id>` of the plugin with `args` (default `{}`); its
+/// JSON text is the value.
+fn plugin_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    const params = try runner.params_of(protocol.PluginCommandParams, arena, message) orelse return;
+    const host = runner.plugins orelse return runner.reply_unsupported(
+        message.id,
+        message.method,
+        "this runner has no plugins",
+    );
+    const args = if (params.args.json.len == 0) "{}" else params.args.json;
+    const outcome = try host.command(arena, params.plugin, params.command, args);
+    if (outcome.is_error) return runner.reply_kind(message.id, .internal, outcome.text);
+    if (!try std.json.validate(arena, outcome.text))
+        return runner.reply_kind(message.id, .internal, "the command result is not JSON");
+    try runner.reply(message.id, protocol.XResult{ .value = .{ .json = outcome.text } });
+}
+
+/// `/reload_settings`: the checked reload of `x-ymir/settings/reload`. The outcome goes out
+/// as a `status.updated` line of the key `settings`; a refused file gives an error reply
+/// too. The reply of a reload has item "".
+fn reload_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    if (runner.busy() or runner.user_command != null) {
+        const why = "busy: /reload_settings runs when the agent is idle";
+        return runner.reply_kind(message.id, .conflict, why);
+    }
+    const checks = try checks_config.load(arena, runner.io, runner.checks_files);
+    const reloaded = try runner.reload_checked(arena);
+    const line: []const u8, const level: protocol.NoticeLevel = switch (reloaded) {
+        .refused => |text| .{ text, .warning },
+        .changed => |changed| .{
+            if (changed) "settings: reloaded" else "settings: no key changed",
+            .info,
+        },
+    };
+    _ = try runner.publish(.@"status.updated", null, null, null, protocol.StatusUpdatedData{
+        .busy = false,
+        .status_line = if (checks.problems.len > 0)
+            try arena.print("{s}\n{s}", .{ line, checks.problems })
+        else
+            line,
+        .@"x-ymir/status_key" = "settings",
+        .@"x-ymir/level" = if (checks.problems.len > 0) .warning else level,
+    }, null);
+    switch (reloaded) {
+        .refused => |text| return runner.reply_kind(message.id, .invalid_params, text),
+        .changed => {
+            const handled: protocol.TurnStartResult = .{
+                .item = "",
+                .queued = false,
+                .seq = runner.writer.last_seq,
+            };
+            try runner.reply(message.id, handled);
+        },
+    }
+}
+
+/// x-ymir/settings/reload: reads and checks every layer first. A file that does not parse
+/// or a refused value keeps the whole set in force and names the file and the error; else
+/// the new set replaces the old one at once. It reads checks.json again too: a bad file
+/// gives its line (`checks: error: PATH is not valid JSON`) in the extension member
+/// `x-ymir/checks` of the reply, or after the refusal text.
+fn settings_reload(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
+    const checks = try checks_config.load(arena, runner.io, runner.checks_files);
+    switch (try runner.reload_checked(arena)) {
+        .refused => |text| return runner.reply_kind(message.id, .invalid_params, if (checks
+            .problems.len > 0) try arena.print("{s}\n{s}", .{ text, checks.problems }) else text),
+        .changed => |changed| {
+            const value = if (checks.problems.len > 0)
+                try arena.print(
+                    "{{\"rev\":{d},\"changed\":{},\"x-ymir/checks\":{f}}}",
+                    .{ runner.settings_rev, changed, std.json.fmt(checks.problems, .{}) },
+                )
+            else
+                try arena.print(
+                    "{{\"rev\":{d},\"changed\":{}}}",
+                    .{ runner.settings_rev, changed },
+                );
+            try runner.reply(message.id, protocol.XResult{ .value = .{ .json = value } });
+        },
+    }
+}
+
+const Reloaded = union(enum) {
+    /// The text that names each bad file and its error; the set in force stays.
+    refused: []const u8,
+    /// The new set is in force; true: it differs from the old one.
+    changed: bool,
+};
+
+/// Reads and checks every layer, then puts the new set in force at once, or keeps the
+/// whole set in force when a file does not parse or a value is refused.
+/// The trust that narrows the shared settings file.
+fn shared_trust(runner: *const Runner) layers.Tree {
+    return if (runner.untrusted_root == null) .{ .trusted = runner.trust_hosts } else .untrusted;
+}
+
+fn reload_checked(runner: *Runner, arena: std.mem.Allocator) !Reloaded {
+    const raw = try files.read_all(arena, runner.io, std.Io.Dir.cwd(), runner.settings_files);
+    const checked = try files.build(arena, raw, runner.settings_files, runner.shared_trust());
+    if (checked.bad.len > 0) {
+        var text: std.Io.Writer.Allocating = .init(arena);
+        try text.writer.writeAll("settings not reloaded, the settings in force stay: ");
+        for (checked.bad, 0..) |item, index| {
+            if (index > 0) try text.writer.writeAll("; ");
+            try text.writer.writeAll(item);
+        }
+        runner.refused_stamps = raw.stamps;
+        return .{ .refused = text.written() };
+    }
+    const changed = !same_raw(&raw, &runner.settings.raw);
+    try runner.install_settings(&raw, false);
+    runner.refused_stamps = null;
+    if (changed) runner.settings_rev += 1;
+    return .{ .changed = changed };
+}
+
+/// A hand edit: when a file's modification time or size moved since the set in force was
+/// read, the checked reload runs. A refused edit keeps the set in force and names each bad
+/// file and its error once, in a `status.updated` warning.
+fn refresh_settings(runner: *Runner, arena: std.mem.Allocator) !void {
+    const now = try files.stamps_of(runner.io, std.Io.Dir.cwd(), runner.settings_files);
+    if (files.stamps_equal(&now, &runner.settings.raw.stamps)) return;
+    if (runner.refused_stamps) |*refused| {
+        if (files.stamps_equal(&now, refused)) return;
+    }
+    switch (try runner.reload_checked(arena)) {
+        .changed => {},
+        .refused => |text| _ = try runner.publish(.@"status.updated", runner
+            .turn_or_null(), null, null, protocol.StatusUpdatedData{
+            .busy = runner.busy(),
+            .status_line = text,
+            .@"x-ymir/status_key" = "settings",
+            .@"x-ymir/level" = .warning,
+        }, null),
+    }
+}
+
+/// The `model` setting in force as `provider/id`; empty when none is set.
+fn model_in_force(runner: *Runner, arena: std.mem.Allocator) ![]const u8 {
+    const value = try layers.merge(arena, &runner.settings.stack, "model");
+    const text = value.value orelse return "";
+    return layers.plain_string(text) orelse "";
+}
+
+fn settings_read(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    const params = try runner.params_of(protocol.SettingsReadParams, arena, message) orelse return;
+    try runner.refresh_settings(arena);
+    const loaded = &runner.settings;
+    var out: std.ArrayList(protocol.SettingValue) = .empty;
+    if (params.scope) |scope| {
+        var members: std.ArrayList(layers.Member) = .empty;
+        if (scope == .default) {
+            for (table.SETTINGS) |setting| {
+                if (setting.default.len > 0) try members.append(
+                    arena,
+                    .{ .key = setting.name, .value = setting.default },
+                );
+            }
+        } else {
+            const layer: table.Layer = switch (scope) {
+                .default => unreachable,
+                .global => .global,
+                .project_shared => .project_shared,
+                .project => .project,
+                .session => .session,
+            };
+            try members.appendSlice(arena, loaded.stack.get(layer).members);
+        }
+        std.mem.sort(layers.Member, members.items, {}, struct {
+            fn less(_: void, a: layers.Member, b: layers.Member) bool {
+                return std.mem.order(u8, a.key, b.key) == .lt;
+            }
+        }.less);
+        for (members.items) |member| {
+            if (!wanted(params.keys, member.key)) continue;
+            try out.append(
+                arena,
+                .{ .key = member.key, .value = .{ .json = member.value }, .scope = scope },
+            );
+        }
+    } else {
+        const values = try layers.merge_all(arena, &loaded.stack);
+        for (values) |value| {
+            if (!wanted(params.keys, value.key)) continue;
+            var chain: std.ArrayList(protocol.SettingLayerValue) = .empty;
+            for (std.enums.values(table.Layer)) |layer| {
+                const text = value.chain.get(layer) orelse continue;
+                try chain.append(arena, .{
+                    .scope = api_layer(layer),
+                    .value = .{ .json = text },
+                    .refused = value.refused.contains(layer),
+                });
+            }
+            if (value.value == null and chain.items.len == 0) continue;
+            try out.append(arena, .{
+                .key = value.key,
+                .value = raw_or_null(value.value),
+                .scope = api_layer(value.from),
+                .chain = chain.items,
+            });
+        }
+    }
+    try runner.reply(message.id, protocol.SettingsReadResult{ .settings = out.items });
+}
+
+/// `settings/schema`: each key of the settings table with its JSON type, the layers that may
+/// set it and its default.
+fn settings_schema(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
+    try runner.reply(message.id, protocol.SettingsSchemaResult{ .settings = &SETTINGS_SCHEMA });
+}
+
+fn settings_write(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    caller: Caller,
+) !void {
+    const params = try runner.params_of(protocol.SettingsWriteParams, arena, message) orelse return;
+    if (params.scope != .session and !caller.drives()) {
+        var rpc_error = errors.rpc_error(.forbidden, "project and global settings need admin");
+        rpc_error.data.?.need = .admin;
+        return runner.reply_error(message.id, rpc_error);
+    }
+    var pairs: std.ArrayList(files.Pair) = .empty;
+    if (params.values.json.len > 0) {
+        switch (try files.parse_members(arena, params.values.json)) {
+            .failed => return runner.reply_kind(
+                message.id,
+                .invalid_params,
+                "values: an object of key to value (null removes)",
+            ),
+            .members => |members| {
+                if (members.len == 0) return runner.reply_kind(
+                    message.id,
+                    .invalid_params,
+                    "values: an object of key to value (null removes)",
+                );
+                for (members) |member| try pairs.append(
+                    arena,
+                    .{ .key = member.key, .value = member.value },
+                );
+            },
+        }
+    } else if (params.key.len > 0) {
+        const value = if (params.value.json.len == 0) "null" else params.value.json;
+        try pairs.append(arena, .{ .key = params.key, .value = value });
+    } else {
+        return runner.reply_kind(
+            message.id,
+            .invalid_params,
+            "values (or key and value): the settings to write",
+        );
+    }
+    if (pairs.items.len == 1 and std.mem.eql(u8, pairs.items[0].key, START_KEY)) {
+        return runner.start_write(
+            arena,
+            message,
+            params.scope,
+            pairs.items[0].value,
+            caller.author,
+        );
+    }
+    const layer = write_layer(params.scope);
+    for (pairs.items) |*pair| {
+        if (pair.value) |text| {
+            if (std.mem.eql(u8, text, "null")) pair.value = null;
+        }
+        if (table.is_own_key(pair.key)) {
+            return runner.reply_kind(
+                message.id,
+                .setting_scope,
+                try arena.print("{s}: the runner's own key", .{pair.key}),
+            );
+        }
+        // Compact once: the file, the set in force and the event take this text. A text that
+        // does not compact is not JSON, so only a known setting's value needs its check.
+        var check = try layers.write_check(arena, layer, pair.key, null);
+        if (check == .ok) {
+            if (pair.value) |text| {
+                if (files.compact(arena, text)) |compact_text| {
+                    pair.value = compact_text;
+                    if (table.find(pair.key) != null)
+                        check = try layers.write_check(arena, layer, pair.key, compact_text);
+                } else |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => check = .bad_value,
+                }
             }
         }
-        request.files = names.items;
-        return runner.run_undo(arena, message.id, request, .turn_start, caller.author);
+        if (check == .ok) continue;
+        var text: std.Io.Writer.Allocating = .init(arena);
+        try layers.write_refusal(&text.writer, layer, pair.key, check);
+        return runner.reply_kind(message.id, if (check == .scope)
+            .setting_scope
+        else
+            .invalid_params, text.written());
     }
+    switch (try runner.store_settings(arena, params.scope, pairs.items, caller.author)) {
+        .refused => |refused| return runner.reply_kind(message.id, refused.kind, refused.text),
+        .seq => |seq| return runner.reply(
+            message.id,
+            protocol.SettingsWriteResult{ .rev = runner.settings_rev, .seq = seq },
+        ),
+    }
+}
 
-    const UndoReply = enum { files_undo, turn_start };
+const StartValue = struct {
+    env: std.json.Value = .null,
+    model: ?[]const u8 = null,
+    fallback: ?[]const u8 = null,
+};
 
-    /// Runs an undo between turns; its report goes to the log as a note. An error restores
-    /// nothing.
-    fn run_undo(runner: *Runner, arena: std.mem.Allocator, id: codec.Raw, request: file_undo.Request, reply_as: UndoReply, author: protocol.Author) !void {
-        if (runner.busy() or runner.user_command != null) {
-            var rpc_error = errors.rpc_error(.conflict, "a turn is running; undo after it ends");
-            rpc_error.data.?.reason = .busy;
-            return runner.reply_error(id, rpc_error);
+/// x-ymir/start: the client's start settings. `env` goes to the session's next shells.
+/// `fallback` runs, with a warning
+/// notice, when the agent cannot run `model` (or the model that it is set to run). A session
+/// with no `model` setting keeps the model as its own. The value stays in no file and no
+/// event: `env` can hold credentials. This runner does not apply `thinking`.
+fn start_write(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    scope: protocol.WriteScope,
+    text: ?[]const u8,
+    author: protocol.Author,
+) !void {
+    const bad = "value: the session's start settings (an object, scope session)";
+    if (scope != .session) return runner.reply_kind(message.id, .invalid_params, bad);
+    const start = std.json.parseFromSliceLeaky(
+        StartValue,
+        arena,
+        text orelse "null",
+        .{ .ignore_unknown_fields = true },
+    ) catch {
+        return runner.reply_kind(message.id, .invalid_params, bad);
+    };
+    if (start.env == .object)
+        if (runner.shells) |shells| try start_env(arena, shells, start.env.object);
+    var model = start.model orelse "";
+    const fallback = start.fallback orelse "";
+    const current = if (model.len > 0) model else try runner.agent.selected(arena);
+    if (fallback.len > 0 and !std.mem.eql(u8, fallback, current) and
+        !try runner.agent.usable(arena, current) and try runner.agent.usable(arena, fallback))
+    {
+        try runner.publish_warning(try arena.print(
+            "{s} is not available here: this session runs {s}",
+            .{ current, fallback },
+        ));
+        model = fallback;
+    }
+    const slash = std.mem.findScalar(u8, model, '/') orelse 0;
+    if (slash > 0 and runner.settings.stack.get(.session).get("model") == null) {
+        var value: std.Io.Writer.Allocating = .init(arena);
+        try codec.write_string(&value.writer, model);
+        const pairs = [_]files.Pair{.{ .key = "model", .value = value.written() }};
+        switch (try runner.store_settings(arena, .session, &pairs, author)) {
+            .refused => |refused| return runner.reply_kind(message.id, refused.kind, refused.text),
+            .seq => {},
         }
-        const outcome: file_undo.Outcome = if (runner.undo) |undo| try undo.undo_files(arena, request) else .off;
-        const done = switch (outcome) {
-            .done => |done| done,
-            .off => {
-                var rpc_error = errors.rpc_error(.unsupported, try outcome.refusal(arena));
-                rpc_error.data.?.capability = "file_undo";
-                return runner.reply_error(id, rpc_error);
-            },
-            .no_turn, .no_undo => return runner.reply_kind(id, .not_found, try outcome.refusal(arena)),
-            .redo_with_files, .not_uncertain => return runner.reply_path(id, "files", try outcome.refusal(arena)),
-            .changed_outside => |conflict| {
-                var rpc_error = errors.rpc_error(.conflict, try outcome.refusal(arena));
-                rpc_error.data.?.reason = .changed_outside;
-                rpc_error.data.?.files = conflict.files;
-                return runner.reply_error(id, rpc_error);
-            },
-            .failed => return runner.reply_kind(id, .internal, try outcome.refusal(arena)),
-        };
-        const seq = try runner.publish_undo_note(done.text, author);
-        switch (reply_as) {
-            .files_undo => try runner.reply(id, protocol.FilesUndoResult{ .restored = done.restored, .left = done.left, .text = done.text, .seq = seq }),
-            .turn_start => try runner.reply(id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = seq }),
+    }
+    runner.settings_rev += 1;
+    try runner.reply(
+        message.id,
+        protocol.SettingsWriteResult{ .rev = runner.settings_rev, .seq = runner.writer.last_seq },
+    );
+}
+
+/// Sets x-ymir/start's `env` in the shells: a string sets a name, null unsets it. A name
+/// that may hold a credential is not the client's to set; a name the host set stays.
+fn start_env(arena: std.mem.Allocator, shells: *Procs, env: std.json.ObjectMap) !void {
+    var changes: std.ArrayList(Procs.EnvChange) = .empty;
+    var entries = env.iterator();
+    while (entries.next()) |entry| {
+        const name = entry.key_ptr.*;
+        if (name.len == 0 or start_env_secret(name)) continue;
+        const host_set = if (shells.env_get(name)) |value| value.len > 0 else false;
+        if (start_env_host_owned(name) and host_set) continue;
+        switch (entry.value_ptr.*) {
+            .string => |value| try changes.append(arena, .{ .name = name, .value = value }),
+            .null => try changes.append(arena, .{ .name = name, .value = null }),
+            else => {},
         }
     }
+    if (changes.items.len > 0) try shells.set_env(changes.items);
+}
 
-    /// An undo's report as a completed `notice` item outside any turn: other clients see it.
-    fn publish_undo_note(runner: *Runner, text: []const u8, author: protocol.Author) !i64 {
-        var id_buffer: [ID_BYTES]u8 = undefined;
-        const id = runner.new_id(&id_buffer, "i");
-        var time_buffer: [24]u8 = undefined;
-        const Item = protocol.ItemOf(protocol.NoticeData);
-        const item: Item = .{
-            .id = id,
-            .kind = .notice,
-            .author = author,
-            .status = .completed,
-            .at = runner.now_text(&time_buffer),
-            .data = .{ .level = .info, .text = text, .code = UNDO_NOTE_CODE },
-        };
-        return runner.publish(.@"item.completed", null, id, author, item, item);
-    }
+/// A warning notice item, in the running turn when one runs.
+fn publish_warning(runner: *Runner, text: []const u8) !void {
+    var id_buffer: [ID_BYTES]u8 = undefined;
+    const id = runner.new_id(&id_buffer, "i");
+    var time_buffer: [24]u8 = undefined;
+    const Item = protocol.ItemOf(protocol.NoticeData);
+    const item: Item = .{
+        .id = id,
+        .turn = runner.turn.items,
+        .kind = .notice,
+        .status = .completed,
+        .at = runner.now_text(&time_buffer),
+        .data = .{ .level = .warning, .text = text },
+    };
+    _ = try runner.publish(.@"item.completed", runner.turn_or_null(), id, null, item, item);
+}
 
-    /// `/ymir-skill` and `/ymir-skill-off`: the hidden text goes to the agent, idle or busy. A
-    /// skill already active adds nothing; a skill taken out adds only a short text when it is
-    /// loaded again (its text is still in the context); an off of a skill not active adds nothing.
-    fn skill_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, off: bool, value: []const u8) !void {
-        const Skill = struct { name: []const u8 = "", path: []const u8 = "" };
-        const skill = codec.decode(Skill, arena, value, null) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return runner.reply_kind(message.id, .invalid_params, "the skill command takes {\"name\",\"path\"}"),
-        };
-        if (skill.name.len == 0) return runner.reply_kind(message.id, .invalid_params, "no skill name");
-        const state = runner.skill_states.get(skill.name);
-        const unchanged = if (off) state != .active else state == .active;
-        if (unchanged) return runner.reply(message.id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = runner.writer.last_seq });
-        const text = if (off) try std.fmt.allocPrint(arena, SKILL_OFF_TEXT, .{skill.name}) else if (state == .pending) try std.fmt.allocPrint(arena, SKILL_AGAIN_TEXT, .{skill.name}) else load: {
-            const file = std.Io.Dir.cwd().readFileAlloc(runner.io, skill.path, arena, .limited(skills_module.FILE_BYTES_MAX)) catch {
-                return runner.reply_kind(message.id, .invalid_params, try std.fmt.allocPrint(arena, "cannot read the skill {s}", .{skill.name}));
-            };
-            break :load try skills_module.load_text(arena, skill.name, skill.path, file);
-        };
-        try runner.agent.notice(text);
-        const entry = try runner.skill_states.getOrPut(runner.gpa, skill.name);
-        if (!entry.found_existing) {
-            entry.key_ptr.* = runner.gpa.dupe(u8, skill.name) catch |err| {
-                runner.skill_states.removeByPtr(entry.key_ptr);
-                return err;
-            };
-        }
-        entry.value_ptr.* = if (off) .pending else .active;
-        try runner.reply(message.id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = runner.writer.last_seq });
-    }
+/// An idle runner puts the `model` setting in force before a reply that shows the agent's
+/// model: the reply shows the model of the next turn, also one that `x-ymir/start` set.
+fn select_idle(runner: *Runner, arena: std.mem.Allocator) !void {
+    if (runner.busy()) return;
+    try runner.agent.select_model(try runner.model_in_force(arena));
+}
 
-    fn turn_interrupt(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller) !void {
-        const params = try runner.params_of(protocol.TurnInterruptParams, arena, message) orelse return;
-        if (!runner.busy() or !runner.agent.abort()) {
-            return runner.reply_kind(message.id, .conflict, "nothing to abort: no turn runs");
-        }
-        try runner.cancel_approval();
-        const then = params.then;
-        const has_then = then != null and then.?.text.len > 0;
-        try runner.end_turn(.interrupted, !has_then);
-        if (has_then) {
-            var id_buffer: [ID_BYTES]u8 = undefined;
-            const user_id = runner.new_id(&id_buffer, "u");
-            try runner.begin_turn(user_id, then.?.text, .steer, caller.author);
-        }
-        try runner.reply(message.id, protocol.SeqResult{ .seq = runner.writer.last_seq });
-    }
-
-    // User shell lines
-
-    /// `command/exec`: the user's shell line runs in the session's working folder, on the
-    /// agent's bash route: the policy check (the hard locks too) first, then a shell of the
-    /// session's sandbox profile, whose network goes through the allowlist proxy. A deny ends
-    /// the item failed with the rule and its layer; an ask opens the card first. Refused while
-    /// a turn or another line runs.
-    fn command_exec(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller) !void {
-        const params = try runner.params_of(protocol.CommandExecParams, arena, message) orelse return;
-        const bypass = params.@"x-ymir/bypass";
-        // A share must not give an unsandboxed shell on the host; a line with no author is
-        // not known to be local.
-        if (bypass and !caller.named) {
-            return runner.reply_kind(message.id, .forbidden, "a !! shell line needs its author");
-        }
-        if (bypass and !std.mem.eql(u8, caller.author.via, LOCAL_AUTHOR.via)) {
-            return runner.reply_kind(message.id, .forbidden, "a !! shell line needs a local client");
-        }
-        if (runner.busy()) return runner.reply_kind(message.id, .conflict, "a turn runs: a shell line waits for its end");
-        if (runner.user_command != null) return runner.reply_kind(message.id, .conflict, "a shell line runs: interrupt it first");
-        if (std.mem.trim(u8, params.command, " \t\r\n").len == 0) return runner.reply_kind(message.id, .invalid_params, "command: empty");
-        if (runner.shells == null) return runner.reply_unsupported(message.id, message.method, "this runner has no shell");
-        var id_buffer: [ID_BYTES]u8 = undefined;
-        const item = runner.new_id(&id_buffer, "c");
-        // Fail closed: no audit row, no run.
-        const bypass_row = if (bypass) runner.audit_bypass(item, params.command, caller.author) catch |err| {
-            const text = try std.fmt.allocPrint(arena, "the !! line did not run: its user_bypass audit row was not written ({t})", .{err});
-            return runner.reply_kind(message.id, .internal, text);
-        } else 0;
-        try runner.begin_command(item, params.command, params.exclude, bypass, caller.author);
-        runner.user_command.?.bypass_row = bypass_row;
-        try runner.publish_command_item(.@"item.started", .running, "", null);
-        if (bypass) {
-            try runner.start_command();
-            return runner.reply(message.id, protocol.ItemResult{ .item = item, .seq = runner.writer.last_seq });
-        }
-        var args: std.Io.Writer.Allocating = .init(arena);
-        try args.writer.writeAll("{\"command\":");
-        try codec.write_string(&args.writer, params.command);
-        try args.writer.writeByte('}');
-        switch (runner.gate.check(.{ .id = item, .name = "bash", .args = args.written() })) {
-            .allow => try runner.start_command(),
-            .deny => |text| try runner.end_command(.failed, text, null),
-            .ask => |approval| try runner.open_approval(approval),
-        }
-        try runner.reply(message.id, protocol.ItemResult{ .item = item, .seq = runner.writer.last_seq });
-    }
-
-    /// `command/interrupt`: the running line ends interrupted at its next poll; a line whose
-    /// card waits ends at once (the card resolves as cancelled).
-    fn command_interrupt(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        const params = try runner.params_of(protocol.CommandInterruptParams, arena, message) orelse return;
-        if (runner.busy()) return runner.reply_kind(message.id, .conflict, "a turn runs: no shell line to interrupt");
-        const command = if (runner.user_command) |*command| command else null;
-        if (command == null or !std.mem.eql(u8, command.?.item, params.item)) {
-            return runner.reply_kind(message.id, .not_found, "no shell line with this item runs");
-        }
-        if (command.?.slot) |id| {
-            runner.shells.?.cancel(id, .interrupt);
-        } else {
-            _ = try runner.resolve_approval(.cancel, LOCAL_AUTHOR, false);
-        }
-        try runner.reply(message.id, protocol.SeqResult{ .seq = runner.writer.last_seq });
-    }
-
-    fn begin_command(runner: *Runner, item: []const u8, command: []const u8, exclude: bool, bypass: bool, author: protocol.Author) !void {
-        assert(runner.user_command == null);
-        const gpa = runner.gpa;
-        var taken: UserCommand = .{ .item = &.{}, .command = &.{}, .author_id = &.{}, .author_name = &.{}, .author_via = &.{}, .exclude = exclude, .bypass = bypass };
-        errdefer taken.free(gpa);
-        taken.item = try gpa.dupe(u8, item);
-        taken.command = try gpa.dupe(u8, command);
-        taken.author_id = try gpa.dupe(u8, author.id);
-        taken.author_name = try gpa.dupe(u8, author.name);
-        taken.author_via = try gpa.dupe(u8, author.via);
-        runner.user_command = taken;
-    }
-
-    fn drop_command(runner: *Runner) void {
-        if (runner.user_command) |*command| command.free(runner.gpa);
-        runner.user_command = null;
-    }
-
-    fn publish_command_item(runner: *Runner, comptime event_type: protocol.EventType, status: protocol.ItemStatus, output: []const u8, exit: ?i64) !void {
-        const command = &runner.user_command.?;
-        var time_buffer: [24]u8 = undefined;
-        const Item = protocol.ItemOf(protocol.CommandData);
-        const item: Item = .{
-            .id = command.item,
-            .kind = .command,
-            .author = command.author(),
-            .status = status,
-            .at = runner.now_text(&time_buffer),
-            .data = .{ .command = command.command, .exclude = command.exclude, .output = output, .exit = exit, .@"x-ymir/bypass" = command.bypass },
-        };
-        _ = try runner.publish(event_type, null, command.item, command.author(), item, item);
-    }
-
-    /// Hands the line to the shells. The shells start in the project root, so a line of a
-    /// session with another working folder goes there first.
-    fn start_command(runner: *Runner) !void {
-        const command = &runner.user_command.?;
-        assert(command.slot == null);
-        const shells = runner.shells.?;
-        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
-        defer arena_state.deinit();
-        const text = if (std.mem.eql(u8, runner.work, shells.root)) command.command else try in_folder(arena_state.allocator(), runner.work, command.command);
-        command.slot = shells.submit(.{ .command = text, .timeout_ns = @as(u64, COMMAND_TIMEOUT_S) * std.time.ns_per_s, .plain = command.bypass }) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Busy => return runner.end_command(.failed, "the shells are busy: too many shells and jobs run", null),
-            error.CommandTooLong => return runner.end_command(.failed, "the command is too long", null),
-            error.BadCommand => return runner.end_command(.failed, "the command has a NUL byte", null),
-            // A shell line is no background job.
-            error.TooManyJobs => unreachable,
-        };
-    }
-
-    /// Ends the user's shell line with `item.completed`; then a prompt that waited for it
-    /// starts its turn.
-    fn end_command(runner: *Runner, status: protocol.ItemStatus, output: []const u8, exit: ?i64) !void {
-        try runner.finish_command(status, output, exit);
-        if (runner.busy()) return;
-        var entry = runner.queue.take(null) orelse return;
-        defer entry.deinit(runner.gpa);
-        try runner.begin_turn(entry.id, entry.text, entry.mode, entry.author);
-    }
-
-    /// Ends the user's shell line: `item.completed`, the `user_bypass` row of a `!!` line,
-    /// then the line is gone even when the publish failed.
-    fn finish_command(runner: *Runner, status: protocol.ItemStatus, output: []const u8, exit: ?i64) !void {
-        defer runner.drop_command();
-        const bypass_row = runner.user_command.?.bypass_row;
-        if (bypass_row != 0) {
-            // Best effort, as every audit write: the row of the start is there.
-            audit.end_bypass(runner.writer.db, bypass_row, exit, runner.clock.wall_ms()) catch |err| std.log.warn("runner: the end of a user_bypass row was not written: {t}", .{err});
-        }
-        try runner.keep_command_context(output);
-        try runner.publish_command_item(.@"item.completed", status, output, exit);
-    }
-
-    /// Keeps the ended line for the next turn's prompt, unless it has `exclude`. A line past
-    /// COMMAND_CONTEXT_BYTES_MAX is left out.
-    fn keep_command_context(runner: *Runner, output: []const u8) !void {
-        const command = &runner.user_command.?;
-        if (command.exclude) return;
-        const context = &runner.command_context;
-        const size = COMMAND_CONTEXT_HEAD.len + command.command.len + output.len + 3;
-        if (context.items.len + size > COMMAND_CONTEXT_BYTES_MAX) return;
-        try context.ensureUnusedCapacity(runner.gpa, size);
-        context.appendSliceAssumeCapacity(COMMAND_CONTEXT_HEAD);
-        context.appendSliceAssumeCapacity(command.command);
-        context.appendAssumeCapacity('\n');
-        context.appendSliceAssumeCapacity(output);
-        if (output.len > 0 and output[output.len - 1] != '\n') context.appendAssumeCapacity('\n');
-        context.appendAssumeCapacity('\n');
-    }
-
-    /// Writes the `user_bypass` row of a `!!` line before it starts, and makes the table at
-    /// the session's first one. The id of the row.
-    fn audit_bypass(runner: *Runner, item: []const u8, command: []const u8, author: protocol.Author) store.OpenError!i64 {
-        const db = runner.writer.db;
-        var refusal: store.Refusal = .{};
-        try store.ensure(db, @import("../store/schema.zig").in_place.user_bypass, &refusal);
-        return audit.write_bypass(db, .{
-            .at_ms = runner.clock.wall_ms(),
-            .item = item,
-            .author = author.id,
-            .client = author.via,
-            .cwd = runner.work,
-            .command = command,
+/// model/list: the models that the agent lists, and the model that it runs.
+fn model_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
+    try runner.select_idle(arena);
+    var models: std.ArrayList(protocol.ModelInfo) = .empty;
+    for (try runner.agent.models(arena)) |model| {
+        try models.append(arena, .{
+            .provider = model.provider,
+            .id = model.id,
+            .name = model.name,
+            .context_window = model.context_window,
         });
     }
-
-    /// A user's shell line runs: the loop calls `command_poll` until it ends.
-    pub fn command_runs(runner: *const Runner) bool {
-        const command = runner.user_command orelse return false;
-        return command.slot != null;
+    const of = runner.agent.stats();
+    if (of.provider.len > 0 and of.model.len > 0) {
+        const listed = for (models.items) |model| {
+            if (std.mem.eql(u8, model.provider, of.provider) and
+                std.mem.eql(u8, model.id, of.model)) break true;
+        } else false;
+        if (!listed) try models.append(arena, .{
+            .provider = of.provider,
+            .id = of.model,
+            .name = of.model,
+            .context_window = @intCast(of.context_window),
+        });
     }
+    try runner.reply(message.id, protocol.ModelListResult{ .models = models.items });
+}
 
-    /// Sends the new output of the running shell line as `item.delta`; at its end, the item
-    /// completes with the bash tool's text. The deltas stop at the bash tool's cap (the bytes
-    /// the process thread keeps first); the item keeps the cut end.
-    pub fn command_poll(runner: *Runner) !void {
-        const command = if (runner.user_command) |*command| command else return;
-        const id = command.slot orelse return;
-        const shells = runner.shells.?;
-        var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        const peek = try shells.peek(id, arena);
-        const until = utf8_end(peek.head, command.sent);
-        if (until > command.sent) {
-            const from: usize = @intCast(command.sent);
-            _ = try runner.publish(.@"item.delta", null, command.item, null, protocol.ItemDeltaData{
-                .item = command.item,
-                .field = "output",
-                .offset = @intCast(from),
-                .text = peek.head[from..until],
-            }, null);
-            command.sent = until;
-        }
-        if (peek.end == null) return;
-        if (!shells.wait(id, &runner.command_stop, 0, false)) return;
-        const finished = try shells.take(id, arena);
-        var spill: Spill = .{ .io = runner.io, .dir = shells.spill_dir, .run = shells.spill_run };
-        const end = try bash_tool.user_end(arena, &spill, finished, COMMAND_TIMEOUT_S, shells.root);
-        try runner.end_command(if (end.failed) .failed else .completed, end.text, if (end.exit) |code| code else null);
+/// `x-ymir/providers/list`: the built-in providers, each with where its key comes from.
+fn providers_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
+    const keys = runner.keys orelse
+        return runner.reply_unsupported(message.id, message.method, "no provider keys here");
+    try runner.reply(message.id, try providers_of(arena, keys));
+}
+
+/// `x-ymir/providers/key`: writes or removes a built-in provider's key in ymir's env file.
+/// The next model selection reads it; the reply is the new list.
+fn provider_key(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    const params = try runner.params_of(protocol.XProviderKeyParams, arena, message) orelse
+        return;
+    const keys = runner.keys orelse
+        return runner.reply_unsupported(message.id, message.method, "no provider keys here");
+    const descriptor = descriptor_module.find(params.provider) orelse
+        return runner.reply_path(message.id, "provider", "not a built-in provider");
+    if (descriptor.key_env.len == 0) {
+        return runner.reply_path(message.id, "provider", "this provider takes no key");
     }
-
-    fn queue_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
-        try runner.reply(message.id, protocol.QueueResult{ .queue = try runner.queue.view(arena) });
-    }
-
-    fn queue_cancel(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller) !void {
-        const params = try runner.params_of(protocol.QueueCancelParams, arena, message) orelse return;
-        const index = runner.queue.find(params.id) orelse {
-            return runner.reply_kind(message.id, .not_found, "no queued prompt with this id");
-        };
-        const entry = &runner.queue.entries.items[index];
-        if (!std.mem.eql(u8, entry.author.id, caller.author.id) and !caller.admin()) {
-            return runner.reply_kind(message.id, .forbidden, "only its author or an admin cancels a queued prompt");
-        }
-        runner.queue.remove(runner.gpa, index);
-        const seq = try runner.publish_queue(arena);
-        try runner.reply(message.id, protocol.SeqResult{ .seq = seq });
-    }
-
-    fn queue_clear(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        _ = try runner.params_of(protocol.MutateParams, arena, message) orelse return;
-        const withdrawn = try arena.alloc(protocol.QueueEntry, runner.queue.len());
-        for (runner.queue.entries.items, withdrawn) |entry, *out| {
-            out.* = .{
-                .id = try arena.dupe(u8, entry.id),
-                .author = .{
-                    .id = try arena.dupe(u8, entry.author.id),
-                    .name = try arena.dupe(u8, entry.author.name),
-                    .via = try arena.dupe(u8, entry.author.via),
-                },
-                .text = try arena.dupe(u8, entry.text),
-                .mode = entry.mode,
-                .at = try arena.dupe(u8, entry.at),
-            };
-        }
-        while (runner.queue.len() > 0) runner.queue.remove(runner.gpa, runner.queue.len() - 1);
-        const seq = try runner.publish_queue(arena);
-        try runner.reply(message.id, protocol.QueueClearResult{ .withdrawn = withdrawn, .seq = seq });
-    }
-
-    /// An answer by `request/respond`: the open request resolves; a resolved one gets conflict.
-    fn request_respond(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller) !void {
-        const params = try runner.params_of(protocol.RespondParams, arena, message) orelse return;
-        if (runner.ask_request.items.len > 0 and std.mem.eql(u8, params.request, runner.ask_request.items)) {
-            const answer = ask_answer_of(arena, params.decision.json) orelse {
-                return runner.reply_kind(message.id, .invalid_params, "decision: {\"value\": the answers} or {\"cancelled\": true}");
-            };
-            const seq = try runner.resolve_ask(arena, answer, caller.author);
-            return runner.reply(message.id, protocol.SeqResult{ .seq = seq });
-        }
-        if (runner.approval_request.items.len == 0 or !std.mem.eql(u8, params.request, runner.approval_request.items)) {
-            if (std.mem.eql(u8, params.request, runner.resolved_request.items) and params.request.len > 0) {
-                return runner.reply_kind(message.id, .conflict, "the request is resolved");
-            }
-            return runner.reply_kind(message.id, .not_found, "no such open request");
-        }
-        if (runner.approval_dialog) {
-            const decision = dialog_decision(arena, params.decision.json) orelse {
-                return runner.reply_kind(message.id, .invalid_params, "decision: an option of the select, or once, session, project, deny or cancel");
-            };
-            const seq = try runner.resolve_approval(decision, caller.author, true);
-            return runner.reply(message.id, protocol.SeqResult{ .seq = seq });
-        }
-        const decision = codec.decode(protocol.ApprovalDecision, arena, params.decision.json, null) catch {
-            return runner.reply_kind(message.id, .invalid_params, "decision: once, deny or cancel");
-        };
-        if (decision == .session or decision == .project) {
-            return runner.reply_kind(message.id, .invalid_params, "decision: once, deny or cancel");
-        }
-        const seq = try runner.resolve_approval(decision, caller.author, true);
-        try runner.reply(message.id, protocol.SeqResult{ .seq = seq });
-    }
-
-    // Settings
-
-    fn api_layer(layer: table.Layer) protocol.SettingLayer {
-        return switch (layer) {
-            .default => .default,
-            .global => .global,
-            .project_shared => .project_shared,
-            .project => .project,
-            .session => .session,
-        };
-    }
-
-    /// The JSON type of a setting kind on the wire. The wire has no type for any JSON value:
-    /// those keys (`secrets`, `checks`, `gate`, `claim_policy`, `share_policy`) take objects.
-    fn api_type(kind: table.Kind) protocol.SettingType {
-        return switch (kind) {
-            .choice, .model, .file => .string,
-            .object, .tools_models, .policy, .test_parsers, .any => .object,
-            .paths, .grants, .languages, .hosts => .array,
-            .positive_integer => .integer,
-            .boolean => .boolean,
-        };
-    }
-
-    /// The `settings/schema` entries, in the order of the settings table.
-    const SETTINGS_SCHEMA: [table.SETTINGS.len]protocol.SettingSchema = schema: {
-        @setEvalBranchQuota(20_000);
-        var entries: [table.SETTINGS.len]protocol.SettingSchema = undefined;
-        for (table.SETTINGS, &entries) |setting, *entry| {
-            var scopes: []const protocol.SettingLayer = &.{};
-            for (std.enums.values(table.Layer)) |layer| {
-                if (!setting.layers.contains(layer)) continue;
-                scopes = scopes ++ &[_]protocol.SettingLayer{api_layer(layer)};
-            }
-            entry.* = .{
-                .key = setting.name,
-                .type = api_type(setting.kind),
-                .scopes = scopes,
-                .default = .{ .json = setting.default },
-            };
-        }
-        const final = entries;
-        break :schema final;
-    };
-
-    fn write_layer(scope: protocol.WriteScope) table.Layer {
-        return switch (scope) {
-            .session => .session,
-            .project => .project,
-            .global => .global,
-        };
-    }
-
-    fn wanted(keys: []const []const u8, key: []const u8) bool {
-        if (keys.len == 0) return true;
-        for (keys) |name| {
-            if (std.mem.eql(u8, name, key)) return true;
-        }
-        return false;
-    }
-
-    fn raw_or_null(text: ?[]const u8) codec.Raw {
-        return .{ .json = text orelse "" };
-    }
-
-    /// A set built and not yet in force.
-    const Built = struct {
-        loaded: files.Loaded,
-        /// The new language table in its own arena; null: the table in force stays.
-        languages_next: ?LanguagesNext = null,
-    };
-
-    const LanguagesNext = struct {
-        arena: std.heap.ArenaAllocator,
-        table: languages.Table,
-        texts: languages.Texts,
-    };
-
-    /// Builds the set of `raw` in `set_arena` with its language table: a new table only when
-    /// the `languages` values changed (or `first`). Nothing is in force yet.
-    fn build_settings(runner: *Runner, set_arena: *std.heap.ArenaAllocator, raw: *const files.Raw, first: bool) !Built {
-        const arena = set_arena.allocator();
-        const loaded = try files.build(arena, try raw.copy(arena), runner.settings_files, runner.shared_trust());
-        const texts = try languages.texts_of(arena, &loaded.stack);
-        if (!first and same_texts(&texts, &runner.languages_texts)) return .{ .loaded = loaded };
-        var next: std.heap.ArenaAllocator = .init(runner.gpa);
-        errdefer next.deinit();
-        const languages_arena = next.allocator();
-        var kept: languages.Texts = .{ .len = texts.len };
-        for (texts.slice(), 0..) |text, index| kept.items[index] = try languages_arena.dupe(u8, text);
-        const table_of = try languages.merge(languages_arena, kept.slice());
-        return .{ .loaded = loaded, .languages_next = .{ .arena = next, .table = table_of, .texts = kept } };
-    }
-
-    fn commit_languages(runner: *Runner, built: *Built) void {
-        const next = built.languages_next orelse return;
-        runner.languages_arena.deinit();
-        runner.languages_arena = next.arena;
-        runner.languages = next.table;
-        runner.languages_texts = next.texts;
-        built.languages_next = null;
-    }
-
-    fn same_texts(a: *const languages.Texts, b: *const languages.Texts) bool {
-        if (a.len != b.len) return false;
-        for (a.slice(), b.slice()) |x, y| {
-            if (!std.mem.eql(u8, x, y)) return false;
-        }
-        return true;
-    }
-
-    /// Builds the set of `raw` in a new arena and swaps it in whole, with the policy of the
-    /// new set: a failure before the swap keeps the old set and the old policy.
-    /// `mode_written`: see `PolicySink.swap`.
-    fn install_settings(runner: *Runner, raw: *const files.Raw, mode_written: bool) !void {
-        var next: std.heap.ArenaAllocator = .init(runner.gpa);
-        errdefer next.deinit();
-        var built = try runner.build_settings(&next, raw, false);
-        errdefer if (built.languages_next) |*languages_next| languages_next.arena.deinit();
-        try runner.policy.swap(&built.loaded.stack, mode_written);
-        errdefer comptime unreachable;
-        runner.commit_languages(&built);
-        runner.settings_set_arena.deinit();
-        runner.settings_set_arena = next;
-        runner.settings = built.loaded;
-    }
-
-    /// The file of `layer` now holds `members`: the set in force takes them, with no file read.
-    fn settings_written(runner: *Runner, layer: table.Layer, path: []const u8, members: []const layers.Member, mode_written: bool) !void {
-        var raw = runner.settings.raw;
-        raw.values.set(layer, .{ .members = members });
-        raw.failures.set(layer, null);
-        raw.stamps.set(layer, try files.stamp(runner.io, std.Io.Dir.cwd(), path));
-        try runner.install_settings(&raw, mode_written);
-    }
-
-    /// The members of `layer` in force when its file did not change since they were read; null:
-    /// read the file again.
-    fn layer_in_force(runner: *Runner, layer: table.Layer, path: []const u8) !?[]const layers.Member {
-        const raw = &runner.settings.raw;
-        if (raw.failures.get(layer) != null) return null;
-        const now = try files.stamp(runner.io, std.Io.Dir.cwd(), path);
-        const then = raw.stamps.get(layer);
-        if (now.mtime_ns != then.mtime_ns or now.size != then.size) return null;
-        return raw.values.get(layer).members;
-    }
-
-    fn same_raw(a: *const files.Raw, b: *const files.Raw) bool {
-        for (std.enums.values(table.Layer)) |layer| {
-            const fa = a.failures.get(layer);
-            const fb = b.failures.get(layer);
-            if ((fa == null) != (fb == null)) return false;
-            if (fa != null and !std.mem.eql(u8, fa.?, fb.?)) return false;
-            const ma = a.values.get(layer).members;
-            const mb = b.values.get(layer).members;
-            if (ma.len != mb.len) return false;
-            for (ma, mb) |x, y| {
-                if (!std.mem.eql(u8, x.key, y.key) or !std.mem.eql(u8, x.value, y.value)) return false;
-            }
-        }
-        return true;
-    }
-
-    /// x-ymir/plugin/inspect: the installed plugins, their consent and the published set.
-    /// Runs no plugin code.
-    fn plugin_inspect(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
-        const host = runner.plugins orelse return runner.reply_unsupported(message.id, message.method, "this runner has no plugins");
-        try runner.reply(message.id, protocol.XResult{ .value = .{ .json = try host.inspect(arena) } });
-    }
-
-    /// x-ymir/plugin/reload: loads, registers and publishes the plugins again, at an idle point
-    /// only. A failed reload keeps the old set and names why.
-    fn plugin_reload(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
-        const host = runner.plugins orelse return runner.reply_unsupported(message.id, message.method, "this runner has no plugins");
-        if (runner.turn.items.len > 0) return runner.reply_kind(message.id, .conflict, "a plugin reload waits for an idle point: a turn runs");
-        var refused: plugin_host.Diagnostics = .{};
-        host.reload(arena, &refused) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => |refusal| return runner.reply_kind(message.id, .invalid_params, try plugin_host.describe(arena, refusal, refused)),
-        };
-        try runner.reply(message.id, protocol.XResult{ .value = .{ .json = try host.inspect(arena) } });
-    }
-
-    /// x-ymir/plugin/command: runs `command.<id>` of the plugin with `args` (default `{}`); its
-    /// JSON text is the value.
-    fn plugin_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        const params = try runner.params_of(protocol.PluginCommandParams, arena, message) orelse return;
-        const host = runner.plugins orelse return runner.reply_unsupported(message.id, message.method, "this runner has no plugins");
-        const args = if (params.args.json.len == 0) "{}" else params.args.json;
-        const outcome = try host.command(arena, params.plugin, params.command, args);
-        if (outcome.is_error) return runner.reply_kind(message.id, .internal, outcome.text);
-        if (!try std.json.validate(arena, outcome.text)) return runner.reply_kind(message.id, .internal, "the command result is not JSON");
-        try runner.reply(message.id, protocol.XResult{ .value = .{ .json = outcome.text } });
-    }
-
-    /// `/reload_settings`: the checked reload of `x-ymir/settings/reload`. The outcome goes out
-    /// as a `status.updated` line of the key `settings`; a refused file gives an error reply
-    /// too. The reply of a reload has item "".
-    fn reload_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        if (runner.busy() or runner.user_command != null) {
-            const why = "busy: /reload_settings runs when the agent is idle";
-            return runner.reply_kind(message.id, .conflict, why);
-        }
-        const checks = try checks_config.load(arena, runner.io, runner.checks_files);
-        const reloaded = try runner.reload_checked(arena);
-        const line: []const u8, const level: protocol.NoticeLevel = switch (reloaded) {
-            .refused => |text| .{ text, .warning },
-            .changed => |changed| .{
-                if (changed) "settings: reloaded" else "settings: no key changed",
-                .info,
-            },
-        };
-        _ = try runner.publish(.@"status.updated", null, null, null, protocol.StatusUpdatedData{
-            .busy = false,
-            .status_line = if (checks.problems.len > 0)
-                try std.fmt.allocPrint(arena, "{s}\n{s}", .{ line, checks.problems })
-            else
-                line,
-            .@"x-ymir/status_key" = "settings",
-            .@"x-ymir/level" = if (checks.problems.len > 0) .warning else level,
-        }, null);
-        switch (reloaded) {
-            .refused => |text| return runner.reply_kind(message.id, .invalid_params, text),
-            .changed => {
-                const handled: protocol.TurnStartResult = .{
-                    .item = "",
-                    .queued = false,
-                    .seq = runner.writer.last_seq,
-                };
-                try runner.reply(message.id, handled);
-            },
-        }
-    }
-
-    /// x-ymir/settings/reload: reads and checks every layer first. A file that does not parse
-    /// or a refused value keeps the whole set in force and names the file and the error; else
-    /// the new set replaces the old one at once. It reads checks.json again too: a bad file
-    /// gives its line (`checks: error: PATH is not valid JSON`) in the extension member
-    /// `x-ymir/checks` of the reply, or after the refusal text.
-    fn settings_reload(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
-        const checks = try checks_config.load(arena, runner.io, runner.checks_files);
-        switch (try runner.reload_checked(arena)) {
-            .refused => |text| return runner.reply_kind(message.id, .invalid_params, if (checks.problems.len > 0) try std.fmt.allocPrint(arena, "{s}\n{s}", .{ text, checks.problems }) else text),
-            .changed => |changed| {
-                const value = if (checks.problems.len > 0)
-                    try std.fmt.allocPrint(arena, "{{\"rev\":{d},\"changed\":{},\"x-ymir/checks\":{f}}}", .{ runner.settings_rev, changed, std.json.fmt(checks.problems, .{}) })
-                else
-                    try std.fmt.allocPrint(arena, "{{\"rev\":{d},\"changed\":{}}}", .{ runner.settings_rev, changed });
-                try runner.reply(message.id, protocol.XResult{ .value = .{ .json = value } });
-            },
-        }
-    }
-
-    const Reloaded = union(enum) {
-        /// The text that names each bad file and its error; the set in force stays.
-        refused: []const u8,
-        /// The new set is in force; true: it differs from the old one.
-        changed: bool,
-    };
-
-    /// Reads and checks every layer, then puts the new set in force at once, or keeps the
-    /// whole set in force when a file does not parse or a value is refused.
-    /// The trust that narrows the shared settings file.
-    fn shared_trust(runner: *const Runner) layers.Tree {
-        return if (runner.untrusted_root == null) .{ .trusted = runner.trust_hosts } else .untrusted;
-    }
-
-    fn reload_checked(runner: *Runner, arena: std.mem.Allocator) !Reloaded {
-        const raw = try files.read_all(arena, runner.io, std.Io.Dir.cwd(), runner.settings_files);
-        const checked = try files.build(arena, raw, runner.settings_files, runner.shared_trust());
-        if (checked.bad.len > 0) {
-            var text: std.Io.Writer.Allocating = .init(arena);
-            try text.writer.writeAll("settings not reloaded, the settings in force stay: ");
-            for (checked.bad, 0..) |item, index| {
-                if (index > 0) try text.writer.writeAll("; ");
-                try text.writer.writeAll(item);
-            }
-            runner.refused_stamps = raw.stamps;
-            return .{ .refused = text.written() };
-        }
-        const changed = !same_raw(&raw, &runner.settings.raw);
-        try runner.install_settings(&raw, false);
-        runner.refused_stamps = null;
-        if (changed) runner.settings_rev += 1;
-        return .{ .changed = changed };
-    }
-
-    /// A hand edit: when a file's modification time or size moved since the set in force was
-    /// read, the checked reload runs. A refused edit keeps the set in force and names each bad
-    /// file and its error once, in a `status.updated` warning.
-    fn refresh_settings(runner: *Runner, arena: std.mem.Allocator) !void {
-        const now = try files.stamps_of(runner.io, std.Io.Dir.cwd(), runner.settings_files);
-        if (files.stamps_equal(&now, &runner.settings.raw.stamps)) return;
-        if (runner.refused_stamps) |*refused| {
-            if (files.stamps_equal(&now, refused)) return;
-        }
-        switch (try runner.reload_checked(arena)) {
-            .changed => {},
-            .refused => |text| _ = try runner.publish(.@"status.updated", runner.turn_or_null(), null, null, protocol.StatusUpdatedData{
-                .busy = runner.busy(),
-                .status_line = text,
-                .@"x-ymir/status_key" = "settings",
-                .@"x-ymir/level" = .warning,
-            }, null),
-        }
-    }
-
-    /// The `model` setting in force as `provider/id`; empty when none is set.
-    fn model_in_force(runner: *Runner, arena: std.mem.Allocator) ![]const u8 {
-        const value = try layers.merge(arena, &runner.settings.stack, "model");
-        const text = value.value orelse return "";
-        return layers.plain_string(text) orelse "";
-    }
-
-    fn settings_read(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        const params = try runner.params_of(protocol.SettingsReadParams, arena, message) orelse return;
-        try runner.refresh_settings(arena);
-        const loaded = &runner.settings;
-        var out: std.ArrayList(protocol.SettingValue) = .empty;
-        if (params.scope) |scope| {
-            var members: std.ArrayList(layers.Member) = .empty;
-            if (scope == .default) {
-                for (table.SETTINGS) |setting| {
-                    if (setting.default.len > 0) try members.append(arena, .{ .key = setting.name, .value = setting.default });
-                }
-            } else {
-                const layer: table.Layer = switch (scope) {
-                    .default => unreachable,
-                    .global => .global,
-                    .project_shared => .project_shared,
-                    .project => .project,
-                    .session => .session,
-                };
-                try members.appendSlice(arena, loaded.stack.get(layer).members);
-            }
-            std.mem.sort(layers.Member, members.items, {}, struct {
-                fn less(_: void, a: layers.Member, b: layers.Member) bool {
-                    return std.mem.order(u8, a.key, b.key) == .lt;
-                }
-            }.less);
-            for (members.items) |member| {
-                if (!wanted(params.keys, member.key)) continue;
-                try out.append(arena, .{ .key = member.key, .value = .{ .json = member.value }, .scope = scope });
-            }
-        } else {
-            const values = try layers.merge_all(arena, &loaded.stack);
-            for (values) |value| {
-                if (!wanted(params.keys, value.key)) continue;
-                var chain: std.ArrayList(protocol.SettingLayerValue) = .empty;
-                for (std.enums.values(table.Layer)) |layer| {
-                    const text = value.chain.get(layer) orelse continue;
-                    try chain.append(arena, .{ .scope = api_layer(layer), .value = .{ .json = text }, .refused = value.refused.contains(layer) });
-                }
-                if (value.value == null and chain.items.len == 0) continue;
-                try out.append(arena, .{ .key = value.key, .value = raw_or_null(value.value), .scope = api_layer(value.from), .chain = chain.items });
-            }
-        }
-        try runner.reply(message.id, protocol.SettingsReadResult{ .settings = out.items });
-    }
-
-    /// `settings/schema`: each key of the settings table with its JSON type, the layers that may
-    /// set it and its default.
-    fn settings_schema(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
-        try runner.reply(message.id, protocol.SettingsSchemaResult{ .settings = &SETTINGS_SCHEMA });
-    }
-
-    fn settings_write(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller) !void {
-        const params = try runner.params_of(protocol.SettingsWriteParams, arena, message) orelse return;
-        if (params.scope != .session and !caller.drives()) {
-            var rpc_error = errors.rpc_error(.forbidden, "project and global settings need admin");
-            rpc_error.data.?.need = .admin;
-            return runner.reply_error(message.id, rpc_error);
-        }
-        var pairs: std.ArrayList(files.Pair) = .empty;
-        if (params.values.json.len > 0) {
-            switch (try files.parse_members(arena, params.values.json)) {
-                .failed => return runner.reply_kind(message.id, .invalid_params, "values: an object of key to value (null removes)"),
-                .members => |members| {
-                    if (members.len == 0) return runner.reply_kind(message.id, .invalid_params, "values: an object of key to value (null removes)");
-                    for (members) |member| try pairs.append(arena, .{ .key = member.key, .value = member.value });
-                },
-            }
-        } else if (params.key.len > 0) {
-            const value = if (params.value.json.len == 0) "null" else params.value.json;
-            try pairs.append(arena, .{ .key = params.key, .value = value });
-        } else {
-            return runner.reply_kind(message.id, .invalid_params, "values (or key and value): the settings to write");
-        }
-        if (pairs.items.len == 1 and std.mem.eql(u8, pairs.items[0].key, START_KEY)) {
-            return runner.start_write(arena, message, params.scope, pairs.items[0].value, caller.author);
-        }
-        const layer = write_layer(params.scope);
-        for (pairs.items) |*pair| {
-            if (pair.value) |text| {
-                if (std.mem.eql(u8, text, "null")) pair.value = null;
-            }
-            if (table.is_own_key(pair.key)) {
-                return runner.reply_kind(message.id, .setting_scope, try std.fmt.allocPrint(arena, "{s}: the runner's own key", .{pair.key}));
-            }
-            // Compact once: the file, the set in force and the event take this text. A text that
-            // does not compact is not JSON, so only a known setting's value needs its check.
-            var check = try layers.write_check(arena, layer, pair.key, null);
-            if (check == .ok) {
-                if (pair.value) |text| {
-                    if (files.compact(arena, text)) |compact_text| {
-                        pair.value = compact_text;
-                        if (table.find(pair.key) != null) check = try layers.write_check(arena, layer, pair.key, compact_text);
-                    } else |err| switch (err) {
-                        error.OutOfMemory => return error.OutOfMemory,
-                        else => check = .bad_value,
-                    }
-                }
-            }
-            if (check == .ok) continue;
-            var text: std.Io.Writer.Allocating = .init(arena);
-            try layers.write_refusal(&text.writer, layer, pair.key, check);
-            return runner.reply_kind(message.id, if (check == .scope) .setting_scope else .invalid_params, text.written());
-        }
-        switch (try runner.store_settings(arena, params.scope, pairs.items, caller.author)) {
-            .refused => |refused| return runner.reply_kind(message.id, refused.kind, refused.text),
-            .seq => |seq| return runner.reply(message.id, protocol.SettingsWriteResult{ .rev = runner.settings_rev, .seq = seq }),
-        }
-    }
-
-    const StartValue = struct {
-        env: std.json.Value = .null,
-        model: ?[]const u8 = null,
-        fallback: ?[]const u8 = null,
-    };
-
-    /// x-ymir/start: the client's start settings. `env` goes to the session's next shells.
-    /// `fallback` runs, with a warning
-    /// notice, when the agent cannot run `model` (or the model that it is set to run). A session
-    /// with no `model` setting keeps the model as its own. The value stays in no file and no
-    /// event: `env` can hold credentials. This runner does not apply `thinking`.
-    fn start_write(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, scope: protocol.WriteScope, text: ?[]const u8, author: protocol.Author) !void {
-        const bad = "value: the session's start settings (an object, scope session)";
-        if (scope != .session) return runner.reply_kind(message.id, .invalid_params, bad);
-        const start = std.json.parseFromSliceLeaky(StartValue, arena, text orelse "null", .{ .ignore_unknown_fields = true }) catch {
-            return runner.reply_kind(message.id, .invalid_params, bad);
-        };
-        if (start.env == .object) if (runner.shells) |shells| try start_env(arena, shells, start.env.object);
-        var model = start.model orelse "";
-        const fallback = start.fallback orelse "";
-        const current = if (model.len > 0) model else try runner.agent.selected(arena);
-        if (fallback.len > 0 and !std.mem.eql(u8, fallback, current) and
-            !try runner.agent.usable(arena, current) and try runner.agent.usable(arena, fallback))
-        {
-            try runner.publish_warning(try std.fmt.allocPrint(arena, "{s} is not available here: this session runs {s}", .{ current, fallback }));
-            model = fallback;
-        }
-        const slash = std.mem.findScalar(u8, model, '/') orelse 0;
-        if (slash > 0 and runner.settings.stack.get(.session).get("model") == null) {
-            var value: std.Io.Writer.Allocating = .init(arena);
-            try codec.write_string(&value.writer, model);
-            const pairs = [_]files.Pair{.{ .key = "model", .value = value.written() }};
-            switch (try runner.store_settings(arena, .session, &pairs, author)) {
-                .refused => |refused| return runner.reply_kind(message.id, refused.kind, refused.text),
-                .seq => {},
-            }
-        }
-        runner.settings_rev += 1;
-        try runner.reply(message.id, protocol.SettingsWriteResult{ .rev = runner.settings_rev, .seq = runner.writer.last_seq });
-    }
-
-    /// Sets x-ymir/start's `env` in the shells: a string sets a name, null unsets it. A name
-    /// that may hold a credential is not the client's to set; a name the host set stays.
-    fn start_env(arena: std.mem.Allocator, shells: *procs_module.Procs, env: std.json.ObjectMap) !void {
-        var changes: std.ArrayList(procs_module.EnvChange) = .empty;
-        var entries = env.iterator();
-        while (entries.next()) |entry| {
-            const name = entry.key_ptr.*;
-            if (name.len == 0 or start_env_secret(name)) continue;
-            const host_set = if (shells.env_get(name)) |value| value.len > 0 else false;
-            if (start_env_host_owned(name) and host_set) continue;
-            switch (entry.value_ptr.*) {
-                .string => |value| try changes.append(arena, .{ .name = name, .value = value }),
-                .null => try changes.append(arena, .{ .name = name, .value = null }),
-                else => {},
-            }
-        }
-        if (changes.items.len > 0) try shells.set_env(changes.items);
-    }
-
-    /// A warning notice item, in the running turn when one runs.
-    fn publish_warning(runner: *Runner, text: []const u8) !void {
-        var id_buffer: [ID_BYTES]u8 = undefined;
-        const id = runner.new_id(&id_buffer, "i");
-        var time_buffer: [24]u8 = undefined;
-        const Item = protocol.ItemOf(protocol.NoticeData);
-        const item: Item = .{
-            .id = id,
-            .turn = runner.turn.items,
-            .kind = .notice,
-            .status = .completed,
-            .at = runner.now_text(&time_buffer),
-            .data = .{ .level = .warning, .text = text },
-        };
-        _ = try runner.publish(.@"item.completed", runner.turn_or_null(), id, null, item, item);
-    }
-
-    /// An idle runner puts the `model` setting in force before a reply that shows the agent's
-    /// model: the reply shows the model of the next turn, also one that `x-ymir/start` set.
-    fn select_idle(runner: *Runner, arena: std.mem.Allocator) !void {
-        if (runner.busy()) return;
-        try runner.agent.select_model(try runner.model_in_force(arena));
-    }
-
-    /// model/list: the models that the agent lists, and the model that it runs.
-    fn model_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
-        try runner.select_idle(arena);
-        var models: std.ArrayList(protocol.ModelInfo) = .empty;
-        for (try runner.agent.models(arena)) |model| {
-            try models.append(arena, .{ .provider = model.provider, .id = model.id, .name = model.name, .context_window = model.context_window });
-        }
-        const of = runner.agent.stats();
-        if (of.provider.len > 0 and of.model.len > 0) {
-            const listed = for (models.items) |model| {
-                if (std.mem.eql(u8, model.provider, of.provider) and std.mem.eql(u8, model.id, of.model)) break true;
-            } else false;
-            if (!listed) try models.append(arena, .{ .provider = of.provider, .id = of.model, .name = of.model, .context_window = @intCast(of.context_window) });
-        }
-        try runner.reply(message.id, protocol.ModelListResult{ .models = models.items });
-    }
-
-    /// `x-ymir/providers/list`: the built-in providers, each with where its key comes from.
-    fn providers_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
-        const keys = runner.keys orelse
-            return runner.reply_unsupported(message.id, message.method, "no provider keys here");
-        try runner.reply(message.id, try providers_of(arena, keys));
-    }
-
-    /// `x-ymir/providers/key`: writes or removes a built-in provider's key in ymir's env file.
-    /// The next model selection reads it; the reply is the new list.
-    fn provider_key(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        const params = try runner.params_of(protocol.XProviderKeyParams, arena, message) orelse
-            return;
-        const keys = runner.keys orelse
-            return runner.reply_unsupported(message.id, message.method, "no provider keys here");
-        const descriptor = descriptor_module.find(params.provider) orelse
-            return runner.reply_path(message.id, "provider", "not a built-in provider");
-        if (descriptor.key_env.len == 0) {
-            return runner.reply_path(message.id, "provider", "this provider takes no key");
-        }
-        if (params.key) |key| if (!provider_keys.valid_key(key)) {
+    if (params.key) |key| {
+        if (!provider_keys.valid_key(key)) {
             const text = "one line of printable ASCII with no space or quote";
             return runner.reply_path(message.id, "key", text);
-        };
-        keys.set(arena, descriptor.key_env, params.key) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.FileSystem => return runner.reply_kind(
-                message.id,
-                .internal,
-                try std.fmt.allocPrint(arena, "cannot write {s}", .{keys.path}),
-            ),
-        };
-        try runner.reply(message.id, try providers_of(arena, keys));
+        }
     }
-
-    fn providers_of(
-        arena: std.mem.Allocator,
-        keys: *const provider_keys.Keys,
-    ) error{OutOfMemory}!protocol.XProvidersResult {
-        const BUILT_IN = descriptor_module.BUILT_IN;
-        const listed = try arena.alloc(protocol.XProvider, BUILT_IN.len);
-        for (BUILT_IN, listed) |descriptor, *out| out.* = .{
-            .id = descriptor.id,
-            .name = if (descriptor.name.len > 0) descriptor.name else descriptor.id,
-            .key_env = descriptor.key_env,
-            .key = switch (keys.source(descriptor.key_env)) {
-                .none => .none,
-                .shell => .shell,
-                .file => .file,
-            },
-        };
-        return .{ .providers = listed, .env_file = keys.path };
-    }
-
-    /// commands/list: the runner's own commands and the skills that the session sees.
-    fn commands_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-        _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
-        const commands = [_]protocol.CommandInfo{ .{
-            .name = MODE_COMMAND[1 .. MODE_COMMAND.len - 1],
-            .description = "Set the session's security mode: read-only, ask, auto or full",
-            .source = "extension",
-        }, .{
-            .name = UNDO_COMMAND[1..],
-            .description = "put back the files the last turn changed (force: even over changes made outside ymir; FILE: an uncertain file too; redo: undo the last undo)",
-            .source = "extension",
-        }, .{
-            .name = RELOAD_COMMAND[1..],
-            .description = "Read the settings files and checks.json again",
-            .source = "extension",
-        }, .{
-            .name = TRUST_COMMAND[1..],
-            .description = "Trust this working tree: its instruction files, skills, checks and settings reach the agent",
-            .source = "extension",
-        } };
-        // The trust command (the last) only while the tree is not trusted or has hosts to accept.
-        const pending = (try runner.pending_hosts(arena)).len;
-        const trusted = runner.untrusted_root == null and pending == 0;
-        const shown: usize = if (trusted) commands.len - 1 else commands.len;
-        const work = if (runner.untrusted_root == null) runner.work else "";
-        const skills = try skills_module.list(arena, runner.io, work, runner.home);
-        try runner.reply(message.id, protocol.CommandsListResult{ .commands = commands[0..shown], .skills = skills });
-    }
-
-    const Stored = union(enum) {
-        /// The seq of the last `settings.updated`, or the last seq when nothing changed.
-        seq: i64,
-        refused: struct { kind: errors.ErrorKind, text: []const u8 },
+    keys.set(arena, descriptor.key_env, params.key) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.FileSystem => return runner.reply_kind(
+            message.id,
+            .internal,
+            try std.fmt.allocPrint(arena, "cannot write {s}", .{keys.path}),
+        ),
     };
+    try runner.reply(message.id, try providers_of(arena, keys));
+}
 
-    /// Writes checked `pairs` to the scope's settings file, one `settings.updated` each; values
-    /// that are already there write nothing. The new set and its policy go in force in one
-    /// swap. A `mode` pair puts the merged mode in force, also when the file had it: the start
-    /// may have taken another one (YMIR_SECURITY).
-    fn store_settings(runner: *Runner, arena: std.mem.Allocator, scope: protocol.WriteScope, pairs: []const files.Pair, author: protocol.Author) !Stored {
-        const layer = write_layer(scope);
-        var has_mode = false;
-        for (pairs) |pair| has_mode = has_mode or std.mem.eql(u8, pair.key, "mode");
-        const path = runner.settings_files.of(layer) orelse {
-            return .{ .refused = .{ .kind = .unsupported, .text = "no settings file of this scope here" } };
-        };
-        switch (try files.write_checked(arena, runner.io, std.Io.Dir.cwd(), path, pairs, try runner.layer_in_force(layer, path))) {
-            .refused => |refusal| return .{ .refused = .{ .kind = .internal, .text = refusal } },
-            .unchanged => {
-                if (has_mode) try runner.policy.swap(&runner.settings.stack, true);
-                return .{ .seq = runner.writer.last_seq };
-            },
-            .written => |members| try runner.settings_written(layer, path, members, has_mode),
-        }
-        var seq = runner.writer.last_seq;
-        for (pairs) |pair| {
-            runner.settings_rev += 1;
-            seq = try runner.publish(.@"settings.updated", runner.turn_or_null(), null, author, protocol.SettingsUpdatedData{
-                .scope = scope,
-                .key = pair.key,
-                .value = raw_or_null(pair.value),
-                .rev = runner.settings_rev,
-                .stored = true,
-            }, null);
-        }
-        return .{ .seq = seq };
-    }
+fn providers_of(
+    arena: std.mem.Allocator,
+    keys: *const provider_keys.Keys,
+) error{OutOfMemory}!protocol.XProvidersResult {
+    const BUILT_IN = descriptor_module.BUILT_IN;
+    const listed = try arena.alloc(protocol.XProvider, BUILT_IN.len);
+    for (BUILT_IN, listed) |descriptor, *out| out.* = .{
+        .id = descriptor.id,
+        .name = if (descriptor.name.len > 0) descriptor.name else descriptor.id,
+        .key_env = descriptor.key_env,
+        .key = switch (keys.source(descriptor.key_env)) {
+            .none => .none,
+            .shell => .shell,
+            .file => .file,
+        },
+    };
+    return .{ .providers = listed, .env_file = keys.path };
+}
+
+/// commands/list: the runner's own commands and the skills that the session sees.
+fn commands_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
+    const commands = [_]protocol.CommandInfo{ .{
+        .name = MODE_COMMAND[1 .. MODE_COMMAND.len - 1],
+        .description = "Set the session's security mode: read-only, ask, auto or full",
+        .source = "extension",
+    }, .{
+        .name = UNDO_COMMAND[1..],
+        .description = "put back the files the last turn changed (force: even over changes made " ++
+            "outside ymir; FILE: an uncertain file too; redo: undo the last undo)",
+        .source = "extension",
+    }, .{
+        .name = RELOAD_COMMAND[1..],
+        .description = "Read the settings files and checks.json again",
+        .source = "extension",
+    }, .{
+        .name = TRUST_COMMAND[1..],
+        .description = "Trust this working tree: its instruction files, skills, checks and " ++
+            "settings reach the agent",
+        .source = "extension",
+    } };
+    // The trust command (the last) only while the tree is not trusted or has hosts to accept.
+    const pending = (try runner.pending_hosts(arena)).len;
+    const trusted = runner.untrusted_root == null and pending == 0;
+    const shown: usize = if (trusted) commands.len - 1 else commands.len;
+    const work = if (runner.untrusted_root == null) runner.work else "";
+    const skills = try skills_module.list(arena, runner.io, work, runner.home);
+    try runner.reply(
+        message.id,
+        protocol.CommandsListResult{ .commands = commands[0..shown], .skills = skills },
+    );
+}
+
+const Stored = union(enum) {
+    /// The seq of the last `settings.updated`, or the last seq when nothing changed.
+    seq: i64,
+    refused: struct { kind: errors.ErrorKind, text: []const u8 },
 };
+
+/// Writes checked `pairs` to the scope's settings file, one `settings.updated` each; values
+/// that are already there write nothing. The new set and its policy go in force in one
+/// swap. A `mode` pair puts the merged mode in force, also when the file had it: the start
+/// may have taken another one (YMIR_SECURITY).
+fn store_settings(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    scope: protocol.WriteScope,
+    pairs: []const files.Pair,
+    author: protocol.Author,
+) !Stored {
+    const layer = write_layer(scope);
+    var has_mode = false;
+    for (pairs) |pair| has_mode = has_mode or std.mem.eql(u8, pair.key, "mode");
+    const path = runner.settings_files.of(layer) orelse {
+        return .{ .refused = .{
+            .kind = .unsupported,
+            .text = "no settings file of this scope here",
+        } };
+    };
+    switch (try files.write_checked(
+        arena,
+        runner.io,
+        std.Io.Dir.cwd(),
+        path,
+        pairs,
+        try runner.layer_in_force(layer, path),
+    )) {
+        .refused => |refusal| return .{ .refused = .{ .kind = .internal, .text = refusal } },
+        .unchanged => {
+            if (has_mode) try runner.policy.swap(&runner.settings.stack, true);
+            return .{ .seq = runner.writer.last_seq };
+        },
+        .written => |members| try runner.settings_written(layer, path, members, has_mode),
+    }
+    var seq = runner.writer.last_seq;
+    for (pairs) |pair| {
+        runner.settings_rev += 1;
+        seq = try runner.publish(.@"settings.updated", runner
+            .turn_or_null(), null, author, protocol.SettingsUpdatedData{
+            .scope = scope,
+            .key = pair.key,
+            .value = raw_or_null(pair.value),
+            .rev = runner.settings_rev,
+            .stored = true,
+        }, null);
+    }
+    return .{ .seq = seq };
+}

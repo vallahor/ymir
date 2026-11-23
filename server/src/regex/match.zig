@@ -2,8 +2,9 @@
 //! matcher, with stock
 //! semantics: bytes, C-locale ASCII classes, sets, %b, %f, back references, position captures.
 //! Two bounds on the work: a step count capped at `STEPS_MAX` (Lua patterns backtrack) and the
-//! recursion depth `CALLS_MAX`. No stop poll (deadline, cancel) runs inside a match. An error sets `err`; every function then fails at once, so
-//! the match unwinds. regex/call.zig `describe` gives the text of each error.
+//! recursion depth `CALLS_MAX`. No stop poll (deadline, cancel) runs inside a match. An error sets
+//! `err`; every function then fails at once, so the match unwinds. regex/call.zig `describe` gives
+//! the text of each error.
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
@@ -40,7 +41,8 @@ pub const MatchState = struct {
     /// The subject and the pattern: input slices that live for the call (skill rule 4).
     src: []const u8,
     pat: []const u8,
-    level: usize = 0,
+    /// At most CAPTURES_MAX (start_capture checks it).
+    level: u32 = 0,
     depth: u32 = 0,
     capture: [CAPTURES_MAX]struct { init: isize, len: isize } = undefined,
     steps: u64 = 0,
@@ -227,7 +229,8 @@ fn end_capture(ms: *MatchState, s: isize, p: isize) isize {
 fn check_capture(ms: *MatchState, d: u8) isize {
     const l: isize = @as(isize, d) - '1';
     if (l < 0 or l >= ms.level or ms.capture[@intCast(l)].len == CAP_UNFINISHED) {
-        if (ms.err == null) ms.capture_index = if (l + 1 >= 0 and l + 1 <= 9) @intCast(l + 1) else null;
+        if (ms.err == null) ms.capture_index =
+            if (l + 1 >= 0 and l + 1 <= 9) @intCast(l + 1) else null;
         return fail(ms, error.InvalidCaptureIndex);
     }
     return l;
@@ -239,7 +242,11 @@ fn match_capture(ms: *MatchState, s: isize, d: u8) isize {
     const n = ms.capture[@intCast(l)].len;
     const init = ms.capture[@intCast(l)].init;
     if (n < 0) return NO; // a position capture never matches (stock: (size_t)CAP_POSITION is huge)
-    if (len_of(ms.src) - s >= n and std.mem.eql(u8, ms.src[@intCast(init)..][0..@intCast(n)], ms.src[@intCast(s)..][0..@intCast(n)])) return s + n;
+    if (len_of(ms.src) - s >= n and std.mem.eql(
+        u8,
+        ms.src[@intCast(init)..][0..@intCast(n)],
+        ms.src[@intCast(s)..][0..@intCast(n)],
+    )) return s + n;
     return NO;
 }
 
@@ -275,7 +282,12 @@ fn match(ms: *MatchState, s_in: isize, p_in: isize) isize {
                     const ep = class_end(ms, p);
                     if (ep == NO) return NO;
                     const previous = if (s > 0) at(ms.src, s - 1) else 0;
-                    if (!match_bracket_class(ms, previous, p, ep - 1) and match_bracket_class(ms, at(ms.src, s), p, ep - 1)) {
+                    if (!match_bracket_class(ms, previous, p, ep - 1) and match_bracket_class(
+                        ms,
+                        at(ms.src, s),
+                        p,
+                        ep - 1,
+                    )) {
                         p = ep;
                         continue;
                     }
@@ -329,7 +341,13 @@ pub const Scan = enum {
     gsub, // the matches gsub replaces ('^' anchors)
 };
 
-fn push(gpa: Allocator, ms: *const MatchState, s: isize, e: isize, out: *std.ArrayList(i64)) Allocator.Error!void {
+fn push(
+    gpa: Allocator,
+    ms: *const MatchState,
+    s: isize,
+    e: isize,
+    out: *std.ArrayList(i64),
+) Allocator.Error!void {
     try out.ensureUnusedCapacity(gpa, 2 + 2 * ms.level);
     out.appendSliceAssumeCapacity(&.{ s, e });
     for (ms.capture[0..ms.level]) |c| {
@@ -347,7 +365,16 @@ fn push(gpa: Allocator, ms: *const MatchState, s: isize, e: isize, out: *std.Arr
 /// strict: one more is an error. last: where the previous match of the same scan ended (-1:
 /// none), so a scan that goes on from there refuses an empty match at it. Returns the groups
 /// per match.
-fn pattern_scan(gpa: Allocator, ms: *MatchState, mode: Scan, init: isize, max_n: usize, strict: bool, out: *std.ArrayList(i64), last_in: isize) (Allocator.Error || PatternError)!usize {
+fn pattern_scan(
+    gpa: Allocator,
+    ms: *MatchState,
+    mode: Scan,
+    init: isize,
+    max_n: usize,
+    strict: bool,
+    out: *std.ArrayList(i64),
+    last_in: isize,
+) (Allocator.Error || PatternError)!usize {
     const pat = ms.pat;
     var anchor = false;
     if (mode != .gmatch and pat.len > 0 and pat[0] == '^') {
@@ -388,7 +415,18 @@ fn pattern_scan(gpa: Allocator, ms: *MatchState, mode: Scan, init: isize, max_n:
 
 /// String.find/match/gmatch/gsub on s from byte init (0-based). Returns the groups per match
 /// (the pairs per match in out).
-pub fn text_match_scan(gpa: Allocator, s: []const u8, p: []const u8, mode: Scan, init: isize, max_n: usize, strict: bool, out: *std.ArrayList(i64), last: isize, diagnostics: ?*Diagnostics) (Allocator.Error || PatternError)!usize {
+pub fn text_match_scan(
+    gpa: Allocator,
+    s: []const u8,
+    p: []const u8,
+    mode: Scan,
+    init: isize,
+    max_n: usize,
+    strict: bool,
+    out: *std.ArrayList(i64),
+    last: isize,
+    diagnostics: ?*Diagnostics,
+) (Allocator.Error || PatternError)!usize {
     assert(init >= 0 and init <= s.len);
     var ms: MatchState = .{ .src = s, .pat = p };
     return pattern_scan(gpa, &ms, mode, init, max_n, strict, out, last) catch |err| {
@@ -430,9 +468,33 @@ test "the matcher reports pattern errors and limits" {
     };
     for (cases) |c| {
         var diagnostics: Diagnostics = .{};
-        try testing.expectError(c.e, text_match_scan(testing.allocator, "x", c.p, .find, 0, 1, false, &out, -1, &diagnostics));
-        if (c.e == error.InvalidCaptureIndex) try testing.expectEqual(@as(?u8, 1), diagnostics.capture_index);
+        try testing.expectError(
+            c.e,
+            text_match_scan(
+                testing.allocator,
+                "x",
+                c.p,
+                .find,
+                0,
+                1,
+                false,
+                &out,
+                -1,
+                &diagnostics,
+            ),
+        );
+        if (c.e == error.InvalidCaptureIndex) try testing.expectEqual(
+            @as(?u8, 1),
+            diagnostics.capture_index,
+        );
     }
-    var ms: MatchState = .{ .src = "aaaaaaaaaaaaaaaaaaaa", .pat = "a-a-a-a-b", .steps_limit = 1000 };
-    try testing.expectError(error.StepLimit, pattern_scan(testing.allocator, &ms, .find, 0, 1, false, &out, -1));
+    var ms: MatchState = .{
+        .src = "aaaaaaaaaaaaaaaaaaaa",
+        .pat = "a-a-a-a-b",
+        .steps_limit = 1000,
+    };
+    try testing.expectError(
+        error.StepLimit,
+        pattern_scan(testing.allocator, &ms, .find, 0, 1, false, &out, -1),
+    );
 }

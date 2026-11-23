@@ -14,7 +14,7 @@ const Allocator = std.mem.Allocator;
 const sqlite = @import("../store/sqlite.zig");
 const invoke = @import("../plugin/invoke.zig");
 const registry_module = @import("../plugin/registry.zig");
-const plugin_host = @import("../plugin/host.zig");
+const Host = @import("../plugin/host.zig");
 const protocol = @import("../wire/protocol.zig");
 
 /// The decisions in strictness order: a higher value wins.
@@ -56,7 +56,8 @@ pub const Named = struct { id: []const u8, plugin: invoke };
 pub const Hook = struct {
     context: *anyopaque,
     /// One answer per limit; their strings live in `arena`.
-    ask_fn: *const fn (context: *anyopaque, arena: Allocator, input: []const u8) Allocator.Error![]const Answer,
+    ask_fn: *const fn (context: *anyopaque, arena: Allocator, input: []const u8) Allocator
+        .Error![]const Answer,
 
     pub fn ask(hook: Hook, arena: Allocator, input: []const u8) Allocator.Error![]const Answer {
         return hook.ask_fn(hook.context, arena, input);
@@ -74,10 +75,19 @@ pub const Start = struct {
 };
 
 /// The JSON input of a limit call: `{"request":KIND, ...the request or the usage event}`.
-pub fn input_of(arena: Allocator, kind: RequestKind, start: ?Start, usage: ?*const protocol.UsageData) Allocator.Error![]const u8 {
+pub fn input_of(
+    arena: Allocator,
+    kind: RequestKind,
+    start: ?Start,
+    usage: ?*const protocol.UsageData,
+) Allocator.Error![]const u8 {
     assert((kind == .usage) == (usage != null));
     const Input = struct { request: RequestKind, start: ?Start, usage: ?*const protocol.UsageData };
-    return std.json.Stringify.valueAlloc(arena, Input{ .request = kind, .start = start, .usage = usage }, .{ .emit_null_optional_fields = false });
+    return std.json.Stringify.valueAlloc(
+        arena,
+        Input{ .request = kind, .start = start, .usage = usage },
+        .{ .emit_null_optional_fields = false },
+    );
 }
 
 /// Asks every target in order; a call that fails is a `continue` answer with the reason.
@@ -88,12 +98,16 @@ pub const Route = struct {
         return .{ .context = route, .ask_fn = ask };
     }
 
-    fn ask(context: *anyopaque, arena: Allocator, input: []const u8) Allocator.Error![]const Answer {
+    fn ask(
+        context: *anyopaque,
+        arena: Allocator,
+        input: []const u8,
+    ) Allocator.Error![]const Answer {
         const route: *Route = @ptrCast(@alignCast(context));
         const count = @min(route.targets.len, TARGETS_MAX);
         const answers = try arena.alloc(Answer, count);
         for (route.targets[0..count], answers) |target, *answer| {
-            const operation = try std.fmt.allocPrint(arena, OPERATION_PREFIX ++ "{s}", .{target.limit_id});
+            const operation = try arena.print(OPERATION_PREFIX ++ "{s}", .{target.limit_id});
             const outcome = try target.plugin.invoke(arena, operation, input);
             answer.* = try answer_of(arena, target, outcome);
         }
@@ -104,13 +118,17 @@ pub const Route = struct {
 /// Asks the published `limit` descriptors of a plugin host, in plugin id order, under its
 /// lock: a disabled plugin's call fails like any failed call.
 pub const PluginsRoute = struct {
-    plugins: *plugin_host.Host,
+    plugins: *Host,
 
     pub fn hook(route: *PluginsRoute) Hook {
         return .{ .context = route, .ask_fn = ask };
     }
 
-    fn ask(context: *anyopaque, arena: Allocator, input: []const u8) Allocator.Error![]const Answer {
+    fn ask(
+        context: *anyopaque,
+        arena: Allocator,
+        input: []const u8,
+    ) Allocator.Error![]const Answer {
         const route: *PluginsRoute = @ptrCast(@alignCast(context));
         const plugins = route.plugins;
         plugins.mutex.lockUncancelable(plugins.io);
@@ -119,9 +137,13 @@ pub const PluginsRoute = struct {
         for (plugins.registry.entries) |entry| {
             if (entry.descriptor != .limit) continue;
             if (answers.items.len == TARGETS_MAX) break;
-            const target: Target = .{ .plugin_id = entry.plugin, .limit_id = entry.descriptor.limit.id, .plugin = undefined };
+            const target: Target = .{
+                .plugin_id = entry.plugin,
+                .limit_id = entry.descriptor.limit.id,
+                .plugin = undefined,
+            };
             const outcome: invoke.Outcome = if (active_of(plugins, entry.plugin)) |plugin| blk: {
-                const operation = try std.fmt.allocPrint(arena, OPERATION_PREFIX ++ "{s}", .{target.limit_id});
+                const operation = try arena.print(OPERATION_PREFIX ++ "{s}", .{target.limit_id});
                 break :blk try plugin.invoke(arena, operation, input);
             } else .{ .is_error = true, .text = "the plugin is not active" };
             try answers.append(arena, try answer_of(arena, target, outcome));
@@ -129,7 +151,7 @@ pub const PluginsRoute = struct {
         return answers.items;
     }
 
-    fn active_of(plugins: *plugin_host.Host, id: []const u8) ?invoke {
+    fn active_of(plugins: *Host, id: []const u8) ?invoke {
         for (plugins.active, 0..) |*package, index| {
             if (!std.mem.eql(u8, package.manifest.id, id)) continue;
             if (plugins.revoked.isSet(index)) return null;
@@ -140,14 +162,22 @@ pub const PluginsRoute = struct {
 };
 
 /// The targets of the published `limit` descriptors whose plugin is in `plugins`.
-pub fn targets_of(arena: Allocator, entries: []const registry_module.Entry, plugins: []const Named) Allocator.Error![]const Target {
+pub fn targets_of(
+    arena: Allocator,
+    entries: []const registry_module.Entry,
+    plugins: []const Named,
+) Allocator.Error![]const Target {
     var out: std.ArrayList(Target) = .empty;
     for (entries) |entry| {
         if (entry.descriptor != .limit) continue;
         if (out.items.len == TARGETS_MAX) break;
         for (plugins) |named| {
             if (!std.mem.eql(u8, named.id, entry.plugin)) continue;
-            try out.append(arena, .{ .plugin_id = entry.plugin, .limit_id = entry.descriptor.limit.id, .plugin = named.plugin });
+            try out.append(arena, .{
+                .plugin_id = entry.plugin,
+                .limit_id = entry.descriptor.limit.id,
+                .plugin = named.plugin,
+            });
             break;
         }
     }
@@ -156,21 +186,38 @@ pub fn targets_of(arena: Allocator, entries: []const registry_module.Entry, plug
 
 /// The answer of one call: its decision and reason, or `continue` with the failure.
 pub fn answer_of(arena: Allocator, target: Target, outcome: invoke.Outcome) Allocator.Error!Answer {
-    var answer: Answer = .{ .plugin = target.plugin_id, .limit = target.limit_id, .decision = .@"continue", .reason = "", .failed = true };
+    var answer: Answer = .{
+        .plugin = target.plugin_id,
+        .limit = target.limit_id,
+        .decision = .@"continue",
+        .reason = "",
+        .failed = true,
+    };
     if (outcome.is_error) {
-        answer.reason = try std.fmt.allocPrint(arena, "the limit call failed: {s}", .{cut(outcome.text)});
+        answer.reason = try arena.print("the limit call failed: {s}", .{cut(outcome.text)});
         return answer;
     }
     const Wire = struct { decision: []const u8, reason: []const u8 = "" };
-    const parsed = std.json.parseFromSliceLeaky(Wire, arena, outcome.text, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const parsed = std.json.parseFromSliceLeaky(
+        Wire,
+        arena,
+        outcome.text,
+        .{ .ignore_unknown_fields = true },
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            answer.reason = try std.fmt.allocPrint(arena, "the limit answer is not valid: {s}", .{cut(outcome.text)});
+            answer.reason = try arena.print(
+                "the limit answer is not valid: {s}",
+                .{cut(outcome.text)},
+            );
             return answer;
         },
     };
     const decision = std.meta.stringToEnum(Decision, parsed.decision) orelse {
-        answer.reason = try std.fmt.allocPrint(arena, "the limit answer has the unknown decision \"{s}\"", .{cut(parsed.decision)});
+        answer.reason = try arena.print(
+            "the limit answer has the unknown decision \"{s}\"",
+            .{cut(parsed.decision)},
+        );
         return answer;
     };
     answer.decision = decision;
@@ -195,15 +242,32 @@ pub fn reasons_text(arena: Allocator, answers: []const Answer) Allocator.Error![
     for (answers) |answer| {
         if (answer.decision == .@"continue" and !answer.failed) continue;
         if (out.written().len > 0) out.writer.writeAll("; ") catch return error.OutOfMemory;
-        out.writer.print("{s}/{s} {t}: {s}", .{ answer.plugin, answer.limit, answer.decision, answer.reason }) catch return error.OutOfMemory;
+        out.writer.print(
+            "{s}/{s} {t}: {s}",
+            .{ answer.plugin, answer.limit, answer.decision, answer.reason },
+        ) catch return error.OutOfMemory;
     }
     return out.written();
 }
 
 /// Writes one audit row of `answer` for run `run` (empty: a start that was refused before it
 /// had a row, then the row names the run id it asked for).
-pub fn audit_write(db: sqlite.Db, scratch: Allocator, at_ms: i64, run: []const u8, kind: RequestKind, answer: Answer) (sqlite.Error || Allocator.Error)!void {
-    const Row = struct { plugin: []const u8, limit: []const u8, request: RequestKind, decision: Decision, reason: []const u8, failed: bool };
+pub fn audit_write(
+    db: sqlite.Db,
+    scratch: Allocator,
+    at_ms: i64,
+    run: []const u8,
+    kind: RequestKind,
+    answer: Answer,
+) (sqlite.Error || Allocator.Error)!void {
+    const Row = struct {
+        plugin: []const u8,
+        limit: []const u8,
+        request: RequestKind,
+        decision: Decision,
+        reason: []const u8,
+        failed: bool,
+    };
     const text = try std.json.Stringify.valueAlloc(scratch, Row{
         .plugin = answer.plugin,
         .limit = answer.limit,
@@ -223,13 +287,22 @@ pub fn audit_write(db: sqlite.Db, scratch: Allocator, at_ms: i64, run: []const u
 }
 
 /// The audit rows of `run`, oldest first: their JSON texts, in `arena`.
-pub fn audit_read(db: sqlite.Db, arena: Allocator, run: []const u8) (sqlite.Error || Allocator.Error)![]const []const u8 {
-    var statement = try db.prepare("SELECT text FROM event WHERE run = ? AND kind = ? ORDER BY seq LIMIT 1024");
+pub fn audit_read(
+    db: sqlite.Db,
+    arena: Allocator,
+    run: []const u8,
+) (sqlite.Error || Allocator.Error)![]const []const u8 {
+    var statement = try db.prepare(
+        "SELECT text FROM event WHERE run = ? AND kind = ? ORDER BY seq LIMIT 1024",
+    );
     defer statement.finalize();
     try statement.bind_text(1, run);
     try statement.bind_text(2, @tagName(EventKind.limit));
     var out: std.ArrayList([]const u8) = .empty;
-    while (try statement.step()) try out.append(arena, try arena.dupe(u8, statement.column_text(0)));
+    while (try statement.step()) try out.append(
+        arena,
+        try arena.dupe(u8, statement.column_text(0)),
+    );
     return out.items;
 }
 
@@ -247,12 +320,23 @@ test "workers limit: an answer enters through one enum lookup; anything else con
     defer arena.deinit();
     const a = arena.allocator();
     var context: u8 = 0;
-    const target: Target = .{ .plugin_id = "p", .limit_id = "cap", .plugin = .{ .context = &context, .invoke_fn = undefined } };
-    const stop = try answer_of(a, target, .{ .is_error = false, .text = "{\"decision\":\"stop\",\"reason\":\"over\"}" });
+    const target: Target = .{ .plugin_id = "p", .limit_id = "cap", .plugin = .{
+        .context = &context,
+        .invoke_fn = undefined,
+    } };
+    const stop = try answer_of(
+        a,
+        target,
+        .{ .is_error = false, .text = "{\"decision\":\"stop\",\"reason\":\"over\"}" },
+    );
     try testing.expectEqual(Decision.stop, stop.decision);
     try testing.expectEqualStrings("over", stop.reason);
     try testing.expect(!stop.failed);
-    const unknown = try answer_of(a, target, .{ .is_error = false, .text = "{\"decision\":\"pause\"}" });
+    const unknown = try answer_of(
+        a,
+        target,
+        .{ .is_error = false, .text = "{\"decision\":\"pause\"}" },
+    );
     try testing.expectEqual(Decision.@"continue", unknown.decision);
     try testing.expect(unknown.failed);
     const bad = try answer_of(a, target, .{ .is_error = false, .text = "not json" });
@@ -260,6 +344,13 @@ test "workers limit: an answer enters through one enum lookup; anything else con
     const failed = try answer_of(a, target, .{ .is_error = true, .text = "boom" });
     try testing.expectEqualStrings("the limit call failed: boom", failed.reason);
     try testing.expectEqual(Decision.@"continue", strictest(&.{}));
-    try testing.expectEqual(Decision.refuse, strictest(&.{ stop, .{ .plugin = "q", .limit = "x", .decision = .refuse, .reason = "" }, failed }));
-    try testing.expectEqualStrings("p/cap stop: over; p/cap continue: the limit call failed: boom", try reasons_text(a, &.{ stop, failed }));
+    try testing.expectEqual(Decision.refuse, strictest(&.{
+        stop,
+        .{ .plugin = "q", .limit = "x", .decision = .refuse, .reason = "" },
+        failed,
+    }));
+    try testing.expectEqualStrings(
+        "p/cap stop: over; p/cap continue: the limit call failed: boom",
+        try reasons_text(a, &.{ stop, failed }),
+    );
 }

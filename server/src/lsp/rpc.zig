@@ -20,7 +20,7 @@ pub const FrameError = error{ BadHeader, TooLarge };
 /// One message as bytes to send: its header, then the body.
 pub fn frame(arena: Allocator, body: []const u8) Allocator.Error![]const u8 {
     assert(body.len <= BODY_BYTES_MAX);
-    return std.fmt.allocPrint(arena, "Content-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+    return arena.print("Content-Length: {d}\r\n\r\n{s}", .{ body.len, body });
 }
 
 /// The bytes read from a server that do not make a whole message yet.
@@ -36,7 +36,11 @@ pub const Inbox = struct {
     }
 
     /// Adds bytes a server wrote; error.TooLarge past INBOX_BYTES_MAX.
-    pub fn push(inbox: *Inbox, gpa: Allocator, bytes: []const u8) (Allocator.Error || FrameError)!void {
+    pub fn push(
+        inbox: *Inbox,
+        gpa: Allocator,
+        bytes: []const u8,
+    ) (Allocator.Error || FrameError)!void {
         if (inbox.data.items.len + bytes.len > INBOX_BYTES_MAX) return error.TooLarge;
         try inbox.data.appendSlice(gpa, bytes);
     }
@@ -56,7 +60,7 @@ pub const Inbox = struct {
         if (data.len - start < length) return null;
         const body = try arena.dupe(u8, data[start..][0..length]);
         const rest = data.len - start - length;
-        std.mem.copyForwards(u8, data[0..rest], data[start + length ..]);
+        @memmove(data[0..rest], data[start + length ..]);
         inbox.data.shrinkRetainingCapacity(rest);
         return body;
     }
@@ -90,7 +94,10 @@ test "lsp rpc: a frame round-trips, split and joined messages, and bad headers" 
     try inbox.push(testing.allocator, one[10..]);
     try testing.expectEqualStrings("{\"id\":1}", (try inbox.next(arena)).?);
     // Two messages in one read, with another header field and a lower-case name.
-    try inbox.push(testing.allocator, "content-length: 2\r\nContent-Type: x\r\n\r\n[]Content-Length: 4\r\n\r\nnull");
+    try inbox.push(
+        testing.allocator,
+        "content-length: 2\r\nContent-Type: x\r\n\r\n[]Content-Length: 4\r\n\r\nnull",
+    );
     try testing.expectEqualStrings("[]", (try inbox.next(arena)).?);
     try testing.expectEqualStrings("null", (try inbox.next(arena)).?);
     try testing.expectEqual(@as(usize, 0), inbox.data.items.len);

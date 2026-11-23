@@ -10,9 +10,9 @@ const Allocator = std.mem.Allocator;
 const JsonValue = std.json.Value;
 const packet_module = @import("packet.zig");
 const tree_module = @import("tree.zig");
-const finder_module = @import("finder.zig");
+const Finder = @import("finder.zig");
 const line_finder = @import("line_finder.zig");
-const store_module = @import("store.zig");
+const Store = @import("store.zig");
 
 const Op = packet_module.Op;
 const Packet = packet_module.Packet;
@@ -23,8 +23,7 @@ const Range = packet_module.Range;
 const Rest = packet_module.Rest;
 const Unsearched = packet_module.Unsearched;
 const Tree = tree_module.Tree;
-const Finder = finder_module.Finder;
-const Def = finder_module.Def;
+const Def = Finder.Def;
 
 pub const QUERIES_MAX: u32 = 8;
 pub const ROOTS_MAX: u32 = 4;
@@ -65,7 +64,13 @@ pub const Bounds = struct {
 pub const Semantic = struct {
     context: *anyopaque,
     /// The uses of `name`, defined at `path`:`line` (1-based); rows or the one line why none.
-    references: *const fn (context: *anyopaque, arena: Allocator, path: []const u8, line: u32, name: []const u8) Allocator.Error!SemanticAnswer,
+    references: *const fn (
+        context: *anyopaque,
+        arena: Allocator,
+        path: []const u8,
+        line: u32,
+        name: []const u8,
+    ) Allocator.Error!SemanticAnswer,
 };
 
 pub const SemanticRow = struct {
@@ -128,7 +133,8 @@ pub const Parsed = union(enum) {
 
 /// The request's own fields.
 pub const Control = enum { path, paths, queries, view, watch, json };
-const Field = enum { id, op, path, symbol, pattern, text, query, from, offset, limit, target, glob };
+const Field =
+    enum { id, op, path, symbol, pattern, text, query, from, offset, limit, target, glob };
 const TargetField = enum { path, name, first };
 
 const OPS = std.StaticStringMap(Op).initComptime(.{
@@ -197,7 +203,7 @@ fn inside(path: []const u8, roots: []const []const u8) bool {
 
 fn join(arena: Allocator, dir: []const u8, name: []const u8) Allocator.Error![]const u8 {
     if (std.mem.eql(u8, dir, ".")) return arena.dupe(u8, name);
-    return std.fmt.allocPrint(arena, "{s}/{s}", .{ dir, name });
+    return arena.print("{s}/{s}", .{ dir, name });
 }
 
 /// The request of a scout call, checked: every error is a message a model can act on.
@@ -207,15 +213,22 @@ pub fn parse(arena: Allocator, v: JsonValue) Allocator.Error!Parsed {
     var it = v.object.iterator();
     while (it.next()) |entry| {
         const control = std.meta.stringToEnum(Control, entry.key_ptr.*) orelse
-            return .{ .failure = try std.fmt.allocPrint(arena, "unknown scout control: {s}", .{entry.key_ptr.*}) };
+            return .{
+                .failure = try arena.print("unknown scout control: {s}", .{entry.key_ptr.*}),
+            };
         const x = entry.value_ptr.*;
         switch (control) {
             .path, .paths, .queries => {},
             .view => request.view = VIEWS.get(string_of(x) orelse "") orelse
-                return .{ .failure = "view must be \"compact\" (identities; \"summary\" and \"paths\" are aliases) or \"full\" (bodies); narrow the listing with path or paths" },
+                return .{
+                    .failure = "view must be \"compact\" (identities; \"summary\" and \"paths\" " ++
+                        "are aliases) or \"full\" (bodies); narrow the listing with path or paths",
+                },
             .watch, .json => {
                 if (x != .bool) return .{ .failure = "watch/json must be boolean" };
-                if (control == .watch and x.bool) return .{ .failure = "scout watch=true is unsupported" };
+                if (control == .watch and x.bool) return .{
+                    .failure = "scout watch=true is unsupported",
+                };
                 if (control == .json) request.json = x.bool;
             },
         }
@@ -226,13 +239,17 @@ pub fn parse(arena: Allocator, v: JsonValue) Allocator.Error!Parsed {
     };
     request.roots = roots;
     const all = get(v, "queries") orelse return .{ .failure = "queries must contain 1..8 objects" };
-    if (all != .array or all.array.items.len == 0 or all.array.items.len > QUERIES_MAX) return .{ .failure = "queries must contain 1..8 objects" };
+    if (all != .array or all.array.items.len == 0 or all.array.items.len > QUERIES_MAX) return .{
+        .failure = "queries must contain 1..8 objects",
+    };
     const queries = try arena.alloc(Query, all.array.items.len);
     for (all.array.items, queries, 0..) |x, *q, index| {
         var diagnostics: QueryDiagnostics = .{};
         parse_query(arena, x, queries[0..index], roots, q, &diagnostics) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => |refusal| return .{ .failure = try describe_query(arena, refusal, diagnostics) },
+            else => |refusal| return .{
+                .failure = try describe_query(arena, refusal, diagnostics),
+            },
         };
     }
     request.queries = queries;
@@ -242,29 +259,49 @@ pub fn parse(arena: Allocator, v: JsonValue) Allocator.Error!Parsed {
 fn parse_roots(arena: Allocator, v: JsonValue) Allocator.Error!Parsed {
     const one = get(v, "path");
     const many = get(v, "paths");
-    if (one == null and many == null) return .{ .failure = "composed scout requires explicit path or paths" };
-    if (one != null and many != null) return .{ .failure = "path and paths are mutually exclusive" };
+    if (one == null and many == null) return .{
+        .failure = "composed scout requires explicit path or paths",
+    };
+    if (one != null and many != null) return .{
+        .failure = "path and paths are mutually exclusive",
+    };
     var raw: std.ArrayList([]const u8) = .empty;
     if (one) |p| {
         try raw.append(arena, string_of(p) orelse return .{ .failure = "path must be a string" });
     } else {
         const list = many.?;
-        if (list != .array or list.array.items.len == 0 or list.array.items.len > ROOTS_MAX) return .{ .failure = "paths must contain 1..4 roots" };
+        if (list != .array or list.array.items.len == 0 or
+            list.array.items.len > ROOTS_MAX) return .{
+            .failure = "paths must contain 1..4 roots",
+        };
         for (list.array.items) |x| {
-            const p = string_of(x) orelse return .{ .failure = "paths must contain nonempty strings" };
-            if (std.mem.trim(u8, p, " \t").len == 0) return .{ .failure = "paths must contain nonempty strings" };
+            const p = string_of(x) orelse return .{
+                .failure = "paths must contain nonempty strings",
+            };
+            if (std.mem.trim(u8, p, " \t").len == 0) return .{
+                .failure = "paths must contain nonempty strings",
+            };
             try raw.append(arena, p);
         }
     }
     const roots = try arena.alloc([]const u8, raw.items.len);
     for (raw.items, roots) |p, *root| {
-        root.* = try clean_path(arena, p) orelse return .{ .failure = "scout path must be inside the project" };
+        root.* = try clean_path(arena, p) orelse return .{
+            .failure = "scout path must be inside the project",
+        };
     }
     return .{ .request = .{ .roots = roots, .queries = &.{} } };
 }
 
 /// Fills `q` from `x`. A refusal names its field, op or id in `diagnostics`.
-fn parse_query(arena: Allocator, x: JsonValue, earlier: []const Query, roots: []const []const u8, q: *Query, diagnostics: *QueryDiagnostics) (QueryError || Allocator.Error)!void {
+fn parse_query(
+    arena: Allocator,
+    x: JsonValue,
+    earlier: []const Query,
+    roots: []const []const u8,
+    q: *Query,
+    diagnostics: *QueryDiagnostics,
+) (QueryError || Allocator.Error)!void {
     if (x != .object) return error.NotObject;
     var op_name: []const u8 = "";
     var text_given: ?[]const u8 = null;
@@ -303,13 +340,21 @@ fn parse_query(arena: Allocator, x: JsonValue, earlier: []const Query, roots: []
                 if (y != .object) return error.TargetNotObject;
                 var target_it = y.object.iterator();
                 while (target_it.next()) |t| {
-                    const target_field = std.meta.stringToEnum(TargetField, t.key_ptr.*) orelse return error.UnknownTargetField;
+                    const target_field = std.meta.stringToEnum(
+                        TargetField,
+                        t.key_ptr.*,
+                    ) orelse return error.UnknownTargetField;
                     switch (target_field) {
-                        .path => q.target.path = string_of(t.value_ptr.*) orelse return error.TargetStringType,
-                        .name => q.target.name = string_of(t.value_ptr.*) orelse return error.TargetStringType,
+                        .path => q.target.path = string_of(
+                            t.value_ptr.*,
+                        ) orelse return error.TargetStringType,
+                        .name => q.target.name = string_of(
+                            t.value_ptr.*,
+                        ) orelse return error.TargetStringType,
                         .first => {
                             const n = t.value_ptr.*;
-                            if (n != .integer or n.integer < 1 or n.integer > std.math.maxInt(u32)) return error.TargetFirst;
+                            if (n != .integer or n.integer < 1 or
+                                n.integer > std.math.maxInt(u32)) return error.TargetFirst;
                             q.target.first = @intCast(n.integer);
                         },
                     }
@@ -329,9 +374,11 @@ fn parse_query(arena: Allocator, x: JsonValue, earlier: []const Query, roots: []
         q.pattern = t;
     }
     const has_target = q.target.path.len > 0 or q.target.name.len > 0 or q.target.first > 0;
-    if (q.op == .occurrences and (q.symbol.len > 0 or (has_target and q.from.len == 0))) return error.SearchTarget;
+    if (q.op == .occurrences and
+        (q.symbol.len > 0 or (has_target and q.from.len == 0))) return error.SearchTarget;
     if (q.pattern.len > 0 and q.op != .files and q.op != .occurrences) return error.PatternOp;
-    if (q.symbol.len > 0 and (q.op == .orient or q.op == .files or q.op == .occurrences)) return error.SymbolOp;
+    if (q.symbol.len > 0 and
+        (q.op == .orient or q.op == .files or q.op == .occurrences)) return error.SymbolOp;
     if (q.from.len > 0 and (q.op == .orient or q.op == .files)) return error.FromOp;
     var prior = q.from.len == 0;
     for (earlier) |old| {
@@ -342,12 +389,15 @@ fn parse_query(arena: Allocator, x: JsonValue, earlier: []const Query, roots: []
         diagnostics.name = q.from;
         return error.FromUnknown;
     }
-    const default_limit = if (q.op == .occurrences or q.op == .references) HITS_DEFAULT else ROWS_MAX;
+    const default_limit =
+        if (q.op == .occurrences or q.op == .references) HITS_DEFAULT else ROWS_MAX;
     q.offset = option(offset, 0, 0) orelse return error.BadOffsetLimit;
     q.limit = option(limit, default_limit, 1) orelse return error.BadOffsetLimit;
     if (q.limit > ROWS_MAX) return error.BadOffsetLimit;
-    if (q.op == .occurrences and q.pattern.len == 0 and q.from.len == 0) return error.OccurrencesNeedsPattern;
-    if ((q.op == .body or q.op == .definition or q.op == .references) and q.symbol.len == 0 and q.from.len == 0) return error.NeedsSymbol;
+    if (q.op == .occurrences and q.pattern.len == 0 and
+        q.from.len == 0) return error.OccurrencesNeedsPattern;
+    if ((q.op == .body or q.op == .definition or q.op == .references) and q.symbol.len == 0 and
+        q.from.len == 0) return error.NeedsSymbol;
     if (q.path.len > 0) {
         q.path = try clean_path(arena, q.path) orelse return error.PathOutside;
         if (!inside(q.path, roots)) return error.PathOutsideRoots;
@@ -390,27 +440,49 @@ const QueryError = error{
 const QueryDiagnostics = struct { name: []const u8 = "" };
 
 /// The text the model reads for a query refusal.
-fn describe_query(arena: Allocator, err: QueryError, diagnostics: QueryDiagnostics) Allocator.Error![]const u8 {
+fn describe_query(
+    arena: Allocator,
+    err: QueryError,
+    diagnostics: QueryDiagnostics,
+) Allocator.Error![]const u8 {
     const literal = "{\"id\":\"hits\",\"op\":\"occurrences\",\"pattern\":\"literal\"}";
     return switch (err) {
         error.NotObject => "query must be an object",
-        error.UnknownField => std.fmt.allocPrint(arena, "unknown query field: {s}; use id, op, path, symbol, pattern (text or query for occurrences), from, target, offset or limit", .{diagnostics.name}),
+        error.UnknownField => arena.print(
+            "unknown query field: {s}; use id, op, path, symbol, pattern (text or query for " ++
+                "occurrences), from, target, offset or limit",
+            .{diagnostics.name},
+        ),
         error.StringFieldType => "query string field has wrong type",
-        error.ConflictingSelector => "conflicting pattern, text or query; keep one literal selector, e.g. " ++ literal,
+        error.ConflictingSelector => "conflicting pattern, text or query; keep one literal " ++
+            "selector, e.g. " ++ literal,
         error.TargetNotObject => "target must be an object",
         error.UnknownTargetField => "unknown target field",
         error.TargetStringType => "target path/name must be strings",
         error.TargetFirst => "target first must be positive",
-        error.GlobUnsupported => "query field \"glob\" is unsupported: narrow with path or paths; literal text goes in pattern, e.g. {\"id\":\"hits\",\"op\":\"occurrences\",\"path\":\"src/ui\",\"pattern\":\"filter\"}",
+        error.GlobUnsupported => "query field \"glob\" is unsupported: narrow with path or " ++
+            "paths; literal text goes in pattern, e.g. " ++
+            "{\"id\":\"hits\",\"op\":\"occurrences\",\"path\":\"src/ui\",\"pattern\":\"filter\"}",
         error.MissingId => "query id is required",
-        error.UnknownOp => std.fmt.allocPrint(arena, "unknown query op \"{s}\"; supported ops: orient, files, symbols, body, occurrences (search; text/pattern literal), references, definition", .{diagnostics.name}),
-        error.TextNotOccurrences => "text and query are only supported for search/occurrences; use " ++ literal,
-        error.SearchTarget => "literal search does not accept symbol/target; use " ++ literal ++ ", or symbols with symbol and a dependent body query",
+        error.UnknownOp => arena.print(
+            "unknown query op \"{s}\"; supported ops: orient, files, symbols, body, occurrences " ++
+                "(search; text/pattern literal), references, definition",
+            .{diagnostics.name},
+        ),
+        error.TextNotOccurrences => "text and query are only supported for search/occurrences; " ++
+            "use " ++ literal,
+        error.SearchTarget => "literal search does not accept symbol/target; use " ++ literal ++
+            ", or symbols with symbol and a dependent body query",
         error.PatternOp => "pattern is supported only for files and occurrences",
         error.SymbolOp => "symbol is not supported for this op",
         error.FromOp => "from is not supported for orient/files",
         error.DuplicateId => "duplicate query id",
-        error.FromUnknown => std.fmt.allocPrint(arena, "from=\"{s}\" names no earlier query in this call: from takes the id of a query listed before it in the same queries; repeat an earlier result's query in this call", .{diagnostics.name}),
+        error.FromUnknown => arena.print(
+            "from=\"{s}\" names no earlier query in this call: from takes the id of a query " ++
+                "listed before it in the same queries; repeat an earlier result's query in this " ++
+                "call",
+            .{diagnostics.name},
+        ),
         error.BadOffsetLimit => "invalid query offset/limit",
         error.OccurrencesNeedsPattern => "occurrences requires pattern or from",
         error.NeedsSymbol => "operation requires symbol or from",
@@ -426,7 +498,8 @@ fn option(v: ?JsonValue, default: u32, min: u32) ?u32 {
     const x = v orelse return default;
     const n: i64 = switch (x) {
         .integer => |i| i,
-        .float => |f| if (@floor(f) == f and f >= 0 and f <= std.math.maxInt(u32)) @intFromFloat(f) else return null,
+        .float => |f| if (@floor(f) == f and f >= 0 and
+            f <= std.math.maxInt(u32)) @intFromFloat(f) else return null,
         else => return null,
     };
     if (n < min or n > std.math.maxInt(u32)) return null;
@@ -491,12 +564,18 @@ fn walk(scan: *Scan, root: []const u8) Allocator.Error![]const Node {
                 break;
             }
             scan.entries_left -= 1;
-            try nodes.append(scan.arena, .{ .path = try join(scan.arena, dir, entry.name), .kind = entry.kind });
+            try nodes.append(
+                scan.arena,
+                .{ .path = try join(scan.arena, dir, entry.name), .kind = entry.kind },
+            );
         }
         var index = nodes.items.len;
         while (index > start) {
             index -= 1;
-            if (nodes.items[index].kind == .directory) try stack.append(scan.arena, nodes.items[index].path);
+            if (nodes.items[index].kind == .directory) try stack.append(
+                scan.arena,
+                nodes.items[index].path,
+            );
         }
     }
     return nodes.items;
@@ -565,7 +644,11 @@ fn load(scan: *Scan, source: *Source) Allocator.Error!void {
 
 /// Every file and folder under the roots, once, in tier order; the files a query reads are
 /// loaded, source code first, so the source bound stops in prose and data before code.
-fn collect(scan: *Scan, roots: []const []const u8, queries: []const Query) Allocator.Error![]Source {
+fn collect(
+    scan: *Scan,
+    roots: []const []const u8,
+    queries: []const Query,
+) Allocator.Error![]Source {
     var sources: std.ArrayList(Source) = .empty;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     for (roots) |root| {
@@ -573,7 +656,13 @@ fn collect(scan: *Scan, roots: []const []const u8, queries: []const Query) Alloc
         if (kind == .file) {
             if (seen.contains(root)) continue;
             try seen.put(scan.arena, root, {});
-            var source: Source = .{ .path = root, .kind = .file, .language = line_finder.language_of(root), .root = root, .alone = true };
+            var source: Source = .{
+                .path = root,
+                .kind = .file,
+                .language = line_finder.language_of(root),
+                .root = root,
+                .alone = true,
+            };
             if (needed(queries, root)) try load(scan, &source);
             try sources.append(scan.arena, source);
             continue;
@@ -583,7 +672,13 @@ fn collect(scan: *Scan, roots: []const []const u8, queries: []const Query) Alloc
             for (nodes) |node| {
                 if (tier(node) != t or seen.contains(node.path)) continue;
                 try seen.put(scan.arena, node.path, {});
-                var source: Source = .{ .path = node.path, .kind = node.kind, .language = line_finder.language_of(node.path), .root = root, .alone = false };
+                var source: Source = .{
+                    .path = node.path,
+                    .kind = node.kind,
+                    .language = line_finder.language_of(node.path),
+                    .root = root,
+                    .alone = false,
+                };
                 if (node.kind == .file and needed(queries, node.path)) try load(scan, &source);
                 try sources.append(scan.arena, source);
             }
@@ -608,7 +703,11 @@ fn parse_source(scan: *Scan, source: *Source) Allocator.Error!void {
 fn part_of(arena: Allocator, base: []const u8, path: []const u8) Allocator.Error![]const u8 {
     var rest = path;
     if (!std.mem.eql(u8, base, ".")) {
-        if (!(path.len > base.len and std.mem.startsWith(u8, path, base) and path[base.len] == '/')) return base;
+        if (!(path.len > base.len and std.mem.startsWith(
+            u8,
+            path,
+            base,
+        ) and path[base.len] == '/')) return base;
         rest = path[base.len + 1 ..];
     }
     const cut = std.mem.findScalar(u8, rest, '/') orelse return base;
@@ -629,15 +728,23 @@ fn clip(arena: Allocator, line: []const u8, bytes_max: u32) Allocator.Error![]co
     if (line.len <= bytes_max) return line;
     var k: usize = bytes_max;
     while (k > 0 and (line[k] & 0xC0) == 0x80) k -= 1;
-    return std.fmt.allocPrint(arena, "{s}…", .{line[0..k]});
+    return arena.print("{s}…", .{line[0..k]});
 }
 
 /// A test file by its path: name_test.ext, test_name.ext, name.test.ext, name.spec.ext, or a
 /// file under a tests, test, testdata or __tests__ folder.
 pub fn is_test(path: []const u8) bool {
     const base = base_name(path);
-    if (std.mem.find(u8, base, "_test.") != null or std.mem.startsWith(u8, base, "test_")) return true;
-    if (std.mem.find(u8, base, ".test.") != null or std.mem.find(u8, base, ".spec.") != null) return true;
+    if (std.mem.find(u8, base, "_test.") != null or std.mem.startsWith(
+        u8,
+        base,
+        "test_",
+    )) return true;
+    if (std.mem.find(u8, base, ".test.") != null or std.mem.find(
+        u8,
+        base,
+        ".spec.",
+    ) != null) return true;
     var it = std.mem.splitScalar(u8, path, '/');
     while (it.next()) |part| {
         if (it.peek() == null) break; // the base name
@@ -649,7 +756,10 @@ pub fn is_test(path: []const u8) bool {
 }
 
 fn names_test(text: []const u8) bool {
-    return std.ascii.findIgnoreCase(text, "test") != null or std.ascii.findIgnoreCase(text, "spec") != null;
+    return std.ascii.findIgnoreCase(text, "test") != null or std.ascii.findIgnoreCase(
+        text,
+        "spec",
+    ) != null;
 }
 
 /// An occurrences query shows hits in test files as per-file counts, unless its pattern or path
@@ -658,7 +768,11 @@ fn hide_tests(q: Query, sources: []const Source) bool {
     if (q.pattern.len == 0 or names_test(q.pattern) or names_test(q.path)) return false;
     for (sources) |source| {
         if (q.path.len > 0 and !under(source.path, q.path)) continue;
-        if (source.data.len > 0 and !is_test(source.path) and std.mem.find(u8, source.data, q.pattern) != null) return true;
+        if (source.data.len > 0 and !is_test(source.path) and std.mem.find(
+            u8,
+            source.data,
+            q.pattern,
+        ) != null) return true;
     }
     return false;
 }
@@ -686,7 +800,13 @@ fn target_allows(target: Target, path: []const u8, name: []const u8, first: u32)
 
 /// The lines `first`..`last` of `data` joined by "\n", cut after the line that passes
 /// `bytes_max`; the last line kept.
-fn excerpt(arena: Allocator, data: []const u8, first: u32, last: u32, bytes_max: u32) Allocator.Error!struct { text: []const u8, last: u32 } {
+fn excerpt(
+    arena: Allocator,
+    data: []const u8,
+    first: u32,
+    last: u32,
+    bytes_max: u32,
+) Allocator.Error!struct { text: []const u8, last: u32 } {
     var out: std.ArrayList(u8) = .empty;
     var it = std.mem.splitScalar(u8, data, '\n');
     var number: u32 = 0;
@@ -717,7 +837,13 @@ fn unsearched_more(_: void, a: Unsearched, b: Unsearched) bool {
 }
 
 /// Runs one query over the sources; `previous` holds the results of the queries before it.
-fn run_query(scan: *Scan, q: Query, sources: []Source, previous: []const QueryResult, full: bool) Allocator.Error!QueryResult {
+fn run_query(
+    scan: *Scan,
+    q: Query,
+    sources: []Source,
+    previous: []const QueryResult,
+    full: bool,
+) Allocator.Error!QueryResult {
     const arena = scan.arena;
     var r: QueryResult = .{ .id = q.id, .op = q.op, .partial = scan.partial };
     var names: std.ArrayList([]const u8) = .empty;
@@ -736,11 +862,23 @@ fn run_query(scan: *Scan, q: Query, sources: []Source, previous: []const QueryRe
                 const index = find_source(sources, span.path) orelse continue;
                 try parse_source(scan, &sources[index]);
                 if (sources[index].parse_skipped) parse_skipped = true;
-                const d = finder_module.enclosing(sources[index].defs orelse continue, span.first) orelse continue;
-                const key = try std.fmt.allocPrint(arena, "{s}:{s}:{d}", .{ span.path, d.name, d.first });
+                const d = Finder.enclosing(
+                    sources[index].defs orelse continue,
+                    span.first,
+                ) orelse continue;
+                const key = try arena.print("{s}:{s}:{d}", .{ span.path, d.name, d.first });
                 if (seen.contains(key)) continue;
                 try seen.put(arena, key, {});
-                try candidates.append(arena, .{ .path = span.path, .name = d.name, .kind = d.kind, .first = d.first, .last = d.last });
+                try candidates.append(
+                    arena,
+                    .{
+                        .path = span.path,
+                        .name = d.name,
+                        .kind = d.kind,
+                        .first = d.first,
+                        .last = d.last,
+                    },
+                );
                 try names.append(arena, d.name);
             };
         } else {
@@ -779,10 +917,17 @@ fn run_query(scan: *Scan, q: Query, sources: []Source, previous: []const QueryRe
     var size_skipped = false;
     var hits: Counts = .empty;
     var unread: Counts = .empty;
-    const tests = q.op == .occurrences and hide_tests(.{ .id = q.id, .op = q.op, .path = q.path, .pattern = pattern }, sources);
+    const tests = q.op == .occurrences and hide_tests(
+        .{ .id = q.id, .op = q.op, .path = q.path, .pattern = pattern },
+        sources,
+    );
     for (sources) |*source| {
         if (q.path.len > 0 and !under(source.path, q.path)) continue;
-        const base = if (source.alone or std.mem.eql(u8, q.path, source.path)) source.path else if (q.path.len > 0) q.path else source.root;
+        const base = if (source.alone or std.mem.eql(
+            u8,
+            q.path,
+            source.path,
+        )) source.path else if (q.path.len > 0) q.path else source.root;
         if (source.source_limit and q.op != .files and q.op != .orient) {
             size_skipped = true;
             try add_count(arena, &unread, try part_of(arena, base, source.path), 1);
@@ -791,14 +936,32 @@ fn run_query(scan: *Scan, q: Query, sources: []Source, previous: []const QueryRe
             .orient, .files => {
                 if (q.op == .files and source.kind != .file) continue;
                 if (source.kind == .file) searched += 1;
-                if (q.op == .files and q.pattern.len > 0 and std.mem.find(u8, source.path, q.pattern) == null) continue;
+                if (q.op == .files and q.pattern.len > 0 and std.mem.find(
+                    u8,
+                    source.path,
+                    q.pattern,
+                ) == null) continue;
                 if (count >= q.offset and count - q.offset < q.limit) {
                     const g = try r.group(arena, source.path);
                     g.kind = source.kind;
                     g.language = source.language;
                     if (q.op == .orient and source.data.len > 0 and declaration(source.path)) {
-                        const head = try excerpt(arena, source.data, 1, HEAD_LINES_MAX, EXCERPT_BYTES_MAX);
-                        try g.ranges.append(arena, .{ .path = source.path, .first = 1, .last = head.last, .text = head.text });
+                        const head = try excerpt(
+                            arena,
+                            source.data,
+                            1,
+                            HEAD_LINES_MAX,
+                            EXCERPT_BYTES_MAX,
+                        );
+                        try g.ranges.append(
+                            arena,
+                            .{
+                                .path = source.path,
+                                .first = 1,
+                                .last = head.last,
+                                .text = head.text,
+                            },
+                        );
                     }
                 }
                 count += 1;
@@ -806,7 +969,11 @@ fn run_query(scan: *Scan, q: Query, sources: []Source, previous: []const QueryRe
             },
             .occurrences => {
                 if (source.data.len > 0) searched += 1;
-                if (source.data.len == 0 or std.mem.find(u8, source.data, pattern) == null) continue;
+                if (source.data.len == 0 or std.mem.find(
+                    u8,
+                    source.data,
+                    pattern,
+                ) == null) continue;
                 const hidden = tests and is_test(source.path);
                 const before = count;
                 var file_hits: u32 = 0;
@@ -822,17 +989,28 @@ fn run_query(scan: *Scan, q: Query, sources: []Source, previous: []const QueryRe
                         const g = try r.group(arena, source.path);
                         g.language = source.language;
                         const text = if (full) line else try clip(arena, line, LINE_BYTES_MAX);
-                        try g.ranges.append(arena, .{ .path = source.path, .first = number, .last = number, .text = text });
+                        try g.ranges.append(
+                            arena,
+                            .{ .path = source.path, .first = number, .last = number, .text = text },
+                        );
                     }
                     count += 1;
                 }
                 if (hidden) {
-                    if (file_hits > 0) try r.tests.append(arena, .{ .path = source.path, .hits = file_hits });
+                    if (file_hits > 0) try r.tests.append(
+                        arena,
+                        .{ .path = source.path, .hits = file_hits },
+                    );
                     continue;
                 }
                 if (count > before) {
                     try r.rest.append(arena, .{ .path = source.path, .hits = count - before });
-                    try add_count(arena, &hits, try part_of(arena, base, source.path), count - before);
+                    try add_count(
+                        arena,
+                        &hits,
+                        try part_of(arena, base, source.path),
+                        count - before,
+                    );
                 }
                 continue;
             },
@@ -847,7 +1025,11 @@ fn run_query(scan: *Scan, q: Query, sources: []Source, previous: []const QueryRe
         if (source.measured and names.items.len > 0) {
             // A definition matches by exact name, so a file without the name cannot match.
             var present = false;
-            for (names.items) |name| present = present or std.mem.find(u8, source.data, name_key(name)) != null;
+            for (names.items) |name| present = present or std.mem.find(
+                u8,
+                source.data,
+                name_key(name),
+            ) != null;
             if (!present) {
                 searched += 1;
                 continue;
@@ -863,7 +1045,11 @@ fn run_query(scan: *Scan, q: Query, sources: []Source, previous: []const QueryRe
             if (!matches) continue;
             if (q.from.len > 0) {
                 matches = false;
-                for (candidates.items) |c| matches = matches or (std.mem.eql(u8, c.path, source.path) and std.mem.eql(u8, c.name, d.name) and c.first == d.first);
+                for (candidates.items) |c| matches = matches or (std.mem.eql(
+                    u8,
+                    c.path,
+                    source.path,
+                ) and std.mem.eql(u8, c.name, d.name) and c.first == d.first);
                 if (!matches) continue;
             }
             if (!target_allows(q.target, source.path, d.name, d.first)) continue;
@@ -871,10 +1057,34 @@ fn run_query(scan: *Scan, q: Query, sources: []Source, previous: []const QueryRe
             if (q.op == .references or q.op == .definition or paged) {
                 const g = try r.group(arena, source.path);
                 g.language = source.language;
-                try g.symbols.append(arena, .{ .path = source.path, .name = d.name, .kind = d.kind, .first = d.first, .last = d.last });
+                try g.symbols.append(
+                    arena,
+                    .{
+                        .path = source.path,
+                        .name = d.name,
+                        .kind = d.kind,
+                        .first = d.first,
+                        .last = d.last,
+                    },
+                );
                 if (q.op == .body and full) {
-                    const body = try excerpt(arena, source.data, d.first, d.last, scan.bounds.packet_bytes_max);
-                    try g.ranges.append(arena, .{ .path = source.path, .name = d.name, .first = d.first, .last = body.last, .text = body.text });
+                    const body = try excerpt(
+                        arena,
+                        source.data,
+                        d.first,
+                        d.last,
+                        scan.bounds.packet_bytes_max,
+                    );
+                    try g.ranges.append(
+                        arena,
+                        .{
+                            .path = source.path,
+                            .name = d.name,
+                            .first = d.first,
+                            .last = body.last,
+                            .text = body.text,
+                        },
+                    );
                     if (body.last != d.last) r.partial = true;
                 }
             }
@@ -892,7 +1102,10 @@ fn run_query(scan: *Scan, q: Query, sources: []Source, previous: []const QueryRe
         }
     }
     var unread_it = unread.iterator();
-    while (unread_it.next()) |entry| try r.unsearched.append(arena, .{ .path = entry.key_ptr.*, .files = entry.value_ptr.* });
+    while (unread_it.next()) |entry| try r.unsearched.append(
+        arena,
+        .{ .path = entry.key_ptr.*, .files = entry.value_ptr.* },
+    );
     std.mem.sort(Unsearched, r.unsearched.items, {}, unsearched_more);
     if (r.unsearched.items.len > UNSEARCHED_MAX) {
         var rest: Unsearched = .{ .path = "…", .files = 0 };
@@ -901,7 +1114,9 @@ fn run_query(scan: *Scan, q: Query, sources: []Source, previous: []const QueryRe
         try r.unsearched.append(arena, rest);
     }
     if (count == 0) r.status = .no_match;
-    if (((q.op == .body and !from_hits) or q.op == .definition or q.op == .references) and count > 1) {
+    if (((q.op == .body and !from_hits) or q.op == .definition or q.op == .references) and
+        count > 1)
+    {
         r.status = .ambiguous;
         for (r.groups.items) |*g| g.ranges.clearRetainingCapacity();
     }
@@ -921,18 +1136,32 @@ fn run_query(scan: *Scan, q: Query, sources: []Source, previous: []const QueryRe
     r.partial = r.partial or scan.partial;
     if (r.partial) {
         r.incomplete = true;
-        r.stop = .{ .entries = scan.entries_out, .source_size = size_skipped, .parses = parse_skipped };
+        r.stop = .{
+            .entries = scan.entries_out,
+            .source_size = size_skipped,
+            .parses = parse_skipped,
+        };
         if (!r.stop.any()) r.stop.other = true;
     }
     r.searched = searched;
-    if (q.op == .occurrences and count == 0 and std.mem.findAny(u8, q.pattern, "|\\[*+?^$") != null) r.note = .literal;
+    if (q.op == .occurrences and count == 0 and std.mem.findAny(
+        u8,
+        q.pattern,
+        "|\\[*+?^$",
+    ) != null) r.note = .literal;
     if (q.op == .references and count == 1) try references(scan, q, &r, sources, full);
     return r;
 }
 
 /// The uses of the one definition a references query found: lines that name it, across every
 /// source, comments left out.
-fn references(scan: *Scan, q: Query, r: *QueryResult, sources: []Source, full: bool) Allocator.Error!void {
+fn references(
+    scan: *Scan,
+    q: Query,
+    r: *QueryResult,
+    sources: []Source,
+    full: bool,
+) Allocator.Error!void {
     const arena = scan.arena;
     var seed: ?Symbol = null;
     for (r.groups.items) |g| for (g.symbols.items) |s| {
@@ -947,8 +1176,21 @@ fn references(scan: *Scan, q: Query, r: *QueryResult, sources: []Source, full: b
     if (scan.semantic) |semantic| {
         if (scan.semantic_calls < SEMANTIC_FILES_MAX) {
             scan.semantic_calls += 1;
-            const answer = try semantic.references(semantic.context, arena, s.path, s.first, s.name);
-            if (answer.status == .confirmed) return semantic_references(scan, q, r, sources, full, answer.rows);
+            const answer = try semantic.references(
+                semantic.context,
+                arena,
+                s.path,
+                s.first,
+                s.name,
+            );
+            if (answer.status == .confirmed) return semantic_references(
+                scan,
+                q,
+                r,
+                sources,
+                full,
+                answer.rows,
+            );
             r.lsp = try lsp_row(arena, s.path, answer.status, answer.detail);
         } else {
             spent = true;
@@ -978,7 +1220,10 @@ fn references(scan: *Scan, q: Query, r: *QueryResult, sources: []Source, full: b
                 const g = try r.group(arena, source.path);
                 g.language = source.language;
                 const text = if (full) line else try clip(arena, line, LINE_BYTES_MAX);
-                try g.ranges.append(arena, .{ .path = source.path, .first = ref.line, .last = ref.line, .text = text });
+                try g.ranges.append(
+                    arena,
+                    .{ .path = source.path, .first = ref.line, .last = ref.line, .text = text },
+                );
             }
             count += 1;
         }
@@ -990,19 +1235,35 @@ fn references(scan: *Scan, q: Query, r: *QueryResult, sources: []Source, full: b
 }
 
 /// The LSP row of a references query the language server did not confirm.
-fn lsp_row(arena: Allocator, path: []const u8, status: packet_module.LspStatus, detail: []const u8) Allocator.Error!packet_module.LspRow {
+fn lsp_row(
+    arena: Allocator,
+    path: []const u8,
+    status: packet_module.LspStatus,
+    detail: []const u8,
+) Allocator.Error!packet_module.LspRow {
     var cut = @min(detail.len, LSP_DETAIL_MAX);
     while (cut > 0 and cut < detail.len and (detail[cut] & 0xC0) == 0x80) cut -= 1;
     return .{
         .path = path,
         .status = status,
         .detail = detail[0..cut],
-        .recovery = try std.fmt.allocPrint(arena, "read{{path=\"{s}\",outline=true}}; retry lsp{{action=\"symbols\",path=\"{s}\"}} after checking Settings → Code checks", .{ path, path }),
+        .recovery = try arena.print(
+            "read{{path=\"{s}\",outline=true}}; retry lsp{{action=\"symbols\",path=\"{s}\"}} " ++
+                "after checking Settings → Code checks",
+            .{ path, path },
+        ),
     };
 }
 
 /// The rows of the language server's references, with their source lines.
-fn semantic_references(scan: *Scan, q: Query, r: *QueryResult, sources: []Source, full: bool, rows: []const SemanticRow) Allocator.Error!void {
+fn semantic_references(
+    scan: *Scan,
+    q: Query,
+    r: *QueryResult,
+    sources: []Source,
+    full: bool,
+    rows: []const SemanticRow,
+) Allocator.Error!void {
     const arena = scan.arena;
     r.coverage = .semantic;
     var count: u32 = 0;
@@ -1021,7 +1282,10 @@ fn semantic_references(scan: *Scan, q: Query, r: *QueryResult, sources: []Source
             const g = try r.group(arena, source.path);
             g.language = source.language;
             const text = if (full) line else try clip(arena, line, LINE_BYTES_MAX);
-            try g.ranges.append(arena, .{ .path = source.path, .first = row.line, .last = row.line, .text = text });
+            try g.ranges.append(
+                arena,
+                .{ .path = source.path, .first = row.line, .last = row.line, .text = text },
+            );
         }
         count += 1;
     }
@@ -1046,7 +1310,11 @@ fn symbol_cost(s: Symbol) u32 {
 fn range_cost(r: Range) u32 {
     const text = std.mem.trimEnd(u8, r.text, "\n");
     // A hit row's enclosing name is added after fitting: its capped size is reserved.
-    if (r.first == r.last and r.name.len == 0 and std.mem.findScalar(u8, text, '\n') == null) return @intCast(r.text.len + DEF_BYTES_MAX + 22);
+    if (r.first == r.last and r.name.len == 0 and std.mem.findScalar(
+        u8,
+        text,
+        '\n',
+    ) == null) return @intCast(r.text.len + DEF_BYTES_MAX + 22);
     const lines: u32 = @intCast(std.mem.count(u8, text, "\n") + 1);
     return @intCast(r.text.len + r.name.len + 30 + lines * (digits(r.last) + 10));
 }
@@ -1099,7 +1367,9 @@ fn fit(arena: Allocator, r: *QueryResult, offset: u32, share: u32, room: u32) Al
                 }
                 // A body over the room is cut at a line end, not dropped.
                 var round: u32 = 0;
-                while (g.ranges.items.len > 0 and used + cost > room and round < 64) : (round += 1) {
+                while (g.ranges.items.len > 0 and used + cost > room and
+                    round < 64) : (round += 1)
+                {
                     const span = &g.ranges.items[g.ranges.items.len - 1];
                     const over = used + cost - room;
                     if (span.text.len <= over + 64) break;
@@ -1129,13 +1399,18 @@ fn fit(arena: Allocator, r: *QueryResult, offset: u32, share: u32, room: u32) Al
         }
         const rows = if (op == .symbols) g.symbols.items.len else g.ranges.items.len;
         for (0..rows) |index| {
-            var cost = if (op == .symbols) symbol_cost(g.symbols.items[index]) else range_cost(g.ranges.items[index]);
+            var cost = if (op == .symbols) symbol_cost(g.symbols.items[index]) else range_cost(
+                g.ranges.items[index],
+            );
             if (index == 0) cost += shell_cost;
             if (used + cost > (if (kept > 0) share else room)) {
                 cut = true;
                 break :groups;
             }
-            if (index == 0) try out.append(arena, .{ .path = g.path, .kind = g.kind, .language = g.language });
+            if (index == 0) try out.append(
+                arena,
+                .{ .path = g.path, .kind = g.kind, .language = g.language },
+            );
             const last = &out.items[out.items.len - 1];
             if (op == .symbols) {
                 try last.symbols.append(arena, g.symbols.items[index]);
@@ -1173,7 +1448,10 @@ fn rest_past(arena: Allocator, r: *QueryResult, offset: u32) Allocator.Error!voi
     var start: u32 = 0;
     for (r.rest.items) |f| {
         const before = end -| start;
-        if (f.hits > before and rest.items.len < REST_MAX) try rest.append(arena, .{ .path = f.path, .hits = f.hits - before });
+        if (f.hits > before and rest.items.len < REST_MAX) try rest.append(
+            arena,
+            .{ .path = f.path, .hits = f.hits - before },
+        );
         start += f.hits;
     }
     r.rest = rest;
@@ -1189,7 +1467,7 @@ fn name_hits(scan: *Scan, packet: *Packet, sources: []Source) Allocator.Error!vo
             try parse_source(scan, &sources[index]);
             const defs = sources[index].defs orelse continue;
             for (g.ranges.items) |*span| {
-                const d = finder_module.enclosing(defs, span.first) orelse continue;
+                const d = Finder.enclosing(defs, span.first) orelse continue;
                 span.def = try clip(scan.arena, d.name, DEF_BYTES_MAX - "…".len);
             }
         }
@@ -1204,18 +1482,30 @@ pub const Outcome = union(enum) {
 pub const Result = struct {
     packet: Packet,
     /// The files the rows cite, with a version of their content, at most store.FILES_MAX.
-    files: []const store_module.File,
+    files: []const Store.File,
     /// More files were cited than `files` holds.
     files_cut: bool,
 };
 
 /// Runs a parsed request over `tree`, reading definitions through `finder` and references
 /// through `semantic` when given.
-pub fn run(arena: Allocator, tree: Tree, finder: Finder, request: Request, bounds: Bounds, semantic: ?Semantic) Allocator.Error!Outcome {
+pub fn run(
+    arena: Allocator,
+    tree: Tree,
+    finder: Finder,
+    request: Request,
+    bounds: Bounds,
+    semantic: ?Semantic,
+) Allocator.Error!Outcome {
     assert(request.roots.len > 0 and request.roots.len <= ROOTS_MAX);
     assert(request.queries.len > 0 and request.queries.len <= QUERIES_MAX);
     for (request.roots) |root| {
-        if (tree.kind(root) == null) return .{ .failure = try std.fmt.allocPrint(arena, "scout needs an existing non-symlink file or directory: {s}", .{root}) };
+        if (tree.kind(root) == null) return .{
+            .failure = try arena.print(
+                "scout needs an existing non-symlink file or directory: {s}",
+                .{root},
+            ),
+        };
     }
     var scan: Scan = .{
         .arena = arena,
@@ -1261,7 +1551,7 @@ pub fn run(arena: Allocator, tree: Tree, finder: Finder, request: Request, bound
     }
     try name_hits(&scan, &packet, sources);
     packet.partial = packet.partial or scan.partial;
-    var files: std.ArrayList(store_module.File) = .empty;
+    var files: std.ArrayList(Store.File) = .empty;
     var files_cut = false;
     for (packet.queries.items) |q| for (q.groups.items) |g| {
         const index = find_source(sources, g.path) orelse continue;
@@ -1269,11 +1559,14 @@ pub fn run(arena: Allocator, tree: Tree, finder: Finder, request: Request, bound
         var listed = false;
         for (files.items) |f| listed = listed or std.mem.eql(u8, f.path, g.path);
         if (listed) continue;
-        if (files.items.len >= store_module.FILES_MAX) {
+        if (files.items.len >= Store.FILES_MAX) {
             files_cut = true;
             continue;
         }
-        try files.append(arena, .{ .path = g.path, .version = std.hash.Fnv1a_64.hash(sources[index].data) });
+        try files.append(
+            arena,
+            .{ .path = g.path, .version = std.hash.Fnv1a_64.hash(sources[index].data) },
+        );
     };
     return .{ .packet = .{ .packet = packet, .files = files.items, .files_cut = files_cut } };
 }

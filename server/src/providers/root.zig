@@ -3,7 +3,7 @@
 
 pub const types = @import("types.zig");
 pub const descriptor = @import("descriptor.zig");
-pub const sse = @import("sse.zig");
+pub const Framer = @import("sse.zig");
 pub const stream = @import("stream.zig");
 pub const anthropic = @import("anthropic.zig");
 pub const chat = @import("chat.zig");
@@ -15,7 +15,18 @@ pub const cli = @import("cli.zig");
 
 test {
     const std = @import("std");
-    inline for (.{ types, descriptor, sse, stream, anthropic, chat, responses, adapter, transport, fake }) |module| {
+    inline for (.{
+        types,
+        descriptor,
+        Framer,
+        stream,
+        anthropic,
+        chat,
+        responses,
+        adapter,
+        transport,
+        fake,
+    }) |module| {
         std.testing.refAllDecls(module);
     }
     _ = @import("golden.zig");

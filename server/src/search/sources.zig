@@ -6,6 +6,7 @@
 //! in project.db's kv. A missing mark (or another planner.db) means a full scan.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const search = @import("search.zig");
 const sqlite = @import("../store/sqlite.zig");
@@ -56,13 +57,18 @@ const ReportMark = struct {
     tally: Tally = .{},
 };
 
-/// The run rows with 0 < ended < a mark (a row at the mark is read by the mark's ids), and a checksum of their `ended` (each value below
-/// TALLY_MODULUS: no overflow below 2^32 rows).
+/// The run rows with 0 < ended < a mark (a row at the mark is read by the mark's ids), and a
+/// checksum of their `ended` (each value below TALLY_MODULUS: no overflow below 2^32 rows).
 const Tally = struct { count: i64 = 0, sum: i64 = 0 };
 const TALLY_MODULUS = 2147483647;
 
 fn ended_tally(db: Db, ended: i64) Error!Tally {
-    var statement = try db.prepare("SELECT count(*), coalesce(sum(ended % " ++ std.fmt.comptimePrint("{d}", .{TALLY_MODULUS}) ++ "), 0) FROM run WHERE ended > 0 AND ended < ?1");
+    var statement = try db.prepare(
+        "SELECT count(*), coalesce(sum(ended % " ++ std.fmt.comptimePrint(
+            "{d}",
+            .{TALLY_MODULUS},
+        ) ++ "), 0) FROM run WHERE ended > 0 AND ended < ?1",
+    );
     defer statement.finalize();
     try statement.bind_int(1, ended);
     if (!try statement.step()) return .{};
@@ -75,13 +81,18 @@ fn mark_get(comptime Mark: type, arena: Allocator, db: Db, key: []const u8) Erro
     defer statement.finalize();
     try statement.bind_text(1, key);
     if (!try statement.step()) return .{};
-    return std.json.parseFromSliceLeaky(Mark, arena, statement.column_text(0), .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) catch |err| switch (err) {
+    return std.json.parseFromSliceLeaky(
+        Mark,
+        arena,
+        statement.column_text(0),
+        .{ .allocate = .alloc_always, .ignore_unknown_fields = true },
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{},
     };
 }
 
-fn mark_put(arena: Allocator, db: Db, key: []const u8, mark: anytype) Error!void {
+fn mark_put(comptime Mark: type, arena: Allocator, db: Db, key: []const u8, mark: Mark) Error!void {
     var statement = try db.prepare("INSERT OR REPLACE INTO kv (key, value) VALUES (?1, ?2)");
     defer statement.finalize();
     try statement.bind_text(1, key);
@@ -99,7 +110,9 @@ fn same_planner(planner_db: Db, mark: PlanMark) Error!bool {
 fn same_row(planner_db: Db, comptime table: []const u8, id: i64, created: i64) Error!bool {
     if (id == 0) return true;
     {
-        var statement = try planner_db.prepare("SELECT seq FROM sqlite_sequence WHERE name = '" ++ table ++ "'");
+        var statement = try planner_db.prepare(
+            "SELECT seq FROM sqlite_sequence WHERE name = '" ++ table ++ "'",
+        );
         defer statement.finalize();
         const sequence = if (try statement.step()) statement.column_int(0) else 0;
         if (sequence < id) return false;
@@ -112,7 +125,13 @@ fn same_row(planner_db: Db, comptime table: []const u8, id: i64, created: i64) E
 }
 
 /// The unit has this stamp in the index already.
-fn indexed(scratch: Allocator, index: Index, source: search.Source, unit: []const u8, stamp: []const u8) Error!bool {
+fn indexed(
+    scratch: Allocator,
+    index: Index,
+    source: search.Source,
+    unit: []const u8,
+    stamp: []const u8,
+) Error!bool {
     const old = try search.unit_stamp(scratch, index, source, unit) orelse return false;
     return std.mem.eql(u8, old, stamp);
 }
@@ -160,7 +179,12 @@ pub const ProjectFilter = struct {
 /// came after the mark. An entry never changes, so each is indexed once (its stamp is its
 /// creation time); a decision again when its `updated` changes. A deleted plan's units stay:
 /// they are found after their plan ended.
-pub fn sync_plans(gpa: Allocator, index: Index, planner_db: Db, filter: *ProjectFilter) Error!Synced {
+pub fn sync_plans(
+    gpa: Allocator,
+    index: Index,
+    planner_db: Db,
+    filter: *ProjectFilter,
+) Error!Synced {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -173,7 +197,10 @@ pub fn sync_plans(gpa: Allocator, index: Index, planner_db: Db, filter: *Project
     const row = row_state.allocator();
     var synced: Synced = .{};
     {
-        var statement = try planner_db.prepare("SELECT e.id, e.plan, e.n, e.kind, e.verdict, e.body, p.title, p.cwd, e.created FROM entry e JOIN plan p ON p.id = e.plan WHERE e.id > ?1 ORDER BY e.id LIMIT ?2");
+        var statement = try planner_db.prepare(
+            "SELECT e.id, e.plan, e.n, e.kind, e.verdict, e.body, p.title, p.cwd, e.created " ++
+                "FROM entry e JOIN plan p ON p.id = e.plan WHERE e.id > ?1 ORDER BY e.id LIMIT ?2",
+        );
         defer statement.finalize();
         try statement.bind_int(1, mark.entry);
         try statement.bind_int(2, ROWS_MAX);
@@ -183,26 +210,43 @@ pub fn sync_plans(gpa: Allocator, index: Index, planner_db: Db, filter: *Project
             const id = statement.column_int(0);
             mark.entry = id;
             mark.entry_created = statement.column_int(8);
-            const unit = try std.fmt.allocPrint(row, "{d}", .{id});
-            const stamp = try std.fmt.allocPrint(row, "{d}", .{mark.entry_created});
+            const unit = try row.print("{d}", .{id});
+            const stamp = try row.print("{d}", .{mark.entry_created});
             if (try indexed(row, index, .plans, unit, stamp)) continue;
             if (!try filter.same(statement.column_text(7))) continue;
             const plan = statement.column_int(1);
             const n = statement.column_int(2);
             const kind = std.enums.fromInt(planner.EntryKind, statement.column_int(3)) orelse .task;
-            const verdict: []const u8 = switch (std.enums.fromInt(planner.Verdict, statement.column_int(4)) orelse .none) {
+            const verdict: []const u8 = switch (std.enums.fromInt(
+                planner.Verdict,
+                statement.column_int(4),
+            ) orelse .none) {
                 .none => "",
                 .approve => " approve",
                 .changes => " changes",
             };
-            const title = try std.fmt.allocPrint(row, "{s}: step {d} {t}{s}", .{ statement.column_text(6), n, kind, verdict });
-            const path = try std.fmt.allocPrint(row, "plan {d} step {d} entry {d}", .{ plan, n, id });
-            const docs = try search.chunk_lines(row, statement.column_text(5), path, title, search.CHUNK_LINES);
+            const title = try row.print(
+                "{s}: step {d} {t}{s}",
+                .{ statement.column_text(6), n, kind, verdict },
+            );
+            const path = try row.print("plan {d} step {d} entry {d}", .{ plan, n, id });
+            const docs = try search.chunk_lines(
+                row,
+                statement.column_text(5),
+                path,
+                title,
+                search.CHUNK_LINES,
+            );
             try search.unit_put(gpa, index, .plans, unit, stamp, docs);
             synced.written += 1;
         }
     }
-    var statement = try planner_db.prepare("SELECT d.id, d.plan, d.n, d.what, d.why, d.evidence, d.result, d.updated, p.title, p.cwd, d.created FROM decision d JOIN plan p ON p.id = d.plan WHERE d.updated > ?1 OR (d.updated = ?1 AND d.id NOT IN (SELECT value FROM json_each(?2))) ORDER BY d.updated, d.id LIMIT ?3");
+    var statement = try planner_db.prepare(
+        "SELECT d.id, d.plan, d.n, d.what, d.why, d.evidence, d.result, d.updated, p.title, " ++
+            "p.cwd, d.created FROM decision d JOIN plan p ON p.id = d.plan WHERE d.updated > ?1 " ++
+            "OR (d.updated = ?1 AND d.id NOT IN (SELECT value FROM json_each(?2))) ORDER BY " ++
+            "d.updated, d.id LIMIT ?3",
+    );
     defer statement.finalize();
     try statement.bind_int(1, mark.updated);
     try statement.bind_text(2, try std.json.Stringify.valueAlloc(arena, at_ids.items, .{}));
@@ -221,30 +265,40 @@ pub fn sync_plans(gpa: Allocator, index: Index, planner_db: Db, filter: *Project
             mark.decision = id;
             mark.decision_created = statement.column_int(10);
         }
-        const unit = try std.fmt.allocPrint(row, "d{d}", .{id});
-        const stamp = try std.fmt.allocPrint(row, "{d}", .{updated});
+        const unit = try row.print("d{d}", .{id});
+        const stamp = try row.print("{d}", .{updated});
         if (try indexed(row, index, .plans, unit, stamp)) continue;
         if (!try filter.same(statement.column_text(9))) continue;
         const plan = statement.column_int(1);
         const n = statement.column_int(2);
         const what = statement.column_text(3);
-        const title = try std.fmt.allocPrint(row, "{s}: decision D{d}: {s}", .{ statement.column_text(8), id, what });
+        const title = try row.print(
+            "{s}: decision D{d}: {s}",
+            .{ statement.column_text(8), id, what },
+        );
         const path = if (n > 0)
-            try std.fmt.allocPrint(row, "plan {d} step {d} decision {d}", .{ plan, n, id })
+            try row.print("plan {d} step {d} decision {d}", .{ plan, n, id })
         else
-            try std.fmt.allocPrint(row, "plan {d} decision {d}", .{ plan, id });
+            try row.print("plan {d} decision {d}", .{ plan, id });
         const result = statement.column_text(6);
-        const body = try std.fmt.allocPrint(row, "{s}\nwhy: {s}\nevidence: {s}\nresult: {s}", .{
+        const body = try row.print("{s}\nwhy: {s}\nevidence: {s}\nresult: {s}", .{
             what,
             statement.column_text(4),
             statement.column_text(5),
             if (result.len > 0) result else "(not yet)",
         });
-        try search.unit_put(gpa, index, .plans, unit, stamp, try search.chunk_lines(row, body, path, title, search.CHUNK_LINES));
+        try search.unit_put(
+            gpa,
+            index,
+            .plans,
+            unit,
+            stamp,
+            try search.chunk_lines(row, body, path, title, search.CHUNK_LINES),
+        );
         synced.written += 1;
     }
     mark.updated_ids = at_ids.items;
-    if (synced.scanned > 0) try mark_put(arena, index.db, PLANS_KEY, mark);
+    if (synced.scanned > 0) try mark_put(PlanMark, arena, index.db, PLANS_KEY, mark);
     return synced;
 }
 
@@ -258,7 +312,10 @@ pub fn sync_reports(gpa: Allocator, index: Index) Error!Synced {
     // A row written late ended before the mark: this sync reads every row again, and the unit
     // stamps skip the indexed ones.
     const marked_tally = mark.tally;
-    if (mark.ended > 0 and !std.meta.eql(try ended_tally(index.db, mark.ended), marked_tally)) mark = .{};
+    if (mark.ended > 0 and !std.meta.eql(
+        try ended_tally(index.db, mark.ended),
+        marked_tally,
+    )) mark = .{};
     var at_ids: std.ArrayList([]const u8) = try .initCapacity(arena, MARK_IDS_MAX);
     at_ids.appendSliceAssumeCapacity(mark.ended_ids[0..@min(mark.ended_ids.len, MARK_IDS_MAX)]);
     var synced: Synced = .{};
@@ -266,7 +323,11 @@ pub fn sync_reports(gpa: Allocator, index: Index) Error!Synced {
     const Due = struct { id: []const u8, stamp: []const u8 };
     var due: std.ArrayList(Due) = .empty;
     {
-        var statement = try index.db.prepare("SELECT id, ended FROM run WHERE answer != '' AND length(answer) <= ?1 AND (ended > ?2 OR (ended = ?2 AND id NOT IN (SELECT value FROM json_each(?3)))) ORDER BY ended, id LIMIT ?4");
+        var statement = try index.db.prepare(
+            "SELECT id, ended FROM run WHERE answer != '' AND length(answer) <= ?1 AND (ended > " ++
+                "?2 OR (ended = ?2 AND id NOT IN (SELECT value FROM json_each(?3)))) ORDER BY " ++
+                "ended, id LIMIT ?4",
+        );
         defer statement.finalize();
         try statement.bind_int(1, REPORT_BYTES_MAX);
         try statement.bind_int(2, mark.ended);
@@ -281,7 +342,7 @@ pub fn sync_reports(gpa: Allocator, index: Index) Error!Synced {
                 at_ids.clearRetainingCapacity();
             }
             if (at_ids.items.len < MARK_IDS_MAX) at_ids.appendAssumeCapacity(id);
-            const stamp = try std.fmt.allocPrint(arena, "{d}", .{ended});
+            const stamp = try arena.print("{d}", .{ended});
             if (try indexed(arena, index, .reports, id, stamp)) continue;
             try due.append(arena, .{ .id = id, .stamp = stamp });
         }
@@ -290,7 +351,9 @@ pub fn sync_reports(gpa: Allocator, index: Index) Error!Synced {
     var row_state: std.heap.ArenaAllocator = .init(gpa);
     defer row_state.deinit();
     const row = row_state.allocator();
-    var statement = try index.db.prepare("SELECT answer, coalesce(json_extract(data, '$.task'), '') FROM run WHERE id = ?1");
+    var statement = try index.db.prepare(
+        "SELECT answer, coalesce(json_extract(data, '$.task'), '') FROM run WHERE id = ?1",
+    );
     defer statement.finalize();
     for (due.items) |run| {
         _ = row_state.reset(.retain_capacity);
@@ -298,15 +361,31 @@ pub fn sync_reports(gpa: Allocator, index: Index) Error!Synced {
         try statement.bind_text(1, run.id);
         if (!try statement.step()) continue;
         const answer = try row.dupe(u8, statement.column_text(0));
-        const title = try std.fmt.allocPrint(row, "report {s}: {s}", .{ run.id, task_line(statement.column_text(1)) });
-        const path = try std.fmt.allocPrint(row, "run {s}", .{run.id});
+        const title = try row.print(
+            "report {s}: {s}",
+            .{ run.id, task_line(statement.column_text(1)) },
+        );
+        const path = try row.print("run {s}", .{run.id});
         // The statement stays open no longer than the read: reset before the write.
         statement.reset();
-        try search.unit_put(gpa, index, .reports, run.id, run.stamp, try search.chunk_lines(row, answer, path, title, search.CHUNK_LINES));
+        try search.unit_put(
+            gpa,
+            index,
+            .reports,
+            run.id,
+            run.stamp,
+            try search.chunk_lines(row, answer, path, title, search.CHUNK_LINES),
+        );
         synced.written += 1;
     }
     mark.tally = try ended_tally(index.db, mark.ended);
-    if (synced.scanned > 0 or !std.meta.eql(mark.tally, marked_tally)) try mark_put(arena, index.db, REPORTS_KEY, mark);
+    if (synced.scanned > 0 or !std.meta.eql(mark.tally, marked_tally)) try mark_put(
+        ReportMark,
+        arena,
+        index.db,
+        REPORTS_KEY,
+        mark,
+    );
     return synced;
 }
 
@@ -317,6 +396,7 @@ fn task_line(task: []const u8) []const u8 {
     if (line.len <= TASK_TITLE_MAX) return line;
     var end: usize = TASK_TITLE_MAX;
     while (end > 0 and (line[end] & 0xc0) == 0x80) end -= 1;
+    assert(end <= TASK_TITLE_MAX);
     return line[0..end];
 }
 
@@ -341,7 +421,7 @@ test "search sources: the entries and decisions of this project's plans are inde
     var plans = try open(.planner);
     defer plans.close();
     const index = try search.prepare(testing.allocator, db);
-    const insert_plans = try std.fmt.allocPrintSentinel(testing.allocator,
+    const insert_plans = try testing.allocator.printSentinel(
         \\INSERT INTO plan (id, cwd, title, created, updated) VALUES (1, '{s}', 'Index plan', 1, 1), (2, '/no/such/folder', 'Other', 1, 1);
         \\INSERT INTO entry (plan, n, kind, verdict, body, author, created) VALUES (1, 2, 2, 1, 'the quokka review', 'w', 1), (2, 1, 0, 0, 'quokka elsewhere', 'w', 1);
         \\INSERT INTO decision (plan, n, what, why, evidence, author, created, updated) VALUES (1, 0, 'Use quokkas', 'they help', 'a test', 'w', 1, 5);
@@ -351,12 +431,19 @@ test "search sources: the entries and decisions of this project's plans are inde
     var filter: ProjectFilter = .init(testing.allocator, testing.io, resolved.id);
     defer filter.deinit();
     // The other project's entry is read and left out.
-    try testing.expectEqual(Synced{ .written = 2, .scanned = 3 }, try sync_plans(testing.allocator, index, plans, &filter));
+    try testing.expectEqual(
+        Synced{ .written = 2, .scanned = 3 },
+        try sync_plans(testing.allocator, index, plans, &filter),
+    );
     // Nothing changed: no row is read again.
     try testing.expectEqual(Synced{}, try sync_plans(testing.allocator, index, plans, &filter));
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const hits = try search.query(arena.allocator(), index, .{ .text = "quokka", .in = .initMany(&.{.plans}) });
+    const hits = try search.query(
+        arena.allocator(),
+        index,
+        .{ .text = "quokka", .in = .initMany(&.{.plans}) },
+    );
     try testing.expectEqual(2, hits.len);
     var entry_seen = false;
     var decision_seen = false;
@@ -374,15 +461,25 @@ test "search sources: the entries and decisions of this project's plans are inde
     try testing.expect(decision_seen);
     // A decision whose result changed is indexed again.
     try plans.exec("UPDATE decision SET result = 'it held', updated = 6");
-    try testing.expectEqual(Synced{ .written = 1, .scanned = 1 }, try sync_plans(testing.allocator, index, plans, &filter));
-    const result_hits = try search.query(arena.allocator(), index, .{ .text = "held", .in = .initMany(&.{.plans}) });
+    try testing.expectEqual(
+        Synced{ .written = 1, .scanned = 1 },
+        try sync_plans(testing.allocator, index, plans, &filter),
+    );
+    const result_hits = try search.query(
+        arena.allocator(),
+        index,
+        .{ .text = "held", .in = .initMany(&.{.plans}) },
+    );
     try testing.expectEqual(1, result_hits.len);
     // A new entry and a decision with the marked `updated` are the only rows read.
     try plans.exec(
         \\INSERT INTO entry (plan, n, kind, verdict, body, author, created) VALUES (1, 3, 0, 0, 'a wombat task', 'w', 2);
         \\INSERT INTO decision (plan, n, what, why, evidence, author, created, updated) VALUES (1, 0, 'Keep wombats', 'they dig', 'a test', 'w', 6, 6);
     );
-    try testing.expectEqual(Synced{ .written = 2, .scanned = 2 }, try sync_plans(testing.allocator, index, plans, &filter));
+    try testing.expectEqual(
+        Synced{ .written = 2, .scanned = 2 },
+        try sync_plans(testing.allocator, index, plans, &filter),
+    );
     try testing.expectEqual(Synced{}, try sync_plans(testing.allocator, index, plans, &filter));
 }
 
@@ -399,7 +496,7 @@ test "search sources: another planner.db is scanned whole" {
     const index = try search.prepare(testing.allocator, db);
     var filter: ProjectFilter = .init(testing.allocator, testing.io, resolved.id);
     defer filter.deinit();
-    const insert = try std.fmt.allocPrintSentinel(testing.allocator,
+    const insert = try testing.allocator.printSentinel(
         \\INSERT INTO plan (id, cwd, title, created, updated) VALUES (1, '{s}', 'Index plan', 1, 1);
         \\INSERT INTO entry (plan, n, kind, verdict, body, author, created) VALUES (1, 1, 0, 0, 'the quokka task', 'w', 1);
     , .{folder}, 0);
@@ -407,17 +504,26 @@ test "search sources: another planner.db is scanned whole" {
     var first = try open(.planner);
     defer first.close();
     try first.exec(insert);
-    try testing.expectEqual(Synced{ .written = 1, .scanned = 1 }, try sync_plans(testing.allocator, index, first, &filter));
+    try testing.expectEqual(
+        Synced{ .written = 1, .scanned = 1 },
+        try sync_plans(testing.allocator, index, first, &filter),
+    );
     // The same ids in a new file: its entry has another creation time, so the mark is not
     // this file's.
     var second = try open(.planner);
     defer second.close();
     try second.exec(insert);
     try second.exec("UPDATE entry SET body = 'the wombat task', created = 9");
-    try testing.expectEqual(Synced{ .written = 1, .scanned = 1 }, try sync_plans(testing.allocator, index, second, &filter));
+    try testing.expectEqual(
+        Synced{ .written = 1, .scanned = 1 },
+        try sync_plans(testing.allocator, index, second, &filter),
+    );
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    try testing.expectEqual(1, (try search.query(arena.allocator(), index, .{ .text = "wombat" })).len);
+    try testing.expectEqual(
+        1,
+        (try search.query(arena.allocator(), index, .{ .text = "wombat" })).len,
+    );
 }
 
 test "search sources: a run's report is indexed, and again when the run ends again" {
@@ -429,27 +535,57 @@ test "search sources: a run's report is indexed, and again when the run ends aga
         \\ ('yw_1', 'sup:s', 'done', 1, 10, '{"task":"  Port the index\nmore lines"}', 'The quokka report.'),
         \\ ('yw_2', 'sup:s', 'running', 2, 0, '{}', '')
     );
-    try testing.expectEqual(Synced{ .written = 1, .scanned = 1 }, try sync_reports(testing.allocator, index));
+    try testing.expectEqual(
+        Synced{ .written = 1, .scanned = 1 },
+        try sync_reports(testing.allocator, index),
+    );
     // Nothing ended since: no row is read again.
     try testing.expectEqual(Synced{}, try sync_reports(testing.allocator, index));
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const hits = try search.query(arena.allocator(), index, .{ .text = "quokka", .in = .initMany(&.{.reports}) });
+    const hits = try search.query(
+        arena.allocator(),
+        index,
+        .{ .text = "quokka", .in = .initMany(&.{.reports}) },
+    );
     try testing.expectEqual(1, hits.len);
     try testing.expectEqualStrings("run yw_1", hits[0].path);
     try testing.expectEqualStrings("report yw_1: Port the index", hits[0].title);
     try db.exec("UPDATE run SET ended = 20, answer = 'A wombat report.' WHERE id = 'yw_1'");
-    try testing.expectEqual(Synced{ .written = 1, .scanned = 1 }, try sync_reports(testing.allocator, index));
+    try testing.expectEqual(
+        Synced{ .written = 1, .scanned = 1 },
+        try sync_reports(testing.allocator, index),
+    );
     // A run that ends at the marked time is read; the marked one is not.
-    try db.exec("UPDATE run SET state = 'done', ended = 20, answer = 'An emu report.' WHERE id = 'yw_2'");
-    try testing.expectEqual(Synced{ .written = 1, .scanned = 1 }, try sync_reports(testing.allocator, index));
+    try db.exec(
+        "UPDATE run SET state = 'done', ended = 20, answer = 'An emu report.' WHERE id = 'yw_2'",
+    );
+    try testing.expectEqual(
+        Synced{ .written = 1, .scanned = 1 },
+        try sync_reports(testing.allocator, index),
+    );
     try testing.expectEqual(Synced{}, try sync_reports(testing.allocator, index));
     // A row write that failed is retried later with its older ended time: the tally up to the
     // mark changed, so every row is read again and only the late one is written.
-    try db.exec("INSERT INTO run (id, parent, state, created, ended, data, answer) VALUES ('yw_3', 'sup:s', 'done', 3, 15, '{}', 'A koala report.')");
-    try testing.expectEqual(Synced{ .written = 1, .scanned = 3 }, try sync_reports(testing.allocator, index));
+    try db.exec(
+        "INSERT INTO run (id, parent, state, created, ended, data, answer) VALUES ('yw_3', " ++
+            "'sup:s', 'done', 3, 15, '{}', 'A koala report.')",
+    );
+    try testing.expectEqual(
+        Synced{ .written = 1, .scanned = 3 },
+        try sync_reports(testing.allocator, index),
+    );
     try testing.expectEqual(Synced{}, try sync_reports(testing.allocator, index));
-    try testing.expectEqual(1, (try search.query(arena.allocator(), index, .{ .text = "koala" })).len);
-    try testing.expectEqual(0, (try search.query(arena.allocator(), index, .{ .text = "quokka" })).len);
-    try testing.expectEqual(1, (try search.query(arena.allocator(), index, .{ .text = "wombat" })).len);
+    try testing.expectEqual(
+        1,
+        (try search.query(arena.allocator(), index, .{ .text = "koala" })).len,
+    );
+    try testing.expectEqual(
+        0,
+        (try search.query(arena.allocator(), index, .{ .text = "quokka" })).len,
+    );
+    try testing.expectEqual(
+        1,
+        (try search.query(arena.allocator(), index, .{ .text = "wombat" })).len,
+    );
 }

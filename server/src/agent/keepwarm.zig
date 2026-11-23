@@ -11,8 +11,23 @@
 //! KEEPWARM_LIMIT_MS after the last real request, while an approval waits, after a failed or
 //! cold ping, or with `YMIR_KEEPWARM=0`.
 
+const Keepwarm = @This();
+
 const std = @import("std");
 const assert = std.debug.assert;
+
+/// Off: no pings at all (`YMIR_KEEPWARM=0` or a wire without the flag).
+enabled: bool = false,
+ttl_ms: i64 = CACHE_LIFE_MS,
+limit_ms: i64 = KEEPWARM_LIMIT_MS,
+/// A request may be sent again as a ping (null: none fits).
+armed: bool = false,
+/// The last use of the cache (wall ms).
+touched_ms: i64 = 0,
+/// The last real request (wall ms).
+real_ms: i64 = 0,
+pings: u32 = 0,
+errors: u32 = 0,
 
 pub const KEEPWARM_PERCENT: i64 = 90;
 pub const KEEPWARM_MARGIN_MS: i64 = 10_000;
@@ -28,7 +43,10 @@ pub const CACHE_READ_USD: f64 = 0.5;
 /// The ping interval of a cache that lives `ttl_ms`.
 pub fn every_ms(ttl_ms: i64) i64 {
     assert(ttl_ms > 0);
-    return @max(@min(@divTrunc(ttl_ms * KEEPWARM_PERCENT, 100), ttl_ms - KEEPWARM_MARGIN_MS), @divTrunc(ttl_ms, 2));
+    return @max(
+        @min(@divTrunc(ttl_ms * KEEPWARM_PERCENT, 100), ttl_ms - KEEPWARM_MARGIN_MS),
+        @divTrunc(ttl_ms, 2),
+    );
 }
 
 /// A context of `tokens` is worth a ping: the cache write it saves less the read it costs.
@@ -37,54 +55,47 @@ pub fn worth(tokens: u64) bool {
     return saving >= KEEPWARM_MIN_USD;
 }
 
-pub const Keepwarm = struct {
-    /// Off: no pings at all (`YMIR_KEEPWARM=0` or a wire without the flag).
-    enabled: bool = false,
-    ttl_ms: i64 = CACHE_LIFE_MS,
-    limit_ms: i64 = KEEPWARM_LIMIT_MS,
-    /// A request may be sent again as a ping (null: none fits).
-    armed: bool = false,
-    /// The last use of the cache (wall ms).
-    touched_ms: i64 = 0,
-    /// The last real request (wall ms).
-    real_ms: i64 = 0,
-    pings: u32 = 0,
-    errors: u32 = 0,
+/// After a real request: its usage decides whether pings may follow.
+pub fn remember(
+    keepwarm: *Keepwarm,
+    now_ms: i64,
+    cached_tokens: u64,
+    context_tokens: u64,
+    long_cache: bool,
+) void {
+    keepwarm.real_ms = now_ms;
+    keepwarm.touched_ms = now_ms;
+    keepwarm.armed = keepwarm.enabled and cached_tokens > 0 and !long_cache and worth(
+        context_tokens,
+    );
+}
 
-    /// After a real request: its usage decides whether pings may follow.
-    pub fn remember(keepwarm: *Keepwarm, now_ms: i64, cached_tokens: u64, context_tokens: u64, long_cache: bool) void {
-        keepwarm.real_ms = now_ms;
-        keepwarm.touched_ms = now_ms;
-        keepwarm.armed = keepwarm.enabled and cached_tokens > 0 and !long_cache and worth(context_tokens);
-    }
+/// When the next ping is due (wall ms); null: none.
+pub fn due_ms(keepwarm: *const Keepwarm, approval_waiting: bool) ?i64 {
+    if (!keepwarm.armed or approval_waiting) return null;
+    const at = keepwarm.touched_ms + every_ms(keepwarm.ttl_ms);
+    if (at > keepwarm.real_ms + keepwarm.limit_ms) return null;
+    return at;
+}
 
-    /// When the next ping is due (wall ms); null: none.
-    pub fn due_ms(keepwarm: *const Keepwarm, approval_waiting: bool) ?i64 {
-        if (!keepwarm.armed or approval_waiting) return null;
-        const at = keepwarm.touched_ms + every_ms(keepwarm.ttl_ms);
-        if (at > keepwarm.real_ms + keepwarm.limit_ms) return null;
-        return at;
-    }
+/// The timer fired at `now_ms`: true when a ping goes now.
+pub fn fire(keepwarm: *const Keepwarm, now_ms: i64, approval_waiting: bool) bool {
+    const at = keepwarm.due_ms(approval_waiting) orelse return false;
+    return now_ms >= at;
+}
 
-    /// The timer fired at `now_ms`: true when a ping goes now.
-    pub fn fire(keepwarm: *const Keepwarm, now_ms: i64, approval_waiting: bool) bool {
-        const at = keepwarm.due_ms(approval_waiting) orelse return false;
-        return now_ms >= at;
+/// After a ping: a warm answer moves the last use; a failed or cold one ends the pings.
+pub fn pinged(keepwarm: *Keepwarm, now_ms: i64, ok: bool, cache_read: u64) void {
+    if (!ok) {
+        keepwarm.errors += 1;
+        keepwarm.armed = false;
+        return;
     }
-
-    /// After a ping: a warm answer moves the last use; a failed or cold one ends the pings.
-    pub fn pinged(keepwarm: *Keepwarm, now_ms: i64, ok: bool, cache_read: u64) void {
-        if (!ok) {
-            keepwarm.errors += 1;
-            keepwarm.armed = false;
-            return;
-        }
-        keepwarm.pings += 1;
-        keepwarm.touched_ms = now_ms;
-        // A cold cache: this ping wrote it again; more pings would not save the round.
-        if (cache_read == 0) keepwarm.armed = false;
-    }
-};
+    keepwarm.pings += 1;
+    keepwarm.touched_ms = now_ms;
+    // A cold cache: this ping wrote it again; more pings would not save the round.
+    if (cache_read == 0) keepwarm.armed = false;
+}
 
 const testing = std.testing;
 

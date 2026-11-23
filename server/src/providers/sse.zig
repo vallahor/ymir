@@ -44,7 +44,7 @@ pub fn push(framer: *Framer, gpa: std.mem.Allocator, bytes: []const u8) Error!vo
     // Drop the bytes already read before the buffer grows.
     if (framer.position > 0) {
         const rest = framer.input.items[framer.position..];
-        std.mem.copyForwards(u8, framer.input.items[0..rest.len], rest);
+        @memmove(framer.input.items[0..rest.len], rest);
         framer.input.shrinkRetainingCapacity(rest.len);
         framer.position = 0;
     }
@@ -124,7 +124,9 @@ fn collect(framer: *Framer, out: *std.ArrayList(u8)) !void {
 
 test "providers sse: frames from LF, CRLF and split input" {
     const text = "event: a\ndata: {\"x\":1}\n\n: comment\ndata: one\ndata: two\n\ndata:[DONE]\n\n";
-    const crlf = "event: a\r\ndata: {\"x\":1}\r\n\r\n: comment\r\ndata: one\r\ndata: two\r\n\r\ndata:[DONE]\r\n\r\n";
+    const crlf =
+        "event: a\r\ndata: {\"x\":1}\r\n\r\n: comment\r\ndata: one\r\ndata: two\r\n\r\ndata:[DON" ++
+        "E]\r\n\r\n";
     const want = "{\"x\":1}|one\ntwo|[DONE]|";
     for ([_][]const u8{ text, crlf }) |input| {
         for (0..input.len + 1) |split| {

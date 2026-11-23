@@ -2,6 +2,42 @@
 //! gives the real one; a test gives a fake. Codemode keeps the order of the calls, their
 //! outcomes and the pre-run check; the catalog only starts and waits for one call.
 const std = @import("std");
+const harness_catalog = @import("../harness/catalog.zig");
+
+pub const CallName = union(enum) {
+    builtin: harness_catalog.Kind,
+    scout,
+    mcp: []const u8,
+    other: []const u8,
+
+    pub fn decode(text: []const u8) CallName {
+        if (harness_catalog.kind_of(text)) |kind| return .{ .builtin = kind };
+        const standalone = std.StaticStringMap(CallName).initComptime(.{
+            .{ "scout", .scout },
+        });
+        if (standalone.get(text)) |known| return known;
+        if (std.mem.startsWith(u8, text, "mcp__")) return .{ .mcp = text };
+        return .{ .other = text };
+    }
+
+    pub fn spelling(name: CallName) []const u8 {
+        return switch (name) {
+            .builtin => |kind| @tagName(kind),
+            .scout => @tagName(std.meta.Tag(CallName).scout),
+            .mcp, .other => |open_name| open_name,
+        };
+    }
+
+    pub fn is_patch(name: CallName) bool {
+        return switch (name) {
+            .builtin => |kind| switch (kind) {
+                .edit, .write => true,
+                .read, .bash, .grep, .find, .ls => false,
+            },
+            .scout, .mcp, .other => false,
+        };
+    }
+};
 
 /// What a tool can change: codemode stops before a call with an effect when an earlier failure
 /// was not read (codemode.zig, outcomes).
@@ -51,6 +87,8 @@ pub const Nested = struct {
     patch: []const u8 = "",
     /// The record was past its byte budget: the patch was not kept.
     patch_omitted: bool = false,
+
+    pub const Status = enum { ok, @"error" };
 };
 
 /// Sees each call of a script as it starts and as it ends, so a client shows it while the
@@ -58,8 +96,19 @@ pub const Nested = struct {
 /// only.
 pub const Observer = struct {
     context: *anyopaque,
-    started: *const fn (context: *anyopaque, number: u32, name: []const u8, args_json: []const u8) void,
-    ended: *const fn (context: *anyopaque, number: u32, text: []const u8, details_json: []const u8, failed: bool) void,
+    started: *const fn (
+        context: *anyopaque,
+        number: u32,
+        name: []const u8,
+        args_json: []const u8,
+    ) void,
+    ended: *const fn (
+        context: *anyopaque,
+        number: u32,
+        text: []const u8,
+        details_json: []const u8,
+        failed: bool,
+    ) void,
 };
 
 pub const CallId = enum(u32) { _ };
@@ -75,16 +124,30 @@ pub const Catalog = struct {
         list: *const fn (context: *anyopaque) []const Tool,
         /// Starts one call. A call that sees `stop` ends failed with the text "interrupted".
         /// Every started call is waited for once.
-        start: *const fn (context: *anyopaque, name: []const u8, args_json: []const u8, structured: bool, stop: *const std.atomic.Value(bool)) StartError!CallId,
+        start: *const fn (
+            context: *anyopaque,
+            name: []const u8,
+            args_json: []const u8,
+            structured: bool,
+            stop: *const std.atomic.Value(bool),
+        ) StartError!CallId,
         /// The result of call `id`, its text in `arena`.
-        wait: *const fn (context: *anyopaque, id: CallId, arena: std.mem.Allocator) error{OutOfMemory}!Result,
+        wait: *const fn (context: *anyopaque, id: CallId, arena: std.mem.Allocator) error{
+            OutOfMemory,
+        }!Result,
     };
 
     pub fn list(catalog: Catalog) []const Tool {
         return catalog.vtable.list(catalog.context);
     }
 
-    pub fn start(catalog: Catalog, name: []const u8, args_json: []const u8, structured: bool, stop: *const std.atomic.Value(bool)) StartError!CallId {
+    pub fn start(
+        catalog: Catalog,
+        name: []const u8,
+        args_json: []const u8,
+        structured: bool,
+        stop: *const std.atomic.Value(bool),
+    ) StartError!CallId {
         return catalog.vtable.start(catalog.context, name, args_json, structured, stop);
     }
 

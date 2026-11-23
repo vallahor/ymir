@@ -11,7 +11,7 @@ const policy_layers = @import("../policy/layers.zig");
 const Policy = policy_layers.Policy;
 const Rule = policy_layers.Rule;
 const Layer = policy_layers.Layer;
-const Profile = @import("../sandbox/profile.zig").Profile;
+const Profile = @import("../sandbox/profile.zig");
 
 /// The most Bash entries of one exec rule (its `a|b` alternatives multiply).
 pub const BASH_ENTRIES_MAX: u32 = 16;
@@ -50,7 +50,14 @@ pub fn build(
     defer scratch_state.deinit();
     const scratch = scratch_state.allocator();
     var lists: std.EnumArray(ListKind, std.ArrayList([]const u8)) = .initFill(.empty);
-    for ([_]Layer{ .floor, .global, .project_shared, .project_local, .session, .worker_chain }) |layer| {
+    for ([_]Layer{
+        .floor,
+        .global,
+        .project_shared,
+        .project_local,
+        .session,
+        .worker_chain,
+    }) |layer| {
         for (policy.layer_rules(layer)) |*rule| {
             const list_kind: ListKind = switch (rule.decision) {
                 .deny => .deny,
@@ -135,7 +142,12 @@ fn overridden(policy: *const Policy, rule: *const Rule) bool {
 }
 
 /// A rule's entries in Claude's syntax; none when Claude cannot say the rule exactly.
-fn rule_entries(scratch: std.mem.Allocator, policy: *const Policy, rule: *const Rule, out: *std.ArrayList([]const u8)) std.mem.Allocator.Error!void {
+fn rule_entries(
+    scratch: std.mem.Allocator,
+    policy: *const Policy,
+    rule: *const Rule,
+    out: *std.ArrayList([]const u8),
+) std.mem.Allocator.Error!void {
     switch (rule.kind) {
         .exec => try bash_entries(scratch, rule.pattern, out),
         .file_read, .file_write => {
@@ -144,7 +156,7 @@ fn rule_entries(scratch: std.mem.Allocator, policy: *const Policy, rule: *const 
                 // `//<path>` is an absolute path in Claude's rules.
                 if (glob.text.len == 0 or glob.text[0] != '/') continue;
                 if (std.mem.findAny(u8, glob.text, GLOB_SYNTAX) != null) continue;
-                try out.append(scratch, try std.fmt.allocPrint(scratch, "{s}(/{s})", .{ tool, glob.text }));
+                try out.append(scratch, try scratch.print("{s}(/{s})", .{ tool, glob.text }));
             }
         },
         .net, .git, .signal, .secret, .spawn, .msg, .plan, .mcp => {},
@@ -154,7 +166,11 @@ fn rule_entries(scratch: std.mem.Allocator, policy: *const Policy, rule: *const 
 /// An exec pattern as Bash entries: literal words, `a|b` alternatives (one entry each) and a
 /// final `*` (a prefix, `:*`). A bare `*` is every command: `Bash`. A word with a glob is not
 /// Claude's syntax: none.
-pub fn bash_entries(scratch: std.mem.Allocator, pattern: []const u8, out: *std.ArrayList([]const u8)) std.mem.Allocator.Error!void {
+pub fn bash_entries(
+    scratch: std.mem.Allocator,
+    pattern: []const u8,
+    out: *std.ArrayList([]const u8),
+) std.mem.Allocator.Error!void {
     var words_buffer: [64][]const u8 = undefined;
     var words: std.ArrayList([]const u8) = .initBuffer(&words_buffer);
     var tokens = std.mem.tokenizeScalar(u8, pattern, ' ');
@@ -175,20 +191,31 @@ pub fn bash_entries(scratch: std.mem.Allocator, pattern: []const u8, out: *std.A
             while (alternatives.next()) |alternative| {
                 if (alternative.len == 0) return;
                 if (next.items.len >= BASH_ENTRIES_MAX) return;
-                const joined = if (command.len == 0) alternative else try std.mem.concat(scratch, u8, &.{ command, " ", alternative });
+                const joined = if (command.len == 0) alternative else try std.mem.concat(
+                    scratch,
+                    u8,
+                    &.{ command, " ", alternative },
+                );
                 try next.append(scratch, joined);
             }
         }
         commands = next;
     }
     for (commands.items) |command| {
-        try out.append(scratch, try std.fmt.allocPrint(scratch, "Bash({s}{s})", .{ command, if (star) ":*" else "" }));
+        try out.append(scratch, try scratch.print(
+            "Bash({s}{s})",
+            .{ command, if (star) ":*" else "" },
+        ));
     }
 }
 
 /// Claude Code's config and state trees: `config_dir` ($CLAUDE_CONFIG_DIR), else `~/.claude`
 /// and `~/.claude.json`; and its data, state and cache folders. In `arena`.
-pub fn own_trees(arena: std.mem.Allocator, home: []const u8, config_dir: []const u8) std.mem.Allocator.Error![]const []const u8 {
+pub fn own_trees(
+    arena: std.mem.Allocator,
+    home: []const u8,
+    config_dir: []const u8,
+) std.mem.Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     if (config_dir.len > 0) {
         try out.append(arena, config_dir);
@@ -197,7 +224,11 @@ pub fn own_trees(arena: std.mem.Allocator, home: []const u8, config_dir: []const
         try out.append(arena, try std.fs.path.join(arena, &.{ home, ".claude.json" }));
     }
     if (home.len > 0) {
-        for ([_][]const u8{ ".local/share/claude", ".local/state/claude", ".cache/claude" }) |tree| {
+        for ([_][]const u8{
+            ".local/share/claude",
+            ".local/state/claude",
+            ".cache/claude",
+        }) |tree| {
             try out.append(arena, try std.fs.path.join(arena, &.{ home, tree }));
         }
     }

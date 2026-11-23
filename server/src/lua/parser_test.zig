@@ -3,8 +3,7 @@
 const std = @import("std");
 const testing = std.testing;
 const ast = @import("ast.zig");
-const parser = @import("parser.zig");
-const Parser = parser.Parser;
+const Parser = @import("parser.zig");
 
 /// Parses src with the default options: "" expects acceptance, else this exact message.
 fn expect_message(src: []const u8, want: []const u8) !void {
@@ -50,15 +49,30 @@ const VM_CASES = [_]struct { []const u8, []const u8 }{
     .{ "::a:: ::a::", "[string \"codemode\"]:1: label 'a' already defined on line 1" },
     .{ "x = 'abc", "[string \"codemode\"]:1: unfinished string near <eof>" },
     .{ "x = \"abc\ndef\"", "[string \"codemode\"]:1: unfinished string near '\"abc'" },
-    .{ "x = [[abc", "[string \"codemode\"]:1: unfinished long string (starting at line 1) near <eof>" },
-    .{ "x = [==[abc]=]", "[string \"codemode\"]:1: unfinished long string (starting at line 1) near <eof>" },
-    .{ "--[[ comment", "[string \"codemode\"]:1: unfinished long comment (starting at line 1) near <eof>" },
+    .{
+        "x = [[abc",
+        "[string \"codemode\"]:1: unfinished long string (starting at line 1) near <eof>",
+    },
+    .{
+        "x = [==[abc]=]",
+        "[string \"codemode\"]:1: unfinished long string (starting at line 1) near <eof>",
+    },
+    .{
+        "--[[ comment",
+        "[string \"codemode\"]:1: unfinished long comment (starting at line 1) near <eof>",
+    },
     .{ "x = '\\q'", "[string \"codemode\"]:1: invalid escape sequence near ''\\q'" },
     .{ "x = '\\x4'", "[string \"codemode\"]:1: hexadecimal digit expected near ''\\x4''" },
     .{ "x = '\\300'", "[string \"codemode\"]:1: decimal escape too large near ''\\300''" },
-    .{ "x = '\\u{110000000}'", "[string \"codemode\"]:1: UTF-8 value too large near ''\\u{110000000'" },
+    .{
+        "x = '\\u{110000000}'",
+        "[string \"codemode\"]:1: UTF-8 value too large near ''\\u{110000000'",
+    },
     .{ "x = '\\u{7FFFFFFF}'", "" },
-    .{ "x = '\\u{80000000}'", "[string \"codemode\"]:1: UTF-8 value too large near ''\\u{80000000'" },
+    .{
+        "x = '\\u{80000000}'",
+        "[string \"codemode\"]:1: UTF-8 value too large near ''\\u{80000000'",
+    },
     .{ "x = 3x", "[string \"codemode\"]:1: malformed number near '3x'" },
     .{ "x = 0x", "[string \"codemode\"]:1: malformed number near '0x'" },
     .{ "x = 1e", "[string \"codemode\"]:1: malformed number near '1e'" },
@@ -69,20 +83,35 @@ const VM_CASES = [_]struct { []const u8, []const u8 }{
     .{ "x = '\\z  \n  abc'", "" },
     .{ "x = a ~= b == c", "" },
     .{ "x = ...", "" },
-    .{ "function f() return ... end", "[string \"codemode\"]:1: cannot use '...' outside a vararg function near '...'" },
+    .{
+        "function f() return ... end",
+        "[string \"codemode\"]:1: cannot use '...' outside a vararg function near '...'",
+    },
     .{ "f() = 1", "[string \"codemode\"]:1: syntax error near '='" },
     .{ "a, f() = 1, 2", "[string \"codemode\"]:1: syntax error near '='" },
     .{ "(a) = 1", "[string \"codemode\"]:1: syntax error near '='" },
     .{ "a.b, c[1] = 1", "" },
     .{ "x = not", "[string \"codemode\"]:1: unexpected symbol near <eof>" },
     .{ "local x <foo> = 1", "[string \"codemode\"]:1: unknown attribute 'foo'" },
-    .{ "local x <const> = 1; x = 2", "[string \"codemode\"]:1: attempt to assign to const variable 'x'" },
-    .{ "local x <close>, y <close> = 1, 2", "[string \"codemode\"]:1: multiple to-be-closed variables in local list" },
-    .{ "local x <const> = 1; function f() x = 2 end", "[string \"codemode\"]:1: attempt to assign to const variable 'x'" },
+    .{
+        "local x <const> = 1; x = 2",
+        "[string \"codemode\"]:1: attempt to assign to const variable 'x'",
+    },
+    .{
+        "local x <close>, y <close> = 1, 2",
+        "[string \"codemode\"]:1: multiple to-be-closed variables in local list",
+    },
+    .{
+        "local x <const> = 1; function f() x = 2 end",
+        "[string \"codemode\"]:1: attempt to assign to const variable 'x'",
+    },
     .{ "do local x <close> = nil end", "" },
     .{ "goto l1", "[string \"codemode\"]:1: no visible label 'l1' for <goto> at line 1" },
     .{ "do goto l1 end ::l1::", "" },
-    .{ "goto l1; local a; ::l1:: print(a)", "[string \"codemode\"]:1: <goto l1> at line 1 jumps into the scope of local 'a'" },
+    .{
+        "goto l1; local a; ::l1:: print(a)",
+        "[string \"codemode\"]:1: <goto l1> at line 1 jumps into the scope of local 'a'",
+    },
     .{ "goto l1; local a; ::l1::", "" },
     .{ "do goto l1; local a; ::l1:: end", "" },
     .{ "break", "[string \"codemode\"]:1: break outside loop at line 1" },
@@ -91,7 +120,10 @@ const VM_CASES = [_]struct { []const u8, []const u8 }{
     .{ "::a:: ::a::", "[string \"codemode\"]:1: label 'a' already defined on line 1" },
     .{ "::a:: do ::a:: end", "[string \"codemode\"]:1: label 'a' already defined on line 1" },
     .{ "repeat local x until x", "" },
-    .{ "repeat goto l; local x; ::l:: until x", "[string \"codemode\"]:1: <goto l> at line 1 jumps into the scope of local 'x'" },
+    .{
+        "repeat goto l; local x; ::l:: until x",
+        "[string \"codemode\"]:1: <goto l> at line 1 jumps into the scope of local 'x'",
+    },
     .{ "x = 1\n\n\ny = 2 +\n\n", "[string \"codemode\"]:6: unexpected symbol near <eof>" },
     .{ "f{} 'x' [[y]] .z", "[string \"codemode\"]:1: syntax error near <eof>" },
     .{ "a.b.c.d = 1; a[1][2] = 3; a:b():c()", "" },
@@ -183,13 +215,33 @@ const FAMILY_CASES = [_]struct { Family, u32, []const u8 }{
     .{ .assign, 250, "C stack overflow" },
     .{ .top, 199, "" },
     .{ .top, 200, "" },
-    .{ .top, 201, "[string \"codemode\"]:202: too many local variables (limit is 200) in main function near <eof>" },
+    .{
+        .top,
+        201,
+        "[string \"codemode\"]:202: too many local variables (limit is 200) in main function " ++
+            "near <eof>",
+    },
     .{ .inner, 199, "" },
     .{ .inner, 200, "" },
-    .{ .inner, 201, "[string \"codemode\"]:203: too many local variables (limit is 200) in function at line 1 near 'end'" },
+    .{
+        .inner,
+        201,
+        "[string \"codemode\"]:203: too many local variables (limit is 200) in function at line " ++
+            "1 near 'end'",
+    },
     .{ .up, 254, "" },
-    .{ .up, 255, "[string \"codemode\"]:258: too many upvalues (limit is 255) in function at line 258 near 'end'" },
-    .{ .up, 256, "[string \"codemode\"]:259: too many upvalues (limit is 255) in function at line 259 near '+'" },
+    .{
+        .up,
+        255,
+        "[string \"codemode\"]:258: too many upvalues (limit is 255) in function at line 258 " ++
+            "near 'end'",
+    },
+    .{
+        .up,
+        256,
+        "[string \"codemode\"]:259: too many upvalues (limit is 255) in function at line 259 " ++
+            "near '+'",
+    },
 };
 
 fn family_source(b: *std.ArrayList(u8), family: Family, n: u32) !void {
@@ -252,11 +304,26 @@ test "nesting and variable limits match the VM" {
 // The one Lua 5.5 rule (manual 5.5 section 3.3.5): for-loop control variables are read-only.
 test "loop variables are read-only" {
     const cases = [_]struct { []const u8, []const u8 }{
-        .{ "for i = 1, 3 do i = 2 end", "[string \"codemode\"]:1: attempt to assign to const variable 'i'" },
-        .{ "for k, v in pairs(t) do\n  v = 1\nend", "[string \"codemode\"]:2: attempt to assign to const variable 'v'" },
-        .{ "for i = 1, 2 do x, i = 1, 2 end", "[string \"codemode\"]:1: attempt to assign to const variable 'i'" },
-        .{ "for i = 1, 2 do local f = function() i = 1 end end", "[string \"codemode\"]:1: attempt to assign to const variable 'i'" },
-        .{ "for i = 1, 2 do function i() end end", "[string \"codemode\"]:1: attempt to assign to const variable 'i'" },
+        .{
+            "for i = 1, 3 do i = 2 end",
+            "[string \"codemode\"]:1: attempt to assign to const variable 'i'",
+        },
+        .{
+            "for k, v in pairs(t) do\n  v = 1\nend",
+            "[string \"codemode\"]:2: attempt to assign to const variable 'v'",
+        },
+        .{
+            "for i = 1, 2 do x, i = 1, 2 end",
+            "[string \"codemode\"]:1: attempt to assign to const variable 'i'",
+        },
+        .{
+            "for i = 1, 2 do local f = function() i = 1 end end",
+            "[string \"codemode\"]:1: attempt to assign to const variable 'i'",
+        },
+        .{
+            "for i = 1, 2 do function i() end end",
+            "[string \"codemode\"]:1: attempt to assign to const variable 'i'",
+        },
         .{ "for i = 1, 2 do local i = i; i = i + 1 end", "" },
         .{ "for i = 1, 2 do for i = 1, 2 do end end i = 3", "" },
         .{ "for i = 1, 2 do t[i] = i; i.x = 1 end", "" },
@@ -281,7 +348,8 @@ test "scopes and upvalues" {
     var p: Parser = undefined;
     p.init(testing.allocator);
     defer p.deinit();
-    const src = "local a, b = 1\nlocal function f(x, ...)\n  local c\n  return function() return a + c + x + g end\nend\n";
+    const src = "local a, b = 1\nlocal function f(x, ...)\n  local c\n  return function() " ++
+        "return a + c + x + g end\nend\n";
     try testing.expect(try p.parse(src, .{}));
     const a = &p.ast;
     try testing.expectEqual(2, a.get(a.body, .list).len);
@@ -292,11 +360,15 @@ test "scopes and upvalues" {
     const want = [_][]const u8{ "a", "c", "x", "_ENV" };
     try testing.expectEqual(want.len, ups.len);
     for (ups, want) |u, w| try testing.expectEqualStrings(w, a.name_text(u.name));
-    try testing.expect(!ups[0].from_local and ups[1].from_local and ups[2].from_local and !ups[3].from_local);
+    try testing.expect(
+        !ups[0].from_local and ups[1].from_local and ups[2].from_local and !ups[3].from_local,
+    );
     const va = a.vars.items[ups[0].variable];
     try testing.expectEqualStrings("a", a.name_text(va.name));
     try testing.expect(va.flags.captured);
-    try testing.expect(a.protos.items[2].vararg and !a.protos.items[3].vararg and a.protos.items[1].vararg);
+    try testing.expect(
+        a.protos.items[2].vararg and !a.protos.items[3].vararg and a.protos.items[1].vararg,
+    );
     try testing.expectEqual(1, a.protos.items[2].params.len); // x; '...' is not a parameter
 }
 
@@ -401,7 +473,9 @@ test "arena reuse" {
     p.init(testing.allocator);
     defer p.deinit();
     for (0..3) |_| {
-        try testing.expect(try p.parse("local x = {1, 2, 3}\nfor i, v in ipairs(x) do text(v) end", .{}));
+        try testing.expect(
+            try p.parse("local x = {1, 2, 3}\nfor i, v in ipairs(x) do text(v) end", .{}),
+        );
     }
     try testing.expect(!try p.parse("x = ", .{}));
     try testing.expect(try p.parse("return 1", .{}));
@@ -412,25 +486,25 @@ test "refusal" {
     var p: Parser = undefined;
     p.init(testing.allocator);
     defer p.deinit();
-    try testing.expectEqual(null, try parser.refusal(&p, "return 1", .{}));
+    try testing.expectEqual(null, try Parser.refusal(&p, "return 1", .{}));
     try testing.expectEqualStrings(
         "[string \"codemode\"]:1: unexpected symbol near <eof>",
-        (try parser.refusal(&p, "x = ", .{})).?,
+        (try Parser.refusal(&p, "x = ", .{})).?,
     );
     const big = try testing.allocator.alloc(u8, ast.SOURCE_MAX + 1);
     defer testing.allocator.free(big);
     @memset(big, ' ');
-    try testing.expectEqualStrings("source exceeds 1 MiB", (try parser.refusal(&p, big, .{})).?);
+    try testing.expectEqualStrings("source exceeds 1 MiB", (try Parser.refusal(&p, big, .{})).?);
 }
 
 test "chunk id" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try testing.expectEqualStrings("[string \"codemode\"]", try parser.chunk_id(a, "codemode"));
-    try testing.expectEqualStrings("[string \"a...\"]", try parser.chunk_id(a, "a\nb"));
-    try testing.expectEqualStrings("x", try parser.chunk_id(a, "=x"));
-    try testing.expectEqualStrings("f.lua", try parser.chunk_id(a, "@f.lua"));
+    try testing.expectEqualStrings("[string \"codemode\"]", try Parser.chunk_id(a, "codemode"));
+    try testing.expectEqualStrings("[string \"a...\"]", try Parser.chunk_id(a, "a\nb"));
+    try testing.expectEqualStrings("x", try Parser.chunk_id(a, "=x"));
+    try testing.expectEqualStrings("f.lua", try Parser.chunk_id(a, "@f.lua"));
 }
 
 // ---- fuzz: a bounded, seeded run on edited golden scripts and on random token sequences
@@ -484,7 +558,8 @@ test "lua parser fuzz: edited golden scripts and token sequences parse or fail w
     while (lines.next()) |line| {
         if (line.len == 0) continue;
         const Row = struct { code: []const u8 };
-        const row = try std.json.parseFromSliceLeaky(Row, arena, line, .{ .ignore_unknown_fields = true });
+        const row =
+            try std.json.parseFromSliceLeaky(Row, arena, line, .{ .ignore_unknown_fields = true });
         try scripts.append(arena, row.code);
     }
     try testing.expect(scripts.items.len > 0);
@@ -513,7 +588,10 @@ test "lua parser fuzz: edited golden scripts and token sequences parse or fail w
                 len += token.len + 1;
             }
         }
-        errdefer std.debug.print("fuzz case {d}: {f}\n", .{ case, std.zig.fmtString(buffer[0..len]) });
+        errdefer std.debug.print(
+            "fuzz case {d}: {f}\n",
+            .{ case, std.zig.fmtString(buffer[0..len]) },
+        );
         try fuzz_check(&p, buffer[0..len]);
         if (p.lx.err.kind == .none) accepted += 1;
     }

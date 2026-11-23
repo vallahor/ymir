@@ -12,7 +12,7 @@ const ast_module = @import("../lua/ast.zig");
 const Ast = ast_module.Ast;
 const TopSpan = ast_module.TopSpan;
 const NodeId = ast_module.NodeId;
-const Parser = @import("../lua/parser.zig").Parser;
+const Parser = @import("../lua/parser.zig");
 const engine = @import("../lua/engine.zig");
 const eval = @import("../lua/eval.zig");
 const value = @import("../lua/value.zig");
@@ -31,14 +31,22 @@ pub const EXAMPLE_MAX: usize = 600;
 /// The statements line names this many statements at most.
 pub const STMTS_SHOWN: u32 = 40;
 
-pub const RESUME_ALONE = "resume{} is a whole script: send resume{run=\"rN\", code=[[...]]} as the only statement";
-pub const RESUME_USAGE = "resume: send resume{run=\"rN\", code=[[...]]} with constant strings; replace=\"s4\", \"s4-s6\" or \"s4-\" is optional; or resume{run=\"rN\", oldText=[[...]], newText=[[...]]} in place of code (no replace)";
+pub const RESUME_ALONE = "resume{} is a whole script: send resume{run=\"rN\", code=[[...]]} as " ++
+    "the only statement";
+pub const RESUME_USAGE = "resume: send resume{run=\"rN\", code=[[...]]} with constant strings; " ++
+    "replace=\"s4\", \"s4-s6\" or \"s4-\" is optional; or " ++
+    "resume{run=\"rN\", oldText=[[...]], newText=[[...]]} in place of code (no replace)";
 /// The head of a resume that did not run.
 pub const REFUSED_HEAD = "resume refused: no code ran";
 
-const REPLACE_LINE = "resume: run r{d} kept. If only s{d} (the failed statement) must change: one call resume{{run=\"r{d}\", code=[[...]]}} runs your code in place of s{d}{s}; {s}. Keep the local names s{d} declares.";
-const INSERT_LINE = "resume: run r{d} kept (s{d}'s outcome stopped it before s{d}). If a fix lets {s} run unchanged: one call resume{{run=\"r{d}\", code=[[...]]}} runs your code, then {s} with the kept locals; {s}. Repeat s{d} in the code when it checks the fix.";
-const PATCH_LINE = "For a long s{d}, oldText=[[...]], newText=[[...]] in place of code patches its text (it must match once from s{d} on), so s{d} is not sent again.";
+const REPLACE_LINE = "resume: run r{d} kept. If only s{d} (the failed statement) must change: " ++
+    "one call resume{{run=\"r{d}\", code=[[...]]}} runs your code in place of s{d}{s}; {s}. " ++
+    "Keep the local names s{d} declares.";
+const INSERT_LINE = "resume: run r{d} kept (s{d}'s outcome stopped it before s{d}). If a fix " ++
+    "lets {s} run unchanged: one call resume{{run=\"r{d}\", code=[[...]]}} runs your code, then " ++
+    "{s} with the kept locals; {s}. Repeat s{d} in the code when it checks the fix.";
+const PATCH_LINE = "For a long s{d}, oldText=[[...]], newText=[[...]] in place of code patches " ++
+    "its text (it must match once from s{d} on), so s{d} is not sent again.";
 const ELSE_LINE = "If {s}, send a whole script{s}.";
 const END_LINE = "Any other codemode call drops the kept run.";
 
@@ -156,7 +164,13 @@ pub const Slot = struct {
     /// The kept run `id` leaves the slot for its resume; `now_ms` null: no TTL.
     pub fn take(slot: *Slot, arena: Allocator, id: u32, now_ms: ?i64) Allocator.Error!Taken {
         const k = slot.kept orelse return .{ .refused = try gone(arena, id, slot.why.text()) };
-        if (k.id != id) return .{ .refused = try std.fmt.allocPrint(arena, "run r{d} is gone (the kept run is r{d}); send resume{{run=\"r{d}\", ...}} or the whole script", .{ id, k.id, k.id }) };
+        if (k.id != id) return .{
+            .refused = try arena.print(
+                "run r{d} is gone (the kept run is r{d}); send resume{{run=\"r{d}\", ...}} or " ++
+                    "the whole script",
+                .{ id, k.id, k.id },
+            ),
+        };
         if (now_ms) |now| {
             if (k.stamp_ms) |stamp| {
                 if (now - stamp > KEEP_TTL_MS) {
@@ -171,7 +185,7 @@ pub const Slot = struct {
 };
 
 fn gone(arena: Allocator, id: u32, why: []const u8) Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(arena, "run r{d} is gone ({s}); send the whole script again", .{ id, why });
+    return arena.print("run r{d} is gone ({s}); send the whole script again", .{ id, why });
 }
 
 // ---- the call
@@ -329,7 +343,14 @@ pub const Prepared = union(enum) {
 /// The new script of a resume, in `memory`, parsed into `parser` (the caller's), and checked
 /// against the kept parse: the statements before the start and their locals. The texts of a
 /// refusal live in `arena`.
-pub fn prepare(gpa: Allocator, arena: Allocator, memory: Allocator, k: *const Kept, args: Args, parser: *Parser) Allocator.Error!Prepared {
+pub fn prepare(
+    gpa: Allocator,
+    arena: Allocator,
+    memory: Allocator,
+    k: *const Kept,
+    args: Args,
+    parser: *Parser,
+) Allocator.Error!Prepared {
     const old = k.source();
     const spans = k.tree.top_spans.items;
     const n: u32 = @intCast(spans.len);
@@ -338,7 +359,13 @@ pub fn prepare(gpa: Allocator, arena: Allocator, memory: Allocator, k: *const Ke
     var a: u32 = k.point;
     var b: u32 = if (k.insert) k.point else k.point + 1;
     if (args.replace.len > 0) {
-        const r = range(args.replace, n) orelse return .{ .refused = try std.fmt.allocPrint(arena, "resume: replace=\"{s}\" is not one of s1-s{d} (\"s4\", \"s4-s6\", \"s4-\"); run r{d} is kept: send replace=\"s{d}\" or leave it out", .{ args.replace, n, k.id, k.point + 1 }) };
+        const r = range(args.replace, n) orelse return .{
+            .refused = try arena.print(
+                "resume: replace=\"{s}\" is not one of s1-s{d} (\"s4\", \"s4-s6\", \"s4-\"); " ++
+                    "run r{d} is kept: send replace=\"s{d}\" or leave it out",
+                .{ args.replace, n, k.id, k.point + 1 },
+            ),
+        };
         a = r[0];
         b = r[1];
     }
@@ -350,20 +377,45 @@ pub fn prepare(gpa: Allocator, arena: Allocator, memory: Allocator, k: *const Ke
         from = k.point;
         const tail = old[spans[k.point].start..];
         const count = std.mem.count(u8, tail, args.old_text);
-        if (count != 1) return .{ .refused = try std.fmt.allocPrint(arena, "resume: oldText matches {d} times in s{d}-s{d} (the text from the failed statement on); run r{d} is kept: send an oldText that matches once there", .{ count, k.point + 1, n, k.id }) };
+        if (count != 1) return .{
+            .refused = try arena.print(
+                "resume: oldText matches {d} times in s{d}-s{d} (the text from the failed " ++
+                    "statement on); run r{d} is kept: send an oldText that matches once there",
+                .{ count, k.point + 1, n, k.id },
+            ),
+        };
         const i = spans[k.point].start + std.mem.find(u8, tail, args.old_text).?;
-        source = try std.mem.concat(memory, u8, &.{ old[0..i], args.new_text, old[i + args.old_text.len ..] });
+        source = try std.mem.concat(
+            memory,
+            u8,
+            &.{ old[0..i], args.new_text, old[i + args.old_text.len ..] },
+        );
     } else {
         const pre = if (a < n) spans[a].start else old.len;
         const post = if (b < n) spans[b].start else old.len;
         source = try std.mem.concat(memory, u8, &.{ old[0..pre], args.code, "\n", old[post..] });
     }
-    if (source.len > ast_module.SOURCE_MAX) return .{ .refused = try std.fmt.allocPrint(arena, "resume: the script is over 1 MiB; run r{d} is kept: send shorter code", .{k.id}) };
+    if (source.len > ast_module.SOURCE_MAX) return .{
+        .refused = try arena.print(
+            "resume: the script is over 1 MiB; run r{d} is kept: send shorter code",
+            .{k.id},
+        ),
+    };
     if (!try parser.parse(source, .{})) {
         const message = parser.err().message;
-        return .{ .refused = try std.fmt.allocPrint(arena, "resume: the code does not parse: {s}; run r{d} is kept: send the code again", .{ if (message.len > 0) message else "a syntax error", k.id }) };
+        return .{
+            .refused = try arena.print(
+                "resume: the code does not parse: {s}; run r{d} is kept: send the code again",
+                .{ if (message.len > 0) message else "a syntax error", k.id },
+            ),
+        };
     }
-    if (parser.ast.nodes.len > ast_module.NODES_MAX) return .{ .refused = try std.fmt.allocPrint(arena, "resume: the script is over {d} syntax nodes; run r{d} is kept: send shorter code", .{ ast_module.NODES_MAX, k.id }) };
+    if (parser.ast.nodes.len > ast_module.NODES_MAX) return .{
+        .refused = try arena.print(
+            "resume: the script is over {d} syntax nodes; run r{d} is kept: send shorter code",
+            .{ ast_module.NODES_MAX, k.id },
+        ),
+    };
     // The variables the statements before the start declare: the parse of those statements
     // alone has them all, in the same order.
     var prefix: Parser = undefined;
@@ -376,27 +428,44 @@ pub fn prepare(gpa: Allocator, arena: Allocator, memory: Allocator, k: *const Ke
         boundary = @intCast(prefix.ast.vars.items.len);
         what = try drift(arena, &k.tree, &parser.ast, from, boundary);
     } else what = "a statement before it";
-    if (what) |text| return .{ .refused = try std.fmt.allocPrint(arena, "resume: the code changes how {s} parses; run r{d} is kept: send code that starts and ends with whole statements", .{ text, k.id }) };
+    if (what) |text| return .{
+        .refused = try arena.print(
+            "resume: the code changes how {s} parses; run r{d} is kept: send code that starts " ++
+                "and ends with whole statements",
+            .{ text, k.id },
+        ),
+    };
     return .{ .ready = .{ .source = source, .from = from, .boundary = boundary } };
 }
 
 /// What the new parse does not see as the old one did before statement `from`: a statement or
 /// a local of the main chunk; null: all the same.
-pub fn drift(arena: Allocator, old: *const Ast, new: *const Ast, from: u32, boundary: u32) Allocator.Error!?[]const u8 {
+pub fn drift(
+    arena: Allocator,
+    old: *const Ast,
+    new: *const Ast,
+    from: u32,
+    boundary: u32,
+) Allocator.Error!?[]const u8 {
     const old_spans = old.top_spans.items;
     const new_spans = new.top_spans.items;
     assert(from <= old_spans.len);
     if (new_spans.len < from) return "a statement before it";
     for (old_spans[0..from], new_spans[0..from], 1..) |o, n, i| {
-        if (o.start != n.start or o.end != n.end) return try std.fmt.allocPrint(arena, "s{d}", .{i});
+        if (o.start != n.start or o.end != n.end) return try arena.print("s{d}", .{i});
     }
-    if (boundary > old.vars.items.len or boundary > new.vars.items.len) return "a statement before it";
+    if (boundary > old.vars.items.len or boundary > new.vars.items.len) return "a statement " ++
+        "before it";
     for (1..boundary) |v| {
         const o = old.vars.items[v];
         const n = new.vars.items[v];
         const old_main = o.proto == old.main;
-        if (old_main != (n.proto == new.main) or o.slot != n.slot or !std.mem.eql(u8, old.names.items[o.name].text, new.names.items[n.name].text)) {
-            return try std.fmt.allocPrint(arena, "the local {s}", .{old.names.items[o.name].text});
+        if (old_main != (n.proto == new.main) or o.slot != n.slot or !std.mem.eql(
+            u8,
+            old.names.items[o.name].text,
+            new.names.items[n.name].text,
+        )) {
+            return try arena.print("the local {s}", .{old.names.items[o.name].text});
         }
     }
     return null;
@@ -406,7 +475,13 @@ pub fn drift(arena: Allocator, old: *const Ast, new: *const Ast, from: u32, boun
 /// the statements before the start declared (ids 1..boundary). A local that only one of the
 /// two parses captures moves into a cell or out of it; one both capture keeps its cell, which
 /// the kept functions share.
-pub fn first_slots(ev: *Eval, old: *const Ast, new: *const Ast, boundary: u32, kept: []const Value) Allocator.Error![]const Value {
+pub fn first_slots(
+    ev: *Eval,
+    old: *const Ast,
+    new: *const Ast,
+    boundary: u32,
+    kept: []const Value,
+) Allocator.Error![]const Value {
     const nslots: u32 = @intCast(new.protos.items[new.main].nslots);
     const slots = try ev.arena.alloc(Value, nslots);
     @memset(slots, value.NIL);
@@ -454,34 +529,61 @@ pub fn stop_text(arena: Allocator, tree: *const Ast, stop: Stop) Allocator.Error
     try w.append(arena, '\n');
     const id = stop.id;
     const done = try done_text(arena, stop.point);
-    const before = if (stop.point == 0) "" else try std.fmt.allocPrint(arena, " that does not repeat {s}", .{try span_text(arena, 1, stop.point)});
-    const at_text = std.mem.trim(u8, tree.source[spans[stop.at].start..spans[stop.at].end], " \t\r\n");
+    const before = if (stop.point == 0) "" else try arena.print(
+        " that does not repeat {s}",
+        .{try span_text(arena, 1, stop.point)},
+    );
+    const at_text = std.mem.trim(
+        u8,
+        tree.source[spans[stop.at].start..spans[stop.at].end],
+        " \t\r\n",
+    );
     if (stop.insert) {
         const rest = try span_text(arena, stop.point + 1, n);
-        try w.print(arena, INSERT_LINE, .{ id, stop.at + 1, stop.point + 1, rest, id, rest, done, stop.at + 1 });
+        try w.print(
+            arena,
+            INSERT_LINE,
+            .{ id, stop.at + 1, stop.point + 1, rest, id, rest, done, stop.at + 1 },
+        );
         try w.append(arena, ' ');
-        try w.print(arena, ELSE_LINE, .{ try std.fmt.allocPrint(arena, "{s} must change", .{rest}), before });
+        try w.print(arena, ELSE_LINE, .{ try arena.print("{s} must change", .{rest}), before });
         try w.print(arena, " {s}", .{END_LINE});
         if (at_text.len <= EXAMPLE_MAX) {
             const equals = try level(arena, at_text);
-            try w.print(arena, "\nresume{{run=\"r{d}\", code=[{s}[{s}]{s}]}}", .{ id, equals, at_text, equals });
+            try w.print(
+                arena,
+                "\nresume{{run=\"r{d}\", code=[{s}[{s}]{s}]}}",
+                .{ id, equals, at_text, equals },
+            );
         }
     } else {
         const a = stop.point + 1;
-        const then = if (a < n) try std.fmt.allocPrint(arena, ", then {s} with the kept locals", .{try span_text(arena, a + 1, n)}) else ", then the run ends";
+        const then = if (a < n) try arena.print(
+            ", then {s} with the kept locals",
+            .{try span_text(arena, a + 1, n)},
+        ) else ", then the run ends";
         try w.print(arena, REPLACE_LINE, .{ id, a, id, a, then, done, a });
         try w.append(arena, ' ');
         try w.print(arena, PATCH_LINE, .{ a, a, a });
         try w.append(arena, ' ');
         try w.print(arena, ELSE_LINE, .{ "the fix is elsewhere", before });
         try w.print(arena, " {s}", .{END_LINE});
-        try w.print(arena, "\nresume{{run=\"r{d}\", oldText=[[<the wrong part of s{d}>]], newText=[[<its fix>]]}}", .{ id, a });
+        try w.print(
+            arena,
+            "\nresume{{run=\"r{d}\", oldText=[[<the wrong part of s{d}>]], newText=[[<its fix>]]}}",
+            .{ id, a },
+        );
     }
     return w.items;
 }
 
 /// "statements: s1 line 1, s2 lines 2-4, ...": the first STMTS_SHOWN, then the count left.
-fn statements_line(w: *std.ArrayList(u8), arena: Allocator, source: []const u8, spans: []const TopSpan) Allocator.Error!void {
+fn statements_line(
+    w: *std.ArrayList(u8),
+    arena: Allocator,
+    source: []const u8,
+    spans: []const TopSpan,
+) Allocator.Error!void {
     try w.appendSlice(arena, "statements: ");
     var line: u32 = 1;
     var offset: u32 = 0;
@@ -490,7 +592,10 @@ fn statements_line(w: *std.ArrayList(u8), arena: Allocator, source: []const u8, 
         assert(span.start >= offset);
         assert(span.end <= source.len);
         line += @intCast(std.mem.count(u8, source[offset..span.start], "\n"));
-        const last = line + @as(u32, @intCast(std.mem.count(u8, source[span.start..span.end], "\n")));
+        const last = line + @as(
+            u32,
+            @intCast(std.mem.count(u8, source[span.start..span.end], "\n")),
+        );
         offset = span.start;
         if (i > 1) try w.appendSlice(arena, ", ");
         if (last == line) {
@@ -499,14 +604,18 @@ fn statements_line(w: *std.ArrayList(u8), arena: Allocator, source: []const u8, 
             try w.print(arena, "s{d} lines {d}-{d}", .{ i, line, last });
         }
     }
-    if (spans.len > shown) try w.print(arena, ", and {d} more through s{d}", .{ spans.len - shown, spans.len });
+    if (spans.len > shown) try w.print(
+        arena,
+        ", and {d} more through s{d}",
+        .{ spans.len - shown, spans.len },
+    );
 }
 
 /// "sA" or "sA-sB", 1-based.
 fn span_text(arena: Allocator, a: u32, b: u32) Allocator.Error![]const u8 {
     assert(a <= b);
-    if (a == b) return std.fmt.allocPrint(arena, "s{d}", .{a});
-    return std.fmt.allocPrint(arena, "s{d}-s{d}", .{ a, b });
+    if (a == b) return arena.print("s{d}", .{a});
+    return arena.print("s{d}-s{d}", .{ a, b });
 }
 
 /// The statements before the k-th that ran.
@@ -514,7 +623,7 @@ fn done_text(arena: Allocator, k: u32) Allocator.Error![]const u8 {
     return switch (k) {
         0 => "no statement before it ran",
         1 => "s1 does not run again and its effects stay",
-        else => std.fmt.allocPrint(arena, "s1-s{d} do not run again and their effects stay", .{k}),
+        else => arena.print("s1-s{d} do not run again and their effects stay", .{k}),
     };
 }
 
@@ -539,7 +648,11 @@ test "codemode resume: the call forms, the usage errors and resume inside a long
     const gpa = testing.allocator;
     try testing.expect(try form(gpa, arena, "print('x')") == .other);
     try testing.expect(try form(gpa, arena, "local resume = 1 print(resume)") == .other);
-    const code = (try form(gpa, arena, "resume{run=\"r2\", code=[[print(1)]], replace=\"s3-\"}")).args;
+    const code = (try form(
+        gpa,
+        arena,
+        "resume{run=\"r2\", code=[[print(1)]], replace=\"s3-\"}",
+    )).args;
     try testing.expectEqual(2, code.id);
     try testing.expectEqualStrings("print(1)", code.code);
     try testing.expectEqualStrings("s3-", code.replace);
@@ -548,8 +661,20 @@ test "codemode resume: the call forms, the usage errors and resume inside a long
     try testing.expectEqualStrings("a", patch.old_text);
     try testing.expectEqualStrings("b", patch.new_text);
     // Both code and oldText, a patch with replace, a variable, a bad id, no table.
-    try testing.expect(try form(gpa, arena, "resume{run=\"r1\", code=[[x]], oldText=[[a]], newText=[[b]]}") == .usage);
-    try testing.expect(try form(gpa, arena, "resume{run=\"r1\", oldText=[[a]], newText=[[b]], replace=\"s1\"}") == .usage);
+    try testing.expect(
+        try form(
+            gpa,
+            arena,
+            "resume{run=\"r1\", code=[[x]], oldText=[[a]], newText=[[b]]}",
+        ) == .usage,
+    );
+    try testing.expect(
+        try form(
+            gpa,
+            arena,
+            "resume{run=\"r1\", oldText=[[a]], newText=[[b]], replace=\"s1\"}",
+        ) == .usage,
+    );
     try testing.expect(try form(gpa, arena, "local c = 'x' resume{run=\"r1\", code=c}") == .alone);
     try testing.expect(try form(gpa, arena, "resume{run=\"r1\", code=x}") == .usage);
     try testing.expect(try form(gpa, arena, "resume{run=\"1\", code=[[x]]}") == .usage);
@@ -579,12 +704,18 @@ test "codemode resume: a fold, the session's end and the TTL drop the kept run w
     first.id = slot.next_id();
     slot.put(first);
     slot.drop(.fold);
-    try testing.expectEqualStrings("run r1 is gone (a fold dropped it); send the whole script again", (try slot.take(arena, 1, null)).refused);
+    try testing.expectEqualStrings(
+        "run r1 is gone (a fold dropped it); send the whole script again",
+        (try slot.take(arena, 1, null)).refused,
+    );
     const second = try Kept.create(testing.allocator, 1 << 20);
     second.id = slot.next_id();
     second.stamp_ms = 1000;
     slot.put(second);
-    try testing.expectEqualStrings("run r2 is gone (10 minutes passed since the stop); send the whole script again", (try slot.take(arena, 2, 1000 + KEEP_TTL_MS + 1)).refused);
+    try testing.expectEqualStrings(
+        "run r2 is gone (10 minutes passed since the stop); send the whole script again",
+        (try slot.take(arena, 2, 1000 + KEEP_TTL_MS + 1)).refused,
+    );
     try testing.expect(slot.kept == null);
     const third = try Kept.create(testing.allocator, 1 << 20);
     third.id = slot.next_id();
@@ -612,7 +743,10 @@ test "codemode resume: a refused resume puts the run back, unless its memory pas
     slot.put(big);
     slot.put_back((try slot.take(arena, 2, null)).kept);
     try testing.expect(slot.kept == null);
-    try testing.expectEqualStrings("run r2 is gone (its memory passed 64 MiB); send the whole script again", (try slot.take(arena, 2, null)).refused);
+    try testing.expectEqualStrings(
+        "run r2 is gone (its memory passed 64 MiB); send the whole script again",
+        (try slot.take(arena, 2, null)).refused,
+    );
 }
 
 test "codemode resume: a script that starts with the resume call waits for its whole arguments" {
@@ -640,7 +774,10 @@ test "codemode resume: a new script that parses the kept statements or their loc
     renamed.init(testing.allocator);
     defer renamed.deinit();
     try testing.expect(try renamed.parse("local z = 1\nprint(z)", .{}));
-    try testing.expectEqualStrings("the local a", (try drift(arena, &old.ast, &renamed.ast, 1, 2)).?);
+    try testing.expectEqualStrings(
+        "the local a",
+        (try drift(arena, &old.ast, &renamed.ast, 1, 2)).?,
+    );
     var moved: Parser = undefined;
     moved.init(testing.allocator);
     defer moved.deinit();

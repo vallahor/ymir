@@ -7,7 +7,7 @@ const tree_module = @import("tree.zig");
 const query = @import("query.zig");
 const render = @import("render.zig");
 const packet_module = @import("packet.zig");
-const tree_finder = @import("../syntax/tree_finder.zig");
+const TreeFinder = @import("../syntax/tree_finder.zig");
 
 const File = struct { path: []const u8, data: []const u8 };
 
@@ -23,7 +23,11 @@ const MemoryTree = struct {
 
     fn inside(path: []const u8, dir: []const u8) ?[]const u8 {
         if (std.mem.eql(u8, dir, ".")) return path;
-        if (path.len > dir.len and std.mem.startsWith(u8, path, dir) and path[dir.len] == '/') return path[dir.len + 1 ..];
+        if (path.len > dir.len and std.mem.startsWith(
+            u8,
+            path,
+            dir,
+        ) and path[dir.len] == '/') return path[dir.len + 1 ..];
         return null;
     }
 
@@ -37,7 +41,11 @@ const MemoryTree = struct {
         return null;
     }
 
-    fn list(context: *anyopaque, arena: Allocator, path: []const u8) Allocator.Error![]const tree_module.Entry {
+    fn list(
+        context: *anyopaque,
+        arena: Allocator,
+        path: []const u8,
+    ) Allocator.Error![]const tree_module.Entry {
         const memory: *MemoryTree = @ptrCast(@alignCast(context));
         var out: std.ArrayList(tree_module.Entry) = .empty;
         for (memory.files) |f| {
@@ -52,7 +60,12 @@ const MemoryTree = struct {
         return out.items;
     }
 
-    fn read(context: *anyopaque, arena: Allocator, path: []const u8, bytes_max: u32) Allocator.Error!tree_module.Read {
+    fn read(
+        context: *anyopaque,
+        arena: Allocator,
+        path: []const u8,
+        bytes_max: u32,
+    ) Allocator.Error!tree_module.Read {
         _ = arena;
         const memory: *MemoryTree = @ptrCast(@alignCast(context));
         for (memory.files) |f| {
@@ -102,7 +115,7 @@ const Run = struct {
 /// test with its text.
 fn run(arena: Allocator, files: []const File, request: []const u8, bounds: query.Bounds) !Run {
     var memory: MemoryTree = .{ .files = files };
-    var finder_state: tree_finder.TreeFinder = .{ .io = testing.io };
+    var finder_state: TreeFinder = .{ .io = testing.io };
     defer finder_state.deinit();
     const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, request, .{});
     const parsed = switch (try query.parse(arena, value)) {
@@ -112,7 +125,14 @@ fn run(arena: Allocator, files: []const File, request: []const u8, bounds: query
             return error.TestUnexpectedResult;
         },
     };
-    const result = switch (try query.run(arena, memory.tree(), finder_state.finder(), parsed, bounds, null)) {
+    const result = switch (try query.run(
+        arena,
+        memory.tree(),
+        finder_state.finder(),
+        parsed,
+        bounds,
+        null,
+    )) {
         .packet => |p| p,
         .failure => |f| {
             std.debug.print("run failure: {s}\n", .{f});
@@ -134,9 +154,12 @@ test "scout query: the request is checked before any file is read" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
-    try testing.expectEqualStrings("composed scout requires explicit path or paths", try parse_failure(arena,
-        \\{"queries":[{"id":"a","op":"orient"}]}
-    ));
+    try testing.expectEqualStrings(
+        "composed scout requires explicit path or paths",
+        try parse_failure(arena,
+            \\{"queries":[{"id":"a","op":"orient"}]}
+        ),
+    );
     try testing.expectEqualStrings("queries must contain 1..8 objects", try parse_failure(arena,
         \\{"path":".","queries":[{"id":"1","op":"orient"},{"id":"2","op":"orient"},{"id":"3","op":"orient"},{"id":"4","op":"orient"},{"id":"5","op":"orient"},{"id":"6","op":"orient"},{"id":"7","op":"orient"},{"id":"8","op":"orient"},{"id":"9","op":"orient"}]}
     ));
@@ -174,7 +197,14 @@ test "scout query: symbols list identities and a full body is numbered source" {
         \\{"path":"src","view":"full","queries":[{"id":"s","op":"symbols","path":"src/util.zig"},{"id":"b","op":"body","symbol":"helper"}]}
     , .{});
     try testing.expectStringStartsWith(out.text, "s (symbols): ok\n");
-    try testing.expect(std.mem.find(u8, out.text, "  \"src/util.zig\"[2]{lines,kind,name}:\n    1-3,function,twice\n    5-7,function,use\n") != null);
+    try testing.expect(
+        std.mem.find(
+            u8,
+            out.text,
+            "  \"src/util.zig\"[2]{lines,kind,name}:\n    1-3,function,twice\n    " ++
+                "5-7,function,use\n",
+        ) != null,
+    );
     try testing.expect(std.mem.find(u8, out.text, "b (body): ok\n") != null);
     try testing.expect(std.mem.find(u8, out.text, "function helper:7-10\n") != null);
     try testing.expect(std.mem.find(u8, out.text, "7: fn helper(n: u32) void {\n") != null);
@@ -192,9 +222,28 @@ test "scout query: occurrences hide test files and hidden folders, and name the 
     try testing.expectEqual(@as(u32, 2), q.hits);
     try testing.expectEqual(@as(usize, 1), q.tests.items.len);
     try testing.expectEqualStrings("src/util_test.zig", q.tests.items[0].path);
-    try testing.expect(std.mem.find(u8, out.text, "h (occurrences): ok; 2 hits in 1 file; +2 in test files\n") != null);
-    try testing.expect(std.mem.find(u8, out.text, "{line,enclosing,text:raw}:\n    1,twice,pub fn twice(n: u32) u32 {\n    6,use,return twice(3);\n") != null);
-    try testing.expect(std.mem.find(u8, out.text, "test files (rows hidden; path= one to see them): src/util_test.zig 2\n") != null);
+    try testing.expect(
+        std.mem.find(
+            u8,
+            out.text,
+            "h (occurrences): ok; 2 hits in 1 file; +2 in test files\n",
+        ) != null,
+    );
+    try testing.expect(
+        std.mem.find(
+            u8,
+            out.text,
+            "{line,enclosing,text:raw}:\n    1,twice,pub fn twice(n: u32) u32 " ++
+                "{\n    6,use,return twice(3);\n",
+        ) != null,
+    );
+    try testing.expect(
+        std.mem.find(
+            u8,
+            out.text,
+            "test files (rows hidden; path= one to see them): src/util_test.zig 2\n",
+        ) != null,
+    );
     // A pattern that names a test shows the test rows.
     const named = try run(arena, &FILES,
         \\{"path":".","queries":[{"id":"h","op":"occurrences","pattern":"test"}]}
@@ -219,7 +268,12 @@ test "scout query: a grammar the line finder does not know gives the symbols of 
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
-    const files = [_]File{.{ .path = "src/Point.java", .data = "class Point {\n  int sum() {\n    return 1;\n  }\n}\n" }};
+    const files = [_]File{
+        .{
+            .path = "src/Point.java",
+            .data = "class Point {\n  int sum() {\n    return 1;\n  }\n}\n",
+        },
+    };
     const out = try run(arena, &files,
         \\{"path":"src","queries":[{"id":"s","op":"symbols","path":"src/Point.java"}]}
     , .{});
@@ -239,9 +293,17 @@ test "scout query: references list the uses of one definition, comments left out
     try testing.expectEqualStrings("helper", r.seed.?.name);
     try testing.expectEqual(@as(usize, 1), r.groups.items[0].ranges.items.len);
     try testing.expectEqual(@as(u32, 4), r.groups.items[0].ranges.items[0].first);
-    try testing.expect(std.mem.find(u8, out.text, "  Uses of function helper (src/main.zig:7-10).\n") != null);
+    try testing.expect(
+        std.mem.find(u8, out.text, "  Uses of function helper (src/main.zig:7-10).\n") != null,
+    );
     // No language server seam: the unavailable row.
-    try testing.expect(std.mem.find(u8, out.text, "  [LSP src/main.zig: unavailable; no native LSP callback; lexical evidence only; ") != null);
+    try testing.expect(
+        std.mem.find(
+            u8,
+            out.text,
+            "  [LSP src/main.zig: unavailable; no native LSP callback; lexical evidence only; ",
+        ) != null,
+    );
     // Two definitions with one name are ambiguous.
     const twin = [_]File{
         .{ .path = "a.zig", .data = "fn same() void {}\n" },
@@ -250,7 +312,10 @@ test "scout query: references list the uses of one definition, comments left out
     const ambiguous = try run(arena, &twin,
         \\{"path":".","queries":[{"id":"r","op":"references","symbol":"same"}]}
     , .{});
-    try testing.expectEqual(packet_module.Status.ambiguous, ambiguous.result.packet.queries.items[0].status);
+    try testing.expectEqual(
+        packet_module.Status.ambiguous,
+        ambiguous.result.packet.queries.items[0].status,
+    );
 }
 
 test "scout query: orient shows folders, files and the head of a readme; files match a path part" {
@@ -262,7 +327,10 @@ test "scout query: orient shows folders, files and the head of a readme; files m
     , .{});
     const o = out.result.packet.queries.items[0];
     try testing.expectEqualStrings("README.md", o.groups.items[0].path);
-    try testing.expectEqualStrings("# Demo\n\nA small project.", o.groups.items[0].ranges.items[0].text);
+    try testing.expectEqualStrings(
+        "# Demo\n\nA small project.",
+        o.groups.items[0].ranges.items[0].text,
+    );
     for (o.groups.items) |g| try testing.expect(!std.mem.startsWith(u8, g.path, ".git"));
     const f = out.result.packet.queries.items[1];
     try testing.expectEqual(@as(usize, 2), f.groups.items.len);
@@ -304,7 +372,13 @@ test "scout query: hits past the byte share page with a runnable continuation" {
     try testing.expect(q.more);
     try testing.expect(q.next > 0 and q.next < 128);
     try testing.expectEqual(@as(u32, 200), q.hits);
-    try testing.expect(std.mem.find(u8, out.text, "  Continuation: tools.scout{path=\".\",queries={{id=\"h\",limit=128,offset=") != null);
+    try testing.expect(
+        std.mem.find(
+            u8,
+            out.text,
+            "  Continuation: tools.scout{path=\".\",queries={{id=\"h\",limit=128,offset=",
+        ) != null,
+    );
 }
 
 test "scout render: labels are quoted only when they need it" {
@@ -316,7 +390,7 @@ test "scout render: labels are quoted only when they need it" {
 }
 
 const tool = @import("tool.zig");
-const store_module = @import("store.zig");
+const Store = @import("store.zig");
 const catalog_module = @import("../codemode/catalog.zig");
 const codemode = @import("../codemode/codemode.zig");
 
@@ -332,11 +406,19 @@ const EmptyCatalog = struct {
         return &.{};
     }
 
-    fn start(_: *anyopaque, _: []const u8, _: []const u8, _: bool, _: *const std.atomic.Value(bool)) catalog_module.StartError!catalog_module.CallId {
+    fn start(
+        _: *anyopaque,
+        _: []const u8,
+        _: []const u8,
+        _: bool,
+        _: *const std.atomic.Value(bool),
+    ) catalog_module.StartError!catalog_module.CallId {
         return error.UnknownTool;
     }
 
-    fn wait(_: *anyopaque, _: catalog_module.CallId, _: Allocator) error{OutOfMemory}!catalog_module.Result {
+    fn wait(_: *anyopaque, _: catalog_module.CallId, _: Allocator) error{
+        OutOfMemory,
+    }!catalog_module.Result {
         unreachable;
     }
 };
@@ -347,21 +429,40 @@ test "scout tool: a result starts with its recall id; recall checks the session 
     const arena = state.allocator();
     var files = FILES;
     var memory: MemoryTree = .{ .files = &files };
-    var finder_state: tree_finder.TreeFinder = .{ .io = testing.io };
+    var finder_state: TreeFinder = .{ .io = testing.io };
     defer finder_state.deinit();
-    var store: store_module.Store = .init(testing.allocator, "ab".*);
+    var store: Store = .init(testing.allocator, "ab".*);
     defer store.deinit();
-    var scout: tool.Scout = .{ .io = testing.io, .tree = memory.tree(), .finder = finder_state.finder(), .store = &store, .session = "s1" };
+    var scout: tool.Scout = .{
+        .io = testing.io,
+        .tree = memory.tree(),
+        .finder = finder_state.finder(),
+        .store = &store,
+        .session = "s1",
+    };
     const first = try scout.call(arena,
         \\{"path":"src","view":"full","queries":[{"id":"b","op":"body","symbol":"use"}]}
     , false);
     try testing.expect(!first.failed);
-    try testing.expectStringStartsWith(first.text, "Evidence s1-ab (src); recall: tools.scout{recall=\"s1-ab\"}\nb (body): ok\n");
+    try testing.expectStringStartsWith(
+        first.text,
+        "Evidence s1-ab (src); recall: tools.scout{recall=\"s1-ab\"}\nb (body): ok\n",
+    );
     const again = try scout.call(arena, "{\"recall\":\"s1-ab\"}", false);
-    try testing.expectStringStartsWith(again.text, "Evidence s1-ab recalled, not rerun (scope: src; stored 0 min ago).\nSource: unchanged since (1 file checked).\nb (body): ok\n");
+    try testing.expectStringStartsWith(
+        again.text,
+        "Evidence s1-ab recalled, not rerun (scope: src; stored 0 min ago).\nSource: unchanged " ++
+            "since (1 file checked).\nb (body): ok\n",
+    );
     files[2].data = "pub fn twice(n: u32) u32 {\n    return n + n;\n}\n";
     const stale = try scout.call(arena, "{\"recall\":\"s1-ab\"}", false);
-    try testing.expect(std.mem.find(u8, stale.text, "Source: changed or unreadable since: src/util.zig. Rerun the query") != null);
+    try testing.expect(
+        std.mem.find(
+            u8,
+            stale.text,
+            "Source: changed or unreadable since: src/util.zig. Rerun the query",
+        ) != null,
+    );
     try testing.expect(std.mem.find(u8, stale.text, "return twice(3);") != null);
     scout.session = "s2";
     const other = try scout.call(arena, "{\"recall\":\"s1-ab\"}", false);
@@ -373,7 +474,10 @@ test "scout tool: a result starts with its recall id; recall checks the session 
     const raw = try scout.call(arena,
         \\{"path":"src","json":true,"queries":[{"id":"s","op":"symbols","symbol":"twice"}]}
     , false);
-    try testing.expectStringStartsWith(raw.text, "{\"queries\":[{\"id\":\"s\",\"op\":\"symbols\",\"status\":\"ok\"");
+    try testing.expectStringStartsWith(
+        raw.text,
+        "{\"queries\":[{\"id\":\"s\",\"op\":\"symbols\",\"status\":\"ok\"",
+    );
 }
 
 test "scout tool: codemode calls scout through the scout catalog, text and structured" {
@@ -381,11 +485,17 @@ test "scout tool: codemode calls scout through the scout catalog, text and struc
     defer state.deinit();
     const arena = state.allocator();
     var memory: MemoryTree = .{ .files = &FILES };
-    var finder_state: tree_finder.TreeFinder = .{ .io = testing.io };
+    var finder_state: TreeFinder = .{ .io = testing.io };
     defer finder_state.deinit();
-    var store: store_module.Store = .init(testing.allocator, "cd".*);
+    var store: Store = .init(testing.allocator, "cd".*);
     defer store.deinit();
-    var scout: tool.Scout = .{ .io = testing.io, .tree = memory.tree(), .finder = finder_state.finder(), .store = &store, .session = "s1" };
+    var scout: tool.Scout = .{
+        .io = testing.io,
+        .tree = memory.tree(),
+        .finder = finder_state.finder(),
+        .store = &store,
+        .session = "s1",
+    };
     var empty: EmptyCatalog = .{};
     var scout_catalog = try tool.ScoutCatalog.init(testing.allocator, empty.catalog(), &scout);
     defer scout_catalog.deinit();
@@ -397,5 +507,7 @@ test "scout tool: codemode calls scout through the scout catalog, text and struc
     , .{ .stop = &stop });
     try testing.expect(!result.failed);
     try testing.expect(std.mem.find(u8, result.text, "ok twice s1-cd\n") != null);
-    try testing.expect(std.mem.find(u8, result.text, "Evidence s1-cd recalled, not rerun (scope: src;") != null);
+    try testing.expect(
+        std.mem.find(u8, result.text, "Evidence s1-cd recalled, not rerun (scope: src;") != null,
+    );
 }

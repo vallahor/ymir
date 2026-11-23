@@ -82,7 +82,12 @@ pub fn describe(err: Error) []const u8 {
 /// The value of `text`. Strings, keys and containers live in `arena` (free it whole, as with
 /// `std.json.parseFromSliceLeaky`). No recursion: the open containers are a stack of
 /// `options.depth_max` frames.
-pub fn parse(arena: std.mem.Allocator, text: []const u8, options: Options, diagnostics: ?*Diagnostics) Error!Value {
+pub fn parse(
+    arena: std.mem.Allocator,
+    text: []const u8,
+    options: Options,
+    diagnostics: ?*Diagnostics,
+) Error!Value {
     assert(options.depth_max >= 1);
     assert(options.bytes_max <= BYTES_MAX_LIMIT);
     if (text.len > options.bytes_max) return error.TooLarge;
@@ -105,17 +110,28 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8, options: Options, diagn
                     .true => value = .{ .bool = true },
                     .false => value = .{ .bool = false },
                     .infinity, .nan => {
-                        if (!options.non_finite) return fail(diagnostics, text, token.start, error.InvalidNumber);
+                        if (!options.non_finite)
+                            return fail(diagnostics, text, token.start, error.InvalidNumber);
                         value = .{ .float = special_float(text[token.start..token.end]) };
                     },
-                    .number => value = number_value(arena, text[token.start..token.end]) catch |err| {
+                    .number => value = number_value(
+                        arena,
+                        text[token.start..token.end],
+                    ) catch |err| {
                         return fail(diagnostics, text, token.start, err);
                     },
-                    .string => value = .{ .string = try decode_string(arena, text[token.start + 1 .. token.end - 1]) },
+                    .string => value = .{ .string = try decode_string(
+                        arena,
+                        text[token.start + 1 .. token.end - 1],
+                    ) },
                     .open_brace, .open_bracket => {
-                        if (depth == options.depth_max) return fail(diagnostics, text, token.start, error.TooDeep);
+                        if (depth == options.depth_max)
+                            return fail(diagnostics, text, token.start, error.TooDeep);
                         const object = token.kind == .open_brace;
-                        stack[depth] = .{ .container = if (object) .{ .object = .empty } else .{ .array = .init(arena) } };
+                        stack[depth] = .{ .container = if (object)
+                            .{ .object = .empty }
+                        else
+                            .{ .array = .init(arena) } };
                         depth += 1;
                         token = next_token(text, token.end);
                         state = if (object) .member else .element;
@@ -156,13 +172,15 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8, options: Options, diagn
                     else => return fail(diagnostics, text, token.start, error.ExpectedKey),
                 };
                 token = next_token(text, token.end);
-                if (token.kind != .colon) return fail(diagnostics, text, token.start, error.ExpectedColon);
+                if (token.kind != .colon)
+                    return fail(diagnostics, text, token.start, error.ExpectedColon);
                 token = next_token(text, token.end);
                 state = .value;
             },
             .complete => {
                 if (depth == 0) {
-                    if (!at_end(text, token)) return fail(diagnostics, text, token.start, error.UnexpectedToken);
+                    if (!at_end(text, token))
+                        return fail(diagnostics, text, token.start, error.UnexpectedToken);
                     return value;
                 }
                 const frame = &stack[depth - 1];
@@ -249,7 +267,10 @@ fn bad_error(kind: Kind) Error {
 fn fail(diagnostics: ?*Diagnostics, text: []const u8, at: u32, err: Error) Error {
     if (diagnostics) |out| {
         const before = text[0..at];
-        const line_start = if (std.mem.findScalarLast(u8, before, '\n')) |newline| newline + 1 else 0;
+        const line_start = if (std.mem.findScalarLast(u8, before, '\n')) |newline|
+            newline + 1
+        else
+            0;
         out.line = @intCast(1 + std.mem.count(u8, before, "\n"));
         out.column = @intCast(at - line_start + 1);
     }
@@ -288,7 +309,11 @@ fn next_token(text: []const u8, from: u32) Token {
         },
         'A'...'Z', 'a'...'z', '_', '$' => {
             const end = name_end(text, start + 1);
-            return .{ .kind = WORDS.get(text[start..end]) orelse .name, .start = start, .end = end };
+            return .{
+                .kind = WORDS.get(text[start..end]) orelse .name,
+                .start = start,
+                .end = end,
+            };
         },
         '0'...'9', '.' => return number_token(text, start, start),
         '+', '-' => {
@@ -325,7 +350,12 @@ fn skip_space(text: []const u8, from: u32) Space {
                 switch (text[at + 1]) {
                     '/' => at = line_comment_end(text, at + 2),
                     '*' => {
-                        const close = std.mem.findPos(u8, text, at + 2, "*/") orelse return .{ .at = at, .closed = false };
+                        const close = std.mem.findPos(
+                            u8,
+                            text,
+                            at + 2,
+                            "*/",
+                        ) orelse return .{ .at = at, .closed = false };
                         at = @intCast(close + 2);
                     },
                     else => return .{ .at = at },
@@ -357,7 +387,8 @@ fn line_comment_end(text: []const u8, from: u32) u32 {
 
 /// U+2028 or U+2029 at the start of `bytes`.
 fn is_line_separator(bytes: []const u8) bool {
-    return bytes.len >= 3 and bytes[0] == 0xe2 and bytes[1] == 0x80 and (bytes[2] == 0xa8 or bytes[2] == 0xa9);
+    return bytes.len >= 3 and bytes[0] == 0xe2 and bytes[1] == 0x80 and (bytes[2] == 0xa8 or
+        bytes[2] == 0xa9);
 }
 
 /// The width of the JSON5 white space character at the start of `bytes`; 0 for none.
@@ -368,7 +399,8 @@ fn unicode_space_width(bytes: []const u8) u32 {
     const third = bytes[2];
     const space = switch (bytes[0]) {
         0xe1 => second == 0x9a and third == 0x80,
-        0xe2 => (second == 0x80 and ((third >= 0x80 and third <= 0x8a) or third == 0xa8 or third == 0xa9 or third == 0xaf)) or
+        0xe2 => (second == 0x80 and ((third >= 0x80 and third <= 0x8a) or third == 0xa8 or
+            third == 0xa9 or third == 0xaf)) or
             (second == 0x81 and third == 0x9f),
         0xe3 => second == 0x80 and third == 0x80,
         0xef => second == 0xbb and third == 0xbf,
@@ -506,7 +538,12 @@ fn decode_string(arena: std.mem.Allocator, inner: []const u8) Error![]const u8 {
 }
 
 /// Appends the escape at `inner[at]` (a backslash) and returns the offset after it.
-fn decode_escape(arena: std.mem.Allocator, out: *std.ArrayList(u8), inner: []const u8, at: usize) Error!usize {
+fn decode_escape(
+    arena: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    inner: []const u8,
+    at: usize,
+) Error!usize {
     assert(inner[at] == '\\' and at + 1 < inner.len);
     const escaped = inner[at + 1];
     const simple: ?u8 = switch (escaped) {
@@ -534,7 +571,8 @@ fn decode_escape(arena: std.mem.Allocator, out: *std.ArrayList(u8), inner: []con
         'u' => {
             var code = hex_value(inner[at + 2 .. at + 6]);
             var end = at + 6;
-            if (code >= 0xd800 and code <= 0xdbff and end + 6 <= inner.len and inner[end] == '\\' and
+            if (code >= 0xd800 and code <= 0xdbff and end + 6 <= inner.len and
+                inner[end] == '\\' and
                 inner[end + 1] == 'u' and hex_run(inner, @intCast(end + 2), 4))
             {
                 const low = hex_value(inner[end + 2 .. end + 6]);
@@ -594,10 +632,14 @@ fn number_value(arena: std.mem.Allocator, token: []const u8) Error!Value {
     const negative = token[0] == '-';
     const plus = token[0] == '+';
     const body = if (negative or plus) token[1..] else token;
-    if (body.len >= 2 and body[0] == '0' and (body[1] == 'x' or body[1] == 'X')) return hex_integer(body[2..], negative);
+    if (body.len >= 2 and body[0] == '0' and (body[1] == 'x' or body[1] == 'X'))
+        return hex_integer(body[2..], negative);
     const leading = body[0] == '.';
     const point = std.mem.findScalar(u8, body, '.');
-    const trailing = if (point) |at| at + 1 == body.len or !std.ascii.isDigit(body[at + 1]) else false;
+    const trailing = if (point) |at|
+        at + 1 == body.len or !std.ascii.isDigit(body[at + 1])
+    else
+        false;
     var json = token;
     if (plus or leading or trailing) {
         var out: std.ArrayList(u8) = try .initCapacity(arena, body.len + 3);
@@ -623,6 +665,9 @@ fn hex_integer(digits: []const u8, negative: bool) Error!Value {
     };
     const limit: u64 = if (negative) 1 << 63 else std.math.maxInt(i64);
     if (magnitude > limit) return error.NumberOutOfRange;
-    if (negative) return .{ .integer = if (magnitude == 1 << 63) std.math.minInt(i64) else -@as(i64, @intCast(magnitude)) };
+    if (negative) return .{ .integer = if (magnitude == 1 << 63)
+        std.math.minInt(i64)
+    else
+        -@as(i64, @intCast(magnitude)) };
     return .{ .integer = @intCast(magnitude) };
 }

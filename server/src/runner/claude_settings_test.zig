@@ -5,9 +5,14 @@ const testing = std.testing;
 const claude_settings = @import("claude_settings.zig");
 const policy_layers = @import("../policy/layers.zig");
 const Policy = policy_layers.Policy;
-const Profile = @import("../sandbox/profile.zig").Profile;
+const Profile = @import("../sandbox/profile.zig");
 
-const ROOTS: policy_layers.Roots = .{ .home = "/h", .project = "/p", .workspace = "/p", .tmp = "/t" };
+const ROOTS: policy_layers.Roots = .{
+    .home = "/h",
+    .project = "/p",
+    .workspace = "/p",
+    .tmp = "/t",
+};
 
 /// The settings of a policy with `global` and `session` layer texts.
 fn settings_of(global: ?[]const u8, session: ?[]const u8) !claude_settings.Settings {
@@ -18,7 +23,12 @@ fn settings_of(global: ?[]const u8, session: ?[]const u8) !claude_settings.Setti
 
 /// True when the settings' `list` ("deny" or "ask") holds `entry`.
 fn has(settings: claude_settings.Settings, list: []const u8, entry: []const u8) !bool {
-    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, settings.text, .{});
+    const parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        testing.allocator,
+        settings.text,
+        .{},
+    );
     defer parsed.deinit();
     const items = parsed.value.object.get("permissions").?.object.get(list).?.array.items;
     for (items) |item| {
@@ -30,7 +40,11 @@ fn has(settings: claude_settings.Settings, list: []const u8, entry: []const u8) 
 test "claude settings: floor: the secrets, ymir's state and sudo are denied with no rule" {
     var settings = try settings_of(null, null);
     defer settings.deinit(testing.allocator);
-    try testing.expect(try has(settings, "deny", "Read(//h/.ssh/**)") and try has(settings, "deny", "Edit(//h/.ymir/**)") and try has(settings, "deny", "Bash(sudo:*)"));
+    try testing.expect(try has(settings, "deny", "Read(//h/.ssh/**)") and try has(
+        settings,
+        "deny",
+        "Edit(//h/.ymir/**)",
+    ) and try has(settings, "deny", "Bash(sudo:*)"));
 }
 
 test "claude settings: deny rule: an exec deny with a final star is a Bash prefix entry" {
@@ -42,17 +56,22 @@ test "claude settings: deny rule: an exec deny with a final star is a Bash prefi
 test "claude settings: ask rule: an ask entry disables the bypass mode" {
     var settings = try settings_of(null, "{\"rules\":[{\"ask\":\"file.read /p/secret/**\"}]}");
     defer settings.deinit(testing.allocator);
-    try testing.expect(try has(settings, "ask", "Read(//p/secret/**)") and settings.bypass_off and std.mem.find(u8, settings.text, "\"disableBypassPermissionsMode\":\"disable\"") != null);
+    try testing.expect(try has(settings, "ask", "Read(//p/secret/**)") and settings.bypass_off and
+        std.mem.find(u8, settings.text, "\"disableBypassPermissionsMode\":\"disable\"") != null);
 }
 
 test "claude settings: no ask: the bypass mode stays" {
     var settings = try settings_of("{\"rules\":[{\"deny\":\"exec git push *\"}]}", null);
     defer settings.deinit(testing.allocator);
-    try testing.expect(!settings.bypass_off and std.mem.find(u8, settings.text, "disableBypassPermissionsMode") == null);
+    try testing.expect(!settings.bypass_off and
+        std.mem.find(u8, settings.text, "disableBypassPermissionsMode") == null);
 }
 
 test "claude settings: overridden: a global deny that a session allow can undo is left to the check" {
-    var settings = try settings_of("{\"rules\":[{\"deny\":\"exec curl *\"}]}", "{\"rules\":[{\"allow\":\"exec curl example.com\"}]}");
+    var settings = try settings_of(
+        "{\"rules\":[{\"deny\":\"exec curl *\"}]}",
+        "{\"rules\":[{\"allow\":\"exec curl example.com\"}]}",
+    );
     defer settings.deinit(testing.allocator);
     try testing.expect(!try has(settings, "deny", "Bash(curl:*)"));
 }
@@ -104,14 +123,19 @@ test "claude settings: bash entries: alternatives give one entry each, a glob wo
     var globbed: std.ArrayList([]const u8) = .empty;
     try claude_settings.bash_entries(arena, "rm* *", &globbed);
     const joined = try std.mem.join(arena, " ", alternatives.items);
-    try testing.expect(std.mem.eql(u8, "Bash(git push:*) Bash(git pull:*)", joined) and globbed.items.len == 0);
+    try testing.expect(std.mem.eql(u8, "Bash(git push:*) Bash(git pull:*)", joined) and
+        globbed.items.len == 0);
 }
 
 test "claude settings: bash limit: an exec rule with 16 Bash entries is written" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var entries: std.ArrayList([]const u8) = .empty;
-    try claude_settings.bash_entries(arena_state.allocator(), "a|b|c|d|e|f|g|h|i|j|k|l|m|n|o|p *", &entries);
+    try claude_settings.bash_entries(
+        arena_state.allocator(),
+        "a|b|c|d|e|f|g|h|i|j|k|l|m|n|o|p *",
+        &entries,
+    );
     try testing.expectEqual(@as(usize, 16), entries.items.len);
 }
 
@@ -119,20 +143,33 @@ test "claude settings: bash limit: an exec rule past 16 Bash entries is left out
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var entries: std.ArrayList([]const u8) = .empty;
-    try claude_settings.bash_entries(arena_state.allocator(), "a|b|c|d|e|f|g|h|i|j|k|l|m|n|o|p|q *", &entries);
+    try claude_settings.bash_entries(
+        arena_state.allocator(),
+        "a|b|c|d|e|f|g|h|i|j|k|l|m|n|o|p|q *",
+        &entries,
+    );
     try testing.expectEqual(@as(usize, 0), entries.items.len);
 }
 
 test "claude settings: rule forms: Read(//<abs glob>), Edit(//<abs glob>) and Bash(<cmd>)" {
-    var settings = try settings_of("{\"rules\":[{\"deny\":\"file.read /p/secret/**\"},{\"deny\":\"file.write /p/gen/**\"},{\"deny\":\"exec make clean\"}]}", null);
+    var settings = try settings_of("{\"rules\":[{\"deny\":\"file.read /p/secret/**\"}," ++
+        "{\"deny\":\"file.write /p/gen/**\"},{\"deny\":\"exec make clean\"}]}", null);
     defer settings.deinit(testing.allocator);
-    try testing.expect(try has(settings, "deny", "Read(//p/secret/**)") and try has(settings, "deny", "Edit(//p/gen/**)") and try has(settings, "deny", "Bash(make clean)"));
+    try testing.expect(try has(settings, "deny", "Read(//p/secret/**)") and try has(
+        settings,
+        "deny",
+        "Edit(//p/gen/**)",
+    ) and try has(settings, "deny", "Bash(make clean)"));
 }
 
 test "claude settings: left out: a path glob with a class or braces" {
-    var settings = try settings_of("{\"rules\":[{\"deny\":\"file.read /p/[ab]/**\"},{\"deny\":\"file.read /p/{a,b}/**\"}]}", null);
+    var settings = try settings_of(
+        "{\"rules\":[{\"deny\":\"file.read /p/[ab]/**\"},{\"deny\":\"file.read /p/{a,b}/**\"}]}",
+        null,
+    );
     defer settings.deinit(testing.allocator);
-    try testing.expect(!try has(settings, "deny", "Read(//p/[ab]/**)") and !try has(settings, "deny", "Read(//p/{a,b}/**)"));
+    try testing.expect(!try has(settings, "deny", "Read(//p/[ab]/**)") and
+        !try has(settings, "deny", "Read(//p/{a,b}/**)"));
 }
 
 /// The profile of Claude's own trees with `config_dir` ($CLAUDE_CONFIG_DIR, "" for none).
@@ -152,14 +189,16 @@ test "claude settings: own trees: $CLAUDE_CONFIG_DIR replaces ~/.claude and ~/.c
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const profile = try own_profile(arena_state.allocator(), "/c/claude");
-    try testing.expect(!profile.writable("/h/.claude/settings.json") and !profile.writable("/h/.claude.json"));
+    try testing.expect(!profile.writable("/h/.claude/settings.json") and
+        !profile.writable("/h/.claude.json"));
 }
 
 test "claude settings: own trees: Claude's data, state and cache folders are always writable" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const profile = try own_profile(arena_state.allocator(), "/c/claude");
-    try testing.expect(profile.writable("/h/.local/share/claude/a") and profile.writable("/h/.local/state/claude/a") and profile.writable("/h/.cache/claude/a"));
+    try testing.expect(profile.writable("/h/.local/share/claude/a") and
+        profile.writable("/h/.local/state/claude/a") and profile.writable("/h/.cache/claude/a"));
 }
 
 test "claude settings: sandbox profile: the network is on and Claude's own trees are writable" {
@@ -168,5 +207,8 @@ test "claude settings: sandbox profile: the network is on and Claude's own trees
     const own = try claude_settings.own_trees(arena_state.allocator(), "/h", "");
     const base: Profile = .{ .write_roots = &.{"/p"} };
     const profile = claude_settings.sandbox_profile(base, own);
-    try testing.expect(profile.net.effective() == .on and profile.writable("/h/.claude/settings.json") and profile.writable("/h/.claude.json") and profile.writable("/p/a") and !profile.writable("/h/b"));
+    try testing.expect(profile.net.effective() == .on and profile.writable(
+        "/h/.claude/settings.json",
+    ) and profile.writable("/h/.claude.json") and profile.writable("/p/a") and
+        !profile.writable("/h/b"));
 }

@@ -36,7 +36,13 @@ const TestDir = struct {
 const T0: i64 = 1767323100000;
 
 fn raw_event(event_type: protocol.EventType, turn: ?[]const u8, data: []const u8) protocol.Event {
-    return .{ .session = "s_1", .turn = turn, .type = event_type, .at = "2026-01-02T03:05:00.000Z", .data = .{ .json = data } };
+    return .{
+        .session = "s_1",
+        .turn = turn,
+        .type = event_type,
+        .at = "2026-01-02T03:05:00.000Z",
+        .data = .{ .json = data },
+    };
 }
 
 test "session: a second writer is refused while the first holds the lock" {
@@ -45,7 +51,10 @@ test "session: a second writer is refused while the first holds the lock" {
     const path = try dir.db("s_1");
     defer testing.allocator.free(path);
     var first = try session.Writer.open(testing.allocator, testing.io, path, "s_1", T0);
-    try testing.expectError(error.Busy, session.Writer.open(testing.allocator, testing.io, path, "s_1", T0));
+    try testing.expectError(
+        error.Busy,
+        session.Writer.open(testing.allocator, testing.io, path, "s_1", T0),
+    );
     try testing.expect(try session.lock.busy(testing.allocator, testing.io, path));
     first.close();
     var second = try session.Writer.open(testing.allocator, testing.io, path, "s_1", T0);
@@ -96,8 +105,18 @@ test "session: seq goes on after a reopen; meta keeps its first created" {
         var writer = try session.Writer.open(testing.allocator, testing.io, path, "s_1", T0);
         defer writer.close();
         try testing.expectEqual(@as(i64, 0), writer.last_seq);
-        try testing.expectEqual(@as(i64, 1), try writer.append(T0, raw_event(.@"turn.started", "t_1", "{}"), null));
-        const item: protocol.Item = .{ .id = "it_1", .turn = "t_1", .kind = .user_message, .status = .completed, .at = "A", .data = .{ .json = "{\"text\":\"hi\"}" } };
+        try testing.expectEqual(
+            @as(i64, 1),
+            try writer.append(T0, raw_event(.@"turn.started", "t_1", "{}"), null),
+        );
+        const item: protocol.Item = .{
+            .id = "it_1",
+            .turn = "t_1",
+            .kind = .user_message,
+            .status = .completed,
+            .at = "A",
+            .data = .{ .json = "{\"text\":\"hi\"}" },
+        };
         var event = raw_event(.@"item.completed", "t_1", "{}");
         event.item = "it_1";
         try testing.expectEqual(@as(i64, 2), try writer.append(T0, event, item));
@@ -109,7 +128,10 @@ test "session: seq goes on after a reopen; meta keeps its first created" {
     defer writer.close();
     try testing.expectEqual(@as(i64, 2), writer.last_seq);
     try testing.expectEqual(T0, writer.created_ms);
-    try testing.expectEqual(@as(i64, 3), try writer.append(T0, raw_event(.@"turn.completed", "t_1", "{}"), null));
+    try testing.expectEqual(
+        @as(i64, 3),
+        try writer.append(T0, raw_event(.@"turn.completed", "t_1", "{}"), null),
+    );
 }
 
 test "session: the last turn.started without turn.completed is stale" {
@@ -160,8 +182,10 @@ fn write_cycles(path: [:0]const u8, id: []const u8, cycles: u32) !void {
         try meta.bind_int(2, T0);
         _ = try meta.step();
     }
-    var event = try db.prepare("INSERT INTO event (seq, type, turn, item, author, at, data) VALUES (?1, ?2, ?3, ?4, '', ?5, " ++
-        "json_object('seq', ?1, 'session', (SELECT id FROM meta), 'turn', ?3, 'item', ?4, 'type', ?2, " ++
+    var event = try db.prepare("INSERT INTO event (seq, type, turn, item, author, at, data) " ++
+        "VALUES (?1, ?2, ?3, ?4, '', ?5, " ++
+        "json_object('seq', ?1, 'session', (SELECT id FROM meta), 'turn', ?3, 'item', ?4, " ++
+        "'type', ?2, " ++
         "'at', strftime('%Y-%m-%dT%H:%M:%fZ', ?5 / 1000.0, 'unixepoch'), 'data', json(?6)))");
     defer event.finalize();
     var item = try db.prepare("INSERT INTO item (id, seq, kind, data) VALUES (?, ?, ?, json(?))");
@@ -174,10 +198,13 @@ fn write_cycles(path: [:0]const u8, id: []const u8, cycles: u32) !void {
     var cycle: u32 = 0;
     while (cycle < cycles) : (cycle += 1) {
         var turn_buffer: [16]u8 = undefined;
-        const turn = try std.fmt.bufPrint(&turn_buffer, "t_{d}", .{cycle + 1});
+        const turn = try std.mem.print(&turn_buffer, "t_{d}", .{cycle + 1});
         const n = cycle * 4;
         buffer.clearRetainingCapacity();
-        try buffer.writer.print("{{\"id\":\"{s}\",\"status\":\"running\",\"input_item\":\"it_{d}\"}}", .{ turn, n + 1 });
+        try buffer.writer.print(
+            "{{\"id\":\"{s}\",\"status\":\"running\",\"input_item\":\"it_{d}\"}}",
+            .{ turn, n + 1 },
+        );
         try put_event(&event, &seq, "turn.started", turn, "", buffer.written());
         var kind_index: u32 = 0;
         while (kind_index < 4) : (kind_index += 1) {
@@ -201,7 +228,10 @@ fn write_cycles(path: [:0]const u8, id: []const u8, cycles: u32) !void {
                     try w.writeByte('}');
                 },
                 2 => {
-                    try w.print("{{\"tool\":\"read\",\"args\":{{\"path\":\"src/f{d}.odin\"}},\"output\":", .{cycle});
+                    try w.print(
+                        "{{\"tool\":\"read\",\"args\":{{\"path\":\"src/f{d}.odin\"}},\"output\":",
+                        .{cycle},
+                    );
                     try write_quoted(w, output);
                     try w.writeByte('}');
                 },
@@ -212,9 +242,10 @@ fn write_cycles(path: [:0]const u8, id: []const u8, cycles: u32) !void {
                 },
             }
             var id_buffer: [24]u8 = undefined;
-            const item_id = try std.fmt.bufPrint(&id_buffer, "it_{d}", .{n + 1 + kind_index});
+            const item_id = try std.mem.print(&id_buffer, "it_{d}", .{n + 1 + kind_index});
             item_buffer.clearRetainingCapacity();
-            try item_buffer.writer.print("{{\"id\":\"{s}\",\"turn\":\"{s}\",\"kind\":\"{s}\",\"status\":\"completed\",\"data\":{s}}}", .{ item_id, turn, kind, buffer.written() });
+            try item_buffer.writer.print("{{\"id\":\"{s}\",\"turn\":\"{s}\",\"kind\":\"{s}\",\"s" ++
+                "tatus\":\"completed\",\"data\":{s}}}", .{ item_id, turn, kind, buffer.written() });
             item.reset();
             try item.bind_text(1, item_id);
             try item.bind_int(2, seq + 1);
@@ -223,12 +254,21 @@ fn write_cycles(path: [:0]const u8, id: []const u8, cycles: u32) !void {
             _ = try item.step();
             try put_event(&event, &seq, "item.completed", turn, item_id, item_buffer.written());
         }
-        try put_event(&event, &seq, "turn.completed", turn, "", "{\"status\":\"completed\",\"usage\":{\"input\":1000,\"output\":200,\"cache_read\":0,\"cache_write\":0,\"cost\":0.01}}");
+        try put_event(&event, &seq, "turn.completed", turn, "", "{\"status\":\"completed\",\"usa" ++
+            "ge\":" ++
+            "{\"input\":1000,\"output\":200,\"cache_read\":0,\"cache_write\":0,\"cost\":0.01}}");
     }
     try db.exec("COMMIT");
 }
 
-fn put_event(statement: anytype, seq: *i64, event_type: []const u8, turn: []const u8, item: []const u8, data: []const u8) !void {
+fn put_event(
+    statement: *@import("../store/sqlite.zig").Statement,
+    seq: *i64,
+    event_type: []const u8,
+    turn: []const u8,
+    item: []const u8,
+    data: []const u8,
+) !void {
     seq.* += 1;
     statement.reset();
     try statement.bind_int(1, seq.*);
@@ -266,7 +306,10 @@ test "session: a 10k-item replay ends in resync at event 6321 of 15000" {
         .{ .after = 12627, .cursor = 15000, .fits = 15000, .more = false },
     };
     for (expected) |case| {
-        var result = try session.read_subscribe(testing.allocator, .{ .db_path = path, .session = "imp10k", .project_id = "p", .after_seq = case.after });
+        var result = try session.read_subscribe(
+            testing.allocator,
+            .{ .db_path = path, .session = "imp10k", .project_id = "p", .after_seq = case.after },
+        );
         defer result.deinit(testing.allocator);
         try testing.expectEqual(session.Failure.none, result.failure);
         try testing.expectEqual(@as(i64, 15000), result.last_seq);
@@ -274,7 +317,8 @@ test "session: a 10k-item replay ends in resync at event 6321 of 15000" {
         try testing.expectEqual(case.more, result.more);
         try testing.expectEqual(@as(usize, @intCast(case.cursor - case.after)), result.events.len);
         try testing.expectEqual(case.after + 1, result.events[0].seq);
-        try testing.expect(std.mem.startsWith(u8, result.events[0].line, session.EVENT_PREFIX ++ "{\"seq\":"));
+        try testing.expect(std.mem.startsWith(u8, result.events[0].line, session.EVENT_PREFIX ++
+            "{\"seq\":"));
         try testing.expect(result.snapshot.len == 0);
         var bytes: u64 = 0;
         var fits: i64 = case.after;
@@ -328,7 +372,10 @@ test "session: snapshot shape, cut, turn and queue only when running, read while
     defer writer.close();
 
     {
-        var result = try session.read_subscribe(testing.allocator, .{ .db_path = path, .session = "s_1", .project_id = "p_1" });
+        var result = try session.read_subscribe(
+            testing.allocator,
+            .{ .db_path = path, .session = "s_1", .project_id = "p_1" },
+        );
         defer result.deinit(testing.allocator);
         try testing.expectEqual(session.Failure.none, result.failure);
         try testing.expectEqualStrings(
@@ -340,15 +387,24 @@ test "session: snapshot shape, cut, turn and queue only when running, read while
     var index: u32 = 0;
     while (index < 201) : (index += 1) {
         var id_buffer: [16]u8 = undefined;
-        const id = try std.fmt.bufPrint(&id_buffer, "it_{d}", .{index + 1});
-        const item: protocol.Item = .{ .id = id, .kind = .agent_message, .status = .completed, .at = "A", .data = .{ .json = "{}" } };
+        const id = try std.mem.print(&id_buffer, "it_{d}", .{index + 1});
+        const item: protocol.Item = .{
+            .id = id,
+            .kind = .agent_message,
+            .status = .completed,
+            .at = "A",
+            .data = .{ .json = "{}" },
+        };
         var event = raw_event(.@"item.completed", "t_1", "{}");
         event.item = id;
         _ = try writer.append(T0, event, item);
     }
     _ = try writer.append(T0, raw_event(.@"queue.updated", "t_1", "[{\"id\":\"q_1\"}]"), null);
 
-    var running = try session.read_subscribe(testing.allocator, .{ .db_path = path, .session = "s_1", .project_id = "p_1", .runner_ready = true });
+    var running = try session.read_subscribe(
+        testing.allocator,
+        .{ .db_path = path, .session = "s_1", .project_id = "p_1", .runner_ready = true },
+    );
     defer running.deinit(testing.allocator);
     try testing.expectEqual(session.Failure.none, running.failure);
     try testing.expectEqual(@as(i64, 203), running.last_seq);
@@ -359,21 +415,39 @@ test "session: snapshot shape, cut, turn and queue only when running, read while
     try testing.expect(std.mem.endsWith(u8, snapshot,
         \\{"id":"it_201","kind":"agent_message","status":"completed","at":"A","data":{}}],"queue":[{"id":"q_1"}],"history_cursor":"3"}
     ));
-    try testing.expectEqual(@as(usize, 200), std.mem.count(u8, snapshot, "\"kind\":\"agent_message\""));
+    try testing.expectEqual(
+        @as(usize, 200),
+        std.mem.count(u8, snapshot, "\"kind\":\"agent_message\""),
+    );
 
-    var idle = try session.read_subscribe(testing.allocator, .{ .db_path = path, .session = "s_1", .project_id = "p_1", .runner_ready = false, .full = true });
+    var idle = try session.read_subscribe(testing.allocator, .{
+        .db_path = path,
+        .session = "s_1",
+        .project_id = "p_1",
+        .runner_ready = false,
+        .full = true,
+    });
     defer idle.deinit(testing.allocator);
-    try testing.expect(std.mem.indexOf(u8, idle.snapshot, "\"status\":\"idle\"") != null);
-    try testing.expect(std.mem.indexOf(u8, idle.snapshot, "\"queue\"") == null);
-    try testing.expect(std.mem.indexOf(u8, idle.snapshot, "\"turn\"") == null);
-    try testing.expect(std.mem.indexOf(u8, idle.snapshot, "history_cursor") == null);
-    try testing.expectEqual(@as(usize, 201), std.mem.count(u8, idle.snapshot, "\"kind\":\"agent_message\""));
+    try testing.expect(std.mem.find(u8, idle.snapshot, "\"status\":\"idle\"") != null);
+    try testing.expect(std.mem.find(u8, idle.snapshot, "\"queue\"") == null);
+    try testing.expect(std.mem.find(u8, idle.snapshot, "\"turn\"") == null);
+    try testing.expect(std.mem.find(u8, idle.snapshot, "history_cursor") == null);
+    try testing.expectEqual(
+        @as(usize, 201),
+        std.mem.count(u8, idle.snapshot, "\"kind\":\"agent_message\""),
+    );
 
     // A cursor past the cutoff gets a snapshot; a cursor at it gets an empty replay.
-    var past = try session.read_subscribe(testing.allocator, .{ .db_path = path, .session = "s_1", .project_id = "p_1", .after_seq = 900 });
+    var past = try session.read_subscribe(
+        testing.allocator,
+        .{ .db_path = path, .session = "s_1", .project_id = "p_1", .after_seq = 900 },
+    );
     defer past.deinit(testing.allocator);
     try testing.expect(past.snapshot.len > 0);
-    var at = try session.read_subscribe(testing.allocator, .{ .db_path = path, .session = "s_1", .project_id = "p_1", .after_seq = 203 });
+    var at = try session.read_subscribe(
+        testing.allocator,
+        .{ .db_path = path, .session = "s_1", .project_id = "p_1", .after_seq = 203 },
+    );
     defer at.deinit(testing.allocator);
     try testing.expectEqual(session.Failure.none, at.failure);
     try testing.expectEqual(@as(usize, 0), at.events.len);
@@ -390,7 +464,10 @@ test "session: the snapshot has a turn only when its turn.started is at most the
     _ = try writer.append(T0, raw_event(.@"turn.started", "t_1", "{\"id\":\"t_1\"}"), null);
     _ = try writer.append(T0, raw_event(.@"turn.completed", "t_1", "{}"), null);
 
-    var before = try session.read_subscribe(testing.allocator, .{ .db_path = path, .session = "s_1", .project_id = "p_1", .runner_ready = true });
+    var before = try session.read_subscribe(
+        testing.allocator,
+        .{ .db_path = path, .session = "s_1", .project_id = "p_1", .runner_ready = true },
+    );
     defer before.deinit(testing.allocator);
     try testing.expectEqual(session.Failure.none, before.failure);
     try testing.expectEqual(@as(i64, 2), before.cursor);
@@ -398,14 +475,27 @@ test "session: the snapshot has a turn only when its turn.started is at most the
 
     // The next turn starts after the snapshot: the client gets it as an event after its cursor.
     _ = try writer.append(T0, raw_event(.@"turn.started", "t_2", "{\"id\":\"t_2\"}"), null);
-    var replay = try session.read_subscribe(testing.allocator, .{ .db_path = path, .session = "s_1", .project_id = "p_1", .runner_ready = true, .after_seq = before.cursor });
+    var replay = try session.read_subscribe(testing.allocator, .{
+        .db_path = path,
+        .session = "s_1",
+        .project_id = "p_1",
+        .runner_ready = true,
+        .after_seq = before.cursor,
+    });
     defer replay.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), replay.events.len);
     try testing.expectEqual(@as(i64, 3), replay.events[0].seq);
-    try testing.expect(std.mem.find(u8, replay.events[0].line, "\"type\":\"turn.started\"") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        replay.events[0].line,
+        "\"type\":\"turn.started\"",
+    ) != null);
 
     // A snapshot at or past that seq has the turn.
-    var after = try session.read_subscribe(testing.allocator, .{ .db_path = path, .session = "s_1", .project_id = "p_1", .runner_ready = true });
+    var after = try session.read_subscribe(
+        testing.allocator,
+        .{ .db_path = path, .session = "s_1", .project_id = "p_1", .runner_ready = true },
+    );
     defer after.deinit(testing.allocator);
     try testing.expect(std.mem.find(u8, after.snapshot, "\"snapshot_seq\":3,") != null);
     try testing.expect(std.mem.find(u8, after.snapshot, "\"turn\":{\"id\":\"t_2\"}") != null);
@@ -445,7 +535,7 @@ test "session: a bad session id is refused; a good one gets session.db at its pa
 
     try dir.tmp.dir.createDirPath(testing.io, "home/.ymir");
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const host_path = try std.fmt.bufPrintSentinel(
+    const host_path = try std.mem.printSentinel(
         &buffer,
         "{s}/home/.ymir/host.db",
         .{dir.folder},
@@ -732,7 +822,10 @@ test "session: a missing file reads as a read failure and is not created" {
     defer dir.deinit();
     const path = try dir.db("s_none");
     defer testing.allocator.free(path);
-    var result = try session.read_subscribe(testing.allocator, .{ .db_path = path, .session = "s_none", .project_id = "p" });
+    var result = try session.read_subscribe(
+        testing.allocator,
+        .{ .db_path = path, .session = "s_none", .project_id = "p" },
+    );
     defer result.deinit(testing.allocator);
     try testing.expectEqual(session.Failure.read, result.failure);
 }

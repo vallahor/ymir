@@ -2,12 +2,29 @@
 //! tokens are offsets into the source, nothing is copied unless a string needs its escapes
 //! decoded. Errors carry llex.c's messages. Lexing is on demand, as llex.c, so the first error
 //! (lexical or syntactic) is the one the VM reports.
+
+const Lexer = @This();
+
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const ast_mod = @import("ast.zig");
 const Ast = ast_mod.Ast;
 const ErrorKind = ast_mod.ErrorKind;
+
+src: []const u8,
+pos: u32,
+line: i32,
+ast: *Ast,
+arena: Allocator,
+buf: std.ArrayList(u8), // llex.c's buffer: decoded strings and error texts
+chunk_id: []const u8,
+err: ast_mod.Error,
+/// The rest of a growing source; null: `src` is all of it.
+source: ?Source,
+/// The token a syntax error names: the parser's current token, or a short string that a
+/// line break ended. Null when the error names none. Codemode's slip hints read it.
+err_at: ?Token,
 
 /// A parse stops at its first error; `Lexer.err` holds the message.
 pub const Fail = error{ParseFailed} || Allocator.Error;
@@ -176,552 +193,539 @@ pub fn keyword(s: []const u8) Tk {
     return .name;
 }
 
-pub const Lexer = struct {
-    src: []const u8,
-    pos: u32,
-    line: i32,
-    ast: *Ast,
-    arena: Allocator,
-    buf: std.ArrayList(u8), // llex.c's buffer: decoded strings and error texts
-    chunk_id: []const u8,
-    err: ast_mod.Error,
-    /// The rest of a growing source; null: `src` is all of it.
-    source: ?Source,
-    /// The token a syntax error names: the parser's current token, or a short string that a
-    /// line break ended. Null when the error names none. Codemode's slip hints read it.
-    err_at: ?Token,
+pub fn init(lx: *Lexer, src: []const u8, ast: *Ast, arena: Allocator, chunk_id: []const u8) void {
+    assert(src.len < std.math.maxInt(u32));
+    lx.* = .{
+        .src = src,
+        .pos = 0,
+        .line = 1,
+        .ast = ast,
+        .arena = arena,
+        .buf = .empty,
+        .chunk_id = chunk_id,
+        .err = .{},
+        .source = null,
+        .err_at = null,
+    };
+}
 
-    pub fn init(lx: *Lexer, src: []const u8, ast: *Ast, arena: Allocator, chunk_id: []const u8) void {
-        assert(src.len < std.math.maxInt(u32));
-        lx.* = .{
-            .src = src,
-            .pos = 0,
-            .line = 1,
-            .ast = ast,
-            .arena = arena,
-            .buf = .empty,
-            .chunk_id = chunk_id,
-            .err = .{},
-            .source = null,
-            .err_at = null,
-        };
+/// The first error ends the parse: records the VM's message and returns ParseFailed.
+pub fn fail(lx: *Lexer, kind: ErrorKind, msg: []const u8, near: []const u8) Fail {
+    assert(kind != .none);
+    assert(lx.err.kind == .none);
+    const text = if (kind == .runtime)
+        msg
+    else if (near.len == 0)
+        try lx.arena.print("{s}:{d}: {s}", .{ lx.chunk_id, lx.line, msg })
+    else
+        try lx.arena.print(
+            "{s}:{d}: {s} near {s}",
+            .{ lx.chunk_id, lx.line, msg, near },
+        );
+    lx.err = .{ .kind = kind, .message = text, .line = lx.line };
+    return error.ParseFailed;
+}
+
+inline fn cur(lx: *Lexer) i32 {
+    if (lx.pos < lx.src.len) return lx.src[lx.pos];
+    return lx.refill();
+}
+
+/// At the end of `src`: the next byte of a growing source, else EOZ.
+fn refill(lx: *Lexer) i32 {
+    @branchHint(.cold);
+    const source = lx.source orelse return EOZ;
+    const src = source.more(source.context, lx.src.len);
+    if (src.len <= lx.pos) {
+        lx.source = null;
+        return EOZ;
     }
+    assert(lx.src.len == 0 or src.ptr == lx.src.ptr);
+    lx.src = src;
+    lx.ast.source = src;
+    return src[lx.pos];
+}
 
-    /// The first error ends the parse: records the VM's message and returns ParseFailed.
-    pub fn fail(lx: *Lexer, kind: ErrorKind, msg: []const u8, near: []const u8) Fail {
-        assert(kind != .none);
-        assert(lx.err.kind == .none);
-        const text = if (kind == .runtime)
-            msg
-        else if (near.len == 0)
-            try std.fmt.allocPrint(lx.arena, "{s}:{d}: {s}", .{ lx.chunk_id, lx.line, msg })
-        else
-            try std.fmt.allocPrint(
-                lx.arena,
-                "{s}:{d}: {s} near {s}",
-                .{ lx.chunk_id, lx.line, msg, near },
-            );
-        lx.err = .{ .kind = kind, .message = text, .line = lx.line };
-        return error.ParseFailed;
-    }
+inline fn is_newline(c: i32) bool {
+    return c == '\n' or c == '\r';
+}
 
-    inline fn cur(lx: *Lexer) i32 {
-        if (lx.pos < lx.src.len) return lx.src[lx.pos];
-        return lx.refill();
-    }
+/// llex.c inclinenumber: '\n', '\r', "\n\r" and "\r\n" are one line break.
+fn inc_line(lx: *Lexer) void {
+    const old = lx.cur();
+    assert(is_newline(old));
+    lx.pos += 1;
+    const c = lx.cur();
+    if (is_newline(c) and c != old) lx.pos += 1;
+    lx.line += 1;
+}
 
-    /// At the end of `src`: the next byte of a growing source, else EOZ.
-    fn refill(lx: *Lexer) i32 {
-        @branchHint(.cold);
-        const source = lx.source orelse return EOZ;
-        const src = source.more(source.context, lx.src.len);
-        if (src.len <= lx.pos) {
-            lx.source = null;
-            return EOZ;
-        }
-        assert(lx.src.len == 0 or src.ptr == lx.src.ptr);
-        lx.src = src;
-        lx.ast.source = src;
-        return src[lx.pos];
-    }
-
-    inline fn is_newline(c: i32) bool {
-        return c == '\n' or c == '\r';
-    }
-
-    /// llex.c inclinenumber: '\n', '\r', "\n\r" and "\r\n" are one line break.
-    fn inc_line(lx: *Lexer) void {
-        const old = lx.cur();
-        assert(is_newline(old));
+/// llex.c skip_sep: at '[' or ']'; 2 + the level for a full bracket, 1 for a lone bracket,
+/// 0 for '[=' without a second '['.
+fn skip_sep(lx: *Lexer) u32 {
+    const s = lx.cur();
+    assert(s == '[' or s == ']');
+    lx.pos += 1;
+    var count: u32 = 0;
+    while (lx.cur() == '=') {
         lx.pos += 1;
+        count += 1;
+    }
+    if (lx.cur() == s) return count + 2;
+    return if (count == 0) 1 else 0;
+}
+
+/// The next token (llex.c llex).
+pub fn scan(lx: *Lexer) Fail!Token {
+    var t: Token = .{ .kind = .eos, .start = lx.pos, .end = lx.pos, .line = lx.line };
+    // Each turn consumes at least one byte: bounded by the source length.
+    while (true) {
+        t.start = lx.pos;
+        t.line = lx.line;
         const c = lx.cur();
-        if (is_newline(c) and c != old) lx.pos += 1;
-        lx.line += 1;
-    }
-
-    /// llex.c skip_sep: at '[' or ']'; 2 + the level for a full bracket, 1 for a lone bracket,
-    /// 0 for '[=' without a second '['.
-    fn skip_sep(lx: *Lexer) u32 {
-        const s = lx.cur();
-        assert(s == '[' or s == ']');
-        lx.pos += 1;
-        var count: u32 = 0;
-        while (lx.cur() == '=') {
-            lx.pos += 1;
-            count += 1;
-        }
-        if (lx.cur() == s) return count + 2;
-        return if (count == 0) 1 else 0;
-    }
-
-    /// The next token (llex.c llex).
-    pub fn scan(lx: *Lexer) Fail!Token {
-        var t: Token = .{ .kind = .eos, .start = lx.pos, .end = lx.pos, .line = lx.line };
-        // Each turn consumes at least one byte: bounded by the source length.
-        while (true) {
-            t.start = lx.pos;
-            t.line = lx.line;
-            const c = lx.cur();
-            // After `cur`: a growing source may have more text now.
-            const src = lx.src;
-            switch (c) {
-                '\n', '\r' => {
-                    lx.inc_line();
-                    continue;
-                },
-                ' ', 0x0c, '\t', 0x0b => {
+        // After `cur`: a growing source may have more text now.
+        const src = lx.src;
+        switch (c) {
+            '\n', '\r' => {
+                lx.inc_line();
+                continue;
+            },
+            ' ', 0x0c, '\t', 0x0b => {
+                lx.pos += 1;
+                continue;
+            },
+            '-' => {
+                lx.pos += 1;
+                if (lx.cur() != '-') {
+                    t.kind = ch('-');
+                } else {
                     lx.pos += 1;
-                    continue;
-                },
-                '-' => {
-                    lx.pos += 1;
-                    if (lx.cur() != '-') {
-                        t.kind = ch('-');
-                    } else {
-                        lx.pos += 1;
-                        if (lx.cur() == '[') {
-                            const sep = lx.skip_sep();
-                            if (sep >= 2) {
-                                try lx.read_long_string(&t, sep, false);
-                                continue;
-                            }
+                    if (lx.cur() == '[') {
+                        const sep = lx.skip_sep();
+                        if (sep >= 2) {
+                            try lx.read_long_string(&t, sep, false);
+                            continue;
                         }
-                        while (lx.pos < src.len and src[lx.pos] != '\n' and src[lx.pos] != '\r') {
-                            lx.pos += 1;
-                        }
-                        continue;
                     }
-                },
-                '[' => {
-                    const sep = lx.skip_sep();
-                    if (sep >= 2) {
-                        try lx.read_long_string(&t, sep, true);
-                        t.kind = .string;
-                    } else if (sep == 0) {
-                        return lx.fail(
-                            .syntax,
-                            "invalid long string delimiter",
-                            try lx.quote(lx.src[t.start..lx.pos]),
-                        );
-                    } else {
-                        t.kind = ch('[');
+                    while (lx.pos < src.len and src[lx.pos] != '\n' and src[lx.pos] != '\r') {
+                        lx.pos += 1;
                     }
-                },
-                '=' => t.kind = lx.two(ch('='), '=', .eq),
-                '<' => {
-                    lx.pos += 1;
-                    t.kind = ch('<');
-                    const c2 = lx.cur();
-                    if (c2 == '=') {
-                        lx.pos += 1;
-                        t.kind = .le;
-                    } else if (c2 == '<') {
-                        lx.pos += 1;
-                        t.kind = .shl;
-                    }
-                },
-                '>' => {
-                    lx.pos += 1;
-                    t.kind = ch('>');
-                    const c2 = lx.cur();
-                    if (c2 == '=') {
-                        lx.pos += 1;
-                        t.kind = .ge;
-                    } else if (c2 == '>') {
-                        lx.pos += 1;
-                        t.kind = .shr;
-                    }
-                },
-                '/' => t.kind = lx.two(ch('/'), '/', .idiv),
-                '~' => t.kind = lx.two(ch('~'), '=', .ne),
-                ':' => t.kind = lx.two(ch(':'), ':', .dbcolon),
-                '"', '\'' => {
-                    try lx.read_string(&t, @intCast(c));
+                    continue;
+                }
+            },
+            '[' => {
+                const sep = lx.skip_sep();
+                if (sep >= 2) {
+                    try lx.read_long_string(&t, sep, true);
                     t.kind = .string;
-                },
-                '.' => {
+                } else if (sep == 0) {
+                    return lx.fail(
+                        .syntax,
+                        "invalid long string delimiter",
+                        try lx.quote(lx.src[t.start..lx.pos]),
+                    );
+                } else {
+                    t.kind = ch('[');
+                }
+            },
+            '=' => t.kind = lx.two(ch('='), '=', .eq),
+            '<' => {
+                lx.pos += 1;
+                t.kind = ch('<');
+                const c2 = lx.cur();
+                if (c2 == '=') {
                     lx.pos += 1;
+                    t.kind = .le;
+                } else if (c2 == '<') {
+                    lx.pos += 1;
+                    t.kind = .shl;
+                }
+            },
+            '>' => {
+                lx.pos += 1;
+                t.kind = ch('>');
+                const c2 = lx.cur();
+                if (c2 == '=') {
+                    lx.pos += 1;
+                    t.kind = .ge;
+                } else if (c2 == '>') {
+                    lx.pos += 1;
+                    t.kind = .shr;
+                }
+            },
+            '/' => t.kind = lx.two(ch('/'), '/', .idiv),
+            '~' => t.kind = lx.two(ch('~'), '=', .ne),
+            ':' => t.kind = lx.two(ch(':'), ':', .dbcolon),
+            '"', '\'' => {
+                try lx.read_string(&t, @intCast(c));
+                t.kind = .string;
+            },
+            '.' => {
+                lx.pos += 1;
+                if (lx.cur() == '.') {
+                    lx.pos += 1;
+                    t.kind = .concat;
                     if (lx.cur() == '.') {
                         lx.pos += 1;
-                        t.kind = .concat;
-                        if (lx.cur() == '.') {
-                            lx.pos += 1;
-                            t.kind = .dots;
-                        }
-                    } else if (!is_class(lx.cur(), CC_DIGIT)) {
-                        t.kind = ch('.');
-                    } else {
-                        try lx.read_numeral(&t);
+                        t.kind = .dots;
                     }
-                },
-                '0'...'9' => try lx.read_numeral(&t),
-                EOZ => t.kind = .eos,
-                else => {
-                    assert(c >= 0);
-                    if (is_class(c, CC_ALPHA)) {
-                        var i = lx.pos + 1;
-                        while (i < src.len and CHAR_CLASS[src[i]] & CC_ALNUM != 0) i += 1;
-                        lx.pos = i;
-                        const s = src[t.start..i];
-                        t.kind = keyword(s);
-                        if (t.kind == .name) t.value = try lx.ast.intern(lx.arena, s);
-                    } else {
-                        lx.pos += 1;
-                        t.kind = ch(@intCast(c));
-                    }
-                },
-            }
-            t.end = lx.pos;
-            assert(t.end >= t.start);
-            return t;
-        }
-    }
-
-    /// A one- or two-byte symbol: `one`, or `both` when the next byte is `second`.
-    inline fn two(lx: *Lexer, one: Tk, second: u8, both: Tk) Tk {
-        lx.pos += 1;
-        if (lx.cur() == second) {
-            lx.pos += 1;
-            return both;
-        }
-        return one;
-    }
-
-    /// llex.c read_numeral and lobject.c luaO_str2num.
-    fn read_numeral(lx: *Lexer, t: *Token) Fail!void {
-        const src = lx.src;
-        const first = src[lx.pos];
-        lx.pos += 1;
-        var e1: i32 = 'e';
-        var e2: i32 = 'E';
-        if (first == '0') {
-            const c = lx.cur();
-            if (c == 'x' or c == 'X') {
-                lx.pos += 1;
-                e1 = 'p';
-                e2 = 'P';
-            }
-        }
-        while (true) {
-            const c = lx.cur();
-            if (c == e1 or c == e2) {
-                lx.pos += 1;
-                const s = lx.cur();
-                if (s == '-' or s == '+') lx.pos += 1;
-            } else if (is_class(c, CC_XDIGIT) or c == '.') {
-                lx.pos += 1;
-            } else {
-                break;
-            }
-        }
-        if (is_class(lx.cur(), CC_ALPHA)) lx.pos += 1;
-        const text = lx.src[t.start..lx.pos];
-        if (str2int(text)) |i| {
-            t.kind = .int;
-            t.value = @bitCast(i);
-            return;
-        }
-        if (str2d(text)) |f| {
-            t.kind = .float;
-            t.value = @bitCast(f);
-            return;
-        }
-        return lx.fail(.syntax, "malformed number", try lx.quote(text));
-    }
-
-    /// llex.c read_long_string after skip_sep returned sep (>= 2) at the second '['.
-    fn read_long_string(lx: *Lexer, t: *Token, sep: u32, is_string: bool) Fail!void {
-        assert(sep >= 2);
-        const line = lx.line;
-        lx.pos += 1;
-        if (is_newline(lx.cur())) lx.inc_line();
-        const first = lx.pos;
-        var has_cr = false;
-        while (true) {
-            const c = lx.cur();
-            switch (c) {
-                EOZ => {
-                    const what = if (is_string) "string" else "comment";
-                    const msg = try std.fmt.allocPrint(
-                        lx.arena,
-                        "unfinished long {s} (starting at line {d})",
-                        .{ what, line },
-                    );
-                    return lx.fail(.syntax, msg, "<eof>");
-                },
-                ']' => {
-                    const last = lx.pos;
-                    if (lx.skip_sep() == sep) {
-                        lx.pos += 1;
-                        if (is_string) {
-                            if (has_cr) {
-                                lx.buf.clearRetainingCapacity();
-                                try lx.long_decode(lx.src[first..last]);
-                                t.value = try lx.ast.add_bytes(lx.arena, lx.buf.items);
-                            } else {
-                                t.value = try lx.ast.add_str(lx.arena, first, last);
-                            }
-                        }
-                        return;
-                    }
-                },
-                '\n', '\r' => {
-                    if (c == '\r') has_cr = true;
-                    lx.inc_line();
-                },
-                else => lx.pos += 1,
-            }
-        }
-    }
-
-    /// A long string's text with every line break saved as '\n' (read_long_string's
-    /// save(ls, '\n')).
-    fn long_decode(lx: *Lexer, s: []const u8) Allocator.Error!void {
-        var i: usize = 0;
-        while (i < s.len) : (i += 1) {
-            const c = s[i];
-            if (c == '\n' or c == '\r') {
-                try lx.buf.append(lx.arena, '\n');
-                if (i + 1 < s.len and (s[i + 1] == '\n' or s[i + 1] == '\r') and s[i + 1] != c) {
-                    i += 1;
+                } else if (!is_class(lx.cur(), CC_DIGIT)) {
+                    t.kind = ch('.');
+                } else {
+                    try lx.read_numeral(&t);
                 }
-            } else {
-                try lx.buf.append(lx.arena, c);
-            }
-        }
-    }
-
-    /// A short string: the fast path slices a string without escapes; else read_string_saving
-    /// decodes as llex.c does.
-    fn read_string(lx: *Lexer, t: *Token, del: u8) Fail!void {
-        const src = lx.src;
-        var i = lx.pos + 1;
-        while (i < src.len) : (i += 1) {
-            const c = src[i];
-            if (c == del) {
-                t.value = try lx.ast.add_str(lx.arena, lx.pos + 1, i);
-                lx.pos = i + 1;
-                return;
-            }
-            if (c == '\\' or c == '\n' or c == '\r') break;
-        }
-        return lx.read_string_saving(t, del);
-    }
-
-    inline fn save_next(lx: *Lexer) Allocator.Error!void {
-        try lx.buf.append(lx.arena, lx.src[lx.pos]);
-        lx.pos += 1;
-    }
-
-    /// llex.c read_string with its buffer: the buffer keeps the delimiter and the decoded text,
-    /// as error messages show.
-    fn read_string_saving(lx: *Lexer, t: *Token, del: u8) Fail!void {
-        lx.buf.clearRetainingCapacity();
-        try lx.save_next();
-        while (lx.cur() != del) {
-            const c = lx.cur();
-            switch (c) {
-                EOZ => return lx.fail(.syntax, "unfinished string", "<eof>"),
-                '\n', '\r' => {
-                    const near = try lx.quote(lx.buf.items);
-                    lx.err_at = .{ .kind = .string, .start = t.start, .end = lx.pos, .line = t.line };
-                    return lx.fail(.syntax, "unfinished string", near);
-                },
-                '\\' => {
-                    try lx.save_next();
-                    const e = lx.cur();
-                    var v: u8 = 0;
-                    switch (e) {
-                        'a' => v = 0x07,
-                        'b' => v = 0x08,
-                        'f' => v = 0x0c,
-                        'n' => v = '\n',
-                        'r' => v = '\r',
-                        't' => v = '\t',
-                        'v' => v = 0x0b,
-                        '\\', '"', '\'' => v = @intCast(e),
-                        'x' => v = try lx.read_hex_esc(),
-                        'u' => {
-                            try lx.utf8_esc();
-                            continue;
-                        },
-                        '\n', '\r' => {
-                            lx.inc_line();
-                            _ = lx.buf.pop();
-                            try lx.buf.append(lx.arena, '\n');
-                            continue;
-                        },
-                        EOZ => continue,
-                        'z' => {
-                            _ = lx.buf.pop();
-                            lx.pos += 1;
-                            while (is_class(lx.cur(), CC_SPACE)) {
-                                if (is_newline(lx.cur())) lx.inc_line() else lx.pos += 1;
-                            }
-                            continue;
-                        },
-                        else => {
-                            try lx.esc_check(is_class(e, CC_DIGIT), "invalid escape sequence");
-                            var r: u32 = 0;
-                            var i: u32 = 0;
-                            // llex.c readdecesc: up to 3 digits.
-                            while (i < 3) : (i += 1) {
-                                const d = lx.cur();
-                                if (!is_class(d, CC_DIGIT)) break;
-                                r = r * 10 + @as(u32, @intCast(d - '0'));
-                                try lx.save_next();
-                            }
-                            // llex.c readdecesc: UCHAR_MAX.
-                            try lx.esc_check(r <= 255, "decimal escape too large");
-                            lx.buf.shrinkRetainingCapacity(lx.buf.items.len - i);
-                            _ = lx.buf.pop();
-                            try lx.buf.append(lx.arena, @intCast(r));
-                            continue;
-                        },
-                    }
+            },
+            '0'...'9' => try lx.read_numeral(&t),
+            EOZ => t.kind = .eos,
+            else => {
+                assert(c >= 0);
+                if (is_class(c, CC_ALPHA)) {
+                    var i = lx.pos + 1;
+                    while (i < src.len and CHAR_CLASS[src[i]] & CC_ALNUM != 0) i += 1;
+                    lx.pos = i;
+                    const s = src[t.start..i];
+                    t.kind = keyword(s);
+                    if (t.kind == .name) t.value = try lx.ast.intern(lx.arena, s);
+                } else {
                     lx.pos += 1;
-                    _ = lx.buf.pop();
-                    try lx.buf.append(lx.arena, v);
-                },
-                else => try lx.save_next(),
-            }
+                    t.kind = ch(@intCast(c));
+                }
+            },
         }
-        try lx.save_next();
-        const items = lx.buf.items;
-        t.value = try lx.ast.add_bytes(lx.arena, items[1 .. items.len - 1]);
+        t.end = lx.pos;
+        assert(t.end >= t.start);
+        return t;
     }
+}
 
-    /// llex.c esccheck: on failure the current byte joins the buffer for the message.
-    fn esc_check(lx: *Lexer, ok: bool, msg: []const u8) Fail!void {
-        if (ok) return;
-        if (lx.cur() != EOZ) try lx.save_next();
-        return lx.fail(.syntax, msg, try lx.quote(lx.buf.items));
+/// A one- or two-byte symbol: `one`, or `both` when the next byte is `second`.
+inline fn two(lx: *Lexer, one: Tk, second: u8, both: Tk) Tk {
+    lx.pos += 1;
+    if (lx.cur() == second) {
+        lx.pos += 1;
+        return both;
     }
+    return one;
+}
 
-    fn get_hexa(lx: *Lexer) Fail!u8 {
+/// llex.c read_numeral and lobject.c luaO_str2num.
+fn read_numeral(lx: *Lexer, t: *Token) Fail!void {
+    const src = lx.src;
+    const first = src[lx.pos];
+    lx.pos += 1;
+    var e1: i32 = 'e';
+    var e2: i32 = 'E';
+    if (first == '0') {
+        const c = lx.cur();
+        if (c == 'x' or c == 'X') {
+            lx.pos += 1;
+            e1 = 'p';
+            e2 = 'P';
+        }
+    }
+    // Each turn consumes a byte: bounded by the source length.
+    while (true) {
+        const c = lx.cur();
+        if (c == e1 or c == e2) {
+            lx.pos += 1;
+            const s = lx.cur();
+            if (s == '-' or s == '+') lx.pos += 1;
+        } else if (is_class(c, CC_XDIGIT) or c == '.') {
+            lx.pos += 1;
+        } else {
+            break;
+        }
+    }
+    if (is_class(lx.cur(), CC_ALPHA)) lx.pos += 1;
+    const text = lx.src[t.start..lx.pos];
+    if (str2int(text)) |i| {
+        t.kind = .int;
+        t.value = @bitCast(i);
+        return;
+    }
+    if (str2d(text)) |f| {
+        t.kind = .float;
+        t.value = @bitCast(f);
+        return;
+    }
+    return lx.fail(.syntax, "malformed number", try lx.quote(text));
+}
+
+/// llex.c read_long_string after skip_sep returned sep (>= 2) at the second '['.
+fn read_long_string(lx: *Lexer, t: *Token, sep: u32, is_string: bool) Fail!void {
+    assert(sep >= 2);
+    const line = lx.line;
+    lx.pos += 1;
+    if (is_newline(lx.cur())) lx.inc_line();
+    const first = lx.pos;
+    var has_cr = false;
+    // Each turn consumes at least one byte or fails at EOZ: bounded by the source length.
+    while (true) {
+        const c = lx.cur();
+        switch (c) {
+            EOZ => {
+                const what = if (is_string) "string" else "comment";
+                const msg = try lx.arena.print(
+                    "unfinished long {s} (starting at line {d})",
+                    .{ what, line },
+                );
+                return lx.fail(.syntax, msg, "<eof>");
+            },
+            ']' => {
+                const last = lx.pos;
+                if (lx.skip_sep() == sep) {
+                    lx.pos += 1;
+                    if (is_string) {
+                        if (has_cr) {
+                            lx.buf.clearRetainingCapacity();
+                            try lx.long_decode(lx.src[first..last]);
+                            t.value = try lx.ast.add_bytes(lx.arena, lx.buf.items);
+                        } else {
+                            t.value = try lx.ast.add_str(lx.arena, first, last);
+                        }
+                    }
+                    return;
+                }
+            },
+            '\n', '\r' => {
+                if (c == '\r') has_cr = true;
+                lx.inc_line();
+            },
+            else => lx.pos += 1,
+        }
+    }
+}
+
+/// A long string's text with every line break saved as '\n' (read_long_string's
+/// save(ls, '\n')).
+fn long_decode(lx: *Lexer, s: []const u8) Allocator.Error!void {
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        const c = s[i];
+        if (c == '\n' or c == '\r') {
+            try lx.buf.append(lx.arena, '\n');
+            if (i + 1 < s.len and (s[i + 1] == '\n' or s[i + 1] == '\r') and s[i + 1] != c) {
+                i += 1;
+            }
+        } else {
+            try lx.buf.append(lx.arena, c);
+        }
+    }
+}
+
+/// A short string: the fast path slices a string without escapes; else read_string_saving
+/// decodes as llex.c does.
+fn read_string(lx: *Lexer, t: *Token, del: u8) Fail!void {
+    const src = lx.src;
+    var i = lx.pos + 1;
+    while (i < src.len) : (i += 1) {
+        const c = src[i];
+        if (c == del) {
+            t.value = try lx.ast.add_str(lx.arena, lx.pos + 1, i);
+            lx.pos = i + 1;
+            return;
+        }
+        if (c == '\\' or c == '\n' or c == '\r') break;
+    }
+    return lx.read_string_saving(t, del);
+}
+
+inline fn save_next(lx: *Lexer) Allocator.Error!void {
+    try lx.buf.append(lx.arena, lx.src[lx.pos]);
+    lx.pos += 1;
+}
+
+/// llex.c read_string with its buffer: the buffer keeps the delimiter and the decoded text,
+/// as error messages show.
+fn read_string_saving(lx: *Lexer, t: *Token, del: u8) Fail!void {
+    lx.buf.clearRetainingCapacity();
+    try lx.save_next();
+    while (lx.cur() != del) {
+        const c = lx.cur();
+        switch (c) {
+            EOZ => return lx.fail(.syntax, "unfinished string", "<eof>"),
+            '\n', '\r' => {
+                const near = try lx.quote(lx.buf.items);
+                lx.err_at = .{ .kind = .string, .start = t.start, .end = lx.pos, .line = t.line };
+                return lx.fail(.syntax, "unfinished string", near);
+            },
+            '\\' => {
+                try lx.save_next();
+                const e = lx.cur();
+                var v: u8 = 0;
+                switch (e) {
+                    'a' => v = 0x07,
+                    'b' => v = 0x08,
+                    'f' => v = 0x0c,
+                    'n' => v = '\n',
+                    'r' => v = '\r',
+                    't' => v = '\t',
+                    'v' => v = 0x0b,
+                    '\\', '"', '\'' => v = @intCast(e),
+                    'x' => v = try lx.read_hex_esc(),
+                    'u' => {
+                        try lx.utf8_esc();
+                        continue;
+                    },
+                    '\n', '\r' => {
+                        lx.inc_line();
+                        _ = lx.buf.pop();
+                        try lx.buf.append(lx.arena, '\n');
+                        continue;
+                    },
+                    EOZ => continue,
+                    'z' => {
+                        _ = lx.buf.pop();
+                        lx.pos += 1;
+                        while (is_class(lx.cur(), CC_SPACE)) {
+                            if (is_newline(lx.cur())) lx.inc_line() else lx.pos += 1;
+                        }
+                        continue;
+                    },
+                    else => {
+                        try lx.esc_check(is_class(e, CC_DIGIT), "invalid escape sequence");
+                        var r: u32 = 0;
+                        var i: u32 = 0;
+                        // llex.c readdecesc: up to 3 digits.
+                        while (i < 3) : (i += 1) {
+                            const d = lx.cur();
+                            if (!is_class(d, CC_DIGIT)) break;
+                            r = r * 10 + @as(u32, @intCast(d - '0'));
+                            try lx.save_next();
+                        }
+                        // llex.c readdecesc: UCHAR_MAX.
+                        try lx.esc_check(r <= 255, "decimal escape too large");
+                        lx.buf.shrinkRetainingCapacity(lx.buf.items.len - i);
+                        _ = lx.buf.pop();
+                        try lx.buf.append(lx.arena, @intCast(r));
+                        continue;
+                    },
+                }
+                lx.pos += 1;
+                _ = lx.buf.pop();
+                try lx.buf.append(lx.arena, v);
+            },
+            else => try lx.save_next(),
+        }
+    }
+    try lx.save_next();
+    const items = lx.buf.items;
+    t.value = try lx.ast.add_bytes(lx.arena, items[1 .. items.len - 1]);
+}
+
+/// llex.c esccheck: on failure the current byte joins the buffer for the message.
+fn esc_check(lx: *Lexer, ok: bool, msg: []const u8) Fail!void {
+    if (ok) return;
+    if (lx.cur() != EOZ) try lx.save_next();
+    return lx.fail(.syntax, msg, try lx.quote(lx.buf.items));
+}
+
+fn get_hexa(lx: *Lexer) Fail!u8 {
+    try lx.save_next();
+    const c = lx.cur();
+    try lx.esc_check(is_class(c, CC_XDIGIT), "hexadecimal digit expected");
+    return hex_value(@intCast(c));
+}
+
+fn read_hex_esc(lx: *Lexer) Fail!u8 {
+    const r = try lx.get_hexa();
+    const r2 = try lx.get_hexa();
+    lx.buf.shrinkRetainingCapacity(lx.buf.items.len - 2);
+    return (r << 4) + r2;
+}
+
+/// The continuation bytes of a UTF-8 value up to 2^31 - 1 (31 bits): at most 5.
+const UTF8_CONTINUATION_BYTES_MAX = 5;
+
+/// llex.c readutf8esc and lobject.c luaO_utf8esc (values up to 2^31, up to 6 bytes).
+fn utf8_esc(lx: *Lexer) Fail!void {
+    var i: usize = 4;
+    try lx.save_next(); // 'u'
+    try lx.esc_check(lx.cur() == '{', "missing '{'");
+    var r: u32 = try lx.get_hexa();
+    // At most 8 more digits pass the size check: bounded by the source anyway.
+    while (true) {
         try lx.save_next();
         const c = lx.cur();
-        try lx.esc_check(is_class(c, CC_XDIGIT), "hexadecimal digit expected");
-        return hex_value(@intCast(c));
+        if (!is_class(c, CC_XDIGIT)) break;
+        i += 1;
+        try lx.esc_check(r <= (0x7FFFFFFF >> 4), "UTF-8 value too large");
+        r = (r << 4) + hex_value(@intCast(c));
     }
-
-    fn read_hex_esc(lx: *Lexer) Fail!u8 {
-        const r = try lx.get_hexa();
-        const r2 = try lx.get_hexa();
-        lx.buf.shrinkRetainingCapacity(lx.buf.items.len - 2);
-        return (r << 4) + r2;
+    try lx.esc_check(lx.cur() == '}', "missing '}'");
+    lx.pos += 1;
+    lx.buf.shrinkRetainingCapacity(lx.buf.items.len - i);
+    var tmp: [8]u8 = undefined;
+    var n: usize = 1;
+    if (r < 0x80) {
+        tmp[7] = @intCast(r);
+    } else {
+        var mfb: u32 = 0x3f;
+        for (0..UTF8_CONTINUATION_BYTES_MAX) |_| {
+            tmp[8 - n] = @intCast(0x80 | (r & 0x3f));
+            n += 1;
+            r >>= 6;
+            mfb >>= 1;
+            if (r <= mfb) break;
+        } else unreachable;
+        tmp[8 - n] = @truncate((~mfb << 1) | r);
     }
+    try lx.buf.appendSlice(lx.arena, tmp[8 - n ..]);
+}
 
-    /// llex.c readutf8esc and lobject.c luaO_utf8esc (values up to 2^31, up to 6 bytes).
-    fn utf8_esc(lx: *Lexer) Fail!void {
-        var i: usize = 4;
-        try lx.save_next(); // 'u'
-        try lx.esc_check(lx.cur() == '{', "missing '{'");
-        var r: u32 = try lx.get_hexa();
-        // At most 8 more digits pass the size check: bounded by the source anyway.
-        while (true) {
-            try lx.save_next();
-            const c = lx.cur();
-            if (!is_class(c, CC_XDIGIT)) break;
-            i += 1;
-            try lx.esc_check(r <= (0x7FFFFFFF >> 4), "UTF-8 value too large");
-            r = (r << 4) + hex_value(@intCast(c));
-        }
-        try lx.esc_check(lx.cur() == '}', "missing '}'");
-        lx.pos += 1;
-        lx.buf.shrinkRetainingCapacity(lx.buf.items.len - i);
-        var tmp: [8]u8 = undefined;
-        var n: usize = 1;
-        if (r < 0x80) {
-            tmp[7] = @intCast(r);
-        } else {
-            var mfb: u32 = 0x3f;
-            while (true) {
-                tmp[8 - n] = @intCast(0x80 | (r & 0x3f));
-                n += 1;
-                r >>= 6;
-                mfb >>= 1;
-                if (r <= mfb) break;
-            }
-            tmp[8 - n] = @truncate((~mfb << 1) | r);
-        }
-        try lx.buf.appendSlice(lx.arena, tmp[8 - n ..]);
-    }
-
-    /// The text llex.c's txtToken shows for a token ('%s' stops at a zero byte).
-    pub fn token_near(lx: *Lexer, t: Token) Allocator.Error![]const u8 {
-        switch (t.kind) {
-            .name, .int, .float => return lx.quote(lx.src[t.start..t.end]),
-            .string => {
-                const s = lx.src[t.start..t.end];
-                lx.buf.clearRetainingCapacity();
-                if (s[0] == '[') {
-                    var sep: usize = 1;
-                    while (s[sep] == '=') sep += 1;
-                    var body = s[sep + 1 .. s.len - sep - 1];
-                    if (body.len > 0 and body[0] == '\r') {
-                        body = body[1..];
-                        if (body.len > 0 and body[0] == '\n') body = body[1..];
-                    } else if (body.len > 0 and body[0] == '\n') {
-                        body = body[1..];
-                        if (body.len > 0 and body[0] == '\r') body = body[1..];
-                    }
-                    try lx.buf.appendSlice(lx.arena, s[0 .. sep + 1]);
-                    try lx.long_decode(body);
-                    try lx.buf.appendSlice(lx.arena, s[s.len - sep - 1 ..]);
-                } else {
-                    try lx.buf.append(lx.arena, s[0]);
-                    try lx.buf.appendSlice(lx.arena, lx.ast.str_text(@intCast(t.value)));
-                    try lx.buf.append(lx.arena, s[0]);
+/// The text llex.c's txtToken shows for a token ('%s' stops at a zero byte).
+pub fn token_near(lx: *Lexer, t: Token) Allocator.Error![]const u8 {
+    switch (t.kind) {
+        .name, .int, .float => return lx.quote(lx.src[t.start..t.end]),
+        .string => {
+            const s = lx.src[t.start..t.end];
+            lx.buf.clearRetainingCapacity();
+            if (s[0] == '[') {
+                var sep: usize = 1;
+                while (s[sep] == '=') sep += 1;
+                var body = s[sep + 1 .. s.len - sep - 1];
+                if (body.len > 0 and body[0] == '\r') {
+                    body = body[1..];
+                    if (body.len > 0 and body[0] == '\n') body = body[1..];
+                } else if (body.len > 0 and body[0] == '\n') {
+                    body = body[1..];
+                    if (body.len > 0 and body[0] == '\r') body = body[1..];
                 }
-                return lx.quote(lx.buf.items);
-            },
-            else => return lx.token_str(t.kind),
-        }
-    }
-
-    /// llex.c luaX_token2str.
-    pub fn token_str(lx: *Lexer, k: Tk) Allocator.Error![]const u8 {
-        const code = @backingInt(k);
-        if (code < FIRST_RESERVED) {
-            const c: u8 = @intCast(code);
-            if (CHAR_CLASS[c] & CC_PRINT != 0) {
-                return std.fmt.allocPrint(lx.arena, "'{c}'", .{c});
+                try lx.buf.appendSlice(lx.arena, s[0 .. sep + 1]);
+                try lx.long_decode(body);
+                try lx.buf.appendSlice(lx.arena, s[s.len - sep - 1 ..]);
+            } else {
+                try lx.buf.append(lx.arena, s[0]);
+                try lx.buf.appendSlice(lx.arena, lx.ast.str_text(@intCast(t.value)));
+                try lx.buf.append(lx.arena, s[0]);
             }
-            return std.fmt.allocPrint(lx.arena, "'<\\{d}>'", .{c});
-        }
-        const s = TOKEN_TEXT[code - FIRST_RESERVED];
-        if (@backingInt(k) < @backingInt(Tk.eos)) {
-            return std.fmt.allocPrint(lx.arena, "'{s}'", .{s});
-        }
-        return s;
+            return lx.quote(lx.buf.items);
+        },
+        else => return lx.token_str(t.kind),
     }
+}
 
-    fn quote(lx: *Lexer, s: []const u8) Allocator.Error![]const u8 {
-        const end = std.mem.indexOfScalar(u8, s, 0) orelse s.len;
-        return std.fmt.allocPrint(lx.arena, "'{s}'", .{s[0..end]});
+/// llex.c luaX_token2str.
+pub fn token_str(lx: *Lexer, k: Tk) Allocator.Error![]const u8 {
+    const code = @backingInt(k);
+    if (code < FIRST_RESERVED) {
+        const c: u8 = @intCast(code);
+        if (CHAR_CLASS[c] & CC_PRINT != 0) {
+            return lx.arena.print("'{c}'", .{c});
+        }
+        return lx.arena.print("'<\\{d}>'", .{c});
     }
-};
+    const s = TOKEN_TEXT[code - FIRST_RESERVED];
+    if (@backingInt(k) < @backingInt(Tk.eos)) {
+        return lx.arena.print("'{s}'", .{s});
+    }
+    return s;
+}
+
+fn quote(lx: *Lexer, s: []const u8) Allocator.Error![]const u8 {
+    const end = std.mem.findScalar(u8, s, 0) orelse s.len;
+    return lx.arena.print("'{s}'", .{s[0..end]});
+}
 
 pub fn hex_value(c: u8) u8 {
     assert(CHAR_CLASS[c] & CC_XDIGIT != 0);
@@ -756,7 +760,7 @@ pub fn str2int(s: []const u8) ?i64 {
 
 /// lobject.c l_str2d with C99 strtod: the whole text must be one decimal or hexadecimal float.
 pub fn str2d(s: []const u8) ?f64 {
-    if (std.mem.indexOfAny(u8, s, "nN") != null) return null;
+    if (std.mem.findAny(u8, s, "nN") != null) return null;
     if (s.len >= 2 and s[0] == '0' and (s[1] == 'x' or s[1] == 'X')) return hex_float(s);
     var i: usize = 0;
     var digits: usize = 0;

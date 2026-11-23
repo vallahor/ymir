@@ -1,7 +1,8 @@
-//! collectgarbage (Lua 5.4 manual §6.1, lbaselib.c luaB_collectgarbage). The run's memory is an arena freed at its end: "collect" and "step"
-//! free nothing. "count" is the run arena's used bytes in KB; "step" says a cycle finished
-//! (true), so a loop until it does ends; "stop"/"restart", "isrunning", the mode and the old
-//! setpause/setstepmul keep their settings and give the previous ones.
+//! collectgarbage (Lua 5.4 manual §6.1, lbaselib.c luaB_collectgarbage). The run's memory is an
+//! arena freed at its end: "collect" and "step" free nothing. "count" is the run arena's used bytes
+//! in KB; "step" says a cycle finished (true), so a loop until it does ends; "stop"/"restart",
+//! "isrunning", the mode and the old setpause/setstepmul keep their settings and give the previous
+//! ones.
 const std = @import("std");
 const value = @import("value.zig");
 const eval = @import("eval.zig");
@@ -24,16 +25,34 @@ pub const State = struct {
     stepmul: i64 = STEPMUL_DEFAULT,
 };
 
-const Option = enum { collect, stop, restart, count, step, isrunning, incremental, generational, setpause, setstepmul };
+const Option =
+    enum {
+        collect,
+        stop,
+        restart,
+        count,
+        step,
+        isrunning,
+        incremental,
+        generational,
+        setpause,
+        setstepmul,
+    };
 
 pub fn lib_collectgarbage(ev: *Eval, args: []const Value, f: value.FuncId) Error![]const Value {
     _ = f;
     const g = &ev.gc;
     var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
     var name: []const u8 = "collect";
-    if (lib.arg(args, 0).kind != .nil) name = try lib.check_str(ev, args, 0, "collectgarbage", &buf);
+    if (lib.arg(args, 0).kind != .nil) name = try lib.check_str(
+        ev,
+        args,
+        0,
+        "collectgarbage",
+        &buf,
+    );
     const opt = std.meta.stringToEnum(Option, name) orelse {
-        const msg = try std.fmt.allocPrint(ev.arena, "invalid option '{s}'", .{name});
+        const msg = try ev.arena.print("invalid option '{s}'", .{name});
         return lib.arg_error(ev, 0, "collectgarbage", msg);
     };
     switch (opt) {

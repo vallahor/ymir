@@ -31,7 +31,10 @@ const ITEM_MAX = 512;
 pub fn lib_fmt(ev: *Eval, args_in: []const Value, f: FuncId) Error![]const Value {
     _ = f;
     var fv = arg(args_in, 0);
-    if (fv.kind != .string or fv.n > FORMAT_MAX) return eval.throw_at_caller(ev, "fmt: the format must be a string up to 4096 bytes");
+    if (fv.kind != .string or fv.n > FORMAT_MAX) return eval.throw_at_caller(
+        ev,
+        "fmt: the format must be a string up to 4096 bytes",
+    );
     var args: []const Value = if (args_in.len > 1) args_in[1..] else &.{};
     if (std.mem.find(u8, value.as_str(&ev.o, fv), "%v") != null) {
         const copy = try ev.arena.dupe(Value, args);
@@ -77,9 +80,15 @@ fn fmt_v(ev: *Eval, f: []const u8, args: []Value) Error![]const u8 {
             if (conv == 'v') {
                 if (i - 1 < args.len) {
                     const x = args[i - 1];
-                    const tag = if (x.kind == .table) ev.o.tables.items(.meta)[@backingInt(x.u.t)] else .none;
+                    const tag =
+                        if (x.kind ==
+                        .table) ev.o.tables.items(.meta)[@backingInt(x.u.t)] else .none;
                     if (x.kind == .table and tag != .text and tag != .handle) {
-                        args[i - 1] = try value.str_copy(&ev.o, ev.arena, try json.encode(ev, &.{x}));
+                        args[i - 1] = try value.str_copy(
+                            &ev.o,
+                            ev.arena,
+                            try json.encode(ev, &.{x}),
+                        );
                     } else {
                         args[i - 1] = try meta.tostring_value(ev, x);
                     }
@@ -103,18 +112,26 @@ fn fmt_v(ev: *Eval, f: []const u8, args: []Value) Error![]const u8 {
 /// luaL_argerror inside the C format: its name is '?'.
 fn fmt_arg_error(ev: *Eval, i: usize, msg: []const u8) Error {
     @branchHint(.cold);
-    return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "bad argument #{d} to '?' ({s})", .{ i + 2, msg }));
+    return eval.throw(ev, try ev.arena.print("bad argument #{d} to '?' ({s})", .{ i + 2, msg }));
 }
 
 fn fmt_int_error(ev: *Eval, i: usize, v: Value) Error {
     @branchHint(.cold);
-    if (value.to_number(&ev.o, v) != null) return fmt_arg_error(ev, i, "number has no integer representation");
-    return fmt_arg_error(ev, i, try std.fmt.allocPrint(ev.arena, "number expected, got {s}", .{value.type_name(v)}));
+    if (value.to_number(&ev.o, v) != null) return fmt_arg_error(
+        ev,
+        i,
+        "number has no integer representation",
+    );
+    return fmt_arg_error(
+        ev,
+        i,
+        try ev.arena.print("number expected, got {s}", .{value.type_name(v)}),
+    );
 }
 
 fn bad_conversion(ev: *Eval, spec: []const u8) Error {
     @branchHint(.cold);
-    return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "invalid conversion '%{s}' to 'format'", .{spec}));
+    return eval.throw(ev, try ev.arena.print("invalid conversion '%{s}' to 'format'", .{spec}));
 }
 
 /// The C format "%" ++ spec without its conversion ++ tail, NUL-terminated, in buf or the arena.
@@ -195,7 +212,10 @@ fn str_format(ev: *Eval, fv: Value, args: []const Value) Error!void {
                 prec_ok = false;
             },
             'q' => {
-                if (!std.mem.eql(u8, spec, "q")) return eval.throw(ev, "specifier '%q' cannot have modifiers");
+                if (!std.mem.eql(u8, spec, "q")) return eval.throw(
+                    ev,
+                    "specifier '%q' cannot have modifiers",
+                );
                 i += 1;
                 if (ai >= args.len) return fmt_arg_error(ev, ai, "no value");
                 try add_quoted(ev, args[ai]);
@@ -220,15 +240,29 @@ fn str_format(ev: *Eval, fv: Value, args: []const Value) Error!void {
             'd', 'i', 'u', 'o', 'x', 'X' => {
                 const x = eval.to_integer_strict(&ev.o, v) orelse return fmt_int_error(ev, ai, v);
                 const tail = [3]u8{ 'l', 'l', conv };
-                const n = snprintf(&item, item.len, try c_format(ev, &cbuf, spec, &tail), @as(c_longlong, x));
+                const n = snprintf(
+                    &item,
+                    item.len,
+                    try c_format(ev, &cbuf, spec, &tail),
+                    @as(c_longlong, x),
+                );
                 try b.appendSlice(ev.arena, item_text(&item, n));
             },
             'a', 'A', 'f', 'F', 'e', 'E', 'g', 'G' => {
                 const x = value.to_number(&ev.o, v) orelse {
-                    return fmt_arg_error(ev, ai, try std.fmt.allocPrint(ev.arena, "number expected, got {s}", .{value.type_name(v)}));
+                    return fmt_arg_error(
+                        ev,
+                        ai,
+                        try ev.arena.print("number expected, got {s}", .{value.type_name(v)}),
+                    );
                 };
                 const tail = [1]u8{conv};
-                const n = snprintf(&item, item.len, try c_format(ev, &cbuf, spec, &tail), value.to_float(x));
+                const n = snprintf(
+                    &item,
+                    item.len,
+                    try c_format(ev, &cbuf, spec, &tail),
+                    value.to_float(x),
+                );
                 try b.appendSlice(ev.arena, item_text(&item, n));
             },
             'p' => {
@@ -245,7 +279,12 @@ fn str_format(ev: *Eval, fv: Value, args: []const Value) Error!void {
                     const address = (@as(usize, @backingInt(v.kind)) << 32) | (@as(usize, h) << 4);
                     const p: *const anyopaque = @ptrFromInt(address);
                     break :blk snprintf(&item, item.len, try c_format(ev, &cbuf, spec, "p"), p);
-                } else snprintf(&item, item.len, try c_format(ev, &cbuf, spec, "s"), @as([*:0]const u8, "(null)"));
+                } else snprintf(
+                    &item,
+                    item.len,
+                    try c_format(ev, &cbuf, spec, "s"),
+                    @as([*:0]const u8, "(null)"),
+                );
                 try b.appendSlice(ev.arena, item_text(&item, n));
             },
             's' => {
@@ -257,13 +296,22 @@ fn str_format(ev: *Eval, fv: Value, args: []const Value) Error!void {
                     try b.appendSlice(ev.arena, s);
                     continue;
                 }
-                if (!has_prec and std.mem.findScalar(u8, s, 0) != null) return fmt_arg_error(ev, ai, "string contains zeros");
+                if (!has_prec and std.mem.findScalar(u8, s, 0) != null) return fmt_arg_error(
+                    ev,
+                    ai,
+                    "string contains zeros",
+                );
                 // C reads at most the precision (2 digits) or the whole string (under 100 bytes)
                 var cs: [LONG_STRING + 1]u8 = undefined;
                 const k = @min(s.len, LONG_STRING);
                 @memcpy(cs[0..k], s[0..k]);
                 cs[k] = 0;
-                const n = snprintf(&item, item.len, try c_format(ev, &cbuf, spec, "s"), @as([*:0]const u8, cs[0..k :0].ptr));
+                const n = snprintf(
+                    &item,
+                    item.len,
+                    try c_format(ev, &cbuf, spec, "s"),
+                    @as([*:0]const u8, cs[0..k :0].ptr),
+                );
                 try b.appendSlice(ev.arena, item_text(&item, n));
             },
             else => unreachable,
@@ -320,7 +368,10 @@ fn add_quoted(ev: *Eval, v: Value) Error!void {
             var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
             try b.appendSlice(ev.arena, value.basic_tostring(&ev.o, &buf, v));
         },
-        .table, .function, .pending, .thread => return eval.throw(ev, "bad argument #2 to '?' (value has no literal form)"),
+        .table, .function, .pending, .thread => return eval.throw(
+            ev,
+            "bad argument #2 to '?' (value has no literal form)",
+        ),
     }
 }
 

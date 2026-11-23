@@ -126,7 +126,7 @@ pub fn install(
         if (latest.order(current) != .gt) return .{ .current = tag };
     }
     const version = if (std.mem.startsWith(u8, tag, "v")) tag[1..] else tag;
-    const folder = try std.fmt.allocPrint(arena, "ymir-{s}-{t}-{t}", .{
+    const folder = try arena.print("ymir-{s}-{t}-{t}", .{
         version,
         target.os,
         target.arch,
@@ -174,7 +174,7 @@ pub fn install(
 }
 
 fn failure(arena: Allocator, comptime text: []const u8, args: anytype) Allocator.Error!Outcome {
-    return .{ .failure = try std.fmt.allocPrint(arena, text, args) };
+    return .{ .failure = try arena.print(text, args) };
 }
 
 /// A release file URL: HTTPS on github.com with no user, no password and no port but 443,
@@ -281,7 +281,7 @@ fn apply(
             changes.appendAssumeCapacity(.{ .name = name, .action = .not_installed });
             continue;
         }
-        const from = try std.fmt.allocPrint(arena, "{s}/{s}", .{ folder, name });
+        const from = try arena.print("{s}/{s}", .{ folder, name });
         const old = try std.mem.concat(arena, u8, &.{ name, OLD_SUFFIX });
         swap_one(io, work, from, place.dir, name, old, target.swap) catch |err| {
             const back = if (undo(arena, io, place.dir, swapped, target.os))
@@ -546,7 +546,7 @@ fn archive_of(arena: Allocator, files: []const File) ![]const u8 {
     var encoder: zip_pack.Encoder = .{};
     defer encoder.deinit(arena);
     for (files) |file| {
-        const name = try std.fmt.allocPrint(arena, "{s}/{s}", .{ TEST_FOLDER, file.name });
+        const name = try arena.print("{s}/{s}", .{ TEST_FOLDER, file.name });
         try encoder.add(arena, &out.writer, name, file.data, .executable);
     }
     try encoder.finish(&out.writer);
@@ -557,7 +557,7 @@ fn sums_of(arena: Allocator, archive: []const u8) ![]const u8 {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(archive, &digest, .{});
 
-    return std.fmt.allocPrint(arena, "{s}  ymir-1.3.0-macos-aarch64.zip\n{s}  {s}\n", .{
+    return arena.print("{s}  ymir-1.3.0-macos-aarch64.zip\n{s}  {s}\n", .{
         &HEX_A,
         std.fmt.bytesToHex(digest, .lower),
         TEST_ARCHIVE,
@@ -657,7 +657,7 @@ test "update install: a wrong checksum or a cut download replaces nothing" {
     const arena = arena_state.allocator();
     const archive = try archive_of(arena, &NEW_FILES);
     const good_sums = try sums_of(arena, archive);
-    const wrong_sums = try std.fmt.allocPrint(arena, "{s}  {s}\n", .{ &HEX_0, TEST_ARCHIVE });
+    const wrong_sums = try arena.print("{s}  {s}\n", .{ &HEX_0, TEST_ARCHIVE });
     const Case = struct { sums: Source.Fetched, archive: Source.Fetched, failure: []const u8 };
     const cases = [_]Case{
         .{

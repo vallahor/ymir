@@ -1,6 +1,8 @@
 //! The harness: the file tools, the bash tool and the process thread behind one tool catalog.
 //! A catalog call runs as an Io task (`io.async`); `wait` awaits it and frees its slot.
 
+const Harness = @This();
+
 const std = @import("std");
 const assert = std.debug.assert;
 const Io = std.Io;
@@ -8,14 +10,30 @@ const catalog = @import("catalog.zig");
 const files = @import("files.zig");
 const bash = @import("bash.zig");
 const outcome = @import("outcome.zig");
-const procs_module = @import("procs.zig");
-const Procs = procs_module.Procs;
+const Procs = @import("procs.zig");
 const spill_module = @import("spill.zig");
 const shell_hints = @import("shell_hints.zig");
 const checks_config = @import("../codemode/checks_config.zig");
-const backends = @import("../search/backends.zig");
+const Searcher = @import("../search/backends.zig");
 
 const Result = catalog.Result;
+
+gpa: std.mem.Allocator,
+context: files.Context,
+/// Started only when the machine has bash (`has_bash`); else the bash tool says so.
+procs: Procs = undefined,
+has_bash: bool = false,
+/// Where a cut text that the process thread did not spill goes.
+spill: spill_module.Spill,
+mutex: Io.Mutex = .init,
+calls: [CALLS_MAX]Call = @splat(.{}),
+/// The bash calls' habit lines shown and the log files they wrote.
+shell: shell_hints.Shell = .{},
+/// The project's test runners (checks.json), for the runner line of a bash call; the
+/// strings outlive the harness. Set after `init`.
+checks: checks_config.Config = .{},
+/// The backends of grep and find: the walk alone until `search.configure`.
+search: Searcher,
 
 /// The most catalog calls open at once.
 pub const CALLS_MAX: u32 = 32;
@@ -33,168 +51,197 @@ const Call = struct {
     stop: *const std.atomic.Value(bool) = undefined,
 };
 
-pub const Harness = struct {
-    gpa: std.mem.Allocator,
-    context: files.Context,
-    /// Started only when the machine has bash (`has_bash`); else the bash tool says so.
-    procs: Procs = undefined,
-    has_bash: bool = false,
-    /// Where a cut text that the process thread did not spill goes.
-    spill: spill_module.Spill,
-    mutex: Io.Mutex = .init,
-    calls: [CALLS_MAX]Call = @splat(.{}),
-    /// The bash calls' habit lines shown and the log files they wrote.
-    shell: shell_hints.Shell = .{},
-    /// The project's test runners (checks.json), for the runner line of a bash call; the
-    /// strings outlive the harness. Set after `init`.
-    checks: checks_config.Config = .{},
-    /// The backends of grep and find: the walk alone until `search.configure`.
-    search: backends.Searcher,
-
-    /// Starts the process thread (when `options.bash` is not empty). `harness` must not move
-    /// until `deinit`.
-    pub fn init(harness: *Harness, options: procs_module.Options) error{ SystemResources, OutOfMemory }!void {
-        // The file tools show paths relative to the root in its clean form, also when it was
-        // given with a doubled or a final '/'. The shells get the root as given.
-        const root = try std.fs.path.resolve(options.gpa, &.{options.root});
-        errdefer options.gpa.free(root);
-        const home = try options.gpa.dupe(u8, options.home);
-        errdefer options.gpa.free(home);
-        harness.* = .{
-            .gpa = options.gpa,
-            .context = .{ .io = options.io, .root = root, .home = home },
-            .spill = .{ .io = options.io, .dir = options.spill_dir, .run = options.spill_run, .secrets = options.secrets },
-            .search = .init(options.gpa, options.io, root),
-        };
-        errdefer harness.search.deinit();
-        if (options.bash.len > 0) {
-            try harness.procs.start(options);
-            harness.has_bash = true;
-        }
+/// Starts the process thread (when `options.bash` is not empty). `harness` must not move
+/// until `deinit`.
+pub fn init(harness: *Harness, options: Procs.Options) error{ SystemResources, OutOfMemory }!void {
+    // The file tools show paths relative to the root in its clean form, also when it was
+    // given with a doubled or a final '/'. The shells get the root as given.
+    const root = try std.fs.path.resolve(options.gpa, &.{options.root});
+    errdefer options.gpa.free(root);
+    const home = try options.gpa.dupe(u8, options.home);
+    errdefer options.gpa.free(home);
+    harness.* = .{
+        .gpa = options.gpa,
+        .context = .{ .io = options.io, .root = root, .home = home },
+        .spill = .{
+            .io = options.io,
+            .dir = options.spill_dir,
+            .run = options.spill_run,
+            .secrets = options.secrets,
+        },
+        .search = .init(options.gpa, options.io, root),
+    };
+    errdefer harness.search.deinit();
+    if (options.bash.len > 0) {
+        try harness.procs.start(options);
+        harness.has_bash = true;
     }
+}
 
-    /// No call may be open.
-    pub fn deinit(harness: *Harness) void {
-        for (harness.calls) |call| assert(!call.used);
-        if (harness.has_bash) harness.procs.deinit();
-        harness.search.deinit();
-        harness.gpa.free(harness.context.root);
-        harness.gpa.free(harness.context.home);
-        harness.* = undefined;
+/// No call may be open.
+pub fn deinit(harness: *Harness) void {
+    for (harness.calls) |call| assert(!call.used);
+    if (harness.has_bash) harness.procs.deinit();
+    harness.search.deinit();
+    harness.gpa.free(harness.context.root);
+    harness.gpa.free(harness.context.home);
+    harness.* = undefined;
+}
+
+pub fn shells(harness: *Harness) ?*Procs {
+    if (harness.has_bash) return &harness.procs;
+    return null;
+}
+
+/// Runs one call here. A call that a cancel reached ends failed with "interrupted".
+pub fn run(
+    harness: *Harness,
+    arena: std.mem.Allocator,
+    kind: catalog.Kind,
+    args_json: []const u8,
+    structured: bool,
+    stop: *const std.atomic.Value(bool),
+) Result {
+    if (stop.load(.acquire)) return .{ .text = catalog.INTERRUPTED, .failed = true };
+    const args = files.Args.parse(arena, args_json);
+    const context = &harness.context;
+    const search: files.Search = .{
+        .searcher = &harness.search,
+        .stop = .after_ms(context.io, stop, files.SEARCH_MS_MAX),
+    };
+    // A tool that can change files: fff's index rescans before its next search.
+    switch (kind) {
+        .write, .edit, .bash => harness.search.note_change(),
+        .read, .grep, .find, .ls => {},
     }
+    var result = switch (kind) {
+        .read => files.read(arena, context, args, structured),
+        .write => files.write(arena, context, args, structured),
+        .edit => files.edit(arena, context, args, structured),
+        .grep => files.grep(arena, context, args, structured, search),
+        .find => files.find(arena, context, args, structured, search),
+        .ls => files.ls(arena, context, args, structured),
+        .bash => bash.run(arena, harness.shells(), &harness.spill, args, structured, stop),
+    } catch return .{ .text = OUT_OF_MEMORY, .failed = true };
+    // The call was open at the interrupt (01 section 6.9).
+    if (stop.load(.acquire)) return .{ .text = catalog.INTERRUPTED, .failed = true };
+    if (kind == .bash) result.nav = harness.bash_hint(arena, args, result.failed) catch return .{
+        .text = OUT_OF_MEMORY,
+        .failed = true,
+    };
+    return result;
+}
 
-    pub fn shells(harness: *Harness) ?*Procs {
-        if (harness.has_bash) return &harness.procs;
-        return null;
-    }
+/// The hint lines of a bash command's result. A command that writes to the spill folder is
+/// a helper's runner (tests{}, gate{}): it gets none.
+fn bash_hint(harness: *Harness, arena: std.mem.Allocator, args: files.Args, failed: bool) error{
+    OutOfMemory,
+}![]const u8 {
+    if (args.get("job") != null) return "";
+    const command = args.string("command") orelse return "";
+    if (harness.spill.dir.len > 0 and std.mem.find(
+        u8,
+        command,
+        harness.spill.dir,
+    ) != null) return "";
+    return harness.shell.hint(harness.context.io, arena, command, failed, harness.checks);
+}
 
-    /// Runs one call here. A call that a cancel reached ends failed with "interrupted".
-    pub fn run(harness: *Harness, arena: std.mem.Allocator, kind: catalog.Kind, args_json: []const u8, structured: bool, stop: *const std.atomic.Value(bool)) Result {
-        if (stop.load(.acquire)) return .{ .text = catalog.INTERRUPTED, .failed = true };
-        const args = files.Args.parse(arena, args_json);
-        const context = &harness.context;
-        const search: files.Search = .{ .searcher = &harness.search, .stop = .after_ms(context.io, stop, files.SEARCH_MS_MAX) };
-        // A tool that can change files: fff's index rescans before its next search.
-        switch (kind) {
-            .write, .edit, .bash => harness.search.note_change(),
-            .read, .grep, .find, .ls => {},
-        }
-        var result = switch (kind) {
-            .read => files.read(arena, context, args, structured),
-            .write => files.write(arena, context, args, structured),
-            .edit => files.edit(arena, context, args, structured),
-            .grep => files.grep(arena, context, args, structured, search),
-            .find => files.find(arena, context, args, structured, search),
-            .ls => files.ls(arena, context, args, structured),
-            .bash => bash.run(arena, harness.shells(), &harness.spill, args, structured, stop),
-        } catch return .{ .text = OUT_OF_MEMORY, .failed = true };
-        // The call was open at the interrupt (01 section 6.9).
-        if (stop.load(.acquire)) return .{ .text = catalog.INTERRUPTED, .failed = true };
-        if (kind == .bash) result.nav = harness.bash_hint(arena, args, result.failed) catch return .{ .text = OUT_OF_MEMORY, .failed = true };
-        return result;
-    }
+/// Runs one check, test or gate command (07: in the sandbox, like every shell).
+pub fn check(
+    harness: *Harness,
+    arena: std.mem.Allocator,
+    command: []const u8,
+    timeout_s: u32,
+    parser: outcome.Parser,
+    stop: *const std.atomic.Value(bool),
+) (Procs.RequestError || error{OutOfMemory})!outcome.Outcome {
+    const procs = harness.shells() orelse return .{
+        .state = .not_started,
+        .report = "not started: " ++ bash.NO_BASH,
+    };
+    return bash.check(arena, procs, command, timeout_s, parser, stop);
+}
 
-    /// The hint lines of a bash command's result. A command that writes to the spill folder is
-    /// a helper's runner (tests{}, gate{}): it gets none.
-    fn bash_hint(harness: *Harness, arena: std.mem.Allocator, args: files.Args, failed: bool) error{OutOfMemory}![]const u8 {
-        if (args.get("job") != null) return "";
-        const command = args.string("command") orelse return "";
-        if (harness.spill.dir.len > 0 and std.mem.find(u8, command, harness.spill.dir) != null) return "";
-        return harness.shell.hint(harness.context.io, arena, command, failed, harness.checks);
-    }
+pub fn tool_catalog(harness: *Harness) catalog.Catalog {
+    return .{ .context = harness, .vtable = &VTABLE };
+}
 
-    /// Runs one check, test or gate command (07: in the sandbox, like every shell).
-    pub fn check(harness: *Harness, arena: std.mem.Allocator, command: []const u8, timeout_s: u32, parser: outcome.Parser, stop: *const std.atomic.Value(bool)) (procs_module.RequestError || error{OutOfMemory})!outcome.Outcome {
-        const procs = harness.shells() orelse return .{ .state = .not_started, .report = "not started: " ++ bash.NO_BASH };
-        return bash.check(arena, procs, command, timeout_s, parser, stop);
-    }
+const VTABLE: catalog.Catalog.VTable = .{ .list = list, .start = start, .wait = wait };
 
-    pub fn tool_catalog(harness: *Harness) catalog.Catalog {
-        return .{ .context = harness, .vtable = &VTABLE };
-    }
+fn list(_: *anyopaque) []const catalog.Tool {
+    return &catalog.TOOLS;
+}
 
-    const VTABLE: catalog.Catalog.VTable = .{ .list = list, .start = start, .wait = wait };
-
-    fn list(_: *anyopaque) []const catalog.Tool {
-        return &catalog.TOOLS;
-    }
-
-    fn start(context: *anyopaque, name: []const u8, args_json: []const u8, structured: bool, stop: *const std.atomic.Value(bool)) catalog.StartError!catalog.CallId {
-        const harness: *Harness = @ptrCast(@alignCast(context));
-        const kind = catalog.kind_of(name) orelse return error.UnknownTool;
-        const index = blk: {
-            harness.mutex.lockUncancelable(harness.context.io);
-            defer harness.mutex.unlock(harness.context.io);
-            for (&harness.calls, 0..) |*call, index| {
-                if (call.used) continue;
-                call.used = true;
-                break :blk index;
-            }
-            return error.TooManyCalls;
-        };
-        const call = &harness.calls[index];
-        call.arena = .init(harness.gpa);
-        call.kind = kind;
-        call.structured = structured;
-        call.stop = stop;
-        call.future = null;
-        call.args_json = call.arena.allocator().dupe(u8, args_json) catch {
-            call.arena.deinit();
-            harness.free_call(index);
-            return error.OutOfMemory;
-        };
-        // With no free thread the Io runs the call here.
-        call.future = harness.context.io.async(run_call, .{ harness, index });
-        return @fromBackingInt(@intCast(index));
-    }
-
-    fn run_call(harness: *Harness, index: usize) Result {
-        const call = &harness.calls[index];
-        return harness.run(call.arena.allocator(), call.kind, call.args_json, call.structured, call.stop);
-    }
-
-    fn wait(context: *anyopaque, id: catalog.CallId, arena: std.mem.Allocator) error{OutOfMemory}!Result {
-        const harness: *Harness = @ptrCast(@alignCast(context));
-        const index: usize = @backingInt(id);
-        const call = &harness.calls[index];
-        assert(call.used);
-        const result = call.future.?.await(harness.context.io);
-        call.future = null;
-        defer {
-            call.arena.deinit();
-            harness.free_call(index);
-        }
-        return .{
-            .text = try arena.dupe(u8, result.text),
-            .details_json = try arena.dupe(u8, result.details_json),
-            .failed = result.failed,
-            .nav = try arena.dupe(u8, result.nav),
-        };
-    }
-
-    fn free_call(harness: *Harness, index: usize) void {
+fn start(
+    context: *anyopaque,
+    name: []const u8,
+    args_json: []const u8,
+    structured: bool,
+    stop: *const std.atomic.Value(bool),
+) catalog.StartError!catalog.CallId {
+    const harness: *Harness = @ptrCast(@alignCast(context));
+    const kind = catalog.kind_of(name) orelse return error.UnknownTool;
+    const index = blk: {
         harness.mutex.lockUncancelable(harness.context.io);
         defer harness.mutex.unlock(harness.context.io);
-        harness.calls[index] = .{};
+        for (&harness.calls, 0..) |*call, index| {
+            if (call.used) continue;
+            call.used = true;
+            break :blk index;
+        }
+        return error.TooManyCalls;
+    };
+    const call = &harness.calls[index];
+    call.arena = .init(harness.gpa);
+    call.kind = kind;
+    call.structured = structured;
+    call.stop = stop;
+    call.future = null;
+    call.args_json = call.arena.allocator().dupe(u8, args_json) catch {
+        call.arena.deinit();
+        harness.free_call(index);
+        return error.OutOfMemory;
+    };
+    // With no free thread the Io runs the call here.
+    call.future = harness.context.io.async(run_call, .{ harness, index });
+    return @fromBackingInt(@intCast(index));
+}
+
+fn run_call(harness: *Harness, index: usize) Result {
+    const call = &harness.calls[index];
+    return harness.run(
+        call.arena.allocator(),
+        call.kind,
+        call.args_json,
+        call.structured,
+        call.stop,
+    );
+}
+
+fn wait(context: *anyopaque, id: catalog.CallId, arena: std.mem.Allocator) error{
+    OutOfMemory,
+}!Result {
+    const harness: *Harness = @ptrCast(@alignCast(context));
+    const index: usize = @backingInt(id);
+    const call = &harness.calls[index];
+    assert(call.used);
+    const result = call.future.?.await(harness.context.io);
+    call.future = null;
+    defer {
+        call.arena.deinit();
+        harness.free_call(index);
     }
-};
+    return .{
+        .text = try arena.dupe(u8, result.text),
+        .details_json = try arena.dupe(u8, result.details_json),
+        .failed = result.failed,
+        .nav = try arena.dupe(u8, result.nav),
+    };
+}
+
+fn free_call(harness: *Harness, index: usize) void {
+    harness.mutex.lockUncancelable(harness.context.io);
+    defer harness.mutex.unlock(harness.context.io);
+    harness.calls[index] = .{};
+}

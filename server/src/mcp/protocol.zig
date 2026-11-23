@@ -70,9 +70,11 @@ pub fn error_text(err: Error) []const u8 {
         error.Limit => "the MCP server passed a limit",
         error.Closed => "the MCP server ended the connection",
         error.Unsupported => "the MCP server is not supported here",
-        error.Variable => "a variable that the MCP server configuration names is missing, empty or not valid",
+        error.Variable => "a variable that the MCP server configuration names is missing, empty " ++
+            "or not valid",
         error.SessionGone => "the MCP server ended the session",
-        error.CatalogChanged => "the MCP server's tools changed; reload the MCP servers to use it again",
+        error.CatalogChanged => "the MCP server's tools changed; reload the MCP servers to use " ++
+            "it again",
         error.OutOfMemory => "the MCP client ran out of memory",
     };
 }
@@ -82,26 +84,56 @@ pub fn method_of(text: []const u8) ?Method {
 }
 
 /// One request; `params_json` is one JSON object text.
-pub fn request(arena: std.mem.Allocator, id: u64, method: Method, params_json: []const u8) error{OutOfMemory}![]u8 {
-    return std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"{s}\",\"params\":{s}}}", .{ id, @tagName(method), params_json });
+pub fn request(
+    arena: std.mem.Allocator,
+    id: u64,
+    method: Method,
+    params_json: []const u8,
+) error{OutOfMemory}![]u8 {
+    return arena.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"{s}\",\"params\":{s}}}",
+        .{ id, @tagName(method), params_json },
+    );
 }
 
-pub fn notification(arena: std.mem.Allocator, method: Method, params_json: []const u8) error{OutOfMemory}![]u8 {
-    return std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"method\":\"{s}\",\"params\":{s}}}", .{ @tagName(method), params_json });
+pub fn notification(
+    arena: std.mem.Allocator,
+    method: Method,
+    params_json: []const u8,
+) error{OutOfMemory}![]u8 {
+    return arena.print(
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"{s}\",\"params\":{s}}}",
+        .{ @tagName(method), params_json },
+    );
 }
 
 /// The answer to a server request: `id_json` is the request's id as JSON text.
-pub fn reply_result(arena: std.mem.Allocator, id_json: []const u8, result_json: []const u8) error{OutOfMemory}![]u8 {
-    return std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{s}}}", .{ id_json, result_json });
+pub fn reply_result(
+    arena: std.mem.Allocator,
+    id_json: []const u8,
+    result_json: []const u8,
+) error{OutOfMemory}![]u8 {
+    return arena.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{s}}}",
+        .{ id_json, result_json },
+    );
 }
 
-pub fn reply_error(arena: std.mem.Allocator, id_json: []const u8, code: i64) error{OutOfMemory}![]u8 {
-    return std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":{d},\"message\":\"method not found\"}}}}", .{ id_json, code });
+pub fn reply_error(
+    arena: std.mem.Allocator,
+    id_json: []const u8,
+    code: i64,
+) error{OutOfMemory}![]u8 {
+    return arena.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":{d},\"message\":\"method not " ++
+            "found\"}}}}",
+        .{ id_json, code },
+    );
 }
 
 /// The cancel of request `id`.
 pub fn cancelled(arena: std.mem.Allocator, id: u64, reason: []const u8) error{OutOfMemory}![]u8 {
-    const params = try std.fmt.allocPrint(arena, "{{\"requestId\":{d},\"reason\":\"{s}\"}}", .{ id, reason });
+    const params = try arena.print("{{\"requestId\":{d},\"reason\":\"{s}\"}}", .{ id, reason });
     return notification(arena, .@"notifications/cancelled", params);
 }
 
@@ -118,7 +150,12 @@ pub const Message = union(enum) {
 /// Decodes one message. A duplicate key, a missing `jsonrpc`, an id that is not an integer
 /// on a response, or both `result` and `error` is a protocol error.
 pub fn decode(arena: std.mem.Allocator, bytes: []const u8) Error!Message {
-    const value = std.json.parseFromSliceLeaky(Value, arena, bytes, .{ .duplicate_field_behavior = .@"error" }) catch |err| switch (err) {
+    const value = std.json.parseFromSliceLeaky(
+        Value,
+        arena,
+        bytes,
+        .{ .duplicate_field_behavior = .@"error" },
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.Protocol,
     };
@@ -133,7 +170,11 @@ pub fn decode(arena: std.mem.Allocator, bytes: []const u8) Error!Message {
             .integer, .string => {},
             else => return error.Protocol,
         }
-        const id_json = std.json.Stringify.valueAlloc(arena, id, .{}) catch return error.OutOfMemory;
+        const id_json = std.json.Stringify.valueAlloc(
+            arena,
+            id,
+            .{},
+        ) catch return error.OutOfMemory;
         return .{ .request = .{ .id_json = id_json, .method = method_of(method.string) } };
     }
     const id_value = object.get("id") orelse return error.Protocol;
@@ -161,19 +202,29 @@ test "mcp protocol: messages encode and decode at the boundary" {
         try request(arena, 7, .@"tools/list", "{}"),
     );
     try testing.expectEqualStrings(
-        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":3,\"reason\":\"interrupted\"}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":3" ++
+            ",\"reason\":\"interrupted\"}}",
         try cancelled(arena, 3, "interrupted"),
     );
     const response = try decode(arena, "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"a\":1}}");
     try testing.expectEqual(@as(u64, 7), response.response.id);
-    const failure = try decode(arena, "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32000,\"message\":\"secret\"}}");
+    const failure = try decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32000,\"message\":\"secret\"}}",
+    );
     try testing.expectEqual(@as(i64, -32000), failure.failure.code);
     const ping = try decode(arena, "{\"jsonrpc\":\"2.0\",\"id\":\"p1\",\"method\":\"ping\"}");
     try testing.expectEqual(@as(?Method, .ping), ping.request.method);
     try testing.expectEqualStrings("\"p1\"", ping.request.id_json);
-    const unknown = try decode(arena, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"sampling/createMessage\"}");
+    const unknown = try decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"sampling/createMessage\"}",
+    );
     try testing.expectEqual(@as(?Method, null), unknown.request.method);
-    try testing.expect(try decode(arena, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}") == .notification);
+    try testing.expect(try decode(
+        arena,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}",
+    ) == .notification);
     // Each broken message is a protocol error.
     for ([_][]const u8{
         "not json",

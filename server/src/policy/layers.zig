@@ -10,7 +10,7 @@ const assert = std.debug.assert;
 const action = @import("action.zig");
 const rules = @import("rules.zig");
 const Program = @import("bash.zig").Program;
-const Document = @import("../wire/document.zig").Document;
+const Document = @import("../wire/document.zig");
 const Index = @import("../wire/document.zig").Index;
 const languages = @import("../settings/languages.zig");
 
@@ -75,7 +75,8 @@ pub const READ_ONLY_PROGRAMS = [_][]const u8{
 
 /// Git sub-commands that only read.
 pub const READ_ONLY_GIT = [_][]const u8{
-    "status", "diff", "log", "show", "blame", "rev-parse", "ls-files", "grep", "describe", "shortlog",
+    "status",    "diff",     "log",  "show",     "blame",
+    "rev-parse", "ls-files", "grep", "describe", "shortlog",
 };
 
 /// The verdict on one action. The strings are views into the policy or static text.
@@ -142,7 +143,11 @@ pub const Policy = struct {
     /// `action.TEXT_LAYERS[i]` (global, project shared, project local, session, worker
     /// chain); null or a missing item: that layer sets no policy. A text that does not parse
     /// makes its layer deny every action. The floor is always there.
-    pub fn load(gpa: std.mem.Allocator, layers_json: []const ?[]const u8, roots: Roots) std.mem.Allocator.Error!Policy {
+    pub fn load(
+        gpa: std.mem.Allocator,
+        layers_json: []const ?[]const u8,
+        roots: Roots,
+    ) std.mem.Allocator.Error!Policy {
         assert(layers_json.len <= action.TEXT_LAYERS.len);
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         errdefer arena_state.deinit();
@@ -218,12 +223,20 @@ pub const Policy = struct {
             }
         }
         var result = verdict orelse policy.mode_verdict(action_in);
-        for ([_]Layer{ .global, .project_shared, .project_local, .session, .worker_chain }) |layer| {
-            const narrow = layer == .project_shared or layer == .worker_chain or policy.closed.contains(layer);
+        for ([_]Layer{
+            .global,
+            .project_shared,
+            .project_local,
+            .session,
+            .worker_chain,
+        }) |layer| {
+            const narrow = layer == .project_shared or layer == .worker_chain or
+                policy.closed.contains(layer);
             if (!narrow) continue;
             const index = policy.layer_decide(layer, subject) orelse continue;
             const rule = &policy.rules[index];
-            if (rule.decision != .allow and rule.decision.stronger(result.decision)) result = rule_verdict(rule);
+            if (rule.decision != .allow and
+                rule.decision.stronger(result.decision)) result = rule_verdict(rule);
         }
         const role = policy.role_verdict(action_in);
         if (role.decision.stronger(result.decision)) result = role;
@@ -258,11 +271,24 @@ pub const Policy = struct {
                 {
                     return .{ .decision = .allow, .layer = .mode };
                 }
-                return .{ .decision = .ask, .layer = .mode, .rule = "mode ask", .why = "the ask mode asks before this action" };
+                return .{
+                    .decision = .ask,
+                    .layer = .mode,
+                    .rule = "mode ask",
+                    .why = "the ask mode asks before this action",
+                };
             },
             .read_only => {
-                const denial = read_only_denial(subject) orelse return .{ .decision = .allow, .layer = .mode };
-                return .{ .decision = .deny, .layer = .mode, .rule = "mode read-only", .why = denial.why() };
+                const denial = read_only_denial(subject) orelse return .{
+                    .decision = .allow,
+                    .layer = .mode,
+                };
+                return .{
+                    .decision = .deny,
+                    .layer = .mode,
+                    .rule = "mode read-only",
+                    .why = denial.why(),
+                };
             },
         };
     }
@@ -273,8 +299,10 @@ pub const Policy = struct {
             .main => return allow,
             .worker => {
                 if (subject.kind == .file_write) {
-                    const inside_workspace = policy.workspace_glob.len > 0 and rules.glob_match(policy.workspace_glob, subject.target);
-                    const inside_tmp = policy.tmp_glob.len > 0 and rules.glob_match(policy.tmp_glob, subject.target);
+                    const inside_workspace = policy.workspace_glob.len > 0 and
+                        rules.glob_match(policy.workspace_glob, subject.target);
+                    const inside_tmp = policy.tmp_glob.len > 0 and
+                        rules.glob_match(policy.tmp_glob, subject.target);
                     if (!inside_workspace and !inside_tmp) return .{
                         .decision = .deny,
                         .layer = .role,
@@ -282,18 +310,32 @@ pub const Policy = struct {
                         .why = "a worker writes only in its worktree and its temp folder",
                     };
                 }
-                if (subject.kind == .git and rules.words_match("push|push.*|branch.delete|worktree.remove", subject.target)) return .{
+                if (subject.kind == .git and rules.words_match(
+                    "push|push.*|branch.delete|worktree.remove",
+                    subject.target,
+                )) return .{
                     .decision = .ask,
                     .layer = .role,
                     .rule = "role worker",
-                    .why = "the parent merges: a worker asks before a push, a branch delete or a worktree remove",
+                    .why = "the parent merges: a worker asks before a push, a branch delete or " ++
+                        "a worktree remove",
                 };
                 return allow;
             },
             .reviewer, .consultant => {
-                if (subject.kind == .spawn) return .{ .decision = .deny, .layer = .role, .rule = "role reviewer", .why = "a reviewer or a consultant starts no agents" };
+                if (subject.kind == .spawn) return .{
+                    .decision = .deny,
+                    .layer = .role,
+                    .rule = "role reviewer",
+                    .why = "a reviewer or a consultant starts no agents",
+                };
                 const denial = read_only_denial(subject) orelse return allow;
-                return .{ .decision = .deny, .layer = .role, .rule = "role reviewer", .why = denial.why() };
+                return .{
+                    .decision = .deny,
+                    .layer = .role,
+                    .rule = "role reviewer",
+                    .why = denial.why(),
+                };
             },
         }
     }
@@ -301,7 +343,12 @@ pub const Policy = struct {
     /// The paths that `kind` may not touch, from the floor and every deny rule of a layer
     /// (the narrow ones too). The sandbox lowers the literal ones; the code check keeps the
     /// rest. The globs are views into the policy.
-    pub fn deny_paths(policy: *const Policy, gpa: std.mem.Allocator, kind: Kind, out: *std.ArrayList(DenyPath)) std.mem.Allocator.Error!void {
+    pub fn deny_paths(
+        policy: *const Policy,
+        gpa: std.mem.Allocator,
+        kind: Kind,
+        out: *std.ArrayList(DenyPath),
+    ) std.mem.Allocator.Error!void {
         assert(action.is_file(kind));
         for (policy.rules) |*rule| {
             if (rule.kind != kind or rule.decision != .deny) continue;
@@ -384,7 +431,19 @@ const ParseError = std.mem.Allocator.Error || error{
 /// The rule text of `UnparsableRule`.
 const ParseDiagnostics = struct { rule: []const u8 = "" };
 
-fn parse_failure_text(err: error{ TooLong, NotJson, NotObject, RulesNotArray, TooManyRules, RuleNotObject, DecisionNotString, NoDecision, BadEscalate }) []const u8 {
+fn parse_failure_text(
+    err: error{
+        TooLong,
+        NotJson,
+        NotObject,
+        RulesNotArray,
+        TooManyRules,
+        RuleNotObject,
+        DecisionNotString,
+        NoDecision,
+        BadEscalate,
+    },
+) []const u8 {
     return switch (err) {
         error.TooLong => "the policy is too long",
         error.NotJson => "not JSON",
@@ -418,7 +477,7 @@ fn rule_verdict(rule: *const Rule) Verdict {
 /// `<root>/**`; empty when the root is empty.
 fn set_glob(arena: std.mem.Allocator, root: []const u8) std.mem.Allocator.Error![]const u8 {
     if (root.len == 0) return "";
-    return std.fmt.allocPrint(arena, "{s}/**", .{trim_separator(root)});
+    return arena.print("{s}/**", .{trim_separator(root)});
 }
 
 fn trim_separator(path: []const u8) []const u8 {
@@ -430,12 +489,16 @@ fn trim_separator(path: []const u8) []const u8 {
 /// Is `path` absolute on some OS: `/x`, `\x`, `C:\x` or `C:/x`?
 pub fn is_absolute(path: []const u8) bool {
     if (path.len > 0 and (path[0] == '/' or path[0] == '\\')) return true;
-    return path.len > 2 and std.ascii.isAlphabetic(path[0]) and path[1] == ':' and (path[2] == '/' or path[2] == '\\');
+    return path.len > 2 and std.ascii.isAlphabetic(path[0]) and path[1] == ':' and
+        (path[2] == '/' or path[2] == '\\');
 }
 
 /// The globs of `@ymir_state` and `@secrets` under `roots`, in `arena`. A set whose root is
 /// empty gives no glob.
-pub fn floor_paths(arena: std.mem.Allocator, roots: Roots) std.mem.Allocator.Error![]const FloorPath {
+pub fn floor_paths(
+    arena: std.mem.Allocator,
+    roots: Roots,
+) std.mem.Allocator.Error![]const FloorPath {
     var out: std.ArrayList(FloorPath) = .empty;
     const project = trim_separator(roots.project);
     if (project.len > 0) {
@@ -448,7 +511,10 @@ pub fn floor_paths(arena: std.mem.Allocator, roots: Roots) std.mem.Allocator.Err
             "/.ymir/local/sessions/*/settings.json",
             "/.ymir/local/runs/*/settings.json",
         }) |suffix| {
-            try out.append(arena, .{ .set = .ymir_state, .glob = try std.mem.concat(arena, u8, &.{ project, suffix }) });
+            try out.append(arena, .{
+                .set = .ymir_state,
+                .glob = try std.mem.concat(arena, u8, &.{ project, suffix }),
+            });
         }
     }
     for ([_][]const u8{ roots.home, roots.account_home }, 0..) |root, i| {
@@ -476,7 +542,10 @@ pub fn floor_paths(arena: std.mem.Allocator, roots: Roots) std.mem.Allocator.Err
             "/.codex/auth.json",
             "/.kube/config",
         }) |suffix| {
-            try out.append(arena, .{ .set = .secrets, .glob = try std.mem.concat(arena, u8, &.{ home, suffix }) });
+            try out.append(
+                arena,
+                .{ .set = .secrets, .glob = try std.mem.concat(arena, u8, &.{ home, suffix }) },
+            );
         }
     }
     return out.items;
@@ -493,7 +562,10 @@ const FloorRule = struct {
 
 /// The floor: nobody removes it, and `full` mode keeps it.
 const FLOOR = [_]FloorRule{
-    .{ .text = "file.write @ymir_state", .why = "ymir's own state (databases, settings, policy files) is written only by ymir" },
+    .{
+        .text = "file.write @ymir_state",
+        .why = "ymir's own state (databases, settings, policy files) is written only by ymir",
+    },
     .{ .text = "file.read @secrets", .why = "credentials stay out of the agent's reach" },
     .{ .text = "file.write @secrets", .why = "credentials stay out of the agent's reach" },
     .{ .text = "secret *", .why = "credentials stay out of the agent's reach" },
@@ -561,14 +633,23 @@ const Builder = struct {
             builder.escalations.shrinkRetainingCapacity(escalations_start);
             const why = switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                error.UnparsableRule => try std.fmt.allocPrint(builder.arena, "unparsable rule: {s}", .{diagnostics.rule}),
+                error.UnparsableRule => try builder.arena.print(
+                    "unparsable rule: {s}",
+                    .{diagnostics.rule},
+                ),
                 else => |e| parse_failure_text(e),
             };
             builder.rules.shrinkRetainingCapacity(start);
             builder.closed.insert(layer_id);
-            const message = try std.fmt.allocPrint(builder.arena, "{s}: {s}", .{ action.layer_name(layer_id), why });
+            const message = try builder.arena.print(
+                "{s}: {s}",
+                .{ action.layer_name(layer_id), why },
+            );
             try builder.errors.append(builder.arena, message);
-            const closed_why = try std.fmt.allocPrint(builder.arena, "the {s} policy does not parse, so it denies every action ({s})", .{ action.layer_name(layer_id), why });
+            const closed_why = try builder.arena.print(
+                "the {s} policy does not parse, so it denies every action ({s})",
+                .{ action.layer_name(layer_id), why },
+            );
             for (std.enums.values(Kind)) |kind| {
                 const pattern = if (action.is_file(kind)) "**" else "*";
                 try builder.add(layer_id, .deny, .{ .kind = kind, .pattern = pattern }, closed_why);
@@ -578,7 +659,12 @@ const Builder = struct {
     }
 
     /// Reads one layer's policy object; its first failure is an error.
-    fn parse(builder: *Builder, layer_id: Layer, text: []const u8, diagnostics: *ParseDiagnostics) ParseError!void {
+    fn parse(
+        builder: *Builder,
+        layer_id: Layer,
+        text: []const u8,
+        diagnostics: *ParseDiagnostics,
+    ) ParseError!void {
         if (text.len > POLICY_BYTES_MAX) return error.TooLong;
         var document = Document.parse(builder.arena, text) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -591,7 +677,12 @@ const Builder = struct {
                 builder.ask_timeout_s = @intCast(@min(document.integer(value), 24 * 3600));
             }
         }
-        if (document.find(root, "escalate")) |entries| try builder.parse_escalate(layer_id, &document, entries, diagnostics);
+        if (document.find(root, "escalate")) |entries| try builder.parse_escalate(
+            layer_id,
+            &document,
+            entries,
+            diagnostics,
+        );
         const list = document.find(root, "rules") orelse return;
         if (document.tag(list) != .array) return error.RulesNotArray;
         const count = document.len(list);
@@ -602,7 +693,10 @@ const Builder = struct {
             var decision: Decision = undefined;
             var rule_text: ?[]const u8 = null;
             for ([_]Decision{ .deny, .ask, .allow }) |candidate| {
-                const value = document.find(entry, action.DECISION_WORDS.get(candidate)) orelse continue;
+                const value = document.find(
+                    entry,
+                    action.DECISION_WORDS.get(candidate),
+                ) orelse continue;
                 if (document.tag(value) != .string) return error.DecisionNotString;
                 decision = candidate;
                 rule_text = document.string(value);
@@ -623,7 +717,13 @@ const Builder = struct {
 
     /// Reads one layer's `escalate` list: each entry a `match` pattern, a `to` and an
     /// optional `why`.
-    fn parse_escalate(builder: *Builder, layer_id: Layer, document: *const Document, entries: Index, diagnostics: *ParseDiagnostics) ParseError!void {
+    fn parse_escalate(
+        builder: *Builder,
+        layer_id: Layer,
+        document: *const Document,
+        entries: Index,
+        diagnostics: *ParseDiagnostics,
+    ) ParseError!void {
         if (document.tag(entries) != .array) return error.BadEscalate;
         const count = document.len(entries);
         if (count > LAYER_RULES_MAX) return error.TooManyRules;
@@ -631,12 +731,20 @@ const Builder = struct {
             const entry = document.element(entries, @intCast(position));
             if (document.tag(entry) != .object) return error.BadEscalate;
             const match = string_of(document, entry, "match") orelse return error.BadEscalate;
-            const to = std.meta.stringToEnum(EscalateTo, string_of(document, entry, "to") orelse "") orelse return error.BadEscalate;
+            const to = std.meta.stringToEnum(
+                EscalateTo,
+                string_of(document, entry, "to") orelse "",
+            ) orelse return error.BadEscalate;
             const target = rules.parse_target(match) orelse {
                 diagnostics.rule = match;
                 return error.UnparsableRule;
             };
-            const rule = try builder.rule_of(layer_id, .ask, target, string_of(document, entry, "why") orelse "");
+            const rule = try builder.rule_of(
+                layer_id,
+                .ask,
+                target,
+                string_of(document, entry, "why") orelse "",
+            );
             try builder.escalations.append(builder.arena, .{ .rule = rule, .to = to });
         }
     }
@@ -647,12 +755,27 @@ const Builder = struct {
         return document.string(value);
     }
 
-    fn add(builder: *Builder, layer_id: Layer, decision: Decision, target: rules.Target, why: []const u8) std.mem.Allocator.Error!void {
-        try builder.rules.append(builder.arena, try builder.rule_of(layer_id, decision, target, why));
+    fn add(
+        builder: *Builder,
+        layer_id: Layer,
+        decision: Decision,
+        target: rules.Target,
+        why: []const u8,
+    ) std.mem.Allocator.Error!void {
+        try builder.rules.append(
+            builder.arena,
+            try builder.rule_of(layer_id, decision, target, why),
+        );
     }
 
     /// A rule with its words and globs added to the shared lists.
-    fn rule_of(builder: *Builder, layer_id: Layer, decision: Decision, target: rules.Target, why: []const u8) std.mem.Allocator.Error!Rule {
+    fn rule_of(
+        builder: *Builder,
+        layer_id: Layer,
+        decision: Decision,
+        target: rules.Target,
+        why: []const u8,
+    ) std.mem.Allocator.Error!Rule {
         const arena = builder.arena;
         var rule: Rule = .{
             .decision = decision,
@@ -661,7 +784,7 @@ const Builder = struct {
             .why = try arena.dupe(u8, why),
             .layer = layer_id,
         };
-        rule.text = try std.fmt.allocPrint(arena, "{s} {s} {s}", .{
+        rule.text = try arena.print("{s} {s} {s}", .{
             action.DECISION_WORDS.get(decision),
             action.kind_word(target.kind),
             rule.pattern,
@@ -707,12 +830,18 @@ const Builder = struct {
             const rest = pattern[set.name.len..];
             if (rest.len > 0 and rest[0] != '/') continue;
             if (set.root.len == 0) return;
-            try builder.add_glob(try std.mem.concat(arena, u8, &.{ trim_separator(set.root), if (rest.len > 0) rest else "/**" }));
+            try builder.add_glob(try std.mem.concat(
+                arena,
+                u8,
+                &.{ trim_separator(set.root), if (rest.len > 0) rest else "/**" },
+            ));
             return;
         }
-        for ([_]FloorSet{ .ymir_state, .secrets }) |set| {
-            if (pattern.len < 2 or pattern[0] != '@') continue;
-            if (!std.mem.eql(u8, pattern[1..], @tagName(set))) continue;
+        const floor_set: ?FloorSet = if (pattern.len >= 2 and pattern[0] == '@')
+            std.meta.stringToEnum(FloorSet, pattern[1..])
+        else
+            null;
+        if (floor_set) |set| {
             for (try floor_paths(arena, roots)) |entry| {
                 if (entry.set == set) try builder.add_glob(entry.glob);
             }
@@ -725,7 +854,11 @@ const Builder = struct {
         }
         if (std.mem.startsWith(u8, pattern, "~/")) {
             if (roots.home.len == 0) return;
-            try builder.add_glob(try std.mem.concat(arena, u8, &.{ trim_separator(roots.home), pattern[1..] }));
+            try builder.add_glob(try std.mem.concat(
+                arena,
+                u8,
+                &.{ trim_separator(roots.home), pattern[1..] },
+            ));
             return;
         }
         if (is_absolute(pattern)) {
@@ -734,7 +867,11 @@ const Builder = struct {
         }
         if (roots.workspace.len == 0) return;
         const relative = if (std.mem.startsWith(u8, pattern, "./")) pattern[2..] else pattern;
-        try builder.add_glob(try std.mem.concat(arena, u8, &.{ trim_separator(roots.workspace), "/", trim_separator(relative) }));
+        try builder.add_glob(try std.mem.concat(
+            arena,
+            u8,
+            &.{ trim_separator(roots.workspace), "/", trim_separator(relative) },
+        ));
     }
 
     fn add_glob(builder: *Builder, glob: []const u8) std.mem.Allocator.Error!void {

@@ -13,14 +13,22 @@ const RECORDS_MAX = 4096;
 
 /// The record path; null: it does not fit `buffer`, so that runner has no record.
 fn record_name(buffer: []u8, dir: []const u8, owner: i64, group: i64) ?[:0]const u8 {
-    return std.fmt.bufPrintSentinel(buffer, "{s}/{d}-{d}", .{ dir, owner, group }, 0) catch |err| switch (err) {
+    return std.mem.printSentinel(
+        buffer,
+        "{s}/{d}-{d}",
+        .{ dir, owner, group },
+        0,
+    ) catch |err| switch (err) {
         error.NoSpaceLeft => null,
     };
 }
 
 /// Removes one record; a failure leaves it for the next start and logs.
 fn remove(io: std.Io, folder: std.Io.Dir, name: []const u8) void {
-    folder.deleteFile(io, name) catch |err| std.log.warn("host: the crash record {s} was not removed: {t}", .{ name, err });
+    folder.deleteFile(io, name) catch |err| std.log.warn(
+        "host: the crash record {s} was not removed: {t}",
+        .{ name, err },
+    );
 }
 
 fn self_pid() i64 {
@@ -61,7 +69,11 @@ pub fn add(io: std.Io, dir: []const u8, pid: i64) void {
     if (!IS_POSIX or dir.len == 0 or pid <= 0) return;
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const path = record_name(&buffer, dir, self_pid(), pid) orelse return;
-    const fd = c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, @as(c.mode_t, 0o600));
+    const fd = c.open(
+        path,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        @as(c.mode_t, 0o600),
+    );
     if (fd >= 0) _ = c.close(fd);
 }
 
@@ -81,7 +93,7 @@ pub fn finish(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) void {
     var folder = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return;
     defer folder.close(io);
     var prefix_buffer: [24]u8 = undefined;
-    const prefix = std.fmt.bufPrint(&prefix_buffer, "{d}-", .{self_pid()}) catch return;
+    const prefix = std.mem.print(&prefix_buffer, "{d}-", .{self_pid()}) catch return;
     var iterator = folder.iterate();
     var count: u32 = 0;
     while (count < RECORDS_MAX) : (count += 1) {

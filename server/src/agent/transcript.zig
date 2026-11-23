@@ -48,7 +48,12 @@ pub const Log = struct {
     context: ?*anyopaque = null,
     /// Stores one row; returns its `n`, or null when the row was not stored. `ctx_window`: the
     /// model's context window for an answer, 0 for the other rows.
-    append_fn: ?*const fn (context: ?*anyopaque, at_ms: i64, data: []const u8, ctx_window: u64) ?i64 = null,
+    append_fn: ?*const fn (
+        context: ?*anyopaque,
+        at_ms: i64,
+        data: []const u8,
+        ctx_window: u64,
+    ) ?i64 = null,
     /// Gives the rows to `visit` from the newest back until it returns false. A missing table
     /// has no rows.
     newest_fn: ?*const fn (context: ?*anyopaque, visit: Visit) error{LogFailed}!void = null,
@@ -68,7 +73,13 @@ pub const Mark = struct {
 
 /// The rows of `message`, in `arena`. `calls`: the assistant message before it, whose calls
 /// name the results.
-pub fn rows_of(arena: Allocator, message: Message, calls: ?Message, mark: Mark, at_ms: i64) error{OutOfMemory}![]const []const u8 {
+pub fn rows_of(
+    arena: Allocator,
+    message: Message,
+    calls: ?Message,
+    mark: Mark,
+    at_ms: i64,
+) error{OutOfMemory}![]const []const u8 {
     var rows: std.ArrayList([]const u8) = .empty;
     if (message.role == .assistant) {
         var out: Writer.Allocating = .init(arena);
@@ -89,12 +100,23 @@ pub fn rows_of(arena: Allocator, message: Message, calls: ?Message, mark: Mark, 
         if (blocks[index] == .tool_result) {
             const result = blocks[index].tool_result;
             row_mark.notice = false;
-            write_result(&out.writer, result, name_of(calls, result.call_id), row_mark, at_ms) catch return error.OutOfMemory;
+            write_result(
+                &out.writer,
+                result,
+                name_of(calls, result.call_id),
+                row_mark,
+                at_ms,
+            ) catch return error.OutOfMemory;
             index += 1;
         } else {
             var end = index;
             while (end < blocks.len and blocks[end] != .tool_result) end += 1;
-            write_user(&out.writer, blocks[index..end], row_mark, at_ms) catch return error.OutOfMemory;
+            write_user(
+                &out.writer,
+                blocks[index..end],
+                row_mark,
+                at_ms,
+            ) catch return error.OutOfMemory;
             index = end;
         }
         try rows.append(arena, out.written());
@@ -111,7 +133,8 @@ pub fn rows_of(arena: Allocator, message: Message, calls: ?Message, mark: Mark, 
 fn name_of(calls: ?Message, id: []const u8) []const u8 {
     const message = calls orelse return "";
     for (message.blocks) |block| {
-        if (block == .tool_call and std.mem.eql(u8, block.tool_call.id, id)) return block.tool_call.name;
+        if (block == .tool_call and std.mem.eql(u8, block.tool_call.id, id))
+            return block.tool_call.name;
     }
     return "";
 }
@@ -141,7 +164,13 @@ fn write_user(w: *Writer, blocks: []const Block, mark: Mark, at_ms: i64) Writer.
     try write_tail(w, mark, at_ms);
 }
 
-fn write_result(w: *Writer, result: types.ToolResult, name: []const u8, mark: Mark, at_ms: i64) Writer.Error!void {
+fn write_result(
+    w: *Writer,
+    result: types.ToolResult,
+    name: []const u8,
+    mark: Mark,
+    at_ms: i64,
+) Writer.Error!void {
     try w.writeAll("{\"role\":\"toolResult\",\"content\":[");
     for (result.parts, 0..) |part, index| {
         if (index > 0) try w.writeByte(',');
@@ -161,7 +190,10 @@ fn write_result(w: *Writer, result: types.ToolResult, name: []const u8, mark: Ma
 fn write_tail(w: *Writer, mark: Mark, at_ms: i64) Writer.Error!void {
     if (mark.apart) try w.writeAll(",\"ymirApart\":true");
     if (mark.fold_keep) |keep| try w.print(",\"ymirFoldKeep\":{d}", .{keep});
-    try w.print(",\"timestamp\":{d},\"ymirNotice\":{s}}}", .{ at_ms, if (mark.notice) "true" else "false" });
+    try w.print(",\"timestamp\":{d},\"ymirNotice\":{s}}}", .{ at_ms, if (mark.notice)
+        "true"
+    else
+        "false" });
 }
 
 fn write_block(w: *Writer, block: Block) Writer.Error!void {
@@ -298,7 +330,8 @@ pub fn parse_row(arena: Allocator, text: []const u8, diagnostics: ?*RowDiagnosti
     } else return reader.fail(.not_json);
     if (reader.peek() != null) return reader.fail(.text_after);
     const row_kind = kind orelse return reader.fail(.role_missing);
-    if (row_kind != .tool_result) return .{ .kind = row_kind, .blocks = blocks, .apart = apart, .fold_keep = fold_keep };
+    if (row_kind != .tool_result)
+        return .{ .kind = row_kind, .blocks = blocks, .apart = apart, .fold_keep = fold_keep };
     var parts: std.ArrayList(types.ResultPart) = .empty;
     for (blocks) |block| switch (block) {
         .text => |part| try parts.append(arena, .{ .text = part }),
@@ -306,7 +339,9 @@ pub fn parse_row(arena: Allocator, text: []const u8, diagnostics: ?*RowDiagnosti
         else => {},
     };
     const result = try arena.alloc(Block, 1);
-    result[0] = .{ .tool_result = .{ .call_id = call_id, .parts = parts.items, .is_error = is_error } };
+    result[0] = .{
+        .tool_result = .{ .call_id = call_id, .parts = parts.items, .is_error = is_error },
+    };
     return .{ .kind = .tool_result, .blocks = result, .apart = apart };
 }
 
@@ -331,7 +366,19 @@ const ROLES = std.StaticStringMap(Kind).initComptime(.{
 });
 
 /// The members of a content block that the reader keeps; it skips the others.
-const BlockKey = enum { kind, text, thinking, signature, thinking_signature, redacted, id, name, arguments, data, mime_type };
+const BlockKey = enum {
+    kind,
+    text,
+    thinking,
+    signature,
+    thinking_signature,
+    redacted,
+    id,
+    name,
+    arguments,
+    data,
+    mime_type,
+};
 
 const BLOCK_KEYS = std.StaticStringMap(BlockKey).initComptime(.{
     .{ "type", .kind },
@@ -401,10 +448,11 @@ const Reader = struct {
     }
 
     fn boolean(reader: *Reader) error{BadRow}!bool {
-        const text = try reader.value();
-        if (std.mem.eql(u8, text, "true")) return true;
-        if (std.mem.eql(u8, text, "false")) return false;
-        return reader.fail(.not_flag);
+        const flags = std.StaticStringMap(bool).initComptime(.{
+            .{ "true", true },
+            .{ "false", false },
+        });
+        return flags.get(try reader.value()) orelse reader.fail(.not_flag);
     }
 
     fn integer(reader: *Reader) error{BadRow}!i64 {
@@ -488,7 +536,10 @@ const Reader = struct {
                 .name => name = try reader.string(),
                 // A string holds arguments that were not a JSON object; an object is kept as
                 // its bytes.
-                .arguments => arguments = if (reader.peek() == '"') try reader.string() else try reader.value(),
+                .arguments => arguments = if (reader.peek() == '"')
+                    try reader.string()
+                else
+                    try reader.value(),
                 .data => data = try reader.string(),
                 .mime_type => mime = try reader.string(),
             }
@@ -500,7 +551,10 @@ const Reader = struct {
             .thinking => if (redacted.len > 0)
                 .{ .redacted_thinking = redacted }
             else
-                .{ .thinking = .{ .text = thinking, .signature = if (signature.len > 0) signature else thinking_signature } },
+                .{ .thinking = .{ .text = thinking, .signature = if (signature.len > 0)
+                    signature
+                else
+                    thinking_signature } },
         };
     }
 };
@@ -518,7 +572,11 @@ pub const Assembled = struct {
 };
 
 /// The messages of `rows` (oldest first), after the fold's `note` when there is one.
-pub fn assemble(arena: Allocator, note: ?Stored, rows: []const Stored) error{OutOfMemory}!Assembled {
+pub fn assemble(
+    arena: Allocator,
+    note: ?Stored,
+    rows: []const Stored,
+) error{OutOfMemory}!Assembled {
     var messages: std.ArrayList(Message) = .empty;
     var firsts: std.ArrayList(i64) = .empty;
     const count = rows.len + 1;
@@ -537,7 +595,10 @@ pub fn assemble(arena: Allocator, note: ?Stored, rows: []const Stored) error{Out
             last.blocks = try std.mem.concat(arena, Block, &.{ last.blocks, row.blocks });
             continue;
         }
-        messages.appendAssumeCapacity(.{ .role = if (row.kind == .assistant) .assistant else .user, .blocks = row.blocks });
+        messages.appendAssumeCapacity(.{ .role = if (row.kind == .assistant)
+            .assistant
+        else
+            .user, .blocks = row.blocks });
         firsts.appendAssumeCapacity(stored.n);
         open_user = row.kind != .assistant;
     }
@@ -633,7 +694,11 @@ pub const Loader = struct {
 const testing = std.testing;
 
 /// The rows of `messages` as one store writes them, numbered from 1.
-fn store_rows(arena: Allocator, messages: []const Message, marks: []const Mark) ![]const []const u8 {
+fn store_rows(
+    arena: Allocator,
+    messages: []const Message,
+    marks: []const Mark,
+) ![]const []const u8 {
     var rows: std.ArrayList([]const u8) = .empty;
     for (messages, marks, 0..) |message, mark, index| {
         const calls: ?Message = if (index > 0) messages[index - 1] else null;
@@ -718,7 +783,10 @@ test "agent transcript: a fold row keeps its kept rows; an older note goes; a ba
     for (texts) |entry| {
         const blocks = try arena.alloc(Block, 1);
         blocks[0] = .{ .text = entry.text };
-        try rows.appendSlice(arena, try rows_of(arena, .{ .role = entry.role, .blocks = blocks }, null, entry.mark, 1));
+        try rows.appendSlice(
+            arena,
+            try rows_of(arena, .{ .role = entry.role, .blocks = blocks }, null, entry.mark, 1),
+        );
     }
     var loader: Loader = .{ .arena = arena };
     load_rows(&loader, rows.items);
@@ -728,7 +796,8 @@ test "agent transcript: a fold row keeps its kept rows; an older note goes; a ba
     const loaded = try loader.finish();
     const want = [_][]const u8{ "note 2", "a2", "u3", "a3", "u4" };
     try testing.expectEqual(want.len, loaded.messages.len);
-    for (want, loaded.messages) |text, message| try testing.expectEqualStrings(text, message.blocks[0].text);
+    for (want, loaded.messages) |text, message|
+        try testing.expectEqualStrings(text, message.blocks[0].text);
     // "u3" follows the kept answer, not the older note: it is a message of its own.
     try testing.expectEqual(types.Role.user, loaded.messages[2].role);
 
@@ -739,5 +808,8 @@ test "agent transcript: a fold row keeps its kept rows; an older note goes; a ba
     try testing.expectEqualStrings("not JSON", bad.failure.?.bad_row.problem.describe());
     var diagnostics: RowDiagnostics = .{};
     try testing.expectError(error.BadRow, parse_row(arena, "{\"role\":\"system\"}", &diagnostics));
-    try testing.expectEqualStrings("the role is not user, assistant or toolResult", diagnostics.problem.describe());
+    try testing.expectEqualStrings(
+        "the role is not user, assistant or toolResult",
+        diagnostics.problem.describe(),
+    );
 }

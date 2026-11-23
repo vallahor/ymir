@@ -1,8 +1,9 @@
-//! To-be-closed variables (Lua 5.4 manual §3.3.8). `CallStack.tbc` holds the values of the `<close>` variables and
-//! of the generic-for closing values in scope, in declaration order (one list per coroutine). A
-//! block that ends normally (its end, break, return, goto out) closes the values it declared,
-//! last first, with a nil error (tbc_leave). An error does not close at the block: the code that
-//! catches it closes with the error object, as lua_pcall does (pcall, xpcall, the run's end).
+//! To-be-closed variables (Lua 5.4 manual §3.3.8). `CallStack.tbc` holds the values of the
+//! `<close>` variables and of the generic-for closing values in scope, in declaration order (one
+//! list per coroutine). A block that ends normally (its end, break, return, goto out) closes the
+//! values it declared, last first, with a nil error (tbc_leave). An error does not close at the
+//! block: the code that catches it closes with the error object, as lua_pcall does (pcall, xpcall,
+//! the run's end).
 const std = @import("std");
 const assert = std.debug.assert;
 const value = @import("value.zig");
@@ -38,7 +39,11 @@ pub fn tbc_close(ev: *Eval, base: usize, err: Value, failed: bool) Error!Closed 
         if (ev.unsupported) continue;
         const h = meta.metamethod(ev, v, .close);
         if (h.kind == .nil) {
-            const e = eval.rt_error(ev, eval.current_line(ev), "attempt to call a nil value (metamethod 'close')");
+            const e = eval.rt_error(
+                ev,
+                eval.current_line(ev),
+                "attempt to call a nil value (metamethod 'close')",
+            );
             if (e != error.LuaError) return e;
             out = .{ .err = ev.err, .failed = true };
             continue;

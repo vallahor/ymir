@@ -231,10 +231,29 @@ pub const Key = enum(u8) {
 pub const KEYS: std.EnumArray(Key, Setting) = keys: {
     @setEvalBranchQuota(20_000);
     var keys: std.EnumArray(Key, Setting) = .init(.{
-        .mode = .{ .kind = .choice, .choices = &MODES, .default = "\"auto\"", .layers = ALL, .effect = "The security mode: what asks. read-only denies writes, ask asks for every action that is not a read inside the workspace, auto and full allow all. The shared project file applies it only when it is not wider than the layers below." },
+        .mode = .{
+            .kind = .choice,
+            .choices = &MODES,
+            .default = "\"auto\"",
+            .layers = ALL,
+            .effect = "The security mode: what asks. read-only denies writes, ask asks for " ++
+                "every action that is not a read inside the workspace, auto and full allow " ++
+                "all. The shared project file applies it only when it is not wider than the " ++
+                "layers below.",
+        },
         .model = .{ .kind = .model, .layers = ALL, .effect = "The model a session runs." },
-        .fallback = .{ .kind = .model, .layers = ALL, .effect = "The model to use when model is not usable here." },
-        .thinking = .{ .kind = .choice, .choices = &THINKING_VALUES, .default = "\"adaptive\"", .layers = ALL, .effect = "The thinking level of requests." },
+        .fallback = .{
+            .kind = .model,
+            .layers = ALL,
+            .effect = "The model to use when model is not usable here.",
+        },
+        .thinking = .{
+            .kind = .choice,
+            .choices = &THINKING_VALUES,
+            .default = "\"adaptive\"",
+            .layers = ALL,
+            .effect = "The thinking level of requests.",
+        },
         .context = .{
             .kind = .object,
             .layers = ALL,
@@ -243,32 +262,165 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
                 "summarizes its older steps, at most 85% of the model's window. The environment " ++
                 "variable CTX_AT (the bench's) overrides at in a main session.",
         },
-        .tools_mode = .{ .kind = .choice, .choices = &TOOLS_MODES, .default = "\"all\"", .layers = ALL, .effect = "The tools the provider gets: all sends every tool and codemode, codemode sends codemode alone. The environment variable YMIR_TOOLS overrides it." },
-        .tools_mode_models = .{ .kind = .tools_models, .layers = ALL, .effect = "A model's own tools mode, over tools_mode. A layer replaces the object of the layers below whole." },
-        .sandbox = .{ .kind = .choice, .choices = &SANDBOX_VALUES, .default = "\"on\"", .layers = ALL, .effect = "The OS sandbox around the agent's shells, in every mode. The shared project file may only set it to on." },
-        .sandbox_net = .{ .kind = .choice, .choices = &SANDBOX_NET_VALUES, .default = "\"allowlist\"", .layers = ALL, .effect = "The network of sandboxed shells: off, localhost only, the hosts of net_allow, or open. The shared project file may only narrow it (off < localhost < allowlist < on)." },
-        .net_allow = .{ .kind = .hosts, .layers = NO_SESSION_TRUSTED, .effect = "The hosts sandboxed shells may reach when sandbox_net is allowlist. A leading *. matches every subdomain; no port means ports 80 and 443; :* means every port. The shared project file adds hosts only in a trusted working tree, and only those the user accepted with the trust." },
-        .sandbox_bash = .{ .kind = .choice, .choices = &SANDBOX_BASH_VALUES, .default = "\"all\"", .layers = ALL, .effect = "In ask mode, which sandboxed bash calls run without a card: none, read-only commands, or all. The shared project file may only narrow it (ask < read < all)." },
-        .policy = .{ .kind = .policy, .layers = ALL, .effect = "The security policy rules. Every layer keeps its own rules; the shared project file gives only its deny and ask rules. A bad value fails closed." },
-        .secret_grants = .{ .kind = .paths, .layers = PROJECT_AND_SESSION, .effect = "Hidden paths the user allowed. The project local and session lists add up." },
-        .policy_grants = .{ .kind = .grants, .layers = PROJECT_AND_SESSION, .effect = "Asked actions the user allowed (\"<kind> <target>\"). The project local and session lists add up." },
-        .env = .{ .kind = .object, .layers = NO_SESSION, .effect = "Environment variables for the agent's processes." },
-        .secrets = .{ .kind = .any, .layers = NO_SESSION, .effect = "Secret values the server masks in tool results and spill files; tools do not get them." },
-        .roots_file = .{ .kind = .file, .layers = NO_SESSION, .effect = "The user's library roots file, in place of ~/.ymir/roots.json." },
-        .codemode_stream = .{ .kind = .choice, .choices = &CODEMODE_STREAM_VALUES, .default = "\"on\"", .layers = ALL, .effect = "What a codemode call runs while the model still writes it: on runs each complete statement at once, effects too, while no policy layer is set (under a layer, as reads); reads starts its literal reads early and the rest at the end; off runs it all at the end. The environment variable YMIR_CODEMODE_STREAM overrides it." },
-        .codemode_preferred = .{ .kind = .boolean, .default = "true", .layers = ALL, .effect = "The codemode description starts with the line that prefers codemode for chains of calls, and bash's description ends with one. It is prompt text only: it allows or refuses no tool." },
-        .effort_escalate = .{ .kind = .choice, .choices = &EFFORT_ESCALATE_VALUES, .default = "\"off\"", .layers = ALL, .effect = "After a structured failure, send the next request one effort level up: on where the prompt cache keeps, force always, off never." },
-        .session_start = .{ .kind = .choice, .choices = &SESSION_START_VALUES, .default = "\"launch_folder\"", .layers = PROJECT_TOO, .effect = "Where a new session starts: the folder where ymir was started (or the path given), or the project root (the first folder at or above it with a .git entry)." },
-        .claim_policy = .{ .kind = .any, .layers = PROJECT_TOO, .effect = "How workers claim files." },
+        .tools_mode = .{
+            .kind = .choice,
+            .choices = &TOOLS_MODES,
+            .default = "\"all\"",
+            .layers = ALL,
+            .effect = "The tools the provider gets: all sends every tool and codemode, codemode " ++
+                "sends codemode alone. The environment variable YMIR_TOOLS overrides it.",
+        },
+        .tools_mode_models = .{
+            .kind = .tools_models,
+            .layers = ALL,
+            .effect = "A model's own tools mode, over tools_mode. A layer replaces the object " ++
+                "of the layers below whole.",
+        },
+        .sandbox = .{
+            .kind = .choice,
+            .choices = &SANDBOX_VALUES,
+            .default = "\"on\"",
+            .layers = ALL,
+            .effect = "The OS sandbox around the agent's shells, in every mode. The shared " ++
+                "project file may only set it to on.",
+        },
+        .sandbox_net = .{
+            .kind = .choice,
+            .choices = &SANDBOX_NET_VALUES,
+            .default = "\"allowlist\"",
+            .layers = ALL,
+            .effect = "The network of sandboxed shells: off, localhost only, the hosts of " ++
+                "net_allow, or open. The shared project file may only narrow it (off < " ++
+                "localhost < allowlist < on).",
+        },
+        .net_allow = .{ .kind = .hosts, .layers = NO_SESSION_TRUSTED, .effect = "The hosts " ++
+            "sandboxed shells may reach when sandbox_net is allowlist. A leading *. matches " ++
+            "every subdomain; no port means ports 80 and 443; :* means every port. The shared " ++
+            "project file adds hosts only in a trusted working tree, and only those the user " ++
+            "accepted with the trust." },
+        .sandbox_bash = .{
+            .kind = .choice,
+            .choices = &SANDBOX_BASH_VALUES,
+            .default = "\"all\"",
+            .layers = ALL,
+            .effect = "In ask mode, which sandboxed bash calls run without a card: none, " ++
+                "read-only commands, or all. The shared project file may only narrow it (ask " ++
+                "< read < all).",
+        },
+        .policy = .{ .kind = .policy, .layers = ALL, .effect = "The security policy rules. " ++
+            "Every layer keeps its own rules; the shared project file gives only its deny and " ++
+            "ask rules. A bad value fails closed." },
+        .secret_grants = .{
+            .kind = .paths,
+            .layers = PROJECT_AND_SESSION,
+            .effect = "Hidden paths the user allowed. The project local and session lists add up.",
+        },
+        .policy_grants = .{
+            .kind = .grants,
+            .layers = PROJECT_AND_SESSION,
+            .effect = "Asked actions the user allowed (\"<kind> <target>\"). The project local " ++
+                "and session lists add up.",
+        },
+        .env = .{
+            .kind = .object,
+            .layers = NO_SESSION,
+            .effect = "Environment variables for the agent's processes.",
+        },
+        .secrets = .{
+            .kind = .any,
+            .layers = NO_SESSION,
+            .effect = "Secret values the server masks in tool results and spill files; " ++
+                "tools do not get them.",
+        },
+        .roots_file = .{
+            .kind = .file,
+            .layers = NO_SESSION,
+            .effect = "The user's library roots file, in place of ~/.ymir/roots.json.",
+        },
+        .codemode_stream = .{
+            .kind = .choice,
+            .choices = &CODEMODE_STREAM_VALUES,
+            .default = "\"on\"",
+            .layers = ALL,
+            .effect = "What a codemode call runs while the model still writes it: on runs each " ++
+                "complete statement at once, effects too, while no policy layer is set (under " ++
+                "a layer, as reads); reads starts its literal reads early and the rest at the " ++
+                "end; off runs it all at the end. The environment variable YMIR_CODEMODE_STREA" ++
+                "M overrides it.",
+        },
+        .codemode_preferred = .{
+            .kind = .boolean,
+            .default = "true",
+            .layers = ALL,
+            .effect = "The codemode description starts with the line that prefers codemode for " ++
+                "chains of calls, and bash's description ends with one. It is prompt text " ++
+                "only: it allows or refuses no tool.",
+        },
+        .effort_escalate = .{
+            .kind = .choice,
+            .choices = &EFFORT_ESCALATE_VALUES,
+            .default = "\"off\"",
+            .layers = ALL,
+            .effect = "After a structured failure, send the next request one effort level up: " ++
+                "on where the prompt cache keeps, force always, off never.",
+        },
+        .session_start = .{
+            .kind = .choice,
+            .choices = &SESSION_START_VALUES,
+            .default = "\"launch_folder\"",
+            .layers = PROJECT_TOO,
+            .effect = "Where a new session starts: the folder where ymir was started (or the " ++
+                "path given), or the project root (the first folder at or above it with a " ++
+                ".git entry).",
+        },
+        .claim_policy = .{
+            .kind = .any,
+            .layers = PROJECT_TOO,
+            .effect = "How workers claim files.",
+        },
         .checks = .{ .kind = .any, .layers = PROJECT_TOO, .effect = "The project's checks." },
-        .gate = .{ .kind = .any, .layers = PROJECT_TOO, .effect = "The gate a worker's result passes before a merge." },
-        .share_policy = .{ .kind = .any, .layers = PROJECT_TOO, .effect = "What a shared session may show." },
-        .review_risky = .{ .kind = .choice, .choices = &OFF_ON, .default = "\"off\"", .layers = ALL, .effect = "A risky diff in a worker's report gets an independent review." },
-        .review_model = .{ .kind = .model, .layers = ALL, .effect = "The model of that review; unset: the next model of the worker's provider after its own in the agent's model list, else the worker's own model (the notice says so)." },
-        .review_timeout = .{ .kind = .positive_integer, .default = "15", .layers = ALL, .effect = "Minutes before a review counts as failed." },
-        .languages = .{ .kind = .languages, .layers = ALL, .effect = "What the server knows per language, merged over the built-in list: an entry with a known id replaces the fields it gives, \"remove\": true removes the id, a new id goes first." },
-        .test_parsers = .{ .kind = .test_parsers, .layers = ALL, .effect = "Test-output parsers in Lua by format name, over the bundled ones; null removes a name. Only the global layer may name a .lua file." },
-        .auto_download = .{ .kind = .choice, .choices = &OFF_ON, .default = "\"off\"", .layers = NO_SESSION, .effect = "Install a pinned tree-sitter grammar the first time a file needs it: the server downloads its files and compiles them. Off, nothing downloads or compiles by itself; the grammar stays not installed and its files get the line finder." },
+        .gate = .{
+            .kind = .any,
+            .layers = PROJECT_TOO,
+            .effect = "The gate a worker's result passes before a merge.",
+        },
+        .share_policy = .{
+            .kind = .any,
+            .layers = PROJECT_TOO,
+            .effect = "What a shared session may show.",
+        },
+        .review_risky = .{
+            .kind = .choice,
+            .choices = &OFF_ON,
+            .default = "\"off\"",
+            .layers = ALL,
+            .effect = "A risky diff in a worker's report gets an independent review.",
+        },
+        .review_model = .{ .kind = .model, .layers = ALL, .effect = "The model of that review; " ++
+            "unset: the next model of the worker's provider after its own in the agent's " ++
+            "model list, else the worker's own model (the notice says so)." },
+        .review_timeout = .{
+            .kind = .positive_integer,
+            .default = "15",
+            .layers = ALL,
+            .effect = "Minutes before a review counts as failed.",
+        },
+        .languages = .{ .kind = .languages, .layers = ALL, .effect = "What the server knows per " ++
+            "language, merged over the built-in list: an entry with a known id replaces the " ++
+            "fields it gives, \"remove\": true removes the id, a new id goes first." },
+        .test_parsers = .{ .kind = .test_parsers, .layers = ALL, .effect = "Test-output parsers " ++
+            "in Lua by format name, over the bundled ones; null removes a name. Only the " ++
+            "global layer may name a .lua file." },
+        .auto_download = .{
+            .kind = .choice,
+            .choices = &OFF_ON,
+            .default = "\"off\"",
+            .layers = NO_SESSION,
+            .effect = "Install a pinned tree-sitter grammar the first time a file needs it: the " ++
+                "server downloads its files and compiles them. Off, nothing downloads or " ++
+                "compiles by itself; the grammar stays not installed and its files get the " ++
+                "line finder.",
+        },
         .grammar_offer = .{
             .kind = .choice,
             .choices = &GRAMMAR_OFFER_VALUES,
@@ -278,8 +430,26 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
                 "project's languages when it opens the project. never: no offer card; the " ++
                 "grammars command still shows it.",
         },
-        .search = .{ .kind = .choice, .choices = &SEARCH_VALUES, .default = "\"fff\"", .layers = ALL, .effect = "Where grep and find look for files first: fff, then rg, then the server's own walk. rg starts at rg, builtin uses the walk alone. A backend that is missing or cannot take a search gives way to the next one. Every backend skips the files that .gitignore (in each folder from the project root down) or .git/info/exclude ignores; read and edit still take them by path." },
-        .theme = .{ .kind = .choice, .choices = &THEME_VALUES, .layers = ALL, .effect = "The color theme of the clients. Unset, the terminal client uses terminal (the terminal's own colors) and the window client targino; the window client does not list terminal and shows its default for it." },
+        .search = .{
+            .kind = .choice,
+            .choices = &SEARCH_VALUES,
+            .default = "\"fff\"",
+            .layers = ALL,
+            .effect = "Where grep and find look for files first: fff, then rg, then the " ++
+                "server's own walk. rg starts at rg, builtin uses the walk alone. A backend " ++
+                "that is missing or cannot take a search gives way to the next one. Every " ++
+                "backend skips the files that .gitignore (in each folder from the project " ++
+                "root down) or .git/info/exclude ignores; read and edit still take them by " ++
+                "path.",
+        },
+        .theme = .{
+            .kind = .choice,
+            .choices = &THEME_VALUES,
+            .layers = ALL,
+            .effect = "The color theme of the clients. Unset, the terminal client uses terminal " ++
+                "(the terminal's own colors) and the window client targino; the " ++
+                "window client does not list terminal and shows its default for it.",
+        },
         .claude_attribution = .{
             .kind = .choice,
             .choices = &CLAUDE_ATTRIBUTION_VALUES,
@@ -357,7 +527,10 @@ const testing = std.testing;
 test "settings table: lookups and expect texts" {
     try testing.expectEqualStrings("mode", find("mode").?.name);
     try testing.expect(find("nope") == null);
-    try testing.expectEqualStrings("one of \"read-only\", \"ask\", \"auto\", \"full\"", expect_of(index_of("mode").?));
+    try testing.expectEqualStrings(
+        "one of \"read-only\", \"ask\", \"auto\", \"full\"",
+        expect_of(index_of("mode").?),
+    );
     try testing.expect(layers_of("x").contains(.session));
     try testing.expect(!layers_of("env").contains(.session));
     try testing.expect(!layers_of("env").contains(.project_shared));

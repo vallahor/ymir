@@ -39,7 +39,8 @@ fn wrapped(comptime name: []const u8, comptime inner: Inner) value.Builtin {
     }.call;
 }
 
-const Kind = enum(u8) { int, uint, float, number, double, char, string, zstr, padding, paddalign, nop };
+const Kind =
+    enum(u8) { int, uint, float, number, double, char, string, zstr, padding, paddalign, nop };
 
 const Header = struct {
     little: bool = true,
@@ -58,7 +59,10 @@ const Option = struct { kind: Kind, size: i64 };
 fn pack_num(f: *Format, df: i64) i64 {
     if (f.at >= f.s.len or !std.ascii.isDigit(f.s[f.at])) return df;
     var a: i64 = 0;
-    while (f.at < f.s.len and std.ascii.isDigit(f.s[f.at]) and a <= @divTrunc(std.math.maxInt(i32) - 9, 10)) {
+    while (f.at < f.s.len and std.ascii.isDigit(f.s[f.at]) and a <= @divTrunc(
+        std.math.maxInt(i32) - 9,
+        10,
+    )) {
         a = a * 10 + (f.s[f.at] - '0');
         f.at += 1;
     }
@@ -69,7 +73,12 @@ fn pack_num(f: *Format, df: i64) i64 {
 fn pack_num_limit(ev: *Eval, f: *Format, df: i64) Error!i64 {
     const sz = pack_num(f, df);
     if (sz > PACK_MAXINT or sz <= 0) {
-        return eval.rt_errorf(ev, eval.current_line(ev), "integral size ({d}) out of limits [1,{d}]", .{ sz, PACK_MAXINT });
+        return eval.rt_errorf(
+            ev,
+            eval.current_line(ev),
+            "integral size ({d}) out of limits [1,{d}]",
+            .{ sz, PACK_MAXINT },
+        );
     }
     return sz;
 }
@@ -94,7 +103,11 @@ fn pack_option(ev: *Eval, h: *Header, f: *Format) Error!Option {
         's' => .{ .kind = .string, .size = try pack_num_limit(ev, f, 8) },
         'c' => {
             const n = pack_num(f, -1);
-            if (n == -1) return eval.rt_error(ev, eval.current_line(ev), "missing size for format option 'c'");
+            if (n == -1) return eval.rt_error(
+                ev,
+                eval.current_line(ev),
+                "missing size for format option 'c'",
+            );
             return .{ .kind = .char, .size = n };
         },
         'z' => .{ .kind = .zstr, .size = 0 },
@@ -114,7 +127,12 @@ fn pack_option(ev: *Eval, h: *Header, f: *Format) Error!Option {
             return .{ .kind = .nop, .size = 0 };
         },
         // the option as a code point: a byte over 0x7F is its UTF-8 sequence
-        else => eval.rt_errorf(ev, eval.current_line(ev), "invalid format option '{u}'", .{@as(u21, c)}),
+        else => eval.rt_errorf(
+            ev,
+            eval.current_line(ev),
+            "invalid format option '{u}'",
+            .{@as(u21, c)},
+        ),
     };
 }
 
@@ -125,15 +143,38 @@ fn pack_details(ev: *Eval, h: *Header, total: i64, f: *Format, name: []const u8)
     const o = try pack_option(ev, h, f);
     var alignment = o.size;
     if (o.kind == .paddalign) {
-        if (f.at >= f.s.len) return lib.arg_error(ev, 0, name, "invalid next option for option 'X'");
+        if (f.at >= f.s.len) return lib.arg_error(
+            ev,
+            0,
+            name,
+            "invalid next option for option 'X'",
+        );
         const next = try pack_option(ev, h, f);
         alignment = next.size;
-        if (next.kind == .char or alignment == 0) return lib.arg_error(ev, 0, name, "invalid next option for option 'X'");
+        if (next.kind == .char or alignment == 0) return lib.arg_error(
+            ev,
+            0,
+            name,
+            "invalid next option for option 'X'",
+        );
     }
-    if (alignment <= 1 or o.kind == .char) return .{ .kind = o.kind, .size = o.size, .ntoalign = 0 };
+    if (alignment <= 1 or o.kind == .char) return .{
+        .kind = o.kind,
+        .size = o.size,
+        .ntoalign = 0,
+    };
     if (alignment > h.maxalign) alignment = h.maxalign;
-    if (alignment & (alignment - 1) != 0) return lib.arg_error(ev, 0, name, "format asks for alignment not power of 2");
-    return .{ .kind = o.kind, .size = o.size, .ntoalign = (alignment - (total & (alignment - 1))) & (alignment - 1) };
+    if (alignment & (alignment - 1) != 0) return lib.arg_error(
+        ev,
+        0,
+        name,
+        "format asks for alignment not power of 2",
+    );
+    return .{
+        .kind = o.kind,
+        .size = o.size,
+        .ntoalign = (alignment - (total & (alignment - 1))) & (alignment - 1),
+    };
 }
 
 fn check_number(ev: *Eval, args: []const Value, i: usize, name: []const u8) Error!Value {
@@ -141,7 +182,14 @@ fn check_number(ev: *Eval, args: []const Value, i: usize, name: []const u8) Erro
 }
 
 /// lstrlib.c packint: size bytes of n, the bytes past a lua_Integer's 0xff when negative.
-fn pack_int(ev: *Eval, b: *std.ArrayList(u8), n: u64, little: bool, size: usize, neg: bool) Error!void {
+fn pack_int(
+    ev: *Eval,
+    b: *std.ArrayList(u8),
+    n: u64,
+    little: bool,
+    size: usize,
+    neg: bool,
+) Error!void {
     assert(size <= PACK_MAXINT);
     var buf: [PACK_MAXINT]u8 = undefined;
     var v = n;
@@ -179,13 +227,20 @@ fn str_pack(ev: *Eval, args: []const Value) Error![]const Value {
                 const n = try lib.check_int(ev, args, a, "pack");
                 if (size < INT_SIZE) {
                     const lim = @as(i64, 1) << @intCast(size * 8 - 1);
-                    if (!(-lim <= n and n < lim)) return lib.arg_error(ev, a, "pack", "integer overflow");
+                    if (!(-lim <= n and n < lim)) return lib.arg_error(
+                        ev,
+                        a,
+                        "pack",
+                        "integer overflow",
+                    );
                 }
                 try pack_int(ev, &b, @bitCast(n), h.little, size, n < 0);
             },
             .uint => {
                 const n = try lib.check_int(ev, args, a, "pack");
-                if (size < INT_SIZE and @as(u64, @bitCast(n)) >= @as(u64, 1) << @intCast(size * 8)) {
+                if (size < INT_SIZE and @as(u64, @bitCast(n)) >= @as(u64, 1) << @intCast(
+                    size * 8,
+                )) {
                     return lib.arg_error(ev, a, "pack", "unsigned overflow");
                 }
                 try pack_int(ev, &b, @bitCast(n), h.little, size, false);
@@ -201,7 +256,12 @@ fn str_pack(ev: *Eval, args: []const Value) Error![]const Value {
             .char => {
                 var sbuf: [value.NUMBER_TEXT_MAX]u8 = undefined;
                 const s = try lib.check_str(ev, args, a, "pack", &sbuf);
-                if (s.len > size) return lib.arg_error(ev, a, "pack", "string longer than given size");
+                if (s.len > size) return lib.arg_error(
+                    ev,
+                    a,
+                    "pack",
+                    "string longer than given size",
+                );
                 try b.appendSlice(ev.arena, s);
                 try b.appendNTimes(ev.arena, 0, size - s.len);
             },
@@ -218,7 +278,12 @@ fn str_pack(ev: *Eval, args: []const Value) Error![]const Value {
             .zstr => {
                 var sbuf: [value.NUMBER_TEXT_MAX]u8 = undefined;
                 const s = try lib.check_str(ev, args, a, "pack", &sbuf);
-                if (std.mem.findScalar(u8, s, 0) != null) return lib.arg_error(ev, a, "pack", "string contains zeros");
+                if (std.mem.findScalar(u8, s, 0) != null) return lib.arg_error(
+                    ev,
+                    a,
+                    "pack",
+                    "string contains zeros",
+                );
                 try b.appendSlice(ev.arena, s);
                 try b.append(ev.arena, 0);
                 total += @intCast(s.len + 1);
@@ -240,9 +305,19 @@ fn str_packsize(ev: *Eval, args: []const Value) Error![]const Value {
     var total: i64 = 0;
     while (f.at < f.s.len) {
         const d = try pack_details(ev, &h, total, &f, "packsize");
-        if (d.kind == .string or d.kind == .zstr) return lib.arg_error(ev, 0, "packsize", "variable-length format");
+        if (d.kind == .string or d.kind == .zstr) return lib.arg_error(
+            ev,
+            0,
+            "packsize",
+            "variable-length format",
+        );
         const size = d.size + d.ntoalign;
-        if (total > std.math.maxInt(i32) - size) return lib.arg_error(ev, 0, "packsize", "format result too large");
+        if (total > std.math.maxInt(i32) - size) return lib.arg_error(
+            ev,
+            0,
+            "packsize",
+            "format result too large",
+        );
         total += size;
     }
     return lib.ret1(ev, value.int_value(total));
@@ -268,7 +343,12 @@ fn unpack_int(ev: *Eval, s: []const u8, little: bool, size: usize, signed: bool)
         const mask: u8 = if (signed and @as(i64, @bitCast(res)) < 0) 0xff else 0;
         for (limit..size) |k| {
             if (s[if (little) k else size - 1 - k] != mask) {
-                return eval.rt_errorf(ev, eval.current_line(ev), "{d}-byte integer does not fit into Lua Integer", .{size});
+                return eval.rt_errorf(
+                    ev,
+                    eval.current_line(ev),
+                    "{d}-byte integer does not fit into Lua Integer",
+                    .{size},
+                );
             }
         }
     }
@@ -303,12 +383,20 @@ fn str_unpack(ev: *Eval, args: []const Value) Error![]const Value {
     var out: std.ArrayList(Value) = .empty;
     while (f.at < f.s.len) {
         const d = try pack_details(ev, &h, pos, &f, "unpack");
-        if (d.ntoalign + d.size > ld - pos) return lib.arg_error(ev, 1, "unpack", "data string too short");
+        if (d.ntoalign + d.size > ld - pos) return lib.arg_error(
+            ev,
+            1,
+            "unpack",
+            "data string too short",
+        );
         pos += d.ntoalign;
         const at = data[@intCast(pos)..];
         const size: usize = @intCast(d.size);
         switch (d.kind) {
-            .int, .uint => try out.append(ev.arena, value.int_value(try unpack_int(ev, at, h.little, size, d.kind == .int))),
+            .int, .uint => try out.append(
+                ev.arena,
+                value.int_value(try unpack_int(ev, at, h.little, size, d.kind == .int)),
+            ),
             .float => {
                 const x: f32 = @bitCast(pack_read(4, at, h.little));
                 try out.append(ev.arena, value.float_value(x));
@@ -320,12 +408,23 @@ fn str_unpack(ev: *Eval, args: []const Value) Error![]const Value {
             .char => try out.append(ev.arena, try value.str_copy(&ev.o, ev.arena, at[0..size])),
             .string => {
                 const n = try unpack_int(ev, at, h.little, size, false);
-                if (@as(u64, @bitCast(n)) > @as(u64, @intCast(ld - pos - d.size))) return lib.arg_error(ev, 1, "unpack", "data string too short");
-                try out.append(ev.arena, try value.str_copy(&ev.o, ev.arena, at[size..][0..@intCast(n)]));
+                if (@as(u64, @bitCast(n)) > @as(
+                    u64,
+                    @intCast(ld - pos - d.size),
+                )) return lib.arg_error(ev, 1, "unpack", "data string too short");
+                try out.append(
+                    ev.arena,
+                    try value.str_copy(&ev.o, ev.arena, at[size..][0..@intCast(n)]),
+                );
                 pos += n;
             },
             .zstr => {
-                const n = std.mem.findScalar(u8, at, 0) orelse return lib.arg_error(ev, 1, "unpack", "unfinished string for format 'z'");
+                const n = std.mem.findScalar(u8, at, 0) orelse return lib.arg_error(
+                    ev,
+                    1,
+                    "unpack",
+                    "unfinished string for format 'z'",
+                );
                 try out.append(ev.arena, try value.str_copy(&ev.o, ev.arena, at[0..n]));
                 pos += @intCast(n + 1);
             },

@@ -9,12 +9,12 @@ pub const outcome = @import("outcome.zig");
 pub const outcome_pieces = @import("outcome_pieces.zig");
 pub const cap = @import("cap.zig");
 pub const spill = @import("spill.zig");
-pub const procs = @import("procs.zig");
+pub const Procs = @import("procs.zig");
 pub const bash = @import("bash.zig");
 pub const agent_tools = @import("agent_tools.zig");
 pub const project_notes = @import("project_notes.zig");
 pub const shell_hints = @import("shell_hints.zig");
-pub const Harness = @import("harness.zig").Harness;
+pub const Harness = @import("harness.zig");
 
 test {
     _ = catalog;
@@ -25,9 +25,10 @@ test {
     _ = outcome_pieces;
     _ = cap;
     _ = spill;
-    _ = procs;
+    _ = Procs;
     _ = bash;
     _ = project_notes;
+    _ = shell_hints;
     _ = @import("missing.zig");
     _ = @import("edit_match.zig");
     _ = @import("line_diff.zig");

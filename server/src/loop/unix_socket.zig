@@ -101,7 +101,7 @@ pub fn connect(path: []const u8) ConnectError!Fd {
 }
 
 const testing = std.testing;
-const loop_module = @import("loop.zig");
+const Loop = @import("loop.zig");
 
 test "unix socket: a path over sun_path fails before any system call" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
@@ -121,10 +121,10 @@ test "unix socket: listen, connect and accept on the loop" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buffer: [128]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/s.sock", .{tmp.sub_path});
+    const path = try std.mem.print(&path_buffer, ".zig-cache/tmp/{s}/s.sock", .{tmp.sub_path});
 
     var fake: @import("../clock.zig").FakeClock = .{};
-    var loop = try loop_module.Loop.init(testing.allocator, testing.io, fake.clock(), .{});
+    var loop = try Loop.init(testing.allocator, testing.io, fake.clock(), .{});
     defer loop.deinit();
 
     const listener = try listen(path);
@@ -135,17 +135,17 @@ test "unix socket: listen, connect and accept on the loop" {
 
     const client = try connect(path);
     defer fd_module.close(client);
-    var events: [4]loop_module.Event = undefined;
+    var events: [4]Loop.Event = undefined;
     const ready = try loop.wait(&events, std.time.ns_per_s);
     try testing.expectEqual(@as(usize, 1), ready.len);
-    try testing.expectEqual(@as(loop_module.Token, 1), ready[0].token);
+    try testing.expectEqual(@as(Loop.Token, 1), ready[0].token);
     const server = (try accept(listener)).?;
     defer fd_module.close(server);
 
     try loop.watch_fd(server, .{ .read = true }, 2);
     try testing.expectEqual(@as(isize, 5), c.write(client, "hello", 5));
     const readable = try loop.wait(&events, std.time.ns_per_s);
-    try testing.expectEqual(@as(loop_module.Token, 2), readable[0].token);
+    try testing.expectEqual(@as(Loop.Token, 2), readable[0].token);
     var buffer: [16]u8 = undefined;
     const got = c.read(server, &buffer, buffer.len);
     try testing.expectEqualStrings("hello", buffer[0..@intCast(got)]);

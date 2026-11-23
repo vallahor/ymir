@@ -30,7 +30,7 @@ pub const Ident = struct {
 
     /// `pid:start`.
     pub fn write(ident: Ident, buffer: *[IDENT_BYTES_MAX]u8) []const u8 {
-        return std.fmt.bufPrint(buffer, "{d}:{d}", .{ ident.pid, ident.start }) catch unreachable;
+        return std.mem.print(buffer, "{d}:{d}", .{ ident.pid, ident.start }) catch unreachable;
     }
 };
 
@@ -46,7 +46,13 @@ pub fn parse(text: []const u8) ?Ident {
     return .{ .pid = pid, .start = start };
 }
 
-extern "c" fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: ?*anyopaque, size: c_int) c_int;
+extern "c" fn proc_pidinfo(
+    pid: c_int,
+    flavor: c_int,
+    arg: u64,
+    buffer: ?*anyopaque,
+    size: c_int,
+) c_int;
 
 /// `struct proc_bsdinfo` of <sys/proc_info.h>, the fields up to the start time.
 const BsdInfo = extern struct {
@@ -87,7 +93,7 @@ pub fn identify(io: std.Io, pid: i32) ?Ident {
         .linux => {
             var path_buffer: [32]u8 = undefined;
             // "/proc/" + an i32 (at most 11 bytes) + "/stat" fits in 32 bytes.
-            const path = std.fmt.bufPrint(&path_buffer, "/proc/{d}/stat", .{pid}) catch unreachable;
+            const path = std.mem.print(&path_buffer, "/proc/{d}/stat", .{pid}) catch unreachable;
             var buffer: [STAT_BYTES_MAX]u8 = undefined;
             const text = std.Io.Dir.cwd().readFile(io, path, &buffer) catch return null;
             return .{ .pid = pid, .start = stat_start(text) orelse return null };
@@ -104,7 +110,8 @@ fn stat_start(text: []const u8) ?u64 {
     var index: u32 = 0;
     while (fields.next()) |field| : (index += 1) {
         if (index == 0 and std.mem.eql(u8, field, "Z")) return null;
-        if (index == 19) return std.fmt.parseInt(u64, std.mem.trimEnd(u8, field, "\n"), 10) catch null;
+        if (index == 19)
+            return std.fmt.parseInt(u64, std.mem.trimEnd(u8, field, "\n"), 10) catch null;
     }
     return null;
 }
@@ -171,7 +178,11 @@ pub const OnGone = *const fn () void;
 pub fn watch(io: std.Io, owners: Owners, on_gone: OnGone) std.Thread.SpawnError!void {
     if (owners.gone) return on_gone();
     if (owners.count == 0) return;
-    const thread = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, poll, .{ io, owners, on_gone });
+    const thread = try std.Thread.spawn(
+        .{ .stack_size = 64 * 1024 },
+        poll,
+        .{ io, owners, on_gone },
+    );
     thread.detach();
 }
 
@@ -200,8 +211,13 @@ test "lifeline: parse takes pid:start or pid, and nothing else" {
 }
 
 test "lifeline: the start of a /proc stat line" {
-    try testing.expectEqual(@as(?u64, 777), stat_start("5 (a b) c) S 1 5 5 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 777 100 2\n"));
-    try testing.expect(stat_start("5 (z) Z 1 5 5 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 777 100 2") == null);
+    try testing.expectEqual(
+        @as(?u64, 777),
+        stat_start("5 (a b) c) S 1 5 5 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 777 100 2\n"),
+    );
+    try testing.expect(stat_start(
+        "5 (z) Z 1 5 5 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 777 100 2",
+    ) == null);
     try testing.expect(stat_start("5 (short) S 1") == null);
 }
 
@@ -215,7 +231,7 @@ test "lifeline: this process is alive; another start or a gone owner is not" {
     var buffer: [IDENT_BYTES_MAX]u8 = undefined;
     try env.put(OWNER_ENV, me.write(&buffer));
     var pid_buffer: [16]u8 = undefined;
-    try env.put(HARNESS_ENV, try std.fmt.bufPrint(&pid_buffer, "{d}", .{me.pid}));
+    try env.put(HARNESS_ENV, try std.mem.print(&pid_buffer, "{d}", .{me.pid}));
     const both = owners_of(testing.io, &env, true);
     try testing.expectEqual(@as(u32, 2), both.count);
     try testing.expect(!both.gone);

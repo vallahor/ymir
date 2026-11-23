@@ -120,7 +120,10 @@ fn of_end(arena: std.mem.Allocator, run: Run, parser: Parser) error{OutOfMemory}
     switch (run.stop) {
         .interrupt => return .{ .state = .interrupted, .report = INTERRUPTED },
         .timeout => return .{ .state = .timed_out, .report = TIMED_OUT },
-        .kill => return .{ .state = .killed, .report = try std.fmt.allocPrint(arena, "killed by ymir: {s}", .{if (run.stop_reason.len > 0) run.stop_reason else "stopped"}) },
+        .kill => return .{ .state = .killed, .report = try arena.print(
+            "killed by ymir: {s}",
+            .{if (run.stop_reason.len > 0) run.stop_reason else "stopped"},
+        ) },
         .none => {},
     }
     const machine = if (run.machine != .none) run.machine else machine_of_end(run.end);
@@ -128,11 +131,21 @@ fn of_end(arena: std.mem.Allocator, run: Run, parser: Parser) error{OutOfMemory}
     switch (run.end) {
         .failed_start => |failure| return switch (failure.reason) {
             .not_found => .{ .state = .not_started, .report = "not started: command not found" },
-            .access_denied, .not_executable => .{ .state = .not_started, .report = "not started: permission denied or not executable" },
+            .access_denied, .not_executable => .{
+                .state = .not_started,
+                .report = "not started: permission denied or not executable",
+            },
             .bad_argument, .system_resources => .{ .state = .machine_error, .report = NOT_WATCHED },
         },
-        .signaled => |signal| return .{ .state = .killed, .report = try killed_by(arena, signal, EXIT_SIGNAL_BASE + signal) },
-        .crashed => |code| return .{ .state = .killed, .report = try std.fmt.allocPrint(arena, "killed: crash 0x{X:0>8} ({s})", .{ code, crash_name(code) }) },
+        .signaled => |signal| return .{ .state = .killed, .report = try killed_by(
+            arena,
+            signal,
+            EXIT_SIGNAL_BASE + signal,
+        ) },
+        .crashed => |code| return .{ .state = .killed, .report = try arena.print(
+            "killed: crash 0x{X:0>8} ({s})",
+            .{ code, crash_name(code) },
+        ) },
         .exited => |code| {
             if (code != 0) {
                 if (try exit_cause(arena, code, run.output)) |cause| return cause;
@@ -141,24 +154,43 @@ fn of_end(arena: std.mem.Allocator, run: Run, parser: Parser) error{OutOfMemory}
             const counts = parser.parse(run.output);
             const word = @tagName(state);
             if (counts) |c| {
-                return .{ .state = state, .counts = c, .report = try std.fmt.allocPrint(arena, "{s} (exit {d}): {d} passed, {d} failed, {d} skipped", .{ word, code, c.passed, c.failed, c.skipped }) };
+                return .{ .state = state, .counts = c, .report = try arena.print(
+                    "{s} (exit {d}): {d} passed, {d} failed, {d} skipped",
+                    .{ word, code, c.passed, c.failed, c.skipped },
+                ) };
             }
-            return .{ .state = state, .report = try std.fmt.allocPrint(arena, "{s} (exit {d}): no results found", .{ word, code }) };
+            return .{ .state = state, .report = try arena.print(
+                "{s} (exit {d}): no results found",
+                .{ word, code },
+            ) };
         },
     }
 }
 
 /// What an exit that is not 0 says when the program did not run to its own end; null: a
 /// normal failure.
-pub fn exit_cause(arena: std.mem.Allocator, code: u32, output: []const u8) error{OutOfMemory}!?Outcome {
+pub fn exit_cause(
+    arena: std.mem.Allocator,
+    code: u32,
+    output: []const u8,
+) error{OutOfMemory}!?Outcome {
     assert(code != 0);
     const tail = output[output.len -| SIGN_TAIL_MAX..];
-    if (machine_of_output(tail)) |sign| return .{ .state = .machine_error, .report = machine_report(sign) };
-    if (code == EXIT_NOT_FOUND) return .{ .state = .not_started, .report = "not started: command not found (exit 127)" };
+    if (machine_of_output(tail)) |sign|
+        return .{ .state = .machine_error, .report = machine_report(sign) };
+    if (code == EXIT_NOT_FOUND)
+        return .{ .state = .not_started, .report = "not started: command not found (exit 127)" };
     if (code == EXIT_NOT_EXECUTABLE) {
         // bash's exec of a path that does not exist.
-        if (std.ascii.findIgnoreCase(tail, "no such file") != null) return .{ .state = .not_started, .report = "not started: command not found (exit 126)" };
-        return .{ .state = .not_started, .report = "not started: permission denied or not executable (exit 126)" };
+        if (std.ascii.findIgnoreCase(tail, "no such file") != null)
+            return .{
+                .state = .not_started,
+                .report = "not started: command not found (exit 126)",
+            };
+        return .{
+            .state = .not_started,
+            .report = "not started: permission denied or not executable (exit 126)",
+        };
     }
     if (code > EXIT_SIGNAL_BASE and code <= EXIT_SIGNAL_BASE + SIGNAL_MAX) {
         return .{ .state = .killed, .report = try killed_by(arena, code - EXIT_SIGNAL_BASE, code) };
@@ -167,8 +199,9 @@ pub fn exit_cause(arena: std.mem.Allocator, code: u32, output: []const u8) error
 }
 
 fn killed_by(arena: std.mem.Allocator, signal: u32, exit: u32) error{OutOfMemory}![]const u8 {
-    if (signal_name(signal)) |name| return std.fmt.allocPrint(arena, "killed by signal SIG{s} (exit {d})", .{ name, exit });
-    return std.fmt.allocPrint(arena, "killed by signal signal {d} (exit {d})", .{ signal, exit });
+    if (signal_name(signal)) |name|
+        return arena.print("killed by signal SIG{s} (exit {d})", .{ name, exit });
+    return arena.print("killed by signal signal {d} (exit {d})", .{ signal, exit });
 }
 
 /// The last `count` lines of `output`, its outer blank space trimmed.
@@ -350,34 +383,151 @@ fn expect_outcome(state: State, report: []const u8, counts: ?Counts, run: Run) !
 }
 
 test "harness outcome: only passed and failed carry counts" {
-    try expect_outcome(.passed, "passed (exit 0): 16 passed, 0 failed, 0 skipped", .{ .passed = 16 }, .{ .end = .{ .exited = 0 }, .output = "Build Summary: 4/4 steps succeeded; 16/16 tests passed\n" });
-    try expect_outcome(.failed, "failed (exit 1): 3 passed, 1 failed, 2 skipped", .{ .passed = 3, .failed = 1, .skipped = 2 }, .{ .end = .{ .exited = 1 }, .output = "x\n3 passed; 2 skipped; 1 failed.\n" });
-    try expect_outcome(.passed, "passed (exit 0): no results found", null, .{ .end = .{ .exited = 0 }, .output = "ok\n" });
-    try expect_outcome(.failed, "failed (exit 2): no results found", null, .{ .end = .{ .exited = 2 }, .output = "error: x\n" });
+    try expect_outcome(
+        .passed,
+        "passed (exit 0): 16 passed, 0 failed, 0 skipped",
+        .{ .passed = 16 },
+        .{
+            .end = .{ .exited = 0 },
+            .output = "Build Summary: 4/4 steps succeeded; 16/16 tests passed\n",
+        },
+    );
+    try expect_outcome(
+        .failed,
+        "failed (exit 1): 3 passed, 1 failed, 2 skipped",
+        .{ .passed = 3, .failed = 1, .skipped = 2 },
+        .{ .end = .{ .exited = 1 }, .output = "x\n3 passed; 2 skipped; 1 failed.\n" },
+    );
+    try expect_outcome(
+        .passed,
+        "passed (exit 0): no results found",
+        null,
+        .{ .end = .{ .exited = 0 }, .output = "ok\n" },
+    );
+    try expect_outcome(
+        .failed,
+        "failed (exit 2): no results found",
+        null,
+        .{ .end = .{ .exited = 2 }, .output = "error: x\n" },
+    );
     // A stop wins over output that looks like counts.
-    try expect_outcome(.timed_out, "timed out (the check's time limit passed)", null, .{ .end = .{ .signaled = 9 }, .stop = .timeout, .timeout_s = 5, .output = "1 passed\n" });
-    try expect_outcome(.interrupted, "interrupted (cancelled by the user or a steer)", null, .{ .end = .{ .signaled = 15 }, .stop = .interrupt });
-    try expect_outcome(.killed, "killed by ymir: job kill", null, .{ .end = .{ .signaled = 15 }, .stop = .kill, .stop_reason = "job kill" });
-    try expect_outcome(.killed, "killed by signal SIGKILL (exit 137)", null, .{ .end = .{ .signaled = 9 } });
-    try expect_outcome(.killed, "killed by signal SIGKILL (exit 137)", null, .{ .end = .{ .exited = 137 } });
-    try expect_outcome(.killed, "killed by signal signal 7 (exit 135)", null, .{ .end = .{ .exited = 135 } });
-    try expect_outcome(.killed, "killed: crash 0xC0000005 (access violation)", null, .{ .end = .{ .crashed = 0xC0000005 } });
-    try expect_outcome(.not_started, "not started: command not found (exit 127)", null, .{ .end = .{ .exited = 127 } });
-    try expect_outcome(.not_started, "not started: command not found (exit 126)", null, .{ .end = .{ .exited = 126 }, .output = "bash: ./gone: No such file or directory\n" });
-    try expect_outcome(.not_started, "not started: permission denied or not executable (exit 126)", null, .{ .end = .{ .exited = 126 } });
-    try expect_outcome(.not_started, "not started: command not found", null, .{ .end = .{ .failed_start = .{ .reason = .not_found, .code = 2 } } });
-    try expect_outcome(.not_started, "not started: permission denied or not executable", null, .{ .end = .{ .failed_start = .{ .reason = .access_denied, .code = 13 } } });
-    try expect_outcome(.machine_error, "machine problem: the process could not be started or watched", null, .{ .end = .{ .failed_start = .{ .reason = .bad_argument, .code = 0 } } });
-    try expect_outcome(.machine_error, "machine problem: disk full (no space left on device)", null, .{ .end = .{ .exited = 1 }, .output = "write: No space left on device\n" });
-    try expect_outcome(.machine_error, "machine problem: disk full (no space left on device)", null, .{ .end = .{ .exited = 0 }, .machine = .disk_full });
-    try expect_outcome(.machine_error, "machine problem: out of memory", null, .{ .end = .{ .exited = 1 }, .output = "Traceback\nMemoryError\n" });
-    try expect_outcome(.machine_error, "machine problem: out of memory", null, .{ .end = .{ .exited = 0 }, .machine = .out_of_memory });
+    try expect_outcome(
+        .timed_out,
+        "timed out (the check's time limit passed)",
+        null,
+        .{ .end = .{ .signaled = 9 }, .stop = .timeout, .timeout_s = 5, .output = "1 passed\n" },
+    );
+    try expect_outcome(
+        .interrupted,
+        "interrupted (cancelled by the user or a steer)",
+        null,
+        .{ .end = .{ .signaled = 15 }, .stop = .interrupt },
+    );
+    try expect_outcome(
+        .killed,
+        "killed by ymir: job kill",
+        null,
+        .{ .end = .{ .signaled = 15 }, .stop = .kill, .stop_reason = "job kill" },
+    );
+    try expect_outcome(
+        .killed,
+        "killed by signal SIGKILL (exit 137)",
+        null,
+        .{ .end = .{ .signaled = 9 } },
+    );
+    try expect_outcome(
+        .killed,
+        "killed by signal SIGKILL (exit 137)",
+        null,
+        .{ .end = .{ .exited = 137 } },
+    );
+    try expect_outcome(
+        .killed,
+        "killed by signal signal 7 (exit 135)",
+        null,
+        .{ .end = .{ .exited = 135 } },
+    );
+    try expect_outcome(
+        .killed,
+        "killed: crash 0xC0000005 (access violation)",
+        null,
+        .{ .end = .{ .crashed = 0xC0000005 } },
+    );
+    try expect_outcome(
+        .not_started,
+        "not started: command not found (exit 127)",
+        null,
+        .{ .end = .{ .exited = 127 } },
+    );
+    try expect_outcome(
+        .not_started,
+        "not started: command not found (exit 126)",
+        null,
+        .{ .end = .{ .exited = 126 }, .output = "bash: ./gone: No such file or directory\n" },
+    );
+    try expect_outcome(
+        .not_started,
+        "not started: permission denied or not executable (exit 126)",
+        null,
+        .{ .end = .{ .exited = 126 } },
+    );
+    try expect_outcome(
+        .not_started,
+        "not started: command not found",
+        null,
+        .{ .end = .{ .failed_start = .{ .reason = .not_found, .code = 2 } } },
+    );
+    try expect_outcome(
+        .not_started,
+        "not started: permission denied or not executable",
+        null,
+        .{ .end = .{ .failed_start = .{ .reason = .access_denied, .code = 13 } } },
+    );
+    try expect_outcome(
+        .machine_error,
+        "machine problem: the process could not be started or watched",
+        null,
+        .{ .end = .{ .failed_start = .{ .reason = .bad_argument, .code = 0 } } },
+    );
+    try expect_outcome(
+        .machine_error,
+        "machine problem: disk full (no space left on device)",
+        null,
+        .{ .end = .{ .exited = 1 }, .output = "write: No space left on device\n" },
+    );
+    try expect_outcome(
+        .machine_error,
+        "machine problem: disk full (no space left on device)",
+        null,
+        .{ .end = .{ .exited = 0 }, .machine = .disk_full },
+    );
+    try expect_outcome(
+        .machine_error,
+        "machine problem: out of memory",
+        null,
+        .{ .end = .{ .exited = 1 }, .output = "Traceback\nMemoryError\n" },
+    );
+    try expect_outcome(
+        .machine_error,
+        "machine problem: out of memory",
+        null,
+        .{ .end = .{ .exited = 0 }, .machine = .out_of_memory },
+    );
 }
 
 test "harness outcome: a check after a stopped one is not launched" {
-    try testing.expectEqualStrings("not started: an earlier check timed out", not_launched(.timed_out).report);
-    try testing.expectEqualStrings("not started: an earlier check was interrupted", not_launched(.interrupted).report);
-    try testing.expectEqualStrings("not started: an earlier check failed", not_launched(.machine_error).report);
+    try testing.expectEqualStrings(
+        "not started: an earlier check timed out",
+        not_launched(.timed_out).report,
+    );
+    try testing.expectEqualStrings(
+        "not started: an earlier check was interrupted",
+        not_launched(.interrupted).report,
+    );
+    try testing.expectEqualStrings(
+        "not started: an earlier check failed",
+        not_launched(.machine_error).report,
+    );
     try testing.expectEqual(State.not_started, not_launched(.timed_out).state);
 }
 
@@ -387,10 +537,21 @@ test "harness outcome: a run that did not end on its own keeps its last 10 outpu
     const arena = arena_state.allocator();
     var output: std.ArrayList(u8) = .empty;
     for (1..16) |n| try output.print(arena, "line {d}\n", .{n});
-    const timed = try of(arena, .{ .end = .{ .signaled = 9 }, .stop = .timeout, .output = output.items }, Parser.words);
-    try testing.expectEqual(NOT_RAN_LINES, @as(u32, @intCast(std.mem.countScalar(u8, timed.last_output, '\n') + 1)));
+    const timed = try of(
+        arena,
+        .{ .end = .{ .signaled = 9 }, .stop = .timeout, .output = output.items },
+        Parser.words,
+    );
+    try testing.expectEqual(
+        NOT_RAN_LINES,
+        @as(u32, @intCast(std.mem.countScalar(u8, timed.last_output, '\n') + 1)),
+    );
     try testing.expect(std.mem.startsWith(u8, timed.last_output, "line 6\n"));
     try testing.expect(std.mem.endsWith(u8, timed.last_output, "line 15"));
-    const passed = try of(arena, .{ .end = .{ .exited = 0 }, .output = output.items }, Parser.words);
+    const passed = try of(
+        arena,
+        .{ .end = .{ .exited = 0 }, .output = output.items },
+        Parser.words,
+    );
     try testing.expectEqualStrings("", passed.last_output);
 }

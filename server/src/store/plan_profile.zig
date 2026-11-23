@@ -93,7 +93,7 @@ test "plan profile: a saved row reads back read-only, a read-only save is refuse
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(
+    const path = try std.mem.printSentinel(
         &buffer,
         ".zig-cache/tmp/{s}/project.db",
         .{&tmp.sub_path},

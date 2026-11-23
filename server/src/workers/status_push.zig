@@ -3,6 +3,10 @@
 //! state, what it waits for, its limit hold, its plan step, an unanswered call to this agent,
 //! idle too long). A child seen for the first time gets no line: its start told it. An ended
 //! child gets none: its end mail tells it.
+//!
+//! The push state of one agent.
+
+const Push = @This();
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -11,6 +15,15 @@ const planner = @import("planner.zig");
 const Run = @import("run.zig").Run;
 
 const Db = db_module.Db;
+
+gpa: Allocator,
+/// The agent: its run id, or `sup:<session>`.
+me: []const u8,
+/// Wall ms of the last read; null: none yet.
+pushed_at_ms: ?i64 = null,
+/// The signature of each live child at the last push; the keys are owned.
+pushed: std.StringHashMapUnmanaged(u64) = .empty,
+
 pub const Error = db_module.Error || planner.Error;
 
 /// A push reads the rows at most this often.
@@ -31,7 +44,13 @@ pub const Child = struct { text: []const u8, signature: u64 };
 
 /// The status of `run`: `step` its plan step's state (null: no step), `open_call` the id of
 /// its unanswered call to this agent (0: none).
-pub fn child_status(arena: Allocator, run: *const Run, step: ?planner.StepState, open_call: i64, now_ms: i64) Allocator.Error!Child {
+pub fn child_status(
+    arena: Allocator,
+    run: *const Run,
+    step: ?planner.StepState,
+    open_call: i64,
+    now_ms: i64,
+) Allocator.Error!Child {
     var text: std.ArrayList(u8) = .empty;
     try text.appendSlice(arena, @tagName(run.state));
     if (run.state == .sleeping) switch (run.wait_kind) {
@@ -42,21 +61,34 @@ pub fn child_status(arena: Allocator, run: *const Run, step: ?planner.StepState,
             if (run.wait_arg.len > 0) try text.print(arena, " {s}", .{run.wait_arg});
         },
     };
-    if (run.state == .queued and run.held != .none) try text.print(arena, " · held by the {t} limit", .{run.held});
+    if (run.state == .queued and
+        run.held != .none) try text.print(arena, " · held by the {t} limit", .{run.held});
     if (step) |state| {
         if (state != .active) try text.print(arena, " · step {d} {t}", .{ run.step, state });
     }
-    if (open_call != 0) try text.print(arena, " · asks you #{d} (msg reply id={d})", .{ open_call, open_call });
-    const idle = run.state == .running and (run.stalled or (run.heard_ms > 0 and now_ms - run.heard_ms > IDLE_MS));
+    if (open_call != 0)
+        try text.print(arena, " · asks you #{d} (msg reply id={d})", .{ open_call, open_call });
+    const idle = run.state == .running and (run.stalled or (run.heard_ms > 0 and
+        now_ms - run.heard_ms > IDLE_MS));
     if (idle) {
         if (run.heard_ms > 0) {
-            try text.print(arena, " · idle {d} min", .{@divFloor(@max(now_ms - run.heard_ms, 0), MS_PER_MIN)});
+            try text.print(
+                arena,
+                " · idle {d} min",
+                .{@divFloor(@max(now_ms - run.heard_ms, 0), MS_PER_MIN)},
+            );
         } else {
             try text.appendSlice(arena, " · idle");
         }
     }
     var hasher: std.hash.Wyhash = .init(0);
-    for ([_][]const u8{ @tagName(run.state), @tagName(run.wait_kind), run.wait_arg, @tagName(run.held), if (step) |state| @tagName(state) else "-" }) |part| {
+    for ([_][]const u8{
+        @tagName(run.state),
+        @tagName(run.wait_kind),
+        run.wait_arg,
+        @tagName(run.held),
+        if (step) |state| @tagName(state) else "-",
+    }) |part| {
         hasher.update(part);
         hasher.update("|");
     }
@@ -67,7 +99,8 @@ pub fn child_status(arena: Allocator, run: *const Run, step: ?planner.StepState,
 
 /// A run id `yw_` and 16 hex digits as shown: `yw_` and its first 6 digits. Other ids as they are.
 pub fn short_id(id: []const u8) []const u8 {
-    if (id.len != RUN_ID_PREFIX.len + RUN_ID_HEX or !std.mem.startsWith(u8, id, RUN_ID_PREFIX)) return id;
+    if (id.len != RUN_ID_PREFIX.len + RUN_ID_HEX or
+        !std.mem.startsWith(u8, id, RUN_ID_PREFIX)) return id;
     for (id[RUN_ID_PREFIX.len..]) |c| {
         if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return id;
     }
@@ -116,7 +149,12 @@ fn open_call_of(calls: []const db_module.OpenCall, id: []const u8) i64 {
 
 /// The state of `run`'s plan step; null: no step, no planner.db, or no such plan or step.
 /// `plans` keeps each plan read in this push.
-fn step_of(arena: Allocator, planner_db: ?Db, plans: *std.AutoHashMapUnmanaged(i64, ?planner.Plan), run: *const Run) Error!?planner.StepState {
+fn step_of(
+    arena: Allocator,
+    planner_db: ?Db,
+    plans: *std.AutoHashMapUnmanaged(i64, ?planner.Plan),
+    run: *const Run,
+) Error!?planner.StepState {
     const db = planner_db orelse return null;
     if (run.plan == 0 or run.step == 0) return null;
     const slot = try plans.getOrPut(arena, run.plan);
@@ -126,76 +164,71 @@ fn step_of(arena: Allocator, planner_db: ?Db, plans: *std.AutoHashMapUnmanaged(i
     return plan.steps[run.step - 1].state;
 }
 
-/// The push state of one agent.
-pub const Push = struct {
-    gpa: Allocator,
-    /// The agent: its run id, or `sup:<session>`.
-    me: []const u8,
-    /// Wall ms of the last read; null: none yet.
-    pushed_at_ms: ?i64 = null,
-    /// The signature of each live child at the last push; the keys are owned.
-    pushed: std.StringHashMapUnmanaged(u64) = .empty,
+pub fn deinit(push: *Push) void {
+    var keys = push.pushed.keyIterator();
+    while (keys.next()) |key| push.gpa.free(key.*);
+    push.pushed.deinit(push.gpa);
+    push.* = undefined;
+}
 
-    pub fn deinit(push: *Push) void {
-        var keys = push.pushed.keyIterator();
-        while (keys.next()) |key| push.gpa.free(key.*);
-        push.pushed.deinit(push.gpa);
-        push.* = undefined;
+/// The status lines of the children that changed since the last push; "" when none
+/// changed or the last read is less than PUSH_MS ago.
+pub fn lines(push: *Push, arena: Allocator, db: Db, planner_db: ?Db, now_ms: i64) Error![]const u8 {
+    if (push.pushed_at_ms) |at| {
+        if (now_ms - at < PUSH_MS) return "";
     }
-
-    /// The status lines of the children that changed since the last push; "" when none
-    /// changed or the last read is less than PUSH_MS ago.
-    pub fn lines(push: *Push, arena: Allocator, db: Db, planner_db: ?Db, now_ms: i64) Error![]const u8 {
-        if (push.pushed_at_ms) |at| {
-            if (now_ms - at < PUSH_MS) return "";
-        }
-        push.pushed_at_ms = now_ms;
-        const runs = try children(arena, db, push.me);
-        if (runs.len == 0 and push.pushed.count() == 0) return "";
-        const calls = try db_module.calls_open(db, arena, push.me);
-        var plans: std.AutoHashMapUnmanaged(i64, ?planner.Plan) = .empty;
-        var seen: std.StringHashMapUnmanaged(void) = .empty;
-        var out: std.ArrayList(u8) = .empty;
-        var shown: u32 = 0;
-        var more: u32 = 0;
-        for (runs) |*run| {
-            try seen.put(arena, run.id, {});
-            const child = try child_status(arena, run, try step_of(arena, planner_db, &plans, run), open_call_of(calls, run.id), now_ms);
-            const slot = try push.pushed.getOrPut(push.gpa, run.id);
-            if (!slot.found_existing) {
-                slot.key_ptr.* = push.gpa.dupe(u8, run.id) catch |err| {
-                    _ = push.pushed.remove(run.id);
-                    return err;
-                };
-                slot.value_ptr.* = child.signature;
-                continue;
-            }
-            if (slot.value_ptr.* == child.signature) continue;
+    push.pushed_at_ms = now_ms;
+    const runs = try children(arena, db, push.me);
+    if (runs.len == 0 and push.pushed.count() == 0) return "";
+    const calls = try db_module.calls_open(db, arena, push.me);
+    var plans: std.AutoHashMapUnmanaged(i64, ?planner.Plan) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var out: std.ArrayList(u8) = .empty;
+    var shown: u32 = 0;
+    var more: u32 = 0;
+    for (runs) |*run| {
+        try seen.put(arena, run.id, {});
+        const child = try child_status(
+            arena,
+            run,
+            try step_of(arena, planner_db, &plans, run),
+            open_call_of(calls, run.id),
+            now_ms,
+        );
+        const slot = try push.pushed.getOrPut(push.gpa, run.id);
+        if (!slot.found_existing) {
+            slot.key_ptr.* = push.gpa.dupe(u8, run.id) catch |err| {
+                _ = push.pushed.remove(run.id);
+                return err;
+            };
             slot.value_ptr.* = child.signature;
-            if (shown == PUSH_LINES) {
-                more += 1;
-                continue;
-            }
-            shown += 1;
-            if (out.items.len > 0) try out.append(arena, '\n');
-            try out.appendSlice(arena, try status_line(arena, run, child.text));
+            continue;
         }
-        var gone: std.ArrayList([]const u8) = .empty;
-        var keys = push.pushed.keyIterator();
-        while (keys.next()) |key| {
-            if (!seen.contains(key.*)) try gone.append(arena, key.*);
+        if (slot.value_ptr.* == child.signature) continue;
+        slot.value_ptr.* = child.signature;
+        if (shown == PUSH_LINES) {
+            more += 1;
+            continue;
         }
-        for (gone.items) |key| {
-            _ = push.pushed.remove(key);
-            push.gpa.free(key);
-        }
-        if (more > 0) {
-            if (out.items.len > 0) try out.append(arena, '\n');
-            try out.print(arena, "[ymir status] {d} more changed: children{{}} lists them", .{more});
-        }
-        return out.items;
+        shown += 1;
+        if (out.items.len > 0) try out.append(arena, '\n');
+        try out.appendSlice(arena, try status_line(arena, run, child.text));
     }
-};
+    var gone: std.ArrayList([]const u8) = .empty;
+    var keys = push.pushed.keyIterator();
+    while (keys.next()) |key| {
+        if (!seen.contains(key.*)) try gone.append(arena, key.*);
+    }
+    for (gone.items) |key| {
+        _ = push.pushed.remove(key);
+        push.gpa.free(key);
+    }
+    if (more > 0) {
+        if (out.items.len > 0) try out.append(arena, '\n');
+        try out.print(arena, "[ymir status] {d} more changed: children{{}} lists them", .{more});
+    }
+    return out.items;
+}
 
 // ---- tests --------------------------------------------------------------------------------
 
@@ -225,10 +258,20 @@ test "status push: a child seen first gets no line, a change one line, no change
     // Another agent's child is not this agent's.
     try put(db, .{ .id = "yw_b", .parent = "sup:s_2", .state = .running });
     try testing.expectEqualStrings("", try push.lines(arena, db, null, 10_000));
-    try put(db, .{ .id = "yw_0123456789abcdef", .parent = ME, .name = "fixer", .state = .sleeping, .wait_kind = .reply, .wait_arg = "7" });
+    try put(db, .{
+        .id = "yw_0123456789abcdef",
+        .parent = ME,
+        .name = "fixer",
+        .state = .sleeping,
+        .wait_kind = .reply,
+        .wait_arg = "7",
+    });
     // Too soon after the last read.
     try testing.expectEqualStrings("", try push.lines(arena, db, null, 10_000 + PUSH_MS - 1));
-    try testing.expectEqualStrings("[ymir status] fixer (yw_012345): sleeping · waits for the answer to #7", try push.lines(arena, db, null, 20_000));
+    try testing.expectEqualStrings(
+        "[ymir status] fixer (yw_012345): sleeping · waits for the answer to #7",
+        try push.lines(arena, db, null, 20_000),
+    );
     try testing.expectEqualStrings("", try push.lines(arena, db, null, 30_000));
 }
 
@@ -240,16 +283,33 @@ test "status push: the step, the hold, the call to this agent and idle are in th
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const plan = (try planner.create(planner_db, "/p", "s_1", "Plan", "", &.{ .{ .title = "a" }, .{ .title = "b" } }, 10)).ok;
+    const plan = (try planner.create(
+        planner_db,
+        "/p",
+        "s_1",
+        "Plan",
+        "",
+        &.{ .{ .title = "a" }, .{ .title = "b" } },
+        10,
+    )).ok;
     var push: Push = .{ .gpa = testing.allocator, .me = ME };
     defer push.deinit();
-    try put(db, .{ .id = "yw_s", .parent = ME, .state = .running, .plan = plan, .step = 2, .heard_ms = 1 });
+    try put(
+        db,
+        .{ .id = "yw_s", .parent = ME, .state = .running, .plan = plan, .step = 2, .heard_ms = 1 },
+    );
     try put(db, .{ .id = "yw_q", .parent = ME, .state = .queued });
     _ = try push.lines(arena, db, planner_db, 1000);
     const now = 1 + IDLE_MS + 3 * MS_PER_MIN;
     try put(db, .{ .id = "yw_q", .parent = ME, .state = .queued, .held = .session });
-    const call = try db_module.mail_send(db, .{ .sender = "yw_s", .recipient = ME, .text = "which one?", .call = true }, 5);
-    const want = try arena.print("[ymir status] yw_q: queued · held by the session limit\n[ymir status] yw_s: running · step 2 todo · asks you #{d} (msg reply id={d}) · idle 8 min", .{ call, call });
+    const call = try db_module.mail_send(
+        db,
+        .{ .sender = "yw_s", .recipient = ME, .text = "which one?", .call = true },
+        5,
+    );
+    const want = try arena.print("[ymir status] yw_q: queued · held by the session limit\n" ++
+        "[ymir status] yw_s: running · step 2 todo · asks you #{d} (msg reply id={d}) · idle " ++
+        "8 min", .{ call, call });
     try testing.expectEqualStrings(want, try push.lines(arena, db, planner_db, now));
 }
 
@@ -267,7 +327,11 @@ test "status push: past the lines of one push one line counts the rest; an ended
     for (ids) |id| try put(db, .{ .id = id, .parent = ME, .state = .sleeping });
     const text = try push.lines(arena, db, null, PUSH_MS);
     try testing.expectEqual(PUSH_LINES + 1, std.mem.count(u8, text, "\n") + 1);
-    try testing.expect(std.mem.endsWith(u8, text, "\n[ymir status] 2 more changed: children{} lists them"));
+    try testing.expect(std.mem.endsWith(
+        u8,
+        text,
+        "\n[ymir status] 2 more changed: children{} lists them",
+    ));
     // An ended child gets no line and leaves the push state.
     try put(db, .{ .id = "yw_1", .parent = ME, .state = .done });
     try testing.expectEqualStrings("", try push.lines(arena, db, null, 2 * PUSH_MS));

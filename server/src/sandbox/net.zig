@@ -24,11 +24,16 @@ pub const Entry = struct {
     port: Port = .web,
 
     pub fn host(entry: *const Entry) []const u8 {
+        assert(entry.host_len <= entry.host_buffer.len);
         return entry.host_buffer[0..entry.host_len];
     }
 };
 
 pub const HOST_MAX = 253;
+
+comptime {
+    assert(HOST_MAX <= std.math.maxInt(u8));
+}
 /// The most entries of one effective list (the defaults and every layer's `net_allow`).
 pub const ENTRIES_MAX = 512;
 
@@ -109,6 +114,7 @@ pub fn parse_entry(text: []const u8) ?Entry {
     }
     for (host, 0..) |c, i| entry.host_buffer[i] = std.ascii.toLower(c);
     entry.host_len = @intCast(host.len);
+    assert(entry.host().len == host.len);
     return entry;
 }
 
@@ -116,10 +122,12 @@ pub fn parse_entry(text: []const u8) ?Entry {
 /// Null when it does not fit.
 pub fn normal_host(buffer: *[HOST_MAX]u8, host: []const u8) ?[]const u8 {
     var text = host;
-    if (text.len >= 2 and text[0] == '[' and text[text.len - 1] == ']') text = text[1 .. text.len - 1];
+    if (text.len >= 2 and text[0] == '[' and text[text.len - 1] == ']')
+        text = text[1 .. text.len - 1];
     if (text.len > 0 and text[text.len - 1] == '.') text = text[0 .. text.len - 1];
     if (text.len == 0 or text.len > HOST_MAX) return null;
     for (text, 0..) |c, i| buffer[i] = std.ascii.toLower(c);
+    assert(text.len <= buffer.len);
     return buffer[0..text.len];
 }
 
@@ -168,7 +176,11 @@ pub const Allowlist = struct {
 
     /// Adds the entries of one layer's `net_allow` texts; a text that is not an entry is
     /// skipped (the settings write check refuses it before it is stored).
-    pub fn add_texts(list: *Allowlist, gpa: std.mem.Allocator, texts: []const []const u8) Error!void {
+    pub fn add_texts(
+        list: *Allowlist,
+        gpa: std.mem.Allocator,
+        texts: []const []const u8,
+    ) Error!void {
         for (texts) |text| {
             const entry = parse_entry(text) orelse continue;
             try list.add(gpa, entry);
@@ -220,7 +232,10 @@ pub fn decide(list: *const Allowlist, inputs: Inputs, host: []const u8, port: u1
     switch (inputs.mode) {
         .off, .localhost => return .{ .decision = .deny, .reason = .closed },
         // The open network does not use the proxy; a connection that comes anyway goes on.
-        .on => return .{ .decision = inputs.rule orelse .allow, .reason = if (inputs.rule != null) .rule else .on_list },
+        .on => return .{ .decision = inputs.rule orelse .allow, .reason = if (inputs.rule != null)
+            .rule
+        else
+            .on_list },
         .allowlist => {},
     }
     if (inputs.rule) |decision| return .{ .decision = decision, .reason = .rule };
@@ -230,13 +245,29 @@ pub fn decide(list: *const Allowlist, inputs: Inputs, host: []const u8, port: u1
 
 /// The line a refused connection gets (the HTTP 403 body and the hint): it names the host and
 /// the way to add it.
-pub fn write_refusal(w: *std.Io.Writer, host: []const u8, port: u16, reason: Reason) std.Io.Writer.Error!void {
+pub fn write_refusal(
+    w: *std.Io.Writer,
+    host: []const u8,
+    port: u16,
+    reason: Reason,
+) std.Io.Writer.Error!void {
     switch (reason) {
-        .rule => try w.print("ymir sandbox: {s}:{d} is refused by a net policy rule.\n", .{ host, port }),
-        .closed => try w.print("ymir sandbox: {s}:{d} is refused: the sandbox network is closed (sandbox_net).\n", .{ host, port }),
-        .internal => try w.print("ymir sandbox: {s}:{d} is refused: the name resolves to an internal address; only an entry that names the address reaches it.\n", .{ host, port }),
+        .rule => try w.print(
+            "ymir sandbox: {s}:{d} is refused by a net policy rule.\n",
+            .{ host, port },
+        ),
+        .closed => try w.print(
+            "ymir sandbox: {s}:{d} is refused: the sandbox network is closed (sandbox_net).\n",
+            .{ host, port },
+        ),
+        .internal => try w.print("ymir sandbox: {s}:{d} is refused: the name resolves to an " ++
+            "internal address; only an entry that names the address reaches it.\n", .{
+            host,
+            port,
+        }),
         .on_list, .off_list => try w.print(
-            "ymir sandbox: {s}:{d} is not on the network allowlist; add it to net_allow in Settings, or add an \"allow net {s}:{d}\" policy rule.\n",
+            "ymir sandbox: {s}:{d} is not on the network allowlist; add it to net_allow in " ++
+                "Settings, or add an \"allow net {s}:{d}\" policy rule.\n",
             .{ host, port, host, port },
         ),
     }
@@ -306,7 +337,18 @@ test "sandbox net: entries parse and match" {
     const ip4 = parse_entry("10.0.0.1").?;
     try testing.expect(entry_matches(&ip4, "10.0.0.1", 443));
 
-    for ([_][]const u8{ "", "h:", "h:0", "h:70000", "*.", "a b", "[::1", "[zz]:1", "h:x", "a/b" }) |bad| {
+    for ([_][]const u8{
+        "",
+        "h:",
+        "h:0",
+        "h:70000",
+        "*.",
+        "a b",
+        "[::1",
+        "[zz]:1",
+        "h:x",
+        "a/b",
+    }) |bad| {
         try testing.expectEqual(@as(?Entry, null), parse_entry(bad));
     }
 }
@@ -333,34 +375,70 @@ test "sandbox net: rules first, then the list, then the mode" {
     var list: Allowlist = try .init_default(testing.allocator);
     defer list.deinit(testing.allocator);
     const allowlist: Inputs = .{ .mode = .allowlist, .rule = null, .ask_mode = false };
-    try testing.expectEqual(Verdict{ .decision = .allow, .reason = .on_list }, decide(&list, allowlist, "pypi.org", 443));
-    try testing.expectEqual(Verdict{ .decision = .deny, .reason = .off_list }, decide(&list, allowlist, "example.com", 443));
+    try testing.expectEqual(
+        Verdict{ .decision = .allow, .reason = .on_list },
+        decide(&list, allowlist, "pypi.org", 443),
+    );
+    try testing.expectEqual(
+        Verdict{ .decision = .deny, .reason = .off_list },
+        decide(&list, allowlist, "example.com", 443),
+    );
     // A deny rule removes a default host; an allow rule adds one; an ask rule asks.
     var with_rule = allowlist;
     with_rule.rule = .deny;
-    try testing.expectEqual(Verdict{ .decision = .deny, .reason = .rule }, decide(&list, with_rule, "pypi.org", 443));
+    try testing.expectEqual(
+        Verdict{ .decision = .deny, .reason = .rule },
+        decide(&list, with_rule, "pypi.org", 443),
+    );
     with_rule.rule = .allow;
-    try testing.expectEqual(Verdict{ .decision = .allow, .reason = .rule }, decide(&list, with_rule, "example.com", 443));
+    try testing.expectEqual(
+        Verdict{ .decision = .allow, .reason = .rule },
+        decide(&list, with_rule, "example.com", 443),
+    );
     with_rule.rule = .ask;
-    try testing.expectEqual(Verdict{ .decision = .ask, .reason = .rule }, decide(&list, with_rule, "pypi.org", 443));
+    try testing.expectEqual(
+        Verdict{ .decision = .ask, .reason = .rule },
+        decide(&list, with_rule, "pypi.org", 443),
+    );
     // Ask mode asks for a host off the list.
     var ask_mode = allowlist;
     ask_mode.ask_mode = true;
-    try testing.expectEqual(Verdict{ .decision = .ask, .reason = .off_list }, decide(&list, ask_mode, "example.com", 443));
+    try testing.expectEqual(
+        Verdict{ .decision = .ask, .reason = .off_list },
+        decide(&list, ask_mode, "example.com", 443),
+    );
     // A closed network allows nothing, also a listed host.
-    try testing.expectEqual(Verdict{ .decision = .deny, .reason = .closed }, decide(&list, .{ .mode = .localhost, .rule = null, .ask_mode = false }, "pypi.org", 443));
-    try testing.expectEqual(Verdict{ .decision = .deny, .reason = .closed }, decide(&list, .{ .mode = .off, .rule = .allow, .ask_mode = false }, "pypi.org", 443));
+    try testing.expectEqual(
+        Verdict{ .decision = .deny, .reason = .closed },
+        decide(&list, .{ .mode = .localhost, .rule = null, .ask_mode = false }, "pypi.org", 443),
+    );
+    try testing.expectEqual(
+        Verdict{ .decision = .deny, .reason = .closed },
+        decide(&list, .{ .mode = .off, .rule = .allow, .ask_mode = false }, "pypi.org", 443),
+    );
 
     var buffer: [256]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buffer);
     try write_refusal(&w, "example.com", 443, .off_list);
-    try testing.expect(std.mem.find(u8, w.buffered(), "example.com:443 is not on the network allowlist") != null);
+    try testing.expect(
+        std.mem.find(u8, w.buffered(), "example.com:443 is not on the network allowlist") != null,
+    );
     try testing.expect(std.mem.find(u8, w.buffered(), "net_allow") != null);
 }
 
 test "sandbox net: internal addresses" {
     const net = std.Io.net;
-    for ([_][]const u8{ "127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.169.254", "0.0.0.0", "100.64.0.1", "224.0.0.1" }) |text| {
+    for ([_][]const u8{
+        "127.0.0.1",
+        "10.1.2.3",
+        "172.16.0.1",
+        "172.31.255.255",
+        "192.168.1.1",
+        "169.254.169.254",
+        "0.0.0.0",
+        "100.64.0.1",
+        "224.0.0.1",
+    }) |text| {
         try testing.expect(is_internal(try net.IpAddress.parse(text, 0)));
     }
     for ([_][]const u8{ "::1", "::", "fe80::1", "fd00::1", "::ffff:127.0.0.1", "ff02::1" }) |text| {

@@ -51,7 +51,8 @@ pub fn missing(
     assert(old.len > 0);
     const stage = if (number > 1) " after earlier staged edits" else "";
     const clue = if (new.len > 0 and std.mem.find(u8, original, new) != null)
-        " newText occurs in the original disk text; this may indicate an earlier edit, but does not prove this edit was applied."
+        " newText occurs in the original disk text; this may indicate an earlier edit, but does " ++
+            "not prove this edit was applied."
     else
         "";
     var hint: []const u8 = "";
@@ -66,13 +67,26 @@ pub fn missing(
             if (single) retry_text = try retry(arena, file, want.len, place, old, new, path);
         }
     };
-    return std.fmt.allocPrint(arena, "edit {d}: oldText not found in {s}{s} (it must match exactly, whitespace included).{s} Original disk context (earlier edits in this batch were not applied): {s}{s}{s}", .{ number, shown_path, stage, clue, hint, near, retry_text });
+    return arena.print("edit {d}: oldText not found in {s}{s} (it must match exactly, " ++
+        "whitespace included).{s} Original disk context (earlier edits in this batch were not " ++
+        "applied): {s}{s}{s}", .{ number, shown_path, stage, clue, hint, near, retry_text });
 }
 
 /// The failure of edit `number` whose oldText matches more than once in `text`. `staged`:
 /// `text` holds the earlier edits of the batch.
-pub fn repeated(arena: Allocator, text: []const u8, old: []const u8, number: usize, shown_path: []const u8, staged: bool) Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(arena, "edit {d}: oldText is found more than once in {s}. Expand oldText with exact surrounding context until it is unique.{s}", .{ number, shown_path, try ambiguity(arena, text, old, shown_path, staged) });
+pub fn repeated(
+    arena: Allocator,
+    text: []const u8,
+    old: []const u8,
+    number: usize,
+    shown_path: []const u8,
+    staged: bool,
+) Allocator.Error![]const u8 {
+    return arena.print(
+        "edit {d}: oldText is found more than once in {s}. Expand oldText with exact " ++
+            "surrounding context until it is unique.{s}",
+        .{ number, shown_path, try ambiguity(arena, text, old, shown_path, staged) },
+    );
 }
 
 /// The lines of a text split at '\n' (a final line end gives a last empty line); null over
@@ -135,7 +149,8 @@ const Long = struct {
         try w.writeByte('[');
         try w.splatByteAll('=', eq);
         try w.writeByte('[');
-        if (long.text.len > 0 and (long.text[0] == '\n' or long.text[0] == '\r')) try w.writeByte('\n');
+        if (long.text.len > 0 and (long.text[0] == '\n' or long.text[0] == '\r'))
+            try w.writeByte('\n');
         try w.writeAll(long.text);
         try w.writeByte(']');
         try w.splatByteAll('=', eq);
@@ -169,7 +184,11 @@ fn short(arena: Allocator, line: []const u8) Allocator.Error![]const u8 {
 /// Where a missing oldText nearly is, so the next call can fix it without a new read: the
 /// lines that match when indentation is ignored, else the longest run of its lines found
 /// and the file line where it stops matching.
-fn miss_hint(arena: Allocator, file: []const []const u8, want: []const []const u8) Allocator.Error![]const u8 {
+fn miss_hint(
+    arena: Allocator,
+    file: []const []const u8,
+    want: []const []const u8,
+) Allocator.Error![]const u8 {
     var best_at: usize = 0;
     var best_from: usize = 0;
     var best_len: usize = 0;
@@ -178,7 +197,8 @@ fn miss_hint(arena: Allocator, file: []const []const u8, want: []const []const u
         for (file, 0..) |f, n| {
             if (!std.mem.eql(u8, trim(f), trim(w))) continue;
             var run: usize = 0;
-            while (k + run < want.len and n + run < file.len and std.mem.eql(u8, trim(file[n + run]), trim(want[k + run]))) run += 1;
+            while (k + run < want.len and n + run < file.len and
+                std.mem.eql(u8, trim(file[n + run]), trim(want[k + run]))) run += 1;
             if (run > best_len) {
                 best_at = n;
                 best_from = k;
@@ -190,24 +210,49 @@ fn miss_hint(arena: Allocator, file: []const []const u8, want: []const []const u
     }
     if (best_len == 0) return "No line of oldText is in the file: read the file again.";
     if (best_from == 0 and best_len == want.len) {
-        return std.fmt.allocPrint(arena, "It matches lines {d}-{d} when indentation is ignored: copy the file's tabs/spaces (read those lines).", .{ best_at + 1, best_at + best_len });
+        return arena.print("It matches lines {d}-{d} when indentation is ignored: copy the " ++
+            "file's tabs/spaces (read those lines).", .{ best_at + 1, best_at + best_len });
     }
     const end = best_from + best_len;
     if (end < want.len and best_at + best_len < file.len) {
         const theirs = Quoted{ .text = try short(arena, want[end]) };
         const ours = Quoted{ .text = try short(arena, file[best_at + best_len]) };
-        return std.fmt.allocPrint(arena, "Its lines {d}-{d} match file lines {d}-{d} (indentation ignored); its line {d} {f} differs from file line {d} {f}.", .{ best_from + 1, end, best_at + 1, best_at + best_len, end + 1, theirs, best_at + best_len + 1, ours });
+        return arena.print(
+            "Its lines {d}-{d} match file lines {d}-{d} (indentation ignored); its line {d} {f} " ++
+                "differs from file line {d} {f}.",
+            .{
+                best_from + 1,
+                end,
+                best_at + 1,
+                best_at + best_len,
+                end + 1,
+                theirs,
+                best_at + best_len + 1,
+                ours,
+            },
+        );
     }
     if (end < want.len) {
-        return std.fmt.allocPrint(arena, "Its lines {d}-{d} match file lines {d}-{d} (indentation ignored); the file ends there.", .{ best_from + 1, end, best_at + 1, best_at + best_len });
+        return arena.print(
+            "Its lines {d}-{d} match file lines {d}-{d} (indentation ignored); the file ends " ++
+                "there.",
+            .{ best_from + 1, end, best_at + 1, best_at + best_len },
+        );
     }
     assert(best_from > 0);
     const above = if (best_at > 0)
-        try std.fmt.allocPrint(arena, "file line {d} {f}", .{ best_at, Quoted{ .text = try short(arena, file[best_at - 1]) } })
+        try arena.print(
+            "file line {d} {f}",
+            .{ best_at, Quoted{ .text = try short(arena, file[best_at - 1]) } },
+        )
     else
         "the file's start";
     const theirs = Quoted{ .text = try short(arena, want[best_from - 1]) };
-    return std.fmt.allocPrint(arena, "Its lines {d}-{d} match file lines {d}-{d} (indentation ignored); its line {d} {f} differs from {s}.", .{ best_from + 1, end, best_at + 1, best_at + best_len, best_from, theirs, above });
+    return arena.print(
+        "Its lines {d}-{d} match file lines {d}-{d} (indentation ignored); its line {d} {f} " ++
+            "differs from {s}.",
+        .{ best_from + 1, end, best_at + 1, best_at + best_len, best_from, theirs, above },
+    );
 }
 
 /// oldText line k is nearest to file line at (both from 0).
@@ -241,7 +286,11 @@ fn prefix_length(a: []const u8, b: []const u8) usize {
 /// with all blanks ignored, else as the file line with the longest common start (indentation
 /// ignored, PREFIX_BYTES_MIN at least); when every line is in the file, where its first line
 /// is. Null when there is no such place.
-fn near_place(arena: Allocator, file: []const []const u8, want: []const []const u8) Allocator.Error!?Place {
+fn near_place(
+    arena: Allocator,
+    file: []const []const u8,
+    want: []const []const u8,
+) Allocator.Error!?Place {
     assert(want.len > 0);
     var exact: std.StringHashMapUnmanaged(void) = .empty;
     try exact.ensureTotalCapacity(arena, @intCast(file.len));
@@ -275,13 +324,27 @@ fn near_place(arena: Allocator, file: []const []const u8, want: []const []const 
 
 /// The file where oldText (of `count` lines) would be: from the line before its first line to
 /// 2 lines after its last, numbered as read shows them, NEAR_LINES and NEAR_BYTES at most.
-fn near_text(arena: Allocator, file: []const []const u8, count: usize, place: Place, shown_path: []const u8) Allocator.Error![]const u8 {
+fn near_text(
+    arena: Allocator,
+    file: []const []const u8,
+    count: usize,
+    place: Place,
+    shown_path: []const u8,
+) Allocator.Error![]const u8 {
     assert(place.k < count);
     assert(place.at < file.len);
     var out: std.ArrayList(u8) = .empty;
-    try out.print(arena, "\nnearest to oldText line {d}: {s}:{d}; the file there now (copy oldText from it):", .{ place.k + 1, shown_path, place.at + 1 });
+    try out.print(
+        arena,
+        "\nnearest to oldText line {d}: {s}:{d}; the file there now (copy oldText from it):",
+        .{ place.k + 1, shown_path, place.at + 1 },
+    );
     const from = if (place.at > place.k) place.at - place.k - 1 else 0;
-    const to = @min(@max(place.at + count + 2 - place.k, place.at + 3), file.len, from + NEAR_LINES);
+    const to = @min(
+        @max(place.at + count + 2 - place.k, place.at + 3),
+        file.len,
+        from + NEAR_LINES,
+    );
     var size: usize = 0;
     for (from..to) |i| {
         const start = out.items.len;
@@ -298,24 +361,54 @@ fn near_text(arena: Allocator, file: []const []const u8, count: usize, place: Pl
 /// The filled retry: the same edit with oldText the file's lines at the near place (as many
 /// as oldText has) and near= their first line, so it applies there as sent. "" when there is
 /// no such place, the lines are oldText, or oldText + newText pass RETRY_BYTES.
-fn retry(arena: Allocator, file: []const []const u8, count: usize, place: Place, old: []const u8, new: []const u8, path: []const u8) Allocator.Error![]const u8 {
+fn retry(
+    arena: Allocator,
+    file: []const []const u8,
+    count: usize,
+    place: Place,
+    old: []const u8,
+    new: []const u8,
+    path: []const u8,
+) Allocator.Error![]const u8 {
     if (place.at < place.k) return "";
     const from = place.at - place.k;
     if (from + count > file.len) return "";
     const joined = try std.mem.join(arena, "\n", file[from..][0..count]);
-    const lines = if (std.mem.endsWith(u8, old, "\n")) try std.mem.concat(arena, u8, &.{ joined, "\n" }) else joined;
+    const lines = if (std.mem.endsWith(u8, old, "\n"))
+        try std.mem.concat(arena, u8, &.{ joined, "\n" })
+    else
+        joined;
     if (std.mem.eql(u8, lines, old) or lines.len + new.len > RETRY_BYTES) return "";
-    return std.fmt.allocPrint(arena, "\nIf the file lines at {s}:{d} are the ones oldText meant: this edit replaces them with your newText; a failed edit writes nothing.\ntools.edit{{path={f}, oldText={f}, newText={f}, near={d}}}", .{ path, from + 1, Quoted{ .text = path }, Long{ .text = lines }, Long{ .text = new }, from + 1 });
+    return arena.print("\nIf the file lines at {s}:{d} are the ones oldText meant: this edit " ++
+        "replaces them with your newText; a failed edit writes nothing.\ntools.edit{{path={f}," ++
+        " oldText={f}, newText={f}, near={d}}}", .{
+        path,
+        from + 1,
+        Quoted{ .text = path },
+        Long{ .text = lines },
+        Long{ .text = new },
+        from + 1,
+    });
 }
 
 /// The first matches of a repeated oldText with the lines around them, from the bytes: no
 /// line array, no count of all matches. Columns are byte columns; overlapping matches count.
-fn ambiguity(arena: Allocator, text: []const u8, old: []const u8, shown_path: []const u8, staged: bool) Allocator.Error![]const u8 {
+fn ambiguity(
+    arena: Allocator,
+    text: []const u8,
+    old: []const u8,
+    shown_path: []const u8,
+    staged: bool,
+) Allocator.Error![]const u8 {
     assert(old.len > 0);
     var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(arena, "\nCandidate locations (1-based byte columns) and exact line context: ");
+    try out.appendSlice(
+        arena,
+        "\nCandidate locations (1-based byte columns) and exact line context: ",
+    );
     try out.appendSlice(arena, if (staged)
-        "staged text after earlier edits, NOT current disk bytes. Read disk and rebuild the full batch for a new call.\n"
+        "staged text after earlier edits, NOT current disk bytes. Read disk and rebuild the " ++
+            "full batch for a new call.\n"
     else
         "original disk bytes.\n");
     const room = AMBIGUITY_BYTES - AMBIGUITY_FOOTER_BYTES;
@@ -330,7 +423,7 @@ fn ambiguity(arena: Allocator, text: []const u8, old: []const u8, shown_path: []
         const between = text[from..at];
         line += std.mem.countScalar(u8, between, '\n');
         if (std.mem.findScalarLast(u8, between, '\n')) |nl| line_start = from + nl + 1;
-        const header = try std.fmt.allocPrint(arena, "{s}:{d}:{d}\n", .{ shown_path, line, at - line_start + 1 });
+        const header = try arena.print("{s}:{d}:{d}\n", .{ shown_path, line, at - line_start + 1 });
         if (out.items.len + header.len > room) {
             partial = true;
             break;
@@ -352,8 +445,14 @@ fn ambiguity(arena: Allocator, text: []const u8, old: []const u8, shown_path: []
             var hi = @min(end, lo + AMBIGUITY_LINE_BYTES);
             while (hi > lo and hi < end and !code_point_start(text[hi])) hi -= 1;
             const clipped = lo > start or hi < end;
-            const prefix = if (clipped) try std.fmt.allocPrint(arena, "[byte {d}; line clipped] ", .{lo - start + 1}) else "";
-            const context_line = try std.fmt.allocPrint(arena, "{d:>6}\t{s}{s}\n", .{ number, prefix, text[lo..hi] });
+            const prefix = if (clipped)
+                try arena.print("[byte {d}; line clipped] ", .{lo - start + 1})
+            else
+                "";
+            const context_line = try arena.print(
+                "{d:>6}\t{s}{s}\n",
+                .{ number, prefix, text[lo..hi] },
+            );
             if (lines == AMBIGUITY_LINES or out.items.len + context_line.len > room) {
                 partial = true;
                 break;
@@ -373,7 +472,8 @@ fn ambiguity(arena: Allocator, text: []const u8, old: []const u8, shown_path: []
     }
     // No scan of the rest of the file only to count or rule out more matches.
     if (shown == AMBIGUITY_CANDIDATES or partial) {
-        try out.appendSlice(arena, "Partial output: candidate or context limits reached; more matches or context may exist. No exhaustive count was computed.\n");
+        try out.appendSlice(arena, "Partial output: candidate or context limits reached; more " ++
+            "matches or context may exist. No exhaustive count was computed.\n");
     }
     return out.items;
 }
@@ -413,7 +513,13 @@ pub const Span = struct { start: usize, end: usize, size: usize };
 /// Keeps in `spans` (sorted by start) the original span of the staged range [s, e) that n bytes
 /// replace, merged with the spans of earlier edits it touches (an oldText that quotes their
 /// newText).
-pub fn staged_keep(arena: Allocator, spans: *std.ArrayList(Span), s: usize, e: usize, n: usize) Allocator.Error!void {
+pub fn staged_keep(
+    arena: Allocator,
+    spans: *std.ArrayList(Span),
+    s: usize,
+    e: usize,
+    n: usize,
+) Allocator.Error!void {
     assert(s <= e);
     var delta: isize = 0;
     var pre: isize = 0;
@@ -440,8 +546,15 @@ pub fn staged_keep(arena: Allocator, spans: *std.ArrayList(Span), s: usize, e: u
         end = @max(end, @as(isize, @intCast(spans.items[l].end)));
         spans.replaceRangeAssumeCapacity(first, l + 1 - first, &.{});
     }
-    const size = end + delta - (start + pre) - @as(isize, @intCast(e - s)) + @as(isize, @intCast(n));
-    try spans.insert(arena, first, .{ .start = @intCast(start), .end = @intCast(end), .size = @intCast(size) });
+    const size = end + delta - (start + pre) - @as(
+        isize,
+        @intCast(e - s),
+    ) + @as(isize, @intCast(n));
+    try spans.insert(
+        arena,
+        first,
+        .{ .start = @intCast(start), .end = @intCast(end), .size = @intCast(size) },
+    );
 }
 
 /// The staged offset of an oldText written against the original text: its one match there
@@ -457,7 +570,8 @@ pub fn staged_at(original: []const u8, old: []const u8, near: u64, spans: []cons
     var delta: isize = 0;
     for (spans) |g| {
         if (a < g.end and a + old.len > g.start) return null;
-        if (g.end <= a) delta += @as(isize, @intCast(g.size)) - @as(isize, @intCast(g.end - g.start));
+        if (g.end <= a)
+            delta += @as(isize, @intCast(g.size)) - @as(isize, @intCast(g.end - g.start));
     }
     return @intCast(@as(isize, @intCast(a)) + delta);
 }
@@ -469,7 +583,11 @@ fn lines_of(arena: Allocator, text: []const u8) ![]const []const u8 {
 }
 
 fn hint_of(arena: Allocator, file: []const u8, old: []const u8) ![]const u8 {
-    return miss_hint(arena, try lines_of(arena, file), try lines_of(arena, std.mem.trimEnd(u8, old, "\n")));
+    return miss_hint(
+        arena,
+        try lines_of(arena, file),
+        try lines_of(arena, std.mem.trimEnd(u8, old, "\n")),
+    );
 }
 
 fn near_of(arena: Allocator, file: []const u8, old: []const u8) ![]const u8 {
@@ -492,19 +610,47 @@ test "harness edit match: the miss hint names where oldText nearly is" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     // Equal lines when indentation is ignored.
-    try testing.expectEqualStrings("It matches lines 3-4 when indentation is ignored: copy the file's tabs/spaces (read those lines).", try hint_of(arena, FILE, "f :: proc() {\n    x := 1\n"));
+    try testing.expectEqualStrings(
+        "It matches lines 3-4 when indentation is ignored: copy the file's tabs/spaces (read " ++
+            "those lines).",
+        try hint_of(arena, FILE, "f :: proc() {\n    x := 1\n"),
+    );
     // A run that stops before oldText's end: the next line of each.
-    try testing.expectEqualStrings("Its lines 1-1 match file lines 4-4 (indentation ignored); its line 2 \"y := 3\" differs from file line 5 \"y := 2\".", try hint_of(arena, FILE, "\tx := 1\n\ty := 3\n"));
+    try testing.expectEqualStrings("Its lines 1-1 match file lines 4-4 (indentation ignored); " ++
+        "its line 2 \"y := 3\" differs from file line 5 \"y := 2\".", try hint_of(
+        arena,
+        FILE,
+        "\tx := 1\n\ty := 3\n",
+    ));
     // A run that starts after oldText's first line: the line before each.
-    try testing.expectEqualStrings("Its lines 2-2 match file lines 4-4 (indentation ignored); its line 1 \"z := 0\" differs from file line 3 \"f :: proc() {\".", try hint_of(arena, FILE, "\tz := 0\n\tx := 1\n"));
+    try testing.expectEqualStrings("Its lines 2-2 match file lines 4-4 (indentation ignored); " ++
+        "its line 1 \"z := 0\" differs from file line 3 \"f :: proc() {\".", try hint_of(
+        arena,
+        FILE,
+        "\tz := 0\n\tx := 1\n",
+    ));
     // The same at the file's first line.
-    try testing.expectEqualStrings("Its lines 2-2 match file lines 1-1 (indentation ignored); its line 1 \"zz\" differs from the file's start.", try hint_of(arena, FILE, "zz\npackage a\n"));
+    try testing.expectEqualStrings("Its lines 2-2 match file lines 1-1 (indentation ignored); " ++
+        "its line 1 \"zz\" differs from the file's start.", try hint_of(
+        arena,
+        FILE,
+        "zz\npackage a\n",
+    ));
     // A run that stops at the file's end.
-    try testing.expectEqualStrings("Its lines 1-1 match file lines 2-2 (indentation ignored); the file ends there.", try hint_of(arena, "a\nb", "b\nc"));
+    try testing.expectEqualStrings(
+        "Its lines 1-1 match file lines 2-2 (indentation ignored); the file ends there.",
+        try hint_of(arena, "a\nb", "b\nc"),
+    );
     // No line of oldText in the file.
-    try testing.expectEqualStrings("No line of oldText is in the file: read the file again.", try hint_of(arena, FILE, "nothing here\n"));
+    try testing.expectEqualStrings(
+        "No line of oldText is in the file: read the file again.",
+        try hint_of(arena, FILE, "nothing here\n"),
+    );
     // A quoted line is cut after 100 bytes at a character start.
-    try testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ "a", try repeat(arena, "é", 49), "…" }), try short(arena, try std.mem.concat(arena, u8, &.{ "  a", try repeat(arena, "é", 60) })));
+    try testing.expectEqualStrings(
+        try std.mem.concat(arena, u8, &.{ "a", try repeat(arena, "é", 49), "…" }),
+        try short(arena, try std.mem.concat(arena, u8, &.{ "  a", try repeat(arena, "é", 60) })),
+    );
 }
 
 test "harness edit match: the near lines show the file where oldText goes wrong" {
@@ -512,11 +658,19 @@ test "harness edit match: the near lines show the file where oldText goes wrong"
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     // The first line that is no file line, found with all blanks ignored.
-    try testing.expectEqualStrings("\nnearest to oldText line 2: a.zig:4; the file there now (copy oldText from it):\n     2\t\n     3\tf :: proc() {\n     4\t\tx := 1\n     5\t\ty := 2\n     6\t}", try near_of(arena, FILE, "f :: proc() {\n\tx:=1\n"));
+    try testing.expectEqualStrings("\nnearest to oldText line 2: a.zig:4; the file there now " ++
+        "(copy oldText from it):\n     2\t\n     3\tf :: proc() {\n     4\t\tx := 1\n     " ++
+        "5\t\ty := 2\n     6\t}", try near_of(arena, FILE, "f :: proc() {\n\tx:=1\n"));
     // Every line is in the file, but not together: where its first line is.
-    try testing.expectEqualStrings("\nnearest to oldText line 1: a.zig:4; the file there now (copy oldText from it):\n     3\tf :: proc() {\n     4\t\tx := 1\n     5\t\ty := 2\n     6\t}\n     7\t", try near_of(arena, FILE, "\tx := 1\n}\n"));
+    try testing.expectEqualStrings("\nnearest to oldText line 1: a.zig:4; the file there now " ++
+        "(copy oldText from it):\n     3\tf :: proc() {\n     4\t\tx := 1\n     5\t\ty := 2\n " ++
+        "    6\t}\n     7\t", try near_of(arena, FILE, "\tx := 1\n}\n"));
     // Else the line with the longest common start.
-    try testing.expect(std.mem.startsWith(u8, try near_of(arena, FILE, "f :: proc(a: int) {\n"), "\nnearest to oldText line 1: a.zig:3;"));
+    try testing.expect(std.mem.startsWith(
+        u8,
+        try near_of(arena, FILE, "f :: proc(a: int) {\n"),
+        "\nnearest to oldText line 1: a.zig:3;",
+    ));
     // No close line: no near text.
     try testing.expectEqualStrings("", try near_of(arena, FILE, "zzz\n"));
     // At most NEAR_LINES lines.
@@ -543,33 +697,98 @@ test "harness edit match: the retry's strings are valid Lua for any text" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try testing.expectEqualStrings("[=[plain]=]", try std.fmt.allocPrint(arena, "{f}", .{Long{ .text = "plain" }}));
+    try testing.expectEqualStrings(
+        "[=[plain]=]",
+        try arena.print("{f}", .{Long{ .text = "plain" }}),
+    );
     // A text that holds the closing bracket goes one level up.
-    try testing.expectEqualStrings("[==[x ]=]]==]", try std.fmt.allocPrint(arena, "{f}", .{Long{ .text = "x ]=]" }}));
+    try testing.expectEqualStrings(
+        "[==[x ]=]]==]",
+        try arena.print("{f}", .{Long{ .text = "x ]=]" }}),
+    );
     // A text that ends with the closing bracket's first part too.
-    try testing.expectEqualStrings("[==[a]=]==]", try std.fmt.allocPrint(arena, "{f}", .{Long{ .text = "a]=" }}));
+    try testing.expectEqualStrings("[==[a]=]==]", try arena.print("{f}", .{Long{ .text = "a]=" }}));
     // A first line end is doubled: Lua drops the first one.
-    try testing.expectEqualStrings("[=[\n\nb]=]", try std.fmt.allocPrint(arena, "{f}", .{Long{ .text = "\nb" }}));
-    try testing.expectEqualStrings("\"a\\\"b\\\\c\\n\\x01é\"", try std.fmt.allocPrint(arena, "{f}", .{Quoted{ .text = "a\"b\\c\n\x01é" }}));
+    try testing.expectEqualStrings("[=[\n\nb]=]", try arena.print("{f}", .{Long{ .text = "\nb" }}));
+    try testing.expectEqualStrings(
+        "\"a\\\"b\\\\c\\n\\x01é\"",
+        try arena.print("{f}", .{Quoted{ .text = "a\"b\\c\n\x01é" }}),
+    );
 }
 
 test "harness edit match: the candidates of a repeated oldText" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try testing.expectEqualStrings("\nCandidate locations (1-based byte columns) and exact line context: original disk bytes.\nfile.txt:2:1\n     1\tleft\n     2\tsame\n     3\tright\nfile.txt:5:1\n     4\tother\n     5\tsame\n     6\tend\n", try ambiguity(arena, "left\nsame\nright\nother\nsame\nend\n", "same", "file.txt", false));
-    const Case = struct { disk: []const u8, old: []const u8, first: []const u8, second: []const u8, context: []const u8 };
+    try testing.expectEqualStrings("\nCandidate locations (1-based byte columns) and exact line " ++
+        "context: original disk bytes.\nfile.txt:2:1\n     1\tleft\n     2\tsame\n     " ++
+        "3\tright\nfile.txt:5:1\n     4\tother\n     5\tsame\n     6\tend\n", try ambiguity(
+        arena,
+        "left\nsame\nright\nother\nsame\nend\n",
+        "same",
+        "file.txt",
+        false,
+    ));
+    const Case = struct {
+        disk: []const u8,
+        old: []const u8,
+        first: []const u8,
+        second: []const u8,
+        context: []const u8,
+    };
     const cases = [_]Case{
-        .{ .disk = "one\nsame\npair\nend\nother\nsame\npair\nstop\n", .old = "same\npair", .first = ":2:1", .second = ":6:1", .context = "     2\tsame\n     3\tpair" },
-        .{ .disk = "banana\n", .old = "ana", .first = ":1:2", .second = ":1:4", .context = "     1\tbanana" },
-        .{ .disk = "é猫é猫\n", .old = "猫", .first = ":1:3", .second = ":1:8", .context = "     1\té猫é猫" },
-        .{ .disk = "a\na\na\na\na\n", .old = "a", .first = ":1:1", .second = ":3:1", .context = "Partial output" },
-        .{ .disk = "head\n\nend\n\n", .old = "\n", .first = ":1:5", .second = ":2:1", .context = "     2\t\n" },
+        .{
+            .disk = "one\nsame\npair\nend\nother\nsame\npair\nstop\n",
+            .old = "same\npair",
+            .first = ":2:1",
+            .second = ":6:1",
+            .context = "     2\tsame\n     3\tpair",
+        },
+        .{
+            .disk = "banana\n",
+            .old = "ana",
+            .first = ":1:2",
+            .second = ":1:4",
+            .context = "     1\tbanana",
+        },
+        .{
+            .disk = "é猫é猫\n",
+            .old = "猫",
+            .first = ":1:3",
+            .second = ":1:8",
+            .context = "     1\té猫é猫",
+        },
+        .{
+            .disk = "a\na\na\na\na\n",
+            .old = "a",
+            .first = ":1:1",
+            .second = ":3:1",
+            .context = "Partial output",
+        },
+        .{
+            .disk = "head\n\nend\n\n",
+            .old = "\n",
+            .first = ":1:5",
+            .second = ":2:1",
+            .context = "     2\t\n",
+        },
     };
     for (cases) |c| {
         const text = try ambiguity(arena, c.disk, c.old, "file.txt", false);
-        try testing.expect(std.mem.find(u8, text, try std.mem.concat(arena, u8, &.{ "file.txt", c.first })) != null);
-        try testing.expect(std.mem.find(u8, text, try std.mem.concat(arena, u8, &.{ "file.txt", c.second })) != null);
+        try testing.expect(
+            std.mem.find(
+                u8,
+                text,
+                try std.mem.concat(arena, u8, &.{ "file.txt", c.first }),
+            ) != null,
+        );
+        try testing.expect(
+            std.mem.find(
+                u8,
+                text,
+                try std.mem.concat(arena, u8, &.{ "file.txt", c.second }),
+            ) != null,
+        );
         try testing.expect(std.mem.find(u8, text, c.context) != null);
     }
     // No count of all matches, also with many overlapping ones.
@@ -579,7 +798,13 @@ test "harness edit match: the candidates of a repeated oldText" {
     try testing.expect(std.mem.endsWith(u8, many, "No exhaustive count was computed.\n"));
     // Long lines are clipped around each match, at character starts.
     const huge = try repeat(arena, "é猫", 10000);
-    const clipped = try ambiguity(arena, try std.mem.concat(arena, u8, &.{ huge, "Target", huge, "\n", huge, "Target", huge }), "Target", "file.txt", false);
+    const clipped = try ambiguity(
+        arena,
+        try std.mem.concat(arena, u8, &.{ huge, "Target", huge, "\n", huge, "Target", huge }),
+        "Target",
+        "file.txt",
+        false,
+    );
     try testing.expect(std.unicode.utf8ValidateSlice(clipped));
     try testing.expect(clipped.len <= AMBIGUITY_BYTES);
     try testing.expect(std.mem.find(u8, clipped, "line clipped] ") != null);
@@ -590,7 +815,13 @@ test "harness edit match: the candidates of a repeated oldText" {
     try testing.expect(long_path.len <= AMBIGUITY_BYTES);
     try testing.expect(std.mem.find(u8, long_path, "Partial output") != null);
     // Matches in the staged text are no disk places.
-    try testing.expect(std.mem.startsWith(u8, try ambiguity(arena, "a a", "a", "file.txt", true), "\nCandidate locations (1-based byte columns) and exact line context: staged text after earlier edits, NOT current disk bytes. Read disk and rebuild the full batch for a new call.\n"));
+    try testing.expect(std.mem.startsWith(
+        u8,
+        try ambiguity(arena, "a a", "a", "file.txt", true),
+        "\nCandidate locations (1-based byte columns) and exact line context: staged text after " ++
+            "earlier edits, NOT current disk bytes. Read disk and rebuild the full batch for " ++
+            "a new call.\n",
+    ));
 }
 
 test "harness edit match: a file over HINT_LINES_MAX lines gets no hint" {
@@ -599,7 +830,9 @@ test "harness edit match: a file over HINT_LINES_MAX lines gets no hint" {
     const arena = arena_state.allocator();
     const file = try arena.alloc(u8, HINT_LINES_MAX);
     @memset(file, '\n');
-    try testing.expectEqualStrings("edit 1: oldText not found in f.txt (it must match exactly, whitespace included). Original disk context (earlier edits in this batch were not applied): ", try missing(arena, file, "x", "y", 1, "f.txt", "f.txt", true));
+    try testing.expectEqualStrings("edit 1: oldText not found in f.txt (it must match exactly, " ++
+        "whitespace included). Original disk context (earlier edits in this batch were not " ++
+        "applied): ", try missing(arena, file, "x", "y", 1, "f.txt", "f.txt", true));
 }
 
 test "harness edit match: a staged span merges the earlier spans its oldText touches" {

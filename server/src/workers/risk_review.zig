@@ -19,7 +19,7 @@ const prep_module = @import("prep.zig");
 const Token = @import("../loop/loop.zig").Token;
 
 const Run = run_module.Run;
-const Scheduler = scheduler_module.Scheduler;
+const Scheduler = scheduler_module;
 
 /// Changed lines (added and removed) over this: a large diff.
 pub const LINES_MAX: u32 = 400;
@@ -48,7 +48,8 @@ pub const HEAD_READS_MAX = 4;
 const HEAD_MAX = 64;
 
 /// The text a parent's wait{} gets while the review of a done run runs.
-pub const HELD = "Its work is done; its risk review is running. The end comes with the verdict as a message: wait for it before you merge.";
+pub const HELD = "Its work is done; its risk review is running. The end comes with the verdict " ++
+    "as a message: wait for it before you merge.";
 
 /// One changed file of a diff: its path (a rename's "a => b" text as git gives it), its line
 /// counts and whether the diff deletes it.
@@ -94,7 +95,12 @@ pub const Review = struct {
 
     /// An unknown member is skipped; a bad shape is an error.
     pub fn decode(arena: Allocator, text: []const u8) error{ OutOfMemory, BadReview }!Review {
-        return std.json.parseFromSliceLeaky(Review, arena, text, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+        return std.json.parseFromSliceLeaky(
+            Review,
+            arena,
+            text,
+            .{ .ignore_unknown_fields = true, .allocate = .alloc_always },
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.BadReview,
         };
@@ -108,7 +114,11 @@ pub const Review = struct {
 /// The files of a diff: `numstat` is `git diff --numstat` ("added\tremoved\tpath"; "-" for a
 /// binary file), `deleted` is `git diff --name-only --diff-filter=D` (one path per line). At
 /// most `DIFF_LINES_MAX` lines of each are read.
-pub fn diff_files_parse(arena: Allocator, numstat: []const u8, deleted: []const u8) error{OutOfMemory}![]DiffFile {
+pub fn diff_files_parse(
+    arena: Allocator,
+    numstat: []const u8,
+    deleted: []const u8,
+) error{OutOfMemory}![]DiffFile {
     var gone: std.StringHashMapUnmanaged(void) = .empty;
     var lines = std.mem.splitScalar(u8, deleted, '\n');
     var count: u32 = 0;
@@ -162,7 +172,11 @@ pub const Limits = struct { lines_max: u32 = LINES_MAX, files_max: u32 = FILES_M
 /// security (locks, policy, sandbox, secrets, auth, credentials, permissions), schema or
 /// migration, settings code, a deleted test, the gate or CI files, and the size (lines,
 /// files) over the limits.
-pub fn reasons(arena: Allocator, files: []const DiffFile, limits: Limits) error{OutOfMemory}![]const []const u8 {
+pub fn reasons(
+    arena: Allocator,
+    files: []const DiffFile,
+    limits: Limits,
+) error{OutOfMemory}![]const []const u8 {
     var hits: std.EnumArray(Kind, std.ArrayList([]const u8)) = .initFill(.empty);
     var lines: u64 = 0;
     for (files) |file| {
@@ -180,13 +194,22 @@ pub fn reasons(arena: Allocator, files: []const DiffFile, limits: Limits) error{
         if (paths.len == 0) continue;
         const shown = try std.mem.join(arena, ", ", paths[0..@min(SHOWN_MAX, paths.len)]);
         if (paths.len > SHOWN_MAX) {
-            try out.append(arena, try std.fmt.allocPrint(arena, "{s}: {s} (+{d} more)", .{ kind.label(), shown, paths.len - SHOWN_MAX }));
+            try out.append(arena, try arena.print(
+                "{s}: {s} (+{d} more)",
+                .{ kind.label(), shown, paths.len - SHOWN_MAX },
+            ));
         } else {
-            try out.append(arena, try std.fmt.allocPrint(arena, "{s}: {s}", .{ kind.label(), shown }));
+            try out.append(arena, try arena.print("{s}: {s}", .{ kind.label(), shown }));
         }
     }
-    if (lines > limits.lines_max) try out.append(arena, try std.fmt.allocPrint(arena, "size: {d} changed lines (over {d})", .{ lines, limits.lines_max }));
-    if (files.len > limits.files_max) try out.append(arena, try std.fmt.allocPrint(arena, "size: {d} changed files (over {d})", .{ files.len, limits.files_max }));
+    if (lines > limits.lines_max) try out.append(arena, try arena.print(
+        "size: {d} changed lines (over {d})",
+        .{ lines, limits.lines_max },
+    ));
+    if (files.len > limits.files_max) try out.append(arena, try arena.print(
+        "size: {d} changed files (over {d})",
+        .{ files.len, limits.files_max },
+    ));
     return out.items;
 }
 
@@ -196,10 +219,12 @@ const Words = struct {
     at: usize = 0,
 
     fn next(words: *Words) ?[]const u8 {
-        while (words.at < words.text.len and !std.ascii.isAlphanumeric(words.text[words.at])) words.at += 1;
+        while (words.at < words.text.len and
+            !std.ascii.isAlphanumeric(words.text[words.at])) words.at += 1;
         if (words.at == words.text.len) return null;
         const start = words.at;
-        while (words.at < words.text.len and std.ascii.isAlphanumeric(words.text[words.at])) words.at += 1;
+        while (words.at < words.text.len and
+            std.ascii.isAlphanumeric(words.text[words.at])) words.at += 1;
         return words.text[start..words.at];
     }
 };
@@ -215,9 +240,13 @@ fn any_prefix(low: []const u8, prefixes: []const []const u8) bool {
 fn is_security(low: []const u8) bool {
     var words: Words = .{ .text = low };
     while (words.next()) |word| {
-        if (std.mem.startsWith(u8, word, "auth") and !std.mem.startsWith(u8, word, "author")) return true;
+        if (std.mem.startsWith(u8, word, "auth") and
+            !std.mem.startsWith(u8, word, "author")) return true;
     }
-    return any_prefix(low, &.{ "lock", "polic", "sandbox", "secret", "oauth", "credential", "permission", "keychain" });
+    return any_prefix(
+        low,
+        &.{ "lock", "polic", "sandbox", "secret", "oauth", "credential", "permission", "keychain" },
+    );
 }
 
 fn is_schema(low: []const u8) bool {
@@ -228,7 +257,13 @@ fn is_schema(low: []const u8) bool {
     return std.mem.eql(u8, last, "sql");
 }
 
-const TEST_WORDS = std.StaticStringMap(void).initComptime(.{ .{"test"}, .{"tests"}, .{"testdata"}, .{"spec"}, .{"specs"} });
+const TEST_WORDS = std.StaticStringMap(void).initComptime(.{
+    .{"test"},
+    .{"tests"},
+    .{"testdata"},
+    .{"spec"},
+    .{"specs"},
+});
 
 fn is_test(low: []const u8) bool {
     var words: Words = .{ .text = low };
@@ -239,9 +274,11 @@ fn is_test(low: []const u8) bool {
 const GATE_DIRS = [_][]const u8{ ".github/", ".circleci/", ".gitlab-ci", ".buildkite/" };
 /// The build, test and check files of a project. `build.zig` is the gate of a Zig project.
 const GATE_FILES = std.StaticStringMap(void).initComptime(.{
-    .{"build.sh"},       .{"test.sh"},     .{"headless_check.sh"}, .{"gate_env.sh"}, .{"xcheck.sh"},
-    .{"names_check.sh"}, .{"checks.json"}, .{"makefile"},          .{"jenkinsfile"}, .{".gitlab-ci.yml"},
-    .{"build.zig"},
+    .{"build.sh"},    .{"test.sh"},  .{"headless_check.sh"}, .{"gate_env.sh"},    .{"xcheck.sh"},
+    .{
+        "names_check.sh",
+    },
+    .{"checks.json"}, .{"makefile"}, .{"jenkinsfile"},       .{".gitlab-ci.yml"}, .{"build.zig"},
 });
 
 /// The gate and CI: CI configuration folders and files, and the project's build, test and
@@ -257,14 +294,40 @@ fn is_gate(low: []const u8) bool {
 /// worktree of a repository, a git command fails or the diff gives no reasons. The fork
 /// point is the merge base of HEAD and the HEAD of the repository's main checkout; the diff
 /// covers the commits and the uncommitted changes of tracked files.
-pub fn classify(arena: Allocator, io: Io, cwd: []const u8, settings: Settings, report: []const u8) error{OutOfMemory}!?Review {
+pub fn classify(
+    arena: Allocator,
+    io: Io,
+    cwd: []const u8,
+    settings: Settings,
+    report: []const u8,
+) error{OutOfMemory}!?Review {
     if (!settings.on or cwd.len == 0) return null;
-    const common = trimmed(try git(arena, io, cwd, &.{ "rev-parse", "--path-format=absolute", "--git-common-dir" })) orelse return null;
-    const git_dir = try std.fmt.allocPrint(arena, "--git-dir={s}", .{common});
-    const main_head = trimmed(try git(arena, io, cwd, &.{ git_dir, "rev-parse", "HEAD" })) orelse return null;
-    const fork = trimmed(try git(arena, io, cwd, &.{ "merge-base", main_head, "HEAD" })) orelse return null;
+    const common = trimmed(try git(
+        arena,
+        io,
+        cwd,
+        &.{ "rev-parse", "--path-format=absolute", "--git-common-dir" },
+    )) orelse return null;
+    const git_dir = try arena.print("--git-dir={s}", .{common});
+    const main_head = trimmed(try git(
+        arena,
+        io,
+        cwd,
+        &.{ git_dir, "rev-parse", "HEAD" },
+    )) orelse return null;
+    const fork = trimmed(try git(
+        arena,
+        io,
+        cwd,
+        &.{ "merge-base", main_head, "HEAD" },
+    )) orelse return null;
     const numstat = (try git(arena, io, cwd, &.{ "diff", "--numstat", fork })) orelse return null;
-    const deleted = (try git(arena, io, cwd, &.{ "diff", "--name-only", "--diff-filter=D", fork })) orelse "";
+    const deleted = (try git(
+        arena,
+        io,
+        cwd,
+        &.{ "diff", "--name-only", "--diff-filter=D", fork },
+    )) orelse "";
     const found = try reasons(arena, try diff_files_parse(arena, numstat, deleted), .{});
     if (found.len == 0) return null;
     const stat = (try git(arena, io, cwd, &.{ "diff", "--stat", fork })) orelse "";
@@ -289,7 +352,10 @@ pub const ModelChoice = struct { model: []const u8, same: bool = false };
 /// host's default model.
 pub fn reviewer_model(worker: []const u8, listed: []const []const u8) ModelChoice {
     if (worker.len == 0) return .{ .model = "" };
-    const slash = std.mem.findScalar(u8, worker, '/') orelse return .{ .model = worker, .same = true };
+    const slash = std.mem.findScalar(u8, worker, '/') orelse return .{
+        .model = worker,
+        .same = true,
+    };
     const provider = worker[0 .. slash + 1];
     var start: usize = 0;
     for (listed, 0..) |name, i| {
@@ -299,7 +365,8 @@ pub fn reviewer_model(worker: []const u8, listed: []const []const u8) ModelChoic
     }
     for (0..listed.len) |k| {
         const name = listed[(start + k) % listed.len];
-        if (std.mem.startsWith(u8, name, provider) and !std.mem.eql(u8, name, worker)) return .{ .model = name };
+        if (std.mem.startsWith(u8, name, provider) and
+            !std.mem.eql(u8, name, worker)) return .{ .model = name };
     }
     return .{ .model = worker, .same = true };
 }
@@ -521,7 +588,10 @@ pub fn git(
     assert(args.len <= GIT_ARGS_MAX);
     argv[0..3].* = .{ "git", "-C", cwd };
     @memcpy(argv[3..][0..args.len], args);
-    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(GIT_TIMEOUT_MS), .clock = .awake } };
+    const timeout: Io.Timeout = .{ .duration = .{
+        .raw = .fromMilliseconds(GIT_TIMEOUT_MS),
+        .clock = .awake,
+    } };
     const result = std.process.run(arena, io, .{
         .argv = argv[0 .. 3 + args.len],
         .stdout_limit = .limited(GIT_OUTPUT_MAX),
@@ -554,30 +624,53 @@ pub fn brief(arena: Allocator, worker: []const u8, review: *const Review) error{
     return out.written();
 }
 
-fn brief_write(w: *std.Io.Writer, worker: []const u8, review: *const Review) std.Io.Writer.Error!void {
-    try w.print("Risk review of worker {s}'s change: an independent, read-only review before its parent sees the result. Do not edit or write files, do not commit and do not start workers.\n\n", .{worker});
-    if (review.round > 1) try w.print("Round {d} of {d}: the worker's head moved after the last review, so this review covers the new head.\n\n", .{ review.round, ROUNDS_MAX });
+fn brief_write(
+    w: *std.Io.Writer,
+    worker: []const u8,
+    review: *const Review,
+) std.Io.Writer.Error!void {
+    try w.print("Risk review of worker {s}'s change: an independent, read-only review before " ++
+        "its parent sees the result. Do not edit or write files, do not commit and do not start " ++
+        "workers.\n\n", .{worker});
+    if (review.round > 1) try w.print("Round {d} of {d}: the worker's head moved after the last " ++
+        "review, so this review covers the new head.\n\n", .{ review.round, ROUNDS_MAX });
     try w.writeAll("Why this diff is risky:\n");
     for (review.reasons) |reason| try w.print("- {s}\n", .{reason});
-    try w.print("\nDiff stat (git diff --stat {s}, this checkout):\n{s}\n", .{ review.fork, std.mem.trim(u8, review.stat, " \t\r\n") });
+    try w.print(
+        "\nDiff stat (git diff --stat {s}, this checkout):\n{s}\n",
+        .{ review.fork, std.mem.trim(u8, review.stat, " \t\r\n") },
+    );
     const report = std.mem.trim(u8, review.report, " \t\r\n");
     if (report.len != 0) try w.print("\nThe worker's report: {s}\n", .{report});
     try w.writeAll("\nRead the diff (git diff ");
     try w.writeAll(review.fork);
     if (review.head.len != 0) try w.print(" {s}", .{review.head});
-    try w.writeAll(": the reviewed range, later commits are not part of it) and the code it touches, first where the reasons point. List each finding as `path:line · severity (high, medium or low) · what is wrong and why`, the most severe first; say \"no findings\" when there are none. End with one line: `Verdict: approve` or `Verdict: changes`. Your final answer is the review: it is attached to the worker's result.");
+    try w.writeAll(": the reviewed range, later commits are not part of it) and the code it " ++
+        "touches, first where the reasons point. List each finding as `path:line · severity " ++
+        "(high, medium or low) · what is wrong and why`, the most severe first; say \"no " ++
+        "findings\" when there are none. End with one line: `Verdict: approve` or " ++
+        "`Verdict: changes`. Your final answer is the review: it is attached to the " ++
+        "worker's result.");
 }
 
 /// The end notice's part of a review: "Risk review (reasons) by model:\nverdict", then the
 /// reviewed head of a done review (the one commit to merge) and, when the head moved after
 /// the last round, the "Review again" line.
-pub fn notice_text(arena: Allocator, state: run_module.RiskReview, review: *const Review) error{OutOfMemory}![]u8 {
+pub fn notice_text(
+    arena: Allocator,
+    state: run_module.RiskReview,
+    review: *const Review,
+) error{OutOfMemory}![]u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     notice_write(&out.writer, state, review) catch return error.OutOfMemory;
     return out.written();
 }
 
-fn notice_write(w: *std.Io.Writer, state: run_module.RiskReview, review: *const Review) std.Io.Writer.Error!void {
+fn notice_write(
+    w: *std.Io.Writer,
+    state: run_module.RiskReview,
+    review: *const Review,
+) std.Io.Writer.Error!void {
     try w.writeAll("Risk review (");
     for (review.reasons, 0..) |reason, i| {
         if (i > 0) try w.writeAll("; ");
@@ -588,23 +681,36 @@ fn notice_write(w: *std.Io.Writer, state: run_module.RiskReview, review: *const 
     if (review.same_model) try w.writeAll(" (the worker's own model: its provider lists no other)");
     if (review.round > 1) try w.print(", round {d} of {d}", .{ review.round, ROUNDS_MAX });
     try w.writeAll(":\n");
-    if (review.verdict.len != 0) try w.writeAll(review.verdict) else try w.print("review {t}", .{state});
+    if (review.verdict.len != 0)
+        try w.writeAll(review.verdict)
+    else
+        try w.print("review {t}", .{state});
     if (state != .done or review.head.len == 0) return;
-    try w.print("\nReviewed head: {s}. Merge this commit, not a later head of its branch.", .{review.head});
-    if (review.moved.len != 0) try w.print("\nReview again: the head moved to {s} after the last of {d} rounds; this verdict covers {s} only.", .{ review.moved, ROUNDS_MAX, review.head });
+    try w.print(
+        "\nReviewed head: {s}. Merge this commit, not a later head of its branch.",
+        .{review.head},
+    );
+    if (review.moved.len != 0) try w.print(
+        "\nReview again: the head moved to {s} after the last of {d} rounds; this verdict " ++
+            "covers {s} only.",
+        .{ review.moved, ROUNDS_MAX, review.head },
+    );
 }
 
 /// What the parent merges of `run`: its reviewed head when a done review has one, else its
 /// branch.
 pub fn merge_text(arena: Allocator, run: *const Run) error{OutOfMemory}![]const u8 {
-    const branch = try std.fmt.allocPrint(arena, "its branch {s}", .{run.wt_branch});
+    const branch = try arena.print("its branch {s}", .{run.wt_branch});
     if (run.risk_review_state != .done) return branch;
     const review = Review.decode(arena, run.risk_review) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.BadReview => return branch,
     };
     if (review.head.len == 0) return branch;
-    return std.fmt.allocPrint(arena, "its reviewed head {s} (branch {s}; a later commit is not reviewed)", .{ review.head, run.wt_branch });
+    return arena.print(
+        "its reviewed head {s} (branch {s}; a later commit is not reviewed)",
+        .{ review.head, run.wt_branch },
+    );
 }
 
 /// The review part of the end notice of `run`; empty when it has no finished review.
@@ -625,7 +731,7 @@ pub fn notice_of(arena: Allocator, run: *const Run) error{OutOfMemory}![]const u
 pub fn verdict_clip(arena: Allocator, answer: []const u8) error{OutOfMemory}![]const u8 {
     const text = std.mem.trim(u8, answer, " \t\r\n");
     if (text.len <= VERDICT_MAX) return text;
-    return std.fmt.allocPrint(arena, "{s}...", .{text[0..cut_len(text, VERDICT_MAX - 3)]});
+    return arena.print("{s}...", .{text[0..cut_len(text, VERDICT_MAX - 3)]});
 }
 
 /// A risk reviewer: a reviewer run whose target is its parent. Its end mail is its parent's
@@ -675,7 +781,10 @@ pub fn step(scheduler: *Scheduler, reads: *HeadReads) void {
         _ = arena_state.reset(.retain_capacity);
         const index = scheduler.held.items[i];
         step_one(scheduler, arena_state.allocator(), reads, index) catch |err| {
-            std.log.warn("workers: the risk review of run {s} did not move on: {t}", .{ scheduler.actor.get(index).id, err });
+            std.log.warn(
+                "workers: the risk review of run {s} did not move on: {t}",
+                .{ scheduler.actor.get(index).id, err },
+            );
         };
     }
 }
@@ -744,7 +853,7 @@ fn step_one(
             _ = try scheduler.release(index);
         },
         .failed => |why| {
-            review.verdict = try std.fmt.allocPrint(arena, "review failed: {s}", .{why});
+            review.verdict = try arena.print("review failed: {s}", .{why});
             try save(scheduler, arena, index, &review, .failed);
             _ = try scheduler.release(index);
         },
@@ -753,7 +862,12 @@ fn step_one(
 
 /// Starts the reviewer: a read-only child of the run in its checkout, on the review's model,
 /// never restarted.
-fn start_reviewer(scheduler: *Scheduler, arena: Allocator, index: u32, review: *const Review) Scheduler.Error!Outcome {
+fn start_reviewer(
+    scheduler: *Scheduler,
+    arena: Allocator,
+    index: u32,
+    review: *const Review,
+) Scheduler.Error!Outcome {
     const run = scheduler.actor.get(index);
     var hasher: std.hash.Wyhash = .init(@bitCast(scheduler.clock.wall_ms()));
     hasher.update(run.id);
@@ -776,9 +890,12 @@ fn start_reviewer(scheduler: *Scheduler, arena: Allocator, index: u32, review: *
     };
     // `run` may move from here: the start appends an entry.
     _ = scheduler.start(try draft.clone(scheduler.gpa)) catch |err| switch (err) {
-        error.LimitRefused => return .{ .failed = try std.fmt.allocPrint(arena, "a limit refused the reviewer: {s}", .{scheduler.refused()}) },
+        error.LimitRefused => return .{ .failed = try arena.print(
+            "a limit refused the reviewer: {s}",
+            .{scheduler.refused()},
+        ) },
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .failed = try std.fmt.allocPrint(arena, "the reviewer did not start: {t}", .{err}) },
+        else => return .{ .failed = try arena.print("the reviewer did not start: {t}", .{err}) },
     };
     return .{ .started = id };
 }
@@ -799,15 +916,22 @@ pub fn cancel(scheduler: *Scheduler, arena: Allocator, index: u32) Scheduler.Err
         error.BadReview => Review{},
     };
     if (review.run.len != 0) {
-        if (scheduler.actor.find(review.run)) |reviewer| try scheduler.send(.{ .cancel = .{ .run = reviewer } });
+        if (scheduler.actor.find(review.run)) |reviewer|
+            try scheduler.send(.{ .cancel = .{ .run = reviewer } });
     }
     review.verdict = "review failed: cancelled";
     try save(scheduler, arena, index, &review, .failed);
     return scheduler.release(index);
 }
 
-fn check_reviewer(scheduler: *Scheduler, arena: Allocator, review: *const Review, now: i64) Scheduler.Error!Outcome {
-    const reviewer = scheduler.actor.find(review.run) orelse return .{ .failed = "its run is gone" };
+fn check_reviewer(
+    scheduler: *Scheduler,
+    arena: Allocator,
+    review: *const Review,
+    now: i64,
+) Scheduler.Error!Outcome {
+    const reviewer = scheduler.actor.find(review.run) orelse
+        return .{ .failed = "its run is gone" };
     const run = scheduler.actor.get(reviewer);
     if (run.state == .done) {
         const answer = (try scheduler.answer_read(arena, reviewer)) orelse "";
@@ -816,19 +940,32 @@ fn check_reviewer(scheduler: *Scheduler, arena: Allocator, review: *const Review
         return .{ .done = verdict };
     }
     if (run.state.terminal()) {
-        if (run.@"error".len == 0) return .{ .failed = try std.fmt.allocPrint(arena, "the reviewer ended ({t})", .{run.state}) };
-        return .{ .failed = try std.fmt.allocPrint(arena, "the reviewer ended ({t}): {s}", .{ run.state, run.@"error" }) };
+        if (run.@"error".len == 0)
+            return .{ .failed = try arena.print("the reviewer ended ({t})", .{run.state}) };
+        return .{ .failed = try arena.print(
+            "the reviewer ended ({t}): {s}",
+            .{ run.state, run.@"error" },
+        ) };
     }
     if (review.timeout_ms > 0 and now - review.started_ms >= review.timeout_ms) {
         try scheduler.send(.{ .cancel = .{ .run = reviewer } });
-        return .{ .failed = try std.fmt.allocPrint(arena, "timed out after {d} min", .{@divTrunc(review.timeout_ms, 60_000)}) };
+        return .{ .failed = try arena.print(
+            "timed out after {d} min",
+            .{@divTrunc(review.timeout_ms, 60_000)},
+        ) };
     }
     return .wait;
 }
 
 /// Puts the review on the run and writes its row. A failed write is written again on a later
 /// tick; the step goes on.
-fn save(scheduler: *Scheduler, arena: Allocator, index: u32, review: *const Review, state: run_module.RiskReview) Scheduler.Error!void {
+fn save(
+    scheduler: *Scheduler,
+    arena: Allocator,
+    index: u32,
+    review: *const Review,
+    state: run_module.RiskReview,
+) Scheduler.Error!void {
     const run = scheduler.actor.get(index);
     try run.set(scheduler.gpa, "risk_review", try review.encode(arena));
     run.risk_review_state = state;
@@ -843,7 +980,7 @@ const testing = std.testing;
 const db_module = @import("db.zig");
 const requests = @import("requests.zig");
 const clock_module = @import("../clock.zig");
-const pool_module = @import("../loop/pool.zig");
+const Pool = @import("../loop/pool.zig");
 
 fn has_reason(found: []const []const u8, prefix: []const u8) bool {
     for (found) |reason| if (std.mem.startsWith(u8, reason, prefix)) return true;
@@ -862,20 +999,41 @@ test "risk review: a safe diff gives no reasons; each risky path gives its kind"
     };
     try testing.expectEqual(0, (try reasons(arena, &safe, .{})).len);
     const cases = [_]struct { file: DiffFile, reason: []const u8 }{
-        .{ .file = .{ .path = "src/agent/locks_shell.zig", .added = 1 }, .reason = "security: src/agent/locks_shell.zig" },
+        .{ .file = .{
+            .path = "src/agent/locks_shell.zig",
+            .added = 1,
+        }, .reason = "security: src/agent/locks_shell.zig" },
         .{ .file = .{ .path = "src/agent/policy.zig", .added = 1 }, .reason = "security: " },
-        .{ .file = .{ .path = "src/agent/sandbox_policy.zig", .added = 1 }, .reason = "security: " },
+        .{ .file = .{
+            .path = "src/agent/sandbox_policy.zig",
+            .added = 1,
+        }, .reason = "security: " },
         .{ .file = .{ .path = "src/agent/secret_grant.zig", .added = 1 }, .reason = "security: " },
         .{ .file = .{ .path = "src/llm/oauth_refresh.zig", .added = 1 }, .reason = "security: " },
         .{ .file = .{ .path = "src/auth/login.zig", .added = 1 }, .reason = "security: " },
         .{ .file = .{ .path = "src/store/credentials.zig", .added = 1 }, .reason = "security: " },
         .{ .file = .{ .path = "src/x/permissions.zig", .added = 1 }, .reason = "security: " },
-        .{ .file = .{ .path = "src/store/schema.zig", .added = 1 }, .reason = "schema or migration: " },
-        .{ .file = .{ .path = "src/store/migrate_v3.zig", .added = 1 }, .reason = "schema or migration: " },
+        .{ .file = .{
+            .path = "src/store/schema.zig",
+            .added = 1,
+        }, .reason = "schema or migration: " },
+        .{ .file = .{
+            .path = "src/store/migrate_v3.zig",
+            .added = 1,
+        }, .reason = "schema or migration: " },
         .{ .file = .{ .path = "db/0001_init.sql", .added = 1 }, .reason = "schema or migration: " },
-        .{ .file = .{ .path = "src/settings_layers/files.zig", .added = 1 }, .reason = "settings: " },
-        .{ .file = .{ .path = "src/x/x_test.zig", .removed = 40, .deleted = true }, .reason = "deleted test: src/x/x_test.zig" },
-        .{ .file = .{ .path = "tests/old.py", .removed = 4, .deleted = true }, .reason = "deleted test: " },
+        .{ .file = .{
+            .path = "src/settings_layers/files.zig",
+            .added = 1,
+        }, .reason = "settings: " },
+        .{
+            .file = .{ .path = "src/x/x_test.zig", .removed = 40, .deleted = true },
+            .reason = "deleted test: src/x/x_test.zig",
+        },
+        .{
+            .file = .{ .path = "tests/old.py", .removed = 4, .deleted = true },
+            .reason = "deleted test: ",
+        },
         .{ .file = .{ .path = "build.sh", .added = 1 }, .reason = "gate or CI: build.sh" },
         .{ .file = .{ .path = "tools/headless_check.sh", .added = 1 }, .reason = "gate or CI: " },
         .{ .file = .{ .path = ".github/workflows/ci.yml", .added = 1 }, .reason = "gate or CI: " },
@@ -891,7 +1049,11 @@ test "risk review: a safe diff gives no reasons; each risky path gives its kind"
         try testing.expectStringStartsWith(found[0], case.reason);
     }
     // A test file that only changes is no reason.
-    try testing.expectEqual(0, (try reasons(arena, &.{.{ .path = "src/x/x_test.zig", .added = 9, .removed = 9 }}, .{})).len);
+    try testing.expectEqual(0, (try reasons(
+        arena,
+        &.{.{ .path = "src/x/x_test.zig", .added = 9, .removed = 9 }},
+        .{},
+    )).len);
 }
 
 test "risk review: size over the line and file limits; more than 3 paths of one kind are counted" {
@@ -901,12 +1063,26 @@ test "risk review: size over the line and file limits; more than 3 paths of one 
     const big = try reasons(arena, &.{.{ .path = "src/a.zig", .added = 300, .removed = 101 }}, .{});
     try testing.expectEqual(1, big.len);
     try testing.expectEqualStrings("size: 401 changed lines (over 400)", big[0]);
-    try testing.expectEqual(0, (try reasons(arena, &.{.{ .path = "src/a.zig", .added = 300, .removed = 100 }}, .{})).len);
+    try testing.expectEqual(
+        0,
+        (try reasons(arena, &.{.{ .path = "src/a.zig", .added = 300, .removed = 100 }}, .{})).len,
+    );
     const many: [21]DiffFile = @splat(.{ .path = "src/a.zig", .added = 1 });
-    try testing.expect(has_reason(try reasons(arena, &many, .{}), "size: 21 changed files (over 20)"));
+    try testing.expect(has_reason(
+        try reasons(arena, &many, .{}),
+        "size: 21 changed files (over 20)",
+    ));
     try testing.expectEqual(0, (try reasons(arena, many[0..20], .{})).len);
-    try testing.expect(has_reason(try reasons(arena, &.{.{ .path = "src/a.zig", .added = 5 }}, .{ .lines_max = 4 }), "size: 5 changed lines"));
-    const locks = [_]DiffFile{ .{ .path = "a/lock1" }, .{ .path = "a/lock2" }, .{ .path = "a/lock3" }, .{ .path = "a/lock4" } };
+    try testing.expect(has_reason(
+        try reasons(arena, &.{.{ .path = "src/a.zig", .added = 5 }}, .{ .lines_max = 4 }),
+        "size: 5 changed lines",
+    ));
+    const locks = [_]DiffFile{
+        .{ .path = "a/lock1" },
+        .{ .path = "a/lock2" },
+        .{ .path = "a/lock3" },
+        .{ .path = "a/lock4" },
+    };
     const found = try reasons(arena, &locks, .{});
     try testing.expectEqual(1, found.len);
     try testing.expectEqualStrings("security: a/lock1, a/lock2, a/lock3 (+1 more)", found[0]);
@@ -916,11 +1092,21 @@ test "risk review: numstat and the deleted list parse; a deleted test is a reaso
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const files = try diff_files_parse(arena, "3\t1\tsrc/a.zig\n-\t-\timg.png\n0\t12\tsrc/a_test.zig\r\nbad line\n", "src/a_test.zig\n");
+    const files = try diff_files_parse(
+        arena,
+        "3\t1\tsrc/a.zig\n-\t-\timg.png\n0\t12\tsrc/a_test.zig\r\nbad line\n",
+        "src/a_test.zig\n",
+    );
     try testing.expectEqual(3, files.len);
-    try testing.expectEqualDeep(DiffFile{ .path = "src/a.zig", .added = 3, .removed = 1 }, files[0]);
+    try testing.expectEqualDeep(
+        DiffFile{ .path = "src/a.zig", .added = 3, .removed = 1 },
+        files[0],
+    );
     try testing.expectEqualDeep(DiffFile{ .path = "img.png" }, files[1]);
-    try testing.expectEqualDeep(DiffFile{ .path = "src/a_test.zig", .removed = 12, .deleted = true }, files[2]);
+    try testing.expectEqualDeep(
+        DiffFile{ .path = "src/a_test.zig", .removed = 12, .deleted = true },
+        files[2],
+    );
     try testing.expect(has_reason(try reasons(arena, files, .{}), "deleted test: src/a_test.zig"));
 }
 
@@ -928,21 +1114,33 @@ test "risk review: the brief names the reviewed range fork..head, or the fork al
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var review: Review = .{ .reasons = &.{"security: src/locks.zig"}, .fork = "abc123", .head = "def456", .report = "pass: 2 checks" };
+    var review: Review = .{
+        .reasons = &.{"security: src/locks.zig"},
+        .fork = "abc123",
+        .head = "def456",
+        .report = "pass: 2 checks",
+    };
     const text = try brief(arena, "w1", &review);
     try testing.expect(std.mem.find(u8, text, "git diff abc123 def456:") != null);
     try testing.expect(std.mem.find(u8, text, "- security: src/locks.zig\n") != null);
     try testing.expect(std.mem.find(u8, text, "The worker's report: pass: 2 checks") != null);
     try testing.expect(std.mem.find(u8, text, "Do not edit or write files") != null);
     review.head = "";
-    try testing.expect(std.mem.find(u8, try brief(arena, "w1", &review), "git diff abc123:") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        try brief(arena, "w1", &review),
+        "git diff abc123:",
+    ) != null);
 }
 
 test "risk review: the verdict is trimmed and cut at 6000 bytes on a character" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try testing.expectEqualStrings("Verdict: approve", try verdict_clip(arena, "  Verdict: approve \n"));
+    try testing.expectEqualStrings(
+        "Verdict: approve",
+        try verdict_clip(arena, "  Verdict: approve \n"),
+    );
     // Two-byte characters across the cut: the cut moves back to a character's start.
     var long: [VERDICT_MAX + 10]u8 = undefined;
     for (0..long.len / 2) |i| long[2 * i ..][0..2].* = "é".*;
@@ -986,7 +1184,13 @@ test "risk review: classify reads a worktree's diff since the main checkout's HE
     // An uncommitted change of a tracked file counts too.
     try tmp.dir.writeFile(io, .{ .sub_path = "wt/readme.md", .data = "b\n" });
     try testing.expectEqual(null, try classify(arena, io, tree, .{}, "pass"));
-    const review = (try classify(arena, io, tree, on, "pass: 1 check")) orelse return error.NoReview;
+    const review = (try classify(
+        arena,
+        io,
+        tree,
+        on,
+        "pass: 1 check",
+    )) orelse return error.NoReview;
     try testing.expectEqual(1, review.reasons.len);
     try testing.expectEqualStrings("security: src/policy.zig", review.reasons[0]);
     try testing.expectEqual(40, review.fork.len);
@@ -1023,8 +1227,21 @@ fn test_scheduler(t: *db_module.TestDb, clock: clock_module.Clock, context: *u8)
 
 /// Writes the report request of a worker's done{} with a risky review and serves it.
 fn report_risky(s: *Scheduler, arena: Allocator, id: []const u8) !void {
-    const review: Review = .{ .reasons = &.{"security: src/policy.zig"}, .fork = "f0", .head = "h1", .model = "other-model", .timeout_ms = 60_000, .report = "pass: 1 check" };
-    _ = try requests.send(s.db, testing.allocator, id, .{ .kind = .report, .status = .pass, .review = try review.encode(arena) }, 2);
+    const review: Review = .{
+        .reasons = &.{"security: src/policy.zig"},
+        .fork = "f0",
+        .head = "h1",
+        .model = "other-model",
+        .timeout_ms = 60_000,
+        .report = "pass: 1 check",
+    };
+    _ = try requests.send(
+        s.db,
+        testing.allocator,
+        id,
+        .{ .kind = .report, .status = .pass, .review = try review.encode(arena) },
+        2,
+    );
     _ = try requests.serve(s);
 }
 
@@ -1036,14 +1253,14 @@ fn reviewer_of(s: *Scheduler, arena: Allocator, index: u32) !u32 {
 /// An executor that holds each job until the test runs it: a head read as slow as the test
 /// wants.
 const HoldExecutor = struct {
-    jobs: [HEAD_READS_MAX * 2]pool_module.Job = undefined,
+    jobs: [HEAD_READS_MAX * 2]Pool.Job = undefined,
     count: u32 = 0,
 
     fn reads(hold: *HoldExecutor) HeadReads {
         return .init(testing.allocator, testing.io, .{ .context = hold, .submit_fn = submit }, 100);
     }
 
-    fn submit(context: *anyopaque, job: pool_module.Job) error{ QueueFull, Stopping }!void {
+    fn submit(context: *anyopaque, job: Pool.Job) error{ QueueFull, Stopping }!void {
         const hold: *HoldExecutor = @ptrCast(@alignCast(context));
         if (hold.count >= hold.jobs.len) return error.QueueFull;
         hold.jobs[hold.count] = job;
@@ -1109,7 +1326,7 @@ test "risk review: a slow head read holds only its review; the step does not wai
     var reads = hold.reads();
     var held: [HEAD_READS_MAX + 1]u32 = undefined;
     for (&held, 0..) |*index, i| {
-        const id = try std.fmt.allocPrint(arena, "yw_c{d}", .{i});
+        const id = try arena.print("yw_c{d}", .{i});
         var draft = try test_run(id, "sup:s1");
         draft.set(testing.allocator, "wt_path", fixture.tree) catch |err| {
             draft.deinit(testing.allocator);
@@ -1171,7 +1388,10 @@ test "risk review: the host holds the end notice, runs a read-only reviewer and 
     var reads = hold.reads();
     const p = try s.start(try test_run("yw_p", "sup:s1"));
     const c = try s.start(try test_run("yw_c", "yw_p"));
-    try s.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .worker, .arg = "yw_c" } } } });
+    try s.send(.{ .turn_ended = .{
+        .run = p,
+        .end = .{ .wait = .{ .kind = .worker, .arg = "yw_c" } },
+    } });
     try report_risky(&s, arena, "yw_c");
     try testing.expectEqual(run_module.RiskReview.pending, s.actor.get(c).risk_review_state);
     try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "worker answer" } } });
@@ -1192,7 +1412,10 @@ test "risk review: the host holds the end notice, runs a read-only reviewer and 
     step(&s, &reads);
     try testing.expectEqual(0, try db_module.mail_unread(t.db, "yw_p"));
     const unread_before = try db_module.mail_unread(t.db, "yw_c");
-    try s.send(.{ .turn_ended = .{ .run = r, .end = .{ .done = "  no findings\nVerdict: approve\n" } } });
+    try s.send(.{ .turn_ended = .{
+        .run = r,
+        .end = .{ .done = "  no findings\nVerdict: approve\n" },
+    } });
     // The reviewer's own end mail is its parent's verdict, not news.
     // (The one unread row is the host's reply to the report request.)
     try testing.expectEqual(unread_before, try db_module.mail_unread(t.db, "yw_c"));
@@ -1202,7 +1425,11 @@ test "risk review: the host holds the end notice, runs a read-only reviewer and 
     const mails = try db_module.mail_take(t.db, testing.allocator, "yw_p", 10);
     defer db_module.Mail.free_all(testing.allocator, mails);
     try testing.expectEqual(1, mails.len);
-    try testing.expect(std.mem.find(u8, mails[0].text, "Risk review (security: src/policy.zig) by other-model:\nno findings\nVerdict: approve") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        mails[0].text,
+        "Risk review (security: src/policy.zig) by other-model:\nno findings\nVerdict: approve",
+    ) != null);
     try testing.expect(std.mem.find(u8, mails[0].text, "worker answer") != null);
 }
 
@@ -1242,9 +1469,17 @@ test "risk review: a reviewer that dies or times out gives review failed, and th
     try testing.expectEqual(2, mails.len);
     for (mails) |mail| {
         if (std.mem.find(u8, mail.text, "yw_dies") != null) {
-            try testing.expect(std.mem.find(u8, mail.text, "review failed: the reviewer ended (died)") != null);
+            try testing.expect(std.mem.find(
+                u8,
+                mail.text,
+                "review failed: the reviewer ended (died)",
+            ) != null);
         } else {
-            try testing.expect(std.mem.find(u8, mail.text, "review failed: timed out after 1 min") != null);
+            try testing.expect(std.mem.find(
+                u8,
+                mail.text,
+                "review failed: timed out after 1 min",
+            ) != null);
         }
     }
 }
@@ -1263,7 +1498,10 @@ test "risk review: a cancel of a held worker stops its reviewer and sends the no
     var reads = hold.reads();
     const p = try s.start(try test_run("yw_p", "sup:s1"));
     const c = try s.start(try test_run("yw_c", "yw_p"));
-    try s.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .worker, .arg = "yw_c" } } } });
+    try s.send(.{ .turn_ended = .{
+        .run = p,
+        .end = .{ .wait = .{ .kind = .worker, .arg = "yw_c" } },
+    } });
     try report_risky(&s, arena, "yw_c");
     try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "worker answer" } } });
     step(&s, &reads);
@@ -1307,7 +1545,10 @@ test "risk review: a held notice survives a host restart; the review goes on and
         var reads = hold.reads();
         const p = try s.start(try test_run("yw_p", "sup:s1"));
         const c = try s.start(try test_run("yw_c", "yw_p"));
-        try s.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .worker, .arg = "yw_c" } } } });
+        try s.send(.{ .turn_ended = .{
+            .run = p,
+            .end = .{ .wait = .{ .kind = .worker, .arg = "yw_c" } },
+        } });
         try report_risky(&s, arena, "yw_c");
         try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "worker answer" } } });
         step(&s, &reads);
@@ -1334,7 +1575,11 @@ test "risk review: a held notice survives a host restart; the review goes on and
     const mails = try db_module.mail_take(t.db, testing.allocator, "yw_p", 10);
     defer db_module.Mail.free_all(testing.allocator, mails);
     try testing.expectEqual(1, mails.len);
-    try testing.expect(std.mem.find(u8, mails[0].text, "by other-model:\nVerdict: approve") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        mails[0].text,
+        "by other-model:\nVerdict: approve",
+    ) != null);
     // A told run is not held again at the next restart.
     var again = test_scheduler(&t, fake_clock.clock(), &context);
     defer again.deinit();
@@ -1515,13 +1760,25 @@ test "risk review: the reviewer's model is the next listed model of the worker's
     // A worker model that is not listed: the provider's first listed model.
     try testing.expectEqualDeep(ModelChoice{ .model = "a/x" }, reviewer_model("a/q", &listed));
     // No other model of the provider: the worker's own.
-    try testing.expectEqualDeep(ModelChoice{ .model = "b/z", .same = true }, reviewer_model("b/z", &listed));
-    try testing.expectEqualDeep(ModelChoice{ .model = "c/w", .same = true }, reviewer_model("c/w", &listed));
+    try testing.expectEqualDeep(
+        ModelChoice{ .model = "b/z", .same = true },
+        reviewer_model("b/z", &listed),
+    );
+    try testing.expectEqualDeep(
+        ModelChoice{ .model = "c/w", .same = true },
+        reviewer_model("c/w", &listed),
+    );
     // No model known: the host's default.
     try testing.expectEqualDeep(ModelChoice{ .model = "" }, reviewer_model("", &listed));
     // The notice says when the reviewer ran on the worker's own model.
-    const review: Review = .{ .reasons = &.{"security: a"}, .model = "b/z", .same_model = true, .verdict = "Verdict: approve" };
-    try testing.expectEqualStrings("Risk review (security: a) by b/z (the worker's own model: its provider lists no other):\nVerdict: approve", try notice_text(arena, .done, &review));
+    const review: Review = .{
+        .reasons = &.{"security: a"},
+        .model = "b/z",
+        .same_model = true,
+        .verdict = "Verdict: approve",
+    };
+    try testing.expectEqualStrings("Risk review (security: a) by b/z (the worker's own model: " ++
+        "its provider lists no other):\nVerdict: approve", try notice_text(arena, .done, &review));
 }
 
 test "risk review: a head that moves during a round starts the next one; after the last the notice says review again" {
@@ -1554,8 +1811,17 @@ test "risk review: a head that moves during a round starts the next one; after t
         return err;
     };
     const c = try s.start(draft);
-    try s.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .worker, .arg = "yw_c" } } } });
-    _ = try requests.send(s.db, testing.allocator, "yw_c", .{ .kind = .report, .status = .pass, .review = try found.encode(arena) }, 2);
+    try s.send(.{ .turn_ended = .{
+        .run = p,
+        .end = .{ .wait = .{ .kind = .worker, .arg = "yw_c" } },
+    } });
+    _ = try requests.send(
+        s.db,
+        testing.allocator,
+        "yw_c",
+        .{ .kind = .report, .status = .pass, .review = try found.encode(arena) },
+        2,
+    );
     _ = try requests.serve(&s);
     try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "worker answer" } } });
 
@@ -1570,16 +1836,28 @@ test "risk review: a head that moves during a round starts the next one; after t
         try testing.expectEqualStrings(heads[round - 1], review.head);
         const r = s.actor.find(review.run) orelse return error.NoReviewer;
         const task = s.actor.get(r).task;
-        try testing.expect(std.mem.find(u8, task, try std.fmt.allocPrint(arena, "git diff {s} {s}:", .{ found.fork, heads[round - 1] })) != null);
-        if (round > 1) try testing.expect(std.mem.find(u8, task, try std.fmt.allocPrint(arena, "Round {d} of {d}:", .{ round, ROUNDS_MAX })) != null);
-        try tmp.dir.writeFile(io, .{ .sub_path = "wt/src/policy.zig", .data = try std.fmt.allocPrint(arena, "const x = {d};\n", .{round}) });
+        try testing.expect(std.mem.find(u8, task, try arena.print(
+            "git diff {s} {s}:",
+            .{ found.fork, heads[round - 1] },
+        )) != null);
+        if (round > 1) try testing.expect(std.mem.find(u8, task, try arena.print(
+            "Round {d} of {d}:",
+            .{ round, ROUNDS_MAX },
+        )) != null);
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "wt/src/policy.zig",
+            .data = try arena.print("const x = {d};\n", .{round}),
+        });
         try git_test(io, tree, &.{ "commit", "-q", "-a", "-m", "more" });
         heads[round] = (try head_now(arena, io, tree)) orelse return error.NoHead;
         try s.send(.{ .turn_ended = .{ .run = r, .end = .{ .done = "Verdict: approve" } } });
         settle(&s, &reads, &hold);
         if (round < ROUNDS_MAX) {
             // The verdict covers an older head: the notice stays held for the next round.
-            try testing.expectEqual(run_module.RiskReview.pending, s.actor.get(c).risk_review_state);
+            try testing.expectEqual(
+                run_module.RiskReview.pending,
+                s.actor.get(c).risk_review_state,
+            );
             try testing.expectEqual(0, try db_module.mail_unread(t.db, "yw_p"));
         }
     }
@@ -1588,9 +1866,23 @@ test "risk review: a head that moves during a round starts the next one; after t
     defer db_module.Mail.free_all(testing.allocator, mails);
     try testing.expectEqual(1, mails.len);
     const last = heads[ROUNDS_MAX - 1];
-    try testing.expect(std.mem.find(u8, mails[0].text, "by other, round 3 of 3:\nVerdict: approve") != null);
-    try testing.expect(std.mem.find(u8, mails[0].text, try std.fmt.allocPrint(arena, "Reviewed head: {s}. Merge this commit", .{last})) != null);
-    try testing.expect(std.mem.find(u8, mails[0].text, try std.fmt.allocPrint(arena, "Review again: the head moved to {s} after the last of 3 rounds; this verdict covers {s} only.", .{ heads[ROUNDS_MAX], last })) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        mails[0].text,
+        "by other, round 3 of 3:\nVerdict: approve",
+    ) != null);
+    try testing.expect(std.mem.find(u8, mails[0].text, try arena.print(
+        "Reviewed head: {s}. Merge this commit",
+        .{last},
+    )) != null);
+    try testing.expect(std.mem.find(u8, mails[0].text, try arena.print(
+        "Review again: the head moved to {s} after the last of 3 rounds; this verdict covers " ++
+            "{s} only.",
+        .{ heads[ROUNDS_MAX], last },
+    )) != null);
     // The merge step names the reviewed head, not the branch's later head.
-    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "its reviewed head {s} (branch ymir/w; a later commit is not reviewed)", .{last}), try merge_text(arena, s.actor.get(c)));
+    try testing.expectEqualStrings(try arena.print(
+        "its reviewed head {s} (branch ymir/w; a later commit is not reviewed)",
+        .{last},
+    ), try merge_text(arena, s.actor.get(c)));
 }

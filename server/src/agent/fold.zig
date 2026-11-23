@@ -7,7 +7,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const types = @import("../providers/types.zig");
 const files = @import("../harness/files.zig");
-const codemode_tool = @import("../codemode/agent_tool.zig");
+const AgentTool = @import("../codemode/agent_tool.zig");
 const Allocator = std.mem.Allocator;
 
 const Message = types.Message;
@@ -23,8 +23,10 @@ pub const RESULT_CUT_CHARS: usize = 2_000;
 /// The most bytes of the rendered span sent to the summary call.
 pub const RENDER_BYTES_MAX: usize = 4 * 1024 * 1024;
 
-pub const NOTE_PREFIX = "[ymir summary] The conversation before this point was compacted; this is its summary. " ++
-    "Finished work and checks that passed stand: do not redo or rerun them unless you edit a file they cover. " ++
+pub const NOTE_PREFIX =
+    "[ymir summary] The conversation before this point was compacted; this is its summary. " ++
+    "Finished work and checks that passed stand: do not redo or rerun them unless you edit a " ++
+    "file they cover. " ++
     "Continue the current task.\n\n";
 
 pub const SUMMARY_PROMPT =
@@ -65,7 +67,7 @@ pub fn fold_id(rendered: []const u8) u64 {
 
 /// The fold id as text: "v" and the low 48 bits in 12 hex digits.
 pub fn id_text(buffer: *[13]u8, id: u64) []const u8 {
-    return std.fmt.bufPrint(buffer, "v{x:0>12}", .{id & 0xffff_ffff_ffff}) catch unreachable;
+    return std.mem.print(buffer, "v{x:0>12}", .{id & 0xffff_ffff_ffff}) catch unreachable;
 }
 
 /// Writes `text`, or its first and last RESULT_CUT_CHARS chars with a cut line between them.
@@ -79,6 +81,8 @@ pub fn write_cut(w: *Writer, text: []const u8) Writer.Error!void {
     var tail = text.len - RESULT_CUT_CHARS;
     step = 0;
     while (step < 3 and tail < text.len and text[tail] & 0xC0 == 0x80) : (step += 1) tail += 1;
+    assert(head < tail);
+    assert(tail <= text.len);
     try w.writeAll(text[0..head]);
     try w.print("\n[... {d} bytes cut ...]\n", .{tail - head});
     try w.writeAll(text[tail..]);
@@ -91,9 +95,15 @@ pub fn render(w: *Writer, messages: []const Message, cut: bool) Writer.Error!voi
             switch (block) {
                 .text => |text| try w.print("{t}: {s}\n\n", .{ message.role, text }),
                 .thinking, .redacted_thinking, .image => {},
-                .tool_call => |call| try w.print("tool call {s} {s}: {s}\n\n", .{ call.id, call.name, call.args_json }),
+                .tool_call => |call| try w.print(
+                    "tool call {s} {s}: {s}\n\n",
+                    .{ call.id, call.name, call.args_json },
+                ),
                 .tool_result => |result| {
-                    try w.print("tool result {s}{s}:\n", .{ result.call_id, if (result.is_error) " (error)" else "" });
+                    try w.print("tool result {s}{s}:\n", .{ result.call_id, if (result.is_error)
+                        " (error)"
+                    else
+                        "" });
                     for (result.parts) |part| switch (part) {
                         .text => |text| if (cut) try write_cut(w, text) else try w.writeAll(text),
                         .image => try w.writeAll("[image]"),
@@ -132,7 +142,14 @@ const ERROR_ITEM = "- fixed: ";
 const CUT_MARK = "…";
 
 /// The errors of the harness itself (a script's slip), not the project's build or test failures.
-const HARNESS_ERRORS = [_][]const u8{ "unknown field", "missing required field", "; fields: ", "attempt to call a nil value", "bad regex", "no such column" };
+const HARNESS_ERRORS = [_][]const u8{
+    "unknown field",
+    "missing required field",
+    "; fields: ",
+    "attempt to call a nil value",
+    "bad regex",
+    "no such column",
+};
 
 /// The nested calls of a codemode result, by call id.
 pub const Calls = std.StringHashMapUnmanaged(u32);
@@ -152,7 +169,12 @@ pub const Digest = struct {
 
 /// The digest block of `span`, with the items of `prev` in the slots that the span leaves free.
 /// "" when there is none.
-pub fn codemode_digest(arena: Allocator, span: []const Message, calls: *const Calls, prev: Digest) Allocator.Error![]const u8 {
+pub fn codemode_digest(
+    arena: Allocator,
+    span: []const Message,
+    calls: *const Calls,
+    prev: Digest,
+) Allocator.Error![]const u8 {
     var scripts: std.ArrayList(Script) = .empty;
     var errors: std.ArrayList([]const u8) = .empty;
     // The errors that no working script followed yet.
@@ -160,17 +182,27 @@ pub fn codemode_digest(arena: Allocator, span: []const Message, calls: *const Ca
     for (span, 0..) |message, index| {
         if (message.role != .assistant) continue;
         for (message.blocks) |block| {
-            if (block != .tool_call or !std.mem.eql(u8, block.tool_call.name, codemode_tool.NAME)) continue;
+            if (block != .tool_call or !std.mem.eql(u8, block.tool_call.name, AgentTool.NAME))
+                continue;
             const result = result_of(span[index + 1 ..], block.tool_call.id) orelse continue;
             if (result.is_error) {
                 const failure = try harness_error(arena, result);
-                if (failure.len > 0 and !has(pending.items, failure) and !has(errors.items, failure)) try pending.append(arena, failure);
+                if (failure.len > 0 and !has(pending.items, failure) and
+                    !has(errors.items, failure))
+                    try pending.append(arena, failure);
                 continue;
             }
-            for (pending.items) |failure| if (!has(errors.items, failure)) try errors.append(arena, failure);
+            for (pending.items) |failure|
+                if (!has(errors.items, failure)) try errors.append(arena, failure);
             pending.clearRetainingCapacity();
             const count = calls.get(block.tool_call.id) orelse 0;
-            if (count >= CODEMODE_MIN_CALLS) try scripts.append(arena, .{ .calls = count, .code = try script_cut(arena, code_of(arena, block.tool_call.args_json)) });
+            if (count >= CODEMODE_MIN_CALLS) try scripts.append(
+                arena,
+                .{ .calls = count, .code = try script_cut(
+                    arena,
+                    code_of(arena, block.tool_call.args_json),
+                ) },
+            );
         }
     }
     // The most calls first; equal ones in span order (insertion sort is stable).
@@ -185,7 +217,8 @@ pub fn codemode_digest(arena: Allocator, span: []const Message, calls: *const Ca
         if (!dup) try scripts.append(arena, script);
     }
     for (prev.errors) |failure| {
-        if (errors.items.len < CODEMODE_ERRORS and !has(errors.items, failure)) try errors.append(arena, failure);
+        if (errors.items.len < CODEMODE_ERRORS and !has(errors.items, failure))
+            try errors.append(arena, failure);
     }
     // Under the cap: the errors (short) first, then the scripts in order of calls.
     var left = CODEMODE_MAX - CODEMODE_HEAD.len;
@@ -221,7 +254,8 @@ pub const Cut = struct {
 
 /// The head of the backlog block: a fold note ends with the project's approved items and open
 /// questions when it has any (workers/backlog.zig), before the codemode digest.
-pub const BACKLOG_HEAD = "[ymir backlog] The project's backlog: an answer here is the user's and stands; do not ask it again.";
+pub const BACKLOG_HEAD = "[ymir backlog] The project's backlog: an answer here is the user's " ++
+    "and stands; do not ask it again.";
 
 /// The lines of the backlog block now; "" when the project has none. The text lives in `arena`.
 pub const BlockSource = struct {
@@ -268,13 +302,19 @@ pub fn codemode_cut(arena: Allocator, text: []const u8) Allocator.Error!Cut {
             current = scripts.items.len - 1;
         }
     }
+    if (current) |index| assert(index < scripts.items.len);
     try flush_code(arena, scripts.items, current, &code);
     const head = std.mem.trimEnd(u8, text[0..at], " \t\r\n");
     const rest = std.mem.trim(u8, try std.mem.concat(arena, u8, &.{ head, tail }), " \t\r\n");
     return .{ .rest = rest, .prev = .{ .scripts = scripts.items, .errors = errors.items } };
 }
 
-fn flush_code(arena: Allocator, scripts: []Script, current: ?usize, code: *std.ArrayList(u8)) Allocator.Error!void {
+fn flush_code(
+    arena: Allocator,
+    scripts: []Script,
+    current: ?usize,
+    code: *std.ArrayList(u8),
+) Allocator.Error!void {
     if (current) |index| scripts[index].code = try arena.dupe(u8, code.items);
     code.clearRetainingCapacity();
 }
@@ -305,7 +345,12 @@ fn result_of(after: []const Message, id: []const u8) ?types.ToolResult {
 /// The script's code: the `code` argument, "" when the arguments do not parse.
 fn code_of(arena: Allocator, args_json: []const u8) []const u8 {
     const Args = struct { code: []const u8 = "" };
-    const args = std.json.parseFromSliceLeaky(Args, arena, args_json, .{ .ignore_unknown_fields = true }) catch return "";
+    const args = std.json.parseFromSliceLeaky(
+        Args,
+        arena,
+        args_json,
+        .{ .ignore_unknown_fields = true },
+    ) catch return "";
     return args.code;
 }
 
@@ -359,12 +404,15 @@ fn script_cut(arena: Allocator, code: []const u8) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (lines.items) |line| {
         if (out.items.len + line.len + 1 > room) {
-            if (out.items.len == 0) try out.print(arena, "{s}\n", .{files.utf8_prefix(line, room - 1)});
+            if (out.items.len == 0)
+                try out.print(arena, "{s}\n", .{files.utf8_prefix(line, room - 1)});
             break;
         }
         try out.print(arena, "{s}\n", .{line});
     }
+    assert(out.items.len <= room);
     try out.appendSlice(arena, CUT_MARK);
+    assert(out.items.len <= CODEMODE_SCRIPT_MAX);
     return out.items;
 }
 
@@ -383,7 +431,9 @@ test "agent fold: trigger, kept step, id and the head and tail cut" {
     try testing.expect(due(24_001, 200_000, 24_000));
     try testing.expect(!due(24_000, 200_000, 24_000));
 
-    const call = [_]types.Block{.{ .tool_call = .{ .id = "c1", .name = "bash", .args_json = "{}" } }};
+    const call = [_]types.Block{
+        .{ .tool_call = .{ .id = "c1", .name = "bash", .args_json = "{}" } },
+    };
     const messages = [_]Message{
         .{ .role = .user, .blocks = &.{.{ .text = "go" }} },
         .{ .role = .assistant, .blocks = &.{.{ .text = "a" }} },
@@ -411,7 +461,8 @@ test "agent fold: trigger, kept step, id and the head and tail cut" {
     try testing.expectEqual(@as(usize, 4_000 + "\n[... 1000 bytes cut ...]\n".len), cut.len);
 }
 
-const UNKNOWN = "[script error]\n[string \"codemode\"]:1: tests: unknown field verbose; fields: packages, names, seconds\nhint: x";
+const UNKNOWN = "[script error]\n[string \"codemode\"]:1: tests: unknown field verbose; fields: " ++
+    "packages, names, seconds\nhint: x";
 
 /// A span of codemode calls and their results.
 const Span = struct {
@@ -419,9 +470,20 @@ const Span = struct {
     messages: std.ArrayList(Message) = .empty,
     calls: Calls = .empty,
 
-    fn add(span: *Span, id: []const u8, code: []const u8, count: u32, failed: bool, out: []const u8) !void {
+    fn add(
+        span: *Span,
+        id: []const u8,
+        code: []const u8,
+        count: u32,
+        failed: bool,
+        out: []const u8,
+    ) !void {
         const call = try span.arena.alloc(types.Block, 1);
-        call[0] = .{ .tool_call = .{ .id = id, .name = codemode_tool.NAME, .args_json = try std.json.Stringify.valueAlloc(span.arena, .{ .code = code }, .{}) } };
+        call[0] = .{ .tool_call = .{
+            .id = id,
+            .name = AgentTool.NAME,
+            .args_json = try std.json.Stringify.valueAlloc(span.arena, .{ .code = code }, .{}),
+        } };
         const parts = try span.arena.alloc(types.ResultPart, 1);
         parts[0] = .{ .text = out };
         const result = try span.arena.alloc(types.Block, 1);
@@ -443,43 +505,74 @@ test "agent fold: the codemode digest keeps the scripts with the most calls and 
     try span.add("c2", "one()", 1, false, "ok");
     try span.add("c3", "tests{packages={'p'}, verbose=true}", 0, true, UNKNOWN);
     try span.add("c4", "tests{packages={'p'}, verbose=1}", 0, true, UNKNOWN);
-    try span.add("c5", "tools.bash{command='make'}", 1, true, "[tool error: bash]\nFAIL: no such column; fields: x\n[exit 1 · 3 ms]");
+    try span.add(
+        "c5",
+        "tools.bash{command='make'}",
+        1,
+        true,
+        "[tool error: bash]\nFAIL: no such column; fields: x\n[exit 1 · 3 ms]",
+    );
     try span.add("c6", "x()\n\n\ny()", 8, false, "ok");
     try span.add("c7", long.items, 4, false, "ok");
     try span.add("c8", "c()", 3, false, "ok");
-    try span.add("c9", "grep{x=1}", 0, true, "[script error]\n[string \"codemode\"]:1: attempt to call a nil value (global 'grep')");
+    try span.add(
+        "c9",
+        "grep{x=1}",
+        0,
+        true,
+        "[script error]\n[string \"codemode\"]:1: attempt to call a nil value (global 'grep')",
+    );
     const got = try codemode_digest(arena, span.messages.items, &span.calls, .{});
     try testing.expect(got.len <= CODEMODE_MAX);
     // The most calls first; empty lines go.
-    try testing.expect(std.mem.startsWith(u8, got, CODEMODE_HEAD ++ "\n- 8 calls:\n  x()\n  y()\n- 5 calls:\n  a()\n  b()\n- 4 calls:\n  text(tools.read{path=\"f0\"})\n"));
+    try testing.expect(std.mem.startsWith(u8, got, CODEMODE_HEAD ++ "\n- 8 calls:\n  x()\n  " ++
+        "y()\n- 5 calls:\n  a()\n  b()\n- 4 calls:\n  text(tools.read{path=\"f0\"})\n"));
     // A slip fixed by a later script, once.
-    try testing.expect(std.mem.endsWith(u8, got, "\n  …\n- fixed: tests: unknown field verbose; fields: packages, names, seconds"));
+    try testing.expect(std.mem.endsWith(
+        u8,
+        got,
+        "\n  …\n- fixed: tests: unknown field verbose; fields: packages, names, seconds",
+    ));
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, got, "- fixed: "));
     // The 4th script, a script under 3 calls, a slip not fixed and a command's failure stay out.
-    for ([_][]const u8{ "c()", "one()", "grep", "no such column" }) |gone| try testing.expect(std.mem.find(u8, got, gone) == null);
+    for ([_][]const u8{ "c()", "one()", "grep", "no such column" }) |gone|
+        try testing.expect(std.mem.find(u8, got, gone) == null);
     // The long script: whole lines, under its cap.
     const start = std.mem.find(u8, got, "- 4 calls:\n").? + "- 4 calls:\n".len;
     const long_item = got[start..std.mem.find(u8, got, "- fixed").?];
     try testing.expect(long_item.len <= CODEMODE_SCRIPT_MAX + 40);
-    try testing.expectEqual(std.mem.count(u8, long_item, "\n") - 1, std.mem.count(u8, long_item, "})\n"));
+    try testing.expectEqual(
+        std.mem.count(u8, long_item, "\n") - 1,
+        std.mem.count(u8, long_item, "})\n"),
+    );
 
     // Nothing to keep: no block, no head.
     try testing.expectEqualStrings("", try codemode_digest(arena, &.{}, &span.calls, .{}));
-    try testing.expectEqualStrings("", try codemode_digest(arena, span.messages.items[2..10], &span.calls, .{}));
+    try testing.expectEqualStrings(
+        "",
+        try codemode_digest(arena, span.messages.items[2..10], &span.calls, .{}),
+    );
 
     // The cut: the text around it and the items back; a block from them alone is the same.
-    const cut = try codemode_cut(arena, try std.mem.concat(arena, u8, &.{ "before\n\n", got, "\n\nafter" }));
+    const cut = try codemode_cut(
+        arena,
+        try std.mem.concat(arena, u8, &.{ "before\n\n", got, "\n\nafter" }),
+    );
     try testing.expectEqualStrings("before\n\nafter", cut.rest);
     try testing.expectEqual(@as(usize, 3), cut.prev.scripts.len);
     try testing.expectEqual(@as(usize, 1), cut.prev.errors.len);
     try testing.expectEqualStrings(got, try codemode_digest(arena, &.{}, &span.calls, cut.prev));
-    try testing.expectEqualStrings("no block here", (try codemode_cut(arena, "no block here")).rest);
+    try testing.expectEqualStrings(
+        "no block here",
+        (try codemode_cut(arena, "no block here")).rest,
+    );
 
     // A new span's items come first; the previous ones fill the free slots.
     var newer: Span = .{ .arena = arena };
     try newer.add("n1", "fresh()", 20, false, "ok");
     const mixed = try codemode_digest(arena, newer.messages.items, &newer.calls, cut.prev);
-    try testing.expect(std.mem.startsWith(u8, mixed, CODEMODE_HEAD ++ "\n- 20 calls:\n  fresh()\n- 8 calls:\n  x()\n  y()\n- 5 calls:"));
+    try testing.expect(std.mem.startsWith(u8, mixed, CODEMODE_HEAD ++
+        "\n- 20 calls:\n  fresh()\n- 8 calls:\n  x()\n  y()\n- 5 calls:"));
     try testing.expect(std.mem.find(u8, mixed, "- 4 calls") == null);
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, mixed, "- fixed: "));
 }

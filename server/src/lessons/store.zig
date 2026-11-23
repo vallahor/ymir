@@ -20,7 +20,7 @@ const line_finder = @import("../scout/line_finder.zig");
 
 const Db = sqlite.Db;
 const Def = finder_module.Def;
-pub const Finder = finder_module.Finder;
+pub const Finder = finder_module;
 pub const Error = search.Error;
 
 pub const LIMIT_DEFAULT = 5;
@@ -69,7 +69,14 @@ pub const Store = struct {
 };
 
 /// The store of `db`; makes the `lesson` table when it is missing.
-pub fn open(db: Db, index: ?search.Index, io: Io, top: []const u8, dir: []const u8, finder: ?Finder) Error!Store {
+pub fn open(
+    db: Db,
+    index: ?search.Index,
+    io: Io,
+    top: []const u8,
+    dir: []const u8,
+    finder: ?Finder,
+) Error!Store {
     var refusal: store_module.Refusal = .{};
     try store_module.ensure(db, schema.in_place.lesson, &refusal);
     return .{ .db = db, .index = index, .io = io, .top = top, .dir = dir, .finder = finder };
@@ -90,7 +97,12 @@ fn exists(io: Io, path: []const u8) bool {
 
 /// The bytes of a file up to FILE_MAX; null when it cannot be read.
 fn read_file(arena: Allocator, io: Io, path: []const u8) Allocator.Error!?[]u8 {
-    return std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(FILE_MAX)) catch |err| switch (err) {
+    return std.Io.Dir.cwd().readFileAlloc(
+        io,
+        path,
+        arena,
+        .limited(FILE_MAX),
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -118,7 +130,11 @@ fn walk(arena: Allocator, s: *const Store) Allocator.Error![]File {
     var index: usize = 0;
     while (index < queue.items.len and index < FOLDERS_MAX) : (index += 1) {
         const folder = queue.items[index];
-        var dir = std.Io.Dir.cwd().openDir(s.io, try full_path(arena, s.top, folder.rel), .{ .iterate = true }) catch continue;
+        var dir = std.Io.Dir.cwd().openDir(
+            s.io,
+            try full_path(arena, s.top, folder.rel),
+            .{ .iterate = true },
+        ) catch continue;
         defer dir.close(s.io);
         var entries = dir.iterate();
         while (out.items.len < FILES_MAX) {
@@ -126,13 +142,22 @@ fn walk(arena: Allocator, s: *const Store) Allocator.Error![]File {
             if (std.mem.startsWith(u8, entry.name, ".")) continue;
             const rel = try arena.print("{s}/{s}", .{ folder.rel, entry.name });
             if (entry.kind == .directory) {
-                if (folder.depth < WALK_DEPTH) try queue.append(arena, .{ .rel = rel, .depth = folder.depth + 1 });
+                if (folder.depth < WALK_DEPTH)
+                    try queue.append(arena, .{ .rel = rel, .depth = folder.depth + 1 });
                 continue;
             }
-            if (!std.mem.endsWith(u8, entry.name, ".md") or std.mem.eql(u8, entry.name, "README.md")) continue;
+            if (!std.mem.endsWith(
+                u8,
+                entry.name,
+                ".md",
+            ) or std.mem.eql(u8, entry.name, "README.md"))
+                continue;
             const stat = dir.statFile(s.io, entry.name, .{}) catch continue;
             if (stat.size > FILE_MAX) continue;
-            try out.append(arena, .{ .rel = rel, .stamp = try stamp_of(arena, stat), .mtime_ms = ms_of(stat.mtime) });
+            try out.append(
+                arena,
+                .{ .rel = rel, .stamp = try stamp_of(arena, stat), .mtime_ms = ms_of(stat.mtime) },
+            );
         }
     }
     std.mem.sort(File, out.items, {}, file_less);
@@ -154,13 +179,21 @@ fn top_dirs(arena: Allocator, s: *const Store) Allocator.Error![]const []const u
 }
 
 /// The output of one git command in `cwd`; null when it fails, does not start or takes too long.
-fn git(arena: Allocator, io: Io, cwd: []const u8, args: []const []const u8, output_max: usize) Allocator.Error!?[]const u8 {
+fn git(
+    arena: Allocator,
+    io: Io,
+    cwd: []const u8,
+    args: []const []const u8,
+    output_max: usize,
+) Allocator.Error!?[]const u8 {
     var argv: [GIT_ARGS_MAX][]const u8 = undefined;
     const head = [_][]const u8{ "git", "-C", cwd };
     assert(head.len + args.len <= GIT_ARGS_MAX);
     @memcpy(argv[0..head.len], &head);
     @memcpy(argv[head.len..][0..args.len], args);
-    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(GIT_TIMEOUT_MS), .clock = .awake } };
+    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(
+        GIT_TIMEOUT_MS,
+    ), .clock = .awake } };
     const result = std.process.run(arena, io, .{
         .argv = argv[0 .. head.len + args.len],
         .stdout_limit = .limited(output_max),
@@ -182,7 +215,13 @@ const Dates = struct {
 /// git does not know has none (the caller takes its change time).
 fn git_dates(arena: Allocator, s: *const Store) Allocator.Error!Dates {
     var dates: Dates = .{};
-    const log = try git(arena, s.io, s.top, &.{ "log", "--format=%x01%ct", "--name-only", "--no-renames", "--", s.dir }, GIT_LOG_MAX) orelse return dates;
+    const log = try git(
+        arena,
+        s.io,
+        s.top,
+        &.{ "log", "--format=%x01%ct", "--name-only", "--no-renames", "--", s.dir },
+        GIT_LOG_MAX,
+    ) orelse return dates;
     var at: i64 = 0;
     var lines = std.mem.splitScalar(u8, log, '\n');
     while (lines.next()) |line| {
@@ -201,7 +240,12 @@ fn git_dates(arena: Allocator, s: *const Store) Allocator.Error!Dates {
 }
 
 /// The definitions of a file: the store's finder, else the line finder.
-fn defs_of(arena: Allocator, s: *const Store, path: []const u8, data: []const u8) Allocator.Error![]const Def {
+fn defs_of(
+    arena: Allocator,
+    s: *const Store,
+    path: []const u8,
+    data: []const u8,
+) Allocator.Error![]const Def {
     if (s.finder) |finder| {
         if (try finder.defs(arena, path, data)) |list| return list;
     }
@@ -211,7 +255,12 @@ fn defs_of(arena: Allocator, s: *const Store, path: []const u8, data: []const u8
 
 /// The names in backticks of `text` that a cited code file defines (by its lines):
 /// "path#?Name", candidates that `refresh` checks with the finder.
-fn cited_symbols(arena: Allocator, s: *const Store, text: []const u8, paths: []const []const u8) Allocator.Error![]const []const u8 {
+fn cited_symbols(
+    arena: Allocator,
+    s: *const Store,
+    text: []const u8,
+    paths: []const []const u8,
+) Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     const words = try lesson.backtick_words(arena, text);
     if (words.count() == 0) return out.items;
@@ -240,7 +289,12 @@ fn json_list(arena: Allocator, list: []const []const u8) Allocator.Error![]const
 
 /// A JSON list of texts; empty when it is not one.
 fn list_of(arena: Allocator, raw: []const u8) Allocator.Error![]const []const u8 {
-    return std.json.parseFromSliceLeaky([]const []const u8, arena, raw, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    return std.json.parseFromSliceLeaky(
+        []const []const u8,
+        arena,
+        raw,
+        .{ .allocate = .alloc_always },
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return &.{},
     };
@@ -264,7 +318,17 @@ fn upsert(arena: Allocator, db: Db, l: Lesson, stamp: []const u8, written: i64) 
     {
         var statement = try db.prepare(UPSERT_SQL);
         defer statement.finalize();
-        const texts = [_][]const u8{ l.topic, l.slug, l.title, l.symptom, l.cause, l.fix, l.body, try json_list(arena, l.paths), try json_list(arena, l.symbols) };
+        const texts = [_][]const u8{
+            l.topic,
+            l.slug,
+            l.title,
+            l.symptom,
+            l.cause,
+            l.fix,
+            l.body,
+            try json_list(arena, l.paths),
+            try json_list(arena, l.symbols),
+        };
         for (texts, 1..) |text, i| try statement.bind_text(@intCast(i), text);
         try statement.bind_int(10, l.created);
         try statement.bind_int(11, l.updated);
@@ -286,7 +350,9 @@ fn upsert(arena: Allocator, db: Db, l: Lesson, stamp: []const u8, written: i64) 
 
 /// Sets a row's file stamp, and its content hash when given.
 fn set_stamp(db: Db, id: i64, stamp: []const u8, hash: ?[]const u8) Error!void {
-    var statement = try db.prepare("UPDATE lesson SET md_stamp = ?1, md_hash = coalesce(?2, md_hash) WHERE id = ?3");
+    var statement = try db.prepare(
+        "UPDATE lesson SET md_stamp = ?1, md_hash = coalesce(?2, md_hash) WHERE id = ?3",
+    );
     defer statement.finalize();
     try statement.bind_text(1, stamp);
     if (hash) |h| try statement.bind_text(2, h) else try statement.bind_null(2);
@@ -294,8 +360,10 @@ fn set_stamp(db: Db, id: i64, stamp: []const u8, hash: ?[]const u8) Error!void {
     _ = try statement.step();
 }
 
-const COLUMNS = "id, topic, slug, title, symptom, cause, fix, body, paths, symbols, created, updated, " ++
-    "verified_commit, md_path, md_hash, md_size, written, needs_trim, missing_paths, missing_symbols";
+const COLUMNS =
+    "id, topic, slug, title, symptom, cause, fix, body, paths, symbols, created, updated, " ++
+    "verified_commit, md_path, md_hash, md_size, written, needs_trim, missing_paths, " ++
+    "missing_symbols";
 
 /// Which rows `load` reads.
 pub const Where = union(enum) {
@@ -368,7 +436,9 @@ pub fn sync(gpa: Allocator, arena: Allocator, s: *Store) Error!u32 {
     const Head = struct { id: i64, stamp: []const u8, hash: []const u8, written: i64 };
     var heads: std.StringHashMapUnmanaged(Head) = .empty;
     {
-        var statement = try s.db.prepare("SELECT id, md_path, md_stamp, md_hash, written FROM lesson LIMIT ?1");
+        var statement = try s.db.prepare(
+            "SELECT id, md_path, md_stamp, md_hash, written FROM lesson LIMIT ?1",
+        );
         defer statement.finalize();
         try statement.bind_int(1, ROWS_MAX);
         while (try statement.step()) {
@@ -392,15 +462,27 @@ pub fn sync(gpa: Allocator, arena: Allocator, s: *Store) Error!u32 {
         try s.seen.put(arena, file.rel, {});
         const head = heads.get(file.rel);
         const unit_stamp = units.get(file.rel);
-        const indexed = s.index == null or (head != null and unit_stamp != null and std.mem.eql(u8, unit_stamp.?, head.?.hash));
+        const indexed = s.index == null or (head != null and unit_stamp != null and
+            std.mem.eql(u8, unit_stamp.?, head.?.hash));
         if (head) |h| {
             if (indexed and std.mem.eql(u8, h.stamp, file.stamp)) continue;
         }
-        const data = try read_file(scratch, s.io, try full_path(scratch, s.top, file.rel)) orelse continue;
+        const data = try read_file(
+            scratch,
+            s.io,
+            try full_path(scratch, s.top, file.rel),
+        ) orelse continue;
         const sum = try lesson.hash_text(scratch, data);
         if (s.index) |index| {
             const same = if (unit_stamp) |u| std.mem.eql(u8, u, sum) else false;
-            if (!same) try search.unit_put(scratch, index, .lessons, file.rel, sum, try search.chunk_markdown(scratch, data, file.rel, lesson.stem(file.rel)));
+            if (!same) try search.unit_put(
+                scratch,
+                index,
+                .lessons,
+                file.rel,
+                sum,
+                try search.chunk_markdown(scratch, data, file.rel, lesson.stem(file.rel)),
+            );
         }
         if (head) |h| {
             if (std.mem.eql(u8, h.hash, sum)) {
@@ -413,7 +495,8 @@ pub fn sync(gpa: Allocator, arena: Allocator, s: *Store) Error!u32 {
                 continue;
             }
         }
-        if (context == null) context = .{ .dates = try git_dates(arena, s), .tops = try top_dirs(arena, s) };
+        if (context == null)
+            context = .{ .dates = try git_dates(arena, s), .tops = try top_dirs(arena, s) };
         const dates = context.?.dates;
         var l = try lesson.parse(scratch, data, file.rel);
         l.paths = try lesson.cited_paths(scratch, data, context.?.tops, s.dir);
@@ -435,7 +518,13 @@ pub fn sync(gpa: Allocator, arena: Allocator, s: *Store) Error!u32 {
 /// symbol the finder no longer finds in its file. A lesson whose cited files have the same
 /// stat stamp as at its last check is skipped, so this is a few stats per lesson; the
 /// definitions are read only for changed files, within `budget_ms`.
-pub fn refresh(arena: Allocator, s: *const Store, ids: []const i64, now_ms: i64, budget_ms: i64) Error!void {
+pub fn refresh(
+    arena: Allocator,
+    s: *const Store,
+    ids: []const i64,
+    now_ms: i64,
+    budget_ms: i64,
+) Error!void {
     const start = Io.Timestamp.now(s.io, .awake);
     var defs: std.StringHashMapUnmanaged([]const Def) = .empty;
     for (ids) |id| {
@@ -443,7 +532,9 @@ pub fn refresh(arena: Allocator, s: *const Store, ids: []const i64, now_ms: i64,
         var symbols: []const []const u8 = &.{};
         var old: []const u8 = "";
         {
-            var statement = try s.db.prepare("SELECT paths, symbols, check_stamp FROM lesson WHERE id = ?1");
+            var statement = try s.db.prepare(
+                "SELECT paths, symbols, check_stamp FROM lesson WHERE id = ?1",
+            );
             defer statement.finalize();
             try statement.bind_int(1, id);
             if (!try statement.step()) continue;
@@ -454,7 +545,11 @@ pub fn refresh(arena: Allocator, s: *const Store, ids: []const i64, now_ms: i64,
         var print: std.ArrayList(u8) = .empty;
         var gone: std.StringHashMapUnmanaged(void) = .empty;
         for (paths) |p| {
-            const stat = std.Io.Dir.cwd().statFile(s.io, try full_path(arena, s.top, p), .{}) catch {
+            const stat = std.Io.Dir.cwd().statFile(
+                s.io,
+                try full_path(arena, s.top, p),
+                .{},
+            ) catch {
                 try gone.put(arena, p, {});
                 try print.print(arena, "{s}:-;", .{p});
                 continue;
@@ -479,7 +574,11 @@ pub fn refresh(arena: Allocator, s: *const Store, ids: []const i64, now_ms: i64,
             }
             const slot = try defs.getOrPut(arena, split.path);
             if (!slot.found_existing) {
-                const data = try read_file(arena, s.io, try full_path(arena, s.top, split.path)) orelse "";
+                const data = try read_file(
+                    arena,
+                    s.io,
+                    try full_path(arena, s.top, split.path),
+                ) orelse "";
                 slot.value_ptr.* = try defs_of(arena, s, split.path, data);
             }
             if (has_def(slot.value_ptr.*, split.name)) {
@@ -489,7 +588,8 @@ pub fn refresh(arena: Allocator, s: *const Store, ids: []const i64, now_ms: i64,
                 try lost.append(arena, symbol);
             }
         }
-        var statement = try s.db.prepare("UPDATE lesson SET symbols = ?1, missing_paths = ?2, missing_symbols = ?3, check_stamp = ?4, checked = ?5 WHERE id = ?6");
+        var statement = try s.db.prepare("UPDATE lesson SET symbols = ?1, missing_paths = ?2, " ++
+            "missing_symbols = ?3, check_stamp = ?4, checked = ?5 WHERE id = ?6");
         defer statement.finalize();
         try statement.bind_text(1, try json_list(arena, kept.items));
         try statement.bind_text(2, try json_list(arena, missing.items));
@@ -536,12 +636,20 @@ pub fn find(arena: Allocator, s: *const Store, filter: Filter, now_ms: i64) Erro
         // A short query: all its words.
         const need = if (words.len <= 2) words.len else (words.len + 1) / 2;
         var done: std.StringHashMapUnmanaged(void) = .empty;
-        const hits = try search.query(arena, index, .{ .text = about, .in = .initOne(.lessons), .limit = SEARCH_HITS });
+        const hits = try search.query(
+            arena,
+            index,
+            .{ .text = about, .in = .initOne(.lessons), .limit = SEARCH_HITS },
+        );
         for (hits) |hit| {
             const l = by.get(hit.path) orelse continue;
             if (done.contains(hit.path)) continue;
             try done.put(arena, hit.path, {});
-            const raw = try read_file(arena, s.io, try full_path(arena, s.top, hit.path)) orelse continue;
+            const raw = try read_file(
+                arena,
+                s.io,
+                try full_path(arena, s.top, hit.path),
+            ) orelse continue;
             var have: std.StringHashMapUnmanaged(void) = .empty;
             try search.add_words(arena, &have, raw, FILE_WORDS_MAX);
             if (coverage(have, words) >= need) try candidates.append(arena, l);
@@ -615,8 +723,10 @@ pub fn cites_file(l: Lesson, path: []const u8) bool {
     if (path.len == 0) return false;
     for (l.paths) |p| {
         if (std.mem.eql(u8, p, path)) return true;
-        if (std.mem.startsWith(u8, path, p) and path.len > p.len and path[p.len] == '/') return true;
-        if (std.mem.startsWith(u8, p, path) and p.len > path.len and p[path.len] == '/') return true;
+        if (std.mem.startsWith(u8, path, p) and path.len > p.len and path[p.len] == '/')
+            return true;
+        if (std.mem.startsWith(u8, p, path) and p.len > path.len and p[path.len] == '/')
+            return true;
     }
     return false;
 }
@@ -649,7 +759,10 @@ pub fn full_text(arena: Allocator, s: *const Store, l: Lesson) Allocator.Error![
     if (raw.len <= lesson.FULL_MAX) return raw;
     var end: usize = lesson.FULL_MAX;
     while (end > 0 and (raw[end] & 0xc0) == 0x80) end -= 1;
-    return arena.print("{s}\n… (cut at {d} bytes; the file is {s})", .{ raw[0..end], lesson.FULL_MAX, l.md_path });
+    return arena.print(
+        "{s}\n… (cut at {d} bytes; the file is {s})",
+        .{ raw[0..end], lesson.FULL_MAX, l.md_path },
+    );
 }
 
 // ---- write --------------------------------------------------------------------------------
@@ -690,29 +803,47 @@ fn refuse(arena: Allocator, comptime format: []const u8, args: anytype) Allocato
 /// Writes the row and its Markdown file `dir/<topic>/<slug>.md` (the compact format;
 /// `verified` alone on an existing lesson patches only its Verified line).
 pub fn write(arena: Allocator, s: *Store, input: Input, now_ms: i64) Error!Written {
-    if (s.dir.len == 0) return .{ .refused = "lesson: lessons are off in this project (setting \"lessons\")" };
+    if (s.dir.len == 0)
+        return .{ .refused = "lesson: lessons are off in this project (setting \"lessons\")" };
     var l: Lesson = .{};
     if (input.id > 0) {
         const rows = try load(arena, s, .{ .id = input.id });
-        if (rows.len != 1) return refuse(arena, "lesson: no lesson {d} in this tree (lessons{{}} lists them)", .{input.id});
+        if (rows.len != 1) return refuse(
+            arena,
+            "lesson: no lesson {d} in this tree (lessons{{}} lists them)",
+            .{input.id},
+        );
         l = rows[0];
     } else {
         l.created = now_ms;
         for ([_]InputField{ .topic, .symptom, .cause, .fix }) |field| {
-            if (!input.set.contains(field)) return refuse(arena, "lesson: {t} is required (a new lesson: topic, title, symptom, cause, fix, cites)", .{field});
+            if (!input.set.contains(field)) return refuse(
+                arena,
+                "lesson: {t} is required (a new lesson: topic, title, symptom, cause, fix, cites)",
+                .{field},
+            );
         }
     }
-    if (input.set.contains(.topic) and input.id == 0) l.topic = std.mem.trim(u8, input.topic, SPACE);
+    if (input.set.contains(.topic) and input.id == 0)
+        l.topic = std.mem.trim(u8, input.topic, SPACE);
     if (input.set.contains(.title)) l.title = std.mem.trim(u8, input.title, SPACE);
     if (input.set.contains(.symptom)) l.symptom = std.mem.trim(u8, input.symptom, SPACE);
     if (input.set.contains(.cause)) l.cause = std.mem.trim(u8, input.cause, SPACE);
     if (input.set.contains(.fix)) l.fix = std.mem.trim(u8, input.fix, SPACE);
     if (input.set.contains(.body)) l.body = std.mem.trim(u8, input.body, SPACE);
-    if (l.title.len == 0) l.title = (try lesson.clip(arena, first_line(l.symptom), lesson.TITLE_FROM_SYMPTOM)).text;
+    if (l.title.len == 0)
+        l.title = (try lesson.clip(arena, first_line(l.symptom), lesson.TITLE_FROM_SYMPTOM)).text;
     if (input.verified) {
-        const head = try git(arena, s.io, s.top, &.{ "rev-parse", "--short=8", "--verify", "-q", "HEAD" }, GIT_OUT_MAX) orelse "";
+        const head = try git(
+            arena,
+            s.io,
+            s.top,
+            &.{ "rev-parse", "--short=8", "--verify", "-q", "HEAD" },
+            GIT_OUT_MAX,
+        ) orelse "";
         const commit = std.mem.trim(u8, head, SPACE);
-        if (commit.len == 0) return .{ .refused = "lesson: verified=true needs a commit (no HEAD in this tree)" };
+        if (commit.len == 0)
+            return .{ .refused = "lesson: verified=true needs a commit (no HEAD in this tree)" };
         l.verified = commit;
     }
     const only_stamp = input.id > 0 and input.set.count() == 0;
@@ -735,18 +866,33 @@ pub fn write(arena: Allocator, s: *Store, input: Input, now_ms: i64) Error!Writt
             l.slug = name;
             break;
         }
-        if (l.md_path.len == 0) return refuse(arena, "lesson: {d} lessons are named {s} already: give another title", .{ SLUG_TRIES_MAX, slug });
+        if (l.md_path.len == 0) return refuse(
+            arena,
+            "lesson: {d} lessons are named {s} already: give another title",
+            .{ SLUG_TRIES_MAX, slug },
+        );
     }
     const full = try full_path(arena, s.top, l.md_path);
     var content: []const u8 = undefined;
     if (only_stamp) {
-        const raw = try read_file(arena, s.io, full) orelse return refuse(arena, "lesson: {s} cannot be read", .{l.md_path});
+        const raw = try read_file(
+            arena,
+            s.io,
+            full,
+        ) orelse return refuse(arena, "lesson: {s} cannot be read", .{l.md_path});
         content = try lesson.stamp_verified(arena, raw, l.verified);
     } else {
         content = try lesson.render(arena, l);
     }
-    write_file(s.io, full, content) catch return refuse(arena, "lesson: {s} cannot be written", .{l.md_path});
-    const stamp: []const u8 = if (std.Io.Dir.cwd().statFile(s.io, full, .{})) |stat| try stamp_of(arena, stat) else |_| "";
+    write_file(
+        s.io,
+        full,
+        content,
+    ) catch return refuse(arena, "lesson: {s} cannot be written", .{l.md_path});
+    const stamp: []const u8 = if (std.Io.Dir.cwd().statFile(s.io, full, .{})) |stat|
+        try stamp_of(arena, stat)
+    else |_|
+        "";
     var row = try lesson.parse(arena, content, l.md_path);
     row.created = if (l.created > 0) l.created else now_ms;
     row.updated = if (l.updated > 0) l.updated else now_ms;
@@ -762,9 +908,19 @@ pub fn write(arena: Allocator, s: *Store, input: Input, now_ms: i64) Error!Writt
     if (id == 0) return .{ .refused = "lesson: the row cannot be written (project.db)" };
     try s.seen.put(arena, l.md_path, {});
     if (s.index) |index| {
-        try search.unit_put(arena, index, .lessons, l.md_path, row.md_hash, try search.chunk_markdown(arena, content, l.md_path, lesson.stem(l.md_path)));
+        try search.unit_put(
+            arena,
+            index,
+            .lessons,
+            l.md_path,
+            row.md_hash,
+            try search.chunk_markdown(arena, content, l.md_path, lesson.stem(l.md_path)),
+        );
     }
-    return .{ .saved = .{ .id = id, .text = try arena.print("lesson {d} saved: {s}", .{ id, l.md_path }) } };
+    return .{ .saved = .{ .id = id, .text = try arena.print(
+        "lesson {d} saved: {s}",
+        .{ id, l.md_path },
+    ) } };
 }
 
 fn write_file(io: Io, path: []const u8, content: []const u8) !void {
@@ -782,9 +938,11 @@ fn first_line(text: []const u8) []const u8 {
 fn check_fields(arena: Allocator, l: Lesson) Allocator.Error!?[]const u8 {
     for (l.topic) |c| {
         if (std.ascii.isLower(c) or std.ascii.isDigit(c) or c == '-') continue;
-        return try arena.print("lesson: topic \"{s}\": lowercase letters, digits and '-' (an existing one: testing, codemode, ui, ...)", .{l.topic});
+        return try arena.print("lesson: topic \"{s}\": lowercase letters, digits and '-' (an " ++
+            "existing one: testing, codemode, ui, ...)", .{l.topic});
     }
-    if (l.topic.len == 0 or l.topic.len > TOPIC_MAX) return "lesson: topic is required (a folder name: testing, codemode, ui, ...)";
+    if (l.topic.len == 0 or l.topic.len > TOPIC_MAX)
+        return "lesson: topic is required (a folder name: testing, codemode, ui, ...)";
     for ([_][]const u8{ l.symptom, l.cause, l.fix }) |text| {
         if (text.len == 0) return "lesson: symptom, cause and fix are required";
     }
@@ -819,21 +977,30 @@ fn resolve_cites(arena: Allocator, s: *const Store, input: Input, l: *Lesson) Er
             return try arena.print("lesson: cite \"{s}\" is not a path of this tree", .{cite});
         }
         var full = try full_path(arena, s.top, p);
-        if (!exists(s.io, full) and input.checkout.len > 0 and !std.mem.eql(u8, input.checkout, s.top)) {
+        if (!exists(
+            s.io,
+            full,
+        ) and input.checkout.len > 0 and !std.mem.eql(u8, input.checkout, s.top)) {
             const own = try full_path(arena, input.checkout, p);
             if (exists(s.io, own)) full = own;
         }
-        if (!exists(s.io, full)) return try arena.print("lesson: cite {s} does not exist in this tree", .{p});
+        if (!exists(s.io, full))
+            return try arena.print("lesson: cite {s} does not exist in this tree", .{p});
         if (!lesson.contains(paths.items, p)) {
-            if (paths.items.len >= lesson.PATHS_MAX) return try arena.print("lesson: at most {d} cited paths", .{lesson.PATHS_MAX});
+            if (paths.items.len >= lesson.PATHS_MAX)
+                return try arena.print("lesson: at most {d} cited paths", .{lesson.PATHS_MAX});
             try paths.append(arena, p);
         }
         if (name.len == 0 or is_number(name)) continue;
         const data = try read_file(arena, s.io, full) orelse "";
         if (!has_def(try defs_of(arena, s, p, data), name)) {
-            return try arena.print("lesson: {s} defines no {s}; cite the path alone or the name it has now", .{ p, name });
+            return try arena.print(
+                "lesson: {s} defines no {s}; cite the path alone or the name it has now",
+                .{ p, name },
+            );
         }
-        if (symbols.items.len < lesson.SYMBOLS_MAX) try symbols.append(arena, try arena.print("{s}#{s}", .{ p, name }));
+        if (symbols.items.len < lesson.SYMBOLS_MAX)
+            try symbols.append(arena, try arena.print("{s}#{s}", .{ p, name }));
     }
     l.paths = paths.items;
     l.symbols = symbols.items;
@@ -860,7 +1027,8 @@ const LESSON_MD =
     \\
 ;
 
-const A_ZIG = "const std = @import(\"std\");\n\npub fn fold_brief() void {}\npub fn other() void {}\n";
+const A_ZIG =
+    "const std = @import(\"std\");\n\npub fn fold_brief() void {}\npub fn other() void {}\n";
 
 /// A tree with a source file and three files in the lessons folder, a project.db in memory
 /// with its search index, and an arena.
@@ -880,7 +1048,10 @@ const Fixture = struct {
         try dir.createDirPath(io, "docs/lessons/misc");
         try dir.writeFile(io, .{ .sub_path = "src/a.zig", .data = A_ZIG });
         try dir.writeFile(io, .{ .sub_path = "docs/lessons/codemode/fold.md", .data = LESSON_MD });
-        try dir.writeFile(io, .{ .sub_path = "docs/lessons/misc/loose.md", .data = "# Loose note\n\nSome words without sections about quokka.\n" });
+        try dir.writeFile(io, .{
+            .sub_path = "docs/lessons/misc/loose.md",
+            .data = "# Loose note\n\nSome words without sections about quokka.\n",
+        });
         try dir.writeFile(io, .{ .sub_path = "docs/lessons/README.md", .data = "# Lessons\n" });
         fixture.arena_state = .init(testing.allocator);
         errdefer fixture.arena_state.deinit();
@@ -930,7 +1101,10 @@ const PeakAllocator = struct {
     peak: usize = 0,
 
     fn allocator(counter: *PeakAllocator) Allocator {
-        return .{ .ptr = counter, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+        return .{
+            .ptr = counter,
+            .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free },
+        };
     }
 
     fn change(counter: *PeakAllocator, old_len: usize, new_len: usize) void {
@@ -938,23 +1112,45 @@ const PeakAllocator = struct {
         counter.peak = @max(counter.peak, counter.live);
     }
 
-    fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+    fn alloc(
+        context: *anyopaque,
+        len: usize,
+        alignment: std.mem.Alignment,
+        ret_addr: usize,
+    ) ?[*]u8 {
         const counter: *PeakAllocator = @ptrCast(@alignCast(context));
         const out = counter.parent.rawAlloc(len, alignment, ret_addr) orelse return null;
         counter.change(0, len);
         return out;
     }
 
-    fn resize(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+    fn resize(
+        context: *anyopaque,
+        memory: []u8,
+        alignment: std.mem.Alignment,
+        new_len: usize,
+        ret_addr: usize,
+    ) bool {
         const counter: *PeakAllocator = @ptrCast(@alignCast(context));
         if (!counter.parent.rawResize(memory, alignment, new_len, ret_addr)) return false;
         counter.change(memory.len, new_len);
         return true;
     }
 
-    fn remap(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+    fn remap(
+        context: *anyopaque,
+        memory: []u8,
+        alignment: std.mem.Alignment,
+        new_len: usize,
+        ret_addr: usize,
+    ) ?[*]u8 {
         const counter: *PeakAllocator = @ptrCast(@alignCast(context));
-        const out = counter.parent.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+        const out = counter.parent.rawRemap(
+            memory,
+            alignment,
+            new_len,
+            ret_addr,
+        ) orelse return null;
         counter.change(memory.len, new_len);
         return out;
     }
@@ -979,7 +1175,8 @@ test "lesson store: the first sync of many files holds one file's work at a time
     for (0..files) |n| {
         data.clearRetainingCapacity();
         try data.print(testing.allocator, "# Bulk lesson {d}\n\n", .{n});
-        while (data.items.len + line.len <= file_bytes) try data.appendSlice(testing.allocator, line);
+        while (data.items.len + line.len <= file_bytes)
+            try data.appendSlice(testing.allocator, line);
         const name = try fixture.arena().print("docs/lessons/bulk/b{d}.md", .{n});
         try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = data.items });
     }
@@ -1043,7 +1240,10 @@ test "lesson store: about= finds a lesson by its words, and none for other words
     const s = try fixture.store();
     const hits = try find(fixture.arena(), &s, .{ .about = "fold brief" }, 1);
     try testing.expectEqual(1, hits.len);
-    try testing.expectEqual(0, (try find(fixture.arena(), &s, .{ .about = "zebra giraffe" }, 1)).len);
+    try testing.expectEqual(
+        0,
+        (try find(fixture.arena(), &s, .{ .about = "zebra giraffe" }, 1)).len,
+    );
 }
 
 test "lesson store: the file, symbol and topic filters" {
@@ -1067,9 +1267,15 @@ test "lesson store: a removed symbol makes the lesson stale" {
     const arena = fixture.arena();
     const l = try fixture.fold(&s);
     _ = try get(arena, &s, l.id, 1);
-    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "src/a.zig", .data = "pub fn other() void {}\n" });
+    try fixture.tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "src/a.zig", .data = "pub fn other() void {}\n" },
+    );
     const g = (try get(arena, &s, l.id, 2)).?;
-    try testing.expectEqualStrings("symbol fold_brief (src/a.zig) no longer exists; cites 1 file: src/a.zig", try lesson.cites_line(arena, g));
+    try testing.expectEqualStrings(
+        "symbol fold_brief (src/a.zig) no longer exists; cites 1 file: src/a.zig",
+        try lesson.cites_line(arena, g),
+    );
 }
 
 test "lesson store: a removed file is a missing path" {
@@ -1082,7 +1288,10 @@ test "lesson store: a removed file is a missing path" {
     try fixture.tmp.dir.deleteFile(testing.io, "src/a.zig");
     const g = (try get(arena, &s, l.id, 2)).?;
     try testing.expect(lesson.stale(g));
-    try testing.expectEqualStrings("cites 1 file, 1 missing: src/a.zig", try lesson.cites_line(arena, g));
+    try testing.expectEqualStrings(
+        "cites 1 file, 1 missing: src/a.zig",
+        try lesson.cites_line(arena, g),
+    );
 }
 
 test "lesson store: a write over the caps is refused with the field to cut" {
@@ -1091,8 +1300,18 @@ test "lesson store: a write over the caps is refused with the field to cut" {
     defer fixture.deinit();
     var s = try fixture.store();
     const long: [400]u8 = @splat('x');
-    const written = try write(fixture.arena(), &s, .{ .topic = "testing", .symptom = &long, .cause = "c", .fix = "f", .set = .initMany(&.{ .topic, .symptom, .cause, .fix }) }, 5);
-    try testing.expect(std.mem.startsWith(u8, written.refused, "lesson: symptom is 400 bytes, at most 300: cut symptom"));
+    const written = try write(fixture.arena(), &s, .{
+        .topic = "testing",
+        .symptom = &long,
+        .cause = "c",
+        .fix = "f",
+        .set = .initMany(&.{ .topic, .symptom, .cause, .fix }),
+    }, 5);
+    try testing.expect(std.mem.startsWith(
+        u8,
+        written.refused,
+        "lesson: symptom is 400 bytes, at most 300: cut symptom",
+    ));
 }
 
 test "lesson store: a write that cites a missing file is refused" {
@@ -1100,8 +1319,18 @@ test "lesson store: a write that cites a missing file is refused" {
     try fixture.init();
     defer fixture.deinit();
     var s = try fixture.store();
-    const written = try write(fixture.arena(), &s, .{ .topic = "testing", .symptom = "s", .cause = "c", .fix = "f", .cites = &.{"src/nowhere.zig"}, .set = .initMany(&.{ .topic, .symptom, .cause, .fix, .cites }) }, 5);
-    try testing.expectEqualStrings("lesson: cite src/nowhere.zig does not exist in this tree", written.refused);
+    const written = try write(fixture.arena(), &s, .{
+        .topic = "testing",
+        .symptom = "s",
+        .cause = "c",
+        .fix = "f",
+        .cites = &.{"src/nowhere.zig"},
+        .set = .initMany(&.{ .topic, .symptom, .cause, .fix, .cites }),
+    }, 5);
+    try testing.expectEqualStrings(
+        "lesson: cite src/nowhere.zig does not exist in this tree",
+        written.refused,
+    );
 }
 
 test "lesson store: a write that cites a name its file does not define is refused" {
@@ -1109,8 +1338,18 @@ test "lesson store: a write that cites a name its file does not define is refuse
     try fixture.init();
     defer fixture.deinit();
     var s = try fixture.store();
-    const written = try write(fixture.arena(), &s, .{ .topic = "testing", .symptom = "s", .cause = "c", .fix = "f", .cites = &.{"src/a.zig:gone"}, .set = .initMany(&.{ .topic, .symptom, .cause, .fix, .cites }) }, 5);
-    try testing.expectEqualStrings("lesson: src/a.zig defines no gone; cite the path alone or the name it has now", written.refused);
+    const written = try write(fixture.arena(), &s, .{
+        .topic = "testing",
+        .symptom = "s",
+        .cause = "c",
+        .fix = "f",
+        .cites = &.{"src/a.zig:gone"},
+        .set = .initMany(&.{ .topic, .symptom, .cause, .fix, .cites }),
+    }, 5);
+    try testing.expectEqualStrings(
+        "lesson: src/a.zig defines no gone; cite the path alone or the name it has now",
+        written.refused,
+    );
 }
 
 test "lesson store: a new lesson needs its topic, symptom, cause and fix" {
@@ -1118,8 +1357,16 @@ test "lesson store: a new lesson needs its topic, symptom, cause and fix" {
     try fixture.init();
     defer fixture.deinit();
     var s = try fixture.store();
-    const written = try write(fixture.arena(), &s, .{ .topic = "testing", .set = .initMany(&.{.topic}) }, 5);
-    try testing.expectEqualStrings("lesson: symptom is required (a new lesson: topic, title, symptom, cause, fix, cites)", written.refused);
+    const written = try write(
+        fixture.arena(),
+        &s,
+        .{ .topic = "testing", .set = .initMany(&.{.topic}) },
+        5,
+    );
+    try testing.expectEqualStrings(
+        "lesson: symptom is required (a new lesson: topic, title, symptom, cause, fix, cites)",
+        written.refused,
+    );
 }
 
 test "lesson store: a topic is lowercase letters, digits and dashes" {
@@ -1127,8 +1374,16 @@ test "lesson store: a topic is lowercase letters, digits and dashes" {
     try fixture.init();
     defer fixture.deinit();
     var s = try fixture.store();
-    const written = try write(fixture.arena(), &s, .{ .topic = "Bad Topic", .symptom = "s", .cause = "c", .fix = "f", .set = .initMany(&.{ .topic, .symptom, .cause, .fix }) }, 5);
-    try testing.expect(std.mem.startsWith(u8, written.refused, "lesson: topic \"Bad Topic\": lowercase letters"));
+    const written = try write(fixture.arena(), &s, .{
+        .topic = "Bad Topic",
+        .symptom = "s",
+        .cause = "c",
+        .fix = "f",
+        .set = .initMany(&.{ .topic, .symptom, .cause, .fix }),
+    }, 5);
+    try testing.expect(
+        std.mem.startsWith(u8, written.refused, "lesson: topic \"Bad Topic\": lowercase letters"),
+    );
 }
 
 test "lesson store: verified=true stamps the tree's HEAD, and is refused without one" {
@@ -1139,12 +1394,24 @@ test "lesson store: verified=true stamps the tree's HEAD, and is refused without
     const arena = fixture.arena();
     const l = try fixture.fold(&s);
     // The test tree lies in this repository's cache when the tests run in a checkout.
-    const head = try git(arena, testing.io, fixture.top, &.{ "rev-parse", "--short=8", "--verify", "-q", "HEAD" }, GIT_OUT_MAX);
+    const head = try git(
+        arena,
+        testing.io,
+        fixture.top,
+        &.{ "rev-parse", "--short=8", "--verify", "-q", "HEAD" },
+        GIT_OUT_MAX,
+    );
     const written = try write(arena, &s, .{ .id = l.id, .verified = true }, 5);
     if (head) |commit| {
-        try testing.expectEqualStrings(std.mem.trim(u8, commit, SPACE), (try get(arena, &s, l.id, 6)).?.verified);
+        try testing.expectEqualStrings(
+            std.mem.trim(u8, commit, SPACE),
+            (try get(arena, &s, l.id, 6)).?.verified,
+        );
     } else {
-        try testing.expectEqualStrings("lesson: verified=true needs a commit (no HEAD in this tree)", written.refused);
+        try testing.expectEqualStrings(
+            "lesson: verified=true needs a commit (no HEAD in this tree)",
+            written.refused,
+        );
     }
 }
 
@@ -1154,7 +1421,10 @@ test "lesson store: lessons off refuse a write" {
     defer fixture.deinit();
     var s = try open(fixture.db, null, testing.io, fixture.top, "", null);
     const written = try write(fixture.arena(), &s, .{ .topic = "t" }, 5);
-    try testing.expectEqualStrings("lesson: lessons are off in this project (setting \"lessons\")", written.refused);
+    try testing.expectEqualStrings(
+        "lesson: lessons are off in this project (setting \"lessons\")",
+        written.refused,
+    );
 }
 
 const QUOKKA: Input = .{
@@ -1174,8 +1444,16 @@ test "lesson store: a write saves the compact file and its row" {
     var s = try fixture.store();
     const arena = fixture.arena();
     const saved = (try write(arena, &s, QUOKKA, 7)).saved;
-    try testing.expectEqualStrings(try arena.print("lesson {d} saved: docs/lessons/testing/quokka-leaks.md", .{saved.id}), saved.text);
-    const md = try fixture.tmp.dir.readFileAlloc(testing.io, "docs/lessons/testing/quokka-leaks.md", arena, .limited(FILE_MAX));
+    try testing.expectEqualStrings(
+        try arena.print("lesson {d} saved: docs/lessons/testing/quokka-leaks.md", .{saved.id}),
+        saved.text,
+    );
+    const md = try fixture.tmp.dir.readFileAlloc(
+        testing.io,
+        "docs/lessons/testing/quokka-leaks.md",
+        arena,
+        .limited(FILE_MAX),
+    );
     try testing.expect(std.mem.find(u8, md, "- `src/a.zig`: `other`\n") != null);
     const w = (try get(arena, &s, saved.id, 8)).?;
     try testing.expectEqualStrings("free the arena\ndefer it", w.fix);
@@ -1212,7 +1490,13 @@ test "lesson store: a plain edit of a written file is imported again" {
     const saved = (try write(arena, &s, QUOKKA, 7)).saved;
     const path = "docs/lessons/testing/quokka-leaks.md";
     const md = try fixture.tmp.dir.readFileAlloc(testing.io, path, arena, .limited(FILE_MAX));
-    const edited = try std.mem.replaceOwned(u8, arena, md, "the arena is not freed", "the pool is not freed");
+    const edited = try std.mem.replaceOwned(
+        u8,
+        arena,
+        md,
+        "the arena is not freed",
+        "the pool is not freed",
+    );
     try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = edited });
     var again = try open(fixture.db, s.index, testing.io, fixture.top, lesson.DEFAULT_DIR, null);
     _ = try sync(testing.allocator, arena, &again);
@@ -1228,8 +1512,19 @@ test "lesson store: a cite new in the caller's checkout is accepted there" {
     const arena = fixture.arena();
     const dir = fixture.tmp.dir;
     try dir.createDirPath(testing.io, "wt/src");
-    try dir.writeFile(testing.io, .{ .sub_path = "wt/src/fresh.zig", .data = "pub fn fresh() void {}\n" });
-    var input: Input = .{ .topic = "testing", .title = "Fresh cite", .symptom = "s", .cause = "c", .fix = "f", .cites = &.{"src/fresh.zig:fresh"}, .set = .initMany(&.{ .topic, .title, .symptom, .cause, .fix, .cites }) };
+    try dir.writeFile(
+        testing.io,
+        .{ .sub_path = "wt/src/fresh.zig", .data = "pub fn fresh() void {}\n" },
+    );
+    var input: Input = .{
+        .topic = "testing",
+        .title = "Fresh cite",
+        .symptom = "s",
+        .cause = "c",
+        .fix = "f",
+        .cites = &.{"src/fresh.zig:fresh"},
+        .set = .initMany(&.{ .topic, .title, .symptom, .cause, .fix, .cites }),
+    };
     try testing.expect((try write(arena, &s, input, 11)) == .refused);
     input.checkout = try arena.print("{s}/wt", .{fixture.top});
     try testing.expect((try write(arena, &s, input, 11)) == .saved);

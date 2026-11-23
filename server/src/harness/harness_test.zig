@@ -7,7 +7,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
 const Io = std.Io;
-const Harness = @import("harness.zig").Harness;
+const Harness = @import("harness.zig");
 const catalog = @import("catalog.zig");
 const outcome = @import("outcome.zig");
 const bash_module = @import("bash.zig");
@@ -36,10 +36,17 @@ const Fixture = struct {
         const arena = fixture.arena_state.allocator();
         try fixture.tmp.dir.createDirPath(io, "root");
         try fixture.tmp.dir.createDirPath(io, "home");
-        const base = try paths.real_path(arena, io, try fixture.tmp.dir.realPathFileAlloc(io, ".", arena));
+        const base = try paths.real_path(
+            arena,
+            io,
+            try fixture.tmp.dir.realPathFileAlloc(io, ".", arena),
+        );
         fixture.root = try std.fs.path.join(arena, &.{ base, "root" });
         const home = try std.fs.path.join(arena, &.{ base, "home" });
-        const env = try arena.dupe([]const u8, &.{ "PATH=/usr/bin:/bin:/usr/sbin:/sbin", try std.fmt.allocPrint(arena, "HOME={s}", .{home}) });
+        const env = try arena.dupe(
+            []const u8,
+            &.{ "PATH=/usr/bin:/bin:/usr/sbin:/sbin", try arena.print("HOME={s}", .{home}) },
+        );
         try fixture.harness.init(.{
             .gpa = testing.allocator,
             .io = io,
@@ -60,11 +67,28 @@ const Fixture = struct {
     }
 
     fn bash(fixture: *Fixture, args_json: []const u8) catalog.Result {
-        return fixture.harness.run(fixture.arena_state.allocator(), .bash, args_json, true, &fixture.no_stop);
+        return fixture.harness.run(
+            fixture.arena_state.allocator(),
+            .bash,
+            args_json,
+            true,
+            &fixture.no_stop,
+        );
     }
 
-    fn check(fixture: *Fixture, command: []const u8, timeout_s: u32, stop: *const std.atomic.Value(bool)) !outcome.Outcome {
-        return fixture.harness.check(fixture.arena_state.allocator(), command, timeout_s, .words, stop);
+    fn check(
+        fixture: *Fixture,
+        command: []const u8,
+        timeout_s: u32,
+        stop: *const std.atomic.Value(bool),
+    ) !outcome.Outcome {
+        return fixture.harness.check(
+            fixture.arena_state.allocator(),
+            command,
+            timeout_s,
+            .words,
+            stop,
+        );
     }
 };
 
@@ -83,7 +107,12 @@ test "harness bash: output, exit, time limit and structured details" {
     );
     try testing.expect(!ok.failed);
     try testing.expectEqualStrings("ared\n", ok.text);
-    const details = try std.json.parseFromSlice(std.json.Value, testing.allocator, ok.details_json, .{});
+    const details = try std.json.parseFromSlice(
+        std.json.Value,
+        testing.allocator,
+        ok.details_json,
+        .{},
+    );
     defer details.deinit();
     try testing.expectEqual(@as(i64, 0), details.value.object.get("exit").?.integer);
     try testing.expectEqualStrings("passed", details.value.object.get("state").?.string);
@@ -110,11 +139,24 @@ test "harness bash: output, exit, time limit and structured details" {
     try testing.expect(!long.failed);
     try testing.expect(std.mem.startsWith(u8, long.text, "1\n2\n3\n"));
     try testing.expect(std.mem.endsWith(u8, long.text, "\n99999\n100000\n"));
-    const note_start = std.mem.find(u8, long.text, "500\n[… 578,002 bytes cut (lines 501–98500); whole output: ").?;
+    const note_start = std.mem.find(
+        u8,
+        long.text,
+        "500\n[… 578,002 bytes cut (lines 501–98500); whole output: ",
+    ).?;
     try testing.expectEqual(@as(usize, 1892 - 4), note_start);
     const note_end = std.mem.find(u8, long.text, " — read/grep it]\n98501\n").?;
-    const spill_path = long.text[std.mem.find(u8, long.text, "whole output: ").? + "whole output: ".len .. note_end];
-    const spilled = try Io.Dir.cwd().readFileAlloc(testing.io, spill_path, testing.allocator, .limited(1 << 20));
+    const spill_path = long.text[std.mem.find(
+        u8,
+        long.text,
+        "whole output: ",
+    ).? + "whole output: ".len .. note_end];
+    const spilled = try Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        spill_path,
+        testing.allocator,
+        .limited(1 << 20),
+    );
     defer testing.allocator.free(spilled);
     try testing.expectEqual(@as(usize, 588895), spilled.len);
     try testing.expectEqual(@as(usize, 2000), std.mem.count(u8, long.text, "\n") - 1);
@@ -136,7 +178,10 @@ test "harness bash: a background job is started, read and killed" {
         \\{"command":"echo one; sleep 30","background":true}
     );
     try testing.expect(!started.failed);
-    try testing.expectEqualStrings("job 1 started; job=1 with wait=seconds or kill=true", started.text);
+    try testing.expectEqualStrings(
+        "job 1 started; job=1 with wait=seconds or kill=true",
+        started.text,
+    );
     const running = fixture.bash(
         \\{"job":"1","wait":0.3}
     );
@@ -146,7 +191,10 @@ test "harness bash: a background job is started, read and killed" {
         \\{"job":1,"kill":true}
     );
     try testing.expect(killed.failed);
-    try testing.expectEqualStrings("job 1 ended\none\nkilled by ymir: the call asked to kill the job\n", killed.text);
+    try testing.expectEqualStrings(
+        "job 1 ended\none\nkilled by ymir: the call asked to kill the job\n",
+        killed.text,
+    );
     const gone = fixture.bash(
         \\{"job":"1"}
     );
@@ -158,7 +206,10 @@ test "harness bash: a background job is started, read and killed" {
     const quick = fixture.bash(
         \\{"command":"echo two","background":true}
     );
-    try testing.expectEqualStrings("job 2 started; job=2 with wait=seconds or kill=true", quick.text);
+    try testing.expectEqualStrings(
+        "job 2 started; job=2 with wait=seconds or kill=true",
+        quick.text,
+    );
     const done = fixture.bash(
         \\{"job":"job 2","wait":10}
     );
@@ -182,7 +233,10 @@ test "harness bash: status_only needs a job, reads it and keeps it; kill=true st
         \\{"command":"echo touched","status_only":true}
     );
     try testing.expect(no_job.failed);
-    try testing.expectEqualStrings("status_only requires an owned background job; no command ran", no_job.text);
+    try testing.expectEqualStrings(
+        "status_only requires an owned background job; no command ran",
+        no_job.text,
+    );
     _ = fixture.bash(
         \\{"command":"echo one; sleep 30","background":true}
     );
@@ -192,10 +246,19 @@ test "harness bash: status_only needs a job, reads it and keeps it; kill=true st
     try testing.expect(std.mem.startsWith(u8, running.text, "[job 1 · running · "));
     // The status names the file that has the job's whole output from its start.
     const marker = " · whole output: ";
-    const path_at = (std.mem.find(u8, running.text, marker) orelse return error.TestUnexpectedResult) + marker.len;
+    const path_at = (std.mem.find(
+        u8,
+        running.text,
+        marker,
+    ) orelse return error.TestUnexpectedResult) + marker.len;
     try testing.expect(std.mem.endsWith(u8, running.text, "]\n"));
     const path = running.text[path_at .. running.text.len - "]\n".len];
-    const running_details = try std.json.parseFromSlice(std.json.Value, testing.allocator, running.details_json, .{});
+    const running_details = try std.json.parseFromSlice(
+        std.json.Value,
+        testing.allocator,
+        running.details_json,
+        .{},
+    );
     defer running_details.deinit();
     const fields = running_details.value.object;
     try expect_keys(&.{ "job", "state", "exit", "ms", "spill" }, fields);
@@ -205,7 +268,12 @@ test "harness bash: status_only needs a job, reads it and keeps it; kill=true st
     try testing.expectEqualStrings(path, fields.get("spill").?.string);
     var waited: u32 = 0;
     while (waited < 100) : (waited += 1) {
-        const so_far = try Io.Dir.cwd().readFileAlloc(testing.io, path, testing.allocator, .limited(1024));
+        const so_far = try Io.Dir.cwd().readFileAlloc(
+            testing.io,
+            path,
+            testing.allocator,
+            .limited(1024),
+        );
         defer testing.allocator.free(so_far);
         if (std.mem.eql(u8, "one\n", so_far)) break;
         try testing.io.sleep(.fromMilliseconds(50), .awake);
@@ -214,9 +282,17 @@ test "harness bash: status_only needs a job, reads it and keeps it; kill=true st
         \\{"job":"1","kill":true,"status_only":true}
     );
     try testing.expect(std.mem.startsWith(u8, killed.text, "[job 1 · cancelled · "));
-    const killed_details = try std.json.parseFromSlice(std.json.Value, testing.allocator, killed.details_json, .{});
+    const killed_details = try std.json.parseFromSlice(
+        std.json.Value,
+        testing.allocator,
+        killed.details_json,
+        .{},
+    );
     defer killed_details.deinit();
-    try expect_keys(&.{ "job", "state", "exit", "ms", "spill", "killed" }, killed_details.value.object);
+    try expect_keys(
+        &.{ "job", "state", "exit", "ms", "spill", "killed" },
+        killed_details.value.object,
+    );
     try testing.expectEqualStrings("cancelled", killed_details.value.object.get("state").?.string);
     try testing.expectEqualStrings("cancelled", killed_details.value.object.get("killed").?.string);
     _ = fixture.bash(
@@ -226,7 +302,12 @@ test "harness bash: status_only needs a job, reads it and keeps it; kill=true st
         \\{"job":"2","wait":10,"status_only":true}
     );
     try testing.expect(std.mem.startsWith(u8, ended.text, "[job 2 · exit 0 · "));
-    const ended_details = try std.json.parseFromSlice(std.json.Value, testing.allocator, ended.details_json, .{});
+    const ended_details = try std.json.parseFromSlice(
+        std.json.Value,
+        testing.allocator,
+        ended.details_json,
+        .{},
+    );
     defer ended_details.deinit();
     try expect_keys(&.{ "job", "state", "exit", "ms", "spill" }, ended_details.value.object);
     try testing.expectEqualStrings("ended", ended_details.value.object.get("state").?.string);
@@ -296,7 +377,10 @@ test "harness catalog: a file change made before an interrupt stays and the call
     try fixture.init();
     defer fixture.deinit();
     const tools = fixture.harness.tool_catalog();
-    const path = try std.fs.path.join(fixture.arena_state.allocator(), &.{ fixture.root, "done.txt" });
+    const path = try std.fs.path.join(
+        fixture.arena_state.allocator(),
+        &.{ fixture.root, "done.txt" },
+    );
 
     var stop: std.atomic.Value(bool) = .init(false);
     const id = try tools.start("bash",
@@ -348,7 +432,11 @@ test "harness agent tools: schemas, lanes and calls through the seam" {
     }, &fixture.no_stop);
     try testing.expect(!read.is_error);
     try testing.expectEqualStrings("", read.details);
-    const unknown = tools.run(arena, .{ .id = "2", .name = "scout", .args_json = "{}" }, &fixture.no_stop);
+    const unknown = tools.run(
+        arena,
+        .{ .id = "2", .name = "scout", .args_json = "{}" },
+        &fixture.no_stop,
+    );
     try testing.expect(unknown.is_error);
     var stop: std.atomic.Value(bool) = .init(true);
     const stopped = tools.run(arena, .{ .id = "3", .name = "ls", .args_json = "{}" }, &stop);
@@ -366,12 +454,20 @@ test "harness check: each state that is not a normal end has its exact report" {
     try testing.expectEqual(outcome.State.not_started, missing.state);
     try testing.expectEqualStrings("not started: command not found (exit 127)", missing.report);
     try testing.expectEqual(@as(?outcome.Counts, null), missing.counts);
-    try testing.expect(std.mem.endsWith(u8, missing.last_output, "no-such-checker-ymir: command not found"));
+    try testing.expect(
+        std.mem.endsWith(u8, missing.last_output, "no-such-checker-ymir: command not found"),
+    );
 
-    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "root/checker", .data = "#!/bin/sh\necho 1 passed\n" });
+    try fixture.tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "root/checker", .data = "#!/bin/sh\necho 1 passed\n" },
+    );
     const not_executable = try fixture.check("./checker", 30, &fixture.no_stop);
     try testing.expectEqual(outcome.State.not_started, not_executable.state);
-    try testing.expectEqualStrings("not started: permission denied or not executable (exit 126)", not_executable.report);
+    try testing.expectEqualStrings(
+        "not started: permission denied or not executable (exit 126)",
+        not_executable.report,
+    );
 
     // A kill keeps the last NOT_RAN_LINES lines of output, not its counts.
     const killed = try fixture.check("seq 1 12; echo 1 passed; kill -9 $$", 30, &fixture.no_stop);
@@ -390,24 +486,45 @@ test "harness check: each state that is not a normal end has its exact report" {
     const interrupted = try fixture.check("sleep 30", 30, &stop);
     setter.join();
     try testing.expectEqual(outcome.State.interrupted, interrupted.state);
-    try testing.expectEqualStrings("interrupted (cancelled by the user or a steer)", interrupted.report);
+    try testing.expectEqualStrings(
+        "interrupted (cancelled by the user or a steer)",
+        interrupted.report,
+    );
 
     // After a check that timed out, the next ones are not launched.
     var outcomes: [3]outcome.Outcome = undefined;
-    try bash_module.check_all(fixture.arena_state.allocator(), &fixture.harness.procs, &.{ "true", "sleep 30", "touch launched" }, 1, .words, &fixture.no_stop, &outcomes);
+    try bash_module.check_all(
+        fixture.arena_state.allocator(),
+        &fixture.harness.procs,
+        &.{ "true", "sleep 30", "touch launched" },
+        1,
+        .words,
+        &fixture.no_stop,
+        &outcomes,
+    );
     try testing.expectEqual(outcome.State.passed, outcomes[0].state);
     try testing.expectEqualStrings("timed out (the check's time limit passed)", outcomes[1].report);
     try testing.expectEqual(outcome.State.not_started, outcomes[2].state);
     try testing.expectEqualStrings("not started: an earlier check timed out", outcomes[2].report);
-    try testing.expectError(error.FileNotFound, fixture.tmp.dir.statFile(testing.io, "root/launched", .{}));
+    try testing.expectError(
+        error.FileNotFound,
+        fixture.tmp.dir.statFile(testing.io, "root/launched", .{}),
+    );
 
     const empty = try fixture.check("echo building", 30, &fixture.no_stop);
     try testing.expectEqual(outcome.State.passed, empty.state);
     try testing.expectEqualStrings("passed (exit 0): no results found", empty.report);
 
-    const counted = try fixture.check("echo '3 passed; 1 failed; 2 skipped'; exit 1", 30, &fixture.no_stop);
+    const counted = try fixture.check(
+        "echo '3 passed; 1 failed; 2 skipped'; exit 1",
+        30,
+        &fixture.no_stop,
+    );
     try testing.expectEqual(outcome.State.failed, counted.state);
-    try testing.expectEqualStrings("failed (exit 1): 3 passed, 1 failed, 2 skipped", counted.report);
+    try testing.expectEqualStrings(
+        "failed (exit 1): 3 passed, 1 failed, 2 skipped",
+        counted.report,
+    );
 }
 
 test "harness check: a full disk on a small RAM volume is a machine problem" {
@@ -424,12 +541,19 @@ test "harness check: a full disk on a small RAM volume is a machine problem" {
         \\dd if=/dev/zero of="/Volumes/$name/fill" bs=1048576 count=8
     ;
     const full = try fixture.check(script, 120, &fixture.no_stop);
-    if (full.state == .failed and (std.mem.eql(u8, full.report, "failed (exit 99): no results found") or
+    if (full.state == .failed and (std.mem.eql(
+        u8,
+        full.report,
+        "failed (exit 99): no results found",
+    ) or
         std.mem.eql(u8, full.report, "failed (exit 98): no results found")))
     {
         // No RAM disk here (a sandbox or a CI machine without the rights).
         return error.SkipZigTest;
     }
     try testing.expectEqual(outcome.State.machine_error, full.state);
-    try testing.expectEqualStrings("machine problem: disk full (no space left on device)", full.report);
+    try testing.expectEqualStrings(
+        "machine problem: disk full (no space left on device)",
+        full.report,
+    );
 }

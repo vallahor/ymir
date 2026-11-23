@@ -68,16 +68,23 @@ const CAPTURE_INDEX_TEXTS = [_][]const u8{
 };
 
 const REPLACEMENT_INDEX_TEXTS = [_][]const u8{
-    "invalid capture index %0 in replacement string", "invalid capture index %1 in replacement string",
-    "invalid capture index %2 in replacement string", "invalid capture index %3 in replacement string",
-    "invalid capture index %4 in replacement string", "invalid capture index %5 in replacement string",
-    "invalid capture index %6 in replacement string", "invalid capture index %7 in replacement string",
-    "invalid capture index %8 in replacement string", "invalid capture index %9 in replacement string",
+    "invalid capture index %0 in replacement string",
+    "invalid capture index %1 in replacement string",
+    "invalid capture index %2 in replacement string",
+    "invalid capture index %3 in replacement string",
+    "invalid capture index %4 in replacement string",
+    "invalid capture index %5 in replacement string",
+    "invalid capture index %6 in replacement string",
+    "invalid capture index %7 in replacement string",
+    "invalid capture index %8 in replacement string",
+    "invalid capture index %9 in replacement string",
 };
 
 const BAD_PERCENT = "invalid use of '%' in replacement string (%% is a %)";
 
-const BAD_REGEX_TEXT = "bad regex: check ( ) [ ] { } and escapes; RE2-like syntax: \\d \\w \\s \\b, (?:...), (?i) at the start, *? +?; no backreferences, lookaround or \\x escapes; at most 9 groups";
+const BAD_REGEX_TEXT = "bad regex: check ( ) [ ] { } and escapes; RE2-like syntax: \\d \\w \\s " ++
+    "\\b, (?:...), (?i) at the start, *? +?; no backreferences, lookaround or \\x escapes; at " ++
+    "most 9 groups";
 
 /// The rewrite a script needs (a model that knows "no lookaround" otherwise reaches for perl):
 /// match the neighbour too and put it back from a group.
@@ -96,7 +103,9 @@ pub fn describe(err: Error, diagnostics: Diagnostics) []const u8 {
         error.EmptyLiteral => "the text to find is empty",
         error.BadResult => "invalid regex result",
         error.BadPercent => BAD_PERCENT,
-        error.InvalidReplacementIndex => REPLACEMENT_INDEX_TEXTS[diagnostics.capture_index orelse 0],
+        error.InvalidReplacementIndex => REPLACEMENT_INDEX_TEXTS[
+            diagnostics.capture_index orelse 0
+        ],
         error.ResultTooLarge => "gsub result over 16 MiB",
         error.StepLimit => "pattern too complex (step limit): narrow the pattern or match per line",
         error.EndsWithPercent => "malformed pattern (ends with '%')",
@@ -104,29 +113,44 @@ pub fn describe(err: Error, diagnostics: Diagnostics) []const u8 {
         error.MissingBalanceArguments => "malformed pattern (missing arguments to '%b')",
         error.TooManyCaptures => "too many captures",
         error.InvalidPatternCapture => "invalid pattern capture",
-        error.InvalidCaptureIndex => if (diagnostics.capture_index) |index| CAPTURE_INDEX_TEXTS[index] else "invalid capture index",
+        error.InvalidCaptureIndex => if (diagnostics.capture_index) |index|
+            CAPTURE_INDEX_TEXTS[index]
+        else
+            "invalid capture index",
         error.TooComplex => "pattern too complex",
         error.MissingFrontierBracket => "missing '[' after '%f' in pattern",
-        error.MatchLimit => "match limit: over 10000 matches; match per line (for l in string.lines(s)) or narrow the pattern",
+        error.MatchLimit => "match limit: over 10000 matches; match per line (for l in " ++
+            "string.lines(s)) or narrow the pattern",
         error.UnfinishedCapture => "unfinished capture",
         error.PatternTooLong => "pattern limit (4096 bytes)",
         error.InitPastEnd => "init is past the end of the string",
-        error.UnknownFlag => "unknown flag: flags are i (ignore case), m (^ and $ at each line) and x (ignore spaces)",
-        error.PosixClass => "POSIX classes such as [[:alpha:]] are not supported: use [A-Za-z], \\d, \\w or \\s",
+        error.UnknownFlag => "unknown flag: flags are i (ignore case), m (^ and $ at each line) " ++
+            "and x (ignore spaces)",
+        error.PosixClass => "POSIX classes such as [[:alpha:]] are not supported: use [A-Za-z], " ++
+            "\\d, \\w or \\s",
         error.NestTooDeep => "pattern nests groups too deep (64)",
         error.ProgramTooBig => "pattern too large once compiled (repeat counts multiply it)",
         error.BadRegex => BAD_REGEX_TEXT,
         error.Lookaround => LOOKAROUND_TEXT,
-        error.SubjectTooLarge => "regex subject too large for this pattern: match per line (for l in string.lines(s)), or simplify the pattern",
-        error.MemoryLimit => "regex memory limit: match per line (for l in string.lines(s)), or use fewer groups ((?:...) does not capture)",
-        error.WorkLimit => "regex work limit for one call: match per line (for l in string.lines(s)), or simplify the pattern",
-        error.RegexMatchLimit => "regex match limit: over 10000 matches; match per line (for l in string.lines(s)) or narrow the pattern",
+        error.SubjectTooLarge => "regex subject too large for this pattern: match per line (for " ++
+            "l in string.lines(s)), or simplify the pattern",
+        error.MemoryLimit => "regex memory limit: match per line (for l in string.lines(s)), or " ++
+            "use fewer groups ((?:...) does not capture)",
+        error.WorkLimit => "regex work limit for one call: match per line (for l in " ++
+            "string.lines(s)), or simplify the pattern",
+        error.RegexMatchLimit => "regex match limit: over 10000 matches; match per line (for l " ++
+            "in string.lines(s)) or narrow the pattern",
         error.IntsLimit => "regex match limit (too many matches x groups in one call)",
     };
 }
 
 /// The request's result in res. A failure fills diagnostics for `describe`.
-pub fn run(gpa: Allocator, req: Request, res: *Result, diagnostics: ?*Diagnostics) (Error || Allocator.Error)!void {
+pub fn run(
+    gpa: Allocator,
+    req: Request,
+    res: *Result,
+    diagnostics: ?*Diagnostics,
+) (Error || Allocator.Error)!void {
     const s = req.s;
     if (req.lua and req.flags.len > 0) return error.BadRequest;
     res.more = -1;
@@ -136,9 +160,31 @@ pub fn run(gpa: Allocator, req: Request, res: *Result, diagnostics: ?*Diagnostic
             res.groups = 1;
             if (!ia.past) {
                 res.groups = if (req.lua)
-                    try match.text_match_scan(gpa, s, req.pattern, .find, ia.off, 1, false, &res.ints, -1, diagnostics)
+                    try match.text_match_scan(
+                        gpa,
+                        s,
+                        req.pattern,
+                        .find,
+                        ia.off,
+                        1,
+                        false,
+                        &res.ints,
+                        -1,
+                        diagnostics,
+                    )
                 else
-                    try regex.exec(gpa, s, req.pattern, req.flags, ia.off, 1, &res.ints, false, regex.INTS_MAX, -1);
+                    try regex.exec(
+                        gpa,
+                        s,
+                        req.pattern,
+                        req.flags,
+                        ia.off,
+                        1,
+                        &res.ints,
+                        false,
+                        regex.INTS_MAX,
+                        -1,
+                    );
             }
         },
         'g', 'G' => {
@@ -157,10 +203,24 @@ pub fn run(gpa: Allocator, req: Request, res: *Result, diagnostics: ?*Diagnostic
                 if (v < -1 or v > s.len) return error.BadRequest;
                 last = v;
             }
-            res.groups = try scan(gpa, s, req.pattern, req.flags, req.lua, false, if (req.op == 'g') .gmatch else .gsub, from, last, want, &res.ints, diagnostics);
+            res.groups = try scan(
+                gpa,
+                s,
+                req.pattern,
+                req.flags,
+                req.lua,
+                false,
+                if (req.op == 'g') .gmatch else .gsub,
+                from,
+                last,
+                want,
+                &res.ints,
+                diagnostics,
+            );
             const per = 2 * res.groups;
             var more = want > 0 and res.ints.items.len / per == want;
-            if (res.ints.items.len > regex.INTS_MAX) { // whole matches that fit, the rest in the next batch
+            // whole matches that fit, the rest in the next batch
+            if (res.ints.items.len > regex.INTS_MAX) {
                 res.ints.shrinkRetainingCapacity(regex.INTS_MAX / per * per);
                 more = true;
             }
@@ -173,7 +233,20 @@ pub fn run(gpa: Allocator, req: Request, res: *Result, diagnostics: ?*Diagnostic
 
 /// One batch of matches: at most max_n from byte from (0-based), after a match of the same scan
 /// that ended at last (-1: none). literal: pattern is plain text. Returns the groups per match.
-fn scan(gpa: Allocator, s: []const u8, pattern: []const u8, flags: []const u8, lua: bool, literal: bool, mode: match.Scan, from: isize, last: isize, max_n: usize, ints: *std.ArrayList(i64), diagnostics: ?*Diagnostics) (Error || Allocator.Error)!usize {
+fn scan(
+    gpa: Allocator,
+    s: []const u8,
+    pattern: []const u8,
+    flags: []const u8,
+    lua: bool,
+    literal: bool,
+    mode: match.Scan,
+    from: isize,
+    last: isize,
+    max_n: usize,
+    ints: *std.ArrayList(i64),
+    diagnostics: ?*Diagnostics,
+) (Error || Allocator.Error)!usize {
     if (literal) {
         if (pattern.len == 0) return error.EmptyLiteral;
         var pos: usize = @intCast(from);
@@ -185,13 +258,41 @@ fn scan(gpa: Allocator, s: []const u8, pattern: []const u8, flags: []const u8, l
         return 1;
     }
     if (max_n == 0) return 1;
-    if (lua) return match.text_match_scan(gpa, s, pattern, mode, from, max_n, false, ints, last, diagnostics);
-    return regex.exec(gpa, s, pattern, flags, from, max_n, ints, false, std.math.maxInt(usize), last);
+    if (lua) return match.text_match_scan(
+        gpa,
+        s,
+        pattern,
+        mode,
+        from,
+        max_n,
+        false,
+        ints,
+        last,
+        diagnostics,
+    );
+    return regex.exec(
+        gpa,
+        s,
+        pattern,
+        flags,
+        from,
+        max_n,
+        ints,
+        false,
+        std.math.maxInt(usize),
+        last,
+    );
 }
 
 /// gsub with a replacement string, or a literal replace: every match up to n. Past one batch of
 /// matches, two passes: the first sizes the result batch by batch, the second writes it.
-fn replace(gpa: Allocator, req: Request, literal: bool, res: *Result, diagnostics: ?*Diagnostics) (Error || Allocator.Error)!void {
+fn replace(
+    gpa: Allocator,
+    req: Request,
+    literal: bool,
+    res: *Result,
+    diagnostics: ?*Diagnostics,
+) (Error || Allocator.Error)!void {
     const s = req.s;
     const ints = &res.ints;
     var limit: usize = std.math.maxInt(usize);
@@ -199,7 +300,20 @@ fn replace(gpa: Allocator, req: Request, literal: bool, res: *Result, diagnostic
         const v = int_arg(req.n) orelse return error.CountNotInteger;
         limit = @intCast(@max(v, 0));
     }
-    const groups = try scan(gpa, s, req.pattern, req.flags, req.lua, literal, .gsub, 0, -1, @min(limit, regex.MATCHES_MAX), ints, diagnostics);
+    const groups = try scan(
+        gpa,
+        s,
+        req.pattern,
+        req.flags,
+        req.lua,
+        literal,
+        .gsub,
+        0,
+        -1,
+        @min(limit, regex.MATCHES_MAX),
+        ints,
+        diagnostics,
+    );
     const per = 2 * groups;
     var count = ints.items.len / per;
     const first: i64 = if (count > 0) ints.items[0] else -1;
@@ -224,10 +338,32 @@ fn replace(gpa: Allocator, req: Request, literal: bool, res: *Result, diagnostic
                 if (total > 0 or write) { // the first pass has its first batch already
                     ints.clearRetainingCapacity();
                     const ip: isize = @intCast(pos);
-                    _ = try scan(gpa, s, req.pattern, req.flags, req.lua, literal, .gsub, ip, if (total > 0) ip else -1, @min(limit - total, regex.MATCHES_MAX), ints, diagnostics);
+                    _ = try scan(
+                        gpa,
+                        s,
+                        req.pattern,
+                        req.flags,
+                        req.lua,
+                        literal,
+                        .gsub,
+                        ip,
+                        if (total > 0) ip else -1,
+                        @min(limit - total, regex.MATCHES_MAX),
+                        ints,
+                        diagnostics,
+                    );
                 }
                 const k = ints.items.len / per;
-                const pass = repl_pass(if (write) &b else null, s, req.repl, ints.items, k, groups, literal, pos);
+                const pass = repl_pass(
+                    if (write) &b else null,
+                    s,
+                    req.repl,
+                    ints.items,
+                    k,
+                    groups,
+                    literal,
+                    pos,
+                );
                 size += pass.size;
                 pos = pass.next;
                 total += k;
@@ -276,7 +412,14 @@ fn count_arg(text: []const u8) ?usize {
 
 /// The replacement's check, once: %0-%9 (whole match, captures) and %%; ints: the first
 /// batch's matches. lua: string.gsub (stock Lua checks the replacement only at a match).
-fn repl_check(repl: []const u8, ints: []const i64, groups: usize, raw: bool, lua: bool, diagnostics: ?*Diagnostics) error{ BadResult, BadPercent, InvalidReplacementIndex, UnfinishedCapture }!void {
+fn repl_check(
+    repl: []const u8,
+    ints: []const i64,
+    groups: usize,
+    raw: bool,
+    lua: bool,
+    diagnostics: ?*Diagnostics,
+) error{ BadResult, BadPercent, InvalidReplacementIndex, UnfinishedCapture }!void {
     if (groups < 1 or ints.len % (2 * groups) != 0) return error.BadResult;
     const matches = ints.len / (2 * groups);
     if (raw or (lua and matches == 0)) return;
@@ -294,7 +437,8 @@ fn repl_check(repl: []const u8, ints: []const i64, groups: usize, raw: bool, lua
             return error.InvalidReplacementIndex;
         }
         // the first match's spans; re.gsub checks the replacement with no match too
-        if (g > 0 and groups > 1 and matches > 0 and ints[2 * g + 1] == -3) return error.UnfinishedCapture;
+        if (g > 0 and groups > 1 and matches > 0 and
+            ints[2 * g + 1] == -3) return error.UnfinishedCapture;
     }
 }
 
@@ -302,7 +446,16 @@ const Pass = struct { size: usize, next: usize };
 
 /// The text from pos up to the end of the last of matches, each match replaced (a null b: only
 /// sized; else b has the capacity). Returns its bytes and where the text after it starts.
-fn repl_pass(b: ?*std.ArrayList(u8), s: []const u8, repl: []const u8, ints: []const i64, matches: usize, groups: usize, raw: bool, pos_in: usize) Pass {
+fn repl_pass(
+    b: ?*std.ArrayList(u8),
+    s: []const u8,
+    repl: []const u8,
+    ints: []const i64,
+    matches: usize,
+    groups: usize,
+    raw: bool,
+    pos_in: usize,
+) Pass {
     var pos = pos_in;
     var size: usize = 0;
     var num: [24]u8 = undefined;
@@ -331,17 +484,33 @@ fn repl_pass(b: ?*std.ArrayList(u8), s: []const u8, repl: []const u8, ints: []co
     return .{ .size = size, .next = pos };
 }
 
-fn part(s: []const u8, ints: []const i64, base: usize, g: usize, groups: usize, num: *[24]u8) []const u8 {
+fn part(
+    s: []const u8,
+    ints: []const i64,
+    base: usize,
+    g: usize,
+    groups: usize,
+    num: *[24]u8,
+) []const u8 {
     if (groups == 1 and g == 1) return s[@intCast(ints[base])..@intCast(ints[base + 1])];
     const a = ints[base + 2 * g];
     const b = ints[base + 2 * g + 1];
-    if (b == -2) return std.fmt.bufPrint(num, "{d}", .{a + 1}) catch unreachable; // a position capture
+    if (b == -2) return std.mem.print(num, "{d}", .{a + 1}) catch unreachable; // a position capture
     if (a < 0) return "";
     return s[@intCast(a)..@intCast(b)];
 }
 
 /// s with each match (ints: groups pairs per match) replaced: raw, or with %0-%9 and %%.
-fn substitute(gpa: Allocator, s: []const u8, repl: []const u8, ints: []const i64, groups: usize, raw: bool, lua: bool, diagnostics: ?*Diagnostics) (Error || Allocator.Error)![]u8 {
+fn substitute(
+    gpa: Allocator,
+    s: []const u8,
+    repl: []const u8,
+    ints: []const i64,
+    groups: usize,
+    raw: bool,
+    lua: bool,
+    diagnostics: ?*Diagnostics,
+) (Error || Allocator.Error)![]u8 {
     try repl_check(repl, ints, groups, raw, lua, diagnostics);
     const matches = ints.len / (2 * groups);
     const sized = repl_pass(null, s, repl, ints, matches, groups, raw, 0);
@@ -359,26 +528,47 @@ const testing = std.testing;
 
 test "gsub requests replace with captures, counts and limits" {
     // Goal: the 's' results; method: run on small subjects, out and count compared.
-    const cases = [_]struct { s: []const u8, p: []const u8, r: []const u8, n: []const u8 = "", out: []const u8, count: usize }{
-        .{ .s = "hello world", .p = "o", .r = "0", .out = "hell0 w0rld", .count = 2 },
-        .{ .s = "hello world", .p = "o", .r = "0", .n = "1", .out = "hell0 world", .count = 1 },
-        .{ .s = "hello", .p = "()l", .r = "%1", .out = "he34o", .count = 2 },
-        .{ .s = "abc", .p = "", .r = "-", .out = "-a-b-c-", .count = 4 },
-        .{ .s = "abc", .p = ".", .r = "%0", .n = "-1", .out = "abc", .count = 0 },
-    };
+    const cases =
+        [_]struct {
+            s: []const u8,
+            p: []const u8,
+            r: []const u8,
+            n: []const u8 = "",
+            out: []const u8,
+            count: usize,
+        }{
+            .{ .s = "hello world", .p = "o", .r = "0", .out = "hell0 w0rld", .count = 2 },
+            .{ .s = "hello world", .p = "o", .r = "0", .n = "1", .out = "hell0 world", .count = 1 },
+            .{ .s = "hello", .p = "()l", .r = "%1", .out = "he34o", .count = 2 },
+            .{ .s = "abc", .p = "", .r = "-", .out = "-a-b-c-", .count = 4 },
+            .{ .s = "abc", .p = ".", .r = "%0", .n = "-1", .out = "abc", .count = 0 },
+        };
     for (cases) |c| {
         var res: Result = .{};
         defer res.deinit(testing.allocator);
-        try run(testing.allocator, .{ .op = 's', .lua = true, .pattern = c.p, .repl = c.r, .s = c.s, .n = c.n }, &res, null);
+        try run(
+            testing.allocator,
+            .{ .op = 's', .lua = true, .pattern = c.p, .repl = c.r, .s = c.s, .n = c.n },
+            &res,
+            null,
+        );
         try testing.expectEqualStrings(c.out, res.out);
         try testing.expectEqual(c.count, res.count);
     }
     var res: Result = .{};
     defer res.deinit(testing.allocator);
     var diagnostics: Diagnostics = .{};
-    const failed = run(testing.allocator, .{ .op = 's', .lua = true, .pattern = "b", .repl = "%2", .s = "abc" }, &res, &diagnostics);
+    const failed = run(
+        testing.allocator,
+        .{ .op = 's', .lua = true, .pattern = "b", .repl = "%2", .s = "abc" },
+        &res,
+        &diagnostics,
+    );
     try testing.expectError(error.InvalidReplacementIndex, failed);
-    try testing.expectEqualStrings("invalid capture index %2 in replacement string", describe(error.InvalidReplacementIndex, diagnostics));
+    try testing.expectEqualStrings(
+        "invalid capture index %2 in replacement string",
+        describe(error.InvalidReplacementIndex, diagnostics),
+    );
 }
 
 test "a pattern with lookaround gets the rewrite; another bad pattern the syntax text" {
@@ -428,7 +618,12 @@ test "a gsub past one batch runs in two passes" {
     @memset(s, 'a');
     var res: Result = .{};
     defer res.deinit(testing.allocator);
-    try run(testing.allocator, .{ .op = 's', .lua = true, .pattern = "a", .repl = "bb", .s = s }, &res, null);
+    try run(
+        testing.allocator,
+        .{ .op = 's', .lua = true, .pattern = "a", .repl = "bb", .s = s },
+        &res,
+        null,
+    );
     try testing.expectEqual(s.len, res.count);
     try testing.expectEqual(2 * s.len, res.out.len);
 }

@@ -3,6 +3,7 @@
 //! helper. The rules read the error message and the script; "" when no rule matches.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const helpers = @import("helpers.zig");
 const lua_lib = @import("../lua/lib.zig");
@@ -10,7 +11,42 @@ const lua_load = @import("../lua/load.zig");
 
 /// The helpers the closest names list first, in this order: the order of the recorded hint texts.
 /// The other helpers follow in the order of the helper table.
-const NEAR_FIRST = [_]helpers.Helper{ .around, .outline, .region, .refs, .where, .claim, .check, .tests, .headless, .steps, .gate, .git, .git_data, .stacks, .tail, .wait_for, .procs, .search, .me, .parent, .children, .siblings, .db, .query, .transcript, .read_all, .read_json, .jsonl, .lines, .replace_all, .edit_files, .signature, .outcome, .fmt };
+const NEAR_FIRST = [_]helpers.Helper{
+    .around,
+    .outline,
+    .region,
+    .refs,
+    .where,
+    .claim,
+    .check,
+    .tests,
+    .headless,
+    .steps,
+    .gate,
+    .git,
+    .git_data,
+    .stacks,
+    .tail,
+    .wait_for,
+    .procs,
+    .search,
+    .me,
+    .parent,
+    .children,
+    .siblings,
+    .db,
+    .query,
+    .transcript,
+    .read_all,
+    .read_json,
+    .jsonl,
+    .lines,
+    .replace_all,
+    .edit_files,
+    .signature,
+    .outcome,
+    .fmt,
+};
 
 /// The global helpers a script calls, in the order the closest are named: the evaluator's output
 /// and store built-ins, the helpers of NEAR_FIRST, then the other helpers of the helper table.
@@ -54,51 +90,94 @@ fn has(text: []const u8, part: []const u8) bool {
 }
 
 /// The hint for `msg`, the parser's or the script's error, in `code`; `known`: the tool names.
-pub fn hint_for(arena: Allocator, code: []const u8, msg: []const u8, known: []const []const u8) Allocator.Error![]const u8 {
+pub fn hint_for(
+    arena: Allocator,
+    code: []const u8,
+    msg: []const u8,
+    known: []const []const u8,
+) Allocator.Error![]const u8 {
     if (has(msg, "git: unknown field ") or has(msg, "git_data: unknown field ")) {
-        return "git{} includes a diff stat; git{hunks=true, paths={\"src/a.c\"}} adds scoped patches. Use rev=\"HEAD\" for one commit or range=\"A..B\" for a range. stat/diff/patch/staged are not fields; index-only changes require tools.bash{command=\"git diff --cached\"}.";
+        return "git{} includes a diff stat; git{hunks=true, paths={\"src/a.c\"}} adds scoped " ++
+            "patches. Use rev=\"HEAD\" for one commit or range=\"A..B\" for a range. " ++
+            "stat/diff/patch/staged are not fields; index-only changes require " ++
+            "tools.bash{command=\"git diff --cached\"}.";
     }
     // range="HEAD" (one ref) or show= with log=: what the call meant takes another field
-    if (has(msg, "give A..B or A...B") or (has(msg, "git: show takes only") and has(msg, "(got log"))) {
-        return "git{paths={\"src/a.c\"}, hunks=true} is the uncommitted change against HEAD; rev=\"HEAD\" is one commit; range=\"A..B\" takes two refs; log=N is its own call (git{log=3}); show=\"REV:PATH\" reads a file at a commit.";
+    if (has(
+        msg,
+        "give A..B or A...B",
+    ) or (has(msg, "git: show takes only") and has(msg, "(got log"))) {
+        return "git{paths={\"src/a.c\"}, hunks=true} is the uncommitted change against HEAD; " ++
+            "rev=\"HEAD\" is one commit; range=\"A..B\" takes two refs; log=N is its own call " ++
+            "(git{log=3}); show=\"REV:PATH\" reads a file at a commit.";
     }
     const plan_error = has(msg, "plan: ") or has(msg, "plan.steps") or has(msg, "plan.checks");
     if (plan_error and (has(msg, "is not a supported field") or has(msg, "does not accept"))) {
-        return "signature(\"plan\") lists action-specific fields. A create step is {title=\"...\" (required), summary?=\"...\", accept?={\"...\"} (a list)}, not description/acceptance/check/verify; updating step=N uses brief, not summary. No owner field: use who where supported. Entries do not close steps; use step_done for completion.";
+        return "signature(\"plan\") lists action-specific fields. A create step is " ++
+            "{title=\"...\" (required), summary?=\"...\", accept?={\"...\"} (a list)}, not " ++
+            "description/acceptance/check/verify; updating step=N uses brief, not summary. No " ++
+            "owner field: use who where supported. Entries do not close steps; use step_done " ++
+            "for completion.";
     }
     // step_done without checks on a step with accept criteria: each criterion takes its check
     if (plan_error and has(msg, " is unchecked")) {
-        return "the step has accept criteria: close it with a check for each, step_done{step=N, checks={{n=1, pass=true, note=\"sh check.sh exit 0\"}}} (n is the criterion's number).";
+        return "the step has accept criteria: close it with a check for each, " ++
+            "step_done{step=N, checks={{n=1, pass=true, note=\"sh check.sh exit 0\"}}} (n is " ++
+            "the criterion's number).";
     }
     // r.lines on a text result: lines is the string method there, not line data
-    if (has(msg, "string.lines: a string is required") and (has(code, ".lines or") or has(code, ".lines)") or has(code, ".lines;") or has(code, ".lines\n"))) {
-        return "a text result's .lines is the string method (for l in r:lines() do); line data takes a plain structured read: tools.read({path=..., offset=N, limit=M}, {structured=true}).lines (with symbol= its items give first and last).";
+    if (has(msg, "string.lines: a string is required") and (has(code, ".lines or") or has(
+        code,
+        ".lines)",
+    ) or has(code, ".lines;") or has(code, ".lines\n"))) {
+        return "a text result's .lines is the string method (for l in r:lines() do); line data " ++
+            "takes a plain structured read: tools.read({path=..., offset=N, limit=M}, " ++
+            "{structured=true}).lines (with symbol= its items give first and last).";
     }
     // the syntax of other languages: !x and a != b, if c do, a one-bracket multi-line string
     if (has(msg, "near '!'")) return "Lua has no !: write not x, and a ~= b for a != b.";
-    if (has(msg, "function arguments expected")) return "a method takes its call: s:trim(), not s:trim (s.trim is the function, to test that it exists).";
-    if (has(msg, "'then' expected near 'do'")) return "Lua's if takes then: if c then ... end (do goes with while and for).";
-    if (has(msg, "unexpected symbol near '['")) return "a multi-line string opens with two brackets and closes with the same level: [=[ ... ]=].";
-    if (has(msg, "invalid long string delimiter")) return "a long string opens with [, the =s, then [ again: [=[ ... ]=] (not [= ... ]=); its close has the same number of =s.";
+    if (has(msg, "function arguments expected")) return "a method takes its call: s:trim(), not " ++
+        "s:trim (s.trim is the function, to test that it exists).";
+    if (has(msg, "'then' expected near 'do'")) return "Lua's if takes then: if c then ... end " ++
+        "(do goes with while and for).";
+    if (has(msg, "unexpected symbol near '['")) return "a multi-line string opens with two " ++
+        "brackets and closes with the same level: [=[ ... ]=].";
+    if (has(msg, "invalid long string delimiter")) return "a long string opens with [, the =s, " ++
+        "then [ again: [=[ ... ]=] (not [= ... ]=); its close has the same number of =s.";
     // a { or ( left open: the next statement (local, for, ...) or the end comes inside it
-    if (has(msg, "unexpected symbol near '") or has(msg, "expected near '") or has(msg, "expected near <eof>")) {
+    if (has(msg, "unexpected symbol near '") or has(msg, "expected near '") or has(
+        msg,
+        "expected near <eof>",
+    )) {
         if (open_bracket(code, msg)) |open| {
             const close: u8 = if (open.bracket == '{') '}' else ')';
-            return std.fmt.allocPrint(arena, "the {c} that opens at line {d} ({s}{c}) is not closed before the error: close it with {c} (as in tools.edit{{path=p, oldText=[=[a]=], newText=[=[b]=]}}).", .{ open.bracket, line_at(code, open.at), open.before, open.bracket, close });
+            return arena.print(
+                "the {c} that opens at line {d} ({s}{c}) is not closed before the error: close " ++
+                    "it with {c} (as in tools.edit{{path=p, oldText=[=[a]=], newText=[=[b]=]}}).",
+                .{ open.bracket, line_at(code, open.at), open.before, open.bracket, close },
+            );
         }
     }
-    // text(f(x)).text, text(f{...}).text: the statement's call closes, then a field of its result follows
+    // text(f(x)).text, text(f{...}).text: the statement's call closes, then a field of its result
+    // follows
     if (has(msg, "syntax error near")) {
         if (syntax_line(code, msg)) |named| {
             if (call_then_field(std.mem.trim(u8, named.text, " \t\r"))) {
-                return std.fmt.allocPrint(arena, "line {d}: a field of a call's result alone is no statement: put the field inside the call, text(f(x).text), not text(f(x)).text.", .{named.n});
+                return arena.print(
+                    "line {d}: a field of a call's result alone is no statement: put the field " ++
+                        "inside the call, text(f(x).text), not text(f(x)).text.",
+                    .{named.n},
+                );
             }
         }
     }
     // x += 1: Lua has no compound assignment
     if (has(msg, "syntax error near") or has(msg, "unexpected symbol")) {
         for ([_][]const u8{ "+=", "-=", "*=", "/=", "..=" }) |op| {
-            if (has(code, op)) return std.fmt.allocPrint(arena, "Lua has no {s}: write x = x {s} y.", .{ op, op[0 .. op.len - 1] });
+            if (has(code, op)) return arena.print(
+                "Lua has no {s}: write x = x {s} y.",
+                .{ op, op[0 .. op.len - 1] },
+            );
         }
     }
     if (has(msg, "unfinished long string")) {
@@ -113,8 +192,14 @@ pub fn hint_for(arena: Allocator, code: []const u8, msg: []const u8, known: []co
             while (i < code.len) {
                 const e = lua_skip(code, i);
                 if (long_open(code, i)) |open| {
-                    if (open.level == 0 and e < code.len and code[e] == ']' and line_at(code, e) == named.n) {
-                        return std.fmt.allocPrint(arena, "line {d}: [[...]] ends at the first ]]. If the final ] belongs to the pattern, use [=[...]=] so it stays inside the string.", .{named.n});
+                    if (open.level == 0 and e < code.len and code[e] == ']' and
+                        line_at(code, e) == named.n)
+                    {
+                        return arena.print(
+                            "line {d}: [[...]] ends at the first ]]. If the final ] belongs to " ++
+                                "the pattern, use [=[...]=] so it stays inside the string.",
+                            .{named.n},
+                        );
                     }
                 }
                 i = @max(i + 1, e);
@@ -122,10 +207,18 @@ pub fn hint_for(arena: Allocator, code: []const u8, msg: []const u8, known: []co
         }
     }
     // a long string closed early: its text held the closing bracket of its own level
-    if (has(msg, "invalid long string delimiter") or has(msg, "'}' expected") or has(msg, "unfinished long string") or has(msg, "syntax error near")) {
+    if (has(msg, "invalid long string delimiter") or has(msg, "'}' expected") or has(
+        msg,
+        "unfinished long string",
+    ) or has(msg, "syntax error near")) {
         if (long_level(code)) |level| {
             const eq = try equals(arena, level + 1);
-            return std.fmt.allocPrint(arena, "a long string ends at the first closing bracket of its own level (]{s}]), so text that holds that bracket needs a higher level, one more = on both sides: [{s}[ ... ]{s}]. Check the commas between table fields too.", .{ eq[1..], eq, eq });
+            return arena.print(
+                "a long string ends at the first closing bracket of its own level (]{s}]), so " ++
+                    "text that holds that bracket needs a higher level, one more = on both " ++
+                    "sides: [{s}[ ... ]{s}]. Check the commas between table fields too.",
+                .{ eq[1..], eq, eq },
+            );
         }
     }
     // [[%]]+)]]: the line closes its long string more often than it opens one
@@ -134,11 +227,15 @@ pub fn hint_for(arena: Allocator, code: []const u8, msg: []const u8, known: []co
             if (long_level(named.text)) |top| {
                 for (0..top + 1) |level| {
                     const eq = try equals(arena, level);
-                    const opens = std.mem.count(u8, named.text, try std.fmt.allocPrint(arena, "[{s}[", .{eq}));
-                    const closes = std.mem.count(u8, named.text, try std.fmt.allocPrint(arena, "]{s}]", .{eq}));
+                    const opens = std.mem.count(u8, named.text, try arena.print("[{s}[", .{eq}));
+                    const closes = std.mem.count(u8, named.text, try arena.print("]{s}]", .{eq}));
                     if (opens > 0 and closes > opens) {
                         const up = try equals(arena, level + 1);
-                        return std.fmt.allocPrint(arena, "line {d}: the long string ends at its first ]{s}], which its own text holds: use [{s}[ ... ]{s}].", .{ named.n, eq, up, up });
+                        return arena.print(
+                            "line {d}: the long string ends at its first ]{s}], which its own " ++
+                                "text holds: use [{s}[ ... ]{s}].",
+                            .{ named.n, eq, up, up },
+                        );
                     }
                 }
             }
@@ -147,129 +244,248 @@ pub fn hint_for(arena: Allocator, code: []const u8, msg: []const u8, known: []co
     // local a = x, b = y: one local takes the names, then the values
     if (has(msg, "unexpected symbol near '='")) {
         if (syntax_line(code, msg)) |named| {
-            if (std.mem.startsWith(u8, std.mem.trim(u8, named.text, " \t\r"), "local ") and has(named.text, ",")) {
-                return std.fmt.allocPrint(arena, "line {d}: one local takes the names, then the values: local a, b = x, y (or one local per line).", .{named.n});
+            if (std.mem.startsWith(u8, std.mem.trim(u8, named.text, " \t\r"), "local ") and has(
+                named.text,
+                ",",
+            )) {
+                return arena.print(
+                    "line {d}: one local takes the names, then the values: local a, b = x, y " ++
+                        "(or one local per line).",
+                    .{named.n},
+                );
             }
         }
     }
     // text(x) .. "y": a join alone is no statement
     if (has(msg, "unexpected symbol near '..'")) {
-        return "a join alone is no statement: put the whole expression in the call, text(a .. b), or in a local, local s = a .. b.";
+        return "a join alone is no statement: put the whole expression in the call, text(a .. " ++
+            "b), or in a local, local s = a .. b.";
     }
     // text(f(x))): one ) too many on the line the parser names
     if (has(msg, "unexpected symbol near ')'") or has(msg, "syntax error near ')'")) {
         if (syntax_line(code, msg)) |named| {
             const opens = std.mem.count(u8, named.text, "(");
             const closes = std.mem.count(u8, named.text, ")");
-            if (closes > opens) return std.fmt.allocPrint(arena, "line {d} has {d} ')' more than '(': drop the extra ')' (each call closes once).", .{ named.n, closes - opens });
+            if (closes > opens) return arena.print(
+                "line {d} has {d} ')' more than '(': drop the extra ')' (each call closes once).",
+                .{ named.n, closes - opens },
+            );
         }
     }
-    // store(k, {1, 2, a = 3}), json.encode(t): JSON holds a list or named keys, and a list has no holes
+    // store(k, {1, 2, a = 3}), json.encode(t): JSON holds a list or named keys, and a list has no
+    // holes
     if (has(msg, "object keys must be strings")) {
-        return "a table for JSON (json.encode, store, tool arguments) is a list {a, b} or named keys {k = v}, not both: put the list under a name ({items = {a, b}, k = v}) or make number keys text (t[tostring(n)]).";
+        return "a table for JSON (json.encode, store, tool arguments) is a list {a, b} or named " ++
+            "keys {k = v}, not both: put the list under a name ({items = {a, b}, k = v}) or " ++
+            "make number keys text (t[tostring(n)]).";
     }
     if (has(msg, "sparse JSON array")) {
-        return "a list for JSON has no holes (no nil between t[1] and t[#t]): fill it in order, or use text keys (t[tostring(i)]) for keys such as t[i + 10].";
+        return "a list for JSON has no holes (no nil between t[1] and t[#t]): fill it in order, " ++
+            "or use text keys (t[tostring(i)]) for keys such as t[i + 10].";
     }
     if (has(msg, "attempt to index a function value") and has(code, "string.lines(")) {
-        return "string.lines(s) is an iterator, not a table, so it cannot be indexed. First line: local root; for l in string.lines(r) do root = l; break end.";
+        return "string.lines(s) is an iterator, not a table, so it cannot be indexed. First " ++
+            "line: local root; for l in string.lines(r) do root = l; break end.";
     }
     // #rows or rows[i] where rows = jsonl(p): an iterator is a function
-    if (has(msg, "attempt to get length of a function value") or has(msg, "attempt to index a function value (local") or has(msg, "attempt to index a function value (global")) {
-        return "jsonl, lines, string.lines and gmatch return an iterator (a function), not a table: collect it first (local t = {}; for v in jsonl(p) do t[#t + 1] = v end), then #t and t[i] work.";
+    if (has(msg, "attempt to get length of a function value") or has(
+        msg,
+        "attempt to index a function value (local",
+    ) or has(msg, "attempt to index a function value (global")) {
+        return "jsonl, lines, string.lines and gmatch return an iterator (a function), not a " ++
+            "table: collect it first (local t = {}; for v in jsonl(p) do t[#t + 1] = v end), " ++
+            "then #t and t[i] work.";
     }
     // a loop of reads or edits over many files: one call does many (the call limit's message)
     if (has(msg, "tool call limit (")) {
-        return "a script has a tool call limit: do many files in one call (tools.grep over a folder, replace_all{find=..., with=..., glob=...}, one tools.bash with a loop), or split the list over scripts with store(key, value) and load(key).";
+        return "a script has a tool call limit: do many files in one call (tools.grep over a " ++
+            "folder, replace_all{find=..., with=..., glob=...}, one tools.bash with a loop), or " ++
+            "split the list over scripts with store(key, value) and load(key).";
     }
     // return x .. y, then more statements: return is the last statement of a block
     if (has(msg, "<eof>") and has(msg, "expected") and has(code, "return")) {
-        return "return must be the last statement of its block: emit a value with text(v) and go on, or move the return to the end of the script.";
+        return "return must be the last statement of its block: emit a value with text(v) and " ++
+            "go on, or move the return to the end of the script.";
     }
     // code pasted into a quoted string: its quotes and escapes end the string early
-    if (has(msg, "expected") or has(msg, "unexpected symbol") or has(msg, "syntax error near") or has(msg, "unfinished string")) {
-        if (has(code, "\\\"") or has(code, "\\n")) return "text that holds quotes, backslashes or several lines (code for oldText, newText or content) goes in long brackets, not in quotes: newText=[=[...]=] keeps it as it is, with real line breaks and no escapes.";
+    if (has(msg, "expected") or has(msg, "unexpected symbol") or has(
+        msg,
+        "syntax error near",
+    ) or has(msg, "unfinished string")) {
+        if (has(code, "\\\"") or has(code, "\\n")) return "text that holds quotes, backslashes " ++
+            "or several lines (code for oldText, newText or content) goes in long brackets, not " ++
+            "in quotes: newText=[=[...]=] keeps it as it is, with real line breaks and no escapes.";
     }
     // git log --format=%h|%s unquoted: the shell runs %s as a command
     if (has(msg, ": %") and has(msg, "command not found")) {
-        return "the shell split an unquoted format string: quote it, as in --format='%h %s' (| ; & and spaces end a word).";
+        return "the shell split an unquoted format string: quote it, as in --format='%h %s' (| " ++
+            "; & and spaces end a word).";
     }
-    for ([_][]const u8{ "plan", "worker", "msg", "plan_create", "worker_start", "wait_workers", "step_done", "wait_mail" }) |t| {
-        if (has(msg, try std.fmt.allocPrint(arena, "{s}: command not found", .{t}))) {
-            return std.fmt.allocPrint(arena, "{s} is a script call, not a shell command: write it in Lua (tools.{s}{{...}} or the helper).", .{ t, t });
+    for (
+        [_][]const u8{
+            "plan",
+            "worker",
+            "msg",
+            "plan_create",
+            "worker_start",
+            "wait_workers",
+            "step_done",
+            "wait_mail",
+        },
+    ) |t| {
+        if (has(msg, try arena.print("{s}: command not found", .{t}))) {
+            return arena.print(
+                "{s} is a script call, not a shell command: write it in Lua (tools.{s}{{...}} " ++
+                    "or the helper).",
+                .{ t, t },
+            );
         }
     }
     // read_all(l) for each line of tools.bash text reaches its last line, the facts line
     if (has(msg, "([exit ") and has(msg, "cannot read")) {
-        return "that path is the \"[exit 0 · N ms]\" line that ends tools.bash text: list files with tools.find{pattern=\"dir/*.ext\"} (one path per line) or skip lines that start with \"[exit\".";
+        return "that path is the \"[exit 0 · N ms]\" line that ends tools.bash text: list " ++
+            "files with tools.find{pattern=\"dir/*.ext\"} (one path per line) or skip lines " ++
+            "that start with \"[exit\".";
     }
     if (std.mem.startsWith(u8, msg, "[exit ") or has(msg, "\n[exit ")) {
         // cmd > build/x.log 2>&1 failed: its "(no output)" is in the file
         if (has(msg, "(no output)")) {
             const logs = try redirect_paths(arena, code);
-            if (logs.len > 0) return std.fmt.allocPrint(arena, "the command sent its output to a file, so the error shows none: read why it failed with tail{{path={s}, n=30}} (or tail{{path=..., match=\"error\"}}).", .{logs});
+            if (logs.len > 0) return arena.print(
+                "the command sent its output to a file, so the error shows none: read why it " ++
+                    "failed with tail{{path={s}, n=30}} (or tail{{path=..., match=\"error\"}}).",
+                .{logs},
+            );
         }
-        if (has(code, "tools.bash") or has(code, "async.bash")) return "a non-zero exit is an error: end the command with || true, or use local ok, out = pcall(tools.bash, {command=...}).";
+        if (has(code, "tools.bash") or has(code, "async.bash")) return "a non-zero exit is an " ++
+            "error: end the command with || true, or use local ok, out = pcall(tools.bash, " ++
+            "{command=...}).";
     }
     for ([_][]const u8{ "io", "os", "require" }) |g| {
-        if (has(msg, try std.fmt.allocPrint(arena, "(global '{s}')", .{g}))) return "io, os and require do not exist: use tools.read, tools.write or tools.bash.";
+        if (has(msg, try arena.print("(global '{s}')", .{g}))) return "io, os and require do " ++
+            "not exist: use tools.read, tools.write or tools.bash.";
     }
     // tools.read{...}.lines: a text string's "lines" is string.lines, a function
-    if (has(msg, "attempt to index a function value (field 'lines')") or has(msg, "attempt to index a nil value (field 'items')")) {
-        return "tools.read and tools.grep return text by default; pass {structured=true} as the second argument. Plain read has lines of strings, not {line,text} objects; symbol/outline/region read has items, no top-level lines/text; symbols or kinds+body add item.text. Grep has items and truncated.";
+    if (has(msg, "attempt to index a function value (field 'lines')") or has(
+        msg,
+        "attempt to index a nil value (field 'items')",
+    )) {
+        return "tools.read and tools.grep return text by default; pass {structured=true} as the " ++
+            "second argument. Plain read has lines of strings, not {line,text} objects; " ++
+            "symbol/outline/region read has items, no top-level lines/text; symbols or " ++
+            "kinds+body add item.text. Grep has items and truncated.";
     }
     // tools.raed{...}: the missing field names a tool the script wrote as tools.NAME or async.NAME
     if (quoted_after(msg, "a nil value (field '")) |name| {
         if (try unknown_tool_hint(arena, code, name, known)) |h| return h;
     }
     // s:trim_space(), s:startswith(x): string functions of other languages
-    for ([_][]const u8{ "attempt to call a nil value (method '", "attempt to call a nil value (field '" }) |marker| {
+    for (
+        [_][]const u8{
+            "attempt to call a nil value (method '",
+            "attempt to call a nil value (field '",
+        },
+    ) |marker| {
         const name = quoted_after(msg, marker) orelse continue;
         const other = std.meta.stringToEnum(StringFunction, name) orelse continue;
         return switch (other) {
-            .trim_space, .strip, .trim_left, .trim_right, .lstrip, .rstrip => "Lua strings have string.trim(s) (both ends); one end: s:match('^%s*(.-)$') or s:match('^(.-)%s*$').",
-            .startswith, .starts_with, .has_prefix => "Lua has no startswith: s:sub(1, #p) == p, or s:find(p, 1, true) == 1.",
-            .endswith, .ends_with, .has_suffix => "Lua has no endswith: p == '' or s:sub(-#p) == p.",
-            .contains, .includes => "Lua has no contains: s:find(x, 1, true) ~= nil (plain, no pattern).",
+            .trim_space,
+            .strip,
+            .trim_left,
+            .trim_right,
+            .lstrip,
+            .rstrip,
+            => "Lua strings have string.trim(s) (both ends); one end: s:match('^%s*(.-)$') or " ++
+                "s:match('^(.-)%s*$').",
+            .startswith,
+            .starts_with,
+            .has_prefix,
+            => "Lua has no startswith: s:sub(1, #p) == p, or s:find(p, 1, true) == 1.",
+            .endswith,
+            .ends_with,
+            .has_suffix,
+            => "Lua has no endswith: p == '' or s:sub(-#p) == p.",
+            .contains,
+            .includes,
+            => "Lua has no contains: s:find(x, 1, true) ~= nil (plain, no pattern).",
             .split => SPLIT_HINT,
         };
     }
     // for x in list do: a for-in loop takes an iterator
     if (has(msg, "attempt to call a table value") and has(msg, "for iterator")) {
-        return "a for-in loop takes an iterator, not a table: for _, v in ipairs(list) do (a list) or for k, v in pairs(t) do (keys).";
+        return "a for-in loop takes an iterator, not a table: for _, v in ipairs(list) do (a " ++
+            "list) or for k, v in pairs(t) do (keys).";
     }
     // check{...}.text: check returns ok first, then the text
     if (has(msg, "attempt to index a boolean value") and has(code, "check{")) {
-        return "check{...} returns ok, report, items: local ok, report, items = check{...}; text(report); text(items). report is text, not a table; tests{...} returns one table with ok, text, failures and leaks.";
+        return "check{...} returns ok, report, items: local ok, report, items = check{...}; " ++
+            "text(report); text(items). report is text, not a table; tests{...} returns one " ++
+            "table with ok, text, failures and leaks.";
     }
     // for i, l in string.lines(s): the iterator gives one value per line
-    if (has(msg, "a nil value (local '") and has(code, "in string.lines(") and has_lines_pair(code)) {
-        return "string.lines(s) gives one value per line: for l in string.lines(s) do ... end (count lines with your own n = n + 1).";
+    if (has(msg, "a nil value (local '") and has(
+        code,
+        "in string.lines(",
+    ) and has_lines_pair(code)) {
+        return "string.lines(s) gives one value per line: for l in string.lines(s) do ... end " ++
+            "(count lines with your own n = n + 1).";
     }
     // "x: " .. ok, where a call returned ok first (local ok, out = check{...})
     if (has(msg, "attempt to concatenate a boolean value")) {
-        return "a boolean cannot join text: tostring(v) does; a call that returns ok first (local ok, out = check{...}, pcall) gives the text second.";
+        return "a boolean cannot join text: tostring(v) does; a call that returns ok first " ++
+            "(local ok, out = check{...}, pcall) gives the text second.";
     }
     // reprot{...}, grep{...}: a global that is no helper
-    if (quoted_after(msg, "attempt to call a nil value (global '")) |name| return unknown_global_hint(arena, name, known);
+    if (quoted_after(
+        msg,
+        "attempt to call a nil value (global '",
+    )) |name| return unknown_global_hint(arena, name, known);
     return "";
 }
 
-const SPLIT_HINT = "Lua has no split: for part in string.gmatch(s, '[^,]+') do ... end, or string.lines(s) for lines.";
+const SPLIT_HINT = "Lua has no split: for part in string.gmatch(s, '[^,]+') do ... end, or " ++
+    "string.lines(s) for lines.";
 
 /// String functions of other languages a script calls as a method or a field.
-const StringFunction = enum { trim_space, strip, trim_left, trim_right, lstrip, rstrip, startswith, starts_with, has_prefix, endswith, ends_with, has_suffix, contains, includes, split };
+const StringFunction =
+    enum {
+        trim_space,
+        strip,
+        trim_left,
+        trim_right,
+        lstrip,
+        rstrip,
+        startswith,
+        starts_with,
+        has_prefix,
+        endswith,
+        ends_with,
+        has_suffix,
+        contains,
+        includes,
+        split,
+    };
 
 /// Global functions of other languages.
 const OtherGlobal = enum { append, push, len, join, split };
 
 /// `tools.NAME` or `async.NAME` the script wrote, where NAME is no tool: the closest tool or
 /// helper; null when the script has no such call.
-fn unknown_tool_hint(arena: Allocator, code: []const u8, name: []const u8, known: []const []const u8) Allocator.Error!?[]const u8 {
+fn unknown_tool_hint(
+    arena: Allocator,
+    code: []const u8,
+    name: []const u8,
+    known: []const []const u8,
+) Allocator.Error!?[]const u8 {
     if (std.mem.eql(u8, name, "lsp_references") and contains(known, "lsp")) {
-        return "there is no tool \"lsp_references\"; use tools.lsp{action=\"references\", path=\"src/file.odin\", symbol=\"name\"}. Discover the source file first; path must not be a folder.";
+        return "there is no tool \"lsp_references\"; use " ++
+            "tools.lsp{action=\"references\", path=\"src/file.odin\", symbol=\"name\"}. " ++
+            "Discover the source file first; path must not be a folder.";
     }
-    const written = has(code, try std.fmt.allocPrint(arena, "tools.{s}", .{name})) or has(code, try std.fmt.allocPrint(arena, "async.{s}", .{name}));
+    const written = has(code, try arena.print("tools.{s}", .{name})) or has(
+        code,
+        try arena.print("async.{s}", .{name}),
+    );
     if (!written) return null;
     var best: []const u8 = "";
     var best_distance: usize = std.math.maxInt(usize);
@@ -294,16 +510,33 @@ fn unknown_tool_hint(arena: Allocator, code: []const u8, name: []const u8, known
             best_distance = 0;
         }
     }
-    if (best_distance > name.len / 2) return try std.fmt.allocPrint(arena, "there is no tool \"{s}\": ALL_TOOLS lists the tools, signature(name) shows a call's fields.", .{name});
-    if (contains(&HELPERS, best)) return try std.fmt.allocPrint(arena, "there is no tool \"{s}\"; the closest is the helper {s}: call {s}{{...}} without tools.", .{ name, best, best });
-    if (best.len > 0) return try std.fmt.allocPrint(arena, "there is no tool \"{s}\"; the closest is {s}: signature(\"{s}\") shows its arguments.", .{ name, best, best });
+    if (best_distance > name.len / 2) return try arena.print(
+        "there is no tool \"{s}\": ALL_TOOLS lists the tools, signature(name) shows a call's " ++
+            "fields.",
+        .{name},
+    );
+    if (contains(&HELPERS, best)) return try arena.print(
+        "there is no tool \"{s}\"; the closest is the helper {s}: call {s}{{...}} without tools.",
+        .{ name, best, best },
+    );
+    if (best.len > 0) return try arena.print(
+        "there is no tool \"{s}\"; the closest is {s}: signature(\"{s}\") shows its arguments.",
+        .{ name, best, best },
+    );
     return null;
 }
 
 /// A called global that is nil: a tool called without `tools.`, a function of another language,
 /// or the closest helpers and tools.
-fn unknown_global_hint(arena: Allocator, name: []const u8, known: []const []const u8) Allocator.Error![]const u8 {
-    if (contains(known, name)) return std.fmt.allocPrint(arena, "{s} is a tool, not a helper: call tools.{s}{{...}}.", .{ name, name });
+fn unknown_global_hint(
+    arena: Allocator,
+    name: []const u8,
+    known: []const []const u8,
+) Allocator.Error![]const u8 {
+    if (contains(known, name)) return arena.print(
+        "{s} is a tool, not a helper: call tools.{s}{{...}}.",
+        .{ name, name },
+    );
     if (std.meta.stringToEnum(OtherGlobal, name)) |other| return switch (other) {
         .append, .push => "Lua has no append: table.insert(t, v) or t[#t + 1] = v.",
         .len => "Lua has no len: #t gives the length of a list or a string.",
@@ -328,8 +561,15 @@ fn unknown_global_hint(arena: Allocator, name: []const u8, known: []const []cons
             }
         }
     }
-    if (count > 0) return std.fmt.allocPrint(arena, "there is no {s}; the closest: {s}. signature(name) shows a call's fields.", .{ name, near.items });
-    return std.fmt.allocPrint(arena, "there is no {s}: the helpers are {s}; tools.NAME{{...}} calls a tool (ALL_TOOLS lists them).", .{ name, try std.mem.join(arena, ", ", &HELPERS) });
+    if (count > 0) return arena.print(
+        "there is no {s}; the closest: {s}. signature(name) shows a call's fields.",
+        .{ name, near.items },
+    );
+    return arena.print(
+        "there is no {s}: the helpers are {s}; tools.NAME{{...}} calls a tool (ALL_TOOLS lists " ++
+            "them).",
+        .{ name, try std.mem.join(arena, ", ", &HELPERS) },
+    );
 }
 
 /// A line `for a, b in string.lines(...)`: two loop names where the iterator gives one.
@@ -381,11 +621,13 @@ pub fn edit_distance(a: []const u8, b: []const u8) usize {
         }
         @memcpy(prev[0 .. b.len + 1], cur[0 .. b.len + 1]);
     }
+    assert(prev[b.len] <= @max(a.len, b.len));
     return prev[b.len];
 }
 
 /// The 1-based line of byte `at`.
 pub fn line_at(s: []const u8, at: usize) u32 {
+    assert(at <= s.len);
     return @intCast(std.mem.count(u8, s[0..at], "\n") + 1);
 }
 
@@ -410,6 +652,7 @@ fn syntax_line(code: []const u8, msg: []const u8) ?NamedLine {
 
 /// The index after a Lua string or comment that starts at `i`; `i` when none starts there.
 pub fn lua_skip(code: []const u8, i: usize) usize {
+    assert(i < code.len);
     if (std.mem.startsWith(u8, code[i..], "--")) {
         if (i + 2 < code.len and code[i + 2] == '[') {
             const e = long_end(code, i + 2);
@@ -445,7 +688,16 @@ fn long_end(code: []const u8, i: usize) usize {
 pub const Open = struct { bracket: u8, at: usize, before: []const u8 };
 
 /// The words that start a statement: a syntax error near one may come from a bracket left open.
-const STATEMENT_WORDS = [_][]const u8{ "local", "for", "if", "while", "return", "function", "repeat", "text" };
+const STATEMENT_WORDS = [_][]const u8{
+    "local",
+    "for",
+    "if",
+    "while",
+    "return",
+    "function",
+    "repeat",
+    "text",
+};
 
 /// The innermost { or ( still open where a syntax error stops at a statement word or at the
 /// end: the bracket, its index and the name before it; null when none, or the error is elsewhere.
@@ -457,9 +709,15 @@ pub fn open_bracket(code: []const u8, msg: []const u8) ?Open {
         const named = syntax_line(code, msg) orelse return null;
         var start: usize = 0;
         var k: u32 = 1;
-        while (k < named.n) : (k += 1) start = (std.mem.findScalarPos(u8, code, start, '\n') orelse return null) + 1;
+        while (k < named.n) : (k += 1) start = (std.mem.findScalarPos(
+            u8,
+            code,
+            start,
+            '\n',
+        ) orelse return null) + 1;
         upto = start + (std.mem.find(u8, named.text, token) orelse return null);
     }
+    assert(upto <= code.len);
     // The open brackets at `upto`: the depth, then the last opener at that depth stays open.
     var depth: usize = 0;
     var i: usize = 0;
@@ -496,6 +754,8 @@ pub fn open_bracket(code: []const u8, msg: []const u8) ?Open {
         }
         i += 1;
     }
+    // the second walk meets the depth of the first walk
+    assert(code[last] == '{' or code[last] == '(');
     var b = last;
     while (b > 0 and is_name_byte(code[b - 1])) b -= 1;
     return .{ .bracket = code[last], .at = last, .before = code[b..last] };
@@ -508,7 +768,10 @@ fn is_name_byte(c: u8) bool {
 /// `s` starts with a call (a name, then its (...) closed on the line) that a .field follows.
 fn call_then_field(s: []const u8) bool {
     var i: usize = 0;
-    while (i < s.len and (s[i] == '_' or s[i] == '.' or std.ascii.isAlphabetic(s[i]) or (i > 0 and std.ascii.isDigit(s[i])))) i += 1;
+    while (i < s.len and
+        (s[i] == '_' or s[i] == '.' or std.ascii.isAlphabetic(s[i]) or (i > 0 and std.ascii.isDigit(
+            s[i],
+        )))) i += 1;
     if (i == 0 or i >= s.len or s[i] != '(') return false;
     var depth: usize = 0;
     while (i < s.len) : (i += 1) {
@@ -563,8 +826,13 @@ pub fn long_unfinished(arena: Allocator, s: []const u8) Allocator.Error!?Unfinis
         if (is_comment) i += 2;
         if (long_open(s, i)) |open| {
             if (is_comment or ch == '[') {
-                const close = try std.fmt.allocPrint(arena, "]{s}]", .{try equals(arena, open.level)});
-                const e = std.mem.findPos(u8, s, open.body, close) orelse return .{ .open = i, .level = open.level, .body = open.body, .comment = is_comment };
+                const close = try arena.print("]{s}]", .{try equals(arena, open.level)});
+                const e = std.mem.findPos(u8, s, open.body, close) orelse return .{
+                    .open = i,
+                    .level = open.level,
+                    .body = open.body,
+                    .comment = is_comment,
+                };
                 i = e + close.len;
                 continue;
             }
@@ -601,8 +869,12 @@ pub fn long_slip(s: []const u8, body: usize, n: usize) ?Span {
                 var j = i + 1;
                 while (j < s.len and s[j] == '=') j += 1;
                 const k = j - i - 1;
-                if (k >= 1 and j < s.len and s[j] == ']' and k != n) return .{ .start = i, .end = j + 1 };
-                if (k >= 1 and k == n and j < s.len and (s[j] == '}' or s[j] == ')' or s[j] == ',')) return .{ .start = i, .end = j };
+                if (k >= 1 and j < s.len and s[j] == ']' and k != n) return .{
+                    .start = i,
+                    .end = j + 1,
+                };
+                if (k >= 1 and k == n and j < s.len and
+                    (s[j] == '}' or s[j] == ')' or s[j] == ',')) return .{ .start = i, .end = j };
                 if (k >= 1) i = j - 1;
             },
             '=' => {
@@ -624,9 +896,23 @@ fn long_hint(arena: Allocator, code: []const u8) Allocator.Error![]const u8 {
     if (open.comment) return "";
     const eq = try equals(arena, open.level);
     if (long_slip(code, open.body, open.level)) |slip| {
-        return std.fmt.allocPrint(arena, "line {d}: {s} does not close the [{s}[ string of line {d}: close it with ]{s}] (the same number of = on both sides).", .{ line_at(code, slip.start), code[slip.start..slip.end], eq, line_at(code, open.open), eq });
+        return arena.print(
+            "line {d}: {s} does not close the [{s}[ string of line {d}: close it with ]{s}] " ++
+                "(the same number of = on both sides).",
+            .{
+                line_at(code, slip.start),
+                code[slip.start..slip.end],
+                eq,
+                line_at(code, open.open),
+                eq,
+            },
+        );
     }
-    return std.fmt.allocPrint(arena, "line {d} opens a [{s}[ long string that no ]{s}] closes, so the code ends inside it: end its text with ]{s}] (if the text holds ]{s}], use one more = on both sides).", .{ line_at(code, open.open), eq, eq, eq, eq });
+    return arena.print(
+        "line {d} opens a [{s}[ long string that no ]{s}] closes, so the code ends inside it: " ++
+            "end its text with ]{s}] (if the text holds ]{s}], use one more = on both sides).",
+        .{ line_at(code, open.open), eq, eq, eq, eq },
+    );
 }
 
 /// The files a script's shell commands write their output to (> f, >> f, &> f), quoted and
@@ -648,8 +934,9 @@ fn redirect_paths(arena: Allocator, code: []const u8) Allocator.Error![]const u8
         const path = code[j..k];
         if (path.len == 0 or std.mem.eql(u8, path, "/dev/null")) continue;
         if (!has(path, "/") and !has(path, ".")) continue;
-        if (!(path[0] == '/' or path[0] == '.' or path[0] == '$' or std.ascii.isAlphabetic(path[0]))) continue;
-        const quoted = try std.fmt.allocPrint(arena, "\"{s}\"", .{path});
+        if (!(path[0] == '/' or path[0] == '.' or path[0] == '$' or
+            std.ascii.isAlphabetic(path[0]))) continue;
+        const quoted = try arena.print("\"{s}\"", .{path});
         if (has(out.items, quoted)) continue;
         if (n > 0) try out.appendSlice(arena, " or ");
         try out.appendSlice(arena, quoted);
@@ -663,7 +950,12 @@ pub const EXCERPT_LINE_MAX: usize = 160;
 
 /// The lines an error names: the line a { or ( opens at (`open`, 0: none), then the error's own
 /// line marked with ">", as "\n> %4d | text". "" when the script has no such line.
-pub fn error_excerpt(arena: Allocator, code: []const u8, open: u32, line: u32) Allocator.Error![]const u8 {
+pub fn error_excerpt(
+    arena: Allocator,
+    code: []const u8,
+    open: u32,
+    line: u32,
+) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var it = std.mem.splitScalar(u8, code, '\n');
     var k: u32 = 1;
@@ -678,8 +970,19 @@ pub fn error_excerpt(arena: Allocator, code: []const u8, open: u32, line: u32) A
     return out.items;
 }
 
-fn quote(out: *std.ArrayList(u8), arena: Allocator, mark: []const u8, n: u32, text: []const u8) Allocator.Error!void {
-    if (text.len <= EXCERPT_LINE_MAX) return out.print(arena, "\n{s}{d:>4} | {s}", .{ mark, n, text });
+fn quote(
+    out: *std.ArrayList(u8),
+    arena: Allocator,
+    mark: []const u8,
+    n: u32,
+    text: []const u8,
+) Allocator.Error!void {
+    if (text.len <= EXCERPT_LINE_MAX) return out.print(
+        arena,
+        "\n{s}{d:>4} | {s}",
+        .{ mark, n, text },
+    );
+    assert(text.len > EXCERPT_LINE_MAX);
     var cut: usize = EXCERPT_LINE_MAX;
     // not inside a UTF-8 sequence
     while (cut > 0 and (text[cut] & 0xC0) == 0x80) cut -= 1;
@@ -697,14 +1000,26 @@ test "codemode hint: a bracket left open names its line and its close" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try testing.expectEqualStrings(
-        "the { that opens at line 1 (tools.edit{) is not closed before the error: close it with } (as in tools.edit{path=p, oldText=[=[a]=], newText=[=[b]=]}).",
-        try hint(arena, "tools.edit{path='a',\nlocal x = 1", "[string \"codemode\"]:2: unexpected symbol near 'local'"),
+        "the " ++
+            "{ that opens at line 1 (tools.edit{) is not closed before the error: close it with " ++
+            "} (as in tools.edit{path=p, oldText=[=[a]=], newText=[=[b]=]}).",
+        try hint(
+            arena,
+            "tools.edit{path='a',\nlocal x = 1",
+            "[string \"codemode\"]:2: unexpected symbol near 'local'",
+        ),
     );
     try testing.expectEqualStrings(
-        "the ( that opens at line 1 (text() is not closed before the error: close it with ) (as in tools.edit{path=p, oldText=[=[a]=], newText=[=[b]=]}).",
+        "the ( that opens at line 1 (text() is not closed before the error: close it with ) (as " ++
+            "in tools.edit{path=p, oldText=[=[a]=], newText=[=[b]=]}).",
         try hint(arena, "text(\"a\"", "[string \"codemode\"]:1: ')' expected near <eof>"),
     );
-    try testing.expect(open_bracket("text(f(x))\nlocal y", "[string \"codemode\"]:2: syntax error near 'local'") == null);
+    try testing.expect(
+        open_bracket(
+            "text(f(x))\nlocal y",
+            "[string \"codemode\"]:2: syntax error near 'local'",
+        ) == null,
+    );
 }
 
 test "codemode hint: a field after a call's result and a compound assignment" {
@@ -712,10 +1027,14 @@ test "codemode hint: a field after a call's result and a compound assignment" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try testing.expectEqualStrings(
-        "line 1: a field of a call's result alone is no statement: put the field inside the call, text(f(x).text), not text(f(x)).text.",
+        "line 1: a field of a call's result alone is no statement: put the field inside the " ++
+            "call, text(f(x).text), not text(f(x)).text.",
         try hint(arena, "text(f(x)).text", "[string \"codemode\"]:1: syntax error near '.'"),
     );
-    try testing.expectEqualStrings("Lua has no +=: write x = x + y.", try hint(arena, "x += 1", "[string \"codemode\"]:1: syntax error near '+'"));
+    try testing.expectEqualStrings(
+        "Lua has no +=: write x = x + y.",
+        try hint(arena, "x += 1", "[string \"codemode\"]:1: syntax error near '+'"),
+    );
 }
 
 test "codemode hint: an unknown global names the closest helpers; a tool says tools." {
@@ -724,13 +1043,35 @@ test "codemode hint: an unknown global names the closest helpers; a tool says to
     const arena = arena_state.allocator();
     try testing.expectEqualStrings(
         "there is no lenn; the closest: text, load, refs. signature(name) shows a call's fields.",
-        try hint(arena, "text(lenn(\"x\"))", "[string \"codemode\"]:1: attempt to call a nil value (global 'lenn')"),
+        try hint(
+            arena,
+            "text(lenn(\"x\"))",
+            "[string \"codemode\"]:1: attempt to call a nil value (global 'lenn')",
+        ),
     );
-    try testing.expectEqualStrings("read is a tool, not a helper: call tools.read{...}.", try hint(arena, "read{}", "[string \"codemode\"]:1: attempt to call a nil value (global 'read')"));
-    try testing.expectEqualStrings("Lua has no len: #t gives the length of a list or a string.", try hint(arena, "len(t)", "[string \"codemode\"]:1: attempt to call a nil value (global 'len')"));
+    try testing.expectEqualStrings(
+        "read is a tool, not a helper: call tools.read{...}.",
+        try hint(
+            arena,
+            "read{}",
+            "[string \"codemode\"]:1: attempt to call a nil value (global 'read')",
+        ),
+    );
+    try testing.expectEqualStrings(
+        "Lua has no len: #t gives the length of a list or a string.",
+        try hint(
+            arena,
+            "len(t)",
+            "[string \"codemode\"]:1: attempt to call a nil value (global 'len')",
+        ),
+    );
     try testing.expectEqualStrings(
         "there is no tool \"raed\"; the closest is read: signature(\"read\") shows its arguments.",
-        try hint(arena, "tools.raed{}", "[string \"codemode\"]:1: attempt to call a nil value (field 'raed')"),
+        try hint(
+            arena,
+            "tools.raed{}",
+            "[string \"codemode\"]:1: attempt to call a nil value (field 'raed')",
+        ),
     );
 }
 
@@ -738,11 +1079,28 @@ test "codemode hint: an unknown global with no near name lists the built-ins, th
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const want = try std.fmt.allocPrint(arena, "there is no zzzzzzzzzz: the helpers are {s}; tools.NAME{{...}} calls a tool (ALL_TOOLS lists them).", .{try std.mem.join(arena, ", ", &HELPERS)});
-    try testing.expectEqualStrings(want, try hint(arena, "zzzzzzzzzz()", "[string \"codemode\"]:1: attempt to call a nil value (global 'zzzzzzzzzz')"));
+    const want = try arena.print(
+        "there is no zzzzzzzzzz: the helpers are {s}; tools.NAME{{...}} calls a tool (ALL_TOOLS " ++
+            "lists them).",
+        .{try std.mem.join(arena, ", ", &HELPERS)},
+    );
+    try testing.expectEqualStrings(
+        want,
+        try hint(
+            arena,
+            "zzzzzzzzzz()",
+            "[string \"codemode\"]:1: attempt to call a nil value (global 'zzzzzzzzzz')",
+        ),
+    );
     // The built-ins first, then each helper of the table once.
-    for ([_][]const u8{ "text", "print", "store", "load", "around" }, 0..) |name, i| try testing.expectEqualStrings(name, HELPERS[i]);
-    try testing.expectEqual(lua_lib.OUTPUT.len + lua_load.GLOBALS.len + std.enums.values(helpers.Helper).len, HELPERS.len);
+    for (
+        [_][]const u8{ "text", "print", "store", "load", "around" },
+        0..,
+    ) |name, i| try testing.expectEqualStrings(name, HELPERS[i]);
+    try testing.expectEqual(
+        lua_lib.OUTPUT.len + lua_load.GLOBALS.len + std.enums.values(helpers.Helper).len,
+        HELPERS.len,
+    );
     for (std.enums.values(helpers.Helper)) |h| {
         var count: u32 = 0;
         for (HELPERS) |name| {
@@ -751,10 +1109,26 @@ test "codemode hint: an unknown global with no near name lists the built-ins, th
         try testing.expectEqual(1, count);
     }
     // Names the server has no helper for are not in the list.
-    for ([_][]const u8{ "parallel", "await", "wait_mail", "plan_create", "worker_start", "wait_workers", "step_done", "decision", "workers", "worker_activity", "brief_of" }) |name| {
+    for (
+        [_][]const u8{
+            "parallel",
+            "await",
+            "wait_mail",
+            "plan_create",
+            "worker_start",
+            "wait_workers",
+            "step_done",
+            "decision",
+            "workers",
+            "worker_activity",
+            "brief_of",
+        },
+    ) |name| {
         try testing.expect(!contains(&HELPERS, name));
     }
-    for ([_][]const u8{ "text", "print", "store", "load", "fmt", "outcome" }) |name| try testing.expect(contains(&HELPERS, name));
+    for (
+        [_][]const u8{ "text", "print", "store", "load", "fmt", "outcome" },
+    ) |name| try testing.expect(contains(&HELPERS, name));
 }
 
 test "codemode hint: a misspelt built-in names it" {
@@ -763,7 +1137,11 @@ test "codemode hint: a misspelt built-in names it" {
     const arena = arena_state.allocator();
     try testing.expectEqualStrings(
         "there is no txt; the closest: text, git, fmt. signature(name) shows a call's fields.",
-        try hint(arena, "txt('a')", "[string \"codemode\"]:1: attempt to call a nil value (global 'txt')"),
+        try hint(
+            arena,
+            "txt('a')",
+            "[string \"codemode\"]:1: attempt to call a nil value (global 'txt')",
+        ),
     );
 }
 
@@ -772,25 +1150,42 @@ test "codemode hint: a failed bash names the exit and the log; a long string clo
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try testing.expectEqualStrings(
-        "a non-zero exit is an error: end the command with || true, or use local ok, out = pcall(tools.bash, {command=...}).",
+        "a non-zero exit is an error: end the command with || true, or use local ok, out = " ++
+            "pcall(tools.bash, {command=...}).",
         try hint(arena, "tools.bash{command='false'}", "out\n[exit 1 · 2 ms]"),
     );
     try testing.expectEqualStrings(
-        "the command sent its output to a file, so the error shows none: read why it failed with tail{path=\"build/x.log\", n=30} (or tail{path=..., match=\"error\"}).",
-        try hint(arena, "tools.bash{command='make > build/x.log 2>&1'}", "(no output)\n[exit 2 · 2 ms]"),
+        "the command sent its output to a file, so the error shows none: read why it failed " ++
+            "with tail{path=\"build/x.log\", n=30} (or tail{path=..., match=\"error\"}).",
+        try hint(
+            arena,
+            "tools.bash{command='make > build/x.log 2>&1'}",
+            "(no output)\n[exit 2 · 2 ms]",
+        ),
     );
     try testing.expectEqualStrings(
-        "line 1: ]==] does not close the [=[ string of line 1: close it with ]=] (the same number of = on both sides).",
-        try hint(arena, "x = [=[a]==]", "[string \"codemode\"]:1: unfinished long string (starting at line 1) near '<eof>'"),
+        "line 1: ]==] does not close the [=[ string of line 1: close it with ]=] (the same " ++
+            "number of = on both sides).",
+        try hint(
+            arena,
+            "x = [=[a]==]",
+            "[string \"codemode\"]:1: unfinished long string (starting at line 1) near '<eof>'",
+        ),
     );
-    try testing.expectEqualStrings("", try hint(arena, "x = 1", "[string \"codemode\"]:1: something else"));
+    try testing.expectEqualStrings(
+        "",
+        try hint(arena, "x = 1", "[string \"codemode\"]:1: something else"),
+    );
 }
 
 test "codemode hint: the excerpt quotes the open line, then the error line, cut at a character" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try testing.expectEqualStrings("\n     1 | f{\n>    3 | x", try error_excerpt(arena, "f{\na = 1\nx", 1, 3));
+    try testing.expectEqualStrings(
+        "\n     1 | f{\n>    3 | x",
+        try error_excerpt(arena, "f{\na = 1\nx", 1, 3),
+    );
     try testing.expectEqualStrings("\n>    1 | f{", try error_excerpt(arena, "f{", 1, 1));
     try testing.expectEqualStrings("", try error_excerpt(arena, "a", 0, 4));
     // "a", then 100 two-byte characters: byte 160 is inside one, the cut keeps 159 bytes.
@@ -808,7 +1203,12 @@ const KNOWN = [_][]const u8{
 };
 
 /// The hint must be `want`, byte for byte.
-fn expect_hint(code: []const u8, msg: []const u8, known: []const []const u8, want: []const u8) !void {
+fn expect_hint(
+    code: []const u8,
+    msg: []const u8,
+    known: []const []const u8,
+    want: []const u8,
+) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     try testing.expectEqualStrings(want, try hint_for(arena_state.allocator(), code, msg, known));
@@ -825,165 +1225,421 @@ test "codemode hint: one ref for a range, or show with log" {
         \\git{paths={"src/a.c"}, hunks=true} is the uncommitted change against HEAD; rev="HEAD" is one commit; range="A..B" takes two refs; log=N is its own call (git{log=3}); show="REV:PATH" reads a file at a commit.
     ;
     try expect_hint("text(git{range=\"HEAD\"})", "range \"HEAD\": give A..B or A...B", &.{}, want);
-    try expect_hint("text(git{log={max=1},show=\":a\"})", "git: show takes only from=, symbols= and dir= (got log)", &.{}, want);
+    try expect_hint(
+        "text(git{log={max=1},show=\":a\"})",
+        "git: show takes only from=, symbols= and dir= (got log)",
+        &.{},
+        want,
+    );
 }
 
 test "codemode hint: a plan field that is not supported" {
-    try expect_hint("plan{title='a', steps={{description='x'}}}", "plan.steps[1]: description is not a supported field", &.{},
+    try expect_hint("plan{title='a', steps={{description='x'}}}", "plan.steps[1]: description " ++
+        "is not a supported field", &.{},
         \\signature("plan") lists action-specific fields. A create step is {title="..." (required), summary?="...", accept?={"..."} (a list)}, not description/acceptance/check/verify; updating step=N uses brief, not summary. No owner field: use who where supported. Entries do not close steps; use step_done for completion.
     );
 }
 
 test "codemode hint: the plan's unchecked criterion" {
-    try expect_hint("text(step_done{step=1,plan=1})", "plan: criterion 1 is unchecked.", &.{}, "the step has accept criteria: close it with a check for each, step_done{step=N, checks={{n=1, pass=true, note=\"sh check.sh exit 0\"}}} (n is the criterion's number).");
+    try expect_hint(
+        "text(step_done{step=1,plan=1})",
+        "plan: criterion 1 is unchecked.",
+        &.{},
+        "the step has accept criteria: close it with a check for each, " ++
+            "step_done{step=N, checks={{n=1, pass=true, note=\"sh check.sh exit 0\"}}} (n is " ++
+            "the criterion's number).",
+    );
 }
 
 test "codemode hint: .lines of a text result" {
-    try expect_hint("for l in string.lines(r.lines) do end", "bad argument #1 to 'lines' (string.lines: a string is required)", &.{}, "a text result's .lines is the string method (for l in r:lines() do); line data takes a plain structured read: tools.read({path=..., offset=N, limit=M}, {structured=true}).lines (with symbol= its items give first and last).");
+    try expect_hint(
+        "for l in string.lines(r.lines) do end",
+        "bad argument #1 to 'lines' (string.lines: a string is required)",
+        &.{},
+        "a text result's .lines is the string method (for l in r:lines() do); line data takes a " ++
+            "plain structured read: tools.read({path=..., offset=N, limit=M}, " ++
+            "{structured=true}).lines (with symbol= its items give first and last).",
+    );
 }
 
 test "codemode hint: ! of other languages" {
-    try expect_hint("if !x then end", "[string \"codemode\"]:1: unexpected symbol near '!'", &.{}, "Lua has no !: write not x, and a ~= b for a != b.");
+    try expect_hint(
+        "if !x then end",
+        "[string \"codemode\"]:1: unexpected symbol near '!'",
+        &.{},
+        "Lua has no !: write not x, and a ~= b for a != b.",
+    );
 }
 
 test "codemode hint: a method without its call" {
-    try expect_hint("text(s:trim)", "[string \"codemode\"]:1: function arguments expected near ')'", &.{}, "a method takes its call: s:trim(), not s:trim (s.trim is the function, to test that it exists).");
+    try expect_hint(
+        "text(s:trim)",
+        "[string \"codemode\"]:1: function arguments expected near ')'",
+        &.{},
+        "a method takes its call: s:trim(), not s:trim (s.trim is the function, to test that it " ++
+            "exists).",
+    );
 }
 
 test "codemode hint: if with do" {
-    try expect_hint("if a do end", "[string \"codemode\"]:1: 'then' expected near 'do'", &.{}, "Lua's if takes then: if c then ... end (do goes with while and for).");
+    try expect_hint(
+        "if a do end",
+        "[string \"codemode\"]:1: 'then' expected near 'do'",
+        &.{},
+        "Lua's if takes then: if c then ... end (do goes with while and for).",
+    );
 }
 
 test "codemode hint: a one-bracket multi-line string" {
-    try expect_hint("x = [\nabc\n]", "[string \"codemode\"]:1: unexpected symbol near '['", &.{}, "a multi-line string opens with two brackets and closes with the same level: [=[ ... ]=].");
+    try expect_hint(
+        "x = [\nabc\n]",
+        "[string \"codemode\"]:1: unexpected symbol near '['",
+        &.{},
+        "a multi-line string opens with two brackets and closes with the same level: [=[ ... ]=].",
+    );
 }
 
 test "codemode hint: an invalid long string delimiter" {
-    try expect_hint("x = [= a ]=", "[string \"codemode\"]:1: invalid long string delimiter near '[='", &.{}, "a long string opens with [, the =s, then [ again: [=[ ... ]=] (not [= ... ]=); its close has the same number of =s.");
+    try expect_hint(
+        "x = [= a ]=",
+        "[string \"codemode\"]:1: invalid long string delimiter near '[='",
+        &.{},
+        "a long string opens with [, the =s, then [ again: [=[ ... ]=] (not [= ... ]=); its " ++
+            "close has the same number of =s.",
+    );
 }
 
 test "codemode hint: a bracket left open names its line" {
-    try expect_hint("tools.edit{path=p,\nlocal x = 1", "[string \"codemode\"]:2: unexpected symbol near 'local'", &.{}, "the { that opens at line 1 (tools.edit{) is not closed before the error: close it with } (as in tools.edit{path=p, oldText=[=[a]=], newText=[=[b]=]}).");
+    try expect_hint(
+        "tools.edit{path=p,\nlocal x = 1",
+        "[string \"codemode\"]:2: unexpected symbol near 'local'",
+        &.{},
+        "the { that opens at line 1 (tools.edit{) is not closed before the error: close it with " ++
+            "} (as in tools.edit{path=p, oldText=[=[a]=], newText=[=[b]=]}).",
+    );
 }
 
 test "codemode hint: a field of a call's result as a statement" {
-    try expect_hint("text(f(x)).text", "[string \"codemode\"]:1: syntax error near '.'", &.{}, "line 1: a field of a call's result alone is no statement: put the field inside the call, text(f(x).text), not text(f(x)).text.");
+    try expect_hint(
+        "text(f(x)).text",
+        "[string \"codemode\"]:1: syntax error near '.'",
+        &.{},
+        "line 1: a field of a call's result alone is no statement: put the field inside the " ++
+            "call, text(f(x).text), not text(f(x)).text.",
+    );
 }
 
 test "codemode hint: a compound assignment" {
-    try expect_hint("x = 1\nx += 1", "[string \"codemode\"]:2: syntax error near '+'", &.{}, "Lua has no +=: write x = x + y.");
+    try expect_hint(
+        "x = 1\nx += 1",
+        "[string \"codemode\"]:2: syntax error near '+'",
+        &.{},
+        "Lua has no +=: write x = x + y.",
+    );
 }
 
 test "codemode hint: an unfinished long string names its line and closer" {
-    try expect_hint("local s = [=[\nabc]==]\n", "[string \"codemode\"]:3: unfinished long string (starting at line 1) near '<eof>'", &.{}, "line 2: ]==] does not close the [=[ string of line 1: close it with ]=] (the same number of = on both sides).");
-    try expect_hint("local s = [==[\nabc\n", "[string \"codemode\"]:3: unfinished long string (starting at line 1) near '<eof>'", &.{}, "line 1 opens a [==[ long string that no ]==] closes, so the code ends inside it: end its text with ]==] (if the text holds ]==], use one more = on both sides).");
+    try expect_hint(
+        "local s = [=[\nabc]==]\n",
+        "[string \"codemode\"]:3: unfinished long string (starting at line 1) near '<eof>'",
+        &.{},
+        "line 2: ]==] does not close the [=[ string of line 1: close it with ]=] (the same " ++
+            "number of = on both sides).",
+    );
+    try expect_hint(
+        "local s = [==[\nabc\n",
+        "[string \"codemode\"]:3: unfinished long string (starting at line 1) near '<eof>'",
+        &.{},
+        "line 1 opens a [==[ long string that no ]==] closes, so the code ends inside it: end " ++
+            "its text with ]==] (if the text holds ]==], use one more = on both sides).",
+    );
 }
 
 test "codemode hint: a pattern that ends in ] meets the first ]]" {
-    try expect_hint("x = s:find([[a]]])", "[string \"codemode\"]:1: ')' expected near ']'", &.{}, "line 1: [[...]] ends at the first ]]. If the final ] belongs to the pattern, use [=[...]=] so it stays inside the string.");
+    try expect_hint(
+        "x = s:find([[a]]])",
+        "[string \"codemode\"]:1: ')' expected near ']'",
+        &.{},
+        "line 1: [[...]] ends at the first ]]. If the final ] belongs to the pattern, use " ++
+            "[=[...]=] so it stays inside the string.",
+    );
 }
 
 test "codemode hint: a long string closed early by its own bracket" {
-    try expect_hint("t = {a=[[x]] b=1}", "[string \"codemode\"]:1: '}' expected near 'b'", &.{}, "a long string ends at the first closing bracket of its own level (]]), so text that holds that bracket needs a higher level, one more = on both sides: [=[ ... ]=]. Check the commas between table fields too.");
+    try expect_hint(
+        "t = {a=[[x]] b=1}",
+        "[string \"codemode\"]:1: '}' expected near 'b'",
+        &.{},
+        "a long string ends at the first closing bracket of its own level (]]), so text that " ++
+            "holds that bracket needs a higher level, one more = on both sides: [=[ ... ]=]. " ++
+            "Check the commas between table fields too.",
+    );
 }
 
 test "codemode hint: a line that closes its long string more often than it opens one" {
-    try expect_hint("x = [[%]]+)]]", "[string \"codemode\"]:1: unexpected symbol near ']'", &.{}, "line 1: the long string ends at its first ]], which its own text holds: use [=[ ... ]=].");
+    try expect_hint(
+        "x = [[%]]+)]]",
+        "[string \"codemode\"]:1: unexpected symbol near ']'",
+        &.{},
+        "line 1: the long string ends at its first ]], which its own text holds: use [=[ ... ]=].",
+    );
 }
 
 test "codemode hint: one local for several names" {
-    try expect_hint("local a = 1, b = 2", "[string \"codemode\"]:1: unexpected symbol near '='", &.{}, "line 1: one local takes the names, then the values: local a, b = x, y (or one local per line).");
+    try expect_hint(
+        "local a = 1, b = 2",
+        "[string \"codemode\"]:1: unexpected symbol near '='",
+        &.{},
+        "line 1: one local takes the names, then the values: local a, b = x, y (or one local " ++
+            "per line).",
+    );
 }
 
 test "codemode hint: a join alone" {
-    try expect_hint("text(a) .. \"b\"", "[string \"codemode\"]:1: unexpected symbol near '..'", &.{}, "a join alone is no statement: put the whole expression in the call, text(a .. b), or in a local, local s = a .. b.");
+    try expect_hint(
+        "text(a) .. \"b\"",
+        "[string \"codemode\"]:1: unexpected symbol near '..'",
+        &.{},
+        "a join alone is no statement: put the whole expression in the call, text(a .. b), or " ++
+            "in a local, local s = a .. b.",
+    );
 }
 
 test "codemode hint: one ) too many" {
-    try expect_hint("text(f(x)))", "[string \"codemode\"]:1: unexpected symbol near ')'", &.{}, "line 1 has 1 ')' more than '(': drop the extra ')' (each call closes once).");
+    try expect_hint(
+        "text(f(x)))",
+        "[string \"codemode\"]:1: unexpected symbol near ')'",
+        &.{},
+        "line 1 has 1 ')' more than '(': drop the extra ')' (each call closes once).",
+    );
 }
 
 test "codemode hint: JSON of a list with named keys" {
-    try expect_hint("store('k', {1, a = 2})", "json.encode: object keys must be strings", &.{}, "a table for JSON (json.encode, store, tool arguments) is a list {a, b} or named keys {k = v}, not both: put the list under a name ({items = {a, b}, k = v}) or make number keys text (t[tostring(n)]).");
+    try expect_hint(
+        "store('k', {1, a = 2})",
+        "json.encode: object keys must be strings",
+        &.{},
+        "a table for JSON (json.encode, store, tool arguments) is a list {a, b} or named keys " ++
+            "{k = v}, not both: put the list under a name ({items = {a, b}, k = v}) or make " ++
+            "number keys text (t[tostring(n)]).",
+    );
 }
 
 test "codemode hint: a sparse JSON list" {
-    try expect_hint("store('k', {[3] = 1})", "store: sparse JSON array", &.{}, "a list for JSON has no holes (no nil between t[1] and t[#t]): fill it in order, or use text keys (t[tostring(i)]) for keys such as t[i + 10].");
+    try expect_hint(
+        "store('k', {[3] = 1})",
+        "store: sparse JSON array",
+        &.{},
+        "a list for JSON has no holes (no nil between t[1] and t[#t]): fill it in order, or use " ++
+            "text keys (t[tostring(i)]) for keys such as t[i + 10].",
+    );
 }
 
 test "codemode hint: an index of string.lines" {
-    try expect_hint("local it = string.lines(s)\ntext(it[1])", "[string \"codemode\"]:2: attempt to index a function value (local 'it')", &.{}, "string.lines(s) is an iterator, not a table, so it cannot be indexed. First line: local root; for l in string.lines(r) do root = l; break end.");
+    try expect_hint(
+        "local it = string.lines(s)\ntext(it[1])",
+        "[string \"codemode\"]:2: attempt to index a function value (local 'it')",
+        &.{},
+        "string.lines(s) is an iterator, not a table, so it cannot be indexed. First line: " ++
+            "local root; for l in string.lines(r) do root = l; break end.",
+    );
 }
 
 test "codemode hint: the length of an iterator" {
-    try expect_hint("", "[string \"codemode\"]:3: attempt to get length of a function value (local 'rows')", &.{}, "jsonl, lines, string.lines and gmatch return an iterator (a function), not a table: collect it first (local t = {}; for v in jsonl(p) do t[#t + 1] = v end), then #t and t[i] work.");
+    try expect_hint(
+        "",
+        "[string \"codemode\"]:3: attempt to get length of a function value (local 'rows')",
+        &.{},
+        "jsonl, lines, string.lines and gmatch return an iterator (a function), not a table: " ++
+            "collect it first (local t = {}; for v in jsonl(p) do t[#t + 1] = v end), then #t " ++
+            "and t[i] work.",
+    );
 }
 
 test "codemode hint: the tool call limit" {
-    try expect_hint("for _,f in ipairs(files) do read_all(f) end", "tool call limit (65536)", &.{}, "a script has a tool call limit: do many files in one call (tools.grep over a folder, replace_all{find=..., with=..., glob=...}, one tools.bash with a loop), or split the list over scripts with store(key, value) and load(key).");
+    try expect_hint(
+        "for _,f in ipairs(files) do read_all(f) end",
+        "tool call limit (65536)",
+        &.{},
+        "a script has a tool call limit: do many files in one call (tools.grep over a folder, " ++
+            "replace_all{find=..., with=..., glob=...}, one tools.bash with a loop), or split " ++
+            "the list over scripts with store(key, value) and load(key).",
+    );
 }
 
 test "codemode hint: a return before more statements" {
-    try expect_hint("return x\ntext(y)", "[string \"codemode\"]:2: '<eof>' expected near 'text'", &.{}, "return must be the last statement of its block: emit a value with text(v) and go on, or move the return to the end of the script.");
+    try expect_hint(
+        "return x\ntext(y)",
+        "[string \"codemode\"]:2: '<eof>' expected near 'text'",
+        &.{},
+        "return must be the last statement of its block: emit a value with text(v) and go on, " ++
+            "or move the return to the end of the script.",
+    );
 }
 
 test "codemode hint: code pasted into a quoted string" {
-    try expect_hint("x = \"a\\nb", "[string \"codemode\"]:1: unfinished string near '\"a\\nb'", &.{}, "text that holds quotes, backslashes or several lines (code for oldText, newText or content) goes in long brackets, not in quotes: newText=[=[...]=] keeps it as it is, with real line breaks and no escapes.");
+    try expect_hint(
+        "x = \"a\\nb",
+        "[string \"codemode\"]:1: unfinished string near '\"a\\nb'",
+        &.{},
+        "text that holds quotes, backslashes or several lines (code for oldText, newText or " ++
+            "content) goes in long brackets, not in quotes: newText=[=[...]=] keeps it as it " ++
+            "is, with real line breaks and no escapes.",
+    );
 }
 
 test "codemode hint: an unquoted format string in the shell" {
-    try expect_hint("tools.bash{command='git log --format=%h|%s'}", "[exit 127 · 3 ms]\nsh: %s: command not found", &.{}, "the shell split an unquoted format string: quote it, as in --format='%h %s' (| ; & and spaces end a word).");
+    try expect_hint(
+        "tools.bash{command='git log --format=%h|%s'}",
+        "[exit 127 · 3 ms]\nsh: %s: command not found",
+        &.{},
+        "the shell split an unquoted format string: quote it, as in --format='%h %s' (| ; & and " ++
+            "spaces end a word).",
+    );
 }
 
 test "codemode hint: a script call written as a shell command" {
-    try expect_hint("tools.bash{command='worker'}", "[exit 127 · 2 ms]\nsh: worker: command not found", &.{}, "worker is a script call, not a shell command: write it in Lua (tools.worker{...} or the helper).");
+    try expect_hint(
+        "tools.bash{command='worker'}",
+        "[exit 127 · 2 ms]\nsh: worker: command not found",
+        &.{},
+        "worker is a script call, not a shell command: write it in Lua (tools.worker{...} or " ++
+            "the helper).",
+    );
 }
 
 test "codemode hint: the facts line of bash text read as a path" {
-    try expect_hint("for l in string.lines(tools.bash{command=\"ls\"}) do read_all(l) end", "[string \"codemode\"]:40: read_all([exit 0 · 15 ms]): cannot read /tmp/w/[exit 0 · 15 ms]: Not_Exist", &.{}, "that path is the \"[exit 0 · N ms]\" line that ends tools.bash text: list files with tools.find{pattern=\"dir/*.ext\"} (one path per line) or skip lines that start with \"[exit\".");
+    try expect_hint(
+        "for l in string.lines(tools.bash{command=\"ls\"}) do read_all(l) end",
+        "[string \"codemode\"]:40: read_all([exit 0 · 15 ms]): cannot read /tmp/w/[exit 0 · " ++
+            "15 ms]: Not_Exist",
+        &.{},
+        "that path is the \"[exit 0 · N ms]\" line that ends tools.bash text: list files with " ++
+            "tools.find{pattern=\"dir/*.ext\"} (one path per line) or skip lines that start " ++
+            "with \"[exit\".",
+    );
 }
 
 test "codemode hint: a failed command names its log or the non-zero exit" {
-    try expect_hint("tools.bash{command='make > build/x.log 2>&1'}", "[exit 2 · 5 ms]\n(no output)", &.{}, "the command sent its output to a file, so the error shows none: read why it failed with tail{path=\"build/x.log\", n=30} (or tail{path=..., match=\"error\"}).");
-    try expect_hint("tools.bash{command='false'}", "[exit 1 · 4 ms]\nboom", &.{}, "a non-zero exit is an error: end the command with || true, or use local ok, out = pcall(tools.bash, {command=...}).");
+    try expect_hint(
+        "tools.bash{command='make > build/x.log 2>&1'}",
+        "[exit 2 · 5 ms]\n(no output)",
+        &.{},
+        "the command sent its output to a file, so the error shows none: read why it failed " ++
+            "with tail{path=\"build/x.log\", n=30} (or tail{path=..., match=\"error\"}).",
+    );
+    try expect_hint(
+        "tools.bash{command='false'}",
+        "[exit 1 · 4 ms]\nboom",
+        &.{},
+        "a non-zero exit is an error: end the command with || true, or use local ok, out = " ++
+            "pcall(tools.bash, {command=...}).",
+    );
 }
 
 test "codemode hint: io, os and require" {
-    try expect_hint("x = io.open('a')", "[string \"codemode\"]:1: attempt to index a nil value (global 'io')", &.{}, "io, os and require do not exist: use tools.read, tools.write or tools.bash.");
+    try expect_hint(
+        "x = io.open('a')",
+        "[string \"codemode\"]:1: attempt to index a nil value (global 'io')",
+        &.{},
+        "io, os and require do not exist: use tools.read, tools.write or tools.bash.",
+    );
 }
 
 test "codemode hint: lines or items of a text result" {
-    try expect_hint("text(tools.read{path='a'}.lines[1])", "[string \"codemode\"]:1: attempt to index a function value (field 'lines')", &.{}, "tools.read and tools.grep return text by default; pass {structured=true} as the second argument. Plain read has lines of strings, not {line,text} objects; symbol/outline/region read has items, no top-level lines/text; symbols or kinds+body add item.text. Grep has items and truncated.");
+    try expect_hint(
+        "text(tools.read{path='a'}.lines[1])",
+        "[string \"codemode\"]:1: attempt to index a function value (field 'lines')",
+        &.{},
+        "tools.read and tools.grep return text by default; pass {structured=true} as the second " ++
+            "argument. Plain read has lines of strings, not {line,text} objects; " ++
+            "symbol/outline/region read has items, no top-level lines/text; symbols or " ++
+            "kinds+body add item.text. Grep has items and truncated.",
+    );
 }
 
 test "codemode hint: a misspelt tool names the closest tool or helper" {
-    try expect_hint("tools.raed{path='a'}", "[string \"codemode\"]:1: attempt to call a nil value (field 'raed')", &KNOWN, "there is no tool \"raed\"; the closest is read: signature(\"read\") shows its arguments.");
-    try expect_hint("tools.replace_al{}", "[string \"codemode\"]:1: attempt to call a nil value (field 'replace_al')", &KNOWN, "there is no tool \"replace_al\"; the closest is the helper replace_all: call replace_all{...} without tools.");
-    try expect_hint("tools.lsp_references{}", "[string \"codemode\"]:1: attempt to call a nil value (field 'lsp_references')", &KNOWN,
+    try expect_hint(
+        "tools.raed{path='a'}",
+        "[string \"codemode\"]:1: attempt to call a nil value (field 'raed')",
+        &KNOWN,
+        "there is no tool \"raed\"; the closest is read: signature(\"read\") shows its arguments.",
+    );
+    try expect_hint(
+        "tools.replace_al{}",
+        "[string \"codemode\"]:1: attempt to call a nil value (field 'replace_al')",
+        &KNOWN,
+        "there is no tool \"replace_al\"; the closest is the helper replace_all: call " ++
+            "replace_all{...} without tools.",
+    );
+    try expect_hint("tools.lsp_references{}", "[string \"codemode\"]:1: attempt to call a nil " ++
+        "value (field 'lsp_references')", &KNOWN,
         \\there is no tool "lsp_references"; use tools.lsp{action="references", path="src/file.odin", symbol="name"}. Discover the source file first; path must not be a folder.
     );
-    try expect_hint("tools.zzzzzzzz{}", "[string \"codemode\"]:1: attempt to call a nil value (field 'zzzzzzzz')", &KNOWN, "there is no tool \"zzzzzzzz\": ALL_TOOLS lists the tools, signature(name) shows a call's fields.");
+    try expect_hint(
+        "tools.zzzzzzzz{}",
+        "[string \"codemode\"]:1: attempt to call a nil value (field 'zzzzzzzz')",
+        &KNOWN,
+        "there is no tool \"zzzzzzzz\": ALL_TOOLS lists the tools, signature(name) shows a " ++
+            "call's fields.",
+    );
 }
 
 test "codemode hint: string functions of other languages" {
-    try expect_hint("s:startswith('a')", "[string \"codemode\"]:1: attempt to call a nil value (method 'startswith')", &KNOWN, "Lua has no startswith: s:sub(1, #p) == p, or s:find(p, 1, true) == 1.");
-    try expect_hint("string.split(s)", "[string \"codemode\"]:1: attempt to call a nil value (field 'split')", &KNOWN, "Lua has no split: for part in string.gmatch(s, '[^,]+') do ... end, or string.lines(s) for lines.");
+    try expect_hint(
+        "s:startswith('a')",
+        "[string \"codemode\"]:1: attempt to call a nil value (method 'startswith')",
+        &KNOWN,
+        "Lua has no startswith: s:sub(1, #p) == p, or s:find(p, 1, true) == 1.",
+    );
+    try expect_hint(
+        "string.split(s)",
+        "[string \"codemode\"]:1: attempt to call a nil value (field 'split')",
+        &KNOWN,
+        "Lua has no split: for part in string.gmatch(s, '[^,]+') do ... end, or string.lines(s) " ++
+            "for lines.",
+    );
 }
 
 test "codemode hint: a for-in loop over a table" {
-    try expect_hint("for x in list do end", "[string \"codemode\"]:1: attempt to call a table value (for iterator 'for iterator')", &.{}, "a for-in loop takes an iterator, not a table: for _, v in ipairs(list) do (a list) or for k, v in pairs(t) do (keys).");
+    try expect_hint(
+        "for x in list do end",
+        "[string \"codemode\"]:1: attempt to call a table value (for iterator 'for iterator')",
+        &.{},
+        "a for-in loop takes an iterator, not a table: for _, v in ipairs(list) do (a list) or " ++
+            "for k, v in pairs(t) do (keys).",
+    );
 }
 
 test "codemode hint: a field of check's boolean" {
-    try expect_hint("local r = check{paths={'a'}}\ntext(r.text)", "[string \"codemode\"]:2: attempt to index a boolean value (local 'r')", &.{}, "check{...} returns ok, report, items: local ok, report, items = check{...}; text(report); text(items). report is text, not a table; tests{...} returns one table with ok, text, failures and leaks.");
+    try expect_hint(
+        "local r = check{paths={'a'}}\ntext(r.text)",
+        "[string \"codemode\"]:2: attempt to index a boolean value (local 'r')",
+        &.{},
+        "check{...} returns ok, report, items: local ok, report, items = check{...}; " ++
+            "text(report); text(items). report is text, not a table; tests{...} returns one " ++
+            "table with ok, text, failures and leaks.",
+    );
 }
 
 test "codemode hint: two names for string.lines" {
-    try expect_hint("for i, l in string.lines(s) do text(l .. 'x') end", "[string \"codemode\"]:1: attempt to concatenate a nil value (local 'l')", &.{}, "string.lines(s) gives one value per line: for l in string.lines(s) do ... end (count lines with your own n = n + 1).");
+    try expect_hint(
+        "for i, l in string.lines(s) do text(l .. 'x') end",
+        "[string \"codemode\"]:1: attempt to concatenate a nil value (local 'l')",
+        &.{},
+        "string.lines(s) gives one value per line: for l in string.lines(s) do ... end (count " ++
+            "lines with your own n = n + 1).",
+    );
 }
 
 test "codemode hint: a boolean joined to text" {
-    try expect_hint("local ok = check{paths={'a'}}\ntext('x: ' .. ok)", "[string \"codemode\"]:2: attempt to concatenate a boolean value (local 'ok')", &.{}, "a boolean cannot join text: tostring(v) does; a call that returns ok first (local ok, out = check{...}, pcall) gives the text second.");
+    try expect_hint(
+        "local ok = check{paths={'a'}}\ntext('x: ' .. ok)",
+        "[string \"codemode\"]:2: attempt to concatenate a boolean value (local 'ok')",
+        &.{},
+        "a boolean cannot join text: tostring(v) does; a call that returns ok first (local ok, " ++
+            "out = check{...}, pcall) gives the text second.",
+    );
 }
 
 fn global_msg(comptime name: []const u8) []const u8 {
@@ -991,15 +1647,46 @@ fn global_msg(comptime name: []const u8) []const u8 {
 }
 
 test "codemode hint: an unknown global that is a tool" {
-    try expect_hint("read{path='a'}", global_msg("read"), &KNOWN, "read is a tool, not a helper: call tools.read{...}.");
+    try expect_hint(
+        "read{path='a'}",
+        global_msg("read"),
+        &KNOWN,
+        "read is a tool, not a helper: call tools.read{...}.",
+    );
 }
 
 test "codemode hint: an unknown global of other languages" {
-    try expect_hint("append(t, 1)", global_msg("append"), &KNOWN, "Lua has no append: table.insert(t, v) or t[#t + 1] = v.");
-    try expect_hint("push(t, 1)", global_msg("push"), &KNOWN, "Lua has no append: table.insert(t, v) or t[#t + 1] = v.");
-    try expect_hint("len(t)", global_msg("len"), &KNOWN, "Lua has no len: #t gives the length of a list or a string.");
-    try expect_hint("join(t, ',')", global_msg("join"), &KNOWN, "Lua has no join: table.concat(list, sep).");
-    try expect_hint("split(s)", global_msg("split"), &KNOWN, "Lua has no split: for part in string.gmatch(s, '[^,]+') do ... end, or string.lines(s) for lines.");
+    try expect_hint(
+        "append(t, 1)",
+        global_msg("append"),
+        &KNOWN,
+        "Lua has no append: table.insert(t, v) or t[#t + 1] = v.",
+    );
+    try expect_hint(
+        "push(t, 1)",
+        global_msg("push"),
+        &KNOWN,
+        "Lua has no append: table.insert(t, v) or t[#t + 1] = v.",
+    );
+    try expect_hint(
+        "len(t)",
+        global_msg("len"),
+        &KNOWN,
+        "Lua has no len: #t gives the length of a list or a string.",
+    );
+    try expect_hint(
+        "join(t, ',')",
+        global_msg("join"),
+        &KNOWN,
+        "Lua has no join: table.concat(list, sep).",
+    );
+    try expect_hint(
+        "split(s)",
+        global_msg("split"),
+        &KNOWN,
+        "Lua has no split: for part in string.gmatch(s, '[^,]+') do ... end, or string.lines(s) " ++
+            "for lines.",
+    );
 }
 
 test "codemode hint: an unknown global names at most 3 near names, helpers before tools at each distance" {
@@ -1009,16 +1696,31 @@ test "codemode hint: an unknown global names at most 3 near names, helpers befor
         "tail22x",
     };
     // Distance 1: the helper tail, then the tools; the third name ends the list.
-    try expect_hint("tail2{}", global_msg("tail2"), &known, "there is no tail2; the closest: tail, tools.tail3, tools.tail4. signature(name) shows a call's fields.");
+    try expect_hint(
+        "tail2{}",
+        global_msg("tail2"),
+        &known,
+        "there is no tail2; the closest: tail, tools.tail3, tools.tail4. signature(name) shows " ++
+            "a call's fields.",
+    );
     // A tool at distance 1 comes before a helper at distance 2.
-    try expect_hint("tail22{}", global_msg("tail22"), &known, "there is no tail22; the closest: tools.tail22x, tail, tools.tail3. signature(name) shows a call's fields.");
+    try expect_hint(
+        "tail22{}",
+        global_msg("tail22"),
+        &known,
+        "there is no tail22; the closest: tools.tail22x, tail, tools.tail3. signature(name) " ++
+            "shows a call's fields.",
+    );
 }
 
 test "codemode hint: an unknown global with no near name lists the helpers" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const want = try std.fmt.allocPrint(arena, "there is no zzzzzzzzzz: the helpers are {s}; tools.NAME{{...}} calls a tool (ALL_TOOLS lists them).", .{try std.mem.join(arena, ", ", &HELPERS)});
+    const want = try arena.print("there is no zzzzzzzzzz: the helpers are {s}; " ++
+        "tools.NAME{{...}} calls a tool (ALL_TOOLS lists them).", .{
+        try std.mem.join(arena, ", ", &HELPERS),
+    });
     try expect_hint("zzzzzzzzzz()", global_msg("zzzzzzzzzz"), &KNOWN, want);
 }
 

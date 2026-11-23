@@ -11,18 +11,33 @@
 //! (Windows exception), or a failed start. A failed start is never an exit code, so a caller
 //! cannot read it as a pass.
 
+const Child = @This();
+
 const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
-const loop_module = @import("../loop/loop.zig");
-const Loop = loop_module.Loop;
-const Event = loop_module.Event;
-const Token = loop_module.Token;
-const TimerId = loop_module.TimerId;
+const Loop = @import("../loop/loop.zig");
+const Event = Loop.Event;
+const Token = Loop.Token;
+const TimerId = Loop.TimerId;
 const Clock = @import("../clock.zig").Clock;
 
 const IS_WINDOWS = builtin.os.tag == .windows;
 const Os = if (IS_WINDOWS) @import("child_windows.zig") else @import("child_posix.zig");
+
+gpa: std.mem.Allocator,
+loop: *Loop,
+token_base: Token,
+stdout: Capture,
+stderr: Capture,
+end: ?End = null,
+/// The wrapper ended the program (cancel or kill), so its end is not its own.
+killed: bool = false,
+grace_timer: ?TimerId = null,
+stdout_flow: bool = false,
+/// stdout is not read until `take_stdout` makes room (only with `stdout_flow`).
+stdout_paused: bool = false,
+os: Os.State = .{},
 
 /// Tokens a child uses after its base: stdout, stderr, exit and the grace timer.
 pub const TOKEN_SPAN = 4;
@@ -140,143 +155,141 @@ pub const Capture = struct {
     }
 };
 
-pub const Child = struct {
+/// Starts the program. Never fails: a start that cannot happen sets `end` to
+/// `failed_start`. The child must not move until `deinit`; the loop must outlive it.
+pub fn start(
+    self: *Child,
     gpa: std.mem.Allocator,
     loop: *Loop,
+    options: Options,
     token_base: Token,
-    stdout: Capture,
-    stderr: Capture,
-    end: ?End = null,
-    /// The wrapper ended the program (cancel or kill), so its end is not its own.
-    killed: bool = false,
-    grace_timer: ?TimerId = null,
-    stdout_flow: bool = false,
-    /// stdout is not read until `take_stdout` makes room (only with `stdout_flow`).
-    stdout_paused: bool = false,
-    os: Os.State = .{},
-
-    /// Starts the program. Never fails: a start that cannot happen sets `end` to
-    /// `failed_start`. The child must not move until `deinit`; the loop must outlive it.
-    pub fn start(self: *Child, gpa: std.mem.Allocator, loop: *Loop, options: Options, token_base: Token) void {
-        assert(token_base + TOKEN_SPAN - 1 <= loop_module.TOKEN_MAX);
-        self.* = .{
-            .gpa = gpa,
-            .loop = loop,
-            .token_base = token_base,
-            .stdout = .{ .max = options.capture_max },
-            .stderr = .{ .max = if (options.stderr_capture_max != 0) options.stderr_capture_max else options.capture_max },
-            .stdout_flow = options.stdout_flow,
-        };
-        if (options.argv.len == 0 or options.argv.len > ARGV_MAX or options.env.len > ENV_MAX or
-            options.stdin.len > STDIN_MAX or (options.stdio != null and options.stdin.len > 0) or
-            (options.stdout_flow and options.capture_max <= STDOUT_BURST_MAX))
-        {
-            self.end = .{ .failed_start = .{ .reason = .bad_argument, .code = 0 } };
-            return;
-        }
-        if (options.stdio != null) {
-            if (Os.start(self, options)) |failure| self.end = .{ .failed_start = failure };
-            return;
-        }
-        self.stdout.data.ensureTotalCapacityPrecise(gpa, options.capture_max) catch {
-            self.end = .{ .failed_start = .{ .reason = .system_resources, .code = 0 } };
-            return;
-        };
-        self.stderr.data.ensureTotalCapacityPrecise(gpa, self.stderr.max) catch {
-            self.end = .{ .failed_start = .{ .reason = .system_resources, .code = 0 } };
-            return;
-        };
+) void {
+    assert(token_base + TOKEN_SPAN - 1 <= Loop.TOKEN_MAX);
+    self.* = .{
+        .gpa = gpa,
+        .loop = loop,
+        .token_base = token_base,
+        .stdout = .{ .max = options.capture_max },
+        .stderr = .{
+            .max = if (options.stderr_capture_max != 0)
+                options.stderr_capture_max
+            else
+                options.capture_max,
+        },
+        .stdout_flow = options.stdout_flow,
+    };
+    if (options.argv.len == 0 or options.argv.len > ARGV_MAX or options.env.len > ENV_MAX or
+        options.stdin.len > STDIN_MAX or (options.stdio != null and options.stdin.len > 0) or
+        (options.stdout_flow and options.capture_max <= STDOUT_BURST_MAX))
+    {
+        self.end = .{ .failed_start = .{ .reason = .bad_argument, .code = 0 } };
+        return;
+    }
+    if (options.stdio != null) {
         if (Os.start(self, options)) |failure| self.end = .{ .failed_start = failure };
+        return;
     }
+    self.stdout.data.ensureTotalCapacityPrecise(gpa, options.capture_max) catch {
+        self.end = .{ .failed_start = .{ .reason = .system_resources, .code = 0 } };
+        return;
+    };
+    self.stderr.data.ensureTotalCapacityPrecise(gpa, self.stderr.max) catch {
+        self.end = .{ .failed_start = .{ .reason = .system_resources, .code = 0 } };
+        return;
+    };
+    if (Os.start(self, options)) |failure| self.end = .{ .failed_start = failure };
+}
 
-    pub fn owns(self: *const Child, token: Token) bool {
-        return token >= self.token_base and token < self.token_base + TOKEN_SPAN;
-    }
+pub fn owns(self: *const Child, token: Token) bool {
+    return token >= self.token_base and token < self.token_base + TOKEN_SPAN;
+}
 
-    /// True when the program was reaped and both streams reached their end.
-    pub fn done(self: *const Child) bool {
-        return self.end != null and !self.stdout.open and !self.stderr.open;
-    }
+/// True when the program was reaped and both streams reached their end.
+pub fn done(self: *const Child) bool {
+    return self.end != null and !self.stdout.open and !self.stderr.open;
+}
 
-    /// Takes one loop event whose token `owns` accepts.
-    pub fn handle(self: *Child, ev: Event) void {
-        assert(self.owns(ev.token));
-        switch (ev.token - self.token_base) {
-            PART_STDOUT => {
-                Os.on_stream(self, &self.stdout, PART_STDOUT, ev);
-                self.flow_check();
-            },
-            PART_STDERR => Os.on_stream(self, &self.stderr, PART_STDERR, ev),
-            PART_EXIT => {
-                Os.on_exit(self);
-                if (self.grace_timer) |timer| {
-                    _ = self.loop.timer_cancel(timer) catch unreachable;
-                    self.grace_timer = null;
-                }
-            },
-            PART_GRACE => {
+/// Takes one loop event whose token `owns` accepts.
+pub fn handle(self: *Child, ev: Event) void {
+    assert(self.owns(ev.token));
+    switch (ev.token - self.token_base) {
+        PART_STDOUT => {
+            Os.on_stream(self, &self.stdout, PART_STDOUT, ev);
+            self.flow_check();
+        },
+        PART_STDERR => Os.on_stream(self, &self.stderr, PART_STDERR, ev),
+        PART_EXIT => {
+            Os.on_exit(self);
+            if (self.grace_timer) |timer| {
+                _ = self.loop.timer_cancel(timer) catch unreachable;
                 self.grace_timer = null;
-                if (self.end == null) Os.kill_group(self);
-            },
-            else => unreachable,
-        }
+            }
+        },
+        PART_GRACE => {
+            self.grace_timer = null;
+            if (self.end == null) Os.kill_group(self);
+        },
+        else => unreachable,
     }
+}
 
-    /// With `stdout_flow`: stops reading stdout when the capture has no room for one more burst.
-    fn flow_check(self: *Child) void {
-        if (!self.stdout_flow or self.stdout_paused or !self.stdout.open) return;
-        if (self.stdout.max - self.stdout.data.items.len >= STDOUT_BURST_MAX) return;
-        Os.pause_stdout(self);
-        self.stdout_paused = true;
-    }
+/// With `stdout_flow`: stops reading stdout when the capture has no room for one more burst.
+fn flow_check(self: *Child) void {
+    if (!self.stdout_flow or self.stdout_paused or !self.stdout.open) return;
+    if (self.stdout.max - self.stdout.data.items.len >= STDOUT_BURST_MAX) return;
+    Os.pause_stdout(self);
+    self.stdout_paused = true;
+}
 
-    /// Drops the first `n` kept stdout bytes, which the owner has consumed. A paused stdout
-    /// with room for a burst again is read again.
-    pub fn take_stdout(self: *Child, n: usize) void {
-        const data = &self.stdout.data;
-        assert(n <= data.items.len);
-        const rest = data.items.len - n;
-        std.mem.copyForwards(u8, data.items[0..rest], data.items[n..]);
-        data.shrinkRetainingCapacity(rest);
-        if (self.stdout_paused and self.stdout.max - rest >= STDOUT_BURST_MAX) {
-            // A resume that fails ends the stream; either way the stream is no longer paused.
-            if (self.stdout.open) Os.resume_stdout(self);
-            self.stdout_paused = false;
-        }
+/// Drops the first `n` kept stdout bytes, which the owner has consumed. A paused stdout
+/// with room for a burst again is read again.
+pub fn take_stdout(self: *Child, n: usize) void {
+    const data = &self.stdout.data;
+    assert(n <= data.items.len);
+    const rest = data.items.len - n;
+    @memmove(data.items[0..rest], data.items[n..]);
+    data.shrinkRetainingCapacity(rest);
+    if (self.stdout_paused and self.stdout.max - rest >= STDOUT_BURST_MAX) {
+        // A resume that fails ends the stream; either way the stream is no longer paused.
+        if (self.stdout.open) Os.resume_stdout(self);
+        self.stdout_paused = false;
     }
+}
 
-    /// Asks the whole group to stop (SIGTERM), then kills it after `grace_ns`. On Windows the
-    /// job ends at once: a console-less child has no stop request to receive.
-    pub fn cancel(self: *Child, grace_ns: u64) void {
-        if (self.end != null or self.killed) return;
-        self.killed = true;
-        if (Os.request_stop(self)) {
-            // With no timer the group is killed at once below.
-            self.grace_timer = self.loop.timer_after(grace_ns, self.token_base + PART_GRACE) catch |err| timer: {
-                std.log.debug("child: grace timer: {t}", .{err});
-                break :timer null;
-            };
-            if (self.grace_timer != null) return;
-        }
-        Os.kill_group(self);
+/// Asks the whole group to stop (SIGTERM), then kills it after `grace_ns`. On Windows the
+/// job ends at once: a console-less child has no stop request to receive.
+pub fn cancel(self: *Child, grace_ns: u64) void {
+    if (self.end != null or self.killed) return;
+    self.killed = true;
+    if (Os.request_stop(self)) {
+        // With no timer the group is killed at once below.
+        self.grace_timer = self.loop.timer_after(
+            grace_ns,
+            self.token_base + PART_GRACE,
+        ) catch |err| timer: {
+            std.log.debug("child: grace timer: {t}", .{err});
+            break :timer null;
+        };
+        if (self.grace_timer != null) return;
     }
+    Os.kill_group(self);
+}
 
-    /// Kills the whole group or job at once.
-    pub fn kill(self: *Child) void {
-        if (self.end != null) return;
-        self.killed = true;
-        Os.kill_group(self);
-    }
+/// Kills the whole group or job at once.
+pub fn kill(self: *Child) void {
+    if (self.end != null) return;
+    self.killed = true;
+    Os.kill_group(self);
+}
 
-    /// A child that is still running is killed and reaped here, so no process is left.
-    pub fn deinit(self: *Child) void {
-        if (self.grace_timer) |timer| _ = self.loop.timer_cancel(timer) catch unreachable;
-        Os.release(self);
-        self.stdout.data.deinit(self.gpa);
-        self.stderr.data.deinit(self.gpa);
-        self.* = undefined;
-    }
-};
+/// A child that is still running is killed and reaped here, so no process is left.
+pub fn deinit(self: *Child) void {
+    if (self.grace_timer) |timer| _ = self.loop.timer_cancel(timer) catch unreachable;
+    Os.release(self);
+    self.stdout.data.deinit(self.gpa);
+    self.stderr.data.deinit(self.gpa);
+    self.* = undefined;
+}
 
 /// What `run` returns. The caller frees it with `deinit`.
 pub const Output = struct {
@@ -314,7 +327,8 @@ pub fn run(
     defer child.deinit();
     var timed_out = false;
     if (timeout_ns) |ns| {
-        if (!child.done()) _ = loop.timer_after(ns, TOKEN_TIMEOUT) catch return error.SystemResources;
+        if (!child.done())
+            _ = loop.timer_after(ns, TOKEN_TIMEOUT) catch return error.SystemResources;
     }
     var events: [16]Event = undefined;
     while (!child.done()) {
@@ -373,7 +387,10 @@ fn first_line_pid(text: []const u8) !std.c.pid_t {
 
 test "process child: exit code, success and output" {
     if (IS_WINDOWS) return error.SkipZigTest;
-    var output = try run_for_test(.{ .argv = &.{ "sh", "-c", "echo out; echo err >&2; exit 3" }, .env = &TEST_ENV }, null);
+    var output = try run_for_test(
+        .{ .argv = &.{ "sh", "-c", "echo out; echo err >&2; exit 3" }, .env = &TEST_ENV },
+        null,
+    );
     defer output.deinit(testing.allocator);
     try testing.expectEqual(End{ .exited = 3 }, output.end);
     try testing.expect(!output.end.success());
@@ -385,7 +402,8 @@ test "process child: exit code, success and output" {
 test "process child: the limits bind the child and what it starts" {
     if (IS_WINDOWS) return error.SkipZigTest;
     // A write past the file size bound fails (SIGXFSZ ends `head`); a smaller one passes.
-    const script = "cd \"$1\" && head -c 4096 /dev/zero > small && head -c 2000000 /dev/zero > big; echo $?";
+    const script =
+        "cd \"$1\" && head -c 4096 /dev/zero > small && head -c 2000000 /dev/zero > big; echo $?";
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -406,7 +424,10 @@ test "process child: the limits bind the child and what it starts" {
 
 test "process child: a signal is an end of its own, not an exit code" {
     if (IS_WINDOWS) return error.SkipZigTest;
-    var output = try run_for_test(.{ .argv = &.{ "/bin/sh", "-c", "kill -9 $$" }, .env = &TEST_ENV }, null);
+    var output = try run_for_test(
+        .{ .argv = &.{ "/bin/sh", "-c", "kill -9 $$" }, .env = &TEST_ENV },
+        null,
+    );
     defer output.deinit(testing.allocator);
     try testing.expectEqual(End{ .signaled = 9 }, output.end);
     try testing.expect(!output.end.success());
@@ -419,19 +440,31 @@ test "process child: a failed start is never an exit code" {
     try testing.expectEqual(StartFailure.Reason.not_found, missing.end.failed_start.reason);
     try testing.expect(!missing.end.success());
 
-    var not_in_path = try run_for_test(.{ .argv = &.{"ymir-no-such-program"}, .env = &TEST_ENV }, null);
+    var not_in_path = try run_for_test(
+        .{ .argv = &.{"ymir-no-such-program"}, .env = &TEST_ENV },
+        null,
+    );
     defer not_in_path.deinit(testing.allocator);
     try testing.expectEqual(StartFailure.Reason.not_found, not_in_path.end.failed_start.reason);
 
     var not_executable = try run_for_test(.{ .argv = &.{"/etc/hosts"}, .env = &TEST_ENV }, null);
     defer not_executable.deinit(testing.allocator);
-    try testing.expectEqual(StartFailure.Reason.access_denied, not_executable.end.failed_start.reason);
+    try testing.expectEqual(
+        StartFailure.Reason.access_denied,
+        not_executable.end.failed_start.reason,
+    );
 
-    var bad_cwd = try run_for_test(.{ .argv = &.{"/bin/pwd"}, .env = &TEST_ENV, .cwd = "/nonexistent" }, null);
+    var bad_cwd = try run_for_test(
+        .{ .argv = &.{"/bin/pwd"}, .env = &TEST_ENV, .cwd = "/nonexistent" },
+        null,
+    );
     defer bad_cwd.deinit(testing.allocator);
     try testing.expectEqual(StartFailure.Reason.not_found, bad_cwd.end.failed_start.reason);
 
-    var zero_byte = try run_for_test(.{ .argv = &.{ "/bin/echo", "a\x00b" }, .env = &TEST_ENV }, null);
+    var zero_byte = try run_for_test(
+        .{ .argv = &.{ "/bin/echo", "a\x00b" }, .env = &TEST_ENV },
+        null,
+    );
     defer zero_byte.deinit(testing.allocator);
     try testing.expectEqual(StartFailure.Reason.bad_argument, zero_byte.end.failed_start.reason);
 
@@ -442,7 +475,10 @@ test "process child: a failed start is never an exit code" {
 
 test "process child: the child gets exactly the given environment and folder" {
     if (IS_WINDOWS) return error.SkipZigTest;
-    var env = try run_for_test(.{ .argv = &.{"/usr/bin/env"}, .env = &.{ "A=1", "B=two words" } }, null);
+    var env = try run_for_test(
+        .{ .argv = &.{"/usr/bin/env"}, .env = &.{ "A=1", "B=two words" } },
+        null,
+    );
     defer env.deinit(testing.allocator);
     try testing.expectEqual(End{ .exited = 0 }, env.end);
     try testing.expectEqualStrings("A=1\nB=two words\n", env.stdout);
@@ -454,7 +490,10 @@ test "process child: the child gets exactly the given environment and folder" {
 
 test "process child: the child reads the given stdin bytes, then the end of the stream" {
     if (IS_WINDOWS) return error.SkipZigTest;
-    var output = try run_for_test(.{ .argv = &.{"/bin/cat"}, .env = &TEST_ENV, .stdin = "line 1\nline 2\n" }, null);
+    var output = try run_for_test(
+        .{ .argv = &.{"/bin/cat"}, .env = &TEST_ENV, .stdin = "line 1\nline 2\n" },
+        null,
+    );
     defer output.deinit(testing.allocator);
     try testing.expectEqual(End{ .exited = 0 }, output.end);
     try testing.expectEqualStrings("line 1\nline 2\n", output.stdout);
@@ -462,7 +501,10 @@ test "process child: the child reads the given stdin bytes, then the end of the 
     const too_big = try testing.allocator.alloc(u8, STDIN_MAX + 1);
     defer testing.allocator.free(too_big);
     @memset(too_big, 'x');
-    var refused = try run_for_test(.{ .argv = &.{"/bin/cat"}, .env = &TEST_ENV, .stdin = too_big }, null);
+    var refused = try run_for_test(
+        .{ .argv = &.{"/bin/cat"}, .env = &TEST_ENV, .stdin = too_big },
+        null,
+    );
     defer refused.deinit(testing.allocator);
     try testing.expectEqual(StartFailure.Reason.bad_argument, refused.end.failed_start.reason);
 }
@@ -482,7 +524,10 @@ test "process child: capture stops at its bound and counts the rest" {
 
 test "process child: the run timeout kills the group" {
     if (IS_WINDOWS) return error.SkipZigTest;
-    var output = try run_for_test(.{ .argv = &.{ "/bin/sleep", "10" }, .env = &TEST_ENV }, 50 * std.time.ns_per_ms);
+    var output = try run_for_test(
+        .{ .argv = &.{ "/bin/sleep", "10" }, .env = &TEST_ENV },
+        50 * std.time.ns_per_ms,
+    );
     defer output.deinit(testing.allocator);
     try testing.expect(output.timed_out);
     try testing.expect(output.killed);
@@ -490,7 +535,10 @@ test "process child: the run timeout kills the group" {
 }
 
 /// Starts `argv` on a loop, waits for the first stdout line (a pid), then calls `stop`.
-fn run_and_stop(argv: []const []const u8, grace_ns: u64) !struct { end: End, killed: bool, grandchild: std.c.pid_t, pid: std.c.pid_t } {
+fn run_and_stop(
+    argv: []const []const u8,
+    grace_ns: u64,
+) !struct { end: End, killed: bool, grandchild: std.c.pid_t, pid: std.c.pid_t } {
     var system: SystemClock = .init(testing.io);
     var loop = try Loop.init(testing.allocator, testing.io, system.clock(), .{});
     defer loop.deinit();
@@ -518,7 +566,10 @@ fn run_and_stop(argv: []const []const u8, grace_ns: u64) !struct { end: End, kil
 
 test "process child: cancel ends the whole group" {
     if (IS_WINDOWS) return error.SkipZigTest;
-    const result = try run_and_stop(&.{ "/bin/sh", "-c", "sleep 100 & echo $!; wait" }, std.time.ns_per_s);
+    const result = try run_and_stop(
+        &.{ "/bin/sh", "-c", "sleep 100 & echo $!; wait" },
+        std.time.ns_per_s,
+    );
     try testing.expectEqual(End{ .signaled = 15 }, result.end);
     try testing.expect(result.killed);
     try expect_process_gone(result.grandchild);
@@ -541,7 +592,12 @@ test "process child: no zombie after reap, and nothing left in the group" {
     defer loop.deinit();
     var child: Child = undefined;
     // The program exits at once and leaves a background child in its group.
-    child.start(testing.allocator, &loop, .{ .argv = &.{ "/bin/sh", "-c", "sleep 100 & echo $!" }, .env = &TEST_ENV }, 0);
+    child.start(
+        testing.allocator,
+        &loop,
+        .{ .argv = &.{ "/bin/sh", "-c", "sleep 100 & echo $!" }, .env = &TEST_ENV },
+        0,
+    );
     defer child.deinit();
     var events: [8]Event = undefined;
     var rounds: u32 = 0;
@@ -550,7 +606,10 @@ test "process child: no zombie after reap, and nothing left in the group" {
     }
     try testing.expectEqual(End{ .exited = 0 }, child.end.?);
     var status: c_int = 0;
-    try testing.expectEqual(@as(std.c.pid_t, -1), std.c.waitpid(child.os.pid, &status, std.c.W.NOHANG));
+    try testing.expectEqual(
+        @as(std.c.pid_t, -1),
+        std.c.waitpid(child.os.pid, &status, std.c.W.NOHANG),
+    );
     try testing.expectEqual(std.c.E.CHILD, std.c.errno(@as(c_int, -1)));
     try expect_process_gone(child.os.pid);
     try expect_process_gone(try first_line_pid(child.stdout.data.items));
@@ -562,7 +621,12 @@ test "process child: deinit of a running child kills and reaps it" {
     var loop = try Loop.init(testing.allocator, testing.io, system.clock(), .{});
     defer loop.deinit();
     var child: Child = undefined;
-    child.start(testing.allocator, &loop, .{ .argv = &.{ "/bin/sleep", "100" }, .env = &TEST_ENV }, 0);
+    child.start(
+        testing.allocator,
+        &loop,
+        .{ .argv = &.{ "/bin/sleep", "100" }, .env = &TEST_ENV },
+        0,
+    );
     try testing.expect(child.end == null);
     const pid = child.os.pid;
     child.deinit();

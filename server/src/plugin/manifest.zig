@@ -38,7 +38,12 @@ const Field = enum { id, version, contract, experimental, runtime, entry, module
 /// Parses and checks `text`. Strings live in `arena`.
 pub fn parse(arena: Allocator, text: []const u8) Allocator.Error!Parsed {
     if (text.len > MANIFEST_BYTES_MAX) return refuse("plugin.json is over 64 KiB");
-    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
+    const root = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        text,
+        .{},
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return refuse("plugin.json is not JSON"),
     };
@@ -64,23 +69,60 @@ pub fn parse(arena: Allocator, text: []const u8) Allocator.Error!Parsed {
                 return refuse("contract is not 1: this server speaks contract 1");
             },
             .experimental => if (v != .bool or !v.bool) return refuse("experimental is not true"),
-            .runtime => runtime = enum_of(Runtime, v) orelse return refuse("runtime is not \"lua\" or \"native\""),
-            .roles => roles = enum_of(Roles, v) orelse return refuse("roles is not \"client\", \"server\" or \"both\""),
+            .runtime => runtime = enum_of(
+                Runtime,
+                v,
+            ) orelse return refuse("runtime is not \"lua\" or \"native\""),
+            .roles => roles = enum_of(
+                Roles,
+                v,
+            ) orelse return refuse("roles is not \"client\", \"server\" or \"both\""),
             .entry => entry = string_of(v) orelse return refuse("entry is not a string"),
-            .modules => modules = try modules_of(arena, v) orelse return refuse("modules is not an array of at most 64 strings"),
+            .modules => modules = try modules_of(
+                arena,
+                v,
+            ) orelse return refuse("modules is not an array of at most 64 strings"),
         }
     }
-    inline for (.{ Field.id, Field.version, Field.contract, Field.experimental, Field.runtime, Field.entry, Field.roles }) |field| {
-        if (!seen.contains(field)) return refuse("plugin.json misses the field \"" ++ @tagName(field) ++ "\"");
+    inline for (.{
+        Field.id,
+        Field.version,
+        Field.contract,
+        Field.experimental,
+        Field.runtime,
+        Field.entry,
+        Field.roles,
+    }) |field| {
+        if (!seen.contains(field))
+            return refuse("plugin.json misses the field \"" ++ @tagName(field) ++ "\"");
     }
-    if (!valid_id(id)) return refuse("id is not 1 to 64 of a-z 0-9 -, starting with a letter or a digit and not ending with -");
-    if (version.len == 0 or version.len > VERSION_BYTES_MAX) return refuse("version is not 1 to 64 bytes");
-    if (!inside_package(entry)) return refuse_fmt(arena, "entry \"{s}\" is not a relative path inside the package", .{entry});
-    if (runtime.? == .native and seen.contains(.modules)) return refuse("modules is for Lua plugins only");
+    if (!valid_id(id)) return refuse(
+        "id is not 1 to 64 of a-z 0-9 -, starting with a letter or a digit and not ending with -",
+    );
+    if (version.len == 0 or version.len > VERSION_BYTES_MAX)
+        return refuse("version is not 1 to 64 bytes");
+    if (!inside_package(entry)) return refuse_fmt(
+        arena,
+        "entry \"{s}\" is not a relative path inside the package",
+        .{entry},
+    );
+    if (runtime.? == .native and seen.contains(.modules))
+        return refuse("modules is for Lua plugins only");
     for (modules) |module| {
-        if (!inside_package(module)) return refuse_fmt(arena, "module \"{s}\" is not a relative path inside the package", .{module});
+        if (!inside_package(module)) return refuse_fmt(
+            arena,
+            "module \"{s}\" is not a relative path inside the package",
+            .{module},
+        );
     }
-    return .{ .manifest = .{ .id = id, .version = version, .runtime = runtime.?, .entry = entry, .modules = modules, .roles = roles.? } };
+    return .{ .manifest = .{
+        .id = id,
+        .version = version,
+        .runtime = runtime.?,
+        .entry = entry,
+        .modules = modules,
+        .roles = roles.?,
+    } };
 }
 
 fn refuse(comptime text: []const u8) Parsed {
@@ -88,7 +130,7 @@ fn refuse(comptime text: []const u8) Parsed {
 }
 
 fn refuse_fmt(arena: Allocator, comptime format: []const u8, args: anytype) Allocator.Error!Parsed {
-    return .{ .refused = try std.fmt.allocPrint(arena, format, args) };
+    return .{ .refused = try arena.print(format, args) };
 }
 
 fn string_of(v: std.json.Value) ?[]const u8 {
@@ -163,9 +205,12 @@ test "plugin manifest: an unknown field refuses the package" {
 }
 
 test "plugin manifest: another contract refuses the package" {
-    try testing.expectEqualStrings("contract is not 1: this server speaks contract 1", try refused_text(
-        \\{"id":"a","version":"1","contract":2,"experimental":true,"runtime":"lua","entry":"a.lua","roles":"server"}
-    ));
+    try testing.expectEqualStrings(
+        "contract is not 1: this server speaks contract 1",
+        try refused_text(
+            \\{"id":"a","version":"1","contract":2,"experimental":true,"runtime":"lua","entry":"a.lua","roles":"server"}
+        ),
+    );
 }
 
 test "plugin manifest: an escaping entry refuses the package" {

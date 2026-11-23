@@ -92,12 +92,24 @@ pub fn build(b: *std.Build) void {
     for (modules) |module| {
         module.addOptions("build_options", options);
         // The settings doc test compares docs/configuration.md with the settings table.
-        module.addAnonymousImport("configuration_doc", .{ .root_source_file = b.path("docs/configuration.md") });
+        module.addAnonymousImport(
+            "configuration_doc",
+            .{ .root_source_file = b.path("docs/configuration.md") },
+        );
         // server_info.wire is the fnv64a hash of the wire schema text.
-        module.addAnonymousImport("wire_schema", .{ .root_source_file = b.path("docs/api/schema-v1.json") });
+        module.addAnonymousImport(
+            "wire_schema",
+            .{ .root_source_file = b.path("docs/api/schema-v1.json") },
+        );
         // The Lua custom-wire example, loaded unchanged by the plugin tests.
-        module.addAnonymousImport("custom_wire_lua", .{ .root_source_file = b.path("examples/plugins/custom_wire_lua/plugin.lua") });
-        module.addAnonymousImport("custom_wire_lua_manifest", .{ .root_source_file = b.path("examples/plugins/custom_wire_lua/plugin.json") });
+        module.addAnonymousImport(
+            "custom_wire_lua",
+            .{ .root_source_file = b.path("examples/plugins/custom_wire_lua/plugin.lua") },
+        );
+        module.addAnonymousImport(
+            "custom_wire_lua_manifest",
+            .{ .root_source_file = b.path("examples/plugins/custom_wire_lua/plugin.json") },
+        );
         module.addImport("ymir_plugin_h", plugin_header);
     }
     // The terminal model of the script library's pty.spawn (server/src/lua/script_pty.zig): the
@@ -149,10 +161,14 @@ pub fn build(b: *std.Build) void {
     const hello_c = b.addLibrary(.{
         .name = "hello_c",
         .linkage = .dynamic,
-        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
+        .root_module = b.createModule(
+            .{ .target = target, .optimize = optimize, .link_libc = true },
+        ),
     });
     hello_c.root_module.addIncludePath(b.path("sdk/plugin"));
-    hello_c.root_module.addCSourceFile(.{ .file = b.path("examples/plugins/hello_c/plugin.c"), .flags = &.{"-std=c11"} });
+    hello_c.root_module.addCSourceFile(
+        .{ .file = b.path("examples/plugins/hello_c/plugin.c"), .flags = &.{"-std=c11"} },
+    );
     fixture_options.addOptionPath("hello_c", hello_c.getEmittedBin());
     // A library with fff's functions whose index never opens (server/src/search/fff.zig).
     const fake_fff = b.addLibrary(.{
@@ -191,7 +207,10 @@ pub fn build(b: *std.Build) void {
     // The project scripts run on the binary just built, from the repository root, on every OS.
     const conformance = script_step(b, exe, "tools/conformance.lua");
     conformance.addPassthruArgs();
-    b.step("conformance", "Run the script corpus (NAME... after -- limits it)").dependOn(&conformance.step);
+    b.step(
+        "conformance",
+        "Run the script corpus (NAME... after -- limits it)",
+    ).dependOn(&conformance.step);
     const doc_check = script_step(b, exe, "tools/doc_check.lua");
     // The doc check builds the C plugin example of docs/plugins.md with this zig.
     doc_check.addArg(b.graph.zig_exe);
@@ -207,7 +226,10 @@ pub fn build(b: *std.Build) void {
     state_conformance.addArgs(&.{ "script", "tools/state_conformance.lua" });
     state_conformance.addPassthruArgs();
     state_conformance.has_side_effects = true;
-    b.step("state_conformance", "Check state conformance between two binaries (-- --writer BIN --reader BIN)").dependOn(&state_conformance.step);
+    b.step(
+        "state_conformance",
+        "Check state conformance between two binaries (-- --writer BIN --reader BIN)",
+    ).dependOn(&state_conformance.step);
     // `zig build smoke`: the installed ymir-server and ymir-tui (next to each other, as ymir-tui
     // needs) in a throwaway project that is not ymir's own.
     const smoke = b.addRunArtifact(exe);
@@ -237,12 +259,20 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    parse_bench_module.addAnonymousImport("vm_golden", .{ .root_source_file = b.path("server/src/codemode/testdata/vm_golden.jsonl") });
-    const parse_bench = b.addExecutable(.{ .name = "lua-parse-bench", .root_module = parse_bench_module });
+    parse_bench_module.addAnonymousImport(
+        "vm_golden",
+        .{ .root_source_file = b.path("server/src/codemode/testdata/vm_golden.jsonl") },
+    );
+    const parse_bench = b.addExecutable(
+        .{ .name = "lua-parse-bench", .root_module = parse_bench_module },
+    );
     const parse_bench_run = b.addRunArtifact(parse_bench);
     parse_bench_run.addPassthruArgs();
     parse_bench_run.setCwd(b.path("."));
-    b.step("bench_lua_parse", "Run the Lua parse bench (REPS and FILE... after --)").dependOn(&parse_bench_run.step);
+    b.step(
+        "bench_lua_parse",
+        "Run the Lua parse bench (REPS and FILE... after --)",
+    ).dependOn(&parse_bench_run.step);
 
     // Not installed, so no binary is emitted: the fastest compile check.
     const check_exe = b.addExecutable(.{ .name = "ymir-server", .root_module = exe.root_module });
@@ -268,7 +298,8 @@ pub fn build(b: *std.Build) void {
 
 /// The ui layer (`ui/ymui`), the wire client (`ui/client`), the app screens (`ui/app`) and the
 /// TUI client (`ui/tui`, binary `ymir-tui`). They never import server code: a client talks to
-/// the server only through the wire. `zig build ui_test` runs their tests, and `zig build test` runs them too.
+/// the server only through the wire. `zig build ui_test` runs their tests, and `zig build test`
+/// runs them too.
 fn add_ui(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
@@ -291,7 +322,9 @@ fn add_ui(
     link_clay(b, ymui, target);
     const ui_test = b.step("ui_test", "Run the tests of the ui layer, the TUI and the GUI");
     test_step.dependOn(ui_test);
-    ui_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = ymui, .filters = test_filters })).step);
+    ui_test.dependOn(
+        &b.addRunArtifact(b.addTest(.{ .root_module = ymui, .filters = test_filters })).step,
+    );
     check.dependOn(&b.addTest(.{ .root_module = ymui }).step);
 
     // The wire client the TUI and the GUI share. Its tests start the server binary built here
@@ -317,7 +350,9 @@ fn add_ui(
     client_build_options.addOption([]const u8, "build_id", build_id);
     client.addOptions("build_options", client_build_options);
     client_test.addOptions("build_options", client_build_options);
-    ui_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = client_test, .filters = test_filters })).step);
+    ui_test.dependOn(
+        &b.addRunArtifact(b.addTest(.{ .root_module = client_test, .filters = test_filters })).step,
+    );
     check.dependOn(&b.addTest(.{ .root_module = client }).step);
 
     // The app screens the TUI and the GUI share. Its real-host tests take the client module
@@ -340,7 +375,9 @@ fn add_ui(
             .{ .name = "ymir_client", .module = client_test },
         },
     });
-    ui_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = app_test, .filters = test_filters })).step);
+    ui_test.dependOn(
+        &b.addRunArtifact(b.addTest(.{ .root_module = app_test, .filters = test_filters })).step,
+    );
     check.dependOn(&b.addTest(.{ .root_module = app }).step);
 
     const ui_modules: UiModules = .{ .ymui = ymui, .client = client, .app = app };
@@ -378,7 +415,10 @@ fn add_ui(
     if (target.result.os.tag == .windows) return;
     // The terminal core of Ghostty: its VT parser, its Unicode width and its terminal model.
     // Without SIMD it has no C++ dependencies; the TUI parses a few bytes per key.
-    const ghostty = b.dependency("ghostty", .{ .target = target, .optimize = optimize, .simd = false });
+    const ghostty = b.dependency(
+        "ghostty",
+        .{ .target = target, .optimize = optimize, .simd = false },
+    );
     // Two modules on the same sources, as for the server: their `test_options` differ, and the
     // test module's client has the server binary for the real-host tests of the app screen.
     const tui = b.createModule(.{
@@ -443,9 +483,16 @@ fn add_ui(
     b.installArtifact(exe);
     // The licences of the code that goes into the binary: Ghostty (MIT) and the Unicode data
     // library it builds its tables from (MIT and Unicode-3.0).
-    b.getInstallStep().dependOn(&b.addInstallFile(ghostty.path("LICENSE"), "share/licenses/ymir-tui/ghostty-LICENSE").step);
+    b.getInstallStep().dependOn(
+        &b.addInstallFile(ghostty.path("LICENSE"), "share/licenses/ymir-tui/ghostty-LICENSE").step,
+    );
     const uucode = ghostty.builder.dependency("uucode", .{});
-    b.getInstallStep().dependOn(&b.addInstallFile(uucode.path("LICENSE.md"), "share/licenses/ymir-tui/uucode-LICENSE.md").step);
+    b.getInstallStep().dependOn(
+        &b.addInstallFile(
+            uucode.path("LICENSE.md"),
+            "share/licenses/ymir-tui/uucode-LICENSE.md",
+        ).step,
+    );
     // The two files uucode's LICENSE.md names, which its package does not hold: copies in
     // licenses/.
     for ([_][]const u8{ "uucode-LICENSE_unicode", "uucode-LICENSE_Bjoern_Hoehrmann" }) |name| {
@@ -472,7 +519,9 @@ fn add_ui(
     run_tui.addPassthruArgs();
     b.step("run_tui", "Run ymir-tui").dependOn(&run_tui.step);
 
-    ui_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = tui_test, .filters = test_filters })).step);
+    ui_test.dependOn(
+        &b.addRunArtifact(b.addTest(.{ .root_module = tui_test, .filters = test_filters })).step,
+    );
     check.dependOn(&b.addExecutable(.{ .name = "ymir-tui", .root_module = exe.root_module }).step);
     check.dependOn(&b.addTest(.{ .root_module = tui }).step);
 }
@@ -652,8 +701,13 @@ fn add_gui(
     tab_options.root_source_file = b.path("ui/gui/tab_paint_test.zig");
     const tab_module = b.createModule(tab_options);
     tab_module.linkLibrary(sdl_host.artifact("SDL3"));
-    const tab_run = b.addRunArtifact(b.addTest(.{ .root_module = tab_module, .filters = test_filters }));
-    b.step("tab_paint_test", "Check tab interactions and paint on the offscreen GUI").dependOn(&tab_run.step);
+    const tab_run = b.addRunArtifact(
+        b.addTest(.{ .root_module = tab_module, .filters = test_filters }),
+    );
+    b.step(
+        "tab_paint_test",
+        "Check tab interactions and paint on the offscreen GUI",
+    ).dependOn(&tab_run.step);
     ui_test.dependOn(&tab_run.step);
 
     // A separate native executable. The window probe is not part of the app or its tests.
@@ -763,7 +817,9 @@ fn link_clay(b: *std.Build, module: *std.Build.Module, target: std.Build.Resolve
     const source = b.dependency("clay", .{});
     const library = c_library(b, target, "clay");
     library.root_module.addIncludePath(source.path("."));
-    library.root_module.addCSourceFile(.{ .file = b.path("ui/ymui/clay.c"), .flags = &.{"-std=c11"} });
+    library.root_module.addCSourceFile(
+        .{ .file = b.path("ui/ymui/clay.c"), .flags = &.{"-std=c11"} },
+    );
     module.linkLibrary(library);
     const licence = b.addInstallFile(source.path("LICENSE.md"), "share/licenses/clay/LICENSE.md");
     b.getInstallStep().dependOn(&licence.step);
@@ -800,7 +856,15 @@ const THEME_LICENSES = [_][]const u8{
 };
 
 /// The fixture paths of `test_options`: binaries and libraries the tests start or load.
-const FIXTURE_NAMES = [_][]const u8{ "fake_lsp", "fake_mcp", "fake_claude", "custom_wire_native", "hello_c", "fake_fff", "fake_rg" };
+const FIXTURE_NAMES = [_][]const u8{
+    "fake_lsp",
+    "fake_mcp",
+    "fake_claude",
+    "custom_wire_native",
+    "hello_c",
+    "fake_fff",
+    "fake_rg",
+};
 
 /// `ymir-server script FILE BIN`: FILE gets the binary's path as arg[1].
 fn script_step(b: *std.Build, exe: *std.Build.Step.Compile, file: []const u8) *std.Build.Step.Run {
@@ -847,7 +911,11 @@ const BUILTIN_GRAMMARS = [_]BuiltinGrammar{
 /// The tree-sitter runtime (`src/lib.c` of the published 0.27.1 crate, without
 /// TREE_SITTER_FEATURE_WASM: no wasm grammars) and the built-in grammars, in one static library.
 /// The sources are pinned by their build.zig.zon hashes.
-fn link_tree_sitter(b: *std.Build, modules: []const *std.Build.Module, target: std.Build.ResolvedTarget) void {
+fn link_tree_sitter(
+    b: *std.Build,
+    modules: []const *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+) void {
     const runtime = b.dependency("tree_sitter", .{});
     const library = c_library(b, target, "tree_sitter");
     library.root_module.addIncludePath(runtime.path("src"));
@@ -883,7 +951,11 @@ fn link_tree_sitter(b: *std.Build, modules: []const *std.Build.Module, target: s
     }
 }
 
-fn c_library(b: *std.Build, target: std.Build.ResolvedTarget, name: []const u8) *std.Build.Step.Compile {
+fn c_library(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    name: []const u8,
+) *std.Build.Step.Compile {
     return b.addLibrary(.{
         .name = name,
         .linkage = .static,
@@ -900,7 +972,11 @@ fn c_library(b: *std.Build, target: std.Build.ResolvedTarget, name: []const u8) 
 /// macOS links the system SQLite (the SDK's library), so A/B runs against other builds on the
 /// same machine measure the same library. Linux and Windows compile the official amalgamation
 /// of the same release (build.zig.zon), so every target has the same SQLite features.
-fn link_sqlite(b: *std.Build, modules: []const *std.Build.Module, target: std.Build.ResolvedTarget) void {
+fn link_sqlite(
+    b: *std.Build,
+    modules: []const *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+) void {
     if (target.result.os.tag == .macos) {
         for (modules) |module| module.linkSystemLibrary("sqlite3", .{});
         return;

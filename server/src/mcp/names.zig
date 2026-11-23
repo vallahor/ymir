@@ -48,7 +48,10 @@ pub fn of(server: []const u8, tool: []const u8) Name {
     } else {
         const server_hash = std.hash.Fnv1a_64.hash(server);
         const tool_hash = std.hash.Fnv1a_64.hash(tool);
-        writer.print(PREFIX ++ "{x:0>16}" ++ SEPARATOR ++ "{x:0>16}", .{ server_hash, tool_hash }) catch unreachable;
+        writer.print(
+            PREFIX ++ "{x:0>16}" ++ SEPARATOR ++ "{x:0>16}",
+            .{ server_hash, tool_hash },
+        ) catch unreachable;
     }
     name.len = @intCast(writer.end);
     return name;
@@ -74,16 +77,28 @@ test "mcp names: bounded deterministic identifiers" {
     try testing.expectEqualStrings(plain.slice(), of("files", "read_file").slice());
     // An unsafe part hashes both parts; the result is bounded and still splits at `__`.
     const unsafe = of("my server", "read");
-    try testing.expectEqual(@as(usize, PREFIX.len + HASH_HEX + SEPARATOR.len + HASH_HEX), unsafe.slice().len);
+    try testing.expectEqual(
+        @as(usize, PREFIX.len + HASH_HEX + SEPARATOR.len + HASH_HEX),
+        unsafe.slice().len,
+    );
     try testing.expectEqualStrings(unsafe.slice(), of("my server", "read").slice());
     try testing.expect(!std.mem.eql(u8, unsafe.slice(), of("my server", "write").slice()));
     // A part with `__`, an end `_`, an empty part and a part over 57 bytes are not kept.
     const long: [PART_BYTES_MAX + 1]u8 = @splat('a');
-    for ([_][2][]const u8{ .{ "a__b", "t" }, .{ "a_", "t" }, .{ "s", "_t" }, .{ "", "t" }, .{ "s", &long } }) |pair| {
+    for ([_][2][]const u8{
+        .{ "a__b", "t" },
+        .{ "a_", "t" },
+        .{ "s", "_t" },
+        .{ "", "t" },
+        .{ "s", &long },
+    }) |pair| {
         const name = of(pair[0], pair[1]);
         try testing.expect(name.slice().len <= NAME_BYTES_MAX);
         try testing.expect(std.mem.find(u8, name.slice(), pair[0]) == null or pair[0].len == 0);
-        try testing.expectEqual(@as(usize, PREFIX.len + HASH_HEX + SEPARATOR.len + HASH_HEX), name.slice().len);
+        try testing.expectEqual(
+            @as(usize, PREFIX.len + HASH_HEX + SEPARATOR.len + HASH_HEX),
+            name.slice().len,
+        );
     }
     // The longest kept name fits the bound.
     const part: [PART_BYTES_MAX]u8 = @splat('b');

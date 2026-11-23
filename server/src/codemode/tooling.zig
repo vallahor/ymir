@@ -15,7 +15,7 @@ const language_of = @import("../scout/line_finder.zig").language_of;
 const grammars = @import("../syntax/grammars.zig");
 const languages = @import("../settings/languages.zig");
 const lsp_config = @import("../lsp/config.zig");
-const installer = @import("../syntax/installer.zig");
+const Store = @import("../syntax/installer.zig");
 const description = @import("description.zig");
 
 /// Listed files read at most.
@@ -31,8 +31,11 @@ pub const RECHECK_NS: u64 = 30 * std.time.ns_per_s;
 
 pub const OPEN = "\n<code_tooling>\n";
 pub const CLOSE = "</code_tooling>\n";
-pub const NOTICE = "[ymir tooling] The code tooling changed; this list replaces the one in the system prompt.";
-pub const NOTICE_NONE = "[ymir tooling] The code tooling changed: no tree-sitter grammar or LSP server covers this project's file types now; the code_tooling list in the system prompt no longer holds.";
+pub const NOTICE = "[ymir tooling] The code tooling changed; this list replaces the one in the " ++
+    "system prompt.";
+pub const NOTICE_NONE = "[ymir tooling] The code tooling changed: no tree-sitter grammar or LSP " ++
+    "server covers this project's file types now; the code_tooling list in the system prompt no " ++
+    "longer holds.";
 
 /// A tool the list names.
 pub const Tool = enum {
@@ -42,8 +45,10 @@ pub const Tool = enum {
     /// The line of the block, with the extensions the tool covers.
     fn line(tool: Tool) []const u8 {
         return switch (tool) {
-            .tree_sitter => "Tree-sitter covers {s}: outline, symbols, callers, refs and region work on these files.\n",
-            .lsp => "LSP covers {s}: use lsp definitions/references/symbols to navigate these files.\n",
+            .tree_sitter => "Tree-sitter covers {s}: outline, symbols, callers, refs and region " ++
+                "work on these files.\n",
+            .lsp => "LSP covers {s}: use lsp definitions/references/symbols to navigate these " ++
+                "files.\n",
         };
     }
 };
@@ -54,10 +59,13 @@ pub const Probe = struct {
     covers: *const fn (context: *anyopaque, language: Language, tool: Tool) bool,
 
     /// No tool covers any language: the block is empty.
-    pub const none: Probe = .{ .context = @ptrCast(@constCast(&none_state)), .covers = covers_none };
+    pub const none: Probe = .{
+        .context = @ptrCast(@constCast(&NONE_STATE)),
+        .covers = covers_none,
+    };
 };
 
-const none_state: u8 = 0;
+const NONE_STATE: u8 = 0;
 
 /// The tooling block now, for the recheck at a request: the session's file types against the
 /// probe. The text lives in `arena`.
@@ -104,9 +112,14 @@ pub const SystemProbe = struct {
     scratch: std.heap.ArenaAllocator,
     /// The grammar store: its user grammars cover their types too. Null: the built-in and
     /// pinned grammars only.
-    store: ?*installer.Store = null,
+    store: ?*Store = null,
 
-    pub fn init(gpa: Allocator, io: Io, table: *const languages.Table, path_env: []const u8) SystemProbe {
+    pub fn init(
+        gpa: Allocator,
+        io: Io,
+        table: *const languages.Table,
+        path_env: []const u8,
+    ) SystemProbe {
         return .{ .io = io, .table = table, .path_env = path_env, .scratch = .init(gpa) };
     }
 
@@ -136,14 +149,23 @@ pub const SystemProbe = struct {
                 defer _ = system.scratch.reset(.retain_capacity);
                 const arena = system.scratch.allocator();
                 // No memory for the probe: the tool counts as missing.
-                const resolved = lsp_config.of_path(arena, system.table, sample) catch |err| switch (err) {
+                const resolved = lsp_config.of_path(
+                    arena,
+                    system.table,
+                    sample,
+                ) catch |err| switch (err) {
                     error.OutOfMemory => return false,
                 };
                 const config = switch (resolved) {
                     .config => |config| config,
                     .missing => return false,
                 };
-                const found = lsp_config.find_program(arena, system.io, system.path_env, config.command[0]) catch |err| switch (err) {
+                const found = lsp_config.find_program(
+                    arena,
+                    system.io,
+                    system.path_env,
+                    config.command[0],
+                ) catch |err| switch (err) {
                     error.OutOfMemory => return false,
                 };
                 return found != null;
@@ -162,7 +184,19 @@ pub const FileType = struct {
 fn is_code(language: Language) bool {
     return switch (language) {
         .markdown, .json, .yaml, .toml => false,
-        .zig, .lua, .odin, .go, .python, .javascript, .typescript, .rust, .c, .cpp, .shell, .ruby => true,
+        .zig,
+        .lua,
+        .odin,
+        .go,
+        .python,
+        .javascript,
+        .typescript,
+        .rust,
+        .c,
+        .cpp,
+        .shell,
+        .ruby,
+        => true,
     };
 }
 
@@ -180,6 +214,7 @@ pub fn file_types(arena: Allocator, listing: []const u8) Allocator.Error![]const
         if (base.len == 0 or base[0] == '.') continue;
         const dot = std.mem.findScalarLast(u8, base, '.') orelse continue;
         const extension = base[dot..];
+        assert(extension[0] == '.');
         if (extension.len > EXTENSION_MAX) continue;
         const language = language_of(base) orelse continue;
         if (!is_code(language)) continue;
@@ -193,9 +228,14 @@ pub fn file_types(arena: Allocator, listing: []const u8) Allocator.Error![]const
             }
         } else {
             if (counts.items.len == TYPES_MAX) continue;
-            try counts.append(arena, .{ .extension = try arena.dupe(u8, lower), .language = language, .files = 1 });
+            try counts.append(
+                arena,
+                .{ .extension = try arena.dupe(u8, lower), .language = language, .files = 1 },
+            );
         }
     }
+    assert(counts.items.len <= TYPES_MAX);
+    assert(total <= files);
     var out: std.ArrayList(FileType) = .empty;
     for (counts.items) |count| {
         if (count.files * 100 < total * SHARE_MIN_PERCENT) continue;
@@ -222,6 +262,7 @@ pub fn section(arena: Allocator, types: []const FileType, probe: Probe) Allocato
         if (covered.items.len > 0) try out.print(arena, comptime tool.line(), .{covered.items});
     }
     if (out.items.len == 0) return "";
+    assert(out.items[out.items.len - 1] == '\n');
     return std.mem.concat(arena, u8, &.{ OPEN, out.items, CLOSE });
 }
 
@@ -267,16 +308,23 @@ pub const Block = struct {
         try block.sent.appendSlice(gpa, block.now.items);
         block.known.clearRetainingCapacity();
         try block.known.appendSlice(gpa, block.now.items);
+        assert(std.mem.eql(u8, block.sent.items, block.known.items));
     }
 
     /// The notice for a block the model does not know yet, in `arena`; null: none. `sent` is the
     /// codemode description the request sends: the pin keeps it on a tooling change, so a tool
     /// that covers a type now and whose codemode line `sent` lacks comes with that line.
-    pub fn notice(block: *Block, arena: Allocator, gpa: Allocator, sent: []const u8) Allocator.Error!?[]const u8 {
+    pub fn notice(
+        block: *Block,
+        arena: Allocator,
+        gpa: Allocator,
+        sent: []const u8,
+    ) Allocator.Error!?[]const u8 {
         if (std.mem.eql(u8, block.known.items, block.now.items)) return null;
         block.known.clearRetainingCapacity();
         try block.known.appendSlice(gpa, block.now.items);
         const now = block.now.items;
+        assert(std.mem.eql(u8, block.known.items, now));
         if (now.len == 0) return NOTICE_NONE;
         var out: std.ArrayList(u8) = .empty;
         try out.appendSlice(arena, NOTICE);
@@ -316,11 +364,16 @@ test "tooling: file types by share, the block per tool, and the notice on a chan
     try testing.expectEqualStrings(".lua", types[0].extension);
     try testing.expectEqualStrings(".sh", types[1].extension);
     try testing.expectEqualStrings(".zig", types[2].extension);
-    const probe: Probe = .{ .context = @ptrCast(@constCast(&none_state)), .covers = FakeProbe.covers };
+    const probe: Probe = .{
+        .context = @ptrCast(@constCast(&NONE_STATE)),
+        .covers = FakeProbe.covers,
+    };
     const text = try section(arena, types, probe);
     try testing.expectEqualStrings(OPEN ++
-        "Tree-sitter covers .lua .zig: outline, symbols, callers, refs and region work on these files.\n" ++
-        "LSP covers .zig: use lsp definitions/references/symbols to navigate these files.\n" ++ CLOSE, text);
+        "Tree-sitter covers .lua .zig: outline, symbols, callers, refs and region work on these " ++
+        "files.\n" ++
+        "LSP covers .zig: use lsp definitions/references/symbols to navigate these files.\n" ++
+        CLOSE, text);
     try testing.expectEqualStrings("", try section(arena, types, .none));
     try testing.expect(covers_any(types, probe, .lsp) and covers_any(types, probe, .tree_sitter));
     try testing.expect(!covers_any(types[0..2], probe, .lsp));
@@ -331,22 +384,44 @@ test "tooling: file types by share, the block per tool, and the notice on a chan
     try block.set(testing.allocator, text);
     try block.adopt(testing.allocator);
     const full = description.TS_LINE ++ description.LSP_LINE;
-    try testing.expectEqual(@as(?[]const u8, null), try block.notice(arena, testing.allocator, full));
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try block.notice(arena, testing.allocator, full),
+    );
     try block.set(testing.allocator, "");
-    try testing.expectEqualStrings(NOTICE_NONE, (try block.notice(arena, testing.allocator, full)).?);
-    try testing.expectEqual(@as(?[]const u8, null), try block.notice(arena, testing.allocator, full));
+    try testing.expectEqualStrings(
+        NOTICE_NONE,
+        (try block.notice(arena, testing.allocator, full)).?,
+    );
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try block.notice(arena, testing.allocator, full),
+    );
     try block.set(testing.allocator, text);
-    try testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ NOTICE, text }), (try block.notice(arena, testing.allocator, full)).?);
+    try testing.expectEqualStrings(
+        try std.mem.concat(arena, u8, &.{ NOTICE, text }),
+        (try block.notice(arena, testing.allocator, full)).?,
+    );
     // The sent description lacks the codemode lines of the tools that cover a type now.
     try block.set(testing.allocator, "");
     _ = try block.notice(arena, testing.allocator, "");
     try block.set(testing.allocator, text);
     const lines = description.TS_LINE["  ".len..] ++ description.LSP_LINE["  ".len..];
-    try testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ NOTICE, text, lines }), (try block.notice(arena, testing.allocator, "")).?);
+    try testing.expectEqualStrings(
+        try std.mem.concat(arena, u8, &.{ NOTICE, text, lines }),
+        (try block.notice(arena, testing.allocator, "")).?,
+    );
     try block.set(testing.allocator, "");
     _ = try block.notice(arena, testing.allocator, "");
     try block.set(testing.allocator, text);
-    try testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ NOTICE, text, std.mem.trimStart(u8, description.LSP_LINE, " ") }), (try block.notice(arena, testing.allocator, description.TS_LINE)).?);
+    try testing.expectEqualStrings(
+        try std.mem.concat(
+            arena,
+            u8,
+            &.{ NOTICE, text, std.mem.trimStart(u8, description.LSP_LINE, " ") },
+        ),
+        (try block.notice(arena, testing.allocator, description.TS_LINE)).?,
+    );
     // The sent block stays until a fresh prefix adopts.
     try testing.expectEqualStrings(text, block.sent.items);
 }
@@ -357,14 +432,22 @@ test "tooling: the system probe fills the block when a grammar or a server cover
     const arena = state.allocator();
     // The test binary stands in for an installed language server of zig.
     const program = try std.process.executablePathAlloc(testing.io, arena);
-    const layer = try std.fmt.allocPrint(arena, "[{{\"id\":\"zig\",\"lsp\":{{\"id\":\"zls\",\"command\":[{f}]}}}}]", .{std.json.fmt(program, .{})});
+    const layer = try arena.print(
+        "[{{\"id\":\"zig\",\"lsp\":{{\"id\":\"zls\",\"command\":[{f}]}}}}]",
+        .{std.json.fmt(program, .{})},
+    );
     const table = try languages.merge(arena, &.{layer});
     var system: SystemProbe = .init(testing.allocator, testing.io, &table, "");
     defer system.deinit();
-    const types = [_]FileType{ .{ .extension = ".lua", .language = .lua }, .{ .extension = ".zig", .language = .zig } };
+    const types = [_]FileType{
+        .{ .extension = ".lua", .language = .lua },
+        .{ .extension = ".zig", .language = .zig },
+    };
     try testing.expectEqualStrings(OPEN ++
-        "Tree-sitter covers .lua .zig: outline, symbols, callers, refs and region work on these files.\n" ++
-        "LSP covers .zig: use lsp definitions/references/symbols to navigate these files.\n" ++ CLOSE, try section(arena, &types, system.probe()));
+        "Tree-sitter covers .lua .zig: outline, symbols, callers, refs and region work on these " ++
+        "files.\n" ++
+        "LSP covers .zig: use lsp definitions/references/symbols to navigate these files.\n" ++
+        CLOSE, try section(arena, &types, system.probe()));
 }
 
 test "tooling: the system probe gives no block when no grammar and no server covers a type" {

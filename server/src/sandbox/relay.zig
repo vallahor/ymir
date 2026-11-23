@@ -17,7 +17,9 @@ const UnixAddress = Io.net.UnixAddress;
 const Stream = Io.net.Stream;
 const proxy = @import("proxy.zig");
 
-pub const USAGE = "usage: ymir-server net-relay --socket PATH --listen HTTP_PORT,SOCKS_PORT -- COMMAND [ARG...]\n";
+pub const USAGE =
+    "usage: ymir-server net-relay --socket PATH --listen HTTP_PORT,SOCKS_PORT -- COMMAND " ++
+    "[ARG...]\n";
 pub const EXIT_USAGE: u8 = 2;
 /// The exit code when the command does not start, as a shell gives.
 pub const EXIT_NOT_STARTED: u8 = 127;
@@ -48,7 +50,11 @@ pub fn parse(args: []const []const u8) ?Args {
         if (option == .@"--") {
             const command = args[index + 1 ..];
             if (command.len == 0 or command.len > COMMAND_WORDS_MAX) return null;
-            return .{ .socket = socket orelse return null, .ports = ports orelse return null, .command = command };
+            return .{
+                .socket = socket orelse return null,
+                .ports = ports orelse return null,
+                .command = command,
+            };
         }
         if (index + 1 >= args.len) return null;
         const value = args[index + 1];
@@ -82,9 +88,14 @@ pub const Failure = struct {
 /// The one line the shell's output gets when the relay did not open.
 pub fn write_warning(writer: *Io.Writer, failure: Failure) Io.Writer.Error!void {
     if (failure.port == 0) {
-        try writer.print("ymir sandbox: the network relay did not start ({s}): the allowlist network is closed (only the namespace loopback).\n", .{failure.cause});
+        try writer.print("ymir sandbox: the network relay did not start ({s}): the allowlist " ++
+            "network is closed (only the namespace loopback).\n", .{failure.cause});
     } else {
-        try writer.print("ymir sandbox: the network relay could not open 127.0.0.1:{d} ({s}): the allowlist network is closed (only the namespace loopback).\n", .{ failure.port, failure.cause });
+        try writer.print("ymir sandbox: the network relay could not open 127.0.0.1:{d} ({s}): " ++
+            "the allowlist network is closed (only the namespace loopback).\n", .{
+            failure.port,
+            failure.cause,
+        });
     }
 }
 
@@ -103,7 +114,9 @@ pub const Relay = struct {
     /// Listens on both ports of 127.0.0.1; both open, or neither. `socket` must outlive the
     /// relay.
     pub fn open(io: Io, socket: []const u8, ports: [2]u16) Opened {
-        const address = UnixAddress.init(socket) catch |err| return .{ .failed = .{ .port = 0, .cause = @errorName(err) } };
+        const address = UnixAddress.init(
+            socket,
+        ) catch |err| return .{ .failed = .{ .port = 0, .cause = @errorName(err) } };
         var servers: [2]Io.net.Server = undefined;
         for (ports, 0..) |port, index| {
             const local = IpAddress.parseIp4("127.0.0.1", port) catch unreachable;
@@ -201,12 +214,18 @@ fn loopback_up() void {
 pub fn run_command(io: Io, command: []const []const u8, err: *Io.Writer) Io.Writer.Error!u8 {
     assert(command.len > 0);
     var child = std.process.spawn(io, .{ .argv = command }) catch |spawn_error| {
-        try err.print("ymir-server net-relay: {s} did not start ({s})\n", .{ command[0], @errorName(spawn_error) });
+        try err.print(
+            "ymir-server net-relay: {s} did not start ({s})\n",
+            .{ command[0], @errorName(spawn_error) },
+        );
         return EXIT_NOT_STARTED;
     };
     const term = child.wait(io) catch |wait_error| {
         child.kill(io);
-        try err.print("ymir-server net-relay: the wait for {s} failed ({s})\n", .{ command[0], @errorName(wait_error) });
+        try err.print(
+            "ymir-server net-relay: the wait for {s} failed ({s})\n",
+            .{ command[0], @errorName(wait_error) },
+        );
         return 1;
     };
     return exit_code(term);
@@ -215,7 +234,10 @@ pub fn run_command(io: Io, command: []const []const u8, err: *Io.Writer) Io.Writ
 fn exit_code(term: std.process.Child.Term) u8 {
     return switch (term) {
         .exited => |code| code,
-        .signal => |signal| if (comptime builtin.os.tag == .windows) 1 else 128 +% @as(u8, @truncate(@backingInt(signal))),
+        .signal => |signal| if (comptime builtin.os.tag == .windows)
+            1
+        else
+            128 +% @as(u8, @truncate(@backingInt(signal))),
         .stopped, .unknown => 1,
     };
 }
@@ -252,7 +274,11 @@ const testing = std.testing;
 fn socket_path(io: Io, buffer: *[48]u8) []const u8 {
     var bytes: [8]u8 = undefined;
     io.random(&bytes);
-    return std.fmt.bufPrint(buffer, "/tmp/ymir-relay-{s}.sock", .{std.fmt.bytesToHex(bytes, .lower)}) catch unreachable;
+    return std.mem.print(
+        buffer,
+        "/tmp/ymir-relay-{s}.sock",
+        .{std.fmt.bytesToHex(bytes, .lower)},
+    ) catch unreachable;
 }
 
 /// Answers each line with `<tag> <line>` on `count` connections, as a stand-in for the proxy.
@@ -274,17 +300,31 @@ fn tag_serve(server: *Io.net.Server, io: Io, count: u32) void {
 }
 
 test "sandbox relay: the arguments" {
-    const args = parse(&.{ "--socket", "/run/p.sock", "--listen", "4100,4101", "--", "/bin/bash", "-s" }).?;
+    const args = parse(
+        &.{ "--socket", "/run/p.sock", "--listen", "4100,4101", "--", "/bin/bash", "-s" },
+    ).?;
     try testing.expectEqualStrings("/run/p.sock", args.socket);
     try testing.expectEqual(@as(u16, 4100), args.ports[0]);
     try testing.expectEqual(@as(u16, 4101), args.ports[1]);
     try testing.expectEqual(@as(usize, 2), args.command.len);
     try testing.expectEqual(@as(?Args, null), parse(&.{ "--socket", "/s", "--listen", "1,2" }));
-    try testing.expectEqual(@as(?Args, null), parse(&.{ "--socket", "/s", "--listen", "1,2", "--" }));
+    try testing.expectEqual(
+        @as(?Args, null),
+        parse(&.{ "--socket", "/s", "--listen", "1,2", "--" }),
+    );
     try testing.expectEqual(@as(?Args, null), parse(&.{ "--listen", "1,2", "--", "sh" }));
-    try testing.expectEqual(@as(?Args, null), parse(&.{ "--socket", "/s", "--listen", "0,2", "--", "sh" }));
-    try testing.expectEqual(@as(?Args, null), parse(&.{ "--socket", "/s", "--listen", "70000,2", "--", "sh" }));
-    try testing.expectEqual(@as(?Args, null), parse(&.{ "--socket", "/s", "--port", "1,2", "--", "sh" }));
+    try testing.expectEqual(
+        @as(?Args, null),
+        parse(&.{ "--socket", "/s", "--listen", "0,2", "--", "sh" }),
+    );
+    try testing.expectEqual(
+        @as(?Args, null),
+        parse(&.{ "--socket", "/s", "--listen", "70000,2", "--", "sh" }),
+    );
+    try testing.expectEqual(
+        @as(?Args, null),
+        parse(&.{ "--socket", "/s", "--port", "1,2", "--", "sh" }),
+    );
 }
 
 test "sandbox relay: both ports forward to the proxy socket" {
@@ -295,7 +335,10 @@ test "sandbox relay: both ports forward to the proxy socket" {
     var fake_proxy = try address.listen(io, .{});
     defer fake_proxy.deinit(io);
     // The test owns the file; a failed removal leaves only a stale name in /tmp.
-    defer std.Io.Dir.cwd().deleteFile(io, path) catch |err| std.log.debug("relay test: remove {s}: {t}", .{ path, err });
+    defer std.Io.Dir.cwd().deleteFile(
+        io,
+        path,
+    ) catch |err| std.log.debug("relay test: remove {s}: {t}", .{ path, err });
     var serving = try io.concurrent(tag_serve, .{ &fake_proxy, io, 2 });
     defer serving.cancel(io);
 
@@ -324,11 +367,23 @@ test "sandbox relay: both ports forward to the proxy socket" {
 test "sandbox relay: the command's exit code passes through" {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try testing.expectEqual(@as(u8, 7), try run_command(testing.io, &.{ "/bin/sh", "-c", "exit 7" }, &out.writer));
-    try testing.expectEqual(@as(u8, 0), try run_command(testing.io, &.{ "/bin/sh", "-c", "exit 0" }, &out.writer));
-    try testing.expectEqual(@as(u8, 128 + 15), try run_command(testing.io, &.{ "/bin/sh", "-c", "kill -TERM $$" }, &out.writer));
+    try testing.expectEqual(
+        @as(u8, 7),
+        try run_command(testing.io, &.{ "/bin/sh", "-c", "exit 7" }, &out.writer),
+    );
+    try testing.expectEqual(
+        @as(u8, 0),
+        try run_command(testing.io, &.{ "/bin/sh", "-c", "exit 0" }, &out.writer),
+    );
+    try testing.expectEqual(
+        @as(u8, 128 + 15),
+        try run_command(testing.io, &.{ "/bin/sh", "-c", "kill -TERM $$" }, &out.writer),
+    );
     try testing.expectEqual(@as(usize, 0), out.written().len);
-    try testing.expectEqual(EXIT_NOT_STARTED, try run_command(testing.io, &.{"/nonexistent/ymir-relay-command"}, &out.writer));
+    try testing.expectEqual(
+        EXIT_NOT_STARTED,
+        try run_command(testing.io, &.{"/nonexistent/ymir-relay-command"}, &out.writer),
+    );
     try testing.expect(std.mem.find(u8, out.written(), "did not start") != null);
 }
 
@@ -339,13 +394,30 @@ test "sandbox relay: a port that does not open gives the warning; the command st
     defer busy.deinit(io);
     const port = busy.socket.address.getPort();
     var listen_buffer: [16]u8 = undefined;
-    const listen = try std.fmt.bufPrint(&listen_buffer, "{d},{d}", .{ port, port });
+    const listen = try std.mem.print(&listen_buffer, "{d},{d}", .{ port, port });
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    const code = try run(io, &.{ "--socket", "/tmp/ymir-relay-unused.sock", "--listen", listen, "--", "/bin/sh", "-c", "exit 3" }, &out.writer);
+    const code = try run(
+        io,
+        &.{
+            "--socket",
+            "/tmp/ymir-relay-unused.sock",
+            "--listen",
+            listen,
+            "--",
+            "/bin/sh",
+            "-c",
+            "exit 3",
+        },
+        &out.writer,
+    );
     try testing.expectEqual(@as(u8, 3), code);
     var expected_buffer: [64]u8 = undefined;
-    try testing.expect(std.mem.find(u8, out.written(), try std.fmt.bufPrint(&expected_buffer, "could not open 127.0.0.1:{d} (", .{port})) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        out.written(),
+        try std.mem.print(&expected_buffer, "could not open 127.0.0.1:{d} (", .{port}),
+    ) != null);
     try testing.expect(std.mem.find(u8, out.written(), "the allowlist network is closed") != null);
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.written(), "\n"));
     // A bad usage starts nothing.

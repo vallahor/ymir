@@ -12,15 +12,15 @@ const host = @import("host.zig");
 const Host = host.Host;
 const store = @import("../store/store.zig");
 const db_module = @import("../workers/db.zig");
-const scheduler_module = @import("../workers/scheduler.zig");
+const Scheduler = @import("../workers/scheduler.zig");
 const risk_review = @import("../workers/risk_review.zig");
 const requests = @import("../workers/requests.zig");
-const prep_module = @import("../workers/prep.zig");
+const Prep = @import("../workers/prep.zig");
 const bell_module = @import("../workers/bell.zig");
 const run_module = @import("../workers/run.zig");
-const actor_module = @import("../workers/actor.zig");
+const Actor = @import("../workers/actor.zig");
 const wire = @import("../workers/wire.zig");
-const child_module = @import("../process/child.zig");
+const Child = @import("../process/child.zig");
 const paths = @import("../platform/paths.zig");
 const pin_module = @import("../workers/pin.zig");
 const cleanup_module = @import("../workers/cleanup.zig");
@@ -30,8 +30,6 @@ const limit_module = @import("../workers/limit.zig");
 const plugin_host = @import("../plugin/host.zig");
 const plugin_consent = @import("../plugin/consent.zig");
 const providers_descriptor = @import("../providers/descriptor.zig");
-
-const Scheduler = scheduler_module.Scheduler;
 const Run = run_module.Run;
 
 /// Rings one bell event drains at most.
@@ -40,14 +38,14 @@ const RINGS_PER_EVENT = 64;
 const BELL_PORTS_MAX = 16;
 const SLICE_NS: u64 = @as(u64, @intCast(bell_module.SLICE_MS)) * std.time.ns_per_ms;
 /// Worker runner processes at once over all projects: each project's run slots.
-pub const PROCS_MAX: u32 = host.PROJECTS_MAX * (actor_module.Config{}).slots_max;
+pub const PROCS_MAX: u32 = host.PROJECTS_MAX * (Actor.Config{}).slots_max;
 /// The longest stdout line of a worker runner that is kept: its end line has the agent's last text.
 const STDOUT_LINE_MAX: u32 = 256 * 1024;
 /// The stdout of a worker runner kept at once: its usage lines are taken as they come, its end
 /// line stays until it exits. A child with `stdout_flow` reads only while one more burst fits.
-const STDOUT_MAX: u32 = STDOUT_LINE_MAX + child_module.STDOUT_BURST_MAX;
+const STDOUT_MAX: u32 = STDOUT_LINE_MAX + Child.STDOUT_BURST_MAX;
 comptime {
-    std.debug.assert(STDOUT_MAX > child_module.STDOUT_BURST_MAX);
+    std.debug.assert(STDOUT_MAX > Child.STDOUT_BURST_MAX);
 }
 const STDERR_MAX: u32 = 16 * 1024;
 /// A killed worker runner gets this long to stop before the kill.
@@ -68,7 +66,7 @@ pub const Proc = struct {
     project: u32 = 0,
     run_id: [RUN_ID_MAX]u8 = undefined,
     run_id_len: u32 = 0,
-    child: child_module.Child = undefined,
+    child: Child = undefined,
     /// The start failed before a process; null: it did not fail (or did not start yet).
     start_failure: ?StartFailure = null,
     /// The kept stdout was one line too long: the rest of that line is dropped.
@@ -100,7 +98,7 @@ pub const Project = struct {
     index: u32 = 0,
     db: db_module.Db = undefined,
     scheduler: Scheduler = undefined,
-    prep: prep_module.Prep = undefined,
+    prep: Prep = undefined,
     cleaner: cleanup_module.Cleaner = undefined,
     heads: risk_review.HeadReads = undefined,
     backfill: host.session_index.BackfillJob = .{},
@@ -109,26 +107,33 @@ pub const Project = struct {
     exe_len: u32 = 0,
     /// The trusted and enabled plugins of the project root; their `limit` descriptors decide
     /// on the starts and usage of its runs. Open only with a state folder.
-    plugins: plugin_host.Host = undefined,
+    plugins: plugin_host = undefined,
     plugins_open: bool = false,
     limit_route: limit_module.PluginsRoute = undefined,
 
     /// The binary a worker runner of this project starts from.
     fn runner_exe(project: *const Project) []const u8 {
-        return if (project.exe_len > 0) project.exe[0..project.exe_len] else project.h.config.worker_exe;
+        return if (project.exe_len > 0)
+            project.exe[0..project.exe_len]
+        else
+            project.h.config.worker_exe;
     }
 };
 
-const RUNNERS: scheduler_module.Runners.VTable = .{ .spawn = spawn, .kill = kill };
+const RUNNERS: Scheduler.Runners.VTable = .{ .spawn = spawn, .kill = kill };
 
 /// Opens the bell and arms the slice timer. Without a bell, the slice alone reads the rows.
 pub fn start(h: *Host) void {
-    h.bell = bell_module.Bell.open(h.io) catch |err| no_bell: {
+    h.bell = bell_module.open(h.io) catch |err| no_bell: {
         std.log.warn("workers: the host bell did not open: {t}", .{err});
         break :no_bell null;
     };
     if (h.bell) |*bell| {
-        h.loop.watch_fd(bell.socket.handle, .{ .read = true }, host.token(.bell, 0, 0, 0)) catch |err| {
+        h.loop.watch_fd(
+            bell.socket.handle,
+            .{ .read = true },
+            host.token(.bell, 0, 0, 0),
+        ) catch |err| {
             std.log.warn("workers: the host bell is not watched: {t}", .{err});
         };
     }
@@ -141,7 +146,10 @@ pub fn stop(h: *Host) void {
     for (h.worker_procs) |*proc| proc_free(proc);
     for (h.workers) |*project| close(h, project);
     if (h.bell) |*bell| {
-        h.loop.unwatch_fd(bell.socket.handle) catch |err| std.log.warn("workers: the bell unwatch failed: {t}", .{err});
+        h.loop.unwatch_fd(bell.socket.handle) catch |err| std.log.warn(
+            "workers: the bell unwatch failed: {t}",
+            .{err},
+        );
         bell.close(h.io);
         h.bell = null;
     }
@@ -159,13 +167,26 @@ pub fn open(h: *Host, index: u32, create: bool) bool {
         std.log.warn("workers: project.db did not open: {t}", .{err});
         return false;
     }) orelse return false;
-    var prep = prep_module.Prep.init(h.gpa, h.io, .of_pool(h.pool), root, h.config.state_root, host.token(.worker_prep, index, 0, 0)) catch |err| {
+    var prep = Prep.init(
+        h.gpa,
+        h.io,
+        .of_pool(h.pool),
+        root,
+        h.config.state_root,
+        host.token(.worker_prep, index, 0, 0),
+    ) catch |err| {
         std.log.warn("workers: the preparer did not start: {t}", .{err});
         var unused = db;
         unused.close();
         return false;
     };
-    const cleaner = cleanup_module.Cleaner.init(h.gpa, h.io, .of_pool(h.pool), root, host.token(.worker_clean, index, 0, 0)) catch |err| {
+    const cleaner = cleanup_module.Cleaner.init(
+        h.gpa,
+        h.io,
+        .of_pool(h.pool),
+        root,
+        host.token(.worker_clean, index, 0, 0),
+    ) catch |err| {
         std.log.warn("workers: the cleaner did not start: {t}", .{err});
         prep.deinit();
         var unused = db;
@@ -199,11 +220,19 @@ pub fn open(h: *Host, index: u32, create: bool) bool {
         .notice = risk_review.hook(),
     });
     // Without its bell row the runners are not rung: the slice still reads their rows.
-    if (h.bell) |*bell| db_module.bell_put(db, bell.port(), requests.SCHEDULER_BELL, own_pid()) catch |err| {
+    if (h.bell) |*bell| db_module.bell_put(
+        db,
+        bell.port(),
+        requests.SCHEDULER_BELL,
+        own_pid(),
+    ) catch |err| {
         std.log.warn("workers: the host bell row was not written: {t}", .{err});
     };
     pin_exe(h, project, root);
-    if (project.scheduler.recover()) |_| {} else |err| std.log.warn("workers: the live runs were not recovered: {t}", .{err});
+    if (project.scheduler.recover()) |_| {} else |err| std.log.warn(
+        "workers: the live runs were not recovered: {t}",
+        .{err},
+    );
     serve(project);
     start_pending(h);
     return true;
@@ -237,16 +266,32 @@ fn pin_exe(h: *Host, project: *Project, root: []const u8) void {
     project.exe_len = 0;
     const exe = h.config.worker_exe;
     if (exe.len == 0) return;
-    const workers_dir = paths.project_file(h.gpa, .native, root, .state) catch return pin_failed(exe);
+    const workers_dir = paths.project_file(
+        h.gpa,
+        .native,
+        root,
+        .state,
+    ) catch return pin_failed(exe);
     defer h.gpa.free(workers_dir);
     const stat = std.Io.Dir.cwd().statFile(h.io, exe, .{}) catch return pin_failed(exe);
     var id_buffer: [128]u8 = undefined;
     const id = pin_module.build_id(&id_buffer, h.config.build, stat) catch return pin_failed(exe);
-    const pinned = pin_module.pin(h.io, &project.exe, workers_dir, exe, id, @intCast(@max(0, own_pid()))) catch return pin_failed(exe);
+    const pinned = pin_module.pin(
+        h.io,
+        &project.exe,
+        workers_dir,
+        exe,
+        id,
+        @intCast(@max(0, own_pid())),
+    ) catch return pin_failed(exe);
     project.exe_len = @intCast(pinned.len);
     if (h.bell == null) return;
     var ports_buffer: [2]u16 = undefined;
-    const ports = db_module.bell_ports(project.db, requests.SCHEDULER_BELL, &ports_buffer) catch return;
+    const ports = db_module.bell_ports(
+        project.db,
+        requests.SCHEDULER_BELL,
+        &ports_buffer,
+    ) catch return;
     if (ports.len == 1) _ = pin_module.prune(h.io, workers_dir, id);
 }
 
@@ -254,7 +299,10 @@ fn pin_failed(exe: []const u8) void {
     var buffer: [256]u8 = undefined;
     var stderr = std.Io.File.stderr().writerStreaming(std.Options.debug_io, &buffer);
     // stderr is the report: a failed write has nowhere else to go.
-    stderr.interface.print("ymir-server: the worker runner {s} was not pinned; workers start from it\n", .{exe}) catch |err| switch (err) {
+    stderr.interface.print(
+        "ymir-server: the worker runner {s} was not pinned; workers start from it\n",
+        .{exe},
+    ) catch |err| switch (err) {
         error.WriteFailed => return,
     };
     stderr.interface.flush() catch |err| switch (err) {
@@ -287,7 +335,10 @@ fn serve(project: *Project) void {
         std.log.warn("workers: the requests were not served: {t}", .{err});
         break :none 0;
     };
-    project.scheduler.check_mail() catch |err| std.log.warn("workers: the mail check failed: {t}", .{err});
+    project.scheduler.check_mail() catch |err| std.log.warn(
+        "workers: the mail check failed: {t}",
+        .{err},
+    );
     risk_review.step(&project.scheduler, &project.heads);
     if (served > 0) project.cleaner.kick();
     project.cleaner.sweep(&project.scheduler, project.scheduler.clock.wall_ms());
@@ -313,7 +364,10 @@ pub fn on_bell(h: *Host) void {
 pub fn on_slice(h: *Host) void {
     for (h.workers) |*project| {
         if (!project.open) continue;
-        project.scheduler.send(.tick) catch |err| std.log.warn("workers: the tick failed: {t}", .{err});
+        project.scheduler.send(.tick) catch |err| std.log.warn(
+            "workers: the tick failed: {t}",
+            .{err},
+        );
         project.prep.retry(&project.scheduler);
         serve(project);
     }
@@ -333,7 +387,10 @@ pub fn prepared(h: *Host, index: u32, token: host.Token) void {
     if (index >= h.workers.len) return;
     const project = &h.workers[index];
     if (!project.open or !project.prep.owns(token)) return;
-    project.prep.finish(&project.scheduler, token) catch |err| std.log.warn("workers: a prepared tree was not taken: {t}", .{err});
+    project.prep.finish(&project.scheduler, token) catch |err| std.log.warn(
+        "workers: a prepared tree was not taken: {t}",
+        .{err},
+    );
     start_pending(h);
 }
 
@@ -343,7 +400,10 @@ pub fn cleaned(h: *Host, index: u32, token: host.Token) void {
     const project = &h.workers[index];
     if (!project.open or !project.cleaner.owns(token)) return;
     // A lost result is checked again at a later sweep.
-    project.cleaner.finish(&project.scheduler, token) catch |err| std.log.warn("workers: a cleanup check was not taken: {t}", .{err});
+    project.cleaner.finish(&project.scheduler, token) catch |err| std.log.warn(
+        "workers: a cleanup check was not taken: {t}",
+        .{err},
+    );
 }
 
 /// A head read of project `index` came back from the pool: its held review moves on now.
@@ -400,18 +460,31 @@ pub const StartError = error{NoWorkers} || std.mem.Allocator.Error || Scheduler.
 
 /// Admits a run that session `session` starts with `task` (and `model`; empty: the default)
 /// in project `index`. The run id goes in `buffer`. `NoWorkers`: the project has no workers.
-pub fn start_run(h: *Host, index: u32, session: []const u8, task: []const u8, model: []const u8, plan: i64, step: u32, buffer: *[19]u8) StartError![]const u8 {
+pub fn start_run(
+    h: *Host,
+    index: u32,
+    session: []const u8,
+    task: []const u8,
+    model: []const u8,
+    plan: i64,
+    step: u32,
+    buffer: *[19]u8,
+) StartError![]const u8 {
     if (!open(h, index, true)) return error.NoWorkers;
     const project = &h.workers[index];
     var bytes: [8]u8 = undefined;
     h.io.random(&bytes);
-    const run_id = std.fmt.bufPrint(buffer, "yw_{x:0>16}", .{std.mem.readInt(u64, &bytes, .little)}) catch unreachable;
+    const run_id = std.mem.print(
+        buffer,
+        "yw_{x:0>16}",
+        .{std.mem.readInt(u64, &bytes, .little)},
+    ) catch unreachable;
     var run: Run = .{ .plan = plan, .step = step };
     // The scheduler takes the run, on an error too (a run it took then ends failed with cause
     // start); before that, it is freed here.
     var taken = false;
     defer if (!taken) run.deinit(h.gpa);
-    run.parent = try std.fmt.allocPrint(h.gpa, "sup:{s}", .{session});
+    run.parent = try h.gpa.print("sup:{s}", .{session});
     try run.set(h.gpa, "id", run_id);
     try run.set(h.gpa, "task", task);
     try run.set(h.gpa, "model", model);
@@ -431,9 +504,15 @@ fn open_plugins(h: *Host, project: *Project, root: []const u8) void {
     const arena = arena_state.allocator();
     const built_in = arena.alloc([]const u8, providers_descriptor.BUILT_IN.len) catch return;
     for (providers_descriptor.BUILT_IN, built_in) |provider, *id| id.* = provider.id;
-    const plugins_dir = std.fs.path.join(arena, &.{ h.config.state_root, plugin_host.PLUGINS_FOLDER }) catch return;
-    const store_path = std.fs.path.join(arena, &.{ h.config.state_root, plugin_consent.STORE_FILE }) catch return;
-    project.plugins = plugin_host.Host.init(h.gpa, h.io, .{
+    const plugins_dir = std.fs.path.join(
+        arena,
+        &.{ h.config.state_root, plugin_host.PLUGINS_FOLDER },
+    ) catch return;
+    const store_path = std.fs.path.join(
+        arena,
+        &.{ h.config.state_root, plugin_consent.STORE_FILE },
+    ) catch return;
+    project.plugins = plugin_host.init(h.gpa, h.io, .{
         .plugins_dir = plugins_dir,
         .store_path = store_path,
         .root = root,
@@ -459,7 +538,11 @@ fn publish_usage(context: *anyopaque, data: *const protocol.UsageData) void {
     if (data.session.len == 0) return;
     const w = h.begin();
     (struct {
-        fn build(host_ptr: *Host, out: *std.Io.Writer, usage: *const protocol.UsageData) codec.EncodeError!void {
+        fn build(
+            host_ptr: *Host,
+            out: *std.Io.Writer,
+            usage: *const protocol.UsageData,
+        ) codec.EncodeError!void {
             try out.writeAll(host.EVENT_PREFIX ++ "{\"session\":");
             try host.quote(out, usage.session);
             try out.writeAll(",\"type\":\"x-ymir/usage\",\"at\":");
@@ -668,13 +751,17 @@ fn spawn(context: *anyopaque, run: *const Run) void {
 /// A spawn that cannot even wait for its start ends at once (inside the scheduler's message).
 fn fail_now(project: *Project, run: *const Run, text: []const u8) void {
     const index = project.scheduler.actor.find(run.id) orelse return;
-    project.scheduler.send_end(.{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = .start, .@"error" = text } } } });
+    project.scheduler.send_end(.{ .turn_ended = .{
+        .run = index,
+        .end = .{ .failed = .{ .cause = .start, .@"error" = text } },
+    } });
 }
 
 fn kill(context: *anyopaque, run: *const Run) void {
     const project: *Project = @ptrCast(@alignCast(context));
     for (project.h.worker_procs) |*proc| {
-        if (proc.state == .free or proc.project != project.index or !std.mem.eql(u8, proc.id(), run.id)) continue;
+        if (proc.state == .free or proc.project != project.index or
+            !std.mem.eql(u8, proc.id(), run.id)) continue;
         switch (proc.state) {
             // Not started: nothing runs, and the actor already ended the run.
             .pending => proc.state = .free,
@@ -744,23 +831,40 @@ fn proc_start(h: *Host, proc: *Proc, slot: u32) void {
 
 /// `<exe> --run --worker --session RUN --cwd DIR --session-db FILE [--model M]`, with
 /// `YMIR_WORKER` and `YMIR_WORKERS_DIR` added to the host's worker environment.
-fn start_options(arena: std.mem.Allocator, h: *Host, project: *Project, run: *const Run) !child_module.Options {
+fn start_options(
+    arena: std.mem.Allocator,
+    h: *Host,
+    project: *Project,
+    run: *const Run,
+) !Child.Options {
     const root = h.projects.items[project.index].root;
     const run_folder = try paths.run_file(arena, .native, root, .run, run.id);
     try std.Io.Dir.cwd().createDirPath(h.io, run_folder);
     const session_db = try paths.join(arena, .native, &.{ run_folder, "session.db" });
-    const cwd = if (run.worktree and run.wt_path.len > 0) run.wt_path else if (run.cwd.len > 0) run.cwd else root;
+    const cwd = if (run.worktree and
+        run.wt_path.len > 0) run.wt_path else if (run.cwd.len > 0) run.cwd else root;
     var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(arena, &.{ project.runner_exe(), "--run", "--worker", "--session", run.id, "--cwd", cwd, "--session-db", session_db });
+    try argv.appendSlice(arena, &.{
+        project.runner_exe(),
+        "--run",
+        "--worker",
+        "--session",
+        run.id,
+        "--cwd",
+        cwd,
+        "--session-db",
+        session_db,
+    });
     if (run.model.len > 0) try argv.appendSlice(arena, &.{ "--model", run.model });
     var env: std.ArrayList([]const u8) = .empty;
     for (h.config.worker_env) |entry| {
-        if (std.mem.startsWith(u8, entry, "YMIR_WORKER=") or std.mem.startsWith(u8, entry, "YMIR_WORKERS_DIR=")) continue;
+        if (std.mem.startsWith(u8, entry, "YMIR_WORKER=") or
+            std.mem.startsWith(u8, entry, "YMIR_WORKERS_DIR=")) continue;
         try env.append(arena, entry);
     }
-    try env.append(arena, try std.fmt.allocPrint(arena, "YMIR_WORKER={s}", .{run.id}));
+    try env.append(arena, try arena.print("YMIR_WORKER={s}", .{run.id}));
     const state = try paths.project_file(arena, .native, root, .state);
-    try env.append(arena, try std.fmt.allocPrint(arena, "YMIR_WORKERS_DIR={s}", .{state}));
+    try env.append(arena, try arena.print("YMIR_WORKERS_DIR={s}", .{state}));
     return .{
         .argv = argv.items,
         .env = env.items,
@@ -794,46 +898,75 @@ fn finish(h: *Host, proc: *Proc) void {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     if (proc.start_failure) |failure| {
-        project.scheduler.send_end(.{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = .start, .@"error" = failure.text() } } } });
+        project.scheduler.send_end(.{ .turn_ended = .{
+            .run = index,
+            .end = .{ .failed = .{ .cause = .start, .@"error" = failure.text() } },
+        } });
         return;
     }
     const child = &proc.child;
     const end = child.end.?;
     if (end == .failed_start) {
-        project.scheduler.send_end(.{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = .start, .@"error" = "the worker runner did not start" } } } });
+        project.scheduler.send_end(.{ .turn_ended = .{ .run = index, .end = .{ .failed = .{
+            .cause = .start,
+            .@"error" = "the worker runner did not start",
+        } } } });
         return;
     }
     const output = child.stdout.data.items;
-    const msg: actor_module.Msg = if (wire.find_end(arena, output)) |line| switch (line.status) {
-        .completed => .{ .turn_ended = .{ .run = index, .end = .{ .done = line.text }, .usage = line.usage } },
+    const msg: Actor.Msg = if (wire.find_end(arena, output)) |line| switch (line.status) {
+        .completed => .{ .turn_ended = .{
+            .run = index,
+            .end = .{ .done = line.text },
+            .usage = line.usage,
+        } },
         // An interrupted turn is no cause by itself: a cancel ended the run already, so
         // here the agent went away, a death.
         .interrupted => interrupted: {
-            if (line.usage.calls > 0) project.scheduler.send(.{ .usage = .{ .run = index, .call = line.usage } }) catch |err| {
-                std.log.warn("workers: the last usage of run {d} was not taken: {t}", .{ index, err });
+            if (line.usage.calls > 0) project.scheduler.send(.{ .usage = .{
+                .run = index,
+                .call = line.usage,
+            } }) catch |err| {
+                std.log.warn(
+                    "workers: the last usage of run {d} was not taken: {t}",
+                    .{ index, err },
+                );
             };
             break :interrupted .{ .exited = .{ .run = index, .why = clip(line.text) } };
         },
-        .failed => .{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = run_module.cause_of_text(line.text, .provider), .@"error" = clip(line.text) } }, .usage = line.usage } },
+        .failed => .{ .turn_ended = .{ .run = index, .end = .{ .failed = .{
+            .cause = run_module.cause_of_text(line.text, .provider),
+            .@"error" = clip(line.text),
+        } }, .usage = line.usage } },
     } else if (wire.find_failed(arena, output)) |text|
-        .{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = .start, .@"error" = clip(text) } } } }
+        .{ .turn_ended = .{
+            .run = index,
+            .end = .{ .failed = .{ .cause = .start, .@"error" = clip(text) } },
+        } }
     else
         .{ .exited = .{ .run = index, .why = exit_why(arena, child) } };
     project.scheduler.send_end(msg);
 }
 
 /// Why a runner went away: "killed by signal N", then " · " and its last stderr line.
-fn exit_why(arena: std.mem.Allocator, child: *const child_module.Child) []const u8 {
+fn exit_why(arena: std.mem.Allocator, child: *const Child) []const u8 {
     const stderr = std.mem.trimEnd(u8, child.stderr.data.items, " \t\r\n");
-    const last = std.mem.trim(u8, stderr[if (std.mem.findLast(u8, stderr, "\n")) |at| at + 1 else 0..], " \t\r");
+    const last = std.mem.trim(
+        u8,
+        stderr[if (std.mem.findLast(u8, stderr, "\n")) |at| at + 1 else 0..],
+        " \t\r",
+    );
     return switch (child.end.?) {
         // Out of memory keeps what is known without a new text: the run still ends.
         .signaled => |signal| if (last.len > 0)
-            std.fmt.allocPrint(arena, "killed by signal {d} · {s}", .{ signal, clip(last) }) catch |err| switch (err) {
+            arena.print(
+                "killed by signal {d} · {s}",
+                .{ signal, clip(last) },
+            ) catch |err| switch (err) {
                 error.OutOfMemory => last,
             }
         else
-            std.fmt.allocPrint(arena, "killed by signal {d}", .{signal}) catch |err| switch (err) {
+            arena.print("killed by signal {d}", .{signal}) catch |err| switch (err) {
                 error.OutOfMemory => "",
             },
         else => clip(last),
@@ -852,13 +985,23 @@ fn take_usage(h: *Host, proc: *Proc) void {
         run: u32,
         pub fn call(sink: @This(), usage: run_module.Usage) void {
             if (usage.calls == 0) return;
-            sink.project.scheduler.send(.{ .usage = .{ .run = sink.run, .call = usage } }) catch |err| {
-                std.log.warn("workers: a usage line of run {d} was not taken: {t}", .{ sink.run, err });
+            sink.project.scheduler.send(.{ .usage = .{
+                .run = sink.run,
+                .call = usage,
+            } }) catch |err| {
+                std.log.warn(
+                    "workers: a usage line of run {d} was not taken: {t}",
+                    .{ sink.run, err },
+                );
             };
         }
     };
     const data = &child.stdout.data;
-    data.shrinkRetainingCapacity(wire.take_usage(data.items, &proc.skip_line, Sink{ .project = project, .run = index }));
+    const kept = wire.take_usage(Sink, data.items, &proc.skip_line, .{
+        .project = project,
+        .run = index,
+    });
+    data.shrinkRetainingCapacity(kept);
     // One line fills the capture and stdout waits: that line is not kept.
     if (child.stdout_paused and std.mem.findScalar(u8, data.items, '\n') == null) {
         data.clearRetainingCapacity();

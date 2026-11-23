@@ -572,11 +572,11 @@ fn memory_locator(rows: sqlite.Statement, buffer: *[MEMORY_ID_BYTES_MAX]u8) []co
     for (0..6) |column| {
         const value = rows.column_blob(@intCast(column));
         var prefix: [24]u8 = undefined;
-        hash.update(std.fmt.bufPrint(&prefix, "{d}:", .{value.len}) catch unreachable);
+        hash.update(std.mem.print(&prefix, "{d}:", .{value.len}) catch unreachable);
         hash.update(value);
     }
     const hex = std.fmt.bytesToHex(hash.finalResult(), .lower);
-    return std.fmt.bufPrint(buffer, "m1:{d}:{s}", .{ rows.column_int(0), &hex }) catch unreachable;
+    return std.mem.print(buffer, "m1:{d}:{s}", .{ rows.column_int(0), &hex }) catch unreachable;
 }
 
 /// The longest prefix of `text` of at most `bytes_max` bytes that ends on a codepoint boundary.
@@ -657,7 +657,7 @@ pub const TestHome = struct {
         var tmp = testing.tmpDir(.{});
         errdefer tmp.cleanup();
         var buffer: [256]u8 = undefined;
-        const relative = try std.fmt.bufPrint(&buffer, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+        const relative = try std.mem.print(&buffer, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
         const home = try paths.real_path(testing.allocator, testing.io, relative);
         errdefer testing.allocator.free(home);
         const layout = try paths.state_layout(
@@ -985,7 +985,7 @@ test "ymir db: memory keeps the latest key, exact originals, Unicode case, pins 
     // A superseded original stays readable by its exact id.
     const superseded = (try memory_original(db, arena, cwd, old_id, 0)).?;
     try testing.expect(superseded.entry.superseded);
-    try testing.expect(std.mem.indexOf(u8, superseded.page, "old-sqlite") != null);
+    try testing.expect(std.mem.find(u8, superseded.page, "old-sqlite") != null);
     try testing.expectEqual(superseded.total, superseded.next);
     // Only in its own cwd.
     try testing.expectEqual(
@@ -1094,7 +1094,7 @@ test "ymir db: memory fixture measurement: 20 bounded previews over 2001 rows" {
             .at = @intCast(i),
             .cwd = "/bench",
             .key = "",
-            .question = try std.fmt.bufPrint(&question, "q-{d}", .{i}),
+            .question = try std.mem.print(&question, "q-{d}", .{i}),
             .answer = "ordinary answer",
         }, "s");
     }

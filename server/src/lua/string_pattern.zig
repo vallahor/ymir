@@ -20,7 +20,8 @@ const STRING_MAX: usize = 16 << 20;
 
 /// A text-like table as its text.
 pub fn as_text(ev: *Eval, v: Value) Error!Value {
-    if (v.kind == .table and ev.o.tables.items(.meta)[@backingInt(v.u.t)] == .text) return meta.tostring_value(ev, v);
+    if (v.kind == .table and
+        ev.o.tables.items(.meta)[@backingInt(v.u.t)] == .text) return meta.tostring_value(ev, v);
     return v;
 }
 
@@ -46,16 +47,45 @@ const ReCall = struct {
 
 /// The regex request; the result as a list of values. repl: a string value
 /// or nil.
-fn re_call(ev: *Eval, op: u8, kind: Kind, sv: Value, pv: Value, repl: Value, flags: Value, init: Value, n: Value, last: Value) Error!ReCall {
+fn re_call(
+    ev: *Eval,
+    op: u8,
+    kind: Kind,
+    sv: Value,
+    pv: Value,
+    repl: Value,
+    flags: Value,
+    init: Value,
+    n: Value,
+    last: Value,
+) Error!ReCall {
+    assert(op == 'g' or op == 'G' or op == 's' or op == 'l');
     var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
     var sx = sv;
     var px = pv;
-    if (sx.kind == .int or sx.kind == .float) sx = try value.str_copy(&ev.o, ev.arena, value.basic_tostring(&ev.o, &buf, sx));
-    if (px.kind == .int or px.kind == .float) px = try value.str_copy(&ev.o, ev.arena, value.basic_tostring(&ev.o, &buf, px));
+    if (sx.kind == .int or sx.kind == .float) sx = try value.str_copy(
+        &ev.o,
+        ev.arena,
+        value.basic_tostring(&ev.o, &buf, sx),
+    );
+    if (px.kind == .int or px.kind == .float) px = try value.str_copy(
+        &ev.o,
+        ev.arena,
+        value.basic_tostring(&ev.o, &buf, px),
+    );
     if (sx.kind != .string or px.kind != .string) {
-        return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "subject and pattern must be strings, got {s} and {s}", .{ value.type_name(sx), value.type_name(px) }));
+        return eval.throw(
+            ev,
+            try ev.arena.print(
+                "subject and pattern must be strings, got {s} and {s}",
+                .{ value.type_name(sx), value.type_name(px) },
+            ),
+        );
     }
-    if (flags.kind != .nil and flags.kind != .string) return eval.throw(ev, "flags must be a string of i (ignore case), m (per line), x (ignore spaces)");
+    if (flags.kind != .nil and flags.kind != .string) return eval.throw(
+        ev,
+        "flags must be a string of i (ignore case), m (per line), x (ignore spaces)",
+    );
     // every text first: a conversion appends to the byte store, so slices come after
     const init_v = try arg_text(ev, init);
     const n_v = try arg_text(ev, n);
@@ -109,6 +139,8 @@ fn sub_bytes(ev: *Eval, sv: Value, i: i64, j: i64) Error!Value {
     const n: i64 = @intCast(s.len);
     const l: i64 = if (i > 0) i else if (i == 0) 1 else if (i < -n) 1 else n + i + 1;
     const e: i64 = if (j > n) n else if (j >= 0) j else if (j < -n) 0 else n + j + 1;
+    assert(l >= 1);
+    assert(e <= n);
     if (l > e) return value.str_copy(&ev.o, ev.arena, "");
     return value.str_copy(&ev.o, ev.arena, s[@intCast(l - 1)..@intCast(e)]);
 }
@@ -116,6 +148,8 @@ fn sub_bytes(ev: *Eval, sv: Value, i: i64, j: i64) Error!Value {
 /// The captures of match k of a batch (the whole match when none).
 fn captures(ev: *Eval, s: Value, r: []const Value, k: usize) Error![]const Value {
     const g: usize = @intCast(ri(r, 1));
+    // the whole match is a group
+    assert(g >= 1);
     const base = 2 + k * 2 * g;
     if (g == 1) {
         const out = try ev.arena.alloc(Value, 1);
@@ -162,7 +196,18 @@ fn gmatch_step(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     if (st[GM_K].u.i >= count and count > 0 and st[st.len - 1].u.i == 1) {
         const e = batch_end(st[GM_BATCH..], count);
         const kind: Kind = if (st[GM_KIND].u.i == 0) .lua else .regex;
-        const nr = try re_call(ev, 'g', kind, st[GM_S], st[GM_P], NIL, st[GM_FLAGS], value.int_value(e + 1), NIL, value.int_value(e));
+        const nr = try re_call(
+            ev,
+            'g',
+            kind,
+            st[GM_S],
+            st[GM_P],
+            NIL,
+            st[GM_FLAGS],
+            value.int_value(e + 1),
+            NIL,
+            value.int_value(e),
+        );
         const next = try ev.arena.alloc(Value, GM_BATCH + nr.r.len);
         @memcpy(next[0..GM_BATCH], st[0..GM_BATCH]);
         @memcpy(next[GM_BATCH..], nr.r);
@@ -197,7 +242,15 @@ fn re_gmatch(ev: *Eval, kind: Kind, s: Value, p: Value, flags_in: Value) Error![
     return lib.ret1(ev, it);
 }
 
-fn re_gsub(ev: *Eval, kind: Kind, s: Value, p: Value, repl: Value, n: Value, flags: Value) Error![]const Value {
+fn re_gsub(
+    ev: *Eval,
+    kind: Kind,
+    s: Value,
+    p: Value,
+    repl: Value,
+    n: Value,
+    flags: Value,
+) Error![]const Value {
     switch (repl.kind) {
         .string, .int, .float => {
             const rs = try meta.tostring_value(ev, repl);
@@ -229,11 +282,22 @@ fn re_gsub(ev: *Eval, kind: Kind, s: Value, p: Value, repl: Value, n: Value, fla
             };
             if (v.kind == .int or v.kind == .float) v = try meta.tostring_value(ev, v);
             if (value.truthy(v) and v.kind != .string) {
-                return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "invalid replacement value (a {s})", .{value.type_name(v)}));
+                return eval.throw(
+                    ev,
+                    try ev.arena.print("invalid replacement value (a {s})", .{value.type_name(v)}),
+                );
             }
             const base = 2 + k * 2 * @as(usize, @intCast(ri(r, 1)));
-            try b.appendSlice(ev.arena, value.as_str(&ev.o, try sub_bytes(ev, str, pos + 1, ri(r, base))));
-            const piece = if (value.truthy(v)) v else try sub_bytes(ev, str, ri(r, base) + 1, ri(r, base + 1));
+            try b.appendSlice(
+                ev.arena,
+                value.as_str(&ev.o, try sub_bytes(ev, str, pos + 1, ri(r, base))),
+            );
+            const piece = if (value.truthy(v)) v else try sub_bytes(
+                ev,
+                str,
+                ri(r, base) + 1,
+                ri(r, base + 1),
+            );
             try b.appendSlice(ev.arena, value.as_str(&ev.o, piece));
             pos = ri(r, base + 1);
         }
@@ -261,12 +325,21 @@ fn re_gsub(ev: *Eval, kind: Kind, s: Value, p: Value, repl: Value, n: Value, fla
 
 /// The regex-escape guard of a Lua pattern, then the call; an error gets
 /// the function's prefix at the caller's line.
-fn re_wrap(ev: *Eval, comptime prefix: []const u8, op: Op, kind: Kind, args: []const Value) Error![]const Value {
+fn re_wrap(
+    ev: *Eval,
+    comptime prefix: []const u8,
+    op: Op,
+    kind: Kind,
+    args: []const Value,
+) Error![]const Value {
     if (kind == .lua) {
         const p = lib.arg(args, 1);
         if (p.kind == .string) {
             if (cm_regex.regex_escape(value.as_str(&ev.o, p))) |esc| {
-                return eval.throw_at_caller(ev, try cm_regex.regex_escape_text(ev.arena, prefix, esc));
+                return eval.throw_at_caller(
+                    ev,
+                    try cm_regex.regex_escape_text(ev.arena, prefix, esc),
+                );
             }
         }
     }
@@ -278,7 +351,11 @@ fn re_wrap(ev: *Eval, comptime prefix: []const u8, op: Op, kind: Kind, args: []c
         if (err != error.LuaError or ev.unsupported) return err;
         try eval.check_stop(ev, 0);
         const e = value.as_str(&ev.o, try meta.tostring_value(ev, ev.err));
-        const hint = if (std.mem.find(u8, e, "invalid use of '%' in replacement") != null) "; for a literal replacement use string.replace(s, old, new)" else "";
+        const hint = if (std.mem.find(
+            u8,
+            e,
+            "invalid use of '%' in replacement",
+        ) != null) "; for a literal replacement use string.replace(s, old, new)" else "";
         return eval.throw_at_caller(ev, try std.mem.concat(ev.arena, u8, &.{ prefix, e, hint }));
     };
     return r;
@@ -318,9 +395,11 @@ fn lines_step(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     const vals = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
     const s = value.as_str(&ev.o, vals[0]);
     const start: usize = @intCast(vals[1].u.i);
+    assert(start >= 1);
     if (start > s.len) return lib.ret1(ev, NIL);
     var last = start;
     while (last <= s.len and s[last - 1] != '\n') last += 1;
+    assert(last >= start);
     var finish = last - 1;
     if (last <= s.len and finish >= start and s[finish - 1] == '\r') finish -= 1;
     const line = if (finish >= start) s[start - 1 .. finish] else "";
@@ -332,7 +411,13 @@ pub fn lib_lines(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value 
     _ = f;
     const s = try as_text(ev, lib.arg(args, 0));
     if (s.kind != .string) {
-        return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "string.lines: a string is required, got {s}", .{value.type_name(s)}));
+        return eval.throw(
+            ev,
+            try ev.arena.print(
+                "string.lines: a string is required, got {s}",
+                .{value.type_name(s)},
+            ),
+        );
     }
     const it = try lib.builtin(ev, "?", lines_step);
     const vals = try ev.arena.alloc(Value, 2);
@@ -358,10 +443,17 @@ pub fn lib_trim(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     const from_lua = ev.builtin_lua;
     const s = try as_text(ev, lib.arg(args, 0));
     if (!text_like(s)) {
-        return registry_fail(ev, from_lua, try std.fmt.allocPrint(ev.arena, "string.trim(s): s is a string, got {s}", .{value.type_name(s)}));
+        return registry_fail(
+            ev,
+            from_lua,
+            try ev.arena.print("string.trim(s): s is a string, got {s}", .{value.type_name(s)}),
+        );
     }
     const t = value.as_str(&ev.o, try meta.tostring_value(ev, s));
-    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, std.mem.trim(u8, t, " \t\n\x0b\x0c\r")));
+    return lib.ret1(
+        ev,
+        try value.str_copy(&ev.o, ev.arena, std.mem.trim(u8, t, " \t\n\x0b\x0c\r")),
+    );
 }
 
 /// S with every old as new, plain text; the text and the count.
@@ -372,7 +464,14 @@ pub fn lib_replace(ev: *Eval, args: []const Value, f: FuncId) Error![]const Valu
     const old = lib.arg(args, 1);
     const new = lib.arg(args, 2);
     if (!text_like(s) or old.kind != .string or !text_like(new)) {
-        return registry_fail(ev, from_lua, try std.fmt.allocPrint(ev.arena, "string.replace(s, old, new): s, old and new are strings, got {s}, {s} and {s}", .{ value.type_name(s), value.type_name(old), value.type_name(new) }));
+        return registry_fail(
+            ev,
+            from_lua,
+            try ev.arena.print(
+                "string.replace(s, old, new): s, old and new are strings, got {s}, {s} and {s}",
+                .{ value.type_name(s), value.type_name(old), value.type_name(new) },
+            ),
+        );
     }
     const sv = try meta.tostring_value(ev, s);
     const wv = try meta.tostring_value(ev, new);
@@ -388,11 +487,24 @@ pub fn lib_replace(ev: *Eval, args: []const Value, f: FuncId) Error![]const Valu
     while (std.mem.find(u8, str_s[i..], o)) |k| {
         size += k + w.len;
         if (size > STRING_MAX) {
-            return registry_fail(ev, from_lua, try std.fmt.allocPrint(ev.arena, "string.replace: the result passes {s} at replacement {d}; replace in parts: {s}", .{ try cm_regex.size_text(ev.arena, STRING_MAX), n + 1, try cm_regex.parts_hint(ev.arena, str_s.len) }));
+            return registry_fail(
+                ev,
+                from_lua,
+                try ev.arena.print(
+                    "string.replace: the result passes {s} at replacement {d}; replace in " ++
+                        "parts: {s}",
+                    .{
+                        try cm_regex.size_text(ev.arena, STRING_MAX),
+                        n + 1,
+                        try cm_regex.parts_hint(ev.arena, str_s.len),
+                    },
+                ),
+            );
         }
         try b.appendSlice(ev.arena, str_s[i .. i + k]);
         try b.appendSlice(ev.arena, w);
         i += k + o.len;
+        assert(i <= str_s.len);
         n += 1;
     }
     try b.appendSlice(ev.arena, str_s[i..]);

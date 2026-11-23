@@ -142,14 +142,19 @@ pub const GrantSink = struct {
 /// it is.
 pub const PolicySink = struct {
     context: ?*anyopaque = null,
-    swap_fn: ?*const fn (context: ?*anyopaque, stack: *const settings_layers.Stack, mode_written: bool) error{OutOfMemory}!void = null,
+    swap_fn: ?*const fn (context: ?*anyopaque, stack: *const settings_layers
+        .Stack, mode_written: bool) error{OutOfMemory}!void = null,
 
     pub const none: PolicySink = .{};
 
     /// Builds the policy of `stack` and puts it in force; on failure the old policy stays.
     /// `mode_written`: a settings write named `mode`, so the merged `mode` setting replaces the
     /// mode that the start took from the environment (YMIR_SECURITY).
-    pub fn swap(sink: PolicySink, stack: *const settings_layers.Stack, mode_written: bool) error{OutOfMemory}!void {
+    pub fn swap(
+        sink: PolicySink,
+        stack: *const settings_layers.Stack,
+        mode_written: bool,
+    ) error{OutOfMemory}!void {
         const swap_fn = sink.swap_fn orelse return;
         return swap_fn(sink.context, stack, mode_written);
     }
@@ -231,11 +236,14 @@ pub const Agent = struct {
         /// The model of the next turn: the `model` setting in force as `provider/id`, empty
         /// when none is set. The runner calls it before each `prompt`; null: the agent keeps
         /// its own model.
-        select_model: ?*const fn (context: *anyopaque, model: []const u8) error{OutOfMemory}!void = null,
+        select_model: ?*const fn (context: *anyopaque, model: []const u8) error{OutOfMemory}!void =
+            null,
         /// The models that the agent lists, in `arena`; null: none.
-        models: ?*const fn (context: *anyopaque, arena: std.mem.Allocator) error{OutOfMemory}![]const Model = null,
+        models: ?*const fn (context: *anyopaque, arena: std.mem
+            .Allocator) error{OutOfMemory}![]const Model = null,
         /// The agent can run `model` (`provider/id`); null: only a listed model.
-        usable: ?*const fn (context: *anyopaque, arena: std.mem.Allocator, model: []const u8) error{OutOfMemory}!bool = null,
+        usable: ?*const fn (context: *anyopaque, arena: std.mem
+            .Allocator, model: []const u8) error{OutOfMemory}!bool = null,
         /// The model that the agent is set to run (`provider/id`), also one that it cannot
         /// run; empty: none. Null: the model of `stats`.
         selected: ?*const fn (context: *anyopaque) []const u8 = null,
@@ -244,7 +252,8 @@ pub const Agent = struct {
         capture: ?*const fn (context: *anyopaque) i64 = null,
         /// The `x-ymir/payload` value of the last request, in `arena`. Null: the agent sends
         /// no requests, so the value says that none went out.
-        payload: ?*const fn (context: *anyopaque, arena: std.mem.Allocator) error{OutOfMemory}![]const u8 = null,
+        payload: ?*const fn (context: *anyopaque, arena: std.mem
+            .Allocator) error{OutOfMemory}![]const u8 = null,
         /// A hidden text for the model's next request (a skill's text): no turn and no user
         /// item. Null: the agent sends no requests, so it drops the text.
         notice: ?*const fn (context: *anyopaque, text: []const u8) error{OutOfMemory}!void = null,
@@ -284,7 +293,11 @@ pub const Agent = struct {
         return models_fn(agent.context, arena);
     }
 
-    pub fn usable(agent: Agent, arena: std.mem.Allocator, model: []const u8) error{OutOfMemory}!bool {
+    pub fn usable(
+        agent: Agent,
+        arena: std.mem.Allocator,
+        model: []const u8,
+    ) error{OutOfMemory}!bool {
         if (agent.vtable.usable) |usable_fn| return usable_fn(agent.context, arena, model);
         return listed(try agent.models(arena), model);
     }
@@ -298,7 +311,7 @@ pub const Agent = struct {
         }
         const of = agent.stats();
         if (of.provider.len == 0 or of.model.len == 0) return "";
-        return std.fmt.allocPrint(arena, "{s}/{s}", .{ of.provider, of.model });
+        return arena.print("{s}/{s}", .{ of.provider, of.model });
     }
 
     pub fn capture(agent: Agent) i64 {
@@ -323,7 +336,8 @@ pub const Agent = struct {
 pub fn listed(list: []const Model, model: []const u8) bool {
     const slash = std.mem.findScalar(u8, model, '/') orelse return false;
     for (list) |entry| {
-        if (std.mem.eql(u8, entry.provider, model[0..slash]) and std.mem.eql(u8, entry.id, model[slash + 1 ..])) return true;
+        if (std.mem.eql(u8, entry.provider, model[0..slash]) and
+            std.mem.eql(u8, entry.id, model[slash + 1 ..])) return true;
     }
     return false;
 }
@@ -388,7 +402,16 @@ pub const FakeAgent = struct {
         return .{ .context = fake, .vtable = &vtable };
     }
 
-    const vtable: Agent.VTable = .{ .prompt = prompt, .steer = steer, .abort = abort, .next = next, .answer = answer, .stats = stats, .select_model = select_model, .capture = capture };
+    const vtable: Agent.VTable = .{
+        .prompt = prompt,
+        .steer = steer,
+        .abort = abort,
+        .next = next,
+        .answer = answer,
+        .stats = stats,
+        .select_model = select_model,
+        .capture = capture,
+    };
 
     fn capture(context: *anyopaque) i64 {
         const fake: *FakeAgent = @ptrCast(@alignCast(context));
@@ -617,7 +640,10 @@ test "fake agent: the scripted tool call meets the gate" {
     fake.gate = gate.of();
     try agent.prompt("go");
     try testing.expect(agent.next().? == .message_start);
-    try testing.expectEqualStrings("fake tool refused: deny file.write out.txt", agent.next().?.delta);
+    try testing.expectEqualStrings(
+        "fake tool refused: deny file.write out.txt",
+        agent.next().?.delta,
+    );
     _ = agent.next();
     try testing.expect(agent.next().? == .done);
 

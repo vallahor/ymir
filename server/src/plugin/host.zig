@@ -8,6 +8,9 @@
 //!
 //! A reload loads, registers and publishes every selected plugin as one set: when one step
 //! fails, the old set and its loaded plugins stay. Inspect and disable run no plugin code.
+
+const Host = @This();
+
 const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
@@ -17,19 +20,33 @@ const sqlite = @import("../store/sqlite.zig");
 const store = @import("../store/store.zig");
 const consent = @import("consent.zig");
 const manifest_module = @import("manifest.zig");
-const package_module = @import("package.zig");
-const registry_module = @import("registry.zig");
+const Package = @import("package.zig");
+const Registry = @import("registry.zig");
 const descriptor_module = @import("descriptor.zig");
-const invoke_module = @import("invoke.zig");
-const lua_plugin = @import("lua_plugin.zig");
+const Plugin = @import("invoke.zig");
+const LuaPlugin = @import("lua_plugin.zig");
 const service_module = @import("service.zig");
+const Outcome = Plugin.Outcome;
 
-const Package = package_module.Package;
-const Registry = registry_module.Registry;
-const Outcome = invoke_module.Outcome;
+gpa: Allocator,
+io: Io,
+plugins_dir: []u8,
+store_path: [:0]u8,
+root: []u8,
+/// The harness a Lua plugin's `ymir.call` reaches; null: the call is refused.
+harness: ?LuaPlugin.Harness = null,
+services: ?service_module.Services,
+registry: Registry,
+/// The loaded packages of the published set, in plugin id order. The slice never moves
+/// while it is published: a reload makes a new one.
+active: []Package = &.{},
+/// Active plugins the user disabled since the last reload: their calls are refused.
+revoked: std.StaticBitSet(PLUGINS_MAX) = .empty,
+/// Calls, controls and reloads take turns: a plugin's evaluator runs one call at a time.
+mutex: Io.Mutex = .init,
 
 pub const PLUGINS_FOLDER = "plugins";
-const PLUGINS_MAX = registry_module.PLUGINS_MAX;
+const PLUGINS_MAX = Registry.PLUGINS_MAX;
 /// The most bytes of one file of a package (a native library is the largest).
 pub const FILE_BYTES_MAX: u32 = 256 << 20;
 /// A fingerprint: the SHA-256 of the package content, in lower-case hex.
@@ -62,7 +79,8 @@ pub const Found = struct {
     @"error": []const u8 = "",
 
     fn selected(found: Found) bool {
-        return found.@"error".len == 0 and found.trusted and found.enabled and found.roles.? != .client;
+        return found.@"error".len == 0 and found.trusted and found.enabled and
+            found.roles.? != .client;
     }
 };
 
@@ -87,9 +105,23 @@ pub const InstallError = error{
     PackagePublish,
 };
 /// Why a trust, enable, disable or configuration change is refused.
-pub const ChangeError = error{ ConfigInvalid, IdInvalid, StoreOpen, StoreBusy, StoreRead, PluginUnusable, ContentUnreadable, TrustMissing, ConsentWrite, ConsentCommit };
+pub const ChangeError = error{
+    ConfigInvalid,
+    IdInvalid,
+    StoreOpen,
+    StoreBusy,
+    StoreRead,
+    PluginUnusable,
+    ContentUnreadable,
+    TrustMissing,
+    ConsentWrite,
+    ConsentCommit,
+};
 /// Why a reload is refused: a step of one plugin, or the publish of the set.
-pub const ReloadError = error{ PluginFolderOpen, RegisterRefused } || package_module.LoadError || registry_module.PublishError;
+pub const ReloadError = error{
+    PluginFolderOpen,
+    RegisterRefused,
+} || Package.LoadError || Registry.PublishError;
 pub const Error = InstallError || ChangeError || ReloadError;
 
 /// The detail of a refusal.
@@ -99,8 +131,8 @@ pub const Diagnostics = struct {
     /// The refusal line of a step below: the manifest, the package state or the registration;
     /// or the error name of a store that does not open.
     cause: []const u8 = "",
-    package: package_module.Diagnostics = .{},
-    publish: registry_module.Diagnostics = .{},
+    package: Package.Diagnostics = .{},
+    publish: Registry.Diagnostics = .{},
 };
 
 /// The refusal line of `err`, in `arena`.
@@ -108,31 +140,34 @@ pub fn describe(arena: Allocator, err: Error, diagnostics: Diagnostics) Allocato
     const d = diagnostics;
     return switch (err) {
         error.InstallUnsupported => "plugin packages do not install on Windows yet",
-        error.SourceOpen => std.fmt.allocPrint(arena, "{s}: the folder does not open", .{d.subject}),
+        error.SourceOpen => arena.print("{s}: the folder does not open", .{d.subject}),
         error.SourceRefused, error.PluginUnusable => d.cause,
         error.FolderMake => "the plugin folder cannot be made",
         error.FolderRead => "the plugin folder cannot be read",
-        error.FolderNotFolder => std.fmt.allocPrint(arena, "{s} is not a folder (a link is refused)", .{d.subject}),
+        error.FolderNotFolder => arena.print(
+            "{s} is not a folder (a link is refused)",
+            .{d.subject},
+        ),
         error.FolderOpen => "the plugin folder does not open",
-        error.AlreadyInstalled => std.fmt.allocPrint(arena, "the plugin {s} is already installed", .{d.subject}),
+        error.AlreadyInstalled => arena.print("the plugin {s} is already installed", .{d.subject}),
         error.StageMake => "the install stage cannot be made",
         error.StageOpen => "the install stage does not open",
         error.ManifestWrite => "the manifest cannot be written",
-        error.FileRead => std.fmt.allocPrint(arena, "{s} is not readable or over 256 MiB", .{d.subject}),
-        error.FileFolder => std.fmt.allocPrint(arena, "{s} cannot be made", .{d.subject}),
-        error.FileWrite => std.fmt.allocPrint(arena, "{s} cannot be written", .{d.subject}),
+        error.FileRead => arena.print("{s} is not readable or over 256 MiB", .{d.subject}),
+        error.FileFolder => arena.print("{s} cannot be made", .{d.subject}),
+        error.FileWrite => arena.print("{s} cannot be written", .{d.subject}),
         error.PackagePublish => "the package cannot be published",
         error.ConfigInvalid => "the configuration is not one JSON object of at most 1 MiB",
         error.IdInvalid => "the plugin id is not valid",
-        error.StoreOpen => std.fmt.allocPrint(arena, "the plugin consent store does not open: {s}", .{d.cause}),
+        error.StoreOpen => arena.print("the plugin consent store does not open: {s}", .{d.cause}),
         error.StoreBusy => "the plugin consent store is busy",
         error.StoreRead => "the plugin consent store cannot be read",
         error.ContentUnreadable => "the package content cannot be read",
         error.TrustMissing => "enable needs the trust of the current plugin content",
         error.ConsentWrite => "the plugin consent cannot be written",
         error.ConsentCommit => "the plugin consent cannot be committed",
-        error.PluginFolderOpen => std.fmt.allocPrint(arena, "plugin {s}: the folder does not open", .{d.subject}),
-        error.RegisterRefused => std.fmt.allocPrint(arena, "plugin {s}: {s}", .{ d.subject, d.cause }),
+        error.PluginFolderOpen => arena.print("plugin {s}: the folder does not open", .{d.subject}),
+        error.RegisterRefused => arena.print("plugin {s}: {s}", .{ d.subject, d.cause }),
         error.PluginsMax,
         error.DescriptorsMax,
         error.PluginTwice,
@@ -140,384 +175,519 @@ pub fn describe(arena: Allocator, err: Error, diagnostics: Diagnostics) Allocato
         error.ProviderBuiltIn,
         error.ProviderTwice,
         error.DescriptorTwice,
-        => |publish_error| registry_module.describe(arena, publish_error, d.publish),
-        else => |load_error| std.fmt.allocPrint(arena, "plugin {s}: {s}", .{ d.subject, try package_module.describe(arena, load_error, d.package) }),
+        => |publish_error| Registry.describe(arena, publish_error, d.publish),
+        else => |load_error| arena.print(
+            "plugin {s}: {s}",
+            .{ d.subject, try Package.describe(arena, load_error, d.package) },
+        ),
     };
 }
 
 /// Fills `diagnostics` with `detail` and gives `err` back.
-fn refuse(diagnostics: ?*Diagnostics, detail: Diagnostics, err: anytype) @TypeOf(err) {
+fn refuse(
+    comptime Failure: type,
+    diagnostics: ?*Diagnostics,
+    detail: Diagnostics,
+    err: Failure,
+) Failure {
     if (diagnostics) |out| out.* = detail;
     return err;
 }
 
-pub const Host = struct {
-    gpa: Allocator,
-    io: Io,
-    plugins_dir: []u8,
-    store_path: [:0]u8,
-    root: []u8,
-    /// The harness a Lua plugin's `ymir.call` reaches; null: the call is refused.
-    harness: ?lua_plugin.Harness = null,
-    services: ?service_module.Services,
-    registry: Registry,
-    /// The loaded packages of the published set, in plugin id order. The slice never moves
-    /// while it is published: a reload makes a new one.
-    active: []Package = &.{},
-    /// Active plugins the user disabled since the last reload: their calls are refused.
-    revoked: std.StaticBitSet(PLUGINS_MAX) = .empty,
-    /// Calls, controls and reloads take turns: a plugin's evaluator runs one call at a time.
-    mutex: Io.Mutex = .init,
+pub fn init(gpa: Allocator, io: Io, options: Options) Allocator.Error!Host {
+    const plugins_dir = try gpa.dupe(u8, options.plugins_dir);
+    errdefer gpa.free(plugins_dir);
+    const store_path = try gpa.dupeSentinel(u8, options.store_path, 0);
+    errdefer gpa.free(store_path);
+    const root = try gpa.dupe(u8, options.root);
+    return .{
+        .gpa = gpa,
+        .io = io,
+        .plugins_dir = plugins_dir,
+        .store_path = store_path,
+        .root = root,
+        .services = options.services,
+        .registry = .init(gpa, options.built_in_providers),
+    };
+}
 
-    pub fn init(gpa: Allocator, io: Io, options: Options) Allocator.Error!Host {
-        const plugins_dir = try gpa.dupe(u8, options.plugins_dir);
-        errdefer gpa.free(plugins_dir);
-        const store_path = try gpa.dupeSentinel(u8, options.store_path, 0);
-        errdefer gpa.free(store_path);
-        const root = try gpa.dupe(u8, options.root);
-        return .{
-            .gpa = gpa,
-            .io = io,
-            .plugins_dir = plugins_dir,
-            .store_path = store_path,
-            .root = root,
-            .services = options.services,
-            .registry = .init(gpa, options.built_in_providers),
-        };
-    }
+pub fn deinit(host: *Host) void {
+    unload(host.gpa, host.active);
+    host.registry.deinit();
+    host.gpa.free(host.root);
+    host.gpa.free(host.store_path);
+    host.gpa.free(host.plugins_dir);
+    host.* = undefined;
+}
 
-    pub fn deinit(host: *Host) void {
-        unload(host.gpa, host.active);
-        host.registry.deinit();
-        host.gpa.free(host.root);
-        host.gpa.free(host.store_path);
-        host.gpa.free(host.plugins_dir);
-        host.* = undefined;
-    }
-
-    /// Copies the package in `source` to `<plugins>/<id>/`: the manifest, the entry and the
-    /// modules only. Runs no plugin code and enables nothing. On a refusal `diagnostics` gets
-    /// the detail (texts in `scratch` and `source`).
-    pub fn install(host: *Host, scratch: Allocator, source: []const u8, diagnostics: ?*Diagnostics) (InstallError || Allocator.Error)!void {
-        if (builtin.os.tag == .windows) return error.InstallUnsupported;
-        host.mutex.lockUncancelable(host.io);
-        defer host.mutex.unlock(host.io);
-        const io = host.io;
-        var source_dir = Io.Dir.cwd().openDir(io, source, .{}) catch return refuse(diagnostics, .{ .subject = source }, error.SourceOpen);
-        defer source_dir.close(io);
-        const read = switch (try package_module.read_manifest(scratch, scratch, io, source_dir, source)) {
-            .manifest => |read| read,
-            .refused => |why| return refuse(diagnostics, .{ .cause = why }, error.SourceRefused),
-        };
-        const id = read.manifest.id;
-        Io.Dir.cwd().createDirPath(io, host.plugins_dir) catch return error.FolderMake;
-        const stat = Io.Dir.cwd().statFile(io, host.plugins_dir, .{ .follow_symlinks = false }) catch return error.FolderRead;
-        if (stat.kind != .directory) return refuse(diagnostics, .{ .subject = host.plugins_dir }, error.FolderNotFolder);
-        var plugins = Io.Dir.cwd().openDir(io, host.plugins_dir, .{}) catch return error.FolderOpen;
-        defer plugins.close(io);
-        // A missing id is the normal answer: only an existing entry refuses the install.
-        if (plugins.statFile(io, id, .{ .follow_symlinks = false })) |_| {
-            return refuse(diagnostics, .{ .subject = id }, error.AlreadyInstalled);
-        } else |_| {}
-        var tag: [8]u8 = undefined;
-        io.random(&tag);
-        for (&tag) |*c| c.* = 'a' + c.* % 26;
-        const stage = try std.fmt.allocPrint(scratch, ".install-{s}", .{&tag});
-        plugins.createDir(io, stage, .default_dir) catch return error.StageMake;
-        errdefer plugins.deleteTree(io, stage) catch |err| std.log.debug("plugin install: stage cleanup: {t}", .{err});
-        {
-            var stage_dir = plugins.openDir(io, stage, .{}) catch return error.StageOpen;
-            defer stage_dir.close(io);
-            stage_dir.writeFile(io, .{ .sub_path = package_module.MANIFEST_NAME, .data = read.text }) catch return error.ManifestWrite;
-            try copy_file(scratch, io, source_dir, stage_dir, read.manifest.entry, diagnostics);
-            for (read.manifest.modules) |module| {
-                try copy_file(scratch, io, source_dir, stage_dir, module, diagnostics);
-            }
-        }
-        plugins.rename(stage, plugins, id, io) catch return error.PackagePublish;
-    }
-
-    /// Trusts the installed content of `id`, enables it, or disables it for this root. Enable
-    /// needs the trust of the current content. Disable stops the active plugin's calls at once
-    /// and runs no plugin code. On a refusal `diagnostics` gets the detail.
-    pub fn set(host: *Host, scratch: Allocator, id: []const u8, change: Change, diagnostics: ?*Diagnostics) (ChangeError || Allocator.Error)!void {
-        host.mutex.lockUncancelable(host.io);
-        defer host.mutex.unlock(host.io);
-        return host.policy_change(scratch, id, .{ .flag = change }, diagnostics);
-    }
-
-    /// Sets the configuration object of `id` for this root; the next reload passes it.
-    pub fn configure(host: *Host, scratch: Allocator, id: []const u8, config: []const u8, diagnostics: ?*Diagnostics) (ChangeError || Allocator.Error)!void {
-        if (!try consent.valid_config(scratch, config)) return error.ConfigInvalid;
-        host.mutex.lockUncancelable(host.io);
-        defer host.mutex.unlock(host.io);
-        return host.policy_change(scratch, id, .{ .config = config }, diagnostics);
-    }
-
-    const Edit = union(enum) { flag: Change, config: []const u8 };
-
-    fn policy_change(host: *Host, scratch: Allocator, id: []const u8, edit: Edit, diagnostics: ?*Diagnostics) (ChangeError || Allocator.Error)!void {
-        if (!manifest_module.valid_id(id)) return error.IdInvalid;
-        var refusal: store.Refusal = .{};
-        var db = consent.open_store(host.store_path, &refusal) catch |err|
-            return refuse(diagnostics, .{ .cause = @errorName(err) }, error.StoreOpen);
-        defer db.close();
-        db.begin_immediate() catch return error.StoreBusy;
-        var committed = false;
-        defer if (!committed) db.rollback();
-        var policy = consent.read(scratch, db, host.root, id) catch return error.StoreRead;
-        switch (edit) {
-            .config => |config| policy.config = config,
-            .flag => |change| switch (change) {
-                .disable => policy.enabled = false,
-                .trust, .enable => {
-                    const found = try host.find(scratch, id);
-                    if (found.@"error".len > 0) return refuse(diagnostics, .{ .cause = found.@"error" }, error.PluginUnusable);
-                    const print = try host.fingerprint_of(scratch, id) orelse return error.ContentUnreadable;
-                    if (change == .trust) {
-                        policy.trusted = try scratch.dupe(u8, &print);
-                    } else {
-                        if (!std.mem.eql(u8, policy.trusted, &print)) return error.TrustMissing;
-                        policy.enabled = true;
-                    }
-                },
-            },
-        }
-        consent.write(scratch, db, host.root, id, policy) catch return error.ConsentWrite;
-        db.commit() catch return error.ConsentCommit;
-        committed = true;
-        if (edit == .flag and edit.flag == .disable) {
-            if (host.active_index(id)) |index| host.revoked.set(index);
-        }
-    }
-
-    /// Every installed package with its consent, in id order. Runs no plugin code and makes no
-    /// consent store.
-    pub fn discover(host: *Host, arena: Allocator) Allocator.Error![]Found {
-        const io = host.io;
-        var plugins = Io.Dir.cwd().openDir(io, host.plugins_dir, .{ .iterate = true }) catch return &.{};
-        defer plugins.close(io);
-        var ids: std.ArrayList([]const u8) = .empty;
-        var it = plugins.iterate();
-        while (ids.items.len < PLUGINS_MAX) {
-            const entry = it.next(io) catch |err| {
-                std.log.debug("plugins: the plugin folder list stops: {t}", .{err});
-                break;
-            } orelse break;
-            // A link, a file and a stage are not packages.
-            if (entry.kind != .directory or !manifest_module.valid_id(entry.name)) continue;
-            try ids.append(arena, try arena.dupe(u8, entry.name));
-        }
-        std.mem.sortUnstable([]const u8, ids.items, {}, less);
-        const found = try arena.alloc(Found, ids.items.len);
-        var db: ?sqlite.Db = null;
-        var store_error: []const u8 = "";
-        if (Io.Dir.cwd().access(io, host.store_path, .{})) |_| {
-            var refusal: store.Refusal = .{};
-            db = consent.open_store(host.store_path, &refusal) catch |err| blk: {
-                store_error = try std.fmt.allocPrint(arena, "the plugin consent store is not used: {t}", .{err});
-                break :blk null;
-            };
-        } else |_| {}
-        defer if (db) |*open| open.close();
-        for (ids.items, found) |id, *slot| {
-            slot.* = try host.find(arena, id);
-            slot.active = host.active_index(id) != null;
-            if (slot.@"error".len > 0) continue;
-            if (store_error.len > 0) {
-                slot.@"error" = store_error;
-                continue;
-            }
-            const open = db orelse continue;
-            const policy = consent.read(arena, open, host.root, id) catch {
-                slot.@"error" = "the plugin consent store cannot be read";
-                continue;
-            };
-            const print = try host.fingerprint_of(arena, id) orelse {
-                slot.@"error" = "the package content cannot be read";
-                continue;
-            };
-            slot.trusted = std.mem.eql(u8, policy.trusted, &print);
-            slot.enabled = policy.enabled;
-            slot.config = policy.config;
-        }
-        return found;
-    }
-
-    /// The installed package `id`: its manifest, or why it cannot load.
-    fn find(host: *Host, arena: Allocator, id: []const u8) Allocator.Error!Found {
-        const io = host.io;
-        const path = try std.fs.path.join(arena, &.{ host.plugins_dir, id });
-        var dir = Io.Dir.cwd().openDir(io, path, .{}) catch return .{ .id = id, .@"error" = "the plugin is not installed" };
-        defer dir.close(io);
-        const read = switch (try package_module.read_manifest(arena, arena, io, dir, path)) {
-            .manifest => |read| read,
-            .refused => |why| return .{ .id = id, .@"error" = why },
-        };
-        const manifest = read.manifest;
-        var found: Found = .{ .id = id, .version = manifest.version, .runtime = manifest.runtime, .roles = manifest.roles };
-        if (!std.mem.eql(u8, manifest.id, id)) found.@"error" = "the manifest id is not the folder name";
-        return found;
-    }
-
-    /// The fingerprint of the installed content of `id`, or null when a file does not read.
-    fn fingerprint_of(host: *Host, scratch: Allocator, id: []const u8) Allocator.Error!?Fingerprint {
-        const io = host.io;
-        const path = try std.fs.path.join(scratch, &.{ host.plugins_dir, id });
-        var dir = Io.Dir.cwd().openDir(io, path, .{}) catch return null;
-        defer dir.close(io);
-        const read = switch (try package_module.read_manifest(scratch, scratch, io, dir, path)) {
-            .manifest => |read| read,
-            .refused => return null,
-        };
-        var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
-        feed_part(&hash, package_module.MANIFEST_NAME, read.text.len);
-        hash.update(read.text);
-        if (!hash_file(&hash, io, dir, read.manifest.entry)) return null;
+/// Copies the package in `source` to `<plugins>/<id>/`: the manifest, the entry and the
+/// modules only. Runs no plugin code and enables nothing. On a refusal `diagnostics` gets
+/// the detail (texts in `scratch` and `source`).
+pub fn install(
+    host: *Host,
+    scratch: Allocator,
+    source: []const u8,
+    diagnostics: ?*Diagnostics,
+) (InstallError || Allocator.Error)!void {
+    if (builtin.os.tag == .windows) return error.InstallUnsupported;
+    host.mutex.lockUncancelable(host.io);
+    defer host.mutex.unlock(host.io);
+    const io = host.io;
+    var source_dir = Io.Dir.cwd().openDir(io, source, .{}) catch return refuse(
+        InstallError,
+        diagnostics,
+        .{ .subject = source },
+        error.SourceOpen,
+    );
+    defer source_dir.close(io);
+    const read = switch (try Package.read_manifest(
+        scratch,
+        scratch,
+        io,
+        source_dir,
+        source,
+    )) {
+        .manifest => |read| read,
+        .refused => |why| return refuse(
+            InstallError,
+            diagnostics,
+            .{ .cause = why },
+            error.SourceRefused,
+        ),
+    };
+    const id = read.manifest.id;
+    Io.Dir.cwd().createDirPath(io, host.plugins_dir) catch return error.FolderMake;
+    const stat = Io.Dir.cwd().statFile(
+        io,
+        host.plugins_dir,
+        .{ .follow_symlinks = false },
+    ) catch return error.FolderRead;
+    if (stat.kind != .directory) return refuse(
+        InstallError,
+        diagnostics,
+        .{ .subject = host.plugins_dir },
+        error.FolderNotFolder,
+    );
+    var plugins = Io.Dir.cwd().openDir(io, host.plugins_dir, .{}) catch return error.FolderOpen;
+    defer plugins.close(io);
+    // A missing id is the normal answer: only an existing entry refuses the install.
+    if (plugins.statFile(io, id, .{ .follow_symlinks = false })) |_| {
+        return refuse(InstallError, diagnostics, .{ .subject = id }, error.AlreadyInstalled);
+    } else |_| {}
+    var tag: [8]u8 = undefined;
+    io.random(&tag);
+    for (&tag) |*c| c.* = 'a' + c.* % 26;
+    const stage = try scratch.print(".install-{s}", .{&tag});
+    plugins.createDir(io, stage, .default_dir) catch return error.StageMake;
+    errdefer plugins.deleteTree(io, stage) catch |err| std.log.debug(
+        "plugin install: stage cleanup: {t}",
+        .{err},
+    );
+    {
+        var stage_dir = plugins.openDir(io, stage, .{}) catch return error.StageOpen;
+        defer stage_dir.close(io);
+        stage_dir.writeFile(io, .{
+            .sub_path = Package.MANIFEST_NAME,
+            .data = read.text,
+        }) catch return error.ManifestWrite;
+        try copy_file(scratch, io, source_dir, stage_dir, read.manifest.entry, diagnostics);
         for (read.manifest.modules) |module| {
-            if (!hash_file(&hash, io, dir, module)) return null;
+            try copy_file(scratch, io, source_dir, stage_dir, module, diagnostics);
         }
-        return std.fmt.bytesToHex(hash.finalResult(), .lower);
     }
+    plugins.rename(stage, plugins, id, io) catch return error.PackagePublish;
+}
 
-    /// Loads, registers and publishes every trusted and enabled server plugin as one set. On a
-    /// refusal the old set stays in force, and `diagnostics` gets the detail.
-    pub fn reload(host: *Host, scratch: Allocator, diagnostics: ?*Diagnostics) (ReloadError || Allocator.Error)!void {
-        host.mutex.lockUncancelable(host.io);
-        defer host.mutex.unlock(host.io);
-        const found = try host.discover(scratch);
-        var count: usize = 0;
-        for (found) |item| {
-            if (item.selected()) count += 1;
-        }
-        const next = try host.gpa.alloc(Package, count);
-        var loaded: usize = 0;
-        errdefer {
-            for (next[0..loaded]) |*package| package.deinit();
-            host.gpa.free(next);
-        }
-        const batches = try scratch.alloc(registry_module.Batch, count);
-        for (found) |item| {
-            if (!item.selected()) continue;
-            const path = try std.fs.path.join(scratch, &.{ host.plugins_dir, item.id });
-            var dir = Io.Dir.cwd().openDir(host.io, path, .{}) catch return refuse(diagnostics, .{ .subject = item.id }, error.PluginFolderOpen);
-            defer dir.close(host.io);
-            const package_diagnostics = if (diagnostics) |out| &out.package else null;
-            next[loaded].load(host.gpa, scratch, host.io, dir, path, item.config, host.harness, package_diagnostics) catch |err| {
-                if (diagnostics) |out| out.subject = item.id;
-                return err;
-            };
-            loaded += 1;
-            const descriptors = switch (try package_module.register(scratch, next[loaded - 1].as_plugin())) {
-                .descriptors => |descriptors| descriptors,
-                .refused => |why| return refuse(diagnostics, .{ .subject = item.id, .cause = why }, error.RegisterRefused),
-            };
-            batches[loaded - 1] = .{ .plugin = item.id, .descriptors = descriptors };
-        }
-        assert(loaded == count);
-        try host.registry.publish(scratch, batches, if (diagnostics) |out| &out.publish else null);
-        errdefer comptime unreachable;
-        unload(host.gpa, host.active);
-        host.active = next;
-        host.revoked = .empty;
+/// Trusts the installed content of `id`, enables it, or disables it for this root. Enable
+/// needs the trust of the current content. Disable stops the active plugin's calls at once
+/// and runs no plugin code. On a refusal `diagnostics` gets the detail.
+pub fn set(
+    host: *Host,
+    scratch: Allocator,
+    id: []const u8,
+    change: Change,
+    diagnostics: ?*Diagnostics,
+) (ChangeError || Allocator.Error)!void {
+    host.mutex.lockUncancelable(host.io);
+    defer host.mutex.unlock(host.io);
+    return host.policy_change(scratch, id, .{ .flag = change }, diagnostics);
+}
+
+/// Sets the configuration object of `id` for this root; the next reload passes it.
+pub fn configure(
+    host: *Host,
+    scratch: Allocator,
+    id: []const u8,
+    config: []const u8,
+    diagnostics: ?*Diagnostics,
+) (ChangeError || Allocator.Error)!void {
+    if (!try consent.valid_config(scratch, config)) return error.ConfigInvalid;
+    host.mutex.lockUncancelable(host.io);
+    defer host.mutex.unlock(host.io);
+    return host.policy_change(scratch, id, .{ .config = config }, diagnostics);
+}
+
+const Edit = union(enum) { flag: Change, config: []const u8 };
+
+fn policy_change(
+    host: *Host,
+    scratch: Allocator,
+    id: []const u8,
+    edit: Edit,
+    diagnostics: ?*Diagnostics,
+) (ChangeError || Allocator.Error)!void {
+    if (!manifest_module.valid_id(id)) return error.IdInvalid;
+    var refusal: store.Refusal = .{};
+    var db = consent.open_store(host.store_path, &refusal) catch |err|
+        return refuse(ChangeError, diagnostics, .{ .cause = @errorName(err) }, error.StoreOpen);
+    defer db.close();
+    db.begin_immediate() catch return error.StoreBusy;
+    var committed = false;
+    defer if (!committed) db.rollback();
+    var policy = consent.read(scratch, db, host.root, id) catch return error.StoreRead;
+    switch (edit) {
+        .config => |config| policy.config = config,
+        .flag => |change| switch (change) {
+            .disable => policy.enabled = false,
+            .trust, .enable => {
+                const found = try host.find(scratch, id);
+                if (found.@"error".len > 0) return refuse(
+                    ChangeError,
+                    diagnostics,
+                    .{ .cause = found.@"error" },
+                    error.PluginUnusable,
+                );
+                const print = try host.fingerprint_of(
+                    scratch,
+                    id,
+                ) orelse return error.ContentUnreadable;
+                if (change == .trust) {
+                    policy.trusted = try scratch.dupe(u8, &print);
+                } else {
+                    if (!std.mem.eql(u8, policy.trusted, &print)) return error.TrustMissing;
+                    policy.enabled = true;
+                }
+            },
+        },
     }
+    consent.write(scratch, db, host.root, id, policy) catch return error.ConsentWrite;
+    db.commit() catch return error.ConsentCommit;
+    committed = true;
+    if (edit == .flag and edit.flag == .disable) {
+        if (host.active_index(id)) |index| host.revoked.set(index);
+    }
+}
 
-    /// The installed plugins and the published set as JSON:
-    /// `{"generation":N,"plugins":[{id,version,runtime,roles,trusted,enabled,active,error}]}`.
-    /// Runs no plugin code.
-    pub fn inspect(host: *Host, arena: Allocator) Allocator.Error![]const u8 {
-        host.mutex.lockUncancelable(host.io);
-        defer host.mutex.unlock(host.io);
-        const found = try host.discover(arena);
-        const Item = struct {
-            id: []const u8,
-            version: []const u8,
-            runtime: ?manifest_module.Runtime,
-            roles: ?manifest_module.Roles,
-            trusted: bool,
-            enabled: bool,
-            active: bool,
-            @"error": []const u8,
+/// Every installed package with its consent, in id order. Runs no plugin code and makes no
+/// consent store.
+pub fn discover(host: *Host, arena: Allocator) Allocator.Error![]Found {
+    const io = host.io;
+    var plugins = Io.Dir.cwd().openDir(
+        io,
+        host.plugins_dir,
+        .{ .iterate = true },
+    ) catch return &.{};
+    defer plugins.close(io);
+    var ids: std.ArrayList([]const u8) = .empty;
+    var it = plugins.iterate();
+    while (ids.items.len < PLUGINS_MAX) {
+        const entry = it.next(io) catch |err| {
+            std.log.debug("plugins: the plugin folder list stops: {t}", .{err});
+            break;
+        } orelse break;
+        // A link, a file and a stage are not packages.
+        if (entry.kind != .directory or !manifest_module.valid_id(entry.name)) continue;
+        try ids.append(arena, try arena.dupe(u8, entry.name));
+    }
+    std.mem.sortUnstable([]const u8, ids.items, {}, less);
+    const found = try arena.alloc(Found, ids.items.len);
+    var db: ?sqlite.Db = null;
+    var store_error: []const u8 = "";
+    if (Io.Dir.cwd().access(io, host.store_path, .{})) |_| {
+        var refusal: store.Refusal = .{};
+        db = consent.open_store(host.store_path, &refusal) catch |err| blk: {
+            store_error = try arena.print(
+                "the plugin consent store is not used: {t}",
+                .{err},
+            );
+            break :blk null;
         };
-        const items = try arena.alloc(Item, found.len);
-        for (found, items) |item, *out| out.* = .{
-            .id = item.id,
-            .version = item.version,
-            .runtime = item.runtime,
-            .roles = item.roles,
-            .trusted = item.trusted,
-            .enabled = item.enabled,
-            .active = item.active,
-            .@"error" = item.@"error",
+    } else |_| {}
+    defer if (db) |*open| open.close();
+    for (ids.items, found) |id, *slot| {
+        slot.* = try host.find(arena, id);
+        slot.active = host.active_index(id) != null;
+        if (slot.@"error".len > 0) continue;
+        if (store_error.len > 0) {
+            slot.@"error" = store_error;
+            continue;
+        }
+        const open = db orelse continue;
+        const policy = consent.read(arena, open, host.root, id) catch {
+            slot.@"error" = "the plugin consent store cannot be read";
+            continue;
         };
-        return std.json.Stringify.valueAlloc(arena, .{ .generation = host.registry.generation, .plugins = items }, .{});
-    }
-
-    /// Calls the published tool `plugin__<plugin>__<tool>` with its final arguments. The
-    /// caller has passed the policy gate. A service tool's requests go out here, and only here;
-    /// other calls wait for them.
-    pub fn call_tool(host: *Host, arena: Allocator, name: []const u8, args_json: []const u8) Allocator.Error!Outcome {
-        host.mutex.lockUncancelable(host.io);
-        defer host.mutex.unlock(host.io);
-        const entry = host.registry.find_tool(name) orelse
-            return .{ .is_error = true, .text = try std.fmt.allocPrint(arena, "no plugin tool {s}", .{name}) };
-        const tool = entry.descriptor.tool;
-        if (tool.service) |service| {
-            const services = host.services orelse return .{ .is_error = true, .text = "this server sends no service requests for plugin tools" };
-            const plugin = switch (try host.active_plugin(arena, entry.plugin)) {
-                .plugin => |plugin| plugin,
-                .refused => |outcome| return outcome,
-            };
-            return service_module.call(arena, plugin, tool.id, service, args_json, services);
-        }
-        const operation = try std.fmt.allocPrint(arena, "tool.{s}", .{tool.id});
-        return host.call(arena, entry.plugin, operation, args_json);
-    }
-
-    /// Runs the published command `command` of `plugin` with `args`.
-    pub fn command(host: *Host, arena: Allocator, plugin: []const u8, name: []const u8, args_json: []const u8) Allocator.Error!Outcome {
-        host.mutex.lockUncancelable(host.io);
-        defer host.mutex.unlock(host.io);
-        for (host.registry.entries) |entry| {
-            if (entry.descriptor != .command) continue;
-            if (!std.mem.eql(u8, entry.plugin, plugin) or !std.mem.eql(u8, entry.descriptor.command.id, name)) continue;
-            const operation = try std.fmt.allocPrint(arena, "command.{s}", .{name});
-            return host.call(arena, plugin, operation, args_json);
-        }
-        return .{ .is_error = true, .text = try std.fmt.allocPrint(arena, "the plugin {s} has no command {s}", .{ plugin, name }) };
-    }
-
-    fn call(host: *Host, arena: Allocator, plugin: []const u8, operation: []const u8, input: []const u8) Allocator.Error!Outcome {
-        return switch (try host.active_plugin(arena, plugin)) {
-            .plugin => |active| active.invoke(arena, operation, input),
-            .refused => |outcome| outcome,
+        const print = try host.fingerprint_of(arena, id) orelse {
+            slot.@"error" = "the package content cannot be read";
+            continue;
         };
+        slot.trusted = std.mem.eql(u8, policy.trusted, &print);
+        slot.enabled = policy.enabled;
+        slot.config = policy.config;
     }
+    return found;
+}
 
-    const Active = union(enum) { plugin: invoke_module, refused: Outcome };
+/// The installed package `id`: its manifest, or why it cannot load.
+fn find(host: *Host, arena: Allocator, id: []const u8) Allocator.Error!Found {
+    const io = host.io;
+    const path = try std.fs.path.join(arena, &.{ host.plugins_dir, id });
+    var dir = Io.Dir.cwd().openDir(io, path, .{}) catch return .{
+        .id = id,
+        .@"error" = "the plugin is not installed",
+    };
+    defer dir.close(io);
+    const read = switch (try Package.read_manifest(arena, arena, io, dir, path)) {
+        .manifest => |read| read,
+        .refused => |why| return .{ .id = id, .@"error" = why },
+    };
+    const manifest = read.manifest;
+    var found: Found = .{
+        .id = id,
+        .version = manifest.version,
+        .runtime = manifest.runtime,
+        .roles = manifest.roles,
+    };
+    if (!std.mem.eql(
+        u8,
+        manifest.id,
+        id,
+    )) found.@"error" = "the manifest id is not the folder name";
+    return found;
+}
 
-    /// The active, not disabled plugin `plugin`, or the error outcome of a call to it.
-    fn active_plugin(host: *Host, arena: Allocator, plugin: []const u8) Allocator.Error!Active {
-        const index = host.active_index(plugin) orelse
-            return .{ .refused = .{ .is_error = true, .text = try std.fmt.allocPrint(arena, "the plugin {s} is not active", .{plugin}) } };
-        if (host.revoked.isSet(index)) {
-            return .{ .refused = .{ .is_error = true, .text = try std.fmt.allocPrint(arena, "the plugin {s} is disabled", .{plugin}) } };
-        }
-        return .{ .plugin = host.active[index].as_plugin() };
+/// The fingerprint of the installed content of `id`, or null when a file does not read.
+fn fingerprint_of(host: *Host, scratch: Allocator, id: []const u8) Allocator.Error!?Fingerprint {
+    const io = host.io;
+    const path = try std.fs.path.join(scratch, &.{ host.plugins_dir, id });
+    var dir = Io.Dir.cwd().openDir(io, path, .{}) catch return null;
+    defer dir.close(io);
+    const read = switch (try Package.read_manifest(scratch, scratch, io, dir, path)) {
+        .manifest => |read| read,
+        .refused => return null,
+    };
+    var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
+    feed_part(&hash, Package.MANIFEST_NAME, read.text.len);
+    hash.update(read.text);
+    if (!hash_file(&hash, io, dir, read.manifest.entry)) return null;
+    for (read.manifest.modules) |module| {
+        if (!hash_file(&hash, io, dir, module)) return null;
     }
+    return std.fmt.bytesToHex(hash.finalResult(), .lower);
+}
 
-    /// The published tools: the entries of kind tool, in plugin id order.
-    pub fn tool_entries(host: *Host) []const registry_module.Entry {
-        return host.registry.entries;
+/// Loads, registers and publishes every trusted and enabled server plugin as one set. On a
+/// refusal the old set stays in force, and `diagnostics` gets the detail.
+pub fn reload(
+    host: *Host,
+    scratch: Allocator,
+    diagnostics: ?*Diagnostics,
+) (ReloadError || Allocator.Error)!void {
+    host.mutex.lockUncancelable(host.io);
+    defer host.mutex.unlock(host.io);
+    const found = try host.discover(scratch);
+    var count: usize = 0;
+    for (found) |item| {
+        if (item.selected()) count += 1;
     }
+    const next = try host.gpa.alloc(Package, count);
+    var loaded: usize = 0;
+    errdefer {
+        for (next[0..loaded]) |*package| package.deinit();
+        host.gpa.free(next);
+    }
+    const batches = try scratch.alloc(Registry.Batch, count);
+    for (found) |item| {
+        if (!item.selected()) continue;
+        const path = try std.fs.path.join(scratch, &.{ host.plugins_dir, item.id });
+        var dir = Io.Dir.cwd().openDir(host.io, path, .{}) catch return refuse(
+            ReloadError,
+            diagnostics,
+            .{ .subject = item.id },
+            error.PluginFolderOpen,
+        );
+        defer dir.close(host.io);
+        const package_diagnostics = if (diagnostics) |out| &out.package else null;
+        next[loaded].load(
+            host.gpa,
+            scratch,
+            host.io,
+            dir,
+            path,
+            item.config,
+            host.harness,
+            package_diagnostics,
+        ) catch |err| {
+            if (diagnostics) |out| out.subject = item.id;
+            return err;
+        };
+        loaded += 1;
+        const descriptors = switch (try Package.register(
+            scratch,
+            next[loaded - 1].as_plugin(),
+        )) {
+            .descriptors => |descriptors| descriptors,
+            .refused => |why| return refuse(
+                ReloadError,
+                diagnostics,
+                .{ .subject = item.id, .cause = why },
+                error.RegisterRefused,
+            ),
+        };
+        batches[loaded - 1] = .{ .plugin = item.id, .descriptors = descriptors };
+    }
+    assert(loaded == count);
+    try host.registry.publish(scratch, batches, if (diagnostics) |out| &out.publish else null);
+    errdefer comptime unreachable;
+    unload(host.gpa, host.active);
+    host.active = next;
+    host.revoked = .empty;
+}
 
-    fn active_index(host: *const Host, id: []const u8) ?usize {
-        for (host.active, 0..) |*package, index| {
-            if (std.mem.eql(u8, package.manifest.id, id)) return index;
-        }
-        return null;
+/// The installed plugins and the published set as JSON:
+/// `{"generation":N,"plugins":[{id,version,runtime,roles,trusted,enabled,active,error}]}`.
+/// Runs no plugin code.
+pub fn inspect(host: *Host, arena: Allocator) Allocator.Error![]const u8 {
+    host.mutex.lockUncancelable(host.io);
+    defer host.mutex.unlock(host.io);
+    const found = try host.discover(arena);
+    const Item = struct {
+        id: []const u8,
+        version: []const u8,
+        runtime: ?manifest_module.Runtime,
+        roles: ?manifest_module.Roles,
+        trusted: bool,
+        enabled: bool,
+        active: bool,
+        @"error": []const u8,
+    };
+    const items = try arena.alloc(Item, found.len);
+    for (found, items) |item, *out| out.* = .{
+        .id = item.id,
+        .version = item.version,
+        .runtime = item.runtime,
+        .roles = item.roles,
+        .trusted = item.trusted,
+        .enabled = item.enabled,
+        .active = item.active,
+        .@"error" = item.@"error",
+    };
+    return std.json.Stringify.valueAlloc(arena, .{
+        .generation = host.registry.generation,
+        .plugins = items,
+    }, .{});
+}
+
+/// Calls the published tool `plugin__<plugin>__<tool>` with its final arguments. The
+/// caller has passed the policy gate. A service tool's requests go out here, and only here;
+/// other calls wait for them.
+pub fn call_tool(
+    host: *Host,
+    arena: Allocator,
+    name: []const u8,
+    args_json: []const u8,
+) Allocator.Error!Outcome {
+    host.mutex.lockUncancelable(host.io);
+    defer host.mutex.unlock(host.io);
+    const entry = host.registry.find_tool(name) orelse
+        return .{ .is_error = true, .text = try arena.print(
+            "no plugin tool {s}",
+            .{name},
+        ) };
+    const tool = entry.descriptor.tool;
+    if (tool.service) |service| {
+        const services = host.services orelse return .{
+            .is_error = true,
+            .text = "this server sends no service requests for plugin tools",
+        };
+        const plugin = switch (try host.active_plugin(arena, entry.plugin)) {
+            .plugin => |plugin| plugin,
+            .refused => |outcome| return outcome,
+        };
+        return service_module.call(arena, plugin, tool.id, service, args_json, services);
     }
-};
+    const operation = try arena.print("tool.{s}", .{tool.id});
+    return host.call(arena, entry.plugin, operation, args_json);
+}
+
+/// Runs the published command `command` of `plugin` with `args`.
+pub fn command(
+    host: *Host,
+    arena: Allocator,
+    plugin: []const u8,
+    name: []const u8,
+    args_json: []const u8,
+) Allocator.Error!Outcome {
+    host.mutex.lockUncancelable(host.io);
+    defer host.mutex.unlock(host.io);
+    for (host.registry.entries) |entry| {
+        if (entry.descriptor != .command) continue;
+        if (!std.mem.eql(u8, entry.plugin, plugin) or !std.mem.eql(
+            u8,
+            entry.descriptor.command.id,
+            name,
+        )) continue;
+        const operation = try arena.print("command.{s}", .{name});
+        return host.call(arena, plugin, operation, args_json);
+    }
+    return .{ .is_error = true, .text = try arena.print(
+        "the plugin {s} has no command {s}",
+        .{ plugin, name },
+    ) };
+}
+
+fn call(
+    host: *Host,
+    arena: Allocator,
+    plugin: []const u8,
+    operation: []const u8,
+    input: []const u8,
+) Allocator.Error!Outcome {
+    return switch (try host.active_plugin(arena, plugin)) {
+        .plugin => |active| active.invoke(arena, operation, input),
+        .refused => |outcome| outcome,
+    };
+}
+
+const Active = union(enum) { plugin: Plugin, refused: Outcome };
+
+/// The active, not disabled plugin `plugin`, or the error outcome of a call to it.
+fn active_plugin(host: *Host, arena: Allocator, plugin: []const u8) Allocator.Error!Active {
+    const index = host.active_index(plugin) orelse
+        return .{ .refused = .{ .is_error = true, .text = try arena.print(
+            "the plugin {s} is not active",
+            .{plugin},
+        ) } };
+    if (host.revoked.isSet(index)) {
+        return .{ .refused = .{ .is_error = true, .text = try arena.print(
+            "the plugin {s} is disabled",
+            .{plugin},
+        ) } };
+    }
+    return .{ .plugin = host.active[index].as_plugin() };
+}
+
+/// The published tools: the entries of kind tool, in plugin id order.
+pub fn tool_entries(host: *Host) []const Registry.Entry {
+    return host.registry.entries;
+}
+
+fn active_index(host: *const Host, id: []const u8) ?usize {
+    for (host.active, 0..) |*package, index| {
+        if (std.mem.eql(u8, package.manifest.id, id)) return index;
+    }
+    return null;
+}
 
 fn unload(gpa: Allocator, packages: []Package) void {
     for (packages) |*package| package.deinit();
@@ -528,16 +698,32 @@ fn less(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.order(u8, a, b) == .lt;
 }
 
+const CopyError = error{ FileRead, FileFolder, FileWrite };
+
 /// Copies `path` of the package into the stage, with its folders.
-fn copy_file(scratch: Allocator, io: Io, from: Io.Dir, to: Io.Dir, path: []const u8, diagnostics: ?*Diagnostics) (error{ FileRead, FileFolder, FileWrite } || Allocator.Error)!void {
-    const bytes = from.readFileAlloc(io, path, scratch, .limited(FILE_BYTES_MAX)) catch |err| switch (err) {
+fn copy_file(
+    scratch: Allocator,
+    io: Io,
+    from: Io.Dir,
+    to: Io.Dir,
+    path: []const u8,
+    diagnostics: ?*Diagnostics,
+) (CopyError || Allocator.Error)!void {
+    const bytes = from.readFileAlloc(
+        io,
+        path,
+        scratch,
+        .limited(FILE_BYTES_MAX),
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return refuse(diagnostics, .{ .subject = path }, error.FileRead),
+        else => return refuse(CopyError, diagnostics, .{ .subject = path }, error.FileRead),
     };
     if (std.fs.path.dirname(path)) |folder| {
-        to.createDirPath(io, folder) catch return refuse(diagnostics, .{ .subject = folder }, error.FileFolder);
+        to.createDirPath(io, folder) catch
+            return refuse(CopyError, diagnostics, .{ .subject = folder }, error.FileFolder);
     }
-    to.writeFile(io, .{ .sub_path = path, .data = bytes }) catch return refuse(diagnostics, .{ .subject = path }, error.FileWrite);
+    to.writeFile(io, .{ .sub_path = path, .data = bytes }) catch
+        return refuse(CopyError, diagnostics, .{ .subject = path }, error.FileWrite);
 }
 
 /// A part's name and length go before its bytes, so two packages hash the same only when
@@ -570,7 +756,8 @@ fn hash_file(hash: *std.crypto.hash.sha2.Sha256, io: Io, dir: Io.Dir, path: []co
 }
 const testing = std.testing;
 
-const MANIFEST = "{\"id\":\"demo\",\"version\":\"1\",\"contract\":1,\"experimental\":true,\"runtime\":\"lua\",\"entry\":\"plugin.lua\",\"roles\":\"server\"}";
+const MANIFEST = "{\"id\":\"demo\",\"version\":\"1\",\"contract\":1,\"experimental\":true," ++
+    "\"runtime\":\"lua\",\"entry\":\"plugin.lua\",\"roles\":\"server\"}";
 const ENTRY =
     \\return function(operation, input, config)
     \\  if operation == "register" then
@@ -618,8 +805,14 @@ const Fixture = struct {
     }
 
     fn write_source(fixture: *Fixture, manifest: []const u8, entry: []const u8) !void {
-        try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.json", .data = manifest });
-        try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.lua", .data = entry });
+        try fixture.tmp.dir.writeFile(
+            testing.io,
+            .{ .sub_path = "source/plugin.json", .data = manifest },
+        );
+        try fixture.tmp.dir.writeFile(
+            testing.io,
+            .{ .sub_path = "source/plugin.lua", .data = entry },
+        );
     }
 
     fn path(fixture: *Fixture, name: []const u8) ![]const u8 {
@@ -650,7 +843,12 @@ const Fixture = struct {
 
 const AnyError = Error || Allocator.Error;
 
-fn expect_refused(arena: Allocator, result: AnyError!void, diagnostics: *const Diagnostics, part: []const u8) !void {
+fn expect_refused(
+    arena: Allocator,
+    result: AnyError!void,
+    diagnostics: *const Diagnostics,
+    part: []const u8,
+) !void {
     result catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => |refusal| {
@@ -689,7 +887,12 @@ test "plugin host: an installed package is a copy in the plugin folder" {
     var host = try fixture.host("/p");
     defer host.deinit();
     try host.install(fixture.arena(), try fixture.path("source"), null);
-    const copied = try fixture.tmp.dir.readFileAlloc(testing.io, "state/plugins/demo/plugin.lua", fixture.arena(), .limited(1 << 16));
+    const copied = try fixture.tmp.dir.readFileAlloc(
+        testing.io,
+        "state/plugins/demo/plugin.lua",
+        fixture.arena(),
+        .limited(1 << 16),
+    );
     try testing.expectEqualStrings(ENTRY, copied);
 }
 
@@ -700,9 +903,16 @@ test "plugin host: a manifest with an unknown field does not install" {
     defer fixture.deinit();
     var host = try fixture.host("/p");
     defer host.deinit();
-    try fixture.write_source("{\"id\":\"demo\",\"version\":\"1\",\"contract\":1,\"experimental\":true,\"runtime\":\"lua\",\"entry\":\"plugin.lua\",\"roles\":\"server\",\"extra\":1}", ENTRY);
+    try fixture.write_source("{\"id\":\"demo\",\"version\":\"1\",\"contract\":1," ++
+        "\"experimental\":true,\"runtime\":\"lua\",\"entry\":\"plugin.lua\",\"roles\":\"server" ++
+        "\",\"extra\":1}", ENTRY);
     var refused: Diagnostics = .{};
-    try expect_refused(fixture.arena(), host.install(fixture.arena(), try fixture.path("source"), &refused), &refused, "unknown field");
+    try expect_refused(
+        fixture.arena(),
+        host.install(fixture.arena(), try fixture.path("source"), &refused),
+        &refused,
+        "unknown field",
+    );
 }
 
 test "plugin host: an entry behind a symbolic link does not install" {
@@ -716,7 +926,12 @@ test "plugin host: an entry behind a symbolic link does not install" {
     try fixture.tmp.dir.deleteFile(testing.io, "source/plugin.lua");
     try fixture.tmp.dir.symLink(testing.io, "../outside.lua", "source/plugin.lua", .{});
     var refused: Diagnostics = .{};
-    try expect_refused(fixture.arena(), host.install(fixture.arena(), try fixture.path("source"), &refused), &refused, "symbolic link");
+    try expect_refused(
+        fixture.arena(),
+        host.install(fixture.arena(), try fixture.path("source"), &refused),
+        &refused,
+        "symbolic link",
+    );
 }
 
 test "plugin host: a second install of one id is refused" {
@@ -728,7 +943,12 @@ test "plugin host: a second install of one id is refused" {
     defer host.deinit();
     try host.install(fixture.arena(), try fixture.path("source"), null);
     var refused: Diagnostics = .{};
-    try expect_refused(fixture.arena(), host.install(fixture.arena(), try fixture.path("source"), &refused), &refused, "already installed");
+    try expect_refused(
+        fixture.arena(),
+        host.install(fixture.arena(), try fixture.path("source"), &refused),
+        &refused,
+        "already installed",
+    );
 }
 
 test "plugin host: enable needs trust" {
@@ -740,7 +960,12 @@ test "plugin host: enable needs trust" {
     defer host.deinit();
     try host.install(fixture.arena(), try fixture.path("source"), null);
     var refused: Diagnostics = .{};
-    try expect_refused(fixture.arena(), host.set(fixture.arena(), "demo", .enable, &refused), &refused, "needs the trust");
+    try expect_refused(
+        fixture.arena(),
+        host.set(fixture.arena(), "demo", .enable, &refused),
+        &refused,
+        "needs the trust",
+    );
 }
 
 test "plugin host: a trusted and enabled plugin loads and its tool runs" {
@@ -751,7 +976,11 @@ test "plugin host: a trusted and enabled plugin loads and its tool runs" {
     var host = try fixture.host("/p");
     defer host.deinit();
     try fixture.activate(&host);
-    const outcome = try host.call_tool(fixture.arena(), "plugin__demo__greet", "{\"name\":\"Ada\"}");
+    const outcome = try host.call_tool(
+        fixture.arena(),
+        "plugin__demo__greet",
+        "{\"name\":\"Ada\"}",
+    );
     try testing.expectEqualStrings("{\"text\":\"tool.greet Ada {}\"}", outcome.text);
 }
 
@@ -791,7 +1020,12 @@ test "plugin host: a configuration that is not an object is refused" {
     var host = try fixture.host("/p");
     defer host.deinit();
     var refused: Diagnostics = .{};
-    try expect_refused(fixture.arena(), host.configure(fixture.arena(), "demo", "[1]", &refused), &refused, "JSON object");
+    try expect_refused(
+        fixture.arena(),
+        host.configure(fixture.arena(), "demo", "[1]", &refused),
+        &refused,
+        "JSON object",
+    );
 }
 
 test "plugin host: a content change drops the trust" {
@@ -803,9 +1037,17 @@ test "plugin host: a content change drops the trust" {
     defer host.deinit();
     try host.install(fixture.arena(), try fixture.path("source"), null);
     try host.set(fixture.arena(), "demo", .trust, null);
-    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "state/plugins/demo/plugin.lua", .data = ENTRY ++ "\n" });
+    try fixture.tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "state/plugins/demo/plugin.lua", .data = ENTRY ++ "\n" },
+    );
     var refused: Diagnostics = .{};
-    try expect_refused(fixture.arena(), host.set(fixture.arena(), "demo", .enable, &refused), &refused, "needs the trust");
+    try expect_refused(
+        fixture.arena(),
+        host.set(fixture.arena(), "demo", .enable, &refused),
+        &refused,
+        "needs the trust",
+    );
 }
 
 test "plugin host: a changed package does not load at the next reload" {
@@ -816,7 +1058,10 @@ test "plugin host: a changed package does not load at the next reload" {
     var host = try fixture.host("/p");
     defer host.deinit();
     try fixture.activate(&host);
-    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "state/plugins/demo/plugin.lua", .data = ENTRY ++ "\n" });
+    try fixture.tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "state/plugins/demo/plugin.lua", .data = ENTRY ++ "\n" },
+    );
     try host.reload(fixture.arena(), null);
     try testing.expectEqual(@as(usize, 0), host.tool_entries().len);
 }
@@ -843,11 +1088,18 @@ test "plugin host: a failed reload keeps the old set and its plugins" {
     var host = try fixture.host("/p");
     defer host.deinit();
     try fixture.activate(&host);
-    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "state/plugins/demo/plugin.lua", .data = BAD_ENTRY });
+    try fixture.tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "state/plugins/demo/plugin.lua", .data = BAD_ENTRY },
+    );
     try host.set(fixture.arena(), "demo", .trust, null);
     var refused: Diagnostics = .{};
     try expect_refused(fixture.arena(), host.reload(fixture.arena(), &refused), &refused, "twice");
-    const outcome = try host.call_tool(fixture.arena(), "plugin__demo__greet", "{\"name\":\"Ada\"}");
+    const outcome = try host.call_tool(
+        fixture.arena(),
+        "plugin__demo__greet",
+        "{\"name\":\"Ada\"}",
+    );
     try testing.expect(!outcome.is_error);
 }
 
@@ -873,8 +1125,13 @@ test "plugin host: inspect lists the consent and makes no consent store" {
     defer host.deinit();
     try host.install(fixture.arena(), try fixture.path("source"), null);
     const report = try host.inspect(fixture.arena());
-    try testing.expect(std.mem.find(u8, report, "\"id\":\"demo\",\"version\":\"1\",\"runtime\":\"lua\",\"roles\":\"server\",\"trusted\":false,\"enabled\":false,\"active\":false") != null);
-    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "state/plugins.db", .{}));
+    try testing.expect(std.mem.find(u8, report, "\"id\":\"demo\",\"version\":\"1\"," ++
+        "\"runtime\":\"lua\",\"roles\":\"server\",\"trusted\":false,\"enabled\":false," ++
+        "\"active\":false") != null);
+    try testing.expectError(
+        error.FileNotFound,
+        fixture.tmp.dir.access(testing.io, "state/plugins.db", .{}),
+    );
 }
 
 test "plugin host: inspect shows an active plugin" {
@@ -886,7 +1143,9 @@ test "plugin host: inspect shows an active plugin" {
     defer host.deinit();
     try fixture.activate(&host);
     const report = try host.inspect(fixture.arena());
-    try testing.expect(std.mem.find(u8, report, "\"trusted\":true,\"enabled\":true,\"active\":true") != null);
+    try testing.expect(
+        std.mem.find(u8, report, "\"trusted\":true,\"enabled\":true,\"active\":true") != null,
+    );
 }
 /// A service tool: `tool.search` builds two GET requests from the arguments, and
 /// `tool.search.response` returns what it got.
@@ -918,30 +1177,40 @@ const FakeTransport = struct {
     sends: u32 = 0,
     fail: bool = false,
     url: [128]u8 = undefined,
-    url_len: usize = 0,
+    url_len: u8 = 0,
     authorization: [64]u8 = undefined,
-    authorization_len: usize = 0,
+    authorization_len: u8 = 0,
 
     fn transport(fake: *FakeTransport) service_module.Transport {
         return .{ .context = fake, .send_fn = send };
     }
 
-    fn send(context: *anyopaque, arena: Allocator, request: service_module.Send) service_module.Transport.Error!service_module.Response {
+    fn send(
+        context: *anyopaque,
+        arena: Allocator,
+        request: service_module.Send,
+    ) service_module.Transport.Error!service_module.Response {
         const fake: *FakeTransport = @ptrCast(@alignCast(context));
         fake.sends += 1;
         if (fake.fail) return error.Transport;
-        fake.url_len = @min(request.url.len, fake.url.len);
+        fake.url_len = @intCast(@min(request.url.len, fake.url.len));
         @memcpy(fake.url[0..fake.url_len], request.url[0..fake.url_len]);
-        fake.authorization_len = @min(request.authorization.len, fake.authorization.len);
-        @memcpy(fake.authorization[0..fake.authorization_len], request.authorization[0..fake.authorization_len]);
-        return .{ .status = if (request.method == .POST) 201 else 200, .body = try arena.dupe(u8, request.url[request.origin.len..]) };
+        fake.authorization_len = @intCast(@min(request.authorization.len, fake.authorization.len));
+        @memcpy(
+            fake.authorization[0..fake.authorization_len],
+            request.authorization[0..fake.authorization_len],
+        );
+        return .{ .status = if (request.method == .POST)
+            201
+        else
+            200, .body = try arena.dupe(u8, request.url[request.origin.len..]) };
     }
 };
 
 /// The credential `YMIR_TEST_KEY`, or none.
 fn test_credential(context: *const anyopaque, name: []const u8) ?[]const u8 {
-    const set: *const bool = @ptrCast(@alignCast(context));
-    if (!set.* or !std.mem.eql(u8, name, "YMIR_TEST_KEY")) return null;
+    const present: *const bool = @ptrCast(@alignCast(context));
+    if (!present.* or !std.mem.eql(u8, name, "YMIR_TEST_KEY")) return null;
     return "secret-token";
 }
 
@@ -967,13 +1236,24 @@ test "plugin host: a service tool sends its requests with the credential and map
     var fake: FakeTransport = .{};
     var host_state = try service_host(&fixture, &fake, &CREDENTIAL_SET);
     defer host_state.deinit();
-    const outcome = try host_state.call_tool(fixture.arena(), "plugin__demo__search", "{\"q\":\"a%20b\"}");
+    const outcome = try host_state.call_tool(
+        fixture.arena(),
+        "plugin__demo__search",
+        "{\"q\":\"a%20b\"}",
+    );
     try testing.expect(!outcome.is_error);
     try testing.expectEqual(@as(u32, 2), fake.sends);
     try testing.expectEqualStrings("https://jira.example/rest/issue", fake.url[0..fake.url_len]);
-    try testing.expectEqualStrings("Bearer secret-token", fake.authorization[0..fake.authorization_len]);
+    try testing.expectEqualStrings(
+        "Bearer secret-token",
+        fake.authorization[0..fake.authorization_len],
+    );
     // The response callback gets the statuses and bodies in request order, never the credential.
-    try testing.expect(std.mem.find(u8, outcome.text, "{\\\"status\\\":200,\\\"body\\\":\\\"/rest/search?q=a%20b\\\"},{\\\"status\\\":201") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        outcome.text,
+        "{\\\"status\\\":200,\\\"body\\\":\\\"/rest/search?q=a%20b\\\"},{\\\"status\\\":201",
+    ) != null);
     try testing.expect(std.mem.find(u8, outcome.text, "secret-token") == null);
 }
 
@@ -999,7 +1279,11 @@ test "plugin host: a service tool with no credential sends nothing" {
     var fake: FakeTransport = .{};
     var host_state = try service_host(&fixture, &fake, &CREDENTIAL_UNSET);
     defer host_state.deinit();
-    const outcome = try host_state.call_tool(fixture.arena(), "plugin__demo__search", "{\"q\":\"a\"}");
+    const outcome = try host_state.call_tool(
+        fixture.arena(),
+        "plugin__demo__search",
+        "{\"q\":\"a\"}",
+    );
     try testing.expect(outcome.is_error);
     try testing.expect(std.mem.find(u8, outcome.text, service_module.NO_CREDENTIAL_TEXT) != null);
     try testing.expectEqual(@as(u32, 0), fake.sends);
@@ -1013,7 +1297,11 @@ test "plugin host: a failed service request stops the operation and is not sent 
     var fake: FakeTransport = .{ .fail = true };
     var host_state = try service_host(&fixture, &fake, &CREDENTIAL_SET);
     defer host_state.deinit();
-    const outcome = try host_state.call_tool(fixture.arena(), "plugin__demo__search", "{\"q\":\"a\"}");
+    const outcome = try host_state.call_tool(
+        fixture.arena(),
+        "plugin__demo__search",
+        "{\"q\":\"a\"}",
+    );
     try testing.expect(outcome.is_error);
     try testing.expect(std.mem.find(u8, outcome.text, "request 1 failed (Transport)") != null);
     try testing.expectEqual(@as(u32, 1), fake.sends);
@@ -1040,7 +1328,14 @@ test "plugin host: a service tool on a host with no service I/O fails" {
     var host_state = try fixture.host(fixture.base);
     defer host_state.deinit();
     try fixture.activate(&host_state);
-    const outcome = try host_state.call_tool(fixture.arena(), "plugin__demo__search", "{\"q\":\"a\"}");
+    const outcome = try host_state.call_tool(
+        fixture.arena(),
+        "plugin__demo__search",
+        "{\"q\":\"a\"}",
+    );
     try testing.expect(outcome.is_error);
-    try testing.expectEqualStrings("this server sends no service requests for plugin tools", outcome.text);
+    try testing.expectEqualStrings(
+        "this server sends no service requests for plugin tools",
+        outcome.text,
+    );
 }

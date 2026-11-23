@@ -1,6 +1,7 @@
-//! Values, tables and functions. A value is 16 bytes: a kind, a string length and an 8-byte payload. Strings, tables,
-//! functions, coroutines and upvalue cells are u32 handles into the run's `Objects` store, not
-//! pointers: a string is its offset in the run's byte store and its length `n`.
+//! Values, tables and functions. A value is 16 bytes: a kind, a string length and an 8-byte
+//! payload. Strings, tables, functions, coroutines and upvalue cells are u32 handles into the run's
+//! `Objects` store, not pointers: a string is its offset in the run's byte store and its length
+//! `n`.
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
@@ -87,7 +88,12 @@ pub const Str = struct {
 /// finds them (std.ArrayHashMap's shape): 4 bytes per slot, for every kind of key. The keys are
 /// handles, not slices: a slice into the byte store dangles when the store grows (design.md
 /// 3.9), so every call gives the store's current bytes and the table's keys as the context.
-pub const KeyIndex = std.HashMapUnmanaged(u32, void, IndexContext, std.hash_map.default_max_load_percentage);
+pub const KeyIndex = std.HashMapUnmanaged(
+    u32,
+    void,
+    IndexContext,
+    std.hash_map.default_max_load_percentage,
+);
 
 /// Hashes an entry of a `KeyIndex` again when the index grows.
 pub const IndexContext = struct {
@@ -123,6 +129,9 @@ const StrAdapter = struct {
     keys: []const Value,
     key_hash: u64,
 
+    /// The lookup key this adapter finds.
+    const Key = []const u8;
+
     pub fn hash(c: StrAdapter, _: []const u8) u64 {
         return c.key_hash;
     }
@@ -136,6 +145,9 @@ const StrAdapter = struct {
 /// Finds a key that is not a string in a `KeyIndex`.
 const OtherAdapter = struct {
     keys: []const Value,
+
+    /// The lookup key this adapter finds.
+    const Key = HashKey;
 
     pub fn hash(_: OtherAdapter, k: HashKey) u64 {
         return other_hash(k);
@@ -174,9 +186,10 @@ pub const LuaError = error{LuaError};
 /// system, the output stream failed) that ends the run.
 pub const Error = error{ LuaError, OutOfMemory, WriteFailed };
 
-/// A call's function and arguments. The function is given by its handle: a `*Func` would go stale when the
-/// built-in makes a new function. `args` is never written by the callee and stays valid for the
-/// whole call (the run arena or the caller's frame); the result is the callee's (run arena).
+/// A call's function and arguments. The function is given by its handle: a `*Func` would go stale
+/// when the built-in makes a new function. `args` is never written by the callee and stays valid
+/// for the whole call (the run arena or the caller's frame); the result is the callee's (run
+/// arena).
 pub const Builtin = *const fn (ev: *Eval, args: []const Value, f: FuncId) Error![]const Value;
 
 /// A built-in's entry in `Objects.natives`; 0 is reserved: a Lua function.
@@ -319,7 +332,9 @@ pub fn str_copy(o: *Objects, arena: Allocator, s: []const u8) Allocator.Error!Va
     const base = @intFromPtr(o.bytes.items.ptr);
     const at = @intFromPtr(s.ptr);
     if (s.len > 0 and at >= base and at + s.len <= base + o.bytes.items.len) {
-        return str_value(.{ .id = @fromBackingInt(@as(u32, @intCast(at - base))), .n = @intCast(s.len) });
+        return str_value(
+            .{ .id = @fromBackingInt(@as(u32, @intCast(at - base))), .n = @intCast(s.len) },
+        );
     }
     if (o.bytes.items.len + s.len > std.math.maxInt(u32)) return error.OutOfMemory;
     const id: StrId = @fromBackingInt(@as(u32, @intCast(o.bytes.items.len)));
@@ -370,8 +385,8 @@ pub fn float_int(f: f64) ?i64 {
 
 /// The bits a float key is told apart by: its value truncated to u64,
 /// a value conversion, as arm64 fcvtzu does it (NaN and negatives 0, past 2^64 the maximum). So
-/// 1.5 and 1.7 are the same key: the codemode surface defines it so, and `pairs` and lookups observe it.
-/// Spelled out because `@intFromFloat` is illegal out of range (design.md 3.8b).
+/// 1.5 and 1.7 are the same key: the codemode surface defines it so, and `pairs` and lookups
+/// observe it. Spelled out because `@intFromFloat` is illegal out of range (design.md 3.8b).
 pub fn float_key_bits(f: f64) u64 {
     if (!(f > -1.0)) return 0; // NaN and -1 or less
     if (f >= 18446744073709551616.0) return std.math.maxInt(u64);
@@ -439,7 +454,11 @@ pub fn raw_get_known(o: *const Objects, t: TableId, key: []const u8, hash: u64) 
 /// The entry of a string key in table ti's hash part.
 fn find_str(o: *const Objects, ti: usize, key: []const u8, hash: u64) ?u32 {
     const s = o.tables.slice();
-    const adapter: StrAdapter = .{ .bytes = o.bytes.items, .keys = s.items(.keys)[ti].items, .key_hash = hash };
+    const adapter: StrAdapter = .{
+        .bytes = o.bytes.items,
+        .keys = s.items(.keys)[ti].items,
+        .key_hash = hash,
+    };
     return s.items(.index)[ti].getKeyAdapted(key, adapter);
 }
 
@@ -475,7 +494,13 @@ fn take_other(o: *Objects, ti: usize, k: HashKey) ?Value {
 }
 
 /// Sets t[key] = v. The key is not nil or NaN (callers check: "table index is nil").
-pub fn raw_set(o: *Objects, arena: Allocator, t: TableId, key: Value, v: Value) Allocator.Error!void {
+pub fn raw_set(
+    o: *Objects,
+    arena: Allocator,
+    t: TableId,
+    key: Value,
+    v: Value,
+) Allocator.Error!void {
     assert(key.kind != .nil);
     const ti = table_index(o, t);
     const k = norm_key(key);
@@ -496,6 +521,7 @@ pub fn raw_set(o: *Objects, arena: Allocator, t: TableId, key: Value, v: Value) 
             _ = take_other(o, ti, hash_key(k));
             try arr.append(arena, v);
             // move the keys that follow from the hash part
+            // Each pass takes one key out of the hash part: bounded by its size.
             while (true) {
                 const next = int_value(@as(i64, @intCast(arr.items.len)) + 1);
                 const w = take_other(o, ti, hash_key(next)) orelse break;
@@ -505,27 +531,53 @@ pub fn raw_set(o: *Objects, arena: Allocator, t: TableId, key: Value, v: Value) 
             return;
         }
     }
-    if (k.kind == .string) return raw_set_key(o, arena, t, .{ .s = str_of(k), .hash = str_hash(as_str(o, k)) }, v);
+    if (k.kind == .string) return raw_set_key(
+        o,
+        arena,
+        t,
+        .{ .s = str_of(k), .hash = str_hash(as_str(o, k)) },
+        v,
+    );
     const adapter: OtherAdapter = .{ .keys = o.tables.items(.keys)[ti].items };
-    _ = try set_entry(o, arena, ti, hash_key(k), adapter, k, v, .set);
+    _ = try set_entry(o, arena, ti, OtherAdapter, hash_key(k), adapter, k, v, .set);
 }
 
 /// raw_set for a string key whose hash is known: the key is hashed once.
-pub fn raw_set_key(o: *Objects, arena: Allocator, t: TableId, k: StrKey, v: Value) Allocator.Error!void {
+pub fn raw_set_key(
+    o: *Objects,
+    arena: Allocator,
+    t: TableId,
+    k: StrKey,
+    v: Value,
+) Allocator.Error!void {
     const ti = table_index(o, t);
     const bytes = o.bytes.items[@backingInt(k.s.id)..][0..k.s.n];
-    const adapter: StrAdapter = .{ .bytes = o.bytes.items, .keys = o.tables.items(.keys)[ti].items, .key_hash = k.hash };
-    _ = try set_entry(o, arena, ti, bytes, adapter, str_value(k.s), v, .set);
+    const adapter: StrAdapter = .{
+        .bytes = o.bytes.items,
+        .keys = o.tables.items(.keys)[ti].items,
+        .key_hash = k.hash,
+    };
+    _ = try set_entry(o, arena, ti, StrAdapter, bytes, adapter, str_value(k.s), v, .set);
 }
 
 /// Adds string key k with value v (not nil) to t with one index lookup: json.decode's object
 /// keys. false: t has the key already and nothing changes.
-pub fn raw_add_key(o: *Objects, arena: Allocator, t: TableId, k: StrKey, v: Value) Allocator.Error!bool {
+pub fn raw_add_key(
+    o: *Objects,
+    arena: Allocator,
+    t: TableId,
+    k: StrKey,
+    v: Value,
+) Allocator.Error!bool {
     assert(v.kind != .nil);
     const ti = table_index(o, t);
     const bytes = o.bytes.items[@backingInt(k.s.id)..][0..k.s.n];
-    const adapter: StrAdapter = .{ .bytes = o.bytes.items, .keys = o.tables.items(.keys)[ti].items, .key_hash = k.hash };
-    return set_entry(o, arena, ti, bytes, adapter, str_value(k.s), v, .add);
+    const adapter: StrAdapter = .{
+        .bytes = o.bytes.items,
+        .keys = o.tables.items(.keys)[ti].items,
+        .key_hash = k.hash,
+    };
+    return set_entry(o, arena, ti, StrAdapter, bytes, adapter, str_value(k.s), v, .add);
 }
 
 /// What set_entry does with a key that is there: `set` gives it the value, `add` keeps it.
@@ -533,7 +585,17 @@ const SetMode = enum { set, add };
 
 /// Sets the value of key k in table ti's hash part; `lookup` and `adapter` find k in the index.
 /// A new key with a nil value is not added. true: k was not in the index.
-fn set_entry(o: *Objects, arena: Allocator, ti: usize, lookup: anytype, adapter_given: anytype, k: Value, v: Value, mode: SetMode) Allocator.Error!bool {
+fn set_entry(
+    o: *Objects,
+    arena: Allocator,
+    ti: usize,
+    comptime Adapter: type,
+    lookup: Adapter.Key,
+    adapter_given: Adapter,
+    k: Value,
+    v: Value,
+    mode: SetMode,
+) Allocator.Error!bool {
     const s = o.tables.slice();
     const vals = &s.items(.vals)[ti];
     const keys = &s.items(.keys)[ti];
@@ -564,7 +626,13 @@ fn set_entry(o: *Objects, arena: Allocator, ti: usize, lookup: anytype, adapter_
 }
 
 /// t[key] = v for a string key. The key's bytes go to the byte store.
-pub fn raw_set_str(o: *Objects, arena: Allocator, t: TableId, key: []const u8, v: Value) Allocator.Error!void {
+pub fn raw_set_str(
+    o: *Objects,
+    arena: Allocator,
+    t: TableId,
+    key: []const u8,
+    v: Value,
+) Allocator.Error!void {
     return raw_set(o, arena, t, try str_copy(o, arena, key), v);
 }
 
@@ -627,7 +695,7 @@ pub const fmt_float = text.float_text;
 
 /// `%d` of an integer.
 pub fn int_text(buf: *[NUMBER_TEXT_MAX]u8, i: i64) []const u8 {
-    return std.fmt.bufPrint(buf, "{d}", .{i}) catch unreachable;
+    return std.mem.print(buf, "{d}", .{i}) catch unreachable;
 }
 
 pub inline fn is_space(c: u8) bool {
@@ -723,7 +791,7 @@ pub inline fn to_float(v: Value) f64 {
 /// addresses, design.md 4.2).
 fn address_text(buf: *[NUMBER_TEXT_MAX]u8, prefix: []const u8, kind: Kind, id: u32) []const u8 {
     const address = (@as(u64, @backingInt(kind)) << 32) | (@as(u64, id) << 4);
-    return std.fmt.bufPrint(buf, "{s}0x{X}", .{ prefix, address }) catch unreachable;
+    return std.mem.print(buf, "{s}0x{X}", .{ prefix, address }) catch unreachable;
 }
 
 /// tostring without metatables (tostring_value adds the text and handle tables). The text is
@@ -841,6 +909,7 @@ const Fixture = struct {
 fn keys_of(o: *const Objects, t: TableId, buf: []Value) []Value {
     var n: usize = 0;
     var k = NIL;
+    // Each pass takes one key of t: bounded by its size.
     while (true) {
         const r = table_next(o, t, k).?;
         if (r.k.kind == .nil) break;
@@ -905,7 +974,7 @@ test "tombstones keep the insertion order" {
     // Many keys, while the byte store grows: order and values stay.
     var kb: [16]u8 = undefined;
     for (0..200) |i| {
-        const k = try f.str(std.fmt.bufPrint(&kb, "k{d}", .{i}) catch unreachable);
+        const k = try f.str(std.mem.print(&kb, "k{d}", .{i}) catch unreachable);
         try f.set(t, k, int_value(@intCast(i)));
     }
     try testing.expectEqual(@as(i64, 150), raw_get_str(&f.o, t, "k150").u.i);
@@ -945,7 +1014,10 @@ test "#t border rules" {
     const hi = @backingInt(h);
     try f.o.tables.items(.keys)[hi].append(a, int_value(1));
     try f.o.tables.items(.vals)[hi].append(a, TRUE);
-    const context: IndexContext = .{ .bytes = f.o.bytes.items, .keys = f.o.tables.items(.keys)[hi].items };
+    const context: IndexContext = .{
+        .bytes = f.o.bytes.items,
+        .keys = f.o.tables.items(.keys)[hi].items,
+    };
     try f.o.tables.items(.index)[hi].putContext(a, 1, {}, context);
     try testing.expectEqual(@as(i64, 2), raw_len(&f.o, h));
 }
@@ -962,9 +1034,17 @@ test "one index finds every kind of key and keeps the insertion order" {
     };
     for (keys, 0..) |k, i| try f.set(t, k, int_value(@intCast(i)));
     // The index grows many times: every key stays found, the strings and the others alike.
-    for (0..300) |i| try f.set(t, float_value(@as(f64, @floatFromInt(i)) + 1000.5), int_value(@intCast(i)));
+    for (0..300) |i| try f.set(
+        t,
+        float_value(@as(f64, @floatFromInt(i)) + 1000.5),
+        int_value(@intCast(i)),
+    );
     var kb: [16]u8 = undefined;
-    for (0..300) |i| try f.set(t, try f.str(std.fmt.bufPrint(&kb, "s{d}", .{i}) catch unreachable), int_value(@intCast(i)));
+    for (0..300) |i| try f.set(
+        t,
+        try f.str(std.mem.print(&kb, "s{d}", .{i}) catch unreachable),
+        int_value(@intCast(i)),
+    );
     for (keys, 0..) |k, i| try testing.expectEqual(@as(i64, @intCast(i)), raw_get(&f.o, t, k).u.i);
     try testing.expectEqual(@as(i64, 299), raw_get(&f.o, t, float_value(1299.5)).u.i);
     try testing.expectEqual(@as(i64, 299), raw_get_str(&f.o, t, "s299").u.i);
@@ -1066,5 +1146,8 @@ test "strings, equality, order and basic_tostring" {
     const t = try new_table(&f.o, f.arena(), 4, .array);
     try testing.expectEqual(Meta.array, f.o.tables.items(.meta)[@backingInt(t)]);
     try testing.expect(f.o.tables.items(.arr)[@backingInt(t)].capacity >= 4);
-    try testing.expectEqualStrings("table: 0x500000010", basic_tostring(&f.o, &buf, table_value(t)));
+    try testing.expectEqualStrings(
+        "table: 0x500000010",
+        basic_tostring(&f.o, &buf, table_value(t)),
+    );
 }

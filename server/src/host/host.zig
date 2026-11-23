@@ -40,8 +40,8 @@ pub const work = @import("work.zig");
 pub const records = @import("records.zig");
 pub const workers = @import("workers.zig");
 pub const session_index = @import("session_index.zig");
-const bell_module = @import("../workers/bell.zig");
-const prep_module = @import("../workers/prep.zig");
+const Bell = @import("../workers/bell.zig");
+const Prep = @import("../workers/prep.zig");
 
 pub const Fd = c.fd_t;
 pub const ErrorKind = errors.ErrorKind;
@@ -299,9 +299,9 @@ pub const Host = struct {
     /// The workers of each project, by project index; `PROJECTS_MAX` slots that never move.
     workers: []workers.Project = &.{},
     worker_procs: []workers.Proc = &.{},
-    bell: ?bell_module.Bell = null,
-    live_bytes: usize = 0,
-    live_lines: usize = 0,
+    bell: ?Bell = null,
+    live_bytes: u32 = 0,
+    live_lines: u32 = 0,
     /// Builds one outgoing line; reused.
     out: std.Io.Writer.Allocating,
     /// Unescaped strings of the message being handled; reset per message.
@@ -340,19 +340,29 @@ pub fn wire_id() [16]u8 {
     const schema = @embedFile("wire_schema");
     const hash = std.hash.Fnv1a_64.hash(schema);
     var out: [16]u8 = undefined;
-    _ = std.fmt.bufPrint(&out, "{x:0>16}", .{hash}) catch unreachable;
+    _ = std.mem.print(&out, "{x:0>16}", .{hash}) catch unreachable;
     return out;
 }
 
 /// Runs the host until `request_stop`. 0: a clean stop; 1: a failure (written to
 /// `config.error_out`).
 pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
-    const socket_path = paths.join(gpa, .native, &.{ config.listen_dir, SOCKET_FILE }) catch return fail(config.error_out, "out of memory");
+    const socket_path = paths.join(
+        gpa,
+        .native,
+        &.{ config.listen_dir, SOCKET_FILE },
+    ) catch return fail(config.error_out, "out of memory");
     defer gpa.free(socket_path);
     // No fallback path: clients find the host only at this path.
     var path_error_buffer: [SOCKET_PATH_ERROR_BYTES]u8 = undefined;
-    unix_socket.check_path(socket_path) catch |err| return fail(config.error_out, socket_path_text(&path_error_buffer, socket_path, err));
-    std.Io.Dir.cwd().createDirPath(io, config.listen_dir) catch return fail(config.error_out, "cannot make the socket folder");
+    unix_socket.check_path(socket_path) catch |err| return fail(
+        config.error_out,
+        socket_path_text(&path_error_buffer, socket_path, err),
+    );
+    std.Io.Dir.cwd().createDirPath(io, config.listen_dir) catch return fail(
+        config.error_out,
+        "cannot make the socket folder",
+    );
     var dir_z: [std.fs.max_path_bytes:0]u8 = undefined;
     if (config.listen_dir.len < dir_z.len) {
         @memcpy(dir_z[0..config.listen_dir.len], config.listen_dir);
@@ -367,14 +377,20 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
     var listener_open = true;
     defer if (listener_open) fd_module.close(listener);
 
-    var loop = Loop.init(gpa, io, config.clock, .{}) catch return fail(config.error_out, "no event loop");
+    var loop = Loop.init(gpa, io, config.clock, .{}) catch return fail(
+        config.error_out,
+        "no event loop",
+    );
     defer loop.deinit();
     var pool = Pool.init(gpa, io, &loop, token(.pool_signal, 0, 0, 0), .{
         .threads = config.pool_threads,
-        .jobs_max = work.SNAPSHOT_JOBS + work.FORK_JOBS + 4 * prep_module.PREP_MAX,
+        .jobs_max = work.SNAPSHOT_JOBS + work.FORK_JOBS + 4 * Prep.PREP_MAX,
     }) catch return fail(config.error_out, "no pool");
     defer pool.deinit();
-    const signal_id = loop.signal_register(token(.stop, 0, 0, 0)) catch return fail(config.error_out, "no stop signal");
+    const signal_id = loop.signal_register(token(.stop, 0, 0, 0)) catch return fail(
+        config.error_out,
+        "no stop signal",
+    );
     stop_signal_id.store(signal_id, .release);
     stop_loop.store(&loop, .release);
     defer stop_loop.store(null, .release);
@@ -395,18 +411,31 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
     defer h.arena.deinit();
     var id_bytes: [8]u8 = undefined;
     io.random(&id_bytes);
-    _ = std.fmt.bufPrint(&h.id, "h_{x:0>16}", .{std.mem.readInt(u64, &id_bytes, .little)}) catch unreachable;
+    _ = std.mem.print(
+        &h.id,
+        "h_{x:0>16}",
+        .{std.mem.readInt(u64, &id_bytes, .little)},
+    ) catch unreachable;
     h.clients = gpa.alloc(Client, CLIENTS_MAX) catch return fail(config.error_out, "out of memory");
     defer gpa.free(h.clients);
     for (h.clients) |*entry| entry.* = .{};
-    h.runners = gpa.alloc(runners.Runner, RUNNERS_MAX) catch return fail(config.error_out, "out of memory");
+    h.runners = gpa.alloc(runners.Runner, RUNNERS_MAX) catch return fail(
+        config.error_out,
+        "out of memory",
+    );
     defer gpa.free(h.runners);
     for (h.runners) |*entry| entry.* = .{};
     defer host_free(&h);
-    h.workers = gpa.alloc(workers.Project, PROJECTS_MAX) catch return fail(config.error_out, "out of memory");
+    h.workers = gpa.alloc(workers.Project, PROJECTS_MAX) catch return fail(
+        config.error_out,
+        "out of memory",
+    );
     defer gpa.free(h.workers);
     for (h.workers) |*entry| entry.* = .{};
-    h.worker_procs = gpa.alloc(workers.Proc, workers.PROCS_MAX) catch return fail(config.error_out, "out of memory");
+    h.worker_procs = gpa.alloc(workers.Proc, workers.PROCS_MAX) catch return fail(
+        config.error_out,
+        "out of memory",
+    );
     defer gpa.free(h.worker_procs);
     for (h.worker_procs) |*entry| entry.* = .{};
     workers.start(&h);
@@ -416,7 +445,10 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
         add_project(&h, entry.id, entry.root) catch return fail(config.error_out, "out of memory");
     }
 
-    loop.watch_fd(listener, .{ .read = true }, token(.listener, 0, 0, 0)) catch return fail(config.error_out, "cannot watch the listener");
+    loop.watch_fd(listener, .{ .read = true }, token(.listener, 0, 0, 0)) catch return fail(
+        config.error_out,
+        "cannot watch the listener",
+    );
     records.start(gpa, io, config.records_dir);
     if (config.ready) |ready| ready(config.ready_context, socket_path);
     runners.arm_idle_check(&h);
@@ -439,7 +471,10 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
 
     // Shutdown: no new client; the clients close; the runners read EOF and exit; a runner
     // still running after the deadline is killed with its group.
-    loop.unwatch_fd(listener) catch |err| std.log.warn("host: the listener unwatch failed: {t}", .{err});
+    loop.unwatch_fd(listener) catch |err| std.log.warn(
+        "host: the listener unwatch failed: {t}",
+        .{err},
+    );
     fd_module.close(listener);
     listener_open = false;
     std.Io.Dir.cwd().deleteFile(io, socket_path) catch |err| switch (err) {
@@ -478,10 +513,19 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
 const SOCKET_PATH_ERROR_BYTES = std.fs.max_path_bytes + 128;
 
 /// Why the host cannot listen on `path`: the text of `unix_socket.check_path`'s error.
-pub fn socket_path_text(buffer: *[SOCKET_PATH_ERROR_BYTES]u8, path: []const u8, err: unix_socket.PathError) []const u8 {
+pub fn socket_path_text(
+    buffer: *[SOCKET_PATH_ERROR_BYTES]u8,
+    path: []const u8,
+    err: unix_socket.PathError,
+) []const u8 {
     const shown = path[0..@min(path.len, std.fs.max_path_bytes)];
     return switch (err) {
-        error.SocketPathTooLong => std.fmt.bufPrint(buffer, "the socket path {s} has {d} bytes; a Unix socket path holds at most {d}: pass a shorter --state or --listen", .{ shown, path.len, unix_socket.PATH_MAX }) catch unreachable,
+        error.SocketPathTooLong => std.mem.print(
+            buffer,
+            "the socket path {s} has {d} bytes; a Unix socket path holds at most {d}: pass a " ++
+                "shorter --state or --listen",
+            .{ shown, path.len, unix_socket.PATH_MAX },
+        ) catch unreachable,
         error.SocketPathEmpty => "the socket path is empty",
         error.SocketPathHasZero => "the socket path has a zero byte",
     };
@@ -527,7 +571,7 @@ fn take_state_lock(gpa: std.mem.Allocator, io: std.Io, config: Config) ?WriterLo
         error.Busy => {
             var buffer: [std.fs.max_path_bytes + 128]u8 = undefined;
             const pid = file_holder(gpa, lock_path);
-            const message = std.fmt.bufPrint(
+            const message = std.mem.print(
                 &buffer,
                 "another host (pid {d}) serves the state folder {s}",
                 .{ pid, config.state_root },
@@ -553,7 +597,10 @@ fn listen_socket(io: std.Io, error_out: ?*std.Io.Writer, path: []const u8) ?Fd {
                 // A stale file that stays makes the next listen fail, which reports it.
                 std.Io.Dir.cwd().deleteFile(io, path) catch |delete_err| switch (delete_err) {
                     error.FileNotFound => {},
-                    else => std.log.warn("host: the stale socket file was not removed: {t}", .{delete_err}),
+                    else => std.log.warn(
+                        "host: the stale socket file was not removed: {t}",
+                        .{delete_err},
+                    ),
                 };
                 continue;
             },
@@ -564,7 +611,7 @@ fn listen_socket(io: std.Io, error_out: ?*std.Io.Writer, path: []const u8) ?Fd {
         };
         // Clients accept only a private socket: owner read and write, nothing else.
         var path_z: [std.fs.max_path_bytes:0]u8 = undefined;
-        if (std.fmt.bufPrintSentinel(&path_z, "{s}", .{path}, 0)) |text| {
+        if (std.mem.printSentinel(&path_z, "{s}", .{path}, 0)) |text| {
             if (builtin.os.tag != .windows) _ = c.chmod(text, 0o600);
         } else |_| {}
         return fd;
@@ -684,7 +731,8 @@ fn accept_all(h: *Host) void {
 /// Replies always go out; only events count against `out_limit`. The outbox bound is above
 /// it by two whole messages, so a reply never fails while events still fit.
 fn client_outbox_limit(h: *const Host) u32 {
-    const total: u64 = @as(u64, h.config.out_limit) + 2 * @as(u64, frame.MESSAGE_BYTES_MAX) + 64 * 1024;
+    const total: u64 = @as(u64, h.config.out_limit) + 2 * @as(u64, frame.MESSAGE_BYTES_MAX) + 64 *
+        1024;
     return @intCast(@min(total, std.math.maxInt(u32)));
 }
 
@@ -721,7 +769,13 @@ fn client_readable(h: *Host, slot: u32) void {
             switch (next.status) {
                 .more => break,
                 .too_long => {
-                    reply_error(h, .{ .slot = slot, .gen = gen }, "null", .invalid_request, "message too large");
+                    reply_error(
+                        h,
+                        .{ .slot = slot, .gen = gen },
+                        "null",
+                        .invalid_request,
+                        "message too large",
+                    );
                     live.close_after = true;
                     break;
                 },
@@ -766,7 +820,11 @@ pub fn flush(h: *Host, slot: u32) void {
     }
     const want_write = entry.outbox.pending_bytes() > 0;
     if (want_write != entry.write_watched) {
-        h.loop.watch_fd(entry.fd, .{ .read = true, .write = want_write }, token(.client, slot, entry.gen, 0)) catch {
+        h.loop.watch_fd(
+            entry.fd,
+            .{ .read = true, .write = want_write },
+            token(.client, slot, entry.gen, 0),
+        ) catch {
             client_close(h, slot);
             return;
         };
@@ -777,7 +835,8 @@ pub fn flush(h: *Host, slot: u32) void {
 
 pub fn flush_all(h: *Host) void {
     for (h.clients, 0..) |*entry, slot| {
-        if (entry.live and entry.outbox.pending_bytes() > 0 and !entry.write_watched) flush(h, @intCast(slot));
+        if (entry.live and entry.outbox.pending_bytes() > 0 and
+            !entry.write_watched) flush(h, @intCast(slot));
     }
 }
 
@@ -787,7 +846,10 @@ pub fn client_close(h: *Host, slot: u32) void {
     const entry = &h.clients[slot];
     if (!entry.live) return;
     work.snapshot_cancel(h, h.client_ref(slot), null, false);
-    h.loop.unwatch_fd(entry.fd) catch |err| std.log.warn("host: a client unwatch failed: {t}", .{err});
+    h.loop.unwatch_fd(entry.fd) catch |err| std.log.warn(
+        "host: a client unwatch failed: {t}",
+        .{err},
+    );
     fd_module.close(entry.fd);
     entry.live = false;
     // A buffer that grew past its first size goes back; the slot keeps the small ones.
@@ -846,7 +908,13 @@ pub fn handle(h: *Host, ref: Ref, line: []const u8) void {
                 reply_error(h, ref, "null", .invalid_request, "not a JSON-RPC message")
             else
                 reply_error(h, ref, "null", .parse, "not JSON"),
-            error.TooManyMembers => reply_error(h, ref, "null", .invalid_request, "too many members"),
+            error.TooManyMembers => reply_error(
+                h,
+                ref,
+                "null",
+                .invalid_request,
+                "too many members",
+            ),
             else => reply_error(h, ref, "null", .parse, "not JSON"),
         }
         return;
@@ -861,7 +929,9 @@ pub fn handle(h: *Host, ref: Ref, line: []const u8) void {
         id = member.value;
     }
     const method = string_member(h, list, "method") orelse {
-        if (members_module.find(list, "result") != null or members_module.find(list, "error") != null) {
+        if (members_module.find(list, "result") != null or
+            members_module.find(list, "error") != null)
+        {
             if (id_member) |member| {
                 if (member.kind == .string) {
                     const key = members_module.string(member, h.arena.allocator()) catch return;
@@ -1007,14 +1077,30 @@ pub fn reply_error(h: *Host, ref: Ref, id: []const u8, kind: ErrorKind, message:
 }
 
 /// `extra`: more `data` members as JSON text, each with its leading comma.
-pub fn reply_error_extra(h: *Host, ref: Ref, id: []const u8, kind: ErrorKind, message: []const u8, extra: []const u8) void {
+pub fn reply_error_extra(
+    h: *Host,
+    ref: Ref,
+    id: []const u8,
+    kind: ErrorKind,
+    message: []const u8,
+    extra: []const u8,
+) void {
     const w = h.begin();
     write_error(w, id, kind, message, extra) catch return;
     push_line(h, ref, h.written());
 }
 
-pub fn write_error(w: *std.Io.Writer, id: []const u8, kind: ErrorKind, message: []const u8, extra: []const u8) std.Io.Writer.Error!void {
-    try w.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":{d},\"message\":", .{ id, kind.code() });
+pub fn write_error(
+    w: *std.Io.Writer,
+    id: []const u8,
+    kind: ErrorKind,
+    message: []const u8,
+    extra: []const u8,
+) std.Io.Writer.Error!void {
+    try w.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":{d},\"message\":",
+        .{ id, kind.code() },
+    );
     try quote(w, message);
     try w.print(",\"data\":{{\"kind\":\"{s}\"{s}}}}}}}", .{ @tagName(kind), extra });
 }
@@ -1022,8 +1108,15 @@ pub fn write_error(w: *std.Io.Writer, id: []const u8, kind: ErrorKind, message: 
 fn reply_unsupported(h: *Host, ref: Ref, id: []const u8, method: []const u8) void {
     const w = h.begin();
     (struct {
-        fn build(out: *std.Io.Writer, id_text: []const u8, name: []const u8) std.Io.Writer.Error!void {
-            try out.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":{d},\"message\":", .{ id_text, ErrorKind.unsupported.code() });
+        fn build(
+            out: *std.Io.Writer,
+            id_text: []const u8,
+            name: []const u8,
+        ) std.Io.Writer.Error!void {
+            try out.print(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":{d},\"message\":",
+                .{ id_text, ErrorKind.unsupported.code() },
+            );
             try quote(out, name);
             try out.writeAll(",\"data\":{\"kind\":\"unsupported\",\"capability\":");
             try quote(out, name);
@@ -1035,7 +1128,11 @@ fn reply_unsupported(h: *Host, ref: Ref, id: []const u8, method: []const u8) voi
 
 pub fn reply_overloaded(h: *Host, ref: Ref, id: []const u8, message: []const u8) void {
     var extra: [48]u8 = undefined;
-    const text = std.fmt.bufPrint(&extra, ",\"retry_after_ms\":{d}", .{work.RETRY_MS}) catch unreachable;
+    const text = std.mem.print(
+        &extra,
+        ",\"retry_after_ms\":{d}",
+        .{work.RETRY_MS},
+    ) catch unreachable;
     reply_error_extra(h, ref, id, .overloaded, message, text);
 }
 
@@ -1045,14 +1142,21 @@ pub const ReplyKind = enum { result, @"error" };
 /// `{"jsonrpc":"2.0","id":ID,"KIND":VALUE}` with VALUE as JSON text.
 pub fn reply_raw(h: *Host, ref: Ref, id: []const u8, kind: ReplyKind, value: []const u8) void {
     const w = h.begin();
-    w.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"{s}\":{s}}}", .{ id, @tagName(kind), value }) catch return;
+    w.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"{s}\":{s}}}",
+        .{ id, @tagName(kind), value },
+    ) catch return;
     push_line(h, ref, h.written());
 }
 
 pub fn reply_session(h: *Host, ref: Ref, id: []const u8, session: []const u8) void {
     const w = h.begin();
     (struct {
-        fn build(out: *std.Io.Writer, id_text: []const u8, name: []const u8) std.Io.Writer.Error!void {
+        fn build(
+            out: *std.Io.Writer,
+            id_text: []const u8,
+            name: []const u8,
+        ) std.Io.Writer.Error!void {
             try out.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"session\":", .{id_text});
             try quote(out, name);
             try out.writeAll("}}");
@@ -1102,19 +1206,30 @@ fn reply_initialize(h: *Host, ref: Ref, id: []const u8, version: i64) void {
     push_line(h, ref, h.written());
 }
 
-fn write_initialize(h: *Host, w: *std.Io.Writer, entry: *const Client, id: []const u8, version: i64) std.Io.Writer.Error!void {
-    try w.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"protocol_version\":{d},\"server_info\":{{\"name\":\"ymir-server\",\"version\":", .{ id, version });
+fn write_initialize(
+    h: *Host,
+    w: *std.Io.Writer,
+    entry: *const Client,
+    id: []const u8,
+    version: i64,
+) std.Io.Writer.Error!void {
+    try w.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"protocol_version\":{d},\"server" ++
+        "_info\":{{\"name\":\"ymir-server\",\"version\":", .{ id, version });
     try quote(w, h.config.version);
     try w.writeAll(",\"backend\":\"ymir\",\"build\":");
     try quote(w, h.config.build);
-    try w.print(",\"wire\":\"{s}\",\"pid\":{d},\"started\":{d}}},\"client\":{{\"id\":\"c_{d}\",\"author\":", .{ &h.wire, process_id(), h.started_ms, entry.id });
+    try w.print(
+        ",\"wire\":\"{s}\",\"pid\":{d},\"started\":{d}}},\"client\":{{\"id\":\"c_{d}\",\"author\":",
+        .{ &h.wire, process_id(), h.started_ms, entry.id },
+    );
     try write_author(h, w);
     try w.print(",\"level\":\"{s}\"}},\"capabilities\":{{\"methods\":[", .{@tagName(entry.level)});
     for (methods.advertised, 0..) |name, index| {
         if (index > 0) try w.writeByte(',');
         try quote(w, name);
     }
-    try w.print("],\"events\":[],\"limits\":{{\"message_bytes\":{d},\"queue\":{d}}}}},\"host\":{{\"id\":\"{s}\",\"projects\":[", .{ frame.MESSAGE_BYTES_MAX, QUEUE, &h.id });
+    try w.print("],\"events\":[],\"limits\":{{\"message_bytes\":{d},\"queue\":{d}}}}},\"host\":{" ++
+        "{\"id\":\"{s}\",\"projects\":[", .{ frame.MESSAGE_BYTES_MAX, QUEUE, &h.id });
     for (h.projects.items, 0..) |entry_project, index| {
         if (index > 0) try w.writeByte(',');
         try w.writeAll("{\"id\":");
@@ -1135,7 +1250,13 @@ fn process_id() i64 {
 
 /// False: the client's level is under the method's (forbidden sent). A method the API does
 /// not name passes: the runner answers method_not_found.
-fn allowed(h: *Host, ref: Ref, id: []const u8, method: ?methods.Index, params: []const Member) bool {
+fn allowed(
+    h: *Host,
+    ref: Ref,
+    id: []const u8,
+    method: ?methods.Index,
+    params: []const Member,
+) bool {
     const index = method orelse return true;
     var level = methods.get(index).level;
     // settings/write of the project or the global layer reaches other sessions: admin.
@@ -1154,7 +1275,7 @@ fn allowed(h: *Host, ref: Ref, id: []const u8, method: ?methods.Index, params: [
 /// forbidden with `data.need`, the least level of the method (ErrorData in the schema).
 pub fn reply_forbidden(h: *Host, ref: Ref, id: []const u8, need: Level) void {
     var extra: [32]u8 = undefined;
-    const text = std.fmt.bufPrint(&extra, ",\"need\":\"{s}\"", .{@tagName(need)}) catch unreachable;
+    const text = std.mem.print(&extra, ",\"need\":\"{s}\"", .{@tagName(need)}) catch unreachable;
     reply_error_extra(h, ref, id, .forbidden, "this client may only read the session", text);
 }
 
@@ -1175,7 +1296,8 @@ fn register_root(h: *Host, root: []const u8) ?u32 {
     var resolved = project.resolve(h.gpa, h.io, root, true) catch return null;
     defer resolved.deinit(h.gpa);
     for (h.projects.items, 0..) |entry, index| {
-        if (std.mem.eql(u8, entry.id, &resolved.id) or std.mem.eql(u8, entry.root, resolved.root)) return @intCast(index);
+        if (std.mem.eql(u8, entry.id, &resolved.id) or
+            std.mem.eql(u8, entry.root, resolved.root)) return @intCast(index);
     }
     if (h.projects.items.len >= PROJECTS_MAX) return null;
     add_project(h, &resolved.id, resolved.root) catch return null;
@@ -1260,14 +1382,31 @@ test "host: the working folder is the real path of a folder below the root; .. a
     const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
     const root = try paths.join(arena, .native, &.{ base, "root" });
     const b = try paths.join(arena, .native, &.{ root, "b" });
-    try std.testing.expectEqualStrings(b, work_folder(arena, io, try paths.join(arena, .native, &.{ root, "a", "..", "b" }), root));
-    try std.testing.expectEqualStrings("", work_folder(arena, io, try paths.join(arena, .native, &.{ root, "..", "outside" }), root));
+    try std.testing.expectEqualStrings(
+        b,
+        work_folder(arena, io, try paths.join(arena, .native, &.{ root, "a", "..", "b" }), root),
+    );
+    try std.testing.expectEqualStrings(
+        "",
+        work_folder(arena, io, try paths.join(arena, .native, &.{ root, "..", "outside" }), root),
+    );
     try std.testing.expectEqualStrings("", work_folder(arena, io, root, root));
-    try std.testing.expectEqualStrings("", work_folder(arena, io, try paths.join(arena, .native, &.{ root, "missing" }), root));
+    try std.testing.expectEqualStrings(
+        "",
+        work_folder(arena, io, try paths.join(arena, .native, &.{ root, "missing" }), root),
+    );
     try std.testing.expectEqualStrings("", work_folder(arena, io, "root/a", root));
     if (builtin.os.tag == .windows) return;
-    try tmp.dir.symLink(io, try paths.join(arena, .native, &.{ base, "outside" }), "root/out", .{ .is_directory = true });
-    try std.testing.expectEqualStrings("", work_folder(arena, io, try paths.join(arena, .native, &.{ root, "out" }), root));
+    try tmp.dir.symLink(
+        io,
+        try paths.join(arena, .native, &.{ base, "outside" }),
+        "root/out",
+        .{ .is_directory = true },
+    );
+    try std.testing.expectEqualStrings(
+        "",
+        work_folder(arena, io, try paths.join(arena, .native, &.{ root, "out" }), root),
+    );
 }
 
 /// session/create {project | root, backend, title}: a new session id; its runner starts now and
@@ -1290,14 +1429,25 @@ fn create_session(h: *Host, ref: Ref, id: []const u8, params: []const Member, kn
         };
     }
     for (h.projects.items, 0..) |entry, index| {
-        if (!std.mem.eql(u8, entry.id, want) and !(want.len == 0 and h.projects.items.len == 1)) continue;
+        if (!std.mem.eql(u8, entry.id, want) and !(want.len == 0 and
+            h.projects.items.len == 1)) continue;
         var session_buffer: [18]u8 = undefined;
         const session = new_session_id(h, &session_buffer, "s_");
-        const slot = runners.runner_for(h, @intCast(index), session, backend, work_dir(h, params, entry.root)) orelse {
+        const slot = runners.runner_for(
+            h,
+            @intCast(index),
+            session,
+            backend,
+            work_dir(h, params, entry.root),
+        ) orelse {
             reply_error(h, ref, id, .internal, "the session runner did not start");
             return;
         };
-        session_index.created(h, @intCast(index), .{ .id = session, .backend = backend, .title = title, .at_ms = h.now_ms() });
+        session_index.created(
+            h,
+            @intCast(index),
+            .{ .id = session, .backend = backend, .title = title, .at_ms = h.now_ms() },
+        );
         if (title.len > 0) runners.send_title(h, slot, title);
         reply_session(h, ref, id, session);
         return;
@@ -1305,10 +1455,17 @@ fn create_session(h: *Host, ref: Ref, id: []const u8, params: []const Member, kn
     reply_error(h, ref, id, .not_found, "no such project");
 }
 
-/// workers/start {session, task, plan?, step?, model?}: a run of the session's project that the session
+/// workers/start {session, task, plan?, step?, model?}: a run of the session's project that the
+/// session
 /// started; the reply's `session` is the run id. The run is admitted before the reply; its
 /// worktree and its runner come later, off the request path.
-fn start_worker(h: *Host, ref: Ref, id: []const u8, session: []const u8, params: []const Member) void {
+fn start_worker(
+    h: *Host,
+    ref: Ref,
+    id: []const u8,
+    session: []const u8,
+    params: []const Member,
+) void {
     const task = string_member(h, params, "task") orelse "";
     if (task.len == 0) {
         reply_error(h, ref, id, .invalid_params, "task: a non-empty string");
@@ -1326,7 +1483,16 @@ fn start_worker(h: *Host, ref: Ref, id: []const u8, session: []const u8, params:
     };
     var run_buffer: [19]u8 = undefined;
     const model = string_member(h, params, "model") orelse "";
-    const run_id = workers.start_run(h, project_index, session, task, model, plan, @intCast(step), &run_buffer) catch |err| {
+    const run_id = workers.start_run(
+        h,
+        project_index,
+        session,
+        task,
+        model,
+        plan,
+        @intCast(step),
+        &run_buffer,
+    ) catch |err| {
         std.log.warn("workers: the run did not start: {t}", .{err});
         reply_error(h, ref, id, .internal, "the run did not start");
         return;
@@ -1339,7 +1505,11 @@ pub fn new_session_id(h: *Host, buffer: *[18]u8, prefix: []const u8) []const u8 
     assert(prefix.len == 2);
     var bytes: [8]u8 = undefined;
     h.io.random(&bytes);
-    return std.fmt.bufPrint(buffer, "{s}{x:0>16}", .{ prefix, std.mem.readInt(u64, &bytes, .little) }) catch unreachable;
+    return std.mem.print(
+        buffer,
+        "{s}{x:0>16}",
+        .{ prefix, std.mem.readInt(u64, &bytes, .little) },
+    ) catch unreachable;
 }
 
 /// session/close {session, force}: ends the session's runner so its writer lock goes. Without
@@ -1383,7 +1553,12 @@ fn close_session(h: *Host, ref: Ref, session: []const u8, id: []const u8, force:
     reply_raw(h, ref, id, .result, "{\"closed\":true,\"ended\":true}");
 }
 
-fn write_cancelled(h: *Host, w: *std.Io.Writer, session: []const u8, request_id: []const u8) std.Io.Writer.Error!void {
+fn write_cancelled(
+    h: *Host,
+    w: *std.Io.Writer,
+    session: []const u8,
+    request_id: []const u8,
+) std.Io.Writer.Error!void {
     try w.writeAll(EVENT_PREFIX ++ "{\"session\":");
     try quote(w, session);
     try w.writeAll(",\"type\":\"request.resolved\",\"at\":");
@@ -1463,7 +1638,12 @@ pub fn resync(h: *Host, slot: u32, session: []const u8) void {
     presence_changed(h, session);
 }
 
-fn write_resync(h: *Host, w: *std.Io.Writer, session: []const u8, last: i64) std.Io.Writer.Error!void {
+fn write_resync(
+    h: *Host,
+    w: *std.Io.Writer,
+    session: []const u8,
+    last: i64,
+) std.Io.Writer.Error!void {
     try w.writeAll(EVENT_PREFIX ++ "{\"session\":");
     try quote(w, session);
     try w.writeAll(",\"type\":\"resync\",\"at\":");
@@ -1539,8 +1719,16 @@ pub fn presence_changed(h: *Host, session: []const u8) void {
 fn participants(h: *Host, ref: Ref, session: []const u8, id: []const u8) void {
     const w = h.begin();
     (struct {
-        fn build(host: *Host, out: *std.Io.Writer, id_text: []const u8, name: []const u8) std.Io.Writer.Error!void {
-            try out.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"presence\":", .{id_text});
+        fn build(
+            host: *Host,
+            out: *std.Io.Writer,
+            id_text: []const u8,
+            name: []const u8,
+        ) std.Io.Writer.Error!void {
+            try out.print(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"presence\":",
+                .{id_text},
+            );
             try write_presence(host, out, name);
             try out.writeAll("}}");
         }

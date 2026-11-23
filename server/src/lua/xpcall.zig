@@ -81,7 +81,10 @@ pub fn lib_xpcall(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value
 fn call(ev: *Eval, target: ?meta.Target, fv: Value) Error![]const Value {
     const t = target orelse {
         // from C: no position
-        return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "attempt to call a {s} value", .{value.type_name(fv)}));
+        return eval.throw(
+            ev,
+            try ev.arena.print("attempt to call a {s} value", .{value.type_name(fv)}),
+        );
     };
     return eval.call_function(ev, t.f, t.args);
 }

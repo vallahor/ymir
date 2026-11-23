@@ -38,13 +38,17 @@ pub fn write_script(w: *Writer, script: Script, has_tool_result: bool) Writer.Er
     assert(script.tool.len <= TOOL_BYTES_MAX);
     assert(script.tool_args.len <= TOOL_BYTES_MAX);
     assert(script.tool_name.len <= TOOL_NAME_MAX and script.tool_arg.len <= TOOL_NAME_MAX);
-    try w.writeAll("data: {\"id\":\"chatcmpl-fake\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\"," ++
-        "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n");
+    try w.writeAll("data: {\"id\":\"chatcmpl-fake\",\"object\":\"chat.completion.chunk\"," ++
+        "\"created\":0,\"model\":\"m\"," ++
+        "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"}," ++
+        "\"finish_reason\":null}]}\n\n");
     var completion: u32 = 0;
     var finish: []const u8 = "stop";
     if ((script.tool.len > 0 or script.tool_args.len > 0) and !has_tool_result) {
-        try w.writeAll("data: {\"id\":\"chatcmpl-fake\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\"," ++
-            "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_fake_1\",\"type\":\"function\"," ++
+        try w.writeAll("data: {\"id\":\"chatcmpl-fake\",\"object\":\"chat.completion.chunk\"," ++
+            "\"created\":0,\"model\":\"m\"," ++
+            "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0," ++
+            "\"id\":\"call_fake_1\",\"type\":\"function\"," ++
             "\"function\":{\"name\":");
         try codec.write_string(w, script.tool_name);
         try w.writeAll(",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n");
@@ -57,25 +61,31 @@ pub fn write_script(w: *Writer, script: Script, has_tool_result: bool) Writer.Er
         codec.write_string(&args, script.tool) catch unreachable;
         args.writeByte('}') catch unreachable;
         const args_json = if (script.tool_args.len > 0) script.tool_args else args.buffered();
-        try w.writeAll("data: {\"id\":\"chatcmpl-fake\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\"," ++
-            "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":");
+        try w.writeAll("data: {\"id\":\"chatcmpl-fake\",\"object\":\"chat.completion.chunk\"," ++
+            "\"created\":0,\"model\":\"m\"," ++
+            "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0," ++
+            "\"function\":{\"arguments\":");
         try codec.write_string(w, args_json);
         try w.writeAll("}}]},\"finish_reason\":null}]}\n\n");
         completion = 12;
         finish = "tool_calls";
     } else {
         for (0..script.deltas) |_| {
-            try w.writeAll("data: {\"id\":\"chatcmpl-fake\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\"," ++
+            try w.writeAll("data: {\"id\":\"chatcmpl-fake\",\"object\":\"chat.completion.chunk\"" ++
+                ",\"created\":0,\"model\":\"m\"," ++
                 "\"choices\":[{\"index\":0,\"delta\":{\"content\":");
             try codec.write_string(w, script.text);
             try w.writeAll("},\"finish_reason\":null}]}\n\n");
             completion += 1;
         }
     }
-    try w.print("data: {{\"id\":\"chatcmpl-fake\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\"," ++
+    try w.print("data: {{\"id\":\"chatcmpl-fake\",\"object\":\"chat.completion.chunk\"," ++
+        "\"created\":0,\"model\":\"m\"," ++
         "\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}]}}\n\n", .{finish});
-    try w.print("data: {{\"id\":\"chatcmpl-fake\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\"," ++
-        "\"choices\":[],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}," ++
+    try w.print("data: {{\"id\":\"chatcmpl-fake\",\"object\":\"chat.completion.chunk\"," ++
+        "\"created\":0,\"model\":\"m\"," ++
+        "\"choices\":[],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d}," ++
+        "\"total_tokens\":{d}," ++
         "\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}", .{
         script.prompt_tokens, completion, script.prompt_tokens + completion, script.cached_tokens,
     });
@@ -166,7 +176,7 @@ pub const Server = struct {
     }
 
     pub fn url(server: *const Server, buffer: []u8) []const u8 {
-        return std.fmt.bufPrint(buffer, "http://127.0.0.1:{d}/v1", .{server.port}) catch unreachable;
+        return std.mem.print(buffer, "http://127.0.0.1:{d}/v1", .{server.port}) catch unreachable;
     }
 
     /// Serves every reply once, then returns. Each connection runs on its own task (at most
@@ -185,7 +195,12 @@ pub const Server = struct {
         if (server.failure) |err| return err;
     }
 
-    fn accept_loop(server: *Server, io: std.Io, gpa: std.mem.Allocator, connections: *std.Io.Group) void {
+    fn accept_loop(
+        server: *Server,
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        connections: *std.Io.Group,
+    ) void {
         // Each connection serves at least one reply or ends; the reply count bounds them.
         var count: u32 = 0;
         while (server.forever or count <= server.replies.len * 2) : (count += 1) {
@@ -210,7 +225,12 @@ pub const Server = struct {
         server.finished.set(io);
     }
 
-    fn serve_task(server: *Server, io: std.Io, gpa: std.mem.Allocator, connection: net.Stream) void {
+    fn serve_task(
+        server: *Server,
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        connection: net.Stream,
+    ) void {
         defer server.close_connection(io, connection);
         // A client that stops reading (a cancel) ends its connection, not the server.
         server.serve_connection(io, gpa, connection) catch |err| switch (err) {
@@ -258,7 +278,12 @@ pub const Server = struct {
 
     /// Takes the next reply for a request with this body, which the server keeps (a server that
     /// runs forever keeps none). Null when another connection took the last reply.
-    fn claim(server: *Server, io: std.Io, gpa: std.mem.Allocator, body: []u8) error{OutOfMemory}!?u32 {
+    fn claim(
+        server: *Server,
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        body: []u8,
+    ) error{OutOfMemory}!?u32 {
         server.mutex.lockUncancelable(io);
         defer server.mutex.unlock(io);
         if (!server.more() or server.forever) gpa.free(body);

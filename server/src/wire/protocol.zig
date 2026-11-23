@@ -2,6 +2,7 @@
 //! Member order is wire order: the codec writes members in declaration order.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const codec = @import("codec.zig");
 const methods = @import("methods.zig");
 const frame = @import("frame.zig");
@@ -348,7 +349,13 @@ pub const CompactionData = struct {
     @"x-ymir/aborted": bool = false,
     /// The same compaction again: no status line.
     @"x-ymir/quiet": bool = false,
-    pub const omit_empty = .{ "x-ymir/reason", "x-ymir/reduction_kind", "x-ymir/error", "x-ymir/aborted", "x-ymir/quiet" };
+    pub const omit_empty = .{
+        "x-ymir/reason",
+        "x-ymir/reduction_kind",
+        "x-ymir/error",
+        "x-ymir/aborted",
+        "x-ymir/quiet",
+    };
 };
 
 /// An agent's custom message: a display row, or a skill mark.
@@ -417,7 +424,15 @@ pub const Request = struct {
     available_decisions: []const ApprovalDecision = &.{},
     /// The agent answers the request itself after this time (0: never).
     @"x-ymir/timeout_ms": i64 = 0,
-    pub const omit_empty = .{ "reason", "title", "message", "options", "default", "available_decisions", "x-ymir/timeout_ms" };
+    pub const omit_empty = .{
+        "reason",
+        "title",
+        "message",
+        "options",
+        "default",
+        "available_decisions",
+        "x-ymir/timeout_ms",
+    };
 };
 
 pub const QueueEntry = struct {
@@ -884,7 +899,15 @@ pub const Snapshot = struct {
     presence: []const Presence = &.{},
     history_cursor: ?[]const u8 = null,
     @"x-ymir/skills": []const SnapshotSkill = &.{},
-    pub const omit_empty = .{ "items", "queue", "requests", "settings", "workers", "presence", "x-ymir/skills" };
+    pub const omit_empty = .{
+        "items",
+        "queue",
+        "requests",
+        "settings",
+        "workers",
+        "presence",
+        "x-ymir/skills",
+    };
 };
 
 /// No snapshot: the events after `after_seq` follow the reply. A snapshot: the events after
@@ -1683,7 +1706,8 @@ pub const MethodTypes = struct {
     result: ?type,
 };
 
-fn types(name: []const u8, comptime Params: type, comptime Result: ?type) MethodTypes {
+fn types(comptime name: []const u8, comptime Params: type, comptime Result: ?type) MethodTypes {
+    comptime assert(name.len > 0);
     return .{ .name = name, .params = Params, .result = Result };
 }
 
@@ -1777,10 +1801,13 @@ pub const method_types = [_]MethodTypes{
 comptime {
     // One row per method of the table, in the same order; a notification has no result.
     @setEvalBranchQuota(method_types.len * 256);
-    if (method_types.len != methods.table.len) @compileError("method_types and methods.table differ in length");
+    if (method_types.len != methods.table.len)
+        @compileError("method_types and methods.table differ in length");
     for (method_types, methods.table) |row, method| {
-        if (!std.mem.eql(u8, row.name, method.name)) @compileError("method_types row out of order: " ++ row.name);
-        if ((row.result == null) != method.flags.notification) @compileError("result of a notification: " ++ row.name);
+        if (!std.mem.eql(u8, row.name, method.name))
+            @compileError("method_types row out of order: " ++ row.name);
+        if ((row.result == null) != method.flags.notification)
+            @compileError("result of a notification: " ++ row.name);
     }
 }
 
@@ -1833,7 +1860,10 @@ fn round_trip(comptime T: type, filled: bool, arena: std.mem.Allocator) !void {
     try codec.encode(&first.writer, value);
     var diagnostic: codec.Diagnostic = .{};
     const decoded = codec.decode(T, arena, first.written(), &diagnostic) catch |err| {
-        std.debug.print("{s}: decode failed at {s}: {s}\n{s}\n", .{ @typeName(T), diagnostic.path(), diagnostic.reason, first.written() });
+        std.debug.print(
+            "{s}: decode failed at {s}: {s}\n{s}\n",
+            .{ @typeName(T), diagnostic.path(), diagnostic.reason, first.written() },
+        );
         return err;
     };
     var second: std.Io.Writer.Allocating = .init(arena);
@@ -1927,17 +1957,43 @@ test "protocol: decode rules" {
     try expect_json("\"queue\"", TurnMode.queue);
     try expect_json("\"item.delta\"", EventType.@"item.delta");
     // A null optional is null; an absent defaulted member takes its default.
-    const subscribe = try codec.decode(SubscribeParams, arena, "{\"session\":\"s\",\"after_seq\":null}", null);
+    const subscribe = try codec.decode(
+        SubscribeParams,
+        arena,
+        "{\"session\":\"s\",\"after_seq\":null}",
+        null,
+    );
     try testing.expect(subscribe.after_seq == null);
     try testing.expectEqual(SnapshotMode.auto, subscribe.snapshot);
 
     const cases = [_]struct { text: []const u8, path: []const u8, reason: []const u8 }{
         .{ .text = "{\"input\":{\"text\":\"x\"}}", .path = "session", .reason = "missing" },
-        .{ .text = "{\"session\":\"s\",\"input\":{\"text\":\"x\",\"images\":[{\"mime_type\":\"image/png\"}]}}", .path = "input.images[0].base64", .reason = "missing" },
-        .{ .text = "{\"session\":\"s\",\"input\":{\"text\":\"x\"},\"mode\":\"later\"}", .path = "mode", .reason = "unknown name" },
-        .{ .text = "{\"session\":7,\"input\":{\"text\":\"x\"}}", .path = "session", .reason = "expected a string" },
-        .{ .text = "{\"session\":\"s\",\"input\":[]}", .path = "input", .reason = "expected an object" },
-        .{ .text = "{\"session\":null,\"input\":{\"text\":\"x\"}}", .path = "session", .reason = "expected a string" },
+        .{
+            .text = "{\"session\":\"s\",\"input\":{\"text\":\"x\",\"images\":[{\"mime_type\":\"i" ++
+                "mage/png\"}]}}",
+            .path = "input.images[0].base64",
+            .reason = "missing",
+        },
+        .{
+            .text = "{\"session\":\"s\",\"input\":{\"text\":\"x\"},\"mode\":\"later\"}",
+            .path = "mode",
+            .reason = "unknown name",
+        },
+        .{
+            .text = "{\"session\":7,\"input\":{\"text\":\"x\"}}",
+            .path = "session",
+            .reason = "expected a string",
+        },
+        .{
+            .text = "{\"session\":\"s\",\"input\":[]}",
+            .path = "input",
+            .reason = "expected an object",
+        },
+        .{
+            .text = "{\"session\":null,\"input\":{\"text\":\"x\"}}",
+            .path = "session",
+            .reason = "expected a string",
+        },
     };
     for (cases) |case| {
         var diagnostic: codec.Diagnostic = .{};
@@ -1947,14 +2003,25 @@ test "protocol: decode rules" {
         try testing.expectEqualStrings(case.path, diagnostic.path());
         try testing.expectEqualStrings(case.reason, diagnostic.reason);
     }
-    // Integers: a whole number with a fraction part is read; a fraction or a value out of range fails.
+    // Integers: a whole number with a fraction part is read; a fraction or a value out of range
+    // fails.
     const items = try codec.decode(ItemsParams, arena, "{\"session\":\"s\",\"limit\":3.0}", null);
     try testing.expectEqual(@as(i64, 3), items.limit.?);
-    try testing.expectError(error.WrongKind, codec.decode(ItemsParams, arena, "{\"session\":\"s\",\"limit\":3.5}", null));
-    try testing.expectError(error.OutOfRange, codec.decode(ItemsParams, arena, "{\"session\":\"s\",\"limit\":9223372036854775808}", null));
+    try testing.expectError(
+        error.WrongKind,
+        codec.decode(ItemsParams, arena, "{\"session\":\"s\",\"limit\":3.5}", null),
+    );
+    try testing.expectError(
+        error.OutOfRange,
+        codec.decode(ItemsParams, arena, "{\"session\":\"s\",\"limit\":9223372036854775808}", null),
+    );
 }
 
-fn expect_json(expected: []const u8, value: anytype) !void {
+fn expect_json(
+    expected: []const u8,
+    // TODO: Cases use many wire types. Use a shared fixture with an explicit comptime type.
+    value: anytype,
+) !void {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try codec.encode(&out.writer, value);
@@ -1963,7 +2030,10 @@ fn expect_json(expected: []const u8, value: anytype) !void {
 
 test "protocol: the grammar Install notice is an x-ymir event that is not stored" {
     try testing.expect(!EventType.@"x-ymir/grammar.notice".durable());
-    try expect_json("{\"id\":\"json\",\"version\":\"v1\",\"extensions\":[\"json\"]}", XGrammarNoticeData{ .id = "json", .version = "v1", .extensions = &.{"json"} });
+    try expect_json(
+        "{\"id\":\"json\",\"version\":\"v1\",\"extensions\":[\"json\"]}",
+        XGrammarNoticeData{ .id = "json", .version = "v1", .extensions = &.{"json"} },
+    );
     try testing.expect(!EventType.@"x-ymir/grammar.progress".durable());
     try testing.expect(!EventType.@"x-ymir/grammars.installed".durable());
     try expect_json(
@@ -1982,20 +2052,49 @@ test "protocol: the grammar Install notice is an x-ymir event that is not stored
 test "protocol: backlog changes are an x-ymir event that is not stored; an item leaves out empty texts" {
     try testing.expect(!EventType.@"x-ymir/backlog.changed".durable());
     try expect_json("\"x-ymir/backlog.changed\"", EventType.@"x-ymir/backlog.changed");
-    try expect_json("{\"change\":\"answered\",\"id\":12}", XBacklogChangedData{ .change = .answered, .id = 12 });
-    try expect_json("{\"id\":3,\"kind\":\"question\",\"text\":\"Use SQLite?\",\"state\":\"open\",\"created\":1,\"updated\":2}", BacklogItem{ .id = 3, .kind = .question, .text = "Use SQLite?", .state = .open, .created = 1, .updated = 2 });
+    try expect_json(
+        "{\"change\":\"answered\",\"id\":12}",
+        XBacklogChangedData{ .change = .answered, .id = 12 },
+    );
+    try expect_json(
+        "{\"id\":3,\"kind\":\"question\",\"text\":\"Use SQLite?\",\"state\":\"open\"," ++
+            "\"created\":1,\"updated\":2}",
+        BacklogItem{
+            .id = 3,
+            .kind = .question,
+            .text = "Use SQLite?",
+            .state = .open,
+            .created = 1,
+            .updated = 2,
+        },
+    );
 }
 
 test "protocol: omit rules and non-finite floats" {
     // A null optional and a zero omit_empty member are left out; a required zero member stays.
     try expect_json("{\"session\":\"s\"}", SubscribeParams{ .session = "s" });
     try expect_json("{\"text\":\"\"}", Input{ .text = "" });
-    try expect_json("{\"context_window\":0,\"cost\":0}", StatsUpdatedData{ .context_window = 0, .cost = 0 });
+    try expect_json(
+        "{\"context_window\":0,\"cost\":0}",
+        StatsUpdatedData{ .context_window = 0, .cost = 0 },
+    );
     try expect_json("{\"tool\":\"t\",\"args\":null}", ToolCallData{ .tool = "t", .args = .{} });
     var buffer: [256]u8 = undefined;
     var out: std.Io.Writer = .fixed(&buffer);
-    try testing.expectError(error.NonFiniteFloat, codec.encode(&out, Usage{ .input = 0, .output = 0, .cache_read = 0, .cache_write = 0, .cost = std.math.inf(f64) }));
-    try testing.expectError(error.NonFiniteFloat, codec.encode(&out, ItemUpdatedData{ .item = "i", .progress = std.math.nan(f64) }));
+    try testing.expectError(error.NonFiniteFloat, codec.encode(
+        &out,
+        Usage{
+            .input = 0,
+            .output = 0,
+            .cache_read = 0,
+            .cache_write = 0,
+            .cost = std.math.inf(f64),
+        },
+    ));
+    try testing.expectError(
+        error.NonFiniteFloat,
+        codec.encode(&out, ItemUpdatedData{ .item = "i", .progress = std.math.nan(f64) }),
+    );
 }
 
 test "protocol: plugins add no event type: no event name holds plugin" {

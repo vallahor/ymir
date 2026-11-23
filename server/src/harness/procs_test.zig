@@ -7,13 +7,12 @@ const builtin = @import("builtin");
 const metric = @import("../metric.zig");
 const testing = std.testing;
 const Io = std.Io;
-const procs_module = @import("procs.zig");
-const Procs = procs_module.Procs;
+const Procs = @import("procs.zig");
 const guard = @import("../sandbox/guard.zig");
 const profile_module = @import("../sandbox/profile.zig");
-const Profile = profile_module.Profile;
+const Profile = profile_module;
 const net = @import("../sandbox/net.zig");
-const proxy_module = @import("../sandbox/proxy.zig");
+const Proxy = @import("../sandbox/proxy.zig");
 const SystemClock = @import("../clock.zig").SystemClock;
 const FakeClock = @import("../clock.zig").FakeClock;
 const paths = @import("../platform/paths.zig");
@@ -46,14 +45,26 @@ const Fixture = struct {
         const arena = fixture.arena_state.allocator();
         try fixture.tmp.dir.createDirPath(io, "root/locked");
         try fixture.tmp.dir.createDirPath(io, "home");
-        fixture.base = try paths.real_path(arena, io, try fixture.tmp.dir.realPathFileAlloc(io, ".", arena));
+        fixture.base = try paths.real_path(
+            arena,
+            io,
+            try fixture.tmp.dir.realPathFileAlloc(io, ".", arena),
+        );
         fixture.root = try std.fs.path.join(arena, &.{ fixture.base, "root" });
         fixture.home = try std.fs.path.join(arena, &.{ fixture.base, "home" });
         fixture.spill = try std.fs.path.join(arena, &.{ fixture.base, "spill" });
-        fixture.env = try arena.dupe([]const u8, &.{ "PATH=/usr/bin:/bin", try std.fmt.allocPrint(arena, "HOME={s}", .{fixture.home}) });
+        fixture.env = try arena.dupe(
+            []const u8,
+            &.{ "PATH=/usr/bin:/bin", try arena.print("HOME={s}", .{fixture.home}) },
+        );
     }
 
-    fn start(fixture: *Fixture, sandbox: guard.Guard, profiles: []const ?Profile, proxy: ?*proxy_module.Proxy) !void {
+    fn start(
+        fixture: *Fixture,
+        sandbox: guard.Guard,
+        profiles: []const ?Profile,
+        proxy: ?*Proxy,
+    ) !void {
         try fixture.procs.start(.{
             .gpa = testing.allocator,
             .io = testing.io,
@@ -75,7 +86,7 @@ const Fixture = struct {
         fixture.tmp.cleanup();
     }
 
-    fn run(fixture: *Fixture, request: procs_module.Request) !procs_module.Finished {
+    fn run(fixture: *Fixture, request: Procs.Request) !Procs.Finished {
         const id = try fixture.procs.submit(request);
         try testing.expect(fixture.procs.wait(id, &fixture.no_stop, WAIT_NS, true));
         return fixture.procs.take(id, fixture.arena_state.allocator());
@@ -103,8 +114,8 @@ test "harness procs: output, exit code and the warm shell" {
     try fixture.wait_warm(1);
     const first = try fixture.run(.{ .command = "echo out; echo err >&2; pwd; exit 3" });
     try testing.expectEqual(@as(u32, 3), first.end.exited);
-    try testing.expectEqual(procs_module.Stop.none, first.stop);
-    const expected = try std.fmt.allocPrint(fixture.arena_state.allocator(), "out\nerr\n{s}\n", .{fixture.root});
+    try testing.expectEqual(Procs.Stop.none, first.stop);
+    const expected = try fixture.arena_state.allocator().print("out\nerr\n{s}\n", .{fixture.root});
     try testing.expectEqualStrings(expected, first.output);
     try testing.expect(!first.cut);
     // The thread starts the next warm shell behind the call.
@@ -165,7 +176,9 @@ test "harness procs: a new environment reaches the next shell; the warm shell of
     defer fixture.deinit();
 
     try fixture.wait_warm(1);
-    try fixture.procs.set_env(&.{ .{ .name = "YMIR_PROBE", .value = "a" }, .{ .name = "HOME", .value = null } });
+    try fixture.procs.set_env(
+        &.{ .{ .name = "YMIR_PROBE", .value = "a" }, .{ .name = "HOME", .value = null } },
+    );
     try testing.expectEqualStrings("a", fixture.procs.env_get("YMIR_PROBE").?);
     try testing.expect(fixture.procs.env_get("HOME") == null);
     const set = try fixture.run(.{ .command = "echo \"$YMIR_PROBE ${HOME-unset}\"" });
@@ -183,8 +196,10 @@ test "harness procs: a time limit, an interrupt and a missing program" {
     try fixture.start(PLAIN, &.{null}, null);
     defer fixture.deinit();
 
-    const timed = try fixture.run(.{ .command = "echo before; sleep 30", .timeout_ns = 200 * std.time.ns_per_ms });
-    try testing.expectEqual(procs_module.Stop.timeout, timed.stop);
+    const timed = try fixture.run(
+        .{ .command = "echo before; sleep 30", .timeout_ns = 200 * std.time.ns_per_ms },
+    );
+    try testing.expectEqual(Procs.Stop.timeout, timed.stop);
     try testing.expect(timed.end == .signaled);
     try testing.expectEqualStrings("before\n", timed.output);
 
@@ -192,7 +207,7 @@ test "harness procs: a time limit, an interrupt and a missing program" {
     const id = try fixture.procs.submit(.{ .command = "sleep 30" });
     try testing.expect(fixture.procs.wait(id, &stop, WAIT_NS, true));
     const interrupted = try fixture.procs.take(id, fixture.arena_state.allocator());
-    try testing.expectEqual(procs_module.Stop.interrupt, interrupted.stop);
+    try testing.expectEqual(Procs.Stop.interrupt, interrupted.stop);
 
     const missing = try fixture.run(.{ .command = "no-such-program-ymir" });
     try testing.expectEqual(@as(u32, 127), missing.end.exited);
@@ -223,17 +238,17 @@ test "harness procs: a wait with no limit gives up at WAIT_NS_MAX and kills the 
 
     const id = try fixture.procs.submit(.{ .command = "sleep 30" });
     // One nanosecond short of the ceiling the wait goes on; at it, the wait gives up.
-    const setter = try std.Thread.spawn(.{}, advance_later, .{ &fake, procs_module.WAIT_NS_MAX - 1 });
+    const setter = try std.Thread.spawn(.{}, advance_later, .{ &fake, Procs.WAIT_NS_MAX - 1 });
     const early = fixture.procs.wait(id, &fixture.no_stop, 300 * std.time.ns_per_ms, false);
     setter.join();
     try testing.expect(!early);
-    const ceiling = try std.Thread.spawn(.{}, advance_later, .{ &fake, procs_module.WAIT_NS_MAX });
+    const ceiling = try std.Thread.spawn(.{}, advance_later, .{ &fake, Procs.WAIT_NS_MAX });
     try testing.expect(!fixture.procs.wait(id, &fixture.no_stop, null, true));
     ceiling.join();
     // The ceiling asked a kill: the command ends (the fake clock no longer moves).
     try testing.expect(fixture.procs.wait(id, &fixture.no_stop, null, true));
     const killed = try fixture.procs.take(id, fixture.arena_state.allocator());
-    try testing.expectEqual(procs_module.Stop.kill, killed.stop);
+    try testing.expectEqual(Procs.Stop.kill, killed.stop);
 }
 
 test "harness procs: a long output goes to a spill file with its tail in memory" {
@@ -247,10 +262,15 @@ test "harness procs: a long output goes to a spill file with its tail in memory"
     const result = try fixture.run(.{ .command = std.fmt.comptimePrint("seq 1 {d}", .{lines}) });
     try testing.expect(result.end.success());
     try testing.expect(result.cut);
-    try testing.expect(result.total > procs_module.HEAD_MAX);
+    try testing.expect(result.total > Procs.HEAD_MAX);
     try testing.expect(std.mem.endsWith(u8, result.output, "39999\n40000\n"));
     try testing.expect(result.spill.len > 0);
-    const spilled = try Io.Dir.cwd().readFileAlloc(testing.io, result.spill, testing.allocator, .limited(1 << 20));
+    const spilled = try Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        result.spill,
+        testing.allocator,
+        .limited(1 << 20),
+    );
     defer testing.allocator.free(spilled);
     try testing.expectEqual(result.total, spilled.len);
     try testing.expect(std.mem.startsWith(u8, spilled, "1\n2\n3\n"));
@@ -270,12 +290,20 @@ test "harness procs: the spill file holds the output with its secrets masked, on
 
     // The first secrets go to the head, then to the file when it opens; the last token comes
     // in two writes after the head is full.
-    const result = try fixture.run(.{ .command = "printf 'hunter2''xyz ghp''_ab12ab12ab12ab12ab12\\n'; seq 1 40000; printf 'ghp'; sleep 0.2; printf '_ab12ab12ab12ab12ab12 end\\n'" });
+    const result = try fixture.run(.{ .command = "printf 'hunter2''xyz ghp''_ab12ab12ab12ab12ab1" ++
+        "2\\n'; seq 1 40000; printf 'ghp'; sleep 0.2; printf '_ab12ab12ab12ab12ab12 end\\n'" });
     try testing.expect(result.end.success());
     try testing.expect(result.spill.len > 0);
-    const spilled = try Io.Dir.cwd().readFileAlloc(testing.io, result.spill, testing.allocator, .limited(1 << 20));
+    const spilled = try Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        result.spill,
+        testing.allocator,
+        .limited(1 << 20),
+    );
     defer testing.allocator.free(spilled);
-    try testing.expect(std.mem.startsWith(u8, spilled, "[secret: my_key] [secret: github_token]\n1\n2\n"));
+    try testing.expect(
+        std.mem.startsWith(u8, spilled, "[secret: my_key] [secret: github_token]\n1\n2\n"),
+    );
     try testing.expect(std.mem.endsWith(u8, spilled, "40000\n[secret: github_token] end\n"));
 }
 
@@ -292,10 +320,17 @@ test "harness procs: a split command's spill file masks stderr's secrets, its la
     defer fixture.deinit();
 
     // The secret ends stderr: its mask holds it until the stream ends.
-    const result = try fixture.run(.{ .command = "echo out; seq 1 30000 >&2; printf 'hunter2''xyz' >&2", .streams = .split });
+    const result = try fixture.run(
+        .{ .command = "echo out; seq 1 30000 >&2; printf 'hunter2''xyz' >&2", .streams = .split },
+    );
     try testing.expect(result.err.cut);
     try testing.expect(result.spill.len > 0);
-    const spilled = try Io.Dir.cwd().readFileAlloc(testing.io, result.spill, testing.allocator, .limited(1 << 20));
+    const spilled = try Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        result.spill,
+        testing.allocator,
+        .limited(1 << 20),
+    );
     defer testing.allocator.free(spilled);
     try testing.expect(std.mem.startsWith(u8, spilled, "out\n[stderr]\n1\n2\n"));
     try testing.expect(std.mem.endsWith(u8, spilled, "30000\n[secret: my_key]"));
@@ -330,21 +365,28 @@ test "harness procs: split streams past HEAD_MAX are cut; the spill file holds s
     defer fixture.deinit();
 
     // Both streams past HEAD_MAX: each keeps its head and its tail.
-    const both = try fixture.run(.{ .command = "seq 1 30000; seq 50001 80000 >&2", .streams = .split });
+    const both = try fixture.run(
+        .{ .command = "seq 1 30000; seq 50001 80000 >&2", .streams = .split },
+    );
     try testing.expect(both.cut);
     try testing.expect(both.err.cut);
-    try testing.expect(both.total > procs_module.HEAD_MAX);
-    try testing.expect(both.err.total > procs_module.HEAD_MAX);
-    try testing.expectEqual(@as(usize, procs_module.HEAD_MAX), both.head.len);
-    try testing.expectEqual(@as(usize, procs_module.HEAD_MAX), both.err.head.len);
+    try testing.expect(both.total > Procs.HEAD_MAX);
+    try testing.expect(both.err.total > Procs.HEAD_MAX);
+    try testing.expectEqual(@as(usize, Procs.HEAD_MAX), both.head.len);
+    try testing.expectEqual(@as(usize, Procs.HEAD_MAX), both.err.head.len);
     try testing.expect(std.mem.startsWith(u8, both.head, "1\n2\n"));
     try testing.expect(std.mem.endsWith(u8, both.output, "29999\n30000\n"));
     try testing.expect(std.mem.startsWith(u8, both.err.head, "50001\n"));
     try testing.expect(std.mem.endsWith(u8, both.err.output, "79999\n80000\n"));
-    try testing.expect(both.output.len <= procs_module.TAIL_MAX);
-    try testing.expect(both.err.output.len <= procs_module.TAIL_MAX);
+    try testing.expect(both.output.len <= Procs.TAIL_MAX);
+    try testing.expect(both.err.output.len <= Procs.TAIL_MAX);
     try testing.expect(both.spill.len > 0);
-    const spilled = try Io.Dir.cwd().readFileAlloc(testing.io, both.spill, testing.allocator, .limited(1 << 20));
+    const spilled = try Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        both.spill,
+        testing.allocator,
+        .limited(1 << 20),
+    );
     defer testing.allocator.free(spilled);
     try testing.expectEqual(both.total + "[stderr]\n".len + both.err.total, spilled.len);
     try testing.expect(std.mem.startsWith(u8, spilled, "1\n2\n"));
@@ -360,12 +402,19 @@ test "harness procs: split streams past HEAD_MAX are cut; the spill file holds s
 
     // Only stderr past HEAD_MAX: stdout stays whole, the spill file still starts with it, and a
     // line end comes before [stderr] when stdout has none.
-    const err_only = try fixture.run(.{ .command = "printf out; seq 1 30000 >&2", .streams = .split });
+    const err_only = try fixture.run(
+        .{ .command = "printf out; seq 1 30000 >&2", .streams = .split },
+    );
     try testing.expect(!err_only.cut);
     try testing.expectEqualStrings("out", err_only.output);
     try testing.expect(err_only.err.cut);
     try testing.expect(err_only.spill.len > 0);
-    const err_spilled = try Io.Dir.cwd().readFileAlloc(testing.io, err_only.spill, testing.allocator, .limited(1 << 20));
+    const err_spilled = try Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        err_only.spill,
+        testing.allocator,
+        .limited(1 << 20),
+    );
     defer testing.allocator.free(err_spilled);
     try testing.expect(std.mem.startsWith(u8, err_spilled, "out\n[stderr]\n1\n2\n"));
     try testing.expectEqual(3 + "\n[stderr]\n".len + err_only.err.total, err_spilled.len);
@@ -383,7 +432,10 @@ test "harness procs: the shell reports the folder the command ended in" {
     try testing.expectEqualStrings(fixture.root, stayed.cwd);
     const moved = try fixture.run(.{ .command = "cd locked; exit 3", .streams = .split });
     try testing.expectEqual(@as(u32, 3), moved.end.exited);
-    try testing.expectEqualStrings(try std.fs.path.join(arena, &.{ fixture.root, "locked" }), moved.cwd);
+    try testing.expectEqualStrings(
+        try std.fs.path.join(arena, &.{ fixture.root, "locked" }),
+        moved.cwd,
+    );
     // The command cannot write the channel: fd 3 is closed for it.
     const forged = try fixture.run(.{ .command = "echo /forged >&3", .streams = .split });
     try testing.expect(!forged.end.success());
@@ -417,7 +469,7 @@ test "harness procs: a background job runs in its own group and can be ended" {
     const id = try fixture.procs.submit(.{ .command = command, .job = true });
     const number = fixture.procs.job_number(id);
     try testing.expect(number > 0);
-    try testing.expectEqual(@as(?procs_module.SlotId, id), fixture.procs.find_job(number));
+    try testing.expectEqual(@as(?Procs.SlotId, id), fixture.procs.find_job(number));
     try testing.expect(!fixture.procs.wait(id, &fixture.no_stop, 300 * std.time.ns_per_ms, false));
     const peek = try fixture.procs.peek(id, arena);
     try testing.expect(peek.running);
@@ -431,9 +483,9 @@ test "harness procs: a background job runs in its own group and can be ended" {
     fixture.procs.cancel(id, .kill);
     try testing.expect(fixture.procs.wait(id, &fixture.no_stop, WAIT_NS, false));
     const ended = try fixture.procs.take(id, arena);
-    try testing.expectEqual(procs_module.Stop.kill, ended.stop);
+    try testing.expectEqual(Procs.Stop.kill, ended.stop);
     try testing.expect(ended.end == .signaled);
-    try testing.expectEqual(@as(?procs_module.SlotId, null), fixture.procs.find_job(number));
+    try testing.expectEqual(@as(?Procs.SlotId, null), fixture.procs.find_job(number));
 }
 
 /// Serves `count` HTTP requests with `ok`.
@@ -449,7 +501,9 @@ fn http_serve(server: *Io.net.Server, io: Io, count: u32) void {
             const line = reader.interface.takeDelimiterInclusive('\n') catch return;
             if (std.mem.trimEnd(u8, line, "\r\n").len == 0) break;
         }
-        writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok") catch return;
+        writer.interface.writeAll(
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        ) catch return;
         writer.interface.flush() catch return;
     }
 }
@@ -477,8 +531,8 @@ test "harness procs: live sandbox: a denied write fails, the proxy allows only t
 
     var list: net.Allowlist = .{};
     defer list.deinit(gpa);
-    try list.add_texts(gpa, &.{try std.fmt.allocPrint(arena, "127.0.0.1:{d}", .{port})});
-    var proxy = try proxy_module.Proxy.init(io, &list, .{});
+    try list.add_texts(gpa, &.{try arena.print("127.0.0.1:{d}", .{port})});
+    var proxy = try Proxy.init(io, &list, .{});
     defer proxy.deinit(io);
     try proxy.start(io);
 
@@ -490,7 +544,11 @@ test "harness procs: live sandbox: a denied write fails, the proxy allows only t
             .read = false,
             .why = "the project policy rule \"deny file.write locked/**\"",
         }},
-        .net = .{ .mode = .allowlist, .http_port = proxy.http_port, .socks_port = proxy.socks_port },
+        .net = .{
+            .mode = .allowlist,
+            .http_port = proxy.http_port,
+            .socks_port = proxy.socks_port,
+        },
     });
     const profiles = try arena.dupe(?Profile, &.{profile});
     try fixture.start(seatbelt, profiles, &proxy);
@@ -502,13 +560,25 @@ test "harness procs: live sandbox: a denied write fails, the proxy allows only t
     const allowed = try fixture.run(.{ .command = "touch ok.txt" });
     try testing.expect(allowed.end.success());
 
-    const pass = try fixture.run(.{ .command = try std.fmt.allocPrint(arena, "curl -sS --max-time 15 --noproxy '' http://127.0.0.1:{d}/", .{port}) });
+    const pass = try fixture.run(.{ .command = try arena.print(
+        "curl -sS --max-time 15 --noproxy '' http://127.0.0.1:{d}/",
+        .{port},
+    ) });
     try testing.expectEqualStrings("ok", pass.output);
-    const refused = try fixture.run(.{ .command = try std.fmt.allocPrint(arena, "curl -s --max-time 15 --noproxy '' -o /dev/null -w '%{{http_code}}' http://127.0.0.1:{d}/", .{port +% 1}) });
+    const refused = try fixture.run(.{ .command = try arena.print(
+        "curl -s --max-time 15 --noproxy '' -o /dev/null -w '%{{http_code}}' http://127.0.0.1:{d}/",
+        .{port +% 1},
+    ) });
     try testing.expectEqualStrings("403", refused.output);
 }
 
-fn call_cost(fixture: *Fixture, sandbox: guard.Guard, profiles: []const ?Profile, warm: bool, calls: u32) !u64 {
+fn call_cost(
+    fixture: *Fixture,
+    sandbox: guard.Guard,
+    profiles: []const ?Profile,
+    warm: bool,
+    calls: u32,
+) !u64 {
     try fixture.procs.start(.{
         .gpa = testing.allocator,
         .io = testing.io,
@@ -546,14 +616,24 @@ test "harness procs: shell call cost, warm and cold" {
     const plain = [_]?Profile{null};
     const plain_warm = try call_cost(&fixture, PLAIN, &plain, true, calls);
     const plain_cold = try call_cost(&fixture, PLAIN, &plain, false, calls);
-    try metric.line("shell call cost ({d} calls, {s}): no sandbox: warm {d} us, cold {d} us\n", .{ calls, @tagName(builtin.mode), plain_warm / 1000, plain_cold / 1000 });
+    try metric.line(
+        "shell call cost ({d} calls, {s}): no sandbox: warm {d} us, cold {d} us\n",
+        .{ calls, @tagName(builtin.mode), plain_warm / 1000, plain_cold / 1000 },
+    );
     if (builtin.os.tag != .macos) return;
     const seatbelt = guard.detect(testing.allocator, testing.io, .seatbelt);
     if (!seatbelt.available) return;
     const arena = fixture.arena_state.allocator();
-    const profile = try profile_module.build(arena, testing.io, .{ .write = &.{fixture.root}, .home = fixture.home, .net = .{ .mode = .off } });
+    const profile = try profile_module.build(
+        arena,
+        testing.io,
+        .{ .write = &.{fixture.root}, .home = fixture.home, .net = .{ .mode = .off } },
+    );
     const boxed = [_]?Profile{profile};
     const boxed_warm = try call_cost(&fixture, seatbelt, &boxed, true, calls);
     const boxed_cold = try call_cost(&fixture, seatbelt, &boxed, false, calls);
-    try metric.line("shell call cost ({d} calls, {s}): seatbelt: warm {d} us, cold {d} us\n", .{ calls, @tagName(builtin.mode), boxed_warm / 1000, boxed_cold / 1000 });
+    try metric.line(
+        "shell call cost ({d} calls, {s}): seatbelt: warm {d} us, cold {d} us\n",
+        .{ calls, @tagName(builtin.mode), boxed_warm / 1000, boxed_cold / 1000 },
+    );
 }

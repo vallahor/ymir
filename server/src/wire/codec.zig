@@ -26,13 +26,16 @@ pub const Raw = struct {
 pub const EncodeError = std.Io.Writer.Error || error{ TooDeep, NonFiniteFloat };
 
 /// Writes `value` as compact JSON.
-pub fn encode(w: *std.Io.Writer, value: anytype) EncodeError!void {
-    return encode_depth(w, value, 0);
+pub fn encode(
+    w: *std.Io.Writer,
+    // TODO: Callers pass open sets of JSON types. Add a typed entry point and migrate callers.
+    value: anytype,
+) EncodeError!void {
+    return encode_depth(w, @TypeOf(value), value, 0);
 }
 
-fn encode_depth(w: *std.Io.Writer, value: anytype, depth: u32) EncodeError!void {
+fn encode_depth(w: *std.Io.Writer, comptime T: type, value: T, depth: u32) EncodeError!void {
     if (depth >= scan.DEPTH_MAX) return error.TooDeep;
-    const T = @TypeOf(value);
     if (T == Raw) {
         try w.writeAll(if (value.json.len == 0) "null" else value.json);
         return;
@@ -42,8 +45,8 @@ fn encode_depth(w: *std.Io.Writer, value: anytype, depth: u32) EncodeError!void 
         .int, .comptime_int => try w.print("{d}", .{value}),
         .float => try write_float(w, value),
         .comptime_float => try write_float(w, @as(f64, value)),
-        .optional => if (value) |inner| {
-            try encode_depth(w, inner, depth);
+        .optional => |optional| if (value) |inner| {
+            try encode_depth(w, optional.child, inner, depth);
         } else {
             try w.writeAll("null");
         },
@@ -52,29 +55,38 @@ fn encode_depth(w: *std.Io.Writer, value: anytype, depth: u32) EncodeError!void 
             .slice => if (pointer.child == u8) {
                 try write_string(w, value);
             } else {
-                try encode_slice(w, value, depth);
+                try encode_slice(w, T, value, depth);
             },
             .one => switch (@typeInfo(pointer.child)) {
                 .array => |array| if (array.child == u8) {
                     try write_string(w, value);
                 } else {
-                    try encode_slice(w, value[0..], depth);
+                    const items = value[0..];
+                    try encode_slice(w, @TypeOf(items), items, depth);
                 },
-                else => try encode_depth(w, value.*, depth),
+                else => try encode_depth(w, pointer.child, value.*, depth),
             },
             else => @compileError("the codec has no JSON form for " ++ @typeName(T)),
         },
-        .array => try encode_slice(w, value[0..], depth),
+        .array => {
+            const items = value[0..];
+            try encode_slice(w, @TypeOf(items), items, depth);
+        },
         .@"struct" => try encode_struct(w, T, value, depth),
         else => @compileError("the codec has no JSON form for " ++ @typeName(T)),
     }
 }
 
-fn encode_slice(w: *std.Io.Writer, items: anytype, depth: u32) EncodeError!void {
+fn encode_slice(
+    w: *std.Io.Writer,
+    comptime Items: type,
+    items: Items,
+    depth: u32,
+) EncodeError!void {
     try w.writeByte('[');
     for (items, 0..) |item, index| {
         if (index > 0) try w.writeByte(',');
-        try encode_depth(w, item, depth + 1);
+        try encode_depth(w, @TypeOf(item), item, depth + 1);
     }
     try w.writeByte(']');
 }
@@ -90,24 +102,26 @@ fn encode_struct(w: *std.Io.Writer, comptime T: type, value: T, depth: u32) Enco
             if (!first) try w.writeByte(',');
             first = false;
             try w.writeAll(comptime member_key(name));
-            try encode_depth(w, field, depth + 1);
+            try encode_depth(w, @FieldType(T, name), field, depth + 1);
         }
     }
     try w.writeByte('}');
 }
 
-fn skip_member(comptime T: type, comptime name: []const u8, field: anytype) bool {
-    if (comptime @typeInfo(@TypeOf(field)) == .optional) {
+fn skip_member(comptime T: type, comptime name: []const u8, field: @FieldType(T, name)) bool {
+    const Field = @FieldType(T, name);
+    if (comptime @typeInfo(Field) == .optional) {
         if (field == null) return true;
     }
-    if (comptime omits_empty(T, name)) return is_zero(field);
+    if (comptime omits_empty(T, name)) return is_zero(Field, field);
     return false;
 }
 
 /// `"name":`, made at compile time. A field name never needs escapes.
 fn member_key(comptime name: []const u8) []const u8 {
     for (name) |c| {
-        if (c < 0x20 or c == '"' or c == '\\') @compileError("a member name needs escapes: " ++ name);
+        if (c < 0x20 or c == '"' or c == '\\')
+            @compileError("a member name needs escapes: " ++ name);
     }
     return "\"" ++ name ++ "\":";
 }
@@ -131,8 +145,7 @@ fn check_omit_empty(comptime T: type) void {
 
 /// The zero value of a member: false, 0, an empty string, slice or `Raw`, the first enum tag,
 /// null, or a struct whose members are all zero.
-fn is_zero(value: anytype) bool {
-    const T = @TypeOf(value);
+fn is_zero(comptime T: type, value: T) bool {
     if (T == Raw) return value.json.len == 0;
     switch (@typeInfo(T)) {
         .bool => return !value,
@@ -140,12 +153,13 @@ fn is_zero(value: anytype) bool {
         .optional => return value == null,
         .@"enum" => return @backingInt(value) == 0,
         .pointer => |pointer| {
-            if (pointer.size != .slice) @compileError("omit_empty needs a slice, not " ++ @typeName(T));
+            if (pointer.size != .slice)
+                @compileError("omit_empty needs a slice, not " ++ @typeName(T));
             return value.len == 0;
         },
         .@"struct" => |info| {
             inline for (info.field_names) |name| {
-                if (!is_zero(@field(value, name))) return false;
+                if (!is_zero(@FieldType(T, name), @field(value, name))) return false;
             }
             return true;
         },
@@ -230,7 +244,7 @@ pub fn write_float(w: *std.Io.Writer, value: f64) EncodeError!void {
     if (!std.math.isFinite(value)) return error.NonFiniteFloat;
     var buffer: [64]u8 = undefined;
     // `{e}` gives the shortest round-trip digits, as `d.ddde±N`.
-    const scientific = std.fmt.bufPrint(&buffer, "{e}", .{value}) catch unreachable;
+    const scientific = std.mem.print(&buffer, "{e}", .{value}) catch unreachable;
     var digits: [32]u8 = undefined;
     var digit_count: usize = 0;
     var index: usize = 0;
@@ -327,7 +341,8 @@ pub fn decode(
     var decoder: Decoder = .{ .text = text, .arena = arena, .diagnostic = diagnostic };
     const value = try decoder.read(T);
     decoder.position = scan.skip_whitespace(text, decoder.position);
-    if (decoder.position != text.len) return decoder.fail(error.TrailingData, "text after the value");
+    if (decoder.position != text.len)
+        return decoder.fail(error.TrailingData, "text after the value");
     return value;
 }
 
@@ -415,14 +430,21 @@ const Decoder = struct {
             .int => return decoder.integer(T),
             .float => {
                 const token = try decoder.number();
-                return std.fmt.parseFloat(T, token) catch decoder.fail(error.OutOfRange, "bad number");
+                return std.fmt.parseFloat(
+                    T,
+                    token,
+                ) catch decoder.fail(error.OutOfRange, "bad number");
             },
             .@"enum" => {
                 const name = try decoder.string();
-                return std.meta.stringToEnum(T, name) orelse decoder.fail(error.UnknownName, "unknown name");
+                return std.meta.stringToEnum(
+                    T,
+                    name,
+                ) orelse decoder.fail(error.UnknownName, "unknown name");
             },
             .pointer => |pointer| {
-                if (pointer.size != .slice) @compileError("decode needs a slice, not " ++ @typeName(T));
+                if (pointer.size != .slice)
+                    @compileError("decode needs a slice, not " ++ @typeName(T));
                 if (pointer.child == u8) return decoder.string();
                 return decoder.array(pointer.child);
             },
@@ -446,7 +468,8 @@ const Decoder = struct {
 
     fn number(decoder: *Decoder) DecodeError![]const u8 {
         const first = try decoder.current();
-        if (scan.kind_of(first) != .number) return decoder.fail(error.WrongKind, "expected a number");
+        if (scan.kind_of(first) != .number)
+            return decoder.fail(error.WrongKind, "expected a number");
         const start = decoder.position;
         decoder.position = scan.number_end(decoder.text, start) catch |err| {
             return decoder.fail(err, "bad number");
@@ -457,15 +480,23 @@ const Decoder = struct {
     fn integer(decoder: *Decoder, comptime T: type) DecodeError!T {
         const token = try decoder.number();
         if (std.mem.findAny(u8, token, ".eE") == null) {
-            return std.fmt.parseInt(T, token, 10) catch decoder.fail(error.OutOfRange, "integer out of range");
+            return std.fmt.parseInt(
+                T,
+                token,
+                10,
+            ) catch decoder.fail(error.OutOfRange, "integer out of range");
         }
         // A number with a fraction or an exponent is an integer when its value is whole. Only
         // values that f64 holds exactly (up to 2^53) are taken.
         const float = std.fmt.parseFloat(f64, token) catch unreachable;
         if (float != @trunc(float)) return decoder.fail(error.WrongKind, "expected an integer");
-        if (@abs(float) > 9007199254740992.0) return decoder.fail(error.OutOfRange, "integer out of range");
+        if (@abs(float) > 9007199254740992.0)
+            return decoder.fail(error.OutOfRange, "integer out of range");
         const whole: i64 = @intFromFloat(float);
-        return std.math.cast(T, whole) orelse decoder.fail(error.OutOfRange, "integer out of range");
+        return std.math.cast(
+            T,
+            whole,
+        ) orelse decoder.fail(error.OutOfRange, "integer out of range");
     }
 
     fn string(decoder: *Decoder) DecodeError![]const u8 {
@@ -510,6 +541,7 @@ const Decoder = struct {
 
     fn object(decoder: *Decoder, comptime T: type) DecodeError!T {
         comptime check_omit_empty(T);
+        const Member = std.meta.FieldEnum(T);
         const names = @typeInfo(T).@"struct".field_names;
         const types = @typeInfo(T).@"struct".field_types;
         const first = try decoder.current();
@@ -524,24 +556,27 @@ const Decoder = struct {
         var count: usize = 0;
         while (!empty and count <= decoder.text.len) : (count += 1) {
             var key_buffer: [KEY_BYTES_MAX]u8 = undefined;
-            const name_read = try decoder.key(&key_buffer);
-            var matched = false;
-            inline for (names, types, 0..) |name, Field, field_index| {
-                if (!matched and std.mem.eql(u8, name_read, name)) {
-                    matched = true;
-                    decoder.push_path(.{ .name = name });
-                    const optional = comptime @typeInfo(Field) == .optional or omits_empty(T, name);
-                    if (optional and try decoder.current() == 'n') {
-                        try decoder.literal("null");
-                        seen[field_index] = false;
-                    } else {
-                        @field(result, name) = try decoder.read(Field);
-                        seen[field_index] = true;
-                    }
-                    decoder.pop_path();
+            const member = std.meta.stringToEnum(Member, try decoder.key(&key_buffer));
+            if (member) |known| {
+                switch (known) {
+                    inline else => |field| {
+                        const name = @tagName(field);
+                        const Field = @FieldType(T, name);
+                        const field_index = @backingInt(field);
+                        decoder.push_path(.{ .name = name });
+                        const optional = comptime @typeInfo(Field) == .optional or
+                            omits_empty(T, name);
+                        if (optional and try decoder.current() == 'n') {
+                            try decoder.literal("null");
+                            seen[field_index] = false;
+                        } else {
+                            @field(result, name) = try decoder.read(Field);
+                            seen[field_index] = true;
+                        }
+                        decoder.pop_path();
+                    },
                 }
-            }
-            if (!matched) {
+            } else {
                 _ = try decoder.read(Raw);
             }
             const next = try decoder.current();
@@ -550,7 +585,9 @@ const Decoder = struct {
                 return decoder.fail(error.SyntaxError, "expected , or }");
             }
         }
-        inline for (names, types, @typeInfo(T).@"struct".field_attrs, 0..) |name, Field, attrs, field_index| {
+        inline for (names, types, @typeInfo(
+            T,
+        ).@"struct".field_attrs, 0..) |name, Field, attrs, field_index| {
             if (!seen[field_index]) {
                 if (comptime @typeInfo(Field) == .optional) {
                     @field(result, name) = null;
@@ -589,7 +626,11 @@ const Decoder = struct {
 
 const testing = std.testing;
 
-fn expect_encoded(expected: []const u8, value: anytype) !void {
+fn expect_encoded(
+    expected: []const u8,
+    // TODO: Tests mix inferred literals and structs. Split by kind or pass the types explicitly.
+    value: anytype,
+) !void {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try encode(&out.writer, value);
@@ -612,10 +653,25 @@ test "codec: member order, optionals and omit_empty" {
     };
     try expect_encoded(
         \\{"z":"q","kind":"x-ymir/custom","list":["a","b"],"inner":{"a":-3,"b":true}}
-    , Value{ .z = "q", .kind = .@"x-ymir/custom", .list = &.{ "a", "b" }, .inner = .{ .a = -3, .b = true }, .raw = .{} });
+    , Value{
+        .z = "q",
+        .kind = .@"x-ymir/custom",
+        .list = &.{ "a", "b" },
+        .inner = .{ .a = -3, .b = true },
+        .raw = .{},
+    });
     try expect_encoded(
         \\{"z":"","a":0,"kind":"user_message","list":[],"inner":{"a":0,"b":false},"raw":{"k":[1]},"empty":[1],"x-ymir/flag":true}
-    , Value{ .z = "", .a = 0, .kind = .user_message, .list = &.{}, .inner = .{ .a = 0, .b = false }, .raw = .{ .json = "{\"k\":[1]}" }, .empty = &.{1}, .@"x-ymir/flag" = true });
+    , Value{
+        .z = "",
+        .a = 0,
+        .kind = .user_message,
+        .list = &.{},
+        .inner = .{ .a = 0, .b = false },
+        .raw = .{ .json = "{\"k\":[1]}" },
+        .empty = &.{1},
+        .@"x-ymir/flag" = true,
+    });
 }
 
 test "codec: strings" {
@@ -625,7 +681,10 @@ test "codec: strings" {
     try expect_encoded("\"\u{fffd}\"", "\u{fffd}");
     // A surrogate written as UTF-8 bytes is not valid UTF-8.
     try expect_encoded("\"\\ufffd\\ufffd\\ufffd\"", "\xed\xa0\x80");
-    try expect_encoded("\"a\\\"\\\\\\n\\r\\t\\u0001\\u2028\\u2029é\"", "a\"\\\n\r\t\x01\u{2028}\u{2029}é");
+    try expect_encoded(
+        "\"a\\\"\\\\\\n\\r\\t\\u0001\\u2028\\u2029é\"",
+        "a\"\\\n\r\t\x01\u{2028}\u{2029}é",
+    );
     try expect_encoded("\"x\\ufffdy\"", "x\xffy");
     // Every control byte is escaped; backspace and form feed take the \u form.
     try expect_encoded("\"\\u0000\\u0008\\u000c\\u001b\"", "\x00\x08\x0c\x1b");
@@ -688,13 +747,42 @@ test "codec: decode" {
     try testing.expect(!params.flag);
 
     const failures = [_]struct { text: []const u8, err: DecodeError, path: []const u8 }{
-        .{ .text = "{\"input\":{\"text\":\"a\"},\"count\":1,\"ratio\":1,\"mode\":null}", .err = error.MissingMember, .path = "session" },
-        .{ .text = "{\"session\":\"a\",\"input\":{\"text\":1}}", .err = error.WrongKind, .path = "input.text" },
-        .{ .text = "{\"session\":\"a\",\"input\":{\"text\":\"\",\"images\":[\"x\",2]}}", .err = error.WrongKind, .path = "input.images[1]" },
-        .{ .text = "{\"session\":\"a\",\"input\":{\"text\":\"\"},\"mode\":\"x\"}", .err = error.UnknownName, .path = "mode" },
-        .{ .text = "{\"session\":\"a\",\"input\":{\"text\":\"\"},\"mode\":null,\"count\":256}", .err = error.OutOfRange, .path = "count" },
-        .{ .text = "{\"session\":\"a\",\"input\":{\"text\":\"\"},\"mode\":null,\"count\":1.5}", .err = error.WrongKind, .path = "count" },
-        .{ .text = "{\"session\":\"a\",\"input\":{\"text\":\"\"},\"mode\":null,\"count\":1,\"ratio\":1} x", .err = error.TrailingData, .path = "" },
+        .{
+            .text = "{\"input\":{\"text\":\"a\"},\"count\":1,\"ratio\":1,\"mode\":null}",
+            .err = error.MissingMember,
+            .path = "session",
+        },
+        .{
+            .text = "{\"session\":\"a\",\"input\":{\"text\":1}}",
+            .err = error.WrongKind,
+            .path = "input.text",
+        },
+        .{
+            .text = "{\"session\":\"a\",\"input\":{\"text\":\"\",\"images\":[\"x\",2]}}",
+            .err = error.WrongKind,
+            .path = "input.images[1]",
+        },
+        .{
+            .text = "{\"session\":\"a\",\"input\":{\"text\":\"\"},\"mode\":\"x\"}",
+            .err = error.UnknownName,
+            .path = "mode",
+        },
+        .{
+            .text = "{\"session\":\"a\",\"input\":{\"text\":\"\"},\"mode\":null,\"count\":256}",
+            .err = error.OutOfRange,
+            .path = "count",
+        },
+        .{
+            .text = "{\"session\":\"a\",\"input\":{\"text\":\"\"},\"mode\":null,\"count\":1.5}",
+            .err = error.WrongKind,
+            .path = "count",
+        },
+        .{
+            .text = "{\"session\":\"a\",\"input\":{\"text\":\"\"},\"mode\":null,\"count\":1," ++
+                "\"ratio\":1} x",
+            .err = error.TrailingData,
+            .path = "",
+        },
         .{ .text = "{\"session\":\"a\",}", .err = error.SyntaxError, .path = "" },
         .{ .text = "[]", .err = error.WrongKind, .path = "" },
     };
@@ -740,7 +828,9 @@ test "codec: decode then encode gives the same bytes" {
     };
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const text = "{\"id\":\"a\\nb\\u2028\",\"n\":-9223372036854775808,\"cost\":0.25,\"data\":{\"b\":1,\"a\":[]}}";
+    const text =
+        "{\"id\":\"a\\nb\\u2028\",\"n\":-9223372036854775808,\"cost\":0.25,\"data\":{\"b\":1," ++
+        "\"a\":[]}}";
     const item = try decode(Item, arena_state.allocator(), text, null);
     try expect_encoded(text, item);
 }

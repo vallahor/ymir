@@ -2,9 +2,14 @@
 //! reason in that phase. The host computes it from the run row and the facts only it has
 //! (a planned retry, a call to the parent, the start's git work). Pure: no store, no clock.
 
+const Status = @This();
+
 const std = @import("std");
 const run_module = @import("run.zig");
 const Run = run_module.Run;
+
+phase: Phase,
+reason: Reason,
 
 pub const Phase = enum { queued, running, idle, blocked, done, failed };
 
@@ -77,8 +82,6 @@ pub const Facts = struct {
     asks_parent: bool = false,
 };
 
-pub const Status = struct { phase: Phase, reason: Reason };
-
 /// A run that should end with report{}: a plan step's worker, or a task that asks for it.
 /// A consultant answers its caller instead.
 pub fn report_expected(run: *const Run) bool {
@@ -112,7 +115,10 @@ pub fn status_of(run: *const Run, facts: Facts) Status {
             .working },
         .sleeping => switch (run.wait_kind) {
             .paused => .{ .phase = .idle, .reason = .paused },
-            .reply => if (facts.asks_parent) .{ .phase = .blocked, .reason = .needs_answer } else .{ .phase = .idle, .reason = .waiting_reply },
+            .reply => if (facts.asks_parent) .{
+                .phase = .blocked,
+                .reason = .needs_answer,
+            } else .{ .phase = .idle, .reason = .waiting_reply },
             .worker => .{ .phase = .idle, .reason = .waiting_worker },
             .children => .{ .phase = .idle, .reason = .waiting_children },
             .timer => .{ .phase = .idle, .reason = .waiting_timer },
@@ -125,7 +131,10 @@ pub fn status_of(run: *const Run, facts: Facts) Status {
             .pass => .{ .phase = .done, .reason = .pass },
             .issues => .{ .phase = .done, .reason = .issues },
             .blocked => .{ .phase = .blocked, .reason = .reported_blocked },
-            .none => if (report_expected(run)) .{ .phase = .idle, .reason = .no_report } else .{ .phase = .done, .reason = .answered },
+            .none => if (report_expected(run)) .{
+                .phase = .idle,
+                .reason = .no_report,
+            } else .{ .phase = .done, .reason = .answered },
         },
         .failed, .died, .cancelled => if (run.needs_you())
             .{ .phase = .blocked, .reason = .needs_user }
@@ -166,45 +175,127 @@ test "workers status: the status table" {
         .{ .run = .{ .held = .tree }, .phase = .queued, .reason = .slot },
         .{ .run = .{ .attempts = 1 }, .phase = .queued, .reason = .@"resume" },
         .{ .run = .{ .state = .running }, .phase = .running, .reason = .working },
-        .{ .run = .{ .state = .running, .stalled = true, .lock_wait = true }, .phase = .running, .reason = .stalled },
-        .{ .run = .{ .state = .running, .lock_wait = true }, .phase = .running, .reason = .waiting_lock },
-        .{ .run = .{ .state = .running, .activity = .retry }, .phase = .running, .reason = .retrying_provider },
-        .{ .run = .{ .state = .running, .nudged = true }, .phase = .running, .reason = .report_nudge },
-        .{ .run = .{ .state = .sleeping, .wait_kind = .paused }, .phase = .idle, .reason = .paused },
-        .{ .run = .{ .state = .sleeping, .wait_kind = .reply }, .phase = .idle, .reason = .waiting_reply },
-        .{ .run = .{ .state = .sleeping, .wait_kind = .reply }, .facts = .{ .asks_parent = true }, .phase = .blocked, .reason = .needs_answer },
-        .{ .run = .{ .state = .sleeping, .wait_kind = .worker }, .phase = .idle, .reason = .waiting_worker },
-        .{ .run = .{ .state = .sleeping, .wait_kind = .children }, .phase = .idle, .reason = .waiting_children },
-        .{ .run = .{ .state = .sleeping, .wait_kind = .timer }, .phase = .idle, .reason = .waiting_timer },
-        .{ .run = .{ .state = .sleeping, .wait_kind = .message }, .phase = .idle, .reason = .waiting_message },
+        .{ .run = .{
+            .state = .running,
+            .stalled = true,
+            .lock_wait = true,
+        }, .phase = .running, .reason = .stalled },
+        .{
+            .run = .{ .state = .running, .lock_wait = true },
+            .phase = .running,
+            .reason = .waiting_lock,
+        },
+        .{
+            .run = .{ .state = .running, .activity = .retry },
+            .phase = .running,
+            .reason = .retrying_provider,
+        },
+        .{
+            .run = .{ .state = .running, .nudged = true },
+            .phase = .running,
+            .reason = .report_nudge,
+        },
+        .{ .run = .{
+            .state = .sleeping,
+            .wait_kind = .paused,
+        }, .phase = .idle, .reason = .paused },
+        .{
+            .run = .{ .state = .sleeping, .wait_kind = .reply },
+            .phase = .idle,
+            .reason = .waiting_reply,
+        },
+        .{ .run = .{
+            .state = .sleeping,
+            .wait_kind = .reply,
+        }, .facts = .{ .asks_parent = true }, .phase = .blocked, .reason = .needs_answer },
+        .{ .run = .{
+            .state = .sleeping,
+            .wait_kind = .worker,
+        }, .phase = .idle, .reason = .waiting_worker },
+        .{ .run = .{
+            .state = .sleeping,
+            .wait_kind = .children,
+        }, .phase = .idle, .reason = .waiting_children },
+        .{
+            .run = .{ .state = .sleeping, .wait_kind = .timer },
+            .phase = .idle,
+            .reason = .waiting_timer,
+        },
+        .{ .run = .{
+            .state = .sleeping,
+            .wait_kind = .message,
+        }, .phase = .idle, .reason = .waiting_message },
         .{ .run = .{ .state = .done, .report = .pass }, .phase = .done, .reason = .pass },
         .{ .run = .{ .state = .done, .report = .issues }, .phase = .done, .reason = .issues },
-        .{ .run = .{ .state = .done, .report = .blocked }, .phase = .blocked, .reason = .reported_blocked },
+        .{
+            .run = .{ .state = .done, .report = .blocked },
+            .phase = .blocked,
+            .reason = .reported_blocked,
+        },
         .{ .run = .{ .state = .done, .plan = 3, .step = 1 }, .phase = .idle, .reason = .no_report },
-        .{ .run = .{ .state = .done, .task = "end with report{status}" }, .phase = .idle, .reason = .no_report },
-        .{ .run = .{ .state = .done, .agent = .consultant, .task = "report{" }, .phase = .done, .reason = .answered },
+        .{ .run = .{
+            .state = .done,
+            .task = "end with report{status}",
+        }, .phase = .idle, .reason = .no_report },
+        .{ .run = .{
+            .state = .done,
+            .agent = .consultant,
+            .task = "report{",
+        }, .phase = .done, .reason = .answered },
         .{ .run = .{ .state = .done }, .phase = .done, .reason = .answered },
-        .{ .run = .{ .state = .done, .report = .pass, .cleanup = .waiting, .cleanup_why = "needs you: the tree holds files" }, .phase = .blocked, .reason = .needs_user },
-        .{ .run = .{ .state = .done, .report = .pass, .cleanup = .waiting, .cleanup_why = "cleanup waits for approval: not merged" }, .phase = .done, .reason = .pass },
+        .{ .run = .{
+            .state = .done,
+            .report = .pass,
+            .cleanup = .waiting,
+            .cleanup_why = "needs you: the tree holds files",
+        }, .phase = .blocked, .reason = .needs_user },
+        .{ .run = .{
+            .state = .done,
+            .report = .pass,
+            .cleanup = .waiting,
+            .cleanup_why = "cleanup waits for approval: not merged",
+        }, .phase = .done, .reason = .pass },
         .{ .run = .{ .state = .failed, .cause = .quota }, .phase = .failed, .reason = .provider },
         .{ .run = .{ .state = .failed, .cause = .login }, .phase = .failed, .reason = .provider },
-        .{ .run = .{ .state = .failed, .cause = .context_limit }, .phase = .failed, .reason = .context_limit },
+        .{ .run = .{
+            .state = .failed,
+            .cause = .context_limit,
+        }, .phase = .failed, .reason = .context_limit },
         .{ .run = .{ .state = .failed, .cause = .start }, .phase = .failed, .reason = .start },
         .{ .run = .{ .state = .failed, .cause = .tool }, .phase = .failed, .reason = .tool },
         .{ .run = .{ .state = .died, .cause = .crash }, .phase = .failed, .reason = .crash },
         .{ .run = .{ .state = .died }, .phase = .failed, .reason = .crash },
         .{ .run = .{ .state = .cancelled }, .phase = .failed, .reason = .cancelled },
-        .{ .run = .{ .state = .failed, .cause = .host_restart }, .phase = .failed, .reason = .host_restart },
+        .{ .run = .{
+            .state = .failed,
+            .cause = .host_restart,
+        }, .phase = .failed, .reason = .host_restart },
         .{ .run = .{ .state = .failed }, .phase = .failed, .reason = .other },
         .{ .run = .{ .state = .cancelled, .cause = .limit }, .phase = .failed, .reason = .limit },
-        .{ .run = .{ .state = .sleeping, .wait_kind = .limit }, .phase = .blocked, .reason = .limit_hold },
-        .{ .run = .{ .state = .failed, .cause = .connection }, .facts = .{ .retrying = true }, .phase = .queued, .reason = .retry_wait },
-        .{ .run = .{ .state = .failed, .cleanup = .waiting, .cleanup_why = "needs you: not merged" }, .phase = .blocked, .reason = .needs_user },
+        .{
+            .run = .{ .state = .sleeping, .wait_kind = .limit },
+            .phase = .blocked,
+            .reason = .limit_hold,
+        },
+        .{
+            .run = .{ .state = .failed, .cause = .connection },
+            .facts = .{ .retrying = true },
+            .phase = .queued,
+            .reason = .retry_wait,
+        },
+        .{ .run = .{
+            .state = .failed,
+            .cleanup = .waiting,
+            .cleanup_why = "needs you: not merged",
+        }, .phase = .blocked, .reason = .needs_user },
     };
     for (rows, 0..) |row, i| {
         const got = status_of(&row.run, row.facts);
         if (got.phase != row.phase or got.reason != row.reason) {
-            std.debug.print("row {d}: {t} {t}, want {t} {t}\n", .{ i, got.phase, got.reason, row.phase, row.reason });
+            std.debug.print(
+                "row {d}: {t} {t}, want {t} {t}\n",
+                .{ i, got.phase, got.reason, row.phase, row.reason },
+            );
             return error.TestUnexpectedResult;
         }
     }

@@ -1,6 +1,7 @@
 //! Project identity: the root of the project a folder belongs to and its id.
 //!
-//! The root follows `paths.project_root`. The id is not a path hash: `<root>/.ymir/local/project.json`
+//! The root follows `paths.project_root`. The id is not a path hash:
+//! `<root>/.ymir/local/project.json`
 //! holds `{"id": "<128 random bits, hex>", "version": 1}`, made once, so the id survives a move or
 //! a rename of the project. The file is written under a temporary name and linked into place; a
 //! link never replaces a file that another process made first.
@@ -40,7 +41,12 @@ pub const Resolved = struct {
 
 /// The project of `folder` (absolute): its root (links resolved) and its id. `create` makes
 /// project.json when it is missing.
-pub fn resolve(gpa: std.mem.Allocator, io: std.Io, folder: []const u8, create: bool) Error!Resolved {
+pub fn resolve(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    folder: []const u8,
+    create: bool,
+) Error!Resolved {
     if (!paths.is_absolute(.native, folder)) return error.NotFound;
     const real = paths.real_path(gpa, io, folder) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -48,7 +54,12 @@ pub fn resolve(gpa: std.mem.Allocator, io: std.Io, folder: []const u8, create: b
     };
     defer gpa.free(real);
     const probe_state: paths.FileSystemProbe = .{ .io = io };
-    const root = paths.project_root(gpa, .native, real, probe_state.probe()) catch |err| switch (err) {
+    const root = paths.project_root(
+        gpa,
+        .native,
+        real,
+        probe_state.probe(),
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.NotFound,
     };
@@ -80,13 +91,19 @@ pub const RootError = error{
 /// folder. `home` and `state` are real paths or empty.
 pub fn check_root(root: []const u8, home: []const u8, state: []const u8) RootError!void {
     if (home.len > 0 and paths.equal(.native, root, home)) return error.HomeFolder;
-    if (state.len > 0 and (paths.equal(.native, root, state) or paths.is_inside(.native, root, state))) {
+    if (state.len > 0 and (paths.equal(.native, root, state) or
+        paths.is_inside(.native, root, state)))
+    {
         return error.StateFolder;
     }
 }
 
 fn file_path(gpa: std.mem.Allocator, root: []const u8) Error![]u8 {
-    return paths.join(gpa, .native, &.{ root, paths.STATE_FOLDER, "local", FILE }) catch |err| switch (err) {
+    return paths.join(
+        gpa,
+        .native,
+        &.{ root, paths.STATE_FOLDER, "local", FILE },
+    ) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.NotFound,
     };
@@ -96,14 +113,24 @@ fn file_path(gpa: std.mem.Allocator, root: []const u8) Error![]u8 {
 fn read_id(gpa: std.mem.Allocator, io: std.Io, root: []const u8, out: *[ID_LEN]u8) Error!bool {
     const path = try file_path(gpa, root);
     defer gpa.free(path);
-    const data = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(FILE_BYTES_MAX)) catch |err| switch (err) {
+    const data = std.Io.Dir.cwd().readFileAlloc(
+        io,
+        path,
+        gpa,
+        .limited(FILE_BYTES_MAX),
+    ) catch |err| switch (err) {
         error.FileNotFound => return false,
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.BadFile,
     };
     defer gpa.free(data);
     const File = struct { id: []const u8, version: i64 };
-    const parsed = std.json.parseFromSlice(File, gpa, data, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const parsed = std.json.parseFromSlice(
+        File,
+        gpa,
+        data,
+        .{ .ignore_unknown_fields = true },
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.BadFile,
     };
@@ -117,7 +144,11 @@ fn make_id(gpa: std.mem.Allocator, io: std.Io, root: []const u8, out: *[ID_LEN]u
     var raw: [ID_LEN / 2]u8 = undefined;
     io.random(&raw);
     out.* = std.fmt.bytesToHex(raw, .lower);
-    const dir_path = paths.join(gpa, .native, &.{ root, paths.STATE_FOLDER, "local" }) catch return error.Io;
+    const dir_path = paths.join(
+        gpa,
+        .native,
+        &.{ root, paths.STATE_FOLDER, "local" },
+    ) catch return error.Io;
     defer gpa.free(dir_path);
     const cwd = std.Io.Dir.cwd();
     cwd.createDirPath(io, dir_path) catch |err| switch (err) {
@@ -130,13 +161,27 @@ fn make_id(gpa: std.mem.Allocator, io: std.Io, root: []const u8, out: *[ID_LEN]u
     var dir = cwd.openDir(io, dir_path, .{}) catch return error.Io;
     defer dir.close(io);
     // Sessions, databases and worktrees stay out of the user's git status.
-    dir.writeFile(io, .{ .sub_path = ".gitignore", .data = "*\n" }) catch |err| std.log.debug("project: .gitignore: {t}", .{err});
+    dir.writeFile(
+        io,
+        .{ .sub_path = ".gitignore", .data = "*\n" },
+    ) catch |err| std.log.debug("project: .gitignore: {t}", .{err});
     var name_buffer: [64]u8 = undefined;
-    const temp_name = std.fmt.bufPrint(&name_buffer, ".{s}.{x}.tmp", .{ FILE, std.mem.readInt(u64, raw[0..8], .little) }) catch unreachable;
+    const temp_name = std.mem.print(
+        &name_buffer,
+        ".{s}.{x}.tmp",
+        .{ FILE, std.mem.readInt(u64, raw[0..8], .little) },
+    ) catch unreachable;
     var body_buffer: [80]u8 = undefined;
-    const body = std.fmt.bufPrint(&body_buffer, "{{\"id\": \"{s}\", \"version\": {d}}}\n", .{ out, FILE_VERSION }) catch unreachable;
+    const body = std.mem.print(
+        &body_buffer,
+        "{{\"id\": \"{s}\", \"version\": {d}}}\n",
+        .{ out, FILE_VERSION },
+    ) catch unreachable;
     dir.writeFile(io, .{ .sub_path = temp_name, .data = body }) catch return error.Io;
-    defer dir.deleteFile(io, temp_name) catch |err| std.log.debug("project: temp file: {t}", .{err});
+    defer dir.deleteFile(io, temp_name) catch |err| std.log.debug(
+        "project: temp file: {t}",
+        .{err},
+    );
     dir.hardLink(temp_name, dir, FILE, io, .{}) catch |err| switch (err) {
         // Another process made it first: its id wins.
         error.PathAlreadyExists => {
@@ -164,9 +209,15 @@ test "project: the id is made once and read again" {
     defer second.deinit(testing.allocator);
     try testing.expectEqualStrings(&first.id, &second.id);
     try testing.expectEqualStrings(first.root, second.root);
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".ymir/local/project.json", .data = "{\"id\":\"x\",\"version\":1}" });
+    try tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = ".ymir/local/project.json", .data = "{\"id\":\"x\",\"version\":1}" },
+    );
     try testing.expectError(error.BadFile, resolve(testing.allocator, testing.io, folder, true));
-    try testing.expectError(error.NotFound, resolve(testing.allocator, testing.io, "relative", true));
+    try testing.expectError(
+        error.NotFound,
+        resolve(testing.allocator, testing.io, "relative", true),
+    );
 }
 
 test "project: home and the state folder are refused" {

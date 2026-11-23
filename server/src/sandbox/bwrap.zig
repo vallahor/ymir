@@ -12,7 +12,7 @@
 
 const std = @import("std");
 const profile_module = @import("profile.zig");
-const Profile = profile_module.Profile;
+const Profile = profile_module;
 
 pub const BWRAP = "/usr/bin/bwrap";
 /// The text a write under a read-only bind gives.
@@ -64,10 +64,14 @@ pub fn wrap(
     relay_exe: []const u8,
 ) error{OutOfMemory}![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
-    try out.appendSlice(arena, &.{ BWRAP, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc" });
+    try out.appendSlice(
+        arena,
+        &.{ BWRAP, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc" },
+    );
     for (profile.write_roots) |root| try bind(arena, &out, probe, "--bind", root);
     for (profile.own) |tree| try bind(arena, &out, probe, "--bind", tree);
-    for (profile.write_rules) |rule| try bind(arena, &out, probe, if (rule.write) "--bind" else "--ro-bind", rule.path);
+    for (profile.write_rules) |rule|
+        try bind(arena, &out, probe, if (rule.write) "--bind" else "--ro-bind", rule.path);
     for (profile.deny) |deny| {
         if (!deny.read) {
             try bind(arena, &out, probe, "--ro-bind", deny.path);
@@ -78,7 +82,8 @@ pub fn wrap(
     for (profile.hide) |item| try hide(arena, &out, probe, item.path);
     for (profile.sockets_deny) |socket| {
         try out.appendSlice(arena, &.{ "--unsetenv", "SSH_AUTH_SOCK" });
-        if (probe.kind(socket) != .missing) try out.appendSlice(arena, &.{ "--ro-bind", "/dev/null", socket });
+        if (probe.kind(socket) != .missing)
+            try out.appendSlice(arena, &.{ "--ro-bind", "/dev/null", socket });
     }
     if (profile.net.effective() != .on) try out.append(arena, "--unshare-net");
     const relay = profile.net.effective() == .allowlist and relay_ready(probe, profile, relay_exe);
@@ -86,19 +91,36 @@ pub fn wrap(
     if (relay) try out.appendSlice(arena, &.{ "--bind", socket, socket });
     try out.appendSlice(arena, &.{ "--die-with-parent", "--" });
     if (relay) {
-        const ports = try std.fmt.allocPrint(arena, "{d},{d}", .{ profile.net.http_port, profile.net.socks_port });
-        try out.appendSlice(arena, &.{ relay_exe, "net-relay", "--socket", socket, "--listen", ports, "--" });
+        const ports = try arena.print(
+            "{d},{d}",
+            .{ profile.net.http_port, profile.net.socks_port },
+        );
+        try out.appendSlice(
+            arena,
+            &.{ relay_exe, "net-relay", "--socket", socket, "--listen", ports, "--" },
+        );
     }
     try out.appendSlice(arena, argv);
     return out.items;
 }
 
-fn bind(arena: std.mem.Allocator, out: *std.ArrayList([]const u8), probe: Probe, flag: []const u8, path: []const u8) error{OutOfMemory}!void {
+fn bind(
+    arena: std.mem.Allocator,
+    out: *std.ArrayList([]const u8),
+    probe: Probe,
+    flag: []const u8,
+    path: []const u8,
+) error{OutOfMemory}!void {
     if (probe.kind(path) == .missing) return;
     try out.appendSlice(arena, &.{ flag, path, path });
 }
 
-fn hide(arena: std.mem.Allocator, out: *std.ArrayList([]const u8), probe: Probe, path: []const u8) error{OutOfMemory}!void {
+fn hide(
+    arena: std.mem.Allocator,
+    out: *std.ArrayList([]const u8),
+    probe: Probe,
+    path: []const u8,
+) error{OutOfMemory}!void {
     switch (probe.kind(path)) {
         .missing => {},
         .folder => try out.appendSlice(arena, &.{ "--tmpfs", path }),
@@ -120,7 +142,8 @@ const ListProbe = struct {
         const self: *ListProbe = @ptrCast(@alignCast(context));
         for (self.entries) |entry| {
             if (std.mem.eql(u8, entry, path)) return .file;
-            if (entry.len == path.len + 1 and std.mem.startsWith(u8, entry, path) and entry[path.len] == '/') return .folder;
+            if (entry.len == path.len + 1 and std.mem.startsWith(u8, entry, path) and
+                entry[path.len] == '/') return .folder;
         }
         return .missing;
     }
@@ -130,16 +153,32 @@ test "sandbox bwrap: binds in order, hidden paths, sockets and the network" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var list: ListProbe = .{ .entries = &.{ "/w/proj/", "/w/proj/.git/hooks/", "/w/secret/", "/w/token", "/w/agent.sock", "/w/proj/locked/" } };
+    var list: ListProbe = .{ .entries = &.{
+        "/w/proj/",
+        "/w/proj/.git/hooks/",
+        "/w/secret/",
+        "/w/token",
+        "/w/agent.sock",
+        "/w/proj/locked/",
+    } };
     const profile: Profile = .{
         .write_roots = &.{ "/w/proj", "/missing" },
         .write_rules = &.{.{ .path = "/w/proj/.git/hooks", .write = false }},
-        .hide = &.{ .{ .path = "/w/secret", .tree = true }, .{ .path = "/w/token", .tree = false } },
+        .hide = &.{
+            .{ .path = "/w/secret", .tree = true },
+            .{ .path = "/w/token", .tree = false },
+        },
         .deny = &.{.{ .path = "/w/proj/locked", .read = false, .why = "r" }},
         .sockets_deny = &.{"/w/agent.sock"},
         .net = .{ .mode = .off },
     };
-    const argv = try wrap(arena, list.probe(), &profile, &.{ "/bin/bash", "-s" }, "/srv/ymir-server");
+    const argv = try wrap(
+        arena,
+        list.probe(),
+        &profile,
+        &.{ "/bin/bash", "-s" },
+        "/srv/ymir-server",
+    );
     const joined = try std.mem.join(arena, " ", argv);
     try testing.expectEqualStrings(BWRAP ++ " --ro-bind / / --dev /dev --proc /proc" ++
         " --bind /w/proj /w/proj --ro-bind /w/proj/.git/hooks /w/proj/.git/hooks" ++
@@ -160,18 +199,36 @@ test "sandbox bwrap: an allowlist binds the proxy socket and runs the shell unde
     var list: ListProbe = .{ .entries = &.{ "/w/proj/", "/run/ymir/p.sock" } };
     const profile: Profile = .{
         .write_roots = &.{"/w/proj"},
-        .net = .{ .mode = .allowlist, .http_port = 4100, .socks_port = 4101, .token = "t", .socket = "/run/ymir/p.sock" },
+        .net = .{
+            .mode = .allowlist,
+            .http_port = 4100,
+            .socks_port = 4101,
+            .token = "t",
+            .socket = "/run/ymir/p.sock",
+        },
     };
     try testing.expect(relay_ready(list.probe(), &profile, "/srv/ymir-server"));
-    const argv = try wrap(arena, list.probe(), &profile, &.{ "/bin/bash", "-s" }, "/srv/ymir-server");
+    const argv = try wrap(
+        arena,
+        list.probe(),
+        &profile,
+        &.{ "/bin/bash", "-s" },
+        "/srv/ymir-server",
+    );
     const joined = try std.mem.join(arena, " ", argv);
-    try testing.expectEqualStrings(BWRAP ++ " --ro-bind / / --dev /dev --proc /proc --bind /w/proj /w/proj" ++
+    try testing.expectEqualStrings(BWRAP ++
+        " --ro-bind / / --dev /dev --proc /proc --bind /w/proj /w/proj" ++
         " --unshare-net --bind /run/ymir/p.sock /run/ymir/p.sock --die-with-parent --" ++
-        " /srv/ymir-server net-relay --socket /run/ymir/p.sock --listen 4100,4101 -- /bin/bash -s", joined);
+        " /srv/ymir-server net-relay --socket /run/ymir/p.sock --listen 4100,4101 -- /bin/bash " ++
+        "-s", joined);
 
     // No relay binary, or no socket: the namespace keeps only its loopback.
     try testing.expect(!relay_ready(list.probe(), &profile, ""));
-    const closed = try std.mem.join(arena, " ", try wrap(arena, list.probe(), &profile, &.{"/bin/true"}, ""));
+    const closed = try std.mem.join(
+        arena,
+        " ",
+        try wrap(arena, list.probe(), &profile, &.{"/bin/true"}, ""),
+    );
     try testing.expect(std.mem.find(u8, closed, "net-relay") == null);
     try testing.expect(std.mem.find(u8, closed, "--unshare-net") != null);
     var gone = profile;

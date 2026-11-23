@@ -8,8 +8,8 @@ const Allocator = std.mem.Allocator;
 const JsonValue = std.json.Value;
 const catalog_module = @import("../codemode/catalog.zig");
 const tree_module = @import("tree.zig");
-const finder_module = @import("finder.zig");
-const store_module = @import("store.zig");
+const Finder = @import("finder.zig");
+const Store = @import("store.zig");
 const query = @import("query.zig");
 const render = @import("render.zig");
 const packet_module = @import("packet.zig");
@@ -18,7 +18,6 @@ const Catalog = catalog_module.Catalog;
 const Tool = catalog_module.Tool;
 const Result = catalog_module.Result;
 const CallId = catalog_module.CallId;
-const Store = store_module.Store;
 
 pub const NAME = "scout";
 
@@ -52,7 +51,7 @@ const CHANGED_MAX: u32 = 8;
 pub const Scout = struct {
     io: std.Io,
     tree: tree_module.Tree,
-    finder: finder_module.Finder,
+    finder: Finder,
     /// The session's results; null: results get no recall id.
     store: ?*Store,
     /// The session the store checks a recall against.
@@ -66,45 +65,84 @@ pub const Scout = struct {
     }
 
     /// One call: `args_json` as the model wrote it. `structured`: details hold the packet.
-    pub fn call(scout: *Scout, arena: Allocator, args_json: []const u8, structured: bool) Allocator.Error!Result {
-        const request = std.json.parseFromSliceLeaky(JsonValue, arena, args_json, .{}) catch |e| switch (e) {
+    pub fn call(
+        scout: *Scout,
+        arena: Allocator,
+        args_json: []const u8,
+        structured: bool,
+    ) Allocator.Error!Result {
+        const request = std.json.parseFromSliceLeaky(
+            JsonValue,
+            arena,
+            args_json,
+            .{},
+        ) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return failure("scout arguments must be a JSON object"),
         };
-        if (request == .object and request.object.get("recall") != null) return scout.recall(arena, request);
+        if (request == .object and request.object.get("recall") != null) return scout.recall(
+            arena,
+            request,
+        );
         const parsed = switch (try query.parse(arena, request)) {
             .request => |r| r,
             .failure => |text| return failure(text),
         };
-        const result = switch (try query.run(arena, scout.tree, scout.finder, parsed, scout.bounds, scout.semantic)) {
+        const result = switch (try query.run(
+            arena,
+            scout.tree,
+            scout.finder,
+            parsed,
+            scout.bounds,
+            scout.semantic,
+        )) {
             .packet => |p| p,
             .failure => |text| return failure(text),
         };
         if (parsed.json) {
             const text = try packet_module.details(arena, &result.packet, "");
-            if (text.len > scout.bounds.packet_bytes_max) return failure("scout output budget exhausted; narrow query limit");
+            if (text.len > scout.bounds.packet_bytes_max) return failure(
+                "scout output budget exhausted; narrow query limit",
+            );
             return .{ .text = text, .details_json = if (structured) text else "" };
         }
         const rows = render.render(arena, &result.packet, request) catch |e| switch (e) {
             // An allocating writer fails only when it cannot grow.
             error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
         };
-        if (rows.len > scout.bounds.packet_bytes_max) return failure("scout output budget exhausted; narrow query limit");
+        if (rows.len > scout.bounds.packet_bytes_max) return failure(
+            "scout output budget exhausted; narrow query limit",
+        );
         const short = try scout.remember(arena, parsed, result, rows);
         var text = rows;
         if (short.len > 0) {
             var out: std.Io.Writer.Allocating = .init(arena);
             const w = &out.writer;
-            write_evidence(w, arena, short, try scope_of(arena, parsed.roots)) catch return error.OutOfMemory;
+            write_evidence(
+                w,
+                arena,
+                short,
+                try scope_of(arena, parsed.roots),
+            ) catch return error.OutOfMemory;
             w.writeAll(rows) catch return error.OutOfMemory;
             text = out.written();
         }
-        const details = if (structured) try packet_module.details(arena, &result.packet, short) else "";
+        const details = if (structured) try packet_module.details(
+            arena,
+            &result.packet,
+            short,
+        ) else "";
         return .{ .text = text, .details_json = details };
     }
 
     /// Stores a readable result for recall; its short id, or "" when it is not stored.
-    fn remember(scout: *Scout, arena: Allocator, parsed: query.Request, result: query.Result, rows: []const u8) Allocator.Error![]const u8 {
+    fn remember(
+        scout: *Scout,
+        arena: Allocator,
+        parsed: query.Request,
+        result: query.Result,
+        rows: []const u8,
+    ) Allocator.Error![]const u8 {
         const store = scout.store orelse return "";
         if (scout.session.len == 0) return "";
         if (rows.len + RECALL_FRAME_BYTES > scout.bounds.packet_bytes_max) return "";
@@ -123,14 +161,16 @@ pub const Scout = struct {
     fn recall(scout: *Scout, arena: Allocator, request: JsonValue) Allocator.Error!Result {
         var it = request.object.iterator();
         while (it.next()) |entry| {
-            if (std.meta.stringToEnum(RecallField, entry.key_ptr.*) == null) return failure("recall takes only recall=<id>; rerun a query for fresh evidence");
+            if (std.meta.stringToEnum(RecallField, entry.key_ptr.*) == null) return failure(
+                "recall takes only recall=<id>; rerun a query for fresh evidence",
+            );
         }
         const short = switch (request.object.get("recall").?) {
             .string => |s| s,
             else => "",
         };
         if (short.len == 0) return failure("recall needs a scout id such as \"s3-ab\"");
-        const store = scout.store orelse return failure(store_module.Why.unknown.text());
+        const store = scout.store orelse return failure(Store.Why.unknown.text());
         const got = try store.get(arena, scout.session, short, scout.now_ms());
         if (got.why != .found) return failure(got.why.text());
         const r = got.record;
@@ -138,34 +178,59 @@ pub const Scout = struct {
         const w = &out.writer;
         scout.write_recall(w, arena, r, got.age_ms) catch return error.OutOfMemory;
         const text = out.written();
-        if (text.len > scout.bounds.packet_bytes_max) return failure("recalled evidence exceeds output bound");
+        if (text.len > scout.bounds.packet_bytes_max) return failure(
+            "recalled evidence exceeds output bound",
+        );
         return .{ .text = text };
     }
 
-    fn write_recall(scout: *Scout, w: *std.Io.Writer, arena: Allocator, r: store_module.Record, age_ms: i64) (std.Io.Writer.Error || Allocator.Error)!void {
+    fn write_recall(
+        scout: *Scout,
+        w: *std.Io.Writer,
+        arena: Allocator,
+        r: Store.Record,
+        age_ms: i64,
+    ) (std.Io.Writer.Error || Allocator.Error)!void {
         try w.print("Evidence {s} recalled, not rerun (scope: ", .{r.short});
         try write_label(w, arena, r.scope);
         try w.print("; stored {d} min ago).\n", .{@divFloor(age_ms, 60_000)});
         if (r.files.len == 0) {
-            try w.writeAll("Source: not tracked for this result (no cited files recorded); rerun the query to check freshness.\n");
+            try w.writeAll(
+                "Source: not tracked for this result (no cited files recorded); rerun the query " ++
+                    "to check freshness.\n",
+            );
         } else {
             var changed: std.ArrayList([]const u8) = .empty;
             var changed_count: u32 = 0;
             for (r.files) |f| {
                 const read = try scout.tree.read(arena, f.path, scout.bounds.file_bytes_max);
-                const fresh = !read.too_big and !read.missing and std.hash.Fnv1a_64.hash(read.data) == f.version;
+                const fresh = !read.too_big and !read.missing and std.hash.Fnv1a_64.hash(
+                    read.data,
+                ) == f.version;
                 if (fresh) continue;
                 changed_count += 1;
                 if (changed.items.len < CHANGED_MAX) try changed.append(arena, f.path);
             }
-            const note = if (r.files_cut) try std.fmt.allocPrint(arena, "; only the first {d} cited files are tracked", .{r.files.len}) else "";
+            const note = if (r.files_cut) try arena.print(
+                "; only the first {d} cited files are tracked",
+                .{r.files.len},
+            ) else "";
             if (changed_count == 0) {
-                try w.print("Source: unchanged since ({d} {s} checked{s}).\n", .{ r.files.len, if (r.files.len == 1) "file" else "files", note });
+                try w.print(
+                    "Source: unchanged since ({d} {s} checked{s}).\n",
+                    .{ r.files.len, if (r.files.len == 1) "file" else "files", note },
+                );
             } else {
                 try w.writeAll("Source: changed or unreadable since: ");
                 try write_label(w, arena, try std.mem.join(arena, ", ", changed.items));
-                if (changed_count > changed.items.len) try w.print(" (+{d} more)", .{changed_count - changed.items.len});
-                try w.print("{s}. Rerun the query or read these files before citing them.\n", .{note});
+                if (changed_count > changed.items.len) try w.print(
+                    " (+{d} more)",
+                    .{changed_count - changed.items.len},
+                );
+                try w.print(
+                    "{s}. Rerun the query or read these files before citing them.\n",
+                    .{note},
+                );
             }
         }
         try w.writeAll(r.text);
@@ -181,7 +246,11 @@ fn scope_of(arena: Allocator, roots: []const []const u8) Allocator.Error![]const
     return std.mem.join(arena, ", ", roots);
 }
 
-fn write_label(w: *std.Io.Writer, arena: Allocator, text: []const u8) (std.Io.Writer.Error || Allocator.Error)!void {
+fn write_label(
+    w: *std.Io.Writer,
+    arena: Allocator,
+    text: []const u8,
+) (std.Io.Writer.Error || Allocator.Error)!void {
     var out: std.Io.Writer.Allocating = .init(arena);
     try render.label(&out.writer, text);
     const label = out.written();
@@ -191,7 +260,12 @@ fn write_label(w: *std.Io.Writer, arena: Allocator, text: []const u8) (std.Io.Wr
     try w.print("{s}…", .{label[0..k]});
 }
 
-fn write_evidence(w: *std.Io.Writer, arena: Allocator, short: []const u8, scope: []const u8) (std.Io.Writer.Error || Allocator.Error)!void {
+fn write_evidence(
+    w: *std.Io.Writer,
+    arena: Allocator,
+    short: []const u8,
+    scope: []const u8,
+) (std.Io.Writer.Error || Allocator.Error)!void {
     try w.print("Evidence {s} (", .{short});
     try write_label(w, arena, scope);
     try w.writeAll("); recall: tools.scout{recall=");
@@ -226,7 +300,13 @@ pub const ScoutCatalog = struct {
         const tools = try gpa.alloc(Tool, inner_tools.len + 1);
         @memcpy(tools[0..inner_tools.len], inner_tools);
         tools[inner_tools.len] = TOOL;
-        var out: ScoutCatalog = .{ .gpa = gpa, .inner = inner, .scout = scout, .tools = tools, .slots = undefined };
+        var out: ScoutCatalog = .{
+            .gpa = gpa,
+            .inner = inner,
+            .scout = scout,
+            .tools = tools,
+            .slots = undefined,
+        };
         for (&out.slots) |*slot| slot.* = .{ .memory = .init(gpa) };
         return out;
     }
@@ -246,7 +326,13 @@ pub const ScoutCatalog = struct {
         return scout_catalog.tools;
     }
 
-    fn start(context: *anyopaque, name: []const u8, args_json: []const u8, structured: bool, stop: *const std.atomic.Value(bool)) catalog_module.StartError!CallId {
+    fn start(
+        context: *anyopaque,
+        name: []const u8,
+        args_json: []const u8,
+        structured: bool,
+        stop: *const std.atomic.Value(bool),
+    ) catalog_module.StartError!CallId {
         const scout_catalog: *ScoutCatalog = @ptrCast(@alignCast(context));
         if (!std.mem.eql(u8, name, NAME)) {
             const id = try scout_catalog.inner.start(name, args_json, structured, stop);

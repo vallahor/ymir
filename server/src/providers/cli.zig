@@ -14,7 +14,7 @@ const descriptor_mod = @import("descriptor.zig");
 const adapter = @import("adapter.zig");
 const transport = @import("transport.zig");
 const fake = @import("fake.zig");
-const document = @import("../wire/document.zig");
+const Document = @import("../wire/document.zig");
 const lifeline = @import("../platform/lifeline.zig");
 
 const Writer = std.Io.Writer;
@@ -35,7 +35,16 @@ pub const CHECK_USAGE =
 ;
 
 /// The options of `fake-provider`; each takes a value.
-const FakeOption = enum { @"--port", @"--delay", @"--deltas", @"--text", @"--tool", @"--tool-name", @"--tool-arg", @"--replay" };
+const FakeOption = enum {
+    @"--port",
+    @"--delay",
+    @"--deltas",
+    @"--text",
+    @"--tool",
+    @"--tool-name",
+    @"--tool-arg",
+    @"--replay",
+};
 
 fn value_of(args: []const []const u8, at: *usize) ?[]const u8 {
     if (at.* + 1 >= args.len) return null;
@@ -43,7 +52,12 @@ fn value_of(args: []const []const u8, at: *usize) ?[]const u8 {
     return args[at.*];
 }
 
-pub fn fake_provider(init: std.process.Init, args: []const []const u8, out: *Writer, err: *Writer) !u8 {
+pub fn fake_provider(
+    init: std.process.Init,
+    args: []const []const u8,
+    out: *Writer,
+    err: *Writer,
+) !u8 {
     const io = init.io;
     const gpa = init.gpa;
     const arena = init.arena.allocator();
@@ -84,7 +98,12 @@ pub fn fake_provider(init: std.process.Init, args: []const []const u8, out: *Wri
             .@"--tool-name" => script.tool_name = value,
             .@"--tool-arg" => script.tool_arg = value,
             .@"--replay" => {
-                const bytes = std.Io.Dir.cwd().readFileAlloc(io, value, arena, .limited(REPLAY_BYTES_MAX)) catch |e| {
+                const bytes = std.Io.Dir.cwd().readFileAlloc(
+                    io,
+                    value,
+                    arena,
+                    .limited(REPLAY_BYTES_MAX),
+                ) catch |e| {
                     try err.print("error: cannot read {s}: {t}\n", .{ value, e });
                     return EXIT_USAGE;
                 };
@@ -135,7 +154,12 @@ fn stopped_with(collector: *const Collector, reason: types.StopReason) bool {
     return last == .stop and last.stop == reason;
 }
 
-pub fn provider_check(init: std.process.Init, args: []const []const u8, out: *Writer, err: *Writer) !u8 {
+pub fn provider_check(
+    init: std.process.Init,
+    args: []const []const u8,
+    out: *Writer,
+    err: *Writer,
+) !u8 {
     const io = init.io;
     const gpa = init.gpa;
     const arena = init.arena.allocator();
@@ -144,7 +168,12 @@ pub fn provider_check(init: std.process.Init, args: []const []const u8, out: *Wr
         return EXIT_USAGE;
     }
     const model = if (args.len == 3) args[2] else "model-under-check";
-    const text = std.Io.Dir.cwd().readFileAlloc(io, args[0], arena, .limited(descriptor_mod.JSON_BYTES_MAX + 1)) catch |e| {
+    const text = std.Io.Dir.cwd().readFileAlloc(
+        io,
+        args[0],
+        arena,
+        .limited(descriptor_mod.JSON_BYTES_MAX + 1),
+    ) catch |e| {
         try err.print("error: cannot read {s}: {t}\n", .{ args[0], e });
         return EXIT_USAGE;
     };
@@ -153,7 +182,10 @@ pub fn provider_check(init: std.process.Init, args: []const []const u8, out: *Wr
         return EXIT_FAILED;
     };
     if (entry.wire != .chat) {
-        try err.print("error: the fake provider speaks the chat wire; {s} uses {t}\n", .{ entry.id, entry.wire });
+        try err.print(
+            "error: the fake provider speaks the chat wire; {s} uses {t}\n",
+            .{ entry.id, entry.wire },
+        );
         return EXIT_FAILED;
     }
     var url_buffer: [adapter.URL_BYTES_MAX]u8 = undefined;
@@ -161,7 +193,10 @@ pub fn provider_check(init: std.process.Init, args: []const []const u8, out: *Wr
         entry.id, entry.wire, entry.auth, try adapter.url(&url_buffer, &entry),
     });
 
-    const replies = [_]fake.Reply{ .{ .script = .{ .tool = "ls" } }, .{ .script = .{ .text = "done" } } };
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .tool = "ls" } },
+        .{ .script = .{ .text = "done" } },
+    };
     var server = try fake.Server.init(io, 0, &replies);
     defer server.deinit(io, gpa);
     var serving = try io.concurrent(fake.Server.serve, .{ &server, io, gpa });
@@ -182,9 +217,12 @@ pub fn provider_check(init: std.process.Init, args: []const []const u8, out: *Wr
     const tools = [_]types.ToolSchema{.{
         .name = "bash",
         .description = "Run a shell command.",
-        .schema = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}",
+        .schema = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}}," ++
+            "\"required\":[\"command\"]}",
     }};
-    const first = [_]types.Message{.{ .role = .user, .blocks = &.{.{ .text = "List the files." }} }};
+    const first = [_]types.Message{
+        .{ .role = .user, .blocks = &.{.{ .text = "List the files." }} },
+    };
     var request: types.Request = .{
         .model = model,
         .system = .{ .head = "You are a coding agent.\n" },
@@ -193,18 +231,47 @@ pub fn provider_check(init: std.process.Init, args: []const []const u8, out: *Wr
         .cache_key = "provider-check",
     };
     try out.writeAll("turn 1\n");
-    _ = try transport.call(&client, &detached, &lookups, gpa, &request, &entry, credential, &abort, sink, options);
+    _ = try transport.call(
+        &client,
+        &detached,
+        &lookups,
+        gpa,
+        &request,
+        &entry,
+        credential,
+        &abort,
+        sink,
+        options,
+    );
     const tool_turn = stopped_with(&collector, .tool_use);
 
     const second = [_]types.Message{
         first[0],
-        .{ .role = .assistant, .blocks = &.{.{ .tool_call = .{ .id = "call_fake_1", .name = "bash", .args_json = "{\"command\":\"ls\"}" } }} },
-        .{ .role = .user, .blocks = &.{.{ .tool_result = .{ .call_id = "call_fake_1", .parts = &.{.{ .text = "a.txt" }} } }} },
+        .{ .role = .assistant, .blocks = &.{.{ .tool_call = .{
+            .id = "call_fake_1",
+            .name = "bash",
+            .args_json = "{\"command\":\"ls\"}",
+        } }} },
+        .{ .role = .user, .blocks = &.{.{ .tool_result = .{
+            .call_id = "call_fake_1",
+            .parts = &.{.{ .text = "a.txt" }},
+        } }} },
     };
     request.messages = &second;
     collector.last = null;
     try out.writeAll("turn 2\n");
-    _ = try transport.call(&client, &detached, &lookups, gpa, &request, &entry, credential, &abort, sink, options);
+    _ = try transport.call(
+        &client,
+        &detached,
+        &lookups,
+        gpa,
+        &request,
+        &entry,
+        credential,
+        &abort,
+        sink,
+        options,
+    );
     const text_turn = stopped_with(&collector, .end_turn);
     // The server's last read ends when the client closes the connection.
     try detached.await(io);
@@ -214,7 +281,7 @@ pub fn provider_check(init: std.process.Init, args: []const []const u8, out: *Wr
 
     var bodies_valid = server.bodies.items.len == 2;
     for (server.bodies.items, 1..) |body, number| {
-        _ = document.Document.parse(arena, body) catch {
+        _ = Document.parse(arena, body) catch {
             bodies_valid = false;
             continue;
         };

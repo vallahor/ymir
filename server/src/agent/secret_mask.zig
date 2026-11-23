@@ -187,7 +187,12 @@ pub const Known = struct {
     /// Adds `value` under `kind`, and its base64 forms (standard and URL-safe) at the 3 byte
     /// offsets it may have inside a longer encoded text under `<kind>_base64`. A short or repeated
     /// value is skipped. Call `sort` after the last add.
-    pub fn add(known: *Known, gpa: Allocator, value: []const u8, kind: []const u8) Allocator.Error!void {
+    pub fn add(
+        known: *Known,
+        gpa: Allocator,
+        value: []const u8,
+        kind: []const u8,
+    ) Allocator.Error!void {
         if (!try known.add_one(gpa, value, kind)) return;
         const kind_base64 = try std.mem.concat(gpa, u8, &.{ kind, "_base64" });
         defer gpa.free(kind_base64);
@@ -203,7 +208,10 @@ pub const Known = struct {
             _ = encoder.encode(encoded, shifted);
             // Only the characters the value alone decides, not the ones it shares with the
             // bytes around it.
-            const form = encoded[@divFloor(shift * 8 + 5, 6)..@divFloor((shift + value.len) * 8, 6)];
+            const form = encoded[@divFloor(
+                shift * 8 + 5,
+                6,
+            )..@divFloor((shift + value.len) * 8, 6)];
             _ = try known.add_one(gpa, form, kind_base64);
             for (form) |*c| c.* = switch (c.*) {
                 '+' => '-',
@@ -215,7 +223,12 @@ pub const Known = struct {
     }
 
     /// Adds one value; false when it is short, repeated or past `KNOWN_MAX`.
-    fn add_one(known: *Known, gpa: Allocator, value: []const u8, kind: []const u8) Allocator.Error!bool {
+    fn add_one(
+        known: *Known,
+        gpa: Allocator,
+        value: []const u8,
+        kind: []const u8,
+    ) Allocator.Error!bool {
         if (value.len < KNOWN_MIN) return false;
         if (known.items.items.len >= KNOWN_MAX) return false;
         for (known.items.items) |item| if (std.mem.eql(u8, item.value, value)) return false;
@@ -272,7 +285,12 @@ pub const Known = struct {
     }
 
     /// The variables of `names` and `values` (one pair per index) as `of_environ` picks them.
-    pub fn add_environ(known: *Known, gpa: Allocator, names: []const []const u8, values: []const []const u8) Allocator.Error!void {
+    pub fn add_environ(
+        known: *Known,
+        gpa: Allocator,
+        names: []const []const u8,
+        values: []const []const u8,
+    ) Allocator.Error!void {
         assert(names.len == values.len);
         for (names, values) |name, value| {
             if (!env_name(name) or !known_value(value)) continue;
@@ -297,8 +315,18 @@ pub const Known = struct {
     /// The `secrets` setting (an object of names and values): each string value under its name
     /// in lower case. The user named them secret, so only the length rule of `add` applies. A
     /// text that is not a JSON object gives nothing.
-    pub fn add_setting(known: *Known, gpa: Allocator, scratch: Allocator, json: []const u8) Allocator.Error!void {
-        const root = std.json.parseFromSliceLeaky(std.json.Value, scratch, json, .{}) catch |err| switch (err) {
+    pub fn add_setting(
+        known: *Known,
+        gpa: Allocator,
+        scratch: Allocator,
+        json: []const u8,
+    ) Allocator.Error!void {
+        const root = std.json.parseFromSliceLeaky(
+            std.json.Value,
+            scratch,
+            json,
+            .{},
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return,
         };
@@ -318,7 +346,12 @@ pub const Known = struct {
         }
     }
 
-    fn add_named(known: *Known, gpa: Allocator, name: []const u8, value: []const u8) Allocator.Error!void {
+    fn add_named(
+        known: *Known,
+        gpa: Allocator,
+        name: []const u8,
+        value: []const u8,
+    ) Allocator.Error!void {
         const kind = try std.ascii.allocLowerString(gpa, name);
         defer gpa.free(kind);
         try known.add(gpa, value, kind);
@@ -331,12 +364,15 @@ pub const EnvEntry = struct { name: []const u8, value: []const u8 };
 pub fn env_entry(line: []const u8) ?EnvEntry {
     var rest = std.mem.trim(u8, line, " \t\r");
     if (rest.len == 0 or rest[0] == '#') return null;
-    if (std.mem.startsWith(u8, rest, "export ")) rest = std.mem.trimStart(u8, rest["export ".len..], " \t");
+    if (std.mem.startsWith(u8, rest, "export "))
+        rest = std.mem.trimStart(u8, rest["export ".len..], " \t");
     const name, const raw = std.mem.cutScalar(u8, rest, '=') orelse return null;
     const key = std.mem.trimEnd(u8, name, " \t");
     if (key.len == 0) return null;
     var value = std.mem.trimStart(u8, raw, " \t");
-    if (value.len >= 2 and (value[0] == '"' or value[0] == '\'') and value[value.len - 1] == value[0]) value = value[1 .. value.len - 1];
+    if (value.len >= 2 and (value[0] == '"' or value[0] == '\'') and
+        value[value.len - 1] == value[0])
+        value = value[1 .. value.len - 1];
     return .{ .name = key, .value = value };
 }
 
@@ -387,7 +423,10 @@ pub fn mask(arena: Allocator, text: []const u8, known: ?*Known) Allocator.Error!
     const scanned = try scan(arena, &out, text, 0, known, false);
     assert(scanned.cut == text.len);
     if (scanned.count == 0) return .{ .text = text, .count = 0 };
-    try out.print(arena, "\n[ymir: {d} secret{s} masked]", .{ scanned.count, if (scanned.count == 1) "" else "s" });
+    try out.print(arena, "\n[ymir: {d} secret{s} masked]", .{ scanned.count, if (scanned.count == 1)
+        ""
+    else
+        "s" });
     return .{ .text = out.items, .count = scanned.count };
 }
 
@@ -415,7 +454,12 @@ fn replace_held(arena: Allocator, text: []const u8, known: ?*const Known) Alloca
 pub fn mask_json(arena: Allocator, json: []const u8, known: ?*Known) Allocator.Error!Masked {
     Known.hold(known);
     defer Known.release(known);
-    var root = std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{}) catch |err| switch (err) {
+    var root = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        json,
+        .{},
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return replace_held(arena, json, known),
     };
@@ -451,7 +495,7 @@ pub const FileMask = struct {
     /// Up to LOOK_BEHIND bytes already written, then the held tail.
     kept: std.ArrayList(u8) = .empty,
     /// Where the held tail starts in `kept`.
-    from: usize = 0,
+    from: u8 = 0,
 
     pub fn deinit(file_mask: *FileMask, gpa: Allocator) void {
         file_mask.kept.deinit(gpa);
@@ -460,7 +504,14 @@ pub const FileMask = struct {
 
     /// The masked bytes to write for `bytes`, in `scratch`: `kept` grows by at most `bytes`, and
     /// keeps only the look-behind and the held tail after.
-    pub fn feed(file_mask: *FileMask, gpa: Allocator, scratch: Allocator, bytes: []const u8, known: ?*Known, final: bool) Allocator.Error![]const u8 {
+    pub fn feed(
+        file_mask: *FileMask,
+        gpa: Allocator,
+        scratch: Allocator,
+        bytes: []const u8,
+        known: ?*Known,
+        final: bool,
+    ) Allocator.Error![]const u8 {
         try file_mask.kept.appendSlice(gpa, bytes);
         const kept = file_mask.kept.items;
         Known.hold(known);
@@ -471,8 +522,10 @@ pub const FileMask = struct {
         const start = part.cut -| LOOK_BEHIND;
         @memmove(kept[0 .. kept.len - start], kept[start..]);
         file_mask.kept.shrinkRetainingCapacity(kept.len - start);
-        file_mask.from = part.cut - start;
-        assert(file_mask.from <= LOOK_BEHIND);
+        const from = part.cut - start;
+        assert(from <= LOOK_BEHIND);
+        comptime assert(LOOK_BEHIND <= std.math.maxInt(u8));
+        file_mask.from = @intCast(from);
         return text;
     }
 };
@@ -486,14 +539,26 @@ pub const Streamed = struct {
 
 /// A live chunk: `text[0..from]` was sent already and is look-behind only. Not `final`: a tail
 /// that may still grow into a secret is held (it starts at `cut`).
-pub fn stream(arena: Allocator, text: []const u8, from: usize, known: ?*Known, final: bool) Allocator.Error!Streamed {
+pub fn stream(
+    arena: Allocator,
+    text: []const u8,
+    from: usize,
+    known: ?*Known,
+    final: bool,
+) Allocator.Error!Streamed {
     Known.hold(known);
     defer Known.release(known);
     return stream_held(arena, text, from, known, final);
 }
 
 /// `stream` with the lock of `known` held by the caller.
-fn stream_held(arena: Allocator, text: []const u8, from: usize, known: ?*const Known, final: bool) Allocator.Error!Streamed {
+fn stream_held(
+    arena: Allocator,
+    text: []const u8,
+    from: usize,
+    known: ?*const Known,
+    final: bool,
+) Allocator.Error!Streamed {
     assert(from <= text.len);
     var out: std.ArrayList(u8) = .empty;
     const scanned = try scan(arena, &out, text, from, known, !final);
@@ -502,12 +567,34 @@ fn stream_held(arena: Allocator, text: []const u8, from: usize, known: ?*const K
     return .{ .text = out.items, .cut = scanned.cut };
 }
 
-const Match = struct { start: usize, end: usize, kind: []const u8 };
+const MatchKind = union(enum) {
+    shape: Kind,
+    known_label: []const u8,
+
+    fn label(kind: MatchKind) []const u8 {
+        return switch (kind) {
+            .shape => |shape| @tagName(shape),
+            .known_label => |name| name,
+        };
+    }
+};
+comptime {
+    assert(@sizeOf(MatchKind) == 3 * @sizeOf(usize));
+}
+
+const Match = struct { start: usize, end: usize, kind: MatchKind };
 const Scanned = struct { count: u32, cut: usize };
 
 /// Masks `s[from..]` into `out` (written only from the first secret on). `hold`: a secret that
 /// reaches the end, or a tail that may start one, is not written; `cut` is where it starts.
-fn scan(arena: Allocator, out: *std.ArrayList(u8), s: []const u8, from: usize, known: ?*const Known, hold: bool) Allocator.Error!Scanned {
+fn scan(
+    arena: Allocator,
+    out: *std.ArrayList(u8),
+    s: []const u8,
+    from: usize,
+    known: ?*const Known,
+    hold: bool,
+) Allocator.Error!Scanned {
     var cut = if (hold) open_from(s, from, known) else s.len;
     const t = s[0..cut];
     var last = from;
@@ -529,7 +616,7 @@ fn scan(arena: Allocator, out: *std.ArrayList(u8), s: []const u8, from: usize, k
         const start = @max(found.start, last);
         count += 1;
         try out.appendSlice(arena, t[last..start]);
-        try out.print(arena, "[secret: {s}]", .{found.kind});
+        try out.print(arena, "[secret: {s}]", .{found.kind.label()});
         last = found.end;
     }
     if (count > 0) try out.appendSlice(arena, s[last..cut]);
@@ -539,7 +626,12 @@ fn scan(arena: Allocator, out: *std.ArrayList(u8), s: []const u8, from: usize, k
 /// The known values first (the longest first), then the shapes.
 fn find(s: []const u8, i: usize, known: ?*const Known) ?Match {
     if (known) |k| if (k.first[s[i]]) for (k.items.items) |item| {
-        if (std.mem.startsWith(u8, s[i..], item.value)) return .{ .start = i, .end = i + item.value.len, .kind = item.kind };
+        if (std.mem.startsWith(u8, s[i..], item.value))
+            return .{
+                .start = i,
+                .end = i + item.value.len,
+                .kind = .{ .known_label = item.kind },
+            };
     };
     if (s[i] == '=' or s[i] == ':') return assigned(s, i);
     return shape_at(s, i);
@@ -553,27 +645,44 @@ fn shape_at(s: []const u8, i: usize) ?Match {
             if (!std.mem.startsWith(u8, rest, PEM_BEGIN)) return null;
             const line = if (std.mem.findScalar(u8, rest, '\n')) |eol| rest[0..eol] else rest;
             if (std.mem.find(u8, line, PEM_PRIVATE) == null) return null;
-            const whole: Match = .{ .start = i, .end = s.len, .kind = @tagName(Kind.private_key) };
+            const whole: Match = .{ .start = i, .end = s.len, .kind = .{ .shape = .private_key } };
             const end_at = std.mem.find(u8, rest, PEM_END) orelse return whole;
-            const close = std.mem.find(u8, rest[end_at + PEM_END.len ..], DASHES) orelse return whole;
-            return .{ .start = i, .end = i + end_at + PEM_END.len + close + DASHES.len, .kind = @tagName(Kind.private_key) };
+            const close = std.mem.find(
+                u8,
+                rest[end_at + PEM_END.len ..],
+                DASHES,
+            ) orelse return whole;
+            return .{
+                .start = i,
+                .end = i + end_at + PEM_END.len + close + DASHES.len,
+                .kind = .{ .shape = .private_key },
+            };
         },
         'b', 'B' => {
             if (rest.len <= "Bearer ".len or !word_start(s, i)) return null;
-            if (!std.mem.eql(u8, rest[0..7], "Bearer ") and !std.mem.eql(u8, rest[0..7], "bearer ")) return null;
+            if (!std.mem.eql(u8, rest[0..7], "Bearer ") and !std.mem.eql(u8, rest[0..7], "bearer "))
+                return null;
             const run = key_run(s, i + 7, BEARER_EXTRA);
-            if (run.mixed and run.end - i - 7 >= BEARER_MIN) return .{ .start = i + 7, .end = run.end, .kind = @tagName(Kind.bearer_token) };
+            if (run.mixed and run.end - i - 7 >= BEARER_MIN)
+                return .{ .start = i + 7, .end = run.end, .kind = .{ .shape = .bearer_token } };
             return null;
         },
         'e' => {
             if (!std.mem.startsWith(u8, rest, "eyJ") or !word_start(s, i)) return null;
             const end = jwt_end(s, i) orelse return null;
-            return .{ .start = i, .end = end, .kind = @tagName(Kind.jwt) };
+            return .{ .start = i, .end = end, .kind = .{ .shape = .jwt } };
         },
-        'A' => if ((std.mem.startsWith(u8, rest, "AKIA") or std.mem.startsWith(u8, rest, "ASIA")) and word_start(s, i)) {
+        'A' => if ((std.mem.startsWith(
+            u8,
+            rest,
+            "AKIA",
+        ) or std.mem.startsWith(u8, rest, "ASIA")) and
+            word_start(s, i))
+        {
             var e = i + 4;
             while (e < s.len and aws_char(s[e])) e += 1;
-            if (e - i == AWS_LEN and (e == s.len or !key_char(s[e]))) return .{ .start = i, .end = e, .kind = @tagName(Kind.aws_access_key) };
+            if (e - i == AWS_LEN and (e == s.len or !key_char(s[e])))
+                return .{ .start = i, .end = e, .kind = .{ .shape = .aws_access_key } };
         },
         else => {},
     }
@@ -581,7 +690,8 @@ fn shape_at(s: []const u8, i: usize) ?Match {
     for (PREFIXES) |p| {
         if (!std.mem.startsWith(u8, rest, p.prefix)) continue;
         const run = key_run(s, i + p.prefix.len, "");
-        if (run.mixed and run.end - i - p.prefix.len >= p.min) return .{ .start = i, .end = run.end, .kind = @tagName(p.kind) };
+        if (run.mixed and run.end - i - p.prefix.len >= p.min)
+            return .{ .start = i, .end = run.end, .kind = .{ .shape = p.kind } };
         return null;
     }
     return null;
@@ -595,9 +705,10 @@ fn assigned(s: []const u8, i: usize) ?Match {
     const run = key_run(s, at.value, ASSIGNED_EXTRA);
     if (!run.mixed or run.end - at.value < ASSIGNED_MIN) return null;
     if (at.quote != 0 and (run.end >= s.len or s[run.end] != at.quote)) return null;
-    if (at.quote == 0 and run.end < s.len and (s[run.end] == '(' or s[run.end] == '[' or s[run.end] == '{')) return null;
+    if (at.quote == 0 and run.end < s.len and (s[run.end] == '(' or s[run.end] == '[' or
+        s[run.end] == '{')) return null;
     if (key_char(s[at.value]) and shape_at(s, at.value) != null) return null;
-    return .{ .start = at.value, .end = run.end, .kind = @tagName(at.kind) };
+    return .{ .start = at.value, .end = run.end, .kind = .{ .shape = at.kind } };
 }
 
 const Assigned = struct { value: usize, quote: u8, kind: Kind };
@@ -636,9 +747,11 @@ fn name_kind(name: []const u8) ?Kind {
         } else true;
         if (!same) continue;
         // A word of its own: "db_password", "x-api-key", "accessToken"; not "nexttoken".
-        if (at > 0 and name[at - 1] != '_' and name[at - 1] != '-' and !std.ascii.isUpper(name[at])) continue;
+        if (at > 0 and name[at - 1] != '_' and name[at - 1] != '-' and !std.ascii.isUpper(name[at]))
+            continue;
         if (name.len >= 3) for (0..name.len - 2) |j| {
-            if (fold(name[j]) == 'a' and fold(name[j + 1]) == 'w' and fold(name[j + 2]) == 's') return .aws_secret;
+            if (fold(name[j]) == 'a' and fold(name[j + 1]) == 'w' and fold(name[j + 2]) == 's')
+                return .aws_secret;
         };
         return n.kind;
     }
@@ -690,7 +803,9 @@ fn key_run(s: []const u8, j: usize, extra: []const u8) Run {
     var digit = false;
     var letter = false;
     var end = j;
-    while (end < s.len and (key_char(s[end]) or std.mem.findScalar(u8, extra, s[end]) != null)) : (end += 1) {
+    while (end < s.len and
+        (key_char(s[end]) or std.mem.findScalar(u8, extra, s[end]) != null)) : (end += 1)
+    {
         digit = digit or std.ascii.isDigit(s[end]);
         letter = letter or std.ascii.isAlphabetic(s[end]);
     }
@@ -715,7 +830,11 @@ fn open_from(s: []const u8, from: usize, known: ?*const Known) usize {
         // may be in the part sent already.
         if (t >= 7) {
             const b = t - 7;
-            const bearer = std.mem.eql(u8, s[b..t], "Bearer ") or std.mem.eql(u8, s[b..t], "bearer ");
+            const bearer = std.mem.eql(
+                u8,
+                s[b..t],
+                "Bearer ",
+            ) or std.mem.eql(u8, s[b..t], "bearer ");
             if (bearer and word_start(s, b) and key_run(s, t, BEARER_EXTRA).end == n) return t;
         }
         if (t > 0) {
@@ -796,7 +915,8 @@ fn expect_same(text: []const u8) !void {
 const ONE = "\n[ymir: 1 secret masked]";
 
 test "secret mask: a text with no secret is the same bytes, not a copy" {
-    const text = "commit 3f2a9c1e4b7d8a6f0e5c2b1a9d8c7e6f5a4b3c2d, id 123e4567-e89b-12d3-a456-426614174000";
+    const text =
+        "commit 3f2a9c1e4b7d8a6f0e5c2b1a9d8c7e6f5a4b3c2d, id 123e4567-e89b-12d3-a456-426614174000";
     const got = try mask(testing.allocator, text, null);
     try testing.expectEqual(0, got.count);
     try testing.expectEqual(text.ptr, got.text.ptr);
@@ -816,7 +936,10 @@ test "secret mask: the count line says 1 secret or N secrets" {
     try testing.expectEqualStrings("[secret: github_token]\n[ymir: 1 secret masked]", single.text);
     const pair = try mask(arena, try std.mem.concat(arena, u8, &.{ one, " and ", two }), null);
     try testing.expectEqual(2, pair.count);
-    try testing.expectEqualStrings("[secret: github_token] and [secret: gitlab_token]\n[ymir: 2 secrets masked]", pair.text);
+    try testing.expectEqualStrings(
+        "[secret: github_token] and [secret: gitlab_token]\n[ymir: 2 secrets masked]",
+        pair.text,
+    );
 }
 
 test "secret mask: each prefix masks a mixed run of its MIN length and not one byte less" {
@@ -870,12 +993,20 @@ test "secret mask: a prefix inside a word, a path or a base64 run is no secret" 
     for ([_][]const u8{ " ", "(", "\"", "=" }) |before| {
         const text = try std.mem.print(&text_buffer, "{s}{s}", .{ before, token });
         var want_buffer: [96]u8 = undefined;
-        try expect_masked(try std.mem.print(&want_buffer, "{s}[secret: github_token]" ++ ONE, .{before}), text, null);
+        try expect_masked(
+            try std.mem.print(&want_buffer, "{s}[secret: github_token]" ++ ONE, .{before}),
+            text,
+            null,
+        );
     }
 }
 
 test "secret mask: AWS access key ids have 20 bytes of A-Z0-9 and no key character after" {
-    try expect_masked("id [secret: aws_access_key]," ++ ONE, "id AK" ++ "IAABCDEFGH01234567,", null);
+    try expect_masked(
+        "id [secret: aws_access_key]," ++ ONE,
+        "id AK" ++ "IAABCDEFGH01234567,",
+        null,
+    );
     try expect_masked("[secret: aws_access_key]" ++ ONE, "AS" ++ "IAABCDEFGH01234567", null);
     try expect_same("AK" ++ "IAABCDEFGH0123456");
     try expect_same("AK" ++ "IAABCDEFGH012345678");
@@ -887,7 +1018,11 @@ test "secret mask: AWS access key ids have 20 bytes of A-Z0-9 and no key charact
 
 test "secret mask: a JWT has three parts of 10 or more key characters" {
     const head = "ey" ++ "JhbGciOiJI";
-    try expect_masked("t=[secret: jwt] ok" ++ ONE, "t=" ++ head ++ ".eyJzdWIiOi.SflKxwRJSM ok", null);
+    try expect_masked(
+        "t=[secret: jwt] ok" ++ ONE,
+        "t=" ++ head ++ ".eyJzdWIiOi.SflKxwRJSM ok",
+        null,
+    );
     try expect_same(head ++ ".eyJzdWIiO.SflKxwRJSM");
     try expect_same(head ++ ".eyJzdWIiOi");
     try expect_same("x" ++ head ++ ".eyJzdWIiOi.SflKxwRJSM");
@@ -895,7 +1030,11 @@ test "secret mask: a JWT has three parts of 10 or more key characters" {
 
 test "secret mask: Bearer takes a mixed run of 20 or more bytes and keeps the word" {
     const run = "abc.def_ghi~jk+l/m=1";
-    try expect_masked("Authorization: Bearer [secret: bearer_token]" ++ ONE, "Authorization: Bearer " ++ run, null);
+    try expect_masked(
+        "Authorization: Bearer [secret: bearer_token]" ++ ONE,
+        "Authorization: Bearer " ++ run,
+        null,
+    );
     try expect_masked("bearer [secret: bearer_token]" ++ ONE, "bearer " ++ run, null);
     try expect_same("Bearer " ++ run[1..]);
     try expect_same("Bearer abcdefghijklmnopqrstuvwxyz");
@@ -905,15 +1044,25 @@ test "secret mask: Bearer takes a mixed run of 20 or more bytes and keeps the wo
 test "secret mask: a private key block goes to its END line or to the end of the text" {
     const begin = PEM_BEGIN ++ "RSA " ++ PEM_PRIVATE;
     const end = PEM_END ++ "RSA " ++ PEM_PRIVATE;
-    try expect_masked("a\n[secret: private_key]\nb" ++ ONE, "a\n" ++ begin ++ "\nMIIEow\nAAKC\n" ++ end ++ "\nb", null);
+    try expect_masked(
+        "a\n[secret: private_key]\nb" ++ ONE,
+        "a\n" ++ begin ++ "\nMIIEow\nAAKC\n" ++ end ++ "\nb",
+        null,
+    );
     try expect_masked("a\n[secret: private_key]" ++ ONE, "a\n" ++ begin ++ "\nMIIEow\n", null);
-    try expect_same(PEM_BEGIN ++ "CERTIFICATE" ++ DASHES ++ "\nMIIEow\n" ++ PEM_END ++ "CERTIFICATE" ++ DASHES);
+    try expect_same(
+        PEM_BEGIN ++ "CERTIFICATE" ++ DASHES ++ "\nMIIEow\n" ++ PEM_END ++ "CERTIFICATE" ++ DASHES,
+    );
 }
 
 test "secret mask: the value after a secret's name and a sign" {
     const value = "abc123def456";
     try expect_masked("password=[secret: password]" ++ ONE, "password=" ++ value, null);
-    try expect_masked("\"api_key\": \"[secret: api_key]\"" ++ ONE, "\"api_key\": \"" ++ value ++ "\"", null);
+    try expect_masked(
+        "\"api_key\": \"[secret: api_key]\"" ++ ONE,
+        "\"api_key\": \"" ++ value ++ "\"",
+        null,
+    );
     try expect_masked("accessToken := [secret: token]" ++ ONE, "accessToken := " ++ value, null);
     try expect_masked("db_password: [secret: password]" ++ ONE, "db_password: " ++ value, null);
     try expect_masked("x-api-key: [secret: api_key]" ++ ONE, "x-api-key: " ++ value, null);
@@ -923,7 +1072,11 @@ test "secret mask: the value after a secret's name and a sign" {
     try expect_masked("ACCESS_KEY=[secret: access_key]" ++ ONE, "ACCESS_KEY=" ++ value, null);
     try expect_masked("SECRET_KEY=[secret: secret_key]" ++ ONE, "SECRET_KEY=" ++ value, null);
     try expect_masked("private_key=[secret: private_key]" ++ ONE, "private_key=" ++ value, null);
-    try expect_masked("AWS_SECRET_ACCESS_KEY=[secret: aws_secret]" ++ ONE, "AWS_SECRET_ACCESS_KEY=" ++ value, null);
+    try expect_masked(
+        "AWS_SECRET_ACCESS_KEY=[secret: aws_secret]" ++ ONE,
+        "AWS_SECRET_ACCESS_KEY=" ++ value,
+        null,
+    );
     try expect_masked("password=[secret: password]" ++ ONE, "password=p@ss!w0rd#2024", null);
     // MIN: 12 value bytes; 11 is not enough.
     try expect_same("password=" ++ value[1..]);
@@ -956,7 +1109,11 @@ test "secret mask: known values match exactly at any offset, the longest first" 
     try known.add(gpa, "short7x", "short_key");
     known.sort();
     for (known.items.items) |item| try testing.expect(item.value.len >= KNOWN_MIN);
-    try expect_masked("a[secret: long_key]b [secret: my_key]" ++ "\n[ymir: 2 secrets masked]", "ahunter2xyz99b hunter2xyz", &known);
+    try expect_masked(
+        "a[secret: long_key]b [secret: my_key]" ++ "\n[ymir: 2 secrets masked]",
+        "ahunter2xyz99b hunter2xyz",
+        &known,
+    );
     try expect_same("short7x");
     try expect_masked("short7x [secret: my_key]" ++ ONE, "short7x hunter2xyz", &known);
 }
@@ -994,8 +1151,16 @@ test "secret mask: the environment gives the values of secret names worth maskin
     try env.put("PATH", "abcdef123456");
     var known: Known = try .of_environ(gpa, &env);
     defer known.deinit(gpa);
-    try expect_masked("[secret: github_token] [secret: my_password]" ++ "\n[ymir: 2 secrets masked]", "tok3nvalue99 pa55word!!", &known);
-    try expect_masked("12345678901 /home/x/secret two words here a1b2c3d abcdef123456", "12345678901 /home/x/secret two words here a1b2c3d abcdef123456", &known);
+    try expect_masked(
+        "[secret: github_token] [secret: my_password]" ++ "\n[ymir: 2 secrets masked]",
+        "tok3nvalue99 pa55word!!",
+        &known,
+    );
+    try expect_masked(
+        "12345678901 /home/x/secret two words here a1b2c3d abcdef123456",
+        "12345678901 /home/x/secret two words here a1b2c3d abcdef123456",
+        &known,
+    );
 }
 
 test "secret mask: a live tail that may grow into a secret is held into the next chunk" {
@@ -1033,7 +1198,11 @@ test "secret mask: replace masks without the count line" {
     var a: [64]u8 = undefined;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const text = try std.mem.concat(arena_state.allocator(), u8, &.{ "t ", sample(&a, "ghp" ++ "_", 20) });
+    const text = try std.mem.concat(
+        arena_state.allocator(),
+        u8,
+        &.{ "t ", sample(&a, "ghp" ++ "_", 20) },
+    );
     const got = try replace(arena_state.allocator(), text, null);
     try testing.expectEqual(1, got.count);
     try testing.expectEqualStrings("t [secret: github_token]", got.text);
@@ -1046,16 +1215,28 @@ test "secret mask: JSON details mask decoded string values and stay JSON" {
     const arena = arena_state.allocator();
     const token = sample(&a, "ghp" ++ "_", 20);
     // A private key block with escaped line feeds, a token deep in an array, a number kept.
-    const json = try std.mem.concat(arena, u8, &.{ "{\"n\":3,\"out\":[\"x\",{\"t\":\"tok ", token, "\"}],\"k\":\"" ++ DASHES ++ "BEGIN " ++ "PRIVATE KEY" ++ DASHES ++ "\\nAAAA\\n" ++ DASHES ++ "END " ++ "PRIVATE KEY" ++ DASHES ++ "\"}" });
+    const json = try std.mem.concat(arena, u8, &.{
+        "{\"n\":3,\"out\":[\"x\",{\"t\":\"tok ",
+        token,
+        "\"}],\"k\":\"" ++ DASHES ++ "BEGIN " ++ "PRIVATE KEY" ++ DASHES ++ "\\nAAAA\\n" ++
+            DASHES ++ "END " ++ "PRIVATE KEY" ++ DASHES ++ "\"}",
+    });
     const got = try mask_json(arena, json, null);
     try testing.expectEqual(2, got.count);
-    try testing.expectEqualStrings("{\"n\":3,\"out\":[\"x\",{\"t\":\"tok [secret: github_token]\"}],\"k\":\"[secret: private_key]\"}", got.text);
+    try testing.expectEqualStrings(
+        "{\"n\":3,\"out\":[\"x\",{\"t\":\"tok [secret: github_token]\"}],\"k\":\"[secret: " ++
+            "private_key]\"}",
+        got.text,
+    );
     _ = try std.json.parseFromSliceLeaky(std.json.Value, arena, got.text, .{});
     // No secret: the same bytes. Not JSON: masked as text.
     const plain = "{\"a\": 1}";
     try testing.expectEqual(plain.ptr, (try mask_json(arena, plain, null)).text.ptr);
     const broken = try std.mem.concat(arena, u8, &.{ "{x ", token });
-    try testing.expectEqualStrings("{x [secret: github_token]", (try mask_json(arena, broken, null)).text);
+    try testing.expectEqualStrings(
+        "{x [secret: github_token]",
+        (try mask_json(arena, broken, null)).text,
+    );
 }
 
 test "secret mask: a file masked in chunks equals the whole text masked, a split secret too" {
@@ -1065,7 +1246,11 @@ test "secret mask: a file masked in chunks equals the whole text masked, a split
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const token = sample(&a, "ghp" ++ "_", 20);
-    const whole = try std.mem.concat(arena, u8, &.{ "line one\nx password=abc123def456 and ", token, " end\n" });
+    const whole = try std.mem.concat(
+        arena,
+        u8,
+        &.{ "line one\nx password=abc123def456 and ", token, " end\n" },
+    );
     const want = (try replace(arena, whole, null)).text;
     // Every split point and 1-byte chunks.
     for (1..whole.len) |split| {
@@ -1080,7 +1265,8 @@ test "secret mask: a file masked in chunks equals the whole text masked, a split
     var file_mask: FileMask = .{};
     defer file_mask.deinit(gpa);
     var out: std.ArrayList(u8) = .empty;
-    for (whole) |byte| try out.appendSlice(arena, try file_mask.feed(gpa, arena, &.{byte}, null, false));
+    for (whole) |byte|
+        try out.appendSlice(arena, try file_mask.feed(gpa, arena, &.{byte}, null, false));
     try out.appendSlice(arena, try file_mask.feed(gpa, arena, "", null, true));
     try testing.expectEqualStrings(want, out.items);
     try testing.expect(file_mask.kept.items.len <= LOOK_BEHIND);
@@ -1122,9 +1308,15 @@ test "secret mask: the env file's lines give the values of secret names; comment
         \\
     );
     known.sort();
-    try expect_masked("[secret: my_token] [secret: api_key] [secret: db_password] commented1x notsecret5x" ++ "\n[ymir: 3 secrets masked]", "quoted2xyz single3xyz plain4xyz commented1x notsecret5x", &known);
+    try expect_masked(
+        "[secret: my_token] [secret: api_key] [secret: db_password] commented1x " ++
+            "notsecret5x" ++ "\n[ymir: 3 secrets masked]",
+        "quoted2xyz single3xyz plain4xyz commented1x notsecret5x",
+        &known,
+    );
     // Only the values (and their base64 forms) of the 3 secret names.
-    for (known.items.items) |item| try testing.expect(std.mem.find(u8, item.kind, "editor") == null);
+    for (known.items.items) |item|
+        try testing.expect(std.mem.find(u8, item.kind, "editor") == null);
 }
 
 test "secret mask: the secrets setting gives each string value under its name, with no name rule" {
@@ -1133,10 +1325,18 @@ test "secret mask: the secrets setting gives each string value under its name, w
     defer arena_state.deinit();
     var known: Known = .{};
     defer known.deinit(gpa);
-    try known.add_setting(gpa, arena_state.allocator(), "{\"Deploy\":\"hunter9xyz\",\"N\":12345678901,\"Pin\":\"1234\"}");
+    try known.add_setting(
+        gpa,
+        arena_state.allocator(),
+        "{\"Deploy\":\"hunter9xyz\",\"N\":12345678901,\"Pin\":\"1234\"}",
+    );
     try known.add_setting(gpa, arena_state.allocator(), "[\"notanobject\"]");
     known.sort();
-    try expect_masked("[secret: deploy] 1234 notanobject" ++ ONE, "hunter9xyz 1234 notanobject", &known);
+    try expect_masked(
+        "[secret: deploy] 1234 notanobject" ++ ONE,
+        "hunter9xyz 1234 notanobject",
+        &known,
+    );
 }
 
 test "secret mask: a granted file gives its long mixed tokens that are not paths" {
@@ -1153,10 +1353,14 @@ test "secret mask: a granted file gives its long mixed tokens that are not paths
         \\odd tok@n1234567890abcdef
     );
     known.sort();
-    const text = "abcdEFGH1234ijklMNOP wJalr/XUtnFEMI+K7MDENG.bPxRfiCY1 us-east-1-and-more-words /home/user/abc123def456ghi ab12cd34";
-    try expect_masked("[secret: granted_secret] [secret: granted_secret] [secret: granted_secret] /home/user/abc123def456ghi ab12cd34" ++ "\n[ymir: 3 secrets masked]", text, &known);
+    const text = "abcdEFGH1234ijklMNOP wJalr/XUtnFEMI+K7MDENG.bPxRfiCY1 us-east-1-and-more-words" ++
+        " /home/user/abc123def456ghi ab12cd34";
+    try expect_masked("[secret: granted_secret] [secret: granted_secret] [secret: " ++
+        "granted_secret] /home/user/abc123def456ghi ab12cd34" ++
+        "\n[ymir: 3 secrets masked]", text, &known);
     // `@` is not a token character: the token is skipped whole.
-    for (known.items.items) |item| try testing.expect(std.mem.find(u8, item.value, "n1234567890abcdef") == null);
+    for (known.items.items) |item|
+        try testing.expect(std.mem.find(u8, item.value, "n1234567890abcdef") == null);
 }
 
 test "secret mask: a swap puts the fresh values in force under the lock and frees the old ones" {
@@ -1178,6 +1382,12 @@ test "secret mask: a swap puts the fresh values in force under the lock and free
     defer file_mask.deinit(gpa);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    const written = try file_mask.feed(gpa, arena_state.allocator(), "x newvalue2x y", &known, true);
+    const written = try file_mask.feed(
+        gpa,
+        arena_state.allocator(),
+        "x newvalue2x y",
+        &known,
+        true,
+    );
     try testing.expectEqualStrings("x [secret: new_key] y", written);
 }

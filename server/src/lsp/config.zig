@@ -42,7 +42,12 @@ const LspField = struct {
 
 fn parse_names(arena: Allocator, text: ?[]const u8) Allocator.Error![]const []const u8 {
     const json = text orelse return &.{};
-    return std.json.parseFromSliceLeaky([]const []const u8, arena, json, .{}) catch |err| switch (err) {
+    return std.json.parseFromSliceLeaky(
+        []const []const u8,
+        arena,
+        json,
+        .{},
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => &.{},
     };
@@ -50,14 +55,23 @@ fn parse_names(arena: Allocator, text: ?[]const u8) Allocator.Error![]const []co
 
 fn parse_lsp(arena: Allocator, entry: *const languages.Entry) Allocator.Error!?LspField {
     const text = entry.get("lsp") orelse return null;
-    return std.json.parseFromSliceLeaky(LspField, arena, text, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    return std.json.parseFromSliceLeaky(
+        LspField,
+        arena,
+        text,
+        .{ .ignore_unknown_fields = true },
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => null,
     };
 }
 
 /// The table entry that reads `path`: an exact file name first, then the extension.
-pub fn entry_of_path(arena: Allocator, table: *const languages.Table, path: []const u8) Allocator.Error!?*const languages.Entry {
+pub fn entry_of_path(
+    arena: Allocator,
+    table: *const languages.Table,
+    path: []const u8,
+) Allocator.Error!?*const languages.Entry {
     const base = std.fs.path.basename(path);
     const dot = std.mem.findScalarLast(u8, base, '.');
     for (table.entries) |*entry| {
@@ -75,8 +89,15 @@ pub fn entry_of_path(arena: Allocator, table: *const languages.Table, path: []co
 }
 
 /// The server of a table entry, or why it has none.
-pub fn of_entry(arena: Allocator, table: *const languages.Table, entry: *const languages.Entry) Allocator.Error!Resolved {
-    const lsp = try parse_lsp(arena, entry) orelse return .{ .missing = try std.fmt.allocPrint(arena, "the language table has no language server for {s}", .{entry.id}) };
+pub fn of_entry(
+    arena: Allocator,
+    table: *const languages.Table,
+    entry: *const languages.Entry,
+) Allocator.Error!Resolved {
+    const lsp = try parse_lsp(arena, entry) orelse return .{ .missing = try arena.print(
+        "the language table has no language server for {s}",
+        .{entry.id},
+    ) };
     var command = lsp.command;
     var markers = lsp.markers;
     var init = lsp.init;
@@ -95,10 +116,23 @@ pub fn of_entry(arena: Allocator, table: *const languages.Table, entry: *const l
             break;
         }
     }
-    const argv = command orelse return .{ .missing = try std.fmt.allocPrint(arena, "the language table gives no command for the language server of {s}", .{entry.id}) };
-    if (argv.len == 0 or argv[0].len == 0) return .{ .missing = try std.fmt.allocPrint(arena, "the language server command of {s} is empty", .{entry.id}) };
-    const language = if (entry.get("lsp_id")) |text| std.json.parseFromSliceLeaky([]const u8, arena, text, .{}) catch entry.id else entry.id;
-    const init_json = if (init) |value| try std.json.Stringify.valueAlloc(arena, value, .{}) else "null";
+    const argv = command orelse return .{ .missing = try arena.print(
+        "the language table gives no command for the language server of {s}",
+        .{entry.id},
+    ) };
+    if (argv.len == 0 or argv[0].len == 0)
+        return .{ .missing = try arena.print(
+            "the language server command of {s} is empty",
+            .{entry.id},
+        ) };
+    const language = if (entry.get("lsp_id")) |text|
+        std.json.parseFromSliceLeaky([]const u8, arena, text, .{}) catch entry.id
+    else
+        entry.id;
+    const init_json = if (init) |value|
+        try std.json.Stringify.valueAlloc(arena, value, .{})
+    else
+        "null";
     return .{ .config = .{
         .server = if (lsp.id.len > 0) lsp.id else entry.id,
         .language = language,
@@ -111,16 +145,32 @@ pub fn of_entry(arena: Allocator, table: *const languages.Table, entry: *const l
 }
 
 /// The server of `path`, or why it has none.
-pub fn of_path(arena: Allocator, table: *const languages.Table, path: []const u8) Allocator.Error!Resolved {
-    const entry = try entry_of_path(arena, table, path) orelse return .{ .missing = try std.fmt.allocPrint(arena, "no language in the language table reads {s}", .{std.fs.path.basename(path)}) };
+pub fn of_path(
+    arena: Allocator,
+    table: *const languages.Table,
+    path: []const u8,
+) Allocator.Error!Resolved {
+    const entry = try entry_of_path(arena, table, path) orelse return .{ .missing = try arena.print(
+        "no language in the language table reads {s}",
+        .{std.fs.path.basename(path)},
+    ) };
     return of_entry(arena, table, entry);
 }
 
 /// Where `program` is: itself when it has a path separator, else the first PATH folder that
 /// holds it as a file; null: not installed.
-pub fn find_program(arena: Allocator, io: Io, path_env: []const u8, program: []const u8) Allocator.Error!?[]const u8 {
+pub fn find_program(
+    arena: Allocator,
+    io: Io,
+    path_env: []const u8,
+    program: []const u8,
+) Allocator.Error!?[]const u8 {
     assert(program.len > 0);
-    if (std.mem.findScalar(u8, program, '/') != null or std.mem.findScalar(u8, program, '\\') != null) {
+    if (std.mem.findScalar(
+        u8,
+        program,
+        '/',
+    ) != null or std.mem.findScalar(u8, program, '\\') != null) {
         return if (is_file(io, program)) program else null;
     }
     var folders = std.mem.tokenizeScalar(u8, path_env, std.fs.path.delimiter);
@@ -160,8 +210,16 @@ test "lsp config: a server from the table, a shared server id, and the reasons f
     // Without lsp_id, the server gets the entry id.
     try testing.expectEqualStrings("odin", odin.language);
     // No lsp entry, and no language at all.
-    try testing.expect(std.mem.find(u8, (try of_path(arena, &table, "build.zig")).missing, "no language server for zig") != null);
-    try testing.expect(std.mem.find(u8, (try of_path(arena, &table, "notes.qqq")).missing, "no language in the language table") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        (try of_path(arena, &table, "build.zig")).missing,
+        "no language server for zig",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        (try of_path(arena, &table, "notes.qqq")).missing,
+        "no language in the language table",
+    ) != null);
     // A server entry may set its own diagnostics waits.
     const waits = try languages.merge(arena, &.{
         \\[{"id":"odin","lsp":{"id":"ols","command":["ols"],"push_grace_ms":1500,"pull_grace_ms":2500}}]
@@ -176,7 +234,16 @@ test "lsp config: a program is found by path and on PATH, a missing one is null"
     defer state.deinit();
     const arena = state.allocator();
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    try testing.expectEqualStrings("/bin/sh", (try find_program(arena, testing.io, "", "/bin/sh")).?);
-    try testing.expectEqualStrings("/bin/sh", (try find_program(arena, testing.io, "/nowhere:/bin", "sh")).?);
-    try testing.expectEqual(@as(?[]const u8, null), try find_program(arena, testing.io, "/bin:/usr/bin", "ymir-no-such-program"));
+    try testing.expectEqualStrings(
+        "/bin/sh",
+        (try find_program(arena, testing.io, "", "/bin/sh")).?,
+    );
+    try testing.expectEqualStrings(
+        "/bin/sh",
+        (try find_program(arena, testing.io, "/nowhere:/bin", "sh")).?,
+    );
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try find_program(arena, testing.io, "/bin:/usr/bin", "ymir-no-such-program"),
+    );
 }

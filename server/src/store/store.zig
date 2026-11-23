@@ -1,5 +1,6 @@
 //! The server uses the shared database opener and schema.
 const std = @import("std");
+const assert = std.debug.assert;
 const shared = @import("state_db");
 pub const schema = shared.schema;
 pub const Db = shared.Db;
@@ -27,7 +28,12 @@ const TestDir = struct {
 
     /// A path to `name` inside the folder, relative to the working directory.
     fn path(t: *TestDir, name: []const u8) [:0]const u8 {
-        return std.fmt.bufPrintSentinel(&t.buffer, ".zig-cache/tmp/{s}/{s}", .{ &t.tmp.sub_path, name }, 0) catch
+        return std.mem.printSentinel(
+            &t.buffer,
+            ".zig-cache/tmp/{s}/{s}",
+            .{ &t.tmp.sub_path, name },
+            0,
+        ) catch
             unreachable;
     }
 };
@@ -46,7 +52,10 @@ fn expect_schema_rows(db: Db, objects: []const schema.Object) !void {
             try testing.expect(!sequence_seen);
             try testing.expect(index > 0);
             try testing.expect(std.mem.find(u8, objects[index - 1].sql, "AUTOINCREMENT") != null);
-            try testing.expectEqualStrings("CREATE TABLE sqlite_sequence(name,seq)", statement.column_text(1));
+            try testing.expectEqualStrings(
+                "CREATE TABLE sqlite_sequence(name,seq)",
+                statement.column_text(1),
+            );
             sequence_seen = true;
             continue;
         }
@@ -59,7 +68,12 @@ fn expect_schema_rows(db: Db, objects: []const schema.Object) !void {
 }
 
 fn file_digest(path: []const u8) ![32]u8 {
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, testing.allocator, .limited(1 << 24));
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        path,
+        testing.allocator,
+        .limited(1 << 24),
+    );
     defer testing.allocator.free(bytes);
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
@@ -111,10 +125,19 @@ test "store: a newer and an older file are refused with their text and stay unch
     var dir: TestDir = .init();
     defer dir.deinit();
     const cases = [_]struct { name: []const u8, version: u32, err: OpenError, text: []const u8 }{
-        .{ .name = "newer.db", .version = 5, .err = error.VersionNewer, .text = "schema version 5 is newer " ++
-            "than this ymir knows (4); a newer ymir wrote it. Update ymir; the file was not changed." },
-        .{ .name = "older.db", .version = 3, .err = error.VersionOlder, .text = "schema version 3 is older " ++
-            "than this ymir knows (4); the file was not changed." },
+        .{
+            .name = "newer.db",
+            .version = 5,
+            .err = error.VersionNewer,
+            .text = "schema version 5 is newer than this ymir knows (4); a newer ymir wrote it. " ++
+                "Update ymir; the file was not changed.",
+        },
+        .{
+            .name = "older.db",
+            .version = 3,
+            .err = error.VersionOlder,
+            .text = "schema version 3 is older than this ymir knows (4); the file was not changed.",
+        },
     };
     for (cases) |case| {
         const file_path = dir.path(case.name);
@@ -230,7 +253,10 @@ test "store: a read-only open of a missing file creates nothing" {
     const path = dir.path("missing.db");
     var refusal: Refusal = .{};
     try testing.expectError(error.CantOpen, open(.project, path, .read_only, &refusal));
-    try testing.expectError(error.FileNotFound, dir.tmp.dir.statFile(testing.io, "missing.db", .{}));
+    try testing.expectError(
+        error.FileNotFound,
+        dir.tmp.dir.statFile(testing.io, "missing.db", .{}),
+    );
 }
 
 test "store: a run session file opens again with its tables and no version" {
@@ -268,7 +294,11 @@ test "store: tables made on first use keep the version and their text" {
         try ensure(db, object, &refusal);
     }
     // FTS5 is optional in SQLite: when it is missing the table is not made.
-    ensure(db, schema.in_place.search_fts, &refusal) catch |err| try testing.expectEqual(error.Sqlite, err);
+    ensure(
+        db,
+        schema.in_place.search_fts,
+        &refusal,
+    ) catch |err| try testing.expectEqual(error.Sqlite, err);
     try testing.expectEqual(@as(u32, 6), try db.user_version());
     var statement = try db.prepare("SELECT sql FROM sqlite_schema WHERE name = ?1");
     defer statement.finalize();
@@ -350,7 +380,9 @@ test "store: two threads write one connection without a crash" {
             write(conn, author) catch failed.store(true, .monotonic);
         }
         fn write(conn: Db, author: []const u8) !void {
-            var insert = try conn.prepare("INSERT INTO event (type, author, at, data) VALUES ('t', ?1, ?2, '{}')");
+            var insert = try conn.prepare(
+                "INSERT INTO event (type, author, at, data) VALUES ('t', ?1, ?2, '{}')",
+            );
             defer insert.finalize();
             var count = try conn.prepare("SELECT count(*) FROM event WHERE author = ?1");
             defer count.finalize();
@@ -392,7 +424,9 @@ const Barrier = struct {
 
     /// False when the others did not arrive within the spin limit.
     fn wait(barrier: *Barrier) bool {
-        _ = barrier.arrived.fetchAdd(1, .acq_rel);
+        assert(barrier.parties > 0);
+        const previous = barrier.arrived.fetchAdd(1, .acq_rel);
+        assert(previous < barrier.parties);
         for (0..SPINS_MAX) |_| {
             if (barrier.arrived.load(.acquire) >= barrier.parties) return true;
             std.atomic.spinLoopHint();
@@ -447,7 +481,7 @@ test "store: opens of one new file at once all succeed" {
     var fails: std.atomic.Value(u32) = .init(0);
     for (0..50) |round| {
         var name_buffer: [32]u8 = undefined;
-        const path = dir.path(try std.fmt.bufPrint(&name_buffer, "db{d}.db", .{round}));
+        const path = dir.path(try std.mem.print(&name_buffer, "db{d}.db", .{round}));
         var barrier: Barrier = .{ .parties = threads_count };
         var threads: [threads_count]std.Thread = undefined;
         for (&threads) |*thread| {
@@ -481,7 +515,7 @@ test "store: two threads write and read one connection without a lock and withou
         }
         fn round(conn: Db, i: u32) !void {
             var key_buffer: [16]u8 = undefined;
-            const key = try std.fmt.bufPrint(&key_buffer, "k{d}", .{i % 20});
+            const key = try std.mem.print(&key_buffer, "k{d}", .{i % 20});
             var value_buffer: [48]u8 = undefined;
             {
                 var insert = try conn.prepare(
@@ -491,7 +525,7 @@ test "store: two threads write and read one connection without a lock and withou
                 try insert.bind_text(1, key);
                 try insert.bind_text(
                     2,
-                    try std.fmt.bufPrint(&value_buffer, "setting {d} of a session", .{i}),
+                    try std.mem.print(&value_buffer, "setting {d} of a session", .{i}),
                 );
                 _ = try insert.step();
             }
@@ -595,7 +629,7 @@ test "store: a read held under the connection lock sees one generation while ano
         for (0..keys) |k| {
             var key_buffer: [16]u8 = undefined;
             insert.reset();
-            try insert.bind_text(1, try std.fmt.bufPrint(&key_buffer, "k{d}", .{k}));
+            try insert.bind_text(1, try std.mem.print(&key_buffer, "k{d}", .{k}));
             _ = try insert.step();
         }
     }
@@ -644,7 +678,7 @@ test "store: a read held under the connection lock sees one generation while ano
             for (0..keys) |k| {
                 var key_buffer: [16]u8 = undefined;
                 insert.reset();
-                try insert.bind_text(1, try std.fmt.bufPrint(&key_buffer, "k{d}", .{k}));
+                try insert.bind_text(1, try std.mem.print(&key_buffer, "k{d}", .{k}));
                 try insert.bind_int(2, generation);
                 _ = try insert.step();
             }

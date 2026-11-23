@@ -31,10 +31,25 @@ const Helper = enum {
     check,
     plan_create,
 
-    fn values(helper: Helper) []const []const u8 {
+    const ResultField = enum {
+        ok,
+        report,
+        items,
+        plan,
+        text,
+
+        fn binding(field: ResultField) []const u8 {
+            return switch (field) {
+                .text => "out",
+                .ok, .report, .items, .plan => @tagName(field),
+            };
+        }
+    };
+
+    fn values(helper: Helper) []const ResultField {
         return switch (helper) {
-            .check => &.{ "ok", "report", "items" },
-            .plan_create => &.{ "plan", "text" },
+            .check => &.{ .ok, .report, .items },
+            .plan_create => &.{ .plan, .text },
         };
     }
 };
@@ -91,7 +106,13 @@ pub const Defined = struct {
 
 /// The first problem of `tree` with its position (and a hint line where the fix is known), or
 /// null. `globals` is the run's global table after its setup; `tool_names` the catalog tools.
-pub fn check(arena: Allocator, tree: *const Ast, objects: *const value.Objects, globals: value.TableId, tool_names: []const []const u8) Allocator.Error!?[]const u8 {
+pub fn check(
+    arena: Allocator,
+    tree: *const Ast,
+    objects: *const value.Objects,
+    globals: value.TableId,
+    tool_names: []const []const u8,
+) Allocator.Error!?[]const u8 {
     const defined = try defined_of(arena, tree);
     const protected = try protected_of(arena, tree);
     const kinds = tree.nodes.items(.kind);
@@ -99,7 +120,13 @@ pub fn check(arena: Allocator, tree: *const Ast, objects: *const value.Objects, 
         if (protected[index]) continue;
         const id: NodeId = @intCast(index);
         const problem = switch (kind) {
-            .call => try call_problem(arena, tree, id, &defined, .{ .objects = objects, .globals = globals, .tool_names = tool_names }),
+            .call => try call_problem(
+                arena,
+                tree,
+                id,
+                &defined,
+                .{ .objects = objects, .globals = globals, .tool_names = tool_names },
+            ),
             .local_decl => try local_use(arena, tree, id, &defined),
             else => null,
         };
@@ -118,11 +145,18 @@ pub fn defined_of(arena: Allocator, tree: *const Ast) Allocator.Error!Defined {
                 const t = tree.full(target);
                 if (t.kind == .global) try defined.assigned.put(arena, tree.name_text(t.name), {});
                 if (tools_field(tree, target)) |name| {
-                    try defined.assigned.put(arena, try std.mem.concat(arena, u8, &.{ "tools.", name }), {});
+                    try defined.assigned.put(
+                        arena,
+                        try std.mem.concat(arena, u8, &.{ "tools.", name }),
+                        {},
+                    );
                 }
             },
             .global => {
-                if (std.meta.stringToEnum(RuntimeName, tree.name_text(node.name)) != null) defined.runtime_names = true;
+                if (std.meta.stringToEnum(
+                    RuntimeName,
+                    tree.name_text(node.name),
+                ) != null) defined.runtime_names = true;
                 // a script local or upvalue named _ENV is in scope
                 if (node.a != 0) defined.runtime_names = true;
             },
@@ -131,6 +165,8 @@ pub fn defined_of(arena: Allocator, tree: *const Ast) Allocator.Error!Defined {
     }
     return defined;
 }
+
+pub const ProtectedCall = enum { pcall, xpcall };
 
 /// The nodes under the arguments of a pcall or xpcall call, function bodies included.
 pub fn protected_of(arena: Allocator, tree: *const Ast) Allocator.Error![]bool {
@@ -145,7 +181,7 @@ pub fn protected_of(arena: Allocator, tree: *const Ast) Allocator.Error![]bool {
         const callee = tree.full(node.a);
         if (callee.kind != .global) continue;
         const name = tree.name_text(callee.name);
-        if (!std.mem.eql(u8, name, "pcall") and !std.mem.eql(u8, name, "xpcall")) continue;
+        _ = std.meta.stringToEnum(ProtectedCall, name) orelse continue;
         for (tree.span_ids(node.list)) |arg| try stack.append(arena, arg);
         // Each node is marked once, so the walk ends within the node count.
         while (stack.pop()) |id| {
@@ -153,10 +189,16 @@ pub fn protected_of(arena: Allocator, tree: *const Ast) Allocator.Error![]bool {
             protected[id] = true;
             const child = tree.full(id);
             switch (child.kind) {
-                .function, .local_function => try stack.append(arena, tree.protos.items[@intCast(child.v)].body),
+                .function, .local_function => try stack.append(
+                    arena,
+                    tree.protos.items[@intCast(child.v)].body,
+                ),
                 else => {},
             }
-            for ([_]NodeId{ child.a, child.b, child.c, child.d }) |next| try stack.append(arena, next);
+            for ([_]NodeId{ child.a, child.b, child.c, child.d }) |next| try stack.append(
+                arena,
+                next,
+            );
             for (tree.span_ids(child.list)) |next| try stack.append(arena, next);
             for (tree.span_ids(child.list2)) |next| try stack.append(arena, next);
         }
@@ -183,7 +225,13 @@ pub fn tools_field(tree: *const Ast, id: NodeId) ?[]const u8 {
 /// A call the run would fail on: `NAME(...)` of a global that no setup and no assignment of
 /// the script makes, `tools.NAME(...)` of no tool, helper or alias, or a literal re pattern
 /// the regex engine refuses.
-fn call_problem(arena: Allocator, tree: *const Ast, id: NodeId, defined: *const Defined, reach: Reach) Allocator.Error!?[]const u8 {
+fn call_problem(
+    arena: Allocator,
+    tree: *const Ast,
+    id: NodeId,
+    defined: *const Defined,
+    reach: Reach,
+) Allocator.Error!?[]const u8 {
     const node = tree.full(id);
     assert(node.kind == .call);
     const callee = tree.full(node.a);
@@ -192,7 +240,10 @@ fn call_problem(arena: Allocator, tree: *const Ast, id: NodeId, defined: *const 
         const name = tree.name_text(callee.name);
         if (defined.has(name)) return null;
         if (value.raw_get_str(reach.objects, reach.globals, name).kind != .nil) return null;
-        return try std.fmt.allocPrint(arena, "[string \"codemode\"]:{d}: attempt to call a nil value (global '{s}')", .{ node.line, name });
+        return try arena.print(
+            "[string \"codemode\"]:{d}: attempt to call a nil value (global '{s}')",
+            .{ node.line, name },
+        );
     }
     if (tools_field(tree, node.a)) |name| {
         if (defined.has("tools")) return null;
@@ -203,19 +254,32 @@ fn call_problem(arena: Allocator, tree: *const Ast, id: NodeId, defined: *const 
         if (unprefixed(name)) |base| {
             if (is_tool(base, reach.tool_names)) return null;
         }
-        return try std.fmt.allocPrint(arena, "[string \"codemode\"]:{d}: attempt to call a nil value (field '{s}')", .{ node.line, name });
+        return try arena.print(
+            "[string \"codemode\"]:{d}: attempt to call a nil value (field '{s}')",
+            .{ node.line, name },
+        );
     }
     return re_problem(arena, tree, node, defined);
 }
 
 /// `re.FN(s, "pattern", ...)` with a literal pattern and literal or absent flags that the regex
 /// engine refuses: the error the call would raise, with the pattern.
-fn re_problem(arena: Allocator, tree: *const Ast, node: ast_module.Full, defined: *const Defined) Allocator.Error!?[]const u8 {
+fn re_problem(
+    arena: Allocator,
+    tree: *const Ast,
+    node: ast_module.Full,
+    defined: *const Defined,
+) Allocator.Error!?[]const u8 {
     const callee = tree.full(node.a);
     if (callee.kind != .index or callee.v == 0) return null;
     const table = tree.full(callee.a);
-    if (table.kind != .global or !std.mem.eql(u8, tree.name_text(table.name), "re") or defined.has("re")) return null;
-    const function = std.meta.stringToEnum(ReFunction, tree.str_text(@intCast(callee.v))) orelse return null;
+    if (table.kind != .global or !std.mem.eql(u8, tree.name_text(table.name), "re") or defined.has(
+        "re",
+    )) return null;
+    const function = std.meta.stringToEnum(
+        ReFunction,
+        tree.str_text(@intCast(callee.v)),
+    ) orelse return null;
     const args = tree.span_ids(node.list);
     if (args.len < 2) return null;
     const pattern_node = tree.full(args[1]);
@@ -234,16 +298,34 @@ fn re_problem(arena: Allocator, tree: *const Ast, node: ast_module.Full, defined
     var result: regex_call.Result = .{};
     defer result.deinit(arena);
     var diagnostics: regex_call.Diagnostics = .{};
-    regex_call.run(arena, .{ .op = 'f', .flags = flags, .pattern = pattern, .s = "" }, &result, &diagnostics) catch |err| switch (err) {
+    regex_call.run(
+        arena,
+        .{ .op = 'f', .flags = flags, .pattern = pattern, .s = "" },
+        &result,
+        &diagnostics,
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => |e| return try std.fmt.allocPrint(arena, "[string \"codemode\"]:{d}: re.{t}: \"{f}\": {s}", .{ node.line, function, std.zig.fmtString(pattern), regex_call.describe(e, diagnostics) }),
+        else => |e| return try arena.print(
+            "[string \"codemode\"]:{d}: re.{t}: \"{f}\": {s}",
+            .{
+                node.line,
+                function,
+                std.zig.fmtString(pattern),
+                regex_call.describe(e, diagnostics),
+            },
+        ),
     };
     return null;
 }
 
 /// `local x = <an iterator maker or a helper with values>`: the first use of x that the value
 /// cannot take.
-fn local_use(arena: Allocator, tree: *const Ast, id: NodeId, defined: *const Defined) Allocator.Error!?[]const u8 {
+fn local_use(
+    arena: Allocator,
+    tree: *const Ast,
+    id: NodeId,
+    defined: *const Defined,
+) Allocator.Error!?[]const u8 {
     const node = tree.full(id);
     assert(node.kind == .local_decl);
     const vars = tree.span_ids(node.vars);
@@ -258,7 +340,12 @@ fn local_use(arena: Allocator, tree: *const Ast, id: NodeId, defined: *const Def
     if (callee.kind == .global) {
         const name = tree.name_text(callee.name);
         if (defined.has(name)) return null;
-        if (std.meta.stringToEnum(Helper, name)) |helper| return helper_use(arena, tree, variable, helper);
+        if (std.meta.stringToEnum(Helper, name)) |helper| return helper_use(
+            arena,
+            tree,
+            variable,
+            helper,
+        );
         // string.lines and the gmatch forms are fields of a library, not globals
         return switch (std.meta.stringToEnum(Maker, name) orelse return null) {
             .lines => |maker| iterator_use(arena, tree, variable, maker),
@@ -271,7 +358,11 @@ fn local_use(arena: Allocator, tree: *const Ast, id: NodeId, defined: *const Def
     const library = tree.name_text(table.name);
     if (defined.has(library)) return null;
     var buffer: [32]u8 = undefined;
-    const full = std.mem.print(&buffer, "{s}.{s}", .{ library, tree.str_text(@intCast(callee.v)) }) catch return null;
+    const full = std.mem.print(
+        &buffer,
+        "{s}.{s}",
+        .{ library, tree.str_text(@intCast(callee.v)) },
+    ) catch return null;
     return switch (std.meta.stringToEnum(Maker, full) orelse return null) {
         .lines => null,
         else => |maker| iterator_use(arena, tree, variable, maker),
@@ -286,7 +377,12 @@ fn reads(tree: *const Ast, id: NodeId, variable: u32) bool {
 }
 
 /// The first `#x` or `x[i]` of an iterator.
-fn iterator_use(arena: Allocator, tree: *const Ast, variable: u32, maker: Maker) Allocator.Error!?[]const u8 {
+fn iterator_use(
+    arena: Allocator,
+    tree: *const Ast,
+    variable: u32,
+    maker: Maker,
+) Allocator.Error!?[]const u8 {
     const x = tree.name_text(tree.vars.items[variable].name);
     const m = @tagName(maker);
     const kinds = tree.nodes.items(.kind);
@@ -295,37 +391,83 @@ fn iterator_use(arena: Allocator, tree: *const Ast, variable: u32, maker: Maker)
         const length = kind == .unary and node.op == .len and reads(tree, node.a, variable);
         const indexed = kind == .index and reads(tree, node.a, variable) and node.v == 0;
         if (!length and !indexed) continue;
-        const use = if (length) try std.fmt.allocPrint(arena, "#{s}", .{x}) else try std.fmt.allocPrint(arena, "{s}[...]", .{x});
-        return try std.fmt.allocPrint(arena, "[string \"codemode\"]:{d}: {s}: {s}(...) returns an iterator (a function), not a table" ++
-            "\nhint: collect it first: local {s} = {{}}; for v in {s}(...) do {s}[#{s} + 1] = v end; then #{s} and {s}[i] work. Or loop once: for v in {s}(...) do ... end.", .{ node.line, use, m, x, m, x, x, x, x, m });
+        const use = if (length) try arena.print("#{s}", .{x}) else try arena.print(
+            "{s}[...]",
+            .{x},
+        );
+        return try arena.print("[string \"codemode\"]:{d}: {s}: {s}(...) returns an iterator (a " ++
+            "function), not a table" ++
+            "\nhint: collect it first: local {s} = {{}}; for v in {s}(...) do {s}[#{s} + 1] = v " ++
+            "end; then #{s} and {s}[i] work. Or loop once: for v in {s}(...) do ... end.", .{
+            node.line,
+            use,
+            m,
+            x,
+            m,
+            x,
+            x,
+            x,
+            x,
+            m,
+        });
     }
     return null;
 }
 
 /// The first `x.field` of a helper's first value.
-fn helper_use(arena: Allocator, tree: *const Ast, variable: u32, helper: Helper) Allocator.Error!?[]const u8 {
+fn helper_use(
+    arena: Allocator,
+    tree: *const Ast,
+    variable: u32,
+    helper: Helper,
+) Allocator.Error!?[]const u8 {
     const x = tree.name_text(tree.vars.items[variable].name);
     const kinds = tree.nodes.items(.kind);
     for (kinds, 0..) |kind, index| {
         const node = tree.full(@intCast(index));
         if (kind != .index or !reads(tree, node.a, variable) or node.v == 0) continue;
-        const values = helper.values();
+        const result_fields = helper.values();
         // check's run-time hint: report is text, not a table
         var hint: []const u8 = switch (helper) {
-            .check => try hint_module.hint_for(arena, tree.source, "attempt to index a boolean value", &.{}),
+            .check => try hint_module.hint_for(
+                arena,
+                tree.source,
+                "attempt to index a boolean value",
+                &.{},
+            ),
             .plan_create => "",
         };
         if (hint.len == 0) {
             // a value named text would hide the text() function: the fix names it out
             var names: std.ArrayList(u8) = .empty;
-            for (values, 0..) |name, i| {
+            for (result_fields, 0..) |name, i| {
                 if (i > 0) try names.appendSlice(arena, ", ");
-                try names.appendSlice(arena, if (std.mem.eql(u8, name, "text")) "out" else name);
+                try names.appendSlice(arena, name.binding());
             }
-            const last = values[values.len - 1];
-            hint = try std.fmt.allocPrint(arena, "take the values apart: local {s} = {t}{{...}}; then use them by name (text({s})).", .{ names.items, helper, if (std.mem.eql(u8, last, "text")) "out" else last });
+            const last = result_fields[result_fields.len - 1];
+            const format =
+                "take the values apart: local {s} = {t}{{...}}; then use them by name (text({s})).";
+            hint = try arena.print(format, .{ names.items, helper, last.binding() });
         }
-        return try std.fmt.allocPrint(arena, "[string \"codemode\"]:{d}: {s}.{s}: {t}{{...}} returns {s}; {s} is its first value ({s}), not a table\nhint: {s}", .{ node.line, x, tree.str_text(@intCast(node.v)), helper, try std.mem.join(arena, ", ", values), x, values[0], hint });
+        var field_names: [std.enums.values(Helper.ResultField).len][]const u8 = undefined;
+        for (result_fields, field_names[0..result_fields.len]) |field, *name| {
+            name.* = @tagName(field);
+        }
+        const values = field_names[0..result_fields.len];
+        return try arena.print(
+            "[string \"codemode\"]:{d}: {s}.{s}: {t}{{...}} returns {s}; {s} is its first value " ++
+                "({s}), not a table\nhint: {s}",
+            .{
+                node.line,
+                x,
+                tree.str_text(@intCast(node.v)),
+                helper,
+                try std.mem.join(arena, ", ", values),
+                x,
+                values[0],
+                hint,
+            },
+        );
     }
     return null;
 }

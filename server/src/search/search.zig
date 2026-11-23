@@ -140,7 +140,10 @@ pub fn prepare(gpa: Allocator, db: Db) Error!Index {
         },
         else => |rest| return rest,
     };
-    if (try count(db, "SELECT count(*) FROM search_doc") != try count(db, "SELECT count(*) FROM search_fts"))
+    if (try count(db, "SELECT count(*) FROM search_doc") != try count(
+        db,
+        "SELECT count(*) FROM search_fts",
+    ))
         try refill(gpa, index);
     return index;
 }
@@ -164,15 +167,33 @@ fn refill(gpa: Allocator, index: Index) Error!void {
     try db.exec("DELETE FROM search_fts");
     var read = try db.prepare("SELECT id, source, path, title, body FROM search_doc");
     defer read.finalize();
-    var insert = try db.prepare("INSERT INTO search_fts (rowid, title, body, terms, path) VALUES (?1, ?2, ?3, ?4, ?5)");
+    var insert = try db.prepare(
+        "INSERT INTO search_fts (rowid, title, body, terms, path) VALUES (?1, ?2, ?3, ?4, ?5)",
+    );
     defer insert.finalize();
     while (try read.step()) {
-        try fts_insert(gpa, insert, read.column_int(0), Source.of_column(read.column_int(1)), read.column_text(2), read.column_text(3), read.column_text(4));
+        try fts_insert(
+            gpa,
+            insert,
+            read.column_int(0),
+            Source.of_column(read.column_int(1)),
+            read.column_text(2),
+            read.column_text(3),
+            read.column_text(4),
+        );
     }
     try db.commit();
 }
 
-fn fts_insert(gpa: Allocator, insert: sqlite.Statement, id: i64, source: Source, path: []const u8, title: []const u8, body: []const u8) Error!void {
+fn fts_insert(
+    gpa: Allocator,
+    insert: sqlite.Statement,
+    id: i64,
+    source: Source,
+    path: []const u8,
+    title: []const u8,
+    body: []const u8,
+) Error!void {
     var terms: std.ArrayList(u8) = .empty;
     defer terms.deinit(gpa);
     try split_terms_into(gpa, &terms, title);
@@ -191,7 +212,9 @@ fn fts_insert(gpa: Allocator, insert: sqlite.Statement, id: i64, source: Source,
 
 /// The stamp a unit was indexed with; null: never. The text is owned by `gpa`.
 pub fn unit_stamp(gpa: Allocator, index: Index, source: Source, unit: []const u8) Error!?[]u8 {
-    var statement = try index.db.prepare("SELECT stamp FROM search_unit WHERE source = ?1 AND unit = ?2");
+    var statement = try index.db.prepare(
+        "SELECT stamp FROM search_unit WHERE source = ?1 AND unit = ?2",
+    );
     defer statement.finalize();
     try statement.bind_int(1, @backingInt(source));
     try statement.bind_text(2, unit);
@@ -209,22 +232,38 @@ pub fn units(arena: Allocator, index: Index, source: Source) Error!Units {
     defer statement.finalize();
     try statement.bind_int(1, @backingInt(source));
     while (try statement.step()) {
-        try out.put(arena, try arena.dupe(u8, statement.column_text(0)), try arena.dupe(u8, statement.column_text(1)));
+        try out.put(
+            arena,
+            try arena.dupe(u8, statement.column_text(0)),
+            try arena.dupe(u8, statement.column_text(1)),
+        );
     }
     return out;
 }
 
 /// Replaces a unit's chunks and stamp in one transaction.
-pub fn unit_put(gpa: Allocator, index: Index, source: Source, unit: []const u8, stamp: []const u8, docs: []const Doc) Error!void {
+pub fn unit_put(
+    gpa: Allocator,
+    index: Index,
+    source: Source,
+    unit: []const u8,
+    stamp: []const u8,
+    docs: []const Doc,
+) Error!void {
     assert(source != .removed);
     const db = index.db;
     // The lock of begin_immediate also keeps another thread's insert away from last_insert_rowid.
     try db.begin_immediate();
     errdefer db.rollback();
     try unit_clear(index, source, unit);
-    var insert = try db.prepare("INSERT INTO search_doc (source, unit, path, line, title, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)");
+    var insert = try db.prepare(
+        "INSERT INTO search_doc (source, unit, path, line, title, body) VALUES (?1, ?2, ?3, ?4, " ++
+            "?5, ?6)",
+    );
     defer insert.finalize();
-    var fts = try db.prepare("INSERT INTO search_fts (rowid, title, body, terms, path) VALUES (?1, ?2, ?3, ?4, ?5)");
+    var fts = try db.prepare(
+        "INSERT INTO search_fts (rowid, title, body, terms, path) VALUES (?1, ?2, ?3, ?4, ?5)",
+    );
     defer fts.finalize();
     for (docs) |doc| {
         const title = utf8_prefix(doc.title, TITLE_MAX);
@@ -239,7 +278,9 @@ pub fn unit_put(gpa: Allocator, index: Index, source: Source, unit: []const u8, 
         _ = try insert.step();
         try fts_insert(gpa, fts, db.last_insert_rowid(), source, doc.path, title, body);
     }
-    var stamp_put = try db.prepare("INSERT OR REPLACE INTO search_unit (source, unit, stamp) VALUES (?1, ?2, ?3)");
+    var stamp_put = try db.prepare(
+        "INSERT OR REPLACE INTO search_unit (source, unit, stamp) VALUES (?1, ?2, ?3)",
+    );
     defer stamp_put.finalize();
     try stamp_put.bind_int(1, @backingInt(source));
     try stamp_put.bind_text(2, unit);
@@ -263,7 +304,13 @@ pub fn unit_drop(index: Index, source: Source, unit: []const u8) Error!void {
 }
 
 fn unit_clear(index: Index, source: Source, unit: []const u8) Error!void {
-    try run_unit(index.db, "DELETE FROM search_fts WHERE rowid IN (SELECT id FROM search_doc WHERE source = ?1 AND unit = ?2)", source, unit);
+    try run_unit(
+        index.db,
+        "DELETE FROM search_fts WHERE rowid IN (SELECT id FROM search_doc WHERE source = ?1 AND " ++
+            "unit = ?2)",
+        source,
+        unit,
+    );
     try run_unit(index.db, "DELETE FROM search_doc WHERE source = ?1 AND unit = ?2", source, unit);
 }
 
@@ -298,7 +345,8 @@ fn camel_end(word: []const u8, start: usize) usize {
         const c = word[k];
         if (std.ascii.isLower(a) and std.ascii.isUpper(c)) return k;
         if (std.ascii.isDigit(a) != std.ascii.isDigit(c) and a < 0x80 and c < 0x80) return k;
-        if (k + 1 < word.len and std.ascii.isUpper(a) and std.ascii.isUpper(c) and std.ascii.isLower(word[k + 1])) return k;
+        if (k + 1 < word.len and std.ascii.isUpper(a) and std.ascii.isUpper(c) and
+            std.ascii.isLower(word[k + 1])) return k;
     }
     return word.len;
 }
@@ -311,7 +359,11 @@ fn append_lower(gpa: Allocator, out: *std.ArrayList(u8), text: []const u8) Alloc
 /// The identifier parts the tokenizer does not split, lowercased and spaced: camelCase and
 /// letter and digit boundaries ("foldBrief" -> "fold brief"). A word of one part adds nothing:
 /// unicode61 splits snake_case on '_' itself.
-fn split_terms_into(gpa: Allocator, out: *std.ArrayList(u8), text: []const u8) Allocator.Error!void {
+fn split_terms_into(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    text: []const u8,
+) Allocator.Error!void {
     var i: usize = 0;
     while (i < text.len) {
         if (!word_byte(text[i])) {
@@ -342,7 +394,12 @@ pub fn split_terms(gpa: Allocator, text: []const u8) Allocator.Error![]u8 {
 
 /// A lesson's folder and file name as words ("docs/lessons/testing/loadOnly-db_open.md" ->
 /// "testing load only db open"); the paths of other sources are ids and labels, not words.
-fn path_words_into(gpa: Allocator, out: *std.ArrayList(u8), source: Source, path: []const u8) Allocator.Error!void {
+fn path_words_into(
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    source: Source,
+    path: []const u8,
+) Allocator.Error!void {
     if (source != .lessons) return;
     var rest = path;
     if (std.mem.cutSuffix(u8, rest, ".md")) |cut| rest = cut;
@@ -407,13 +464,21 @@ pub fn query_words(arena: Allocator, text: []const u8) Allocator.Error![]const [
         i = end;
     }
     const out = try arena.alloc([]const u8, words.len);
-    for (out, words.items[0..words.len]) |*slot, word| slot.* = try std.ascii.allocLowerString(arena, word);
+    for (out, words.items[0..words.len]) |*slot, word| slot.* = try std.ascii.allocLowerString(
+        arena,
+        word,
+    );
     return out;
 }
 
 /// Every distinct word of `text`, split and lowercased like `query_words`, into `set`; at most
 /// `limit` words in all. In the arena.
-pub fn add_words(arena: Allocator, set: *std.StringHashMapUnmanaged(void), text: []const u8, limit: u32) Allocator.Error!void {
+pub fn add_words(
+    arena: Allocator,
+    set: *std.StringHashMapUnmanaged(void),
+    text: []const u8,
+    limit: u32,
+) Allocator.Error!void {
     var i: usize = 0;
     while (i < text.len and set.count() < limit) {
         if (!word_byte(text[i])) {
@@ -460,7 +525,11 @@ pub fn query(arena: Allocator, index: Index, q: Query) Error![]Hit {
     const want = if (reranks) @max(q.limit, r.pool) else q.limit;
     var candidates: std.ArrayList(Candidate) = .empty;
     var seen: std.AutoHashMapUnmanaged(i64, void) = .empty;
-    const prefer_json: []const u8 = if (prefers) try std.json.Stringify.valueAlloc(arena, q.prefer, .{}) else "";
+    const prefer_json: []const u8 = if (prefers) try std.json.Stringify.valueAlloc(
+        arena,
+        q.prefer,
+        .{},
+    ) else "";
     // Every word first, then any; coverage reads any at once and puts rows with more words first.
     const joiners: []const []const u8 = if (r.coverage) &.{" OR "} else &.{ " ", " OR " };
     for (joiners) |joiner| {
@@ -470,7 +539,17 @@ pub fn query(arena: Allocator, index: Index, q: Query) Error![]Hit {
             try expression.print(arena, "\"{s}\"*", .{word});
         }
         try fts_candidates(arena, index, &candidates, &seen, expression.items, mask, want, r, "");
-        if (prefer_json.len > 0) try fts_candidates(arena, index, &candidates, &seen, expression.items, mask, want, r, prefer_json);
+        if (prefer_json.len > 0) try fts_candidates(
+            arena,
+            index,
+            &candidates,
+            &seen,
+            expression.items,
+            mask,
+            want,
+            r,
+            prefer_json,
+        );
         if (candidates.items.len > 0) break;
     }
     if (reranks) try rerank(arena, candidates.items, words, r, q.prefer);
@@ -503,8 +582,9 @@ fn fts_candidates(
     r: Rank,
     prefer_json: []const u8,
 ) Error!void {
-    const only: []const u8 = if (prefer_json.len > 0) " AND d.unit IN (SELECT value FROM json_each(?3))" else "";
-    const sql = try std.fmt.allocPrint(arena,
+    const only: []const u8 =
+        if (prefer_json.len > 0) " AND d.unit IN (SELECT value FROM json_each(?3))" else "";
+    const sql = try arena.print(
         \\SELECT d.source, d.path, d.line, d.title, snippet(search_fts, -1, '[', ']', '…', 16),
         \\ CAST(-bm25(search_fts, {d}, {d}, {d}, {d}) * 1000 AS INTEGER), d.id, d.unit, search_fts.body, search_fts.path
         \\ FROM search_fts JOIN search_doc d ON d.id = search_fts.rowid
@@ -549,7 +629,13 @@ fn line_of(value: i64) u32 {
     return std.math.cast(u32, value) orelse 0;
 }
 
-fn rerank(arena: Allocator, candidates: []Candidate, words: []const []const u8, r: Rank, prefer: []const []const u8) Allocator.Error!void {
+fn rerank(
+    arena: Allocator,
+    candidates: []Candidate,
+    words: []const []const u8,
+    r: Rank,
+    prefer: []const []const u8,
+) Allocator.Error!void {
     var top: f64 = 0;
     for (candidates) |candidate| top = @max(top, candidate.score);
     var position: std.StringHashMapUnmanaged(u32) = .empty;
@@ -563,8 +649,15 @@ fn rerank(arena: Allocator, candidates: []Candidate, words: []const []const u8, 
             if (std.mem.find(u8, candidate.text, word) != null) candidate.covered += 1;
         }
         var score: f64 = if (top > 0) candidate.score / top else 0;
-        if (r.phrase != 0 and words.len > 1 and std.mem.find(u8, try spaced(arena, candidate.text), phrase) != null) score += r.phrase;
-        if (position.get(candidate.unit)) |i| score += r.prior + r.first / @as(f64, @floatFromInt(1 + i));
+        if (r.phrase != 0 and words.len > 1 and std.mem.find(
+            u8,
+            try spaced(arena, candidate.text),
+            phrase,
+        ) != null) score += r.phrase;
+        if (position.get(candidate.unit)) |i| score += r.prior + r.first / @as(
+            f64,
+            @floatFromInt(1 + i),
+        );
         // The hit keeps its bm25 score; the rerank score only orders.
         candidate.score = score;
     }
@@ -615,7 +708,12 @@ fn utf8_prefix(text: []const u8, max: usize) []const u8 {
 /// Markdown by heading: each heading starts a chunk (title: its text, line: its line); the
 /// text before the first heading is a chunk titled `fallback`. Headings inside ``` fences do
 /// not count. In the arena.
-pub fn chunk_markdown(arena: Allocator, text: []const u8, path: []const u8, fallback: []const u8) Allocator.Error![]Doc {
+pub fn chunk_markdown(
+    arena: Allocator,
+    text: []const u8,
+    path: []const u8,
+    fallback: []const u8,
+) Allocator.Error![]Doc {
     var out: std.ArrayList(Doc) = .empty;
     var current: Doc = .{ .path = path, .line = 1, .title = fallback, .body = "" };
     var body: std.ArrayList(u8) = .empty;
@@ -630,7 +728,12 @@ pub fn chunk_markdown(arena: Allocator, text: []const u8, path: []const u8, fall
         if (std.mem.startsWith(u8, std.mem.trimStart(u8, line, SPACE), "```")) fence = !fence;
         if (!fence and heading(line) != null) {
             if (n > 1 or body.items.len > 0) try flush(arena, &out, current, &body);
-            current = .{ .path = path, .line = n, .title = std.mem.trim(u8, heading(line).?, SPACE), .body = "" };
+            current = .{
+                .path = path,
+                .line = n,
+                .title = std.mem.trim(u8, heading(line).?, SPACE),
+                .body = "",
+            };
             continue;
         }
         try body.appendSlice(arena, line);
@@ -648,7 +751,12 @@ fn heading(line: []const u8) ?[]const u8 {
     return null;
 }
 
-fn flush(arena: Allocator, out: *std.ArrayList(Doc), current: Doc, body: *std.ArrayList(u8)) Allocator.Error!void {
+fn flush(
+    arena: Allocator,
+    out: *std.ArrayList(Doc),
+    current: Doc,
+    body: *std.ArrayList(u8),
+) Allocator.Error!void {
     var doc = current;
     doc.body = try arena.dupe(u8, std.mem.trim(u8, body.items, SPACE));
     if (doc.body.len > 0 or doc.title.len > 0) try out.append(arena, doc);
@@ -657,7 +765,13 @@ fn flush(arena: Allocator, out: *std.ArrayList(Doc), current: Doc, body: *std.Ar
 
 /// Plain text in windows of `lines` lines; line numbers are 1-based in the text. The bodies
 /// are slices of `text`; the list is in the arena.
-pub fn chunk_lines(arena: Allocator, text: []const u8, path: []const u8, title: []const u8, lines: u32) Allocator.Error![]Doc {
+pub fn chunk_lines(
+    arena: Allocator,
+    text: []const u8,
+    path: []const u8,
+    title: []const u8,
+    lines: u32,
+) Allocator.Error![]Doc {
     assert(lines > 0);
     var out: std.ArrayList(Doc) = .empty;
     var start: usize = 0;
@@ -668,7 +782,10 @@ pub fn chunk_lines(arena: Allocator, text: []const u8, path: []const u8, title: 
         n += 1;
         if (n - from + 1 >= lines or i == text.len) {
             const chunk = std.mem.trim(u8, text[start..i], SPACE);
-            if (chunk.len > 0) try out.append(arena, .{ .path = path, .line = from, .title = title, .body = chunk });
+            if (chunk.len > 0) try out.append(
+                arena,
+                .{ .path = path, .line = from, .title = title, .body = chunk },
+            );
             start = @min(i + 1, text.len);
             from = n + 1;
         }
@@ -693,13 +810,27 @@ fn has_hit(hits: []const Hit, path: []const u8, line: u32) bool {
 fn put_lesson(index: Index, path: []const u8, stem: []const u8, text: []const u8) !void {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    try unit_put(testing.allocator, index, .lessons, path, "1", try chunk_markdown(arena.allocator(), text, path, stem));
+    try unit_put(
+        testing.allocator,
+        index,
+        .lessons,
+        path,
+        "1",
+        try chunk_markdown(arena.allocator(), text, path, stem),
+    );
 }
 
 fn put_report(index: Index, unit: []const u8, body: []const u8) !void {
-    const title = try std.fmt.allocPrint(testing.allocator, "report {s}", .{unit});
+    const title = try testing.allocator.print("report {s}", .{unit});
     defer testing.allocator.free(title);
-    try unit_put(testing.allocator, index, .reports, unit, "1", &.{.{ .path = unit, .line = 1, .title = title, .body = body }});
+    try unit_put(
+        testing.allocator,
+        index,
+        .reports,
+        unit,
+        "1",
+        &.{.{ .path = unit, .line = 1, .title = title, .body = body }},
+    );
 }
 
 fn search(arena: Allocator, index: Index, text: []const u8, in: []const Source) ![]Hit {
@@ -711,7 +842,10 @@ test "search: the linked SQLite has FTS5, and the index opens with it" {
     defer db.close();
     try testing.expect(try has_fts5(db));
     _ = try prepare(testing.allocator, db);
-    try testing.expectEqual(1, try count(db, "SELECT count(*) FROM sqlite_schema WHERE name = 'search_fts'"));
+    try testing.expectEqual(
+        1,
+        try count(db, "SELECT count(*) FROM sqlite_schema WHERE name = 'search_fts'"),
+    );
 }
 
 test "search: a source parses by its name; the removed source and unknown names do not" {
@@ -726,7 +860,8 @@ test "search: a source parses by its name; the removed source and unknown names 
 test "search: markdown chunks start at headings outside fences; the text before is the fallback chunk" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const text = "intro line\n\n# First\nbody one\n```\n# not a heading\n```\n## Second\nbody two\n#nospace\n";
+    const text = "intro line\n\n# First\nbody one\n```\n# not a heading\n```\n## Second\nbody " ++
+        "two\n#nospace\n";
     const docs = try chunk_markdown(arena.allocator(), text, "docs/lessons/a.md", "a");
     try testing.expectEqual(3, docs.len);
     try testing.expectEqualStrings("a", docs[0].title);
@@ -775,7 +910,12 @@ test "search: query words split like the index, lowercased, each once" {
 test "search: a lesson's path words are its folder and file name words" {
     var words: std.ArrayList(u8) = .empty;
     defer words.deinit(testing.allocator);
-    try path_words_into(testing.allocator, &words, .lessons, "docs/lessons/testing/loadOnly-db_open.md");
+    try path_words_into(
+        testing.allocator,
+        &words,
+        .lessons,
+        "docs/lessons/testing/loadOnly-db_open.md",
+    );
     try testing.expectEqualStrings("testing load only db open", words.items);
     words.clearRetainingCapacity();
     try path_words_into(testing.allocator, &words, .reports, "run yw_1");
@@ -786,25 +926,52 @@ test "search: lessons are found by words, identifiers, titles, diacritics and pr
     var db = try test_db();
     defer db.close();
     const index = try prepare(testing.allocator, db);
-    try put_lesson(index, "docs/lessons/folds.md", "folds", "# Fold brief\nA worker keeps its task across a fold.\n\n# Other\nNothing about it here.\n");
-    try put_lesson(index, "docs/lessons/sub/ranking.md", "ranking", "# Ranking\nThe body mentions the scheduler once.\n\n# Scheduler\nTitle hit here.\n");
-    try put_lesson(index, "docs/lessons/pt.md", "pt", "# Configuração\nA função de busca ignora acentuação.\n");
+    try put_lesson(
+        index,
+        "docs/lessons/folds.md",
+        "folds",
+        "# Fold brief\nA worker keeps its task across a fold.\n\n# Other\nNothing about it here.\n",
+    );
+    try put_lesson(
+        index,
+        "docs/lessons/sub/ranking.md",
+        "ranking",
+        "# Ranking\nThe body mentions the scheduler once.\n\n# Scheduler\nTitle hit here.\n",
+    );
+    try put_lesson(
+        index,
+        "docs/lessons/pt.md",
+        "pt",
+        "# Configuração\nA função de busca ignora acentuação.\n",
+    );
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try testing.expect(has_hit(try search(a, index, "fold brief", &.{}), "docs/lessons/folds.md", 1));
-    try testing.expect(has_hit(try search(a, index, "foldBrief", &.{}), "docs/lessons/folds.md", 1));
+    try testing.expect(
+        has_hit(try search(a, index, "fold brief", &.{}), "docs/lessons/folds.md", 1),
+    );
+    try testing.expect(
+        has_hit(try search(a, index, "foldBrief", &.{}), "docs/lessons/folds.md", 1),
+    );
     // A title hit ranks before a body hit.
     const hits = try search(a, index, "scheduler", &.{});
     try testing.expect(hits.len >= 2);
     try testing.expectEqualStrings("Scheduler", hits[0].title);
     try testing.expectEqual(4, hits[0].line);
     try testing.expectEqual(Source.lessons, hits[0].source);
-    try testing.expect(has_hit(try search(a, index, "configuracao", &.{}), "docs/lessons/pt.md", 1));
-    try testing.expect(has_hit(try search(a, index, "acentuacao funcao", &.{}), "docs/lessons/pt.md", 1));
-    try testing.expect(has_hit(try search(a, index, "sched", &.{}), "docs/lessons/sub/ranking.md", 0));
+    try testing.expect(
+        has_hit(try search(a, index, "configuracao", &.{}), "docs/lessons/pt.md", 1),
+    );
+    try testing.expect(
+        has_hit(try search(a, index, "acentuacao funcao", &.{}), "docs/lessons/pt.md", 1),
+    );
+    try testing.expect(
+        has_hit(try search(a, index, "sched", &.{}), "docs/lessons/sub/ranking.md", 0),
+    );
     // The path words match: "ranking" is also the file name.
-    try testing.expect(has_hit(try search(a, index, "sub", &.{}), "docs/lessons/sub/ranking.md", 0));
+    try testing.expect(
+        has_hit(try search(a, index, "sub", &.{}), "docs/lessons/sub/ranking.md", 0),
+    );
     // Only the asked sources.
     try testing.expectEqual(0, (try search(a, index, "fold", &.{.reports})).len);
     // No word, no limit: no hit.
@@ -823,9 +990,19 @@ test "search: a unit put again replaces its chunks; a dropped unit leaves the in
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try put_lesson(index, "docs/lessons/folds.md", "folds", "# Fold brief\nA worker keeps its task.\n");
+    try put_lesson(
+        index,
+        "docs/lessons/folds.md",
+        "folds",
+        "# Fold brief\nA worker keeps its task.\n",
+    );
     try put_lesson(index, "docs/lessons/pt.md", "pt", "# Configuração\nacentuação\n");
-    try put_lesson(index, "docs/lessons/folds.md", "folds", "# Fold summary\nA quokka now lives here.\n");
+    try put_lesson(
+        index,
+        "docs/lessons/folds.md",
+        "folds",
+        "# Fold summary\nA quokka now lives here.\n",
+    );
     try testing.expect(has_hit(try search(a, index, "quokka", &.{}), "docs/lessons/folds.md", 1));
     try testing.expectEqual(0, (try search(a, index, "worker keeps", &.{})).len);
     try unit_drop(index, .lessons, "docs/lessons/pt.md");
@@ -836,8 +1013,14 @@ test "search: a unit put again replaces its chunks; a dropped unit leaves the in
     const stamp = (try unit_stamp(testing.allocator, index, .lessons, "docs/lessons/folds.md")).?;
     defer testing.allocator.free(stamp);
     try testing.expectEqualStrings("1", stamp);
-    try testing.expectEqual(null, try unit_stamp(testing.allocator, index, .lessons, "docs/lessons/pt.md"));
-    try testing.expectEqual(try count(db, "SELECT count(*) FROM search_doc"), try count(db, "SELECT count(*) FROM search_fts"));
+    try testing.expectEqual(
+        null,
+        try unit_stamp(testing.allocator, index, .lessons, "docs/lessons/pt.md"),
+    );
+    try testing.expectEqual(
+        try count(db, "SELECT count(*) FROM search_doc"),
+        try count(db, "SELECT count(*) FROM search_fts"),
+    );
 }
 
 test "search: rows with more query words rank first; preferred units come first, in order" {
@@ -853,7 +1036,11 @@ test "search: rows with more query words rank first; preferred units come first,
     const hits = try search(a, index, "worktree branch", &.{.reports});
     try testing.expectEqual(3, hits.len);
     try testing.expectEqualStrings("v1", hits[2].path);
-    const preferred = try query(a, index, .{ .text = "worktree", .in = .initMany(&.{.reports}), .prefer = &.{ "v1", "v2" } });
+    const preferred = try query(
+        a,
+        index,
+        .{ .text = "worktree", .in = .initMany(&.{.reports}), .prefer = &.{ "v1", "v2" } },
+    );
     try testing.expectEqual(3, preferred.len);
     try testing.expectEqualStrings("v1", preferred[0].path);
     try testing.expectEqualStrings("v2", preferred[1].path);
@@ -865,18 +1052,26 @@ test "search: rows with more query words rank first; preferred units come first,
 test "search: rows missing from the FTS table are indexed when the index opens" {
     var db = try test_db();
     defer db.close();
-    try db.exec("INSERT INTO search_doc (source, unit, path, line, title, body) VALUES (3, 'r1', 'run r1', 1, 'report r1', 'the migrationDone flag')");
+    try db.exec(
+        "INSERT INTO search_doc (source, unit, path, line, title, body) VALUES (3, 'r1', 'run " ++
+            "r1', 1, 'report r1', 'the migrationDone flag')",
+    );
     const index = try prepare(testing.allocator, db);
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    try testing.expect(has_hit(try search(arena.allocator(), index, "migration done", &.{.reports}), "run r1", 1));
+    try testing.expect(
+        has_hit(try search(arena.allocator(), index, "migration done", &.{.reports}), "run r1", 1),
+    );
 }
 
 test "search: an FTS table of another definition is made again" {
     var db = try test_db();
     defer db.close();
     try db.exec("CREATE VIRTUAL TABLE search_fts USING fts5(title, body, terms)");
-    try db.exec("INSERT INTO search_doc (source, unit, path, line, title, body) VALUES (3, 'r1', 'run r1', 1, 'report r1', 'quokka')");
+    try db.exec(
+        "INSERT INTO search_doc (source, unit, path, line, title, body) VALUES (3, 'r1', 'run " ++
+            "r1', 1, 'report r1', 'quokka')",
+    );
     const index = try prepare(testing.allocator, db);
     var statement = try db.prepare("SELECT sql FROM sqlite_schema WHERE name = 'search_fts'");
     defer statement.finalize();
@@ -897,14 +1092,27 @@ test "search: a chunk's body and title are cut on a UTF-8 boundary" {
     // "é" (2 bytes) across the cut.
     body[BODY_MAX - 1] = 0xc3;
     body[BODY_MAX] = 0xa9;
-    try unit_put(testing.allocator, index, .reports, "r1", "1", &.{.{ .path = "run r1", .line = 1, .title = "t", .body = body }});
-    try testing.expectEqual(BODY_MAX - 1, try count(db, "SELECT length(CAST(body AS BLOB)) FROM search_doc"));
+    try unit_put(
+        testing.allocator,
+        index,
+        .reports,
+        "r1",
+        "1",
+        &.{.{ .path = "run r1", .line = 1, .title = "t", .body = body }},
+    );
+    try testing.expectEqual(
+        BODY_MAX - 1,
+        try count(db, "SELECT length(CAST(body AS BLOB)) FROM search_doc"),
+    );
 }
 
 test "search: a removed source's rows never match" {
     var db = try test_db();
     defer db.close();
-    try db.exec("INSERT INTO search_doc (source, unit, path, line, title, body) VALUES (1, 'f1', 'fold f1', 1, 'fold', 'quokka')");
+    try db.exec(
+        "INSERT INTO search_doc (source, unit, path, line, title, body) VALUES (1, 'f1', 'fold " ++
+            "f1', 1, 'fold', 'quokka')",
+    );
     const index = try prepare(testing.allocator, db);
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();

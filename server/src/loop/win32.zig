@@ -126,7 +126,8 @@ pub const SID_AND_ATTRIBUTES = extern struct {
     Attributes: DWORD,
 };
 
-pub const WAITORTIMERCALLBACK = *const fn (context: ?*anyopaque, timer_or_wait_fired: u8) callconv(.winapi) void;
+pub const WAITORTIMERCALLBACK =
+    *const fn (context: ?*anyopaque, timer_or_wait_fired: u8) callconv(.winapi) void;
 
 // ioapiset.h
 pub extern "kernel32" fn CreateIoCompletionPort(
@@ -155,7 +156,10 @@ pub extern "kernel32" fn GetOverlappedResult(
     lpNumberOfBytesTransferred: *DWORD,
     bWait: BOOL,
 ) callconv(.winapi) BOOL;
-pub extern "kernel32" fn CancelIoEx(hFile: HANDLE, lpOverlapped: ?*OVERLAPPED) callconv(.winapi) BOOL;
+pub extern "kernel32" fn CancelIoEx(
+    hFile: HANDLE,
+    lpOverlapped: ?*OVERLAPPED,
+) callconv(.winapi) BOOL;
 
 // winbase.h (thread pool waits)
 pub extern "kernel32" fn RegisterWaitForSingleObject(
@@ -166,12 +170,22 @@ pub extern "kernel32" fn RegisterWaitForSingleObject(
     dwMilliseconds: ULONG,
     dwFlags: ULONG,
 ) callconv(.winapi) BOOL;
-pub extern "kernel32" fn UnregisterWaitEx(WaitHandle: HANDLE, CompletionEvent: ?HANDLE) callconv(.winapi) BOOL;
+pub extern "kernel32" fn UnregisterWaitEx(
+    WaitHandle: HANDLE,
+    CompletionEvent: ?HANDLE,
+) callconv(.winapi) BOOL;
 
 // handleapi.h, synchapi.h, errhandlingapi.h
 pub extern "kernel32" fn CloseHandle(hObject: HANDLE) callconv(.winapi) BOOL;
-pub extern "kernel32" fn SetHandleInformation(hObject: HANDLE, dwMask: DWORD, dwFlags: DWORD) callconv(.winapi) BOOL;
-pub extern "kernel32" fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) callconv(.winapi) DWORD;
+pub extern "kernel32" fn SetHandleInformation(
+    hObject: HANDLE,
+    dwMask: DWORD,
+    dwFlags: DWORD,
+) callconv(.winapi) BOOL;
+pub extern "kernel32" fn WaitForSingleObject(
+    hHandle: HANDLE,
+    dwMilliseconds: DWORD,
+) callconv(.winapi) DWORD;
 pub extern "kernel32" fn GetLastError() callconv(.winapi) DWORD;
 pub extern "kernel32" fn LocalFree(hMem: ?*anyopaque) callconv(.winapi) ?*anyopaque;
 
@@ -210,16 +224,32 @@ pub extern "kernel32" fn CreateNamedPipeW(
     nDefaultTimeOut: DWORD,
     lpSecurityAttributes: ?*SECURITY_ATTRIBUTES,
 ) callconv(.winapi) HANDLE;
-pub extern "kernel32" fn ConnectNamedPipe(hNamedPipe: HANDLE, lpOverlapped: ?*OVERLAPPED) callconv(.winapi) BOOL;
-pub extern "kernel32" fn GetNamedPipeClientProcessId(Pipe: HANDLE, ClientProcessId: *ULONG) callconv(.winapi) BOOL;
-pub extern "kernel32" fn GetNamedPipeServerProcessId(Pipe: HANDLE, ServerProcessId: *ULONG) callconv(.winapi) BOOL;
+pub extern "kernel32" fn ConnectNamedPipe(
+    hNamedPipe: HANDLE,
+    lpOverlapped: ?*OVERLAPPED,
+) callconv(.winapi) BOOL;
+pub extern "kernel32" fn GetNamedPipeClientProcessId(
+    Pipe: HANDLE,
+    ClientProcessId: *ULONG,
+) callconv(.winapi) BOOL;
+pub extern "kernel32" fn GetNamedPipeServerProcessId(
+    Pipe: HANDLE,
+    ServerProcessId: *ULONG,
+) callconv(.winapi) BOOL;
 
 // processthreadsapi.h, jobapi2.h
 pub extern "kernel32" fn GetCurrentProcess() callconv(.winapi) HANDLE;
-pub extern "kernel32" fn OpenProcess(dwDesiredAccess: DWORD, bInheritHandle: BOOL, dwProcessId: DWORD) callconv(.winapi) ?HANDLE;
+pub extern "kernel32" fn OpenProcess(
+    dwDesiredAccess: DWORD,
+    bInheritHandle: BOOL,
+    dwProcessId: DWORD,
+) callconv(.winapi) ?HANDLE;
 pub extern "kernel32" fn TerminateProcess(hProcess: HANDLE, uExitCode: u32) callconv(.winapi) BOOL;
 pub extern "kernel32" fn ResumeThread(hThread: HANDLE) callconv(.winapi) DWORD;
-pub extern "kernel32" fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: *DWORD) callconv(.winapi) BOOL;
+pub extern "kernel32" fn GetExitCodeProcess(
+    hProcess: HANDLE,
+    lpExitCode: *DWORD,
+) callconv(.winapi) BOOL;
 pub extern "kernel32" fn InitializeProcThreadAttributeList(
     lpAttributeList: ?*anyopaque,
     dwAttributeCount: DWORD,
@@ -235,19 +265,31 @@ pub extern "kernel32" fn UpdateProcThreadAttribute(
     lpPreviousValue: ?*anyopaque,
     lpReturnSize: ?*usize,
 ) callconv(.winapi) BOOL;
-pub extern "kernel32" fn DeleteProcThreadAttributeList(lpAttributeList: *anyopaque) callconv(.winapi) void;
-pub extern "kernel32" fn CreateJobObjectW(lpJobAttributes: ?*SECURITY_ATTRIBUTES, lpName: ?[*:0]const WCHAR) callconv(.winapi) ?HANDLE;
+pub extern "kernel32" fn DeleteProcThreadAttributeList(
+    lpAttributeList: *anyopaque,
+) callconv(.winapi) void;
+pub extern "kernel32" fn CreateJobObjectW(
+    lpJobAttributes: ?*SECURITY_ATTRIBUTES,
+    lpName: ?[*:0]const WCHAR,
+) callconv(.winapi) ?HANDLE;
 pub extern "kernel32" fn SetInformationJobObject(
     hJob: HANDLE,
     JobObjectInformationClass: c_int,
     lpJobObjectInformation: *const anyopaque,
     cbJobObjectInformationLength: DWORD,
 ) callconv(.winapi) BOOL;
-pub extern "kernel32" fn AssignProcessToJobObject(hJob: HANDLE, hProcess: HANDLE) callconv(.winapi) BOOL;
+pub extern "kernel32" fn AssignProcessToJobObject(
+    hJob: HANDLE,
+    hProcess: HANDLE,
+) callconv(.winapi) BOOL;
 pub extern "kernel32" fn TerminateJobObject(hJob: HANDLE, uExitCode: u32) callconv(.winapi) BOOL;
 
 // securitybaseapi.h, processthreadsapi.h, sddl.h (advapi32)
-pub extern "advapi32" fn OpenProcessToken(ProcessHandle: HANDLE, DesiredAccess: DWORD, TokenHandle: *?HANDLE) callconv(.winapi) BOOL;
+pub extern "advapi32" fn OpenProcessToken(
+    ProcessHandle: HANDLE,
+    DesiredAccess: DWORD,
+    TokenHandle: *?HANDLE,
+) callconv(.winapi) BOOL;
 pub extern "advapi32" fn GetTokenInformation(
     TokenHandle: HANDLE,
     TokenInformationClass: c_int,
@@ -256,7 +298,10 @@ pub extern "advapi32" fn GetTokenInformation(
     ReturnLength: *DWORD,
 ) callconv(.winapi) BOOL;
 pub extern "advapi32" fn EqualSid(pSid1: *anyopaque, pSid2: *anyopaque) callconv(.winapi) BOOL;
-pub extern "advapi32" fn ConvertSidToStringSidW(Sid: *anyopaque, StringSid: *?[*:0]WCHAR) callconv(.winapi) BOOL;
+pub extern "advapi32" fn ConvertSidToStringSidW(
+    Sid: *anyopaque,
+    StringSid: *?[*:0]WCHAR,
+) callconv(.winapi) BOOL;
 pub extern "advapi32" fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
     StringSecurityDescriptor: [*:0]const WCHAR,
     StringSDRevision: DWORD,
@@ -273,8 +318,15 @@ pub extern "advapi32" fn GetSecurityInfo(
     ppSacl: ?*?*anyopaque,
     ppSecurityDescriptor: *?*anyopaque,
 ) callconv(.winapi) DWORD;
-pub extern "advapi32" fn GetAce(pAcl: *anyopaque, dwAceIndex: DWORD, pAce: *?*anyopaque) callconv(.winapi) BOOL;
-pub extern "advapi32" fn IsWellKnownSid(pSid: *anyopaque, WellKnownSidType: c_int) callconv(.winapi) BOOL;
+pub extern "advapi32" fn GetAce(
+    pAcl: *anyopaque,
+    dwAceIndex: DWORD,
+    pAce: *?*anyopaque,
+) callconv(.winapi) BOOL;
+pub extern "advapi32" fn IsWellKnownSid(
+    pSid: *anyopaque,
+    WellKnownSidType: c_int,
+) callconv(.winapi) BOOL;
 pub extern "kernel32" fn GetFileInformationByHandleEx(
     hFile: HANDLE,
     FileInformationClass: c_int,

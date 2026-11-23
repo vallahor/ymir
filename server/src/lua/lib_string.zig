@@ -1,5 +1,5 @@
-//! The string library without patterns and the utf8 library. `fmt` / `string.format` are in format.zig, `string.pack`,
-//! `unpack` and `packsize` in lib_pack.zig.
+//! The string library without patterns and the utf8 library. `fmt` / `string.format` are in
+//! format.zig, `string.pack`, `unpack` and `packsize` in lib_pack.zig.
 const std = @import("std");
 const assert = std.debug.assert;
 const value = @import("value.zig");
@@ -27,6 +27,8 @@ const ARGUMENT_MAX: i64 = 1048576;
 const RANGE_MAX: i64 = 4096;
 /// lutf8lib.c MAXUTF: the largest code point utf8.char takes.
 const UTF8_MAX: u64 = 0x7FFFFFFF;
+/// The continuation bytes of a value up to UTF8_MAX (31 bits): at most 5.
+const UTF8_CONTINUATION_BYTES_MAX = 5;
 
 /// The string functions of this file, format.zig and lib_pack.zig,
 /// the global `fmt` and the utf8 table.
@@ -124,18 +126,30 @@ fn bounded_check(ev: *Eval, args: []const Value) Error!void {
     for (args) |v| {
         switch (v.kind) {
             .string => if (v.n > MIB) {
-                const msg = try std.fmt.allocPrint(ev.arena, "string limit (1 MiB, got {d} bytes): work on parts: {s}", .{ v.n, try host.parts_hint(ev, v.n) });
+                const msg = try ev.arena.print(
+                    "string limit (1 MiB, got {d} bytes): work on parts: {s}",
+                    .{ v.n, try host.parts_hint(ev, v.n) },
+                );
                 return eval.throw(ev, msg);
             },
-            .float => if (std.math.isNan(v.u.f) or @abs(v.u.f) > ARGUMENT_MAX) return eval.throw(ev, "argument limit"),
-            .int => if (v.u.i > ARGUMENT_MAX or v.u.i < -ARGUMENT_MAX) return eval.throw(ev, "argument limit"),
+            .float => if (std.math.isNan(v.u.f) or @abs(v.u.f) > ARGUMENT_MAX) return eval.throw(
+                ev,
+                "argument limit",
+            ),
+            .int => if (v.u.i > ARGUMENT_MAX or v.u.i < -ARGUMENT_MAX) return eval.throw(
+                ev,
+                "argument limit",
+            ),
             else => {},
         }
     }
 }
 
 fn bounded_result(ev: *Eval, n: usize) Error!void {
-    if (n > MIB) return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "string limit (1 MiB, got a {d}-byte result)", .{n}));
+    if (n > MIB) return eval.throw(
+        ev,
+        try ev.arena.print("string limit (1 MiB, got a {d}-byte result)", .{n}),
+    );
 }
 
 // ---- string
@@ -149,7 +163,10 @@ fn lib_sub(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         .string => value.as_str(&ev.o, s),
         .int, .float => value.basic_tostring(&ev.o, &buf, s),
         else => {
-            const msg = try std.fmt.allocPrint(ev.arena, "bad argument #1 to 'sub' (string expected, got {s})", .{value.type_name(s)});
+            const msg = try ev.arena.print(
+                "bad argument #1 to 'sub' (string expected, got {s})",
+                .{value.type_name(s)},
+            );
             return eval.throw_at_caller(ev, msg);
         },
     };
@@ -159,20 +176,32 @@ fn lib_sub(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     var b: i64 = eval.to_integer_strict(&ev.o, arg(args, 2)) orelse -1;
     if (b < 0) b = n + b + 1 else if (b > n) b = n;
     if (b -% a +% 1 > MIB) {
-        const msg = try std.fmt.allocPrint(ev.arena, "string.sub: a result over 1 MiB ({d} bytes): take parts, s:sub(i, i+999999)", .{b -% a +% 1});
+        const msg = try ev.arena.print(
+            "string.sub: a result over 1 MiB ({d} bytes): take parts, s:sub(i, i+999999)",
+            .{b -% a +% 1},
+        );
         return eval.throw(ev, msg);
     }
     const iv = arg(args, 1);
     const i = eval.to_integer_strict(&ev.o, iv) orelse {
-        if (value.to_number(&ev.o, iv) != null) return eval.throw_at_caller(ev, "bad argument #2 to 'sub' (number has no integer representation)");
-        const msg = try std.fmt.allocPrint(ev.arena, "bad argument #2 to 'sub' (number expected, got {s})", .{value.type_name(iv)});
+        if (value.to_number(&ev.o, iv) != null) return eval.throw_at_caller(
+            ev,
+            "bad argument #2 to 'sub' (number has no integer representation)",
+        );
+        const msg = try ev.arena.print(
+            "bad argument #2 to 'sub' (number expected, got {s})",
+            .{value.type_name(iv)},
+        );
         return eval.throw_at_caller(ev, msg);
     };
     var j: i64 = -1;
     const jv = arg(args, 2);
     if (jv.kind != .nil) {
         j = eval.to_integer_strict(&ev.o, jv) orelse {
-            const msg = try std.fmt.allocPrint(ev.arena, "bad argument #3 to 'sub' (number expected, got {s})", .{value.type_name(jv)});
+            const msg = try ev.arena.print(
+                "bad argument #3 to 'sub' (number expected, got {s})",
+                .{value.type_name(jv)},
+            );
             return eval.throw_at_caller(ev, msg);
         };
     }
@@ -267,8 +296,14 @@ fn case_map(ev: *Eval, args: []const Value, comptime op: CaseOp) Error![]const V
     var text: []const u8 = undefined;
     if (s.kind == .string and s.n > MIB) {
         if (s.n > STRING_MAX) {
-            const msg = try std.fmt.allocPrint(ev.arena, "string.{s}: the text is {s}, over the {s} it takes; work on parts: {s}", .{
-                @tagName(op), try host.size_text(ev, s.n), try host.size_text(ev, STRING_MAX), try host.parts_hint(ev, s.n),
+            const msg = try ev.arena.print("string.{s}: the text is {s}, over the {s} it takes; " ++
+                "work on parts: {s}", .{
+                @tagName(op),                 try host.size_text(ev, s.n),
+                try host.size_text(
+                    ev,
+                    STRING_MAX,
+                ),
+                try host.parts_hint(ev, s.n),
             });
             return eval.throw(ev, msg);
         }
@@ -353,7 +388,10 @@ fn lib_utf8_len(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     const sv = arg(args, 0);
     if (sv.kind == .string and sv.n > MIB) return eval.throw(ev, "string limit (1 MiB)");
     if (sv.kind != .string and sv.kind != .int and sv.kind != .float) {
-        const msg = try std.fmt.allocPrint(ev.arena, "attempt to get length of a {s} value (local 's')", .{value.type_name(sv)});
+        const msg = try ev.arena.print(
+            "attempt to get length of a {s} value (local 's')",
+            .{value.type_name(sv)},
+        );
         return eval.throw_at_caller(ev, msg);
     }
     var buf: TextBuf = undefined;
@@ -364,12 +402,22 @@ fn lib_utf8_len(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     const len: i64 = @intCast(s.len);
     const posi = utf8_pos(i, len);
     const posj = utf8_pos(j, len);
-    if (!(1 <= posi and posi - 1 <= len)) return eval.throw_at_caller(ev, "bad argument #2 to 'len' (initial position out of bounds)");
-    if (posj > len) return eval.throw_at_caller(ev, "bad argument #3 to 'len' (final position out of bounds)");
+    if (!(1 <= posi and posi - 1 <= len)) return eval.throw_at_caller(
+        ev,
+        "bad argument #2 to 'len' (initial position out of bounds)",
+    );
+    if (posj > len) return eval.throw_at_caller(
+        ev,
+        "bad argument #3 to 'len' (final position out of bounds)",
+    );
     var n: i64 = 0;
     var p: usize = @intCast(posi - 1);
     while (@as(i64, @intCast(p)) < posj) {
-        const d = utf8_decode(s, p, !lax) orelse return lib.ret2(ev, NIL, value.int_value(@intCast(p + 1)));
+        const d = utf8_decode(s, p, !lax) orelse return lib.ret2(
+            ev,
+            NIL,
+            value.int_value(@intCast(p + 1)),
+        );
         p += d.size;
         n += 1;
     }
@@ -378,6 +426,7 @@ fn lib_utf8_len(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 
 /// lutf8lib.c luaO_utf8esc: the bytes of x in the end of buf.
 fn utf8_encode(buf: *[8]u8, x: u32) []const u8 {
+    assert(x <= UTF8_MAX);
     if (x < 0x80) {
         buf[7] = @intCast(x);
         return buf[7..];
@@ -385,13 +434,13 @@ fn utf8_encode(buf: *[8]u8, x: u32) []const u8 {
     var n: usize = 1;
     var mfb: u32 = 0x3f;
     var xx = x;
-    while (true) {
+    for (0..UTF8_CONTINUATION_BYTES_MAX) |_| {
         buf[8 - n] = @intCast(0x80 | (xx & 0x3f));
         n += 1;
         xx >>= 6;
         mfb >>= 1;
         if (xx <= mfb) break;
-    }
+    } else unreachable;
     buf[8 - n] = @truncate((~mfb << 1) | xx);
     return buf[8 - n ..];
 }
@@ -401,7 +450,12 @@ fn lib_utf8_char(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value 
     var out: std.ArrayList(u8) = try .initCapacity(ev.arena, args.len);
     for (0..args.len) |i| {
         const c = try lib.check_int(ev, args, i, "char");
-        if (@as(u64, @bitCast(c)) > UTF8_MAX) return lib.arg_error(ev, i, "char", "value out of range");
+        if (@as(u64, @bitCast(c)) > UTF8_MAX) return lib.arg_error(
+            ev,
+            i,
+            "char",
+            "value out of range",
+        );
         var buf: [8]u8 = undefined;
         try out.appendSlice(ev.arena, utf8_encode(&buf, @intCast(c)));
     }
@@ -427,13 +481,22 @@ fn lib_codepoint(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value 
     const pose: i64 = if (j >= 0) str_end(j, s.len) else str_start(j, s.len);
     const lax = value.truthy(arg(args, 3));
     if (posi < 1) return lib.arg_error(ev, 1, "rawcodepoint", "out of bounds");
-    if (pose > @as(i64, @intCast(s.len))) return lib.arg_error(ev, 2, "rawcodepoint", "out of bounds");
+    if (pose > @as(i64, @intCast(s.len))) return lib.arg_error(
+        ev,
+        2,
+        "rawcodepoint",
+        "out of bounds",
+    );
     if (posi > pose) return &.{};
     var out: std.ArrayList(Value) = .empty;
     var p: usize = @intCast(posi - 1);
     const end: usize = @intCast(pose);
     while (p < end) {
-        const d = utf8_decode(s, p, !lax) orelse return eval.rt_error(ev, eval.current_line(ev), "invalid UTF-8 code");
+        const d = utf8_decode(s, p, !lax) orelse return eval.rt_error(
+            ev,
+            eval.current_line(ev),
+            "invalid UTF-8 code",
+        );
         try out.append(ev.arena, value.int_value(d.r));
         p += d.size;
     }
@@ -451,7 +514,9 @@ fn lib_utf8_offset(ev: *Eval, args: []const Value, f: FuncId) Error![]const Valu
     const nv = arg(args, 1);
     if (sv.kind == .string and nv.kind == .int) {
         // The wrapping abs of the smallest integer is itself (negative): not over the limit
-        const big = nv.u.i > ARGUMENT_MAX or (nv.u.i < -ARGUMENT_MAX and nv.u.i != std.math.minInt(i64));
+        const big = nv.u.i > ARGUMENT_MAX or (nv.u.i < -ARGUMENT_MAX and nv.u.i != std.math.minInt(
+            i64,
+        ));
         if (sv.n > MIB or big) return eval.throw(ev, "UTF-8 work limit");
     }
     var buf: TextBuf = undefined;
@@ -461,13 +526,22 @@ fn lib_utf8_offset(ev: *Eval, args: []const Value, f: FuncId) Error![]const Valu
     const defi: i64 = if (n >= 0) 1 else ls + 1;
     var i = try lib.opt_int(ev, args, 2, "rawoffset", defi);
     if (i < 0) i = if (0 -% i <= ls) ls + i + 1 else 0;
-    if (!(1 <= i and i - 1 <= ls)) return lib.arg_error(ev, 2, "rawoffset", "position out of bounds");
+    if (!(1 <= i and i - 1 <= ls)) return lib.arg_error(
+        ev,
+        2,
+        "rawoffset",
+        "position out of bounds",
+    );
     var posi = i - 1;
     if (n == 0) {
         while (posi > 0 and is_cont(s, posi)) posi -= 1;
         return lib.ret1(ev, value.int_value(posi + 1));
     }
-    if (is_cont(s, posi)) return eval.rt_error(ev, eval.current_line(ev), "initial position is a continuation byte");
+    if (is_cont(s, posi)) return eval.rt_error(
+        ev,
+        eval.current_line(ev),
+        "initial position is a continuation byte",
+    );
     if (n < 0) {
         while (n < 0 and posi > 0) {
             posi -= 1;
@@ -498,7 +572,11 @@ fn codes_step(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         while (p < s.len and s[p] & 0xC0 == 0x80) p += 1;
     }
     if (p >= s.len) return lib.ret1(ev, NIL);
-    const d = utf8_decode(s, p, true) orelse return eval.rt_error(ev, eval.current_line(ev), "invalid UTF-8 code");
+    const d = utf8_decode(s, p, true) orelse return eval.rt_error(
+        ev,
+        eval.current_line(ev),
+        "invalid UTF-8 code",
+    );
     return lib.ret2(ev, value.int_value(@intCast(p + 1)), value.int_value(d.r));
 }
 

@@ -29,6 +29,7 @@ const Command = enum {
     @"net-relay",
     update,
     @"--version",
+    @"--trust",
 };
 
 pub fn main(os_init: std.process.Init) !u8 {
@@ -49,7 +50,8 @@ pub fn main(os_init: std.process.Init) !u8 {
     const err = &stderr_file.interface;
     defer err.flush() catch |flush_err| std.log.debug("main: stderr: {t}", .{flush_err});
     // Every command but --version opens a store; --version still reports the library.
-    const asks_version = args.len == 2 and std.meta.stringToEnum(Command, args[1]) == .@"--version";
+    var command = if (args.len > 1) std.meta.stringToEnum(Command, args[1]) else null;
+    const asks_version = args.len == 2 and command == .@"--version";
     const sqlite = ymir_server.sqlite;
     if (!asks_version and !sqlite.library_supported()) {
         try err.print("ymir-server: SQLite {s} is too old: " ++
@@ -62,19 +64,22 @@ pub fn main(os_init: std.process.Init) !u8 {
     }
     // `--trust DIR` first records DIR's working tree as trusted, then runs the command, if any.
     var first: usize = 1;
-    if (args.len >= 2 and std.mem.eql(u8, args[1], "--trust")) {
+    if (command == .@"--trust") {
         const code = try ymir_server.settings.trust.run(init, args[2..], err);
         if (code != 0 or args.len == 3) return code;
         first = 3;
+        command = if (args.len > first) std.meta.stringToEnum(Command, args[first]) else null;
     }
-    const command = if (args.len >= first + 1) std.meta.stringToEnum(Command, args[first]) else null;
-    if (command == null or (command == .@"--version" and args.len != first + 1)) {
+    if (command == null or command == .@"--trust" or
+        (command == .@"--version" and args.len != first + 1))
+    {
         try out.writeAll(USAGE);
         return 2;
     }
     const rest = args[first + 1 ..];
     const providers = ymir_server.providers.cli;
     switch (command.?) {
+        .@"--trust" => unreachable,
         .script => return ymir_server.script.run(init, rest, out, err),
         .@"fake-provider" => return providers.fake_provider(init, rest, out, err),
         .@"provider-check" => return providers.provider_check(init, rest, out, err),

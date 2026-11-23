@@ -22,7 +22,12 @@ const SPACE = " \t";
 
 /// The skills seen from `work`, then from `home`, sorted by name; an empty folder gives none
 /// (`work` of an untrusted working tree). Each value is allocated in `arena`.
-pub fn list(arena: std.mem.Allocator, io: std.Io, work: []const u8, home: []const u8) ![]protocol.SkillInfo {
+pub fn list(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    work: []const u8,
+    home: []const u8,
+) ![]protocol.SkillInfo {
     var catalog: Catalog = .{ .arena = arena, .io = io };
     var folder = work;
     const levels: usize = if (work.len > 0) LEVELS_MAX else 0;
@@ -54,13 +59,21 @@ const Catalog = struct {
     fn add(catalog: *Catalog, name: []const u8, description: []const u8, path: []const u8) !bool {
         const entry = try catalog.seen.getOrPut(catalog.arena, name);
         if (entry.found_existing) return false;
-        try catalog.skills.append(catalog.arena, .{ .name = name, .description = description, .path = path, .on = true });
+        try catalog.skills.append(
+            catalog.arena,
+            .{ .name = name, .description = description, .path = path, .on = true },
+        );
         return true;
     }
 
     /// Null: no file at `path` (most folders have none), or a file that does not read (logged).
     fn read(catalog: *Catalog, path: []const u8) ?[]const u8 {
-        return std.Io.Dir.cwd().readFileAlloc(catalog.io, path, catalog.arena, .limited(FILE_BYTES_MAX)) catch |err| switch (err) {
+        return std.Io.Dir.cwd().readFileAlloc(
+            catalog.io,
+            path,
+            catalog.arena,
+            .limited(FILE_BYTES_MAX),
+        ) catch |err| switch (err) {
             error.FileNotFound => null,
             else => {
                 std.log.warn("skills: {s} did not read: {t}", .{ path, err });
@@ -78,14 +91,18 @@ const Catalog = struct {
     }
 
     fn scan_folders(catalog: *Catalog, folder: []const u8) !void {
-        for (FOLDERS) |sub| try catalog.scan(try std.fs.path.join(catalog.arena, &.{ folder, sub[0], sub[1] }), 0);
+        for (FOLDERS) |sub| try catalog.scan(
+            try std.fs.path.join(catalog.arena, &.{ folder, sub[0], sub[1] }),
+            0,
+        );
     }
 
     fn scan(catalog: *Catalog, folder: []const u8, depth: u32) !void {
         if (depth > DEPTH_MAX) return;
         const index = try std.fs.path.join(catalog.arena, &.{ folder, INDEX });
         if (catalog.read(index)) |text| {
-            if (std.mem.eql(u8, try field(catalog.arena, text, "ymir-group"), "true")) return catalog.scan_group(folder, index, text);
+            if (std.mem.eql(u8, try field(catalog.arena, text, "ymir-group"), "true"))
+                return catalog.scan_group(folder, index, text);
         }
         var dir = std.Io.Dir.cwd().openDir(catalog.io, folder, .{ .iterate = true }) catch return;
         defer dir.close(catalog.io);
@@ -93,16 +110,28 @@ const Catalog = struct {
         while (catalog.next_entry(&iterator)) |entry| {
             if (entry.kind == .directory) {
                 if (entry.name[0] == '.' or std.mem.eql(u8, entry.name, "node_modules")) continue;
-                try catalog.scan(try std.fs.path.join(catalog.arena, &.{ folder, entry.name }), depth + 1);
+                try catalog.scan(
+                    try std.fs.path.join(catalog.arena, &.{ folder, entry.name }),
+                    depth + 1,
+                );
             } else if (std.mem.eql(u8, entry.name, INDEX)) {
                 const text = catalog.read(index) orelse continue;
                 const name = try field(catalog.arena, text, "name");
-                _ = try catalog.add(if (name.len > 0) name else std.fs.path.basename(folder), try field(catalog.arena, text, "description"), index);
+                _ = try catalog.add(
+                    if (name.len > 0) name else std.fs.path.basename(folder),
+                    try field(catalog.arena, text, "description"),
+                    index,
+                );
             }
         }
     }
 
-    fn scan_group(catalog: *Catalog, folder: []const u8, index: []const u8, text: []const u8) !void {
+    fn scan_group(
+        catalog: *Catalog,
+        folder: []const u8,
+        index: []const u8,
+        text: []const u8,
+    ) !void {
         if (std.mem.eql(u8, try field(catalog.arena, text, "ymir-off"), "true")) return;
         const named = try field(catalog.arena, text, "name");
         const group = if (named.len > 0) named else std.fs.path.basename(folder);
@@ -111,7 +140,7 @@ const Catalog = struct {
         while (subs.next()) |sub| {
             const path = try std.fs.path.join(catalog.arena, &.{ folder, sub, INDEX });
             const sub_text = catalog.read(path) orelse continue;
-            const name = try std.fmt.allocPrint(catalog.arena, "{s}/{s}", .{ group, sub });
+            const name = try catalog.arena.print("{s}/{s}", .{ group, sub });
             _ = try catalog.add(name, try field(catalog.arena, sub_text, "description"), path);
         }
     }
@@ -125,10 +154,12 @@ pub fn field(arena: std.mem.Allocator, text: []const u8, key: []const u8) ![]con
     var lines = std.mem.splitScalar(u8, text[3..][0..end], '\n');
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, SPACE ++ "\r");
-        if (!std.mem.startsWith(u8, line, key) or line.len <= key.len or line[key.len] != ':') continue;
+        if (!std.mem.startsWith(u8, line, key) or line.len <= key.len or
+            line[key.len] != ':') continue;
         const value = std.mem.trim(u8, line[key.len + 1 ..], SPACE);
         const style = std.mem.trimEnd(u8, value, "+-");
-        if (value.len > 0 and !std.mem.eql(u8, style, ">") and !std.mem.eql(u8, style, "|")) return std.mem.trim(u8, value, "\"'");
+        if (value.len > 0 and !std.mem.eql(u8, style, ">") and
+            !std.mem.eql(u8, style, "|")) return std.mem.trim(u8, value, "\"'");
         var parts: std.ArrayList(u8) = .empty;
         while (lines.next()) |next_raw| {
             const next = std.mem.trimEnd(u8, next_raw, "\r");
@@ -146,7 +177,11 @@ pub fn field(arena: std.mem.Allocator, text: []const u8, key: []const u8) ![]con
 /// A SKILL.md's text after its frontmatter, trimmed.
 pub fn body(text: []const u8) []const u8 {
     if (!std.mem.startsWith(u8, text, "---")) return std.mem.trim(u8, text, " \t\r\n");
-    const end = std.mem.find(u8, text[3..], "\n---") orelse return std.mem.trim(u8, text, " \t\r\n");
+    const end = std.mem.find(
+        u8,
+        text[3..],
+        "\n---",
+    ) orelse return std.mem.trim(u8, text, " \t\r\n");
     var rest = text[3 + end + 4 ..];
     // The rest of the closing `---` line.
     if (std.mem.findScalar(u8, rest, '\n')) |newline| {
@@ -157,9 +192,17 @@ pub fn body(text: []const u8) []const u8 {
 
 /// The text that loads a skill into the model's context: its name, its file, the folder that
 /// its references are relative to, and its body. In `arena`.
-pub fn load_text(arena: std.mem.Allocator, name: []const u8, path: []const u8, file: []const u8) error{OutOfMemory}![]const u8 {
+pub fn load_text(
+    arena: std.mem.Allocator,
+    name: []const u8,
+    path: []const u8,
+    file: []const u8,
+) error{OutOfMemory}![]const u8 {
     const folder = std.fs.path.dirname(path) orelse ".";
-    return std.fmt.allocPrint(arena, "<skill name=\"{s}\" location=\"{s}\">\nReferences are relative to {s}.\n\n{s}\n</skill>", .{ name, path, folder, body(file) });
+    return arena.print(
+        "<skill name=\"{s}\" location=\"{s}\">\nReferences are relative to {s}.\n\n{s}\n</skill>",
+        .{ name, path, folder, body(file) },
+    );
 }
 
 const testing = std.testing;
@@ -173,7 +216,8 @@ test "skills field: plain, quoted, folded and missing values" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const text = "---\nname: 'one'\ndescription: >-\n  first line\n\n  second line\nnames: x\n---\nbody\nname: body\n";
+    const text = "---\nname: 'one'\ndescription: >-\n  first line\n\n  second line\nnames: x\n" ++
+        "---\nbody\nname: body\n";
     try testing.expectEqualStrings("one", try field(arena, text, "name"));
     try testing.expectEqualStrings("first line second line", try field(arena, text, "description"));
     try testing.expectEqualStrings("x", try field(arena, text, "names"));
@@ -187,7 +231,11 @@ test "skills load text: the body after the frontmatter, with the name, the file 
     const arena = arena_state.allocator();
     try testing.expectEqualStrings("BODY\nmore", body("---\nname: x\n---\n\nBODY\nmore\n"));
     try testing.expectEqualStrings("plain", body("  plain\n"));
-    try testing.expectEqualStrings("<skill name=\"x\" location=\"/s/x/SKILL.md\">\nReferences are relative to /s/x.\n\nBODY\n</skill>", try load_text(arena, "x", "/s/x/SKILL.md", "---\nname: x\n---\nBODY\n"));
+    try testing.expectEqualStrings(
+        "<skill name=\"x\" location=\"/s/x/SKILL.md\">\nReferences are relative to /s/x.\n\n" ++
+            "BODY\n</skill>",
+        try load_text(arena, "x", "/s/x/SKILL.md", "---\nname: x\n---\nBODY\n"),
+    );
 }
 
 test "skills list: project folders up to .git, then home; the nearer name wins; groups; hidden and deep folders skipped" {
@@ -200,17 +248,45 @@ test "skills list: project folders up to .git, then home; the nearer name wins; 
     // Above the repository root: not listed.
     try put(tmp.dir, ".ymir/skills/above/SKILL.md", "---\nname: above\n---\n");
     try tmp.dir.createDirPath(testing.io, "repo/.git");
-    try put(tmp.dir, "repo/.ymir/skills/near/SKILL.md", "---\nname: same\ndescription: the project's\n---\n");
-    try put(tmp.dir, "repo/work/.agents/skills/plain/SKILL.md", "---\ndescription: \"no name\"\n---\n");
+    try put(
+        tmp.dir,
+        "repo/.ymir/skills/near/SKILL.md",
+        "---\nname: same\ndescription: the project's\n---\n",
+    );
+    try put(
+        tmp.dir,
+        "repo/work/.agents/skills/plain/SKILL.md",
+        "---\ndescription: \"no name\"\n---\n",
+    );
     try put(tmp.dir, "repo/work/.agents/skills/.hidden/SKILL.md", "---\nname: hidden\n---\n");
-    try put(tmp.dir, "repo/work/.agents/skills/node_modules/x/SKILL.md", "---\nname: module\n---\n");
+    try put(
+        tmp.dir,
+        "repo/work/.agents/skills/node_modules/x/SKILL.md",
+        "---\nname: module\n---\n",
+    );
     try put(tmp.dir, "repo/work/.agents/skills/a/b/c/d/SKILL.md", "---\nname: four\n---\n");
     try put(tmp.dir, "repo/work/.agents/skills/a/b/c/d/e/SKILL.md", "---\nname: five\n---\n");
-    try put(tmp.dir, "home/.ymir/skills/far/SKILL.md", "---\nname: same\ndescription: the home's\n---\n");
-    try put(tmp.dir, "home/.agents/skills/kit/SKILL.md", "---\nname: kit\nymir-group: true\nymir-skills: one missing\n---\n");
-    try put(tmp.dir, "home/.agents/skills/kit/one/SKILL.md", "---\nname: ignored\ndescription: sub one\n---\n");
+    try put(
+        tmp.dir,
+        "home/.ymir/skills/far/SKILL.md",
+        "---\nname: same\ndescription: the home's\n---\n",
+    );
+    try put(
+        tmp.dir,
+        "home/.agents/skills/kit/SKILL.md",
+        "---\nname: kit\nymir-group: true\nymir-skills: one missing\n---\n",
+    );
+    try put(
+        tmp.dir,
+        "home/.agents/skills/kit/one/SKILL.md",
+        "---\nname: ignored\ndescription: sub one\n---\n",
+    );
     try put(tmp.dir, "home/.agents/skills/kit/inner/SKILL.md", "---\nname: inner\n---\n");
-    try put(tmp.dir, "home/.agents/skills/off/SKILL.md", "---\nymir-group: true\nymir-off: true\nymir-skills: s\n---\n");
+    try put(
+        tmp.dir,
+        "home/.agents/skills/off/SKILL.md",
+        "---\nymir-group: true\nymir-off: true\nymir-skills: s\n---\n",
+    );
     try put(tmp.dir, "home/.agents/skills/off/s/SKILL.md", "---\nname: s\n---\n");
 
     const work = try std.fs.path.join(arena, &.{ base, "repo", "work" });
@@ -223,10 +299,16 @@ test "skills list: project folders up to .git, then home; the nearer name wins; 
     }
     try testing.expectEqualStrings("four;kit;kit/one;plain;same;", names.items);
     try testing.expectEqualStrings("sub one", skills[2].description);
-    try testing.expectEqualStrings(try std.fs.path.join(arena, &.{ home, ".agents", "skills", "kit", "one", "SKILL.md" }), skills[2].path);
+    try testing.expectEqualStrings(try std.fs.path.join(
+        arena,
+        &.{ home, ".agents", "skills", "kit", "one", "SKILL.md" },
+    ), skills[2].path);
     try testing.expectEqualStrings("no name", skills[3].description);
     try testing.expectEqualStrings("the project's", skills[4].description);
-    try testing.expectEqualStrings(try std.fs.path.join(arena, &.{ base, "repo", ".ymir", "skills", "near", "SKILL.md" }), skills[4].path);
+    try testing.expectEqualStrings(try std.fs.path.join(
+        arena,
+        &.{ base, "repo", ".ymir", "skills", "near", "SKILL.md" },
+    ), skills[4].path);
 
     // No home: the project's skills only.
     try testing.expectEqual(@as(usize, 3), (try list(arena, testing.io, work, "")).len);

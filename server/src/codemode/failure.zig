@@ -10,7 +10,7 @@ const Writer = std.Io.Writer;
 const ast_module = @import("../lua/ast.zig");
 const Ast = ast_module.Ast;
 const model_text = @import("../harness/model_text.zig");
-const prerun = @import("../policy/prerun.zig");
+const ProtectedCall = @import("name_check.zig").ProtectedCall;
 const catalog_module = @import("catalog.zig");
 const Helper = @import("helpers.zig").Helper;
 const trace_module = @import("trace.zig");
@@ -26,7 +26,35 @@ pub const FILES_SHOWN: u32 = 4;
 pub const STMT_TEXT_MAX: u32 = 100;
 
 /// The global helpers that only read: a statement with only these is counted, not listed.
-const READS: std.EnumSet(Helper) = .initMany(&.{ .read_lines, .around, .region, .outline, .refs, .where, .read_all, .read_json, .jsonl, .tail, .wait_for, .procs, .stacks, .git, .git_data, .search, .lessons, .query, .me, .parent, .children, .siblings, .db, .transcript, .decisions });
+const READS: std.EnumSet(Helper) = .initMany(
+    &.{
+        .read_lines,
+        .around,
+        .region,
+        .outline,
+        .refs,
+        .where,
+        .read_all,
+        .read_json,
+        .jsonl,
+        .tail,
+        .wait_for,
+        .procs,
+        .stacks,
+        .git,
+        .git_data,
+        .search,
+        .lessons,
+        .query,
+        .me,
+        .parent,
+        .children,
+        .siblings,
+        .db,
+        .transcript,
+        .decisions,
+    },
+);
 
 /// What the calls of a statement do. The order matters: a statement takes the largest.
 pub const Effect = enum(u8) { none, read, write };
@@ -107,7 +135,11 @@ pub const Failure = struct {
 /// functions it calls or passes on. A catalog tool takes the tool's effect, a helper its kind,
 /// a pure library function none, and a callee the script does not name (a parameter, a call's
 /// value, an unknown global or method) counts as one with effects.
-pub fn statements(arena: Allocator, ast: *const Ast, catalog: catalog_module.Catalog) Allocator.Error![]const Stmt {
+pub fn statements(
+    arena: Allocator,
+    ast: *const Ast,
+    catalog: catalog_module.Catalog,
+) Allocator.Error![]const Stmt {
     if (ast.body == 0) return &.{};
     return statements_of(arena, ast, ast.span_ids(ast.get(ast.body, .list)), catalog);
 }
@@ -122,7 +154,11 @@ pub fn statements_of(
     const nodes = ast.nodes.slice();
     const lines = nodes.items(.line);
     const out = try arena.alloc(Stmt, ids.len);
-    for (ids, out) |id, *st| st.* = .{ .line = @intCast(@max(lines[id], 0)), .head = "", .effect = .none };
+    for (ids, out) |id, *st| st.* = .{
+        .line = @intCast(@max(lines[id], 0)),
+        .head = "",
+        .effect = .none,
+    };
     const spans = ast.top_spans.items;
     for (out, 0..) |*st, i| {
         // A statement's own bytes when the parse kept them; else its lines up to the next one.
@@ -311,7 +347,7 @@ const Walk = struct {
         if (target != 0) return walk.body(target);
         if (callee.kind == .global and callee.a == 0) {
             const name = ast.name_text(callee.name);
-            if (std.mem.eql(u8, name, "pcall") or std.mem.eql(u8, name, "xpcall")) {
+            if (std.meta.stringToEnum(ProtectedCall, name) != null) {
                 // pcall(f, ...) runs f: f's class is the call's.
                 if (args.len == 0) return;
                 const first = ast.full(args[0]);
@@ -333,7 +369,8 @@ const Walk = struct {
                 const library = ast.name_text(table.name);
                 if (std.mem.eql(u8, library, "tools")) {
                     const key = ast.str_text(@intCast(callee.v));
-                    return effect_of(walk.catalog, .{ .name = key, .native = true });
+                    const tool = walk.catalog.find(key) orelse return .write;
+                    return if (tool.effect == .read) .read else .write;
                 }
                 if (walk.global_fn[table.name] != 0) return .write;
                 return if (PURE_LIBRARIES.has(library)) .none else .write;
@@ -342,10 +379,15 @@ const Walk = struct {
                 if (callee.a != 0) return .write;
                 const name = ast.name_text(callee.name);
                 if (PURE_GLOBALS.has(name)) return .none;
-                const known = std.meta.stringToEnum(Helper, name) != null or
-                    std.mem.eql(u8, name, "lsp") or std.mem.eql(u8, name, "revert");
-                if (!known) return .write;
-                return effect_of(walk.catalog, .{ .name = name, .native = false });
+                const Builtin = enum { lsp, revert };
+                if (std.meta.stringToEnum(Builtin, name)) |builtin| return switch (builtin) {
+                    .lsp => .read,
+                    .revert => .write,
+                };
+                const helper = std.meta.stringToEnum(Helper, name) orelse return .write;
+                if (trace_module.ENTRIES.contains(helper)) return .write;
+                if (READS.contains(helper)) return .read;
+                return .none;
             },
             else => return .write,
         }
@@ -467,19 +509,6 @@ fn holds_always(ast: *const Ast, id: u32) bool {
     return false;
 }
 
-fn effect_of(catalog: catalog_module.Catalog, callee: prerun.Callee) Effect {
-    if (callee.native) {
-        const tool = catalog.find(callee.name) orelse return .write;
-        return if (tool.effect == .read) .read else .write;
-    }
-    if (std.mem.eql(u8, callee.name, "lsp")) return .read;
-    if (std.mem.eql(u8, callee.name, "revert")) return .write;
-    const helper = std.meta.stringToEnum(Helper, callee.name) orelse return .none;
-    if (trace_module.ENTRIES.contains(helper)) return .write;
-    if (READS.contains(helper)) return .read;
-    return .none;
-}
-
 /// The index of the last statement that starts at or before `line`.
 pub fn stmt_at(stmts: []const Stmt, line: u32) ?usize {
     var low: usize = 0;
@@ -522,7 +551,7 @@ fn head(arena: Allocator, source: []const u8, line: u32, next: u32) Allocator.Er
         text = text[0..n];
         cut = true;
     }
-    if (cut) return std.fmt.allocPrint(arena, "{s}…", .{text});
+    if (cut) return arena.print("{s}…", .{text});
     return text;
 }
 
@@ -560,7 +589,10 @@ pub fn render(w: *Writer, f: Failure) Writer.Error!void {
             try model_text.raw(w, c.what);
         }
     } else {
-        try w.print("the script failed at line {d} after {d} {s}", .{ f.stopped, f.calls.len, plural(f.calls.len, "call", "calls") });
+        try w.print(
+            "the script failed at line {d} after {d} {s}",
+            .{ f.stopped, f.calls.len, plural(f.calls.len, "call", "calls") },
+        );
     }
     try w.print("; {d} ok", .{ok});
     if (ok_reads > 0) try w.print(" ({d} read-only)", .{ok_reads});
@@ -597,7 +629,10 @@ pub fn render(w: *Writer, f: Failure) Writer.Error!void {
             try w.print("\n  {d},", .{st.line});
             try model_text.raw(w, st.head);
         }
-        if (k < effects) try w.print("\nshown: {d} of {d} statements with effects", .{ k, effects });
+        if (k < effects) try w.print(
+            "\nshown: {d} of {d} statements with effects",
+            .{ k, effects },
+        );
     }
     if (f.edited.len > 0) {
         try w.writeAll("\nedits in place: ");
@@ -605,7 +640,10 @@ pub fn render(w: *Writer, f: Failure) Writer.Error!void {
             if (i > 0) try w.writeAll(", ");
             try w.writeAll(path);
         }
-        if (f.edited.len > FILES_SHOWN) try w.print(" and {d} more files", .{f.edited.len - FILES_SHOWN});
+        if (f.edited.len > FILES_SHOWN) try w.print(
+            " and {d} more files",
+            .{f.edited.len - FILES_SHOWN},
+        );
         try w.writeAll(" (applied: a retry must not redo them)");
     }
 }
@@ -621,14 +659,26 @@ const SITE_TEXT_MAX: usize = 100;
 const SITE_TEXT_KEPT: usize = 97;
 
 /// The helpers that make one call each: a site of their own name.
-const ONE_CALL = std.StaticStringMap(void).initComptime(.{ .{"git"}, .{"git_data"}, .{"read_all"}, .{"read_json"} });
+const ONE_CALL = std.StaticStringMap(void).initComptime(
+    .{ .{"git"}, .{"git_data"}, .{"read_all"}, .{"read_json"} },
+);
 /// The words after which the order of the calls cannot be told from the source: a branch, a
 /// loop, a function, or a helper that makes many calls.
 const MANY = std.StaticStringMap(void).initComptime(.{
-    .{"for"},         .{"while"},     .{"repeat"}, .{"function"}, .{"goto"},         .{"if"},         .{"and"},
-    .{"or"},          .{"pcall"},     .{"xpcall"}, .{"around"},   .{"replace_all"},  .{"edit_files"}, .{"tests"},
-    .{"headless"},    .{"steps"},     .{"gate"},   .{"jsonl"},    .{"wait_workers"}, .{"wait_mail"},  .{"worker_start"},
-    .{"plan_create"}, .{"step_done"}, .{"claim"},  .{"check"},
+    .{"for"},          .{"while"},     .{"repeat"},       .{"function"},    .{"goto"},      .{"if"},
+    .{"and"},          .{"or"},        .{"pcall"},        .{"xpcall"},      .{"around"},
+    .{
+        "replace_all",
+    },
+    .{"edit_files"},   .{"tests"},     .{"headless"},     .{"steps"},       .{"gate"},
+    .{
+        "jsonl",
+    },
+    .{"wait_workers"}, .{"wait_mail"}, .{"worker_start"}, .{"plan_create"}, .{"step_done"},
+    .{
+        "claim",
+    },
+    .{"check"},
 });
 
 fn is_word(c: u8) bool {
@@ -700,7 +750,7 @@ pub fn call_sites(arena: Allocator, code: []const u8) Allocator.Error!?[]const S
         if (whole.len > SITE_TEXT_MAX) {
             var kept: usize = SITE_TEXT_KEPT;
             while (kept > 0 and (whole[kept] & 0xC0) == 0x80) kept -= 1;
-            text = try std.fmt.allocPrint(arena, "{s}…", .{whole[0..kept]});
+            text = try arena.print("{s}…", .{whole[0..kept]});
         }
         try sites.append(arena, .{ .name = name, .text = text });
         i = end;
@@ -724,7 +774,14 @@ fn names_call(err: []const u8, name: []const u8) bool {
 /// failed, so a retry sends only them; "" when that is not known. `started`: the calls the
 /// script made; `tool_failed`: the last of them raised the error, else `err` may be one call's
 /// argument error raised before it was made. At most `shown` calls, then "; N more".
-pub fn not_run_line(arena: Allocator, code: []const u8, err: []const u8, started: usize, tool_failed: bool, shown: usize) Allocator.Error![]const u8 {
+pub fn not_run_line(
+    arena: Allocator,
+    code: []const u8,
+    err: []const u8,
+    started: usize,
+    tool_failed: bool,
+    shown: usize,
+) Allocator.Error![]const u8 {
     assert(shown > 0);
     const sites = (try call_sites(arena, code)) orelse return "";
     if (started > sites.len) return "";
@@ -766,7 +823,9 @@ test "codemode failure: a failed call names its line; ok edits are listed and in
         .{ .line = 4, .head = "tools.write{path=\"c.txt\"}", .effect = .write },
         .{ .line = 5, .head = "text(tools.read{path=\"d\"})", .effect = .read },
     };
-    const text = try rendered(.{ .failed = 3, .calls = &calls, .not_run = &not_run, .stopped = 3, .edited = &.{"b.txt"} });
+    const text = try rendered(
+        .{ .failed = 3, .calls = &calls, .not_run = &not_run, .stopped = 3, .edited = &.{"b.txt"} },
+    );
     defer testing.allocator.free(text);
     try testing.expectEqualStrings(
         \\summary: call 3 failed (line 3): read none.txt; 2 ok (1 read-only); 2 not run (1 read-only)
@@ -780,7 +839,9 @@ test "codemode failure: a failed call names its line; ok edits are listed and in
 
 test "codemode failure: the script's own error names the line and the count of calls" {
     const calls = [_]Call{.{ .name = "bash", .what = "", .failed = false }};
-    const text = try rendered(.{ .failed = 0, .calls = &calls, .not_run = &.{}, .stopped = 2, .edited = &.{} });
+    const text = try rendered(
+        .{ .failed = 0, .calls = &calls, .not_run = &.{}, .stopped = 2, .edited = &.{} },
+    );
     defer testing.allocator.free(text);
     try testing.expectEqualStrings(
         \\summary: the script failed at line 2 after 1 call; 1 ok; 0 not run
@@ -794,12 +855,30 @@ test "codemode failure: past the limits the rows and the files end with a count"
     for (&calls) |*c| c.* = .{ .name = "edit", .what = "x", .failed = false };
     calls[calls.len - 1].failed = true;
     var not_run: [NOT_RUN_SHOWN + 1]Stmt = undefined;
-    for (&not_run, 0..) |*st, i| st.* = .{ .line = @intCast(10 + i), .head = "w()", .effect = .write };
-    const text = try rendered(.{ .failed = calls.len, .calls = &calls, .not_run = &not_run, .stopped = 9, .edited = &.{ "a", "b", "c", "d", "e" } });
+    for (&not_run, 0..) |*st, i| st.* = .{
+        .line = @intCast(10 + i),
+        .head = "w()",
+        .effect = .write,
+    };
+    const text = try rendered(
+        .{
+            .failed = calls.len,
+            .calls = &calls,
+            .not_run = &not_run,
+            .stopped = 9,
+            .edited = &.{ "a", "b", "c", "d", "e" },
+        },
+    );
     defer testing.allocator.free(text);
     try testing.expect(std.mem.find(u8, text, "\nshown: 16 of 17 calls with effects\n") != null);
     try testing.expect(std.mem.find(u8, text, "\nshown: 8 of 9 statements with effects\n") != null);
-    try testing.expect(std.mem.endsWith(u8, text, "edits in place: a, b, c, d and 1 more files (applied: a retry must not redo them)"));
+    try testing.expect(
+        std.mem.endsWith(
+            u8,
+            text,
+            "edits in place: a, b, c, d and 1 more files (applied: a retry must not redo them)",
+        ),
+    );
 }
 
 test "codemode failure: a statement's head is its first line, cut with a mark" {
@@ -819,7 +898,11 @@ test "codemode failure: call sites of a straight-line script; a loop or a helper
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const sites = (try call_sites(a, "local r = tools.read{path='a(b'}\ntext(r)\ntools.mcp__ymir__edit {path='x'} git{}\nx.git(1)")).?;
+    const sites = (try call_sites(
+        a,
+        "local r = tools.read{path='a(b'}\ntext(r)\ntools.mcp__ymir__edit {path='x'} " ++
+            "git{}\nx.git(1)",
+    )).?;
     try testing.expectEqual(3, sites.len);
     try testing.expectEqualStrings("read", sites[0].name);
     try testing.expectEqualStrings("tools.read{path='a(b'}", sites[0].text);
@@ -829,7 +912,10 @@ test "codemode failure: call sites of a straight-line script; a loop or a helper
     try testing.expectEqual(null, try call_sites(a, "for i = 1, 2 do tools.read{path=i} end"));
     try testing.expectEqual(null, try call_sites(a, "tools.read{path='a'} check{}"));
     // A comment or a string that names a call is no site.
-    try testing.expectEqual(0, (try call_sites(a, "-- tools.read{path='a'}\nlocal s = 'tools.read{}'")).?.len);
+    try testing.expectEqual(
+        0,
+        (try call_sites(a, "-- tools.read{path='a'}\nlocal s = 'tools.read{}'")).?.len,
+    );
     const xs: [100]u8 = @splat('x');
     const long = (try call_sites(a, "tools.write{content='" ++ xs ++ "'}")).?;
     try testing.expectEqualStrings("tools.write{content='" ++ xs[0..76] ++ "…", long[0].text);
@@ -840,15 +926,37 @@ test "codemode failure: the did-not-run line after a tool error, after an argume
     defer arena.deinit();
     const a = arena.allocator();
     const code = "tools.read{path='a'}\ntools.write{path='b'}\ngit{}";
-    try testing.expectEqualStrings("did not run: tools.write{path='b'}; git{}", try not_run_line(a, code, "x", 1, true, 8));
+    try testing.expectEqualStrings(
+        "did not run: tools.write{path='b'}; git{}",
+        try not_run_line(a, code, "x", 1, true, 8),
+    );
     // The argument error of the next call, with and without its place and its table.
-    try testing.expectEqualStrings("did not run: git{}", try not_run_line(a, code, "write: missing required field", 1, false, 8));
-    try testing.expectEqualStrings("did not run: git{}", try not_run_line(a, code, "[string \"codemode\"]:2: tools.write: the arguments are a table", 1, false, 8));
+    try testing.expectEqualStrings(
+        "did not run: git{}",
+        try not_run_line(a, code, "write: missing required field", 1, false, 8),
+    );
+    try testing.expectEqualStrings(
+        "did not run: git{}",
+        try not_run_line(
+            a,
+            code,
+            "[string \"codemode\"]:2: tools.write: the arguments are a table",
+            1,
+            false,
+            8,
+        ),
+    );
     // Another error: the calls after it are not known.
     try testing.expectEqualStrings("", try not_run_line(a, code, "boom", 1, false, 8));
     // The last call failed: nothing after it.
     try testing.expectEqualStrings("", try not_run_line(a, code, "x", 3, true, 8));
-    try testing.expectEqualStrings("did not run: tools.write{path='b'}; 1 more", try not_run_line(a, code, "x", 1, true, 1));
+    try testing.expectEqualStrings(
+        "did not run: tools.write{path='b'}; 1 more",
+        try not_run_line(a, code, "x", 1, true, 1),
+    );
     // A loop: the order is not known.
-    try testing.expectEqualStrings("", try not_run_line(a, "for i = 1, 2 do tools.read{path=i} end", "x", 1, true, 8));
+    try testing.expectEqualStrings(
+        "",
+        try not_run_line(a, "for i = 1, 2 do tools.read{path=i} end", "x", 1, true, 8),
+    );
 }

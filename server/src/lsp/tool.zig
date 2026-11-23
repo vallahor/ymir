@@ -19,7 +19,10 @@ const Kind = client_module.Kind;
 
 pub const NAME = "lsp";
 
-pub const DESCRIPTION = "Navigate before reading or editing: definition (docs, body at path:line), references (callers, uses), hover (types, docs), symbols (outline of path), diagnostics (the server's errors and warnings of path). symbol: the name (its line with line=); without a symbol, line and column (1-based) give the place.";
+pub const DESCRIPTION = "Navigate before reading or editing: definition (docs, body at " ++
+    "path:line), references (callers, uses), hover (types, docs), symbols (outline of path), " ++
+    "diagnostics (the server's errors and warnings of path). symbol: the name (its line with " ++
+    "line=); without a symbol, line and column (1-based) give the place.";
 
 pub const SCHEMA =
     \\{"type":"object","required":["action","path"],"properties":{"action":{"type":"string","enum":["definition","references","hover","symbols","diagnostics"]},"path":{"type":"string"},"line":{"type":"integer","description":"1-based (default: the symbol's first use)"},"symbol":{"type":"string"},"column":{"type":"integer","description":"1-based, without symbol"}}}
@@ -41,7 +44,8 @@ const Args = struct {
     column: u32 = 0,
 };
 
-const USAGE = "lsp{action=\"definition\"|\"references\"|\"hover\"|\"symbols\"|\"diagnostics\", path=\"src/a.zig\", symbol=\"name\", line=12, column=5}";
+const USAGE = "lsp{action=\"definition\"|\"references\"|\"hover\"|\"symbols\"|\"diagnostics\", " ++
+    "path=\"src/a.zig\", symbol=\"name\", line=12, column=5}";
 
 pub const LspTool = struct {
     client: *Client,
@@ -49,16 +53,36 @@ pub const LspTool = struct {
     table: *const languages.Table,
 
     /// One call: `args_json` as the model wrote it. `structured`: details hold the rows.
-    pub fn call(tool: *LspTool, arena: Allocator, args_json: []const u8, structured: bool) Allocator.Error!Result {
-        const args = std.json.parseFromSliceLeaky(Args, arena, args_json, .{}) catch |err| switch (err) {
+    pub fn call(
+        tool: *LspTool,
+        arena: Allocator,
+        args_json: []const u8,
+        structured: bool,
+    ) Allocator.Error!Result {
+        const args = std.json.parseFromSliceLeaky(
+            Args,
+            arena,
+            args_json,
+            .{},
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return failure(try std.fmt.allocPrint(arena, "lsp: the arguments do not fit ({t}); {s}", .{ err, USAGE })),
+            else => return failure(
+                try arena.print("lsp: the arguments do not fit ({t}); {s}", .{ err, USAGE }),
+            ),
         };
         const kind = std.meta.stringToEnum(Kind, args.action) orelse {
-            return failure(try std.fmt.allocPrint(arena, "lsp: unknown action {s}; {s}", .{ args.action, USAGE }));
+            return failure(
+                try arena.print("lsp: unknown action {s}; {s}", .{ args.action, USAGE }),
+            );
         };
         if (args.path.len == 0) return failure("lsp: a path is required; " ++ USAGE);
-        const answer = try tool.client.ask(arena, tool.table, .{ .kind = kind, .path = args.path, .line = args.line, .symbol = args.symbol, .column = args.column });
+        const answer = try tool.client.ask(arena, tool.table, .{
+            .kind = kind,
+            .path = args.path,
+            .line = args.line,
+            .symbol = args.symbol,
+            .column = args.column,
+        });
         if (answer.failed) return failure(answer.text);
         const details = if (structured) try std.json.Stringify.valueAlloc(arena, .{
             .text = answer.text,
@@ -74,11 +98,24 @@ pub const LspTool = struct {
         return .{ .context = tool, .references = semantic_references };
     }
 
-    fn semantic_references(context: *anyopaque, arena: Allocator, path: []const u8, line: u32, name: []const u8) Allocator.Error!query.SemanticAnswer {
+    fn semantic_references(
+        context: *anyopaque,
+        arena: Allocator,
+        path: []const u8,
+        line: u32,
+        name: []const u8,
+    ) Allocator.Error!query.SemanticAnswer {
         const tool: *LspTool = @ptrCast(@alignCast(context));
-        const answer = try tool.client.ask(arena, tool.table, .{ .kind = .references, .path = path, .line = line, .symbol = name, .within_ns = query.SEMANTIC_WAIT_NS });
+        const answer = try tool.client.ask(arena, tool.table, .{
+            .kind = .references,
+            .path = path,
+            .line = line,
+            .symbol = name,
+            .within_ns = query.SEMANTIC_WAIT_NS,
+        });
         if (answer.source == .server and !answer.failed) {
-            if (answer.items.len == 0) return .{ .status = .empty, .detail = "the language server found no references" };
+            if (answer.items.len == 0)
+                return .{ .status = .empty, .detail = "the language server found no references" };
             const rows = try arena.alloc(query.SemanticRow, answer.items.len);
             for (answer.items, rows) |item, *row| row.* = .{ .path = item.path, .line = item.line };
             return .{ .status = .confirmed, .rows = rows };
@@ -86,7 +123,11 @@ pub const LspTool = struct {
         // The first line of a fallback or a failure says why the server did not answer.
         const end = std.mem.findScalar(u8, answer.text, '\n') orelse answer.text.len;
         const first = answer.text[0..end];
-        const why = if (answer.reason.len > 0) answer.reason else std.mem.trimEnd(u8, if (std.mem.startsWith(u8, first, "lsp: ")) first["lsp: ".len..] else first, ".");
+        const why = if (answer.reason.len > 0) answer.reason else std.mem.trimEnd(
+            u8,
+            if (std.mem.startsWith(u8, first, "lsp: ")) first["lsp: ".len..] else first,
+            ".",
+        );
         return .{ .status = switch (answer.outcome) {
             .answered, .failed => .@"error",
             .unavailable => .unavailable,
@@ -128,7 +169,13 @@ pub const LspCatalog = struct {
         const tools = try gpa.alloc(Tool, inner_tools.len + 1);
         @memcpy(tools[0..inner_tools.len], inner_tools);
         tools[inner_tools.len] = TOOL;
-        var out: LspCatalog = .{ .gpa = gpa, .inner = inner, .tool = tool, .tools = tools, .slots = undefined };
+        var out: LspCatalog = .{
+            .gpa = gpa,
+            .inner = inner,
+            .tool = tool,
+            .tools = tools,
+            .slots = undefined,
+        };
         for (&out.slots) |*slot| slot.* = .{ .memory = .init(gpa) };
         return out;
     }
@@ -148,7 +195,13 @@ pub const LspCatalog = struct {
         return lsp_catalog.tools;
     }
 
-    fn start(context: *anyopaque, name: []const u8, args_json: []const u8, structured: bool, stop: *const std.atomic.Value(bool)) catalog_module.StartError!CallId {
+    fn start(
+        context: *anyopaque,
+        name: []const u8,
+        args_json: []const u8,
+        structured: bool,
+        stop: *const std.atomic.Value(bool),
+    ) catalog_module.StartError!CallId {
         const lsp_catalog: *LspCatalog = @ptrCast(@alignCast(context));
         if (!std.mem.eql(u8, name, NAME)) {
             const id = try lsp_catalog.inner.start(name, args_json, structured, stop);

@@ -149,9 +149,8 @@ fn sift_up(self: *Timers, start: u32) void {
 fn sift_down(self: *Timers, start: u32) void {
     const len: u32 = @intCast(self.heap.items.len);
     var position = start;
-    while (true) {
+    while (position < @divFloor(len, 2)) {
         const left = position * 2 + 1;
-        if (left >= len) break;
         var child = left;
         if (left + 1 < len and self.less(left + 1, left)) child = left + 1;
         if (!self.less(child, position)) break;

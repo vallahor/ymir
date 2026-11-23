@@ -5,7 +5,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const paths = @import("../platform/paths.zig");
-const host_module = @import("host.zig");
+const Host = @import("host.zig");
 const consent = @import("consent.zig");
 
 const USAGE =
@@ -45,7 +45,10 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *Writer, err: 
         count += 1;
     }
     if (count == 0) return usage(err, "no action");
-    const action = std.meta.stringToEnum(Action, positional[0]) orelse return usage(err, "unknown action");
+    const action = std.meta.stringToEnum(
+        Action,
+        positional[0],
+    ) orelse return usage(err, "unknown action");
     const wanted: usize = switch (action) {
         .inspect => 1,
         .install, .trust, .enable, .disable => 2,
@@ -58,18 +61,24 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *Writer, err: 
     };
     const current = try paths.real_path(arena, io, ".");
     const folders = try paths.native_folders(arena, init.environ_map);
-    const layout = try paths.state_layout(arena, .native, folders, paths.state_override(state_flag, init.environ_map), current);
+    const layout = try paths.state_layout(
+        arena,
+        .native,
+        folders,
+        paths.state_override(state_flag, init.environ_map),
+        current,
+    );
     std.Io.Dir.cwd().createDirPath(io, layout.root) catch {
         try err.print("plugin: the state folder {s} cannot be made\n", .{layout.root});
         return 1;
     };
-    var host: host_module.Host = try .init(init.gpa, io, .{
-        .plugins_dir = try layout.file(arena, .native, host_module.PLUGINS_FOLDER),
+    var host: Host = try .init(init.gpa, io, .{
+        .plugins_dir = try layout.file(arena, .native, Host.PLUGINS_FOLDER),
         .store_path = try layout.file(arena, .native, consent.STORE_FILE),
         .root = root,
     });
     defer host.deinit();
-    var refused: host_module.Diagnostics = .{};
+    var refused: Host.Diagnostics = .{};
     const result = switch (action) {
         .install => host.install(arena, positional[1], &refused),
         .trust => host.set(arena, positional[1], .trust, &refused),
@@ -84,7 +93,10 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *Writer, err: 
     result catch |failure| switch (failure) {
         error.OutOfMemory => return error.OutOfMemory,
         else => |refusal| {
-            try err.print("plugin {t}: {s}\n", .{ action, try host_module.describe(arena, refusal, refused) });
+            try err.print("plugin {t}: {s}\n", .{
+                action,
+                try Host.describe(arena, refusal, refused),
+            });
             return 1;
         },
     };

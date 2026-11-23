@@ -248,10 +248,15 @@ pub fn record_len(kind: NodeKind) u32 {
 pub const Nodes = std.MultiArrayList(Node).Slice;
 
 /// Field f of node id (0 or an empty span: its kind has none). `ids` holds the records.
-pub fn field(nodes: Nodes, ids: []const u32, id: NodeId, comptime f: Field) @FieldType(Full, @tagName(f)) {
+pub fn field(nodes: Nodes, ids: []const u32, id: NodeId, comptime f: Field) @FieldType(
+    Full,
+    @tagName(f),
+) {
     const T = @FieldType(Full, @tagName(f));
     switch (f) {
-        .kind, .op, .flags, .line => return nodes.items(@field(std.MultiArrayList(Node).Field, @tagName(f)))[id],
+        .kind, .op, .flags, .line => return nodes.items(
+            @field(std.MultiArrayList(Node).Field, @tagName(f)),
+        )[id],
         else => {},
     }
     const d = nodes.items(.data)[id];
@@ -407,7 +412,12 @@ pub const Ast = struct {
     }
 
     /// Sets field f of node id; its kind has the field (a 0 value may go to a field it has not).
-    pub fn set(ast: *Ast, id: NodeId, comptime f: Field, value: @FieldType(Full, @tagName(f))) void {
+    pub fn set(
+        ast: *Ast,
+        id: NodeId,
+        comptime f: Field,
+        value: @FieldType(Full, @tagName(f)),
+    ) void {
         assert(id != 0);
         const T = @FieldType(Full, @tagName(f));
         const nodes = ast.nodes.slice();
@@ -581,7 +591,10 @@ test "ast nodes: each field of each kind keeps its value, and records do not ove
                     try std.testing.expectEqual(seed, got.start);
                     try std.testing.expectEqual(if (at == .one) 1 else seed + 1, got.len);
                 } else if (T == u64) {
-                    try std.testing.expectEqual(if (at == .wide) @as(u64, seed) << 40 | seed else seed, got);
+                    try std.testing.expectEqual(
+                        if (at == .wide) @as(u64, seed) << 40 | seed else seed,
+                        got,
+                    );
                 } else {
                     try std.testing.expectEqual(seed, got);
                 }

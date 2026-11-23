@@ -44,7 +44,12 @@ pub fn check(arena: Allocator, tree: *const Ast, tools: []const Tool) Allocator.
 }
 
 /// `check` of the nodes from `first` (the statements of a streamed run not run yet).
-pub fn check_from(arena: Allocator, tree: *const Ast, first: u32, tools: []const Tool) Allocator.Error!?[]const u8 {
+pub fn check_from(
+    arena: Allocator,
+    tree: *const Ast,
+    first: u32,
+    tools: []const Tool,
+) Allocator.Error!?[]const u8 {
     const defined = try name_check.defined_of(arena, tree);
     const protected = try name_check.protected_of(arena, tree);
     var problems: std.ArrayList([]const u8) = .empty;
@@ -59,7 +64,11 @@ pub fn check_from(arena: Allocator, tree: *const Ast, first: u32, tools: []const
         if (i > 0) try text.append(arena, '\n');
         try text.appendSlice(arena, problem);
     }
-    if (problems.items.len > PROBLEMS_SHOWN) try text.print(arena, "\n{d} more problems", .{problems.items.len - PROBLEMS_SHOWN});
+    if (problems.items.len > PROBLEMS_SHOWN) try text.print(
+        arena,
+        "\n{d} more problems",
+        .{problems.items.len - PROBLEMS_SHOWN},
+    );
     return text.items;
 }
 
@@ -68,7 +77,11 @@ const Field = struct { key: []const u8, value: NodeId };
 
 /// The named fields of the table of a call's one argument; null: no table, or a table with a
 /// positional item or a computed key (its shape is dynamic). A field set to nil is absent.
-fn literal_fields(arena: Allocator, tree: *const Ast, call: ast_module.Full) Allocator.Error!?[]const Field {
+fn literal_fields(
+    arena: Allocator,
+    tree: *const Ast,
+    call: ast_module.Full,
+) Allocator.Error!?[]const Field {
     const args = tree.span_ids(call.list);
     if (args.len == 0) return null;
     const table = tree.full(args[0]);
@@ -88,10 +101,17 @@ fn literal_fields(arena: Allocator, tree: *const Ast, call: ast_module.Full) All
 }
 
 /// The problems of one call, each with its line prefix.
-fn call_problems(arena: Allocator, tree: *const Ast, id: NodeId, defined: *const name_check.Defined, tools: []const Tool, problems: *std.ArrayList([]const u8)) Allocator.Error!void {
+fn call_problems(
+    arena: Allocator,
+    tree: *const Ast,
+    id: NodeId,
+    defined: *const name_check.Defined,
+    tools: []const Tool,
+    problems: *std.ArrayList([]const u8),
+) Allocator.Error!void {
     const node = tree.full(id);
     assert(node.kind == .call);
-    const prefix = try std.fmt.allocPrint(arena, "[string \"codemode\"]:{d}: ", .{node.line});
+    const prefix = try arena.print("[string \"codemode\"]:{d}: ", .{node.line});
     if (name_check.tools_field(tree, node.a)) |name| {
         if (defined.has("tools")) return;
         if (defined.has(try std.mem.concat(arena, u8, &.{ "tools.", name }))) return;
@@ -125,7 +145,11 @@ fn tool_of(tools: []const Tool, name: []const u8) ?Tool {
 /// The unknown fields of a helper with named fields, as its run refuses them: one meant for
 /// another field names the fix; a typo of a field is taken at run time. `expect` is a field of
 /// every call. null: none.
-fn helper_problem(arena: Allocator, helper: helpers.Helper, fields: []const Field) Allocator.Error!?[]const u8 {
+fn helper_problem(
+    arena: Allocator,
+    helper: helpers.Helper,
+    fields: []const Field,
+) Allocator.Error!?[]const u8 {
     const valid = helpers.SPECS.get(helper).fields orelse return null;
     var meant: std.ArrayList([]const u8) = .empty;
     var unknown: std.ArrayList([]const u8) = .empty;
@@ -137,21 +161,41 @@ fn helper_problem(arena: Allocator, helper: helpers.Helper, fields: []const Fiel
             if (m.helper == helper and std.mem.eql(u8, m.field, field.key)) break m.fix;
         } else "";
         if (fix.len > 0) {
-            try meant.append(arena, try std.fmt.allocPrint(arena, "unknown field {s} (did you mean {s}?)", .{ field.key, fix }));
+            try meant.append(
+                arena,
+                try arena.print("unknown field {s} (did you mean {s}?)", .{ field.key, fix }),
+            );
         } else {
-            try unknown.append(arena, try std.mem.concat(arena, u8, &.{ "unknown field ", field.key }));
+            try unknown.append(
+                arena,
+                try std.mem.concat(arena, u8, &.{ "unknown field ", field.key }),
+            );
         }
     }
     if (meant.items.len + unknown.items.len == 0) return null;
     std.mem.sort([]const u8, unknown.items, {}, text_less);
     try meant.appendSlice(arena, unknown.items);
-    return try std.fmt.allocPrint(arena, "{s}: {s}; fields: {s}", .{ @tagName(helper), try std.mem.join(arena, "; ", meant.items), try std.mem.join(arena, ", ", valid) });
+    return try arena.print(
+        "{s}: {s}; fields: {s}",
+        .{
+            @tagName(helper),
+            try std.mem.join(arena, "; ", meant.items),
+            try std.mem.join(arena, ", ", valid),
+        },
+    );
 }
 
 /// The problems of a strict tool's literal fields, as its field check at run time raises them
 /// (tool_fields.zig), and each literal of a type its schema does not take. The tools with an
 /// intent fix (plan, the one that refuses unknown fields) never come here.
-fn tool_problems(arena: Allocator, tree: *const Ast, tool: Tool, fields: []const Field, prefix: []const u8, problems: *std.ArrayList([]const u8)) Allocator.Error!void {
+fn tool_problems(
+    arena: Allocator,
+    tree: *const Ast,
+    tool: Tool,
+    fields: []const Field,
+    prefix: []const u8,
+    problems: *std.ArrayList([]const u8),
+) Allocator.Error!void {
     const schema = try helpers.schema_fields(arena, tool.schema_json) orelse return;
     var have: std.StringHashMapUnmanaged(void) = .empty;
     var unknown: std.ArrayList([]const u8) = .empty;
@@ -167,7 +211,13 @@ fn tool_problems(arena: Allocator, tree: *const Ast, tool: Tool, fields: []const
         const want = tool_fields.typo_of(k, schema.names, schema.required, false);
         if (want.len == 0) continue;
         if (have.contains(want)) {
-            try found.append(arena, try std.fmt.allocPrint(arena, "unknown field {s} (did you mean {s}? it is given too)", .{ k, want }));
+            try found.append(
+                arena,
+                try arena.print(
+                    "unknown field {s} (did you mean {s}? it is given too)",
+                    .{ k, want },
+                ),
+            );
         } else {
             try have.put(arena, want, {});
         }
@@ -176,20 +226,37 @@ fn tool_problems(arena: Allocator, tree: *const Ast, tool: Tool, fields: []const
         if (have.contains(k)) continue;
         const choices = try tool_fields.choices_of(arena, schema, k);
         try found.append(arena, if (choices.len > 0)
-            try std.fmt.allocPrint(arena, "{s} is required ({s})", .{ k, choices })
+            try arena.print("{s} is required ({s})", .{ k, choices })
         else
             try std.mem.concat(arena, u8, &.{ k, " is required" }));
     }
     if (found.items.len > 0) {
-        try problems.append(arena, try std.fmt.allocPrint(arena, "{s}tools.{s}: {s}; fields: {s}", .{ prefix, tool.name, try std.mem.join(arena, "; ", found.items), try std.mem.join(arena, ", ", schema.names) }));
+        try problems.append(
+            arena,
+            try arena.print(
+                "{s}tools.{s}: {s}; fields: {s}",
+                .{
+                    prefix,
+                    tool.name,
+                    try std.mem.join(arena, "; ", found.items),
+                    try std.mem.join(arena, ", ", schema.names),
+                },
+            ),
+        );
     }
     var types: std.ArrayList([]const u8) = .empty;
     for (fields) |field| {
         const want = schema_type(schema, field.key) orelse continue;
         const got = literal_type(tree.nodes.items(.kind)[field.value]) orelse continue;
         if (!wrong_type(want, got)) continue;
-        const article = if (std.mem.eql(u8, want, "integer") or std.mem.eql(u8, want, "array") or std.mem.eql(u8, want, "object")) "an" else "a";
-        try types.append(arena, try std.fmt.allocPrint(arena, "{s}tools.{s}: {s} must be {s} {s}, not a {s}", .{ prefix, tool.name, field.key, article, want, @tagName(got) }));
+        const article = switch (want) {
+            .integer, .array, .object => "an",
+            .string, .number, .boolean => "a",
+        };
+        try types.append(arena, try arena.print(
+            "{s}tools.{s}: {s} must be {s} {s}, not a {s}",
+            .{ prefix, tool.name, field.key, article, @tagName(want), @tagName(got) },
+        ));
     }
     std.mem.sort([]const u8, types.items, {}, text_less);
     try problems.appendSlice(arena, types.items);
@@ -208,21 +275,21 @@ fn literal_type(kind: ast_module.NodeKind) ?LiteralType {
     };
 }
 
+const SchemaType = enum { string, integer, number, boolean, array, object };
+
 /// The one schema type of field k ("string", "integer", ...); null: none or several.
-fn schema_type(schema: helpers.SchemaFields, k: []const u8) ?[]const u8 {
+fn schema_type(schema: helpers.SchemaFields, k: []const u8) ?SchemaType {
     const property = schema.properties.get(k) orelse return null;
     if (property != .object) return null;
     const t = property.object.get("type") orelse return null;
     if (t != .string) return null;
-    return t.string;
+    return std.meta.stringToEnum(SchemaType, t.string);
 }
 
 /// A literal of type `got` cannot be a value of the schema type `want`. A number may be a
 /// string field (the call sends its text), and a string a number field (a tool reads "12").
-fn wrong_type(want: []const u8, got: LiteralType) bool {
-    const Want = enum { string, integer, number, boolean, array, object };
-    const w = std.meta.stringToEnum(Want, want) orelse return false;
-    return switch (w) {
+fn wrong_type(want: SchemaType, got: LiteralType) bool {
+    return switch (want) {
         .string, .integer, .number => got == .table or got == .boolean,
         .boolean => got != .boolean,
         .array, .object => got != .table,
@@ -241,14 +308,20 @@ fn text_less(_: void, a: []const u8, b: []const u8) bool {
 }
 
 const testing = std.testing;
-const Parser = @import("../lua/parser.zig").Parser;
+const Parser = @import("../lua/parser.zig");
 
 /// A strict tool: mode is required and has choices; limit is an integer and paths an array.
 const TOOLS = [_]Tool{
     .{ .name = "probe", .description = "", .schema_json =
     \\{"type":"object","properties":{"mode":{"enum":["a","b"]},"path":{"type":"string"},"limit":{"type":"integer"},"paths":{"type":"array"},"on":{"type":"boolean"}},"required":["mode"]}
     , .effect = .read, .strict = true },
-    .{ .name = "loose", .description = "", .schema_json = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}", .effect = .read },
+    .{
+        .name = "loose",
+        .description = "",
+        .schema_json = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"r" ++
+            "equired\":[\"path\"]}",
+        .effect = .read,
+    },
 };
 
 fn check_source(arena: Allocator, parser: *Parser, source: []const u8) !?[]const u8 {
@@ -264,11 +337,24 @@ test "codemode static check: an unknown field of a helper refuses the script" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const u = (try check_source(arena, &parser, "local x = 1\ntail{path='a', nn=3}")).?;
-    try testing.expectEqualStrings("[string \"codemode\"]:2: tail: unknown field nn; fields: path, n, match, regex", u);
+    try testing.expectEqualStrings(
+        "[string \"codemode\"]:2: tail: unknown field nn; fields: path, n, match, regex",
+        u,
+    );
     // known fields, expect, a computed argument and a positional helper pass
-    try testing.expectEqual(@as(?[]const u8, null), try check_source(arena, &parser, "tail{path='a', n=3, expect='any'} local t = {zz=1} tail(t) pick({zz=1}, 'a')"));
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try check_source(
+            arena,
+            &parser,
+            "tail{path='a', n=3, expect='any'} local t = {zz=1} tail(t) pick({zz=1}, 'a')",
+        ),
+    );
     // a local named like a helper is no helper call
-    try testing.expectEqual(@as(?[]const u8, null), try check_source(arena, &parser, "local function tail(t) return t end tail{zz=1}"));
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try check_source(arena, &parser, "local function tail(t) return t end tail{zz=1}"),
+    );
 }
 
 test "codemode static check: tools.NAME and async are left to the name check" {
@@ -279,9 +365,15 @@ test "codemode static check: tools.NAME and async are left to the name check" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     // A read of tools.NAME that is no tool gives nil.
-    try testing.expectEqual(@as(?[]const u8, null), try check_source(arena, &parser, "print(type(tools.reed))"));
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try check_source(arena, &parser, "print(type(tools.reed))"),
+    );
     // async and await are plain names.
-    try testing.expectEqual(@as(?[]const u8, null), try check_source(arena, &parser, "local async = 1 print(async) await(async)"));
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try check_source(arena, &parser, "local async = 1 print(async) await(async)"),
+    );
 }
 
 test "codemode static check: the literal fields of a strict tool" {
@@ -292,17 +384,50 @@ test "codemode static check: the literal fields of a strict tool" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     // A missing required field names its choices.
-    try testing.expectEqualStrings("[string \"codemode\"]:1: tools.probe: mode is required (a, b); fields: limit, mode, on, path, paths", (try check_source(arena, &parser, "tools.probe{path='x'}")).?);
+    try testing.expectEqualStrings(
+        "[string \"codemode\"]:1: tools.probe: mode is required (a, b); fields: limit, mode, " ++
+            "on, path, paths",
+        (try check_source(arena, &parser, "tools.probe{path='x'}")).?,
+    );
     // A typo of a field given too.
-    try testing.expectEqualStrings("[string \"codemode\"]:1: tools.probe: unknown field pth (did you mean path? it is given too); fields: limit, mode, on, path, paths", (try check_source(arena, &parser, "tools.probe{mode='a', path='x', pth='y'}")).?);
+    try testing.expectEqualStrings(
+        "[string \"codemode\"]:1: tools.probe: unknown field pth (did you mean path? it is " ++
+            "given too); fields: limit, mode, on, path, paths",
+        (try check_source(arena, &parser, "tools.probe{mode='a', path='x', pth='y'}")).?,
+    );
     // A typo of an absent field is taken; an unknown field is dropped with a note at run time.
-    try testing.expectEqual(@as(?[]const u8, null), try check_source(arena, &parser, "tools.probe{mdoe='a', zz=1, expect='any'}"));
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try check_source(arena, &parser, "tools.probe{mdoe='a', zz=1, expect='any'}"),
+    );
     // A literal of a type the schema does not take; a number for a string field is its text.
-    try testing.expectEqualStrings("[string \"codemode\"]:1: tools.probe: limit must be an integer, not a boolean\n[string \"codemode\"]:1: tools.probe: on must be a boolean, not a string\n[string \"codemode\"]:1: tools.probe: paths must be an array, not a string", (try check_source(arena, &parser, "tools.probe{mode='a', path=5, limit=true, paths='a', on='yes'}")).?);
-    // Every problem of the script goes into one error, a line each; the client prefix names the tool.
-    try testing.expectEqualStrings("[string \"codemode\"]:1: tools.probe: mode is required (a, b); fields: limit, mode, on, path, paths\n[string \"codemode\"]:2: tools.probe: limit must be an integer, not a table", (try check_source(arena, &parser, "tools.probe{}\ntools.mcp__ymir__probe{mode='b', limit={}}")).?);
+    try testing.expectEqualStrings(
+        "[string \"codemode\"]:1: tools.probe: limit must be an integer, not a boolean\n[string " ++
+            "\"codemode\"]:1: tools.probe: on must be a boolean, not a string\n[string " ++
+            "\"codemode\"]:1: tools.probe: paths must be an array, not a string",
+        (try check_source(
+            arena,
+            &parser,
+            "tools.probe{mode='a', path=5, limit=true, paths='a', on='yes'}",
+        )).?,
+    );
+    // Every problem of the script goes into one error, a line each; the client prefix names the
+    // tool.
+    try testing.expectEqualStrings(
+        "[string \"codemode\"]:1: tools.probe: mode is required (a, b); fields: limit, mode, " ++
+            "on, path, paths\n[string \"codemode\"]:2: tools.probe: limit must be an integer, " ++
+            "not a table",
+        (try check_source(
+            arena,
+            &parser,
+            "tools.probe{}\ntools.mcp__ymir__probe{mode='b', limit={}}",
+        )).?,
+    );
     // A tool that is not strict is not checked.
-    try testing.expectEqual(@as(?[]const u8, null), try check_source(arena, &parser, "tools.loose{}"));
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try check_source(arena, &parser, "tools.loose{}"),
+    );
 }
 
 test "codemode static check: a dynamic shape, pcall and a name the script assigns are skipped" {
@@ -313,13 +438,33 @@ test "codemode static check: a dynamic shape, pcall and a name the script assign
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     // A dynamic value: its type is known only at run time.
-    try testing.expectEqual(@as(?[]const u8, null), try check_source(arena, &parser, "local v = true tools.probe{mode='a', limit=v}"));
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try check_source(arena, &parser, "local v = true tools.probe{mode='a', limit=v}"),
+    );
     // A positional item and a computed key.
-    try testing.expectEqual(@as(?[]const u8, null), try check_source(arena, &parser, "tools.probe{'a'} local k = 'mode' tools.probe{[k]='a'} tail{'a', zz=1}"));
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try check_source(
+            arena,
+            &parser,
+            "tools.probe{'a'} local k = 'mode' tools.probe{[k]='a'} tail{'a', zz=1}",
+        ),
+    );
     // A call under pcall: the script catches its error.
-    try testing.expectEqual(@as(?[]const u8, null), try check_source(arena, &parser, "pcall(function() tools.probe{} tail{zz=1} end)"));
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try check_source(arena, &parser, "pcall(function() tools.probe{} tail{zz=1} end)"),
+    );
     // A name the script assigns is its own.
-    try testing.expectEqual(@as(?[]const u8, null), try check_source(arena, &parser, "tools.probe = print tools.probe{} tail = print tail{zz=1}"));
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try check_source(
+            arena,
+            &parser,
+            "tools.probe = print tools.probe{} tail = print tail{zz=1}",
+        ),
+    );
 }
 
 test "codemode static check: an unknown helper field meant for another field names the fix" {
@@ -330,8 +475,25 @@ test "codemode static check: an unknown helper field meant for another field nam
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const git = (try check_source(arena, &parser, "git{diff=true, zz=1}")).?;
-    try testing.expect(std.mem.startsWith(u8, git, "[string \"codemode\"]:1: git: unknown field diff (did you mean hunks=true?); unknown field zz; fields: base, rev,"));
+    try testing.expect(
+        std.mem.startsWith(
+            u8,
+            git,
+            "[string \"codemode\"]:1: git: unknown field diff (did you mean hunks=true?); " ++
+                "unknown field zz; fields: base, rev,",
+        ),
+    );
     const staged = (try check_source(arena, &parser, "git{staged=true}")).?;
-    try testing.expect(std.mem.find(u8, staged, "unknown field staged (did you mean tools.bash{command=\"git diff --cached\"}?)") != null);
-    try testing.expectEqualStrings("[string \"codemode\"]:1: tests: unknown field test (did you mean names?); fields: packages, names, seconds", (try check_source(arena, &parser, "tests{test='a'}")).?);
+    try testing.expect(
+        std.mem.find(
+            u8,
+            staged,
+            "unknown field staged (did you mean tools.bash{command=\"git diff --cached\"}?)",
+        ) != null,
+    );
+    try testing.expectEqualStrings(
+        "[string \"codemode\"]:1: tests: unknown field test (did you mean names?); fields: " ++
+            "packages, names, seconds",
+        (try check_source(arena, &parser, "tests{test='a'}")).?,
+    );
 }

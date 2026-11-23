@@ -191,7 +191,11 @@ fn glm(id: []const u8, name: []const u8, base_url: []const u8, key_env: []const 
         .wire = .chat,
         .key_env = key_env,
         .quirks = .{ .glm = true, .images = .glm_vision },
-        .flags = .{ .effort_levels = false, .thinking_in_history = true, .effort_cache_safe = .not_applicable },
+        .flags = .{
+            .effort_levels = false,
+            .thinking_in_history = true,
+            .effort_cache_safe = .not_applicable,
+        },
     };
 }
 
@@ -242,7 +246,11 @@ pub const ParseError = codec.DecodeError || error{ DescriptorTooLarge, InvalidDe
 /// A descriptor from its JSON form (the members of `Descriptor`, `quirks` and `flags` with
 /// their defaults). Strings live in the arena. The custom wire needs a plugin, so it is
 /// refused here.
-pub fn parse_json(arena: std.mem.Allocator, text: []const u8, diagnostic: ?*codec.Diagnostic) ParseError!Descriptor {
+pub fn parse_json(
+    arena: std.mem.Allocator,
+    text: []const u8,
+    diagnostic: ?*codec.Diagnostic,
+) ParseError!Descriptor {
     if (text.len > JSON_BYTES_MAX) return error.DescriptorTooLarge;
     const descriptor = try codec.decode(Descriptor, arena, text, diagnostic);
     try validate(&descriptor);
@@ -256,7 +264,11 @@ pub fn validate(descriptor: *const Descriptor) error{InvalidDescriptor}!void {
         if (!ok) return error.InvalidDescriptor;
     }
     const url = descriptor.base_url;
-    const scheme_ok = std.mem.startsWith(u8, url, "https://") or std.mem.startsWith(u8, url, "http://");
+    const scheme_ok = std.mem.startsWith(
+        u8,
+        url,
+        "https://",
+    ) or std.mem.startsWith(u8, url, "http://");
     if (!scheme_ok) return error.InvalidDescriptor;
     if (std.mem.endsWith(u8, url, "/")) return error.InvalidDescriptor;
     if (descriptor.wire == .custom) return error.InvalidDescriptor;
@@ -277,12 +289,14 @@ const testing = std.testing;
 test "providers descriptor: built-ins are valid and unique" {
     for (&BUILT_IN, 0..) |*descriptor, index| {
         try validate(descriptor);
-        for (BUILT_IN[index + 1 ..]) |other| try testing.expect(!std.mem.eql(u8, descriptor.id, other.id));
+        for (BUILT_IN[index + 1 ..]) |other|
+            try testing.expect(!std.mem.eql(u8, descriptor.id, other.id));
     }
     try testing.expectEqual(Wire.anthropic, find("anthropic").?.wire);
     try testing.expect(find("anthropic").?.flags.keepwarm);
     // Keepwarm only where the provider caches with explicit marks.
-    for (BUILT_IN) |descriptor| if (descriptor.flags.keepwarm) try testing.expectEqual(Wire.anthropic, descriptor.wire);
+    for (BUILT_IN) |descriptor|
+        if (descriptor.flags.keepwarm) try testing.expectEqual(Wire.anthropic, descriptor.wire);
     try testing.expect(find("claude-subscription") == null);
     try testing.expect(find("openai-codex") == null);
 }

@@ -50,7 +50,10 @@ pub const LineReader = struct {
     pub fn init(gpa: std.mem.Allocator, limit: u32) std.mem.Allocator.Error!LineReader {
         assert(limit > 0);
         assert(limit <= MESSAGE_BYTES_MAX);
-        return .{ .buffer = try gpa.alloc(u8, @min(limit + 2, READER_BYTES_INITIAL)), .limit = limit };
+        return .{ .buffer = try gpa.alloc(
+            u8,
+            @min(limit + 2, READER_BYTES_INITIAL),
+        ), .limit = limit };
     }
 
     pub fn deinit(reader: *LineReader, gpa: std.mem.Allocator) void {
@@ -68,7 +71,7 @@ pub const LineReader = struct {
     pub fn writable(reader: *LineReader, gpa: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
         if (reader.start > 0) {
             const pending = reader.end - reader.start;
-            std.mem.copyForwards(u8, reader.buffer[0..pending], reader.buffer[reader.start..reader.end]);
+            @memmove(reader.buffer[0..pending], reader.buffer[reader.start..reader.end]);
             reader.scanned -= reader.start;
             reader.end = pending;
             reader.start = 0;
@@ -88,7 +91,11 @@ pub const LineReader = struct {
 
     /// Copies as many of `bytes` as fit (the buffer grows up to its limit) and returns the
     /// count. Call `next` until `.more` before the next feed.
-    pub fn feed(reader: *LineReader, gpa: std.mem.Allocator, bytes: []const u8) std.mem.Allocator.Error!usize {
+    pub fn feed(
+        reader: *LineReader,
+        gpa: std.mem.Allocator,
+        bytes: []const u8,
+    ) std.mem.Allocator.Error!usize {
         var count: usize = 0;
         // Each pass fills the buffer or doubles it; 32 doublings pass any u32 limit.
         var pass: u32 = 0;
@@ -179,7 +186,8 @@ pub const Outbox = struct {
         if (message.len > MESSAGE_BYTES_MAX) return error.MessageTooLarge;
         const size: u32 = @intCast(message.len + 1);
         if (size > outbox.limit - outbox.pending_bytes()) return error.OutputFull;
-        if (outbox.head > 0 and outbox.bytes.items.len + size > outbox.bytes.capacity) outbox.compact();
+        if (outbox.head > 0 and outbox.bytes.items.len + size > outbox.bytes.capacity)
+            outbox.compact();
         try outbox.bytes.ensureUnusedCapacity(gpa, size);
         outbox.bytes.appendSliceAssumeCapacity(message);
         outbox.bytes.appendAssumeCapacity('\n');
@@ -202,7 +210,7 @@ pub const Outbox = struct {
 
     fn compact(outbox: *Outbox) void {
         const rest = outbox.bytes.items[outbox.head..];
-        std.mem.copyForwards(u8, outbox.bytes.items[0..rest.len], rest);
+        @memmove(outbox.bytes.items[0..rest.len], rest);
         outbox.bytes.shrinkRetainingCapacity(rest.len);
         outbox.head = 0;
     }
@@ -214,8 +222,10 @@ const testing = std.testing;
 fn read_parts(reader: *LineReader, parts: []const []const u8, out: *std.ArrayList(u8)) !void {
     for (parts) |part| {
         var rest = part;
+        // The first feed may be empty. After each drain, the next feed consumes input.
         while (true) {
             rest = rest[try reader.feed(testing.allocator, rest)..];
+            // Each result before .more consumes buffered bytes.
             while (true) {
                 const result = reader.next();
                 switch (result.status) {
@@ -249,7 +259,11 @@ test "frame: split at every offset" {
             reader.skipping = false;
             var out: std.ArrayList(u8) = .empty;
             defer out.deinit(testing.allocator);
-            try read_parts(&reader, &.{ input[0..split], input[split..split_two], input[split_two..] }, &out);
+            try read_parts(
+                &reader,
+                &.{ input[0..split], input[split..split_two], input[split_two..] },
+                &out,
+            );
             try testing.expectEqualStrings(expected, out.items);
         }
     }
