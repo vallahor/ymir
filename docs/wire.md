@@ -144,6 +144,7 @@ later `initialize` replies.
 | `x-ymir/grammars/install` | drive | runner | `session`, `ids` | `{ids}` |
 | `x-ymir/providers/list` | view | runner | `session` | `{providers, env_file}` |
 | `x-ymir/providers/key` | admin | runner | `session`, `provider`, `key` | `{providers, env_file}` |
+| `x-ymir/providers/signin` | admin | runner | `session`, `provider`, `action` | `{url, list}` |
 | `session/policy_log` | view | runner | `session`, `limit` | `{events}` |
 | `session/items` | view | unsupported | `session`, `before`, `limit`, `kinds` | `{items, next}` |
 | `session/end` | admin | unsupported | `session` | `{}` |
@@ -301,6 +302,14 @@ Notes on the served methods:
   `key` is absent. A key is one line of printable ASCII with no space or quote (`invalid_params` at `key`); a
   provider with no `key_env` gets `invalid_params` at `provider`. A variable exported in the shell wins. The reply
   is the new list; the next turn selects its model again.
+- `x-ymir/providers/signin` runs the ChatGPT sign-in (`provider` `openai-chatgpt`; another provider gets
+  `invalid_params` at `provider`). `action` `sign_in` starts it: `url` is the page that the client opens in the
+  browser, which answers to `http://127.0.0.1:1455/auth/callback` (OAuth with PKCE, at most 5 minutes). The tokens
+  go to ymir's env file (`CHATGPT_ACCESS_TOKEN`, `CHATGPT_REFRESH_TOKEN`, `CHATGPT_CLIENT_ID`,
+  `CHATGPT_EXPIRES_AT`) under its lock. `cancel` stops the wait; `sign_out` removes those names. `list` is the new
+  list; its `signin` (also in `x-ymir/providers/list`) has `phase` (`none`, `waiting`, `signed_in` or `failed`)
+  and `message`. Test: `server/src/runner/chatgpt_signin.zig` "chatgpt signin: the browser's code gives tokens in
+  the env file".
 
 The method table is tested in `server/src/wire/methods.zig` "methods: table lookups and the advertised list".
 

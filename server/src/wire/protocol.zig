@@ -1175,11 +1175,39 @@ pub const XProvider = struct {
     key: XKeySource,
 };
 
+/// The state of the browser sign-in (`x-ymir/providers/signin`).
+pub const XSigninPhase = enum { none, waiting, signed_in, failed };
+
+pub const XSignin = struct {
+    phase: XSigninPhase = .none,
+    /// The outcome to show: "Signed in to ChatGPT" or why it failed; empty otherwise.
+    message: []const u8 = "",
+};
+
 pub const XProvidersResult = struct {
     /// The built-in providers, in their table order.
     providers: []const XProvider,
     /// The path of ymir's env file, where a key that a client sets goes.
     env_file: []const u8,
+    /// The ChatGPT sign-in.
+    signin: XSignin = .{},
+};
+
+/// `sign_in` starts the browser sign-in, `cancel` stops its wait, `sign_out` removes the login.
+pub const XSigninAction = enum { sign_in, cancel, sign_out };
+
+pub const XProviderSigninParams = struct {
+    session: []const u8,
+    /// A built-in provider with a sign-in: `openai-chatgpt`.
+    provider: []const u8,
+    action: XSigninAction,
+};
+
+pub const XProviderSigninResult = struct {
+    /// The sign-in page that the client opens in the browser; null when none started.
+    url: ?[]const u8 = null,
+    /// The new list, with the sign-in state.
+    list: XProvidersResult,
 };
 
 pub const XProviderKeyParams = struct {
@@ -1796,6 +1824,7 @@ pub const method_types = [_]MethodTypes{
     types("x-ymir/grammars/install", XGrammarsInstallParams, XGrammarsInstallResult),
     types("x-ymir/providers/list", SessionParams, XProvidersResult),
     types("x-ymir/providers/key", XProviderKeyParams, XProvidersResult),
+    types("x-ymir/providers/signin", XProviderSigninParams, XProviderSigninResult),
 };
 
 comptime {

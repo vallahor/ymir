@@ -24,6 +24,7 @@ const secret_mask = @import("../agent/secret_mask.zig");
 const descriptor_module = @import("../providers/descriptor.zig");
 const provider_keys = @import("provider_keys.zig");
 const ChatgptLogin = @import("chatgpt_login.zig");
+const ChatgptSignin = @import("chatgpt_signin.zig");
 const ClaudeLogin = @import("claude_login.zig");
 const chatgpt_models = @import("chatgpt_models.zig");
 const sqlite = @import("../store/sqlite.zig");
@@ -866,6 +867,10 @@ pub fn run(
     defer keys.deinit();
     // The ChatGPT login renews its token in that file.
     var chatgpt: ChatgptLogin = .init(gpa, io, secrets.env_file);
+    // The Providers page's sign-in writes the login to that file; its wait ends with the process.
+    var chatgpt_signin: ChatgptSignin = .init(gpa, io, secrets.env_file);
+    defer chatgpt_signin.deinit();
+    chatgpt_signin.login = &chatgpt;
     // The Claude subscription reads Claude Code's login and asks Claude Code to renew it.
     var claude_login: ClaudeLogin = .init(gpa, io, init.environ_map);
     var models: Models = .init(gpa, io, system_clock.clock(), &keys.env, wants_fake, .{
@@ -1122,6 +1127,7 @@ pub fn run(
     var message_log: MessageLog = .{ .db = runner.writer.db };
     models.set_log(message_log.log());
     runner.keys = &keys;
+    runner.signin = &chatgpt_signin;
     try runner.write_ready();
     try out.flush();
 

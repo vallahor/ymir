@@ -84,6 +84,40 @@ pub const Keys = struct {
         }
         keys.generation +%= 1;
     }
+
+    /// Removes `names` from the env file in one write, under the env lock.
+    pub fn remove(
+        keys: *Keys,
+        scratch: std.mem.Allocator,
+        names: []const []const u8,
+    ) SetError!void {
+        var changes: [env_file.CHANGES_MAX]env_file.Change = undefined;
+        std.debug.assert(names.len <= changes.len);
+        for (names, changes[0..names.len]) |name, *change| {
+            change.* = .{ .name = name, .value = null };
+        }
+        _ = try env_file.write(scratch, keys.io, keys.path, changes[0..names.len]);
+        for (names) |name| {
+            if (!set_in(keys.shell, name)) _ = keys.env.swapRemove(name);
+        }
+        keys.generation +%= 1;
+    }
+
+    /// Reads `names` from the env file again, after another writer (a sign-in) changed them.
+    pub fn reload(
+        keys: *Keys,
+        scratch: std.mem.Allocator,
+        names: []const []const u8,
+    ) error{OutOfMemory}!void {
+        const values = try env_file.load(scratch, keys.io, keys.path);
+        for (names) |name| {
+            if (set_in(keys.shell, name)) continue;
+            if (values.get(name)) |value| {
+                try keys.env.put(name, value);
+            } else _ = keys.env.swapRemove(name);
+        }
+        keys.generation +%= 1;
+    }
 };
 
 fn set_in(env: *const Environ.Map, name: []const u8) bool {
@@ -146,6 +180,45 @@ test "provider keys: the shell wins; set writes the file's key, remove drops it,
     try testing.expect(keys.env.get("OPENAI_API_KEY") == null);
     const removed = try tmp.dir.readFile(io, "env", &read_buffer);
     try testing.expectEqualStrings(env_file.HEADER ++ "ANTHROPIC_API_KEY=sk-ant-new\n", removed);
+}
+
+test "provider keys: remove drops names in one write; reload reads another writer's names" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.writeFile(io, .{ .sub_path = "env", .data = "A_KEY=a\nB_KEY=b\nC_KEY=c\n" });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const path = try std.fs.path.join(arena, &.{ base, "env" });
+    var shell: Environ.Map = .init(gpa);
+    defer shell.deinit();
+    try shell.put("B_KEY", "b-shell");
+    var keys: Keys = try .init(gpa, io, &shell, path);
+    defer keys.deinit();
+    try keys.remove(arena, &.{ "A_KEY", "B_KEY" });
+    try testing.expectEqual(1, keys.generation);
+    try testing.expect(keys.env.get("A_KEY") == null);
+    // The shell's value stays in force.
+    try testing.expectEqualStrings("b-shell", keys.env.get("B_KEY").?);
+    var read_buffer: [256]u8 = undefined;
+    const removed = try tmp.dir.readFile(io, "env", &read_buffer);
+    try testing.expectEqualStrings(env_file.HEADER ++ "C_KEY=c\n", removed);
+
+    // Another writer adds A_KEY, changes B_KEY and removes C_KEY.
+    _ = try env_file.write(arena, io, path, &.{
+        .{ .name = "A_KEY", .value = "a2" },
+        .{ .name = "B_KEY", .value = "b2" },
+        .{ .name = "C_KEY", .value = null },
+    });
+    try testing.expectEqualStrings("c", keys.env.get("C_KEY").?);
+    try keys.reload(arena, &.{ "A_KEY", "B_KEY", "C_KEY" });
+    try testing.expectEqual(2, keys.generation);
+    try testing.expectEqualStrings("a2", keys.env.get("A_KEY").?);
+    try testing.expectEqualStrings("b-shell", keys.env.get("B_KEY").?);
+    try testing.expect(keys.env.get("C_KEY") == null);
 }
 
 test "provider keys: a key is printable ASCII on one line, with no space or quote" {
