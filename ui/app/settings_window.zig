@@ -40,7 +40,8 @@ const Sizes = struct {
 
 pub const Window = struct {
     shown: bool = false,
-    page: Page = .general,
+    /// About reads local credits and has no page in the editable schema.
+    schema_page: ?Page = .general,
     anchor: ?u32 = null,
     reveal: bool = false,
     revision: ?u32 = null,
@@ -68,8 +69,8 @@ pub const Window = struct {
         ctx.refresh(@src());
     }
 
-    fn pick(window: *Window, ctx: *Context, catalog: *const Catalog, at: u32) void {
-        window.page = catalog.page_of(catalog.items[at]);
+    fn pick(window: *Window, ctx: *Context, catalog: *const Catalog, at: ?u32) void {
+        window.schema_page = if (at) |i| catalog.page_of(catalog.items[i]) else null;
         window.anchor = at;
         window.reveal = true;
         window.len = 0;
@@ -92,11 +93,11 @@ pub const Window = struct {
             window.revision = palette.schema_revision;
             window.anchor = null;
             window.cursor = 0;
-            var exists = false;
+            var exists = window.schema_page == null;
             for (catalog.items[0..catalog.count]) |item| {
-                if (item == .page and item.page == window.page) exists = true;
+                if (item == .page and item.page == window.schema_page) exists = true;
             }
-            if (!exists and catalog.count > 0) window.page = catalog.items[0].page;
+            if (!exists and catalog.count > 0) window.schema_page = catalog.items[0].page;
         }
         // A schema refresh can remove the open field and take the old list back to its root.
         if (palette.shown and palette.level == .settings) palette.close();
@@ -287,9 +288,9 @@ pub const Window = struct {
     }
 
     fn pages(window: *Window, ctx: *Context, catalog: *const Catalog, sizes: Sizes) Error!void {
-        const NavLine = union(enum) { group: index.Group, page: u32 };
-        var storage: [std.enums.values(Page).len + std.enums.values(index.Group).len]NavLine =
-            undefined;
+        const NavLine = union(enum) { group: index.Group, page: ?u32 };
+        const capacity = std.enums.values(Page).len + std.enums.values(index.Group).len + 1;
+        var storage: [capacity]NavLine = undefined;
         var lines: std.ArrayList(NavLine) = .initBuffer(&storage);
         var previous: ?index.Group = null;
         var selected: u32 = 0;
@@ -300,13 +301,15 @@ pub const Window = struct {
                 lines.appendAssumeCapacity(.{ .group = page.group() });
             }
             previous = page.group();
-            if (page == window.page) selected = @intCast(lines.items.len);
+            if (page == window.schema_page) selected = @intCast(lines.items.len);
             lines.appendAssumeCapacity(.{ .page = @intCast(at) });
         }
+        if (window.schema_page == null) selected = @intCast(lines.items.len);
+        lines.appendAssumeCapacity(.{ .page = null });
         const list = try ymui.scroll.scroll_list_begin(ctx, @src(), @intCast(lines.items.len), .{
             .rows = sizes.rows(ctx, 0, sizes.row),
             .row_height = sizes.row,
-            .reveal = if (lines.items.len > 0) selected else null,
+            .reveal = selected,
         });
         defer ymui.scroll.scroll_list_end(ctx);
         for (lines.items[list.first..list.end]) |line| {
@@ -325,21 +328,23 @@ pub const Window = struct {
                 ymui.row_end(ctx);
                 continue;
             }
-            const at = line.page;
-            const page = catalog.items[at].page;
+            const page: ?Page = if (line.page) |at| catalog.items[at].page else null;
             const button = try control(
                 ctx,
                 @src(),
-                at,
-                @tagName(page),
+                line.page orelse index.COUNT_MAX,
+                if (page) |p| @tagName(p) else "about",
                 sizes.row,
-                window.page == page,
+                window.schema_page == page,
             );
-            const icon = page.icon();
+            const icon: ymui.command.Icon = if (page) |p| p.icon() else .file;
             _ = try ymui.label(ctx, @src(), icon.glyph(), .{ .icon = icon, .wrap = .none });
-            if (!sizes.narrow) _ = try ymui.label(ctx, @src(), page.title(), .{ .wrap = .none });
+            if (!sizes.narrow) {
+                const title = if (page) |p| p.title() else "About";
+                _ = try ymui.label(ctx, @src(), title, .{ .wrap = .none });
+            }
             ymui.row_end(ctx);
-            if (button.fired()) window.pick(ctx, catalog, @intCast(at));
+            if (button.fired()) window.pick(ctx, catalog, line.page);
         }
     }
 
@@ -406,24 +411,31 @@ pub const Window = struct {
         sizes: Sizes,
         tip: bool,
     ) Error!?Action {
+        const reserve = sizes.row + (if (tip) sizes.row * 2 else 0);
+        const page = window.schema_page orelse {
+            const rows = sizes.rows(ctx, reserve, sizes.row);
+            try @import("settings_about.zig").draw(ctx, sizes.row, rows, window.reveal);
+            window.reveal = false;
+            return null;
+        };
         const catalog = &palette.catalog;
         if (catalog.count == 0) {
             _ = try ymui.label(ctx, @src(), "No editable settings", .{});
             return null;
         }
         var first: u32 = 0;
-        while (first < catalog.count and catalog.page_of(catalog.items[first]) != window.page)
+        while (first < catalog.count and catalog.page_of(catalog.items[first]) != page)
             first += 1;
         std.debug.assert(first < catalog.count);
         var end = first + 1;
-        while (end < catalog.count and catalog.page_of(catalog.items[end]) == window.page) end += 1;
+        while (end < catalog.count and catalog.page_of(catalog.items[end]) == page) end += 1;
         _ = try ymui.row_begin(ctx, @src(), .{
             .width = .grow,
             .height = .{ .fixed = sizes.row },
             .align_y = .center,
             .padding_x = .sm,
         });
-        _ = try ymui.label(ctx, @src(), window.page.title(), .{
+        _ = try ymui.label(ctx, @src(), page.title(), .{
             .tag = "settings_page",
             .role = .bold,
         });
@@ -431,9 +443,9 @@ pub const Window = struct {
         const start = first + 1;
         const target = window.anchor orelse first;
         const list = try ymui.scroll.scroll_list_begin(ctx, @src(), end - start, .{
-            .key = .{ .number = @backingInt(window.page) },
+            .key = .{ .number = @backingInt(page) },
             .tag = "settings_rows",
-            .rows = sizes.rows(ctx, sizes.row + (if (tip) sizes.row * 2 else 0), sizes.row),
+            .rows = sizes.rows(ctx, reserve, sizes.row),
             .row_height = sizes.row,
             .reveal = target -| start,
             .force_reveal = window.reveal,
