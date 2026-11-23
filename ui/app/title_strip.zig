@@ -52,7 +52,7 @@ pub fn draw(
         .align_y = .center,
     });
     const active = workers.active;
-    const worker_label = if (active) |tab| workers.label(workers.index_at(tab)) else "Main";
+    const worker_label = if (active) |tab| workers.session_id(workers.index_at(tab)) else "Main";
     const key = view_key.hash(.{ .title = .{
         .project = crumbs.project,
         .session = crumbs.session,

@@ -110,9 +110,13 @@ test "sidebar children: a modal opening on the same frame consumes the child cli
     var s = try Screen.init();
     defer s.deinit();
     try s.owner();
-    s.app.focus = .composer;
-    try s.t.write_text("/settings");
+    // "/settings" is not a local command: Manage skills opens settings with a key.
+    s.app.palette.skill_rows = false;
+    try s.app.palette.fill(gpa, .{ .skills = &.{.{ .name = "review" }} }, .{}, &.{});
     try s.frame();
+    try s.click("status_skills");
+    try T.expect(s.app.skills.shown);
+    try s.t.press_key(.end, .{});
     try s.t.press_key(.enter, .{});
     try s.t.click_tag(s.ctx, "child_0_0");
     try s.frame();
@@ -185,7 +189,7 @@ test "sidebar children: switch owners by run id and show resumed state from the 
             "{{\"session\":\"wanted\",\"state\":\"{s}\"}}}}}}\n", .{ n, state });
         try T.expect(try link.read_host(&s.app, &c, arena, project));
         try s.frame();
-        try T.expectEqualStrings(state, s.app.workers.state(1));
+        try T.expectEqualStrings(state, @tagName(s.app.workers.states[1]));
         try T.expect(std.mem.find(u8, s.t.recorded(), label) != null);
         try T.expectEqual(2, s.app.worker_count());
     }

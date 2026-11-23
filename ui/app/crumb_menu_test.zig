@@ -86,7 +86,7 @@ test "worker breadcrumb: pick the second worker and return to Main without movin
     try testing.expectEqualStrings(second.session, s.app.worker_tab_id(active));
     try s.expect_text("\"w_second\" tag=crumb_owner");
     try s.expect_text("color=surface radius=round tag=worker_tab_0");
-    try s.expect_text("\"Runs on its own\"");
+    try testing.expect(s.ctx.find_tag("worker_bar_back") != null);
     try testing.expect(s.ctx.find_tag("prompt") == null);
     try s.click("crumb_session");
     try s.click("crumb_main");
@@ -136,7 +136,8 @@ test "worker breadcrumb: keyboard traversal opens the menu and selects the highl
     const active = s.app.active_worker_tab() orelse return error.NoWorkerTab;
     try testing.expectEqualStrings(second.session, s.app.worker_tab_id(active));
     try s.expect_text("\"w_second\" tag=crumb_owner");
-    try testing.expectEqual(.none, s.app.take_intent());
+    // Opening a worker asks for its read-only view and nothing else.
+    try testing.expectEqual(.worker_read, s.app.take_intent());
 }
 
 test "worker breadcrumb: Escape cancels and an outside click does not activate the panel toggle" {
