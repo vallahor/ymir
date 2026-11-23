@@ -68,36 +68,31 @@ rectangle 288,258 560x138 z=10 color=surface radius=card tag=menu
 scissor_start 292,262 552x26 z=10
 rectangle 292,262 552x26 z=10 color=selection radius=round tag=menu_selected
 scissor_start 300,267 66x16 z=10
-text 300,267 8x16 z=10 role=ui color=text "/"
-text 308,267 56x16 z=10 role=ui color=text "compact"
+text 300,267 64x16 z=10 role=ui color=text "/compact"
 scissor_end 0,0 0x0
 text 376,268 455x14 z=10 role=small color=faint "Compress the context now (one summary of the older steps; not se…" tag=menu_detail
 scissor_end 0,0 0x0
 scissor_start 292,288 552x26 z=10
 scissor_start 300,293 34x16 z=10
-text 300,293 8x16 z=10 role=ui color=text "/"
-text 308,293 24x16 z=10 role=ui color=text "btw"
+text 300,293 32x16 z=10 role=ui color=text "/btw"
 scissor_end 0,0 0x0
 text 344,294 329x14 z=10 role=small color=faint "Ask on the side, in a copy of this session (⌘N)" tag=menu_detail
 scissor_end 0,0 0x0
 scissor_start 292,314 552x26 z=10
 scissor_start 300,319 42x16 z=10
-text 300,319 8x16 z=10 role=ui color=text "/"
-text 308,319 32x16 z=10 role=ui color=text "plan"
+text 300,319 40x16 z=10 role=ui color=text "/plan"
 scissor_end 0,0 0x0
 text 352,320 273x14 z=10 role=small color=faint "Show the project's plan here (not sent)" tag=menu_detail
 scissor_end 0,0 0x0
 scissor_start 292,340 552x26 z=10
 scissor_start 300,345 58x16 z=10
-text 300,345 8x16 z=10 role=ui color=text "/"
-text 308,345 48x16 z=10 role=ui color=text "review"
+text 300,345 56x16 z=10 role=ui color=text "/review"
 scissor_end 0,0 0x0
 text 368,346 105x14 z=10 role=small color=faint "Review the diff" tag=menu_detail
 scissor_end 0,0 0x0
 scissor_start 292,366 552x26 z=10
 scissor_start 300,371 122x16 z=10
-text 300,371 8x16 z=10 role=ui color=text "/"
-text 308,371 112x16 z=10 role=ui color=text "skill:zig-lang"
+text 300,371 120x16 z=10 role=ui color=text "/skill:zig-lang"
 scissor_end 0,0 0x0
 text 432,372 196x14 z=10 role=small color=faint "Zig 0.17.1 core for any task" tag=menu_detail
 scissor_end 0,0 0x0
