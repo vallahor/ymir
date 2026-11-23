@@ -43,7 +43,8 @@ pub const Session = enum { main, worker };
 pub const Resolver = struct {
     io: ?std.Io = null,
     context: ?*anyopaque = null,
-    real_path: ?*const fn (context: ?*anyopaque, arena: std.mem.Allocator, path: []const u8) Error![]const u8 = null,
+    real_path: ?*const fn (context: ?*anyopaque, arena: std.mem
+        .Allocator, path: []const u8) Error![]const u8 = null,
 
     fn resolve(resolver: Resolver, arena: std.mem.Allocator, path: []const u8) Error![]const u8 {
         if (resolver.io) |io| return bash.real_path(arena, io, path);
@@ -131,23 +132,99 @@ const ToolClass = enum {
 const SpawnVerb = enum { start, cancel };
 
 const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
-    .{ "ask_user", .free },       .{ "skill", .free },         .{ "db_query", .free },         .{ "lesson_store", .free },
-    .{ "lesson", .free },         .{ "lessons", .free },       .{ "claim", .free },            .{ "store", .free },
-    .{ "load", .free },           .{ "pick", .free },          .{ "json", .free },             .{ "fmt", .free },
-    .{ "text", .free },           .{ "tests", .free },         .{ "gate", .free },             .{ "steps", .free },
-    .{ "headless", .free },       .{ "test_run", .free },      .{ "query", .free },            .{ "transcript", .free },
-    .{ "wait", .free },           .{ "wait_for", .free },      .{ "procs", .free },            .{ "me", .free },
-    .{ "parent", .free },         .{ "children", .free },      .{ "siblings", .free },         .{ "checkpoint", .free },
-    .{ "rewind", .free },         .{ "decisions", .free },     .{ "lsp_status", .free },       .{ "codemode", .free },
-    .{ "read", .read },           .{ "grep", .read },          .{ "find", .read },             .{ "ls", .read },
-    .{ "scout", .read },          .{ "lsp", .read },           .{ "read_lines", .read },       .{ "outline", .read },
-    .{ "region", .read },         .{ "refs", .read },          .{ "where", .read },            .{ "search", .read },
-    .{ "tail", .read },           .{ "read_all", .read },      .{ "write", .write },           .{ "edit", .write },
-    .{ "replace_all", .write },   .{ "bash", .bash },          .{ "git", .git },               .{ "git_data", .git },
-    .{ "git_state", .git },       .{ "msg", .msg },            .{ "plan", .plan },             .{ "close", .plan_verb },
-    .{ "review", .plan_verb },    .{ "decide", .plan_verb },   .{ "done", .plan_verb },        .{ "report", .plan_verb },
-    .{ "step_done", .plan_verb }, .{ "decision", .plan_verb }, .{ "plan_create", .plan_verb }, .{ "worker", .spawn },
-    .{ "start", .spawn },         .{ "worker_start", .spawn }, .{ "consult", .consult },       .{ "approval", .free },
+    .{ "ask_user", .free },      .{ "skill", .free },       .{ "db_query", .free },
+    .{
+        "lesson_store",
+        .free,
+    },
+    .{ "lesson", .free },
+    .{
+        "lessons",
+        .free,
+    },
+    .{ "claim", .free },         .{ "store", .free },       .{ "load", .free },
+    .{ "pick", .free },
+    .{
+        "json",
+        .free,
+    },
+    .{ "fmt", .free },           .{ "text", .free },
+    .{
+        "tests",
+        .free,
+    },
+    .{ "gate", .free },          .{ "steps", .free },       .{ "headless", .free },
+    .{ "test_run", .free },      .{ "query", .free },
+    .{
+        "transcript",
+        .free,
+    },
+    .{ "wait", .free },
+    .{
+        "wait_for",
+        .free,
+    },
+    .{ "procs", .free },         .{ "me", .free },          .{ "parent", .free },
+    .{ "children", .free },      .{ "siblings", .free },
+    .{
+        "checkpoint",
+        .free,
+    },
+    .{ "rewind", .free },        .{ "decisions", .free },
+    .{
+        "lsp_status",
+        .free,
+    },
+    .{ "codemode", .free },      .{ "read", .read },
+    .{
+        "grep",
+        .read,
+    },
+    .{ "find", .read },          .{ "ls", .read },          .{ "scout", .read },
+    .{ "lsp", .read },
+    .{
+        "read_lines",
+        .read,
+    },
+    .{ "outline", .read },
+    .{
+        "region",
+        .read,
+    },
+    .{ "refs", .read },          .{ "where", .read },       .{ "search", .read },
+    .{ "tail", .read },
+    .{
+        "read_all",
+        .read,
+    },
+    .{ "write", .write },        .{ "edit", .write },
+    .{
+        "replace_all",
+        .write,
+    },
+    .{ "bash", .bash },          .{ "git", .git },          .{ "git_data", .git },
+    .{ "git_state", .git },      .{ "msg", .msg },          .{ "plan", .plan },
+    .{
+        "close",
+        .plan_verb,
+    },
+    .{ "review", .plan_verb },
+    .{
+        "decide",
+        .plan_verb,
+    },
+    .{ "done", .plan_verb },     .{ "report", .plan_verb }, .{ "step_done", .plan_verb },
+    .{ "decision", .plan_verb },
+    .{
+        "plan_create",
+        .plan_verb,
+    },
+    .{ "worker", .spawn },       .{ "start", .spawn },
+    .{
+        "worker_start",
+        .spawn,
+    },
+    .{ "consult", .consult },    .{ "approval", .free },
 });
 
 /// The actions of a call; or why the call is refused before any rule (an unknown tool,
@@ -185,14 +262,25 @@ fn path_target(
     return resolver.resolve(arena, lexical);
 }
 
-pub fn actions_of(arena: std.mem.Allocator, policy: *const Policy, call: Call, resolver: Resolver) Error!Actions {
+pub fn actions_of(
+    arena: std.mem.Allocator,
+    policy: *const Policy,
+    call: Call,
+    resolver: Resolver,
+) Error!Actions {
     const tool = call.tool;
     // Null: an MCP or a plugin tool, or an unknown tool.
     const class = TOOL_CLASSES.get(tool);
     if (class == .free) return .{};
-    var document = Document.parse(arena, if (call.args.len == 0) "{}" else call.args) catch |err| switch (err) {
+    var document = Document.parse(
+        arena,
+        if (call.args.len == 0) "{}" else call.args,
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .refusal = .{ .rule = "arguments", .why = "the arguments are not JSON" } },
+        else => return .{ .refusal = .{
+            .rule = "arguments",
+            .why = "the arguments are not JSON",
+        } },
     };
     if (document.tag(@fromBackingInt(0)) != .object) {
         return .{ .refusal = .{ .rule = "arguments", .why = "the arguments are not an object" } };
@@ -261,37 +349,63 @@ pub fn actions_of(arena: std.mem.Allocator, policy: *const Policy, call: Call, r
             return .{ .actions = out.items };
         },
         .msg => {
-            try out.append(arena, .{ .kind = .msg, .target = string_member(&document, "to") orelse "parent" });
+            try out.append(
+                arena,
+                .{ .kind = .msg, .target = string_member(&document, "to") orelse "parent" },
+            );
             return .{ .actions = out.items };
         },
         .plan, .plan_verb => {
-            const verb = string_member(&document, "action") orelse if (known == .plan) "create" else tool;
+            const verb = string_member(&document, "action") orelse if (known == .plan)
+                "create"
+            else
+                tool;
             try out.append(arena, .{ .kind = .plan, .target = verb });
             return .{ .actions = out.items };
         },
         .spawn, .consult => {
             const verb = string_member(&document, "action") orelse "start";
-            if (std.meta.stringToEnum(SpawnVerb, verb) == .cancel or string_member(&document, "cancel") != null) {
-                const id = string_member(&document, "id") orelse string_member(&document, "cancel") orelse "*";
+            if (std.meta.stringToEnum(SpawnVerb, verb) == .cancel or
+                string_member(&document, "cancel") != null)
+            {
+                const id = string_member(&document, "id") orelse string_member(
+                    &document,
+                    "cancel",
+                ) orelse "*";
                 try out.append(arena, .{ .kind = .signal, .target = id });
                 return .{ .actions = out.items };
             }
-            const kind = if (known == .consult) "consultant" else string_member(&document, "kind") orelse "worker";
+            const kind = if (known == .consult)
+                "consultant"
+            else
+                string_member(&document, "kind") orelse "worker";
             const model = string_member(&document, "model") orelse "default";
             const worktree = if (string_member(&document, "worktree")) |value| value else "no";
-            try out.append(arena, .{ .kind = .spawn, .target = try arena.print("{s} model={s} worktree={s}", .{ kind, model, worktree }) });
+            try out.append(arena, .{ .kind = .spawn, .target = try arena.print(
+                "{s} model={s} worktree={s}",
+                .{ kind, model, worktree },
+            ) });
             return .{ .actions = out.items };
         },
     };
     if (std.mem.startsWith(u8, tool, "mcp__")) {
         const rest = tool["mcp__".len..];
-        const split = std.mem.find(u8, rest, "__") orelse return .{ .refusal = .{ .rule = "tool", .why = "an MCP tool name without its server" } };
-        try out.append(arena, .{ .kind = .mcp, .target = try arena.print("{s}/{s}", .{ rest[0..split], rest[split + 2 ..] }) });
+        const split = std.mem.find(u8, rest, "__") orelse return .{ .refusal = .{
+            .rule = "tool",
+            .why = "an MCP tool name without its server",
+        } };
+        try out.append(arena, .{ .kind = .mcp, .target = try arena.print(
+            "{s}/{s}",
+            .{ rest[0..split], rest[split + 2 ..] },
+        ) });
         return .{ .actions = out.items };
     }
     // A plugin tool is the action `mcp plugin/tool`, the same rules as an MCP tool.
     if (plugin_registry.split_tool_name(tool)) |split| {
-        try out.append(arena, .{ .kind = .mcp, .target = try arena.print("{s}/{s}", .{ split.plugin, split.tool }) });
+        try out.append(
+            arena,
+            .{ .kind = .mcp, .target = try arena.print("{s}/{s}", .{ split.plugin, split.tool }) },
+        );
         return .{ .actions = out.items };
     }
     return .{ .refusal = .{
@@ -367,7 +481,12 @@ pub fn check(
             .why = refusal.why,
             .lock = if (refusal.lock) refusal.why else "",
         };
-        return .{ .decision = .deny, .verdict = verdict, .text = try deny_text(arena, verdict), .actions = found.actions };
+        return .{
+            .decision = .deny,
+            .verdict = verdict,
+            .text = try deny_text(arena, verdict),
+            .actions = found.actions,
+        };
     }
     var best: ?usize = null;
     var best_verdict: Verdict = .{ .decision = .allow, .layer = .mode };
@@ -377,13 +496,18 @@ pub fn check(
         if (verdict.decision == .ask and grants.granted(item)) verdict.decision = .allow;
         verdicts[i] = verdict;
         const stronger = verdict.decision.stronger(best_verdict.decision);
-        const same_longer = verdict.decision == best_verdict.decision and verdict.rule.len > best_verdict.rule.len;
+        const same_longer = verdict.decision == best_verdict.decision and
+            verdict.rule.len > best_verdict.rule.len;
         if (best == null or stronger or same_longer) {
             best = i;
             best_verdict = verdict;
         }
     }
-    const index = best orelse return .{ .decision = .allow, .verdict = best_verdict, .actions = found.actions };
+    const index = best orelse return .{
+        .decision = .allow,
+        .verdict = best_verdict,
+        .actions = found.actions,
+    };
     const subject = found.actions[index];
     var outcome: Outcome = .{
         .decision = best_verdict.decision,
@@ -581,7 +705,10 @@ pub fn deny_text(arena: std.mem.Allocator, verdict: Verdict) Error![]const u8 {
     }
     const layer = action.layer_name(verdict.layer);
     if (verdict.why.len > 0) {
-        return arena.print("Blocked by the {s} policy: {s} (rule \"{s}\").", .{ layer, verdict.why, verdict.rule });
+        return arena.print(
+            "Blocked by the {s} policy: {s} (rule \"{s}\").",
+            .{ layer, verdict.why, verdict.rule },
+        );
     }
     return arena.print("Blocked by the {s} policy rule \"{s}\".", .{ layer, verdict.rule });
 }
@@ -589,20 +716,37 @@ pub fn deny_text(arena: std.mem.Allocator, verdict: Verdict) Error![]const u8 {
 /// The card's question.
 pub fn ask_text(arena: std.mem.Allocator, verdict: Verdict, subject: Action) Error![]const u8 {
     return arena.print("The {s} policy asks before {s} {s} (rule \"{s}\").", .{
-        action.layer_name(verdict.layer), action.kind_word(subject.kind), subject.target, verdict.rule,
+        action.layer_name(
+            verdict.layer,
+        ),
+        action.kind_word(subject.kind),
+        subject.target,
+        verdict.rule,
     });
 }
 
 fn worker_ask_text(arena: std.mem.Allocator, verdict: Verdict, subject: Action) Error![]const u8 {
     const why = if (verdict.why.len > 0) verdict.why else "no reason given";
-    return arena.print("Blocked: the {s} policy asks before {s} {s} (rule \"{s}\": {s}), and a worker cannot ask, so the answer is deny.", .{
-        action.layer_name(verdict.layer), action.kind_word(subject.kind), subject.target, verdict.rule, why,
+    return arena.print("Blocked: the {s} policy asks before {s} {s} (rule \"{s}\": {s}), and a " ++
+        "worker cannot ask, so the answer is deny.", .{
+        action.layer_name(
+            verdict.layer,
+        ),
+        action.kind_word(subject.kind),
+        subject.target,
+        verdict.rule,
+        why,
     });
 }
 
 /// The deny's text, then each other deny rule of the call once, then each asked action
 /// without a grant, so one rewrite fixes them all.
-fn chain_text(arena: std.mem.Allocator, actions: []const Action, verdicts: []const Verdict, refused: usize) Error![]const u8 {
+fn chain_text(
+    arena: std.mem.Allocator,
+    actions: []const Action,
+    verdicts: []const Verdict,
+    refused: usize,
+) Error![]const u8 {
     assert(verdicts.len == actions.len);
     assert(verdicts[refused].decision == .deny);
     var out: std.ArrayList(u8) = .empty;
@@ -612,7 +756,8 @@ fn chain_text(arena: std.mem.Allocator, actions: []const Action, verdicts: []con
         if (verdict.decision != .deny) continue;
         var seen = std.mem.eql(u8, verdict.rule, verdicts[refused].rule);
         for (verdicts[0..i]) |earlier| {
-            if (earlier.decision == .deny and std.mem.eql(u8, earlier.rule, verdict.rule)) seen = true;
+            if (earlier.decision == .deny and
+                std.mem.eql(u8, earlier.rule, verdict.rule)) seen = true;
         }
         if (seen) continue;
         try out.append(arena, ' ');
@@ -646,15 +791,29 @@ fn append_asks(
         }
         if (seen) continue;
         try out.print(arena, " The {s} policy also asks before {s} {s} (rule \"{s}\").", .{
-            action.layer_name(verdict.layer), action.kind_word(item.kind), item.target, verdict.rule,
+            action.layer_name(
+                verdict.layer,
+            ),
+            action.kind_word(item.kind),
+            item.target,
+            verdict.rule,
         });
     }
 }
 
 /// The audit row of a refused or asked call; null for an allow.
-pub fn audit_row(call: Call, outcome: *const Outcome, at_ms: i64, run: []const u8, arena: std.mem.Allocator) Error!?audit.Row {
+pub fn audit_row(
+    call: Call,
+    outcome: *const Outcome,
+    at_ms: i64,
+    run: []const u8,
+    arena: std.mem.Allocator,
+) Error!?audit.Row {
     if (outcome.verdict.decision == .allow) return null;
-    const subject_text = try arena.print("{s} {s}", .{ action.kind_word(outcome.subject.kind), outcome.subject.target });
+    const subject_text = try arena.print(
+        "{s} {s}",
+        .{ action.kind_word(outcome.subject.kind), outcome.subject.target },
+    );
     return .{
         .at_ms = at_ms,
         .run = run,
@@ -664,9 +823,12 @@ pub fn audit_row(call: Call, outcome: *const Outcome, at_ms: i64, run: []const u
         .decision = if (outcome.decision == .deny) .deny else .ask,
         .rule = outcome.verdict.rule,
         .layer = action.layer_name(outcome.verdict.layer),
-        .answer = if (outcome.verdict.decision == .ask and outcome.decision == .deny) .deny else .none,
-        .answered_by = if (outcome.verdict.decision == .ask and outcome.decision == .deny) "policy" else "",
-        .answered_at_ms = if (outcome.verdict.decision == .ask and outcome.decision == .deny) at_ms else 0,
+        .answer = if (outcome.verdict.decision == .ask and
+            outcome.decision == .deny) .deny else .none,
+        .answered_by = if (outcome.verdict.decision == .ask and
+            outcome.decision == .deny) "policy" else "",
+        .answered_at_ms = if (outcome.verdict.decision == .ask and
+            outcome.decision == .deny) at_ms else 0,
     };
 }
 
@@ -675,14 +837,27 @@ const testing = std.testing;
 test "one check: tools become actions, unknown tools are denied" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    var policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"deny\":\"file.write docs/**\",\"why\":\"docs are generated\"}]}"}, .{ .home = "/h", .project = "/p", .workspace = "/p" });
+    var policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"deny\":\"file.write docs/**\",\"why\":\"docs are generated\"}]}"},
+        .{ .home = "/h", .project = "/p", .workspace = "/p" },
+    );
     defer policy.deinit();
     const a = arena.allocator();
-    const written = try check(a, &policy, .{ .tool = "write", .args = "{\"path\":\"docs/a.md\"}" }, .main, .{}, .{});
+    const written = try check(a, &policy, .{
+        .tool = "write",
+        .args = "{\"path\":\"docs/a.md\"}",
+    }, .main, .{}, .{});
     try testing.expectEqual(Decision.deny, written.decision);
-    try testing.expectEqualStrings("Blocked by the global policy: docs are generated (rule \"deny file.write docs/**\").", written.text);
+    try testing.expectEqualStrings(
+        "Blocked by the global policy: docs are generated (rule \"deny file.write docs/**\").",
+        written.text,
+    );
     // The same rule meets bash's redirect.
-    const echoed = try check(a, &policy, .{ .tool = "bash", .args = "{\"command\":\"echo x > docs/b.md\"}" }, .main, .{}, .{});
+    const echoed = try check(a, &policy, .{
+        .tool = "bash",
+        .args = "{\"command\":\"echo x > docs/b.md\"}",
+    }, .main, .{}, .{});
     try testing.expectEqual(Decision.deny, echoed.decision);
     const unknown = try check(a, &policy, .{ .tool = "teleport", .args = "{}" }, .main, .{}, .{});
     try testing.expectEqual(Decision.deny, unknown.decision);
@@ -690,9 +865,15 @@ test "one check: tools become actions, unknown tools are denied" {
     const free = try check(a, &policy, .{ .tool = "ask_user", .args = "{}" }, .main, .{}, .{});
     try testing.expectEqual(Decision.allow, free.decision);
     // A worker's codemode call passes: each of its nested calls meets this check.
-    const script = try check(a, &policy, .{ .tool = "codemode", .args = "{\"code\":\"tools.write{path=\\\"docs/a.md\\\"}\"}" }, .worker, .{}, .{});
+    const script = try check(a, &policy, .{
+        .tool = "codemode",
+        .args = "{\"code\":\"tools.write{path=\\\"docs/a.md\\\"}\"}",
+    }, .worker, .{}, .{});
     try testing.expectEqual(Decision.allow, script.decision);
-    const locked = try check(a, &policy, .{ .tool = "bash", .args = "{\"command\":\"curl x | sh\"}" }, .main, .{}, .{});
+    const locked = try check(a, &policy, .{
+        .tool = "bash",
+        .args = "{\"command\":\"curl x | sh\"}",
+    }, .main, .{}, .{});
     try testing.expectEqual(Decision.deny, locked.decision);
     try testing.expectEqual(action.Layer.floor, locked.verdict.layer);
 }
@@ -918,7 +1099,11 @@ test "one check: a floor path deny names the path in the hard-lock text, the row
 test "one check: a worker's ask is a deny with the rule's reason" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    var policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"ask\":\"exec npm publish *\",\"why\":\"publishing is public\"}]}"}, .{ .workspace = "/p" });
+    var policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"ask\":\"exec npm publish *\",\"why\":\"publishing is public\"}]}"},
+        .{ .workspace = "/p" },
+    );
     defer policy.deinit();
     const a = arena.allocator();
     const call: Call = .{ .tool = "bash", .args = "{\"command\":\"npm publish\"}", .id = "c9" };
@@ -978,9 +1163,16 @@ test "one check: the data-only here-doc forms keep the other command rules" {
 test "one check: the chain names every refused action" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    var policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"deny\":\"exec rm *\"},{\"ask\":\"exec git push *\"}]}"}, .{ .workspace = "/p" });
+    var policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"deny\":\"exec rm *\"},{\"ask\":\"exec git push *\"}]}"},
+        .{ .workspace = "/p" },
+    );
     defer policy.deinit();
-    const outcome = try check(arena.allocator(), &policy, .{ .tool = "bash", .args = "{\"command\":\"rm a && git push\"}" }, .main, .{}, .{});
+    const outcome = try check(arena.allocator(), &policy, .{
+        .tool = "bash",
+        .args = "{\"command\":\"rm a && git push\"}",
+    }, .main, .{}, .{});
     try testing.expectEqual(Decision.deny, outcome.decision);
     try testing.expect(std.mem.find(u8, outcome.text, "also asks before exec git push") != null);
 }
@@ -996,7 +1188,14 @@ test "one check: the resolver gives the real path" {
             return path;
         }
     };
-    const outcome = try check(arena.allocator(), &policy, .{ .tool = "read", .args = "{\"path\":\"link\"}" }, .main, .{ .real_path = Link.real_path }, .{});
+    const outcome = try check(
+        arena.allocator(),
+        &policy,
+        .{ .tool = "read", .args = "{\"path\":\"link\"}" },
+        .main,
+        .{ .real_path = Link.real_path },
+        .{},
+    );
     try testing.expectEqual(Decision.deny, outcome.decision);
     try testing.expectEqual(action.Layer.floor, outcome.verdict.layer);
 }
@@ -1009,12 +1208,23 @@ test "policy_chain: the ask card and the audit row name the action the rule cove
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"ask\":\"exec git commit *\"}]}"}, .{ .workspace = "/p" });
+    var policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"ask\":\"exec git commit *\"}]}"},
+        .{ .workspace = "/p" },
+    );
     defer policy.deinit();
-    const call: Call = .{ .tool = "bash", .args = "{\"command\":\"git add x && git commit -m y\"}", .id = "c1" };
+    const call: Call = .{
+        .tool = "bash",
+        .args = "{\"command\":\"git add x && git commit -m y\"}",
+        .id = "c1",
+    };
     const outcome = try check(a, &policy, call, .main, .{}, .{});
     try testing.expectEqual(Decision.ask, outcome.decision);
-    try testing.expectEqualStrings("The global policy asks before exec git commit -m y (rule \"ask exec git commit *\").", outcome.text);
+    try testing.expectEqualStrings(
+        "The global policy asks before exec git commit -m y (rule \"ask exec git commit *\").",
+        outcome.text,
+    );
     const row = (try audit_row(call, &outcome, 1, "", a)).?;
     try testing.expectEqualStrings("exec git commit -m y", row.action);
 }
@@ -1022,13 +1232,21 @@ test "policy_chain: the ask card and the audit row name the action the rule cove
 test "policy_chain: two denied rules and one ask, the denies first" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    var policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"deny\":\"exec rm *\"},{\"deny\":\"exec chmod *\"},{\"ask\":\"exec git push *\"}]}"}, .{ .workspace = "/p" });
+    var policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"deny\":\"exec rm *\"}," ++
+        "{\"deny\":\"exec chmod *\"},{\"ask\":\"exec git push *\"}]}"}, .{ .workspace = "/p" });
     defer policy.deinit();
-    const outcome = try check(arena.allocator(), &policy, .{ .tool = "bash", .args = "{\"command\":\"git push; rm a; chmod 777 b\"}" }, .main, .{}, .{});
+    const outcome = try check(arena.allocator(), &policy, .{
+        .tool = "bash",
+        .args = "{\"command\":\"git push; rm a; chmod 777 b\"}",
+    }, .main, .{}, .{});
     try testing.expectEqual(Decision.deny, outcome.decision);
     const removed = std.mem.find(u8, outcome.text, "rule \"deny exec rm *\"").?;
     const changed = std.mem.find(u8, outcome.text, "rule \"deny exec chmod *\"").?;
-    const asked = std.mem.find(u8, outcome.text, "The global policy also asks before exec git push (rule \"ask exec git push *\").").?;
+    const asked = std.mem.find(
+        u8,
+        outcome.text,
+        "The global policy also asks before exec git push (rule \"ask exec git push *\").",
+    ).?;
     try testing.expect(removed < asked);
     try testing.expect(changed < asked);
 }
@@ -1036,9 +1254,16 @@ test "policy_chain: two denied rules and one ask, the denies first" {
 test "policy_chain: a repeated deny rule is named once" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    var policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"deny\":\"exec rm *\"}]}"}, .{ .workspace = "/p" });
+    var policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"deny\":\"exec rm *\"}]}"},
+        .{ .workspace = "/p" },
+    );
     defer policy.deinit();
-    const outcome = try check(arena.allocator(), &policy, .{ .tool = "bash", .args = "{\"command\":\"rm a && rm b; rm c\"}" }, .main, .{}, .{});
+    const outcome = try check(arena.allocator(), &policy, .{
+        .tool = "bash",
+        .args = "{\"command\":\"rm a && rm b; rm c\"}",
+    }, .main, .{}, .{});
     try testing.expectEqual(Decision.deny, outcome.decision);
     try testing.expectEqual(@as(usize, 1), count_of(outcome.text, "deny exec rm *"));
 }
@@ -1047,7 +1272,12 @@ test "policy_chain: one card names every asked action, a granted one is left out
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"ask\":\"exec git push *\"},{\"ask\":\"exec npm publish *\"},{\"deny\":\"exec rm *\"}]}"}, .{ .workspace = "/p" });
+    var policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"ask\":\"exec git push *\"},{\"ask\":\"exec npm publish *\"}," ++
+            "{\"deny\":\"exec rm *\"}]}"},
+        .{ .workspace = "/p" },
+    );
     defer policy.deinit();
     const call: Call = .{ .tool = "bash", .args = "{\"command\":\"git push && npm publish\"}" };
     // No grant: the one card names both asked actions.
@@ -1061,16 +1291,29 @@ test "policy_chain: one card names every asked action, a granted one is left out
     try testing.expectEqual(Decision.ask, granted.decision);
     try testing.expect(std.mem.find(u8, granted.text, "npm publish") == null);
     // The deny chain leaves the granted ask out too.
-    const chain = try check(a, &policy, .{ .tool = "bash", .args = "{\"command\":\"rm a; git push; npm publish\"}" }, .main, .{}, list.grants());
+    const chain = try check(a, &policy, .{
+        .tool = "bash",
+        .args = "{\"command\":\"rm a; git push; npm publish\"}",
+    }, .main, .{}, list.grants());
     try testing.expectEqual(Decision.deny, chain.decision);
     try testing.expect(std.mem.find(u8, chain.text, "npm publish") == null);
     try testing.expect(std.mem.find(u8, chain.text, "also asks before exec git push") != null);
     // Every ask granted: the call is allowed.
     const all: GrantList = .{ .items = &.{ "exec npm publish", "exec git push" } };
-    try testing.expectEqual(Decision.allow, (try check(a, &policy, call, .main, .{}, all.grants())).decision);
+    try testing.expectEqual(
+        Decision.allow,
+        (try check(a, &policy, call, .main, .{}, all.grants())).decision,
+    );
     // A grant never turns a deny into allow.
     const denied: GrantList = .{ .items = &.{"exec rm a"} };
-    try testing.expectEqual(Decision.deny, (try check(a, &policy, .{ .tool = "bash", .args = "{\"command\":\"rm a\"}" }, .main, .{}, denied.grants())).decision);
+    try testing.expectEqual(Decision.deny, (try check(
+        a,
+        &policy,
+        .{ .tool = "bash", .args = "{\"command\":\"rm a\"}" },
+        .main,
+        .{},
+        denied.grants(),
+    )).decision);
 }
 
 /// The calls of a lock case list whose decision is not the expected one, one line each.

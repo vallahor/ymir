@@ -331,7 +331,12 @@ pub fn env_file(path: []const u8) bool {
 
 /// Does `rule` cover `subject`? `globs` and `words` hold the file rules' expanded globs and
 /// the word rules' split patterns.
-pub fn rule_match(rule: *const Rule, globs: []const Glob, words: []const Word, subject: *const Subject) bool {
+pub fn rule_match(
+    rule: *const Rule,
+    globs: []const Glob,
+    words: []const Word,
+    subject: *const Subject,
+) bool {
     const target = subject.action.target;
     if (rule.kind != subject.action.kind) return false;
     assert(rule.word_start <= words.len);

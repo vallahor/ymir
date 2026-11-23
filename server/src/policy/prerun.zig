@@ -43,7 +43,11 @@ pub fn literal_calls(arena: std.mem.Allocator, ast: *const Ast) Error![]const Li
 }
 
 /// `literal_calls` of the nodes from `first` (the held statements of a streamed run).
-pub fn literal_calls_from(arena: std.mem.Allocator, ast: *const Ast, first: u32) Error![]const LiteralCall {
+pub fn literal_calls_from(
+    arena: std.mem.Allocator,
+    ast: *const Ast,
+    first: u32,
+) Error![]const LiteralCall {
     var out: std.ArrayList(LiteralCall) = .empty;
     const kinds = ast.nodes.items(.kind);
     for (kinds[first..], first..) |kind, index| {
@@ -60,7 +64,12 @@ pub fn literal_calls_from(arena: std.mem.Allocator, ast: *const Ast, first: u32)
             error.WriteFailed => return error.OutOfMemory,
         };
         if (!literal) continue;
-        try out.append(arena, .{ .name = callee.name, .native = callee.native, .args = json.written(), .line = node.line });
+        try out.append(arena, .{
+            .name = callee.name,
+            .native = callee.native,
+            .args = json.written(),
+            .line = node.line,
+        });
     }
     return out.items;
 }
@@ -75,7 +84,8 @@ pub fn callee_name(ast: *const Ast, id: u32) ?Callee {
         .index => {
             if (node.v == 0) return null;
             const table = ast.full(node.a);
-            if (table.kind != .global or !std.mem.eql(u8, ast.name_text(table.name), "tools")) return null;
+            if (table.kind != .global or
+                !std.mem.eql(u8, ast.name_text(table.name), "tools")) return null;
             return .{ .name = ast.str_text(@intCast(node.v)), .native = true };
         },
         else => return null,
@@ -203,7 +213,11 @@ pub fn prerun(
             if (refused.items.len > 1) try shown.appendSlice(arena, ", ");
             const prefix = if (literal.native) "tools." else "";
             try shown.print(arena, "{s}{s}{{...}} ({s} {s})", .{
-                prefix, literal.name, @import("action.zig").kind_word(outcome.subject.kind), outcome.subject.target,
+                prefix,                 literal.name,
+                @import("action.zig").kind_word(
+                    outcome.subject.kind,
+                ),
+                outcome.subject.target,
             });
         }
         if (outcome.verdict.layer == .inline_code) {
@@ -213,7 +227,8 @@ pub fn prerun(
         }
         var named = false;
         for (outcome.verdicts) |verdict| {
-            const refuses = verdict.decision == .deny or (verdict.decision == .ask and session == .worker);
+            const refuses = verdict.decision == .deny or (verdict.decision == .ask and
+                session == .worker);
             if (!refuses) continue;
             named = true;
             try name_rule(arena, &seen, &rules, verdict);
@@ -227,7 +242,10 @@ pub fn prerun(
     const text = if (count == 1)
         try arena.print("{s} its {s} call.{s}", .{ REFUSED, shown.items, rules.items })
     else
-        try arena.print("{s} its {d} refused calls: {s}.{s}", .{ REFUSED, count, shown.items, rules.items });
+        try arena.print(
+            "{s} its {d} refused calls: {s}.{s}",
+            .{ REFUSED, count, shown.items, rules.items },
+        );
     return .{ .text = text, .refused = refused.items };
 }
 
@@ -264,10 +282,22 @@ fn name_once(
 }
 
 /// The audit rows of a refusal: one per refused call, under the script's call id.
-pub fn write_audit(db: @import("../store/sqlite.zig").Db, arena: std.mem.Allocator, result: *const Prerun, at_ms: i64, run: []const u8) Error!u32 {
+pub fn write_audit(
+    db: @import("../store/sqlite.zig").Db,
+    arena: std.mem.Allocator,
+    result: *const Prerun,
+    at_ms: i64,
+    run: []const u8,
+) Error!u32 {
     var written: u32 = 0;
     for (result.refused) |item| {
-        const row = (try check_module.audit_row(item.call, &item.outcome, at_ms, run, arena)) orelse continue;
+        const row = (try check_module.audit_row(
+            item.call,
+            &item.outcome,
+            at_ms,
+            run,
+            arena,
+        )) orelse continue;
         _ = audit.write(db, row) catch continue;
         written += 1;
     }
@@ -298,12 +328,21 @@ test "policy_prerun: every refused literal call, named at once, rules once" {
     const calls = try literal_calls(arena.allocator(), &parser.ast);
     // read, write (in the loop), edit (in the function), msg, bash; the computed write is left out.
     try testing.expectEqual(@as(usize, 5), calls.len);
-    var policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"deny\":\"file.write docs/**\",\"why\":\"docs are generated\"},{\"ask\":\"exec git push *\"}]}"}, .{ .workspace = "/p" });
+    var policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"deny\":\"file.write docs/**\",\"why\":\"docs are generated\"}," ++
+            "{\"ask\":\"exec git push *\"}]}"},
+        .{ .workspace = "/p" },
+    );
     defer policy.deinit();
     const main = try prerun(arena.allocator(), testing.io, &policy, calls, .main, .{}, .{}, "c1");
     try testing.expectEqual(@as(usize, 2), main.refused.len);
     try testing.expect(std.mem.startsWith(u8, main.text, REFUSED));
-    try testing.expect(std.mem.find(u8, main.text, "its 2 refused calls: tools.write{...} (file.write /p/docs/a.md), tools.edit{...}") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        main.text,
+        "its 2 refused calls: tools.write{...} (file.write /p/docs/a.md), tools.edit{...}",
+    ) != null);
     // One rule, named once.
     const first = std.mem.find(u8, main.text, "docs are generated").?;
     try testing.expect(std.mem.find(u8, main.text[first + 1 ..], "docs are generated") == null);
@@ -339,7 +378,10 @@ test "policy_prerun: one audit row per refused call" {
     var parser: Parser = undefined;
     parser.init(testing.allocator);
     defer parser.deinit();
-    try testing.expect(try parser.parse("tools.write{path='/h/.ymir/a.db'} tools.write{path='/h/.ssh/k'} tools.write{path='/p/ok'}", .{}));
+    try testing.expect(try parser.parse(
+        "tools.write{path='/h/.ymir/a.db'} tools.write{path='/h/.ssh/k'} tools.write{path='/p/ok'}",
+        .{},
+    ));
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const calls = try literal_calls(arena.allocator(), &parser.ast);
@@ -353,7 +395,9 @@ test "policy_prerun: one audit row per refused call" {
         if (std.mem.eql(u8, object.name, "policy_event")) try db.exec(object.sql);
     }
     try testing.expectEqual(@as(u32, 2), try write_audit(db, arena.allocator(), &result, 7, ""));
-    var statement = try db.prepare("SELECT count(*) FROM policy_event WHERE call_id = 'script-1' AND layer = 'floor'");
+    var statement = try db.prepare(
+        "SELECT count(*) FROM policy_event WHERE call_id = 'script-1' AND layer = 'floor'",
+    );
     defer statement.finalize();
     try testing.expect(try statement.step());
     try testing.expectEqual(@as(i64, 2), statement.column_int(0));
@@ -372,13 +416,25 @@ test "policy_prerun: every refused call and every deny rule of a chain" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const calls = try literal_calls(arena.allocator(), &parser.ast);
-    var policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"deny\":\"exec rm *\"},{\"deny\":\"exec chmod *\"},{\"deny\":\"file.write docs/**\"}]}"}, .{ .workspace = "/p" });
+    var policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"deny\":\"exec rm *\"}," ++
+        "{\"deny\":\"exec chmod *\"},{\"deny\":\"file.write docs/**\"}]}"}, .{ .workspace = "/p" });
     defer policy.deinit();
     const result = try prerun(arena.allocator(), testing.io, &policy, calls, .main, .{}, .{}, "c1");
     try testing.expectEqual(@as(usize, 3), result.refused.len);
-    try testing.expect(std.mem.find(u8, result.text, "its 3 refused calls: tools.bash{...}") != null);
-    try testing.expect(std.mem.find(u8, result.text, "tools.write{...} (file.write /p/docs/a.md)") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        result.text,
+        "its 3 refused calls: tools.bash{...}",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        result.text,
+        "tools.write{...} (file.write /p/docs/a.md)",
+    ) != null);
     try testing.expect(std.mem.find(u8, result.text, "rule \"deny exec chmod *\"") != null);
     try testing.expect(std.mem.find(u8, result.text, "rule \"deny file.write docs/**\"") != null);
-    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, result.text, "rule \"deny exec rm *\""));
+    try testing.expectEqual(
+        @as(usize, 1),
+        std.mem.count(u8, result.text, "rule \"deny exec rm *\""),
+    );
 }

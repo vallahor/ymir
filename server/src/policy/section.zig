@@ -19,13 +19,21 @@ pub const GUIDE_RULES_MAX: u32 = 64;
 
 pub const OPEN = "\n<security_policy>\n";
 pub const CLOSE = "</security_policy>\n";
-const INTRO = "This session has a security policy: these rules hold for every route (direct calls, codemode scripts, helpers, MCP tools). A deny refuses the call, and the refusal is final for that call: the same action in another form is refused too. ";
+const INTRO = "This session has a security policy: these rules hold for every route (direct " ++
+    "calls, codemode scripts, helpers, MCP tools). A deny refuses the call, and the refusal is " ++
+    "final for that call: the same action in another form is refused too. ";
 const INTRO_ASK = "An ask waits for the user's approval on a card. ";
-const INTRO_ASK_WORKER = "An ask is a deny for a worker: a worker cannot ask the user yet, so report the block to your parent. ";
-const INTRO_LIMIT = "Limit: this is the policy when the session started; a change arrives as a notice.\n";
+const INTRO_ASK_WORKER = "An ask is a deny for a worker: a worker cannot ask the user yet, so " ++
+    "report the block to your parent. ";
+const INTRO_LIMIT =
+    "Limit: this is the policy when the session started; a change arrives as a notice.\n";
 
-pub const GUIDE = "[ymir guide] If the task needs this action: the rule refuses it in every form (another tool, a script, a helper), so a retry fails too. Ask the user, or report the block and go on with the rest.";
-pub const GUIDE_WORKER = "[ymir guide] If the task needs this action: the rule refuses it in every form (another tool, a script, a helper), so a retry fails too. Your parent decides: report the block with done{} or send it to the parent with msg{}.";
+pub const GUIDE = "[ymir guide] If the task needs this action: the rule refuses it in every " ++
+    "form (another tool, a script, a helper), so a retry fails too. Ask the user, or report the " ++
+    "block and go on with the rest.";
+pub const GUIDE_WORKER = "[ymir guide] If the task needs this action: the rule refuses it in " ++
+    "every form (another tool, a script, a helper), so a retry fails too. Your parent decides: " ++
+    "report the block with done{} or send it to the parent with msg{}.";
 
 /// The words of the on/off switch `YMIR_POLICY_SECTION`; another word is on.
 const EnvSwitch = enum { @"0", @"1" };
@@ -47,7 +55,8 @@ fn role_meets(role: layers.Role, kind: action.Kind) bool {
 /// Does a user-owned layer more local than `layer` hold a rule that covers `rule`'s whole
 /// pattern (the pattern read as a target)?
 fn overridden(policy: *const Policy, layer: action.Layer, rule: *const rules.Rule) bool {
-    const target = if (action.is_file(rule.kind) and rule.glob_count > 0) policy.globs[rule.glob_start].text else rule.pattern;
+    const target = if (action.is_file(rule.kind) and
+        rule.glob_count > 0) policy.globs[rule.glob_start].text else rule.pattern;
     var buffer: [rules.TARGET_WORDS_MAX][]const u8 = undefined;
     const subject: rules.Subject = .init(.{ .kind = rule.kind, .target = target }, &buffer);
     for ([_]action.Layer{ .project_local, .session }) |above| {
@@ -84,7 +93,10 @@ pub fn write(w: *std.Io.Writer, policy: *const Policy, on: bool) std.Io.Writer.E
                     count += 1;
                     continue;
                 }
-                const line_bytes: u32 = @intCast(rule.text.len + 1 + if (rule.why.len > 0) rule.why.len + 4 else 0);
+                const line_bytes: u32 = @intCast(rule.text.len + 1 + if (rule.why.len > 0)
+                    rule.why.len + 4
+                else
+                    0);
                 if (bytes + line_bytes > SECTION_BYTES_MAX) continue;
                 bytes += line_bytes;
                 listed += 1;
@@ -94,7 +106,10 @@ pub fn write(w: *std.Io.Writer, policy: *const Policy, on: bool) std.Io.Writer.E
             }
         }
     }
-    if (listed < count) try w.print("{d} more rules not listed; a refusal names its rule.\n", .{count - listed});
+    if (listed < count) try w.print(
+        "{d} more rules not listed; a refusal names its rule.\n",
+        .{count - listed},
+    );
     try w.writeAll(CLOSE);
 }
 
@@ -108,10 +123,16 @@ pub fn text(gpa: std.mem.Allocator, policy: *const Policy, on: bool) std.mem.All
 
 /// The notice for a block the model does not know yet: null when `sent` (the block of the
 /// system text that this request sends) equals `current`.
-pub fn change_notice(gpa: std.mem.Allocator, sent: []const u8, current: []const u8) std.mem.Allocator.Error!?[]u8 {
+pub fn change_notice(
+    gpa: std.mem.Allocator,
+    sent: []const u8,
+    current: []const u8,
+) std.mem.Allocator.Error!?[]u8 {
     if (std.mem.eql(u8, sent, current)) return null;
-    if (current.len == 0) return try gpa.dupe(u8, "[ymir policy] The security policy changed: no deny or ask rules apply now; the list in the system prompt no longer holds.");
-    return try gpa.print("[ymir policy] The security policy changed; this list replaces the one in the system prompt.{s}", .{current});
+    if (current.len == 0) return try gpa.dupe(u8, "[ymir policy] The security policy changed: " ++
+        "no deny or ask rules apply now; the list in the system prompt no longer holds.");
+    return try gpa.print("[ymir policy] The security policy changed; this list replaces the one " ++
+        "in the system prompt.{s}", .{current});
 }
 
 /// The rules a session has refused by once: the first refusal by a rule adds the guide line.
@@ -142,7 +163,11 @@ fn section_of(policy: *const Policy) ![]u8 {
 }
 
 test "policy_section_absent: no deny or ask rule, no bytes" {
-    var policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"allow\":\"exec *\"}]}"}, .{ .workspace = "/p" });
+    var policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"allow\":\"exec *\"}]}"},
+        .{ .workspace = "/p" },
+    );
     defer policy.deinit();
     const block = try section_of(&policy);
     defer testing.allocator.free(block);
@@ -150,13 +175,20 @@ test "policy_section_absent: no deny or ask rule, no bytes" {
 }
 
 test "policy_section_rules: one rule per line with its why, off by the control arm" {
-    var policy = try Policy.load(testing.allocator, &.{ "{\"rules\":[{\"deny\":\"exec git push *\",\"why\":\"the parent merges\"}]}", "{\"rules\":[{\"ask\":\"exec npm publish *\"}]}" }, .{ .workspace = "/p" });
+    var policy = try Policy.load(testing.allocator, &.{
+        "{\"rules\":[{\"deny\":\"exec git push *\",\"why\":\"the parent merges\"}]}",
+        "{\"rules\":[{\"ask\":\"exec npm publish *\"}]}",
+    }, .{ .workspace = "/p" });
     defer policy.deinit();
     const block = try section_of(&policy);
     defer testing.allocator.free(block);
     try testing.expect(std.mem.startsWith(u8, block, OPEN));
     try testing.expect(std.mem.endsWith(u8, block, CLOSE));
-    try testing.expect(std.mem.find(u8, block, "deny exec git push *  (the parent merges)\n") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        block,
+        "deny exec git push *  (the parent merges)\n",
+    ) != null);
     try testing.expect(std.mem.find(u8, block, "ask exec npm publish *\n") != null);
     try testing.expect(std.mem.find(u8, block, "file.write @ymir_state") == null);
     const off = try text(testing.allocator, &policy, enabled("0"));
@@ -186,7 +218,10 @@ test "policy_section: the cap counts the rest" {
     try json.writer.writeAll("{\"rules\":[");
     for (0..80) |i| {
         if (i > 0) try json.writer.writeByte(',');
-        try json.writer.print("{{\"deny\":\"exec tool{d} *\",\"why\":\"rule number {d}\"}}", .{ i, i });
+        try json.writer.print(
+            "{{\"deny\":\"exec tool{d} *\",\"why\":\"rule number {d}\"}}",
+            .{ i, i },
+        );
     }
     try json.writer.writeAll("]}");
     var policy = try Policy.load(testing.allocator, &.{json.written()}, .{ .workspace = "/p" });
