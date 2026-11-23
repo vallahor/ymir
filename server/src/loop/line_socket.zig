@@ -44,7 +44,8 @@ pub fn connect(path: []const u8) ConnectError!LineSocket {
     if (is_windows) {
         var name: named_pipe.Name = .{};
         if (path.len > named_pipe.NAME_MAX) return error.NameTooLong;
-        const length = std.unicode.utf8ToUtf16Le(name.buffer[0..named_pipe.NAME_MAX], path) catch return error.NotFound;
+        const length = std.unicode.utf8ToUtf16Le(name.buffer[0..named_pipe.NAME_MAX], path) catch
+            return error.NotFound;
         name.buffer[length] = 0;
         name.len = @intCast(length);
         const handle = named_pipe.connect(name.slice()) catch |err| return switch (err) {
@@ -92,11 +93,20 @@ pub fn send(socket: *LineSocket, gpa: std.mem.Allocator, io: std.Io, line: []con
 
 /// The next line without its newline, valid until the next call; null when no whole line
 /// came within `timeout_ms` or the peer closed its end. A partial line stays for the next call.
-pub fn recv(socket: *LineSocket, gpa: std.mem.Allocator, io: std.Io, timeout_ms: u32) Error!?[]const u8 {
+pub fn recv(
+    socket: *LineSocket,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    timeout_ms: u32,
+) Error!?[]const u8 {
     std.debug.assert(timeout_ms <= TIMEOUT_MS_MAX);
     if (socket.consumed > 0) {
         const rest = socket.buffer.items.len - socket.consumed;
-        std.mem.copyForwards(u8, socket.buffer.items[0..rest], socket.buffer.items[socket.consumed..]);
+        std.mem.copyForwards(
+            u8,
+            socket.buffer.items[0..rest],
+            socket.buffer.items[socket.consumed..],
+        );
         socket.buffer.shrinkRetainingCapacity(rest);
         socket.consumed = 0;
     }
@@ -118,7 +128,11 @@ pub fn recv(socket: *LineSocket, gpa: std.mem.Allocator, io: std.Io, timeout_ms:
         const left = remaining_ms(io, deadline) orelse return null;
         try socket.buffer.ensureUnusedCapacity(gpa, CHUNK_BYTES);
         const room = socket.buffer.unusedCapacitySlice();
-        const got = read_some(socket.handle, room[0..@min(room.len, CHUNK_BYTES)], left) catch |err| switch (err) {
+        const got = read_some(
+            socket.handle,
+            room[0..@min(room.len, CHUNK_BYTES)],
+            left,
+        ) catch |err| switch (err) {
             error.Closed => {
                 socket.ended = true;
                 continue;
