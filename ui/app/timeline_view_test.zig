@@ -348,7 +348,7 @@ const MarkdownFrame = struct {
     arena: std.heap.ArenaAllocator = .init(gpa),
     timeline: Timeline = .init(gpa),
     view: timeline_view.View = .{},
-    changes: @import("diff_view.zig").DiffView = .{},
+    changes: @import("diff_view.zig").DiffView = .{ .gpa = gpa },
     renderer: Testing = .init(gpa, .pixels(.{ .width = 640, .height = 480 }, 1)),
     ctx: *Context,
 
@@ -374,6 +374,7 @@ const MarkdownFrame = struct {
         f.renderer.deinit();
         f.ctx.destroy(gpa);
         f.view.deinit(gpa);
+        f.changes.clear();
         f.timeline.deinit();
         f.arena.deinit();
     }

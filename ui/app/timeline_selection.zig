@@ -165,7 +165,7 @@ pub fn input(
                 if (mouse.button != .left) continue;
                 if (mouse.action == .press) {
                     s.clear(ctx);
-                    if (mouse.clicks != 1 or ctx.match(event, lane) != .yes) continue;
+                    if (mouse.clicks != 1 or ctx.match(event, lane, @src()) != .yes) continue;
                     const at = s.hit(ctx, timeline, mouse.position) orelse continue;
                     s.anchor = at.position;
                     s.capture = at.box;
