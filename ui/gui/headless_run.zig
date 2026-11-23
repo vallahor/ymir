@@ -1558,6 +1558,7 @@ const Runner = struct {
             commands = try commands_of(arena, list.text(list.get(event).response.data));
         }
         const context = runner.app.palette.schema.context;
+        runner.app.status.set_model_catalog(models.models);
         try runner.app.palette.fill(runner.gpa, commands, models, &SCRIPTED_SETTINGS);
         if (context) |settings| runner.app.palette.schema.context = settings;
     }
