@@ -59,7 +59,7 @@ const search_rank = @import("../search/rank.zig");
 const confine = @import("../search/confine.zig");
 const Finds = @import("finds.zig");
 const symbols_module = @import("symbols.zig");
-const grammar_jobs = @import("grammar_jobs.zig");
+const GrammarJobs = @import("grammar_jobs.zig");
 const grammars = @import("../syntax/grammars.zig");
 const installer = @import("../syntax/installer.zig");
 const file_undo = @import("../agent/file_undo.zig");
@@ -502,7 +502,7 @@ pub const Runner = struct {
     find_wake: agent_module.Wake = .none,
     grammar_store: ?*installer.Store = null,
     /// The grammar census and installs, made at the first need; null: none yet.
-    grammar_jobs: ?*grammar_jobs.Jobs = null,
+    grammar_jobs: ?*GrammarJobs = null,
 
     /// A tool item that runs: its item id and what its events repeat. Owned by `gpa`.
     const OpenTool = struct {
@@ -2764,9 +2764,9 @@ pub const Runner = struct {
 
     // Grammars
 
-    fn jobs_of(runner: *Runner) error{OutOfMemory}!*grammar_jobs.Jobs {
+    fn jobs_of(runner: *Runner) error{OutOfMemory}!*GrammarJobs {
         if (runner.grammar_jobs) |jobs| return jobs;
-        const jobs = try grammar_jobs.Jobs.create(
+        const jobs = try GrammarJobs.create(
             runner.gpa,
             runner.io,
             runner.search,
@@ -2806,7 +2806,7 @@ pub const Runner = struct {
         runner: *Runner,
         arena: std.mem.Allocator,
         id: codec.Raw,
-        census: *const grammar_jobs.Census,
+        census: *const GrammarJobs.Census,
     ) !void {
         const listed = try arena.alloc(protocol.XGrammarLanguage, census.languages.len);
         for (census.languages, listed) |language, *out| out.* = .{
@@ -2847,10 +2847,10 @@ pub const Runner = struct {
             );
         }
         if (params.ids.len == 0) return runner.reply_path(message.id, "ids", "ids: at least one");
-        if (params.ids.len > grammar_jobs.DOWNLOADS_MAX) {
+        if (params.ids.len > GrammarJobs.DOWNLOADS_MAX) {
             return runner.reply_path(message.id, "ids", "ids: each pinned grammar at most once");
         }
-        var ids: [grammar_jobs.DOWNLOADS_MAX]grammars.Download = undefined;
+        var ids: [GrammarJobs.DOWNLOADS_MAX]grammars.Download = undefined;
         for (params.ids, 0..) |name, index| {
             const download = std.meta.stringToEnum(grammars.Download, name) orelse
                 return runner.reply_path(message.id, "ids", "ids: not a pinned grammar");
