@@ -12,6 +12,57 @@ const discover = @import("discover.zig");
 
 pub const TIMEOUT_MS: u32 = 20_000;
 const PATH_BYTES_MAX = 96;
+/// Each fixture root is a fresh folder `ROOT_BASE/yh.XXXXXXXX`, as `mktemp -d /tmp/yh.XXXXXXXX`
+/// makes: never under a project, the user's state or the caller's TMPDIR.
+pub const ROOT_BASE = "/tmp";
+const ROOT_NAME_BYTES = 8;
+const ROOT_NAME_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+/// The most folders above a root that the refusal checks for a project.
+const ROOT_DEPTH_MAX = 64;
+
+/// Why a fixture root is refused: a host on it could write into live state.
+pub const Refusal = enum {
+    /// Under the user's real `~/.ymir`.
+    real_state,
+    /// Under a `.ymir` folder (a project's `.ymir/local`, its `tmp` or a worktree).
+    ymir_state,
+    /// Under a folder with `.git`: a live project.
+    live_project,
+};
+
+/// The refusal of `root` for a fixture, or null: a fixture may make it. `home` is the test
+/// process's HOME. The check is on the path and on the folders above it: `root` need not exist.
+pub fn root_refusal(io: std.Io, root: []const u8, home: []const u8) ?Refusal {
+    if (home.len > 0) {
+        var state_buffer: [PATH_BYTES_MAX * 4]u8 = undefined;
+        const state = std.mem.print(&state_buffer, "{s}/.ymir", .{
+            std.mem.trimEnd(u8, home, "/"),
+        }) catch return .real_state;
+        if (under(root, state)) return .real_state;
+    }
+    var parts = std.mem.splitScalar(u8, root, '/');
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, ".ymir")) return .ymir_state;
+    }
+    var at: []const u8 = std.fs.path.dirname(root) orelse return null;
+    var git_buffer: [PATH_BYTES_MAX * 4]u8 = undefined;
+    for (0..ROOT_DEPTH_MAX) |_| {
+        const git = std.mem.print(&git_buffer, "{s}/.git", .{
+            std.mem.trimEnd(u8, at, "/"),
+        }) catch return .live_project;
+        if (std.Io.Dir.cwd().access(io, git, .{})) {
+            return .live_project;
+        } else |_| {}
+        at = std.fs.path.dirname(at) orelse return null;
+    }
+    return .live_project;
+}
+
+/// `path` is `folder` or inside it.
+fn under(path: []const u8, folder: []const u8) bool {
+    if (!std.mem.startsWith(u8, path, folder)) return false;
+    return path.len == folder.len or path[folder.len] == '/';
+}
 /// The test harness of the server's lifeline (server/src/platform/lifeline.zig): a host, its
 /// runners and a host that ymir-tui starts end when the test process is gone, also when the
 /// test process was killed and ran no teardown.
@@ -53,15 +104,22 @@ pub const Fixture = struct {
         if (test_options.ymir_server.len == 0) return error.SkipZigTest;
         fixture.server_len = try std.Io.Dir.cwd().realPathFile(io, test_options.ymir_server, &fixture.server_buffer);
         const server = fixture.server_path();
-        var random: [4]u8 = undefined;
+        var random: [ROOT_NAME_BYTES]u8 = undefined;
         io.random(&random);
-        const base = std.testing.environ.getPosix("YMIR_SCRATCH") orelse "/tmp";
-        const root_path = try std.mem.print(&fixture.root_buffer, "{s}/yc_{x:0>8}", .{
-            base, std.mem.readInt(u32, &random, .little),
-        });
+        var name: [ROOT_NAME_BYTES]u8 = undefined;
+        for (&name, random) |*char, byte| char.* = ROOT_NAME_CHARS[byte % ROOT_NAME_CHARS.len];
+        const root_path = try std.mem.print(&fixture.root_buffer, ROOT_BASE ++ "/yh.{s}", .{name});
+        const home_env = std.testing.environ.getPosix("HOME") orelse "";
+        if (root_refusal(io, root_path, home_env)) |refusal| {
+            const why = "client test: the fixture root {s} is refused: {t}";
+            std.log.err(why, .{ root_path, refusal });
+            return error.UnsafeRoot;
+        }
+        const cwd = std.Io.Dir.cwd();
+        // A fresh folder: an existing one is never taken (or removed by `stop`).
+        try cwd.createDir(io, root_path, .default_dir);
         fixture.root_len = root_path.len;
         errdefer fixture.stop(io);
-        const cwd = std.Io.Dir.cwd();
         var path_buffer: [PATH_BYTES_MAX]u8 = undefined;
         // The root's .git ends the project walk of every folder in the fixture: a fixture
         // under a git checkout never takes the checkout (and its .ymir/local) as its project.
@@ -186,4 +244,46 @@ fn kill_late(io: std.Io, pid: std.posix.pid_t, ended: *const std.atomic.Value(bo
     }
     std.log.warn("client test: the host did not end in {d} ms: SIGKILL", .{TIMEOUT_MS});
     std.posix.kill(-pid, .KILL) catch {};
+}
+
+test "fixture: a root under the live project, the real ~/.ymir or a .ymir tmp is refused" {
+    const io = std.testing.io;
+    const expectEqual = std.testing.expectEqual;
+    // The real ~/.ymir, by the test process's HOME and by a given one.
+    const home = std.testing.environ.getPosix("HOME") orelse "/home/user";
+    var path_buffer: [PATH_BYTES_MAX * 4]u8 = undefined;
+    const real = try std.mem.print(&path_buffer, "{s}/.ymir/yh.abcdefgh", .{home});
+    try expectEqual(Refusal.real_state, root_refusal(io, real, home).?);
+    try expectEqual(Refusal.real_state, root_refusal(io, "/u/x/.ymir", "/u/x/").?);
+    // A TMPDIR under a project's .ymir/local/tmp, with any HOME.
+    const local_tmp = "/Users/vallahor/projects/ymir/.ymir/local/tmp/yh.abcdefgh";
+    try expectEqual(Refusal.ymir_state, root_refusal(io, local_tmp, "/u/x").?);
+    // A root under the live project: the test runs in this checkout (a worktree of it is under
+    // its .ymir, which is refused first).
+    var cwd_buffer: [1024]u8 = undefined;
+    const cwd_len = try std.Io.Dir.cwd().realPath(io, &cwd_buffer);
+    var live_buffer: [1100]u8 = undefined;
+    const live = try std.mem.print(&live_buffer, "{s}/yh.abcdefgh", .{cwd_buffer[0..cwd_len]});
+    try std.testing.expect(root_refusal(io, live, "/u/x") != null);
+
+    // A project made here: a root in it is refused, a root next to it is not.
+    var fixture: Fixture = .{};
+    var random: [ROOT_NAME_BYTES]u8 = undefined;
+    io.random(&random);
+    var name: [ROOT_NAME_BYTES]u8 = undefined;
+    for (&name, random) |*char, byte| char.* = ROOT_NAME_CHARS[byte % ROOT_NAME_CHARS.len];
+    const base = try std.mem.print(&fixture.root_buffer, ROOT_BASE ++ "/yh.{s}", .{name});
+    try expectEqual(@as(?Refusal, null), root_refusal(io, base, "/u/x"));
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDir(io, base, .default_dir);
+    defer cwd.deleteTree(io, base) catch {};
+    var inner_buffer: [PATH_BYTES_MAX * 2]u8 = undefined;
+    const inner = try std.mem.print(&inner_buffer, "{s}/p/yh.inner", .{base});
+    try expectEqual(@as(?Refusal, null), root_refusal(io, inner, "/u/x"));
+    var git_buffer: [PATH_BYTES_MAX * 2]u8 = undefined;
+    try cwd.createDirPath(io, try std.mem.print(&git_buffer, "{s}/p/.git", .{base}));
+    try expectEqual(Refusal.live_project, root_refusal(io, inner, "/u/x").?);
+    // Names that only look like state are not refused.
+    try expectEqual(@as(?Refusal, null), root_refusal(io, "/tmp/yh.ymir", "/u/x"));
+    try expectEqual(@as(?Refusal, null), root_refusal(io, "/tmp/.ymirish/yh.a", "/tmp"));
 }
