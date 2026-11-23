@@ -63,6 +63,9 @@ pub const ButtonOptions = struct {
     /// As wide as its parent.
     full_width: bool = false,
     tab_index: u16 = 0,
+    /// Optional hit from a caller that manages focus. Its ID must be registered in this scope
+    /// by `ctx.make_id`; the button does not read events or use `key` in this case.
+    interaction: ?element.Interaction = null,
 };
 
 /// A button with a text, in the height of its size. True on a click (a left press and its
@@ -74,12 +77,12 @@ pub fn button(
     options: ButtonOptions,
 ) Error!bool {
     std.debug.assert(text.len > 0);
-    const id = try ctx.make_id(src, options.key);
     const inert = options.disabled or options.loading;
-    const hit = try element.interact(ctx, src, id, .{
+    const hit = try interaction_of(ctx, src, options.key, options.interaction, .{
         .disabled = inert,
         .tab_index = options.tab_index,
     });
+    const id = hit.id;
     const states = hit.states(options.on, inert);
     const resolved = try element.resolve_hover(ctx, src, id, options.variant.style(), states);
     try element.styled_open(ctx, id, resolved, frame_options(ctx, .{
@@ -142,6 +145,9 @@ pub const IconOnlyOptions = struct {
     on: bool = false,
     disabled: bool = false,
     tab_index: u16 = 0,
+    /// Optional hit from a caller that manages focus. Its ID must be registered in this scope
+    /// by `ctx.make_id`; the button does not read events or use `key` in this case.
+    interaction: ?element.Interaction = null,
 };
 
 /// A square button with an icon. True on a click and on Enter or Space while it holds the
@@ -153,11 +159,11 @@ pub fn icon_only(
     options: IconOnlyOptions,
 ) Error!bool {
     std.debug.assert(icon != .none);
-    const id = try ctx.make_id(src, options.key);
-    const hit = try element.interact(ctx, src, id, .{
+    const hit = try interaction_of(ctx, src, options.key, options.interaction, .{
         .disabled = options.disabled,
         .tab_index = options.tab_index,
     });
+    const id = hit.id;
     const states = hit.states(options.on, options.disabled);
     const resolved = try element.resolve_hover(ctx, src, id, options.variant.style(), states);
     try element.styled_open(ctx, id, resolved, frame_options(ctx, .{
@@ -177,6 +183,22 @@ pub fn icon_only(
     });
     ctx.close();
     return hit.fired();
+}
+
+fn interaction_of(
+    ctx: *Context,
+    src: SourceLocation,
+    key: Key,
+    supplied: ?element.Interaction,
+    options: element.InteractOptions,
+) Error!element.Interaction {
+    if (supplied) |hit| {
+        const decl = ctx.ids.get(hit.id) orelse unreachable;
+        std.debug.assert(decl.parent == (ctx.scope.getLastOrNull() orelse .none));
+        return if (options.disabled) .{ .id = hit.id } else hit;
+    }
+    const id = try ctx.make_id(src, key);
+    return element.interact(ctx, src, id, options);
 }
 
 const Frame = struct {
