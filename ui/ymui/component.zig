@@ -338,6 +338,8 @@ pub const SegmentedOptions = struct {
     tag: []const u8 = "",
     disabled: bool = false,
     tab_index: u16 = 0,
+    /// A pointer press does not choose a segment when false. Arrows still work.
+    click: bool = true,
 };
 
 /// One choice of a few options in a frame: one tab stop; Left and Right move the choice while
@@ -353,7 +355,12 @@ pub fn segmented(
     std.debug.assert(selected.* < options_text.len);
     const count: u32 = @intCast(options_text.len);
     const id = try ctx.make_id(src, options.key);
-    const hit = try element.interact(ctx, src, id, .{ .disabled = options.disabled, .tab_index = options.tab_index });
+    // The frame takes focus, but must leave the press for the segment under the pointer.
+    const hit = try element.interact(ctx, src, id, .{
+        .disabled = options.disabled,
+        .tab_index = options.tab_index,
+        .click = false,
+    });
     const before = selected.*;
     if (hit.focused) {
         for (ctx.frame_events()) |*event| {
@@ -383,7 +390,11 @@ pub fn segmented(
     });
     for (options_text, 0..) |text, index| {
         const option_id = try ctx.make_id(src, .{ .number = index });
-        const option_hit = try element.interact(ctx, src, option_id, .{ .tab = null, .disabled = options.disabled });
+        const option_hit = try element.interact(ctx, src, option_id, .{
+            .tab = null,
+            .disabled = options.disabled,
+            .click = options.click,
+        });
         if (option_hit.clicked) selected.* = @intCast(index);
         const chosen = selected.* == index;
         const option_states = option_hit.states(chosen, options.disabled);

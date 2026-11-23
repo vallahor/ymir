@@ -724,7 +724,7 @@ pub const Window = struct {
         }
         if (values.len <= SEGMENTED_MAX and current != null) {
             var chosen = current.?;
-            if (!try controls.segmented(ctx, @src(), labels, &chosen, .{
+            if (!try ymui.segmented(ctx, @src(), labels, &chosen, .{
                 .tag = entry.key(),
                 .accessible_label = entry.key(),
             })) return null;
