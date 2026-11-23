@@ -262,7 +262,7 @@ pub const Gallery = struct {
         if (typed.submitted) gallery.act(.submit);
         var notes: TextBuffer = .{ .bytes = &gallery.notes_bytes, .len = gallery.notes_len };
         const root_pad = ctx.metrics.space(if (ctx.metrics.unit == .pixel) .section_pad else .sm);
-        const inset = root_pad + element.box_padding(&ctx.metrics, .xs, .thin);
+        const inset = root_pad + element.box_padding(&ctx.metrics, .text_pad, .hairline);
         const reserved: f32 = @floatFromInt(2 * inset + ctx.metrics.border(.thin));
         const width = @max(1, ctx.metrics.size.width - reserved);
         const written = try text_input.text_input(ctx, @src(), &notes, .{

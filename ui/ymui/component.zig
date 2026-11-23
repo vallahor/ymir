@@ -129,6 +129,7 @@ pub fn icon_button(ctx: *Context, src: SourceLocation, icon: command.Icon, optio
     try @import("tooltip.zig").request(ctx, id, options.tip, .below);
     _ = try element.label(ctx, src, icon.glyph(), .{
         .color = resolved.text(),
+        .mods = resolved.focus_mark(&ctx.metrics),
         .icon = icon,
         .icon_size = .medium,
         .wrap = .none,
@@ -202,6 +203,7 @@ fn item(
     }
     _ = try element.label(ctx, src, text, .{
         .color = if (options.disabled or hint == null) resolved.text() else .strong,
+        .mods = resolved.focus_mark(&ctx.metrics),
         .wrap = .none,
     });
     if (hint) |key| {
@@ -247,7 +249,7 @@ pub fn checkbox(
         .states = hit.states(on.*, options.disabled),
         .align_y = .center,
         .gap = .toolbar_pad,
-        .border = if (hit.ring) .thin else .none,
+        .border = if (pixel and hit.ring) .thin else .none,
         .border_color = .focus,
         .overlay_border = true,
     });
@@ -272,6 +274,7 @@ pub fn checkbox(
     ctx.close();
     _ = try element.label(ctx, @src(), text, .{
         .color = if (options.disabled) .faint else if (hit.hovered) .text else .muted,
+        .mods = .{ .underline = !pixel and hit.ring },
         .role = .small,
         .wrap = .none,
     });
@@ -296,7 +299,7 @@ pub fn toggle(ctx: *Context, src: SourceLocation, text: []const u8, on: *bool, o
         .semantic = .toggle,
         .accessible_label = text,
     });
-    var track = element.resolve(ctx, .toggle, .none, .{
+    const track = element.resolve(ctx, .toggle, .none, .{
         .hover = hit.hovered,
         .on = on.*,
         .disabled = options.disabled,
@@ -304,7 +307,6 @@ pub fn toggle(ctx: *Context, src: SourceLocation, text: []const u8, on: *bool, o
     const track_id = try ctx.make_id(src, .{ .text = "track" });
     const pixel = ctx.metrics.unit == .pixel;
     const scale = ctx.metrics.line / 20;
-    track.radius = .bubble;
     try element.styled_open(ctx, track_id, track, .{
         .width = .{ .fixed = if (pixel) 36 * scale else 2 },
         .height = .{ .fixed = if (pixel) 20 * scale else 1 },
@@ -321,7 +323,11 @@ pub fn toggle(ctx: *Context, src: SourceLocation, text: []const u8, on: *bool, o
     });
     ctx.close();
     ctx.close();
-    _ = try element.label(ctx, src, text, .{ .color = row.text(), .wrap = .none });
+    _ = try element.label(ctx, src, text, .{
+        .color = row.text(),
+        .mods = row.focus_mark(&ctx.metrics),
+        .wrap = .none,
+    });
     ctx.close();
     return flipped;
 }
@@ -366,8 +372,7 @@ pub fn segmented(
         }
     }
     const pixel = ctx.metrics.unit == .pixel;
-    var frame = element.resolve(ctx, .segmented, .none, hit.states(false, options.disabled));
-    if (pixel) frame.radius = .group;
+    const frame = element.resolve(ctx, .segmented, .none, hit.states(false, options.disabled));
     try element.styled_open(ctx, id, frame, .{
         .height = if (pixel) .{ .fixed = 28 * ctx.metrics.line / 20 } else .fit,
         .padding = if (pixel) .xs else .none,
@@ -381,8 +386,7 @@ pub fn segmented(
         const option_hit = try element.interact(ctx, src, option_id, .{ .tab = null, .disabled = options.disabled });
         if (option_hit.clicked) selected.* = @intCast(index);
         const chosen = selected.* == index;
-        var look = element.resolve(ctx, .segment, .xs, option_hit.states(chosen, options.disabled));
-        if (pixel) look.radius = .inner;
+        const look = element.resolve(ctx, .segment, .xs, option_hit.states(chosen, options.disabled));
         try element.styled_open(ctx, option_id, look, .{
             .padding = if (pixel) .none else .xs,
             .padding_x = if (pixel) .row_gap else null,
