@@ -1022,9 +1022,7 @@ fn overlays(kit: *GalleryKit, ctx: *Context) Error!void {
     }
     try kit.overlay_cards(ctx);
     try kit.overlay_menus(ctx);
-    if (try buttons.button(ctx, @src(), "Send toast", .{})) {
-        kit.overlay_notice("Saved your preferences.", .success);
-    }
+    try kit.overlay_notice_buttons(ctx);
     const modal = try dialog.dialog_begin(ctx, @src(), &kit.overlay_dialog_open, .{
         .tag = "overlay_dialog",
         .title = "Edit preferences",
@@ -1158,13 +1156,30 @@ fn overlay_pick(kit: *GalleryKit, index: u32) void {
     }
 }
 
+fn overlay_notice_buttons(kit: *GalleryKit, ctx: *Context) Error!void {
+    _ = try element.box_begin(ctx, @src(), .{ .gap = .sm });
+    defer ctx.close();
+    if (try buttons.button(ctx, @src(), "Send toast", .{ .tag = "overlay_default_toast" })) {
+        kit.overlay_notice("Saved your preferences.", .success);
+    }
+    if (try buttons.button(ctx, @src(), "Send top toast", .{ .tag = "overlay_placed_toast" })) {
+        kit.overlay_push_notice(.{
+            .text = "This notice uses its own stack.",
+            .placement = .top_center,
+        });
+    }
+}
+
 fn overlay_notice(kit: *GalleryKit, text: []const u8, tone: @import("toast_host.zig").Tone) void {
-    std.debug.assert(text.len <= @import("toast_host.zig").TEXT_BYTES_MAX);
-    _ = kit.overlay_toasts.push(.{
+    kit.overlay_push_notice(.{
         .text = text,
         .tone = tone,
         .action = if (tone == .success) "Undo" else null,
-    }) catch |err| switch (err) {
+    });
+}
+
+fn overlay_push_notice(kit: *GalleryKit, notice: @import("toast_host.zig").Notice) void {
+    _ = kit.overlay_toasts.push(notice) catch |err| switch (err) {
         error.ToastsFull, error.ToastIdsExhausted => return,
         error.TextTooLong => unreachable,
     };

@@ -1,4 +1,4 @@
-//! A corner stack of notices. The caller owns the queue and handles close results.
+//! Edge stacks of notices. The caller owns the queue and handles close results.
 const std = @import("std");
 const command = @import("command.zig");
 const context = @import("context.zig");
@@ -20,7 +20,16 @@ pub const ACTION_BYTES_MAX = 32;
 
 pub const ToastId = enum(u32) { _ };
 pub const Tone = enum(u8) { info, success, warning, danger };
-pub const Placement = enum(u8) { top_left, top_right, bottom_left, bottom_right };
+pub const Placement = enum(u8) {
+    top_left,
+    top_right,
+    bottom_left,
+    bottom_right,
+    top_center,
+    bottom_center,
+    left_center,
+    right_center,
+};
 pub const Notice = struct {
     text: []const u8,
     title: []const u8 = "",
@@ -28,6 +37,8 @@ pub const Notice = struct {
     action: ?[]const u8 = null,
     /// Null keeps the notice until the user closes it. Time starts on the first host frame.
     ms: ?u32 = 4000,
+    /// Null uses the host placement. Each placement has its own stack.
+    placement: ?Placement = null,
 };
 
 pub const ToastHostOptions = struct {
@@ -56,6 +67,7 @@ const Entry = struct {
     id: ToastId,
     tone: Tone,
     remaining_ms: ?u32,
+    placement: ?Placement,
     text: [TEXT_BYTES_MAX]u8 = undefined,
     title: [TITLE_BYTES_MAX]u8 = undefined,
     action: [ACTION_BYTES_MAX]u8 = undefined,
@@ -87,6 +99,7 @@ pub const Toasts = struct {
             .id = id,
             .tone = notice.tone,
             .remaining_ms = notice.ms,
+            .placement = notice.placement,
             .text_len = @intCast(notice.text.len),
             .title_len = @intCast(notice.title.len),
             .action_len = if (notice.action != null) @intCast(action.len) else null,
@@ -106,7 +119,7 @@ pub const Toasts = struct {
 };
 
 /// Declare after menus and modals so those layers get the first chance to handle Escape.
-/// The newest card is nearest the corner. Older cards that do not fit still time out.
+/// Each stack starts with its newest card. Older cards that do not fit still time out.
 pub fn toast_host(
     ctx: *Context,
     src: SourceLocation,
@@ -116,10 +129,6 @@ pub fn toast_host(
     assert(toasts.count <= TOASTS_MAX);
     if (toasts.count == 0) return .{};
     const host_id = try ctx.make_id(src, options.key);
-    const size = ctx.metrics.size;
-    const inset = ctx.metrics.gap(.xl);
-    const gap = ctx.metrics.gap(.md);
-    var offset = inset;
     var reasons: [TOASTS_MAX]?CloseCause = @splat(null);
     const entries = toasts.entries[0..toasts.count];
     var newest: ?usize = null;
@@ -136,30 +145,18 @@ pub fn toast_host(
         }
     }
 
+    const layout = measure_stacks(ctx, host_id, entries, &reasons, options);
     for (0..entries.len) |reverse_index| {
         const index = entries.len - 1 - reverse_index;
         const entry = &entries[index];
         if (reasons[index] != null) continue;
-        const key = ids.make(host_id, @src(), .{ .number = @backingInt(entry.id) });
-        const card = card_options(ctx, entry, .{ .number = @backingInt(key) }, options.tag);
-        const width = card.width.fixed;
-        const height = card.height.fixed;
-        if (width > 0 and offset + height + inset <= size.height) {
-            reasons[index] = try draw_card(ctx, entry, card, .{
-                .x = switch (options.placement) {
-                    .top_left, .bottom_left => inset,
-                    .top_right, .bottom_right => size.width - inset - width,
-                },
-                .y = switch (options.placement) {
-                    .top_left, .top_right => offset,
-                    .bottom_left, .bottom_right => size.height - offset - height,
-                },
-            }, options.disabled);
+        if (layout.cards[index]) |card| {
+            const origin = layout.origin(ctx.metrics, card);
+            reasons[index] = try draw_card(ctx, entry, card.options, origin, options.disabled);
         } else if (entry.layout_id != .none) {
             entry.layout_id = .none;
             ctx.refresh(src);
         }
-        offset += height + gap;
     }
 
     var result: Result = .{};
@@ -179,6 +176,67 @@ pub fn toast_host(
     toasts.count = kept;
     if (result.count != 0) ctx.refresh(src);
     return result;
+}
+
+const StackCard = struct {
+    options: element.BoxOptions,
+    placement: Placement,
+    offset: f32,
+};
+
+const StackSpans = std.EnumArray(Placement, f32);
+const StackLayout = struct {
+    cards: [TOASTS_MAX]?StackCard = @splat(null),
+    heights: StackSpans = .initFill(0),
+
+    fn origin(layout: *const StackLayout, frame: metrics.Metrics, card: StackCard) metrics.Point {
+        const inset = frame.gap(.xl);
+        const width = card.options.width.fixed;
+        const bottom = frame.size.height - inset - card.options.height.fixed;
+        const middle = (frame.size.height - layout.heights.get(card.placement)) / 2;
+        return .{
+            .x = switch (card.placement) {
+                .top_left, .bottom_left, .left_center => inset,
+                .top_right, .bottom_right, .right_center => frame.size.width - inset - width,
+                .top_center, .bottom_center => (frame.size.width - width) / 2,
+            },
+            .y = switch (card.placement) {
+                .top_left, .top_center, .top_right => inset + card.offset,
+                .bottom_left, .bottom_center, .bottom_right => bottom - card.offset,
+                .left_center, .right_center => middle + card.offset,
+            },
+        };
+    }
+};
+
+fn measure_stacks(
+    ctx: *const Context,
+    host_id: ids.Id,
+    entries: []const Entry,
+    reasons: *const [TOASTS_MAX]?CloseCause,
+    options: ToastHostOptions,
+) StackLayout {
+    assert(entries.len <= TOASTS_MAX);
+    const gap = ctx.metrics.gap(.md);
+    const height_max = ctx.metrics.size.height - 2 * ctx.metrics.gap(.xl);
+    var layout: StackLayout = .{};
+    var offsets: StackSpans = .initFill(0);
+    // Measure each anchor separately so a side stack can center all its visible cards.
+    for (0..entries.len) |reverse_index| {
+        const index = entries.len - 1 - reverse_index;
+        if (reasons[index] != null) continue;
+        const entry = &entries[index];
+        const placement = entry.placement orelse options.placement;
+        const key = ids.make(host_id, @src(), .{ .number = @backingInt(entry.id) });
+        const card = card_options(ctx, entry, .{ .number = @backingInt(key) }, options.tag);
+        const offset = offsets.get(placement);
+        const end = offset + card.height.fixed;
+        offsets.set(placement, end + gap);
+        if (card.width.fixed <= 0 or end > height_max) continue;
+        layout.cards[index] = .{ .options = card, .placement = placement, .offset = offset };
+        layout.heights.set(placement, end);
+    }
+    return layout;
 }
 
 fn tick(ctx: *const Context, entry: *Entry, disabled: bool) bool {
