@@ -1666,3 +1666,69 @@ test "app status: the chosen model shows; one the agent cannot run gets a no key
     try testing.expect(std.mem.indexOf(u8, t.recorded(), default_model) != null);
     try testing.expect(screen.ctx.find_tag("status_no_key") == null);
 }
+
+test "direct ChatGPT usage: do not send quota reads or publish a previous reply" {
+    var screen: Screen = .{};
+    try screen.init(pixels);
+    defer screen.deinit();
+    const app = &screen.app;
+    const status = &app.status;
+    const usage = &status.usage;
+    const method = ymir_client.provider_usage.METHOD;
+    var client = try ymir_client.Client.init(gpa, testing.io, .{});
+    defer client.deinit();
+    client.served.insert(method);
+    const clock: @import("ProviderUsage.zig").Clock = .{ .elapsed_ms = 0, .unix_ms = 0 };
+
+    const direct: wire.SettingValue = .{
+        .key = "model",
+        .value = .{ .string = "openai-chatgpt/gpt" },
+    };
+    const codex: wire.SettingValue = .{
+        .key = "model",
+        .value = .{ .string = "openai-codex/gpt" },
+    };
+    status.set_setting(direct);
+    try testing.expect(usage.available()); // The usage capability is still off.
+    usage.connected(true);
+    usage.shown = true;
+    const next_id = client.next_id;
+    try testing.expect(!try usage.update(&client, app.current(), clock));
+    try testing.expectEqual(next_id, client.next_id);
+    try testing.expectEqual(null, client.provider_usage.id);
+    try testing.expectEqual(null, usage.wait_ms(clock));
+
+    const no_key = "{\"model\":{\"x-ymir/usable\":false}}";
+    const arena = screen.arena.allocator();
+    const state = try std.json.parseFromSliceLeaky(wire.Value, arena, no_key, .{});
+    status.set_setting(.{ .key = "x-ymir/state", .value = state });
+    try testing.expect(!usage.available());
+    try testing.expect(!usage.shown);
+    try testing.expect(!try usage.update(&client, app.current(), clock));
+    try testing.expectEqual(next_id, client.next_id);
+    status.set_setting(.{ .key = "x-ymir/state", .value = .{ .object = .empty } });
+    try testing.expect(usage.available());
+
+    status.set_setting(codex);
+    try testing.expectEqual(null, usage.website());
+    try testing.expect(usage.advance(&client.provider_usage, clock, true).start);
+    // The Codex reply arrives after the user selects ChatGPT, then switches back to Codex.
+    client.provider_usage.begin(next_id);
+    usage.sent(clock);
+    status.set_setting(direct);
+    try testing.expect(!try usage.update(&client, app.current(), clock));
+    status.set_setting(codex);
+    const reply = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"value\":{\"version\":1," ++
+        "\"state\":\"fresh\",\"provider\":\"openai-codex\",\"windows\":[]}}}";
+    try testing.expect(client.provider_usage.receive(next_id, arena, reply));
+    try testing.expect(client.provider_usage.outcome.? == .snapshot);
+    try testing.expect(!try usage.update(&client, app.current(), clock));
+    try testing.expectEqual(next_id, client.next_id);
+    try testing.expectEqual(null, usage.snapshot);
+    try testing.expectEqual(null, usage.deadline_ms);
+    try testing.expectEqual(null, usage.take_web_url());
+
+    status.set_setting(direct);
+    try app.switch_session("s_beta", .existing);
+    try testing.expectEqual(null, usage.website());
+}
