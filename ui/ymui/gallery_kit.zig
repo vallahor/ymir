@@ -1162,7 +1162,7 @@ fn chat(kit: *GalleryKit, ctx: *Context) ChatError!void {
     const height = @max(line * 2, @min(line * 15, ctx.metrics.size.height - line * 10));
     if (try buttons.button(ctx, @src(), "Add message", .{
         .icon = .plus,
-        .size = .compact,
+        .size = .medium,
         .disabled = kit.chat_count == CHAT_ROWS_MAX,
     })) kit.chat_count += 1;
     var rows: ChatRows = .{ .line = line };

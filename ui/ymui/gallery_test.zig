@@ -180,6 +180,37 @@ test "ymui gallery: resolved control paint in normal, hot and keyboard focus sta
     }
 }
 
+const ChatGallery = @import("gallery_kit.zig");
+
+test "ymui gallery chat: Add message uses standard button insets" {
+    const logical: Metrics = .pixels(.{ .width = 1280, .height = 800 }, 1);
+    for ([_]f32{ 1, 2 }) |density| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var setup: Testing = .init(gpa, logical.with_density(density));
+        defer setup.deinit();
+        var chat: ChatGallery = .{ .page = .chat };
+        _ = try setup.settle(ctx, &chat);
+        const frame = try @import("renderer.zig").run_frame(ctx, &setup, &chat);
+        const label = try label_box(ctx, "Add message");
+        var icon: ?metrics.Rect = null;
+        var button: ?metrics.Rect = null;
+        for (frame.commands) |item| {
+            const data = frame.user_data(&item) orelse continue;
+            if (item.kind == .text and data.icon == .plus) icon = item.box;
+            if (item.kind != .rectangle or data.semantic != .button) continue;
+            if (std.mem.eql(u8, frame.bytes(data.label), "Add message")) button = item.box;
+        }
+        const box = button orelse return error.BoxNotFound;
+        const glyph = icon orelse return error.LabelNotFound;
+        const inset = ctx.metrics.gap(.md);
+        try std.testing.expectEqual(inset, glyph.x - box.x);
+        try std.testing.expectEqual(inset, box.x + box.width - label.x - label.width);
+        try std.testing.expectEqual(ctx.metrics.control_height(.medium), box.height);
+        try std.testing.expectApproxEqAbs(box.center().y, label.center().y, 0.5);
+    }
+}
+
 fn tagged_box(ctx: *Context, tag: []const u8) !metrics.Rect {
     const id = ctx.find_tag(tag) orelse return error.TagNotFound;
     return ctx.box_of(id) orelse error.BoxNotFound;
