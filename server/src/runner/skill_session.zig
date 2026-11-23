@@ -433,11 +433,8 @@ fn encode_drop(
     events: []const Event,
     at_ms: i64,
 ) Allocator.Error![]const u8 {
-    const names = try arena.alloc([]const u8, events.len);
-    for (events, names) |event, *name| name.* = session.names.items[@backingInt(event.name)].text;
-    std.mem.sort([]const u8, names, {}, name_less);
-    const joined = try std.mem.join(arena, ", ", names);
-    const text = try arena.print("Dropped from the payload: {s}", .{joined});
+    const names = try session.drop_names(arena, events);
+    const text = try drop_text(arena, names);
     return std.json.Stringify.valueAlloc(arena, .{
         .role = "custom",
         .customType = Kind.@"ymir-skill-drop",
@@ -447,6 +444,22 @@ fn encode_drop(
         .timestamp = at_ms,
         .ymirNotice = false,
     }, .{});
+}
+
+fn drop_names(
+    session: *const SkillSession,
+    arena: Allocator,
+    events: []const Event,
+) Allocator.Error![][]const u8 {
+    const names = try arena.alloc([]const u8, events.len);
+    for (events, names) |event, *name| name.* = session.names.items[@backingInt(event.name)].text;
+    std.mem.sort([]const u8, names, {}, name_less);
+    return names;
+}
+
+fn drop_text(arena: Allocator, names: []const []const u8) Allocator.Error![]const u8 {
+    const joined = try std.mem.join(arena, ", ", names);
+    return arena.print("Dropped from the payload: {s}", .{joined});
 }
 
 fn name_less(_: void, a: []const u8, b: []const u8) bool {
@@ -594,9 +607,27 @@ pub fn project(
     firsts: []const i64,
     floor: ?i64,
 ) Allocator.Error![]const types.Message {
+    return session.project_view(arena, messages, firsts, floor, .{ .send = null });
+}
+
+pub const View = union(enum) {
+    /// The last durable row within the fold's cache prefix, if known.
+    send: ?i64,
+    estimate,
+};
+
+pub fn project_view(
+    session: *SkillSession,
+    arena: Allocator,
+    messages: []const types.Message,
+    firsts: []const i64,
+    floor: ?i64,
+    view: View,
+) Allocator.Error![]const types.Message {
     session.mutex.lockUncancelable(session.io);
     defer session.mutex.unlock(session.io);
-    if (session.events.items.len == 0) return messages;
+    var cache_through = if (view == .send) view.send else null;
+    if (session.events.items.len == 0 and cache_through == null) return messages;
     var out: std.ArrayList(types.Message) = try .initCapacity(
         arena,
         messages.len + session.events.items.len,
@@ -607,21 +638,127 @@ pub fn project(
     for (session.events.items, 0..) |event, index| {
         const before_fold = if (floor) |keep| event.row != 0 and event.row < keep else false;
         const row = if (event.row == 0) std.math.maxInt(i64) else event.row;
-        while (next < @min(firsts.len, messages.len) and firsts[next] < row) : (next += 1)
+        while (next < @min(firsts.len, messages.len) and firsts[next] < row) : (next += 1) {
+            cache_before(out.items, &cache_through, firsts[next]);
+            if (session.payload_dropped(messages[next], firsts[next])) continue;
             out.appendAssumeCapacity(messages[next]);
+        }
+        cache_before(out.items, &cache_through, row);
         const visible = switch (event.kind) {
             .@"ymir-skill", .@"ymir-skill-off" => index >= session.names.items[@backingInt(event.name)].from,
             .@"ymir-skill-select", .@"ymir-skill-deselect" => !before_fold,
             .@"ymir-skill-drop" => false,
         };
-        if (!visible) continue;
-        const blocks = try arena.alloc(types.Block, 1);
-        blocks[0] = .{ .text = event.text };
-        out.appendAssumeCapacity(.{ .role = .user, .blocks = blocks });
+        if (visible) out.appendAssumeCapacity(try session.event_message(arena, event));
     }
-    out.appendSliceAssumeCapacity(messages[next..]);
-    session.seen = @intCast(session.events.items.len);
+    for (messages[next..], next..) |message, index| {
+        const row = if (index < firsts.len) firsts[index] else transcript.KEEP_NONE;
+        cache_before(out.items, &cache_through, row);
+        if (index < firsts.len and session.payload_dropped(message, row)) continue;
+        out.appendAssumeCapacity(message);
+    }
+    if (view == .send) session.seen = @intCast(session.events.items.len);
     return out.items;
+}
+
+// Mark before filtering so the mark goes on the last visible message before the boundary.
+fn cache_before(out: []types.Message, through: *?i64, row: i64) void {
+    const last = through.* orelse return;
+    if (row <= last) return;
+    through.* = null;
+    if (out.len > 0) out[out.len - 1].cache = true;
+}
+
+fn event_message(
+    session: *const SkillSession,
+    arena: Allocator,
+    event: Event,
+) Allocator.Error!types.Message {
+    const blocks = try arena.alloc(types.Block, 1);
+    blocks[0] = if (event.kind == .@"ymir-skill") .{ .skill_text = .{
+        .text = event.text,
+        .provenance = .{
+            .name = session.names.items[@backingInt(event.name)].text,
+            .action = if (event.again) .again else .load,
+        },
+    } } else .{ .text = event.text };
+    return .{ .role = .user, .blocks = blocks };
+}
+
+pub const FoldView = struct {
+    messages: []const types.Message,
+    // Parallel to messages when there are skill events. Otherwise the original rows apply.
+    positions: []const Position = &.{},
+
+    pub const Position = struct {
+        row: i64,
+        // Number of conversation messages before this entry, not counting the note.
+        before: u32,
+    };
+};
+
+/// The raw suffix in log order. Hidden events also cost tokens in the backward cut walk.
+/// Positions map the cut back to the transcript.
+pub fn fold_view(
+    session: *SkillSession,
+    arena: Allocator,
+    messages: []const types.Message,
+    firsts: []const i64,
+    floor: ?i64,
+) Allocator.Error!FoldView {
+    std.debug.assert(firsts.len <= messages.len);
+    session.mutex.lockUncancelable(session.io);
+    defer session.mutex.unlock(session.io);
+    const events = session.events.items;
+    if (events.len == 0) return .{ .messages = messages };
+    const capacity = messages.len + events.len;
+    var out: std.ArrayList(types.Message) = try .initCapacity(arena, capacity);
+    var positions: std.ArrayList(FoldView.Position) = try .initCapacity(arena, capacity);
+    var next: u32 = 0;
+    var index: usize = 0;
+    while (index < events.len) {
+        const event = events[index];
+        index += 1;
+        if (event.row != 0 and event.row < (floor orelse 0)) continue;
+        const row = if (event.row == 0) transcript.KEEP_NONE else event.row;
+        while (next < firsts.len and firsts[next] < row) : (next += 1) {
+            out.appendAssumeCapacity(messages[next]);
+            positions.appendAssumeCapacity(.{ .row = firsts[next], .before = next });
+        }
+        if (event.kind == .@"ymir-skill-drop") {
+            const start = index - 1;
+            while (index < events.len) : (index += 1) {
+                if (events[index].kind != event.kind or events[index].row != event.row) break;
+            }
+            const names = try session.drop_names(arena, events[start..index]);
+            const blocks = try arena.alloc(types.Block, 1);
+            blocks[0] = .{ .text = try drop_text(arena, names) };
+            out.appendAssumeCapacity(.{ .role = .user, .blocks = blocks });
+        } else {
+            out.appendAssumeCapacity(try session.event_message(arena, event));
+        }
+        positions.appendAssumeCapacity(.{ .row = row, .before = next });
+    }
+    for (messages[next..], next..) |message, at| {
+        out.appendAssumeCapacity(message);
+        positions.appendAssumeCapacity(.{
+            .row = if (at < firsts.len) firsts[at] else transcript.KEEP_NONE,
+            .before = @intCast(at),
+        });
+    }
+    return .{ .messages = out.items, .positions = positions.items };
+}
+
+// The caller holds the session lock. A reload after a drop must not revive old carried text.
+fn payload_dropped(session: *const SkillSession, message: types.Message, row: i64) bool {
+    if (message.role != .user or message.blocks.len != 1) return false;
+    const block = message.blocks[0];
+    if (block != .skill_text) return false;
+    const index = session.lookup(block.skill_text.provenance.name) orelse return false;
+    const from = session.names.items[@backingInt(index)].from;
+    if (from == 0) return false;
+    const dropped = session.events.items[from - 1].row;
+    return dropped == 0 or row < dropped;
 }
 
 fn reserve(session: *const SkillSession, count: u32, bytes: usize) error{SkillHistoryFull}!void {
@@ -751,7 +888,7 @@ test "session skill: selection, drop, deselect and fold keep separate state" {
     const folded = try session.project(arena, &.{note}, &.{9}, 3);
     try testing.expectEqual(2, folded.len);
     try testing.expectEqualStrings("summary", folded[0].blocks[0].text);
-    try testing.expectEqualStrings(expected, folded[1].blocks[0].text);
+    try testing.expectEqualStrings(expected, folded[1].blocks[0].skill_text.text);
     try testing.expect(!session.pending());
     try expect_call(
         &session,

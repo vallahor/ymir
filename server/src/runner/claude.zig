@@ -239,6 +239,7 @@ pub const BackendAgent = struct {
         .capture = forward_capture,
         .payload = forward_payload,
         .notice = forward_notice,
+        .compact = forward_compact,
     };
 
     fn from(context: *anyopaque) *BackendAgent {
@@ -299,6 +300,13 @@ pub const BackendAgent = struct {
         value: agent_module.Notice,
     ) error{OutOfMemory}!void {
         return from(context).current().send_notice(value);
+    }
+
+    fn forward_compact(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+    ) std.mem.Allocator.Error!agent_module.Compact {
+        return from(context).current().compact(arena);
     }
 
     /// The runner gives the model at the start of each turn: the route settles first.

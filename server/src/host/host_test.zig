@@ -412,6 +412,137 @@ fn send_request(
     return client.expect(try std.mem.print(&needle, "\"id\":{d},", .{id}));
 }
 
+test "host context/compact saves a completed fold before the reply" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const exe = @import("test_options").runner_exe;
+    if (exe.len == 0) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const safe_root = @import("safe_root");
+    const store = @import("../store/store.zig");
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try safe_root.create(arena, io, null);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch |err|
+        std.log.warn("compact test: remove {s}: {t}", .{ root, err });
+    const listen_dir = try arena.print("{s}/l", .{root});
+    const home = try arena.print("{s}/h", .{root});
+    const state = try arena.print("{s}/s", .{root});
+    const temp = try arena.print("{s}/t", .{root});
+    try safe_root.init_git(gpa, io, root, root);
+    try safe_root.require(gpa, io, .{ .root = root, .project = root, .paths = &.{
+        listen_dir, home, state, temp,
+    } });
+    for ([_][]const u8{ home, state, temp }) |path| try std.Io.Dir.cwd().createDirPath(io, path);
+    const db_path = try session_module.db_path(arena, root, SESSION);
+    {
+        var writer = try session_module.Writer.open(gpa, io, db_path, SESSION, 1);
+        writer.close();
+        var refusal: store.Refusal = .{};
+        var db = try store.open(.session, db_path, .read_write, &refusal);
+        defer db.close();
+        try store.ensure(db, @import("../store/schema.zig").in_place.agent_message, &refusal);
+        var messages: @import("../runner/message_log.zig") = .{ .db = db };
+        const log = messages.log();
+        const old = "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"OLD-CONTEXT\"}]}";
+        const kept =
+            "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"KEPT-ANSWER\"}]}";
+        try testing.expectEqual(@as(?i64, 1), log.append_fn.?(log.context, 1, old, 0));
+        try testing.expectEqual(@as(?i64, 2), log.append_fn.?(log.context, 1, kept, 0));
+    }
+    var resolved = try project.resolve(gpa, io, root, true);
+    defer resolved.deinit(gpa);
+    const fake = @import("../providers/fake.zig");
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = "FOLD-RECEIPT" } },
+        .{ .script = .{ .text = "done" } },
+    };
+    var provider = try fake.Server.init(io, 0, &replies);
+    defer provider.deinit(io, gpa);
+    var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
+    defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
+    var url: [64]u8 = undefined;
+    var starter: @import("runners.zig").ProcessStarter = .{
+        .exe = try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena),
+        .log_dir = root,
+        .state = state,
+        .env = &.{
+            try arena.print("HOME={s}", .{home}),
+            try arena.print("TMPDIR={s}", .{temp}),
+            try arena.print("YMIR_TRUST_ROOTS={s}", .{root}),
+            try arena.print("YMIR_PROVIDER_FAKE_URL={s}", .{provider.url(&url)}),
+            try arena.print("YMIR_PROC_HARNESS={d}", .{c.getpid()}),
+            "YMIR_PROVIDER_FAKE_MODELS=m",
+            "YMIR_MODEL=fake/m",
+            "PATH=/usr/bin:/bin",
+        },
+    };
+    var ready: Ready = .{};
+    var clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    var joined = false;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .projects = &.{.{ .id = &resolved.id, .root = root }},
+        .starter = starter.starter(),
+        .clock = clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    defer if (!joined) {
+        host.request_stop();
+        thread.join();
+    };
+    for (0..500) |_| {
+        if (ready.done.load(.acquire)) break;
+        sleep_ms(10);
+    }
+    try testing.expect(ready.done.load(.acquire));
+    const socket_path = try arena.print("{s}/{s}", .{ listen_dir, host.SOCKET_FILE });
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(client.fd);
+    var buffer: [1024]u8 = undefined;
+    _ = try result_of(try send_request(&client, &buffer, 1, "initialize", "{\"protocol_version\":1}"));
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+    _ = try result_of(try send_request(&client, &buffer, 2, "context/compact", "{\"session\":\"s_1\"}"));
+    try expect_saved_compact(db_path);
+    _ = try result_of(try send_request(&client, &buffer, 3, "session/subscribe", "{\"session\":\"s_1\",\"snapshot\":\"none\"}"));
+    _ = try result_of(try send_request(&client, &buffer, 4, "turn/start", "{\"session\":\"s_1\",\"input\":{\"text\":\"NEXT-TURN\"}}"));
+    _ = try client.expect("\"type\":\"turn.completed\"");
+    host.request_stop();
+    thread.join();
+    joined = true;
+    try testing.expectEqual(0, code);
+    try serving.await(io);
+    try testing.expectEqual(2, provider.bodies.items.len);
+    try testing.expect(std.mem.find(u8, provider.bodies.items[0], "OLD-CONTEXT") != null);
+    const next = provider.bodies.items[1];
+    try testing.expect(std.mem.find(u8, next, "FOLD-RECEIPT") != null);
+    try testing.expect(std.mem.find(u8, next, "KEPT-ANSWER") != null);
+    try testing.expect(std.mem.find(u8, next, "NEXT-TURN") != null);
+    try testing.expect(std.mem.find(u8, next, "OLD-CONTEXT") == null);
+}
+
+fn expect_saved_compact(db_path: [:0]const u8) !void {
+    const sqlite = @import("../store/sqlite.zig");
+    var db = try sqlite.Db.open(db_path, .read_only);
+    defer db.close();
+    var item = try db.prepare("SELECT count(*) FROM item WHERE kind = 'compaction' " ++
+        "AND json_extract(data, '$.status') = 'completed' " ++
+        "AND instr(json_extract(data, '$.data.summary'), 'FOLD-RECEIPT') > 0");
+    defer item.finalize();
+    try testing.expect(try item.step());
+    try testing.expectEqual(1, item.column_int(0));
+    var note = try db.prepare("SELECT count(*) FROM agent_message " ++
+        "WHERE json_extract(data, '$.ymirFoldKeep') = 2 AND instr(data, 'FOLD-RECEIPT') > 0");
+    defer note.finalize();
+    try testing.expect(try note.step());
+    try testing.expectEqual(1, note.column_int(0));
+}
+
 /// The `result` of a reply, as its JSON text.
 fn result_of(reply: []const u8) ![]const u8 {
     const key = "\"result\":";

@@ -110,6 +110,10 @@ capture_row: std.atomic.Value(i64) = .init(0),
 /// The tokens of the last request and its answer.
 context_tokens: u64 = 0,
 context_ratio: f64 = 1,
+/// Thinking before this index is omitted from the provider view after a fold.
+fold_bare: u32 = 0,
+/// Last durable row before the fold cache boundary, including separate skill events.
+fold_cache_row: ?i64 = null,
 keepwarm: Keepwarm = .{},
 guide: Guide,
 effort: effort_escalate.State,
@@ -1086,6 +1090,7 @@ fn load_history(native: *Native, bad_row: ?*transcript.BadRow) HistoryError!void
         native.message_rows.clearRetainingCapacity();
     }
     try native.message_rows.appendSlice(native.gpa, loaded.firsts);
+    if (loader.note) |note| try native.history.restore_fold_skills(note.row.fold_skills);
     for (loaded.messages) |message| native.history.append(message) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.HistoryFull => unreachable,
@@ -1096,7 +1101,12 @@ fn load_history(native: *Native, bad_row: ?*transcript.BadRow) HistoryError!void
     native.saved_blocks = if (messages.len > 0) @intCast(
         messages[messages.len - 1].blocks.len,
     ) else 0;
+    native.context_ratio = loader.context_ratio orelse 1;
     native.history.has_fold = loader.note != null;
+    if (loader.note) |note| {
+        native.fold_bare = @intCast(@min(note.row.fold_bare, messages.len));
+        native.fold_cache_row = note.row.fold_cache_row;
+    }
     native.skill_fold_floor = if (loader.note) |note| note.row.fold_keep else null;
     native.history_loaded = true;
 }
@@ -1136,7 +1146,11 @@ fn save(native: *Native, is_notice: bool) error{OutOfMemory}!void {
         const rows = try transcript.rows_of(arena, message, calls_before(
             messages,
             index,
-        ), .{ .apart = apart, .notice = is_notice }, at_ms);
+        ), .{
+            .apart = apart,
+            .notice = is_notice,
+            .context_ratio = if (message.role == .assistant) native.context_ratio else null,
+        }, at_ms);
         var first: i64 = transcript.KEEP_NONE;
         for (rows, 0..) |row, k| {
             const n = append(native.log.context, at_ms, row, window);
@@ -1151,28 +1165,32 @@ fn save(native: *Native, is_notice: bool) error{OutOfMemory}!void {
 
 /// Writes the fold's note row after `history.fold(note, keep)`: the history after it is
 /// the note and the rows of the kept messages.
-fn save_fold(native: *Native, keep: usize) error{OutOfMemory}!void {
+fn save_fold(native: *Native, keep: usize, keep_row: i64) error{OutOfMemory}!void {
     const append = native.log.append_fn orelse return;
     const messages = native.history.items();
-    const rows = native.message_rows.items;
+    const previous_count = native.message_rows.items.len;
     // `save` ran before the fold: each message before it has its row.
-    assert(rows.len >= keep);
-    assert(messages.len == rows.len - keep + 1);
+    assert(previous_count >= keep);
+    assert(messages.len == previous_count - keep + 1);
+    try native.message_rows.ensureTotalCapacity(native.gpa, messages.len);
     var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
     defer arena_state.deinit();
     const at_ms = native.clock.wall_ms();
-    const keep_row = if (keep < rows.len) rows[keep] else transcript.KEEP_NONE;
-    native.skill_fold_floor = keep_row;
     const note_rows = try transcript.rows_of(arena_state.allocator(), messages[0], null, .{
         .fold_keep = keep_row,
+        .context_ratio = native.context_ratio,
+        .fold_bare = native.fold_bare,
+        .fold_cache_row = native.fold_cache_row,
+        .fold_skills = native.history.fold_skills,
     }, at_ms);
     assert(note_rows.len == 1);
     const stored = append(native.log.context, at_ms, note_rows[0], 0);
     native.note_row(stored);
     const n = stored orelse transcript.KEEP_NONE;
-    @memmove(rows[1..][0 .. rows.len - keep], rows[keep..]);
+    const rows = native.message_rows.allocatedSlice();
+    @memmove(rows[1..messages.len], rows[keep..previous_count]);
     rows[0] = n;
-    native.message_rows.shrinkRetainingCapacity(messages.len);
+    native.message_rows.items.len = messages.len;
     native.saved_messages = @intCast(messages.len);
     native.saved_blocks = @intCast(messages[messages.len - 1].blocks.len);
 }
@@ -1362,6 +1380,7 @@ fn turn(native: *Native) TurnError!TurnResult {
         _ = try native.take_supervisor_steers();
         if (native.config.model_control) |control| try control.read(control.context, native);
         try native.fold_if_due();
+        // Steers admitted during the fold stay queued for the following step.
         if (native.stopped()) return .ended;
         const answer = try native.request(reminder);
         reminder = null;
@@ -1423,8 +1442,7 @@ fn take_supervisor_steers(native: *Native) TurnError!bool {
     return texts.len > 0;
 }
 
-/// Steers and notices go into the history before the next request: one more text in the
-/// last user message, or a new user message after an answer.
+/// Put each queued user steer in its own step before selecting a fold boundary.
 fn take_steers(native: *Native) TurnError!void {
     native.lock();
     defer native.unlock();
@@ -1439,11 +1457,8 @@ fn take_steers(native: *Native) TurnError!void {
             var mention_arena: std.heap.ArenaAllocator = .init(native.gpa);
             defer mention_arena.deinit();
             const expanded = try native.expand_mentions(mention_arena.allocator(), input);
-            if (input.images.len == 0) {
-                try native.append_user_text(expanded.input.text);
-            } else {
-                try native.append_user_input(expanded.input);
-            }
+            // Each steer starts a user step, including a steer with no images.
+            try native.append_user_input(expanded.input);
             if (steer.user) |*item| {
                 item.user_input = try .init(native.gpa, expanded.input);
                 item.mention_original_bytes = expanded.original_bytes;
@@ -1538,7 +1553,8 @@ fn append_user_text(native: *Native, text: []const u8) TurnError!void {
 /// One more block in the last user message, or a new user message after an answer.
 fn append_user_block(native: *Native, block: types.Block) TurnError!void {
     const messages = native.history.items();
-    if (messages.len > 0 and messages[messages.len - 1].role == .user) {
+    const note: usize = @intFromBool(native.history.has_fold);
+    if (messages.len > note and messages[messages.len - 1].role == .user) {
         try native.history.add_to_last(block);
     } else {
         try native.history.append(.{ .role = .user, .blocks = &.{block} });
@@ -1674,19 +1690,73 @@ fn rewrite_skills(native: *Native) error{OutOfMemory}!void {
     try skills.rewrite();
 }
 
+fn thinking_strip_end(native: *const Native) usize {
+    const adaptive = @import("../providers/anthropic.zig").adaptive(native.config.model);
+    return fold.strip_end(native.history.items(), adaptive);
+}
+
+fn context_view(
+    native: *Native,
+    arena: Allocator,
+    sent: bool,
+) Allocator.Error![]const types.Message {
+    var history = native.history.items();
+    const bare = @min(native.fold_bare, native.thinking_strip_end());
+    if (bare > 0) history = try fold.strip_thinking(arena, history, bare);
+    var firsts: []const i64 = native.message_rows.items;
+    const skills = native.config.skills;
+    var cache_through: ?i64 = null;
+    if (sent and native.config.descriptor.flags.cache_marks == .explicit and native.fold_bare > 0) {
+        const index = native.fold_bare - 1;
+        if (skills != null) {
+            cache_through = native.fold_cache_row orelse if (index == 0)
+                (native.skill_fold_floor orelse 1) - 1
+            else if (index < firsts.len)
+                firsts[index]
+            else
+                null;
+        }
+        if (cache_through == null and index < history.len) {
+            const marked = try arena.dupe(types.Message, history);
+            marked[index].cache = true;
+            history = marked;
+        }
+    }
+    history, firsts = try native.history.for_provider(arena, history, firsts);
+    const carried = native.history.fold_skills;
+    if (carried.len > 0) {
+        assert(history.len > 0);
+        const messages = try arena.alloc(types.Message, history.len + carried.len);
+        const rows = try arena.alloc(i64, messages.len);
+        @memset(rows, transcript.KEEP_NONE - 1);
+        messages[0] = history[0];
+        for (carried, 1..) |*skill, index| {
+            messages[index] = .{ .role = .user, .blocks = (&skill.block)[0..1] };
+            rows[index] = skill.row;
+        }
+        @memcpy(messages[1 + carried.len ..], history[1..]);
+        if (firsts.len > 1) @memcpy(rows[1 + carried.len ..][0 .. firsts.len - 1], firsts[1..]);
+        history = messages;
+        firsts = rows;
+    }
+    const projected = if (skills) |session_skills| try session_skills.project_view(
+        arena,
+        history,
+        firsts,
+        native.skill_fold_floor,
+        if (sent) .{ .send = cache_through } else .estimate,
+    ) else history;
+    return fold.skill_view_once(arena, projected);
+}
+
 fn request_of(
     native: *Native,
     arena: Allocator,
     pin: *const prompt.Pin,
     reminder: ?Continuation,
 ) error{OutOfMemory}!types.Request {
-    const history, const rows = try native.history.for_provider(arena, native.message_rows.items);
-    const projected = if (native.config.skills) |skills| try skills.project(
-        arena,
-        history,
-        rows,
-        native.skill_fold_floor,
-    ) else history;
+    const view = try native.context_view(arena, true);
+    const projected = if (native.history.has_fold) try fold.pair_calls(arena, view) else view;
     const messages = if (reminder) |reason| messages: {
         const with_reminder = try arena.alloc(types.Message, projected.len + 1);
         @memcpy(with_reminder[0..projected.len], projected);
@@ -1695,12 +1765,6 @@ fn request_of(
         with_reminder[projected.len] = .{ .role = .user, .blocks = block[0..1] };
         break :messages with_reminder;
     } else projected;
-    var marks: []const u32 = &.{};
-    if (native.config.descriptor.flags.cache_marks == .explicit and messages.len > 0) {
-        const mark = try arena.alloc(u32, 1);
-        mark[0] = @intCast(messages.len - 1);
-        marks = mark;
-    }
     const configured_level = native.thinking_level.load(.acquire);
     const routed_level = if (native.active_route) |route| route.thinking else null;
     const level = routed_level orelse configured_level;
@@ -1717,7 +1781,6 @@ fn request_of(
             level,
             &native.effort,
         ),
-        .cache_marks = marks,
         .cache_key = native.config.session,
     };
 }
@@ -1986,6 +2049,55 @@ fn fold_if_due(native: *Native) TurnError!void {
 
 const FoldRequest = enum { threshold, forced };
 
+const FoldCut = struct {
+    keep: usize,
+    keep_row: i64,
+    span: []const types.Message,
+    kept: []const types.Message,
+    bare: usize,
+    cache_row: ?i64,
+};
+
+fn fold_cut(
+    native: *const Native,
+    arena: Allocator,
+    start: usize,
+    budget: u64,
+    forced: bool,
+) Allocator.Error!?FoldCut {
+    const messages = native.history.items()[start..];
+    const saved = native.message_rows.items;
+    const rows = saved[@min(start, saved.len)..];
+    const view = if (native.config.skills) |skills| try skills.fold_view(
+        arena,
+        messages,
+        rows,
+        native.skill_fold_floor,
+    ) else @as(@import("../runner/skill_session.zig").FoldView, .{ .messages = messages });
+    const index = fold.keep_from(view.messages, 0, budget, forced);
+    if (index == 0) return null;
+    const adaptive = @import("../providers/anthropic.zig").adaptive(native.config.model);
+    const strip = fold.strip_end(view.messages, adaptive);
+    const keep = if (view.positions.len > 0) view.positions[index].before else index;
+    const keep_row = if (view.positions.len > 0) view.positions[index].row else if (index < rows.len) rows[index] else transcript.KEEP_NONE;
+    const stripped = if (strip == view.messages.len) messages.len else if (view.positions.len > 0) view.positions[strip].before else strip;
+    const bare = @max(start + stripped, native.fold_bare);
+    const cache_row = if (bare > start + stripped or view.positions.len == 0)
+        if (bare > 0 and bare <= saved.len) saved[bare - 1] else transcript.KEEP_NONE
+    else if (strip > 0)
+        view.positions[strip - 1].row
+    else
+        0;
+    return .{
+        .keep = start + keep,
+        .keep_row = keep_row,
+        .span = view.messages[0..index],
+        .kept = view.messages[index..],
+        .bare = bare,
+        .cache_row = if (cache_row < transcript.KEEP_NONE) cache_row else null,
+    };
+}
+
 /// One summary call over the old span, then the history is the note and the kept steps.
 fn fold_run(
     native: *Native,
@@ -1994,37 +2106,29 @@ fn fold_run(
     failure: *?[]const u8,
 ) Allocator.Error!?seam.Compaction {
     const at = native.fold_at.load(.acquire);
+    const window = native.config.window;
+    const threshold = fold.trigger(window, at);
+    if (reason == .threshold and threshold == 0) return null;
     const messages = native.history.items();
-    const from_index: usize = @intFromBool(native.history.has_fold);
-    const keep = switch (reason) {
-        .threshold => if (fold.due(native.context_tokens, native.config.window, at))
-            fold.keep_from(messages)
-        else
-            return null,
-        .forced => forced: {
-            const budget = fold.keep_budget(
-                native.config.window,
-                at,
-                native.fold_keep.load(.acquire),
-                native.context_ratio,
-            );
-            break :forced fold.forced_keep(messages, from_index, budget);
-        },
-    };
-    if (keep <= from_index) return null;
-    // The note row names the first row of the kept messages: each needs its row first.
+    const ratio = native.context_ratio;
+    const current = try native.context_view(arena, false);
+    const tokens_before = fold.scale_tokens(fold.tokens(current), ratio);
+    if (reason == .threshold and tokens_before <= threshold) return null;
+    // Save before selecting the cut: the first kept row can be a separate skill event.
     try native.save(false);
     try native.flush_skills();
-    const ratio = native.context_ratio;
-    const tokens_before = fold.scale_tokens(fold.tokens(messages), ratio);
-    var span = messages[0..keep];
+    const from_index: usize = @intFromBool(native.history.has_fold);
+    const rows = native.message_rows.items;
+    const budget = fold.keep_budget(window, at, native.fold_keep.load(.acquire), ratio);
+    const cut = try native.fold_cut(arena, from_index, budget, reason == .forced) orelse return null;
+    const keep = cut.keep;
+    const span = cut.span;
     var previous: []const u8 = "";
     if (native.history.has_fold) {
-        const blocks = span[0].blocks;
+        const blocks = messages[0].blocks;
         if (blocks.len > 0 and blocks[0] == .text) previous = blocks[0].text;
-        span = span[1..];
     }
-    assert(span.len != 0);
+    const span_rows = if (keep <= rows.len) rows[from_index..keep] else &.{};
     const before = try native.fold_hook(arena, .before_fold, "");
     if (before.is_error) {
         failure.* = before.text;
@@ -2036,7 +2140,7 @@ fn fold_run(
         .root = store.root,
         .now_ms = std.Io.Timestamp.now(native.io, .awake).toMilliseconds(),
         .run = span,
-        .kept = messages[keep..],
+        .kept = cut.kept,
         .previous = clean_previous,
     }) else "";
     const no_scout = try fold_scout.cut(arena, clean_previous);
@@ -2143,10 +2247,19 @@ fn fold_run(
     if (native.stopped()) return null;
     const note = if (after.text.len == 0) anchored else try std.mem.concat(arena, u8, &.{ anchored, "\n\n", after.text });
     native.fold_id = try fold.span_id(arena, span);
-    try native.history.fold(note, keep);
+    const retained = try fold.retain_skills(
+        arena,
+        native.history.fold_skills,
+        messages[from_index..keep],
+        span_rows,
+    );
+    try native.history.fold(note, keep, retained);
+    native.skill_fold_floor = cut.keep_row;
+    native.fold_bare = @intCast(1 + (cut.bare -| keep));
+    native.fold_cache_row = cut.cache_row;
     native.tools.folded();
     native.rewind.folded();
-    try native.save_fold(keep);
+    try native.save_fold(keep, cut.keep_row);
     native.folds += 1;
     native.run_stats.folds += 1;
     native.rewritten = true;
@@ -2154,7 +2267,10 @@ fn fold_run(
     return .{
         .summary = note,
         .tokens_before = tokens_before,
-        .tokens_after = fold.scale_tokens(fold.tokens(native.history.items()), ratio),
+        .tokens_after = fold.scale_tokens(
+            fold.tokens(try native.context_view(arena, false)),
+            ratio,
+        ),
     };
 }
 
@@ -2425,6 +2541,7 @@ fn rewind_after(native: *Native) TurnError!void {
             const kept_blocks = messages[at - 1].blocks.len;
             // `messages` and `dropped` point into the old arena: no use after this.
             try native.history.truncate(at);
+            native.fold_bare = @min(native.fold_bare, @as(u32, @intCast(at)));
             if (native.log.append_fn != null) {
                 native.message_rows.shrinkRetainingCapacity(
                     @min(at, native.message_rows.items.len),

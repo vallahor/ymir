@@ -16,8 +16,7 @@ const Writer = std.Io.Writer;
 /// The fold trigger in tokens when the model's window would allow more. A 1M window's bare
 /// trigger (850K) would make every later call read too much.
 pub const AT_DEFAULT_MAX: u64 = 180_000;
-/// The share of the window where the fold triggers when the window is smaller.
-pub const TRIGGER_PERCENT: u64 = 85;
+const RESERVE_PERCENT: u64 = 15;
 /// The bytes kept from a tool result in the summary request, split between head and tail.
 pub const SUMMARY_RESULT_MAX: usize = 2_000;
 pub const SUMMARY_SYSTEM =
@@ -60,32 +59,18 @@ pub const SUMMARY_PROMPT =
     "Record the state of the work (uncommitted, committed, pushed, merged). Do not " ++
     "describe this note or how it was made.";
 
-/// The context size in tokens where the next request folds first. `at` (the `context`
-/// setting's `at`; 0: not set) replaces the default; it stays at most the window's share.
-pub fn trigger(window: u64, at: u64) u64 {
-    const share = window * TRIGGER_PERCENT / 100;
-    if (at > 0) return if (window == 0) at else @min(at, share);
-    if (window == 0) return AT_DEFAULT_MAX;
-    return @min(share, AT_DEFAULT_MAX);
-}
-
-pub fn due(context_tokens: u64, window: u64, at: u64) bool {
-    return context_tokens > trigger(window, at);
-}
-
-/// Where the kept messages start: the newest step (the last assistant message and the results
-/// after it) stays. 0: nothing to fold.
-pub fn keep_from(messages: []const Message) usize {
-    var index = messages.len;
-    while (index > 0) {
-        index -= 1;
-        if (messages[index].role == .assistant) return index;
-    }
-    return 0;
-}
-
 const KEEP_TOKENS = 15_000;
 const RESERVE_TOKENS_MIN = 16_000;
+
+/// The auto-fold threshold in tokens. An unknown window has no default threshold.
+pub fn trigger(window: u64, at: u64) u64 {
+    const share = @divFloor(window, 100) * RESERVE_PERCENT +
+        @divFloor(window % 100 * RESERVE_PERCENT, 100);
+    const limit = @max(window -| @max(share, RESERVE_TOKENS_MIN), @divFloor(window, 2));
+    if (at == 0) return @min(limit, AT_DEFAULT_MAX);
+    return if (limit == 0) at else @min(at, limit);
+}
+
 const RATIO_ESTIMATE_MIN = 20_000;
 
 /// A measured prompt scales estimates only when the estimate is large enough.
@@ -100,24 +85,20 @@ pub fn scale_tokens(estimate: i64, ratio: f64) i64 {
     return @intFromFloat(@as(f64, @floatFromInt(estimate)) * ratio);
 }
 
-/// The reference limits the request's keep budget before scaling it into estimated tokens.
+/// Convert the effective real-token keep budget to estimated tokens.
 pub fn keep_budget(window: u64, at_setting: u64, keep_setting: u64, ratio: f64) u64 {
-    assert(ratio >= 1 and ratio <= 3);
-    const reserve = @max(window * (100 - TRIGGER_PERCENT) / 100, RESERVE_TOKENS_MIN);
-    const limit = @max(window -| reserve, window / 2);
-    const at = if (at_setting == 0)
-        @min(limit, AT_DEFAULT_MAX)
-    else if (limit > 0)
-        @min(at_setting, limit)
-    else
-        at_setting;
+    assert(ratio >= 1);
+    assert(ratio <= 3);
+    const at = trigger(window, at_setting);
     const keep = if (keep_setting == 0) KEEP_TOKENS else keep_setting;
-    const capped = if (at > 0 and keep >= at) at / 2 else keep;
+    const capped = if (at > 0 and keep >= at) @divFloor(at, 2) else keep;
     return @intFromFloat(@as(f64, @floatFromInt(@min(at, capped))) / ratio);
 }
 
-/// Keep the requested budget at a step boundary, or at least the newest step.
-pub fn forced_keep(messages: []const Message, from: usize, budget: u64) usize {
+/// Keep the newest steps up to the budget without splitting a call from its results.
+/// A forced fold can fall back to keeping just the newest step.
+pub fn keep_from(messages: []const Message, from: usize, budget: u64, forced: bool) usize {
+    assert(from <= messages.len);
     var kept: u64 = 0;
     var newest = from;
     var index = messages.len;
@@ -129,13 +110,121 @@ pub fn forced_keep(messages: []const Message, from: usize, budget: u64) usize {
         if (newest == from) newest = index;
         if (kept >= budget) return index;
     }
-    return newest;
+    return if (forced) newest else from;
 }
 
+/// A user message that starts with a result belongs to the previous assistant step.
 fn is_step(message: Message) bool {
     if (message.role == .assistant) return true;
     if (message.blocks.len == 0) return true;
     return message.blocks[0] != .tool_result;
+}
+
+/// Keep the open tool round's thinking for models that require it.
+pub fn strip_end(messages: []const Message, adaptive: bool) usize {
+    if (messages.len == 0 or adaptive or is_step(messages[messages.len - 1])) {
+        return messages.len;
+    }
+    var index = messages.len - 1;
+    while (index > 0 and messages[index].role != .assistant) index -= 1;
+    return index;
+}
+
+/// Keep message indices for the transcript and omit old thinking in the request view.
+pub fn strip_thinking(
+    arena: Allocator,
+    messages: []const Message,
+    bare: usize,
+) Allocator.Error![]const Message {
+    assert(bare <= messages.len);
+    const out = try arena.dupe(Message, messages);
+    for (out[0..bare]) |*message| {
+        if (message.role != .assistant) continue;
+        const blocks = message.blocks;
+        const trimmed = try arena.alloc(types.Block, blocks.len);
+        var count: usize = 0;
+        for (blocks) |block| switch (block) {
+            .thinking, .redacted_thinking => {},
+            .text, .skill_text, .tool_call, .tool_result, .image => {
+                trimmed[count] = block;
+                count += 1;
+            },
+        };
+        message.blocks = trimmed[0..count];
+    }
+    return out;
+}
+
+/// Make the kept call rounds valid without changing the saved transcript.
+pub fn pair_calls(arena: Allocator, messages: []const Message) Allocator.Error![]const Message {
+    var out: std.ArrayList(Message) = try .initCapacity(arena, messages.len);
+    var index: usize = 0;
+    while (index < messages.len) : (index += 1) {
+        const message = messages[index];
+        if (message.role == .user) {
+            try append_user_without_results(arena, &out, message);
+            continue;
+        }
+        if (message.blocks.len == 0) continue;
+        try out.append(arena, message);
+        const following: ?Message = if (index + 1 < messages.len and
+            messages[index + 1].role == .user) messages[index + 1] else null;
+        const next = if (following) |user| user.blocks else &.{};
+        var results: std.ArrayList(types.Block) = .empty;
+        var cache_result = false;
+        for (message.blocks) |block| {
+            if (block != .tool_call) continue;
+            const call = block.tool_call;
+            const result = for (next) |part| {
+                if (part != .tool_result) break missing_result(call.id);
+                if (std.mem.eql(u8, part.tool_result.call_id, call.id)) {
+                    cache_result = following.?.cache;
+                    break part;
+                }
+            } else missing_result(call.id);
+            try results.append(arena, result);
+        }
+        if (results.items.len > 0) {
+            // If text follows the results in this message, it keeps the mark instead.
+            for (next) |block| {
+                if (block != .tool_result) {
+                    cache_result = false;
+                    break;
+                }
+            }
+            try out.append(arena, .{ .role = .user, .blocks = results.items, .cache = cache_result });
+        }
+    }
+    return out.items;
+}
+
+fn missing_result(id: []const u8) types.Block {
+    return .{ .tool_result = .{
+        .call_id = id,
+        .parts = &.{.{ .text = "(no result: the call did not finish)" }},
+        .is_error = true,
+    } };
+}
+
+fn append_user_without_results(
+    arena: Allocator,
+    out: *std.ArrayList(Message),
+    message: Message,
+) Allocator.Error!void {
+    var count: usize = 0;
+    for (message.blocks) |block| if (block != .tool_result) {
+        count += 1;
+    };
+    if (count == message.blocks.len) return out.append(arena, message);
+    if (count == 0) return;
+    const blocks = try arena.alloc(types.Block, count);
+    var next: usize = 0;
+    for (message.blocks) |block| {
+        if (block == .tool_result) continue;
+        blocks[next] = block;
+        next += 1;
+    }
+    try out.append(arena, .{ .role = .user, .blocks = blocks, .cache = message.cache });
 }
 
 /// The reference estimates model-visible content at four bytes per token, plus message cost.
@@ -294,6 +383,7 @@ fn render_skill_stub(w: *Writer, name: []const u8) Writer.Error!void {
 const LegacySkill = struct {
     name: []const u8,
     request: []const u8,
+    instructions: []const u8,
     block_index: usize,
 };
 
@@ -319,7 +409,86 @@ fn legacy_envelope(value: []const u8, index: usize) ?LegacySkill {
     if (name.len == 0) return null;
     _, const body = std.mem.cut(u8, tail, "\">") orelse return null;
     _, const rest = std.mem.cut(u8, body, "\n</skill>") orelse return null;
-    return .{ .name = name, .request = std.mem.trim(u8, rest, SPACE), .block_index = index };
+    return .{
+        .name = name,
+        .request = std.mem.trim(u8, rest, SPACE),
+        .instructions = value[0 .. value.len - rest.len],
+        .block_index = index,
+    };
+}
+
+/// Only the skill text from a folded user message may return to the provider.
+pub fn retain_skills(
+    arena: Allocator,
+    carry: []const types.FoldSkill,
+    span: []const Message,
+    firsts: []const i64,
+) Allocator.Error![]const types.FoldSkill {
+    assert(firsts.len == 0 or firsts.len == span.len);
+    var out: std.ArrayList(types.FoldSkill) = .empty;
+    try out.appendSlice(arena, carry);
+    for (span, 0..) |message, index| {
+        if (message.role != .user) continue;
+        const row = if (index < firsts.len) firsts[index] else std.math.maxInt(i64) - 1;
+        if (legacy_skill(message)) |skill| {
+            try out.append(arena, .{ .row = row, .block = .{ .skill_text = .{
+                .text = skill.instructions,
+                .provenance = .{ .name = skill.name, .action = .load },
+            } } });
+            continue;
+        }
+        for (message.blocks) |block| {
+            if (block != .skill_text) continue;
+            try out.append(arena, .{ .row = row, .block = block });
+        }
+    }
+    return out.items;
+}
+
+fn standalone_skill_load(message: Message) ?[]const u8 {
+    if (message.role != .user or message.blocks.len != 1) return null;
+    const block = message.blocks[0];
+    if (block != .skill_text or block.skill_text.provenance.action != .load) return null;
+    return block.skill_text.provenance.name;
+}
+
+/// The most recent skill payload wins. Earlier user requests and attachments still go out.
+pub fn skill_view_once(
+    arena: Allocator,
+    messages: []const Message,
+) Allocator.Error![]const Message {
+    for (messages) |message| {
+        if (legacy_skill(message) != null or standalone_skill_load(message) != null) break;
+    } else return messages;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(arena);
+    const out = try arena.dupe(Message, messages);
+    var index = out.len;
+    while (index > 0) {
+        index -= 1;
+        const message = out[index];
+        if (standalone_skill_load(message)) |name| {
+            const entry = try seen.getOrPut(arena, name);
+            if (entry.found_existing) out[index].blocks = &.{};
+            continue;
+        }
+        const skill = legacy_skill(message) orelse continue;
+        const name = try seen.getOrPut(arena, skill.name);
+        if (!name.found_existing) continue;
+        const blocks = try arena.dupe(types.Block, message.blocks);
+        blocks[skill.block_index] = .{ .text = skill.request };
+        if (skill.request.len == 0) {
+            @memmove(blocks[skill.block_index .. blocks.len - 1], blocks[skill.block_index + 1 ..]);
+            out[index].blocks = blocks[0 .. blocks.len - 1];
+        } else out[index].blocks = blocks;
+    }
+    var count: usize = 0;
+    for (out, messages) |message, original| {
+        if (message.blocks.len == 0 and original.blocks.len > 0) continue;
+        out[count] = message;
+        count += 1;
+    }
+    return out[0..count];
 }
 
 /// A summary by rules when the model gives no usable answer.
@@ -801,15 +970,15 @@ const testing = std.testing;
 test "agent fold: trigger, kept step, id and the head and tail cut" {
     try testing.expectEqual(AT_DEFAULT_MAX, trigger(1_000_000, 0));
     try testing.expectEqual(@as(u64, 170_000), trigger(200_000, 0));
-    try testing.expect(due(180_001, 0, 0));
-    try testing.expect(!due(180_000, 0, 0));
+    try testing.expectEqual(0, trigger(0, 0));
+    try testing.expectEqual(48_000, trigger(64_000, 0));
+    try testing.expectEqual(4_000, trigger(8_000, 0));
     // A set `at` replaces the default, also past AT_DEFAULT_MAX, and stays under the share.
     try testing.expectEqual(@as(u64, 24_000), trigger(200_000, 24_000));
     try testing.expectEqual(@as(u64, 500_000), trigger(1_000_000, 500_000));
     try testing.expectEqual(@as(u64, 170_000), trigger(200_000, 900_000));
     try testing.expectEqual(@as(u64, 24_000), trigger(0, 24_000));
-    try testing.expect(due(24_001, 200_000, 24_000));
-    try testing.expect(!due(24_000, 200_000, 24_000));
+    try testing.expectEqual(48_000, trigger(64_000, 60_000));
 
     const call = [_]types.Block{
         .{ .tool_call = .{ .id = "c1", .name = "bash", .args_json = "{}" } },
@@ -820,8 +989,10 @@ test "agent fold: trigger, kept step, id and the head and tail cut" {
         .{ .role = .assistant, .blocks = &call },
         .{ .role = .user, .blocks = &.{.{ .text = "r" }} },
     };
-    try testing.expectEqual(@as(usize, 2), keep_from(&messages));
-    try testing.expectEqual(@as(usize, 0), keep_from(messages[0..1]));
+    try testing.expectEqual(3, keep_from(&messages, 0, 1, false));
+    try testing.expectEqual(0, keep_from(messages[0..1], 0, 1, false));
+    try testing.expectEqual(0, keep_from(&messages, 0, 100, false));
+    try testing.expectEqual(3, keep_from(&messages, 0, 100, true));
 
     // FNV-1a 64 of "a" is af63dc4c8601ec8c.
     try testing.expectEqual(@as(u64, 0xaf63dc4c8601ec8c), fold_id("a"));

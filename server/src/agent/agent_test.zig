@@ -1109,45 +1109,62 @@ test "agent core: an answer to another call id leaves the ask open" {
     try h.finish();
 }
 
-test "agent core: the fold trigger in force: a context past it folds, one under it does not" {
+test "agent core: the fold trigger uses scaled history and the model window" {
     const replies = [_]fake.Reply{
-        .{ .script = .{ .text = "first", .prompt_tokens = 30_000 } },
-        .{ .script = .{ .text = "second", .prompt_tokens = 30_000 } },
+        .{ .script = .{ .text = "first", .prompt_tokens = 190_000 } },
+        .{ .script = .{ .text = "second" } },
         .{ .script = .{ .text = "the summary" } },
         .{ .script = .{ .text = "third" } },
     };
-    var h: Harness = undefined;
-    try h.start(&replies, false);
-    defer h.close();
-    var out: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer out.deinit();
-    // 30,000 tokens are under the default trigger (170,000 of a 200,000 window): no fold.
-    try h.native.agent().prompt(.{ .text = "one" });
-    try pull(&h.native, &out, null);
-    try h.native.agent().prompt(.{ .text = "two" });
-    try pull(&h.native, &out, null);
-    try testing.expectEqual(@as(u32, 0), h.native.folds);
-    // The context setting's 24,000: the next request folds first.
-    h.native.set_fold_at(24_000);
-    try h.native.agent().prompt(.{ .text = "three" });
-    try pull(&h.native, &out, null);
-    try testing.expectEqual(@as(u32, 1), h.native.folds);
-    try h.finish();
-    const bodies = h.server.bodies.items;
-    try testing.expectEqual(@as(usize, 4), bodies.len);
-    try testing.expect(std.mem.find(u8, bodies[2], "Write a handoff note") != null);
-    try testing.expect(std.mem.find(u8, bodies[3], "[ymir summary]") != null);
+    // The second request reaches the small window's trigger exactly. The large window
+    // keeps the same history even on the third request.
+    var exact: [4 * (48_000 - 13)]u8 = @splat('x');
+    exact[0] = 'X';
+    for ([_]u64{ 64_000, 200_000 }) |window| {
+        const small = window == 64_000;
+        var h: Harness = undefined;
+        try h.start(if (small) &replies else replies[0..3], false);
+        defer h.close();
+        h.native.config.window = window;
+        h.native.set_fold_keep(9);
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        for ([_][]const u8{ "one", &exact, "three" }) |input| {
+            try h.native.agent().prompt(.{ .text = input });
+            try pull(&h.native, &out, null);
+        }
+        try testing.expectEqual(@as(u32, @intFromBool(small)), h.native.folds);
+        try h.finish();
+        const bodies = h.server.bodies.items;
+        try testing.expectEqual(@as(usize, if (small) 4 else 3), bodies.len);
+        try testing.expect(std.mem.find(u8, bodies[1], "Write a handoff note") == null);
+        if (!small) {
+            try testing.expect(std.mem.find(u8, bodies[2], exact[0..32]) != null);
+            try testing.expect(std.mem.find(u8, bodies[2], "[ymir summary]") == null);
+            continue;
+        }
+        const conversation = try std.mem.concat(testing.allocator, u8, &.{
+            "## user\none\n## assistant\nfirst\n## user\n", &exact, "\n",
+        });
+        defer testing.allocator.free(conversation);
+        try expect_fold_request(bodies[2], conversation);
+        try expect_post_fold(bodies[0], bodies[3], "the summary", "," ++
+            "{\"role\":\"assistant\",\"content\":\"second\"}," ++
+            "{\"role\":\"user\",\"content\":\"three\"}");
+    }
 }
 
 test "agent core: a fold summarizes the span before the newest step" {
     const replies = [_]fake.Reply{
-        .{ .script = .{ .text = "first", .prompt_tokens = 190_000 } },
+        .{ .script = .{ .text = "first" } },
         .{ .script = .{ .text = "the summary" } },
         .{ .script = .{ .text = "second" } },
     };
     var h: Harness = undefined;
     try h.start(&replies, false);
     defer h.close();
+    h.native.set_fold_at(12);
+    h.native.set_fold_keep(9);
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try h.native.agent().prompt(.{ .text = "one" });
@@ -1170,8 +1187,49 @@ test "agent core: a fold summarizes the span before the newest step" {
     try h.finish();
     const bodies = h.server.bodies.items;
     try testing.expectEqual(@as(usize, 3), bodies.len);
-    try testing.expect(std.mem.find(u8, bodies[1], "Write a handoff note") != null);
-    try testing.expect(std.mem.find(u8, bodies[2], "[ymir summary]") != null);
+    try expect_fold_request(bodies[1], "## user\none\n");
+    try expect_post_fold(bodies[0], bodies[2], "the summary", "," ++
+        "{\"role\":\"assistant\",\"content\":\"first\"}," ++
+        "{\"role\":\"user\",\"content\":\"two\"}");
+}
+
+fn expect_fold_request(actual: []const u8, conversation: []const u8) !void {
+    const gpa = testing.allocator;
+    const prompt_text = try std.mem.concat(gpa, u8, &.{
+        "<conversation>\n",                     conversation, "</conversation>\n\n",
+        @embedFile("testdata/fold_prompt.txt"),
+    });
+    defer gpa.free(prompt_text);
+    const content = try std.json.Stringify.valueAlloc(gpa, prompt_text, .{});
+    defer gpa.free(content);
+    const expected = try std.mem.concat(gpa, u8, &.{
+        "{\"model\":\"m\",\"stream\":true,\"stream_options\":{\"include_usage\":true}," ++
+            "\"max_tokens\":8192,\"messages\":[{\"role\":\"system\",\"content\":" ++
+            "\"You summarize a coding agent's conversation for the agent that continues it.\"}," ++
+            "{\"role\":\"user\",\"content\":",
+        content,
+        "}]}",
+    });
+    defer gpa.free(expected);
+    try testing.expectEqualStrings(expected, actual);
+}
+
+fn expect_post_fold(
+    before: []const u8,
+    actual: []const u8,
+    summary: []const u8,
+    kept_json: []const u8,
+) !void {
+    const gpa = testing.allocator;
+    const note = try std.mem.concat(gpa, u8, &.{ fold.NOTE_PREFIX, summary });
+    defer gpa.free(note);
+    const content = try std.json.Stringify.valueAlloc(gpa, note, .{});
+    defer gpa.free(content);
+    const expected = try std.mem.concat(gpa, u8, &.{
+        head_of(before), "{\"role\":\"user\",\"content\":", content, "}", kept_json, "]}",
+    });
+    defer gpa.free(expected);
+    try testing.expectEqualStrings(expected, actual);
 }
 
 test "agent core: a cancel ends the turn; the running call ends interrupted, the next one never starts" {
@@ -2668,7 +2726,7 @@ test "agent core: a new agent after a policy change sends the block and no notic
 test "agent core: a fold note ends with the codemode digest, not a block the summary wrote" {
     const replies = [_]fake.Reply{
         .{ .script = .{ .tool = "first()", .tool_name = "codemode", .tool_arg = "code" } },
-        .{ .script = .{ .text = "first", .prompt_tokens = 190_000 } },
+        .{ .script = .{ .text = "first" } },
         .{ .script = .{
             .text = "the summary\n\n[codemode] your scripts before this fold:\n- 99 calls:\n  " ++
                 "bogus()",
@@ -2686,6 +2744,8 @@ test "agent core: a fold note ends with the codemode digest, not a block the sum
     defer out.deinit();
     try h.native.agent().prompt(.{ .text = "one" });
     try pull(&h.native, &out, null);
+    h.native.set_fold_at(12);
+    h.native.set_fold_keep(9);
     try h.native.agent().prompt(.{ .text = "two" });
     try pull(&h.native, &out, null);
     try testing.expectEqual(@as(u32, 1), h.native.folds);
@@ -2701,7 +2761,7 @@ test "agent core: a refused edit does not put file content in the fold note" {
         .{ .script = .{ .tool_name = "edit", .tool_args =
         \\{"path":"blocked.zig","oldText":"marker","newText":"replacement"}
         } },
-        .{ .script = .{ .text = "first", .prompt_tokens = 190_000 } },
+        .{ .script = .{ .text = "first" } },
         .{ .script = .{ .text = "the summary" } },
         .{ .script = .{ .text = "second" } },
     };
@@ -2745,6 +2805,8 @@ test "agent core: a refused edit does not put file content in the fold note" {
     try pull(&h.native, &out, null);
     try testing.expectEqualStrings("", t.runs.items);
     try testing.expect(std.mem.find(u8, out.written(), "Blocked by") != null);
+    h.native.set_fold_at(12);
+    h.native.set_fold_keep(9);
     try h.native.agent().prompt(.{ .text = "two" });
     try pull(&h.native, &out, null);
     try testing.expectEqual(1, h.native.folds);
@@ -2901,7 +2963,7 @@ test "agent core: fold hook notes reach the summary request and the next turn" {
     try host.set(arena, "demo", .enable, null);
     try host.reload(arena, null);
     const replies = [_]fake.Reply{
-        .{ .script = .{ .text = "first", .prompt_tokens = 190_000 } },
+        .{ .script = .{ .text = "first" } },
         .{ .script = .{ .text = "brief" } },
         .{ .script = .{ .text = "second" } },
     };
@@ -2909,6 +2971,8 @@ test "agent core: fold hook notes reach the summary request and the next turn" {
         var h: Harness = undefined;
         try h.start(if (refuse) replies[0..2] else &replies, false);
         defer h.close();
+        h.native.set_fold_at(14);
+        h.native.set_fold_keep(10);
         h.native.fold_plugins = &host;
         var out: std.Io.Writer.Allocating = .init(testing.allocator);
         defer out.deinit();
@@ -2939,13 +3003,15 @@ test "agent core: fold hook notes reach the summary request and the next turn" {
 
 test "agent core: a blank fold answer uses the reference rule summary on the next turn" {
     const replies = [_]fake.Reply{
-        .{ .script = .{ .text = "first", .prompt_tokens = 190_000 } },
+        .{ .script = .{ .text = "first" } },
         .{ .script = .{ .text = "  " } },
         .{ .script = .{ .text = "second" } },
     };
     var h: Harness = undefined;
     try h.start(&replies, false);
     defer h.close();
+    h.native.set_fold_at(14);
+    h.native.set_fold_keep(10);
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try h.native.agent().prompt(.{ .text = "Ship it." });
@@ -2966,15 +3032,17 @@ test "agent core: a blank fold answer uses the reference rule summary on the nex
 
 test "agent core: a second fold separates the old note from the new span" {
     const replies = [_]fake.Reply{
-        .{ .script = .{ .text = "first", .prompt_tokens = 190_000 } },
+        .{ .script = .{ .text = "first" } },
         .{ .script = .{ .text = "  prior summary  " } },
-        .{ .script = .{ .text = "second", .prompt_tokens = 190_000 } },
+        .{ .script = .{ .text = "second" } },
         .{ .script = .{ .text = "next summary" } },
         .{ .script = .{ .text = "third" } },
     };
     var h: Harness = undefined;
     try h.start(&replies, false);
     defer h.close();
+    h.native.set_fold_at(12);
+    h.native.set_fold_keep(9);
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     for ([_][]const u8{ fold.NOTE_PREFIX ++ "one", "two", "three" }) |input| {
@@ -3011,13 +3079,15 @@ test "agent core: a fold reads the latest live focus anchor" {
     defer sources.deinit();
     try sources.focus.?.state.set_anchor("Original task.");
     const replies = [_]fake.Reply{
-        .{ .script = .{ .text = "first", .prompt_tokens = 190_000 } },
+        .{ .script = .{ .text = "first" } },
         .{ .script = .{ .text = "summary" } },
         .{ .script = .{ .text = "second" } },
     };
     var h: Harness = undefined;
     try h.start(&replies, false);
     defer h.close();
+    h.native.set_fold_at(16);
+    h.native.set_fold_keep(12);
     h.native.notes = sources.sources();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
@@ -3040,13 +3110,15 @@ test "agent core: a fold reads the latest live focus anchor" {
 
 test "agent core: a fold after a policy change sends the new block and no notice" {
     const replies = [_]fake.Reply{
-        .{ .script = .{ .text = "first", .prompt_tokens = 190_000 } },
+        .{ .script = .{ .text = "first" } },
         .{ .script = .{ .text = "the summary" } },
         .{ .script = .{ .text = "second" } },
     };
     var h: Harness = undefined;
     try h.start(&replies, false);
     defer h.close();
+    h.native.set_fold_at(12);
+    h.native.set_fold_keep(9);
     h.native.set_policy_block("\n<security_policy>\ndeny exec rm *\n</security_policy>\n");
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
@@ -3379,7 +3451,12 @@ const MemoryLog = struct {
     }
 };
 
-const Turn = struct { prompt: []const u8, policy: ?[]const u8 = null };
+const Turn = struct {
+    prompt: []const u8,
+    policy: ?[]const u8 = null,
+    fold_at: ?u64 = null,
+    fold_keep: ?u64 = null,
+};
 
 /// One process of a session on `log`: an agent runs `turns` and ends. Returns its last
 /// request body, owned by the caller.
@@ -3395,6 +3472,8 @@ fn run_session(log: *MemoryLog, replies: []const fake.Reply, turns: []const Turn
     defer out.deinit();
     for (turns) |turn| {
         if (turn.policy) |block| h.native.set_policy_block(block);
+        if (turn.fold_at) |at| h.native.set_fold_at(at);
+        if (turn.fold_keep) |keep| h.native.set_fold_keep(keep);
         try h.native.agent().prompt(.{ .text = turn.prompt });
         try pull(&h.native, &out, null);
     }
@@ -3447,14 +3526,17 @@ test "agent history log: after a fold the reload holds the summary, not the fold
     var log: MemoryLog = .{};
     defer log.deinit();
     const before = [_]fake.Reply{
-        .{ .script = .{ .text = "first", .prompt_tokens = 190_000 } },
+        .{ .script = .{ .text = "first" } },
         .{ .script = .{ .text = "the summary" } },
         .{ .script = .{ .text = "second" } },
     };
     testing.allocator.free(try run_session(
         &log,
         &before,
-        &.{ .{ .prompt = "folded question" }, .{ .prompt = "kept question" } },
+        &.{
+            .{ .prompt = "folded question" },
+            .{ .prompt = "kept question", .fold_at = 14, .fold_keep = 10 },
+        },
     ));
     const after = [_]fake.Reply{.{ .script = .{ .text = "third" } }};
     const body = try run_session(&log, &after, &.{.{ .prompt = "three" }});
@@ -3462,6 +3544,342 @@ test "agent history log: after a fold the reload holds the summary, not the fold
     try testing.expect(std.mem.find(u8, body, "[ymir summary]") != null);
     try testing.expect(std.mem.find(u8, body, "folded question") == null);
     try testing.expect(std.mem.find(u8, body, "kept question") != null);
+}
+
+test "agent history log: a fold keeps active skill text on the wire after reload" {
+    const SkillSession = @import("../runner/skill_session.zig");
+    const MessageLog = @import("../runner/message_log.zig");
+    const Db = @import("../store/sqlite.zig").Db;
+    const gpa = testing.allocator;
+    var db = try Db.open(":memory:", .read_write_create);
+    defer db.close();
+    var store: MessageLog = .{ .db = db };
+    const log = store.log();
+    const skill = "<skill name=\"sample\" location=\"/sample/SKILL.md\">\n" ++
+        "Keep the fixture intact.\n</skill>";
+    const saved = "{\"role\":\"custom\",\"customType\":\"ymir-skill\"," ++
+        "\"details\":{\"name\":\"sample\"},\"content\":[{\"type\":\"text\",\"text\":" ++
+        "\"<skill name=\\\"sample\\\" location=\\\"/sample/SKILL.md\\\">\\n" ++
+        "Keep the fixture intact.\\n</skill>\"}]}";
+    const legacy = "<skill name=\"other\" location=\"/other/SKILL.md\">\n" ++
+        "Use the new format.\n</skill>";
+    const skill_suffix = "," ++
+        "{\"role\":\"user\",\"content\":\"<skill name=\\\"sample\\\" location=" ++
+        "\\\"/sample/SKILL.md\\\">\\nKeep the fixture intact.\\n</skill>\"}," ++
+        "{\"role\":\"user\",\"content\":\"<skill name=\\\"other\\\" location=" ++
+        "\\\"/other/SKILL.md\\\">\\nUse the new format.\\n</skill>\"}," ++
+        "{\"role\":\"assistant\",\"content\":\"first\"}," ++
+        "{\"role\":\"user\",\"content\":\"Next.\"}";
+    _ = log.append_fn.?(log.context, 1, saved, 0) orelse return error.TestUnexpectedResult;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    for ([_]bool{ false, true }) |reload| {
+        const first = [_]fake.Reply{
+            .{ .script = .{ .text = "first" } },
+            .{ .script = .{ .text = "brief" } },
+            .{ .script = .{ .text = "second" } },
+        };
+        const reopened = [_]fake.Reply{.{ .script = .{} }};
+        var skills: SkillSession = .init(gpa, testing.io, &.{});
+        defer skills.deinit();
+        try skills.restore(log);
+        var h: Harness = undefined;
+        try h.start(if (reload) &reopened else &first, false);
+        defer h.close();
+        h.native.log = log;
+        h.native.config.skills = &skills;
+        const agent = h.native.agent();
+        if (!reload) {
+            try agent.prompt(.{ .text = legacy ++ "\n\nOriginal request." });
+            try pull(&h.native, &out, null);
+            h.native.set_fold_at(25);
+            h.native.set_fold_keep(10);
+        }
+        try agent.prompt(.{ .text = if (reload) "Later." else "Next." });
+        try pull(&h.native, &out, null);
+        try h.finish();
+        const bodies = h.server.bodies.items;
+        if (reload) {
+            try testing.expectEqual(1, bodies.len);
+            try expect_post_fold(bodies[0], bodies[0], "brief", skill_suffix ++ "," ++
+                "{\"role\":\"assistant\",\"content\":\"second\"}," ++
+                "{\"role\":\"user\",\"content\":\"Later.\"}");
+        } else {
+            try testing.expectEqual(3, bodies.len);
+            try testing.expect(std.mem.find(u8, bodies[0], skill[0..6]) != null);
+            try expect_fold_request(bodies[1], "## user\n[skill sample loaded]\n" ++
+                "## user\n[skill other loaded]\n## user\nOriginal request.\n");
+            try expect_post_fold(bodies[0], bodies[2], "brief", skill_suffix);
+        }
+    }
+}
+
+test "fold parity: a separately stored skill event starts the kept span" {
+    const SkillSession = @import("../runner/skill_session.zig");
+    const MessageLog = @import("../runner/message_log.zig");
+    const Db = @import("../store/sqlite.zig").Db;
+    const gpa = testing.allocator;
+    var db = try Db.open(":memory:", .read_write_create);
+    defer db.close();
+    var store: MessageLog = .{ .db = db };
+    const log = store.log();
+    const rows = [_][]const u8{
+        "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Old.\"}]}",
+        "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"answer\"}]}",
+        "{\"role\":\"custom\",\"customType\":\"ymir-skill-select\",\"details\":{\"name\":\"old\"}," ++
+            "\"content\":[{\"type\":\"text\",\"text\":\"Selected old.\"}]}",
+        "{\"role\":\"custom\",\"customType\":\"ymir-skill\",\"details\":{\"name\":\"new\"}," ++
+            "\"content\":[{\"type\":\"text\",\"text\":\"Keep these instructions.\"}]}",
+    };
+    for (rows, 1..) |row, index| {
+        try testing.expectEqual(@as(?i64, @intCast(index)), log.append_fn.?(log.context, 1, row, 0));
+    }
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    for ([_]bool{ false, true }) |reload| {
+        const first = [_]fake.Reply{
+            .{ .script = .{ .text = "brief" } },
+            .{ .script = .{ .text = "done" } },
+        };
+        const reopened = [_]fake.Reply{.{ .script = .{ .text = "done" } }};
+        var skills: SkillSession = .init(gpa, testing.io, &.{});
+        defer skills.deinit();
+        try skills.restore(log);
+        var h: Harness = undefined;
+        try h.start(if (reload) &reopened else &first, false);
+        defer h.close();
+        h.native.log = log;
+        h.native.config.skills = &skills;
+        if (!reload) {
+            h.native.set_fold_at(16);
+            // Next. costs 5. The skill event crosses 9 before the walk reaches the assistant.
+            h.native.set_fold_keep(9);
+        }
+        try h.native.agent().prompt(.{ .text = if (reload) "Later." else "Next." });
+        try pull(&h.native, &out, null);
+        try h.finish();
+        const bodies = h.server.bodies.items;
+        try testing.expectEqual(@as(usize, if (reload) 1 else 2), bodies.len);
+        var loader: transcript.Loader = .{ .arena = arena };
+        try log.newest_fn.?(log.context, loader.visit());
+        const loaded = try loader.finish();
+        try testing.expectEqual(@as(?i64, 4), loader.note.?.row.fold_keep);
+        try testing.expectEqualSlices(i64, if (reload) &.{ 6, 5, 7, 8, 9 } else &.{ 6, 5, 7 }, loaded.firsts);
+        const kept = ",{" ++ "\"role\":\"user\",\"content\":\"Keep these instructions.\"}," ++
+            "{\"role\":\"user\",\"content\":\"Next.\"}";
+        if (reload) {
+            try expect_post_fold(bodies[0], bodies[0], "brief", kept ++
+                ",{\"role\":\"assistant\",\"content\":\"done\"}," ++
+                "{\"role\":\"user\",\"content\":\"Later.\"}");
+        } else {
+            try expect_fold_request(bodies[0], "## user\nOld.\n## assistant\nanswer\n## user\nSelected old.\n");
+            try expect_post_fold(bodies[1], bodies[1], "brief", kept);
+        }
+    }
+}
+
+const ANTHROPIC_CACHE = ",\"cache_control\":{\"type\":\"ephemeral\"}";
+
+fn expect_anthropic_fold_body(actual: []const u8, subscription: bool, messages: []const u8) !void {
+    // These bytes use the reference's system, message and breakpoint layout. The native
+    // agent adds its checkpoint and rewind tools; the subscription gives them wire names.
+    const gpa = testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const writer = &out.writer;
+    try writer.writeAll("{\"model\":\"m\",\"max_tokens\":16384,\"stream\":true,\"system\":[");
+    if (subscription) try writer.writeAll(
+        "{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},",
+    );
+    try writer.writeAll("{\"type\":\"text\",\"text\":\"System.\"" ++ ANTHROPIC_CACHE ++ "}," ++
+        "{\"type\":\"text\",\"text\":\"Working directory: /p\\nDate: 2026-11-21\\n\"}],\"tools\":[");
+    for (rewind.SCHEMAS, 0..) |tool, index| {
+        if (index != 0) try writer.writeByte(',');
+        try writer.print("{{\"name\":\"{s}{s}\",\"description\":\"{s}\",\"input_schema\":{s}}}", .{
+            if (subscription) "mcp__ymir__" else "", tool.name, tool.description, tool.schema,
+        });
+    }
+    try writer.writeAll("],\"messages\":[");
+    try writer.writeAll(messages);
+    try writer.writeAll("]}");
+    try testing.expectEqualStrings(out.written(), actual);
+}
+
+test "fold parity: native Anthropic keeps its cache breakpoint after a fold and reload" {
+    const gpa = testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const note = try std.json.Stringify.valueAlloc(arena, fold.NOTE_PREFIX ++ "DONE", .{});
+    const before = "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"First.\"" ++
+        ANTHROPIC_CACHE ++ "}]}";
+    const folded = try std.mem.concat(arena, u8, &.{
+        "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":", note,
+        "}]}," ++
+            "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"DONE\"",
+        ANTHROPIC_CACHE,                                                "}]}",
+    });
+    const next = ",{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Next.\"";
+    const later = ",{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"DONE\"}]}," ++
+        "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Later.\"";
+    const after = try std.mem.concat(arena, u8, &.{ folded, next, ANTHROPIC_CACHE, "}]}" });
+    const reopened = try std.mem.concat(arena, u8, &.{ folded, next, "}]}", later, ANTHROPIC_CACHE, "}]}" });
+    for ([_][]const u8{ "claude-subscription", "anthropic" }) |provider| {
+        var log: MemoryLog = .{};
+        defer log.deinit();
+        for ([_]bool{ false, true }) |reload| {
+            const replies: [3]fake.Reply = @splat(.{
+                .recorded = @embedFile("../providers/testdata/anthropic_text.sse"),
+            });
+            var h: Harness = undefined;
+            try h.start(replies[0..if (reload) @as(usize, 1) else 3], false);
+            defer h.close();
+            h.descriptor = @import("../providers/descriptor.zig").find(provider).?.*;
+            h.descriptor.base_url = h.server.url(&h.url_buffer);
+            h.descriptor.flags.keepwarm = false;
+            h.native.config.head = "System.";
+            h.native.thinking_level.store(.off, .release);
+            h.native.log = log.log();
+            var out: std.Io.Writer.Allocating = .init(gpa);
+            defer out.deinit();
+            const agent = h.native.agent();
+            if (!reload) {
+                try agent.prompt(.{ .text = "First." });
+                try pull(&h.native, &out, null);
+                try testing.expect((try agent.compact(arena)) == .changed);
+            }
+            try agent.prompt(.{ .text = if (reload) "Later." else "Next." });
+            try pull(&h.native, &out, null);
+            try h.finish();
+            const bodies = h.server.bodies.items;
+            const subscription = h.descriptor.quirks.claude_code;
+            try testing.expectEqual(@as(usize, if (reload) 1 else 3), bodies.len);
+            if (reload) {
+                try expect_anthropic_fold_body(bodies[0], subscription, reopened);
+            } else {
+                try expect_anthropic_fold_body(bodies[0], subscription, before);
+                try expect_anthropic_fold_body(bodies[2], subscription, after);
+            }
+        }
+    }
+}
+
+test "agent core: a steer sent during the fold reaches the provider and the saved session" {
+    var log: MemoryLog = .{};
+    defer log.deinit();
+    testing.allocator.free(try run_session(
+        &log,
+        &.{.{ .script = .{ .text = "first" } }},
+        &.{.{ .prompt = "one" }},
+    ));
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = "brief" } },
+        .{ .script = .{ .text = "second" } },
+        .{ .script = .{ .text = "third" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.server.frame_delay_ms = 75;
+    h.native.log = log.log();
+    h.native.set_fold_at(12);
+    h.native.set_fold_keep(9);
+    const agent = h.native.agent();
+    try agent.prompt(.{ .text = "two" });
+    for (0..2000) |_| {
+        h.server.mutex.lockUncancelable(testing.io);
+        const started = h.server.served == 1 and h.server.responding == 1;
+        h.server.mutex.unlock(testing.io);
+        if (started) break;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.Timeout;
+    try testing.expect(try agent.steer(.{ .text = "steer during fold" }));
+    // The summary itself exceeds the tiny test threshold; do not request another fold.
+    h.native.set_fold_at(0);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try pull(&h.native, &out, null);
+    try h.finish();
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(3, bodies.len);
+    try expect_fold_request(bodies[0], "## user\none\n");
+    const kept = "," ++
+        "{\"role\":\"assistant\",\"content\":\"first\"}," ++
+        "{\"role\":\"user\",\"content\":\"two\"}";
+    try expect_post_fold(bodies[1], bodies[1], "brief", kept);
+    try expect_post_fold(bodies[1], bodies[2], "brief", kept ++ "," ++
+        "{\"role\":\"assistant\",\"content\":\"second\"}," ++
+        "{\"role\":\"user\",\"content\":\"steer during fold\"}");
+    var saved: usize = 0;
+    for (log.rows.items) |row| saved += std.mem.count(u8, row, "steer during fold");
+    try testing.expectEqual(1, saved);
+}
+
+test "agent history log: fold scaling survives a restart for threshold and compact" {
+    for ([_]bool{ false, true }) |forced| {
+        var uninterrupted: MemoryLog = .{};
+        defer uninterrupted.deinit();
+        var restarted: MemoryLog = .{};
+        defer restarted.deinit();
+        const live = try scaled_fold(&uninterrupted, forced, false);
+        defer testing.allocator.free(live);
+        const reopened = try scaled_fold(&restarted, forced, true);
+        defer testing.allocator.free(reopened);
+        try testing.expectEqualStrings(live, reopened);
+        try testing.expectEqual(uninterrupted.rows.items.len, restarted.rows.items.len);
+        for (uninterrupted.rows.items, restarted.rows.items) |left, right| {
+            try testing.expectEqualStrings(left, right);
+        }
+    }
+}
+
+fn scaled_fold(log: *MemoryLog, forced: bool, reload: bool) ![]u8 {
+    const first = fake.Reply{ .script = .{ .text = "first", .prompt_tokens = 30_006 } };
+    const next = [_]fake.Reply{ .{ .script = .{ .text = "brief" } }, .{ .script = .{} } };
+    const both = [_]fake.Reply{first} ++ next;
+    const large: [80_000]u8 = @splat('x');
+    if (reload) {
+        testing.allocator.free(try run_session(log, &.{first}, &.{.{ .prompt = &large }}));
+    }
+    var h: Harness = undefined;
+    try h.start(if (reload) &next else &both, false);
+    defer h.close();
+    h.native.log = log.log();
+    h.native.set_fold_at(25_000);
+    h.native.set_fold_keep(if (forced) 7 else 13);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const agent = h.native.agent();
+    if (!reload) {
+        try agent.prompt(.{ .text = &large });
+        try pull(&h.native, &out, null);
+    }
+    if (forced) {
+        var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer memory.deinit();
+        const change = try agent.compact(memory.allocator());
+        try testing.expect(change == .changed);
+        try testing.expectEqual(30_013, change.changed.tokens_before);
+    }
+    try agent.prompt(.{ .text = "Next." });
+    try pull(&h.native, &out, null);
+    try h.finish();
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(@as(usize, if (reload) 2 else 3), bodies.len);
+    const summary = bodies[bodies.len - 2];
+    const conversation = try std.mem.concat(testing.allocator, u8, &.{
+        "## user\n", &large, "\n",
+    });
+    defer testing.allocator.free(conversation);
+    try expect_fold_request(summary, conversation);
+    const received = bodies[bodies.len - 1];
+    try expect_post_fold(received, received, "brief", "," ++
+        "{\"role\":\"assistant\",\"content\":\"first\"}," ++
+        "{\"role\":\"user\",\"content\":\"Next.\"}");
+    return testing.allocator.dupe(u8, received);
 }
 
 test "agent history log: a restart gives the same request bytes as one process" {

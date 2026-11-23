@@ -71,6 +71,10 @@ pub const Mark = struct {
     notice: bool = false,
     /// A fold's note: the first row of the kept messages.
     fold_keep: ?i64 = null,
+    fold_bare: u32 = 0,
+    fold_cache_row: ?i64 = null,
+    context_ratio: ?f64 = null,
+    fold_skills: []const types.FoldSkill = &.{},
 };
 
 /// The rows of `message`, in `arena`. `calls`: the assistant message before it, whose calls
@@ -202,6 +206,19 @@ fn write_result(
 fn write_tail(w: *Writer, mark: Mark, at_ms: i64) Writer.Error!void {
     if (mark.apart) try w.writeAll(",\"ymirApart\":true");
     if (mark.fold_keep) |keep| try w.print(",\"ymirFoldKeep\":{d}", .{keep});
+    if (mark.fold_bare > 0) try w.print(",\"ymirFoldBare\":{d}", .{mark.fold_bare});
+    if (mark.fold_cache_row) |row| try w.print(",\"ymirFoldCacheRow\":{d}", .{row});
+    if (mark.context_ratio) |ratio| try w.print(",\"ymirContextRatio\":{d}", .{ratio});
+    if (mark.fold_skills.len > 0) {
+        try w.writeAll(",\"ymirFoldSkills\":[");
+        for (mark.fold_skills, 0..) |skill, index| {
+            if (index > 0) try w.writeByte(',');
+            try w.print("[{d},", .{skill.row});
+            try write_block(w, skill.block);
+            try w.writeByte(']');
+        }
+        try w.writeByte(']');
+    }
     try w.print(",\"timestamp\":{d},\"ymirNotice\":{s}}}", .{ at_ms, if (mark.notice)
         "true"
     else
@@ -287,6 +304,10 @@ pub const Row = struct {
     blocks: []const Block,
     apart: bool = false,
     fold_keep: ?i64 = null,
+    fold_bare: u32 = 0,
+    fold_cache_row: ?i64 = null,
+    context_ratio: ?f64 = null,
+    fold_skills: []const types.FoldSkill = &.{},
 };
 
 pub const RowError = error{ OutOfMemory, BadRow };
@@ -335,6 +356,10 @@ pub fn parse_row(arena: Allocator, text: []const u8, diagnostics: ?*RowDiagnosti
     var file_calls: []const Block = &.{};
     var apart = false;
     var fold_keep: ?i64 = null;
+    var fold_bare: u32 = 0;
+    var fold_cache_row: ?i64 = null;
+    var context_ratio: ?f64 = null;
+    var fold_skills: []const types.FoldSkill = &.{};
     var first = true;
     var pass: usize = 0;
     while (pass <= text.len) : (pass += 1) {
@@ -359,12 +384,29 @@ pub fn parse_row(arena: Allocator, text: []const u8, diagnostics: ?*RowDiagnosti
             },
             .apart => apart = try reader.boolean(),
             .fold_keep => fold_keep = try reader.integer(),
+            .fold_bare => fold_bare = std.math.cast(u32, try reader.integer()) orelse
+                return reader.fail(.not_integer),
+            .fold_cache_row => fold_cache_row = try reader.integer(),
+            .context_ratio => {
+                const raw = try reader.value();
+                const ratio = std.fmt.parseFloat(f64, raw) catch 0;
+                if (std.math.isFinite(ratio) and ratio >= 1) context_ratio = @min(ratio, 3);
+            },
+            .fold_skills => fold_skills = try reader.fold_skills(),
         }
     } else return reader.fail(.not_json);
     if (reader.peek() != null) return reader.fail(.text_after);
     const row_kind = kind orelse return reader.fail(.role_missing);
-    if (row_kind != .tool_result)
-        return .{ .kind = row_kind, .blocks = blocks, .apart = apart, .fold_keep = fold_keep };
+    if (row_kind != .tool_result) return .{
+        .kind = row_kind,
+        .blocks = blocks,
+        .apart = apart,
+        .fold_keep = fold_keep,
+        .fold_bare = fold_bare,
+        .fold_cache_row = fold_cache_row,
+        .context_ratio = context_ratio,
+        .fold_skills = fold_skills,
+    };
     var parts: std.ArrayList(types.ResultPart) = .empty;
     for (blocks) |block| switch (block) {
         .text => |part| try parts.append(arena, .{ .text = part }),
@@ -392,6 +434,10 @@ const RowKey = enum {
     is_error,
     apart,
     fold_keep,
+    fold_bare,
+    fold_cache_row,
+    context_ratio,
+    fold_skills,
     script_calls,
     file_calls,
 };
@@ -403,6 +449,10 @@ const ROW_KEYS = std.StaticStringMap(RowKey).initComptime(.{
     .{ "isError", .is_error },
     .{ "ymirApart", .apart },
     .{ "ymirFoldKeep", .fold_keep },
+    .{ "ymirFoldBare", .fold_bare },
+    .{ "ymirFoldCacheRow", .fold_cache_row },
+    .{ "ymirContextRatio", .context_ratio },
+    .{ "ymirFoldSkills", .fold_skills },
     .{ "ymirScriptCalls", .script_calls },
     .{ "ymirFileCalls", .file_calls },
 });
@@ -557,6 +607,28 @@ const Reader = struct {
         return reader.fail(.not_json);
     }
 
+    fn fold_skills(reader: *Reader) RowError![]const types.FoldSkill {
+        try reader.take('[');
+        var skills: std.ArrayList(types.FoldSkill) = .empty;
+        var first = true;
+        for (0..ROWS_MAX) |_| {
+            if (!try reader.element(&first)) return skills.items;
+            try reader.take('[');
+            const row = try reader.integer();
+            try reader.take(',');
+            const item = try reader.block() orelse return reader.fail(.not_json);
+            switch (item) {
+                .text, .skill_text => {},
+                .image, .thinking, .redacted_thinking, .tool_call, .tool_result => {
+                    return reader.fail(.not_json);
+                },
+            }
+            try reader.take(']');
+            try skills.append(reader.arena, .{ .row = row, .block = item });
+        }
+        return reader.fail(.not_json);
+    }
+
     fn block(reader: *Reader) RowError!?Block {
         try reader.take('{');
         var kind: ?BlockType = null;
@@ -703,6 +775,7 @@ pub const Loader = struct {
     rows: std.ArrayList(Stored) = .empty,
     /// The last fold's note.
     note: ?Stored = null,
+    context_ratio: ?f64 = null,
     count: u32 = 0,
     bytes: u64 = 0,
     failure: ?LoadFailure = null,
@@ -736,6 +809,7 @@ pub const Loader = struct {
             };
             return false;
         };
+        if (loader.context_ratio == null) loader.context_ratio = row.context_ratio;
         if (row.fold_keep != null) {
             // The newest note starts the history; an older note was folded into it.
             if (loader.note == null) loader.note = .{ .n = n, .row = row };
@@ -805,7 +879,7 @@ test "agent transcript: skill provenance survives reload and history clone" {
     var history: History = .init(testing.allocator);
     defer history.deinit();
     try history.append(loaded.messages[0]);
-    try history.fold("summary", 0);
+    try history.fold("summary", 0, &.{});
     const kept = history.items()[1];
     try testing.expectEqual(.load, kept.blocks[1].skill_text.provenance.action);
     try testing.expectEqual(.text, std.meta.activeTag(kept.blocks[2]));

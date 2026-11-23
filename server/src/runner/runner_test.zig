@@ -2811,7 +2811,12 @@ test "runner: skill commands and skills/set share durable context without a turn
     try restored.restore(log.log());
     const projected = try restored.project(arena, &.{}, &.{}, null);
     try testing.expectEqual(3, projected.len);
-    const loaded_text = projected[0].blocks[0].text;
+    const loaded_block = projected[0].blocks[0];
+    try testing.expectEqual(.skill_text, std.meta.activeTag(loaded_block));
+    const loaded_skill = loaded_block.skill_text;
+    try testing.expectEqualStrings("probe-skill", loaded_skill.provenance.name);
+    try testing.expectEqual(.load, loaded_skill.provenance.action);
+    const loaded_text = loaded_skill.text;
     try testing.expectEqual(1, count(loaded_text, "<skill name=\"probe-skill\""));
     try testing.expectEqual(1, count(loaded_text, "\n\nPROBE SKILL BODY\n</skill>"));
     try testing.expectEqualStrings(
