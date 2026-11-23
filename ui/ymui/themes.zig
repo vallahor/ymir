@@ -43,6 +43,28 @@ pub const ThemeId = enum(u8) {
     tokyo_night_day,
     gruvbox_dark,
     gruvbox_light,
+    alduin,
+    asciinema,
+    aurora_light,
+    ayu_dark,
+    ayu_light,
+    everforest_light,
+    fahrenheit,
+    flexoki_dark,
+    flexoki_light,
+    harper,
+    hybrid_dark,
+    hybrid_light,
+    jellybeans,
+    macos_classic_dark,
+    macos_classic_light,
+    mellifluous_dark,
+    mellifluous_light,
+    molokai_dark,
+    molokai_light,
+    spaceduck,
+    tokyo_moon,
+    twilight,
 };
 
 /// A dark theme has light text on a dark canvas; a light theme the reverse.
@@ -120,6 +142,28 @@ pub const PRESETS: std.EnumArray(ThemeId, Preset) = presets: {
         .tokyo_night_day = tokyo_night(TOKYO_NIGHT_DAY, "Tokyo Night Day", .light),
         .gruvbox_dark = gruvbox(GRUVBOX_DARK, "Gruvbox Dark", .dark),
         .gruvbox_light = gruvbox(GRUVBOX_LIGHT, "Gruvbox Light", .light),
+        .alduin = alduin.ALDUIN,
+        .asciinema = asciinema.ASCIINEMA,
+        .aurora_light = aurora.AURORA_LIGHT,
+        .ayu_dark = ayu.DARK,
+        .ayu_light = ayu.LIGHT,
+        .everforest_light = everforest.EVERFOREST_LIGHT,
+        .fahrenheit = fahrenheit.FAHRENHEIT,
+        .flexoki_dark = flexoki.FLEXOKI_DARK,
+        .flexoki_light = flexoki.FLEXOKI_LIGHT,
+        .harper = harper.HARPER,
+        .hybrid_dark = hybrid.HYBRID_DARK,
+        .hybrid_light = hybrid.HYBRID_LIGHT,
+        .jellybeans = jellybeans.JELLYBEANS,
+        .macos_classic_dark = macos_classic.MACOS_CLASSIC_DARK,
+        .macos_classic_light = macos_classic.MACOS_CLASSIC_LIGHT,
+        .mellifluous_dark = mellifluous.MELLIFLUOUS_DARK,
+        .mellifluous_light = mellifluous.MELLIFLUOUS_LIGHT,
+        .molokai_dark = molokai.MOLOKAI_DARK,
+        .molokai_light = molokai.MOLOKAI_LIGHT,
+        .spaceduck = spaceduck.SPACEDUCK,
+        .tokyo_moon = tokyonight.TOKYO_MOON,
+        .twilight = twilight.TWILIGHT,
     });
 };
 
@@ -1652,3 +1696,20 @@ fn gruvbox(palette: GruvboxPalette, name: []const u8, tone: Tone) Preset {
 comptime {
     std.debug.assert(@typeInfo(ThemeId).@"enum".field_names.len <= std.math.maxInt(u8));
 }
+
+const ayu = @import("themes/ayu.zig");
+const alduin = @import("themes/alduin.zig");
+const asciinema = @import("themes/asciinema.zig");
+const aurora = @import("themes/aurora.zig");
+const everforest = @import("themes/everforest.zig");
+const fahrenheit = @import("themes/fahrenheit.zig");
+const flexoki = @import("themes/flexoki.zig");
+const harper = @import("themes/harper.zig");
+const hybrid = @import("themes/hybrid.zig");
+const jellybeans = @import("themes/jellybeans.zig");
+const macos_classic = @import("themes/macos_classic.zig");
+const mellifluous = @import("themes/mellifluous.zig");
+const molokai = @import("themes/molokai.zig");
+const spaceduck = @import("themes/spaceduck.zig");
+const tokyonight = @import("themes/tokyonight.zig");
+const twilight = @import("themes/twilight.zig");

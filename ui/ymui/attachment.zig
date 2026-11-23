@@ -1,0 +1,156 @@
+//! A file or media attachment. The caller handles open, retry and remove events.
+const std = @import("std");
+const context = @import("context.zig");
+const command = @import("command.zig");
+const element = @import("element.zig");
+const component = @import("component.zig");
+const progress = @import("progress.zig");
+const badge = @import("badge.zig");
+const Key = @import("id.zig").Key;
+
+pub const Kind = enum {
+    file,
+    image,
+    video,
+    audio,
+    archive,
+
+    fn icon(kind: Kind) command.Icon {
+        return switch (kind) {
+            .file => .file,
+            .image => .layout_grid,
+            .video => .stacked,
+            .audio => .mic,
+            .archive => .archive,
+        };
+    }
+};
+
+pub const State = union(enum) { pending, uploading: ?f32, done, failed };
+pub const Variant = enum { chip, card };
+
+pub const AttachmentOptions = struct {
+    key: Key = .none,
+    tag: []const u8 = "",
+    kind: Kind = .file,
+    /// Byte size, when known.
+    size: ?u64 = null,
+    description: []const u8 = "",
+    state: State = .done,
+    variant: Variant = .chip,
+    axis: element.Direction = .row,
+    width: element.Sizing = .fit,
+    openable: bool = false,
+    removable: bool = false,
+    retryable: bool = false,
+    disabled: bool = false,
+    tab_index: u16 = 0,
+};
+
+pub const Result = struct { opened: bool = false, removed: bool = false, retried: bool = false };
+
+pub fn attachment(
+    ctx: *context.Context,
+    src: std.lang.SourceLocation,
+    name: []const u8,
+    options: AttachmentOptions,
+) context.Error!Result {
+    const id = try ctx.make_id(src, options.key);
+    // The separate controls consume their events first. Their ids live in this scope.
+    try element.box_open(ctx, id, .{
+        .tag = options.tag,
+        .accessible_label = name,
+        .semantic = if (options.openable) .button else .group,
+        .width = options.width,
+        .direction = options.axis,
+        .align_y = .center,
+        .gap = .sm,
+        .padding = if (options.variant == .card) .md else .sm,
+        .fill = if (options.variant == .card) .surface else .raised,
+        .border = if (options.variant == .card) .thin else .none,
+        .overlay_border = true,
+        .radius = if (options.variant == .card) .card else .chip,
+        .clip_x = true,
+    });
+    defer element.box_end(ctx);
+    const color: command.ColorToken = if (options.disabled) .faint else .muted;
+    const icon = options.kind.icon();
+    _ = try element.label(ctx, @src(), icon.glyph(), .{
+        .icon = icon,
+        .color = color,
+        .wrap = .none,
+    });
+    try details(ctx, name, options, color, id);
+    var result: Result = .{};
+    if (options.retryable and options.state == .failed) {
+        result.retried = try component.icon_button(ctx, @src(), .refresh, .{
+            .tag = "attachment_retry",
+            .accessible_label = "Retry attachment",
+            .disabled = options.disabled,
+            .tab_index = options.tab_index,
+        });
+    }
+    if (options.removable) {
+        result.removed = try component.icon_button(ctx, @src(), .close, .{
+            .tag = "attachment_remove",
+            .accessible_label = "Remove attachment",
+            .disabled = options.disabled,
+            .tab_index = options.tab_index,
+        });
+    }
+    if (options.openable) {
+        const hit = try element.interact(ctx, src, id, .{
+            .disabled = options.disabled,
+            .tab_index = options.tab_index,
+        });
+        result.opened = hit.fired();
+    }
+    return result;
+}
+
+fn details(
+    ctx: *context.Context,
+    name: []const u8,
+    options: AttachmentOptions,
+    color: command.ColorToken,
+    id: @import("id.zig").Id,
+) context.Error!void {
+    _ = try element.box_begin(ctx, @src(), .{ .direction = .column, .gap = .xs });
+    defer element.box_end(ctx);
+    _ = try element.label(ctx, @src(), name, .{
+        .color = if (options.disabled) .faint else .strong,
+        .mods = .{ .underline = options.openable and !options.disabled and
+            ctx.focus == id and ctx.tabs.visible },
+        .wrap = .none,
+    });
+    if (options.size) |size| {
+        var buffer: [32]u8 = undefined;
+        const size_text = std.mem.print(&buffer, "{d} B", .{size}) catch unreachable;
+        _ = try element.label(ctx, @src(), size_text, .{
+            .color = color,
+            .role = .small,
+            .wrap = .none,
+        });
+    }
+    if (options.description.len != 0) _ = try element.label(ctx, @src(), options.description, .{
+        .color = color,
+        .role = .small,
+        .wrap = .none,
+    });
+    switch (options.state) {
+        .done => {},
+        .pending => try badge.badge(ctx, @src(), "Pending", .{ .disabled = options.disabled }),
+        .failed => try badge.badge(ctx, @src(), "Failed", .{
+            .tone = .danger,
+            .disabled = options.disabled,
+        }),
+        .uploading => |fraction| {
+            const width = ctx.metrics.line * 3;
+            try progress.progress_bar(ctx, @src(), fraction, .{
+                .tag = "attachment_progress",
+                .width = .{ .fixed = width },
+                .disabled = options.disabled,
+            });
+        },
+    }
+}

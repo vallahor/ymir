@@ -7,6 +7,7 @@ const std = @import("std");
 
 pub const font = @import("font.zig");
 pub const paint = @import("paint.zig");
+pub const ImageStore = @import("image_store.zig");
 pub const input = @import("input.zig");
 pub const window = @import("window.zig");
 pub const png = @import("png.zig");
@@ -21,6 +22,7 @@ test {
     // Not `window`: it calls SDL, and the tests link no SDL.
     _ = font;
     _ = paint;
+    _ = ImageStore;
     _ = input;
     _ = png;
     _ = frame_diff;

@@ -1,0 +1,189 @@
+const std = @import("std");
+const tabs = @import("tabs.zig");
+const context = @import("context.zig");
+const element = @import("element.zig");
+const metrics = @import("metrics.zig");
+const Testing = @import("testing.zig").Testing;
+const KeyCode = @import("event.zig").KeyCode;
+
+const gpa = std.testing.allocator;
+const expect = std.testing.expect;
+const expectEqual = std.testing.expectEqual;
+const PIXELS: metrics.Metrics = .pixels(.{ .width = 320, .height = 200 }, 1);
+
+const Screen = struct {
+    selected: u32 = 0,
+    changes: u32 = 0,
+    closed: ?u32 = null,
+    options: tabs.TabsOptions = .{
+        .tag = "tabs",
+        .disabled_items = &.{ false, true, false },
+        .closable_items = &.{ false, true, true },
+    },
+
+    pub fn run(screen: *Screen, ctx: *context.Context) context.Error!void {
+        _ = try element.box_begin(ctx, @src(), .{ .direction = .column, .width = .grow });
+        defer ctx.close();
+        const labels = [_][]const u8{ "One", "Two", "Three" };
+        const result = try tabs.tabs(ctx, @src(), &screen.selected, &labels, screen.options);
+        if (result.changed) screen.changes += 1;
+        if (result.closed) |index| screen.closed = index;
+        for (labels, 0..) |label, index| {
+            if (try tabs.tab_panel_begin(ctx, @src(), screen.selected, @intCast(index), .{
+                .tag = if (index == 0) "first_panel" else "other_panel",
+            })) {
+                _ = try element.label(ctx, @src(), label, .{ .tag = "panel_text" });
+                tabs.tab_panel_end(ctx);
+            }
+        }
+    }
+};
+
+const Probe = struct {
+    ctx: *context.Context,
+    testing: Testing,
+    screen: Screen = .{},
+
+    fn init(frame: metrics.Metrics) !Probe {
+        return .{ .ctx = try .create(gpa, .{}), .testing = .init(gpa, frame) };
+    }
+
+    fn deinit(probe: *Probe) void {
+        probe.testing.deinit();
+        probe.ctx.destroy(gpa);
+    }
+
+    fn settle(probe: *Probe) !void {
+        _ = try probe.testing.settle(probe.ctx, &probe.screen);
+    }
+
+    fn key(probe: *Probe, code: KeyCode) !void {
+        try probe.testing.press_key(code, .{});
+        try probe.settle();
+    }
+
+    fn click(probe: *Probe, tag: []const u8) !void {
+        try probe.testing.click_tag(probe.ctx, tag);
+        try probe.settle();
+    }
+
+    fn box(probe: *Probe, tag: []const u8) !metrics.Rect {
+        const id = probe.ctx.find_tag(tag) orelse return error.TagNotFound;
+        return probe.ctx.box_of(id) orelse error.TagNotFound;
+    }
+
+    fn recorded(probe: *Probe, part: []const u8) bool {
+        return std.mem.find(u8, probe.testing.recorded(), part) != null;
+    }
+};
+
+test "ymui tabs: the underline and only the selected panel record in cells" {
+    var probe: Probe = try .init(.cells(24, 6));
+    defer probe.deinit();
+    try probe.settle();
+    try expectEqual(1, (try probe.box("tabs")).height);
+    try expectEqual(5, (try probe.box("tabs.1")).x);
+    try expectEqual(1, (try probe.box("first_panel")).y);
+    try expect(probe.ctx.find_tag("other_panel") == null);
+    try expect(probe.recorded("\"One\" underline"));
+    try expect(probe.recorded("color=faint \"Two\""));
+    try probe.click("tabs.2");
+    try expectEqual(2, probe.screen.selected);
+    try expect(probe.ctx.find_tag("first_panel") == null);
+    try expectEqual(1, (try probe.box("other_panel")).y);
+}
+
+test "ymui tabs: underline and pill geometry in pixels and a stable keyboard ring" {
+    var probe: Probe = try .init(PIXELS);
+    defer probe.deinit();
+    try probe.settle();
+    const before = try probe.box("tabs.0");
+    try expectEqual(28, before.height);
+    try expectEqual(40, before.width);
+    try expect(probe.recorded("rectangle 0,26 40x2 color=accent"));
+    try probe.key(.tab);
+    try expectEqual(before, try probe.box("tabs.0"));
+    try expect(probe.recorded("color=focus"));
+    probe.screen.options.variant = .pill;
+    try probe.settle();
+    try expect(probe.recorded("color=selection radius=pill"));
+    try expect(!probe.recorded("rectangle 0,26 40x2 color=accent"));
+}
+
+test "ymui tabs: one focus stop, wrapping arrows, Home and End skip disabled tabs" {
+    var probe: Probe = try .init(.cells(24, 6));
+    defer probe.deinit();
+    try probe.settle();
+    try probe.key(.right);
+    try expectEqual(0, probe.screen.selected);
+    try probe.key(.tab);
+    try expectEqual(probe.ctx.find_tag("tabs").?, probe.ctx.focus);
+    try probe.key(.tab);
+    try expectEqual(probe.ctx.find_tag("tabs").?, probe.ctx.focus);
+    try probe.key(.right);
+    try expectEqual(2, probe.screen.selected);
+    try probe.key(.right);
+    try expectEqual(0, probe.screen.selected);
+    try probe.key(.left);
+    try expectEqual(2, probe.screen.selected);
+    try probe.key(.home);
+    try expectEqual(0, probe.screen.selected);
+    try probe.key(.end);
+    try expectEqual(2, probe.screen.selected);
+    try expectEqual(5, probe.screen.changes);
+}
+
+test "ymui tabs: close requests do not select, and a disabled item takes neither action" {
+    var probe: Probe = try .init(.cells(24, 6));
+    defer probe.deinit();
+    try probe.settle();
+    try probe.click("tabs.1");
+    try probe.click("tabs.1.close");
+    try expectEqual(0, probe.screen.selected);
+    try expectEqual(null, probe.screen.closed);
+    try probe.key(.delete);
+    try expectEqual(null, probe.screen.closed);
+    try probe.click("tabs.2.close");
+    try expectEqual(2, probe.screen.closed.?);
+    try expectEqual(0, probe.screen.selected);
+    probe.screen.closed = null;
+    try probe.key(.end);
+    try probe.key(.delete);
+    try expectEqual(2, probe.screen.closed.?);
+    try expectEqual(2, probe.screen.selected);
+}
+
+test "ymui tabs: wheel scrolls the clipped strip and keyboard selection reveals a tab" {
+    var probe: Probe = try .init(.cells(24, 6));
+    defer probe.deinit();
+    probe.screen.options.width = .{ .fixed = 8 };
+    try probe.settle();
+    try expectEqual(8, (try probe.box("tabs")).width);
+    try expectEqual(0, (try probe.box("tabs.0")).x);
+    const strip = (try probe.box("tabs")).center();
+    try probe.testing.push(.{ .wheel = .{
+        .position = strip,
+        .delta = .{ .x = 0, .y = 6 },
+        .mods = .{ .shift = true },
+    } });
+    try probe.settle();
+    try expectEqual(-6, (try probe.box("tabs.0")).x);
+    try expectEqual(0, probe.screen.selected);
+    try probe.key(.tab);
+    try probe.key(.end);
+    const last = try probe.box("tabs.2");
+    try expectEqual(8, last.x + last.width);
+    try probe.key(.home);
+    try expectEqual(0, (try probe.box("tabs.0")).x);
+}
+
+test "ymui tabs: an entirely disabled strip does not take focus" {
+    var probe: Probe = try .init(.cells(24, 6));
+    defer probe.deinit();
+    probe.screen.options.disabled_items = &.{ true, true, true };
+    try probe.settle();
+    try probe.key(.tab);
+    try expectEqual(.none, probe.ctx.focus);
+    try probe.key(.end);
+    try expectEqual(0, probe.screen.selected);
+}

@@ -1,0 +1,297 @@
+//! The number input through whole frames: the step buttons and their limits, the typed text
+//! (Enter, the loss of the focus, a bad text and Escape), the step keys in the field, the
+//! disabled input, the focus ring after Tab only, and the geometry in cells and pixels.
+
+const std = @import("std");
+const metrics = @import("metrics.zig");
+const context = @import("context.zig");
+const component = @import("component.zig");
+const renderer = @import("renderer.zig");
+const number_file = @import("number_input.zig");
+const Id = @import("id.zig").Id;
+const Testing = @import("testing.zig").Testing;
+
+const Context = context.Context;
+const Error = context.Error;
+const Metrics = metrics.Metrics;
+const KeyCode = @import("event.zig").KeyCode;
+const gpa = std.testing.allocator;
+
+const pixels: Metrics = .pixels(.{ .width = 320, .height = 200 }, 1);
+const cells: Metrics = .cells(40, 5);
+const tolerance = 0.000001;
+
+const Screen = struct {
+    value: *f64,
+    changed: *bool,
+    options: number_file.NumberInputOptions = .{ .max = 10 },
+
+    pub fn run(screen: Screen, ctx: *Context) Error!void {
+        _ = try component.column_begin(ctx, @src(), .{});
+        var options = screen.options;
+        options.tag = "n";
+        screen.changed.* = try number_file.number_input(ctx, @src(), screen.value, options);
+        component.column_end(ctx);
+    }
+};
+
+const Probe = struct {
+    ctx: *Context,
+    t: Testing,
+    screen: Screen,
+
+    fn init(frame_metrics: Metrics, screen: Screen) !Probe {
+        var probe: Probe = .{
+            .ctx = try Context.create(gpa, .{}),
+            .t = .init(gpa, frame_metrics),
+            .screen = screen,
+        };
+        errdefer probe.deinit();
+        _ = try probe.t.settle(probe.ctx, screen);
+        return probe;
+    }
+
+    fn deinit(probe: *Probe) void {
+        probe.t.deinit();
+        probe.ctx.destroy(gpa);
+    }
+
+    fn settle(probe: *Probe) !void {
+        _ = try probe.t.settle(probe.ctx, probe.screen);
+    }
+
+    fn key(probe: *Probe, code: KeyCode) !void {
+        try probe.t.press_key(code, .{});
+        try probe.settle();
+    }
+
+    fn write(probe: *Probe, text: []const u8) !void {
+        try probe.t.write_text(text);
+        try probe.settle();
+    }
+
+    fn bounds(probe: *Probe) !metrics.Rect {
+        const id = probe.ctx.find_tag("n") orelse return error.TagNotFound;
+        return probe.ctx.box_of(id) orelse error.BoxNotFound;
+    }
+
+    /// A click on the − button (the first), the field or the + button (the last).
+    fn click(probe: *Probe, part: enum { less, field, more }) !void {
+        const box = try probe.bounds();
+        const side = box.height / 2;
+        const x = switch (part) {
+            .less => box.x + side,
+            .field => box.x + box.width / 2,
+            .more => box.x + box.width - side,
+        };
+        try probe.t.click(.{ .x = x, .y = box.y + side });
+        try probe.settle();
+    }
+
+    fn has(probe: *Probe, line: []const u8) bool {
+        return std.mem.find(u8, probe.t.recorded(), line) != null;
+    }
+};
+
+test "ymui number_input: the geometry in pixels" {
+    var value: f64 = 5;
+    var changed = false;
+    var probe: Probe = try .init(pixels, .{ .value = &value, .changed = &changed });
+    defer probe.deinit();
+    const box = try probe.bounds();
+    const gap: f32 = @floatFromInt(probe.ctx.metrics.space(.sm));
+    try std.testing.expectEqual(28 + gap + 64 + gap + 28, box.width);
+    try std.testing.expectEqual(28, box.height);
+    try std.testing.expect(probe.has("border 0,0 28x28 color=border kind=thin radius=group"));
+    try std.testing.expect(probe.has("\"−\""));
+    try std.testing.expect(probe.has("\"+\""));
+    try std.testing.expect(probe.has("\"5\""));
+}
+
+test "ymui number_input: the geometry in cells" {
+    var value: f64 = 5;
+    var changed = false;
+    var probe: Probe = try .init(cells, .{ .value = &value, .changed = &changed });
+    defer probe.deinit();
+    const box = try probe.bounds();
+    try std.testing.expectEqual(3 + 6 + 3, box.width);
+    try std.testing.expectEqual(1, box.height);
+    try std.testing.expect(probe.has("text 0,0 3x1 role=ui color=text \"[−]\""));
+    try std.testing.expect(probe.has("text 9,0 3x1 role=ui color=text \"[+]\""));
+}
+
+test "ymui number_input: the buttons step the value and stop at the limits" {
+    var value: f64 = 9;
+    var changed = false;
+    var probe: Probe = try .init(pixels, .{ .value = &value, .changed = &changed });
+    defer probe.deinit();
+    try probe.click(.more);
+    try std.testing.expectApproxEqAbs(10, value, tolerance);
+    try std.testing.expect(probe.has("\"10\""));
+    // At the limit the + button is faint and takes no click.
+    try std.testing.expect(probe.has("role=ui color=faint \"+\""));
+    try probe.click(.more);
+    try std.testing.expectApproxEqAbs(10, value, tolerance);
+    try std.testing.expect(!changed);
+    try probe.click(.less);
+    try std.testing.expectApproxEqAbs(9, value, tolerance);
+    value = 0;
+    try probe.settle();
+    try std.testing.expect(probe.has("role=ui color=faint \"−\""));
+    try probe.click(.less);
+    try std.testing.expectApproxEqAbs(0, value, tolerance);
+}
+
+test "ymui number_input: a button at its limit is not a tab stop" {
+    var value: f64 = 10;
+    var changed = false;
+    var probe: Probe = try .init(pixels, .{ .value = &value, .changed = &changed });
+    defer probe.deinit();
+    try probe.key(.tab);
+    const less = probe.ctx.focus;
+    try probe.key(.tab);
+    const field = probe.ctx.focus;
+    try std.testing.expect(less != Id.none);
+    try std.testing.expect(field != less);
+    // The + button is at its limit: Tab goes back to the − button.
+    try probe.key(.tab);
+    try std.testing.expectEqual(less, probe.ctx.focus);
+}
+
+test "ymui number_input: Enter parses, clamps and formats the text" {
+    var value: f64 = 5;
+    var changed = false;
+    var probe: Probe = try .init(pixels, .{ .value = &value, .changed = &changed });
+    defer probe.deinit();
+    try probe.click(.field);
+    try probe.key(.backspace);
+    try probe.write("150");
+    try std.testing.expectApproxEqAbs(5, value, tolerance);
+    try probe.key(.enter);
+    try std.testing.expectApproxEqAbs(10, value, tolerance);
+    try std.testing.expect(probe.has("\"10\""));
+    try probe.key(.backspace);
+    try probe.key(.backspace);
+    try probe.write("-3");
+    try probe.key(.enter);
+    try std.testing.expectApproxEqAbs(0, value, tolerance);
+}
+
+test "ymui number_input: the loss of the focus parses the text" {
+    var value: f64 = 5;
+    var changed = false;
+    var probe: Probe = try .init(pixels, .{ .value = &value, .changed = &changed });
+    defer probe.deinit();
+    try probe.click(.field);
+    try probe.key(.backspace);
+    try probe.write("7");
+    try probe.key(.tab);
+    try std.testing.expectApproxEqAbs(7, value, tolerance);
+}
+
+test "ymui number_input: a bad text is invalid until it is fixed or Escape restores it" {
+    var value: f64 = 5;
+    var changed = false;
+    var probe: Probe = try .init(pixels, .{ .value = &value, .changed = &changed });
+    defer probe.deinit();
+    try probe.click(.field);
+    try probe.write("x");
+    try probe.key(.enter);
+    try std.testing.expectApproxEqAbs(5, value, tolerance);
+    try std.testing.expect(probe.has("color=danger"));
+    try std.testing.expect(probe.has("\"5x\""));
+    try probe.key(.escape);
+    try std.testing.expect(!probe.has("color=danger"));
+    try std.testing.expect(probe.has("\"5\""));
+    // A fixed text drops the invalid look.
+    try probe.write("y");
+    try probe.key(.enter);
+    try std.testing.expect(probe.has("color=danger"));
+    try probe.key(.backspace);
+    try std.testing.expect(!probe.has("color=danger"));
+    try std.testing.expectApproxEqAbs(5, value, tolerance);
+    // A bad text stays after the loss of the focus.
+    try probe.write("z");
+    try probe.key(.tab);
+    try std.testing.expect(probe.has("color=danger"));
+    try std.testing.expectApproxEqAbs(5, value, tolerance);
+}
+
+test "ymui number_input: the step keys in the field" {
+    var value: f64 = 5;
+    var changed = false;
+    var probe: Probe = try .init(pixels, .{
+        .value = &value,
+        .changed = &changed,
+        .options = .{ .max = 100 },
+    });
+    defer probe.deinit();
+    try probe.click(.field);
+    const cases = [_]struct { code: KeyCode, value: f64 }{
+        .{ .code = .up, .value = 6 },
+        .{ .code = .page_up, .value = 16 },
+        .{ .code = .down, .value = 15 },
+        .{ .code = .page_down, .value = 5 },
+        .{ .code = .page_down, .value = 0 },
+        .{ .code = .down, .value = 0 },
+    };
+    for (cases) |case| {
+        try probe.key(case.code);
+        try std.testing.expectApproxEqAbs(case.value, value, tolerance);
+    }
+    try std.testing.expect(probe.has("\"0\""));
+}
+
+test "ymui number_input: decimals format the value" {
+    var value: f64 = 0.25;
+    var changed = false;
+    var probe: Probe = try .init(pixels, .{
+        .value = &value,
+        .changed = &changed,
+        .options = .{ .max = 1, .step = 0.05, .decimals = 2 },
+    });
+    defer probe.deinit();
+    try std.testing.expect(probe.has("\"0.25\""));
+    try probe.click(.field);
+    try probe.key(.up);
+    try std.testing.expectApproxEqAbs(0.3, value, tolerance);
+    try std.testing.expect(probe.has("\"0.30\""));
+    try probe.key(.page_up);
+    try std.testing.expectApproxEqAbs(0.8, value, tolerance);
+    try probe.click(.more);
+    try std.testing.expectApproxEqAbs(0.85, value, tolerance);
+    try std.testing.expect(probe.has("\"0.85\""));
+}
+
+test "ymui number_input: a disabled input takes no events and no tab stop" {
+    var value: f64 = 5;
+    var changed = false;
+    var probe: Probe = try .init(pixels, .{
+        .value = &value,
+        .changed = &changed,
+        .options = .{ .max = 10, .disabled = true },
+    });
+    defer probe.deinit();
+    try probe.click(.more);
+    try probe.click(.less);
+    try probe.click(.field);
+    try probe.key(.tab);
+    try probe.key(.up);
+    try std.testing.expectEqual(Id.none, probe.ctx.focus);
+    try std.testing.expectApproxEqAbs(5, value, tolerance);
+    try std.testing.expect(!changed);
+    try std.testing.expect(probe.has("role=ui color=faint \"+\""));
+}
+
+test "ymui number_input: the focus ring of a button shows after Tab only" {
+    var value: f64 = 5;
+    var changed = false;
+    var probe: Probe = try .init(pixels, .{ .value = &value, .changed = &changed });
+    defer probe.deinit();
+    try probe.click(.more);
+    try std.testing.expect(probe.ctx.focus != Id.none);
+    try std.testing.expect(!probe.has("color=focus"));
+    // From the + button, Tab goes round to the − button.
+    try probe.key(.tab);
+    try std.testing.expect(probe.has("border 0,0 28x28 color=focus kind=focus radius=group"));
+}

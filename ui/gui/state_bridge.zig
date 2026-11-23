@@ -64,6 +64,7 @@ pub fn capture(
     now_ms: i64,
 ) Allocator.Error!void {
     var next = state.*;
+    if (app.chat_rich_blocks_changed) next.settings.chat_rich_blocks = app.view.chat_rich_blocks;
     next.layout.sidebar_w = app.panels.sidebar_w;
     next.layout.right_w = app.panels.right_w;
     next.layout.sidebar_hidden = app.panels.hidden.get(.left);
@@ -173,6 +174,23 @@ test "GUI state: pane widths and hidden choice reach the first frame after reope
     app.panels.toggle(.right);
     _ = try frame.settle(ctx, &app);
     try std.testing.expectEqual(483, ctx.box_of(ctx.find_tag("right_card").?).?.width);
+}
+
+test "GUI state: save a rich block choice but not a startup override" {
+    const gpa = std.testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    var state: State = .{};
+    app.view.chat_rich_blocks = false;
+    try capture(arena, &state, &app, "/project", 0);
+    try std.testing.expect(state.settings.chat_rich_blocks);
+    app.chat_rich_blocks_changed = true;
+    try capture(arena, &state, &app, "/project", 0);
+    const reopened = try saved.decode(arena, try saved.encode(arena, &state));
+    try std.testing.expect(!reopened.settings.chat_rich_blocks);
 }
 
 test "GUI state: MRU, pinned worker order and drafts survive switches and reopen" {

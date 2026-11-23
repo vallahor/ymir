@@ -386,9 +386,13 @@ test "ymui component: a modal traps Tab" {
 
 const Choice = struct {
     selected: *u32,
+    click: bool = true,
 
     pub fn run(screen: Choice, ctx: *Context) Error!void {
-        _ = try component.segmented(ctx, @src(), &.{ "a", "b", "c" }, screen.selected, .{ .tag = "choice" });
+        _ = try component.segmented(ctx, @src(), &.{ "a", "b", "c" }, screen.selected, .{
+            .tag = "choice",
+            .click = screen.click,
+        });
     }
 };
 
@@ -409,6 +413,26 @@ test "ymui component: the segmented control moves with the arrows while focused"
     _ = try probe.settle(screen);
     try std.testing.expectEqual(2, selected);
     try probe.t.press_key(.left, .{});
+    _ = try probe.settle(screen);
+    try std.testing.expectEqual(1, selected);
+}
+
+test "ymui component: a segment takes clicks only when click is enabled" {
+    var probe: Probe = try .init(.cells(20, 5), .{});
+    defer probe.deinit();
+    var selected: u32 = 0;
+    var screen: Choice = .{ .selected = &selected, .click = false };
+    _ = try probe.settle(screen);
+    try probe.t.click_tag(probe.ctx, "choice");
+    _ = try probe.settle(screen);
+    try std.testing.expectEqual(0, selected);
+    try probe.t.press_key(.right, .{});
+    _ = try probe.settle(screen);
+    try std.testing.expectEqual(1, selected);
+
+    selected = 0;
+    screen.click = true;
+    try probe.t.click_tag(probe.ctx, "choice");
     _ = try probe.settle(screen);
     try std.testing.expectEqual(1, selected);
 }

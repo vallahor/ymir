@@ -123,6 +123,8 @@ pub const LabelOptions = struct {
     shine: ?command.Sweep = null,
     icon: command.Icon = .none,
     icon_size: command.IconSize = .normal,
+    /// A clockwise turn of the icon about its center, in radians. A terminal ignores it.
+    rotation: f32 = 0,
     file_icon: ?command.FileIcon = null,
     /// The target of a link text; empty: not a link. A terminal gets it as OSC 8.
     link: []const u8 = "",
@@ -309,6 +311,7 @@ pub fn label(ctx: *Context, src: SourceLocation, text: []const u8, options: Labe
         .shine = options.shine,
         .icon = options.icon,
         .icon_size = options.icon_size,
+        .rotation = options.rotation,
         .file_icon = options.file_icon,
         .link = link,
         .tag = tag,
@@ -553,8 +556,8 @@ pub fn button(ctx: *Context, src: SourceLocation, text: []const u8, options: But
 }
 
 /// Takes the left presses and releases of `target` in time order; true when a release ends a
-/// press of the target inside its box. The press takes the capture (G4); the focus comes from
-/// the focus event before it (G3).
+/// press inside the target's visible box. The press takes the capture (G4); the focus comes
+/// from the focus event before it (G3).
 pub fn clicked(ctx: *Context, src: SourceLocation, target: context.Target) bool {
     return click_modifiers(ctx, src, target) != null;
 }
@@ -577,10 +580,12 @@ fn click_modifiers(
         switch (mouse.action) {
             .press => ctx.capture_set(target.id),
             .release => {
-                if (ctx.capture == target.id) {
-                    ctx.capture_release(target.id);
-                    if (target.box.contains(mouse.position)) result = mouse.mods;
+                ctx.capture_release(target.id);
+                if (!target.box.contains(mouse.position)) continue;
+                if (target.clip) |clip| {
+                    if (!clip.contains(mouse.position)) continue;
                 }
+                result = mouse.mods;
             },
         }
     }

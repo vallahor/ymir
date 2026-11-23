@@ -73,6 +73,25 @@ pub const Lines = struct {
         return .{ .kind = kind, .start = start, .len = @intCast(len) };
     }
 
+    /// Probe from just after an opening fence. The real iterator stays at the source.
+    pub fn closed_fence(lines: Lines, line_limit: u32) ?ClosedFence {
+        assert(lines.in_code);
+        var scan = lines;
+        var end = scan.position;
+        for (0..line_limit) |_| {
+            const line = scan.next() orelse return null;
+            if (!scan.in_code) {
+                const closing = std.mem.trim(u8, scan.bytes(line), " \t");
+                if (std.mem.trim(u8, closing, "`").len != 0) return null;
+                return .{ .end = end, .after = scan };
+            }
+            end = line.start + line.len;
+        }
+        return null;
+    }
+
+    pub const ClosedFence = struct { end: u32, after: Lines };
+
     pub fn bytes(lines: *const Lines, line: Line) []const u8 {
         return lines.text[line.start..][0..line.len];
     }

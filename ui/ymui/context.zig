@@ -19,6 +19,7 @@ const zones_file = @import("zones.zig");
 const tips = @import("tooltip.zig");
 const Layer = @import("layer.zig").Layer;
 const view = @import("view.zig");
+const Canvas = @import("canvas.zig");
 
 const assert = std.debug.assert;
 const log = std.log.scoped(.ymui);
@@ -187,6 +188,7 @@ pub const Match = enum(u8) {
 pub const Target = struct {
     id: Id,
     box: Rect,
+    /// The visible part of the box after clipping, or null if there is no clip.
     clip: ?Rect = null,
     layer: Layer = .page,
 };
@@ -227,6 +229,10 @@ pub const Declaration = struct {
     parent: Id,
     layout_id: u32,
     layer: Layer,
+    // Layout ancestry can differ from id ancestry (for example, for tabs and popups).
+    clip_parent: Id = .none,
+    clip_x: bool = false,
+    clip_y: bool = false,
 };
 
 const PendingSurface = struct { rectangle: u32, clip: u32 };
@@ -272,10 +278,12 @@ pub const Context = struct {
     text: std.ArrayList(u8),
     data: std.ArrayList(UserData),
     commands: std.ArrayList(Command),
+    canvas: Canvas.FrameStorage,
     /// Indexed by the element's DataIndex. Only live during surface pairing.
     surfaces: []PendingSurface,
     surface_clips: []u32,
     ids: std.AutoHashMapUnmanaged(Id, Declaration),
+    previous_ids: std.AutoHashMapUnmanaged(Id, Declaration),
     /// Ids that came twice in the frame: a call in a loop without a key (G1).
     duplicate_ids: u32 = 0,
     build_zones: zones_file.Table = .{},
@@ -341,6 +349,9 @@ pub const Context = struct {
         var ids: std.AutoHashMapUnmanaged(Id, Declaration) = .empty;
         try ids.ensureTotalCapacity(gpa, options.elements_max);
         errdefer ids.deinit(gpa);
+        var previous_ids: std.AutoHashMapUnmanaged(Id, Declaration) = .empty;
+        try previous_ids.ensureTotalCapacity(gpa, options.elements_max);
+        errdefer previous_ids.deinit(gpa);
         var scope: std.ArrayList(Id) = try .initCapacity(gpa, options.depth_max);
         errdefer scope.deinit(gpa);
         var store: state_file.Store = try .init(gpa, options.state_slots_max, options.state_keep_frames);
@@ -381,9 +392,11 @@ pub const Context = struct {
             .text = text,
             .data = data,
             .commands = commands,
+            .canvas = .{ .gpa = gpa },
             .surfaces = surfaces,
             .surface_clips = surface_clips,
             .ids = ids,
+            .previous_ids = previous_ids,
             .scope = scope,
             .store = store,
             .tabs = tabs,
@@ -409,10 +422,12 @@ pub const Context = struct {
         ctx.tabs.deinit(gpa);
         ctx.store.deinit(gpa);
         ctx.scope.deinit(gpa);
+        ctx.previous_ids.deinit(gpa);
         ctx.ids.deinit(gpa);
         gpa.free(ctx.surface_clips);
         gpa.free(ctx.surfaces);
         ctx.commands.deinit(gpa);
+        ctx.canvas.deinit();
         ctx.data.deinit(gpa);
         ctx.text.deinit(gpa);
         ctx.events.deinit(gpa);
@@ -465,9 +480,22 @@ pub const Context = struct {
         element.user_data = encode(index);
         // Clay emits the custom face before its children. Carry the index, not a data pointer.
         if (data.composer_hill != null) element.custom.custom_data = element.user_data;
+        if (data.image != null) element.image.image_data = element.user_data;
         const clay_id = id.clay_id();
         clay.Clay__OpenElementWithId(.{ .id = clay_id.id, .base_id = clay_id.id });
         clay.Clay__ConfigureOpenElementPtr(&element);
+        if (ctx.ids.getPtr(id)) |decl| {
+            decl.clip_parent = switch (declaration.floating.attach_to) {
+                .none => ctx.scope.getLastOrNull() orelse .none,
+                .parent => if (declaration.floating.clip_to == .attached_parent)
+                    ctx.scope.getLastOrNull() orelse .none
+                else
+                    .none,
+                .root, .element_with_id => .none,
+            };
+            decl.clip_x = declaration.clip.horizontal;
+            decl.clip_y = declaration.clip.vertical;
+        }
         ctx.scope.appendAssumeCapacity(id);
     }
 
@@ -501,7 +529,9 @@ pub const Context = struct {
             (@as(u16, @backingInt(data.type_style)) << 11) |
             (@as(u16, @backingInt(data.icon)) << 4) | @backingInt(data.role);
         if (data.text_width == .advance) text_config.font_id |= 1 << 15;
-        ctx.ids.getPtr(id).?.layout_id = clay.ymui_open_text(.{
+        const decl = ctx.ids.getPtr(id).?;
+        decl.clip_parent = ctx.scope.getLastOrNull() orelse .none;
+        decl.layout_id = clay.ymui_open_text(.{
             .length = @intCast(span.len),
             .chars = ctx.text.items.ptr + span.start,
         }, text_config);
@@ -582,6 +612,10 @@ pub const Context = struct {
 
     pub fn clay_box(ctx: *const Context, id: Id) ?Rect {
         const layout_id = if (ctx.ids.getPtr(id)) |decl| decl.layout_id else id.clay_id().id;
+        return layout_box(layout_id);
+    }
+
+    fn layout_box(layout_id: u32) ?Rect {
         const data = clay.Clay_GetElementData(.{ .id = layout_id });
         if (!data.found) return null;
         const box = data.bounding_box;
@@ -707,10 +741,42 @@ pub const Context = struct {
         if (ctx.capture == id) ctx.capture = .none;
     }
 
-    /// The target of an element in the current layer, with its box from the last layout.
+    /// The target of an element in the current layer, with its box and clip from the last layout.
     pub fn target_of(ctx: *const Context, id: Id) ?Target {
-        const box = ctx.box_of(id) orelse return null;
-        return .{ .id = id, .box = box, .layer = ctx.layer };
+        assert(clay.Clay_GetCurrentContext() == ctx.clay_context);
+        const ids = if (ctx.in_frame) &ctx.previous_ids else &ctx.ids;
+        const decl = ids.getPtr(id) orelse {
+            const box = ctx.box_of(id) orelse return null;
+            return .{ .id = id, .box = box, .layer = ctx.layer };
+        };
+        const box = ctx.views.boxes.get(id) orelse layout_box(decl.layout_id) orelse return null;
+        var target: Target = .{ .id = id, .box = box, .layer = ctx.layer };
+        var parent = decl.clip_parent;
+        for (0..ctx.options.depth_max) |_| {
+            if (parent == .none) break;
+            const ancestor = ids.getPtr(parent) orelse break;
+            if (ancestor.clip_x or ancestor.clip_y) {
+                const clip = ctx.views.boxes.get(parent) orelse layout_box(ancestor.layout_id) orelse {
+                    target.clip = .{};
+                    return target;
+                };
+                var visible = target.clip orelse box;
+                if (ancestor.clip_x) {
+                    const right = @min(visible.x + visible.width, clip.x + clip.width);
+                    visible.x = @max(visible.x, clip.x);
+                    visible.width = @max(0, right - visible.x);
+                }
+                if (ancestor.clip_y) {
+                    const bottom = @min(visible.y + visible.height, clip.y + clip.height);
+                    visible.y = @max(visible.y, clip.y);
+                    visible.height = @max(0, bottom - visible.y);
+                }
+                target.clip = visible;
+            }
+            parent = ancestor.clip_parent;
+        }
+        assert(parent == .none or !ids.contains(parent));
+        return target;
     }
 
     /// Adds `id` as a tab stop and answers its focus. A stop takes an unused Enter or Space
@@ -954,7 +1020,7 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
     ctx.text.clearRetainingCapacity();
     ctx.data.clearRetainingCapacity();
     ctx.commands.clearRetainingCapacity();
-    ctx.ids.clearRetainingCapacity();
+    ctx.canvas.reset();
     ctx.scope.clearRetainingCapacity();
     ctx.duplicate_ids = 0;
     ctx.build_zones.len = 0;
@@ -1004,6 +1070,9 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
         }
     }
 
+    // Keep the layout ancestry available even before this frame opens the target.
+    std.mem.swap(@TypeOf(ctx.ids), &ctx.ids, &ctx.previous_ids);
+    ctx.ids.clearRetainingCapacity();
     ctx.views.begin_frame(ctx, &input);
     ctx.metrics = input.metrics;
     ctx.support_hover = input.support_hover;
@@ -1069,6 +1138,7 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
     for (0..length) |index| {
         const source = &clay_commands.internal_array.?[index];
         if (try view.draw_marker(ctx, source)) continue;
+        if (try Canvas.draw_marker(ctx, source)) continue;
         const item = convert(ctx, source) orelse continue;
         if (item.kind == .rectangle and item.data != .none and
             ctx.data.items[@backingInt(item.data)].popup_shadow)
@@ -1115,6 +1185,8 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
     return .{
         .metrics = ctx.metrics,
         .commands = ctx.commands.items,
+        .shapes = ctx.canvas.shapes.items,
+        .shape_points = ctx.canvas.points.items,
         .data = ctx.data.items,
         .text = ctx.text.items,
         .extras = ctx.extras,
@@ -1281,11 +1353,43 @@ test "surface pairing: equal sibling bounds do not join owners or clip scopes" {
     }
 }
 
+fn image_data(
+    ctx: *const Context,
+    render: clay.ImageRenderData,
+    box: *Rect,
+) command.Image {
+    // Clay carries an encoded frame index, never a pointer to an image or its bytes.
+    const encoded = @intFromPtr(render.image_data);
+    if (encoded > 0 and encoded <= ctx.data.items.len) {
+        if (ctx.data.items[encoded - 1].image) |image| {
+            var payload = image.payload;
+            if (payload.fallback) |*fallback| fallback.box = box.*;
+            if (image.box) |dest| {
+                box.* = .{
+                    .x = box.x + dest.x,
+                    .y = box.y + dest.y,
+                    .width = dest.width,
+                    .height = dest.height,
+                };
+            }
+            return payload;
+        }
+    }
+    return .{ .color = rgba(render.background_color) };
+}
+
 fn convert(ctx: *const Context, source: *const clay.RenderCommand) ?Command {
     const index = decode(source.user_data);
     const data: UserData = if (index == .none) .{} else ctx.data.items[@backingInt(index)];
     const theme = &ctx.options.theme;
     const render = &source.render_data;
+    const clay_box = source.bounding_box;
+    var box: Rect = .{
+        .x = clay_box.x,
+        .y = clay_box.y,
+        .width = clay_box.width,
+        .height = clay_box.height,
+    };
     const kind: Command.Kind = switch (source.command_type) {
         .none => return null,
         .rectangle => .{ .rectangle = .{
@@ -1314,7 +1418,7 @@ fn convert(ctx: *const Context, source: *const clay.RenderCommand) ?Command {
             .text = ctx.span_of(render.text.string_contents),
             .color = theme.text_rgba(data.color, data.code),
         } },
-        .image => .{ .image = .{ .color = rgba(render.image.background_color) } },
+        .image => .{ .image = image_data(ctx, render.image, &box) },
         .scissor_start => .{ .scissor_start = .{
             .horizontal = render.clip.horizontal,
             .vertical = render.clip.vertical,
@@ -1327,7 +1431,6 @@ fn convert(ctx: *const Context, source: *const clay.RenderCommand) ?Command {
         else
             .{ .color = rgba(render.custom.background_color) } },
     };
-    var box = source.bounding_box;
     if (kind == .rectangle and data.snap_fill_origin) {
         box.x = @round(box.x);
         box.y = @round(box.y);
@@ -1338,7 +1441,7 @@ fn convert(ctx: *const Context, source: *const clay.RenderCommand) ?Command {
         box.height -= 2 * inset;
     }
     return .{
-        .box = .{ .x = box.x, .y = box.y, .width = box.width, .height = box.height },
+        .box = box,
         .z = source.z_index,
         .data = index,
         .kind = kind,

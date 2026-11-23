@@ -15,6 +15,7 @@ const builtin = @import("builtin");
 const ymui = @import("ymui");
 const c = @import("sdl");
 const paint = @import("paint.zig");
+const ImageStore = paint.ImageStore;
 const input = @import("input.zig");
 const font = @import("font.zig");
 const png = @import("png.zig");
@@ -98,6 +99,7 @@ pub const Renderer = struct {
     /// coverage as alpha.
     atlas: font.Atlas,
     atlas_texture: *c.SDL_Texture,
+    images: ImageStore = .init(.{}),
     /// The RGBA rows of an upload to the atlas texture.
     upload_buffer: []u8,
     paint_mode: PaintMode,
@@ -144,6 +146,7 @@ pub const Renderer = struct {
 
     pub const support_mouse = true;
     pub const support_hover = true;
+    pub const support_images = true;
     pub const support_ime_rect = true;
 
     /// Opens the window. `deinit` closes it.
@@ -258,6 +261,7 @@ pub const Renderer = struct {
             r.grid.deinit(r.gpa);
             r.cells.deinit(r.gpa);
         }
+        r.images.deinit(r.gpa);
         c.SDL_DestroyTexture(r.atlas_texture);
         r.atlas.deinit(r.gpa);
         r.fonts.deinit();
@@ -275,6 +279,7 @@ pub const Renderer = struct {
         c.SDL_DestroyTexture(r.atlas_texture);
         r.atlas_texture = texture;
         r.atlas.request_full_upload();
+        r.images.invalidate_native(r.gpa);
     }
 
     /// The window's size in logical and physical pixels and its display scale.
@@ -400,6 +405,14 @@ pub const Renderer = struct {
         r.measure_state.update(&r.fonts, r.scale);
     }
 
+    /// Keep the id in the view model and pass it to ymui; the encoded data stays here.
+    pub fn register_image(
+        r: *Renderer,
+        bytes: []const u8,
+    ) ImageStore.RegisterError!ImageStore.ImageId {
+        return r.images.register(r.gpa, bytes);
+    }
+
     pub fn end_frame(
         r: *Renderer,
         frame: *const Frame,
@@ -416,8 +429,15 @@ pub const Renderer = struct {
             .fonts = &r.fonts,
             .atlas = &r.atlas,
             .notdef_drawn = &r.notdef_drawn,
+            .images = .{ .store = &r.images, .gpa = r.gpa },
         };
-        const cached = if (r.paint_mode == .full) false else r.repaint(
+        const source_images = r.paint_mode == .cached and has_source_images(frame);
+        if (source_images) {
+            // Replay tracks atlas masks only. The next cached frame must redraw its target.
+            r.grid.invalidate();
+            r.last_paint.fallback = true;
+        }
+        const cached = if (r.paint_mode == .full or source_images) false else r.repaint(
             frame,
             &backend,
             resources,
@@ -703,7 +723,59 @@ pub const Renderer = struct {
         r: *Renderer,
         gpa: std.mem.Allocator,
     ) (Error || error{ OutOfMemory, TooLarge })!png.Image {
-        const surface = r.surface orelse unreachable;
+        return capture_surface(r.surface orelse unreachable, gpa);
+    }
+
+    pub const CapturePngError = Error || paint.Painter(Backend).Error ||
+        error{ OutOfMemory, TooLarge };
+
+    /// Paint a separate layout with the window's font scale and density, without a window,
+    /// video driver change or changes to the live atlas and render target.
+    pub fn capture_png(
+        r: *Renderer,
+        frame: *const Frame,
+        size: ymui.metrics.Size,
+        background: Rgba,
+    ) CapturePngError!png.Image {
+        var scale = r.scale;
+        scale.logical = size;
+        const width = size.width * scale.density;
+        const height = size.height * scale.density;
+        if (!(width >= 0.5 and width <= png.SIDE_MAX)) return error.TooLarge;
+        if (!(height >= 0.5 and height <= png.SIDE_MAX)) return error.TooLarge;
+        const surface = c.SDL_CreateSurface(
+            @intFromFloat(@round(width)),
+            @intFromFloat(@round(height)),
+            c.SDL_PIXELFORMAT_RGBA32,
+        ) orelse return sdl_error("SDL_CreateSurface");
+        defer c.SDL_DestroySurface(surface);
+        const software = c.SDL_CreateSoftwareRenderer(surface) orelse
+            return sdl_error("SDL_CreateSoftwareRenderer");
+        defer c.SDL_DestroyRenderer(software);
+        if (!c.SDL_SetRenderDrawBlendMode(software, c.SDL_BLENDMODE_BLEND))
+            return sdl_error("SDL_SetRenderDrawBlendMode");
+        const texture = try create_atlas_texture(software);
+        defer c.SDL_DestroyTexture(texture);
+        var atlas: font.Atlas = try .init(r.gpa);
+        defer atlas.deinit(r.gpa);
+        atlas.request_full_upload();
+        var backend: Backend = .{
+            .renderer = software,
+            .atlas = texture,
+            .upload_buffer = r.upload_buffer,
+            .calls = null,
+        };
+        try backend.clear(background);
+        const resources: paint.Resources = .{ .fonts = &r.fonts, .atlas = &atlas };
+        try paint.paint(frame, &backend, resources, scale, frame.caret_color);
+        try backend.flush();
+        return capture_surface(surface, r.gpa);
+    }
+
+    fn capture_surface(
+        surface: *c.SDL_Surface,
+        gpa: std.mem.Allocator,
+    ) (Error || error{ OutOfMemory, TooLarge })!png.Image {
         if (!c.SDL_LockSurface(surface)) return sdl_error("SDL_LockSurface");
         defer c.SDL_UnlockSurface(surface);
         const width: u32 = @intCast(surface.w);
@@ -1092,6 +1164,64 @@ const Backend = struct {
         }
     }
 
+    pub fn draw_source(
+        b: *Backend,
+        images: paint.Images,
+        id: ImageStore.ImageId,
+        uv: ymui.metrics.Rect,
+        target: PixelRect,
+    ) Backend.Error!bool {
+        const info = images.store.info(id) orelse return false;
+        if (info == .failed) return false;
+        const crop = paint.source_rect(info.ready, uv) orelse return false;
+        const view = images.store.resolve(images.gpa, id) orelse return false;
+        const texture: *c.SDL_Texture = switch (view.texture) {
+            .native => |native| @ptrCast(@alignCast(native.handle)),
+            .rgba => |pixels| blk: {
+                const texture = b.upload_source(view.dimensions, pixels) orelse return false;
+                images.store.promote(images.gpa, id, .{
+                    .handle = texture,
+                    .destroy = destroy_source,
+                });
+                break :blk texture;
+            },
+        };
+        const from: c.SDL_FRect = .{ .x = crop.x, .y = crop.y, .w = crop.width, .h = crop.height };
+        if (!c.SDL_RenderTexture(b.renderer, texture, &from, &frect(target)))
+            return sdl_error("SDL_RenderTexture image");
+        if (b.calls) |calls| calls.texture += 1;
+        return true;
+    }
+
+    fn upload_source(b: *Backend, size: ImageStore.Dimensions, pixels: []const u8) ?*c.SDL_Texture {
+        const width = std.math.cast(c_int, size.width) orelse return null;
+        const height = std.math.cast(c_int, size.height) orelse return null;
+        const pitch = std.math.cast(c_int, @as(u64, size.width) * 4) orelse return null;
+        const texture = c.SDL_CreateTexture(
+            b.renderer,
+            c.SDL_PIXELFORMAT_RGBA32,
+            c.SDL_TEXTUREACCESS_STATIC,
+            width,
+            height,
+        ) orelse return null;
+        if (!c.SDL_SetTextureBlendMode(texture, c.SDL_BLENDMODE_BLEND) or
+            !c.SDL_UpdateTexture(texture, null, pixels.ptr, pitch))
+        {
+            c.SDL_DestroyTexture(texture);
+            return null;
+        }
+        if (b.calls) |calls| {
+            calls.upload += 1;
+            calls.upload_rgba_bytes += pixels.len;
+        }
+        return texture;
+    }
+
+    fn destroy_source(handle: *anyopaque) void {
+        // DestroyTexture flushes queued SDL draws that still use this texture.
+        c.SDL_DestroyTexture(@ptrCast(@alignCast(handle)));
+    }
+
     /// One textured quad from the atlas, one atlas pixel per physical pixel, in the color.
     pub fn image(b: *Backend, source: font.Area, target: PixelRect, rgba: Rgba) Backend.Error!void {
         if (!std.meta.eql(b.tint, rgba)) {
@@ -1116,6 +1246,15 @@ const Backend = struct {
         if (b.calls) |calls| calls.texture += 1;
     }
 };
+
+fn has_source_images(frame: *const Frame) bool {
+    // Context bounds this list by commands_max.
+    for (frame.commands) |item| switch (item.kind) {
+        .image => |image| if (image.source != null) return true,
+        else => {},
+    };
+    return false;
+}
 
 const Copy = struct { source: PixelRect };
 

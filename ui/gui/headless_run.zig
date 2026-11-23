@@ -22,6 +22,8 @@ const Renderer = gui.window.Renderer;
 const App = ymir_app.App;
 const link = ymir_app.link;
 const card_file = ymir_app.card;
+const toasts = ymir_app.toasts;
+const rich_export = @import("rich_export.zig");
 const wire = ymir_client.wire;
 const discover = ymir_client.discover;
 const Client = ymir_client.Client;
@@ -412,6 +414,8 @@ const Runner = struct {
     app: *App,
     arena_state: std.heap.ArenaAllocator,
     options: Options,
+    /// The project folder's real path: a rich block export goes under it.
+    project_root: []const u8,
     width: f32 = headless.SIZE_WIDTH,
     height: f32 = headless.SIZE_HEIGHT,
     density: f32 = headless.DENSITY,
@@ -704,7 +708,27 @@ const Runner = struct {
         // Paste reads the script's clipboard, as the window reads the system's.
         runner.ctx.clipboard = .{ .memory = runner.screen.clipboard.items };
         const frame = try ymui.renderer.run_frame(runner.ctx, runner.screen, runner.app);
-        const busy = host_changed or frame.refresh != null or runner.app.intent != .none;
+        // As the window does after drawing: save the rich block the frame asked for, and log
+        // the toast text, which names the file.
+        const export_request = runner.app.view.take_rich_export();
+        if (export_request) |request| {
+            var path: [toasts.PATH_BYTES_MAX]u8 = undefined;
+            const shown = rich_export.export_block(
+                &runner.screen.inner,
+                runner.ctx,
+                runner.app,
+                &frame,
+                request,
+                .{
+                    .project_folder = runner.project_root,
+                    .now_ms = runner.screen.now_ms(),
+                    .path = &path,
+                },
+            );
+            try runner.out.print("export: {s}\n", .{shown orelse "no open session"});
+        }
+        const busy = host_changed or frame.refresh != null or runner.app.intent != .none or
+            export_request != null;
         try runner.perform();
         return busy;
     }
@@ -1876,6 +1900,8 @@ pub fn run(
     const ctx = try ymui.Context.create(gpa, context_options);
     defer ctx.destroy(gpa);
     var app: App = .init(gpa);
+    app.view.chat_rich_blocks = options.display.chat_rich_blocks;
+    app.view.rich_export_enabled = true;
     defer app.deinit();
     var persistence = try @import("state_store").Persistence.open(
         gpa,
@@ -1901,6 +1927,7 @@ pub fn run(
         .app = &app,
         .arena_state = .init(gpa),
         .options = options,
+        .project_root = project_root,
     };
     defer runner.deinit();
     var client: Client = undefined;

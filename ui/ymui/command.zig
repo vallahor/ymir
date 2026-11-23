@@ -9,6 +9,8 @@ const event = @import("event.zig");
 const Id = @import("id.zig").Id;
 const style = @import("style.zig");
 const themes = @import("themes.zig");
+const cells = @import("cells.zig");
+const renderer = @import("renderer.zig");
 
 const Rect = metrics.Rect;
 const Span = event.Span;
@@ -392,14 +394,45 @@ pub const UserData = struct {
     /// Between hover endpoints, the fill lies between two theme colors.
     fill_override: ?Rgba = null,
     shine: ?Sweep = null,
+    image: ?ImageLayout = null,
     contents: Span = .empty,
     text_width: TextWidth = .label,
     link: Span = .empty,
     icon: Icon = .none,
     icon_size: IconSize = .normal,
+    /// A clockwise turn of the icon about its center, in radians. A terminal ignores it.
+    rotation: f32 = 0,
     file_icon: ?FileIcon = null,
     /// The test tag of the element (G9), in the frame's text.
     tag: Span = .empty,
+};
+
+/// An opaque key into the image store of the renderer. The kit never reads its bytes.
+pub const ImageId = enum(u32) { _ };
+
+pub const FULL_UV: Rect = .{ .width = 1, .height = 1 };
+
+pub const Image = struct {
+    color: Rgba = .{},
+    source: ?ImageId = null,
+    /// The source crop in normalized coordinates, from the top left.
+    uv: Rect = FULL_UV,
+    fallback: ?ImageFallback = null,
+};
+
+pub const ImageFallback = struct {
+    /// The full viewport, before fitting the image.
+    box: Rect = .{},
+    text: Span,
+    text_size: metrics.Size,
+    text_color: Rgba,
+    radius: f32,
+};
+
+pub const ImageLayout = struct {
+    payload: Image,
+    /// Destination relative to the viewport. Null keeps the entire viewport.
+    box: ?Rect = null,
 };
 
 pub const DataIndex = enum(u32) { none = std.math.maxInt(u32), _ };
@@ -436,11 +469,12 @@ pub const Command = struct {
         },
         border: struct { color: Rgba, width: Sides, radius: f32 = 0 },
         text: struct { text: Span, color: Rgba },
-        image: struct { color: Rgba },
+        image: Image,
         scissor_start: struct { horizontal: bool, vertical: bool },
         scissor_end,
         overlay_start: struct { color: Rgba },
         overlay_end,
+        shape: ShapeIndex,
         custom: union(enum) {
             color: Rgba,
             shimmer: Shimmer,
@@ -449,6 +483,47 @@ pub const Command = struct {
         },
     };
 };
+
+pub const ShapeIndex = enum(u32) { _ };
+pub const ShapeKind = enum(u8) { rect, line, polyline, polygon, circle, arc };
+pub const Dash = struct { on: f32, off: f32 };
+pub const ShapePaint = struct {
+    fill: ColorToken = .none,
+    stroke: ColorToken = .none,
+    alpha: f32 = 1,
+    width: f32 = 1,
+    closed: bool = false,
+    dash: ?Dash = null,
+};
+
+pub const Shape = struct {
+    kind: ShapeKind,
+    /// Points relative to the origin of the command box, in the frame's unit.
+    points: Span,
+    paint: ShapePaint,
+    fill: Rgba,
+    stroke: Rgba,
+};
+
+pub fn record_shape(
+    writer: *std.Io.Writer,
+    frame: *const Frame,
+    item: *const Command,
+    index: ShapeIndex,
+) std.Io.Writer.Error!void {
+    const shape = frame.shape(index);
+    const box = item.box;
+    try writer.print("shape {t} {d},{d} {d}x{d} points={d}", .{
+        shape.kind, box.x, box.y, box.width, box.height, shape.points.len,
+    });
+    const paint = shape.paint;
+    try writer.print(" fill={t} alpha={d} stroke={t} width={d} closed={}", .{
+        paint.fill, paint.alpha, paint.stroke, paint.width, paint.closed,
+    });
+    if (paint.dash) |dash| try writer.print(" dash={d},{d}", .{ dash.on, dash.off });
+    if (item.z != 0) try writer.print(" z={d}", .{item.z});
+    try writer.writeByte('\n');
+}
 
 /// The highlight moves one band width before the first glyph and leaves at the last glyph.
 pub const Sweep = struct {
@@ -554,6 +629,8 @@ pub const Frame = struct {
     metrics: metrics.Metrics,
     commands: []const Command,
     data: []const UserData,
+    shapes: []const Shape = &.{},
+    shape_points: []const metrics.Point = &.{},
     /// The bytes that the spans index: the events' text, the labels, the title.
     text: []const u8,
     extras: Extras = .{},
@@ -566,6 +643,14 @@ pub const Frame = struct {
     refresh: ?std.lang.SourceLocation = null,
     /// The time (ms, the clock of the input) when a frame is due, if one is.
     wake_at_ms: ?u64 = null,
+
+    pub fn shape(frame: *const Frame, index: ShapeIndex) Shape {
+        return frame.shapes[@backingInt(index)];
+    }
+
+    pub fn points(frame: *const Frame, span: Span) []const metrics.Point {
+        return frame.shape_points[span.start..][0..span.len];
+    }
 
     pub fn bytes(frame: *const Frame, span: Span) []const u8 {
         std.debug.assert(span.start + span.len <= frame.text.len);
@@ -582,6 +667,7 @@ pub const Frame = struct {
 pub fn missing_handler(comptime Target: type) ?[]const u8 {
     if (!@hasDecl(Target, "Error")) return "Error";
     for (@typeInfo(Command.Kind).@"union".field_names) |name| {
+        if (comptime std.mem.eql(u8, name, "shape")) continue;
         if (!@hasDecl(Target, name)) return name;
     }
     return null;
@@ -594,13 +680,58 @@ pub fn dispatch(frame: *const Frame, target: anytype) @TypeOf(target.*).Error!vo
     comptime if (missing_handler(Target)) |name| {
         @compileError("dispatch target " ++ @typeName(Target) ++ " has no `" ++ name ++ "`");
     };
-    for (frame.commands) |*command| {
+    const braille = !@hasDecl(Target, "shape") and frame.metrics.unit == .cell and
+        frame.shapes.len > 0;
+    var clips: cells.ShapeClips = .{};
+    var through: usize = 0;
+    for (frame.commands, 0..) |*command, i| {
+        if (i < through) continue;
+        if (braille) switch (command.kind) {
+            .scissor_start => clips.push(command.box),
+            .scissor_end => clips.pop(),
+            else => {},
+        };
         // Custom paint can add its own clips. Only this loop sees frame command boundaries.
         if (@hasDecl(Target, "frame_scissor")) switch (command.kind) {
             .scissor_start, .scissor_end => target.frame_scissor(),
             else => {},
         };
         switch (command.kind) {
+            .image => |image| {
+                if (frame.metrics.unit == .cell) {
+                    if (renderer.image_fallback(command, image, .cell)) |fallback| {
+                        try target.rectangle(frame, &fallback.fill, fallback.fill.kind.rectangle);
+                        const axes = fallback.clip.kind.scissor_start;
+                        try target.scissor_start(frame, &fallback.clip, axes);
+                        try target.text(frame, &fallback.caption, fallback.caption.kind.text);
+                        try target.scissor_end(frame, &fallback.clip, {});
+                        continue;
+                    }
+                }
+                try target.image(frame, command, image);
+            },
+            .shape => |index| if (@hasDecl(Target, "shape")) {
+                try target.shape(frame, command, index);
+            } else if (braille) {
+                var run = cells.Braille.init(frame, i, &clips);
+                through = run.through;
+                for (0..cells.Braille.GLYPHS_MAX) |_| {
+                    const glyph = run.next(frame, i, &clips) orelse break;
+                    var bytes: [3]u8 = undefined;
+                    const len = std.unicode.utf8Encode(glyph.codepoint, &bytes) catch unreachable;
+                    var label_frame = frame.*;
+                    label_frame.text = bytes[0..len];
+                    const label: Command = .{
+                        .box = .{ .x = glyph.point.x, .y = glyph.point.y, .width = 1, .height = 1 },
+                        .z = command.z,
+                        .kind = .{ .text = .{
+                            .text = .{ .start = 0, .len = len },
+                            .color = glyph.color,
+                        } },
+                    };
+                    try target.text(&label_frame, &label, label.kind.text);
+                }
+            },
             inline else => |payload, tag| try @field(Target, @tagName(tag))(target, frame, command, payload),
         }
     }
