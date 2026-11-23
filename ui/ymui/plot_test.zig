@@ -20,6 +20,38 @@ test "ymui plot: scales map and invert a reversed range" {
     try equal(1, try category.inverse(25, range));
 }
 
+test "ymui plot: point scales put endpoints on the range edges" {
+    const range: plot.Span = .{ .start = 80, .end = 0 };
+    const scale: plot.Scale = .{ .point = &.{ "one", "two", "three" } };
+    try equal(80, try scale.map(0, range));
+    try equal(40, try scale.map(1, range));
+    try equal(0, try scale.map(2, range));
+    try equal(1.5, try scale.inverse(20, range));
+    const ticks = try scale.ticks(2);
+    try std.testing.expectEqualSlices(f64, &.{ 0, 2 }, ticks.slice());
+    var buffer: [plot.LABEL_BYTES_MAX]u8 = undefined;
+    try std.testing.expectEqualStrings("three", try scale.label(2, .second, &buffer));
+    try std.testing.expectError(error.InvalidValue, scale.label(1.5, .second, &buffer));
+    const singleton: plot.Scale = .{ .point = &.{"only"} };
+    try equal(40, try singleton.map(0, range));
+    const empty: plot.Scale = .{ .point = &.{} };
+    try equal(0, (try empty.ticks(3)).len);
+}
+
+test "ymui plot: ordinal outputs repeat and unknown keys use the fallback" {
+    const scale: plot.Ordinal(u8) = .{ .category_count = 5, .outputs = &.{ 4, 9 } };
+    try equal(4, scale.map(@as(plot.CategoryIndex, @fromBackingInt(0))).?);
+    try equal(9, scale.map(@as(plot.CategoryIndex, @fromBackingInt(3))).?);
+    try equal(4, scale.map(@as(plot.CategoryIndex, @fromBackingInt(4))).?);
+    try equal(null, scale.map(@as(plot.CategoryIndex, @fromBackingInt(5))));
+    var custom = scale;
+    custom.unknown = 2;
+    try equal(2, custom.map(@as(plot.CategoryIndex, @fromBackingInt(5))).?);
+    try equal(2, custom.map(null).?);
+    custom.outputs = &.{};
+    try equal(null, custom.map(@as(plot.CategoryIndex, @fromBackingInt(0))));
+}
+
 test "ymui plot: zero spans and single points use a midpoint or one tick" {
     const scale: plot.Scale = .{ .linear = .{ .start = -4, .end = -4 } };
     try equal(10, try scale.map(-4, .{ .start = 0, .end = 20 }));

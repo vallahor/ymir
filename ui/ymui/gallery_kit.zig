@@ -737,6 +737,10 @@ const PLOT_EXAMPLES = [_]ChartExample{
         .title = "Category bands",
         .x_scale = .{ .category = &.{ "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" } },
     } },
+    .{ .data = .{ .line = &.{.{ .y = &.{ 2, 5, 3, 7 } }} }, .options = .{
+        .title = "Category points",
+        .x_scale = .{ .point = &.{ "Spring", "Summer", "Autumn", "Winter" } },
+    } },
     .{ .data = .{ .line = &.{
         .{ .name = "North region", .y = &.{ 1, 2, 4 } },
         .{ .name = "South region", .y = &.{ 2, 1, 6 } },
