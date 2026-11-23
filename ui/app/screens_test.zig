@@ -1333,6 +1333,112 @@ fn with_hunks(app: *App) !void {
     }, "feat", "main");
 }
 
+fn surface_color(
+    ctx: *const Context,
+    frame: *const ymui.command.Frame,
+    tag: []const u8,
+) !ymui.command.Rgba {
+    const id = ctx.find_tag(tag) orelse return error.TagNotFound;
+    for (frame.commands) |*cmd| {
+        if (cmd.kind != .rectangle) continue;
+        const data = frame.user_data(cmd) orelse continue;
+        if (data.id == id) return cmd.kind.rectangle.color;
+    }
+    return error.MissingFill;
+}
+
+fn surface_value(color: ymui.command.Rgba) u32 {
+    return @as(u32, color.r) << 24 | @as(u32, color.g) << 16 | @as(u32, color.b) << 8 | color.a;
+}
+
+test "app pixel surfaces: title, editor, bubble, code and Diff in each window theme" {
+    var app: App = undefined;
+    try frame_app(&app);
+    defer app.deinit();
+    try with_hunks(&app);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const snapshot = try std.json.parseFromSliceLeaky(
+        wire.Snapshot,
+        arena.allocator(),
+        snapshot_json,
+        .{},
+    );
+    try app.timeline.load(arena.allocator(), snapshot);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    var record: std.Io.Writer.Allocating = .init(gpa);
+    defer record.deinit();
+    try record.writer.writeAll(
+        "theme title composer sidebar_search bubble code diff_header settings_search\n",
+    );
+    const themes = ymui.themes;
+    for (std.enums.values(themes.ThemeId)) |id| {
+        if (!themes.listed(id, .window)) continue;
+        const name = themes.id_name(id);
+        app.take_setting(.{ .key = "theme", .value = .{ .string = name } });
+        _ = try t.settle(ctx, &app);
+        const frame = try ymui.renderer.run_frame(ctx, &t, &app);
+        const title = try surface_color(ctx, &frame, "title");
+        const prompt = try surface_color(ctx, &frame, "prompt_card");
+        const search = try surface_color(ctx, &frame, "side_search");
+        const bubble = try surface_color(ctx, &frame, "user_bubble");
+        const code = try surface_color(ctx, &frame, "markdown_fence");
+        const file = try surface_color(ctx, &frame, "file_0");
+        try testing.expectEqual(title, prompt);
+        try testing.expectEqual(title, search);
+        try testing.expectEqual(code, file);
+        app.settings_window.open();
+        _ = try t.settle(ctx, &app);
+        const settings_frame = try ymui.renderer.run_frame(ctx, &t, &app);
+        const settings_search = try surface_color(ctx, &settings_frame, "settings_search");
+        try testing.expectEqual(title, settings_search);
+        app.settings_window.shown = false;
+        try record.writer.print(
+            "{s} {x:0>8} {x:0>8} {x:0>8} {x:0>8} {x:0>8} {x:0>8} {x:0>8}\n",
+            .{
+                name,                  surface_value(title), surface_value(prompt), surface_value(search),
+                surface_value(bubble), surface_value(code),  surface_value(file),   surface_value(settings_search),
+            },
+        );
+    }
+    try expect_golden("surfaces_pixels.txt", record.written());
+}
+
+test "app Diff: the file header hover overlays only a 3 px stripe at alpha 61" {
+    var app: App = undefined;
+    try frame_app(&app);
+    defer app.deinit();
+    try with_hunks(&app);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    const file = try box_of(ctx, "file_0");
+    try t.move_to(ctx, "file_0");
+    _ = try t.settle(ctx, &app);
+    const frame = try ymui.renderer.run_frame(ctx, &t, &app);
+    var expected = ctx.options.theme.rgba(.text);
+    expected.a = 61;
+    var count: u32 = 0;
+    for (frame.commands) |cmd| {
+        if (cmd.kind != .rectangle or !std.meta.eql(cmd.kind.rectangle.color, expected)) continue;
+        try testing.expectEqual(ymui.metrics.Rect{
+            .x = file.x,
+            .y = file.y,
+            .width = 3,
+            .height = file.height,
+        }, cmd.box);
+        count += 1;
+    }
+    try testing.expectEqual(1, count);
+    const code = comptime ymui.themes.hex("#121112");
+    try testing.expectEqual(code, try surface_color(ctx, &frame, "file_0"));
+}
+
 test "app right pane: mono geometry, semantic colors and stable disclosure" {
     var app: App = undefined;
     try frame_app(&app);
@@ -1380,6 +1486,21 @@ test "app right pane: mono geometry, semantic colors and stable disclosure" {
     try t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'c', .mods = .{ .super = true } } });
     _ = try t.settle(ctx, &app);
     try testing.expectEqualStrings("\told\n\tnew", t.clipboard_text());
+    const frame = try ymui.renderer.run_frame(ctx, &t, &app);
+    const selection = comptime ymui.themes.hex("#291c28");
+    try testing.expectEqual(selection, try surface_color(ctx, &frame, "diff_line_1"));
+    try testing.expectEqual(selection, try surface_color(ctx, &frame, "diff_line_2"));
+    const gutter = comptime ymui.themes.hex("#3c2e3c");
+    var gutters: u32 = 0;
+    for (frame.commands) |command| {
+        if (command.kind != .rectangle) continue;
+        if (!std.meta.eql(gutter, command.kind.rectangle.color)) continue;
+        try testing.expectEqual(row.x, command.box.x);
+        try testing.expectEqual(app.diff.body.hits[0].text_x - 10, command.box.width);
+        try testing.expectEqual(row.height, command.box.height);
+        gutters += 1;
+    }
+    try testing.expectEqual(2, gutters);
 }
 
 test "app right pane: wheel over the diff does not move the timeline" {

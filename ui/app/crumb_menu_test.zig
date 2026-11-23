@@ -85,7 +85,7 @@ test "worker breadcrumb: pick the second worker and return to Main without movin
     const active = s.app.active_worker_tab() orelse return error.NoWorkerTab;
     try testing.expectEqualStrings(second.session, s.app.worker_tab_id(active));
     try s.expect_text("\"w_second\" tag=crumb_owner");
-    try s.expect_text("color=surface radius=round tag=worker_tab_0");
+    try s.expect_text("color=background radius=round tag=worker_tab_0");
     try testing.expect(s.ctx.find_tag("worker_bar_back") != null);
     try testing.expect(s.ctx.find_tag("prompt") == null);
     try s.click("crumb_session");
@@ -93,7 +93,7 @@ test "worker breadcrumb: pick the second worker and return to Main without movin
     try testing.expectEqual(null, s.app.active_worker_tab());
     try testing.expectEqual(1, s.app.worker_tab_count());
     try s.expect_text("\"Main\" tag=crumb_owner");
-    try s.expect_text("color=surface radius=round tag=main_tab");
+    try s.expect_text("color=background radius=round tag=main_tab");
     try testing.expect(s.ctx.find_tag("prompt") != null);
     try testing.expectEqualStrings("root", s.app.current().?);
     for (&regions, boxes) |tag, rect| try testing.expectEqual(rect, try s.box(tag));

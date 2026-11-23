@@ -58,17 +58,19 @@ pub const Radius = enum(u8) {
 pub const TextRole = enum(u8) { ui, mono, small, bold, h1, h2, h3, medium };
 
 /// Compact labels have an explicit em and line in logical points at scale one.
-pub const TypeStyle = enum(u2) {
+pub const TypeStyle = enum(u3) {
     normal,
     body,
     caption,
     stat,
+    /// Use the role's font box without extra leading.
+    editor,
 
     pub const Points = struct { em: f32, line: f32 };
 
     pub fn points(style: TypeStyle) ?Points {
         return switch (style) {
-            .normal => null,
+            .normal, .editor => null,
             .body => .{ .em = 14, .line = 22 },
             .caption => .{ .em = 12, .line = 18 },
             .stat => .{ .em = 11, .line = 17 },

@@ -375,6 +375,7 @@ fn form(ctx: *ymui.Context, providers: *Providers, index: u8) Error!void {
     const typed = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
         .tag = "provider_key",
         .placeholder = "sk-…",
+        .fill = if (ctx.metrics.unit == .pixel) ctx.options.theme.title_fill else null,
     });
     providers.key_len = buffer.len;
     _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .md, .align_y = .center });

@@ -1,5 +1,6 @@
 frame pixel 760x800
 rectangle 0,0 760x800 color=background radius=none tag=app
+rectangle 2,2 756x30 color=surface radius=none tag=title
 scissor_start 320.5,5 98x24
 text 324.5,9 88x16 role=ui color=strong "New session"
 scissor_end 0,0 0x0
@@ -9,7 +10,8 @@ rectangle 711,7 20x20 color=selection radius=inner tag=toggle_side
 text 713,9 16x16 role=ui color=strong "◧" icon=panel_left
 text 735,9 16x16 role=ui color=muted "◨" icon=panel_right
 scissor_start 2,32 120x766
-rectangle 2,34 120x764 color=surface radius=card
+rectangle 2,34 120x764 color=background radius=card
+rectangle 14,46 42x32 color=surface radius=round tag=side_search
 text 25,55 14x14 role=ui color=muted "⌕" icon=oct_search
 text 67,55 14x14 role=ui color=muted "◉" icon=eye
 text 101,55 14x14 role=ui color=muted "⊞" icon=folder_plus
@@ -39,12 +41,12 @@ text 19,769 14x14 role=ui color=muted "⚙" icon=oct_gear
 scissor_end 0,0 0x0
 scissor_start 124,32 634x766
 rectangle 124,32 634x32 color=background radius=none tag=center_tabs
-rectangle 124,34 48x30 color=surface radius=round tag=main_tab
+rectangle 124,34 48x30 color=background radius=round tag=main_tab
 text 134,41.5 28x14 role=small color=text "Main"
 text 180,41.5 14x14 role=ui color=muted "+" icon=plus
-rectangle 124,64 634x734 color=surface radius=card
+rectangle 124,64 634x734 color=background radius=card
 scissor_start 148,80 586x590
-rectangle 276,80 458x59 color=raised radius=bubble tag=user_bubble
+rectangle 276,80 458x59 color=bubble radius=bubble tag=user_bubble
 text 288,88 432x16 role=ui color=strong "Please explain why the timeline cuts long lines at the"
 text 288,109.5 128x16 role=ui color=strong "edge of the pane"
 border 276,80 458x59 color=border kind=thin radius=bubble width=1,1,1,1 tag=user_bubble
@@ -60,7 +62,7 @@ text 172,224.5 536x16 role=ui color=text "A list item that is long enough to wra
 text 172,246 64x16 role=ui color=text "its text"
 text 148,277.5 560x16 role=ui color=text "supercalifragilisticexpialidocious_and_more_letters_than_a_narrow_pane"
 scissor_start 148,309 586x79
-rectangle 148,309 586x79 color=raised radius=card tag=markdown_fence
+rectangle 148,309 586x79 color=code radius=card tag=markdown_fence
 text 162,337 536x16 role=mono color=text "const a_very_long_code_line = call(with, many, arguments, that, do,"
 text 162,356.5 128x16 role=mono color=text "not, fit, here);"
 scissor_end 0,0 0x0
@@ -70,12 +72,12 @@ scissor_end 0,0 0x0
 composer_hill 425,672 32x18
 text 434,676 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
 scissor_start 132,690 618x96
-rectangle 132,690 618x96 color=input radius=pill tag=prompt_card
+rectangle 132,690 618x96 color=surface radius=pill tag=prompt_card
 scissor_start 138,694 606x56
 scissor_end 0,0 0x0
 scissor_start 132,750 618x36
 scissor_start 140,750 28x28
-text 146,756 16x16 role=ui color=muted "&" icon=paperclip
+text 142,756 16x16 role=ui color=muted "&" icon=paperclip
 scissor_end 0,0 0x0
 scissor_start 600,750 74x28
 text 608,757 56x14 role=small color=muted "Access ▾"

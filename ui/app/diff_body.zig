@@ -138,7 +138,7 @@ pub const Body = struct {
             .added => .{ .diff_add, .success },
             .removed => .{ .diff_remove, .danger },
             .context, .note => .{ .none, .faint },
-            .gap => .{ .raised, .faint },
+            .gap => .{ if (ctx.metrics.unit == .pixel) .code else .raised, .faint },
         };
         const source = store.original(i);
         const selected = if (body.selection) |s| s.range(i, @intCast(source.len)) else null;
@@ -154,6 +154,23 @@ pub const Body = struct {
             .fill = if (marked) .selection else fill,
             .clip_x = true,
         });
+        const selected_gutter = if (marked and ctx.metrics.unit == .pixel)
+            ctx.options.theme.diff_selection_gutter
+        else
+            null;
+        if (selected_gutter) |color| {
+            const id = try ctx.make_id(@src(), .none);
+            try ymui.element.styled_open(ctx, id, .{
+                .states = .{},
+                .look = .{ .fill = .selection },
+                .fill_override = color,
+                .radius = .none,
+                .border = .none,
+            }, .{
+                .width = .{ .fixed = gutter },
+                .height = height,
+            });
+        }
         const bar: Color = if (marked) .accent else if (fill == .diff_add or fill == .diff_remove)
             ink
         else
@@ -171,6 +188,7 @@ pub const Body = struct {
         }
         ymui.row_end(ctx);
         try stripe(ctx, @src(), g.number_pad, g.pitch, .none);
+        if (selected_gutter != null) ymui.row_end(ctx);
         try stripe(ctx, @src(), g.separator, g.pitch, .border);
         try stripe(ctx, @src(), g.text_pad, g.pitch, .none);
         const line = store.text(i);
