@@ -2022,7 +2022,12 @@ test "app toasts: each card casts one shadow and only failures use a danger outl
             try testing.expect(next.kind == .rectangle);
             try testing.expectEqual(item.box, next.box);
             try testing.expectEqual(36, next.box.height);
-            try testing.expectEqual(8, item.kind.custom.popup_shadow.radius);
+            const shadow = item.kind.custom.popup_shadow;
+            try testing.expectEqual(ymui.layer.Layer.toast.z(), item.z);
+            try testing.expectEqual(ymui.command.Rgba{ .a = 110 }, shadow.color);
+            try testing.expectEqual(8, shadow.radius);
+            try testing.expectEqual(12, shadow.blur);
+            try testing.expectEqual(6, shadow.offset_y);
             shadows += 1;
         }
         if (item.kind != .border) continue;

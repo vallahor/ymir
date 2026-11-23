@@ -884,7 +884,10 @@ pub fn Painter(comptime Backend: type) type {
                 .color => return, // Clay can emit a custom color with no drawing operation.
                 .composer_hill => |hill| return p.composer_hill(item.box, hill),
                 .shimmer => |shine| shine.bands(item.box, &storage),
-                .popup_shadow => |shadow| popup_shadow.bands(item.box, shadow, &storage),
+                .popup_shadow => |shadow| if (item.z == ymui.layer.Layer.toast.z())
+                    popup_shadow.toast_bands(item.box, shadow, &storage)
+                else
+                    popup_shadow.bands(item.box, shadow, &storage),
             };
             for (bands) |part| switch (part) {
                 .fill => |fill| {
