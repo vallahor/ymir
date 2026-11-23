@@ -291,7 +291,10 @@ pub fn draw_bar(
             .wrap = .none,
         });
         if (!usable) try ymui.tooltip(ctx, id, switch (tab) {
-            .skills => if (availability == .loading) "Loading skills…" else "No skills available",
+            .skills => if (availability == .loading)
+                "Loading skills…"
+            else
+                "No skills found for this project (Settings → Skills)",
             .plugins => "Plugin management is not available in this client",
             .payload => "Payload inspection is not available in this client",
             .profiler => "Profiling is not available in this client",
