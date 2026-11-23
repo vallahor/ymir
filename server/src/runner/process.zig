@@ -5613,6 +5613,7 @@ test "runner process: query{}, me{}, parent{}, children{} and siblings{} in a wo
         \\local all = query{from='runs'}
         \\local done = query{from='runs', where={state='done'}, select='id'}
         \\local steps = query{from='steps', select={'plan.title', 'n'}}
+        \\assert(tostring(q) == q.text and #q.text > 0, 'query text')
         \\return table.concat({m.id, m.state, p.id, #c, c[1].name, c[1].plan, c[1].step,
         \\  #s, s[1].id, q.count, tostring(q.more), #q.rows, all.count, tostring(all.more),
         \\  done.rows[1].id, steps.count}, '|')

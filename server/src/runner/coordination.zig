@@ -199,6 +199,7 @@ fn helper_call(
             arena,
             args_json,
             stop,
+            .{ .through = coordination.transcript_capture() },
         ),
         .me, .parent, .children, .siblings => coordination.runs_of(arena, helper),
         .worker => coordination.worker(arena, args_json),
@@ -216,6 +217,12 @@ fn helper_call(
             .{helper},
         ), .failed = true },
     };
+}
+
+fn transcript_capture(coordination: *Coordination) ?i64 {
+    const agent = coordination.agent orelse return null;
+    const row = agent.capture();
+    return if (row > 0) row else null;
 }
 
 /// search{}, lessons{} and lesson{}: the project's search index and lessons, under the

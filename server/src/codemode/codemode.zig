@@ -2672,6 +2672,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         if (rows.kind != .nil or payload.kind == .nil) {
             return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, result.text));
         }
+        if (payload.kind == .table) return lib.ret1(ev, helpers.text_result(ev, payload.u.t));
         return lib.ret1(ev, payload);
     }
     // wait{mail=true} that no mail ended: nil and the text.
@@ -2718,11 +2719,26 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     }
     // me() or parent() with no run: nil.
     if (std.mem.eql(u8, result.details_json, "null")) return lib.ret1(ev, NIL);
-    if (result.details_json.len > 0) return lib.ret1(
-        ev,
-        try json.decode(ev, try value.str_copy(&ev.o, ev.arena, result.details_json)),
-    );
+    if (result.details_json.len > 0) {
+        const details = try json.decode(
+            ev,
+            try value.str_copy(&ev.o, ev.arena, result.details_json),
+        );
+        if (details.kind == .table and textual(helper)) {
+            return lib.ret1(ev, helpers.text_result(ev, details.u.t));
+        }
+        return lib.ret1(ev, details);
+    }
     return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, result.text));
+}
+
+/// A coordination helper whose result table reads as its text (tostring, text(), the run's
+/// result), as the reference marks it.
+fn textual(helper: helpers.Helper) bool {
+    return switch (helper) {
+        .plan, .start, .close, .review, .msg, .worker, .db, .query, .transcript => true,
+        else => false,
+    };
 }
 
 /// REPORT_FILED and the line of a filed report's result; empty when the details have none.
