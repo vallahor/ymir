@@ -68,9 +68,8 @@ rectangle 188,318.5 586x59.5 color=raised radius=card tag=markdown_fence
 text 202,346.5 120x16 role=mono color=text "# not a heading"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-scissor_start 164,590 634x20
-text 164,593 7x14 role=small color=muted "…"
-scissor_end 0,0 0x0
+composer_hill 465,592 32x18
+text 474,596 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
 scissor_start 172,610 618x96
 rectangle 172,610 618x96 color=background radius=pill tag=prompt_card
 scissor_start 178,614 606x56

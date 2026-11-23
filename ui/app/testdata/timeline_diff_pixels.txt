@@ -90,9 +90,8 @@ text 208,504 32x16 role=mono color=text "-old"
 rectangle 188,525.5 586x21.5 color=diff_add radius=none
 text 208,525.5 32x16 role=mono color=text "+new"
 scissor_end 0,0 0x0
-scissor_start 164,670 634x20
-text 164,673 7x14 role=small color=muted "…"
-scissor_end 0,0 0x0
+composer_hill 465,672 32x18
+text 474,676 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
 scissor_start 172,690 618x96
 rectangle 172,690 618x96 color=background radius=pill tag=prompt_card
 scissor_start 178,694 606x56
