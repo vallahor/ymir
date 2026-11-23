@@ -1946,7 +1946,7 @@ fn request_answer(
             }
         },
     }
-    // The saved answer must carry the ratio that live folds use after this request.
+    // Store the measured ratio with this answer so a restart uses the same fold threshold.
     if (collect.usage) |usage| {
         const input = usage.input + usage.cache_read + usage.cache_write;
         native.context_ratio = fold.measure_ratio(input, estimated, native.context_ratio);
