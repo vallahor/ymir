@@ -5,7 +5,7 @@ const Allocator = std.mem.Allocator;
 const test_options = @import("test_options");
 const custom_wire = @import("custom_wire.zig");
 const LuaPlugin = @import("lua_plugin.zig");
-const native_plugin = @import("native_plugin.zig");
+const NativePlugin = @import("native_plugin.zig");
 const descriptor = @import("descriptor.zig");
 const invoke_module = @import("invoke.zig");
 
@@ -17,7 +17,7 @@ const Fixture = struct {
     arena: std.heap.ArenaAllocator,
     runtime: Runtime,
     lua: LuaPlugin = undefined,
-    native: native_plugin.NativePlugin = undefined,
+    native: NativePlugin = undefined,
 
     fn init(fixture: *Fixture, runtime: Runtime, config: []const u8) !void {
         fixture.* = .{ .arena = .init(testing.allocator), .runtime = runtime };
@@ -340,7 +340,7 @@ test "custom wire request: size: an output over 1 MiB fails" {
 test "plugin hello_c: the C example built from the header registers its tool" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    var plugin: native_plugin.NativePlugin = undefined;
+    var plugin: NativePlugin = undefined;
     try plugin.load(testing.allocator, arena.allocator(), test_options.hello_c, "{}", null);
     defer plugin.deinit();
     const parsed = try descriptor.parse_batch(arena.allocator(), (try plugin.invoke(arena.allocator(), "register", "{}")).text);
@@ -350,7 +350,7 @@ test "plugin hello_c: the C example built from the header registers its tool" {
 test "plugin hello_c: the C example's tool answers" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    var plugin: native_plugin.NativePlugin = undefined;
+    var plugin: NativePlugin = undefined;
     try plugin.load(testing.allocator, arena.allocator(), test_options.hello_c, "{}", null);
     defer plugin.deinit();
     try testing.expectEqualStrings("{\"text\":\"hello, Ada\"}", (try plugin.invoke(arena.allocator(), "tool.greet", "{\"name\":\"Ada\"}")).text);
@@ -361,13 +361,13 @@ test "plugin hello_c: registers after the custom wire native plugin is unloaded"
     defer arena.deinit();
     // The first plugin's emit allocates through testing.allocator, which takes a stack trace
     // through the library's frames: std.debug now keeps the library's address range.
-    var first: native_plugin.NativePlugin = undefined;
+    var first: NativePlugin = undefined;
     const scratch = arena.allocator();
     try first.load(testing.allocator, scratch, test_options.custom_wire_native, "{}", null);
     _ = try first.invoke(scratch, "register", "{}");
     first.deinit();
     // A library mapped at the freed addresses would be unwound with the first one's tables.
-    var second: native_plugin.NativePlugin = undefined;
+    var second: NativePlugin = undefined;
     try second.load(testing.allocator, scratch, test_options.hello_c, "{}", null);
     defer second.deinit();
     const registered = try second.invoke(scratch, "register", "{}");

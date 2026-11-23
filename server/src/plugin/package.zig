@@ -13,7 +13,7 @@ const manifest_module = @import("manifest.zig");
 const descriptor_module = @import("descriptor.zig");
 const invoke_module = @import("invoke.zig");
 const LuaPlugin = @import("lua_plugin.zig");
-const native_plugin = @import("native_plugin.zig");
+const NativePlugin = @import("native_plugin.zig");
 
 /// Owns the manifest's strings.
 arena: std.heap.ArenaAllocator,
@@ -28,7 +28,7 @@ const PATH_PARTS_MAX: u32 = 32;
 
 pub const Runtime = union(manifest_module.Runtime) {
     lua: LuaPlugin,
-    native: native_plugin.NativePlugin,
+    native: NativePlugin,
 };
 
 /// Reads and loads the package in `dir`; `root` is its path (a native library opens by
@@ -83,7 +83,7 @@ pub fn load(
         .native => {
             const path = try std.fs.path.join(scratch, &.{ root, entry });
             package.runtime = .{ .native = undefined };
-            var refused: native_plugin.Diagnostics = .{};
+            var refused: NativePlugin.Diagnostics = .{};
             package.runtime.native.load(
                 gpa,
                 scratch,
@@ -115,7 +115,8 @@ pub fn as_plugin(package: *Package) invoke_module {
 }
 
 /// Why a package does not load.
-pub const LoadError = error{ WindowsUnsupported, ManifestRefused, EntryUnreadable } || LuaPlugin.LoadError || native_plugin.LoadError;
+pub const LoadError = error{ WindowsUnsupported, ManifestRefused, EntryUnreadable } ||
+    LuaPlugin.LoadError || NativePlugin.LoadError;
 
 /// The detail of a refused package.
 pub const Diagnostics = struct {
@@ -124,7 +125,7 @@ pub const Diagnostics = struct {
     /// The refusal line of the manifest.
     manifest: []const u8 = "",
     lua: LuaPlugin.Diagnostics = .{},
-    native: native_plugin.Diagnostics = .{},
+    native: NativePlugin.Diagnostics = .{},
 };
 
 /// The refusal line of `err`, in `arena`.
@@ -144,7 +145,7 @@ pub fn describe(arena: Allocator, err: LoadError, diagnostics: Diagnostics) Allo
             lua_error,
             d.lua,
         ),
-        else => |native_error| native_plugin.describe(arena, native_error, d.native),
+        else => |native_error| NativePlugin.describe(arena, native_error, d.native),
     };
 }
 
