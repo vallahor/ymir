@@ -481,6 +481,7 @@ const Runner = struct {
     state_dir: ?std.Io.Dir,
     /// The project folder's real path: a rich block export goes under it.
     project_root: []const u8,
+    github: ymir_app.GitHubSource,
     width: f32 = headless.SIZE_WIDTH,
     height: f32 = headless.SIZE_HEIGHT,
     density: f32 = headless.DENSITY,
@@ -925,8 +926,17 @@ const Runner = struct {
         );
         const storage_changed = @import("state_store").Persistence
             .refresh_storage(runner.io, runner.app, runner.state_dir);
+        // Browser requests are never dispatched by the offscreen runner.
+        _ = runner.app.pulls.take_url();
+        var work: ymir_app.github.Work = undefined;
+        const github_changed = runner.app.pulls.take(&work);
+        if (github_changed) {
+            const answer = runner.github.execute(runner.gpa, runner.io, &work);
+            runner.app.pulls.receive(answer, runner.screen.now_ms());
+        }
         const busy = host_changed or frame.refresh != null or runner.app.intent != .none or
-            export_request != null or image_opened or files_changed or storage_changed;
+            export_request != null or image_opened or files_changed or storage_changed or
+            github_changed;
         try runner.perform();
         return busy;
     }
@@ -1711,10 +1721,15 @@ const Runner = struct {
     }
 
     fn type_text(runner: *Runner, typed: []const u8) !void {
-        const view = std.unicode.Utf8View.init(typed) catch return runner.fail("type: not UTF-8");
+        const token_marker = "[secret: github_token]";
+        const token_field = runner.ctx.find_tag("github_token");
+        const inject = runner.github.mode.fixtures == .folder and token_field != null and
+            token_field.? == runner.ctx.focus and std.mem.eql(u8, typed, token_marker);
+        const bytes = if (inject) "not_a_real_fixture_credential" else typed;
+        const view = std.unicode.Utf8View.init(bytes) catch return runner.fail("type: not UTF-8");
         var codepoints = view.iterator();
         var buffer: [4]u8 = undefined;
-        for (0..typed.len) |_| {
+        for (0..bytes.len) |_| {
             const codepoint = codepoints.nextCodepoint() orelse break;
             const len = std.unicode.utf8Encode(codepoint, &buffer) catch unreachable;
             const span = try runner.screen.event_list.append_text(runner.gpa, buffer[0..len]);
@@ -2336,6 +2351,7 @@ pub fn run(
     var path_buffer: [PATH_BYTES_MAX]u8 = undefined;
     const project_len = try std.Io.Dir.cwd().realPathFile(io, options.folder, &path_buffer);
     const project_root = path_buffer[0..project_len];
+    app.pulls.project = true;
     if (!options.real) {
         if (options.fixture) |path| try load_gui_state(io, &persistence, path);
     }
@@ -2357,7 +2373,15 @@ pub fn run(
         .options = options,
         .state_dir = persistence.directory(),
         .project_root = project_root,
+        .github = .{
+            .mode = .{ .fixtures = if (options.environ_map.get("YMIR_GITHUB_FAKE")) |folder|
+                .{ .folder = folder }
+            else
+                .missing },
+            .origin = .{ .project = project_root },
+        },
     };
+    defer runner.github.deinit();
     defer runner.deinit();
     var client: Client = undefined;
     var client_live = false;

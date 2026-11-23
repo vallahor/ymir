@@ -1,0 +1,106 @@
+{
+ "data": {
+  "search": {
+   "nodes": [
+    {
+     "number": 12,
+     "title": "Add the login screen",
+     "state": "OPEN",
+     "url": "https://github.com/acme/rocket/pull/12",
+     "updatedAt": "2026-01-05T09:30:00Z",
+     "isDraft": false,
+     "author": {
+      "login": "hubot"
+     },
+     "comments": {
+      "totalCount": 2
+     },
+     "commits": {
+      "nodes": [
+       {
+        "commit": {
+         "statusCheckRollup": {
+          "state": "FAILURE"
+         }
+        }
+       }
+      ]
+     }
+    },
+    {
+     "number": 11,
+     "title": "Draft: rework the router",
+     "state": "OPEN",
+     "url": "https://github.com/acme/rocket/pull/11",
+     "updatedAt": "2026-01-04T09:30:00Z",
+     "isDraft": true,
+     "author": {
+      "login": "monalisa"
+     },
+     "comments": {
+      "totalCount": 0
+     },
+     "commits": {
+      "nodes": [
+       {
+        "commit": {
+         "statusCheckRollup": {
+          "state": "PENDING"
+         }
+        }
+       }
+      ]
+     }
+    },
+    {
+     "number": 9,
+     "title": "Fix the crash on start",
+     "state": "OPEN",
+     "url": "https://github.com/acme/rocket/pull/9",
+     "updatedAt": "2026-01-01T09:30:00Z",
+     "isDraft": false,
+     "author": {
+      "login": "octocat"
+     },
+     "comments": {
+      "totalCount": 5
+     },
+     "commits": {
+      "nodes": [
+       {
+        "commit": {
+         "statusCheckRollup": {
+          "state": "SUCCESS"
+         }
+        }
+       }
+      ]
+     }
+    },
+    {
+     "number": 8,
+     "title": "Bump deps",
+     "state": "OPEN",
+     "url": "https://github.com/acme/rocket/pull/8",
+     "updatedAt": "2025-12-20T09:30:00Z",
+     "isDraft": false,
+     "author": {
+      "login": "dependabot"
+     },
+     "comments": {
+      "totalCount": 0
+     },
+     "commits": {
+      "nodes": [
+       {
+        "commit": {
+         "statusCheckRollup": null
+        }
+       }
+      ]
+     }
+    }
+   ]
+  }
+ }
+}

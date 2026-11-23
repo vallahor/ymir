@@ -701,6 +701,7 @@ fn app_screen(
     var app: App = .init(gpa);
     defer app.deinit();
     app.composer.image_io = io;
+    app.pulls.project = true;
     app.files.backend = .local;
     app.view.chat_rich_blocks = options.display.chat_rich_blocks and
         persistence.state.settings.chat_rich_blocks;
@@ -733,6 +734,7 @@ fn app_screen(
         .report = report_or_null,
         .project_folder = project_folder,
         .state_dir = persistence.directory(),
+        .environ = init.environ_map,
     });
     persistence.save_on_exit(io, gpa, &app, project_folder);
     try report.finish();
@@ -744,6 +746,7 @@ const Loop = struct {
     report: ?*gui.frame_stats.Report,
     project_folder: []const u8,
     state_dir: ?std.Io.Dir,
+    environ: *const std.process.Environ.Map,
 };
 
 fn reveal_file(io: std.Io, arena: std.mem.Allocator, root: []const u8, relative: []const u8) void {
@@ -777,6 +780,14 @@ fn app_loop(
     project: link.Project,
     loop: Loop,
 ) !void {
+    var github: @import("github_worker.zig") = .{ .source = .{
+        .mode = if (loop.environ.get("YMIR_GITHUB_FAKE")) |folder|
+            .{ .fixtures = .{ .folder = folder } }
+        else
+            .{ .live = loop.environ },
+        .origin = .{ .project = loop.project_folder },
+    } };
+    defer github.deinit(renderer.io);
     const frames_max = loop.frames_max;
     var schedule: ymui.renderer.Schedule = .{ .input = true };
     // A frame is due at once: the host or the last intent changed the app.
@@ -795,7 +806,9 @@ fn app_loop(
                 app.composer.pick_files = false;
                 renderer.pick_files();
             }
-            if (app.view.take_web_url()) |url| {
+            const pull_url = app.pulls.take_url();
+            const chat_url = app.view.take_web_url();
+            if (pull_url orelse chat_url) |url| {
                 const sdl = @import("sdl");
                 if (!sdl.SDL_OpenURL(url.ptr)) {
                     const sdl_error = std.mem.span(sdl.SDL_GetError());
@@ -845,6 +858,7 @@ fn app_loop(
         }
         app.toasts.live_ms = renderer.now_ms();
         if (try link.read_host(app, client, arena, project)) pending = .host;
+        if (github.pump(&app.pulls, app.gpa, renderer.io, renderer.now_ms())) pending = .intent;
         var handles: [1]u32 = undefined;
         var handle_count: usize = 0;
         if (comptime WATCH_HOST) {
@@ -853,7 +867,8 @@ fn app_loop(
                 handle_count = 1;
             }
         }
-        const timeout_ms = renderer.frame_delay(schedule, pending != null);
+        const due = renderer.frame_delay(schedule, pending != null);
+        const timeout_ms = if (github.future != null) @min(due orelse 25, 25) else due;
         if (loop.report) |report| try report.wait(timeout_ms);
         const wake = try renderer.wait(timeout_ms, handles[0..handle_count]);
         if (loop.report) |report| try report.wake(wake, renderer.wait_events, renderer.presents);

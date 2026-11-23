@@ -188,6 +188,7 @@ pub const Window = struct {
         themes: *WindowThemes,
         profiles: *WorkerProfiles,
         storage_page: *StoragePage,
+        pulls: *@import("PullRequests.zig"),
     ) Error!?Action {
         std.debug.assert(window.shown);
         try window.search_undo.reserve(gpa);
@@ -325,7 +326,9 @@ pub const Window = struct {
             themes,
             profiles,
             storage_page,
+            pulls,
         );
+        if (!window.shown or window.schema_page != .github) pulls.draft.clear();
         return restored orelse chosen;
     }
 
@@ -682,6 +685,7 @@ pub const Window = struct {
         themes: *WindowThemes,
         profiles: *WorkerProfiles,
         storage_page: *StoragePage,
+        pulls: *@import("PullRequests.zig"),
     ) Error!?Action {
         const page = window.schema_page orelse {
             const reserve = sizes.row + (if (tip) sizes.row * 2 else 0);
@@ -734,6 +738,10 @@ pub const Window = struct {
             return action;
         }
         return switch (page) {
+            .github => {
+                try @import("settings_github.zig").draw(pulls, ctx);
+                return null;
+            },
             .providers => try @import("settings_providers.zig").draw(ctx, palette, status),
             .context => if (palette.schema.context) |settings|
                 window.context_rows(ctx, settings)

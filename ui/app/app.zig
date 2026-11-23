@@ -228,6 +228,7 @@ pub const App = struct {
     diff: diff_view.DiffView,
     diff_pending: bool = false,
     files: @import("files_view.zig") = .{},
+    pulls: @import("PullRequests.zig") = .{},
     toasts: toasts_file.Toasts = .{},
     /// The right pane covers the frame (its expand button, Shift+Escape).
     panel_maxed: bool = false,
@@ -255,6 +256,7 @@ pub const App = struct {
         app.pending.deinit(app.gpa);
         app.composer.deinit(app.gpa);
         app.files.deinit(app.gpa);
+        app.pulls.deinit();
         app.settings_window.deinit(app.gpa);
         app.worker_profiles.deinit();
         app.window_themes.deinit(app.gpa);
@@ -926,8 +928,11 @@ pub const App = struct {
             app.card.sync(ctx, &app.timeline, typing or app.modal_shown)
         else
             null;
+        const github_settings = app.settings_window.shown and
+            app.settings_window.schema_page == .github;
+        if (!github_settings) app.pulls.draft.clear();
         if (app.settings_window.shown) {
-            if (card_row != null or worker_view or app.current() == null) {
+            if (!github_settings and (card_row != null or worker_view or app.current() == null)) {
                 app.settings_window.reset();
                 app.palette.close();
                 ctx.focus = .none;
@@ -970,6 +975,7 @@ pub const App = struct {
                     &app.window_themes,
                     &app.worker_profiles,
                     &app.storage_page,
+                    &app.pulls,
                 );
                 if (motion.enabled != ctx.reduce_motion) {
                     app.reduce_motion = motion.enabled;
@@ -1253,6 +1259,7 @@ pub const App = struct {
                     }
                     break :files strip;
                 },
+                .pulls => try app.draw_pulls(ctx, cards.right),
             };
             if (pane_action != .none) ctx.refresh(@src());
             switch (pane_action) {
@@ -2036,7 +2043,7 @@ pub const App = struct {
         ctx: *Context,
         page: ?@import("settings_index.zig").Page,
     ) void {
-        if (app.current() == null or app.active_worker_tab() != null) {
+        if (page != .github and (app.current() == null or app.active_worker_tab() != null)) {
             app.composer.set_notice(.info, "Open a main session to change its settings", .{});
         } else {
             app.palette.close();
@@ -2089,17 +2096,28 @@ pub const App = struct {
             if (event.handled) continue;
             switch (event.data) {
                 .key => |key| {
-                    if (!key.mods.is_none()) continue;
+                    var mods = key.mods;
+                    mods.shift = false;
+                    if (!mods.is_none()) continue;
                     switch (app.diff.launcher) {
                         .worker, .session => if (key.code != .escape) continue,
                         else => {},
                     }
                     ctx.handle(event, @src());
                     if (key.action != .press) continue;
-                    if (key.code == .enter or (key.code == .codepoint and key.codepoint == 'd')) {
-                        app.diff.surface = .diff;
+                    if (key.code != .escape) {
+                        const choice = app.launcher_key(ctx, key) orelse continue;
+                        switch (choice) {
+                            .diff => app.diff.surface = .diff,
+                            .files => app.show_files(),
+                            .pulls => {
+                                app.diff.surface = .pulls;
+                                app.diff.pull_tab = null;
+                                app.composer.image_preview.shown = false;
+                            },
+                        }
                         if (!app.panels.shown(.right)) app.toggle_side(.right);
-                    } else if (key.code != .escape) continue;
+                    }
                 },
                 .mouse => |mouse| {
                     if (mouse.action != .press) continue;
@@ -2119,6 +2137,60 @@ pub const App = struct {
             ctx.refresh(@src());
             return;
         }
+    }
+
+    fn launcher_key(app: *App, ctx: *Context, key: ymui.event.Key) ?diff_view.Surface {
+        const last: diff_view.Surface = if (ctx.metrics.unit == .pixel) .pulls else .files;
+        const count = @as(u8, @backingInt(last)) + 1;
+        const choice = app.diff.launcher_choice;
+        switch (key.code) {
+            .enter => return choice orelse .diff,
+            .codepoint => return switch (key.codepoint) {
+                'd', 'D' => .diff,
+                'f', 'F' => .files,
+                'l', 'L' => if (ctx.metrics.unit == .pixel) .pulls else null,
+                else => null,
+            },
+            .up => app.diff.launcher_choice = if (choice) |surface|
+                @fromBackingInt((@backingInt(surface) + count - 1) % count)
+            else
+                last,
+            .down => app.diff.launcher_choice = if (choice) |surface|
+                @fromBackingInt((@backingInt(surface) + 1) % count)
+            else
+                .diff,
+            .home => app.diff.launcher_choice = .diff,
+            .end => app.diff.launcher_choice = last,
+            else => return null,
+        }
+        ctx.refresh(@src());
+        return null;
+    }
+
+    fn draw_pulls(app: *App, ctx: *Context, width: f32) Error!diff_view.Action {
+        app.files.owner = null;
+        _ = try ymui.column_begin(ctx, @src(), .{
+            .tag = "diff_view",
+            .width = .grow,
+            .height = .grow,
+        });
+        defer ymui.column_end(ctx);
+        const action = try diff_view.panel_strip(
+            &app.diff,
+            ctx,
+            .of(&ctx.metrics),
+            app.panel_maxed,
+            null,
+        );
+        if (app.diff.pull_tab != app.pulls.selected) app.pulls.open(app.diff.pull_tab);
+        // A choice in the right-hand launcher can have changed the surface this frame.
+        if (app.diff.surface != .pulls) return action;
+        try @import("pull_requests_view.zig").tabs(&app.pulls, ctx);
+        if (try @import("pull_requests_view.zig").draw(&app.pulls, ctx, width) == .settings) {
+            app.show_settings_window(ctx, .github);
+        }
+        app.diff.pull_tab = app.pulls.selected;
+        return action;
     }
 
     fn show_files(app: *App) void {
@@ -2252,6 +2324,10 @@ pub const App = struct {
                 }
             }
             const pane = app.focus;
+            if (app.diff.surface == .pulls and app.panels.shown(.right)) {
+                if (key.code == .tab) continue;
+                if (ctx.focus != .none and ctx.tabs.visible and key.code == .enter) continue;
+            }
             // A keyboard-focused breadcrumb takes Enter before the sidebar or timeline.
             if (key.code == .enter and ctx.tabs.visible and ctx.focus != .none) {
                 if (ctx.focus == app.crumb_menu.session or ctx.focus == app.crumb_menu.worker) {
