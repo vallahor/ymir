@@ -24,8 +24,17 @@
 -- prints `expected` with the reason and does not fail the run. Exit 0 when every other case is the same,
 -- 1 when one differs or did not run, 2 on a usage error.
 
+-- The recorded text of each golden case, by name.
+local golden_texts = {}
+
 -- B5 removes parallel. No other result on this script has that exemption.
 local function expected_difference(id, ref, zig, vm_text, guide)
+  if id == "golden/find_limit" and not ref.is_error and not zig.is_error and zig.text == golden_texts.find_limit and
+    ref.text:find('\n".ymir/local/', 1, true) then
+    -- The harness, not the server: the reference host keeps its state and a copy of its library in
+    -- ROOT/.ymir/local, so its find lists that folder; the Zig text is the reference's recorded golden.
+    return "the reference host writes ROOT/.ymir/local; the Zig text is the recorded golden"
+  end
   if id == "vm/57" and ref.is_error and zig.is_error then
     -- B4 deletes the internal runner lookup, not the failed step or its later statements.
     local old = "summary: call 2 failed (line 14): bash; 1 ok; 9 not run\n" ..
@@ -132,6 +141,7 @@ for i, line in ipairs(lines_of(GOLDEN)) do
   local v = json.decode(line)
   if v.name == "empty" then guide = v.text:match("^%(no output%)(\n.*)$") end
   if i == 1 then tree = v.tree else add("golden", v.name, v.code) end
+  if v.name then golden_texts[v.name] = v.text end
 end
 for i, line in ipairs(lines_of(VM_GOLDEN)) do
   local row = json.decode(line)
@@ -158,7 +168,7 @@ add("harness", "scout_clone", {
     'text(r)\nstore("sid", tostring(r):match("s%d+%-%w+"))',
   'local r = start{task = "parity clone child", name = "parity clone child", scout = {{clone = load("sid")}}}\n' ..
     'text(r.text)' },
-  { child = { "parity clone child", "count += 1" } })
+  { child = { "parity clone child", "parse_args reads the flags" } })
 add("harness", "start_worktree", {
   'local r = start{task = "parity worktree child", name = "parity worktree child", scout_skip = "parity check"}\n' ..
     'text(r.text)',
@@ -235,18 +245,54 @@ local real_base = proc.run({ "/bin/pwd", "-P" }, { cwd = base }).stdout:gsub("%s
 assert(real_base == base or real_base == "/private" .. base, "not a private /tmp root: " .. real_base)
 assert(safe_root.check(real_base, nil))
 
+-- Each `from` that no name byte follows becomes `to`: the folder ".../r" in ".../rules.tsv" stays.
 local function replace_plain(text, from, to)
   if from == "" then return text end
-  local parts, start = {}, 1
+  local parts, start, at = {}, 1, 1
   for _ = 1, #text + 1 do
-    local i, j = text:find(from, start, true)
+    local i, j = text:find(from, at, true)
     if not i then break end
-    parts[#parts + 1] = text:sub(start, i - 1)
-    parts[#parts + 1] = to
-    start = j + 1
+    at = j + 1
+    if not text:sub(j + 1, j + 1):match("[%w_.%-]") then
+      parts[#parts + 1] = text:sub(start, i - 1)
+      parts[#parts + 1] = to
+      start = j + 1
+    end
   end
   parts[#parts + 1] = text:sub(start)
   return table.concat(parts)
+end
+
+-- The values of the run's machine and clock, the same in neither arm: a worker id yw_HEX16 becomes yw_ID, a scout
+-- evidence id sN-XX becomes sN-ID, the elapsed time of a wait_for{pid=} row becomes ELAPSED, the seconds of a wait that
+-- timed out and a duration of minutes and seconds become N and DURATION, and the process tables of
+-- procs{} (the processes of this machine, which come and go between the two arms) become one PROCESS ROWS: the text
+-- from the first table head to the end of the last process row, with their JSON items and any cut notice inside.
+local PROCESS_HEAD = "    pid    ppid      elapsed       rss  command"
+local function machine_values(text)
+  text = text:gsub("yw_%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x", "yw_ID")
+  text = text:gsub("%f[%w]s(%d+)%-%l%l%f[^%w]", "s%1-ID")
+  text = text:gsub("\n( +%d+ )[%d:%-]*%d:%d%d ", "\n%1ELAPSED ")
+  -- A wait that ends at its timeout: the seconds and the duration of the command it ran.
+  text = text:gsub("not found in %d+ s", "not found in N s"):gsub('"reason":"timeout","seconds":%d+',
+    '"reason":"timeout","seconds":N'):gsub(" · %d+m %d+s%]", " · DURATION]")
+  local first = text:find(PROCESS_HEAD, 1, true)
+  if not first then return text end
+  local last, at = nil, first
+  for _ = 1, #text do
+    local _, j = text:find(" KB  ", at, true)
+    if not j then break end
+    last, at = j, j + 1
+  end
+  if not last then return text end
+  -- The row ends at a newline, at an escaped newline or at the quote that ends a JSON string.
+  local stop = last
+  while stop < #text do
+    local c = text:sub(stop + 1, stop + 1)
+    if c == "\n" or c == '"' or text:sub(stop + 1, stop + 2) == "\\n" then break end
+    stop = stop + (c == "\\" and 2 or 1)
+  end
+  return text:sub(1, first - 1) .. "PROCESS ROWS" .. text:sub(stop + 1)
 end
 
 -- The run's own values out, as the golden test does: each form of the repository folder becomes ROOT, a duration
@@ -271,7 +317,7 @@ local function normal(text, roots)
     rest = rest:sub(stop)
   end
   parts[#parts + 1] = rest
-  return table.concat(parts)
+  return machine_values(table.concat(parts))
 end
 
 local function git(home, tmp, repo, ...)
@@ -296,24 +342,31 @@ local function content_text(content)
   return table.concat(parts)
 end
 
--- The provider texts of the codemode calls: the tool messages, in order, of the last logged request that has one.
+-- The provider texts of the codemode calls: each tool message, by its tool_call_id and text, in the order of the
+-- first logged request that has it. A fold drops earlier tool messages from the later requests, so the last request
+-- alone does not hold them all. The fake provider may give each answer the same call id: the text tells them apart.
 local function provider_texts(log)
   local data = fs.read(log)
   if not data then return nil, "the fake provider logged no request" end
-  local found
+  local found, slot = {}, {}
   for line in data:gmatch("[^\n]+") do
     if line:find('"role":"tool"', 1, true) then
       local ok, body = pcall(json.decode, line)
       if ok and type(body) == "table" and type(body.messages) == "table" then
-        local texts = {}
         for _, m in ipairs(body.messages) do
-          if type(m) == "table" and m.role == "tool" then texts[#texts + 1] = content_text(m.content) end
+          if type(m) == "table" and m.role == "tool" then
+            local text = content_text(m.content)
+            local key = tostring(m.tool_call_id) .. "\0" .. tostring(text)
+            if not slot[key] then
+              found[#found + 1] = text
+              slot[key] = #found
+            end
+          end
         end
-        if #texts > 0 then found = texts end
       end
     end
   end
-  if not found then return nil, "no request holds the tool result" end
+  if #found == 0 then return nil, "no request holds the tool result" end
   return found
 end
 
@@ -566,7 +619,8 @@ local function run_arm(bin, case, dir)
         local again, again_error = start_host()
         if not again then return nil, "restart: " .. tostring(again_error) end
         hello()
-        call("session/subscribe", { session = session, after_seq = seq })
+        -- The reference host finds a stored session after its restart by the call's project root.
+        call("session/subscribe", { session = session, after_seq = seq, root = bin == ref and repo or nil })
       elseif wire then
         call(wire, { session = session })
       end
