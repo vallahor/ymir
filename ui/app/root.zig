@@ -8,6 +8,7 @@ pub const app = @import("app.zig");
 pub const sidebar = @import("sidebar.zig");
 pub const timeline_view = @import("timeline_view.zig");
 pub const markdown = @import("markdown.zig");
+pub const status = @import("status.zig");
 pub const rich_block = @import("rich_block.zig");
 pub const rich_block_view = @import("rich_block_view.zig");
 pub const link = @import("link.zig");

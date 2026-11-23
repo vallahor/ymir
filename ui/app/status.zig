@@ -410,6 +410,10 @@ pub const Status = struct {
         status.current[index] = value_index(&SETTINGS[index], value);
     }
 
+    pub fn context_percent(status: *const Status) ?i128 {
+        return context_percent_of(status.context_tokens, status.context_window);
+    }
+
     pub fn set_stats(status: *Status, stats: wire.SessionStats) void {
         status.input = stats.input;
         status.output = stats.output;
@@ -614,12 +618,17 @@ fn model_usable(state: wire.Value) bool {
 }
 
 /// The percentage is not known until a measured token count arrives.
+fn context_percent_of(used: ?i64, window: i64) ?i128 {
+    const count = used orelse return null;
+    if (window <= 0) return null;
+    return @divTrunc(@as(i128, @max(0, count)) * 100 + @divTrunc(window, 2), window);
+}
+
 fn format_tokens(buffer: *[PART_BYTES_MAX]u8, used: ?i64, window: i64) []const u8 {
     var w: std.Io.Writer = .fixed(buffer);
-    if (used) |count| if (window > 0) {
-        const percent = @divTrunc(@as(i128, @max(0, count)) * 100 + @divTrunc(window, 2), window);
+    if (context_percent_of(used, window)) |percent| {
         w.print("◔ {d}% · ", .{percent}) catch return "";
-    };
+    }
     write_count(&w, used) catch return "";
     w.writeByte('/') catch return "";
     write_count(&w, if (window > 0) window else null) catch return "";
