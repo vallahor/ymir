@@ -35,6 +35,15 @@ many missing actions.
 
 ## Findings to act on first
 
+- The user approved the toast (`ae09f3c`, #3662), not the gallery or composer as a whole.
+  Gallery and composer outlines still look too bold (#3665). Check ordinary, hover and focused
+  strokes against the reference, then have main capture both screens for another user review.
+- The Diff toolbar label “Changes” exposes a test error, not a missing glyph row. At 1×,
+  both renderers give the top of `h` the same mask (118) and atlas alpha (127). The reference
+  GPU counts that pixel on the frozen palette but not on Mocha. With Mocha and software
+  blending, both renderers produce the same RGB sum, 371 (#3887). Keep the 56×14 and 111×26
+  expectations. Do not use classifier `15773d7`: it recovered 1× but widened the frozen
+  separator and the 2× candidate “Changes”, and made two other labels taller (#3900).
 - Do not start a second macOS font-fallback implementation. The SDL renderer calls `Fonts.init_system`; the native
   atlas test checks CJK, a symbol and emoji. Other platforms still take the bundled path. Family selection in
   Settings is a separate feature.
