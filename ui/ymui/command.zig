@@ -281,6 +281,21 @@ pub const TextWidth = enum { label, advance };
 /// How a rounded box opens onto a surface below it.
 pub const BottomJoin = enum(u8) { none, curved, flush_left };
 
+/// The icon face size is independent of the button's hit target.
+pub const IconSize = enum(u2) {
+    normal,
+    medium,
+    small,
+
+    pub fn pixels(size: IconSize, icon: Icon) f32 {
+        return switch (size) {
+            .normal => icon.pixels(),
+            .medium => 14,
+            .small => 12,
+        };
+    }
+};
+
 /// What a command carries beyond Clay's data. A box and its texts each have one.
 pub const UserData = struct {
     id: Id = .none,
@@ -308,6 +323,7 @@ pub const UserData = struct {
     text_width: TextWidth = .label,
     link: Span = .empty,
     icon: Icon = .none,
+    icon_size: IconSize = .normal,
     file_icon: ?FileIcon = null,
     /// The test tag of the element (G9), in the frame's text.
     tag: Span = .empty,
