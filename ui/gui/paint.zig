@@ -224,9 +224,8 @@ fn paint_caret(backend: anytype, fonts: *const font.Fonts, caret: Caret, scale: 
 
 /// The corner radius of `rect` in physical pixels: at most half of each side and at most
 /// RADIUS_PIXELS_MAX.
-fn corner_pixels(radius: f32, box: Rect, rect: PixelRect, density: f32) u16 {
-    const logical = @min(radius, box.width / 2, box.height / 2);
-    const wanted = @max(0, to_pixel(logical, density));
+pub fn corner_pixels(radius: f32, rect: PixelRect, density: f32) u16 {
+    const wanted = @max(0, to_pixel(radius, density));
     // Equal atlas quadrants must also fit when a snapped extent has an odd device size.
     const fit = @min(
         wanted,
@@ -311,12 +310,13 @@ pub fn Painter(comptime Backend: type) type {
             payload: @FieldType(Command.Kind, "rectangle"),
         ) Error!void {
             if (rect.is_empty() or payload.color.a == 0) return;
-            const radius = corner_pixels(payload.radius, box, rect, p.scale.density);
+            const fit = @min(box.width, box.height) / 2;
+            const radius = corner_pixels(@min(payload.radius, fit), rect, p.scale.density);
             if (radius == 0) return p.backend.fill(rect, payload.color);
             const mask = p.resources.atlas.disc(radius);
             try p.upload();
             try p.corners(rect, mask.area, radius, payload.color, payload.square_bottom);
-            const join = corner_pixels(payload.join_radius, box, rect, p.scale.density);
+            const join = corner_pixels(@min(payload.join_radius, fit), rect, p.scale.density);
             if (join != 0) try p.bottom_join(rect, join, payload.flush_left, payload.color);
             const r: i32 = radius;
             const parts = [_]PixelRect{
@@ -353,7 +353,7 @@ pub fn Painter(comptime Backend: type) type {
             };
             try p.backend.image(area, dest, color);
             if (flush_left > 0) {
-                const width = @min(to_pixel(flush_left, p.scale.density), @divFloor(@min(box.width, box.height), 2));
+                const width = corner_pixels(flush_left, box, p.scale.density);
                 try p.backend.fill(
                     .{ .x = box.x, .y = bottom, .width = width, .height = width },
                     color,
