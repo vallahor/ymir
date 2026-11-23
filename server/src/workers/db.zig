@@ -74,6 +74,7 @@ pub fn run_load(db: Db, gpa: std.mem.Allocator, live_only: bool) Error![]Run {
     var statement = try db.prepare(
         \\SELECT data FROM run WHERE ?1 = 0 OR state IN ('queued', 'running', 'sleeping')
         \\ OR json_extract(data, '$.cleanup') IN ('waiting', 'asked', 'approved')
+        \\ OR (state = 'failed' AND json_extract(data, '$.retry_at') > 0)
         \\ ORDER BY created, id LIMIT ?2
     );
     defer statement.finalize();

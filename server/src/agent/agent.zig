@@ -343,6 +343,7 @@ const Item = struct {
     user_input: ?OwnedInput = null,
     user_mode: protocol.TurnMode = .steer,
     mention_original_bytes: i64 = 0,
+    provider_end: ?transport.Ended = null,
 
     fn free(item: *Item, gpa: Allocator) void {
         if (item.user_input) |*input| input.deinit(gpa);
@@ -406,7 +407,7 @@ const Item = struct {
                 .asked = item.e,
                 .audit_id = item.audit,
             } },
-            .failure => .{ .failure = item.a },
+            .failure => .{ .failure = .{ .text = item.a, .provider_end = item.provider_end } },
             .done => .done,
             .retry_start => .{ .retry_start = item.retry.start },
             .retry_end => .{ .retry_end = item.retry.end },
@@ -1810,6 +1811,7 @@ fn request_answer(
     native.last_request_ms = native.clock.wall_ms();
     if (collect.oom) return error.OutOfMemory;
     if (collect.queue_full) return error.QueueFull;
+    for (collect.partial_text.items) |text| try native.history.append_text(.assistant, text);
     const cost = native.count(collect.usage);
     if (collect.usage) |usage| call.usage = .{
         .input = usage.input,
@@ -1849,7 +1851,12 @@ fn request_answer(
                 }
             };
         } else |_| {}
-        try native.push_text(.failure, text);
+        try native.push(.{
+            .kind = .failure,
+            .a = try native.gpa.dupe(u8, text),
+            .provider_end = if (outcome) |result| result.end else |_| null,
+        });
+        native.wake.call();
         return .ended;
     }
     const answer = try collect.answer();
@@ -2881,6 +2888,7 @@ const Collect = struct {
     stream: bool,
     started: bool = false,
     text: std.ArrayList(u8) = .empty,
+    partial_text: std.ArrayList([]const u8) = .empty,
     thinking: std.ArrayList(types.Block) = .empty,
     thought: std.ArrayList(u8) = .empty,
     signature: []const u8 = "",
@@ -3003,7 +3011,9 @@ const Collect = struct {
             .usage => |usage| collect.usage = usage,
             .stop => |stop| collect.stop = stop,
             .@"error" => |failure| collect.failure = try arena.dupe(u8, failure.message),
-            .retry_start => |retry| if (collect.stream) {
+            .retry_start => |retry| {
+                try collect.end_attempt();
+                if (!collect.stream) return;
                 const native = collect.native;
                 var item = try Item.copy(native.gpa, .retry_start, &.{retry.message});
                 item.retry = .{ .start = retry };
@@ -3020,6 +3030,26 @@ const Collect = struct {
                 native.wake.call();
             },
         }
+    }
+
+    /// Keep visible text separate from the next attempt. No call from this attempt can run.
+    fn end_attempt(collect: *Collect) error{ OutOfMemory, QueueFull }!void {
+        const native = collect.native;
+        if (collect.started) {
+            try collect.partial_text.append(collect.arena, collect.text.items);
+            try native.push_text(.message_end, collect.text.items);
+            collect.started = false;
+        }
+        collect.text = .empty;
+        collect.thinking.clearRetainingCapacity();
+        collect.thought.clearRetainingCapacity();
+        collect.signature = "";
+        collect.in_thinking = false;
+        collect.call_count = 0;
+        collect.calls_overflow = false;
+        collect.usage = null;
+        collect.stop = null;
+        collect.failure = null;
     }
 
     fn end_thinking(collect: *Collect) error{OutOfMemory}!void {

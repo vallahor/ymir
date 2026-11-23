@@ -441,6 +441,8 @@ pub const Outcome = struct {
 /// The end of a failed call: its class and what its series of retries spent.
 pub const Ended = struct {
     class: types.FailClass,
+    /// The HTTP status of the failure; 0: no HTTP failure status.
+    status: u16 = 0,
     /// The retries the series spent.
     tried: u32 = 0,
     /// A retryable series (transient or auth) stopped on its budget: its count, its span or a
@@ -628,6 +630,7 @@ pub fn call(
                     .end => |end| {
                         try fail(arena.allocator(), sink, &outcome, failure, .{
                             .class = failure.class,
+                            .status = failure.status,
                             .tried = series.attempt,
                             .exhausted = end.exhausted,
                             .wait_ms = failure.wait_ms,
@@ -687,7 +690,7 @@ fn elapsed(io: std.Io, start: std.Io.Timestamp) u64 {
 const Attempt = union(enum) {
     /// The stream ended (with a stop, an error or a cancel): events went to the sink.
     done,
-    /// A failure before any event: the caller may retry or renew.
+    /// A request or read failure: the caller may retry or renew.
     failure: types.Failure,
 };
 
@@ -834,7 +837,6 @@ fn attempt(
     }
     var parser: adapter.Parser = .init(gpa, descriptor.wire);
     defer parser.deinit();
-    var forwarded: u32 = 0;
     // Each pass reads at least one byte or ends; the stream limit of the framer bounds it.
     while (true) {
         if (abort.is_set()) return cancel(&parser, sink, outcome);
@@ -848,13 +850,7 @@ fn attempt(
                 if (abort.is_set()) return cancel(&parser, sink, outcome);
                 http.rc = .receive;
                 const cause = response.bodyErr() orelse error.ReadFailed;
-                if (forwarded == 0) return transport_failure(arena, "read", cause);
-                sink.send(.{ .@"error" = .{
-                    .class = .permanent,
-                    .message = "the connection failed during the stream",
-                } });
-                outcome.failed = true;
-                return .done;
+                return transport_failure(arena, "read", cause);
             },
         };
         if (outcome.first_frame_ns == 0) outcome.first_frame_ns = elapsed(io, start);
@@ -869,7 +865,6 @@ fn attempt(
                     outcome.first_data_ns = elapsed(io, start);
                 if (event == .@"error") outcome.failed = true;
                 sink.send(named(event, request, descriptor));
-                forwarded += 1;
             }
         }
     }
@@ -878,7 +873,6 @@ fn attempt(
         for (events) |event| {
             if (event == .@"error") outcome.failed = true;
             sink.send(named(event, request, descriptor));
-            forwarded += 1;
         }
     }
     for (try parser.finish()) |event| {

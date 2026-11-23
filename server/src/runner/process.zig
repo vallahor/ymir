@@ -671,6 +671,7 @@ pub fn run(
         ),
         .spill_run = @intCast(@max(system_clock.clock().wall_ms(), 0)),
         .secrets = &secrets.known,
+        .worker_output = worker_run != null,
         .guard = sandbox_guard,
         .bash = try Procs.find_bash(arena, io, shell_env) orelse "",
         .settings_files = settings_files,
@@ -1333,6 +1334,7 @@ fn worker_turn(
     try runner.handle_line(line.written());
     var events: [EVENTS_MAX]Loop.Event = undefined;
     var sent: u32 = 0;
+    var tool_snapshot: ToolSnapshot = .{};
     // Each pass waits on the agent or moves the turn one step; the turn bounds the passes.
     while (runner.busy()) {
         const timeout: u64 = if (runner.wants_step()) 0 else AGENT_POLL_NS;
@@ -1343,6 +1345,7 @@ fn worker_turn(
             else => {},
         };
         try send_calls(runner, &sent, out);
+        if (runner.busy()) try tool_snapshot.send(runner, out);
         runner.approval_watch() catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return err,
             else => {},
@@ -1357,7 +1360,11 @@ fn worker_turn(
     const end: worker_wire.End = switch (runner.last_status) {
         .completed => .{ .status = .completed, .text = runner.last_text.items },
         .interrupted => .{ .status = .interrupted, .text = runner.last_text.items },
-        .failed => .{ .status = .failed, .text = runner.last_text.items },
+        .failed => .{
+            .status = .failed,
+            .text = runner.last_text.items,
+            .provider_end = runner.last_provider_end,
+        },
         // No turn started: the run has no prompt.
         .running => .{ .status = .failed, .text = "the run has no prompt" },
     };
@@ -1366,6 +1373,40 @@ fn worker_turn(
     try out.flush();
     return 0;
 }
+
+/// The last complete snapshot sent to the host. A new snapshot replaces it, even when
+/// there is no longer an open tool. An interrupted turn leaves its last snapshot in place.
+const ToolSnapshot = struct {
+    bytes: [worker_wire.TOOL_SNAPSHOT_BYTES_MAX]u8 = undefined,
+    len: u32 = 0,
+
+    fn send(snapshot: *ToolSnapshot, runner: *const Runner, out: *std.Io.Writer) !void {
+        var tail: [worker_wire.TOOL_TAIL_BYTES_MAX]u8 = undefined;
+        // Codemode can run a shell before it publishes the nested tool item.
+        const output = if (runner.shells) |shells| shells.command_tail(&tail) else null;
+        const tool: worker_wire.Tool = if (output) |bytes|
+            .{ .name = "bash", .output = bytes }
+        else find: {
+            var open = std.mem.reverseIterator(runner.open_tools.items);
+            while (open.next()) |call| {
+                if (call.pending) continue;
+                if (call.name.len <= worker_wire.TOOL_NAME_BYTES_MAX) break :find .{ .name = call.name };
+                break;
+            }
+            break :find .{};
+        };
+        if (snapshot.len == 0 and tool.name.len == 0) return;
+        var bytes: [worker_wire.TOOL_SNAPSHOT_BYTES_MAX]u8 = undefined;
+        var line: std.Io.Writer = .fixed(&bytes);
+        try worker_wire.write_tool(&line, tool);
+        const text = line.buffered();
+        if (std.mem.eql(u8, snapshot.bytes[0..snapshot.len], text)) return;
+        try out.writeAll(text);
+        try out.flush();
+        @memcpy(snapshot.bytes[0..text.len], text);
+        snapshot.len = @intCast(text.len);
+    }
+};
 
 /// Writes the runner's last usage report as a usage line when it is new, and flushes it: the
 /// host reads it while the turn runs. A step reports once at most, so none is skipped.
@@ -2648,6 +2689,7 @@ const SessionTools = struct {
         spill_run: u64,
         /// The secret values masked in each spill file; null: the shapes only.
         secrets: ?*secret_mask.Known = null,
+        worker_output: bool = false,
         guard: guard_module.Guard,
         /// Empty: no bash on this machine (the bash tool says so).
         bash: []const u8,
@@ -2736,6 +2778,7 @@ const SessionTools = struct {
             .spill_dir = inputs.spill_dir,
             .spill_run = inputs.spill_run,
             .secrets = inputs.secrets,
+            .worker_output = inputs.worker_output,
             .bash = inputs.bash,
             .sandbox = session_tools.sandbox.procs_switch(),
         });
@@ -3384,6 +3427,176 @@ test "runner process: a worker turn writes one usage line per model call before 
     try std.testing.expectEqualStrings(usage ++ usage ++ end, out.written());
 }
 
+test "runner process: the receiver resumes a 503 storm after 10 s and 60 s" {
+    const busy: @import("../providers/fake.zig").Reply = .{ .status = .{
+        .code = 503,
+        .body = "{\"error\":{\"message\":\"busy\"}}",
+    } };
+    try test_worker_provider_end(.{ .reply = busy, .cause = .connection, .delays = &.{
+        10_000, 60_000,
+    } });
+}
+
+test "runner process: the receiver does not resume a quota end before or after its reset" {
+    try test_worker_provider_end(.{
+        .reply = .{ .status = .{
+            .code = 429,
+            .body = "{\"error\":{\"type\":\"usage_limit_reached\"," ++
+                "\"message\":\"busy\",\"resets_at\":1800000000}}",
+        } },
+        .cause = .quota,
+        .reset_ms = 1_800_000_000_000,
+    });
+}
+
+const WorkerProviderCase = struct {
+    reply: @import("../providers/fake.zig").Reply,
+    cause: worker_run_module.EndCause,
+    delays: []const i64 = &.{},
+    reset_ms: i64 = 0,
+};
+
+fn worker_test_wait(context: ?*anyopaque, ms: u32) void {
+    const clock: *@import("../clock.zig").FakeClock = @ptrCast(@alignCast(context.?));
+    clock.advance_ns(@as(u64, ms) * std.time.ns_per_ms);
+}
+
+fn test_worker_provider_end(case: WorkerProviderCase) !void {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const Actor = @import("../workers/actor.zig");
+    const Server = @import("../providers/fake.zig").Server;
+    const requests_per_turn: u32 = if (case.cause == .quota) 1 else 5;
+    const all_requests = requests_per_turn * (case.delays.len + 1);
+    var replies: [15]@import("../providers/fake.zig").Reply = @splat(case.reply);
+    var server = try Server.init(io, 0, replies[0..all_requests]);
+    defer server.deinit(io, gpa);
+    var serving = try io.concurrent(Server.serve, .{ &server, io, gpa });
+    defer serving.cancel(io) catch |err| switch (err) {
+        error.Canceled => {},
+        else => |other| @panic(@errorName(other)),
+    };
+    var url: [64]u8 = undefined;
+    const descriptor: descriptor_module.Descriptor = .{
+        .id = "fake",
+        .base_url = server.url(&url),
+        .auth = .bearer,
+        .wire = .chat,
+    };
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1_799_999_000_000 };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var actor: Actor = .init(gpa, .{});
+    defer actor.deinit();
+    var row: WorkerRun = .{};
+    const id = "yw_provider";
+    try row.set(gpa, "id", id);
+    var effects: Actor.Effects = .{};
+    try actor.receive(.{ .admit = row }, clock.wall, &effects);
+    const index = actor.find(id).?;
+    for (0..case.delays.len + 1) |attempt| {
+        const worker = actor.get(index);
+        try testing.expectEqual(.running, worker.state);
+        try testing.expectEqual(attempt + 1, worker.attempts);
+        try test_worker_provider_turn(&actor, index, &descriptor, &clock, root, case);
+        try testing.expectEqual(.failed, worker.state);
+        try testing.expectEqual(case.cause, worker.cause);
+        if (attempt == case.delays.len) break;
+        const due = clock.wall + case.delays[attempt];
+        effects = .{};
+        clock.set_wall_ms(due - 1);
+        try actor.receive(.tick, clock.wall, &effects);
+        try testing.expectEqual(.failed, worker.state);
+        clock.set_wall_ms(due);
+        effects = .{};
+        try actor.receive(.tick, clock.wall, &effects);
+        try testing.expectEqual(.running, worker.state);
+        try testing.expectEqual(due, worker.started_ms);
+    }
+    for ([_]i64{ @max(clock.wall, case.reset_ms) - 1, clock.wall + 3_600_000 }) |later| {
+        effects = .{};
+        try actor.receive(.tick, later, &effects);
+        try testing.expectEqual(.failed, actor.get(index).state);
+    }
+    try testing.expectEqual(case.delays.len + 1, actor.get(index).attempts);
+    try serving.await(io);
+    try testing.expectEqual(all_requests, server.served);
+}
+
+fn test_worker_provider_turn(
+    actor: *@import("../workers/actor.zig"),
+    index: u32,
+    descriptor: *const descriptor_module.Descriptor,
+    clock: *@import("../clock.zig").FakeClock,
+    root: []const u8,
+    case: WorkerProviderCase,
+) !void {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const id = actor.get(index).id;
+    var native: Native = .init(gpa, io, clock.clock(), .{
+        .descriptor = descriptor,
+        .credential = .{ .secret = "test-key" },
+        .model = "m",
+        .session = id,
+        .parts = .{ .cwd = root, .date = "2027-01-15" },
+        .transport = .{
+            .wait = .{ .context = clock, .wait_fn = worker_test_wait },
+            .jitter = 0.5,
+        },
+    });
+    defer native.deinit();
+    var discard_buffer: [256]u8 = undefined;
+    var discard: std.Io.Writer.Discarding = .init(&discard_buffer);
+    var runner = try Runner.open(gpa, io, &discard.writer, .{
+        .root = root,
+        .session = id,
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = native.agent(),
+        .clock = clock.clock(),
+        .lock_wait_ms = 0,
+    });
+    defer runner.close();
+    var loop = try Loop.init(gpa, io, clock.clock(), .{});
+    defer loop.deinit();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const start = clock.wall;
+    try testing.expectEqual(0, try worker_turn(gpa, &runner, &loop, id, "go", &out.writer));
+    try testing.expectEqual(if (case.cause == .quota) start else start + 30_000, clock.wall);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const line = worker_wire.find_end(arena_state.allocator(), out.written()).?;
+    try testing.expectEqual(.failed, line.status);
+    const ended = line.provider_end orelse return error.MissingProviderEnd;
+    if (case.cause == .quota) {
+        try testing.expectEqual(.quota, ended.class);
+        try testing.expectEqual(case.reset_ms, ended.reset_ms);
+        try testing.expectEqual(0, ended.tried);
+        try testing.expect(!ended.exhausted);
+        try testing.expect(std.mem.startsWith(u8, line.text, "HTTP 429: busy [quota:"));
+    } else {
+        try testing.expectEqual(.transient, ended.class);
+        try testing.expectEqual(503, ended.status);
+        try testing.expectEqual(4, ended.tried);
+        try testing.expect(ended.exhausted);
+        try testing.expectEqualStrings(
+            "HTTP 503: busy [transient: gave up after 4 retries]",
+            line.text,
+        );
+    }
+    var effects: @import("../workers/actor.zig").Effects = .{};
+    try actor.receive(.{ .turn_ended = .{ .run = index, .end = .{ .failed = .{
+        .cause = line.cause(),
+        .@"error" = line.text,
+    } } } }, clock.wall, &effects);
+}
+
 test "runner process: arguments" {
     const testing = std.testing;
     const parsed = parse_args(&.{ "--root", "/r", "--session", "s_1", "--cwd", "a" }).?;
@@ -3576,7 +3789,7 @@ test "runner process: the model in force picks the agent and its provider model"
 fn guide_of(models: *Models) ![]const u8 {
     const agent = models.agent();
     try agent.prompt(.{ .text = "hello" });
-    const text = agent.next().?.failure;
+    const text = agent.next().?.failure.text;
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| try std.testing.expect(line.len <= 80);
     return text;
@@ -4546,6 +4759,226 @@ fn seed_consult_test_history(arena: std.mem.Allocator, target: sqlite.Db) !void 
     errdefer target.rollback();
     _ = try oracle_seed.write_context(arena, source, target, 1);
     try target.commit();
+}
+
+// A crash that the scheduler can restart gives the next provider call the recovery notice.
+test "runner process: the next provider request gets the crash resume text" {
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const fake = @import("../providers/fake.zig");
+    const Actor = @import("../workers/actor.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var actor: Actor = .init(arena, .{});
+    defer actor.deinit();
+    var effects: Actor.Effects = .{};
+    var run_row: WorkerRun = .{};
+    try run_row.set(arena, "id", "yw_1");
+    try run_row.set(arena, "task", "first brief");
+    try actor.receive(.{ .admit = run_row }, 1_000, &effects);
+    effects = .{};
+    try actor.receive(.{ .exited = .{ .run = 0, .code = 7 } }, 1_001, &effects);
+    const resume_prompt = try worker_prompt(arena, root, actor.get(0).*);
+
+    const replies = [_]fake.Reply{.{ .script = .{ .text = "resumed" } }};
+    var provider = try fake.Server.init(io, 0, &replies);
+    defer provider.deinit(io, gpa);
+    var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
+    defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
+    var url_buffer: [64]u8 = undefined;
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("YMIR_PROVIDER_FAKE_URL", provider.url(&url_buffer));
+    var clock: SystemClock = .init(io);
+    var models: Models = .init(gpa, io, clock.clock(), &env, false, .{
+        .descriptor = undefined,
+        .model = "",
+        .session = "yw_1",
+        .parts = .{ .cwd = root, .date = "2026-11-23" },
+        .keepwarm = false,
+    });
+    defer models.deinit();
+    const agent = models.agent();
+    try agent.select_model("fake/m");
+    try agent.prompt(.{ .text = resume_prompt });
+    for (0..5000) |_| {
+        const output = agent.next() orelse return error.NoModelOutput;
+        switch (output) {
+            .pending => try io.sleep(.fromMilliseconds(2), .awake),
+            .done => break,
+            .failure => return error.ModelFailure,
+            else => {},
+        }
+    } else return error.ModelTimeout;
+    try serving.await(io);
+
+    const Request = struct { messages: []const struct {
+        role: []const u8,
+        content: []const u8 = "",
+    } };
+    try testing.expectEqual(1, provider.bodies.items.len);
+    const request = try codec.decode(Request, arena, provider.bodies.items[0], null);
+    const message = request.messages[request.messages.len - 1];
+    try testing.expectEqualStrings("user", message.role);
+    try testing.expectEqualStrings(
+        "You were interrupted (your process stopped). " ++
+            "Go on with the task from where you were; do not redo finished steps.",
+        message.content,
+    );
+}
+
+test "runner process: the next provider request gets the interrupted command and its output" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const exe = @import("test_options").runner_exe;
+    if (exe.len == 0) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.createDirPath(io, ".ymir/local");
+    try tmp.dir.createDir(io, "state", .default_dir);
+    try tmp.dir.createDir(io, "home", .default_dir);
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, try arena.printSentinel(
+        "{s}/.ymir/local/project.db",
+        .{root},
+        0,
+    ), .read_write, &refusal);
+    defer db.close();
+
+    const fake = @import("../providers/fake.zig");
+    const script =
+        \\return tools.bash{command="printf '  first\\nlast line  \\n'; sleep 25"}
+    ;
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .tool = script, .tool_name = "codemode", .tool_arg = "code" } },
+        .{ .script = .{ .text = "resumed" } },
+    };
+    var provider = try fake.Server.init(io, 0, &replies);
+    defer provider.deinit(io, gpa);
+    var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
+    defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
+    var url: [64]u8 = undefined;
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("HOME", try arena.print("{s}/home", .{root}));
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("YMIR_STATE_DIR", try arena.print("{s}/state", .{root}));
+    try env.put("YMIR_PROVIDER_FAKE_URL", provider.url(&url));
+    try env.put("YMIR_MODEL", "fake/m");
+    try env.put("YMIR_TRUST_ROOTS", root);
+    try env.put(WORKERS_DIR_ENV, try arena.print("{s}/.ymir/local", .{root}));
+    const id = "yw_recovery";
+    const args: []const []const u8 = &.{
+        try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena),
+        "--run",
+        "--worker",
+        "--cwd",
+        root,
+        "--session",
+        id,
+        "--model",
+        "fake/m",
+        "--session-db",
+        try arena.print("{s}/session.db", .{root}),
+    };
+
+    const Actor = @import("../workers/actor.zig");
+    var actor: Actor = .init(arena, .{});
+    defer actor.deinit();
+    var effects: Actor.Effects = .{};
+    var run_row: WorkerRun = .{ .worktree = false };
+    try run_row.set(arena, "id", id);
+    try run_row.set(arena, "parent", "sup:s_test");
+    try run_row.set(arena, "task", "Run the command.");
+    try actor.receive(.{ .admit = run_row }, 1_000, &effects);
+    try worker_db.run_put(db, arena, actor.get(0), id, null);
+
+    const options: std.process.SpawnOptions = .{
+        .argv = args,
+        .environ_map = &env,
+        .cwd = .{ .path = root },
+        .stdin = .ignore,
+        .stdout = .pipe,
+    };
+    var first = try std.process.spawn(io, options);
+    defer first.kill(io);
+    const output = try read_worker_output(first.stdout.?, "last line");
+    defer gpa.free(output);
+    const tool = worker_wire.last_tool(arena, output) orelse return error.MissingTool;
+    try testing.expectEqualStrings("bash", tool.name);
+    try testing.expectEqualStrings("  first\nlast line  \n", tool.output);
+    first.kill(io);
+
+    effects = .{};
+    try actor.receive(.{ .exited = .{ .run = 0, .tool = tool } }, 1_001, &effects);
+    try testing.expectEqual(2, actor.get(0).attempts);
+    try worker_db.run_put(db, arena, actor.get(0), id, null);
+    var next = try std.process.spawn(io, options);
+    defer next.kill(io);
+    const resumed = try read_worker_output(next.stdout.?, "\"type\":\"end\"");
+    defer gpa.free(resumed);
+    const worker_end = worker_wire.find_end(arena, resumed) orelse return error.NoWorkerEnd;
+    try testing.expectEqual(worker_wire.Status.completed, worker_end.status);
+    try serving.await(io);
+
+    const Request = struct { messages: []const struct {
+        role: []const u8,
+        content: []const u8 = "",
+    } };
+    try testing.expectEqual(2, provider.bodies.items.len);
+    const request = try codec.decode(Request, arena, provider.bodies.items[1], null);
+    const message = request.messages[request.messages.len - 1];
+    try testing.expectEqualStrings("user", message.role);
+    try testing.expectEqualStrings(
+        "You were interrupted (your process stopped). " ++
+            "Go on with the task from where you were; do not redo finished steps. " ++
+            "Your last command (bash) was interrupted when your process died; " ++
+            "its output so far: first\nlast line. It was not run again.",
+        message.content,
+    );
+}
+
+/// Reads up to a complete matching line from the worker's pipe. The test must not wait on a
+/// command that never produces its expected output.
+fn read_worker_output(file: std.Io.File, needle: []const u8) ![]const u8 {
+    const io = std.testing.io;
+    const deadline: std.Io.Timeout = .{
+        .deadline = .fromNow(io, .{ .raw = .fromSeconds(15), .clock = .awake }),
+    };
+    var bytes: [16 * 1024]u8 = undefined;
+    var used: usize = 0;
+    errdefer std.debug.print("worker did not send {s}:\n{s}\n", .{ needle, bytes[0..used] });
+    for (0..bytes.len) |_| {
+        if (used == bytes.len) break;
+        var vectors = [_][]u8{bytes[used..]};
+        const op = try io.operateTimeout(.{
+            .file_read_streaming = .{ .file = file, .data = &vectors },
+        }, deadline);
+        const count = op.file_read_streaming catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => |other| return other,
+        };
+        if (count == 0) break;
+        used += count;
+        if (std.mem.findScalarLast(u8, bytes[0..used], '\n')) |last| {
+            if (std.mem.find(u8, bytes[0..last], needle) != null) {
+                return std.testing.allocator.dupe(u8, bytes[0 .. last + 1]);
+            }
+        }
+    }
+    return error.NoMatchingWorkerLine;
 }
 
 /// A runner's codemode call through the production path: the session catalog gets the

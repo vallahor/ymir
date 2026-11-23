@@ -23,6 +23,7 @@ const protocol = @import("../wire/protocol.zig");
 const sources = @import("../search/sources.zig");
 const risk_review = @import("risk_review.zig");
 const git_facts = @import("git_facts.zig");
+const Status = @import("status.zig");
 
 const Actor = actor_module;
 const Msg = actor_module.Msg;
@@ -216,7 +217,7 @@ fn end_text_write(
         ),
     };
     if (run.group.len != 0) try w.print("\n\nGroup \"{s}\" ({t}).", .{ run.group, run.strategy });
-    const active_s = @divTrunc(@max(run.ended_ms - run.started_ms, 0), 1000);
+    const active_s = if (run.state == .died and run.started_ms == 0) 0 else @divTrunc(@max(run.ended_ms - run.started_ms, 0), 1000);
     try w.print(
         "\nUsage: {d} turns, {d} tokens, {d} s active; answer cost own: ",
         .{ run.turns, subtree.input + subtree.output, active_s },
@@ -230,7 +231,29 @@ fn end_text_write(
         try git_facts.write_line(w, &facts);
     }
     if (review.len != 0) try w.print("\n\n{s}", .{review});
-    if (answer.len != 0) try w.print("\n\n{s}", .{answer});
+    if (run.state == .died) {
+        try write_exit_status(w, run);
+        try w.print("\n\n{s}", .{answer});
+    } else if (answer.len != 0) {
+        try w.print("\n\n{s}", .{answer});
+    }
+}
+
+fn write_exit_status(w: *std.Io.Writer, run: *const Run) std.Io.Writer.Error!void {
+    const status = Status.status_of(run, .{});
+    try w.print("\n\nStatus: {t}: {t}", .{ status.phase, status.reason });
+    const next = switch (status.reason) {
+        .provider => next: {
+            try w.print(" ({t})", .{run.cause});
+            break :next "fix the provider (login, quota, network), then worker resume";
+        },
+        .context_limit => "start a fresh worker from brief_of{id}",
+        .needs_user => "the user ends its cleanup (cleanup_resolve keep, retry or discard)",
+        .limit => "read the historical error; resume it if the task still applies",
+        .crash, .start, .tool, .host_restart, .other => "read its error; resume it once the cause is fixed, or do the task another way",
+        else => return,
+    };
+    try w.print("\nNext: {s}", .{next});
 }
 
 pub fn cost_text(w: *std.Io.Writer, cost: f64) std.Io.Writer.Error!void {
@@ -994,7 +1017,8 @@ pub fn adopt(scheduler: *Scheduler) Error!u32 {
     const now = scheduler.clock.wall_ms();
     var adopted: u32 = 0;
     for (rows) |*row| {
-        if (!row.state.live() or scheduler.actor.find(row.id) != null) {
+        const live = row.state.live() or row.retry_at != 0;
+        if (!live or scheduler.actor.find(row.id) != null) {
             row.deinit(gpa);
             taken += 1;
             continue;
@@ -1045,13 +1069,10 @@ pub fn recover(scheduler: *Scheduler) Error!u32 {
     defer gpa.free(held);
     var held_taken: usize = 0;
     errdefer for (held[held_taken..]) |*run| run.deinit(gpa);
+    const first = scheduler.actor.entries.items.len;
     for (live) |run| {
-        var moved = run;
-        if (moved.state == .running) {
-            moved.state = .queued;
-            moved.cause = .host_restart;
-        }
-        try scheduler.actor.entries.append(gpa, .{ .run = moved });
+        if (scheduler.actor.entries.items.len >= actor_module.RUNS_MAX) return error.RunsFull;
+        try scheduler.actor.entries.append(gpa, .{ .run = run });
         live_taken += 1;
     }
     for (held) |*run| {
@@ -1067,12 +1088,40 @@ pub fn recover(scheduler: *Scheduler) Error!u32 {
         held_taken += 1;
         try scheduler.held.append(gpa, @intCast(scheduler.actor.entries.items.len - 1));
     }
+    for (first..first + live.len) |index| {
+        const run = scheduler.actor.get(@intCast(index));
+        if (run.state != .running) continue;
+        scheduler.send_end(.{ .exited = .{
+            .run = @intCast(index),
+            .why = run_module.HOST_GONE,
+            .held_review = try scheduler.recovers_review(run),
+        } });
+    }
     var effects: Effects = .{};
     try scheduler.actor.receive(.tick, scheduler.clock.wall_ms(), &effects);
     try scheduler.run_effects(&effects);
     assert(live_taken == live.len);
     assert(held_taken == held.len);
     return @intCast(live.len + held.len);
+}
+
+/// A held review resumes after host loss, but its temporary reviewer still never retries
+/// a failed turn or a runner crash.
+fn recovers_review(scheduler: *Scheduler, run: *const Run) Error!bool {
+    if (!risk_review.is_reviewer(run)) return false;
+    const parent = scheduler.actor.find(run.parent) orelse return false;
+    const target = scheduler.actor.get(parent);
+    if (target.state != .done or target.told or target.risk_review_state != .running) return false;
+    var scratch: std.heap.ArenaAllocator = .init(scheduler.gpa);
+    defer scratch.deinit();
+    const review = risk_review.Review.decode(
+        scratch.allocator(),
+        target.risk_review,
+    ) catch |err| switch (err) {
+        error.BadReview => return false,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    return std.mem.eql(u8, review.run, run.id);
 }
 
 const testing = std.testing;
@@ -1570,15 +1619,26 @@ test "workers scheduler: a tick adopts the live rows that no entry holds; a runn
     const r = s.actor.get(s.actor.find("yw_r").?);
     try testing.expectEqual(run_module.State.died, r.state);
     try testing.expectEqual(run_module.EndCause.crash, r.cause);
-    try testing.expectEqualStrings(LOST, r.@"error");
+    try testing.expectEqualStrings(
+        "the agent exited (code -1) before finishing: no scheduler held it " ++
+            "(its record was lost); its agent is gone",
+        r.@"error",
+    );
     try testing.expectEqual(run_module.State.died, try row_state(rig.t.db, "yw_r"));
     {
         const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
         defer db_module.Mail.free_all(testing.allocator, mails);
         try testing.expectEqual(@as(usize, 1), mails.len);
-        try testing.expect(std.mem.startsWith(u8, mails[0].text, "[ymir_worker FAILED] " ++
-            "**worker** (runId `yw_r`, exit 1) (died: no scheduler held it (its record was " ++
-            "lost); its agent is gone) · cause crash"));
+        try testing.expectEqualStrings(
+            "[ymir_worker FAILED] **worker** (runId `yw_r`, exit 1) (died: the agent exited " ++
+                "(code -1) before finishing: no scheduler held it (its record was lost); " ++
+                "its agent is gone) · cause crash\n\nIt was temporary: not restarted.\n" ++
+                "Usage: 0 turns, 0 tokens, 0 s active; answer cost own: cost unknown; " ++
+                "subtree: cost unknown (excludes summaries and keepwarm)\n\n" ++
+                "Status: failed: crash\nNext: read its error; resume it once the cause is fixed, " ++
+                "or do the task another way\n\n",
+            mails[0].text,
+        );
     }
     // The queued one runs; the sleeping one sleeps on.
     try testing.expectEqual(run_module.State.running, s.actor.get(s.actor.find("yw_q").?).state);
@@ -1593,6 +1653,65 @@ test "workers scheduler: a tick adopts the live rows that no entry holds; a runn
     try s.send(.tick);
     try testing.expect(s.actor.find("yw_l") != null);
     try testing.expectEqual(@as(i64, 4), try adopted_events(rig.t.db));
+}
+
+test "workers scheduler: recovered host loss tells the parent why the process is gone" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    try lost_row(rig.t.db, "yw_r", .running);
+    try testing.expectEqual(@as(u32, 1), try s.recover());
+    const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
+    defer db_module.Mail.free_all(testing.allocator, mails);
+    try testing.expectEqual(@as(usize, 1), mails.len);
+    try testing.expectEqualStrings(
+        "[ymir_worker FAILED] **worker** (runId `yw_r`, exit 1) (died: the agent exited " ++
+            "(code -1) before finishing: the host that ran it stopped) · cause host_restart" ++
+            "\n\nIt was temporary: not restarted.\n" ++
+            "Usage: 0 turns, 0 tokens, 0 s active; answer cost own: cost unknown; " ++
+            "subtree: cost unknown (excludes summaries and keepwarm)\n\n" ++
+            "Status: failed: host_restart\nNext: read its error; resume it once the cause " ++
+            "is fixed, or do the task another way\n\n",
+        mails[0].text,
+    );
+}
+
+test "workers scheduler: the parent and monitor hear only the crash that stays down" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    const index = try s.start(try new_run("yw_crash", "sup:s1", false));
+    try db_module.link_add(rig.t.db, "yw_monitor", "yw_crash", .monitor);
+    const exited: Msg = .{ .exited = .{ .run = index, .code = 9 } };
+    for (0..2) |_| {
+        s.send_end(exited);
+        try testing.expectEqual(@as(u32, 0), try db_module.mail_unread(rig.t.db, "sup:s1"));
+        try testing.expectEqual(@as(u32, 0), try db_module.mail_unread(rig.t.db, "yw_monitor"));
+    }
+    s.send_end(exited);
+    const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
+    defer db_module.Mail.free_all(testing.allocator, mails);
+    try testing.expectEqual(@as(usize, 1), mails.len);
+    try testing.expectEqualStrings(
+        "[ymir_worker FAILED] **worker** (runId `yw_crash`, exit 1) (died: the agent exited " ++
+            "(code 9) before finishing) · attempt 3 · cause crash\n\nIt crashed again after 2 " ++
+            "automatic restart(s) (at most 2 in 10 min): it stays down. Resume it (worker resume) " ++
+            "once what kills it is fixed, or do its task another way.\n" ++
+            "Usage: 0 turns, 0 tokens, 0 s active; answer cost own: cost unknown; " ++
+            "subtree: cost unknown (excludes summaries and keepwarm)\n\n" ++
+            "Status: failed: crash\nNext: read its error; resume it once the cause is fixed, " ++
+            "or do the task another way\n\n",
+        mails[0].text,
+    );
+    const down = try db_module.mail_take(rig.t.db, testing.allocator, "yw_monitor", 10);
+    defer db_module.Mail.free_all(testing.allocator, down);
+    try testing.expectEqual(@as(usize, 1), down.len);
+    try testing.expectEqualStrings(
+        "[ymir down] yw_crash (worker) ended: died — the agent exited (code 9) before finishing",
+        down[0].text,
+    );
 }
 
 test "workers scheduler: a monitor gets the down notice; there is no other end text" {

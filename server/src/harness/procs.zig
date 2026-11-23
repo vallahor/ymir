@@ -57,6 +57,7 @@ spill_dir: []const u8,
 spill_run: u64,
 spill_number: u64 = 0,
 secrets: ?*secret_mask.Known,
+worker_output: bool,
 bash: []const u8,
 accepted: Capabilities,
 self_exe: []const u8,
@@ -425,6 +426,10 @@ const Slot = struct {
     output: Output = .{},
     /// stderr of a `Streams.split` command.
     err_output: Output = .{},
+    /// A worker's masked stdout and stderr in the order they arrived.
+    recovery_tail: std.ArrayList(u8) = .empty,
+    recovery_mask: secret_mask.FileMask = .{},
+    recovery_failed: bool = false,
     /// The folder the command ended in, as the shell wrote it; at most CWD_MAX bytes.
     cwd: std.ArrayList(u8) = .empty,
     /// The folder came longer than CWD_MAX: unknown.
@@ -457,6 +462,23 @@ const Slot = struct {
 
     /// Keeps bytes that came on `channel`. The caller holds the mutex.
     fn keep(slot: *Slot, procs: *Procs, channel: Channel, bytes: []const u8) void {
+        if (procs.worker_output and channel != .cwd and !slot.job and !slot.recovery_failed) {
+            var scratch: std.heap.ArenaAllocator = .init(procs.gpa);
+            defer scratch.deinit();
+            const masked = slot.recovery_mask.feed(
+                procs.gpa,
+                scratch.allocator(),
+                bytes,
+                procs.secrets,
+                false,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => skipped: {
+                    slot.recovery_failed = true;
+                    break :skipped "";
+                },
+            };
+            if (masked.len > 0) keep_tail(&slot.recovery_tail, procs.gpa, masked);
+        }
         switch (channel) {
             .socket => slot.output.append(procs, bytes),
             .err => switch (slot.streams) {
@@ -560,6 +582,8 @@ pub const Options = struct {
     /// The secret values masked in each spill file besides the shapes; null: the shapes only.
     /// Must outlive the thread.
     secrets: ?*secret_mask.Known = null,
+    /// Keep the masked output of a worker command for recovery after an exit.
+    worker_output: bool = false,
     /// The bash program.
     bash: []const u8,
     /// The missing sandbox capabilities the user accepted.
@@ -597,6 +621,7 @@ pub fn start(procs: *Procs, options: Options) error{ SystemResources, OutOfMemor
         .spill_dir = options.spill_dir,
         .spill_run = options.spill_run,
         .secrets = options.secrets,
+        .worker_output = options.worker_output,
         .bash = options.bash,
         .accepted = options.accepted,
         .self_exe = options.self_exe,
@@ -840,6 +865,26 @@ pub fn job_numbers(procs: *Procs, out: *[SLOTS_MAX]u32) []const u32 {
 
 pub fn job_number(procs: *Procs, id: SlotId) u32 {
     return procs.slots[@backingInt(id)].job_number;
+}
+
+/// Copies the end of the output of a live foreground command to `buffer`.
+/// Null means no foreground command is running.
+pub fn command_tail(procs: *Procs, buffer: []u8) ?[]const u8 {
+    assert(procs.worker_output);
+    assert(buffer.len <= TAIL_MAX);
+    procs.mutex.lockUncancelable(procs.io);
+    defer procs.mutex.unlock(procs.io);
+    for (&procs.slots) |*slot| {
+        if (slot.phase != .running or slot.job) continue;
+        const tail = slot.recovery_tail.items;
+        var first = tail.len -| buffer.len;
+        // The byte limit can fall in the middle of a UTF-8 character.
+        while (first < tail.len and tail[first] & 0xc0 == 0x80) first += 1;
+        const kept = tail[first..];
+        @memcpy(buffer[0..kept.len], kept);
+        return buffer[0..kept.len];
+    }
+    return null;
 }
 
 /// A job's output so far.
@@ -1358,6 +1403,13 @@ fn release(procs: *Procs, index: usize) void {
     }
     slot.output.deinit(procs.gpa, procs.io);
     slot.err_output.deinit(procs.gpa, procs.io);
+    // `release` can replace a warm shell while its command is marked running.
+    procs.mutex.lockUncancelable(procs.io);
+    slot.recovery_tail.clearAndFree(procs.gpa);
+    slot.recovery_mask.deinit(procs.gpa);
+    slot.recovery_mask = .{};
+    slot.recovery_failed = false;
+    procs.mutex.unlock(procs.io);
     slot.cwd.deinit(procs.gpa);
     slot.cwd = .empty;
     if (slot.proxy_shell) |shell| {

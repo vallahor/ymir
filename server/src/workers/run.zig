@@ -118,8 +118,18 @@ pub fn cause_of_failure(failure: provider_types.Failure) EndCause {
     return switch (failure.class) {
         .quota => .quota,
         .auth => .login,
-        .transient => .overload,
-        .permanent => .provider,
+        .transient, .permanent => {
+            const fallback: EndCause = switch (failure.status) {
+                429, 529 => .overload,
+                502, 503, 504 => .connection,
+                else => if (std.mem.startsWith(u8, failure.message, "transport failure ("))
+                    .connection
+                else
+                    .provider,
+            };
+            // Neither class tells us which transient cause or which permanent cause it is.
+            return cause_of_text(failure.message, fallback);
+        },
     };
 }
 
@@ -202,6 +212,7 @@ pub fn cause_of_text(text: []const u8, fallback: EndCause) EndCause {
 /// The cause of a runner that went away: the text match with fallback `crash`; a match of
 /// `other`, `tool` or `context_limit` is a death too, not a refused request.
 pub fn cause_of_death(why: []const u8) EndCause {
+    if (std.mem.eql(u8, why, HOST_GONE)) return .host_restart;
     return switch (cause_of_text(why, .crash)) {
         .other, .tool, .context_limit => .crash,
         else => |cause| cause,
@@ -394,6 +405,56 @@ pub const CleanupHow = enum { approve, keep, retry, discard };
 pub const CLEANUP_ASKS: u32 = 2;
 /// The host's automatic resumes per end cause and run.
 pub const RUN_RETRY_MAX: u8 = 2;
+
+/// The delay before the next automatic resume; null if the cause or count stops it.
+pub fn retry_delay_ms(cause: EndCause, spent: u8) ?i64 {
+    if (spent >= RUN_RETRY_MAX) return null;
+    const delays: [RUN_RETRY_MAX]i64 = switch (cause) {
+        .login, .overload => .{ 30_000, 120_000 },
+        .connection => .{ 10_000, 60_000 },
+        .start => .{ 5_000, 30_000 },
+        .host_restart => .{ 0, 0 },
+        .none,
+        .done,
+        .context_limit,
+        .tool,
+        .crash,
+        .cancelled,
+        .provider,
+        .limit,
+        .quota,
+        .other,
+        => return null,
+    };
+    return delays[spent];
+}
+
+pub const HOST_GONE = "the host that ran it stopped";
+
+test "workers run: only five end causes resume, with two delays for each cause" {
+    for (std.enums.values(EndCause)) |cause| {
+        const expected: [2]?i64 = switch (cause) {
+            .login, .overload => .{ 30_000, 120_000 },
+            .connection => .{ 10_000, 60_000 },
+            .start => .{ 5_000, 30_000 },
+            .host_restart => .{ 0, 0 },
+            .none,
+            .done,
+            .context_limit,
+            .tool,
+            .crash,
+            .cancelled,
+            .provider,
+            .limit,
+            .quota,
+            .other,
+            => .{ null, null },
+        };
+        try testing.expectEqual(expected[0], retry_delay_ms(cause, 0));
+        try testing.expectEqual(expected[1], retry_delay_ms(cause, 1));
+        try testing.expectEqual(null, retry_delay_ms(cause, 2));
+    }
+}
 
 /// What a running worker does now.
 pub const Activity = enum { unknown, requesting, thinking, writing, tool, retry, waiting };
@@ -605,6 +666,8 @@ pub const Run = struct {
     wait_arg: []const u8 = "",
     /// A timer's end or the wait's timeout; 0: none.
     wait_until: i64 = 0,
+    /// A failed run that will resume at or after this time; 0: no pending resume.
+    retry_at: i64 = 0,
     window_at: i64 = 0,
     window_n: u32 = 0,
     /// Workers of one task under one parent; empty: none.

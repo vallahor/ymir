@@ -188,7 +188,8 @@ fn pull(native: *Native, out: *std.Io.Writer.Allocating, answer: ?bool) !void {
                 retry.class,
             }),
             .retry_end => |end| try w.print("retry end {d} {t}\n", .{ end.attempt, end.class }),
-            .failure, .ended => |text| {
+            .failure, .ended => {
+                const text = if (output == .failure) output.failure.text else output.ended;
                 try w.print("failure {s}\n", .{text});
                 return;
             },
@@ -1402,7 +1403,7 @@ test "agent recovery: a disconnect before the first frame retries the prompt" {
     try expect_no_tool_effects(&tools);
 }
 
-test "agent recovery: a disconnect after streamed text keeps it without retrying" {
+test "agent recovery: a disconnect keeps the text but discards calls before retrying" {
     const replies = [_]fake.Reply{
         .{ .disconnect = RECOVERY_TEXT ++ RECOVERY_EDIT_FRAME },
         .{ .script = .{ .text = "follow-up" } },
@@ -1419,18 +1420,17 @@ test "agent recovery: a disconnect after streamed text keeps it without retrying
     try h.native.agent().prompt(.{ .text = "go" });
     try pull(&h.native, &out, null);
     try testing.expectEqualStrings(
-        "start\ndelta partial answer\nfailure the connection failed during the stream\n",
+        "start\ndelta partial answer\nend partial answer\nretry 1/4 transient\n" ++
+            "start\ndelta follow-up\nretry end 1 transient\nend follow-up\ndone\n",
         out.written(),
     );
-    out.clearRetainingCapacity();
-    // The next user turn, not a retry, sends the text without the unaccepted edit.
-    try h.native.agent().prompt(.{ .text = "continue" });
-    try pull(&h.native, &out, null);
-    try testing.expectEqualStrings("start\ndelta follow-up\nend follow-up\ndone\n", out.written());
+    h.native.halt();
+    const history = h.native.history.items();
+    try testing.expectEqual(3, history.len);
+    try testing.expectEqualStrings("partial answer", history[1].blocks[0].text);
     const bodies = try h.finish_recovery();
     try testing.expectEqual(2, bodies.len);
-    const retained = "\"role\":\"assistant\",\"content\":\"partial answer\"";
-    try testing.expect(std.mem.find(u8, bodies[1], retained) != null);
+    try testing.expectEqualStrings(bodies[0], bodies[1]);
     try expect_no_tool_history(bodies[1]);
     try expect_no_tool_effects(&tools);
 }
