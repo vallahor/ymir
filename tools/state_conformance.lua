@@ -13,21 +13,27 @@
 --    does not change them.
 -- 5. The same with the roles swapped.
 --
--- The worker run, plan and lesson parts join in P7, the consent rows in P8.
+-- With --reverse --reference writer --base DIR, the reference writes the state. DIR is a
+-- private folder with a short path for the sockets. The fake_provider next to the writer
+-- runs on loopback. The reader checks both session pages, the transcript, plans, workers,
+-- and settings on the wire.
 -- Each run gets a private HOME (and USERPROFILE) and YMIR_STATE_DIR under its root, never ~/.ymir.
 -- The runner gets its requests on stdin (proc.run's stdin option); the database reads go through
 -- the script library's sqlite.read. The guard needs POSIX utilities and Git; run it
 -- only where a private /tmp fixture is available.
 -- Exit 0 when every check passes, 1 when one fails, 2 on a usage error.
 
-local usage = "usage: ymir-server script tools/state_conformance.lua --writer BIN --reader BIN [--reference writer|reader] [--base DIR] [--prove-root]\n"
+local usage = "usage: ymir-server script tools/state_conformance.lua --writer BIN --reader BIN [--reference writer|reader] [--base DIR] [--prove-root | --reverse]\n"
 -- With distinct binaries, name the reference side explicitly. Without it compare strictly.
-local reference, base, prove_root
+local reference, base, prove_root, reverse
 local bins = {}
 local i = 1
 while i <= #arg do
   local name, value = arg[i], arg[i + 1]
-  if name == "--prove-root" then
+  if name == "--reverse" then
+    reverse = true
+    i = i - 1
+  elseif name == "--prove-root" then
     prove_root = true
     i = i - 1
   elseif name == "--base" and value then
@@ -42,7 +48,7 @@ while i <= #arg do
   end
   i = i + 2
 end
-if not bins.writer or not bins.reader then
+if not bins.writer or not bins.reader or (reverse and (reference ~= "writer" or prove_root or not base)) then
   io.stderr:write(usage)
   os.exit(2)
 end
@@ -65,8 +71,9 @@ end
 local function isolated(argv, cwd, home, stdin)
   local cmd = { "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LC_ALL=C" }
   if home then
-    for _, pair in ipairs({ "HOME=" .. home, "USERPROFILE=" .. home, "TMPDIR=" .. home,
-      "TMP=" .. home, "TEMP=" .. home, "YMIR_STATE_DIR=" .. home .. "/.ymir",
+    local tmpdir = (reverse and os.getenv("TMPDIR")) or home
+    for _, pair in ipairs({ "HOME=" .. home, "USERPROFILE=" .. home, "TMPDIR=" .. tmpdir,
+      "TMP=" .. tmpdir, "TEMP=" .. tmpdir, "YMIR_STATE_DIR=" .. home .. "/.ymir",
       "YMIR_PLANNER_DB=" .. home .. "/.ymir/planner.db" }) do cmd[#cmd + 1] = pair end
   end
   for _, word in ipairs(argv) do cmd[#cmd + 1] = word end
@@ -87,13 +94,14 @@ assert(path.sep == "/", "state conformance requires private /tmp fixtures")
 local tmp = physical("/tmp")
 if base then
   base = physical(base)
-  assert(path.dir(base) == tmp, "--base must be a private directory directly under /tmp")
+  assert(reverse or path.dir(base) == tmp, "--base must be a private directory under /tmp")
   local uid = output({ "id", "-u" }, tmp)
   assert(output({ "find", ".", "-prune", "-type", "d", "-user", uid, "-perm", "0700", "-print" }, base) == ".",
     "--base must be owned by the caller with mode 0700")
 end
 base = base or tmp
-local TEMP = output({ "mktemp", "-d", path.join(base, "ymir-state.XXXXXXXX") }, base)
+local template = reverse and "s.XXXX" or "ymir-state.XXXXXXXX"
+local TEMP = output({ "mktemp", "-d", path.join(base, template) }, base)
 assert(path.dir(TEMP) == base and physical(TEMP) == TEMP, "mktemp returned an unexpected directory")
 
 local function new_root(label)
@@ -289,6 +297,177 @@ local function response(out, id)
     local ok, message = pcall(json.decode, line)
     if ok and type(message) == "table" and message.id == id and not message.method then return message end
   end
+end
+
+-- Both hosts share this fixture, but only the reference runs a turn or writes settings.
+local function reverse_state()
+  local root = new_root("r")
+  local proj, home = path.join(root, "proj"), path.join(root, "home")
+  local out, run = run_runner(bins.writer, root, WRITE, "writer", true)
+  assert(run.ok and ready_seq(out), "reference did not open the fixture: " .. run.stderr .. out)
+  local index_count_sql = "SELECT count(*) FROM session;"
+  local project_file = db_file(root, "project")
+  assert(query(project_file, index_count_sql) == "0", "fixture already has index rows")
+  local prompt = "Read the reference transcript"
+  local plan_title, step_title = "Reference plan", "Reference step"
+  local code = [[
+    local p = plan{title="Reference plan", steps={"Reference step"}}
+    local w = start{task="Report the fixture result", plan=p.plan, step=1, worktree=false,
+      model="fake/m", scout_skip="The fixture has no source files"}
+    text(w)
+  ]]
+  local rules = path.join(root, "rules.tsv")
+  local args = json.encode({ language = "lua", code = code })
+  assert(fs.write(rules, ("user\t%s\tcodemode\t%s\n"):format(prompt, args)))
+  output({ "git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+    "commit", "--allow-empty", "-qm", "Make the fixture" }, proj, home)
+  local function env()
+    local tmpdir = os.getenv("TMPDIR") or home
+    return { "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "HOME=" .. home, "TMPDIR=" .. tmpdir,
+      "YMIR_STATE_DIR=" .. path.join(home, ".ymir"),
+      "YMIR_TOOLS=all", "YMIR_MODEL=fake/m",
+      "YMIR_PROVIDER_FAKE_MODELS=m" }
+  end
+  local function with_args(argv, extra)
+    for _, word in ipairs(extra) do argv[#argv + 1] = word end
+    return argv
+  end
+  local handles, connections = {}, {}
+  local function start_host(role, url)
+    local listen = "unix:" .. path.join(TEMP, role == "writer" and "w" or "z")
+    local argv = with_args(env(), { "YMIR_PROVIDER_FAKE_URL=" .. url, bins[role], "--host",
+      "--project", proj, "--listen", listen })
+    local host = assert(proc.spawn(argv, { cwd = proj }))
+    handles[#handles + 1] = host
+    local ready = host:read_line(RUN_SECONDS * 1000)
+    local socket = ready and ready:match("^ready unix:(%S+)$")
+    assert(socket, role .. " did not start: " .. tostring(ready) .. " " .. host:stderr())
+    local conn = assert(sock.connect(socket))
+    connections[#connections + 1] = conn
+    local client = { id = 0, events = {} }
+    local function take()
+      local line, err = conn:recv(1000)
+      if not line then return nil, err end
+      local message = json.decode(line)
+      if message.method == "event" then
+        client.events[#client.events + 1] = message.params
+      end
+      return message
+    end
+    function client.call(method, params)
+      client.id = client.id + 1
+      local request = { jsonrpc = "2.0", id = client.id, method = method, params = params }
+      assert(conn:send(json.encode(request)))
+      local deadline = time.now() + RUN_SECONDS
+      for _ = 1, 10000 do
+        if time.now() >= deadline then break end
+        local message = take()
+        if message and message.id == client.id and not message.method then
+          return assert(message.result, method .. ": " .. json.encode(message.error))
+        end
+      end
+      error(method .. ": no reply")
+    end
+    function client.completed(session)
+      local deadline = time.now() + RUN_SECONDS
+      local at = 1
+      for _ = 1, 10000 do
+        if time.now() >= deadline then break end
+        local event = client.events[at]
+        if event then
+          at = at + 1
+          if event.session == session and event.type == "turn.completed" then return event end
+        else
+          take()
+        end
+      end
+      error("the reference turn did not complete")
+    end
+    local hello = client.call("initialize", { protocol_version = 1,
+      client_info = { name = "state conformance", version = "1" } })
+    assert(conn:send('{"jsonrpc":"2.0","method":"initialized"}'))
+    return client, hello
+  end
+
+  local ok, why = pcall(function()
+    local fake_bin = path.join(path.dir(bins.writer), "fake_provider")
+    local fake = assert(pty.spawn(with_args(env(), { fake_bin, "--rules", rules,
+      "--text", "Reference reply" }), { cols = 200, rows = 5, cwd = proj }))
+    handles[#handles + 1] = fake
+    assert(fake:wait_for("/v1", 10000), "the fake provider did not start: " .. fake:screen())
+    local url = assert(fake:screen():match("http://127%.0%.0%.1:%d+/v1"))
+    local writer = start_host("writer", url)
+    local created = writer.call("session/create", { root = proj }).session
+    local newest = type(created) == "table" and created.id or created
+    assert(type(newest) == "string" and newest ~= SESSION, "reference did not create a session")
+    writer.call("session/subscribe", { session = newest, after_seq = 0 })
+    writer.call("turn/start", { session = newest, input = { text = prompt } })
+    local ended = writer.completed(newest)
+    assert(ended.data.status == "completed", "reference turn: " .. json.encode(ended.data))
+    local expected_settings = { project = { mode = "ask" }, session = { mode = "read-only" } }
+    for scope, values in pairs(expected_settings) do
+      writer.call("settings/write", { session = newest, scope = scope, values = values })
+    end
+    local plans = assert(sqlite.read(db_file(root, "planner"), "SELECT id, title FROM plan"))
+    assert(#plans == 1 and plans[1][2] == plan_title, "reference did not write the plan")
+    local plan_id = plans[1][1]
+    local workers = assert(sqlite.read(project_file, [[
+      SELECT id, state FROM run WHERE json_extract(data, '$.plan') > 0
+    ]]))
+    assert(#workers == 1, "reference did not write a worker")
+    local run_id = workers[1][1]
+
+    table.remove(connections):close()
+    table.remove(handles):kill()
+    local reader, hello = start_host("reader", url)
+    local project = hello.host.projects[1]
+    assert(project.root == proj, "initialize did not list the fixture's root")
+    local listed = reader.call("project/sessions", { project = project.id, limit = 1 })
+    assert(#listed.sessions == 1 and listed.sessions[1].id == newest and listed.next,
+      "the first page did not list the newest session")
+    assert(listed.sessions[1].title == prompt, "the list did not use the first user message")
+    local older = reader.call("project/sessions", { project = project.id, before = listed.next })
+    assert(#older.sessions == 1 and older.sessions[1].id == SESSION and not older.next,
+      "the second page did not list the older session")
+    assert(older.sessions[1].title == TITLE, "the list did not use the saved title")
+    local snap = reader.call("session/subscribe", { session = newest, snapshot = "full" }).snapshot
+    assert(snap and snap.session.id == newest, "wrong session snapshot")
+    local user, reply = false, false
+    for _, item in ipairs(snap.items or {}) do
+      if item.kind == "user_message" and item.data.text == prompt then user = true end
+      if item.kind == "agent_message" and item.data.text == "Reference reply" then reply = true end
+    end
+    assert(user, "the snapshot lost the user message")
+    assert(reply, "the snapshot lost the reply")
+    local plan_rows = reader.call("plan/read", { project = project.id }).plans or {}
+    assert(#plan_rows == 1 and plan_rows[1].id == plan_id and plan_rows[1].title == plan_title,
+      "the planner list lost the reference plan")
+    local step = plan_rows[1].steps and plan_rows[1].steps[1]
+    assert(step and step.title == step_title and step.step == 1 and step.worker == run_id,
+      "the plan lost the reference step or its worker")
+    local runs = reader.call("workers/list", { session = newest }).workers or {}
+    assert(#runs == 1 and runs[1].session == run_id and runs[1].plan == plan_id and runs[1].step == 1,
+      "the worker list lost the reference run or its plan link")
+    for scope, values in pairs(expected_settings) do
+      local key, value = next(values)
+      local settings = reader.call("settings/read", { session = newest, scope = scope,
+        keys = { key } }).settings or {}
+      assert(#settings == 1 and settings[1].key == key and settings[1].value == value,
+        "the settings read lost the " .. scope .. " override: " .. json.encode(settings))
+    end
+    assert(query(project_file, index_count_sql) == "0", "the reader wrote session index rows")
+  end)
+  for _, conn in ipairs(connections) do conn:close() end
+  for at = #handles, 1, -1 do handles[at]:kill() end
+  assert(ok, why)
+  print("reverse state: sessions, transcript, plan, worker and setting passed; index unchanged")
+end
+
+if reverse then
+  local ok, why = pcall(reverse_state)
+  output({ "/bin/rm", "-rf", TEMP }, base)
+  assert(ok, why)
+  return
 end
 
 -- Exercise the production launch path. A bad cwd and a redirected common dir are
