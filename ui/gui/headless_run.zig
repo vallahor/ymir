@@ -449,6 +449,18 @@ const Runner = struct {
         if (started[index]) return;
         started[index] = true;
         try runner.list_sessions();
+        // The scripted host has made no model calls at launch. Report its initial stats once;
+        // a later open replays this update before the session's subsequent events.
+        const reply = .{
+            .jsonrpc = "2.0",
+            .method = "event",
+            .params = .{
+                .session = runner.scripted_id(index),
+                .type = wire.EventType.@"stats.updated",
+                .data = .{ .context_window = 0, .cost = 0 },
+            },
+        };
+        try runner.deliver(index, try runner.scratch().print("{f}\n", .{std.json.fmt(reply, .{})}));
     }
 
     /// A new session, started and open.
@@ -456,7 +468,8 @@ const Runner = struct {
         var buffer: [SESSION_ID_BYTES_MAX]u8 = undefined;
         const number = runner.scripted.len + 1;
         const id = std.fmt.bufPrint(&buffer, SESSION_PREFIX ++ "{d}", .{number}) catch unreachable;
-        const index = try runner.scripted_add(id, true);
+        const index = try runner.scripted_add(id, false);
+        try runner.start_session(index);
         try runner.open_session(index, .created);
     }
 

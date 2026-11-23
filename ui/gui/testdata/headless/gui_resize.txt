@@ -8,7 +8,7 @@ size 600 500
 wait-gone "=Sessions"
 expect "Send a prompt to start"
 expect "=$0.00"
-expect-y "no model" 1 "$0.00" 1
+expect-not "no model"
 size 1400 900
 wait "=Sessions"
 expect "s_headless_1"

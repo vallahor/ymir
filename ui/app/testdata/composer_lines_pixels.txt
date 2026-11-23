@@ -52,9 +52,6 @@ scissor_start 268,250 622x36
 scissor_start 276,250 28x28
 text 282,256 16x16 role=ui color=muted "&" icon=paperclip
 scissor_end 0,0 0x0
-scissor_start 309,250 88x28
-text 317,257 70x14 role=small color=muted "no model ▾"
-scissor_end 0,0 0x0
 scissor_start 740,250 74x28
 text 748,257 56x14 role=small color=muted "Access ▾"
 scissor_end 0,0 0x0
