@@ -211,6 +211,35 @@ test "ymui gallery chat: Add message uses standard button insets" {
     }
 }
 
+test "ymui gallery chat: a sent bubble does not draw a detached tail" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var setup: Testing = .init(gpa, .pixels(.{ .width = 1280, .height = 800 }, 1));
+    defer setup.deinit();
+    var chat: ChatGallery = .{ .page = .chat };
+    _ = try setup.settle(ctx, &chat);
+    const frame = try @import("renderer.zig").run_frame(ctx, &setup, &chat);
+    const body = try label_box(ctx, "Check the upload, please.");
+    const status = try label_box(ctx, "Sent");
+    var bubble: ?metrics.Rect = null;
+    for (frame.commands) |item| {
+        if (item.kind == .text) {
+            const words = frame.bytes(item.kind.text.text);
+            try std.testing.expect(!std.mem.eql(u8, words, "◢"));
+            try std.testing.expect(!std.mem.eql(u8, words, "◣"));
+        }
+        if (item.kind != .rectangle) continue;
+        const data = frame.user_data(&item) orelse continue;
+        if (data.radius == .bubble and item.box.contains(body.center())) bubble = item.box;
+    }
+    const box = bubble orelse return error.BoxNotFound;
+    try std.testing.expect(body.x >= box.x);
+    try std.testing.expect(body.y >= box.y);
+    try std.testing.expect(body.x + body.width <= box.x + box.width);
+    try std.testing.expect(body.y + body.height <= box.y + box.height);
+    try std.testing.expect(status.y >= box.y + box.height);
+}
+
 fn tagged_box(ctx: *Context, tag: []const u8) !metrics.Rect {
     const id = ctx.find_tag(tag) orelse return error.TagNotFound;
     return ctx.box_of(id) orelse error.BoxNotFound;
