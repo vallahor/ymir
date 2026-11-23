@@ -65,18 +65,22 @@ fn apply(app: *ymir_app.App, json: []const u8) !void {
 }
 
 const deltas = [_][]const u8{
-    \\{"session":"s","type":"item.delta","data":{"item":"a","field":"text","offset":7,"text":" the"}}
+    \\{"session":"s","type":"item.delta","data":
+    \\{"item":"a","field":"text","offset":7,"text":" the"}}
     ,
-    \\{"session":"s","type":"item.delta","data":{"item":"a","field":"text","offset":11,"text":" parser"}}
+    \\{"session":"s","type":"item.delta","data":
+    \\{"item":"a","field":"text","offset":11,"text":" parser"}}
     ,
-    \\{"session":"s","type":"item.delta","data":{"item":"a","field":"text","offset":18,"text":" again"}}
+    \\{"session":"s","type":"item.delta","data":
+    \\{"item":"a","field":"text","offset":18,"text":" again"}}
     ,
 };
 const SETTLE = 3;
 const SCALE_FRAME = 1 + SETTLE + deltas.len;
 const FONT_RESET_FRAME = SCALE_FRAME + 1;
-const Frames = [FONT_RESET_FRAME + 1]Counts;
-const Captures = [FONT_RESET_FRAME + 1]?gui.png.Image;
+const ATLAS_RESET_FRAME = FONT_RESET_FRAME + 1;
+const Frames = [ATLAS_RESET_FRAME + 1]Counts;
+const Captures = [ATLAS_RESET_FRAME + 1]?gui.png.Image;
 const FALLBACK = "⠋界";
 
 fn sequence(cached: bool, captures: *Captures) !Frames {
@@ -102,10 +106,13 @@ fn sequence(cached: bool, captures: *Captures) !Frames {
         \\{"seq":1,"session":"s","type":"turn.started","data":{"id":"t","status":"running"}}
     );
     try apply(&app,
-        \\{"seq":2,"session":"s","type":"item.started","data":{"id":"u","turn":"t","kind":"user_message","status":"completed","data":{"text":"Run the tests"}}}
+        \\{"seq":2,"session":"s","type":"item.started","data":
+        \\{"id":"u","turn":"t","kind":"user_message",
+        \\"status":"completed","data":{"text":"Run the tests"}}}
     );
     try apply(&app,
-        \\{"seq":3,"session":"s","type":"item.started","data":{"id":"a","turn":"t","kind":"agent_message","status":"running","data":{"text":"Testing"}}}
+        \\{"seq":3,"session":"s","type":"item.started","data":
+        \\{"id":"a","turn":"t","kind":"agent_message","status":"running","data":{"text":"Testing"}}}
     );
     const ctx = try ymui.Context.create(gpa, renderer.display.context_options());
     defer ctx.destroy(gpa);
@@ -115,10 +122,20 @@ fn sequence(cached: bool, captures: *Captures) !Frames {
         const generation = renderer.measure_generation();
         if (i == SCALE_FRAME) renderer.scale.ui = 1.25;
         if (i == FONT_RESET_FRAME) renderer.fonts.roles.set(.ui, .{ .face = .mono, .size = 18 });
+        const resets = renderer.atlas.resets;
+        if (i == ATLAS_RESET_FRAME) {
+            // Distinct large masks exhaust the real atlas shelves. No font setting changes.
+            for (1..33) |width| {
+                _ = renderer.atlas.ring(128, @intCast(width));
+                if (renderer.atlas.resets != resets) break;
+            }
+            try testing.expectEqual(resets + 1, renderer.atlas.resets);
+        }
         renderer.sample = .{};
         probe.counts = .{};
         try renderer.begin_frame();
-        try testing.expectEqual(i >= SCALE_FRAME, generation != renderer.measure_generation());
+        const font_changed = i == SCALE_FRAME or i == FONT_RESET_FRAME;
+        try testing.expectEqual(font_changed, generation != renderer.measure_generation());
         const frame = try ymir_app.frame(&app, ctx, .{
             .metrics = renderer.metrics(),
             .measure = .of(&probe),
@@ -129,7 +146,8 @@ fn sequence(cached: bool, captures: *Captures) !Frames {
         // Verify the growing row reached the frame, not just the timeline model.
         const body = app.timeline.row(1).body;
         try testing.expect(body.len >= "Testing".len);
-        const word = if (std.mem.findScalarLast(u8, body, ' ')) |space| body[space + 1 ..] else body;
+        const last_space = std.mem.findScalarLast(u8, body, ' ');
+        const word = if (last_space) |space| body[space + 1 ..] else body;
         try testing.expect(std.mem.find(u8, frame.text, word) != null);
         try testing.expect(ctx.find_tag("composer_area") != null);
         var texts: usize = 0;
@@ -154,8 +172,17 @@ fn sequence(cached: bool, captures: *Captures) !Frames {
             try testing.expectEqual(expected.height, image.height);
             try testing.expectEqualSlices(u8, expected.pixels, image.pixels);
             const calls = renderer.sample.calls;
-            std.debug.print("paint[{d}] rgba_equal_bytes={d} text_commands={d} icons={d} texture={d} tint={d} upload_bytes={d}\n", .{
-                i, image.pixels.len, texts, icons, calls.texture, calls.tint, calls.upload_rgba_bytes,
+            std.debug.print("paint[{d}] rgba_equal_bytes={d} text_commands={d} icons={d} " ++
+                "texture={d} tint={d} upload_bytes={d} atlas_resets={d} generation={d}\n", .{
+                i,
+                image.pixels.len,
+                texts,
+                icons,
+                calls.texture,
+                calls.tint,
+                calls.upload_rgba_bytes,
+                renderer.atlas.resets - resets,
+                renderer.measure_generation(),
             });
         } else captures[i] = image;
         counts.* = probe.counts;
@@ -175,9 +202,26 @@ test "gui measure cache: count avoided shaped runs in steady and streaming app l
     var stream: usize = 0;
     for (baseline, cached, 0..) |before, after, i| {
         const shaped = after.misses + after.bypass;
-        const phase: []const u8 = if (i == 0) "cold" else if (i <= SETTLE) "steady" else if (i < SCALE_FRAME) "stream" else if (i == SCALE_FRAME) "scale" else "font_reset";
-        std.debug.print("measure {s}[{d}] uncached={d} hit={d} miss={d} evictions={d} bypass={d} measured_calls={d} baseline_bytes={d} measured_bytes={d}\n", .{
-            phase, i, before.calls, after.hits, after.misses, after.evictions, after.bypass, shaped, before.measured_bytes, after.measured_bytes,
+        const phase: []const u8 = switch (i) {
+            0 => "cold",
+            1...SETTLE => "steady",
+            SETTLE + 1...SCALE_FRAME - 1 => "stream",
+            SCALE_FRAME => "scale",
+            FONT_RESET_FRAME => "font_role_change",
+            else => "atlas_reset",
+        };
+        std.debug.print("measure {s}[{d}] uncached={d} hit={d} miss={d} evictions={d} " ++
+            "bypass={d} measured_calls={d} baseline_bytes={d} measured_bytes={d}\n", .{
+            phase,
+            i,
+            before.calls,
+            after.hits,
+            after.misses,
+            after.evictions,
+            after.bypass,
+            shaped,
+            before.measured_bytes,
+            after.measured_bytes,
         });
         try testing.expectEqual(before.calls, after.calls);
         try testing.expectEqual(before.calls, shaped + after.hits);
@@ -188,5 +232,7 @@ test "gui measure cache: count avoided shaped runs in steady and streaming app l
         try testing.expect(after.hits > 0);
         if (i <= SETTLE) steady += after.hits else stream += after.hits;
     }
-    std.debug.print("measure: avoided {d} steady and {d} streaming run measurements\n", .{ steady, stream });
+    std.debug.print("measure: avoided {d} steady and {d} streaming run measurements\n", .{
+        steady, stream,
+    });
 }

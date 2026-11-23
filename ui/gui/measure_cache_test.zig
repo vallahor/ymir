@@ -18,7 +18,8 @@ const Fixture = struct {
 
     fn checked(f: *Fixture, label: metrics.LabelType, text: []const u8) !runs.Result {
         const result = f.cache.measure(&f.state, &f.fonts, label, text, f.scale);
-        try std.testing.expectEqual(paint.measure_label(&f.fonts, label, text, f.scale), result.size);
+        const expected = paint.measure_label(&f.fonts, label, text, f.scale);
+        try std.testing.expectEqual(expected, result.size);
         return result;
     }
 };
