@@ -3,6 +3,7 @@
 //! reads the plain output, with no special output mode, into a test_report.Report.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const test_report = @import("test_report.zig");
 
@@ -425,6 +426,7 @@ fn pytest_counts(r: *Report, s: []const u8) void {
     while (parts.next()) |part| {
         const lead = leading_int(part);
         if (lead.len == 0) continue;
+        assert(lead.len <= part.len);
         if (starts(part[lead.len..], " passed")) r.passed = lead.n;
         if (starts(part[lead.len..], " skipped")) r.skipped = lead.n;
     }
@@ -523,6 +525,7 @@ fn zig_frame(t: []const u8) ?Frame {
     const place = t[0..at];
     const col_colon = std.mem.findScalarLast(u8, place, ':') orelse return null;
     const line_colon = std.mem.findScalarLast(u8, place[0..col_colon], ':') orelse return null;
+    assert(line_colon < col_colon);
     const line = std.fmt.parseInt(u32, place[line_colon + 1 .. col_colon], 10) catch return null;
     if (line_colon == 0) return null;
     const rest = t[at + 2 ..];
@@ -624,6 +627,8 @@ fn log_line(s: []const u8) ?Entry {
     // A log line has a few bracketed fields; the loop ends at the message.
     while (starts(rest, "[")) {
         const e = std.mem.find(u8, rest, "] ") orelse break;
+        // rest starts with "[", so "] " is not at 0
+        assert(e >= 1);
         const loc = parse_loc(rest[1..e]);
         if (loc.ok and has(loc.file, ".")) entry.file, entry.line, entry.procname = .{ loc.file, loc.line, loc.procname };
         rest = rest[e + 2 ..];
@@ -651,6 +656,7 @@ const Finished = struct { total: i64, failed: i64 };
 /// "Finished 8 tests in 2ms. 5 tests failed." (or "1 test was left undone.", "The test failed."):
 /// the tests run and failed.
 fn finished_counts(s: []const u8) Finished {
+    assert(starts(s, "Finished "));
     const rest = s["Finished ".len..];
     const space = std.mem.findScalar(u8, rest, ' ');
     const total = int_of(if (space) |sp| rest[0..sp] else "") orelse 0;

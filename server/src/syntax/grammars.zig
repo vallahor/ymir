@@ -2,6 +2,7 @@
 //! `parser.c` and `scanner.c`) and the grammars ymir downloads and compiles on demand, each with
 //! its outline query and the file extensions it reads. MANIFEST lists the sha256 of every source.
 const std = @import("std");
+const assert = std.debug.assert;
 const ts = @import("ts.zig");
 const DefKind = @import("../scout/finder.zig").DefKind;
 
@@ -330,6 +331,7 @@ pub fn id_of(known: Known) []const u8 {
 pub fn extension_of(path: []const u8) []const u8 {
     const base = if (std.mem.findLastAny(u8, path, "/\\")) |cut| path[cut + 1 ..] else path;
     const dot = std.mem.findScalarLast(u8, base, '.') orelse return "";
+    assert(std.mem.findAny(u8, base, "/\\") == null);
     return base[dot + 1 ..];
 }
 
@@ -366,6 +368,7 @@ const BY_EXTENSION = blk: {
 pub fn known_of_extension(extension: []const u8) ?Known {
     if (extension.len == 0 or extension.len > EXTENSION_BYTES_MAX) return null;
     var buffer: [EXTENSION_BYTES_MAX]u8 = undefined;
+    assert(extension.len <= buffer.len);
     return BY_EXTENSION.get(std.ascii.lowerString(&buffer, extension));
 }
 

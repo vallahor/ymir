@@ -188,7 +188,7 @@ fn lib_log(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 }
 
 /// A float function of one number.
-fn math1(ev: *Eval, args: []const Value, comptime name: []const u8, comptime op: anytype) Error![]const Value {
+fn math1(ev: *Eval, args: []const Value, comptime name: []const u8, comptime op: fn (f64) f64) Error![]const Value {
     return ret1(ev, value.float_value(op(try num_arg(ev, args, 0, name))));
 }
 
@@ -200,6 +200,15 @@ fn sin(x: f64) f64 {
 }
 fn cos(x: f64) f64 {
     return @cos(x);
+}
+fn tan(x: f64) f64 {
+    return std.math.tan(x);
+}
+fn asin(x: f64) f64 {
+    return std.math.asin(x);
+}
+fn acos(x: f64) f64 {
+    return std.math.acos(x);
 }
 
 fn lib_exp(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
@@ -216,15 +225,15 @@ fn lib_cos(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 }
 fn lib_tan(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
-    return math1(ev, args, "tan", std.math.tan);
+    return math1(ev, args, "tan", tan);
 }
 fn lib_asin(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
-    return math1(ev, args, "asin", std.math.asin);
+    return math1(ev, args, "asin", asin);
 }
 fn lib_acos(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
-    return math1(ev, args, "acos", std.math.acos);
+    return math1(ev, args, "acos", acos);
 }
 
 fn lib_atan(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {

@@ -123,6 +123,9 @@ const StrAdapter = struct {
     keys: []const Value,
     key_hash: u64,
 
+    /// The lookup key this adapter finds.
+    const Key = []const u8;
+
     pub fn hash(c: StrAdapter, _: []const u8) u64 {
         return c.key_hash;
     }
@@ -136,6 +139,9 @@ const StrAdapter = struct {
 /// Finds a key that is not a string in a `KeyIndex`.
 const OtherAdapter = struct {
     keys: []const Value,
+
+    /// The lookup key this adapter finds.
+    const Key = HashKey;
 
     pub fn hash(_: OtherAdapter, k: HashKey) u64 {
         return other_hash(k);
@@ -496,6 +502,7 @@ pub fn raw_set(o: *Objects, arena: Allocator, t: TableId, key: Value, v: Value) 
             _ = take_other(o, ti, hash_key(k));
             try arr.append(arena, v);
             // move the keys that follow from the hash part
+            // Each pass takes one key out of the hash part: bounded by its size.
             while (true) {
                 const next = int_value(@as(i64, @intCast(arr.items.len)) + 1);
                 const w = take_other(o, ti, hash_key(next)) orelse break;
@@ -507,7 +514,7 @@ pub fn raw_set(o: *Objects, arena: Allocator, t: TableId, key: Value, v: Value) 
     }
     if (k.kind == .string) return raw_set_key(o, arena, t, .{ .s = str_of(k), .hash = str_hash(as_str(o, k)) }, v);
     const adapter: OtherAdapter = .{ .keys = o.tables.items(.keys)[ti].items };
-    _ = try set_entry(o, arena, ti, hash_key(k), adapter, k, v, .set);
+    _ = try set_entry(o, arena, ti, OtherAdapter, hash_key(k), adapter, k, v, .set);
 }
 
 /// raw_set for a string key whose hash is known: the key is hashed once.
@@ -515,7 +522,7 @@ pub fn raw_set_key(o: *Objects, arena: Allocator, t: TableId, k: StrKey, v: Valu
     const ti = table_index(o, t);
     const bytes = o.bytes.items[@backingInt(k.s.id)..][0..k.s.n];
     const adapter: StrAdapter = .{ .bytes = o.bytes.items, .keys = o.tables.items(.keys)[ti].items, .key_hash = k.hash };
-    _ = try set_entry(o, arena, ti, bytes, adapter, str_value(k.s), v, .set);
+    _ = try set_entry(o, arena, ti, StrAdapter, bytes, adapter, str_value(k.s), v, .set);
 }
 
 /// Adds string key k with value v (not nil) to t with one index lookup: json.decode's object
@@ -525,7 +532,7 @@ pub fn raw_add_key(o: *Objects, arena: Allocator, t: TableId, k: StrKey, v: Valu
     const ti = table_index(o, t);
     const bytes = o.bytes.items[@backingInt(k.s.id)..][0..k.s.n];
     const adapter: StrAdapter = .{ .bytes = o.bytes.items, .keys = o.tables.items(.keys)[ti].items, .key_hash = k.hash };
-    return set_entry(o, arena, ti, bytes, adapter, str_value(k.s), v, .add);
+    return set_entry(o, arena, ti, StrAdapter, bytes, adapter, str_value(k.s), v, .add);
 }
 
 /// What set_entry does with a key that is there: `set` gives it the value, `add` keeps it.
@@ -533,7 +540,17 @@ const SetMode = enum { set, add };
 
 /// Sets the value of key k in table ti's hash part; `lookup` and `adapter` find k in the index.
 /// A new key with a nil value is not added. true: k was not in the index.
-fn set_entry(o: *Objects, arena: Allocator, ti: usize, lookup: anytype, adapter_given: anytype, k: Value, v: Value, mode: SetMode) Allocator.Error!bool {
+fn set_entry(
+    o: *Objects,
+    arena: Allocator,
+    ti: usize,
+    comptime Adapter: type,
+    lookup: Adapter.Key,
+    adapter_given: Adapter,
+    k: Value,
+    v: Value,
+    mode: SetMode,
+) Allocator.Error!bool {
     const s = o.tables.slice();
     const vals = &s.items(.vals)[ti];
     const keys = &s.items(.keys)[ti];
@@ -841,6 +858,7 @@ const Fixture = struct {
 fn keys_of(o: *const Objects, t: TableId, buf: []Value) []Value {
     var n: usize = 0;
     var k = NIL;
+    // Each pass takes one key of t: bounded by its size.
     while (true) {
         const r = table_next(o, t, k).?;
         if (r.k.kind == .nil) break;

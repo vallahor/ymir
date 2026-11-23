@@ -423,6 +423,7 @@ fn read_numeral(lx: *Lexer, t: *Token) Fail!void {
             e2 = 'P';
         }
     }
+    // Each turn consumes a byte: bounded by the source length.
     while (true) {
         const c = lx.cur();
         if (c == e1 or c == e2) {
@@ -458,6 +459,7 @@ fn read_long_string(lx: *Lexer, t: *Token, sep: u32, is_string: bool) Fail!void 
     if (is_newline(lx.cur())) lx.inc_line();
     const first = lx.pos;
     var has_cr = false;
+    // Each turn consumes at least one byte or fails at EOZ: bounded by the source length.
     while (true) {
         const c = lx.cur();
         switch (c) {
@@ -632,6 +634,9 @@ fn read_hex_esc(lx: *Lexer) Fail!u8 {
     return (r << 4) + r2;
 }
 
+/// The continuation bytes of a UTF-8 value up to 2^31 - 1 (31 bits): at most 5.
+const UTF8_CONTINUATION_BYTES_MAX = 5;
+
 /// llex.c readutf8esc and lobject.c luaO_utf8esc (values up to 2^31, up to 6 bytes).
 fn utf8_esc(lx: *Lexer) Fail!void {
     var i: usize = 4;
@@ -656,13 +661,13 @@ fn utf8_esc(lx: *Lexer) Fail!void {
         tmp[7] = @intCast(r);
     } else {
         var mfb: u32 = 0x3f;
-        while (true) {
+        for (0..UTF8_CONTINUATION_BYTES_MAX) |_| {
             tmp[8 - n] = @intCast(0x80 | (r & 0x3f));
             n += 1;
             r >>= 6;
             mfb >>= 1;
             if (r <= mfb) break;
-        }
+        } else unreachable;
         tmp[8 - n] = @truncate((~mfb << 1) | r);
     }
     try lx.buf.appendSlice(lx.arena, tmp[8 - n ..]);

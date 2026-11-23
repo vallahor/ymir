@@ -6,6 +6,7 @@
 const InstallTools = @This();
 
 const std = @import("std");
+const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Clock = @import("../clock.zig").Clock;
@@ -206,6 +207,7 @@ pub fn fetch_argv(arena: Allocator, url: []const u8, path: []const u8, bytes_max
 /// The session's profile for one compile: the same denials, the network off, and `writable`
 /// (a real path) the only folder it may write. The cache keys stay in the environment.
 pub fn compile_profile(arena: Allocator, base: *const Profile, writable: []const u8) Allocator.Error!*const Profile {
+    assert(writable.len > 0);
     const profile = try arena.create(Profile);
     profile.* = base.*;
     profile.write_roots = try arena.dupe([]const u8, &.{writable});
@@ -227,6 +229,7 @@ pub fn compile_env(arena: Allocator, env: []const []const u8, build: []const u8)
         try out.append(arena, entry);
     }
     for (COMPILE_ENV_KEYS) |key| try out.append(arena, try arena.print("{s}={s}", .{ key, build }));
+    assert(out.items.len >= COMPILE_ENV_KEYS.len);
     return out.items;
 }
 

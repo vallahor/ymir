@@ -23,7 +23,8 @@ pub const PatternOut = union(enum) { nil, str: []const u8, int: i64 };
 
 /// The call's results: v[0..n].
 pub const PatternResult = struct {
-    n: usize = 0,
+    /// At most v.len.
+    n: u32 = 0,
     v: [match.CAPTURES_MAX + 2]PatternOut = @splat(.nil),
 };
 

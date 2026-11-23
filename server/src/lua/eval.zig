@@ -218,8 +218,9 @@ pub const Eval = struct {
     /// print's line, reused.
     line_buf: std.ArrayList(u8) = .empty,
     /// Bytes and outputs out() sent.
-    output: usize = 0,
-    outputs: usize = 0,
+    /// At most host.OUTPUT_LIMIT (4 MiB); each output adds at least one byte.
+    output: u32 = 0,
+    outputs: u32 = 0,
     /// json.null (json.zig): json.encode writes it as null.
     json_null: TableId = .none,
     /// json.encode's text and the keys of the objects it writes, reused by every call

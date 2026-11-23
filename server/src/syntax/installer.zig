@@ -295,8 +295,11 @@ pub fn take_missing(store: *Store, arena: Allocator) Allocator.Error![]const Mis
     store.mutex.lockUncancelable(store.io);
     defer store.mutex.unlock(store.io);
     var out: std.ArrayList(Missing) = .empty;
+    assert(store.slot_count <= SLOTS_MAX);
     for (store.slots[0..store.slot_count]) |*slot| {
         if (slot.state != .missing or slot.announced) continue;
+        // only a pinned grammar can be missing
+        assert(!slot.user);
         try out.append(arena, .{
             .id = slot.id,
             .version = grammars.DOWNLOADS.get(slot.download.?).rev,
@@ -449,6 +452,7 @@ fn find_download(store: *Store, download: Download) ?u32 {
         .extensions = entry.extensions,
     };
     store.slot_count += 1;
+    assert(store.slot_count <= SLOTS_MAX);
     return store.slot_count - 1;
 }
 

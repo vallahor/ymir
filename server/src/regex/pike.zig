@@ -174,6 +174,7 @@ fn scan_class(t: *Tokenizer) ScanError!?[]const u8 {
 /// A bad code point returns its error; this loop stops on it.
 fn scan_repeat(t: *Tokenizer) ScanError!?[]const u8 {
     const start = t.read_offset;
+    // bounded: each pass reads a code point or returns
     while (true) {
         try advance_code_point(t);
         if (t.ch == -1) return null;
@@ -190,6 +191,7 @@ fn scan_lazy(t: *Tokenizer) ScanError!bool {
 }
 
 fn scan_comment(t: *Tokenizer) ScanError!void {
+    // bounded: each pass reads a code point or returns
     while (true) {
         try advance_code_point(t); // a bad code point ends the reads
         switch (t.ch) {
@@ -1204,16 +1206,35 @@ fn class_exact(b: *const Builder, span: ClassSpan, n: u32) bool {
     return true;
 }
 
-fn map_all_classes(b: *Builder, tree: u32, out: *std.ArrayList(ClassSpan)) Allocator.Error!void {
+/// The deepest tree that map_all_classes and emit follow. Far above the trees of the patterns
+/// that compile today: a tree level takes about one pattern token, and the parse recursion
+/// goes as deep before these walks run.
+const TREE_DEPTH_MAX = 1 << 16;
+
+fn map_all_classes(
+    b: *Builder,
+    tree: u32,
+    out: *std.ArrayList(ClassSpan),
+    depth: u32,
+) Error!void {
     if (tree == NONE) return;
+    if (depth > TREE_DEPTH_MAX) return error.ProgramTooBig;
     const x = b.nodes.get(tree);
     switch (x.tag) {
         .code_point, .wildcard, .anchor, .word_boundary, .match_all => {},
-        .concat => for (list(b, tree)) |n| try map_all_classes(b, n, out),
-        .repeat_zero, .repeat_zero_lazy, .repeat_one, .repeat_one_lazy, .repeat_n, .optional, .optional_lazy, .group => try map_all_classes(b, x.a, out),
+        .concat => for (list(b, tree)) |n| try map_all_classes(b, n, out, depth + 1),
+        .repeat_zero,
+        .repeat_zero_lazy,
+        .repeat_one,
+        .repeat_one_lazy,
+        .repeat_n,
+        .optional,
+        .optional_lazy,
+        .group,
+        => try map_all_classes(b, x.a, out, depth + 1),
         .alternation => {
-            try map_all_classes(b, x.a, out);
-            try map_all_classes(b, x.b, out);
+            try map_all_classes(b, x.a, out, depth + 1);
+            try map_all_classes(b, x.b, out, depth + 1);
         },
         .class => {
             // spans differ pairwise, so the first exact span is the only one
@@ -1252,8 +1273,9 @@ fn too_big(code: *const Code) Error!void {
 /// Appends node's code to b.code, the one buffer of the whole program. Recursion: bounded by
 /// the AST depth. A subtree that takes the program to the size limit fails at once (the same
 /// error as a build of the whole subtree).
-fn emit(b: *Builder, node: u32) Error!void {
+fn emit(b: *Builder, node: u32, depth: u32) Error!void {
     if (node == NONE) return;
+    if (depth > TREE_DEPTH_MAX) return error.ProgramTooBig;
     const a = b.arena;
     const code = &b.code;
     const x = b.nodes.get(node);
@@ -1278,29 +1300,29 @@ fn emit(b: *Builder, node: u32) Error!void {
         .word_boundary => try code.append(a, @backingInt(if (x.flag) Opcode.assert_non_word_boundary else Opcode.assert_word_boundary)),
         .group => {
             if (x.flag) try code.appendSlice(a, &.{ @backingInt(Opcode.save), @truncate(2 * x.b) });
-            try emit(b, x.a);
+            try emit(b, x.a, depth + 1);
             if (x.flag) try code.appendSlice(a, &.{ @backingInt(Opcode.save), @truncate(2 * x.b + 1) });
         },
         .alternation => {
             const at = code.items.len;
             try code.appendNTimes(a, 0, SPLIT_SIZE);
-            try emit(b, x.a);
+            try emit(b, x.a, depth + 1);
             const left_len: i64 = @intCast(code.items.len - at - SPLIT_SIZE);
             code.items[at..][0..SPLIT_SIZE].* = split_bytes(SPLIT_SIZE, SPLIT_SIZE + left_len + JUMP_SIZE);
             try code.appendSlice(a, &.{ @backingInt(Opcode.jump), 0, 0 });
             const right_at = code.items.len;
-            try emit(b, x.b);
+            try emit(b, x.b, depth + 1);
             const right_len: i64 = @intCast(code.items.len - right_at);
             std.mem.writeInt(i16, code.items[right_at - 2 ..][0..2], @truncate(right_len + JUMP_SIZE), ENDIAN);
         },
         .concat => for (list(b, node)) |n| {
-            try emit(b, n);
+            try emit(b, n, depth + 1);
             try too_big(code);
         },
         .repeat_zero, .repeat_zero_lazy => {
             const at = code.items.len;
             try code.appendNTimes(a, 0, SPLIT_SIZE);
-            try emit(b, x.a);
+            try emit(b, x.a, depth + 1);
             const len: i64 = @intCast(code.items.len - at - SPLIT_SIZE);
             code.items[at..][0..SPLIT_SIZE].* = if (x.tag == .repeat_zero)
                 split_bytes(SPLIT_SIZE, SPLIT_SIZE + len + JUMP_SIZE)
@@ -1311,16 +1333,16 @@ fn emit(b: *Builder, node: u32) Error!void {
         },
         .repeat_one, .repeat_one_lazy => {
             const at = code.items.len;
-            try emit(b, x.a);
+            try emit(b, x.a, depth + 1);
             const len: i64 = @intCast(code.items.len - at);
             const split = if (x.tag == .repeat_one) split_bytes(-len, SPLIT_SIZE) else split_bytes(SPLIT_SIZE, -len);
             try code.appendSlice(a, &split);
         },
-        .repeat_n => try emit_repeat(b, x),
+        .repeat_n => try emit_repeat(b, x, depth + 1),
         .optional, .optional_lazy => {
             const at = code.items.len;
             try code.appendNTimes(a, 0, SPLIT_SIZE);
-            try emit(b, x.a);
+            try emit(b, x.a, depth + 1);
             const len: i64 = @intCast(code.items.len - at - SPLIT_SIZE);
             code.items[at..][0..SPLIT_SIZE].* = if (x.tag == .optional) split_bytes(SPLIT_SIZE, SPLIT_SIZE + len) else split_bytes(SPLIT_SIZE + len, SPLIT_SIZE);
         },
@@ -1332,11 +1354,11 @@ fn emit(b: *Builder, node: u32) Error!void {
 /// The inside is emitted once, moved to b.repeat_inside and
 /// copied back the times the counts ask; each loop stops at the size limit (an empty inside
 /// adds nothing, so the loop stops).
-fn emit_repeat(b: *Builder, x: Node) Error!void {
+fn emit_repeat(b: *Builder, x: Node, depth: u32) Error!void {
     const a = b.arena;
     const code = &b.code;
     const start = code.items.len;
-    try emit(b, x.a);
+    try emit(b, x.a, depth);
     b.repeat_inside.clearRetainingCapacity();
     try b.repeat_inside.appendSlice(a, code.items[start..]);
     code.items.len = start;
@@ -1384,9 +1406,9 @@ fn compile(b: *Builder, tree: u32) Error!Program {
         try code.appendSlice(a, &.{ @backingInt(Opcode.save), 0, @backingInt(Opcode.save), 1, @backingInt(Opcode.match) });
     } else {
         b.class_index = try a.alloc(u8, b.nodes.len);
-        try map_all_classes(b, tree, &classes);
+        try map_all_classes(b, tree, &classes, 0);
         if (classes.items.len >= CLASSES_MAX) return error.BadRegex;
-        try emit(b, tree);
+        try emit(b, tree, 0);
         code = b.code;
         try compile_opening(a, &code);
     }
@@ -1773,6 +1795,7 @@ fn add_thread(gpa: Allocator, m: *Machine, p: *const Program, len: usize, saved_
         const top = m.stack.pop().?;
         var pc: usize = top.pc;
         var saved = top.saved;
+        // bounded: each pass marks a new pc in the busy map or ends
         resolve: while (true) {
             const slot = pc >> 6;
             const bit = @as(u64, 1) << @intCast(pc & 63);
@@ -2147,6 +2170,32 @@ test "bad patterns fail to compile" {
         try testing.expectError(error.BadRegex, create(arena.allocator(), pattern, .{}));
     }
     try testing.expectError(error.ProgramTooBig, create(arena.allocator(), "a{40000}", .{}));
+}
+
+/// A builder with one wildcard node, for the depth limit tests.
+fn test_builder(arena: Allocator) Allocator.Error!struct { Builder, u32 } {
+    var b: Builder = .{ .arena = arena, .flags = .{}, .t = .{ .ignore_whitespace = false, .src = "" } };
+    const node = try add(&b, .{ .tag = .wildcard });
+    return .{ b, node };
+}
+
+test "the class map stops at the tree depth limit" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var b, const node = try test_builder(arena.allocator());
+    b.class_index = try arena.allocator().alloc(u8, b.nodes.len);
+    var classes: std.ArrayList(ClassSpan) = .empty;
+    try map_all_classes(&b, node, &classes, TREE_DEPTH_MAX);
+    const deeper = map_all_classes(&b, node, &classes, TREE_DEPTH_MAX + 1);
+    try testing.expectError(error.ProgramTooBig, deeper);
+}
+
+test "emit stops at the tree depth limit" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var b, const node = try test_builder(arena.allocator());
+    try emit(&b, node, TREE_DEPTH_MAX);
+    try testing.expectError(error.ProgramTooBig, emit(&b, node, TREE_DEPTH_MAX + 1));
 }
 
 /// regex.zig's compile: byte mode compiles each pattern byte as its code point.

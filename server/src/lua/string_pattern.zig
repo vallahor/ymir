@@ -47,6 +47,7 @@ const ReCall = struct {
 /// The regex request; the result as a list of values. repl: a string value
 /// or nil.
 fn re_call(ev: *Eval, op: u8, kind: Kind, sv: Value, pv: Value, repl: Value, flags: Value, init: Value, n: Value, last: Value) Error!ReCall {
+    assert(op == 'g' or op == 'G' or op == 's' or op == 'l');
     var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
     var sx = sv;
     var px = pv;
@@ -109,6 +110,8 @@ fn sub_bytes(ev: *Eval, sv: Value, i: i64, j: i64) Error!Value {
     const n: i64 = @intCast(s.len);
     const l: i64 = if (i > 0) i else if (i == 0) 1 else if (i < -n) 1 else n + i + 1;
     const e: i64 = if (j > n) n else if (j >= 0) j else if (j < -n) 0 else n + j + 1;
+    assert(l >= 1);
+    assert(e <= n);
     if (l > e) return value.str_copy(&ev.o, ev.arena, "");
     return value.str_copy(&ev.o, ev.arena, s[@intCast(l - 1)..@intCast(e)]);
 }
@@ -116,6 +119,8 @@ fn sub_bytes(ev: *Eval, sv: Value, i: i64, j: i64) Error!Value {
 /// The captures of match k of a batch (the whole match when none).
 fn captures(ev: *Eval, s: Value, r: []const Value, k: usize) Error![]const Value {
     const g: usize = @intCast(ri(r, 1));
+    // the whole match is a group
+    assert(g >= 1);
     const base = 2 + k * 2 * g;
     if (g == 1) {
         const out = try ev.arena.alloc(Value, 1);
@@ -318,9 +323,11 @@ fn lines_step(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     const vals = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
     const s = value.as_str(&ev.o, vals[0]);
     const start: usize = @intCast(vals[1].u.i);
+    assert(start >= 1);
     if (start > s.len) return lib.ret1(ev, NIL);
     var last = start;
     while (last <= s.len and s[last - 1] != '\n') last += 1;
+    assert(last >= start);
     var finish = last - 1;
     if (last <= s.len and finish >= start and s[finish - 1] == '\r') finish -= 1;
     const line = if (finish >= start) s[start - 1 .. finish] else "";
@@ -393,6 +400,7 @@ pub fn lib_replace(ev: *Eval, args: []const Value, f: FuncId) Error![]const Valu
         try b.appendSlice(ev.arena, str_s[i .. i + k]);
         try b.appendSlice(ev.arena, w);
         i += k + o.len;
+        assert(i <= str_s.len);
         n += 1;
     }
     try b.appendSlice(ev.arena, str_s[i..]);

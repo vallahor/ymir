@@ -27,6 +27,8 @@ const ARGUMENT_MAX: i64 = 1048576;
 const RANGE_MAX: i64 = 4096;
 /// lutf8lib.c MAXUTF: the largest code point utf8.char takes.
 const UTF8_MAX: u64 = 0x7FFFFFFF;
+/// The continuation bytes of a value up to UTF8_MAX (31 bits): at most 5.
+const UTF8_CONTINUATION_BYTES_MAX = 5;
 
 /// The string functions of this file, format.zig and lib_pack.zig,
 /// the global `fmt` and the utf8 table.
@@ -378,6 +380,7 @@ fn lib_utf8_len(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 
 /// lutf8lib.c luaO_utf8esc: the bytes of x in the end of buf.
 fn utf8_encode(buf: *[8]u8, x: u32) []const u8 {
+    assert(x <= UTF8_MAX);
     if (x < 0x80) {
         buf[7] = @intCast(x);
         return buf[7..];
@@ -385,13 +388,13 @@ fn utf8_encode(buf: *[8]u8, x: u32) []const u8 {
     var n: usize = 1;
     var mfb: u32 = 0x3f;
     var xx = x;
-    while (true) {
+    for (0..UTF8_CONTINUATION_BYTES_MAX) |_| {
         buf[8 - n] = @intCast(0x80 | (xx & 0x3f));
         n += 1;
         xx >>= 6;
         mfb >>= 1;
         if (xx <= mfb) break;
-    }
+    } else unreachable;
     buf[8 - n] = @truncate((~mfb << 1) | xx);
     return buf[8 - n ..];
 }

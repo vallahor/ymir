@@ -6,6 +6,7 @@ const assert = std.debug.assert;
 const value = @import("value.zig");
 const eval = @import("eval.zig");
 const json = @import("json.zig");
+const host = @import("host.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -25,13 +26,13 @@ pub fn show_table(ev: *Eval, t: TableId) Error!?[]const u8 {
     assert(template.kind == .table);
     var out: Out = .empty;
     try out.print(ev.arena, "[{d}]", .{n});
-    if (!try field_list(ev, &out, template.u.t)) return null;
+    if (!try field_list(ev, &out, template.u.t, 0)) return null;
     try out.append(ev.arena, ':');
     for (1..n + 1) |i| {
         try out.appendSlice(ev.arena, "\n  ");
         const item = value.raw_get(o, t, value.int_value(@intCast(i)));
         var first = true;
-        if (!try cells(ev, &out, template.u.t, item.u.t, &first)) return null;
+        if (!try cells(ev, &out, template.u.t, item.u.t, &first, 0)) return null;
     }
     return out.items;
 }
@@ -56,25 +57,29 @@ fn is_object(ev: *Eval, v: Value) bool {
 }
 
 /// write_field_list: {a,b{c,d}} (§9.3). The depth is bounded by the JSON depth limit.
-fn field_list(ev: *Eval, out: *Out, t: TableId) Error!bool {
+/// Past host.TOON_DEPTH_MAX: false (the shape check stops there first).
+fn field_list(ev: *Eval, out: *Out, t: TableId, depth: u32) Error!bool {
+    if (depth > host.TOON_DEPTH_MAX) return false;
     try out.append(ev.arena, '{');
     for (try sorted_keys(ev, t), 0..) |k, i| {
         if (i > 0) try out.append(ev.arena, ',');
         if (!try write_key(ev, out, value.as_str(&ev.o, k))) return false;
         const f = value.raw_get(&ev.o, t, k);
-        if (is_object(ev, f) and !try field_list(ev, out, f.u.t)) return false;
+        if (is_object(ev, f) and !try field_list(ev, out, f.u.t, depth + 1)) return false;
     }
     try out.append(ev.arena, '}');
     return true;
 }
 
 /// write_cells: the leaf cells of object c in the depth-first order of template t.
-fn cells(ev: *Eval, out: *Out, t: TableId, c: TableId, first: *bool) Error!bool {
+/// Past host.TOON_DEPTH_MAX: false (the shape check stops there first).
+fn cells(ev: *Eval, out: *Out, t: TableId, c: TableId, first: *bool, depth: u32) Error!bool {
+    if (depth > host.TOON_DEPTH_MAX) return false;
     for (try sorted_keys(ev, t)) |k| {
         const tf = value.raw_get(&ev.o, t, k);
         const cf = value.raw_get(&ev.o, c, k);
         if (is_object(ev, tf)) {
-            if (!try cells(ev, out, tf.u.t, cf.u.t, first)) return false;
+            if (!try cells(ev, out, tf.u.t, cf.u.t, first, depth + 1)) return false;
             continue;
         }
         if (!first.*) try out.append(ev.arena, ',');
@@ -259,4 +264,35 @@ test "an array of like objects shows as a TOON table" {
         \\[{"a":1},{"b":2}]
         \\
     , out.written());
+}
+
+/// An evaluator with no script, for the depth limit tests.
+fn test_eval(arena: Allocator, ev: *Eval, sink: *std.Io.Writer) !void {
+    var w: host.WriterHost = .{ .text = sink, .console = sink, .err = sink };
+    try ev.init(arena, w.host());
+}
+
+test "the field list stops at the TOON depth limit" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var sink: std.Io.Writer.Discarding = .init(&.{});
+    var ev: Eval = undefined;
+    try test_eval(arena_state.allocator(), &ev, &sink.writer);
+    const t = try value.new_table(&ev.o, ev.arena, 0, .object);
+    var out: Out = .empty;
+    try std.testing.expect(try field_list(&ev, &out, t, host.TOON_DEPTH_MAX));
+    try std.testing.expect(!try field_list(&ev, &out, t, host.TOON_DEPTH_MAX + 1));
+}
+
+test "the cells stop at the TOON depth limit" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var sink: std.Io.Writer.Discarding = .init(&.{});
+    var ev: Eval = undefined;
+    try test_eval(arena_state.allocator(), &ev, &sink.writer);
+    const t = try value.new_table(&ev.o, ev.arena, 0, .object);
+    var out: Out = .empty;
+    var first = true;
+    try std.testing.expect(try cells(&ev, &out, t, t, &first, host.TOON_DEPTH_MAX));
+    try std.testing.expect(!try cells(&ev, &out, t, t, &first, host.TOON_DEPTH_MAX + 1));
 }
