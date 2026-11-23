@@ -27,10 +27,6 @@ pub const ColorToken = enum(u8) {
     surface,
     raised,
     border,
-    /// A neutral control edge under the pointer.
-    border_hot,
-    /// Keyboard and field focus. Distinct from the decorative active accent.
-    focus_ring,
     text,
     muted,
     accent,
@@ -53,6 +49,18 @@ pub const ColorToken = enum(u8) {
     faint,
     /// The dim fill under a modal.
     scrim,
+    input,
+    bubble,
+    code,
+    tab_hover,
+    border_focus,
+    faint_text,
+    off,
+    splitter,
+    /// Alpha zero leaves the pane outline unset.
+    pane_border,
+    /// Unlike none in a Look, clear overrides the lower fill.
+    clear,
 };
 
 /// The colors of code. A text with a code role takes the theme's color of the role; its

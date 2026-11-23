@@ -197,6 +197,51 @@ test "themes: Tokyo Night and Gruvbox keep the values of their sources" {
     }
 }
 
+test "themes: the window renderer separates ink, edges and fills on Mocha" {
+    try testing.expectEqual(themes.ThemeId.catppuccin_mocha, themes.default_of(.window));
+    const theme = &command.Theme.default;
+    const rows = [_]struct { ColorToken, []const u8 }{
+        .{ .input, "#151520" },          .{ .bubble, "#232331" },
+        .{ .border, "#282938" },         .{ .border_focus, "#424455" },
+        .{ .focus, "#5c76a5" },          .{ .faint_text, "#9399b2" },
+        .{ .off, "#7d8299" },            .{ .splitter, "#4b4d5f" },
+        .{ .code, "#1f202d" },           .{ .tab_hover, "#1d1e2b" },
+        .{ .text_selection, "#4d4f63" },
+    };
+    for (rows) |row| try testing.expectEqual(try parse_hex(row[1]), theme.rgba(row[0]));
+    for ([_]ColorToken{ .background, .input, .surface }) |fill| {
+        try testing.expect(contrast(theme.rgba(.focus), theme.rgba(fill)) >= 3);
+    }
+    for ([_]ColorToken{ .background, .input, .surface, .code, .bubble }) |fill| {
+        try testing.expect(contrast(theme.rgba(.faint_text), theme.rgba(fill)) >= 4.5);
+    }
+    try testing.expect(contrast(theme.rgba(.border), theme.rgba(.surface)) <= 1.252);
+    try testing.expect(luminance(theme.rgba(.border_focus)) > luminance(theme.rgba(.border)));
+    try testing.expect(luminance(theme.rgba(.focus)) > luminance(theme.rgba(.border_focus)));
+}
+
+test "themes: all presets supply chrome roles and contrast keeps unset edges and fills" {
+    for (std.enums.values(themes.ThemeId)) |id| {
+        const base = themes.theme(id);
+        try testing.expectEqualDeep(base, themes.theme_at_contrast(id, 100));
+        for (std.enums.values(ColorToken)) |token| switch (token) {
+            .clear, .none, .pane_border => try testing.expectEqual(0, base.rgba(token).a),
+            else => try testing.expect(base.rgba(token).a != 0),
+        };
+        const half = themes.theme_at_contrast(id, 50);
+        try testing.expectEqual(base.rgba(.input), half.rgba(.input));
+        try testing.expectEqual(base.rgba(.pane_border), half.rgba(.pane_border));
+        if (base.source == .terminal) {
+            try testing.expectEqualDeep(base, half);
+        } else {
+            try testing.expectEqual(themes.mix(base.rgba(.surface), base.rgba(.text), 50), half.text_rgba(.text, .none));
+        }
+    }
+    const boosted = themes.theme_at_contrast(.catppuccin_mocha, 150);
+    try testing.expectEqual(try parse_hex("#ffffff"), boosted.rgba(.text));
+    try testing.expectEqual(try parse_hex("#65687c"), boosted.rgba(.splitter));
+}
+
 test "themes: mix rounds to the nearest" {
     const black: Rgba = .{ .a = 0xff };
     const white: Rgba = .{ .r = 255, .g = 255, .b = 255, .a = 0xff };
