@@ -5351,6 +5351,13 @@ test "runner process: msg{} in a worker's codemode call mails its parent by defa
         "s_1",
         null,
     );
+    try worker_db.run_put(
+        db,
+        gpa,
+        &.{ .id = "yw_9", .name = "checker", .state = .running },
+        "s_1",
+        null,
+    );
     const asked = try worker_db.mail_send(
         db,
         .{ .sender = "yw_2", .recipient = "yw_1", .text = "which db?", .call = true },
@@ -5359,7 +5366,7 @@ test "runner process: msg{} in a worker's codemode call mails its parent by defa
 
     const SCRIPT =
         \\local a = msg{text='hello'}
-        \\local b = msg{to='yw_9', text='why?', call=true}
+        \\local b = msg{to='checker', text='why?', call=true}
         \\local c = msg{reply=ASKED, text='project.db'}
         \\local _, e = pcall(msg, {to='yw_9'})
         \\return a.text .. '|' .. b.text .. '|' .. c.state .. ' ' .. c.text .. '|' .. tostring(e)
@@ -5395,6 +5402,40 @@ test "runner process: msg{} in a worker's codemode call mails its parent by defa
     defer reply.deinit(gpa);
     try testing.expectEqualStrings("yw_2", reply.recipient);
     try testing.expectEqualStrings("project.db", reply.text);
+}
+
+test "runner process: msg refuses unresolved recipients and foreign replies in codemode" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const db = rig.coordination.db;
+    const asked = try worker_db.mail_send(
+        db,
+        .{ .sender = "yw_2", .recipient = "yw_3", .text = "which db?", .call = true },
+        1,
+    );
+    try testing.expectEqual(1, asked);
+    const output = try rig.run(
+        \\local function refused(args, want)
+        \\  local ok, line = pcall(msg, args)
+        \\  assert(not ok and line == want, line)
+        \\end
+        \\local way = [[ ("supervisor", parent(), a live worker's id or name, "*" or an array of these)]]
+        \\refused({text='hello'}, 'msg: nobody to send as "supervisor"'..way)
+        \\refused({text='hello', call=true}, 'msg: nobody to call as "supervisor"'..way)
+        \\refused({text='hello', to='x'}, 'msg: nobody to send as "x"'..way)
+        \\refused({text='hello', reply=1}, 'msg reply: no message #1 of yours')
+        \\refused({text='hello', reply=2}, 'msg reply: no message #2 of yours')
+        \\refused({text={}}, 'msg: the arguments are not JSON')
+    );
+    errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
+    try testing.expect(!output.failed);
+    try testing.expectEqual(0, try worker_db.mail_unread(db, "x"));
+    var reply = try worker_db.reply_take(db, testing.allocator, asked);
+    defer if (reply) |*mail| mail.deinit(testing.allocator);
+    try testing.expect(reply == null);
 }
 
 test "runner process: plan{}, start{}, review{} and close{} in a worker's codemode call keep a plan; a reviewer starts no workers" {

@@ -313,9 +313,13 @@ fn claim(
     };
 }
 
-const MsgArgs = struct { to: []const u8 = "", text: []const u8 = "", call: bool =
-    false,
-    reply: i64 = 0, urgent: bool = false };
+const MsgArgs = struct {
+    to: []const u8 = "",
+    text: std.json.Value = .{ .string = "" },
+    call: bool = false,
+    reply: i64 = 0,
+    urgent: bool = false,
+};
 
 /// msg{to?, text, call?, reply?, urgent?}: `to` defaults to the caller's parent run. A
 /// message (not a call) to an ended child of the caller resumes the child with the text.
@@ -333,26 +337,32 @@ fn msg(
         .{ .allocate = .alloc_always },
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .text = try arena.print(
-            "msg refused: bad arguments ({t}); msg{{to=\"yw_...\", text=\"...\"}}",
-            .{err},
-        ), .failed = true },
+        else => return .{ .text = "msg: the arguments are not JSON", .failed = true },
     };
-    if (std.mem.trim(u8, args.text, " \t\r\n").len == 0) return .{
-        .text = "msg: text is required: msg{to=\"yw_...\", text=\"...\"}",
+    if (args.text != .string) return .{ .text = "msg: the arguments are not JSON", .failed = true };
+    if (std.mem.trim(u8, args.text.string, " \t\r\n").len == 0) return .{
+        .text = "msg: the text is empty",
         .failed = true,
     };
     if (args.reply == 0) {
-        if (args.to.len == 0) args.to = (coordination.parent_of(arena) catch |err|
-            return failed(arena, "msg", err)) orelse "";
-        if (!args.call and args.to.len != 0) {
+        const given = if (args.to.len != 0) args.to else "supervisor";
+        args.to = (coordination.msg_recipient(arena, given) catch |err|
+            return failed(arena, "msg", err)) orelse return .{
+            .text = try arena.print(
+                "msg: nobody to {s} as {q} (\"supervisor\", parent(), a live worker's id or name, " ++
+                    "\"*\" or an array of these)",
+                .{ if (args.call) "call" else "send", given },
+            ),
+            .failed = true,
+        };
+        if (!args.call) {
             const ended = coordination.ended_child(args.to) catch |err|
                 return failed(arena, "msg", err);
             if (ended) {
                 const reply = request(
                     coordination,
                     arena,
-                    .{ .kind = .@"resume", .id = args.to, .text = args.text },
+                    .{ .kind = .@"resume", .id = args.to, .text = args.text.string },
                 ) catch |err| return failed(arena, "msg", err);
                 if (!reply.ok) return .{ .text = try arena.print(
                     "msg: {s} had ended and did not resume: {s}",
@@ -390,6 +400,21 @@ fn msg(
         .{ .id = queued.id, .state = queued.state, .text = result.text },
         .{},
     ) };
+}
+
+/// Resolve a run by ID first, then by the name of a live run. Session addresses pass through.
+fn msg_recipient(coordination: *Coordination, arena: Allocator, to: []const u8) !?[]const u8 {
+    if (std.mem.eql(u8, to, "supervisor")) return coordination.parent_of(arena);
+    if (std.mem.startsWith(u8, to, "sup:")) return to;
+    var statement = try coordination.db.prepare(
+        "SELECT id FROM run WHERE id = ?1 OR " ++
+            "(name = ?1 AND state IN ('queued', 'running', 'sleeping')) " ++
+            "ORDER BY id = ?1 DESC, created DESC LIMIT 1",
+    );
+    defer statement.finalize();
+    try statement.bind_text(1, to);
+    if (!try statement.step()) return null;
+    return try arena.dupe(u8, statement.column_text(0));
 }
 
 /// The state of a msg{} that the coordinator gives: a sent message waits in the queue.

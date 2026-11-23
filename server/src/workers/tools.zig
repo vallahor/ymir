@@ -934,7 +934,8 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
             coordinator.db,
             arena,
             args.reply,
-        )) orelse return coordinator.refuse(arena, "no call {d}", .{args.reply});
+            coordinator.caller.id,
+        )) orelse return coordinator.refuse(arena, "msg reply: no message #{d} of yours", .{args.reply});
         if (approval_like(asked.?.text)) return coordinator.refuse(
             arena,
             MSG_APPROVAL_REFUSED,
@@ -1087,11 +1088,14 @@ pub fn query_place(coordinator: Coordinator) query_module.Place {
 
 const Call = struct { sender: []const u8, text: []const u8 };
 
-/// The call row `call_id`: who asked and what.
-fn call_of(db: db_module.Db, arena: Allocator, call_id: i64) db_module.Error!?Call {
-    var statement = try db.prepare("SELECT sender, text FROM mail WHERE id = ?1 AND call = 1");
+/// The call row `call_id`, if it belongs to the caller: who asked and what.
+fn call_of(db: db_module.Db, arena: Allocator, call_id: i64, recipient: []const u8) db_module.Error!?Call {
+    var statement = try db.prepare(
+        "SELECT sender, text FROM mail WHERE id = ?1 AND call = 1 AND recipient = ?2",
+    );
     defer statement.finalize();
     try statement.bind_int(1, call_id);
+    try statement.bind_text(2, recipient);
     if (!try statement.step()) return null;
     return .{
         .sender = try arena.dupe(u8, statement.column_text(0)),
