@@ -315,7 +315,8 @@ const Screen = struct {
                 .box = command.box,
                 .role = data.role,
                 .color = payload.color,
-                .icon = data.icon,
+                // File-type artwork is not the toolbar glyph that supplies its size.
+                .icon = if (data.file_icon == null) data.icon else .none,
                 .start = start,
                 .len = @intCast(bytes.len),
             });

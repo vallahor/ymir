@@ -234,6 +234,21 @@ fn click_file_label(screen: *Screen, name: []const u8, button: ymui.event.MouseB
     return error.FileLabelMissing;
 }
 
+fn click_file_control(screen: *Screen, tag: []const u8) !void {
+    const id = screen.ctx.find_tag(tag) orelse return error.FileLabelMissing;
+    const target = screen.ctx.target_of(id) orelse return error.FileLabelMissing;
+    const visible = target.clip orelse target.box;
+    const point = visible.center();
+    if (visible.width <= 0 or visible.height <= 0) {
+        std.debug.print("File control {s}: box {any}, clip {any}\n", .{ tag, target.box, visible });
+        return error.FileLabelMissing;
+    }
+    try testing.expectEqual(.yes, screen.ctx.match_point(point, target));
+    try screen.t.push(.{ .motion = .{ .position = point } });
+    try screen.t.click(point);
+    try screen.settle();
+}
+
 fn expect_file_label(screen: *Screen, label: []const u8, shown: bool) !void {
     var buffer: [80]u8 = undefined;
     const needle = try std.mem.print(&buffer, "\"{s}\"", .{label});
@@ -242,6 +257,92 @@ fn expect_file_label(screen: *Screen, label: []const u8, shown: bool) !void {
         std.debug.print("File label {s}: expected visible={any}\n", .{ label, shown });
     }
     try testing.expectEqual(shown, found);
+}
+
+test "Markdown preview receiver: a changed file opens a drawn flowchart with two source views" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1600, .height = 1000 }, 1));
+    defer screen.deinit();
+    screen.app.files.backend = .local;
+    const patch = "@@ -1 +1 @@\n-old\n+new\n";
+    try screen.app.diff.load(&.{.{ .path = "flow.md", .patch = patch }}, "feat", "main");
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "open_0");
+    try screen.settle();
+    try testing.expectEqualStrings("flow.md", screen.app.files.wanted_path().?);
+
+    const text =
+        \\# Work flow
+        \\
+        \\```mermaid
+        \\flowchart TD
+        \\A[Start] --> B{Done?}
+        \\B -->|yes| C([Send])
+        \\C -. retry .-> A
+        \\```
+    ;
+    try screen.app.files.receive_source(gpa, text, text.len);
+    try screen.settle();
+    try expect_file_label(&screen, "Source", true);
+    try expect_file_label(&screen, "Start", true);
+    try expect_file_label(&screen, "yes", true);
+    try expect_file_label(&screen, "flowchart TD", false);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "shape polygon ") != null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), " dash=") != null);
+
+    try click_file_control(&screen, "diagram_mode");
+    try expect_file_label(&screen, "Start", false);
+    try expect_file_label(&screen, "flowchart TD", true);
+    try testing.expect(screen.ctx.find_tag("markdown_diagram") == null);
+    try click_file_control(&screen, "diagram_mode");
+    try expect_file_label(&screen, "Start", true);
+
+    try screen.t.click_tag(screen.ctx, "markdown_mode");
+    try screen.settle();
+    try expect_file_label(&screen, "Preview", true);
+    try expect_file_label(&screen, "# Work flow", true);
+    try testing.expect(screen.ctx.find_tag("file_source") != null);
+    try screen.t.click_tag(screen.ctx, "markdown_mode");
+    try screen.settle();
+    try expect_file_label(&screen, "Work flow", true);
+    try expect_file_label(&screen, "Start", true);
+    try testing.expect(screen.ctx.find_tag("file_source") == null);
+}
+
+test "Markdown preview receiver: sequence messages and notes draw; unknown fences show source" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1600, .height = 800 }, 1));
+    defer screen.deinit();
+    screen.app.files.backend = .local;
+    screen.app.diff.surface = .files;
+    try testing.expect(screen.app.files.open(.{ .path = "sequence.md" }));
+    const text =
+        \\```mermaid
+        \\sequenceDiagram
+        \\participant A as Alice
+        \\A->>B: request
+        \\loop for each item
+        \\B-->>A: received
+        \\end
+        \\Note over A,B: keep the results
+        \\B->>B: finish
+        \\```
+        \\
+        \\```mermaid
+        \\pie
+        \\```
+    ;
+    try screen.app.files.receive_source(gpa, text, text.len);
+    try screen.settle();
+    try expect_file_label(&screen, "Alice", true);
+    try expect_file_label(&screen, "request", true);
+    try expect_file_label(&screen, "received", true);
+    try expect_file_label(&screen, "loop for each item", true);
+    try expect_file_label(&screen, "keep the results", true);
+    try expect_file_label(&screen, "finish", true);
+    try expect_file_label(&screen, "pie", true);
+    try expect_file_label(&screen, "sequenceDiagram", false);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "shape polyline ") != null);
 }
 
 test "file tree receiver: shortcut, folders, filter, and project finder open real paths" {
