@@ -362,18 +362,21 @@ pub fn flush(io: *const Io, arena: Allocator, f: *File) Allocator.Error![]const 
     return "";
 }
 
+pub const SeekOrigin = enum { set, cur, end };
+pub const SEEK_ORIGINS = std.StaticStringMap(SeekOrigin).initComptime(.{
+    .{ "set", .set },
+    .{ "cur", .cur },
+    .{ "end", .end },
+});
 pub const Seek = union(enum) { pos: i64, fail: Fail, bad_whence };
 
 /// io_seek: the new position, or a failure.
-pub fn seek(f: *File, whence: []const u8, offset: i64) Seek {
-    var base: i64 = 0;
-    if (std.mem.eql(u8, whence, "set")) {
-        base = 0;
-    } else if (std.mem.eql(u8, whence, "cur")) {
-        base = @intCast(f.pos);
-    } else if (std.mem.eql(u8, whence, "end")) {
-        base = @intCast(f.data.items.len);
-    } else return .bad_whence;
+pub fn seek(f: *File, whence: ?SeekOrigin, offset: i64) Seek {
+    const base: i64 = switch (whence orelse return .bad_whence) {
+        .set => 0,
+        .cur => @intCast(f.pos),
+        .end => @intCast(f.data.items.len),
+    };
     if (f.kind != .disk) return .{ .fail = .{ .msg = "Illegal seek", .errno = ESPIPE } };
     // base is in [0, limit]: the bounds below cannot overflow
     const limit: i64 = @intCast(@max(FILE_MAX, f.data.items.len));
@@ -446,12 +449,14 @@ test "io buffers read, write and seek" {
     const id = try tmpfile(&io, arena);
     const f = io.get(id);
     try std.testing.expect(try write_disk(arena, f, "12 x\nline\n") == null);
-    try std.testing.expectEqual(@as(i64, 0), seek(f, "set", 0).pos);
+    const start = SEEK_ORIGINS.get("set");
+    try std.testing.expectEqual(@as(i64, 0), seek(f, start, 0).pos);
     try std.testing.expectEqualStrings("12", read_one(f, .number, 0).numeral);
     try std.testing.expectEqualStrings(" x", read_one(f, .line, 0).text);
     try std.testing.expectEqualStrings("line\n", read_one(f, .line_keep, 0).text);
     try std.testing.expect(read_one(f, .line, 0) == .nil);
     try std.testing.expectEqualStrings("", read_one(f, .all, 0).text);
-    try std.testing.expect(seek(f, "bad", 0) == .bad_whence);
+    const bad = SEEK_ORIGINS.get("bad");
+    try std.testing.expect(seek(f, bad, 0) == .bad_whence);
     try std.testing.expect(mode_ok("r+b") and !mode_ok("rw") and !mode_ok(""));
 }

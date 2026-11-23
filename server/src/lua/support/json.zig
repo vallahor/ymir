@@ -280,11 +280,12 @@ pub fn next_token(s: []const u8, at: *u32) Token {
         },
         'A'...'Z', 'a'...'z', '_' => blk: {
             while (end < s.len and is_alnum(s[end])) end += 1;
-            const word = s[i..end];
-            if (std.mem.eql(u8, word, "null")) break :blk .null;
-            if (std.mem.eql(u8, word, "false")) break :blk .false;
-            if (std.mem.eql(u8, word, "true")) break :blk .true;
-            break :blk .ident;
+            const keywords = std.StaticStringMap(TokenKind).initComptime(.{
+                .{ "null", .null },
+                .{ "false", .false },
+                .{ "true", .true },
+            });
+            break :blk keywords.get(s[i..end]) orelse .ident;
         },
         '-', '0'...'9' => blk: {
             if (s[i] == '-' and (end >= s.len or s[end] < '0' or s[end] > '9')) break :blk .invalid;
