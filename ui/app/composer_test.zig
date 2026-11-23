@@ -97,6 +97,185 @@ fn composer_frames(
     try expect_golden(refused_golden, t.recorded());
 }
 
+const ComposerTag = enum { prompt_card, prompt, composer_footer, attach, model, access, mic, send };
+
+fn bounds(ctx: *const Context, tag: ComposerTag) error{MissingControl}!ymui.metrics.Rect {
+    const id = ctx.find_tag(@tagName(tag)) orelse return error.MissingControl;
+    return ctx.box_of(id) orelse error.MissingControl;
+}
+
+fn expect_record(screen: *Screen, fragment: []const u8) !void {
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), fragment) != null);
+}
+
+const FIELD_FOCUS = ymui.themes.hex("#5c76a5");
+const FIELD_EDGE = ymui.themes.hex("#2e2f3e");
+
+fn expect_card_border(ctx: *const Context, color: ymui.command.Rgba, width: u16) !void {
+    const id = ctx.find_tag("prompt_card") orelse return error.MissingCard;
+    for (ctx.commands.items) |cmd| {
+        if (cmd.kind != .border or cmd.data == .none) continue;
+        if (ctx.data.items[@backingInt(cmd.data)].id != id) continue;
+        const edge = cmd.kind.border;
+        try testing.expectEqual(color, edge.color);
+        try testing.expectEqual(16, edge.radius);
+        try testing.expectEqual(ymui.command.Sides{
+            .top = width,
+            .bottom = width,
+            .left = width,
+            .right = width,
+        }, edge.width);
+        return;
+    }
+    return error.MissingBorder;
+}
+
+test "composer record: the focused line anchors the caret at both densities" {
+    for ([_]f32{ 1, 2 }) |density| {
+        var screen: Screen = .{};
+        try screen.init(pixels.with_density(density));
+        defer screen.deinit();
+        const ctx = screen.ctx;
+        const card = try bounds(ctx, .prompt_card);
+        const left = card.x + 6 + 6 / density;
+        const top = card.y + 4 + 6 / density;
+        const caret = ctx.extras.caret orelse return error.MissingCaret;
+        try testing.expectEqual(ctx.find_tag("prompt").?, ctx.caret_owner);
+        try testing.expectEqual(.bar, caret.shape);
+        // The line box anchors IME and the menu. It is not the shorter painted bar.
+        try testing.expectEqual(ymui.metrics.Rect{
+            .x = left,
+            .y = top,
+            .width = 1,
+            .height = 16,
+        }, caret.box);
+        try screen.t.write_text("X");
+        try screen.settle();
+        try testing.expectEqual(left + 8, ctx.extras.caret.?.box.x);
+        try testing.expectEqual(top, ctx.extras.caret.?.box.y);
+        var found = false;
+        for (ctx.commands.items) |cmd| {
+            if (cmd.kind != .text) continue;
+            if (!std.mem.eql(u8, ctx.event_text(cmd.kind.text.text), "X")) continue;
+            try testing.expectEqual(left, cmd.box.x);
+            try testing.expectEqual(top, cmd.box.y);
+            found = true;
+        }
+        try testing.expect(found);
+        try expect_card_border(ctx, FIELD_FOCUS, 2);
+        screen.app.focus = .timeline;
+        try screen.settle();
+        try testing.expectEqual(null, ctx.extras.caret);
+        try testing.expectEqual(card, try bounds(ctx, .prompt_card));
+        try expect_card_border(ctx, FIELD_EDGE, 1);
+    }
+}
+
+test "composer record: wrap after the last glyph that fits the editor" {
+    // The centered card is 624 points wide here. Its two text insets leave 600.
+    const frame: Metrics = .pixels(.{ .width = 902, .height = 300 }, 1);
+    var screen: Screen = .{};
+    try screen.init(frame.with_density(1));
+    defer screen.deinit();
+    const first = screen.ctx.extras.caret orelse return error.MissingCaret;
+    const word: [75]u8 = @splat('x');
+    try screen.t.paste(&word);
+    try screen.settle();
+    const last = screen.ctx.extras.caret orelse return error.MissingCaret;
+    try testing.expectEqual(first.box.y, last.box.y);
+    try testing.expectEqual(first.box.x + 600, last.box.x);
+    try screen.t.write_text("y");
+    try screen.settle();
+    const next = screen.ctx.extras.caret orelse return error.MissingCaret;
+    try testing.expectEqual(first.box.y + first.box.height, next.box.y);
+    try testing.expectEqual(first.box.x + 8, next.box.x);
+}
+
+fn expect_footer_ink(
+    ctx: *const Context,
+    control: ymui.metrics.Rect,
+    label: []const u8,
+    icon: ymui.command.Icon,
+    color: ymui.command.ColorToken,
+) !void {
+    for (ctx.commands.items) |cmd| {
+        if (cmd.kind != .text or !control.contains(cmd.box.center())) continue;
+        const data = ctx.data.items[@backingInt(cmd.data)];
+        try testing.expectEqual(color, data.color);
+        try testing.expectEqual(icon, data.icon);
+        try testing.expectEqual(control.center().y, cmd.box.center().y);
+        if (icon == .none) {
+            try testing.expectEqual(control.x + 8, cmd.box.x);
+            try testing.expectEqualStrings(label, ctx.event_text(cmd.kind.text.text));
+        } else {
+            try testing.expectEqual(control.center().x, cmd.box.center().x);
+            try testing.expectEqual(16, cmd.box.width);
+        }
+        return;
+    }
+    return error.MissingFooterInk;
+}
+
+test "composer record: align the live footer controls at both densities" {
+    for ([_]f32{ 1, 2 }) |density| {
+        var screen: Screen = .{};
+        try screen.init(pixels.with_density(density));
+        defer screen.deinit();
+        const app = &screen.app;
+        const ctx = screen.ctx;
+        try testing.expect(ctx.find_tag("model") == null);
+        app.take_setting(.{ .key = "model", .value = .{ .string = "claude-sonnet-4-5" } });
+        app.take_setting(.{ .key = "thinking", .value = .{ .string = "high" } });
+        app.take_setting(.{ .key = "mode", .value = .{ .string = "auto" } });
+        app.take_setting(.{ .key = "sandbox", .value = .{ .string = "on" } });
+        try screen.settle();
+        const card = try bounds(ctx, .prompt_card);
+        const footer = try bounds(ctx, .composer_footer);
+        const attach = try bounds(ctx, .attach);
+        const model = try bounds(ctx, .model);
+        const access = try bounds(ctx, .access);
+        const mic = try bounds(ctx, .mic);
+        const send = try bounds(ctx, .send);
+        try testing.expectEqual(card.y + 60, footer.y);
+        try testing.expectEqual(36, footer.height);
+        for ([_]ymui.metrics.Rect{ attach, model, access, mic, send }) |control| {
+            try testing.expectEqual(28, control.height);
+            try testing.expectEqual(card.y + card.height - 22, control.center().y);
+        }
+        for ([_]ymui.metrics.Rect{ attach, mic, send }) |control| {
+            try testing.expectEqual(28, control.width);
+        }
+        try testing.expectEqual(card.x + 22, attach.center().x);
+        try testing.expectEqual(5, model.x - (attach.x + attach.width));
+        try testing.expect(model.x + model.width <= access.x - 6);
+        try testing.expectEqual(1, mic.x - (access.x + access.width));
+        try testing.expectEqual(11, send.x - (mic.x + mic.width));
+        try testing.expectEqual(card.x + card.width - 22, send.center().x);
+        const name = "claude-sonnet-4-5 · high ▾";
+        const mode = "Auto · sandbox ▾";
+        try expect_footer_ink(ctx, model, name, .none, .muted);
+        try expect_footer_ink(ctx, access, mode, .none, .muted);
+        try expect_footer_ink(ctx, attach, "", .paperclip, .muted);
+        try expect_footer_ink(ctx, mic, "", .mic, .muted);
+        try expect_footer_ink(ctx, send, "", .arrow_up, .surface);
+        // The testing font has a seven-point advance for the small role.
+        try testing.expectEqual(16 + 7 * 26 + 2 / density, model.width);
+        try testing.expectEqual(16 + 7 * 16 + 2 / density, access.width);
+        try expect_record(&screen, "color=border radius=pill tag=send");
+        for ([_]ComposerTag{ .attach, .mic, .send }) |disabled| {
+            try screen.t.click_tag(ctx, @tagName(disabled));
+            try screen.settle();
+            try testing.expectEqual(app_file.Intent.none, app.take_intent());
+        }
+        app.composer.set_text("go");
+        try screen.settle();
+        try expect_record(&screen, "color=text radius=pill tag=send");
+        try screen.t.click_tag(ctx, "send");
+        try screen.settle();
+        try testing.expectEqual(app_file.Intent.submit, app.take_intent());
+    }
+}
+
 test "app composer: a growing editor leaves the footer and the bottom edge in place" {
     var screen: Screen = .{};
     try screen.init(pixels);
@@ -420,6 +599,9 @@ test "shell exclusion: draft discard, switch, Tab, click and F6 in both clients"
         try t.press_key(.tab, .{});
         try screen.settle();
         try testing.expectEqual(screen.ctx.find_tag("shell_exclude").?, screen.ctx.focus);
+        if (metrics.unit == .pixel) {
+            try expect_card_border(screen.ctx, FIELD_EDGE, 1);
+        }
         try t.press_key(.enter, .{});
         try screen.settle();
         try testing.expect(!app.composer.exclude);
