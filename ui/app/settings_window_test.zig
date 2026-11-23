@@ -66,7 +66,7 @@ const Screen = struct {
         return s.ctx.find_tag(tag) != null;
     }
 
-    fn shows(s: *const Screen, text: []const u8) bool {
+    fn shows(s: *Screen, text: []const u8) bool {
         return std.mem.find(u8, s.renderer.recorded(), text) != null;
     }
 
