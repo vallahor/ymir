@@ -295,7 +295,7 @@ fn folder(p: []const u8) bool {
 
 /// `p` covers `path` (no wildcard): equal, a folder that holds it ("dir/" or "dir/**"), or a
 /// glob that matches it.
-fn covers(p: []const u8, path: []const u8) bool {
+pub fn covers(p: []const u8, path: []const u8) bool {
     if (eql(p, path)) return true;
     if (folder(p)) return std.mem.startsWith(u8, path, p);
     if (std.mem.endsWith(u8, p, "/**")) return std.mem.startsWith(u8, path, p[0 .. p.len - 2]);

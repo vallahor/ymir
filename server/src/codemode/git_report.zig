@@ -19,7 +19,99 @@ fn check_patch(patch: []const u8) error{ReportLimit}!void {
     if (lines >= PATCH_LINES_MAX) return error.ReportLimit;
 }
 
-pub fn render(arena: Allocator, bytes: []const u8, base: ?[]const u8, hunks: bool) ![]const u8 {
+pub const FILES_MAX = 12;
+pub const LOG_MAX = 50;
+pub const FILE_LOG_FORMAT = "--format='%x09%h%x09%s' --name-only --no-color --no-show-signature";
+
+pub const CommitLog = struct {
+    pub const Commit = struct {
+        hash: []const u8,
+        subject: []const u8,
+        files: [FILES_MAX][]const u8 = undefined,
+        total_files: u32 = 0,
+    };
+
+    commits: []const Commit,
+    more: bool,
+    limit: u32,
+};
+
+/// Only a commit header starts with a literal tab: Git quotes paths with tabs,
+/// and writes each subject on the same line as its hash.
+pub fn parse_file_log(
+    arena: Allocator,
+    bytes: []const u8,
+    limit: u32,
+) (Allocator.Error || error{ InvalidReport, ReportLimit })!CommitLog {
+    std.debug.assert(limit <= LOG_MAX);
+    if (bytes.len > BYTES_MAX) return error.ReportLimit;
+    var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+    var commits: std.ArrayList(CommitLog.Commit) = .empty;
+    var more = false;
+    while (lines.next()) |line| {
+        if (line[0] == '\t') {
+            const hash, const subject = std.mem.cutScalar(u8, line[1..], '\t') orelse
+                return error.InvalidReport;
+            if (hash.len == 0) return error.InvalidReport;
+            if (commits.items.len == limit) {
+                more = true;
+                break;
+            }
+            try commits.append(arena, .{ .hash = hash, .subject = subject });
+        } else {
+            if (commits.items.len == 0) return error.InvalidReport;
+            const commit = &commits.items[commits.items.len - 1];
+            if (commit.total_files < FILES_MAX) commit.files[commit.total_files] = line;
+            commit.total_files += 1;
+        }
+    }
+    return .{ .commits = commits.items, .more = more, .limit = limit };
+}
+
+/// Append the log after the preceding report line, without a trailing newline.
+pub fn append_file_log(arena: Allocator, out: *List, log: CommitLog) Allocator.Error!void {
+    if (log.commits.len == 0) return;
+    if (log.more) try out.print(arena, "\nshown: {d} newest (log={d} shows more)", .{
+        log.commits.len, @min(LOG_MAX, log.limit * 2),
+    });
+    var with_files = false;
+    for (log.commits) |*commit| {
+        if (commit.total_files > 0) with_files = true;
+    }
+    try out.print(arena, "\ncommits[{d}]{{hash,subject{s}}}:", .{
+        log.commits.len, if (with_files) ",files" else "",
+    });
+    var cells: std.Io.Writer.Allocating = .init(arena);
+    var files: List = .empty;
+    const model_text = @import("../harness/model_text.zig");
+    for (log.commits) |*commit| {
+        cells.clearRetainingCapacity();
+        model_text.cell(&cells.writer, commit.hash) catch return error.OutOfMemory;
+        cells.writer.writeByte(',') catch return error.OutOfMemory;
+        model_text.cell(&cells.writer, commit.subject) catch return error.OutOfMemory;
+        if (with_files) {
+            files.clearRetainingCapacity();
+            for (commit.files[0..@min(FILES_MAX, commit.total_files)], 0..) |path, i| {
+                if (i > 0) try files.appendSlice(arena, ", ");
+                try files.appendSlice(arena, path);
+            }
+            if (commit.total_files > FILES_MAX) {
+                try files.print(arena, " … {d} more", .{commit.total_files - FILES_MAX});
+            }
+            cells.writer.writeByte(',') catch return error.OutOfMemory;
+            model_text.cell(&cells.writer, files.items) catch return error.OutOfMemory;
+        }
+        try out.print(arena, "\n  {s}", .{cells.written()});
+    }
+}
+
+pub fn render(
+    arena: Allocator,
+    bytes: []const u8,
+    base: ?[]const u8,
+    hunks: bool,
+    file_log: ?CommitLog,
+) ![]const u8 {
     if (bytes.len > BYTES_MAX or std.mem.count(u8, bytes, "\n") > RECORDS_MAX) {
         return error.ReportLimit;
     }
@@ -60,8 +152,11 @@ pub fn render(arena: Allocator, bytes: []const u8, base: ?[]const u8, hunks: boo
     try out.print(arena, "\nstatus: {d}{s}", .{ count, rows.items });
     rows.clearRetainingCapacity();
     count = 0;
-    var log = std.mem.tokenizeScalar(u8, sections.next() orelse return error.InvalidReport, '\n');
-    while (log.next()) |line| {
+    const log_section = sections.next() orelse return error.InvalidReport;
+    var log = std.mem.tokenizeScalar(u8, log_section, '\n');
+    if (file_log) |commits| try append_file_log(arena, &out, commits);
+    while (file_log == null) {
+        const line = log.next() orelse break;
         const hash, const subject = std.mem.cutScalar(u8, line, '\t') orelse
             return error.InvalidReport;
         var cells: std.Io.Writer.Allocating = .init(arena);
@@ -152,19 +247,19 @@ test "codemode helpers: git refuses missing report records and bounded reads" {
     const arena = owner.allocator();
     const section = BREAK ++ "\n";
     const prefix = "main\na123456\n" ++ section ++ section ++ section ++ section;
-    try t.expectError(error.IncompleteReport, render(arena, prefix, null, false));
-    try t.expectError(error.IncompleteReport, render(arena, prefix ++ END, null, true));
+    try t.expectError(error.IncompleteReport, render(arena, prefix, null, false, null));
+    try t.expectError(error.IncompleteReport, render(arena, prefix ++ END, null, true, null));
     const partial_patch = prefix ++ BREAK ++ "\ndiff --git a/f b/f\n";
-    try t.expectError(error.IncompleteReport, render(arena, partial_patch, null, true));
+    try t.expectError(error.IncompleteReport, render(arena, partial_patch, null, true, null));
     const too_large = try arena.alloc(u8, BYTES_MAX + 1);
     @memset(too_large, 'x');
-    try t.expectError(error.ReportLimit, render(arena, too_large, null, false));
+    try t.expectError(error.ReportLimit, render(arena, too_large, null, false, null));
     const records = too_large[0 .. RECORDS_MAX + 1];
     @memset(records, '\n');
-    try t.expectError(error.ReportLimit, render(arena, records, null, false));
+    try t.expectError(error.ReportLimit, render(arena, records, null, false, null));
     var patch: List = .empty;
     try patch.appendSlice(arena, prefix ++ BREAK ++ "\n");
     for (0..PATCH_LINES_MAX + 1) |_| try patch.appendSlice(arena, "+x\n");
     try patch.appendSlice(arena, END);
-    try t.expectError(error.ReportLimit, render(arena, patch.items, null, true));
+    try t.expectError(error.ReportLimit, render(arena, patch.items, null, true, null));
 }

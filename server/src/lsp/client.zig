@@ -156,7 +156,16 @@ pub const Source = enum { server, finder, none };
 /// initialize, it did not answer in time, or the call failed otherwise.
 pub const Outcome = enum { answered, unavailable, startup, timeout, failed };
 
+pub const DiagnosticBatch = struct {
+    mode: enum { pull, push },
+    received: bool = false,
+    total: u32 = 0,
+    errors: u32 = 0,
+    warnings: u32 = 0,
+};
+
 pub const Answer = struct {
+    diagnostics: ?DiagnosticBatch = null,
     /// The text a model reads.
     text: []const u8,
     items: []const Item = &.{},
@@ -2663,14 +2672,18 @@ fn render_diagnostics(
 ) Allocator.Error!Answer {
     const mode: DiagnosticReport.ModeText = .{ .report = report };
     const elapsed: Seconds = .{ .ns = elapsed_ns };
+    var batch: DiagnosticBatch = .{ .mode = if (report == .pull) .pull else .push };
     if (report == .missing) return .{
         .text = try arena.print("lsp {s}: no diagnostics of {s} ({f}, {f}; not a clean result)", .{ server, path, mode, elapsed }),
+        .diagnostics = batch,
     };
+    batch.received = true;
     const data = report.list();
     const list = if (data == .array) data.array.items else &.{};
     if (list.len == 0) return .{
         .text = try arena.print("lsp {s}: no problems in {s} ({f}, {f})", .{ server, path, mode, elapsed }),
         .source = .server,
+        .diagnostics = batch,
     };
     var diagnostics: std.MultiArrayList(Diagnostic) = .empty;
     try diagnostics.ensureTotalCapacity(arena, list.len);
@@ -2701,11 +2714,15 @@ fn render_diagnostics(
         try write_item(arena, &text, item.*);
     }
     if (count < diagnostics.len) try text.print(arena, "… {d} more\n", .{diagnostics.len - count});
+    batch.total = @intCast(diagnostics.len);
+    batch.errors = errors;
+    batch.warnings = warnings;
     return .{
         .text = std.mem.trimEnd(u8, text.items, &std.ascii.whitespace),
         .items = items,
         .truncated = count < diagnostics.len,
         .source = .server,
+        .diagnostics = batch,
     };
 }
 

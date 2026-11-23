@@ -71,10 +71,11 @@ fn exchange(
     };
     var sent = client.request(request.method, uri, .{
         .redirect_behavior = .not_allowed,
-        .headers = .{ .content_type = if (request.content_type) |value|
-            .{ .override = value }
-        else
-            .default },
+        .headers = .{
+            .content_type = if (request.content_type) |value| .{ .override = value } else .omit,
+            // Bypass the Zig 0.17.1 default writer, which corrupts an identity-only header.
+            .accept_encoding = .{ .override = "identity" },
+        },
         .extra_headers = request.headers,
         .connection = connection,
     }) catch |err| {

@@ -541,6 +541,8 @@ pub const HttpTransport = struct {
             .headers = .{
                 .authorization = .{ .override = request.authorization },
                 .content_type = .omit,
+                // Do not add a second Accept-Encoding header if the plugin supplies one.
+                .accept_encoding = .omit,
             },
             .extra_headers = extra[0..request.headers.len],
             .connection = connection,
