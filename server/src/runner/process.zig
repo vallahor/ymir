@@ -36,7 +36,7 @@ const errors = @import("../wire/errors.zig");
 const Loop = @import("../loop/loop.zig");
 const SystemClock = @import("../clock.zig").SystemClock;
 const telemetry = @import("../telemetry.zig");
-const policy_gate = @import("../policy/gate.zig");
+const PolicyGate = @import("../policy/gate.zig");
 const settings_layers = @import("../settings/layers.zig");
 const Clock = @import("../clock.zig").Clock;
 const lifeline = @import("../platform/lifeline.zig");
@@ -427,7 +427,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         session_id,
         "the session runner did not open: no account home for hard locks",
     );
-    const roots: policy_gate.Roots = .{
+    const roots: PolicyGate.Roots = .{
         .home = folders.home,
         .account_home = account_home,
         .project = root,
@@ -447,9 +447,22 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         role = role_of(run_row.agent);
         if (run_row.policy.len > 0) chain = run_row.policy;
     }
-    const policy = try policy_gate.load_settings(gpa, &loaded.stack, roots, mode_override, role, chain);
+    const policy = try PolicyGate.load_settings(
+        gpa,
+        &loaded.stack,
+        roots,
+        mode_override,
+        role,
+        chain,
+    );
     // A worker has nobody to ask: its asks are refusals.
-    var gate: policy_gate.PolicyGate = .init(gpa, io, policy, if (worker_run != null) .worker else .main, system_clock.clock());
+    var gate: PolicyGate = .init(
+        gpa,
+        io,
+        policy,
+        if (worker_run != null) .worker else .main,
+        system_clock.clock(),
+    );
     defer gate.deinit();
     gate.roots = roots;
     gate.mode_override = mode_override;
@@ -1329,7 +1342,7 @@ const TrustFeed = struct {
 };
 
 const PolicyFeed = struct {
-    gate: *policy_gate.PolicyGate,
+    gate: *PolicyGate,
     models: *Models,
     section_on: bool,
     /// The Claude Code agent of a claude-code session: it gets the new settings and mode too.
@@ -2433,7 +2446,13 @@ test "runner process: the policy feed puts a new policy in the gate and in the l
     try models.agent().select_model("fake/m1");
     try testing.expect(models.native_ready);
     const Policy = @import("../policy/layers.zig").Policy;
-    var gate: policy_gate.PolicyGate = .init(testing.allocator, testing.io, try Policy.load(testing.allocator, &.{}, .{}), .main, clock.clock());
+    var gate: PolicyGate = .init(
+        testing.allocator,
+        testing.io,
+        try Policy.load(testing.allocator, &.{}, .{}),
+        .main,
+        clock.clock(),
+    );
     defer gate.deinit();
     var feed: PolicyFeed = .{ .gate = &gate, .models = &models, .section_on = true };
     const rules_before = gate.policy.rules.len;
@@ -2916,8 +2935,13 @@ test "runner process: a session's bash call runs in the sandbox and its network 
     var stack = settings_layers.empty_stack();
     stack.set(.global, .{ .members = &.{.{ .key = "net_allow", .value = try std.fmt.allocPrint(arena, "[\"127.0.0.1:{d}\"]", .{port}) }} });
     stack.set(.session, .{ .members = &.{.{ .key = "policy", .value = try std.fmt.allocPrint(arena, "{{\"rules\":[{{\"deny\":\"file.write {s}/locked/**\"}}]}}", .{root}) }} });
-    const roots: policy_gate.Roots = .{ .home = home, .project = root, .workspace = root, .tmp = base };
-    var policy = try policy_gate.load_settings(gpa, &stack, roots, null, .main, null);
+    const roots: PolicyGate.Roots = .{
+        .home = home,
+        .project = root,
+        .workspace = root,
+        .tmp = base,
+    };
+    var policy = try PolicyGate.load_settings(gpa, &stack, roots, null, .main, null);
     defer policy.deinit();
 
     var session_tools: SessionTools = undefined;
@@ -3009,8 +3033,13 @@ test "runner process: one codemode call runs scout, read outline and lsp through
     const home = try std.fs.path.join(arena, &.{ base, "home" });
 
     var stack = settings_layers.empty_stack();
-    const roots: policy_gate.Roots = .{ .home = home, .project = root, .workspace = root, .tmp = base };
-    var policy = try policy_gate.load_settings(gpa, &stack, roots, null, .main, null);
+    const roots: PolicyGate.Roots = .{
+        .home = home,
+        .project = root,
+        .workspace = root,
+        .tmp = base,
+    };
+    var policy = try PolicyGate.load_settings(gpa, &stack, roots, null, .main, null);
     defer policy.deinit();
     var session_tools: SessionTools = undefined;
     try session_tools.start(gpa, io, system_clock.clock(), arena, .{
@@ -3145,8 +3174,13 @@ test "runner process: a worker's first prompt carries the start evidence; its fi
     const home = try std.fs.path.join(arena, &.{ base, "home" });
 
     var stack = settings_layers.empty_stack();
-    const roots: policy_gate.Roots = .{ .home = home, .project = root, .workspace = root, .tmp = base };
-    var policy = try policy_gate.load_settings(gpa, &stack, roots, null, .main, null);
+    const roots: PolicyGate.Roots = .{
+        .home = home,
+        .project = root,
+        .workspace = root,
+        .tmp = base,
+    };
+    var policy = try PolicyGate.load_settings(gpa, &stack, roots, null, .main, null);
     defer policy.deinit();
     var session_tools: SessionTools = undefined;
     try session_tools.start(gpa, io, system_clock.clock(), arena, .{
@@ -3284,8 +3318,13 @@ const CoordinationRig = struct {
         const fake = @import("../providers/fake.zig");
         const arena = rig.arena_state.allocator();
         var stack = settings_layers.empty_stack();
-        const roots: policy_gate.Roots = .{ .home = rig.home, .project = rig.root, .workspace = rig.root, .tmp = rig.base };
-        var policy = try policy_gate.load_settings(gpa, &stack, roots, null, .worker, null);
+        const roots: PolicyGate.Roots = .{
+            .home = rig.home,
+            .project = rig.root,
+            .workspace = rig.root,
+            .tmp = rig.base,
+        };
+        var policy = try PolicyGate.load_settings(gpa, &stack, roots, null, .worker, null);
         defer policy.deinit();
         var session_tools: SessionTools = undefined;
         try session_tools.start(gpa, io, rig.system_clock.clock(), arena, .{
@@ -3977,9 +4016,14 @@ fn run_policy_call(
         .{ .key = "policy", .value = policy },
         .{ .key = "sandbox", .value = "\"off\"" },
     } });
-    const roots: policy_gate.Roots = .{ .home = home, .project = root, .workspace = root, .tmp = base };
-    const loaded = try policy_gate.load_settings(gpa, &stack, roots, call.mode, .main, null);
-    var gate: policy_gate.PolicyGate = .init(gpa, io, loaded, .main, system_clock.clock());
+    const roots: PolicyGate.Roots = .{
+        .home = home,
+        .project = root,
+        .workspace = root,
+        .tmp = base,
+    };
+    const loaded = try PolicyGate.load_settings(gpa, &stack, roots, call.mode, .main, null);
+    var gate: PolicyGate = .init(gpa, io, loaded, .main, system_clock.clock());
     defer gate.deinit();
     gate.roots = roots;
     // The audit rows go to the session database, as in a session runner.

@@ -15,7 +15,7 @@ const test_options = @import("test_options");
 const plugin_descriptor = @import("../plugin/descriptor.zig");
 const plugin_registry = @import("../plugin/registry.zig");
 const plugin_host = @import("../plugin/host.zig");
-const PolicyGate = @import("../policy/gate.zig").PolicyGate;
+const PolicyGate = @import("../policy/gate.zig");
 const policy_layers = @import("../policy/layers.zig");
 const workers_db = @import("../workers/db.zig");
 

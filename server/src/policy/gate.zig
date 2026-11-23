@@ -3,6 +3,8 @@
 //! the user's card (main session) or goes up the worker's chain (`approval.zig`); with no
 //! chain to ask, a worker's ask is a deny with the rule's reason.
 
+const PolicyGate = @This();
+
 const std = @import("std");
 const assert = std.debug.assert;
 const action = @import("action.zig");
@@ -21,6 +23,38 @@ const Clock = @import("../clock.zig").Clock;
 const Policy = layers.Policy;
 pub const Roots = action.Roots;
 
+gpa: std.mem.Allocator,
+io: std.Io,
+/// Held by a check (the agent's thread), a grant and a swap of the policy (the runner's
+/// thread).
+mutex: std.Io.Mutex = .init,
+policy: Policy,
+/// The roots and the mode override that `swap_settings` builds a new policy with.
+roots: Roots = .{},
+mode_override: ?layers.Mode = null,
+/// The worker chain's policy text that `swap_settings` keeps; null: none.
+chain: ?[]const u8 = null,
+session: check_module.Session,
+clock: Clock,
+/// The session database for the audit rows; null: no audit.
+db: ?sqlite.Db = null,
+/// The worker id of the audit rows; empty for the main session.
+run: []const u8 = "",
+resolver: check_module.Resolver = .{},
+/// The asked actions the user allowed for the session or the project (`policy_grants`
+/// entries, `<kind> <target>`), each once, at most `check_module.GRANTS_MAX`. The list and
+/// its strings live in `grant_arena`.
+granted: std.ArrayList([]const u8) = .empty,
+grant_arena: std.heap.ArenaAllocator,
+/// The texts of the last check.
+arena: std.heap.ArenaAllocator,
+/// The rules this session refused by: the first refusal by a rule gets the guide line.
+guide: section.Guide = .{},
+/// The guide line is on (`YMIR_POLICY_SECTION` is not 0).
+guide_on: bool = true,
+/// A worker's asks go up its chain; null: they are denies.
+asker: ?Asker = null,
+
 /// The refusal when the check itself fails: nothing runs without a decision.
 pub const OUT_OF_MEMORY_TEXT = "Blocked: the policy check ran out of memory, so the call is refused.";
 
@@ -31,330 +65,433 @@ pub const Asker = struct {
     unattended: approval.Unattended = .deny,
 };
 
-pub const PolicyGate = struct {
+/// Takes `policy`; `deinit` frees it.
+pub fn init(
     gpa: std.mem.Allocator,
     io: std.Io,
-    /// Held by a check (the agent's thread), a grant and a swap of the policy (the runner's
-    /// thread).
-    mutex: std.Io.Mutex = .init,
     policy: Policy,
-    /// The roots and the mode override that `swap_settings` builds a new policy with.
-    roots: Roots = .{},
-    mode_override: ?layers.Mode = null,
-    /// The worker chain's policy text that `swap_settings` keeps; null: none.
-    chain: ?[]const u8 = null,
     session: check_module.Session,
     clock: Clock,
-    /// The session database for the audit rows; null: no audit.
-    db: ?sqlite.Db = null,
-    /// The worker id of the audit rows; empty for the main session.
-    run: []const u8 = "",
-    resolver: check_module.Resolver = .{},
-    /// The asked actions the user allowed for the session or the project (`policy_grants`
-    /// entries, `<kind> <target>`), each once, at most `check_module.GRANTS_MAX`. The list and
-    /// its strings live in `grant_arena`.
-    granted: std.ArrayList([]const u8) = .empty,
-    grant_arena: std.heap.ArenaAllocator,
-    /// The texts of the last check.
-    arena: std.heap.ArenaAllocator,
-    /// The rules this session refused by: the first refusal by a rule gets the guide line.
-    guide: section.Guide = .{},
-    /// The guide line is on (`YMIR_POLICY_SECTION` is not 0).
-    guide_on: bool = true,
-    /// A worker's asks go up its chain; null: they are denies.
-    asker: ?Asker = null,
+) PolicyGate {
+    return .{
+        .gpa = gpa,
+        .io = io,
+        .policy = policy,
+        .session = session,
+        .clock = clock,
+        .resolver = .{ .io = io },
+        .grant_arena = .init(gpa),
+        .arena = .init(gpa),
+    };
+}
 
-    /// Takes `policy`; `deinit` frees it.
-    pub fn init(gpa: std.mem.Allocator, io: std.Io, policy: Policy, session: check_module.Session, clock: Clock) PolicyGate {
+pub fn deinit(gate: *PolicyGate) void {
+    gate.arena.deinit();
+    gate.grant_arena.deinit();
+    gate.policy.deinit();
+    gate.* = undefined;
+}
+
+pub fn agent_gate(gate: *PolicyGate) agent_module.Gate {
+    return .{ .context = gate, .check_fn = check_call };
+}
+
+/// The gate of the user's own shell lines: a refusal has no guide line, which is for the
+/// model.
+pub fn user_gate(gate: *PolicyGate) agent_module.Gate {
+    return .{ .context = gate, .check_fn = check_user };
+}
+
+/// Adds one grant for the next checks. At `GRANTS_MAX` the grant is not kept: the action
+/// keeps asking, the safe side.
+pub fn grant(gate: *PolicyGate, entry: []const u8) std.mem.Allocator.Error!void {
+    gate.mutex.lockUncancelable(gate.io);
+    defer gate.mutex.unlock(gate.io);
+    for (gate.granted.items) |item| {
+        if (std.mem.eql(u8, item, entry)) return;
+    }
+    if (gate.granted.items.len >= check_module.GRANTS_MAX) return;
+    const arena = gate.grant_arena.allocator();
+    try gate.granted.ensureUnusedCapacity(arena, 1);
+    gate.granted.appendAssumeCapacity(try arena.dupe(u8, entry));
+}
+
+/// The seam the runner gives a session or project answer to.
+pub fn grant_sink(gate: *PolicyGate) agent_module.GrantSink {
+    return .{ .context = gate, .grant_fn = grant_entry };
+}
+
+fn grant_entry(context: ?*anyopaque, entry: []const u8) std.mem.Allocator.Error!void {
+    const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
+    return gate.grant(entry);
+}
+
+/// The seam the runner gives each new set of settings in force to.
+pub fn policy_sink(gate: *PolicyGate) agent_module.PolicySink {
+    return .{ .context = gate, .swap_fn = swap_entry };
+}
+
+fn swap_entry(
+    context: ?*anyopaque,
+    stack: *const settings_layers.Stack,
+    mode_written: bool,
+) std.mem.Allocator.Error!void {
+    const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
+    return gate.swap_settings(stack, mode_written);
+}
+
+/// Builds the policy of `stack` first, then puts it in force at once: the next check meets
+/// the new rules and the new mode. Out of memory keeps the old one.
+pub fn swap_settings(
+    gate: *PolicyGate,
+    stack: *const settings_layers.Stack,
+    mode_written: bool,
+) std.mem.Allocator.Error!void {
+    gate.put(try gate.build(stack, mode_written), mode_written);
+}
+
+/// The policy of `stack` with the gate's roots, mode override and role; nothing in force
+/// changes. The caller owns it. `mode_written`: the `mode` setting comes before the
+/// override.
+pub fn build(
+    gate: *PolicyGate,
+    stack: *const settings_layers.Stack,
+    mode_written: bool,
+) std.mem.Allocator.Error!Policy {
+    return load_settings(
+        gate.gpa,
+        stack,
+        gate.roots,
+        if (mode_written) null else gate.mode_override,
+        gate.policy.role,
+        gate.chain,
+    );
+}
+
+/// Puts `policy` in force at once and frees the old one. `mode_written`: the override of
+/// the start no longer holds, so a later set keeps the `mode` setting.
+pub fn put(gate: *PolicyGate, policy: Policy, mode_written: bool) void {
+    if (mode_written) gate.mode_override = null;
+    var next = policy;
+    gate.mutex.lockUncancelable(gate.io);
+    std.mem.swap(Policy, &gate.policy, &next);
+    gate.mutex.unlock(gate.io);
+    next.deinit();
+}
+
+/// True when a policy layer has rules or does not parse; the floor does not count.
+pub fn layered(gate: *PolicyGate) bool {
+    gate.mutex.lockUncancelable(gate.io);
+    defer gate.mutex.unlock(gate.io);
+    for (action.TEXT_LAYERS) |layer| {
+        if (gate.policy.ranges.get(layer).count > 0 or gate.policy.closed.contains(layer))
+            return true;
+    }
+    return false;
+}
+
+/// The pre-run check of a script's literal calls: the refusal text, or "" when the script
+/// may run. Each refused call writes one audit row with `call_id`.
+pub fn prerun(
+    gate: *PolicyGate,
+    arena: std.mem.Allocator,
+    calls: []const prerun_module.LiteralCall,
+    call_id: []const u8,
+) std.mem.Allocator.Error![]const u8 {
+    gate.mutex.lockUncancelable(gate.io);
+    defer gate.mutex.unlock(gate.io);
+    const list: check_module.GrantList = .{ .items = gate.granted.items };
+    const result = try prerun_module.prerun(
+        arena,
+        gate.io,
+        &gate.policy,
+        calls,
+        gate.session,
+        gate.resolver,
+        list.grants(),
+        call_id,
+    );
+    if (gate.db) |db| _ = prerun_module.write_audit(
+        db,
+        arena,
+        &result,
+        gate.clock.wall_ms(),
+        gate.run,
+    ) catch 0;
+    return result.text;
+}
+
+fn check_call(context: ?*anyopaque, call: agent_module.ToolCall) agent_module.GateResult {
+    const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
+    return gate.decide(call, .model) catch .{ .deny = OUT_OF_MEMORY_TEXT };
+}
+
+fn check_user(context: ?*anyopaque, call: agent_module.ToolCall) agent_module.GateResult {
+    const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
+    return gate.decide(call, .user) catch .{ .deny = OUT_OF_MEMORY_TEXT };
+}
+
+/// Who made the call: a refusal of the model's call may get the guide line.
+pub const Caller = enum { model, user };
+
+/// A worker's ask on its way up: the request, its audit row, the question and the wait.
+const Up = struct {
+    body: approval.Body,
+    audit_id: i64,
+    question: []const u8,
+    timeout_s: u32,
+    /// The stop of the asking turn: a stop ends the wait at once, as a deny.
+    stop: ?*const std.atomic.Value(bool),
+};
+
+const Decided = union(enum) {
+    result: agent_module.GateResult,
+    up: Up,
+};
+
+/// The decision on one call; the texts are valid until the next call. A worker's ask
+/// waits for its chain's answer without the gate's lock.
+pub fn decide(
+    gate: *PolicyGate,
+    tool_call: agent_module.ToolCall,
+    caller: Caller,
+) std.mem.Allocator.Error!agent_module.GateResult {
+    var scratch_state: std.heap.ArenaAllocator = .init(gate.gpa);
+    defer scratch_state.deinit();
+    gate.mutex.lockUncancelable(gate.io);
+    const decided = gate.decide_locked(scratch_state.allocator(), tool_call, caller);
+    gate.mutex.unlock(gate.io);
+    return switch (try decided) {
+        .result => |result| result,
+        .up => |up| gate.ask_up(scratch_state.allocator(), up),
+    };
+}
+
+fn decide_locked(
+    gate: *PolicyGate,
+    scratch: std.mem.Allocator,
+    tool_call: agent_module.ToolCall,
+    caller: Caller,
+) std.mem.Allocator.Error!Decided {
+    _ = gate.arena.reset(.retain_capacity);
+    const arena = gate.arena.allocator();
+    const call: check_module.Call = .{
+        .tool = tool_call.name,
+        .args = tool_call.args,
+        .id = tool_call.id,
+    };
+    const list: check_module.GrantList = .{ .items = gate.granted.items };
+    const outcome = try check_module.check_call(
+        arena,
+        gate.io,
+        &gate.policy,
+        call,
+        gate.session,
+        gate.resolver,
+        list.grants(),
+    );
+    if (outcome.decision == .allow) return .{ .result = .allow };
+    if (outcome.verdict.layer == .inline_code) {
+        // Its own text names what to use instead: no guide line, the same for the user.
+        _ = try gate.write_audit(arena, call, &outcome);
+        return .{ .result = .{ .deny = outcome.text } };
+    }
+    if (gate.session == .worker and gate.asker != null and outcome.decision == .deny and
+        outcome.verdict.decision == .ask)
+    {
+        // The ask goes up: its audit row is an ask that the chain's answer closes.
+        var as_ask = outcome;
+        as_ask.decision = .ask;
         return .{
-            .gpa = gpa,
-            .io = io,
-            .policy = policy,
-            .session = session,
-            .clock = clock,
-            .resolver = .{ .io = io },
-            .grant_arena = .init(gpa),
-            .arena = .init(gpa),
+            .up = try up_of(
+                scratch,
+                tool_call,
+                &outcome,
+                try gate.write_audit(arena, call, &as_ask),
+                gate.policy.ask_timeout_s,
+            ),
         };
     }
-
-    pub fn deinit(gate: *PolicyGate) void {
-        gate.arena.deinit();
-        gate.grant_arena.deinit();
-        gate.policy.deinit();
-        gate.* = undefined;
+    const audit_id = try gate.write_audit(arena, call, &outcome);
+    if (outcome.decision == .deny) return .{ .result = .{ .deny = switch (caller) {
+        .model => try gate.guided(arena, &outcome),
+        .user => outcome.text,
+    } } };
+    assert(gate.session == .main);
+    assert(outcome.verdicts.len == outcome.actions.len);
+    var asked: std.ArrayList(u8) = .empty;
+    var asked_count: u32 = 0;
+    for (outcome.actions, outcome.verdicts) |item, verdict| {
+        if (verdict.decision != .ask) continue;
+        if (asked_count >= check_module.GRANTS_MAX) break;
+        asked_count += 1;
+        try asked.appendSlice(arena, action.kind_word(item.kind));
+        try asked.append(arena, ' ');
+        try asked.appendSlice(arena, item.target);
+        try asked.append(arena, 0);
     }
-
-    pub fn agent_gate(gate: *PolicyGate) agent_module.Gate {
-        return .{ .context = gate, .check_fn = check_call };
-    }
-
-    /// The gate of the user's own shell lines: a refusal has no guide line, which is for the
-    /// model.
-    pub fn user_gate(gate: *PolicyGate) agent_module.Gate {
-        return .{ .context = gate, .check_fn = check_user };
-    }
-
-    /// Adds one grant for the next checks. At `GRANTS_MAX` the grant is not kept: the action
-    /// keeps asking, the safe side.
-    pub fn grant(gate: *PolicyGate, entry: []const u8) std.mem.Allocator.Error!void {
-        gate.mutex.lockUncancelable(gate.io);
-        defer gate.mutex.unlock(gate.io);
-        for (gate.granted.items) |item| {
-            if (std.mem.eql(u8, item, entry)) return;
-        }
-        if (gate.granted.items.len >= check_module.GRANTS_MAX) return;
-        const arena = gate.grant_arena.allocator();
-        try gate.granted.ensureUnusedCapacity(arena, 1);
-        gate.granted.appendAssumeCapacity(try arena.dupe(u8, entry));
-    }
-
-    /// The seam the runner gives a session or project answer to.
-    pub fn grant_sink(gate: *PolicyGate) agent_module.GrantSink {
-        return .{ .context = gate, .grant_fn = grant_entry };
-    }
-
-    fn grant_entry(context: ?*anyopaque, entry: []const u8) std.mem.Allocator.Error!void {
-        const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
-        return gate.grant(entry);
-    }
-
-    /// The seam the runner gives each new set of settings in force to.
-    pub fn policy_sink(gate: *PolicyGate) agent_module.PolicySink {
-        return .{ .context = gate, .swap_fn = swap_entry };
-    }
-
-    fn swap_entry(context: ?*anyopaque, stack: *const settings_layers.Stack, mode_written: bool) std.mem.Allocator.Error!void {
-        const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
-        return gate.swap_settings(stack, mode_written);
-    }
-
-    /// Builds the policy of `stack` first, then puts it in force at once: the next check meets
-    /// the new rules and the new mode. Out of memory keeps the old one.
-    pub fn swap_settings(gate: *PolicyGate, stack: *const settings_layers.Stack, mode_written: bool) std.mem.Allocator.Error!void {
-        gate.put(try gate.build(stack, mode_written), mode_written);
-    }
-
-    /// The policy of `stack` with the gate's roots, mode override and role; nothing in force
-    /// changes. The caller owns it. `mode_written`: the `mode` setting comes before the
-    /// override.
-    pub fn build(gate: *PolicyGate, stack: *const settings_layers.Stack, mode_written: bool) std.mem.Allocator.Error!Policy {
-        return load_settings(gate.gpa, stack, gate.roots, if (mode_written) null else gate.mode_override, gate.policy.role, gate.chain);
-    }
-
-    /// Puts `policy` in force at once and frees the old one. `mode_written`: the override of
-    /// the start no longer holds, so a later set keeps the `mode` setting.
-    pub fn put(gate: *PolicyGate, policy: Policy, mode_written: bool) void {
-        if (mode_written) gate.mode_override = null;
-        var next = policy;
-        gate.mutex.lockUncancelable(gate.io);
-        std.mem.swap(Policy, &gate.policy, &next);
-        gate.mutex.unlock(gate.io);
-        next.deinit();
-    }
-
-    /// True when a policy layer has rules or does not parse; the floor does not count.
-    pub fn layered(gate: *PolicyGate) bool {
-        gate.mutex.lockUncancelable(gate.io);
-        defer gate.mutex.unlock(gate.io);
-        for (action.TEXT_LAYERS) |layer| {
-            if (gate.policy.ranges.get(layer).count > 0 or gate.policy.closed.contains(layer)) return true;
-        }
-        return false;
-    }
-
-    /// The pre-run check of a script's literal calls: the refusal text, or "" when the script
-    /// may run. Each refused call writes one audit row with `call_id`.
-    pub fn prerun(gate: *PolicyGate, arena: std.mem.Allocator, calls: []const prerun_module.LiteralCall, call_id: []const u8) std.mem.Allocator.Error![]const u8 {
-        gate.mutex.lockUncancelable(gate.io);
-        defer gate.mutex.unlock(gate.io);
-        const list: check_module.GrantList = .{ .items = gate.granted.items };
-        const result = try prerun_module.prerun(
+    // The mode's ask is a card with once and deny; a rule's ask names its layer and rule.
+    const policy_line = if (outcome.verdict.layer == .mode)
+        ""
+    else
+        try std.fmt.allocPrint(
             arena,
-            gate.io,
-            &gate.policy,
-            calls,
-            gate.session,
-            gate.resolver,
-            list.grants(),
-            call_id,
+            "The {s} policy asks: {s}",
+            .{ action.layer_name(outcome.verdict.layer), outcome.verdict.rule },
         );
-        if (gate.db) |db| _ = prerun_module.write_audit(db, arena, &result, gate.clock.wall_ms(), gate.run) catch 0;
-        return result.text;
-    }
+    return .{ .result = .{ .ask = .{
+        .call_id = tool_call.id,
+        .tool = tool_call.name,
+        .what = try what_of(arena, tool_call.args),
+        .policy = policy_line,
+        .audit_id = audit_id,
+        .asked = asked.items,
+    } } };
+}
 
-    fn check_call(context: ?*anyopaque, call: agent_module.ToolCall) agent_module.GateResult {
-        const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
-        return gate.decide(call, .model) catch .{ .deny = OUT_OF_MEMORY_TEXT };
-    }
-
-    fn check_user(context: ?*anyopaque, call: agent_module.ToolCall) agent_module.GateResult {
-        const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
-        return gate.decide(call, .user) catch .{ .deny = OUT_OF_MEMORY_TEXT };
-    }
-
-    /// Who made the call: a refusal of the model's call may get the guide line.
-    pub const Caller = enum { model, user };
-
-    /// A worker's ask on its way up: the request, its audit row, the question and the wait.
-    const Up = struct {
-        body: approval.Body,
-        audit_id: i64,
-        question: []const u8,
-        timeout_s: u32,
-        /// The stop of the asking turn: a stop ends the wait at once, as a deny.
-        stop: ?*const std.atomic.Value(bool),
+/// Posts the ask for the worker's parent and waits for the answer: allow runs the call,
+/// anything else is a deny that names who answered. The audit row gets the answer.
+fn ask_up(
+    gate: *PolicyGate,
+    scratch: std.mem.Allocator,
+    up: Up,
+) std.mem.Allocator.Error!agent_module.GateResult {
+    const asker = gate.asker.?;
+    var nonce_buffer: [approval.NONCE_HEX_BYTES]u8 = undefined;
+    const nonce = approval.nonce_new(gate.io, &nonce_buffer);
+    const got = gate.ask_wait(scratch, asker, up, nonce) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => |rest| failed: {
+            std.log.warn("policy: the approval of call {s} failed: {t}", .{ up.body.call, rest });
+            break :failed approval.Reply{
+                .answer = .deny,
+                .by = approval.BY_POLICY,
+                .note = "the approval table failed",
+            };
+        },
     };
-
-    const Decided = union(enum) {
-        result: agent_module.GateResult,
-        up: Up,
+    if (up.audit_id != 0) if (gate.db) |db| {
+        audit.write_answer(
+            db,
+            up.audit_id,
+            got.answer,
+            got.by,
+            gate.clock.wall_ms(),
+        ) catch |err| std.log.warn("policy: the audit answer was not written: {t}", .{err});
     };
+    if (got.allowed()) return .allow;
+    gate.mutex.lockUncancelable(gate.io);
+    defer gate.mutex.unlock(gate.io);
+    return .{ .deny = try up_text(gate.arena.allocator(), up.question, got) };
+}
 
-    /// The decision on one call; the texts are valid until the next call. A worker's ask
-    /// waits for its chain's answer without the gate's lock.
-    pub fn decide(gate: *PolicyGate, tool_call: agent_module.ToolCall, caller: Caller) std.mem.Allocator.Error!agent_module.GateResult {
-        var scratch_state: std.heap.ArenaAllocator = .init(gate.gpa);
-        defer scratch_state.deinit();
-        gate.mutex.lockUncancelable(gate.io);
-        const decided = gate.decide_locked(scratch_state.allocator(), tool_call, caller);
-        gate.mutex.unlock(gate.io);
-        return switch (try decided) {
-            .result => |result| result,
-            .up => |up| gate.ask_up(scratch_state.allocator(), up),
-        };
-    }
-
-    fn decide_locked(gate: *PolicyGate, scratch: std.mem.Allocator, tool_call: agent_module.ToolCall, caller: Caller) std.mem.Allocator.Error!Decided {
-        _ = gate.arena.reset(.retain_capacity);
-        const arena = gate.arena.allocator();
-        const call: check_module.Call = .{ .tool = tool_call.name, .args = tool_call.args, .id = tool_call.id };
-        const list: check_module.GrantList = .{ .items = gate.granted.items };
-        const outcome = try check_module.check_call(
-            arena,
+fn ask_wait(
+    gate: *PolicyGate,
+    scratch: std.mem.Allocator,
+    asker: Asker,
+    up: Up,
+    nonce: []const u8,
+) approval.Error!approval.Reply {
+    return switch (try approval.begin(
+        asker.db,
+        scratch,
+        gate.clock.wall_ms(),
+        gate.run,
+        nonce,
+        up.body,
+        asker.unattended,
+    )) {
+        .answered => |got| got,
+        .posted => |id| approval.settle(
+            asker.db,
+            scratch,
             gate.io,
-            &gate.policy,
-            call,
-            gate.session,
-            gate.resolver,
-            list.grants(),
-        );
-        if (outcome.decision == .allow) return .{ .result = .allow };
-        if (outcome.verdict.layer == .inline_code) {
-            // Its own text names what to use instead: no guide line, the same for the user.
-            _ = try gate.write_audit(arena, call, &outcome);
-            return .{ .result = .{ .deny = outcome.text } };
-        }
-        if (gate.session == .worker and gate.asker != null and outcome.decision == .deny and outcome.verdict.decision == .ask) {
-            // The ask goes up: its audit row is an ask that the chain's answer closes.
-            var as_ask = outcome;
-            as_ask.decision = .ask;
-            return .{ .up = try up_of(scratch, tool_call, &outcome, try gate.write_audit(arena, call, &as_ask), gate.policy.ask_timeout_s) };
-        }
-        const audit_id = try gate.write_audit(arena, call, &outcome);
-        if (outcome.decision == .deny) return .{ .result = .{ .deny = switch (caller) {
-            .model => try gate.guided(arena, &outcome),
-            .user => outcome.text,
-        } } };
-        assert(gate.session == .main);
-        assert(outcome.verdicts.len == outcome.actions.len);
-        var asked: std.ArrayList(u8) = .empty;
-        var asked_count: u32 = 0;
-        for (outcome.actions, outcome.verdicts) |item, verdict| {
-            if (verdict.decision != .ask) continue;
-            if (asked_count >= check_module.GRANTS_MAX) break;
-            asked_count += 1;
-            try asked.appendSlice(arena, action.kind_word(item.kind));
-            try asked.append(arena, ' ');
-            try asked.appendSlice(arena, item.target);
-            try asked.append(arena, 0);
-        }
-        // The mode's ask is a card with once and deny; a rule's ask names its layer and rule.
-        const policy_line = if (outcome.verdict.layer == .mode)
-            ""
-        else
-            try std.fmt.allocPrint(arena, "The {s} policy asks: {s}", .{ action.layer_name(outcome.verdict.layer), outcome.verdict.rule });
-        return .{ .result = .{ .ask = .{
-            .call_id = tool_call.id,
-            .tool = tool_call.name,
-            .what = try what_of(arena, tool_call.args),
-            .policy = policy_line,
-            .audit_id = audit_id,
-            .asked = asked.items,
-        } } };
-    }
-
-    /// Posts the ask for the worker's parent and waits for the answer: allow runs the call,
-    /// anything else is a deny that names who answered. The audit row gets the answer.
-    fn ask_up(gate: *PolicyGate, scratch: std.mem.Allocator, up: Up) std.mem.Allocator.Error!agent_module.GateResult {
-        const asker = gate.asker.?;
-        var nonce_buffer: [approval.NONCE_HEX_BYTES]u8 = undefined;
-        const nonce = approval.nonce_new(gate.io, &nonce_buffer);
-        const got = gate.ask_wait(scratch, asker, up, nonce) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => |rest| failed: {
-                std.log.warn("policy: the approval of call {s} failed: {t}", .{ up.body.call, rest });
-                break :failed approval.Reply{ .answer = .deny, .by = approval.BY_POLICY, .note = "the approval table failed" };
-            },
-        };
-        if (up.audit_id != 0) if (gate.db) |db| {
-            audit.write_answer(db, up.audit_id, got.answer, got.by, gate.clock.wall_ms()) catch |err| std.log.warn("policy: the audit answer was not written: {t}", .{err});
-        };
-        if (got.allowed()) return .allow;
-        gate.mutex.lockUncancelable(gate.io);
-        defer gate.mutex.unlock(gate.io);
-        return .{ .deny = try up_text(gate.arena.allocator(), up.question, got) };
-    }
-
-    fn ask_wait(gate: *PolicyGate, scratch: std.mem.Allocator, asker: Asker, up: Up, nonce: []const u8) approval.Error!approval.Reply {
-        return switch (try approval.begin(asker.db, scratch, gate.clock.wall_ms(), gate.run, nonce, up.body, asker.unattended)) {
-            .answered => |got| got,
-            .posted => |id| approval.settle(asker.db, scratch, gate.io, gate.clock, id, gate.run, nonce, .{
+            gate.clock,
+            id,
+            gate.run,
+            nonce,
+            .{
                 .unattended = asker.unattended,
                 .timeout_ms = @as(u64, up.timeout_s) * std.time.ms_per_s,
-            }, up.stop),
-        };
-    }
+            },
+            up.stop,
+        ),
+    };
+}
 
-    /// The seam a holder's runner serves its worker approvals through: this gate's policy
-    /// and grants answer them.
-    pub fn approval_server(gate: *PolicyGate) approval.Server {
-        return .{ .context = gate, .serve_fn = serve_held };
-    }
+/// The seam a holder's runner serves its worker approvals through: this gate's policy
+/// and grants answer them.
+pub fn approval_server(gate: *PolicyGate) approval.Server {
+    return .{ .context = gate, .serve_fn = serve_held };
+}
 
-    fn serve_held(context: ?*anyopaque, db: sqlite.Db, arena: std.mem.Allocator, now_ms: i64, holder: []const u8, parent: []const u8) approval.Error![]approval.ForUser {
-        const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
-        gate.mutex.lockUncancelable(gate.io);
-        defer gate.mutex.unlock(gate.io);
-        const list: check_module.GrantList = .{ .items = gate.granted.items };
-        const rows = try approval.serve(db, arena, now_ms, .{ .id = holder, .parent = parent, .policy = &gate.policy, .grants = list.grants() });
-        // The rule texts live in the policy, which a swap frees: the card gets copies.
-        for (rows) |*row| if (row.rule) |*rule| {
-            rule.rule = try arena.dupe(u8, rule.rule);
-            rule.why = try arena.dupe(u8, rule.why);
-        };
-        return rows;
-    }
+fn serve_held(
+    context: ?*anyopaque,
+    db: sqlite.Db,
+    arena: std.mem.Allocator,
+    now_ms: i64,
+    holder: []const u8,
+    parent: []const u8,
+) approval.Error![]approval.ForUser {
+    const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
+    gate.mutex.lockUncancelable(gate.io);
+    defer gate.mutex.unlock(gate.io);
+    const list: check_module.GrantList = .{ .items = gate.granted.items };
+    const rows = try approval.serve(
+        db,
+        arena,
+        now_ms,
+        .{ .id = holder, .parent = parent, .policy = &gate.policy, .grants = list.grants() },
+    );
+    // The rule texts live in the policy, which a swap frees: the card gets copies.
+    for (rows) |*row| if (row.rule) |*rule| {
+        rule.rule = try arena.dupe(u8, rule.rule);
+        rule.why = try arena.dupe(u8, rule.why);
+    };
+    return rows;
+}
 
-    /// A deny's text, with the guide line the first time this session refuses by its rule. A
-    /// hard lock's text stays as it is.
-    fn guided(gate: *PolicyGate, arena: std.mem.Allocator, outcome: *const check_module.Outcome) std.mem.Allocator.Error![]const u8 {
-        const verdict = outcome.verdict;
-        if (verdict.rule.len == 0 or verdict.lock.len > 0 or verdict.layer == .mode) {
-            return outcome.text;
-        }
-        const key = try std.mem.concat(arena, u8, &.{ action.layer_name(verdict.layer), "\x00", verdict.rule });
-        const line = gate.guide.line(key, gate.session != .main, gate.guide_on) orelse return outcome.text;
-        return std.mem.concat(arena, u8, &.{ outcome.text, "\n", line });
+/// A deny's text, with the guide line the first time this session refuses by its rule. A
+/// hard lock's text stays as it is.
+fn guided(
+    gate: *PolicyGate,
+    arena: std.mem.Allocator,
+    outcome: *const check_module.Outcome,
+) std.mem.Allocator.Error![]const u8 {
+    const verdict = outcome.verdict;
+    if (verdict.rule.len == 0 or verdict.lock.len > 0 or verdict.layer == .mode) {
+        return outcome.text;
     }
+    const key = try std.mem.concat(
+        arena,
+        u8,
+        &.{ action.layer_name(verdict.layer), "\x00", verdict.rule },
+    );
+    const line = gate.guide.line(
+        key,
+        gate.session != .main,
+        gate.guide_on,
+    ) orelse return outcome.text;
+    return std.mem.concat(arena, u8, &.{ outcome.text, "\n", line });
+}
 
-    /// Best effort: a failed insert loses the row and nothing else.
-    fn write_audit(gate: *PolicyGate, arena: std.mem.Allocator, call: check_module.Call, outcome: *const check_module.Outcome) std.mem.Allocator.Error!i64 {
-        const db = gate.db orelse return 0;
-        const row = (try check_module.audit_row(call, outcome, gate.clock.wall_ms(), gate.run, arena)) orelse return 0;
-        return audit.write(db, row) catch 0;
-    }
-};
+/// Best effort: a failed insert loses the row and nothing else.
+fn write_audit(
+    gate: *PolicyGate,
+    arena: std.mem.Allocator,
+    call: check_module.Call,
+    outcome: *const check_module.Outcome,
+) std.mem.Allocator.Error!i64 {
+    const db = gate.db orelse return 0;
+    const row = (try check_module.audit_row(
+        call,
+        outcome,
+        gate.clock.wall_ms(),
+        gate.run,
+        arena,
+    )) orelse return 0;
+    return audit.write(db, row) catch 0;
+}
 
 /// The request of a worker's ask: the call, what it does and its asked actions.
 fn up_of(scratch: std.mem.Allocator, tool_call: agent_module.ToolCall, outcome: *const check_module.Outcome, audit_id: i64, timeout_s: u32) std.mem.Allocator.Error!PolicyGate.Up {
