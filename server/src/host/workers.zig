@@ -1439,7 +1439,6 @@ test "worker delete receiver: database failure, reply failure and a committed de
     try fixture.init(arena, root, root);
     defer fixture.deinit();
     try fixture.seed("yw_delete", tree, "ymir/w", .none);
-    try fixture.seed("yw_missing", "", "ymir/missing", .none);
 
     // Keep the request connection open but give the pool read a root without a DB.
     fixture.h.projects.items[0].root = tree;
@@ -1455,6 +1454,9 @@ test "worker delete receiver: database failure, reply failure and a committed de
         "BEGIN SELECT RAISE(ABORT,'fixture cannot write the answer'); END");
     try DeleteReceiver.outcome(try fixture.receive(arena, "{action='delete', id='yw_delete', dry=true, discard=true}", true), "the delete's answer could not be written", true);
     try db.exec("DROP TRIGGER reject_delete_answer");
+    const dry_row = try DeleteReceiver.row(arena, tree, head, " · 0 min · \"two\" → delete");
+    try DeleteReceiver.outcome(try fixture.receive(arena, "{action='delete', id='yw_delete', dry=true, discard=true, expect=1}", true), try arena.print("dry run: 1 would go.\n{s}", .{dry_row}), false);
+    try DeleteReceiver.outcome(try fixture.receive(arena, "{action='delete', id='yw_delete', discard=true, expect=2}", true), try arena.print("expect=2, but 1 would go: nothing deleted.\n{s}", .{dry_row}), true);
     try fixture.expect_run("yw_delete", "", tree, "ymir/w");
     try std.Io.Dir.cwd().access(io, tree, .{});
 
@@ -1464,4 +1466,47 @@ test "worker delete receiver: database failure, reply failure and a committed de
     try fixture.expect_run("yw_delete", "deleted", "", "");
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, tree, .{}));
     try testing.expectEqual(null, try risk_review.git(arena, io, root, &.{ "show-ref", "--verify", "refs/heads/ymir/w" }));
+}
+
+test "worker delete receiver: git refuses the worktree or branch; status keeps the deletion reason" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const tree = try @import("../workers/git_facts.zig").test_repo(arena, io, &tmp);
+    const root = std.fs.path.dirname(tree).?;
+    const head = try DeleteReceiver.git_line(arena, tree, &.{ "rev-parse", "HEAD" });
+    var fixture: DeleteReceiver = .{};
+    try fixture.init(arena, root, root);
+    defer fixture.deinit();
+    try fixture.seed("yw_delete", tree, "ymir/w", .none);
+    try fixture.seed("yw_missing", "", "ymir/missing", .none);
+
+    // A locked checkout requires two --force flags. A discard never supplies the second.
+    _ = try DeleteReceiver.git_line(arena, root, &.{ "worktree", "lock", tree });
+    const refusal = try DeleteReceiver.row(arena, tree, head, try arena.print(" · 0 min · \"two\" → refused: git could not remove the worktree {s}", .{tree}));
+    try DeleteReceiver.outcome(try fixture.receive(arena, DeleteReceiver.ARGS, true), try arena.print("0 deleted.\n{s}", .{refusal}), false);
+    try fixture.expect_run("yw_delete", "", tree, "ymir/w");
+    try std.Io.Dir.cwd().access(io, tree, .{});
+    try testing.expectEqualStrings(head, try DeleteReceiver.git_line(arena, root, &.{ "rev-parse", "ymir/w" }));
+    _ = try DeleteReceiver.git_line(arena, root, &.{ "worktree", "unlock", tree });
+
+    // The ref is readable at selection and recheck, but Git cannot lock it to delete it.
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.git/refs/heads/ymir/w.lock", .data = "" });
+    const partial = try DeleteReceiver.row(arena, tree, head, try arena.print(" · 0 min · \"two\" → refused: worktree {s} removed; " ++
+        "the branch ymir/w could not be deleted (it moved from {s}?)", .{ tree, head }));
+    try DeleteReceiver.outcome(try fixture.receive(arena, DeleteReceiver.ARGS, true), try arena.print("0 deleted.\n{s}", .{partial}), false);
+    try fixture.expect_run("yw_delete", "deleted", "", "ymir/w");
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, tree, .{}));
+    try testing.expectEqualStrings(head, try DeleteReceiver.git_line(arena, root, &.{ "rev-parse", "ymir/w" }));
+    try tmp.dir.deleteFile(io, "repo/.git/refs/heads/ymir/w.lock");
+
+    try DeleteReceiver.outcome(try fixture.receive(arena, "{action='delete', id='yw_missing'}", true), "1 deleted.\nyw_missing · done · orphan row · 0 min → deleted", false);
+    try fixture.expect_run("yw_missing", "deleted", "", "");
+    try DeleteReceiver.outcome(try DeleteReceiver.tool_call(&fixture.runner, arena, "{action='status', id='yw_missing'}"), "yw_missing · done\n" ++
+        "cleanup deleted: deleted by sup:s_1: its worktree and branch were already gone\n" ++
+        "event cleanup: deleted by sup:s_1: its worktree and branch were already gone", false);
 }

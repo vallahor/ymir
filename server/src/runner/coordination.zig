@@ -1044,8 +1044,10 @@ const WorkerArgs = struct {
     effort: ?[]const u8 = null,
     brief: bool = false,
     steer: ?[]const u8 = null,
-    action: ?housekeeping.Action = null,
+    action: ?WorkerAction = null,
 };
+
+const WorkerAction = enum { find, orphans, delete, status };
 
 fn worker_facts(
     coordination: *Coordination,
@@ -1099,7 +1101,10 @@ fn worker(
 ) Allocator.Error!catalog_module.Result {
     const args = parse_args(WorkerArgs, arena, args_json) catch |err|
         return bad_args(arena, .worker, err);
-    if (args.action != null) return coordination.worker_facts(arena, .worker, args_json);
+    if (args.action) |action| switch (action) {
+        .find, .orphans, .delete => return coordination.worker_facts(arena, .worker, args_json),
+        .status => {},
+    };
     if (args.steer) |body| return coordination.steer_worker(arena, args.id, body);
     if (args.id.len == 0) return .{
         .text = "worker: id is required: worker{id=\"yw_...\", cancel=true}",
@@ -1220,9 +1225,14 @@ fn worker(
             .{},
         ) };
     }
+    const cleanup = if (found.deleted_why) |why|
+        deleted_status(arena, coordination.db, found.id, why) catch |err|
+            return failed(arena, "worker", err)
+    else
+        "";
     const text = try arena.print(
-        "{s} · {t}{s}{s}",
-        .{ found.id, state, if (found.text.len > 0) "\n\n" else "", found.text },
+        "{s} · {t}{s}{s}{s}",
+        .{ found.id, state, cleanup, if (found.text.len > 0) "\n\n" else "", found.text },
     );
     return .{ .text = text, .details_json = try std.json.Stringify.valueAlloc(
         arena,
@@ -2191,6 +2201,7 @@ const RunState = struct {
     id: []const u8,
     state: ?run_module.State,
     text: []const u8,
+    deleted_why: ?[]const u8 = null,
     held: bool = false,
     steered: bool = false,
 };
@@ -2238,8 +2249,9 @@ fn wait_run(
 fn run_state(coordination: *Coordination, arena: Allocator, name: []const u8) !RunState {
     var statement = try coordination.db.prepare("SELECT id, state, answer, json_extract(data, " ++
         "'$.risk_review_state'), json_extract(data, '$.told'), json_extract(data, '$.risk_review" ++
-        "') FROM run WHERE id = ?1 OR (name = ?1 AND parent = ?2) ORDER BY id = ?1 DESC, " ++
-        "created DESC LIMIT 1");
+        "'), CASE json_extract(data, '$.cleanup') WHEN 'deleted' THEN " ++
+        "coalesce(json_extract(data, '$.cleanup_why'), '') END FROM run " ++
+        "WHERE id = ?1 OR (name = ?1 AND parent = ?2) ORDER BY id = ?1 DESC, created DESC LIMIT 1");
     defer statement.finalize();
     try statement.bind_text(1, name);
     try statement.bind_text(2, coordination.coordinator.caller.id);
@@ -2283,7 +2295,43 @@ fn run_state(coordination: *Coordination, arena: Allocator, name: []const u8) !R
         .state = state,
         .text = text,
         .held = held,
+        .deleted_why = if (statement.column_type(6) == .null) null else try arena.dupe(u8, statement.column_text(6)),
     };
+}
+
+fn deleted_status(
+    arena: Allocator,
+    db: db_module.Db,
+    id: []const u8,
+    why: []const u8,
+) (db_module.Error || std.Io.Writer.Error)![]const u8 {
+    var text: std.Io.Writer.Allocating = .init(arena);
+    try text.writer.writeAll("\ncleanup deleted");
+    if (why.len != 0) {
+        try text.writer.writeAll(": ");
+        try write_status_line(&text.writer, why);
+    }
+    // The most recent five events, displayed in the order they occurred.
+    var events = try db.prepare("SELECT kind, text FROM (SELECT seq, kind, text FROM event " ++
+        "WHERE run=?1 ORDER BY seq DESC LIMIT 5) ORDER BY seq");
+    defer events.finalize();
+    try events.bind_text(1, id);
+    while (try events.step()) {
+        try text.writer.print("\nevent {s}: ", .{events.column_text(0)});
+        try write_status_line(&text.writer, events.column_text(1));
+    }
+    return text.written();
+}
+
+fn write_status_line(writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+    const max_bytes = 160;
+    const line = std.mem.trim(u8, text, &std.ascii.whitespace);
+    var end = @min(line.len, max_bytes);
+    if (end < line.len) {
+        while (end > 0 and line[end] & 0xc0 == 0x80) end -= 1;
+    }
+    for (line[0..end]) |byte| try writer.writeByte(if (byte == '\n') ' ' else byte);
+    if (end < line.len) try writer.writeAll("…");
 }
 
 /// The first mail of the caller (or the reply to call `call`) within `wait_ms`, taken. A
