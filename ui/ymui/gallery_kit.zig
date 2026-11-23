@@ -44,6 +44,8 @@ pub const Page = enum(u8) {
     editing,
     navigation,
     arrangement,
+    dates,
+    fields,
 };
 
 page: Page = .none,
@@ -171,6 +173,8 @@ panels_restore: bool = false,
 editing_page: @import("Wave7Editing.zig") = .{},
 navigation_page: @import("Wave7Navigation.zig") = .{},
 arrangement_page: @import("Wave7Arrangement.zig") = .{},
+dates_page: @import("Wave7Dates.zig") = .{},
+fields_page: @import("Wave7Fields.zig") = .{},
 
 pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
     std.debug.assert(kit.page != .none);
@@ -223,6 +227,8 @@ pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
         .editing => try kit.editing_page.draw(ctx),
         .navigation => try kit.navigation_page.draw(ctx),
         .arrangement => try kit.arrangement_page.draw(ctx),
+        .dates => try kit.dates_page.draw(ctx),
+        .fields => try kit.fields_page.draw(ctx),
     }
     component.column_end(ctx);
 }

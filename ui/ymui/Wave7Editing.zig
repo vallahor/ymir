@@ -10,7 +10,8 @@ const TextBuffer = @import("text_input.zig").TextBuffer;
 
 const Context = context.Context;
 const Error = context.Error;
-const SAMPLE = "fn greet(name: []const u8) void {\n    show(\"Hello\", name);\n}\n\ngreet(\"Mia\");";
+const SAMPLE = "fn greet(name: []const u8) void {\n" ++
+    "    show(\"Hello\", name);\n}\n\ngreet(\"Mia\");";
 
 initialized: bool = false,
 source: [256]u8 = undefined,
