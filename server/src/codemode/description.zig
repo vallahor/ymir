@@ -49,7 +49,7 @@ const HEAD_FAILURES =
     "pattern=\"retry\"},{id=\"b\",op=\"body\",from=\"h\"},{id=\"d\",op=\"definition\"," ++
     "symbol=\"send\"}},view=\"full\"}) -- 1-8 queries; from= uses an earlier query's hits; " ++
     "ops: orient files symbols body occurrences references definition; literal pattern. " ++
-    "Cite its rows (path:line); do not reread. By id: tools.scout{recall=\"s3-ab\"} reprints; " ++
+    "Cite its rows (path:line); do not reread. By id: scout{recall=\"s3-ab\"} reprints; " ++
     "start scout={{clone=\"s3-ab\"}} hands it on.\n" ++
     \\
 ;
@@ -88,7 +88,12 @@ const HEAD_SEARCH =
     \\  Bulk -> review preview paths/counts; use expect=N justified by scope, not copied from total, instead of dry=true. Claims files; mismatch stops before writes.
     \\
     \\Lua:
-    \\  Strings: regex, backslashes and multi-line text go in long brackets, as in [=[a\.b]=]; text containing ]=] needs [==[...]==]. re.find/match/gmatch/gsub take regex (RE2-like: \d \w \b (?:...); no lookaround or backreferences); string.* take Lua patterns (%d %w %s); fmt is string.format. No io, os or require. Also string.lines(s), json.encode, store(key,value), load(key).
+++ "\n" ++
+    "  Strings: regex, backslashes and multi-line text go in long brackets, as in " ++
+    "[=[a\\.b]=]; text containing ]=] needs [==[...]==]. re.find/match/gmatch/gsub take " ++
+    "regex (RE2-like: \\d \\w \\b (?:...); no lookaround or backreferences); string.* take " ++
+    "Lua patterns (%d %w %s); fmt is string.format. No io, os, require or setmetatable. " ++
+    "Also string.lines(s), json.encode, store(key,value), load(key).\n" ++
     \\  Lua, not JS/Python/Go: not x, a ~= b, if c then ... elseif d then ... end, for _,v in ipairs(t) do ... end, for l in string.lines(s) do (one value per line), x = x + 1 (no +=), #t is a length, .. joins text (tostring(v) for a boolean or nil), nil (no null), no continue (goto next ... ::next::), local a, b = f(). A field of a result goes inside the call: text(f(x).text), never text(f(x)).text.
     \\Helpers ("-> a, b": several values, not a table): pick, read_lines, around, outline, region, refs, where, check, claim, git, git_data, search, stacks, replace_all, tail, wait_for, procs; me(), parent(), children(), siblings(); db (read-only SELECT: project, session, planner, a run id), transcript{id}.
 ;
@@ -110,27 +115,38 @@ pub const DELEGATE =
     \\Use pushed mail; work or end turn. Wait only on explicit user wait or a blocking dependency with no useful work left; no polling. Verify acceptance, review and integration before closing a step.
 ;
 pub const TAIL =
-    \\
-    \\Coordination (implicit run, plan, step, parent; a refusal names the fix): plan{title,steps={{title,accept?,needs?,task?,scout_skip?}}} creates and starts the tasks; plan{step=N,state=?,brief=?} changes a step; plan{} shows. start{task,name?,step?,of?,effort?,scout|scout_skip} -> {run,text}; name is required without a step.
+    "\n" ++
+    "Coordination (implicit run, plan, step, parent; a refusal names the fix): " ++
+    "plan{title,steps={{title,accept?,needs?,task?,scout_skip?}}} creates and starts the " ++
+    "tasks; plan{step=N,state=?,brief=?} changes a step; plan{} shows. " ++
+    "start{task,step?,of?,scout|scout_skip} -> {run,text}.\n" ++
     \\done{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work ends (never closes a step).
     \\close{step,checks="claimed"|{{n=1,pass=true},...}}: the owner closes a step (a check per criterion). review{verdict=approve|changes,text,step?}. Another plan: plan=ID.
     \\msg{to?=parent,text,call?,reply?,urgent?} (to an ended own child: resumes it). worker{id,cancel?|model?|brief?}. wait{ids?|mail=true}.
     \\Reads: query{from="steps"|"runs"|"mail"|...}. Also consult{question,handoff}, decisions, ask_user; checkpoint and rewind act after the script.
-;
+    ;
 /// The end of the `Helpers (` line for a worker that must file a report.
 pub const REPORT_HELPER = " Last: " ++
-    "done{status=\"pass\"|\"issues\"|\"blocked\",summary,checks,issues,not_checked} " ++
+    "done{status=\"pass\"|\"issues\"|\"blocked\",summary,checks,issues,not_checked,red_green} " ++
     "files your result (a run that changed no files needs no checks).";
 
 /// The head of the project's own lines (`.ymir/notes.json`, key `codemode`).
 pub const PROJECT_HEAD = "\nShell to codemode in this project:";
 
-/// The `expect` piece: the last line.
+/// The `expect` piece, before the other outcome lines.
 pub const EXPECT = "Outcomes: every call and helper takes expect=\"ok\" (default), \"fail\" or " ++
     "\"any\". A failure the script does not read (r.ok, r.exit, check's ok) stops the run " ++
     "before the next call with effects; reads still run. expect=\"fail\" or \"any\" gives a " ++
     "raising call's error as its value. A call with always=true runs even after a stop (a " ++
     "restore).";
+
+const REVERT = "Undo: local e=tools.edit({...},{structured=true}) ... e:revert(); or local " ++
+    "m=mark{paths?={...}} ... revert(m) (every change since the mark, in reverse order). " ++
+    "Hash-checked: a file changed by someone else is a conflict; created files are removed; " ++
+    "no git needed. A restore after a failure: revert{m, always=true}.";
+
+const TPL = "One call: verify, and in the same script read the failing lines if it fails: " ++
+    "local r=tests{...}; if not r.ok then <read the failure ranges with offset/limit> end";
 
 /// The agent the description is for (docs 03b section 1.2).
 pub const Form = enum {
@@ -163,13 +179,13 @@ pub const Options = struct {
     tree_sitter: bool = false,
     /// The run must file a report: a worker only.
     report: bool = false,
-    /// The outcome pieces on (`YMIR_OUTCOME`): `order` and `expect` give their lines.
+    /// The outcome pieces on (`YMIR_OUTCOME`) select the order clause and outcome lines.
     outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
 };
 
 /// The codemode description, in `arena`. The order of the pieces: the preference head, the head
 /// (its LSP and tree-sitter lines when the project has them), the report helper, the delegate
-/// lines, the tail, the project lines, the outcome line.
+/// lines, the tail, the project lines, and the outcome lines.
 pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
     assert(!options.report or options.form == .worker);
     var out: std.ArrayList(u8) = .empty;
@@ -192,6 +208,11 @@ pub fn build(arena: Allocator, options: Options) Allocator.Error![]const u8 {
         for (options.project_lines) |line| try out.print(arena, "\n  {s}", .{line});
     }
     if (options.outcome.contains(.expect)) try out.appendSlice(arena, "\n" ++ EXPECT);
+    if (options.outcome.contains(.revert)) try out.appendSlice(arena, "\n" ++ REVERT);
+    // With the guide on, it provides the template after an edit instead.
+    if (options.outcome.contains(.tpl) and !options.outcome.contains(.guide)) {
+        try out.appendSlice(arena, "\n" ++ TPL);
+    }
     return out.items;
 }
 
@@ -250,7 +271,7 @@ fn expect_form(options: Options, expected: []const u8) !void {
     try testing.expectEqualStrings(expected, try build(state.allocator(), options));
 }
 
-// The expected texts are the descriptions of the fixed project, byte for byte.
+// Reconstruct these snapshots from the catalog at a0301b53d, not from build().
 test "codemode description: the main form equals the testdata bytes" {
     try expect_form(
         .{ .form = .main, .project_lines = &PROJECT_LINES, .tree_sitter = true },
@@ -270,6 +291,22 @@ test "codemode description: the worker form has no delegate lines and has the re
         .{ .form = .worker, .project_lines = &PROJECT_LINES, .tree_sitter = true, .report = true },
         @embedFile("testdata/description_worker.txt"),
     );
+}
+
+test "codemode description: whole worker text with optional outcome lines" {
+    const expected = @embedFile("testdata/description_worker_outcomes.txt");
+    var options: Options = .{
+        .form = .worker,
+        .report = true,
+        .project_lines = &PROJECT_LINES,
+        .lsp = true,
+        .tree_sitter = true,
+        .outcome = .initMany(&.{ .order, .expect, .revert, .tpl }),
+    };
+    try expect_form(options, expected);
+
+    options.outcome.insert(.guide);
+    try expect_form(options, expected[0..std.mem.findLastScalar(u8, expected, '\n').?]);
 }
 
 test "codemode description: the oracle form has no delegate lines and no report helper" {
