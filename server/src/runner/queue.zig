@@ -39,6 +39,7 @@ pub const Entry = struct {
             .text = entry.prompt.input.text,
             .mode = entry.mode,
             .at = entry.at,
+            .image_count = @intCast(entry.prompt.input.images.len),
         };
     }
 };

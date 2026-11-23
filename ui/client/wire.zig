@@ -211,6 +211,7 @@ pub const QueueEntry = struct {
     text: []const u8,
     mode: TurnMode,
     at: []const u8 = "",
+    image_count: u8 = 0,
 };
 
 /// A session id. `session/create` and `session/fork` reply with the id, or with an object

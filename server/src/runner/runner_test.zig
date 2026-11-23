@@ -429,6 +429,29 @@ test "runner: a stale turn ends as interrupted when the runner opens" {
     try testing.expect(!(try session.last_turn_running(path)));
 }
 
+test "runner: the queue lists image attachments in the event and reply" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try fixture.open();
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params" ++
+        "\":{\"session\":\"s_1\",\"input\":{\"text\":\"first\"}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params" ++
+        "\":{\"session\":\"s_1\",\"mode\":\"queue\",\"input\":{\"text\":\"[Image #1]\"," ++
+        "\"images\":[{" ++
+        "\"mime_type\":\"image/png\",\"base64\":\"iVBORw0KGgo=\"}]}}}");
+    const events = try fixture.take();
+    defer testing.allocator.free(events);
+    try testing.expectEqual(2, count(events, "\"type\":\"queue.updated\""));
+    try testing.expectEqual(1, count(events, "\"image_count\":1"));
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"queue/list\"," ++
+        "\"params\":{\"session\":\"s_1\"}}");
+    const reply = try fixture.take();
+    defer testing.allocator.free(reply);
+    try testing.expectEqual(1, count(reply, "\"text\":\"[Image #1]\""));
+    try testing.expectEqual(1, count(reply, "\"image_count\":1"));
+}
+
 test "runner: the queue holds QUEUE_MAX prompts, then turn/start is overloaded" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
