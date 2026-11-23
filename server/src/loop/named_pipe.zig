@@ -51,10 +51,17 @@ pub const TokenUser = struct {
 /// The user of the process `process` (a handle with query rights).
 pub fn process_user(process: HANDLE, out: *TokenUser) Error!void {
     var token: ?HANDLE = null;
-    if (win32.OpenProcessToken(process, win32.TOKEN_QUERY, &token) == 0) return error.SystemResources;
+    if (win32.OpenProcessToken(process, win32.TOKEN_QUERY, &token) == 0)
+        return error.SystemResources;
     defer _ = win32.CloseHandle(token.?);
     var size: win32.DWORD = 0;
-    if (win32.GetTokenInformation(token.?, win32.TOKEN_INFORMATION_CLASS_USER, &out.bytes, out.bytes.len, &size) == 0) {
+    if (win32.GetTokenInformation(
+        token.?,
+        win32.TOKEN_INFORMATION_CLASS_USER,
+        &out.bytes,
+        out.bytes.len,
+        &size,
+    ) == 0) {
         return error.SystemResources;
     }
 }
@@ -146,7 +153,8 @@ pub fn listen(name: [:0]const u16, first: bool) Error!HANDLE {
     const handle = win32.CreateNamedPipeW(
         name,
         open_mode,
-        win32.PIPE_TYPE_BYTE | win32.PIPE_READMODE_BYTE | win32.PIPE_WAIT | win32.PIPE_REJECT_REMOTE_CLIENTS,
+        win32.PIPE_TYPE_BYTE | win32.PIPE_READMODE_BYTE | win32.PIPE_WAIT |
+            win32.PIPE_REJECT_REMOTE_CLIENTS,
         win32.PIPE_UNLIMITED_INSTANCES,
         OUT_BUFFER,
         IN_BUFFER,

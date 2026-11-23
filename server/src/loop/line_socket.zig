@@ -36,7 +36,8 @@ const CHUNK_BYTES: u32 = 64 * 1024;
 
 pub const Handle = if (is_windows) win32.HANDLE else fd_module.Fd;
 
-pub const ConnectError = error{ NameTooLong, NotFound, Refused, AccessDenied, Busy, OtherUser, SystemResources };
+pub const ConnectError =
+    error{ NameTooLong, NotFound, Refused, AccessDenied, Busy, OtherUser, SystemResources };
 pub const Error = error{ LineTooLong, Timeout, Closed, IoFailed, OutOfMemory };
 
 /// `path` is the socket file on POSIX and the pipe name (`\\.\pipe\...`) on Windows.
@@ -191,7 +192,13 @@ fn write_some(handle: Handle, bytes: []const u8, timeout_ms: u32) error{ Closed,
 
 /// One overlapped read or write on the pipe, waited for at most `timeout_ms`, then cancelled:
 /// the bytes moved before the cancel count.
-fn windows_io(comptime direction: enum { read, write }, handle: Handle, ptr: [*]u8, len: usize, timeout_ms: u32) error{ Closed, IoFailed }!usize {
+fn windows_io(
+    comptime direction: enum { read, write },
+    handle: Handle,
+    ptr: [*]u8,
+    len: usize,
+    timeout_ms: u32,
+) error{ Closed, IoFailed }!usize {
     if (!is_windows) unreachable;
     var overlapped: win32.OVERLAPPED = .{};
     const size: win32.DWORD = @intCast(@min(len, CHUNK_BYTES));
@@ -202,7 +209,10 @@ fn windows_io(comptime direction: enum { read, write }, handle: Handle, ptr: [*]
     if (started == 0) {
         switch (win32.GetLastError()) {
             win32.ERROR_IO_PENDING => {},
-            win32.ERROR_BROKEN_PIPE, win32.ERROR_HANDLE_EOF, win32.ERROR_NO_DATA => return error.Closed,
+            win32.ERROR_BROKEN_PIPE,
+            win32.ERROR_HANDLE_EOF,
+            win32.ERROR_NO_DATA,
+            => return error.Closed,
             else => return error.IoFailed,
         }
         if (win32.WaitForSingleObject(handle, timeout_ms) == win32.WAIT_TIMEOUT) {
@@ -240,11 +250,18 @@ test "line socket: lines, a timeout, a partial line, the line limit and the end"
     var random: [4]u8 = undefined;
     io.random(&random);
     var path_buffer: [64]u8 = undefined;
-    const path = try std.mem.print(&path_buffer, "/tmp/yls_{x:0>8}.sock", .{std.mem.readInt(u32, &random, .little)});
+    const path = try std.mem.print(
+        &path_buffer,
+        "/tmp/yls_{x:0>8}.sock",
+        .{std.mem.readInt(u32, &random, .little)},
+    );
     const listener = try unix_socket.listen(path);
     defer {
         fd_module.close(listener);
-        std.Io.Dir.cwd().deleteFile(io, path) catch |err| std.log.debug("line socket test: {t}", .{err});
+        std.Io.Dir.cwd().deleteFile(io, path) catch |err| std.log.debug(
+            "line socket test: {t}",
+            .{err},
+        );
     }
 
     var socket = try LineSocket.connect(path);

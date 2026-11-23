@@ -39,7 +39,8 @@ in_flight: u32 = 0,
 pub const THREADS_MAX = 64;
 
 pub const Job = struct {
-    /// Runs in a pool task, on another thread. `context` belongs to the submitter until `token` comes back
+    /// Runs in a pool task, on another thread. `context` belongs to the submitter until `token`
+    /// comes back
     /// from `take_done`.
     run: *const fn (context: *anyopaque) void,
     context: *anyopaque,
@@ -296,7 +297,13 @@ test "loop pool: jobs run in pool tasks and their tokens come back to the loop" 
     var system: SystemClock = .init(testing.io);
     var loop = try Loop.init(testing.allocator, testing.io, system.clock(), .{});
     defer loop.deinit();
-    var pool = try Pool.init(testing.allocator, testing.io, &loop, 100, .{ .threads = 3, .jobs_max = 8 });
+    var pool = try Pool.init(
+        testing.allocator,
+        testing.io,
+        &loop,
+        100,
+        .{ .threads = 3, .jobs_max = 8 },
+    );
     defer pool.deinit();
 
     var squares: [8]Square = undefined;
@@ -305,7 +312,10 @@ test "loop pool: jobs run in pool tasks and their tokens come back to the loop" 
         try pool.submit(.{ .run = Square.run, .context = square, .token = i });
     }
     var dummy: Square = .{ .input = 0 };
-    try testing.expectError(error.QueueFull, pool.submit(.{ .run = Square.run, .context = &dummy, .token = 99 }));
+    try testing.expectError(
+        error.QueueFull,
+        pool.submit(.{ .run = Square.run, .context = &dummy, .token = 99 }),
+    );
 
     var seen: u32 = 0;
     var events: [4]Loop.Event = undefined;
