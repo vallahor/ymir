@@ -120,6 +120,29 @@ reference command count is not a count of physical draws on either implementatio
 For measured baseline window counters and the cached composer edit, see the
 [raw records and reproduction commands](gui-window/README.md).
 
+## Next change: measure short runs before batching text
+
+The [bounded measurement trial](gui-window/measure-trial-debug.txt) uses the production app
+frame, not a static text gallery. It compares 64 exact-key slots against the direct font walk.
+Three unchanged layouts still called the measurement API 39 times in total: the trial avoided
+all 39 font walks (261 bytes). During three streaming edits it avoided 73 of 81 walks; it
+measured 75 bytes instead of 483. A cache hit saves the walk, not the layout or the callback.
+
+All ten cached-measurement frames matched uncached measurement in all 3,456,000 RGBA bytes
+per frame. The scene had fallback text and icons. Scale and font-role changes invalidated
+sizes. A separate atlas reset forced a 4,300,872-byte upload without changing measurement
+generation. A size cache does not validate atlas coordinates or avoid that upload.
+
+A warm frame had 40 text commands (26 icons) and 214 SDL texture calls across all paint,
+not 214 hardware draws. The per-command geometry alternative groups glyph quads but must still
+build them, honor clip and blend order, and flush before an atlas reset. It does not replace
+the shape path above. **Keep the size cache experimental**: the work reduction warrants a
+matched release timing run before enabling it. No release timing slot or GPU timing was used.
+There is no evidence here to justify cross-widget batching or a multipage atlas.
+
+For fixture coverage, failures and the remaining merge gate, see the
+[fixture inventory](gui-window/fixture-gates.md).
+
 ## Reading a window trace
 
 `--metrics` writes local, flushed records on stderr. It does not turn on continuous drawing.
