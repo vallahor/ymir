@@ -85,6 +85,37 @@ pub const Descriptor = struct {
 
 const CHAT_FLAGS: Flags = .{ .effort_cache_safe = .unknown };
 
+/// Wire policies for plugins that opt into the direct login. These do not publish a route.
+pub const CHATGPT_FLAGS: Flags = .{ .thinking_in_history = true, .effort_cache_safe = .yes };
+pub const CHATGPT_QUIRKS: Quirks = .{ .session_header = true, .login_refusal_text = true };
+
+pub const test_claude_subscription: Descriptor = .{
+    .id = "claude-subscription",
+    .name = "Claude Subscription (native)",
+    .base_url = "https://api.anthropic.com/v1",
+    .auth = .subscription,
+    .wire = .anthropic,
+    .key_env = "YMIR_CLAUDE_ACCESS_TOKEN",
+    .quirks = .{ .claude_code = true },
+    .flags = .{
+        .thinking_in_history = true,
+        .cache_marks = .explicit,
+        .effort_cache_safe = .no,
+        .keepwarm = true,
+    },
+};
+
+pub const test_chatgpt_direct: Descriptor = .{
+    .id = "openai-chatgpt",
+    .name = "ChatGPT Subscription (direct API)",
+    .base_url = "https://api.openai.com/v1",
+    .auth = .subscription,
+    .wire = .responses,
+    .key_env = "CHATGPT_ACCESS_TOKEN",
+    .quirks = .{ .session_header = true, .login_refusal_text = true },
+    .flags = .{ .thinking_in_history = true, .effort_cache_safe = .yes },
+};
+
 /// The built-in providers: every official route that ymir's own agent calls over HTTP.
 pub const BUILT_IN = [_]Descriptor{
     .{
@@ -102,31 +133,6 @@ pub const BUILT_IN = [_]Descriptor{
             .effort_cache_safe = .no,
             .keepwarm = true,
         },
-    },
-    .{
-        .id = "claude-subscription",
-        .name = "Claude Subscription (native)",
-        .base_url = "https://api.anthropic.com/v1",
-        .auth = .subscription,
-        .wire = .anthropic,
-        .key_env = "YMIR_CLAUDE_ACCESS_TOKEN",
-        .quirks = .{ .claude_code = true },
-        .flags = .{
-            .thinking_in_history = true,
-            .cache_marks = .explicit,
-            .effort_cache_safe = .no,
-            .keepwarm = true,
-        },
-    },
-    .{
-        .id = "openai-chatgpt",
-        .name = "ChatGPT Subscription (direct API)",
-        .base_url = "https://api.openai.com/v1",
-        .auth = .subscription,
-        .wire = .responses,
-        .key_env = "CHATGPT_ACCESS_TOKEN",
-        .quirks = .{ .session_header = true, .login_refusal_text = true },
-        .flags = .{ .thinking_in_history = true, .effort_cache_safe = .yes },
     },
     .{
         .id = "openai",
@@ -241,21 +247,6 @@ pub const CATALOG = [_]Listed{
     listed("anthropic", "claude-sonnet-4-6", "Claude Sonnet 4.6", 1_000_000),
     listed("anthropic", "claude-haiku-4-5", "Claude Haiku 4.5", 200_000),
     // The Claude subscription: its login may not list models, so the list is fixed.
-    listed("claude-subscription", "claude-sonnet-4-6", "Claude Sonnet 4.6", 1_000_000),
-    listed("claude-subscription", "claude-opus-4-6", "Claude Opus 4.6", 1_000_000),
-    listed("claude-subscription", "claude-haiku-4-5", "Claude Haiku 4.5", 200_000),
-    listed("claude-subscription", "claude-sonnet-5-5", "Claude Sonnet 5.5", 1_000_000),
-    listed("claude-subscription", "claude-opus-5-5", "Claude Opus 5.5", 1_000_000),
-    listed("claude-subscription", "claude-haiku-5-5", "Claude Haiku 5.5", 1_000_000),
-    listed("claude-subscription", "claude-fable-5-2", "Claude Fable 5.2", 1_000_000),
-    listed("claude-subscription", "claude-fable-5-1", "Claude Fable 5.1", 1_000_000),
-    listed("claude-subscription", "claude-fable-5", "Claude Fable 5", 1_000_000),
-    listed("claude-subscription", "claude-opus-5", "Claude Opus 5", 1_000_000),
-    listed("claude-subscription", "claude-sonnet-5", "Claude Sonnet 5", 1_000_000),
-    listed("claude-subscription", "claude-opus-4-8", "Claude Opus 4.8", 1_000_000),
-    listed("claude-subscription", "claude-opus-4-7", "Claude Opus 4.7", 1_000_000),
-    listed("claude-subscription", "claude-opus-4-5-20251101", "Claude Opus 4.5", 200_000),
-    listed("openai-chatgpt", "gpt-5", "GPT-5 (ChatGPT)", 272_000),
     listed("openai", "gpt-5", "GPT-5", 272_000),
     listed("openai", "gpt-5-codex", "GPT-5 Codex", 272_000),
     listed("zai", "glm-5.3", "GLM 5.3", 1_000_000),
@@ -333,11 +324,9 @@ test "providers descriptor: built-ins are valid and unique" {
     // Keepwarm only where the provider caches with explicit marks.
     for (BUILT_IN) |descriptor|
         if (descriptor.flags.keepwarm) try testing.expectEqual(Wire.anthropic, descriptor.wire);
-    const subscription = find("claude-subscription").?;
-    try testing.expectEqual(Auth.subscription, subscription.auth);
-    try testing.expectEqual(Wire.anthropic, subscription.wire);
-    try testing.expect(subscription.quirks.claude_code);
-    // Only the subscription speaks as Claude Code.
+    try testing.expect(find("claude-subscription") == null);
+    try testing.expect(find("openai-chatgpt") == null);
+    // No public-key route speaks as Claude Code.
     try testing.expect(!find("anthropic").?.quirks.claude_code);
     try testing.expect(find("openai-codex") == null);
 }

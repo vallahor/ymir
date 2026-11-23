@@ -781,10 +781,15 @@ pub const UsageEntry = enum(u32) { _ };
 pub const UsageOwner = struct { entry: UsageEntry, generation: u32 };
 pub const UsageSource = union(enum) { builtin, blocked, plugin: UsageOwner };
 pub const UsageError = error{Unavailable};
+pub const UsageCredentials = struct {
+    environment: service_module.Credentials,
+    claude_login: service_module.Credentials,
+};
 pub const UsageRequest = struct {
     origin: []const u8,
     path: []const u8,
     credential: []const u8,
+    headers: []const service_module.Header = &.{},
 };
 pub const USAGE_PATH_BYTES_MAX = 2048;
 const UsagePhase = enum { request, response };
@@ -795,7 +800,7 @@ const UsageOperation = struct { provider: descriptor_module.Provider, native: Pl
 pub fn usage_source(
     host: *Host,
     id: []const u8,
-    credentials: service_module.Credentials,
+    credentials: UsageCredentials,
 ) UsageSource {
     if (!host.mutex.tryLock()) return .blocked;
     defer host.mutex.unlock(host.io);
@@ -819,7 +824,7 @@ pub fn construct_usage(
     host: *Host,
     arena: Allocator,
     owner: UsageOwner,
-    credentials: service_module.Credentials,
+    credentials: UsageCredentials,
 ) UsageError!UsageRequest {
     if (!host.mutex.tryLock()) return error.Unavailable;
     defer host.mutex.unlock(host.io);
@@ -837,12 +842,19 @@ pub fn construct_usage(
         .GET => {},
     }
     if (request.path.len > USAGE_PATH_BYTES_MAX) return error.Unavailable;
+    if (operation.provider.credential_strategy == .@"claude-subscription") {
+        if (!std.mem.eql(u8, request.path, "/api/oauth/usage")) return error.Unavailable;
+    }
     service_module.check_path(request.path) catch return error.Unavailable;
     return .{
         .origin = arena.dupe(u8, operation.provider.usage_origin.?) catch
             return error.Unavailable,
         .path = request.path,
         .credential = credential,
+        .headers = if (operation.provider.credential_strategy == .@"claude-subscription")
+            &.{.{ .name = "anthropic-beta", .value = "oauth-2025-04-20" }}
+        else
+            &.{},
     };
 }
 
@@ -866,7 +878,13 @@ fn usage_operation(host: *Host, owner: UsageOwner) ?UsageOperation {
     const entry = host.registry.entries[index];
     if (entry.descriptor != .provider) return null;
     const provider = entry.descriptor.provider;
-    if (provider.usage_origin == null) return null;
+    const origin = provider.usage_origin orelse return null;
+    if (provider.credential_strategy) |strategy| switch (strategy) {
+        .@"claude-subscription" => {
+            if (!std.mem.eql(u8, origin, "https://api.anthropic.com")) return null;
+        },
+        .@"chatgpt-oauth" => return null,
+    };
     const active = host.active_index(entry.plugin) orelse return null;
     if (host.revoked.isSet(active)) return null;
     const package = &host.active[active];
@@ -878,14 +896,19 @@ fn usage_operation(host: *Host, owner: UsageOwner) ?UsageOperation {
 
 fn usage_credential(
     provider: descriptor_module.Provider,
-    credentials: service_module.Credentials,
+    credentials: UsageCredentials,
 ) ?[]const u8 {
-    // A named login is not an environment-key fallback. Usage does not prepare or renew it.
-    if (provider.credential_strategy != null) return null;
-    if (!service_module.valid_key_env(provider.key_env)) return null;
-    const secret = credentials.get(provider.key_env) orelse return null;
-    service_module.check_credential(secret) catch return null;
-    return secret;
+    // Only the host can resolve account usage credentials. Direct grants have no quota.
+    const secret = if (provider.credential_strategy) |strategy| switch (strategy) {
+        .@"claude-subscription" => credentials.claude_login.get("YMIR_CLAUDE_ACCESS_TOKEN"),
+        .@"chatgpt-oauth" => return null,
+    } else ordinary: {
+        if (!service_module.valid_key_env(provider.key_env)) return null;
+        break :ordinary credentials.environment.get(provider.key_env);
+    };
+    const value = secret orelse return null;
+    service_module.check_credential(value) catch return null;
+    return value;
 }
 
 fn invoke_usage(

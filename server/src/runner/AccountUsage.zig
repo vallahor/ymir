@@ -8,6 +8,7 @@ const Host = @import("../plugin/host.zig");
 const service = @import("../plugin/service.zig");
 const Clock = @import("../clock.zig").Clock;
 const Keys = @import("provider_keys.zig").Keys;
+const ClaudeLogin = @import("claude_login.zig");
 
 gpa: std.mem.Allocator,
 clock: Clock,
@@ -16,6 +17,7 @@ session: []const u8,
 plugins: *Host,
 keys: *const Keys,
 transport: service.Transport,
+claude_login: ?*ClaudeLogin = null,
 
 const vtable: Cache.Reader.VTable = .{ .resolve = resolve, .read = read };
 const Source = union(enum) { public: public.Provider, plugin: Host.UsageOwner };
@@ -31,7 +33,10 @@ fn resolve(context: *anyopaque, scope: Cache.Scope) ?Cache.Key {
     if (!std.mem.eql(u8, scope.session, usage.session)) return null;
     if (scope.provider.len > Cache.PROVIDER_BYTES_MAX) return null;
     const credential: Cache.CredentialGeneration = @fromBackingInt(usage.keys.generation);
-    switch (usage.plugins.usage_source(scope.provider, .of_environ(&usage.keys.env))) {
+    var memory: std.heap.ArenaAllocator = .init(usage.gpa);
+    defer memory.deinit();
+    const credentials: UsageCredentials = .{ .usage = usage, .arena = memory.allocator() };
+    switch (usage.plugins.usage_source(scope.provider, credentials.source())) {
         .blocked => return null,
         .plugin => |owner| return .{
             .credential = credential,
@@ -79,6 +84,7 @@ fn read(
     defer memory.deinit();
     const arena = memory.allocator();
     const source = source_of(key);
+    const credentials: UsageCredentials = .{ .usage = usage, .arena = arena };
     const request: Host.UsageRequest = switch (source) {
         .public => |provider| request: {
             const endpoint = public.endpoint(provider);
@@ -91,7 +97,7 @@ fn read(
         .plugin => |owner| try usage.plugins.construct_usage(
             arena,
             owner,
-            .of_environ(&usage.keys.env),
+            credentials.source(),
         ),
     };
     const authorization = arena.print("Bearer {s}", .{request.credential}) catch
@@ -105,7 +111,7 @@ fn read(
         .method = .GET,
         .origin = request.origin,
         .url = url,
-        .headers = &.{},
+        .headers = request.headers,
         .body = null,
         .authorization = authorization,
         .timeout_ms = @intCast(@min(timeout_ms, Cache.READ_TIMEOUT_MS)),
@@ -123,6 +129,37 @@ fn read(
     };
     return .{ .snapshot = len };
 }
+
+/// Only the host asks for the Claude token, after checking the plugin's consent.
+const UsageCredentials = struct {
+    usage: *const AccountUsage,
+    arena: std.mem.Allocator,
+
+    fn source(credentials: *const UsageCredentials) Host.UsageCredentials {
+        return .{
+            .environment = .of_environ(&credentials.usage.keys.env),
+            .claude_login = .{ .context = credentials, .get_fn = get },
+        };
+    }
+
+    fn get(context: *const anyopaque, name: []const u8) ?[]const u8 {
+        const credentials: *const UsageCredentials = @ptrCast(@alignCast(context));
+        const usage = credentials.usage;
+        std.debug.assert(std.mem.eql(u8, name, ClaudeLogin.TOKEN_ENV));
+        if (usage.keys.env.get(name)) |value| {
+            if (value.len > 0) return value;
+        }
+        if (usage.keys.env.get("CLAUDE_CODE_OAUTH_TOKEN")) |value| {
+            if (value.len > 0) return value;
+        }
+        const login = usage.claude_login orelse return null;
+        // Metadata reads only the current login. It never starts a renewer.
+        return switch (login.read(credentials.arena) catch return null) {
+            .token => |token| token,
+            .failure => null,
+        };
+    }
+};
 
 fn map_plugin(
     usage: *AccountUsage,

@@ -721,7 +721,29 @@ fn controls(fixture: *Fixture, buffer: []u8) []const u8 {
     return fixture.tmp.dir.readFile(testing.io, "controls.txt", buffer) catch "";
 }
 
-const SUBSCRIPTION_MODEL = "claude-subscription/claude-sonnet-4-6";
+const ScriptedNative = struct {
+    fake: agent_module.FakeAgent,
+    vtable: agent_module.Agent.VTable = undefined,
+
+    fn agent(scripted: *ScriptedNative) agent_module.Agent {
+        var result = scripted.fake.agent();
+        scripted.vtable = result.vtable.*;
+        scripted.vtable.models = models;
+        result.vtable = &scripted.vtable;
+        return result;
+    }
+
+    fn models(_: *anyopaque, _: std.mem.Allocator) error{OutOfMemory}![]const agent_module.Model {
+        return &.{.{
+            .provider = "claude-subscription",
+            .id = "claude-scripted-fixture",
+            .name = "Live fixture Claude",
+            .context_window = 135000,
+        }};
+    }
+};
+
+const SUBSCRIPTION_MODEL = "claude-subscription/claude-scripted-fixture";
 const MODEL_LIST = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"model/list\",\"params\":" ++
     "{\"session\":\"s_1\"}}";
 
@@ -763,8 +785,8 @@ test "runner claude: subscription list: a cold Claude Code session lists both mo
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=reply", null);
     defer fixture.deinit();
-    var fake: agent_module.FakeAgent = .init(testing.allocator);
-    defer fake.deinit();
+    var fake: ScriptedNative = .{ .fake = .init(testing.allocator) };
+    defer fake.fake.deinit();
     var backend_agent: claude_module.BackendAgent = .{
         .native = fake.agent(),
         .claude = &fixture.claude,
@@ -780,10 +802,9 @@ test "runner claude: subscription list: a cold Claude Code session lists both mo
     try testing.expectEqual(@as(usize, 1), count(lines, claude_opus));
     try testing.expectEqual(@as(usize, 1), count(
         lines,
-        "{\"provider\":\"claude-subscription\",\"id\":\"claude-sonnet-4-6\",\"name\":\"Claude " ++
-            "Sonnet 4.6\"",
+        "{\"provider\":\"claude-subscription\",\"id\":\"claude-scripted-fixture\"," ++
+            "\"name\":\"Live fixture Claude\",\"context_window\":135000}",
     ));
-    try testing.expectEqual(@as(usize, 1), count(lines, "\"name\":\"Claude Fable 5.2\""));
     // Listing moves nothing.
     try testing.expect(runner.backend == .@"claude-code" and fixture.claude.live);
 }
@@ -793,8 +814,8 @@ test "runner claude: subscription move: an early pick moves the session to ymir,
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=reply", null);
     defer fixture.deinit();
-    var fake: agent_module.FakeAgent = .init(testing.allocator);
-    defer fake.deinit();
+    var fake: ScriptedNative = .{ .fake = .init(testing.allocator) };
+    defer fake.fake.deinit();
     var backend_agent: claude_module.BackendAgent = .{
         .native = fake.agent(),
         .claude = &fixture.claude,
@@ -813,7 +834,7 @@ test "runner claude: subscription move: an early pick moves the session to ymir,
         try testing.expect(runner.backend == .ymir);
         try testing.expect(backend_agent.backend == .ymir);
         try testing.expect(!fixture.claude.live);
-        try testing.expectEqualStrings(SUBSCRIPTION_MODEL, fake.model.items);
+        try testing.expectEqualStrings(SUBSCRIPTION_MODEL, fake.fake.model.items);
         // Claude Code was never given a model: no set_model went to the child.
         try testing.expectEqualStrings("", fixture.claude.model.items);
         var buffer: [4096]u8 = undefined;
@@ -858,8 +879,8 @@ test "runner claude: subscription invalid: a model the subscription does not lis
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=reply", null);
     defer fixture.deinit();
-    var fake: agent_module.FakeAgent = .init(testing.allocator);
-    defer fake.deinit();
+    var fake: ScriptedNative = .{ .fake = .init(testing.allocator) };
+    defer fake.fake.deinit();
     var backend_agent: claude_module.BackendAgent = .{
         .native = fake.agent(),
         .claude = &fixture.claude,
@@ -881,8 +902,8 @@ test "runner claude: subscription inherited: a project settings model moves noth
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=reply", null);
     defer fixture.deinit();
-    var fake: agent_module.FakeAgent = .init(testing.allocator);
-    defer fake.deinit();
+    var fake: ScriptedNative = .{ .fake = .init(testing.allocator) };
+    defer fake.fake.deinit();
     var backend_agent: claude_module.BackendAgent = .{
         .native = fake.agent(),
         .claude = &fixture.claude,
@@ -905,8 +926,8 @@ test "runner claude: subscription refused: after the first turn a pick keeps Cla
     var fixture: Fixture = undefined;
     try fixture.init("FAKE_CLAUDE_MODE=reply", null);
     defer fixture.deinit();
-    var fake: agent_module.FakeAgent = .init(testing.allocator);
-    defer fake.deinit();
+    var fake: ScriptedNative = .{ .fake = .init(testing.allocator) };
+    defer fake.fake.deinit();
     var backend_agent: claude_module.BackendAgent = .{
         .native = fake.agent(),
         .claude = &fixture.claude,
@@ -926,7 +947,7 @@ test "runner claude: subscription refused: after the first turn a pick keeps Cla
     try testing.expect(runner.backend == .@"claude-code");
     try testing.expect(backend_agent.backend == .@"claude-code");
     try testing.expect(fixture.claude.live);
-    try testing.expectEqualStrings("", fake.model.items);
+    try testing.expectEqualStrings("", fake.fake.model.items);
     // A Claude Code model after it sends one set_model: the subscription model sent none.
     try write_model(&runner, "claude-code/opus");
     try runner.handle_line(MODEL_LIST);
