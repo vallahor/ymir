@@ -13,7 +13,9 @@
 -- `fake_provider` next to REF): a rule makes its first answer one codemode call with the case's code, and its log
 -- keeps each request body. The client connects to the host's socket, creates a session on the repository and starts
 -- one turn. The provider text of the call is the tool message of the request after the call; is_error is the state
--- of the tool item on the wire. No real model and no network beyond 127.0.0.1.
+-- of the tool item on the wire. No real model and no network beyond 127.0.0.1. The harness set adds helper calls
+-- through the harness; a harness case with several codes runs one codemode call per turn in the same session, and
+-- its text holds each call's result after a line with the call number and the call's is_error.
 --
 -- Both texts are normalized as in server/src/runner/codemode_text_golden_test.zig: the repository folder becomes
 -- ROOT, a duration " DIGITS ms" becomes " N ms" and a word that holds "/ymir-out/" becomes SPILL. Prints per case
@@ -100,7 +102,10 @@ local cases = {}
 local tree = {}
 -- The cases each filter selects: a filter that selects none stops the run.
 local selected = {}
-local function add(set, name, code)
+-- opts: kind ("description" or "cost"), rules (more fake provider rule lines), want (texts each arm's text must hold), child ({ marker, evidence }: a logged
+-- request whose first user message holds marker must hold evidence) and wire ({ [n] = method }: a wire call with
+-- the session after call n).
+local function add(set, name, code, opts)
   local id = set .. "/" .. name
   local keep = #filters == 0
   for i, f in ipairs(filters) do
@@ -111,7 +116,9 @@ local function add(set, name, code)
   end
   if keep then
     assert(#cases < CASES_MAX, "more than " .. CASES_MAX .. " cases")
-    cases[#cases + 1] = { set = set, name = name, code = code }
+    opts = opts or {}
+    cases[#cases + 1] = { set = set, name = name, code = code, kind = opts.kind, want = opts.want, child = opts.child,
+      wire = opts.wire, rules = opts.rules, restart = opts.restart }
   end
 end
 local function lines_of(file)
@@ -135,6 +142,70 @@ assert(vm_text and guide, "missing case 17 or the empty-result guide")
 -- The bench chunks: `{ name = "N", code = [[...]] }`; a newline right after `[[` is not part of the string.
 for name, code in assert(fs.read(BENCH)):gmatch('{ name = "([%w_]+)", code = %[%[\n?(.-)%]%] }') do
   add("bench", name, code)
+end
+add("harness", "read", 'text(tools.read{path="src/a.go"})')
+add("harness", "read_unknown_field", 'text(tools.read{path="src/a.go", bogus=1})')
+add("harness", "query_runs", 'local r = query{from="runs"}\ntext(r.text)\ntext(tostring(r.count))')
+add("harness", "query_where", 'local r = query{from="runs", where={state="running"}, select={"id","state"}, limit=5}\n' ..
+  'text(r.text)\ntext(tostring(r.count))')
+add("harness", "store_load", { 'store("parity", {n = 7, s = "seven"})\ntext("stored")',
+  'local v = load("parity")\ntext(type(v))\ntext(tostring(v and v.n) .. " " .. tostring(v and v.s))' })
+-- The text of this case is the codemode tool's description in the first request of a main session, not a result.
+add("harness", "description_main", 'text("x")', { kind = "description" })
+-- Scenarios: several calls of one session, with the state each arm must show next to the text comparison.
+add("harness", "scout_clone", {
+  'local r = tools.scout{path = "src", queries = {{id = "h", op = "occurrences", pattern = "parse_args"}}}\n' ..
+    'text(r)\nstore("sid", tostring(r):match("s%d+%-%w+"))',
+  'local r = start{task = "parity clone child", name = "parity clone child", scout = {{clone = load("sid")}}}\n' ..
+    'text(r.text)' },
+  { child = { "parity clone child", "count += 1" } })
+add("harness", "start_worktree", {
+  'local r = start{task = "parity worktree child", name = "parity worktree child", scout_skip = "parity check"}\n' ..
+    'text(r.text)',
+  'text(tools.bash{command = "git worktree list --porcelain | grep -c ^worktree"})' }, { want = { "\n2" } })
+add("harness", "plan_fan_out", {
+  'local r = plan{title = "parity fan", steps = {{title = "a", task = "task a", scout_skip = "parity"},\n' ..
+    '  {title = "b", task = "task b", scout_skip = "parity"},\n' ..
+    '  {title = "c", task = "task c", needs = {1}, scout_skip = "parity"},\n  {title = "d", task = "task d"}}}\n' ..
+    'text(r.text)',
+  'text(query{from = "steps", select = {"n", "title", "state"}}.text)' })
+add("harness", "outcome_barrier", {
+  'tools.bash({command = "exit 3"}, {structured = true})\ntools.bash{command = "echo after > after.txt"}\n' ..
+    'tools.bash{command = "echo c >> cleanup.txt", always = true}',
+  'text(tools.bash{command = "ls after.txt cleanup.txt 2>&1; wc -l < cleanup.txt"})' },
+  { want = { "No such file", "cleanup.txt" } })
+add("harness", "tests_log", 'local r = tests{}\ntext(r.text)\nif r.log then text(tools.bash{command = "test -f \'" ..\n' ..
+  '  r.log .. "\' && echo log-exists"}) end', { want = { "log-exists" } })
+-- The restart scenario: the host dies after the worker's tool result and before main takes the completion notice,
+-- then starts again on the same state. Recovery keeps the run and its result, gives one notice and does not repeat
+-- the effect: tool_effects 1 and parent_notices 1 on each binary.
+add("cost", "supervisor_restart", {
+  'local r = start{task = "RESTART-WORKER: one effect", name = "restart worker", scout_skip = "parity"}\n' ..
+    'store("w", r.run)\ntext(r.text)',
+  'pcall(wait, {ids = {load("w")}, seconds = 30})\ntext(query{from = "runs", select = {"id", "state"}}.text)' },
+  { kind = "cost", restart = true, wire = { [1] = "restart" }, rules = { "user\tRESTART-WORKER\tcodemode\t" ..
+    json.encode({ language = "lua", code = 'text(tools.bash{command = "echo x >> \\"$HOME/effect.txt\\""})' }) } })
+-- The cost scenario: main discovers once, starts a worker with the scout evidence, the worker runs a focused test and
+-- keeps its log, main queries in one call, the context folds, main resumes. It records cost proxies, not equality.
+add("cost", "worker_flow", {
+  'local r = tools.scout{path = "src", queries = {{id = "h", op = "occurrences", pattern = "parse_args"}}}\n' ..
+    'text(r)\nstore("sid", tostring(r):match("s%d+%-%w+"))',
+  'local r = start{task = "COST-WORKER: run the focused test", name = "cost worker", scout = {{clone = load("sid")}}}\n' ..
+    'store("w", r.run)\ntext(r.text)',
+  'pcall(wait, {ids = {load("w")}, seconds = 60})\ntext(query{from = "runs", select = {"id", "state"}}.text)\n' ..
+    'text(query{from = "mail", select = {"sender", "text"}}.text)',
+  'text(tostring(load("sid")))' },
+  { kind = "cost", wire = { [3] = "context/compact" }, rules = { "user\tCOST-WORKER\tcodemode\t" .. json.encode({
+    language = "lua", code = 'local ok, r = pcall(tests, {names = {"parse_args"}})\ntext(r)' }) } })
+add("harness", "fold_load", { 'store("fold", {n = 3})\ntext("stored")',
+  'local v = load("fold")\ntext(tostring(v and v.n))' }, { wire = { [1] = "context/compact" }, want = { "\n3" } })
+-- The registry set: the generated cases (tools/codemode_cases.lua writes the file from the reference's registry).
+local CASES_FILE = "tools/codemode_cases.jsonl"
+if fs.exists(CASES_FILE) then
+  for _, line in ipairs(lines_of(CASES_FILE)) do
+    local v = json.decode(line)
+    if v.id then add("registry", v.id, v.code) end
+  end
 end
 for i, f in ipairs(filters) do
   if not selected[i] then
@@ -221,8 +292,8 @@ local function content_text(content)
   return table.concat(parts)
 end
 
--- The provider text of the codemode call: the tool message of the last logged request that has one.
-local function provider_text(log)
+-- The provider texts of the codemode calls: the tool messages, in order, of the last logged request that has one.
+local function provider_texts(log)
   local data = fs.read(log)
   if not data then return nil, "the fake provider logged no request" end
   local found
@@ -230,14 +301,125 @@ local function provider_text(log)
     if line:find('"role":"tool"', 1, true) then
       local ok, body = pcall(json.decode, line)
       if ok and type(body) == "table" and type(body.messages) == "table" then
+        local texts = {}
         for _, m in ipairs(body.messages) do
-          if type(m) == "table" and m.role == "tool" then found = content_text(m.content) end
+          if type(m) == "table" and m.role == "tool" then texts[#texts + 1] = content_text(m.content) end
         end
+        if #texts > 0 then found = texts end
       end
     end
   end
   if not found then return nil, "no request holds the tool result" end
   return found
+end
+
+-- The description of the codemode tool in the first logged request that has tools.
+local function description_text(log)
+  local data = fs.read(log)
+  if not data then return nil, "the fake provider logged no request" end
+  for line in data:gmatch("[^\n]+") do
+    local ok, body = pcall(json.decode, line)
+    if ok and type(body) == "table" and type(body.tools) == "table" then
+      for _, t in ipairs(body.tools) do
+        local f = type(t) == "table" and (t["function"] or t) or {}
+        if f.name == "codemode" and type(f.description) == "string" then return f.description end
+      end
+    end
+  end
+  return nil, "no request has the codemode tool"
+end
+
+-- The cost proxies of a run from its provider log: requests; tool-result bytes the model saw (each distinct tool
+-- message once); repeated reads (read calls of a path read before, in the code of the codemode calls); prefix changes
+-- (a request of a conversation whose messages do not start with the messages of the conversation's last request).
+-- A conversation is the requests with the same first user message.
+-- With home (the restart scenario) it also counts model switches (a request whose model is not the one before), the
+-- tool effects (lines of home/effect.txt) and the parent notices (distinct user messages of main's conversation that
+-- name the worker). The fake provider logs requests, not answers: usage and cost are unknown, not zero.
+local function cost_of(log, home)
+  local m = { requests = 0, tool_result_bytes = 0, repeated_reads = 0, prefix_changes = 0, conversations = 0 }
+  local model, notices = nil, {}
+  if home then
+    m.model_switches, m.usage, m.parent_notices = 0, "unknown", 0
+    local effects = fs.read(path.join(home, "effect.txt")) or ""
+    m.tool_effects = select(2, effects:gsub("\n", ""))
+  end
+  local seen_tool, seen_call, read_paths, last = {}, {}, {}, {}
+  for line in (fs.read(log) or ""):gmatch("[^\n]+") do
+    local ok, body = pcall(json.decode, line)
+    if ok and type(body) == "table" and type(body.messages) == "table" then
+      m.requests = m.requests + 1
+      if home then
+        if model ~= nil and body.model ~= model then m.model_switches = m.model_switches + 1 end
+        model = body.model
+      end
+      local encoded, key = {}, nil
+      for _, msg in ipairs(body.messages) do
+        encoded[#encoded + 1] = json.encode(msg)
+        if not key and msg.role == "user" then key = content_text(msg.content) or "" end
+        local said = msg.role == "user" and content_text(msg.content) or ""
+        if home and key and key:find(PROMPT, 1, true) and said:find("restart worker", 1, true) and not notices[said] then
+          notices[said] = true
+          m.parent_notices = m.parent_notices + 1
+        end
+        if msg.role == "tool" then
+          local t = content_text(msg.content) or ""
+          local id = tostring(msg.tool_call_id) .. "\0" .. t
+          if not seen_tool[id] then
+            seen_tool[id] = true
+            m.tool_result_bytes = m.tool_result_bytes + #t
+          end
+        end
+        for _, call in ipairs(type(msg.tool_calls) == "table" and msg.tool_calls or {}) do
+          local f = type(call) == "table" and call["function"] or {}
+          local id = tostring(call.id) .. "\0" .. tostring(f.arguments)
+          if not seen_call[id] then
+            seen_call[id] = true
+            for p in tostring(f.arguments):gmatch('read%s*{%s*path%s*=%s*\\?"([^"\\]+)') do
+              if read_paths[p] then m.repeated_reads = m.repeated_reads + 1 end
+              read_paths[p] = true
+            end
+          end
+        end
+      end
+      key = key or ""
+      local before = last[key]
+      if not before then
+        m.conversations = m.conversations + 1
+      else
+        for i, e in ipairs(before) do
+          if encoded[i] ~= e then
+            m.prefix_changes = m.prefix_changes + 1
+            break
+          end
+        end
+      end
+      last[key] = encoded
+    end
+  end
+  return m
+end
+
+-- Whether a logged request whose first user message holds `marker` holds `evidence`.
+local function child_holds(log, marker, evidence)
+  for line in (fs.read(log) or ""):gmatch("[^\n]+") do
+    local ok, body = pcall(json.decode, line)
+    if ok and type(body) == "table" and type(body.messages) == "table" then
+      for _, m in ipairs(body.messages) do
+        if type(m) == "table" and m.role == "user" then
+          local t = content_text(m.content) or ""
+          if t:find(marker, 1, true) and line:find(evidence, 1, true) then return true end
+          break
+        end
+      end
+    end
+  end
+  return false
+end
+
+-- The user text of call `i`: the fake provider's rule for that call matches it and no other call's text.
+local function mark(i)
+  return i == 1 and PROMPT or ("YMIR-PARITY-CALL-%d"):format(i)
 end
 
 -- One case on one binary in `dir`: { text, is_error } or nil and why it did not run.
@@ -263,7 +445,13 @@ local function run_arm(bin, case, dir)
   git(home, tmp, repo, "add", "-A")
   git(home, tmp, repo, "commit", "-q", "-m", "init")
 
-  assert(fs.write(rules, ("user\t%s\tcodemode\t%s\n"):format(PROMPT, json.encode({ language = "lua", code = case.code }))))
+  local codes = type(case.code) == "table" and case.code or { case.code }
+  local rule_lines = {}
+  for i, code in ipairs(codes) do
+    rule_lines[i] = ("user\t%s\tcodemode\t%s\n"):format(mark(i), json.encode({ language = "lua", code = code }))
+  end
+  for _, line in ipairs(case.rules or {}) do rule_lines[#rule_lines + 1] = line .. "\n" end
+  assert(fs.write(rules, table.concat(rule_lines)))
   local handles = {}
   local conn
   local function stop()
@@ -286,25 +474,38 @@ local function run_arm(bin, case, dir)
     handles[#handles + 1] = fake
     if not fake:wait_for("/v1", READY_MS) then return nil, "the fake provider did not start: " .. fake:screen() end
     local url = assert(fake:screen():match("http://127%.0%.0%.1:%d+/v1"))
-    guard(repo)
-    local host = assert(proc.spawn(cmd("YMIR_PROVIDER_FAKE_URL=" .. url,
-      "YMIR_PROVIDER_FAKE_MODELS=m", "YMIR_MODEL=fake/m", "YMIR_TOOLS=all",
-      bin, "--host", "--listen", "unix:" .. listen, "--state", state), { cwd = repo }))
-    handles[#handles + 1] = host
-    local ready = host:read_line(READY_MS)
-    local socket = ready and ready:match("^ready unix:(%S+)$")
-    if socket ~= listen and socket ~= zig_socket then
-      return nil, "the host did not start: " .. tostring(ready) .. " " .. host:stderr()
+    local host
+    -- A second start uses the same private state.
+    local function start_host()
+      guard(repo)
+      host = assert(proc.spawn(cmd("YMIR_PROVIDER_FAKE_URL=" .. url,
+        "YMIR_PROVIDER_FAKE_MODELS=m", "YMIR_MODEL=fake/m", "YMIR_TOOLS=all",
+        bin, "--host", "--listen", "unix:" .. listen, "--state", state), { cwd = repo }))
+      handles[#handles + 1] = host
+      local ready = host:read_line(READY_MS)
+      local socket = ready and ready:match("^ready unix:(%S+)$")
+      if socket ~= listen and socket ~= zig_socket then
+        return nil, "the host did not start: " .. tostring(ready) .. " " .. host:stderr()
+      end
+      guard(repo, socket)
+      conn = assert(sock.connect(socket))
+      return true
     end
-    guard(repo, socket)
-    conn = assert(sock.connect(socket))
+    local started, start_error = start_host()
+    if not started then return nil, start_error end
     local id = 0
     local events = {}
     local asked
+    local turns, done, seq = 0, nil, 0
     local function take(line)
       local m = json.decode(line)
       if m.method == "event" then
         events[#events + 1] = m.params
+        if type(m.params.seq) == "number" and m.params.seq > seq then seq = m.params.seq end
+        if m.params.type == "turn.completed" then
+          turns = turns + 1
+          done = m.params
+        end
       elseif m.method and m.id ~= nil then
         asked = asked or m.method
       end
@@ -324,40 +525,95 @@ local function run_arm(bin, case, dir)
       end
       error(method .. ": no reply")
     end
-    call("initialize", { protocol_version = 1, client_info = { name = "codemode_parity", version = "0" } })
-    assert(conn:send(json.encode({ jsonrpc = "2.0", method = "initialized", params = {} })))
+    local function hello()
+      call("initialize", { protocol_version = 1, client_info = { name = "codemode_parity", version = "0" } })
+      assert(conn:send(json.encode({ jsonrpc = "2.0", method = "initialized", params = {} })))
+    end
+    hello()
     local created = call("session/create", { root = repo })
     local session = type(created.session) == "table" and created.session.id or created.session
     call("session/subscribe", { session = session, after_seq = 0 })
-    call("turn/start", { session = session, input = { text = PROMPT } })
-    local done
-    local deadline = time.now() + TURN_MS / 1000
-    for _, e in ipairs(events) do
-      if e.type == "turn.completed" then done = e end
-    end
-    for _ = 1, LINES_MAX do
-      if done then break end
-      local left = math.floor((deadline - time.now()) * 1000)
-      if left <= 0 then break end
-      local line = conn:recv(math.min(left, RECV_MS))
-      if line then
-        local m = take(line)
-        if m.method == "event" and m.params.type == "turn.completed" then done = m.params end
+    for n = 1, #codes do
+      local before = turns
+      call("turn/start", { session = session, input = { text = mark(n) } })
+      local deadline = time.now() + TURN_MS / 1000
+      for _ = 1, LINES_MAX do
+        if turns > before then break end
+        local left = math.floor((deadline - time.now()) * 1000)
+        if left <= 0 then break end
+        local line = conn:recv(math.min(left, RECV_MS))
+        if line then take(line) end
+      end
+      if turns <= before then
+        return nil, ("no turn.completed for call %d in %d s%s"):format(n, TURN_MS // 1000,
+          asked and (" (the server asked " .. asked .. ")") or "")
+      end
+      local wire = case.wire and case.wire[n]
+      if wire == "restart" then
+        -- The interrupt: the host dies once the worker's effect file exists (its tool result is in), before the
+        -- parent can take the completion notice; then it starts again on the same state.
+        local effect = path.join(home, "effect.txt")
+        local wait_end = time.now() + TURN_MS / 1000
+        while not fs.exists(effect) and time.now() < wait_end do time.sleep(0.05) end
+        if not fs.exists(effect) then return nil, "the worker made no effect before the restart" end
+        host:kill()
+        conn:close()
+        conn = nil
+        local again, again_error = start_host()
+        if not again then return nil, "restart: " .. tostring(again_error) end
+        hello()
+        call("session/subscribe", { session = session, after_seq = seq })
+      elseif wire then
+        call(wire, { session = session })
       end
     end
-    if not done then
-      return nil, ("no turn.completed in %d s%s"):format(TURN_MS // 1000, asked and (" (the server asked " .. asked .. ")") or "")
-    end
-    local item
+    -- The codemode items in order; an item that completes again replaces its earlier state.
+    local items, slot = {}, {}
     for _, e in ipairs(events) do
-      if e.type == "item.completed" and e.data.kind == "tool_call" and e.data.data.tool == "codemode" then item = e.data end
+      if e.type == "item.completed" and e.data.kind == "tool_call" and e.data.data.tool == "codemode" then
+        local key = e.data.id
+        if key == nil or not slot[key] then
+          items[#items + 1] = e.data
+          if key ~= nil then slot[key] = #items end
+        else
+          items[slot[key]] = e.data
+        end
+      end
     end
-    if not item then return nil, "no codemode tool item (turn " .. tostring(done.data.status) .. ")" end
     guard(repo, log)
-    local text, missing = provider_text(log)
-    if not text then return nil, missing end
-    local is_error = item.status == "failed" or type(item.data.error) == "string"
-    return { text = normal(text, { repo, (repo:gsub("^" .. real_base:gsub("%p", "%%%0"), base)) }), is_error = is_error }
+    if #items == 0 then return nil, "no codemode tool item (turn " .. tostring(done.data.status) .. ")" end
+    if case.kind == "cost" then
+      local m = cost_of(log, case.restart and home or nil)
+      m.logical_turns = turns
+      return { text = json.encode(m), cost = m, is_error = false, failed = {} }
+    end
+    if case.kind == "description" then
+      local text, missing = description_text(log)
+      if not text then return nil, missing end
+      return { text = normal(text, { repo }), is_error = false, failed = {} }
+    end
+    local texts, missing = provider_texts(log)
+    if not texts then return nil, missing end
+    if #texts ~= #items or #items ~= #codes then
+      return nil, ("%d codes, %d codemode items, %d tool results"):format(#codes, #items, #texts)
+    end
+    local parts, is_error = {}, false
+    for k, item in ipairs(items) do
+      is_error = item.status == "failed" or type(item.data.error) == "string"
+      if #codes > 1 then parts[#parts + 1] = ("--- call %d is_error=%s ---\n"):format(k, tostring(is_error)) end
+      parts[#parts + 1] = texts[k]
+      if #codes > 1 then parts[#parts + 1] = "\n" end
+    end
+    local text = normal(table.concat(parts), { repo, (repo:gsub("^" .. real_base:gsub("%p", "%%%0"), base)) })
+    -- The state assertions of the case on this arm: each one that fails is a line.
+    local failed = {}
+    for _, w in ipairs(case.want or {}) do
+      if not text:find(w, 1, true) then failed[#failed + 1] = ("the text has no %q"):format(w) end
+    end
+    if case.child and not child_holds(log, case.child[1], case.child[2]) then
+      failed[#failed + 1] = ("no request of the child %q holds %q"):format(case.child[1], case.child[2])
+    end
+    return { text = text, is_error = is_error, failed = failed }
   end)
   stop()
   if not ok then return nil, tostring(result) end
@@ -379,7 +635,8 @@ end
 
 local function keep(case, arm, text)
   if not out_dir then return end
-  local file = path.join(out_dir, ("%s_%s.%s.txt"):format(case.set, case.name, arm))
+  local name = case.name:gsub("[^%w_.-]", "_")
+  local file = path.join(out_dir, ("%s_%s.%s.txt"):format(case.set, name, arm))
   assert(safe_root.check(out_dir, nil, file))
   assert(not fs.exists(path.join(out_dir, ".git")), "refuse output in a Git repository")
   assert(not fs.exists(file), "output must be new: " .. file)
@@ -536,6 +793,20 @@ for index, case in ipairs(cases) do
       else
         count.differs = count.differs + 1
         bad = bad + 1
+      end
+      keep(case, "ref", got.ref.text)
+      keep(case, "zig", got.zig.text)
+    elseif case.kind == "cost" then
+      count.expected = count.expected + 1
+      print(("cost     %s: ref %s zig %s"):format(id, got.ref.text, got.zig.text))
+      keep(case, "ref", got.ref.text)
+      keep(case, "zig", got.zig.text)
+    elseif #got.ref.failed + #got.zig.failed > 0 then
+      count.differs = count.differs + 1
+      bad = bad + 1
+      print(("differs  %s: a state assertion failed%s"):format(id, at and (", first text difference at byte " .. at) or ""))
+      for _, arm in ipairs({ "ref", "zig" }) do
+        for _, f in ipairs(got[arm].failed) do print(("  %s: %s"):format(arm, f)) end
       end
       keep(case, "ref", got.ref.text)
       keep(case, "zig", got.zig.text)
