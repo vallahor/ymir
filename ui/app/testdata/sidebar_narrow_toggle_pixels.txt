@@ -13,9 +13,8 @@ rectangle 2,34 48x30 color=surface radius=round tag=main_tab
 text 12,41.5 28x14 role=small color=text "Main"
 text 58,41.5 14x14 role=ui color=muted "+" icon=plus
 rectangle 2,64 696x134 color=surface radius=card
-scissor_start 2,70 696x20
-text 2,73 7x14 role=small color=muted "…"
-scissor_end 0,0 0x0
+composer_hill 334,72 32x18
+text 343,76 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
 scissor_start 10,90 680x96
 rectangle 10,90 680x96 color=background radius=pill tag=prompt_card
 scissor_start 16,94 668x56

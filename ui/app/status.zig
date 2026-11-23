@@ -348,7 +348,8 @@ pub const Status = struct {
             .height = .{ .fixed = line },
             .gap = .sm,
             .align_y = .center,
-            .clip_x = true,
+            // The center card clips horizontally. Leave the plain 24 px face its full height.
+            .clip_x = more_skills == null,
         });
         if (running and status.terminal_focused) {
             const glyph = spinner_glyph(ymui.animation.step_at(ctx, @src(), SPIN_MS));

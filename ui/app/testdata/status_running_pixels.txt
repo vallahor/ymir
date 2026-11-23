@@ -41,12 +41,11 @@ scissor_start 284,80 590x280
 rectangle 293,85 6x6 color=accent radius=round tag=working_dot
 text 312,80 112x16 role=ui color=muted "Working for 0s"
 scissor_end 0,0 0x0
-scissor_start 260,370 638x20
 text 260,372 8x16 role=ui color=accent "⠋" tag=spinner
 text 272,373 119x14 role=small color=muted "◔ 6% · 12.3k/200k"
 text 395,373 35x14 role=small color=muted "$0.50"
-text 434,373 7x14 role=small color=muted "…"
-scissor_end 0,0 0x0
+composer_hill 563,372 32x18
+text 572,376 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
 scissor_start 268,390 622x96
 rectangle 268,390 622x96 color=background radius=pill tag=prompt_card
 scissor_start 274,394 610x56

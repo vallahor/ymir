@@ -40,9 +40,8 @@ scissor_end 0,0 0x0
 text 26,472 336x16 role=ui color=danger "The model stopped: the provider closed the"
 text 26,493.5 272x16 role=ui color=danger "stream before the end of the reply"
 scissor_end 0,0 0x0
-scissor_start 2,670 396x20
-text 2,673 7x14 role=small color=muted "…"
-scissor_end 0,0 0x0
+composer_hill 184,672 32x18
+text 193,676 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
 scissor_start 10,690 380x96
 rectangle 10,690 380x96 color=background radius=pill tag=prompt_card
 scissor_start 16,694 368x56

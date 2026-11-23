@@ -105,9 +105,8 @@ text 208,682 16x16 role=mono color=text "-x"
 rectangle 188,703.5 586x21.5 color=diff_add radius=none
 text 208,703.5 16x16 role=mono color=text "+y"
 scissor_end 0,0 0x0
-scissor_start 164,750 634x20
-text 164,753 7x14 role=small color=muted "…"
-scissor_end 0,0 0x0
+composer_hill 465,752 32x18
+text 474,756 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
 scissor_start 172,770 618x96
 rectangle 172,770 618x96 color=background radius=pill tag=prompt_card
 scissor_start 178,774 606x56

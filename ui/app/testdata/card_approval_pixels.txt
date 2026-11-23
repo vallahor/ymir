@@ -42,7 +42,6 @@ text 284,80 56x16 role=ui color=faint "request"
 text 344,80 144x16 role=ui color=muted "bash: rm -rf build"
 scissor_end 0,0 0x0
 scissor_start 260,370 638x20
-text 260,373 7x14 role=small color=muted "…"
 scissor_end 0,0 0x0
 scissor_start 268,390 622x96
 rectangle 268,390 622x96 color=background radius=pill tag=prompt_card
