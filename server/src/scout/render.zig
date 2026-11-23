@@ -21,7 +21,11 @@ const Op = packet_module.Op;
 
 /// A label for one line: quoted when it has a control byte, a quote, a backslash or U+2028/9.
 pub fn label(w: *Writer, text: []const u8) Writer.Error!void {
-    var plain = std.mem.find(u8, text, "\u{2028}") == null and std.mem.find(u8, text, "\u{2029}") == null;
+    var plain = std.mem.find(u8, text, "\u{2028}") == null and std.mem.find(
+        u8,
+        text,
+        "\u{2029}",
+    ) == null;
     for (text) |c| {
         if (c < ' ' or c == 0x7f or c == '"' or c == '\\') plain = false;
     }
@@ -64,7 +68,9 @@ pub fn key(w: *Writer, text: []const u8) Writer.Error!void {
             '\n' => try w.writeAll("\\n"),
             '\r' => try w.writeAll("\\r"),
             '\t' => try w.writeAll("\\t"),
-            else => if (c < 0x20 or c == 0x7f) try w.print("\\u{x:0>4}", .{c}) else try w.writeByte(c),
+            else => if (c < 0x20 or c == 0x7f) try w.print("\\u{x:0>4}", .{c}) else try w.writeByte(
+                c,
+            ),
         }
     }
     try w.writeByte('"');
@@ -101,7 +107,11 @@ pub fn lua_string(w: *Writer, text: []const u8) Writer.Error!void {
             try w.writeAll("\\t");
         } else if (c < ' ' or c == 127) {
             try w.print("\\{d:0>3}", .{c});
-        } else if (std.mem.startsWith(u8, text[i..], "\u{2028}") or std.mem.startsWith(u8, text[i..], "\u{2029}")) {
+        } else if (std.mem.startsWith(u8, text[i..], "\u{2028}") or std.mem.startsWith(
+            u8,
+            text[i..],
+            "\u{2029}",
+        )) {
             assert(i + 2 < text.len);
             try w.print("\\{d:0>3}\\{d:0>3}\\{d:0>3}", .{ text[i], text[i + 1], text[i + 2] });
             i += 2;
@@ -120,7 +130,12 @@ fn less(_: void, a: []const u8, b: []const u8) bool {
 }
 
 /// A JSON value as a Lua table constructor, object keys sorted.
-pub fn lua_value(w: *Writer, arena: Allocator, v: JsonValue, depth: u32) (Writer.Error || Allocator.Error)!void {
+pub fn lua_value(
+    w: *Writer,
+    arena: Allocator,
+    v: JsonValue,
+    depth: u32,
+) (Writer.Error || Allocator.Error)!void {
     if (depth >= LUA_DEPTH_MAX) return w.writeAll("nil");
     switch (v) {
         .object => |o| {
@@ -176,7 +191,14 @@ fn string_of(v: ?JsonValue) []const u8 {
 
 /// The query with `id` and the queries it depends on through `from`, in request order. `paged`
 /// gets `offset`; `drop_scope` drops each query's path and offset.
-fn chain(arena: Allocator, request: JsonValue, id: []const u8, paged: []const u8, offset: u32, drop_scope: bool) Allocator.Error!JsonValue {
+fn chain(
+    arena: Allocator,
+    request: JsonValue,
+    id: []const u8,
+    paged: []const u8,
+    offset: u32,
+    drop_scope: bool,
+) Allocator.Error!JsonValue {
     var out = std.json.Array.init(arena);
     const all = get(request, "queries") orelse return .{ .array = out };
     if (all != .array) return .{ .array = out };
@@ -198,7 +220,10 @@ fn chain(arena: Allocator, request: JsonValue, id: []const u8, paged: []const u8
         var own: std.json.ObjectMap = .empty;
         var it = item.object.iterator();
         while (it.next()) |entry| {
-            if (drop_scope and std.meta.stringToEnum(enum { path, offset }, entry.key_ptr.*) != null) continue;
+            if (drop_scope and std.meta.stringToEnum(
+                enum { path, offset },
+                entry.key_ptr.*,
+            ) != null) continue;
             try own.put(arena, entry.key_ptr.*, entry.value_ptr.*);
         }
         if (paged.len > 0 and std.mem.eql(u8, string_of(get(item, "id")), paged)) {
@@ -211,7 +236,13 @@ fn chain(arena: Allocator, request: JsonValue, id: []const u8, paged: []const u8
 
 /// The request as a runnable call with query `id` at `offset`; json and watch dropped, view only
 /// when full.
-fn continuation(w: *Writer, arena: Allocator, request: JsonValue, id: []const u8, offset: u32) (Writer.Error || Allocator.Error)!void {
+fn continuation(
+    w: *Writer,
+    arena: Allocator,
+    request: JsonValue,
+    id: []const u8,
+    offset: u32,
+) (Writer.Error || Allocator.Error)!void {
     var call: std.json.ObjectMap = .empty;
     if (request == .object) {
         var it = request.object.iterator();
@@ -219,7 +250,9 @@ fn continuation(w: *Writer, arena: Allocator, request: JsonValue, id: []const u8
             const k = entry.key_ptr.*;
             if (std.meta.stringToEnum(query_module.Control, k)) |control| switch (control) {
                 .json, .watch => continue,
-                .view => if (query_module.VIEWS.get(string_of(entry.value_ptr.*)) != .full) continue,
+                .view => if (query_module.VIEWS.get(
+                    string_of(entry.value_ptr.*),
+                ) != .full) continue,
                 .path, .paths, .queries => {},
             };
             try call.put(arena, k, entry.value_ptr.*);
@@ -232,7 +265,12 @@ fn continuation(w: *Writer, arena: Allocator, request: JsonValue, id: []const u8
 
 /// The narrower call a stop line prints: the query and its dependencies under the part of its
 /// scope with the most hits, else the largest unread part.
-fn narrow(w: *Writer, arena: Allocator, request: JsonValue, q: *const QueryResult) (Writer.Error || Allocator.Error)!void {
+fn narrow(
+    w: *Writer,
+    arena: Allocator,
+    request: JsonValue,
+    q: *const QueryResult,
+) (Writer.Error || Allocator.Error)!void {
     var part = q.focus;
     if (q.unsearched.items.len > 0 and !std.mem.eql(u8, q.unsearched.items[0].path, "…")) {
         var unread = false;
@@ -261,7 +299,11 @@ fn narrow(w: *Writer, arena: Allocator, request: JsonValue, q: *const QueryResul
     }
     var call: std.json.ObjectMap = .empty;
     try call.put(arena, "path", .{ .string = part });
-    if (query_module.VIEWS.get(string_of(get(request, "view"))) == .full) try call.put(arena, "view", .{ .string = "full" });
+    if (query_module.VIEWS.get(string_of(get(request, "view"))) == .full) try call.put(
+        arena,
+        "view",
+        .{ .string = "full" },
+    );
     try call.put(arena, "queries", try chain(arena, request, q.id, "", 0, true));
     try w.writeAll("tools.scout");
     try lua_value(w, arena, .{ .object = call }, 0);
@@ -274,12 +316,20 @@ fn symbol_key(arena: Allocator, s: Symbol) Allocator.Error![]const u8 {
 /// A range is a symbol's body when it starts at the symbol and ends with it (or carries its
 /// name: cut).
 fn body_of(s: Symbol, r: Range) bool {
-    return std.mem.eql(u8, r.path, s.path) and r.first == s.first and (r.last == s.last or std.mem.eql(u8, r.name, s.name));
+    return std.mem.eql(
+        u8,
+        r.path,
+        s.path,
+    ) and r.first == s.first and (r.last == s.last or std.mem.eql(u8, r.name, s.name));
 }
 
 const Rows = enum { none, identities, hits };
 
-fn rows_of(g: *const Group, bodies: *const std.StringHashMapUnmanaged(Range), arena: Allocator) Allocator.Error!Rows {
+fn rows_of(
+    g: *const Group,
+    bodies: *const std.StringHashMapUnmanaged(Range),
+    arena: Allocator,
+) Allocator.Error!Rows {
     if (g.symbols.items.len > 0) {
         if (g.ranges.items.len > 0) return .none;
         for (g.symbols.items) |s| {
@@ -291,7 +341,11 @@ fn rows_of(g: *const Group, bodies: *const std.StringHashMapUnmanaged(Range), ar
     if (g.ranges.items.len == 0) return .none;
     for (g.ranges.items) |r| {
         const line = std.mem.trimEnd(u8, r.text, "\n");
-        if (r.name.len > 0 or r.first != r.last or line.len == 0 or std.mem.findScalar(u8, line, '\n') != null) return .none;
+        if (r.name.len > 0 or r.first != r.last or line.len == 0 or std.mem.findScalar(
+            u8,
+            line,
+            '\n',
+        ) != null) return .none;
         if (!std.mem.eql(u8, r.path, g.path)) return .none;
     }
     return .hits;
@@ -322,7 +376,13 @@ fn common_dir(arena: Allocator, groups: []const Group) Allocator.Error![]const u
 }
 
 /// Source text as it is, fenced (a longer fence when the text holds one), each line numbered.
-fn source_text(w: *Writer, arena: Allocator, text: []const u8, pad: []const u8, first: u32) (Writer.Error || Allocator.Error)!void {
+fn source_text(
+    w: *Writer,
+    arena: Allocator,
+    text: []const u8,
+    pad: []const u8,
+    first: u32,
+) (Writer.Error || Allocator.Error)!void {
     if (text.len == 0) return w.print("{s}  Text omitted.\n", .{pad});
     var fence: []const u8 = "```";
     var round: u32 = 0;
@@ -343,17 +403,25 @@ fn incomplete(q: *const QueryResult) bool {
 }
 
 /// The packet as the text a model reads.
-pub fn render(arena: Allocator, packet: *const Packet, request: JsonValue) (Writer.Error || Allocator.Error)![]const u8 {
+pub fn render(
+    arena: Allocator,
+    packet: *const Packet,
+    request: JsonValue,
+) (Writer.Error || Allocator.Error)![]const u8 {
     var out: Writer.Allocating = .init(arena);
     const w = &out.writer;
     var bodies: std.StringHashMapUnmanaged(Range) = .empty;
-    for (packet.queries.items) |q| for (q.groups.items) |g| for (g.symbols.items) |s| for (g.ranges.items) |r| {
+    for (packet.queries.items) |q| for (q.groups.items) |g| for (g.symbols.items) |s| for (
+        g.ranges.items,
+    ) |r| {
         if (r.text.len > 0 and body_of(s, r)) try bodies.put(arena, try symbol_key(arena, s), r);
     };
     var shown_bodies: std.StringHashMapUnmanaged(void) = .empty;
     var any_partial_query = false;
     for (packet.queries.items) |q| any_partial_query = any_partial_query or q.partial;
-    if (packet.partial and !any_partial_query) try w.writeAll("Partial coverage; evidence may be omitted.\n");
+    if (packet.partial and !any_partial_query) try w.writeAll(
+        "Partial coverage; evidence may be omitted.\n",
+    );
     var ops: std.EnumSet(Op) = .empty;
     for (packet.queries.items) |*q| {
         if (incomplete(q) and !q.stop.any()) ops.insert(q.op);
@@ -369,8 +437,18 @@ pub fn render(arena: Allocator, packet: *const Packet, request: JsonValue) (Writ
         }
         try w.writeAll(" scan; narrow path and rerun. Missing results do not prove absence.\n");
     }
-    for (packet.queries.items) |*q| try render_query(w, arena, q, request, packet, &bodies, &shown_bodies);
-    if (packet.partial and packet.queries.items.len == 0) try w.writeAll("Inconclusive: partial coverage; no returned evidence does not prove absence.\n");
+    for (packet.queries.items) |*q| try render_query(
+        w,
+        arena,
+        q,
+        request,
+        packet,
+        &bodies,
+        &shown_bodies,
+    );
+    if (packet.partial and packet.queries.items.len == 0) try w.writeAll(
+        "Inconclusive: partial coverage; no returned evidence does not prove absence.\n",
+    );
     return out.written();
 }
 
@@ -391,7 +469,9 @@ fn render_query(
             continue;
         }
         var visible = false;
-        for (g.symbols.items) |s| visible = visible or !shown_bodies.contains(try symbol_key(arena, s));
+        for (g.symbols.items) |s| visible = visible or !shown_bodies.contains(
+            try symbol_key(arena, s),
+        );
         for (g.ranges.items) |r| {
             var matched = false;
             for (g.symbols.items) |s| matched = matched or body_of(s, r);
@@ -409,7 +489,16 @@ fn render_query(
     if (q.op == .occurrences and q.hits > 0) {
         var shown: u32 = 0;
         for (q.groups.items) |g| shown += @intCast(g.ranges.items.len);
-        try w.print("; {d} {s}{s} in {d} {s}", .{ q.hits, if (q.hits == 1) "hit" else "hits", if (q.partial) " so far" else "", q.hit_files, if (q.hit_files == 1) "file" else "files" });
+        try w.print(
+            "; {d} {s}{s} in {d} {s}",
+            .{
+                q.hits,
+                if (q.hits == 1) "hit" else "hits",
+                if (q.partial) " so far" else "",
+                q.hit_files,
+                if (q.hit_files == 1) "file" else "files",
+            },
+        );
         if (shown > 0 and shown < q.hits) {
             const last = if (q.more) q.next else q.hits;
             try w.print(", shown {d}-{d}", .{ last - shown + 1, last });
@@ -425,14 +514,28 @@ fn render_query(
     if (q.stop.any()) {
         try w.writeAll("  Stopped: ");
         try w.writeAll(try q.stop.text(arena));
-        try w.print("; {d} files searched{s}.", .{ q.searched, if (q.status == .no_match) "; no match here does not establish absence" else "; unlisted matches may exist" });
+        try w.print(
+            "; {d} files searched{s}.",
+            .{
+                q.searched,
+                if (q.status == .no_match) "; no match here does not establish absence" else "; " ++
+                    "unlisted matches may exist",
+            },
+        );
         for (q.unsearched.items, 0..) |u, i| {
             var shown = std.mem.trimEnd(u8, u.path, "/");
             const base = shown[(std.mem.findScalarLast(u8, shown, '/') orelse 0)..];
-            if (!std.mem.eql(u8, shown, "…") and std.mem.findScalar(u8, base, '.') == null) shown = try arena.print("{s}/", .{shown});
+            if (!std.mem.eql(u8, shown, "…") and std.mem.findScalar(
+                u8,
+                base,
+                '.',
+            ) == null) shown = try arena.print("{s}/", .{shown});
             try w.writeAll(if (i == 0) " Not searched: " else ", ");
             try label(w, shown);
-            try w.print(" ({d}{s})", .{ u.files, if (i > 0) "" else if (u.files == 1) " file" else " files" });
+            try w.print(
+                " ({d}{s})",
+                .{ u.files, if (i > 0) "" else if (u.files == 1) " file" else " files" },
+            );
         }
         if (q.unsearched.items.len > 0) try w.writeByte('.');
         try w.writeAll(" Next: ");
@@ -446,7 +549,10 @@ fn render_query(
         try w.writeAll(q.note.message());
         try w.writeAll(".\n");
     }
-    if (q.lsp) |row| try w.print("  [LSP {s}: {t}; {s}; {s}]\n", .{ row.path, row.status, row.detail, row.recovery });
+    if (q.lsp) |row| try w.print(
+        "  [LSP {s}: {t}; {s}; {s}]\n",
+        .{ row.path, row.status, row.detail, row.recovery },
+    );
     const ok = q.status == .ok or q.status == .no_match;
     if (!noted and (q.partial or !ok)) {
         try w.writeAll("  ");
@@ -462,9 +568,13 @@ fn render_query(
         try w.writeAll(").\n");
     }
     if (!noted and !q.stop.any() and q.status == .no_match and (q.partial or packet.partial)) {
-        try w.writeAll("  Inconclusive: partial coverage; no returned matches does not prove absence.\n");
+        try w.writeAll(
+            "  Inconclusive: partial coverage; no returned matches does not prove absence.\n",
+        );
     }
-    if (q.status == .ambiguous) try w.writeAll("  Ambiguous: select an exact path, name and first line; bodies omitted.\n");
+    if (q.status == .ambiguous) try w.writeAll(
+        "  Ambiguous: select an exact path, name and first line; bodies omitted.\n",
+    );
     if (q.more) {
         try w.writeAll("  Continuation: ");
         try continuation(w, arena, request, q.id, q.next);
@@ -493,10 +603,17 @@ fn render_query(
             .hits => {
                 var with_def = false;
                 for (g.ranges.items) |r| with_def = with_def or r.def.len > 0;
-                const fields: []const u8 = if (with_def) "{line,enclosing,text:raw}" else "{line,text:raw}";
+                const fields: []const u8 =
+                    if (with_def) "{line,enclosing,text:raw}" else "{line,text:raw}";
                 try w.writeAll("  ");
                 try key(w, g.path);
-                try w.print("[{d}]{s}:\n", .{ g.ranges.items.len, if (std.mem.eql(u8, fields, last_fields)) "" else fields });
+                try w.print(
+                    "[{d}]{s}:\n",
+                    .{
+                        g.ranges.items.len,
+                        if (std.mem.eql(u8, fields, last_fields)) "" else fields,
+                    },
+                );
                 last_fields = fields;
                 var above: []const u8 = "";
                 for (g.ranges.items) |r| {
@@ -520,7 +637,13 @@ fn render_query(
                 const fields = "{lines,kind,name}";
                 try w.writeAll("  ");
                 try key(w, g.path);
-                try w.print("[{d}]{s}:\n", .{ g.symbols.items.len, if (std.mem.eql(u8, fields, last_fields)) "" else fields });
+                try w.print(
+                    "[{d}]{s}:\n",
+                    .{
+                        g.symbols.items.len,
+                        if (std.mem.eql(u8, fields, last_fields)) "" else fields,
+                    },
+                );
                 last_fields = fields;
                 for (g.symbols.items) |s| {
                     try w.print("    {d}-{d},", .{ s.first, s.last });
@@ -534,7 +657,11 @@ fn render_query(
             .none => {},
         }
         last_fields = "";
-        var rest: []const u8 = if (std.mem.startsWith(u8, g.path, dir)) g.path[dir.len..] else g.path;
+        var rest: []const u8 = if (std.mem.startsWith(
+            u8,
+            g.path,
+            dir,
+        )) g.path[dir.len..] else g.path;
         if (dir.len > 0 and std.mem.eql(u8, g.path, std.mem.trimEnd(u8, dir, "/"))) {
             if (g.symbols.items.len + g.ranges.items.len == 0) continue;
             rest = ".";
@@ -558,7 +685,10 @@ fn render_query(
             try w.writeByte('\n');
             if (bodies.get(k)) |r| {
                 try shown_bodies.put(arena, k, {});
-                if (r.last != s.last) try w.print("{s}  Body truncated at line {d}.\n", .{ pad, r.last });
+                if (r.last != s.last) try w.print(
+                    "{s}  Body truncated at line {d}.\n",
+                    .{ pad, r.last },
+                );
                 try source_text(w, arena, r.text, pad, r.first);
                 continue;
             }
@@ -580,7 +710,11 @@ fn render_query(
             var at_path: []const u8 = "";
             if (!std.mem.eql(u8, r.path, g.path)) at_path = try arena.print(" [{s}]", .{r.path});
             const line = std.mem.trimEnd(u8, r.text, "\n");
-            if (r.name.len == 0 and r.first == r.last and line.len > 0 and std.mem.findScalar(u8, line, '\n') == null) {
+            if (r.name.len == 0 and r.first == r.last and line.len > 0 and std.mem.findScalar(
+                u8,
+                line,
+                '\n',
+            ) == null) {
                 // One line: its number, then the line as it is.
                 try w.print("{s}{d}", .{ pad, r.first });
                 if (r.def.len > 0) {
@@ -621,7 +755,8 @@ fn render_query(
             listed += f.hits;
         }
         const last = if (q.more) q.next else q.hits;
-        if (q.hits - last > listed or (q.groups.items.len == 0 and q.hit_files > q.rest.items.len)) try w.writeAll(", …");
+        if (q.hits - last > listed or
+            (q.groups.items.len == 0 and q.hit_files > q.rest.items.len)) try w.writeAll(", …");
         try w.writeByte('\n');
     }
     if (q.tests.items.len > 0) {
