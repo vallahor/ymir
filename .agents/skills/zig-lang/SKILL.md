@@ -215,6 +215,7 @@ review commands are in performance-memory.md section 3.
 - A file with one main type is that type: top-level fields and `const T = @This();`, never a
   `pub const T = struct { ... }` wrapper inside it (style-safety.md section 6,
   `checks/Source.zig`). An own interface with a vtable: style-safety.md section 5.
+- Project rule: no `anytype` parameter in a new API (the exception: style-safety.md section 5).
 
 ### Memory and allocators
 

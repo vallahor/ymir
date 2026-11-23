@@ -150,8 +150,13 @@ const hex_value: [256]u8 = table: {
 
 // 7. Optional hook. A generic function checks for a declaration at compile time, as
 // json/static.zig does with `jsonParse` and Io/Writer.zig with `format`. A type without the
-// hook takes the default path; the check costs nothing at run time.
-fn describe(value: anytype) []const u8 {
+// hook takes the default path; the check costs nothing at run time. The TODO is the form that
+// the project asks for an `anytype` parameter (style-safety.md section 5).
+fn describe(
+    // TODO: `anytype`, because the hook test needs the type of the argument. Possible fix: a
+    // `comptime T: type` parameter in front, so that the signature names the type.
+    value: anytype,
+) []const u8 {
     const T = @TypeOf(value);
     if (comptime std.meta.hasMethod(T, "describe")) return value.describe();
     return @typeName(T);
@@ -234,7 +239,12 @@ test "comptime table" {
 // 8. A codec driven by `@typeInfo`: one encoder and one decoder serve every plain type. The
 // type is the schema, so a new field or variant is encoded with no new code, and a type the
 // codec cannot handle is a compile error that names it.
-fn encode(w: *Io.Writer, value: anytype) Io.Writer.Error!void {
+fn encode(
+    w: *Io.Writer,
+    // TODO: `anytype`, because the codec reads the type of each field from the value.
+    // Possible fix: `comptime T: type, value: T`, as `decode` has.
+    value: anytype,
+) Io.Writer.Error!void {
     const T = @TypeOf(value);
     switch (@typeInfo(T)) {
         .void => {},

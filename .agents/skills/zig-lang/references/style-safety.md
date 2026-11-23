@@ -179,6 +179,12 @@ because a problem found in design costs less than the same problem found in prod
   `std.mem.Allocator` and `std.Io` do; or an interface struct that the implementation has as
   a field, as `std.Io.Reader` and `std.Io.Writer` do.
 
+Project rule, not a restriction of Zig: do not use `anytype` parameters in new APIs. The
+signature then states no contract, and a wrong argument fails inside the body. Take a
+concrete type, a `comptime T: type` parameter, a tagged union or a vtable interface
+(`checks/interface.zig`), by the list above. An exception needs a TODO comment at the
+parameter that says why `anytype` is there and the possible fix (ct 7, ct 8).
+
 The interface as a field (`checks/Source.zig`, interface 2 to 4). Choose this form when the
 implementations share state that the common path uses, such as a buffer:
 
