@@ -729,6 +729,7 @@ fn draw_input(
         .padding = if (options.embedded) options.embedded_padding else .text_pad,
         .width = options.width,
         .height = options.height orelse .{ .fixed = height },
+        .align_y = if (lines == 1) .center else .start,
         .clip_x = true,
         .clip_y = true,
     };
@@ -739,18 +740,26 @@ fn draw_input(
     } else {
         try element.styled_open(ctx, id, resolved, box);
     }
+    const row: f32 = @floatFromInt(caret_line - edit.top_line);
+    const leading = (line_height - label_height) / 2;
+    var caret_owner = id;
+    var caret_inset: Point = .{ .x = padding, .y = padding + row * line_height + leading };
     if (buffer.len == 0 and options.placeholder.len > 0 and
         (!hit.focused or (options.placeholder_focused and ctx.composition()[0].len == 0)))
     {
-        _ = try element.label(ctx, src, options.placeholder, .{
+        const label_id = try element.label(ctx, src, options.placeholder, .{
             .role = options.role,
             .type_style = options.type_style,
             .color = .faint_text,
             .wrap = .none,
         });
+        if (lines == 1) {
+            caret_owner = label_id;
+            caret_inset = .{ .x = 0, .y = 0 };
+        }
     } else {
         const composition = if (hit.focused) ctx.composition()[0] else "";
-        try draw_lines(ctx, src, buffer.text(), edit.*, .{
+        const caret_row = try draw_lines(ctx, src, buffer.text(), edit.*, .{
             .focused = hit.focused,
             .color = resolved.text(),
             .composition = composition,
@@ -758,6 +767,11 @@ fn draw_input(
             .changed = result.changed,
             .gutter = gutter,
         }, view, line_height);
+        // The resolved row follows its parent even when the height changes in this frame.
+        if (lines == 1 and caret_row != .none) {
+            caret_owner = caret_row;
+            caret_inset = .{ .x = 0, .y = leading };
+        }
     }
     ctx.close();
 
@@ -768,10 +782,9 @@ fn draw_input(
         // The caret stands at the IME's cursor in the composition.
         const prefix = ctx.text_size(options.role, text[start..edit.caret]).width +
             ctx.text_size(options.role, composition[0..composition_cursor]).width;
-        const row: f32 = @floatFromInt(caret_line - edit.top_line);
-        ctx.set_caret(id, .{ .role = options.role, .box = .{
-            .x = padding + gutter + prefix - edit.scroll_x,
-            .y = padding + row * line_height + (line_height - label_height) / 2,
+        ctx.set_caret(caret_owner, .{ .role = options.role, .box = .{
+            .x = caret_inset.x + gutter + prefix - edit.scroll_x,
+            .y = caret_inset.y,
             .width = caret_width,
             .height = label_height,
         } });
@@ -851,7 +864,7 @@ fn draw_lines(
     look: LinesLook,
     options: InputOptions,
     line_height: f32,
-) Error!void {
+) Error!Id {
     const selection_start, const selection_end = edit.selection();
     const composing = look.focused and look.composition.len > 0;
     const show_selection = look.focused and edit.selected() and !composing;
@@ -859,16 +872,18 @@ fn draw_lines(
     var rows = Rows.projected(text, options, edit.caret);
     var line: u32 = 0;
     var source_line: u32 = 0;
+    var caret_row: Id = .none;
     while (rows.next(ctx, text, options.role, options.wrap_width)) |piece| : (line += 1) {
         const start = piece.start;
         const end = piece.end;
         if (line >= edit.top_line + options.lines) break;
         if (line >= edit.top_line) {
-            _ = try element.box_begin(ctx, src, .{
+            const row_id = try element.box_begin(ctx, src, .{
                 .key = .{ .number = line },
                 .align_y = if (options.min_line_height > 0) .center else .start,
                 .width = if (options.code != null) .grow else .fit,
-                .height = if (options.wrap_width != null or options.code != null)
+                .height = if (options.lines == 1 or options.wrap_width != null or
+                    options.code != null)
                     .{ .fixed = line_height }
                 else
                     .fit,
@@ -877,6 +892,7 @@ fn draw_lines(
                 else
                     .none,
             });
+            if (look.focused and line == look.caret_line) caret_row = row_id;
             if (look.gutter > 0) {
                 try draw_line_number(ctx, source_line, look.gutter, options.role);
             }
@@ -947,6 +963,7 @@ fn draw_lines(
             }
         }
     }
+    return caret_row;
 }
 
 fn draw_line_number(ctx: *Context, line: u32, width: f32, role: metrics.TextRole) Error!void {

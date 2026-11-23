@@ -110,14 +110,23 @@ fn field_notes(ctx: *Context, content: Content) Error!void {
     if (content.error_text.len == 0) return;
     _ = try element.box_begin(ctx, @src(), .{ .width = .grow, .gap = .xs });
     defer ctx.close();
-    const icon: command.Icon = .circle_alert;
-    _ = try element.label(ctx, @src(), icon.glyph(), .{
-        .role = .small,
-        .color = .danger,
-        .icon = icon,
-        .icon_size = .small,
-        .wrap = .none,
-    });
+    {
+        // Keep the icon with the first line if the error wraps.
+        const line = ctx.label_size(.{ .role = .small }, " ").height;
+        _ = try element.box_begin(ctx, @src(), .{
+            .height = .{ .fixed = line },
+            .align_y = .center,
+        });
+        defer ctx.close();
+        const icon: command.Icon = .circle_alert;
+        _ = try element.label(ctx, @src(), icon.glyph(), .{
+            .role = .small,
+            .color = .danger,
+            .icon = icon,
+            .icon_size = .small,
+            .wrap = .none,
+        });
+    }
     const id = try ctx.make_id(@src(), .none);
     try ctx.text_element(id, ctx.event_text(content.error_text), .{
         .text_color = ctx.rgba_of(.danger),
