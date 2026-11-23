@@ -308,6 +308,79 @@ test "ymui text_view: custom blocks have plain fallback text and reject zero hei
     try std.testing.expectError(error.InvalidTextView, setup.settle(ctx, screen));
 }
 
+const ParsedBlock = struct {
+    const TestFence = enum { @"test-card" };
+    const source: text.Block = .{ .code = .{ .language = "test-card", .text = "Parsed body" } };
+    block: text.Block,
+    render: bool = true,
+
+    pub fn run(screen: ParsedBlock, ctx: *context.Context) text.Error!void {
+        _ = try text.text_view(ctx, @src(), &.{screen.block}, .{
+            .width = ctx.metrics.line * 16,
+            .custom_renderer = if (screen.render) &CustomBlock.model else null,
+        });
+    }
+
+    fn decline(_: text.Block) ?text.CustomBlock {
+        return null;
+    }
+
+    fn accept(block: text.Block) ?text.CustomBlock {
+        if (block != .code) return null;
+        _ = std.meta.stringToEnum(TestFence, block.code.language) orelse return null;
+        return .{ .id = CustomBlock.block_id, .lines = 2, .fallback = block.code.text };
+    }
+
+    fn invalid(_: text.Block) ?text.CustomBlock {
+        return .{ .id = CustomBlock.block_id, .lines = 0 };
+    }
+};
+
+test "ymui text_view: block parsers run in order and keep unrecognized blocks" {
+    const parsers: []const text.BlockParser = &.{ ParsedBlock.decline, ParsedBlock.accept };
+    const code: text.Block = .{ .code = .{ .language = "zig", .text = "const line = 1;" } };
+    try std.testing.expectEqualDeep(code, try text.parse_block(code, parsers));
+    const without_parsers = try text.parse_block(ParsedBlock.source, &.{});
+    try std.testing.expectEqualDeep(ParsedBlock.source, without_parsers);
+
+    const parsed = try text.parse_block(ParsedBlock.source, &.{
+        ParsedBlock.decline,
+        ParsedBlock.accept,
+        ParsedBlock.invalid,
+    });
+    try std.testing.expectEqualDeep(text.Block{ .custom = .{
+        .id = CustomBlock.block_id,
+        .lines = 2,
+        .fallback = "Parsed body",
+    } }, parsed);
+    try std.testing.expectEqualDeep(parsed, try text.parse_block(parsed, &.{ParsedBlock.invalid}));
+}
+
+test "ymui text_view: parser registration and custom output have limits" {
+    const excess: [text.BLOCK_PARSERS_MAX + 1]text.BlockParser = @splat(ParsedBlock.decline);
+    try std.testing.expectError(error.TextViewLimit, text.parse_block(ParsedBlock.source, &excess));
+    try std.testing.expectError(error.InvalidTextView, text.parse_block(ParsedBlock.source, &.{
+        ParsedBlock.invalid,
+    }));
+}
+
+test "ymui text_view: parsed blocks render custom children or show their fallback" {
+    const ctx = try context.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var setup: Testing = .init(gpa, .cells(40, 18));
+    defer setup.deinit();
+    var screen: ParsedBlock = .{
+        .block = try text.parse_block(ParsedBlock.source, &.{ParsedBlock.accept}),
+    };
+    _ = try setup.settle(ctx, screen);
+    try std.testing.expect(ctx.find_tag("large_custom_child") != null);
+    try std.testing.expect(std.mem.find(u8, setup.recorded(), "Parsed body") == null);
+    screen.render = false;
+    _ = try setup.settle(ctx, screen);
+    try std.testing.expect(ctx.find_tag("large_custom_child") == null);
+    try std.testing.expect(std.mem.find(u8, setup.recorded(), "Parsed body") != null);
+}
+
 const SearchMarks = struct {
     const SOURCE = "go éab cd end";
     const RANGES: []const text.RangeHighlight = &.{

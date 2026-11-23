@@ -11,8 +11,10 @@ const animation = @import("animation.zig");
 const Key = @import("id.zig").Key;
 const Context = context.Context;
 
-pub const Error = context.Error || error{ TextViewLimit, InvalidTextView };
+pub const ParseError = error{ TextViewLimit, InvalidTextView };
+pub const Error = context.Error || ParseError;
 pub const BLOCKS_MAX = 256;
+pub const BLOCK_PARSERS_MAX = 8;
 pub const ITEMS_MAX = 128;
 pub const SPANS_MAX = 128;
 pub const HIGHLIGHTS_MAX = 64;
@@ -101,6 +103,25 @@ pub const Block = union(enum) {
     image: image.ImageOptions,
     custom: CustomBlock,
 };
+
+/// Inspect a caller-decoded block without a UI context. Null lets the next parser try.
+/// Borrowed text in the result must remain valid until the view has drawn it.
+pub const BlockParser = *const fn (Block) ?CustomBlock;
+
+/// Apply registered parsers in order before rendering. The first match replaces the block.
+/// With no match, or if the block is already custom, pass it through unchanged.
+/// The caller owns Markdown decoding and can keep the returned block across frames.
+pub fn parse_block(block: Block, parsers: []const BlockParser) ParseError!Block {
+    if (parsers.len > BLOCK_PARSERS_MAX) return error.TextViewLimit;
+    if (block == .custom) return block;
+    for (parsers) |parser| {
+        if (parser(block)) |custom| {
+            try validate_custom(custom);
+            return .{ .custom = custom };
+        }
+    }
+    return block;
+}
 
 pub const TextViewOptions = struct {
     key: Key = .none,
@@ -227,9 +248,7 @@ fn draw_custom(
     custom: CustomBlock,
     width: f32,
 ) Error!void {
-    if (custom.lines == 0) return error.InvalidTextView;
-    if (custom.lines > LINES_MAX) return error.TextViewLimit;
-    if (custom.fallback.len > TEXT_BYTES_MAX) return error.TextViewLimit;
+    try validate_custom(custom);
     if (custom.lines > view.remaining) {
         view.result.clamped = true;
         view.remaining = 0;
@@ -258,6 +277,12 @@ fn draw_custom(
         try draw_inline(ctx, view, .{ .text = custom.fallback }, width, .{});
     }
     view.remaining = remaining;
+}
+
+fn validate_custom(custom: CustomBlock) ParseError!void {
+    if (custom.lines == 0) return error.InvalidTextView;
+    if (custom.lines > LINES_MAX) return error.TextViewLimit;
+    if (custom.fallback.len > TEXT_BYTES_MAX) return error.TextViewLimit;
 }
 
 fn draw_item(ctx: *Context, view: *View, item: Item, index: usize, width: f32) Error!void {
