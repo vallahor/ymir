@@ -1,4 +1,4 @@
-//! Read worker and Git facts. A delete preview uses that same selection and makes no writes.
+//! Select worker artifacts off the host loop. Recheck ownership before removing them.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -11,6 +11,9 @@ const git = @import("risk_review.zig").git;
 const codec = @import("../wire/codec.zig");
 const paths = @import("../platform/paths.zig");
 const Result = @import("../codemode/catalog.zig").Result;
+const Scheduler = @import("scheduler.zig");
+const Cleaner = @import("cleanup.zig").Cleaner;
+const store = @import("../store/store.zig");
 
 const DEPTH_MAX = 64;
 const ITEMS_BYTES_MAX = 3800;
@@ -21,7 +24,7 @@ const Tree = enum { me, all };
 pub const Action = enum { find, orphans, delete };
 const Orphan = enum { worktree, branch, row };
 const Dirty = enum { clean, build, ignored, source, unknown };
-const Decision = enum { delete, refused };
+const Decision = enum { delete, deleted, refused };
 
 pub const Args = struct {
     action: ?Action = null,
@@ -50,6 +53,21 @@ pub const Args = struct {
     }
 };
 
+pub const Delete = struct {
+    cwd: []const u8,
+    args: Args,
+
+    pub fn clone(delete: Delete, arena: Allocator) Allocator.Error!Delete {
+        var args = delete.args;
+        args.id = try arena.dupe(u8, args.id);
+        args.match = try arena.dupe(u8, args.match);
+        const ids = try arena.alloc([]const u8, args.ids.len);
+        for (ids, args.ids) |*id, value| id.* = try arena.dupe(u8, value);
+        args.ids = ids;
+        return .{ .cwd = try arena.dupe(u8, delete.cwd), .args = args };
+    }
+};
+
 const Row = struct {
     id: []const u8,
     state: ?State = null,
@@ -58,6 +76,7 @@ const Row = struct {
     step: u32 = 0,
     branch: []const u8 = "",
     worktree: []const u8 = "",
+    tree_inode: ?Io.File.INode = null,
     base: []const u8 = "",
     head: []const u8 = "",
     subject: []const u8 = "",
@@ -80,7 +99,7 @@ const Row = struct {
             .name = run.name,
             .plan = run.plan,
             .step = run.step,
-            .branch = if (run.worktree and run.wt_branch.len == 0)
+            .branch = if (run.worktree and run.wt_branch.len == 0 and run.cleanup != .deleted)
                 try arena.print("ymir/{s}", .{run.id})
             else
                 run.wt_branch,
@@ -140,6 +159,7 @@ const Repo = struct {
         if (physical) |tree| {
             row.dirty = .unknown;
             for (repo.checkouts) |checkout| if (eql(checkout.path, tree)) {
+                row.tree_inode = inode_at(repo.io, tree);
                 row.dirty = try dirty_of(arena, repo.io, tree);
                 const head = try line(arena, repo.io, tree, &.{ "rev-parse", "HEAD^{commit}" });
                 if (head.len != 0) tip = head;
@@ -442,37 +462,46 @@ pub const Context = struct {
     now: i64,
 };
 
+const Selection = union(enum) { rows: []Row, refused: Result };
+
 pub fn inspect(arena: Allocator, context: Context, action: Action, args: Args) Error!Result {
+    return switch (try select(arena, context, action, args)) {
+        .refused => |result| result,
+        .rows => |rows| try output(arena, action, args, rows, false),
+    };
+}
+
+fn select(arena: Allocator, context: Context, action: Action, args: Args) Error!Selection {
     const caller = context.caller;
-    if (args.leftovers and caller.role != .main) return .{
+    if (args.leftovers and caller.role != .main) return .{ .refused = .{
         .text = try arena.print(
             "worker {t}: leftovers is a main session's: a worker sees only its own session tree",
             .{action},
         ),
         .failed = true,
-    };
-    if (args.ids.len > IDS_MAX) return .{ .text = "ids is a list of run ids", .failed = true };
-    if (action == .delete) {
-        if (!args.narrowed()) return .{
-            .text = "worker delete: delete needs ids or a filter (state, match, plan, step, " ++
-                "merged, has_worktree, has_branch, older_than, orphans, leftovers)",
-            .failed = true,
-        };
-        if (!args.dry) return .{ .text = "worker delete: set dry=true to preview", .failed = true };
-    }
+    } };
+    if (args.ids.len > IDS_MAX) return .{ .refused = .{
+        .text = "ids is a list of run ids",
+        .failed = true,
+    } };
+    if (action == .delete and !args.narrowed()) return .{ .refused = .{
+        .text = "worker delete: delete needs ids or a filter (state, match, plan, step, " ++
+            "merged, has_worktree, has_branch, older_than, orphans, leftovers)",
+        .failed = true,
+    } };
     const runs = try Runs.index(arena, try worker_db.run_load(context.db, arena, false));
     // `run_load` is capped. A partial check cannot classify orphans or approve a preview.
-    if (runs.items.len == worker_db.ROWS_MAX) return .{
+    if (runs.items.len == worker_db.ROWS_MAX) return .{ .refused = .{
         .text = "worker: the worker list is too large to inspect",
         .failed = true,
-    };
+    } };
     const root = if (context.root.len != 0) context.root else caller.cwd;
     const repo = try Repo.open(arena, context.io, root);
     var rows: std.ArrayList(Row) = .empty;
     if (args.orphans or args.leftovers or action == .orphans) {
         try orphan_rows(arena, repo, runs, args, context.now, &rows);
     }
-    const own = runs.root(caller.id) orelse return output(arena, action, args, &.{});
+    const own = runs.root(caller.id) orelse return .{ .rows = &.{} };
     for (runs.items) |run| {
         if (args.leftovers) {
             const session = runs.root(run.id) orelse continue;
@@ -521,7 +550,305 @@ pub fn inspect(arena: Allocator, context: Context, action: Action, args: Args) E
         }
         rows.shrinkRetainingCapacity(write);
     }
-    return output(arena, action, args, rows.items);
+    return .{ .rows = rows.items };
+}
+
+pub const BUSY = "another delete is at work; retry in a moment";
+pub const DB_FAILED = "the delete could not look at the runs (the workers' database does not open)";
+pub const ENCODE_FAILED = "the delete's answer could not be written";
+const CLEANUP_BUSY = "a cleanup check is at work on it; retry in a moment";
+
+/// The host owns this job until its pool token comes back. Only the pool reads its own DB.
+pub const Job = struct {
+    memory: std.heap.ArenaAllocator,
+    io: Io,
+    root: []const u8,
+    sender: []const u8,
+    call: i64,
+    request: Delete,
+    now: i64,
+    selection: Selection = .{ .refused = .{ .text = DB_FAILED, .failed = true } },
+
+    pub fn collect(context: *anyopaque) void {
+        const job: *Job = @ptrCast(@alignCast(context));
+        job.read() catch |err| std.log.warn("workers: delete selection failed: {t}", .{err});
+    }
+
+    fn read(job: *Job) !void {
+        const arena = job.memory.allocator();
+        const path = try paths.project_file(arena, .native, job.root, .project_db);
+        var diagnostics: store.Refusal = .{};
+        var db = try store.open(.project, try arena.dupeSentinel(u8, path, 0), .read_only, &diagnostics);
+        defer db.close();
+        const runs = try Runs.index(arena, try worker_db.run_load(db, arena, false));
+        const caller = caller_of(runs, job.sender, job.request.cwd) orelse {
+            job.selection = .{ .refused = .{ .text = "worker delete: no such caller", .failed = true } };
+            return;
+        };
+        job.selection = try select(arena, .{
+            .db = db,
+            .io = job.io,
+            .caller = caller,
+            .root = job.root,
+            .now = job.now,
+        }, .delete, job.request.args);
+    }
+
+    pub fn finish(job: *Job, scheduler: *Scheduler, cleaner: *const Cleaner) Result {
+        return job.apply(scheduler, cleaner) catch |err| {
+            std.log.warn("workers: delete answer failed: {t}", .{err});
+            return .{ .text = ENCODE_FAILED, .failed = true };
+        };
+    }
+
+    fn apply(job: *Job, scheduler: *Scheduler, cleaner: *const Cleaner) Error!Result {
+        const rows = switch (job.selection) {
+            .refused => |result| return result,
+            .rows => |rows| rows,
+        };
+        const arena = job.memory.allocator();
+        const now = scheduler.clock.wall_ms();
+        const args = job.request.args;
+        const runs = try Runs.index(arena, try worker_db.run_load(scheduler.db, arena, false));
+        if (runs.items.len == worker_db.ROWS_MAX) return .{ .text = DB_FAILED, .failed = true };
+        const caller = caller_of(runs, job.sender, job.request.cwd) orelse
+            return .{ .text = "worker delete: no such caller", .failed = true };
+        if (args.leftovers and caller.role != .main) return .{
+            .text = "worker delete: leftovers is a main session's: a worker sees only its own session tree",
+            .failed = true,
+        };
+        const check: Context = .{
+            .db = scheduler.db,
+            .io = job.io,
+            .caller = caller,
+            .root = job.root,
+            .now = now,
+        };
+        const repo = try Repo.open(arena, job.io, job.root);
+        const host_cwd = Io.Dir.cwd().realPathFileAlloc(job.io, ".", arena) catch "";
+        if (host_cwd.len == 0) return .{ .text = DB_FAILED, .failed = true };
+        var count: u32 = 0;
+        for (rows) |*row| {
+            if (row.action != .delete) continue;
+            row.why = try recheck(arena, check, cleaner, scheduler, repo, runs, row.*, host_cwd, args.discard);
+            if (row.why.len == 0) count += 1 else row.action = .refused;
+        }
+        const stopped = if (args.expect) |expected| count != expected else false;
+        if (args.dry or stopped) return output(arena, .delete, args, rows, false);
+        for (rows) |*row| {
+            if (row.action != .delete) continue;
+            // Another row can share this tree or branch. Reopen the registry before each removal.
+            const current = try Repo.open(arena, job.io, job.root);
+            row.why = try recheck(arena, check, cleaner, scheduler, current, runs, row.*, host_cwd, args.discard);
+            if (row.why.len != 0) {
+                row.action = .refused;
+                continue;
+            }
+            try remove_row(arena, scheduler, current, runs, caller, row, now);
+        }
+        return output(arena, .delete, args, rows, true);
+    }
+};
+
+fn caller_of(runs: Runs, sender: []const u8, cwd: []const u8) ?Caller {
+    if (std.mem.cutPrefix(u8, sender, "sup:")) |session| {
+        if (session.len == 0) return null;
+        return .{ .id = sender, .session = session, .cwd = cwd };
+    }
+    const run = runs.items[runs.by_id.get(sender) orelse return null];
+    const session = runs.root(sender) orelse return null;
+    return .{ .id = sender, .session = session, .cwd = if (cwd.len != 0) cwd else run.cwd, .role = switch (run.agent) {
+        .worker => .worker,
+        .consultant => .consultant,
+        .reviewer => .reviewer,
+    } };
+}
+
+fn inode_at(io: Io, path: []const u8) ?Io.File.INode {
+    const stat = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return null;
+    return if (stat.kind == .directory) stat.inode else null;
+}
+
+fn recheck(
+    arena: Allocator,
+    context: Context,
+    cleaner: *const Cleaner,
+    scheduler: *const Scheduler,
+    repo: Repo,
+    runs: Runs,
+    row: Row,
+    host_cwd: []const u8,
+    discard: bool,
+) Error![]const u8 {
+    if (row.state != null) {
+        if (scheduler.actor.find(row.id)) |index| {
+            const run = scheduler.actor.get(index);
+            if (!run.state.terminal()) return arena.print("it is {t}: only ended runs are deleted", .{run.state});
+            if (cleaner.reserves(index)) return CLEANUP_BUSY;
+        }
+        const number = runs.by_id.get(row.id) orelse return "the run no longer exists";
+        const run = runs.items[number];
+        if (!run.state.terminal()) return arena.print("it is {t}: only ended runs are deleted", .{run.state});
+        if (row.leftover and !try ended_session(context.db, runs, runs.root(run.id) orelse "")) {
+            return "its session is live: only runs of ended sessions are leftovers";
+        }
+        const current = try Row.of(arena, run, context.now);
+        if (!eql(current.worktree, row.worktree) or !eql(current.branch, row.branch)) {
+            return "its worktree or branch changed during the delete check";
+        }
+    } else if (runs.by_id.contains(row.id)) {
+        return "its worktree or branch changed during the delete check";
+    }
+    if (repo.root.len == 0 and (row.has_branch or row.has_worktree or row.orphan != null)) {
+        return "its worktree registry could not be read";
+    }
+    const tree = try real_path(arena, repo.io, row.worktree) orelse "";
+    if (cleaner.reserves_artifacts(tree, if (row.has_branch) row.branch else "")) {
+        return CLEANUP_BUSY;
+    }
+    for (scheduler.actor.entries.items) |*entry| {
+        const run = &entry.run;
+        if (!run.state.live() or eql(run.id, row.id)) continue;
+        // The actor may have a new owner whose row is not saved yet.
+        if (tree.len != 0 and (try inside(arena, repo.io, run.cwd, tree) or
+            try inside(arena, repo.io, run.wt_path, tree)))
+        {
+            return arena.print("its worktree is in use by {s}, which still runs", .{run.id});
+        }
+        if (row.has_branch and eql(run.wt_branch, row.branch)) {
+            return "its worktree or branch changed during the delete check";
+        }
+    }
+    if (tree.len != 0) {
+        if (try inside(arena, repo.io, context.caller.cwd, tree)) return "your own folder is in its worktree";
+        if (runs.by_id.get(context.caller.id)) |number| {
+            const run = runs.items[number];
+            if (try inside(arena, repo.io, run.cwd, tree) or try inside(arena, repo.io, run.wt_path, tree)) {
+                return "your own folder is in its worktree";
+            }
+        }
+        if (try inside(arena, repo.io, context.root, tree) or
+            try inside(arena, repo.io, host_cwd, tree))
+            return "the running Ymir's folder is in its worktree";
+        // Git must still register this path on the branch we selected. Do not adopt a replacement.
+        for (repo.checkouts) |checkout| {
+            if (!eql(checkout.path, tree)) continue;
+            const branch = if (eql(row.branch, "HEAD")) "" else row.branch;
+            if (!eql(checkout.branch, branch)) return "its worktree or branch changed during the delete check";
+            break;
+        } else return "its worktree changed during the delete check";
+    } else if (row.worktree.len != 0 and !absent(repo.io, row.worktree)) {
+        return "its worktree path does not resolve";
+    }
+    var current = row;
+    current.has_branch = false;
+    current.head = "";
+    current.dirty = null;
+    current.tree_inode = null;
+    try repo.facts(arena, &current, context.now);
+    if (row.has_worktree) {
+        if (!current.has_worktree or row.tree_inode == null or current.tree_inode != row.tree_inode) {
+            return "its worktree changed during the delete check";
+        }
+    } else if (current.has_worktree) return "its worktree changed during the delete check";
+    if (row.has_branch and row.has_branch == current.has_branch and !eql(row.head, current.head)) {
+        return branch_moved(arena, row, "");
+    }
+    if (row.has_branch != current.has_branch or row.dirty != current.dirty or
+        (row.has_worktree and !eql(row.head, current.head)))
+    {
+        return "its worktree or branch changed during the delete check";
+    }
+    return refusal(arena, repo, runs, context.caller, current, discard);
+}
+
+fn remove_row(
+    arena: Allocator,
+    scheduler: *Scheduler,
+    repo: Repo,
+    runs: Runs,
+    caller: Caller,
+    row: *Row,
+    now: i64,
+) Error!void {
+    var note: []const u8 = "";
+    if (row.has_worktree) {
+        const argv: []const []const u8 = if (row.dirty == .source)
+            &.{ "worktree", "remove", "--force", "--", row.worktree }
+        else
+            &.{ "worktree", "remove", "--", row.worktree };
+        const removed = (try git(arena, repo.io, repo.root, argv)) != null;
+        if (!removed or !absent(repo.io, row.worktree)) {
+            row.action = .refused;
+            row.why = try arena.print("git could not remove the worktree {s}", .{row.worktree});
+            return;
+        }
+        note = try arena.print("worktree {s} removed; ", .{row.worktree});
+    }
+    if (row.has_branch) {
+        const ref = try arena.print("refs/heads/{s}", .{row.branch});
+        const after = try Repo.open(arena, repo.io, repo.root);
+        const unused = for (after.checkouts) |tree| {
+            if (eql(tree.branch, row.branch)) break false;
+        } else after.root.len != 0;
+        if (!unused or (try git(arena, repo.io, repo.root, &.{
+            "update-ref", "--no-deref", "-d", ref, row.head,
+        })) == null) {
+            if (row.state != null and note.len != 0) try mark(arena, scheduler, runs, caller.id, row.*, note, false, now);
+            row.action = .refused;
+            row.why = try branch_moved(arena, row.*, note);
+            return;
+        }
+        note = try arena.print("{s}branch {s} deleted at {s}; ", .{ note, row.branch, row.head });
+    }
+    if (row.state != null) try mark(arena, scheduler, runs, caller.id, row.*, note, true, now);
+    row.why = std.mem.trimEnd(u8, note, "; ");
+    row.action = .deleted;
+}
+
+fn absent(io: Io, path: []const u8) bool {
+    _ = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err|
+        return err == error.FileNotFound;
+    return false;
+}
+
+fn branch_moved(arena: Allocator, row: Row, note: []const u8) Allocator.Error![]const u8 {
+    return arena.print("{s}the branch {s} could not be deleted (it moved from {s}?)", .{
+        note, row.branch, row.head,
+    });
+}
+
+fn mark(
+    arena: Allocator,
+    scheduler: *Scheduler,
+    runs: Runs,
+    sender: []const u8,
+    row: Row,
+    note: []const u8,
+    branch_gone: bool,
+    now: i64,
+) Error!void {
+    const trimmed = std.mem.trimEnd(u8, note, "; ");
+    const what = if (trimmed.len == 0) "its worktree and branch were already gone" else trimmed;
+    const why = try arena.print("deleted by {s}: {s}", .{ sender, what });
+    if (scheduler.actor.find(row.id)) |index| {
+        const run = scheduler.actor.get(index);
+        try mark_run(scheduler.gpa, run, why, branch_gone);
+        scheduler.persist(index) catch |err| std.log.warn("workers: delete row save failed: {t}", .{err});
+    } else if (runs.by_id.get(row.id)) |number| {
+        var run = runs.items[number];
+        try mark_run(arena, &run, why, branch_gone);
+        try worker_db.run_put(scheduler.db, arena, &run, runs.root(row.id) orelse "", null);
+    }
+    try worker_db.event_add(scheduler.db, now, row.id, .cleanup, why);
+}
+
+fn mark_run(gpa: Allocator, run: *Run, why: []const u8, branch_gone: bool) Allocator.Error!void {
+    std.debug.assert(run.state.terminal());
+    try run.set(gpa, "cleanup_why", why);
+    try run.set(gpa, "wt_path", "");
+    if (branch_gone) try run.set(gpa, "wt_branch", "");
+    run.cleanup = .deleted;
 }
 
 const Item = struct {
@@ -600,7 +927,7 @@ fn encode_row(writer: *Io.Writer, row: Row) codec.EncodeError!void {
     });
 }
 
-fn output(arena: Allocator, action: Action, args: Args, rows: []const Row) Error!Result {
+fn output(arena: Allocator, action: Action, args: Args, rows: []const Row, applied: bool) Error!Result {
     var json: Io.Writer.Allocating = .init(arena);
     var text: Io.Writer.Allocating = .init(arena);
     try json.writer.writeAll("{\"runs\":[");
@@ -608,11 +935,14 @@ fn output(arena: Allocator, action: Action, args: Args, rows: []const Row) Error
     var stopped = false;
     if (action == .delete) {
         var count: u32 = 0;
-        for (rows) |row| if (row.action == .delete) {
+        const counted: Decision = if (applied) .deleted else .delete;
+        for (rows) |row| if (row.action == counted) {
             count += 1;
         };
-        stopped = if (args.expect) |expected| expected != count else false;
-        if (stopped) {
+        stopped = !applied and if (args.expect) |expected| expected != count else false;
+        if (applied) {
+            try text.writer.print("{d} deleted.\n", .{count});
+        } else if (stopped) {
             try text.writer.print("expect={d}, but {d} would go: nothing deleted.\n", .{
                 args.expect.?, count,
             });

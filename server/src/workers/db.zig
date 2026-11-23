@@ -135,7 +135,7 @@ fn runs_read(statement: *sqlite.Statement, gpa: std.mem.Allocator) Error![]Run {
 }
 
 /// The `kind` of the rows in project.db's `event` table.
-pub const EventKind = enum { limit, adopted };
+pub const EventKind = enum { limit, adopted, cleanup };
 
 /// Writes one `event` row of run `run`.
 pub fn event_add(

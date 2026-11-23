@@ -109,6 +109,8 @@ pub const Kind = enum(u5) {
     worker_clean,
     /// A git head read of a held risk review; the slot is the project, the part the read.
     worker_head,
+    /// A worker delete selection; the slot is the project.
+    worker_delete,
 };
 
 const GEN_MASK: u32 = (1 << 28) - 1;

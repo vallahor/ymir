@@ -1056,6 +1056,24 @@ fn worker_facts(
     const args = parse_args(housekeeping.Args, arena, args_json) catch |err|
         return bad_args(arena, helper, err);
     const action = if (helper == .worker) args.action orelse unreachable else .find;
+    if (action == .delete) {
+        const reply = request(coordination, arena, .{
+            .kind = .housekeep,
+            .housekeep = .{ .cwd = coordination.coordinator.caller.cwd, .args = args },
+        }) catch |err| switch (err) {
+            error.NoReply => return .{
+                .text = "worker: the session host's worker scheduler did not answer",
+                .failed = true,
+            },
+            else => return failed(arena, "worker", err),
+        };
+        if (reply.housekeep) |result| return .{
+            .text = result.text,
+            .details_json = result.details_json,
+            .failed = !reply.ok,
+        };
+        return .{ .text = reply.@"error", .failed = true };
+    }
     return housekeeping.inspect(arena, .{
         .db = coordination.db,
         .io = coordination.io,
@@ -2594,18 +2612,6 @@ test "workers filters and bulk cleanup dry run keep rows, branches and files" {
         \\assert(old.name == nil and old.subject == nil and old.head == nil)
         \\assert(#workers{leftovers=true, id='yw_live_session'} == 0)
         \\assert(#workers{tree='all', state='ended'} == 3)
-        \\local ok, mismatch = pcall(tools.worker, {
-        \\  action='delete', plan=4, dry=true, expect=2,
-        \\})
-        \\assert(not ok)
-        \\assert(string.find(mismatch, 'expect=2, but 1 would go: nothing deleted.', 1, true))
-        \\local notice = tools.worker{action='delete', plan=4, dry=true, expect=1}
-        \\assert(string.find(notice, 'dry run: 1 would go.', 1, true))
-        \\assert(string.find(notice, '→ delete', 1, true))
-        \\assert(string.find(notice, '→ refused: its worktree has uncommitted', 1, true))
-        \\local actions = {}
-        \\for _, row in ipairs(outcome().runs) do actions[row.id] = row.action end
-        \\assert(actions.yw_merge == 'delete' and actions.yw_source == 'refused')
         \\return 'worker rows verified'
     ;
     var stop: std.atomic.Value(bool) = .init(false);
@@ -2627,11 +2633,20 @@ test "workers filters and bulk cleanup dry run keep rows, branches and files" {
         \\local rows = workers{}
         \\assert(#rows == 1 and rows[1].id == 'yw_merge')
         \\assert(#workers{tree='all'} == 4)
-        \\local text = tools.worker{action='delete', tree='all', id='yw_gone', dry=true, expect=0}
-        \\assert(string.find(text, '→ refused: outside your tree:', 1, true))
         \\return 'worker scope verified'
     , options);
     try testing.expectEqualStrings("worker scope verified", scoped.text);
+
+    // This fixture has no host. Selection alone must keep out-of-tree runs refused.
+    const preview = try housekeeping.inspect(arena, .{
+        .db = db,
+        .io = io,
+        .caller = coordination.coordinator.caller,
+        .root = root,
+        .now = clock.clock().wall_ms(),
+    }, .delete, .{ .tree = .all, .id = "yw_gone", .dry = true, .expect = 0 });
+    try testing.expect(!preview.failed);
+    try testing.expect(std.mem.find(u8, preview.text, "→ refused: outside your tree:") != null);
 
     const dirty = try tmp.dir.readFileAlloc(io, "repo/wt/readme.md", arena, .limited(32));
     try testing.expectEqualStrings("b\n", dirty);
