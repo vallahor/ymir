@@ -1,0 +1,383 @@
+//! Observe the first drawable frame after calls on a real client socket.
+const std = @import("std");
+const ymui = @import("ymui");
+const Client = @import("ymir_client").Client;
+const App = @import("app.zig").App;
+const link = @import("link.zig");
+const FakeHost = @import("link_test.zig").FakeHost;
+const testing = std.testing;
+const gpa = testing.allocator;
+const io = testing.io;
+const PROJECT: link.Project = .{ .id = "project" };
+const DRAFT = "Save this\nexactly";
+const PNG = "\x89PNG\r\n\x1a\n";
+const HELLO =
+    \\{"protocol_version":1,"server_info":{"name":"test","version":"1"},
+    \\ "client":{"id":"client","level":"drive"},"capabilities":{"methods":["initialize",
+    \\ "project/sessions","session/subscribe","session/read","workers/list","turn/start"]}}
+;
+const ROOT = "{\"id\":\"root\",\"status\":\"idle\",\"last_seq\":7}";
+const ROOT_READ = "{\"session\":" ++ ROOT ++ "}";
+const RUNS =
+    \\[ {"session":"run-a","state":"running"} ]
+;
+const ROSTER = "{\"workers\":" ++ RUNS ++ "}";
+const SNAPSHOT = "{\"last_seq\":7,\"snapshot\":{\"snapshot_seq\":7,\"session\":" ++ ROOT ++
+    ",\"workers\":" ++ RUNS ++ "}}";
+const PAGE =
+    \\{"sessions":[{"id":"root","title":"Root work","status":"idle"},
+    \\ {"id":"other","title":"Other work","status":"idle"},
+    \\ {"id":"run-a","title":"Plan A","status":"idle",
+    \\ "parent":{"session":"root","item":"call-a"}}]}
+;
+const NEW_PAGE =
+    \\{"sessions":[{"id":"root","title":"Root work","status":"idle"},
+    \\ {"id":"fresh","title":"Fresh work","status":"idle"},
+    \\ {"id":"run-a","title":"Plan A","status":"idle",
+    \\ "parent":{"session":"root","item":"call-a"}}]}
+;
+const PARKED_RUNS =
+    \\{"workers":[{"session":"run-b","state":"running"}]}
+;
+const PeerError = std.Io.Writer.Error;
+
+const Screen = struct {
+    host: FakeHost,
+    peer: ?std.Io.net.Stream,
+    client: Client,
+    app: App,
+    ctx: *ymui.Context,
+    view: ymui.testing.Testing,
+    arena: std.heap.ArenaAllocator,
+
+    fn init(s: *Screen) !void {
+        if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+        s.host = try .init(io);
+        errdefer s.host.deinit(io);
+        s.client = try .init(gpa, io, .{ .name = "reconnect-test", .timeout_ms = 2000 });
+        errdefer s.client.deinit();
+        try s.client.connect(s.host.path());
+        s.peer = try s.host.server.accept(io);
+        errdefer s.disconnect();
+        s.app = .init(gpa);
+        s.ctx = try ymui.Context.create(gpa, .{});
+        s.view = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+        s.arena = .init(gpa);
+    }
+
+    fn deinit(s: *Screen) void {
+        s.disconnect();
+        s.client.deinit();
+        s.host.deinit(io);
+        s.view.deinit();
+        s.ctx.destroy(gpa);
+        s.app.deinit();
+        s.arena.deinit();
+    }
+
+    fn disconnect(s: *Screen) void {
+        if (s.peer) |peer| peer.close(io);
+        s.peer = null;
+    }
+
+    fn reply(s: *Screen, offset: i64, result: []const u8) PeerError!void {
+        try write_reply(s.peer.?, s.client.next_id + offset, result);
+    }
+
+    fn reset(s: *Screen) void {
+        _ = s.arena.reset(.free_all);
+    }
+
+    fn start(s: *Screen, page: []const u8, rosters: []const []const u8) !void {
+        try s.reply(0, HELLO);
+        _ = try s.client.handshake(s.arena.allocator());
+        try s.reply(0, page);
+        for (rosters, 1..) |roster, offset| try s.reply(@intCast(offset), roster);
+        try link.start_sessions(&s.app, &s.client, s.arena.allocator(), PROJECT);
+        try s.open();
+    }
+
+    fn open(s: *Screen) !void {
+        try s.reply(0, SNAPSHOT);
+        try s.reply(1, ROOT_READ);
+        try link.open(&s.app, &s.client, s.arena.allocator(), "root");
+        s.reset();
+    }
+
+    fn resubscribe(s: *Screen, snapshot: []const u8) !void {
+        try send_event(s.peer.?, "{\"session\":\"root\",\"type\":\"resync\"}");
+        try s.reply(0, snapshot);
+        try s.reply(1, ROOT_READ);
+        try testing.expect(try link.read_host(&s.app, &s.client, s.arena.allocator(), PROJECT));
+        s.reset();
+    }
+
+    fn reconnect(s: *Screen, page: ?[]const u8) !void {
+        s.disconnect();
+        var response = try io.concurrent(serve_reconnect, .{
+            &s.host.server, s.client.next_id, page,
+        });
+        const arena = s.arena.allocator();
+        const changed = link.read_host(&s.app, &s.client, arena, PROJECT) catch |err| {
+            if (response.cancel(io)) |peer| peer.close(io) else |_| {}
+            return err;
+        };
+        s.peer = try response.await(io);
+        try testing.expect(changed);
+        s.reset();
+    }
+
+    fn draft(s: *Screen) ![]u8 {
+        s.app.composer.image_io = io;
+        s.app.focus = .composer;
+        _ = try s.view.settle(s.ctx, &s.app);
+        try s.view.paste(DRAFT);
+        _ = try s.view.settle(s.ctx, &s.app);
+        const bytes = try s.view.script.events.append_text(gpa, PNG);
+        try s.view.push(.{ .drop = .{
+            .path = bytes,
+            .position = .{ .x = 0, .y = 0 },
+            .source = .clipboard_image,
+        } });
+        _ = try s.view.settle(s.ctx, &s.app);
+        return gpa.dupe(u8, s.app.composer.text());
+    }
+
+    fn expect_draft(s: *Screen, draft_bytes: []const u8) !void {
+        defer s.reset();
+        const composer = &s.app.composer;
+        try testing.expectEqualStrings(draft_bytes, composer.text());
+        const input = try composer.input_for(s.arena.allocator(), composer.text());
+        try testing.expectEqualStrings(DRAFT ++ " [Image #1]", input.text);
+        const images = input.images orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(1, images.len);
+        try testing.expectEqualStrings("image/png", images[0].mime_type);
+        try testing.expectEqualStrings("iVBORw0KGgo=", images[0].base64);
+        try testing.expect(s.ctx.find_tag("prompt") != null);
+    }
+
+    fn frames(s: *Screen, titles: []const []const u8) !void {
+        for (0..ymui.testing.settle_frames_max) |_| {
+            const frame = try ymui.renderer.run_frame(s.ctx, &s.view, &s.app);
+            for (titles) |title| try testing.expectEqual(1, s.title_count(title));
+            if (frame.refresh == null) return;
+        }
+        return error.NotSettled;
+    }
+
+    fn title_count(s: *const Screen, title: []const u8) u32 {
+        const list = s.ctx.find_tag("sessions") orelse return 0;
+        const bounds = s.ctx.box_of(list) orelse return 0;
+        var count: u32 = 0;
+        for (s.ctx.commands.items) |cmd| {
+            if (cmd.kind != .text or !bounds.contains(cmd.box.center())) continue;
+            if (std.mem.eql(u8, title, s.ctx.event_text(cmd.kind.text.text))) count += 1;
+        }
+        return count;
+    }
+
+    fn expect_run(s: *const Screen, id: []const u8) !void {
+        var count: u32 = 0;
+        for (s.app.side.lines()) |item| {
+            const row = switch (item.line) {
+                .session => |root| s.app.session_id(root.index),
+                .child => |child| if (s.app.is_current(child.owner))
+                    s.app.workers.session_id(child.index)
+                else
+                    s.app.side.background.ids[child.index].get(),
+                else => continue,
+            };
+            if (std.mem.eql(u8, id, row)) count += 1;
+        }
+        try testing.expectEqual(1, count);
+    }
+};
+
+fn write_reply(peer: std.Io.net.Stream, id: i64, result: []const u8) PeerError!void {
+    var writer = peer.writer(io, &.{});
+    try writer.interface.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":", .{id});
+    try write_body(&writer.interface, result);
+}
+
+fn send_event(peer: std.Io.net.Stream, params: []const u8) PeerError!void {
+    var writer = peer.writer(io, &.{});
+    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":");
+    try write_body(&writer.interface, params);
+}
+
+fn write_body(writer: *std.Io.Writer, body: []const u8) PeerError!void {
+    // Zig multiline literals are for readability; the wire requires one JSON value per line.
+    var line: [1024]u8 = undefined;
+    std.debug.assert(body.len <= line.len);
+    for (body, line[0..body.len]) |byte, *out| out.* = if (byte == '\n') ' ' else byte;
+    try writer.writeAll(line[0..body.len]);
+    try writer.writeAll("}\n");
+}
+
+fn serve_reconnect(
+    server: *std.Io.net.Server,
+    id: i64,
+    page: ?[]const u8,
+) !std.Io.net.Stream {
+    const peer = try server.accept(io);
+    errdefer peer.close(io);
+    try write_reply(peer, id, HELLO);
+    try write_reply(peer, id + 1, "{\"last_seq\":7}");
+    if (page) |rows| {
+        try write_reply(peer, id + 2, rows);
+        try write_reply(peer, id + 3, ROSTER);
+        try write_reply(peer, id + 4, "{}");
+        try write_reply(peer, id + 5, "{}");
+    } else {
+        var writer = peer.writer(io, &.{});
+        try writer.interface.print(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":" ++
+                "{{\"code\":-32000,\"message\":\"not ready\"}}}}\n",
+            .{id + 2},
+        );
+    }
+    return peer;
+}
+
+const ROOTS_ONLY =
+    \\{"sessions":[{"id":"root","title":"Root work","status":"idle"},
+    \\ {"id":"other","title":"Other work","status":"idle"}]}
+;
+
+fn name_worker(s: *Screen, title: []const u8) !void {
+    var buffer: [256]u8 = undefined;
+    const event = try std.mem.print(&buffer, "{{\"session\":\"run-a\"," ++
+        "\"type\":\"session.updated\",\"data\":{{\"title\":\"{s}\"}}}}", .{title});
+    try send_event(s.peer.?, event);
+    try testing.expect(try link.read_host(&s.app, &s.client, s.arena.allocator(), PROJECT));
+    s.reset();
+}
+
+test "reconnect receiver: draft bytes and image survive reconnect and full resubscribe" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.start(ROOTS_ONLY, &.{ ROSTER, "{}" });
+    try name_worker(&s, "Plan A");
+    const draft_bytes = try s.draft();
+    defer gpa.free(draft_bytes);
+    const titles = &.{ "Root work", "Other work", "Plan A" };
+    try s.frames(titles);
+    try s.expect_draft(draft_bytes);
+
+    // The new host accepts replay but cannot yet supply a replacement page.
+    try s.reconnect(null);
+    try s.frames(titles);
+    try s.expect_draft(draft_bytes);
+    try testing.expectEqual(@as(?i64, 7), s.client.delivered_seq("root"));
+    try s.resubscribe(SNAPSHOT);
+    try s.frames(titles);
+    try s.expect_draft(draft_bytes);
+}
+
+test "reconnect receiver: a timed out roster refresh keeps both last good lists" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.start(ROOTS_ONLY, &.{ ROSTER, PARKED_RUNS });
+    // The background roster is separate from the live roster. Its run id is not a title.
+    try name_worker(&s, "Plan A");
+    const draft_bytes = try s.draft();
+    defer gpa.free(draft_bytes);
+    const titles = &.{ "Root work", "Other work", "Plan A", "Unnamed worker" };
+    try s.frames(titles);
+
+    s.client.config.timeout_ms = 50;
+    const late = s.client.next_id + 2;
+    try s.reply(0, NEW_PAGE);
+    try s.reply(1, ROSTER);
+    // Hold the second roster until the client's own deadline has expired.
+    try link.start_sessions(&s.app, &s.client, s.arena.allocator(), PROJECT);
+    try testing.expectEqualStrings("workers/list failed: Timeout", s.app.composer.notice());
+    s.reset();
+    try write_reply(s.peer.?, late, "{}");
+    try s.frames(titles);
+    try s.expect_draft(draft_bytes);
+
+    // The next refresh reads past the late reply and publishes the complete new page.
+    s.client.config.timeout_ms = 2000;
+    try s.reply(0, NEW_PAGE);
+    try s.reply(1, ROSTER);
+    try s.reply(2, "{}");
+    try s.reply(3, "{}");
+    try link.start_sessions(&s.app, &s.client, s.arena.allocator(), PROJECT);
+    s.reset();
+    try s.frames(&.{ "Root work", "Fresh work", "Plan A" });
+    try testing.expectEqual(0, s.title_count("Other work"));
+    try testing.expectEqual(0, s.title_count("Unnamed worker"));
+    try s.expect_draft(draft_bytes);
+}
+
+test "reconnect receiver: a late prompt reply leaves the draft and does not send it twice" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.start(ROOTS_ONLY, &.{ ROSTER, "{}" });
+    try name_worker(&s, "Plan A");
+    const draft_bytes = try s.draft();
+    defer gpa.free(draft_bytes);
+    const titles = &.{ "Root work", "Other work", "Plan A" };
+    try s.frames(titles);
+    s.client.config.timeout_ms = 50;
+    const late = s.client.next_id;
+    try s.view.press_key(.enter, .{});
+    try s.frames(titles);
+    try link.perform(&s.app, &s.client, s.arena.allocator(), PROJECT);
+    try testing.expectEqual(late + 1, s.client.next_id);
+    try testing.expectEqualStrings("submit failed: Timeout", s.app.composer.notice());
+    s.reset();
+    try write_reply(s.peer.?, late, "{\"item\":\"prompt\",\"seq\":8,\"queued\":false}");
+    _ = try link.read_host(&s.app, &s.client, s.arena.allocator(), PROJECT);
+    s.reset();
+    try s.frames(titles);
+    try s.expect_draft(draft_bytes);
+    try s.view.press_key(.enter, .{});
+    try s.frames(titles);
+    try link.perform(&s.app, &s.client, s.arena.allocator(), PROJECT);
+    try testing.expectEqual(late + 1, s.client.next_id);
+    // A late turn event must not turn another Enter into a duplicate local follow-up.
+    try send_event(s.peer.?,
+        \\{"session":"root","seq":8,"type":"turn.started",
+        \\ "data":{"id":"turn","status":"running"}}
+    );
+    try testing.expect(try link.read_host(&s.app, &s.client, s.arena.allocator(), PROJECT));
+    try s.view.press_key(.enter, .{});
+    try s.frames(titles);
+    try link.perform(&s.app, &s.client, s.arena.allocator(), PROJECT);
+    try testing.expectEqual(0, s.app.local_queue().?.count);
+    try s.expect_draft(draft_bytes);
+    try s.view.click_tag(s.ctx, "queue_review");
+    try s.frames(titles);
+    try testing.expectEqual(.none, s.app.local_queue().?.hold.kind);
+    try s.expect_draft(draft_bytes);
+}
+
+test "reconnect receiver: the rebuilt session tree keeps exact titles and unique run ids" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.start(PAGE, &.{ ROSTER, "{}", "{}" });
+    try s.frames(&.{ "Root work", "Other work", "Plan A" });
+    try s.expect_run("run-a");
+
+    try send_event(s.peer.?,
+        \\{"session":"root","seq":8,"type":"worker.updated",
+        \\ "data":{"session":"run-a","state":"done"}}
+    );
+    try name_worker(&s, "Plan A Δ");
+    try s.frames(&.{ "Root work", "Other work", "Plan A Δ" });
+    try s.expect_run("run-a");
+    try testing.expectEqual(0, s.title_count("Plan A"));
+
+    try s.reconnect(NEW_PAGE);
+    try s.frames(&.{ "Root work", "Fresh work", "Plan A Δ" });
+    try s.expect_run("run-a");
+    try s.resubscribe(SNAPSHOT);
+    try s.frames(&.{ "Root work", "Fresh work", "Plan A Δ" });
+    try s.expect_run("run-a");
+}

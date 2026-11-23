@@ -308,11 +308,13 @@ local function guard(project, cwd, vars, ...)
     vars.TMPDIR, socket, ...))
 end
 
-local function init_project(project, vars)
-  guard(nil, project, vars)
-  local init = proc.run(clean({ "/usr/bin/git", "init", "-q", "--template=" }, vars),
-    { cwd = project, timeout = 10 })
-  assert(init.ok, "git init: " .. tostring(init.stderr))
+local function init_project(project, vars, prepared)
+  if not prepared then
+    guard(nil, project, vars)
+    local init = proc.run(clean({ "/usr/bin/git", "init", "-q", "--template=" }, vars),
+      { cwd = project, timeout = 10 })
+    assert(init.ok, "git init: " .. tostring(init.stderr))
+  end
   guard(project, project, vars)
   checked_dir(path.join(project, ".git"))
   local identity = line_of(proc.run(clean({ "/usr/bin/git", "rev-parse", "--show-toplevel" }, vars),
@@ -355,9 +357,10 @@ local function build_fixture(job, index, vars, work)
   job.fixture = path.join(base, "fixture.jsonl")
   job.fixture_args = {}
   for a in r.stdout:gmatch("[^\n]+") do job.fixture_args[#job.fixture_args + 1] = a end
-  local launch = path.join(base, "launch")
-  guard(nil, launch, vars, job.fixture)
-  job.project = init_project(checked_dir(launch), vars)
+  local launch = checked_dir(path.join(base, "launch"))
+  local prepared = fs.exists(path.join(launch, ".git"))
+  guard(prepared and launch or nil, launch, vars, job.fixture)
+  job.project = init_project(launch, vars, prepared)
   return job.project
 end
 
