@@ -5,6 +5,8 @@ type "Show the latency chart"
 key enter
 agent-expect prompt 2000 "Show the latency chart"
 agent {"type":"agent_start"}
+agent {"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"Show the latency chart"}],"timestamp":1761700000000}}
+agent {"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"Show the latency chart"}],"timestamp":1761700000000}}
 agent {"type":"message_start","message":{"role":"assistant","content":[]}}
 agent {"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"```chart\n{\"type\":\"line\",\"title\":\"Latency in ms\",\"series\":[{\"points\":[[0,5],[1,8],[2,6]]}]}\n"}}
 wait "points"

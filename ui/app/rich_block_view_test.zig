@@ -243,8 +243,47 @@ test "rich_block_view: wheel scrolls the table body without moving the timeline"
     }
 }
 
+test "rich_block_view: chart hover shows each series at the selected x" {
+    const source =
+        \\```chart
+        \\{"type":"line","series":[{"name":"First","points":[[0,1],[50,11],[100,2]]},
+        \\{"name":"Second","points":[[0,3],[50,22],[100,4]]}]}
+        \\```
+    ;
+    try expect_chart_tip(source, &.{ "First: 11", "Second: 22" });
+}
+
+test "rich_block_view: pie hover shows its name, value, and percentage" {
+    const source =
+        \\```chart
+        \\{"type":"pie","series":[{"points":[["All",8]]}]}
+        \\```
+    ;
+    try expect_chart_tip(source, &.{"All: 8 (100.0%)"});
+}
+
+fn expect_chart_tip(source: []const u8, needles: []const []const u8) !void {
+    var screen: Screen = .{};
+    defer screen.deinit();
+    try screen.load(source, .completed);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var testing: Testing = .init(gpa, METRICS[1]);
+    defer testing.deinit();
+    _ = try testing.settle(ctx, &screen);
+    try testing.move_to(ctx, "rich_chart");
+    _ = try testing.settle(ctx, &screen);
+    testing.clock_ms += 600;
+    _ = try testing.settle(ctx, &screen);
+    for (needles) |needle| {
+        errdefer std.debug.print("Expected tooltip {s} in:\n{s}", .{ needle, testing.recorded() });
+        try expect(has(testing.recorded(), needle));
+    }
+}
+
 test "rich_block_view: Ctrl and wheel zoom the chart and a double click resets it" {
-    const source = "```chart\n{\"type\":\"line\",\"series\":[{\"points\":[[0,0],[50,50],[100,0]]}]}\n```";
+    const source = "```chart\n" ++
+        "{\"type\":\"line\",\"series\":[{\"points\":[[0,0],[50,50],[100,0]]}]}\n```";
     var screen: Screen = .{};
     defer screen.deinit();
     try screen.load(source, .completed);

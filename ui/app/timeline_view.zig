@@ -1336,7 +1336,8 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
         else => {},
     }
     const message = switch (line.kind) {
-        .text, .list, .rule, .heading, .code, .language, .quote, .table_head, .table_body, .rich_block, .rich_failure => true,
+        .text, .list, .rule, .heading, .code, .language, .quote, .table_head, .table_body => true,
+        .rich_block, .rich_failure => true,
         else => false,
     };
     if (message) {
