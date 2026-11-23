@@ -24,8 +24,10 @@ const Area = font.Area;
 
 /// The deepest nesting of clips: Clay nests one per scroll area.
 pub const CLIP_DEPTH_MAX = 32;
-/// The width of a bar caret and the height of an underline caret, in logical pixels.
+/// The height of an underline caret, in logical pixels.
 pub const CARET_PIXELS: f32 = 2;
+const BAR_WIDTH_PX = 2;
+const UI_LEADING_POINTS: f32 = 5;
 /// A coordinate past this many physical pixels is cut: Clay gives finite boxes, so this only
 /// guards the cast.
 const COORDINATE_MAX: f32 = 1 << 24;
@@ -125,7 +127,7 @@ pub fn measure_label(
     // The run ends at the text's end or at RUN_CODEPOINTS_MAX.
     while (run.next()) |_| {}
     const leading: f32 = switch (kind.role) {
-        .ui, .medium, .bold, .h3 => 5,
+        .ui, .medium, .bold, .h3 => UI_LEADING_POINTS,
         .mono, .small => 4,
         .h1, .h2 => 6,
     };
@@ -201,7 +203,13 @@ fn paint_caret(backend: anytype, caret: Caret, scale: Scale, color: Rgba) !void 
     const box = pixel_rect(caret.box, scale.density);
     const thickness: i32 = @max(1, to_pixel(CARET_PIXELS, scale.density));
     const rect: PixelRect = switch (caret.shape) {
-        .bar => .{ .x = box.x, .y = box.y, .width = thickness, .height = box.height },
+        .bar => bar: {
+            // The full line slot anchors the IME and popups. Only its ink excludes the leading.
+            const inset = UI_LEADING_POINTS * scale.ui / 2;
+            const top = to_pixel(caret.box.y + inset, scale.density);
+            const bottom = to_pixel(caret.box.y + caret.box.height - inset, scale.density);
+            break :bar .{ .x = box.x, .y = top, .width = BAR_WIDTH_PX, .height = bottom - top };
+        },
         .block => box,
         .underline => .{
             .x = box.x,
