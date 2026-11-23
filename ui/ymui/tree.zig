@@ -381,13 +381,14 @@ fn draw_node(
             _ = try element.label(ctx, @src(), icon.glyph(), .{ .icon = icon, .color = color });
         }
     }
-    if (node.icon != .none) {
-        _ = try element.label(ctx, @src(), node.icon.glyph(), .{
-            .icon = node.icon,
-            .color = color,
-        });
+    const mark = if (node.icon != .none)
+        try element.label(ctx, @src(), node.icon.glyph(), .{ .icon = node.icon, .color = color })
+    else
+        null;
+    const title = try element.label(ctx, @src(), node.label, .{ .color = color, .wrap = .none });
+    if (mark) |icon| {
+        if (node.label.len > 0) ctx.align_icon_to_label(icon, title);
     }
-    _ = try element.label(ctx, @src(), node.label, .{ .color = color, .wrap = .none });
     return disclosure;
 }
 

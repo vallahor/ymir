@@ -193,19 +193,23 @@ fn item(
         .semantic = .list_item,
         .accessible_label = text,
     });
-    if (options.icon != .none) {
-        _ = try element.label(ctx, src, options.icon.glyph(), .{
+    const mark = if (options.icon != .none)
+        try element.label(ctx, src, options.icon.glyph(), .{
             .key = .{ .text = "icon" },
             .color = resolved.text(),
             .icon = options.icon,
             .wrap = .none,
-        });
-    }
-    _ = try element.label(ctx, src, text, .{
+        })
+    else
+        null;
+    const title = try element.label(ctx, src, text, .{
         .color = if (options.disabled or hint == null) resolved.text() else .strong,
         .mods = resolved.focus_mark(&ctx.metrics),
         .wrap = .none,
     });
+    if (mark) |icon| {
+        if (text.len > 0) ctx.align_icon_to_label(icon, title);
+    }
     if (hint) |key| {
         if (key.len != 0) {
             try spacer(ctx, @src(), .none);

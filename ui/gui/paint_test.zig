@@ -726,6 +726,104 @@ test "gui paint: Forms error icon ink shares the adjacent text middle at both de
     try expect_forms_ink(.status);
 }
 
+fn expect_title_ink(
+    fixture: *Fixture,
+    frame: Frame,
+    scale: paint.Scale,
+    title: []const u8,
+    icon: ymui.command.Icon,
+) !void {
+    const caption = match: {
+        for (frame.commands) |command| {
+            if (command.kind != .text) continue;
+            if (std.mem.eql(u8, title, frame.bytes(command.kind.text.text))) break :match command;
+        }
+        return error.MissingTitle;
+    };
+    var nearest: ?Command = null;
+    var distance = std.math.inf(f32);
+    for (frame.commands) |command| {
+        if (command.kind != .text or command.box.x >= caption.box.x) continue;
+        const data = frame.user_data(&command) orelse continue;
+        if (data.icon != icon) continue;
+        const gap = @abs(command.box.center().y - caption.box.center().y);
+        if (gap >= distance) continue;
+        distance = gap;
+        nearest = command;
+    }
+    var title_quads: Recorder = .init();
+    defer title_quads.deinit();
+    var icon_quads: Recorder = .init();
+    defer icon_quads.deinit();
+    try form_targets(fixture, frame, caption, scale, &title_quads);
+    try form_targets(fixture, frame, nearest orelse return error.MissingIcon, scale, &icon_quads);
+    try std.testing.expect(title_quads.targets.items.len >= 2);
+    try std.testing.expectEqual(1, icon_quads.targets.items.len);
+    // The samples start with a capital and a lowercase glyph without an ascender or descender.
+    const cap = quad_middle(title_quads.targets.items[0]);
+    const lower = quad_middle(title_quads.targets.items[1]);
+    const middle = quad_middle(icon_quads.targets.items[0]);
+    try std.testing.expectApproxEqAbs((cap + lower) / 2, middle, 1);
+}
+
+fn title_ink_rows(ctx: *ymui.Context) !void {
+    _ = try ymui.element.box_begin(ctx, @src(), .{ .width = .grow, .direction = .column });
+    defer ctx.close();
+    _ = try ymui.alert(ctx, @src(), .{ .description = "Entry only", .icon = .info });
+    _ = try ymui.list_item(ctx, @src(), "Lane title", .{ .icon = .file });
+    const sidebar = try ymui.sidebar_begin(ctx, @src(), .{ .height = .fit });
+    _ = try ymui.sidebar.sidebar_item(ctx, @src(), sidebar, "Rail title", .{ .icon = .folder });
+    ymui.sidebar_end(ctx);
+    var tree: ymui.trees.State = .{};
+    _ = try ymui.tree(ctx, @src(), &.{.{ .label = "Node title", .icon = .settings }}, &tree, .{});
+    var table: ymui.DataTable = undefined;
+    var state: ymui.DataTable.State = .{};
+    try ymui.data_table_begin(ctx, @src(), &table, &.{.{ .heading = "Entry" }}, &.{}, &state, .{
+        .sort = .{ .column = 0, .direction = .ascending },
+    });
+    _ = try table.data_table_end(ctx);
+    var open = true;
+    _ = try ymui.alert_dialog(ctx, @src(), &open, .{
+        .message = "Confirm\nBefore you close the window.",
+        .dialog = .{ .width = 220 },
+    });
+}
+
+test "gui paint: kit title icons share the first line ink middle at both densities" {
+    const logical: ymui.metrics.Size = .{ .width = 1280, .height = 800 };
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    for ([_]f32{ 1, 2 }) |density| {
+        const ctx = try ymui.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var measure: FormsMeasure = .{
+            .fonts = &fixture.fonts,
+            .scale = .{ .logical = logical, .density = density },
+        };
+        const events: ymui.EventList = .empty;
+        const params: ymui.context.Input = .{
+            .metrics = ymui.Metrics.pixels(logical, 1).with_density(density),
+            .events = &events,
+            .measure = .of(&measure),
+        };
+        try ymui.context.begin(ctx, params);
+        var kit: ymui.GalleryKit = .{ .page = .structure };
+        try kit.run(ctx);
+        const structure = try ymui.context.end(ctx);
+        try expect_title_ink(&fixture, structure, measure.scale, "Unsaved changes", .triangle_alert);
+        try expect_title_ink(&fixture, structure, measure.scale, "Details", .chevron_right);
+        try ymui.context.begin(ctx, params);
+        try title_ink_rows(ctx);
+        const rows = try ymui.context.end(ctx);
+        try expect_title_ink(&fixture, rows, measure.scale, "Entry only", .info);
+        try expect_title_ink(&fixture, rows, measure.scale, "Lane title", .file);
+        try expect_title_ink(&fixture, rows, measure.scale, "Node title", .settings);
+        try expect_title_ink(&fixture, rows, measure.scale, "Rail title", .folder);
+        try expect_title_ink(&fixture, rows, measure.scale, "Entry", .chevron_up);
+        try expect_title_ink(&fixture, rows, measure.scale, "Confirm", .circle_alert);
+    }
+}
+
 test "gui paint: Diff label uses its declared icon size inside a larger box" {
     var fixture: Fixture = try .init();
     defer fixture.deinit();
