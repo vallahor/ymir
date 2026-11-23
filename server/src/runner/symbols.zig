@@ -14,7 +14,7 @@ const confine = @import("../search/confine.zig");
 const Ignore = @import("../search/ignore.zig");
 const skipped_folder = @import("../harness/files.zig").skipped_folder;
 const grammars = @import("../syntax/grammars.zig");
-const TreeFinder = @import("../syntax/tree_finder.zig").TreeFinder;
+const TreeFinder = @import("../syntax/tree_finder.zig");
 const finder_module = @import("../scout/finder.zig");
 
 const Def = finder_module.Def;

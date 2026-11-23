@@ -11,7 +11,7 @@ const Stop = @import("../search/stop.zig");
 const Wake = @import("agent.zig").Wake;
 const symbols = @import("symbols.zig");
 const Store = @import("../syntax/installer.zig");
-const TreeFinder = @import("../syntax/tree_finder.zig").TreeFinder;
+const TreeFinder = @import("../syntax/tree_finder.zig");
 
 /// The most finds that run at once; one more is refused as overloaded.
 pub const SLOTS_MAX = 4;

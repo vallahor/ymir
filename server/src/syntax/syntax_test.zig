@@ -8,7 +8,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const grammars = @import("grammars.zig");
 const ts = @import("ts.zig");
-const tree_finder = @import("tree_finder.zig");
+const TreeFinder = @import("tree_finder.zig");
 const Store = @import("installer.zig");
 const highlight = @import("highlight.zig");
 const census = @import("census.zig");
@@ -20,7 +20,7 @@ const DefKind = finder_module.DefKind;
 
 /// The definition of `name` in `source`, read by a built-in grammar.
 fn def_named(arena: Allocator, builtin_grammar: grammars.Builtin, source: []const u8, name: []const u8) !Def {
-    var finder_state: tree_finder.TreeFinder = .{ .io = testing.io };
+    var finder_state: TreeFinder = .{ .io = testing.io };
     defer finder_state.deinit();
     const found = (try finder_state.grammar_defs(arena, grammars.builtin_grammar(builtin_grammar), source)) orelse return error.ParseFailed;
     for (found) |d| {
@@ -101,7 +101,7 @@ test "syntax refs: a call, a use, a comment; strings, longer words and the defin
         \\const f = run;
         \\
     ;
-    var finder_state: tree_finder.TreeFinder = .{ .io = testing.io };
+    var finder_state: TreeFinder = .{ .io = testing.io };
     defer finder_state.deinit();
     const found = (try finder_state.grammar_refs(state.allocator(), grammars.builtin_grammar(.zig), source, "run")).?;
     const expected = [_]finder_module.Ref{
@@ -117,7 +117,7 @@ test "syntax refs: many names come from one walk, each list as one name's own" {
     defer state.deinit();
     const arena = state.allocator();
     const source = "fn run() void {}\nfn stop() void {}\nconst x = run();\nconst y = stop;\n// run, then stop\n";
-    var finder_state: tree_finder.TreeFinder = .{ .io = testing.io };
+    var finder_state: TreeFinder = .{ .io = testing.io };
     defer finder_state.deinit();
     const finder = finder_state.finder();
     const many = (try finder.refs_many(arena, "a.zig", source, &.{ "run", "S.stop", "none" })).?;
@@ -131,7 +131,7 @@ test "syntax finder: the outline query compiles once per grammar and the parsers
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
-    var finder_state: tree_finder.TreeFinder = .{ .io = testing.io };
+    var finder_state: TreeFinder = .{ .io = testing.io };
     defer finder_state.deinit();
     const finder = finder_state.finder();
     _ = try finder.defs(arena, "a.zig", "fn a() void {}\n");
@@ -149,7 +149,7 @@ test "syntax finder: a language with no grammar gets the line finder's definitio
     defer state.deinit();
     const arena = state.allocator();
     const source = "function target(): number {\n    return 1;\n}\n";
-    var finder_state: tree_finder.TreeFinder = .{ .io = testing.io };
+    var finder_state: TreeFinder = .{ .io = testing.io };
     defer finder_state.deinit();
     var lines: line_finder.LineFinder = .{};
     const from_tree = (try finder_state.finder().defs(arena, "a/p.ts", source)).?;
@@ -268,7 +268,7 @@ const StoreFixture = struct {
     tmp: std.testing.TmpDir,
     root: []const u8,
     store: Store = undefined,
-    finder: tree_finder.TreeFinder = undefined,
+    finder: TreeFinder = undefined,
 
     /// The store installs (`auto_download` on).
     fn init(
@@ -717,7 +717,7 @@ test "syntax store: a user grammar of the same id wins over the pinned download"
     var store: Store = undefined;
     try store.init(.{ .gpa = testing.allocator, .io = testing.io, .root = root, .network = network.network(), .compiler = compiler.compiler() });
     defer store.deinit();
-    var finder_state: tree_finder.TreeFinder = .{ .io = testing.io, .store = &store };
+    var finder_state: TreeFinder = .{ .io = testing.io, .store = &store };
     defer finder_state.deinit();
     const found = (try finder_state.finder().defs(arena, "a.json", "{\n  \"name\": 42\n}\n")).?;
     try testing.expectEqualDeep(@as([]const Def, &.{.{ .name = "42", .kind = .variable, .first = 2, .last = 2 }}), found);
@@ -747,7 +747,7 @@ test "syntax metric: defs time on a 10k-line file, tree-sitter against the line 
         try source.print(testing.allocator, "pub fn f{d}(a: u32) u32 {{\n    // add one\n    const b = a + {d};\n    return b;\n}}\n\nconst S{d} = struct {{\n    x: u32,\n}};\n\n", .{ index, index, index });
     }
     const runs = 5;
-    var finder_state: tree_finder.TreeFinder = .{ .io = testing.io };
+    var finder_state: TreeFinder = .{ .io = testing.io };
     defer finder_state.deinit();
     var tree_ns: u64 = std.math.maxInt(u64);
     var parse_ns: u64 = std.math.maxInt(u64);
@@ -810,7 +810,7 @@ test "syntax metric: defs time on a 10k-line file, tree-sitter against the line 
         var query_ns: u64 = std.math.maxInt(u64);
         var best_ns: u64 = std.math.maxInt(u64);
         var first_ns: u64 = 0;
-        var sample_finder: tree_finder.TreeFinder = .{ .io = testing.io };
+        var sample_finder: TreeFinder = .{ .io = testing.io };
         defer sample_finder.deinit();
         for (0..runs) |run| {
             const query_begin = Io.Timestamp.now(testing.io, .awake);

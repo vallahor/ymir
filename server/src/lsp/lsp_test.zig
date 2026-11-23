@@ -21,7 +21,7 @@ const codemode = @import("../codemode/codemode.zig");
 const scout_tool = @import("../scout/tool.zig");
 const query = @import("../scout/query.zig");
 const DiskTree = @import("../scout/tree.zig").DiskTree;
-const TreeFinder = @import("../syntax/tree_finder.zig").TreeFinder;
+const TreeFinder = @import("../syntax/tree_finder.zig");
 const FAKE_LSP = @import("test_options").fake_lsp;
 
 const PLAIN: guard.Guard = .{ .kind = .passthrough, .available = false };

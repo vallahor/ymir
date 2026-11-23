@@ -918,13 +918,13 @@ pub fn nav_line(arena: Allocator, defs: FileDefs, line: u32) Allocator.Error!?[]
 }
 
 const testing = std.testing;
-const tree_finder = @import("../syntax/tree_finder.zig");
+const TreeFinder = @import("../syntax/tree_finder.zig");
 
 const Fixture = struct {
     tmp: testing.TmpDir,
     root_buffer: [Io.Dir.max_path_bytes]u8 = undefined,
     context: files.Context = undefined,
-    trees: tree_finder.TreeFinder,
+    trees: TreeFinder,
     arena_state: std.heap.ArenaAllocator,
 
     fn init(fixture: *Fixture) !void {
