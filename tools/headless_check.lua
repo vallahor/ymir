@@ -243,6 +243,7 @@ local function start(job, index, vars, work)
     argv[#argv + 1] = job.fixture
     for _, a in ipairs(job.fixture_args) do argv[#argv + 1] = a end
   end
+  if job.name == "real_continue" then argv[#argv + 1] = "-c" end
   if job.project then argv[#argv + 1] = job.project end
   local handle, err = proc.spawn(clean(argv, vars), { cwd = work })
   if not handle then
@@ -294,6 +295,36 @@ local function spawn_ready(argv, cwd, pattern, what)
   return h, value
 end
 
+-- Give the startup check three real transcripts on one host. Each second user turn has a
+-- different marker: matching a shared first turn or a sidebar title cannot pass the check.
+local function continue_setup(vars, work, project, other)
+  local file = path.join(work, "startup.txt")
+  local function launch(folder, flags, script, code)
+    assert(fs.write(file, script))
+    local argv = { "nice", "-n", "10", gui, "--headless", file }
+    for _, flag in ipairs(flags) do argv[#argv + 1] = flag end
+    argv[#argv + 1] = folder
+    local r = proc.run(clean(argv, vars), { cwd = work, timeout = TIMEOUT_S })
+    assert(r.exit == code, ("startup %s %s: exit %s, expected %d\n%s\n%s"):format(
+      folder, table.concat(flags, " "), tostring(r.exit), code, r.stdout or "", r.stderr or ""))
+  end
+  for _, flags in ipairs({ { "-c", "--new" }, { "--new", "-c" },
+      { "-c", "--session", "s_1" }, { "--session", "s_1", "-c" } }) do
+    launch(project, flags, "", 2)
+  end
+  local function seed(folder, marker)
+    -- No startup flag: real headless must still create a session, even with an existing one.
+    launch(folder, {}, ('expect "=Send a prompt to start"\n' ..
+      'type "Record a sample"\nkey enter\nwait "=Recorded" 20000\nidle 30000\n' ..
+      'type "%s"\nkey enter\nwait "=Recorded" #2 20000\nidle 30000\n'):format(marker), 0)
+  end
+  seed(project, "old copper sample")
+  seed(project, "new cobalt sample")
+  launch(other, { "-c" }, 'expect "=Open a session, or press n for a new one"\n' ..
+    'expect-not "=Recorded"\n', 0)
+  seed(other, "foreign zinc sample")
+end
+
 -- The real host and the fake provider for one script; they stop with the script.
 local function real_setup(job, index)
   local vars, work = vars_of(index)
@@ -306,7 +337,15 @@ local function real_setup(job, index)
   vars.YMIR_PROVIDER_FAKE_URL, vars.YMIR_PROVIDER_FAKE_MODELS, vars.YMIR_MODEL = url, "m", "fake/m"
   vars.YMIR_HEADLESS_REAL = "1"
   local host_argv = { SERVER, "--host", "--state", vars.YMIR_STATE_DIR, "--project", project }
+  local other
+  if job.name == "real_continue" then
+    other = path.join(root, tostring(index), "other")
+    assert(fs.mkdir(other))
+    host_argv[#host_argv + 1] = "--project"
+    host_argv[#host_argv + 1] = other
+  end
   local host = spawn_ready(clean(host_argv, vars), work, "^ready unix:(%S+)$", "the host")
+  if other then continue_setup(vars, work, project, other) end
   job.project = project
   return vars, work, { fake, host }
 end
