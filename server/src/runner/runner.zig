@@ -66,6 +66,8 @@ const Finds = @import("finds.zig");
 const symbols_module = @import("symbols.zig");
 const GrammarJobs = @import("grammar_jobs.zig");
 const provider_keys = @import("provider_keys.zig");
+const UsageSnapshot = @import("../providers/UsageSnapshot.zig");
+const UsageCache = @import("../providers/UsageCache.zig");
 const ChatgptSignin = @import("chatgpt_signin.zig");
 const descriptor_module = @import("../providers/descriptor.zig");
 const grammars = @import("../syntax/grammars.zig");
@@ -235,6 +237,8 @@ grammar_jobs: ?*GrammarJobs = null,
 keys: ?*provider_keys.Keys = null,
 /// The ChatGPT sign-in of the Providers page. Null: none here.
 signin: ?*ChatgptSignin = null,
+usage_reader: ?UsageCache.Reader = null,
+usage_cache: UsageCache = .empty,
 
 /// How long `open` waits for the writer lock of another runner that is ending.
 pub const LOCK_WAIT_MS: u32 = 15_000;
@@ -413,6 +417,8 @@ pub const Options = struct {
     db_path: ?[]const u8 = null,
     /// Seeded answers in a worker log are the caller's spend.
     worker: bool = false,
+    /// The authorized account reader for this runner; null: usage is unsupported.
+    usage_reader: ?UsageCache.Reader = null,
     /// The plugins of the session's working tree; it outlives the runner. Null: the plugin
     /// methods are unsupported.
     plugins: ?*Host = null,
@@ -672,6 +678,7 @@ pub fn open(
         .clock = options.clock,
         .out = out,
         .agent = options.agent,
+        .usage_reader = options.usage_reader,
         .grants = options.grants,
         .policy = options.policy,
         .trust = options.trust,
@@ -2849,6 +2856,7 @@ pub fn handle_line(runner: *Runner, line: []const u8) !void {
         .@"files/history" => runner.files_history(arena, message),
         .@"files/undo" => runner.files_undo(arena, message, caller),
         .@"x-ymir/payload" => runner.payload(arena, message),
+        .@"x-ymir/usage" => runner.provider_usage(arena, message),
         .@"x-ymir/continuation" => runner.continuation_rpc(arena, message, caller),
         .@"x-ymir/backlog/list" => runner.backlog_list(arena, message),
         .@"x-ymir/backlog/answer" => runner.backlog_answer(arena, message),
@@ -3114,6 +3122,57 @@ fn payload(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message)
         message.id,
         protocol.XResult{ .value = .{ .json = try runner.agent.payload(arena) } },
     );
+}
+
+const UsageParams = struct {
+    session: []const u8,
+    author: ?protocol.Author = null,
+};
+
+const ProviderUsageReply = struct {
+    version: u32 = UsageSnapshot.VERSION,
+    state: UsageCache.State,
+    provider: ?[]const u8 = null,
+    updated_at_ms: ?i64 = null,
+    windows: ?[]const UsageSnapshot.WireRow = null,
+};
+
+fn provider_usage(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+) (std.mem.Allocator.Error || codec.EncodeError)!void {
+    // The host replaces `author` with its authenticated value. Direct runners trust their pipe.
+    const params = try runner.params_of(UsageParams, arena, message) orelse return;
+    if (params.author) |author| {
+        if (!std.mem.eql(u8, author.via, "local"))
+            return runner.reply_kind(message.id, .forbidden, "account usage is local only");
+    }
+    const reader = runner.usage_reader orelse
+        return runner.reply_unsupported(message.id, message.method, "no account usage reader");
+    // Reading usage must not select a model or load a provider's model catalog.
+    const idle_model = if (runner.busy()) "" else try runner.model_in_force(arena);
+    const model = if (idle_model.len == 0) try runner.agent.selected(arena) else idle_model;
+    const prefix = model[0..@min(model.len, UsageCache.PROVIDER_BYTES_MAX + 1)];
+    const provider = if (std.mem.findScalar(u8, prefix, '/')) |slash| blk: {
+        if (slash + 1 == model.len) break :blk "";
+        break :blk model[0..slash];
+    } else "";
+    const view = runner.usage_cache.pull(reader, .{
+        .project_root = runner.root,
+        .session = runner.session_id,
+        .provider = provider,
+    }, runner.clock, arena);
+    var value: ProviderUsageReply = .{
+        .state = view.state,
+        .provider = if (view.authorized) provider else null,
+    };
+    var rows: [UsageSnapshot.ROWS_MAX]UsageSnapshot.WireRow = undefined;
+    if (view.snapshot) |*snapshot| {
+        value.updated_at_ms = snapshot.updated_at_ms;
+        value.windows = snapshot.wire_rows(&rows);
+    }
+    try runner.reply(message.id, .{ .value = value });
 }
 
 /// `session/policy_log`: the audit rows of the session, newest first: the policy's deny and

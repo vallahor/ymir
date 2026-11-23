@@ -127,7 +127,7 @@ pub const table = [_]Method{
     entry("x-ymir/payload", .view, .client, experimental, .runner),
     entry("x-ymir/oracle", .drive, .client, experimental, .none),
     entry("x-ymir/continue_at", .drive, .client, experimental, .none),
-    entry("x-ymir/usage", .view, .client, experimental, .none),
+    entry("x-ymir/usage", .view, .client, experimental, .runner),
     // The project's backlog (workers/backlog.zig). Its event is not stored, so no reply has a seq.
     entry("x-ymir/backlog/list", .view, .client, experimental, .runner),
     entry("x-ymir/backlog/answer", .drive, .client, experimental, .runner),
@@ -173,18 +173,29 @@ pub fn get(index: Index) Method {
 
 /// The methods a server advertises in `capabilities.methods`: the client requests that someone
 /// serves, in table order. Notifications are left out, because they get no reply.
-pub const advertised: []const []const u8 = blk: {
-    var names: [table.len][]const u8 = undefined;
-    var count: usize = 0;
-    for (table) |method| {
-        if (method.side == .client and method.served != .none and !method.flags.notification) {
-            names[count] = method.name;
-            count += 1;
+pub const advertised = advertised_list(false);
+const advertised_with_usage = advertised_list(true);
+
+pub fn advertised_for(provider_usage: bool) []const []const u8 {
+    return if (provider_usage) advertised_with_usage else advertised;
+}
+
+fn advertised_list(comptime provider_usage: bool) []const []const u8 {
+    comptime {
+        var names: [table.len][]const u8 = undefined;
+        var count: usize = 0;
+        for (table, 0..) |method, position| {
+            const index: Index = @fromBackingInt(position);
+            if (index == .@"x-ymir/usage" and !provider_usage) continue;
+            if (method.side == .client and method.served != .none and !method.flags.notification) {
+                names[count] = method.name;
+                count += 1;
+            }
         }
+        const final = names[0..count].*;
+        return &final;
     }
-    const final = names[0..count].*;
-    break :blk &final;
-};
+}
 
 comptime {
     // The duplicate check compares each pair of names.

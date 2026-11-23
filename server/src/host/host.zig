@@ -188,6 +188,8 @@ pub const Config = struct {
     starter: Starter,
     clock: Clock,
     build: []const u8,
+    /// Set only when the starter supplies an account usage reader.
+    provider_usage: bool = false,
     version: []const u8 = VERSION,
     /// Real paths; a project there is refused (`project.check_root`).
     home: []const u8 = "",
@@ -976,6 +978,17 @@ pub fn handle(h: *Host, ref: Ref, line: []const u8) void {
             return;
         }
     }
+    if (index == .@"x-ymir/usage") {
+        if (!h.config.provider_usage) {
+            reply_unsupported(h, ref, id, method);
+            return;
+        }
+        // Do not let a caller reuse a mutation reply or put account data in the retry cache.
+        if (members_module.find(params, "client_request_id") != null) {
+            reply_error(h, ref, id, .invalid_params, "usage does not accept client_request_id");
+            return;
+        }
+    }
     var known: ?u32 = null;
     if (string_member(h, params, "root")) |root| {
         known = register_root(h, root) orelse {
@@ -1013,6 +1026,10 @@ pub fn handle(h: *Host, ref: Ref, line: []const u8) void {
         return;
     };
     const runner = &h.runners[slot];
+    if (index == .@"x-ymir/usage" and !usage_project_matches(h, runner.project, params, known)) {
+        reply_error(h, ref, id, .not_found, "no such session in this project");
+        return;
+    }
     if (!runner.ready) {
         runners.backlog_add(h, slot, ref, line);
         return;
@@ -1223,7 +1240,7 @@ fn write_initialize(
     );
     try write_author(h, w);
     try w.print(",\"level\":\"{s}\"}},\"capabilities\":{{\"methods\":[", .{@tagName(entry.level)});
-    for (methods.advertised, 0..) |name, index| {
+    for (methods.advertised_for(h.config.provider_usage), 0..) |name, index| {
         if (index > 0) try w.writeByte(',');
         try quote(w, name);
     }
@@ -1240,6 +1257,31 @@ fn write_initialize(
         try w.writeByte('}');
     }
     try w.writeAll("]}}}");
+}
+
+test "runner: provider usage capability is opt-in in the initialize reply" {
+    const gpa = std.testing.allocator;
+    var h: Host = .{
+        .gpa = gpa,
+        .io = std.testing.io,
+        .loop = undefined,
+        .pool = undefined,
+        .config = .{ .listen_dir = "", .starter = undefined, .clock = undefined, .build = "test" },
+        .id = @splat('a'),
+        .wire = @splat('b'),
+        .out = .init(gpa),
+        .arena = .init(gpa),
+    };
+    defer h.out.deinit();
+    defer h.arena.deinit();
+    const entry: Client = .{};
+    for ([_]bool{ false, true }) |enabled| {
+        h.config.provider_usage = enabled;
+        const writer = h.begin();
+        try write_initialize(&h, writer, &entry, "1", PROTOCOL_VERSION);
+        const found = std.mem.find(u8, h.written(), "\"x-ymir/usage\"") != null;
+        try std.testing.expectEqual(enabled, found);
+    }
 }
 
 fn process_id() i64 {
@@ -1336,6 +1378,19 @@ pub fn session_project(h: *Host, session: []const u8, params: []const Member, kn
         return @intCast(index);
     }
     return null;
+}
+
+/// The ordinary route can reuse a live runner by session ID before consulting project hints.
+/// Do not serve account data from that runner if either hint names a different project.
+fn usage_project_matches(h: *Host, project_index: u32, params: []const Member, known: ?u32) bool {
+    if (known) |index| {
+        if (index != project_index) return false;
+    } else if (members_module.find(params, "root") != null) return false;
+    if (members_module.find(params, "project") != null) {
+        const hint = string_member(h, params, "project") orelse return false;
+        return std.mem.eql(u8, hint, h.projects.items[project_index].id);
+    }
+    return true;
 }
 
 /// The runner of a session that one of the host's projects holds: the live one, else a new one.

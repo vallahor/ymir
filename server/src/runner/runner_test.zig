@@ -2483,6 +2483,117 @@ const ListAgent = struct {
     }
 };
 
+const UsageCache = @import("../providers/UsageCache.zig");
+const UsageSnapshot = @import("../providers/UsageSnapshot.zig");
+
+const UsageReader = struct {
+    project: []const u8,
+    authorized: bool = true,
+    reads: u32 = 0,
+
+    const snapshot =
+        \\{"version":1,"windows":[{"kind":"quota","label":"wk","used_fraction":0}],"raw":"secret"}
+    ;
+    const vtable: UsageCache.Reader.VTable = .{ .resolve = resolve, .read = read_usage };
+
+    fn resolve(context: *anyopaque, scope: UsageCache.Scope) ?UsageCache.Key {
+        const reader: *UsageReader = @ptrCast(@alignCast(context));
+        if (!reader.authorized) return null;
+        if (!std.mem.eql(u8, scope.project_root, reader.project)) return null;
+        if (!std.mem.eql(u8, scope.session, "s_1")) return null;
+        if (!std.mem.eql(u8, scope.provider, "fake")) return null;
+        return .{
+            .provider = @fromBackingInt(1),
+            .credential = @fromBackingInt(1),
+            .plugin = @fromBackingInt(1),
+        };
+    }
+
+    fn read_usage(
+        context: *anyopaque,
+        _: UsageCache.Key,
+        _: u64,
+        buffer: *[UsageSnapshot.RESPONSE_BYTES_MAX]u8,
+    ) UsageCache.ReadError!UsageCache.ReadResult {
+        const reader: *UsageReader = @ptrCast(@alignCast(context));
+        reader.reads += 1;
+        @memcpy(buffer[0..snapshot.len], snapshot);
+        return .{ .snapshot = snapshot.len };
+    }
+};
+
+const USAGE_CALL = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"x-ymir/usage\",\"params\":";
+const USAGE_READ = USAGE_CALL ++ "{\"session\":\"s_1\"}}";
+const USAGE_UNAVAILABLE = "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":" ++
+    "{\"value\":{\"version\":1,\"state\":\"unavailable\"}}}\n";
+
+test "runner: provider usage is unsupported without an installed reader" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try fixture.open();
+    defer runner.close();
+    const line = try send(fixture, &runner, USAGE_READ);
+    defer testing.allocator.free(line);
+    try testing.expect(std.mem.find(u8, line, "\"kind\":\"unsupported\"") != null);
+    try testing.expect(std.mem.find(u8, line, "\"result\":") == null);
+}
+
+test "runner: provider usage returns only the selected authorized snapshot" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var list_agent: ListAgent = .{ .fake = &fixture.fake, .list = &.{}, .selected = "fake/m" };
+    var reader: UsageReader = .{ .project = fixture.root };
+    var options = fixture.options(fixture.root, null);
+    options.agent = list_agent.agent();
+    options.usage_reader = .{ .context = &reader, .vtable = &UsageReader.vtable };
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    const seq_before = runner.writer.last_seq;
+    const refused = [_]struct { request: []const u8, kind: []const u8 }{
+        .{ .request = USAGE_CALL ++ "{}}", .kind = "\"kind\":\"invalid_params\"" },
+        .{ .request = USAGE_CALL ++ "{\"session\":\"s_2\"}}", .kind = "\"kind\":\"not_found\"" },
+        .{
+            .request = USAGE_CALL ++ "{\"session\":\"s_1\",\"author\":{\"id\":\"other\"," ++
+                "\"name\":\"Other\",\"via\":\"link:other\"}}}",
+            .kind = "\"kind\":\"forbidden\"",
+        },
+    };
+    for (refused) |test_case| {
+        const line = try send(fixture, &runner, test_case.request);
+        defer testing.allocator.free(line);
+        try testing.expect(std.mem.find(u8, line, test_case.kind) != null);
+        try testing.expect(std.mem.find(u8, line, "\"result\":") == null);
+    }
+    try testing.expectEqual(0, reader.reads);
+
+    const request = USAGE_CALL ++ "{\"session\":\"s_1\",\"level\":\"view\"," ++
+        "\"value\":{\"provider\":\"other\",\"credential_generation\":4}}}";
+    const line = try send(fixture, &runner, request);
+    defer testing.allocator.free(line);
+    const expected = "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"value\":{\"version\":1," ++
+        "\"state\":\"fresh\",\"provider\":\"fake\",\"updated_at_ms\":1767323100000," ++
+        "\"windows\":[{\"kind\":\"quota\",\"label\":\"wk\",\"used_fraction\":0}]}}}\n";
+    try testing.expectEqualStrings(expected, line);
+    try testing.expectEqual(1, reader.reads);
+
+    reader.authorized = false;
+    const disabled = try send(fixture, &runner, USAGE_READ);
+    defer testing.allocator.free(disabled);
+    try testing.expectEqualStrings(USAGE_UNAVAILABLE, disabled);
+    reader.authorized = true;
+    reader.project = "/other";
+    const wrong_project = try send(fixture, &runner, USAGE_READ);
+    defer testing.allocator.free(wrong_project);
+    try testing.expectEqualStrings(USAGE_UNAVAILABLE, wrong_project);
+    reader.project = fixture.root;
+    list_agent.selected = "other/m";
+    const other_provider = try send(fixture, &runner, USAGE_READ);
+    defer testing.allocator.free(other_provider);
+    try testing.expectEqualStrings(USAGE_UNAVAILABLE, other_provider);
+    try testing.expectEqual(1, reader.reads);
+    try testing.expectEqual(seq_before, runner.writer.last_seq);
+}
+
 const LIST = [_]agent_seam.Model{.{ .provider = "fake", .id = "m", .name = "m" }};
 
 test "runner: model/list lists the agent's models; commands/list lists the mode and undo commands and the project's skills" {
