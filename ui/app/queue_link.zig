@@ -237,7 +237,7 @@ pub fn recover_parked(gpa: Allocator, q: *queue.Queue, pending: *queue.Queue) Er
     q.reset();
 }
 
-fn prepare_edit(app: *App, body: []const u8) Error!void {
+pub fn prepare_edit(app: *App, body: []const u8) Error!void {
     if (body.len > composer.TEXT_BYTES_MAX) return error.DraftTooLarge;
     try app.composer.stash.ensureTotalCapacity(app.gpa, composer.TEXT_BYTES_MAX);
 }

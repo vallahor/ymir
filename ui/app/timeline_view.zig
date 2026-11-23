@@ -172,6 +172,8 @@ const RowLines = struct {
     foldable: bool = false,
     /// An assistant item with no prose between tool batches in the same turn.
     empty_message: bool = false,
+    /// A user message steered into the running turn: a "Steer" tag over its bubble.
+    steer: bool = false,
     group: timeline_file.RowIndex = .none,
     tools: u32 = 0,
     retained: u32 = 0,
@@ -572,6 +574,7 @@ pub const View = struct {
         entry.foldable = row.kind == .tool_call and row.state != .failed and row.patch.len == 0;
         entry.empty_message = row.kind == .agent_message and row.body.len == 0 and
             row.extra.len == 0;
+        entry.steer = row.kind == .user_message and row.steer;
         entry.group = old.group;
         entry.start = start;
         entry.count = @intCast(view.cached.items.len - start);
@@ -587,7 +590,7 @@ pub const View = struct {
         assert(entry.count > 0);
         view.rows.items[index] = entry;
         if (old.count != entry.count or old.foldable or entry.foldable or
-            old.empty_message != entry.empty_message)
+            old.empty_message != entry.empty_message or old.steer != entry.steer)
         {
             view.starts_valid = @min(view.starts_valid, index);
         }
@@ -1205,6 +1208,7 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
         },
         .user => {
             if (line.first) b.before = bubble_edge(ctx, true);
+            if (line.first and view.rows.items[line.row].steer) b.before += s.action_line;
             if (last) {
                 const another = index + 2 < n and view.line_at(index + 2).kind == .user;
                 const gap = if (another) s.own_neighbor else s.action_line + s.footer;
@@ -1438,6 +1442,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             const last_index = index + offset - start - 1;
             const last = offset == entry.count;
             const lines = view.cached.items[entry.start + start .. entry.start + offset];
+            if (!cells and line.first and entry.steer) try steer_tag(ctx, row.index);
             if (cells) {
                 try cell_bubble(Marks.of(&view.find, row), ctx, row, lines, inset);
             } else try bubble(
@@ -2054,6 +2059,23 @@ fn cell_bubble(
     }
     ymui.column_end(ctx);
     try horizontal_gap(ctx, @src(), inset / 2);
+}
+
+/// "Steer" over a message sent into the running turn, at the right edge.
+fn steer_tag(ctx: *Context, row: u32) Error!void {
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .key = .{ .number = row },
+        .width = .{ .percent = 1 },
+        .height = .{ .fixed = ctx.metrics.chat.action_line },
+        .align_x = .end,
+        .align_y = .center,
+    });
+    defer ymui.row_end(ctx);
+    const tag = try ymui.row_begin(ctx, @src(), .{ .gap = .xs, .align_y = .center });
+    try icon_label(ctx, @src(), .corner_down_right);
+    _ = try ymui.label(ctx, @src(), "Steer", .{ .role = .small, .color = .muted, .wrap = .none });
+    ymui.row_end(ctx);
+    try ymui.tooltip(ctx, tag, "Steered the active turn", .above);
 }
 
 /// Space from the outside of the outline to the text. A cut edge loses the

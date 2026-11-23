@@ -263,6 +263,8 @@ pub const Queue = struct {
         source: Source,
         lines: u32,
         budget: u16,
+        /// The row the composer edits: it shows that, not its actions.
+        editing: Key,
     ) ymui.context.Error!?Action {
         if (budget == 0) return null;
         const window = try ymui.scroll.scroll_list_begin(ctx, src, lines, .{
@@ -301,10 +303,19 @@ pub const Queue = struct {
                     .role = .small,
                     .color = .accent,
                 });
-                if (try control(ctx, @src(), "Remove", "queue_remove"))
+                const edited = key != .none and key == editing;
+                if (edited) _ = try ymui.label(ctx, @src(), "Editing in the composer", .{
+                    .role = .small,
+                    .color = .muted,
+                    .wrap = .none,
+                });
+                if (!edited and try control(ctx, @src(), "Remove", "queue_remove"))
                     action = .{ .source = source, .key = key, .kind = .remove };
-                if (steer) {
-                    if (try control(ctx, @src(), "Edit", "steer_edit"))
+                if (edited) {
+                    // The composer saves or cancels the edit.
+                } else if (steer) {
+                    const tip = "Edit: takes it back from the agent; saving steers it again";
+                    if (try icon_control(ctx, @src(), .pencil, tip, "steer_edit"))
                         action = .{ .source = source, .key = key, .kind = .edit };
                     if (try control(ctx, @src(), "Back to queue", "steer_back"))
                         action = .{ .source = source, .key = key, .kind = .back };
@@ -430,6 +441,36 @@ pub fn control(
     tag: []const u8,
 ) ymui.context.Error!bool {
     return keyed_control(ctx, src, .none, label, tag);
+}
+
+/// An icon button with its name as a tooltip.
+fn icon_control(
+    ctx: *ymui.Context,
+    src: std.lang.SourceLocation,
+    icon: ymui.command.Icon,
+    tip: []const u8,
+    tag: []const u8,
+) ymui.context.Error!bool {
+    const id = try ctx.make_id(src, .none);
+    const hit = try ymui.element.interact(ctx, src, id, .{});
+    try ymui.element.box_open(ctx, id, .{
+        .tag = tag,
+        .semantic = .button,
+        .accessible_label = tip,
+        .width = .{ .fixed = ctx.metrics.line },
+        .height = .{ .fixed = ctx.metrics.line },
+        .align_x = .center,
+        .align_y = .center,
+        .fill = if (hit.hovered or hit.focused) .hover else .none,
+    });
+    _ = try ymui.label(ctx, @src(), icon.glyph(), .{
+        .icon = icon,
+        .color = .muted,
+        .wrap = .none,
+    });
+    ymui.box_end(ctx);
+    try ymui.tooltip(ctx, id, tip, .above);
+    return hit.fired();
 }
 
 pub fn keyed_control(

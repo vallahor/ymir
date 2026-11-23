@@ -9,6 +9,7 @@ pub const sidebar = @import("sidebar.zig");
 pub const timeline_view = @import("timeline_view.zig");
 pub const markdown = @import("markdown.zig");
 pub const link = @import("link.zig");
+pub const queue_link = @import("queue_link.zig");
 pub const composer = @import("composer.zig");
 pub const grammar_card = @import("grammar_card.zig");
 pub const diff_view = @import("diff_view.zig");
