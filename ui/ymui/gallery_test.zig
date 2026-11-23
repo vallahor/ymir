@@ -32,7 +32,52 @@ test "ymui gallery: the golden frame in cells" {
 }
 
 test "ymui gallery: the golden frame in pixels" {
-    try expect_golden(pixel_metrics, @embedFile("testdata/gallery_pixels.txt"));
+    for ([_]f32{ 1, 2 }) |density| {
+        const golden = @embedFile("testdata/gallery_pixels.txt");
+        try expect_golden(pixel_metrics.with_density(density), golden);
+    }
+}
+
+test "ymui gallery: both text button hit boxes contain the full horizontal insets" {
+    const logical: Metrics = .pixels(.{ .width = 1400, .height = 900 }, 1);
+    for ([_]f32{ 1, 2 }) |density| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, logical.with_density(density));
+        defer t.deinit();
+        var gallery: Gallery = .{};
+        _ = try t.settle(ctx, &gallery);
+        const frame = try @import("renderer.zig").run_frame(ctx, &t, &gallery);
+        // The transparent controls have hit boxes even where they paint no background.
+        const targets = [_]struct { []const u8, f32, f32, f32, f32 }{
+            .{ "save", 4, 41, 56, 28 },      .{ "cancel", 68, 41, 72, 28 },
+            .{ "off", 148, 45, 68, 20 },     .{ "add", 224, 41, 28, 28 },
+            .{ "wrap", 4, 77, 124, 20 },     .{ "compact", 136, 77, 100, 20 },
+            .{ "mode", 4, 105, 160, 28 },    .{ "name", 4, 141, 1392, 28 },
+            .{ "notes", 4, 177, 1392, 60 },  .{ "item_1", 4, 245, 1392, 28 },
+            .{ "item_2", 4, 273, 1392, 28 }, .{ "item_3", 4, 301, 1392, 28 },
+        };
+        for (targets) |target| {
+            const tag, const x, const y, const width, const height = target;
+            const id = ctx.find_tag(tag) orelse return error.TagNotFound;
+            const box = ctx.box_of(id) orelse return error.BoxNotFound;
+            const expected: metrics.Rect = .{ .x = x, .y = y, .width = width, .height = height };
+            try std.testing.expectEqual(expected, box);
+        }
+        for ([_][]const u8{ "save", "cancel" }, [_][]const u8{ "Save", "Cancel" }) |tag, label| {
+            const id = ctx.find_tag(tag) orelse return error.TagNotFound;
+            const box = ctx.box_of(id) orelse return error.BoxNotFound;
+            try std.testing.expectEqual(28, box.height);
+            for (frame.commands) |item| {
+                if (item.kind != .text) continue;
+                if (!std.mem.eql(u8, frame.bytes(item.kind.text.text), label)) continue;
+                try std.testing.expectEqual(12, item.box.x - box.x);
+                try std.testing.expectEqual(12, box.x + box.width - item.box.x - item.box.width);
+                try std.testing.expectEqual(box.center().y, item.box.center().y);
+                break;
+            } else return error.LabelNotFound;
+        }
+    }
 }
 
 fn expect_measured_rows(frame_metrics: Metrics, compare: bool) !void {

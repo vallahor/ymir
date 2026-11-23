@@ -3,42 +3,42 @@ rectangle 0,0 720x560 color=background radius=none tag=gallery
 text 4,4 70x20 role=h2 color=text "Gallery"
 text 674,6 16x16 role=ui color=muted "≡" icon=menu
 text 698,6 16x16 role=ui color=muted "×" icon=close
-border 4,28 712x1 color=border kind=thin radius=none width=0,0,1,0
-rectangle 4,33 36x20 color=raised radius=round tag=save
-text 6,35 32x16 role=ui color=text "Save"
-border 4,33 36x20 color=border kind=thin radius=round width=1,1,1,1 tag=save
-text 46,35 48x16 role=ui color=text "Cancel"
-rectangle 100,33 28x20 color=surface radius=round tag=off
-text 102,35 24x16 role=ui color=faint "Off"
-border 100,33 28x20 color=border kind=thin radius=round width=1,1,1,1 tag=off
-text 134,36 14x14 role=ui color=muted "+" icon=plus
-rectangle 6,59 16x16 color=accent radius=round
-text 6,59 16x16 role=ui color=strong " ●"
-text 26,59 80x16 role=ui color=text "Wrap lines"
-rectangle 118,59 16x16 color=border radius=round
-text 118,59 16x16 role=ui color=muted "● "
-text 138,59 56x16 role=ui color=text "Compact"
-rectangle 5,82 36x20 color=selection radius=none
-text 7,84 32x16 role=ui color=strong "List"
-text 43,84 32x16 role=ui color=muted "Grid"
-text 79,84 32x16 role=ui color=muted "Tree"
-border 4,81 110x22 color=border kind=thin radius=round width=1,1,1,1 tag=mode
-scissor_start 4,107 712x20
-rectangle 4,107 712x20 color=surface radius=none tag=name
-text 6,109 32x16 role=ui color=faint "Name"
-border 4,107 712x20 color=border kind=thin radius=none width=1,1,1,1 tag=name
+border 4,32 712x1 color=border kind=thin radius=none width=0,0,1,0
+rectangle 4,41 56x28 color=raised radius=round tag=save
+text 16,47 32x16 role=ui color=text "Save"
+border 4,41 56x28 color=border kind=thin radius=round width=1,1,1,1 tag=save
+text 80,47 48x16 role=ui color=text "Cancel"
+rectangle 148,45 36x20 color=raised radius=bubble
+rectangle 150,47 16x16 color=faint radius=card
+text 192,47 24x16 role=ui color=faint "Off"
+text 231,48 14x14 role=ui color=muted "+" icon=plus
+rectangle 4,77 36x20 color=accent radius=bubble
+rectangle 22,79 16x16 color=strong radius=card
+text 48,79 80x16 role=ui color=text "Wrap lines"
+rectangle 136,77 36x20 color=border radius=bubble
+rectangle 138,79 16x16 color=strong radius=card
+text 180,79 56x16 role=ui color=text "Compact"
+rectangle 6,107 52x24 color=selection radius=inner
+text 16,111 32x16 role=ui color=strong "List"
+text 68,111 32x16 role=ui color=muted "Grid"
+text 120,111 32x16 role=ui color=muted "Tree"
+border 4,105 160x28 color=border kind=thin radius=group width=1,1,1,1 tag=mode
+scissor_start 4,141 712x28
+rectangle 4,141 712x28 color=surface radius=none tag=name
+text 10,147 32x16 role=ui color=faint "Name"
+border 4,141 712x28 color=border kind=thin radius=none width=1,1,1,1 tag=name
 scissor_end 0,0 0x0
-scissor_start 4,131 712x52
-rectangle 4,131 712x52 color=surface radius=none tag=notes
-text 6,133 40x16 role=ui color=faint "Notes"
-border 4,131 712x52 color=border kind=thin radius=none width=1,1,1,1 tag=notes
+scissor_start 4,177 712x60
+rectangle 4,177 712x60 color=surface radius=none tag=notes
+text 10,183 40x16 role=ui color=faint "Notes"
+border 4,177 712x60 color=border kind=thin radius=none width=1,1,1,1 tag=notes
 scissor_end 0,0 0x0
-scissor_start 4,187 712x80
-rectangle 4,187 712x20 color=selection radius=round tag=item_1
-text 6,189 48x16 role=ui color=strong "Item 1"
-text 6,209 48x16 role=ui color=text "Item 2"
-text 6,229 48x16 role=ui color=text "Item 3"
-text 6,249 48x16 role=ui color=text "Item 4"
+scissor_start 4,245 712x112
+rectangle 4,245 712x28 color=selection radius=round tag=item_1
+text 12,251 48x16 role=ui color=strong "Item 1"
+text 12,279 48x16 role=ui color=text "Item 2"
+text 12,307 48x16 role=ui color=text "Item 3"
+text 12,335 48x16 role=ui color=text "Item 4"
 scissor_end 0,0 0x0
 rectangle 324,508 380x36 z=5 color=surface radius=card tag=toast
 scissor_start 336,518 324x16 z=5

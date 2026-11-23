@@ -8,15 +8,15 @@ rectangle 1,5 6x3 color=raised radius=round tag=save
 text 2,6 4x1 role=ui color=text "Save"
 border 1,5 6x3 color=border kind=thin radius=round width=1,1,1,1 tag=save
 text 8,6 6x1 role=ui color=text "Cancel"
-rectangle 15,5 5x3 color=surface radius=round tag=off
-text 16,6 3x1 role=ui color=faint "Off"
-border 15,5 5x3 color=border kind=thin radius=round width=1,1,1,1 tag=off
-text 21,6 1x1 role=ui color=muted "+" icon=plus
-rectangle 1,9 2x1 color=accent radius=round
-text 1,9 2x1 role=ui color=strong " ●"
+rectangle 15,6 2x1 color=raised radius=bubble
+rectangle 15,6 1x1 color=faint radius=card
+text 18,6 3x1 role=ui color=faint "Off"
+text 22,6 1x1 role=ui color=muted "+" icon=plus
+rectangle 1,9 2x1 color=accent radius=bubble
+rectangle 2,9 1x1 color=strong radius=card
 text 4,9 10x1 role=ui color=text "Wrap lines"
-rectangle 15,9 2x1 color=border radius=round
-text 15,9 2x1 role=ui color=muted "● "
+rectangle 15,9 2x1 color=border radius=bubble
+rectangle 15,9 1x1 color=strong radius=card
 text 18,9 7x1 role=ui color=text "Compact"
 rectangle 2,12 4x1 color=selection radius=none
 text 2,12 4x1 role=ui color=strong "List"
