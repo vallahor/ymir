@@ -22,6 +22,7 @@ const store = @import("../store/store.zig");
 const sqlite = @import("../store/sqlite.zig");
 const schema = @import("../store/schema.zig");
 const oracle_seed = @import("../runner/oracle_seed.zig");
+const protocol = @import("../wire/protocol.zig");
 const paths = host.paths;
 
 pub const SNAPSHOT_JOBS = 8;
@@ -221,7 +222,8 @@ pub fn subscribe(h: *Host, ref: Ref, session: []const u8, id: []const u8, params
     }
     // The reply must not be overtaken by events, asks or presence of an older subscription.
     if (host.remove_sub(h, ref.slot, session)) host.presence_changed(h, session);
-    const mode = host.string_member(h, params, "snapshot") orelse "";
+    const snapshot = host.string_member(h, params, "snapshot") orelse "";
+    const mode = std.meta.stringToEnum(protocol.SnapshotMode, snapshot);
     const after = host.int_member(params, "after_seq");
     const db_path = session_module.db_path(h.gpa, root, session) catch return;
     const session_copy = h.gpa.dupe(u8, session) catch {
@@ -249,7 +251,7 @@ pub fn subscribe(h: *Host, ref: Ref, session: []const u8, id: []const u8, params
         .project_id = project_copy,
         .id = id_copy,
         .after = after,
-        .full = std.mem.eql(u8, mode, "full"),
+        .full = mode == .full,
     };
     if (runner_slot) |slot| {
         const runner = &h.runners[slot];
