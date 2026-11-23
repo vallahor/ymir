@@ -3071,16 +3071,18 @@ fn files_undo(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
     return runner.run_undo(arena, message.id, request, .files_undo, caller.author);
 }
 
+/// The option words of `/ymir-undo`; another word is a file.
+const UndoWord = enum { force, redo };
+
 /// `/ymir-undo [force] [redo] [FILE...]`: `files/undo` with the reply of a `turn/start`.
 fn undo_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller, words: []const u8) !void {
     var request: Undo.Request = .{};
     var names: std.ArrayList([]const u8) = .empty;
     var tokens = std.mem.tokenizeAny(u8, words, " \t\r\n");
     while (tokens.next()) |word| {
-        if (std.mem.eql(u8, word, "force")) {
-            request.force = true;
-        } else if (std.mem.eql(u8, word, "redo")) {
-            request.redo = true;
+        if (std.meta.stringToEnum(UndoWord, word)) |undo_word| switch (undo_word) {
+            .force => request.force = true,
+            .redo => request.redo = true,
         } else {
             if (names.items.len >= UNDO_FILES_MAX) return runner.reply_path(message.id, "files", std.fmt.comptimePrint("files: at most {d}", .{UNDO_FILES_MAX}));
             try names.append(arena, word);

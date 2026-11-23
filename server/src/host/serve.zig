@@ -88,6 +88,9 @@ fn install_signals() void {
     std.posix.sigaction(.PIPE, &action, null);
 }
 
+/// The options of `--host`; each takes one value.
+const Flag = enum { @"--listen", @"--project", @"--state" };
+
 /// Runs the host until a stop signal. `args` follow `--host`. Returns the exit code.
 pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer, err_out: *std.Io.Writer) !u8 {
     const gpa = init.gpa;
@@ -103,25 +106,27 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
             try err_out.writeAll(USAGE);
             return 2;
         }
-        const name = args[index];
-        const value = args[index + 1];
-        if (std.mem.eql(u8, name, "--listen")) {
-            if (!std.mem.startsWith(u8, value, "unix:") or value.len == "unix:".len) {
-                try err_out.writeAll("ymir-server --host: --listen takes unix:DIR\n");
-                return 2;
-            }
-            listen = value["unix:".len..];
-        } else if (std.mem.eql(u8, name, "--project")) {
-            if (roots.items.len >= host.PROJECTS_MAX) {
-                try err_out.writeAll("ymir-server --host: too many projects\n");
-                return 2;
-            }
-            try roots.append(arena, value);
-        } else if (std.mem.eql(u8, name, "--state")) {
-            state = value;
-        } else {
+        const flag = std.meta.stringToEnum(Flag, args[index]) orelse {
             try err_out.writeAll(USAGE);
             return 2;
+        };
+        const value = args[index + 1];
+        switch (flag) {
+            .@"--listen" => {
+                if (!std.mem.startsWith(u8, value, "unix:") or value.len == "unix:".len) {
+                    try err_out.writeAll("ymir-server --host: --listen takes unix:DIR\n");
+                    return 2;
+                }
+                listen = value["unix:".len..];
+            },
+            .@"--project" => {
+                if (roots.items.len >= host.PROJECTS_MAX) {
+                    try err_out.writeAll("ymir-server --host: too many projects\n");
+                    return 2;
+                }
+                try roots.append(arena, value);
+            },
+            .@"--state" => state = value,
         }
     }
 

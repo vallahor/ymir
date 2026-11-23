@@ -710,9 +710,11 @@ const Builder = struct {
             try builder.add_glob(try std.mem.concat(arena, u8, &.{ trim_separator(set.root), if (rest.len > 0) rest else "/**" }));
             return;
         }
-        for ([_]FloorSet{ .ymir_state, .secrets }) |set| {
-            if (pattern.len < 2 or pattern[0] != '@') continue;
-            if (!std.mem.eql(u8, pattern[1..], @tagName(set))) continue;
+        const floor_set: ?FloorSet = if (pattern.len >= 2 and pattern[0] == '@')
+            std.meta.stringToEnum(FloorSet, pattern[1..])
+        else
+            null;
+        if (floor_set) |set| {
             for (try floor_paths(arena, roots)) |entry| {
                 if (entry.set == set) try builder.add_glob(entry.glob);
             }
