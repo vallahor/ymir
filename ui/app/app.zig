@@ -104,6 +104,7 @@ pub const Intent = union(enum) {
     /// `/ymir-trust` as a `turn/start` text: the agent trusts the session's working tree.
     trust,
     list_paths: @import("session_views.zig").Id,
+    read_path: @import("session_views.zig").Id,
     /// The declarations for the selector of the `@` mention: `x-ymir/symbols/find`.
     find_symbols,
     /// The project's languages for the grammar card: `x-ymir/grammars/status`.
@@ -842,7 +843,7 @@ pub const App = struct {
             return .load_diff;
         }
         if (app.active_worker_tab() != null) switch (intent) {
-            .none, .open, .create, .worker_read, .list_paths => {},
+            .none, .open, .create, .worker_read, .list_paths, .read_path => {},
             else => return .none,
         };
         return intent;
@@ -1196,8 +1197,14 @@ pub const App = struct {
                         app.panel_maxed,
                     );
                     try app.files.draw(ctx, app.files_session());
-                    if (app.files.result == .loading and app.diff.surface == .files) {
-                        if (app.files.owner) |owner| app.ask(.{ .list_paths = owner });
+                    if (app.diff.surface == .files) {
+                        if (app.files.owner) |owner| {
+                            if (app.files.result == .loading) {
+                                app.ask(.{ .list_paths = owner });
+                            } else if (app.files.wanted_path() != null) {
+                                app.ask(.{ .read_path = owner });
+                            }
+                        }
                     }
                     break :files strip;
                 },

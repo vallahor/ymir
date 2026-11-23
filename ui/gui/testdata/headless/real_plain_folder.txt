@@ -1,0 +1,23 @@
+# real --text PLAIN
+# The right tab strip is drawn before the center strip. Its plus opens the Files view.
+size 1400 900
+wait "=Send a prompt to start"
+type "Check this plain folder"
+key enter
+wait "=PLAIN" 20000
+wait "=Changes"
+wait "=Not a git repository"
+expect-not "vcs/diff failed:"
+click "<Plus>"
+wait "=Files"
+click "=Files"
+wait "=plain-file.txt"
+click "=plain-file.txt"
+wait "Plain-folder file contents."
+click "<Plus>"
+wait "=Diff"
+click "=Diff"
+wait "=Changes"
+wait "=Not a git repository"
+expect-not "vcs/diff failed:"
+quit

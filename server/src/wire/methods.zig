@@ -111,7 +111,7 @@ pub const table = [_]Method{
     entry("request/dialog", .drive, .server, .{}, .none),
     entry("request/respond", .drive, .client, mutating, .runner),
     entry("fs/list", .view, .client, .{}, .none),
-    entry("fs/read", .view, .client, .{}, .none),
+    entry("fs/read", .view, .client, .{}, .runner),
     entry("fs/write", .drive, .client, .{}, .none),
     entry("vcs/status", .view, .client, .{}, .none),
     entry("vcs/diff", .view, .client, .{}, .runner),
@@ -226,7 +226,7 @@ test "methods: table lookups and the advertised list" {
     try testing.expectEqual(Served.host, get(find("workers/start").?).served);
     try testing.expectEqual(Served.host, get(find("workers/cancel").?).served);
     try testing.expectEqual(Served.host, get(find("plan/read").?).served);
-    try testing.expectEqual(@as(usize, 56), advertised.len);
+    try testing.expectEqual(@as(usize, 57), advertised.len);
     try testing.expectEqual(Served.runner, get(find("skills/set").?).served);
     try testing.expectEqual(Served.runner, get(find("context/compact").?).served);
     try testing.expectEqual(Served.runner, get(find("x-ymir/providers/signin").?).served);

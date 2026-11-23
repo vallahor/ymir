@@ -1162,6 +1162,7 @@ const Runner = struct {
             .load_diff,
             .find_files,
             .list_paths,
+            .read_path,
             .find_symbols,
             .grammars_status,
             .grammars_install,
@@ -1298,6 +1299,7 @@ const Runner = struct {
             },
             .palette_load => try runner.fill_palette(),
             .list_paths => app.files.result = .{ .failed = .unavailable },
+            .read_path => app.files.preview = .{ .failed = .unavailable },
             .find_files => {
                 app.mention.asked = true;
                 try app.mention.set_paths(runner.gpa, app.mention.query(), &.{});

@@ -99,6 +99,8 @@ writer: session.Writer,
 project_db: store.Db,
 session_id: []u8,
 root: []u8,
+/// Pins the project that file previews can read, even if an ancestor moves.
+file_root: ?std.Io.Dir = null,
 work: []u8,
 home: []u8,
 /// `Options.state_root`.
@@ -306,6 +308,7 @@ const HISTORY_LIMIT_MAX = 100;
 /// `x-ymir/files/find`: the paths of a reply by default and at most.
 const FIND_LIMIT_DEFAULT = 50;
 const FIND_LIMIT_MAX = 500;
+const FS_READ_BYTES_MAX = 64 * 1024;
 const FIND_RETRY_AFTER_MS: i64 = 500;
 /// The code of the note an undo writes to the log.
 const UNDO_NOTE_CODE = "file_undo";
@@ -657,6 +660,20 @@ pub fn open(
         };
     defer gpa.free(db_path);
 
+    const file_root = open_file_root(io, options.root) catch |err| switch (err) {
+        error.Canceled => return error.Session,
+        error.Missing,
+        error.Skipped,
+        error.Refused,
+        error.TooLong,
+        error.Absolute,
+        error.Drive,
+        error.Parent,
+        error.NulByte,
+        error.TooDeep,
+        => null,
+    };
+    errdefer if (file_root) |dir| dir.close(io);
     var project_db = try open_project_db(gpa, io, options.root);
     errdefer project_db.close();
     var writer = try open_writer(gpa, io, db_path, options, now_ms);
@@ -694,6 +711,7 @@ pub fn open(
         .project_db = project_db,
         .session_id = session_id,
         .root = root,
+        .file_root = file_root,
         .state_root = state_root,
         .approvals = options.approvals,
         .work = &.{},
@@ -1051,6 +1069,7 @@ pub fn close(runner: *Runner) void {
     runner.gpa.free(runner.oracle_import);
     runner.writer.close();
     runner.project_db.close();
+    if (runner.file_root) |dir| dir.close(runner.io);
     if (runner.backlog_db) |*db| db.close();
     runner.queue.deinit(runner.gpa);
     runner.command_context.deinit(runner.gpa);
@@ -2877,6 +2896,7 @@ pub fn handle_line(runner: *Runner, line: []const u8) !void {
         .@"x-ymir/backlog/set" => runner.backlog_set(arena, message),
         .@"x-ymir/backlog/clear" => runner.backlog_clear(arena, message),
         .@"x-ymir/files/find" => runner.files_find(arena, message),
+        .@"fs/read" => runner.fs_read(arena, message),
         .@"x-ymir/symbols/find" => runner.symbols_find(arena, message),
         .@"x-ymir/grammars/status" => runner.grammars_status(arena, message),
         .@"x-ymir/grammars/install" => runner.grammars_install(arena, message),
@@ -3703,7 +3723,74 @@ fn pending_hosts(runner: *const Runner, arena: std.mem.Allocator) ![]const []con
 
 // File undo
 
-/// `files/history`: the session's turns that wrote and its undos, newest first.
+fn open_file_root(io: std.Io, path: []const u8) confine.OpenError!std.Io.Dir {
+    if (!std.fs.path.isAbsolute(path)) return error.Refused;
+    const anchor = std.fs.path.parsePath(path).root;
+    assert(anchor.len > 0);
+    const volume = std.Io.Dir.openDirAbsolute(io, anchor, .{ .follow_symlinks = false }) catch |err|
+        switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return error.Refused,
+        };
+    defer volume.close(io);
+    return confine.open_dir(io, volume, path[anchor.len..]);
+}
+
+const FsReadError = codec.EncodeError || std.mem.Allocator.Error || std.Io.Cancelable;
+
+/// `fs/read`: bounded data from a regular file in the same root used by Files search.
+fn fs_read(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) FsReadError!void {
+    const params = try runner.params_of(protocol.FsReadParams, arena, message) orelse return;
+    const id = message.id;
+    const range = params.range;
+    if (range) |window| {
+        if (window.offset < 0) return runner.reply_path(id, "range.offset", "negative offset");
+        if (window.length < 0 or window.length > FS_READ_BYTES_MAX) {
+            return runner.reply_path(id, "range.length", "expected 0 to 65536 bytes");
+        }
+    }
+    const io = runner.io;
+    const root = runner.file_root orelse
+        return runner.reply_kind(id, .forbidden, "Project folder unavailable");
+    const file = confine.open_file(io, root, params.path) catch |err| switch (err) {
+        error.TooLong, error.Absolute, error.Drive, error.Parent, error.NulByte, error.TooDeep => {
+            return runner.reply_path(id, "path", "expected a relative path inside the project");
+        },
+        error.Missing => return runner.reply_kind(id, .not_found, "File not found"),
+        error.Skipped, error.Refused => {
+            return runner.reply_kind(id, .forbidden, "Cannot read this file");
+        },
+        error.Canceled => return error.Canceled,
+    };
+    defer file.close(io);
+    const size = file.length(io) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return runner.reply_kind(id, .internal, "File size unavailable"),
+    };
+    if (size > std.math.maxInt(i64)) {
+        return runner.reply_kind(id, .unsupported, "File size exceeds protocol limit");
+    }
+    const offset: u64 = if (range) |window| @intCast(window.offset) else 0;
+    const length: u64 = if (range) |window| @intCast(window.length) else size;
+    if (length > FS_READ_BYTES_MAX) {
+        return runner.reply_path(id, "range", "files over 65536 bytes require a range");
+    }
+    const buffer = try arena.alloc(u8, @intCast(@min(length, size -| offset)));
+    const read = file.readPositionalAll(io, buffer, offset) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return runner.reply_kind(id, .internal, "File read failed"),
+    };
+    const bytes = buffer[0..read];
+    var result: protocol.FsReadResult = .{ .size = @intCast(size) };
+    if (std.unicode.utf8ValidateSlice(bytes)) {
+        result.text = bytes;
+    } else {
+        const encoder = std.base64.standard.Encoder;
+        result.base64 = encoder.encode(try arena.alloc(u8, encoder.calcSize(bytes.len)), bytes);
+    }
+    try runner.reply(id, result);
+}
+
 /// `x-ymir/files/find`: the project's files for a client's file finder, best first. The
 /// backends go in the order of the `search` setting. The search runs on its own thread
 /// (finds.zig); `find_poll` sends the reply at its end.

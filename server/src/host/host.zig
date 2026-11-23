@@ -985,6 +985,13 @@ pub fn handle(h: *Host, ref: Ref, line: []const u8) void {
             return;
         }
     }
+    if (index == .@"fs/read") {
+        // File contents must not go into the mutation retry cache.
+        if (members_module.find(params, "client_request_id") != null) {
+            reply_error(h, ref, id, .invalid_params, "fs/read does not accept client_request_id");
+            return;
+        }
+    }
     if (index == .@"x-ymir/usage") {
         if (!h.config.provider_usage) {
             reply_unsupported(h, ref, id, method);

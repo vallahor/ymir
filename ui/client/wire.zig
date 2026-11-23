@@ -124,6 +124,7 @@ pub const Method = enum {
     @"settings/write",
     @"settings/schema",
     @"vcs/diff",
+    @"fs/read",
     @"x-ymir/files/find",
     @"x-ymir/symbols/find",
     @"x-ymir/plugin/command",
@@ -756,6 +757,18 @@ pub const VcsDiffParams = struct {
 
 pub const VcsDiffResult = struct { diff: []const u8 };
 
+pub const FsReadParams = struct {
+    session: []const u8,
+    path: []const u8,
+    range: ?struct { offset: i64, length: i64 } = null,
+};
+
+pub const FsReadResult = struct {
+    text: ?[]const u8 = null,
+    base64: ?[]const u8 = null,
+    size: i64,
+};
+
 pub const PluginCommandParams = struct {
     session: []const u8,
     plugin: []const u8,
@@ -794,6 +807,7 @@ pub fn Params(comptime method: Method) type {
         .@"settings/read" => SettingsReadParams,
         .@"settings/write" => SettingsWriteParams,
         .@"vcs/diff" => VcsDiffParams,
+        .@"fs/read" => FsReadParams,
         .@"x-ymir/files/find" => FilesFindParams,
         .@"x-ymir/symbols/find" => SymbolsFindParams,
         .@"x-ymir/plugin/command" => PluginCommandParams,
@@ -830,6 +844,7 @@ pub fn Result(comptime method: Method) type {
         .@"settings/write" => SettingsWriteResult,
         .@"settings/schema" => SettingsSchemaResult,
         .@"vcs/diff" => VcsDiffResult,
+        .@"fs/read" => FsReadResult,
         .@"x-ymir/files/find" => FilesFindResult,
         .@"x-ymir/symbols/find" => SymbolsFindResult,
         .@"x-ymir/plugin/command" => PluginCommandResult,

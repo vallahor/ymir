@@ -316,6 +316,11 @@ local function check_new_chat(job, started)
 end
 
 local function finish(job, exit, why)
+  if exit == 0 and job.name == "real_plain_folder" then
+    if fs.exists(path.join(job.project, ".git")) then
+      exit, why = 1, "the plain project gained a .git entry"
+    end
+  end
   if exit == 0 and job.name == "real_new_chat" then
     local ok, failure = check_new_chat(job, true)
     if not ok then exit, why = 1, failure end
@@ -369,6 +374,15 @@ local function guard(project, cwd, vars, ...)
   local socket = path.join(vars.YMIR_STATE_DIR, "run", "host", "server.sock")
   assert(safe_root.check(vars.root, project, cwd, vars.HOME, vars.YMIR_STATE_DIR,
     vars.TMPDIR, socket, ...))
+end
+
+local function guard_job(job, project, work, vars, ...)
+  if job.name == "real_plain_folder" then
+    guard(nil, work, vars, project, path.join(project, ".ymir", "local"), ...)
+    checked_dir(project)
+  else
+    guard(project, work, vars, ...)
+  end
 end
 
 local function init_project(project, vars)
@@ -438,7 +452,7 @@ local function start(job, index, vars, work)
   end
   if job.project then argv[#argv + 1] = job.project end
   local paths = { job.fixture }
-  guard(job.project or work, work, vars, table.unpack(paths))
+  guard_job(job, job.project or work, work, vars, table.unpack(paths))
   local handle, err = proc.spawn(clean(argv, vars), { cwd = work })
   if not handle then
     failed = failed + 1
@@ -528,7 +542,14 @@ end
 local function real_setup(job, index)
   local vars, work = vars_of(index)
   local base = path.dir(work)
-  local project = init_project(child_dir(base, "proj"), vars)
+  local project = child_dir(base, "proj")
+  if job.name == "real_plain_folder" then
+    guard_job(job, project, work, vars)
+    assert(not fs.exists(path.join(project, ".git")), "expected a plain project")
+    assert(fs.write(path.join(project, "plain-file.txt"), "Plain-folder file contents.\n"))
+  else
+    init_project(project, vars)
+  end
   local other
   if job.name == "real_continue" then
     other = init_project(child_dir(base, "other"), vars)
@@ -551,7 +572,7 @@ local function real_setup(job, index)
     argv[#argv + 1], argv[#argv + 2] = flag, value
   end
   local paths = { rules }
-  guard(project, work, vars, table.unpack(paths))
+  guard_job(job, project, work, vars, table.unpack(paths))
   local fake, url =
     spawn_ready(clean(argv, vars), work, "^listening on (%S+)$", "the fake provider")
   local digits = url:match("^http://127%.0%.0%.1:(%d+)/v1$")
@@ -566,9 +587,9 @@ local function real_setup(job, index)
     host_argv[#host_argv + 1] = "--project"
     host_argv[#host_argv + 1] = other
   end
-  guard(project, work, vars, expected_socket)
+  guard_job(job, project, work, vars, expected_socket)
   if other then guard(other, work, vars, expected_socket) end
-  if job.name == "real_new_chat" then
+  if job.name == "real_new_chat" or job.name == "real_plain_folder" then
     local trust = proc.run(clean({ SERVER, "--trust", project }, vars),
       { cwd = work, timeout = 10 })
     assert(trust.ok, "trust the private project: " .. tostring(trust.stderr))
