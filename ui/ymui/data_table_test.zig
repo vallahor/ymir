@@ -27,6 +27,9 @@ const Screen = struct {
     filter_len: u32 = 0,
     filter_bytes: [16]u8 = undefined,
     disabled: bool = false,
+    row_count: u32 = ROWS.len,
+    more: bool = false,
+    requests: u32 = 0,
 
     pub fn run(screen: *Screen, ctx: *context.Context) context.Error!void {
         const pixels = ctx.metrics.unit == .pixel;
@@ -51,16 +54,18 @@ const Screen = struct {
             .len = screen.filter_len,
         };
         var frame: DataTable = undefined;
-        try DataTable.data_table_begin(ctx, @src(), &frame, columns, ROWS, &screen.state, .{
+        const rows = ROWS[0..screen.row_count];
+        try DataTable.data_table_begin(ctx, @src(), &frame, columns, rows, &screen.state, .{
             .tag = "data_table",
             .visible_rows = 4,
             .sort = screen.applied,
             .filter = if (screen.filter) &buffer else null,
             .filter_tag = "filter",
             .disabled = screen.disabled,
+            .has_more = screen.more,
         });
         for (frame.first..frame.end) |index| {
-            try frame.row_begin(ctx, ROWS, @intCast(index), &screen.state);
+            try frame.row_begin(ctx, rows, @intCast(index), &screen.state);
             defer frame.row_end(ctx);
             try frame.cell(ctx, ROWS[index].label, .{});
             try frame.cell(ctx, "1", .{ .tag = if (index == 0) "cell_value" else "" });
@@ -70,6 +75,7 @@ const Screen = struct {
         if (result.resized) |index| screen.resized = index;
         if (result.activated) |index| screen.active = index;
         if (result.filter_changed) screen.filter_len = buffer.len;
+        if (result.load_more) screen.requests += 1;
     }
 };
 
@@ -209,4 +215,35 @@ test "ymui data_table: range, toggle, roving keys, and disabled rows" {
     try probe.settle();
     try probe.key(.home, .{});
     try equal(4, selected.cursor.?);
+}
+
+test "ymui wave8 data table: reaching the end requests one load per row count" {
+    var probe: Probe = try .init(.cells(30, 12));
+    defer probe.deinit();
+    probe.screen.more = true;
+    try probe.settle();
+    try equal(0, probe.screen.requests);
+    try probe.key(.tab, .{});
+    try probe.key(.end, .{});
+    try equal(1, probe.screen.requests);
+    try probe.settle();
+    try equal(1, probe.screen.requests);
+
+    probe.screen.row_count = 0;
+    probe.screen.state.selection = .{};
+    probe.screen.disabled = true;
+    try probe.settle();
+    try equal(1, probe.screen.requests);
+    probe.screen.disabled = false;
+    try probe.settle();
+    try equal(2, probe.screen.requests);
+    probe.screen.row_count = 2;
+    try probe.settle();
+    try equal(3, probe.screen.requests);
+    probe.screen.more = false;
+    try probe.settle();
+    try equal(3, probe.screen.requests);
+    probe.screen.more = true;
+    try probe.settle();
+    try equal(4, probe.screen.requests);
 }
