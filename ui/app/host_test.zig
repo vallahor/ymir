@@ -27,6 +27,68 @@ fn expect_golden(comptime name: []const u8, actual: []const u8) !void {
     try std.testing.expectEqualStrings(@embedFile("testdata/" ++ name), actual);
 }
 
+test "queue controls: a real host delivers the steer in the same turn and leaves the follow-up local" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fixture: Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(gpa, io, &.{ "--text", "word ", "--deltas", "40", "--delay", "25" });
+    var client: Client = try .init(gpa, io, .{ .name = "app-test", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try client.connect(fixture.host.?.socket_path());
+    const hello = try client.handshake(arena);
+    const project: link.Project = .{ .id = hello.host.?.projects[0].id };
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var screen: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    app.intent = .create;
+    try link.perform(&app, &client, arena, project);
+    _ = try client.call(arena, .@"turn/start", .{
+        .session = app.current().?,
+        .input = .{ .text = "original" },
+    });
+    var turn: ?[]const u8 = null;
+    var delivered = false;
+    for (0..MESSAGES_MAX) |_| {
+        const message = try client.next_message(arena);
+        try testing.expect(try link.apply(&app, arena, message) != .resync);
+        if (message != .event) continue;
+        const event = message.event;
+        if (event.type == .@"turn.completed") break;
+        if (event.type == .@"item.delta" and turn == null) {
+            turn = try arena.dupe(u8, app.timeline.text(app.timeline.turn));
+            app.focus = .composer;
+            _ = try screen.settle(ctx, &app);
+            for ([_][]const u8{ "follow-up", "boundary input" }, 0..) |text, i| {
+                app.composer.set_text(text);
+                try screen.press_key(.enter, .{ .super = i == 1 });
+                _ = try screen.settle(ctx, &app);
+                try link.perform(&app, &client, arena, project);
+            }
+        }
+        if (event.type == .@"item.completed") {
+            const row = app.timeline.row(app.timeline.find(event.item.?).?);
+            if (row.kind != .user_message) continue;
+            const body = row.body;
+            try testing.expect(!std.mem.eql(u8, body, "follow-up"));
+            if (std.mem.eql(u8, body, "boundary input")) {
+                try testing.expectEqualStrings(turn.?, row.turn);
+                delivered = true;
+                break;
+            }
+        }
+    }
+    try testing.expect(delivered);
+    try testing.expectEqualStrings("follow-up", app.local_queue().?.text(0));
+}
+
 test "app: a real host: n makes a session, a turn shows in the timeline" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;

@@ -28,7 +28,7 @@ pub fn save(app: *App, client: *Client, arena: Allocator) Error!void {
     const index = q.find(key) orelse return;
     try q.replace(app.gpa, index, app.composer.text());
     app.composer.end_edit();
-    if (editor == .steer) try send(app, client, arena, q, index, .steer);
+    if (editor == .steer and app.turn_running()) try send(app, client, arena, q, index, .steer);
 }
 
 fn send(
@@ -41,13 +41,77 @@ fn send(
 ) Error!void {
     // A refusal must not start an automatic retry loop.
     q.due = false;
-    const text = try app.composer.tokens.expand(arena, q.text(i));
-    _ = try client.call(arena, .@"turn/start", .{
+    const body = q.text(i);
+    const text = try app.composer.tokens.expand(arena, body);
+    try q.hold.begin(client.io, app.gpa, body.len);
+    const started = client.call(arena, .@"turn/start", .{
         .session = app.current().?,
         .input = .{ .text = text },
         .mode = mode,
-    });
+        .client_request_id = &q.hold.request,
+    }) catch |err| {
+        if (err != error.Remote) {
+            q.hold.kind = .send;
+            q.hold.bytes.appendSliceAssumeCapacity(body);
+            q.remove(i, .local);
+        }
+        return err;
+    };
+    if (mode == .queue and started.queued) {
+        // The host became busy after our last event. Do not leave a second local copy.
+        try take_raced_prompt(app, client, arena, q, i, started.item);
+        return;
+    }
     q.remove(i, .local);
+}
+
+fn take_raced_prompt(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    q: *queue.Queue,
+    i: u32,
+    item: []const u8,
+) Error!void {
+    const body = q.text(i);
+    try q.hold.begin(client.io, app.gpa, body.len);
+    const reply = client.call(arena, .@"queue/cancel", .{
+        .session = app.current().?,
+        .id = item,
+        .client_request_id = &q.hold.request,
+    }) catch |err| {
+        q.hold.kind = .cancel;
+        q.hold.bytes.appendSliceAssumeCapacity(body);
+        q.remove(i, .local);
+        return err;
+    };
+    app.pending.floor_seq = reply.seq;
+}
+
+pub fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode) Error!void {
+    const q = try app.queues.get(app.gpa, app.current().?);
+    const body = app.composer.text();
+    const text = try app.composer.send_text(arena);
+    // If an ordinary submit races another client's turn, a cancellation ACK returns it here.
+    if (mode == .queue) try q.reserve_prompt(app.gpa, body);
+    try q.hold.begin(client.io, app.gpa, body.len);
+    const started = client.call(arena, .@"turn/start", .{
+        .session = app.current().?,
+        .input = .{ .text = text },
+        .mode = mode,
+        .client_request_id = &q.hold.request,
+    }) catch |err| {
+        if (err == error.Remote) return app.composer.refused(&client.last_error);
+        q.hold.kind = .send;
+        q.hold.bytes.appendSliceAssumeCapacity(body);
+        app.composer.sent(false);
+        return err;
+    };
+    if (mode == .queue and started.queued) {
+        _ = q.push(body);
+        app.composer.sent(true);
+        try take_raced_prompt(app, client, arena, q, q.count - 1, started.item);
+    } else app.composer.sent(started.queued);
 }
 
 pub fn act(app: *App, client: *Client, arena: Allocator, a: queue.Action) Error!void {
@@ -59,7 +123,10 @@ pub fn act(app: *App, client: *Client, arena: Allocator, a: queue.Action) Error!
             const i = q.find(a.key) orelse return;
             switch (a.kind) {
                 .remove => q.remove(i, .local),
-                .send => try send(app, client, arena, q, i, if (app.turn_running()) .steer else .queue),
+                .send => {
+                    const mode: wire.TurnMode = if (app.turn_running()) .steer else .queue;
+                    try send(app, client, arena, q, i, mode);
+                },
                 .edit => {
                     try prepare_edit(app, q.text(i));
                     app.composer.begin_edit(.{ .queue = a.key }, q.text(i));
@@ -82,12 +149,22 @@ pub fn act(app: *App, client: *Client, arena: Allocator, a: queue.Action) Error!
                 try local.reserve_prompt(app.gpa, body);
                 break :blk local;
             } else null;
-            const reply = try client.call(arena, .@"queue/cancel", .{
+            const held = try app.queues.get(app.gpa, session);
+            try held.hold.begin(client.io, app.gpa, body.len);
+            const reply = client.call(arena, .@"queue/cancel", .{
                 .session = session,
                 .id = q.id(i),
-            });
+                .client_request_id = &held.hold.request,
+            }) catch |err| {
+                if (err != error.Remote) {
+                    held.hold.kind = .cancel;
+                    held.hold.bytes.appendSliceAssumeCapacity(body);
+                    q.remove(i, .remote);
+                }
+                return err;
+            };
             if (dest) |local| {
-                const key = local.push(body);
+                const key = local.push_first(body);
                 if (a.kind == .edit) {
                     app.composer.begin_edit(.{ .steer = key }, body);
                     app.focus = .composer;
@@ -119,18 +196,32 @@ fn reserve_recovery(app: *App, remote_bytes: usize) Error!*queue.Queue {
 }
 
 fn recover_local(app: *App, q: *queue.Queue) void {
-    app.composer.end_edit();
     for (0..q.count) |i| append_recovered(q, q.text(@intCast(i)));
     q.reset();
-    app.composer.restore(&q.recovered);
+    app.composer.restore(&q.recovered, &q.continuation);
 }
 
 pub fn clear(app: *App, client: *Client, arena: Allocator) Error!void {
     const session = app.current() orelse return;
     // The host's reply, not the last rendered list, owns the withdrawn texts. Their JSON
     // overhead exceeds the two separator bytes per entry.
+    try app.keep_queue_edit();
     const q = try reserve_recovery(app, wire.MESSAGE_BYTES_MAX);
-    const cleared = try client.call(arena, .@"queue/clear", .{ .session = session });
+    try q.hold.begin(client.io, app.gpa, app.pending.bytes.items.len + 2 * queue.ROWS_MAX);
+    const cleared = client.call(arena, .@"queue/clear", .{
+        .session = session,
+        .client_request_id = &q.hold.request,
+    }) catch |err| {
+        if (err != error.Remote) {
+            q.hold.kind = .clear;
+            for (0..app.pending.count) |i| {
+                if (i != 0) q.hold.bytes.appendSliceAssumeCapacity("\n\n");
+                q.hold.bytes.appendSliceAssumeCapacity(app.pending.text(@intCast(i)));
+            }
+            app.pending.reset();
+        }
+        return err;
+    };
     for (cleared.withdrawn) |row| append_recovered(q, row.text);
     app.pending.reset();
     app.pending.floor_seq = cleared.seq;
@@ -138,6 +229,7 @@ pub fn clear(app: *App, client: *Client, arena: Allocator) Error!void {
 }
 
 pub fn exited(app: *App) Error!void {
+    try app.keep_queue_edit();
     const local = app.local_queue();
     if (app.pending.count == 0 and (local == null or local.?.count == 0)) return;
     const q = try reserve_recovery(app, app.pending.bytes.items.len + 2 * queue.ROWS_MAX);

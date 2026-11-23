@@ -192,10 +192,14 @@ pub const Composer = struct {
         composer.clear_notice();
     }
 
-    pub fn restore(composer: *Composer, remaining: *std.ArrayList(u8)) void {
+    pub fn restore(
+        composer: *Composer,
+        remaining: *std.ArrayList(u8),
+        continuation: *bool,
+    ) void {
         if (remaining.items.len == 0) return;
         if (composer.history_cursor != null) composer.history_cancel();
-        const sep: []const u8 = if (composer.len == 0) "" else "\n\n";
+        const sep: []const u8 = if (composer.len == 0 or continuation.*) "" else "\n\n";
         const space = TEXT_BYTES_MAX - composer.len;
         const part = markdown.clip_utf8(remaining.items, space -| sep.len);
         if (part.len != 0) {
@@ -206,6 +210,7 @@ pub const Composer = struct {
             const rest = remaining.items[part.len..];
             @memmove(remaining.items[0..rest.len], rest);
             remaining.items.len = rest.len;
+            continuation.* = rest.len != 0;
             composer.caret_to = composer.len;
             composer.undo_kept = false;
         }
