@@ -59,6 +59,8 @@ pub const Setting = struct {
     about: []const u8,
     type: ValueType = .string,
     values: []const []const u8,
+    /// The names Settings shows for `values`, in their order; null: the values themselves.
+    labels: ?[]const []const u8 = null,
 };
 
 /// The settings of the session layer that take one of a closed set of values (the settings
@@ -121,6 +123,7 @@ pub const SETTINGS = [_]Setting{
         .key = "search",
         .about = "where grep and find look for files first",
         .values = &.{ "fff", "rg", "builtin" },
+        .labels = &.{ "fff", "ripgrep", "Built-in" },
     },
     .{
         .key = "theme",

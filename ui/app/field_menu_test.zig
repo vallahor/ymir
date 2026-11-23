@@ -258,9 +258,9 @@ test "field menu: all prompt rows draw above the unchanged page regions" {
         try testing.expectEqual(box, screen.ctx.box_of(screen.ctx.find_tag(tag).?).?);
     }
     for ([_][]const u8{
-        "Cut selection",   "Copy selection", "Paste clipboard", "Select All",
+        "Cut",         "Copy",    "Paste",        "Select All",
         "Attach files…",
-        "Insert file (@)", "Dictate",        "Clear prompt",
+        "Insert file", "Dictate", "Clear prompt",
     }) |label| {
         try testing.expect(std.mem.find(u8, screen.t.recorded(), label) != null);
     }

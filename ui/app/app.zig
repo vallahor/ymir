@@ -745,8 +745,27 @@ pub const App = struct {
                 ctx.focus = .none;
             } else {
                 app.show_theme(ctx);
-                if (try app.settings_window.draw(ctx, &app.palette, &app.status)) |action|
-                    app.palette_action(action);
+                // In the window Settings replaces the center column: the sidebar stays, and a
+                // click on a session row leaves Settings for that session.
+                const side = if (frame_metrics.unit == .pixel)
+                    frame_layout.widths(sizes, &app.panels, frame_metrics.size.width).sidebar
+                else
+                    0;
+                if (side > 0) {
+                    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
+                    try sidebar.draw(app, ctx, .{
+                        .width = side,
+                        .height = frame_metrics.size.height,
+                        .focused = false,
+                    });
+                }
+                const action = try app.settings_window.draw(ctx, &app.palette, &app.status);
+                if (side > 0) ymui.row_end(ctx);
+                if (action) |chosen| app.palette_action(chosen);
+                if (app.intent == .open) {
+                    app.settings_window = .{};
+                    app.palette.close();
+                }
                 return;
             }
         }
