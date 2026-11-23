@@ -4083,17 +4083,38 @@ fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message
             "Git diff failed, timed out, or exceeded its output limit.",
         ),
     };
-    if (!out.term.success()) return runner.reply_kind(
-        message.id,
-        .not_found,
-        "The working tree or comparison revision is unavailable.",
-    );
+    if (!out.term.success()) {
+        // Plain projects have no Git source. Keep a bad ref in a repository an error.
+        if (try diff_has_no_git(runner.io, arena, runner.work)) return runner.reply_unsupported(
+            message.id,
+            "git-worktree",
+            "Not a git repository",
+        );
+        return runner.reply_kind(
+            message.id,
+            .not_found,
+            "The working tree or comparison revision is unavailable.",
+        );
+    }
     if (!std.unicode.utf8ValidateSlice(out.stdout)) return runner.reply_unsupported(
         message.id,
         message.method,
         "diff is not UTF-8",
     );
     try runner.reply(message.id, protocol.VcsDiffResult{ .diff = out.stdout });
+}
+
+fn diff_has_no_git(io: std.Io, arena: std.mem.Allocator, work: []const u8) paths.Error!bool {
+    const cwd = std.Io.Dir.cwd();
+    cwd.access(io, work, .{}) catch return false;
+    const probe: paths.FileSystemProbe = .{ .io = io };
+    const root = try paths.project_root(arena, .native, work, probe.probe());
+    const marker = try paths.join(arena, .native, &.{ root, ".git" });
+    cwd.access(io, marker, .{}) catch |err| switch (err) {
+        error.FileNotFound => return true,
+        else => return false,
+    };
+    return false;
 }
 
 fn files_history(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {

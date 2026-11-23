@@ -72,6 +72,7 @@ pub const RemoteError = struct {
     method: ?wire.Method = null,
     /// Null: a kind this client does not know.
     kind: ?wire.ErrorKind = null,
+    missing_git_worktree: bool = false,
     code: i64 = 0,
     message_buffer: [ERROR_MESSAGE_BYTES_MAX]u8 = undefined,
     message_len: u32 = 0,
@@ -118,7 +119,10 @@ const Head = struct {
 const ErrorObject = struct {
     code: i64 = 0,
     message: []const u8 = "",
-    data: ?struct { kind: []const u8 = "" } = null,
+    data: ?struct {
+        kind: []const u8 = "",
+        capability: []const u8 = "",
+    } = null,
 };
 
 const Reply = struct {
@@ -454,10 +458,12 @@ pub const Client = struct {
 
     fn set_last_error(client: *Client, method: wire.Method, failure: ErrorObject) void {
         const kind_text = if (failure.data) |data| data.kind else "";
+        const capability = if (failure.data) |data| data.capability else "";
         const length = @min(failure.message.len, ERROR_MESSAGE_BYTES_MAX);
         client.last_error = .{
             .method = method,
             .kind = std.meta.stringToEnum(wire.ErrorKind, kind_text),
+            .missing_git_worktree = std.mem.eql(u8, capability, "git-worktree"),
             .code = failure.code,
             .message_len = @intCast(length),
         };
