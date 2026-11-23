@@ -58,7 +58,9 @@ pub fn main(init: std.process.Init) !u8 {
     var stdout_buffer: [4096]u8 = undefined;
     var stdout_file = std.Io.File.stdout().writer(io, &stdout_buffer);
     const out = &stdout_file.interface;
-    defer out.flush() catch {};
+    defer out.flush() catch |err| switch (err) {
+        error.WriteFailed => {},
+    };
 
     var sources: std.ArrayList([]const u8) = .empty;
     var lines = std.mem.splitScalar(u8, GOLDEN, '\n');

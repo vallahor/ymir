@@ -471,7 +471,9 @@ const AgentTools = struct {
         next.preferred = asked(agent_tools.preferred_next.load(.acquire)) orelse now.preferred;
         next.tools_only = asked(agent_tools.tools_only_next.load(.acquire)) orelse now.tools_only;
         if (next.preferred == now.preferred and next.tools_only == now.tools_only) return;
-        agent_tools.describe(next) catch {};
+        agent_tools.describe(next) catch |err| switch (err) {
+            error.OutOfMemory => {},
+        };
     }
 
     /// The value a `*_next` field asks for; null: no change asked.

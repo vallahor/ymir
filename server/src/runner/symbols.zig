@@ -283,7 +283,9 @@ const Rows = struct {
                 u8,
                 &.{ parent, ".", def.name },
             ) else def.name;
-            stack.appendBounded(.{ .last = def.last, .name = name }) catch {};
+            stack.appendBounded(.{ .last = def.last, .name = name }) catch |err| switch (err) {
+                error.OutOfMemory => {},
+            };
             if (!selector_representable(name)) {
                 complete = false;
                 continue;
