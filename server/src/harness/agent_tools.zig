@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const catalog = @import("catalog.zig");
-const Harness = @import("harness.zig").Harness;
+const Harness = @import("harness.zig");
 const types = @import("../providers/types.zig");
 const tools_module = @import("../agent/tools.zig");
 const Tools = tools_module.Tools;
