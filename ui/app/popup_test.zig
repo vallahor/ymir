@@ -476,6 +476,71 @@ test "app slash menu: a session can advertise the old local shortcut names" {
     }
 }
 
+test "model picker receiver: anchor, bands, and live choices" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    const app = &screen.app;
+    try app.palette.fill(gpa, .{}, .{ .models = &.{
+        .{ .provider = "anthropic", .id = "claude-opus-4-6", .name = "Live Opus" },
+        .{ .provider = "zai", .id = "glm-first", .name = "Live GLM One" },
+        .{ .provider = "zai", .id = "glm-second", .name = "Live GLM Two" },
+    } }, &.{});
+    app.status.set_setting(.{ .key = "model", .value = .{ .string = "anthropic/claude-opus-4-6" } });
+    try screen.settle();
+    const chip = try picker_box(&screen, "model");
+    try screen.t.click_tag(screen.ctx, "model");
+    try screen.settle();
+    try testing.expectEqual(Intent.palette_load, app.take_intent());
+    const card = try picker_box(&screen, "palette");
+    const search = try picker_box(&screen, "model_search");
+    const list = try picker_box(&screen, "model_list");
+    const heading = try picker_box(&screen, "palette_provider_band");
+    const row = try picker_box(&screen, "palette_selected");
+    const band = try picker_box(&screen, "model_thinking");
+    // The widest equal segment can make the card wider than its baseline.
+    try testing.expect(card.width >= 400);
+    try testing.expectEqual(chip.x, card.x);
+    try testing.expectEqual(chip.y - 4, card.y + card.height);
+    try testing.expectEqual(card.x + 6, search.x);
+    try testing.expectEqual(card.y + 6, search.y);
+    try testing.expectEqual(32, search.height);
+    try testing.expectEqual(search.y + 40, list.y);
+    try testing.expectEqual(24, heading.height);
+    try testing.expectEqual(32, row.height);
+    try testing.expectEqual(list.y + list.height, band.y);
+    try testing.expectEqual(band.y + band.height + 6, card.y + card.height);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "icon=oct_search") != null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"Live GLM Two\"") != null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"glm-second\"") != null);
+    try testing.expect(screen.ctx.find_tag("model_effort_xhigh") == null);
+    try screen.t.click_tag(screen.ctx, "model_effort_adaptive");
+    try screen.settle();
+    try testing.expectEqual(Intent{ .write_setting = .{ .thinking = .adaptive } }, app.take_intent());
+    try screen.t.click_tag(screen.ctx, "model_effort_high");
+    try screen.settle();
+    try testing.expectEqual(Intent{ .write_setting = .{ .thinking = .high } }, app.take_intent());
+    try testing.expect(app.palette.shown);
+
+    try screen.t.write_text("glm");
+    try screen.settle();
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"Live Opus\"") == null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"Live GLM One\"") != null);
+    try screen.t.press_key(.down, .{});
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    const intent = app.take_intent();
+    try testing.expectEqual(.write_setting, std.meta.activeTag(intent));
+    const write = app.palette.write_of(intent.write_setting).?;
+    try testing.expectEqualStrings("zai/glm-second", write.value.string);
+    try testing.expect(!app.palette.shown);
+}
+
+fn picker_box(screen: *const Screen, tag: []const u8) !ymui.metrics.Rect {
+    const id = screen.ctx.find_tag(tag) orelse return error.PickerTagMissing;
+    return screen.ctx.box_of(id) orelse error.PickerBoxMissing;
+}
+
 test "app palette: with no model listed the models level says to type provider/id; Enter writes it" {
     var screen: Screen = .{};
     try screen.init(cells);
