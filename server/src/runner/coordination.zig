@@ -566,6 +566,10 @@ fn start(
     }
     const args = parse_args(StartArgs, arena, args_json) catch |err|
         return bad_args(arena, .start, err);
+    if (coordination.coordinator.caller.role == .consultant) return .{
+        .text = "worker start: a consultant starts and commands no workers",
+        .failed = true,
+    };
     if (coordination.coordinator.caller.role == .reviewer)
         return .{ .text = REVIEWER_STARTS, .failed = true };
     const task = args.task orelse return .{

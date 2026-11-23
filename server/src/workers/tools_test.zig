@@ -24,6 +24,8 @@ const DirectControl = struct {
     end: ?@import("actor.zig").TurnEnd = .{ .done = "" },
     advance_clock: ?*clock_module.FakeClock = null,
     stop_caller: ?*std.atomic.Value(bool) = null,
+    /// The running consultant's process dies (exit code 9) at the caller's wait.
+    die: bool = false,
 
     fn control(direct: *DirectControl) Coordinator.Control {
         return .{ .context = direct, .request_fn = request, .wait_fn = wait };
@@ -33,6 +35,12 @@ const DirectControl = struct {
         const direct: *DirectControl = @ptrCast(@alignCast(context));
         if (direct.advance_clock) |clock| clock.advance_ns(2 * std.time.ns_per_hour);
         if (direct.stop_caller) |stop| stop.store(true, .release);
+        for (direct.scheduler.actor.entries.items, 0..) |entry, index| {
+            if (!direct.die) break;
+            if (entry.run.agent != .consultant or entry.run.state != .running) continue;
+            direct.scheduler.send(.{ .exited = .{ .run = @intCast(index), .code = 9 } }) catch |err|
+                std.log.debug("test consultant exit: {t}", .{err});
+        }
         const end = direct.end orelse return;
         for (direct.scheduler.actor.entries.items, 0..) |entry, index| {
             if (entry.run.agent != .consultant or entry.run.state != .running) continue;
@@ -328,6 +336,21 @@ test "workers tools: stopped consult cancels the child; a failed child returns i
     const child_error = "ended failed: provider refused\n[consultant ";
     try testing.expect(std.mem.find(u8, failed.text, child_error) != null);
     try testing.expectEqual(run_module.State.failed, rig.scheduler.actor.get(1).state);
+
+    // A temporary consultant whose process dies ends the consult once, with no restart.
+    rig.direct.end = null;
+    rig.direct.die = true;
+    const died = try rig.coordinator.call(arena, .consult, args);
+    try testing.expect(died.failed);
+    const child = rig.scheduler.actor.get(2);
+    try testing.expect(std.mem.find(u8, died.text, try arena.print(
+        "consult: the consultant {s} ended died: ",
+        .{child.id},
+    )) != null);
+    try testing.expectEqual(run_module.State.died, child.state);
+    try testing.expectEqual(@as(usize, 3), rig.scheduler.actor.entries.items.len);
+    // Each end notice is read history: the parent's only copy is the tool result.
+    try testing.expectEqual(@as(u32, 0), try db_module.mail_unread(rig.db, "sup:s1"));
 }
 
 test "workers tools: a consultant and an oracle start no workers; an oracle's reply is told to main" {
@@ -343,7 +366,7 @@ test "workers tools: a consultant and an oracle start no workers; an oracle's re
     try testing.expect(std.mem.find(
         u8,
         consultant_start.text,
-        "a consultant starts no workers",
+        "worker start: a consultant starts and commands no workers",
     ) != null);
     rig.coordinator.caller.role = .oracle;
     const oracle_start = try rig.go(

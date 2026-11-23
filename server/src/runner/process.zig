@@ -69,6 +69,7 @@ const store = @import("../store/store.zig");
 const ymir_db = @import("../store/ymir_db.zig");
 const prices = @import("../spend/prices.zig");
 const SessionCatalog = @import("session_catalog.zig").SessionCatalog;
+const start_scout = @import("../workers/start_scout.zig");
 const highlight_module = @import("../syntax/highlight.zig");
 const AgentTool = @import("../codemode/agent_tool.zig");
 const Store = @import("../syntax/installer.zig");
@@ -336,12 +337,18 @@ fn worker_start_prompt(
     root: []const u8,
     run_row: WorkerRun,
     tool: *AgentTool,
+    scout: ?start_scout.Context,
 ) ![]const u8 {
     const text = try worker_prompt(arena, root, run_row);
     if (run_row.resume_text.len > 0) return text;
+    // The parent's scout selection runs here, in the receiver's checkout and policy.
+    const scout_map = if (scout) |context|
+        try start_scout.receive(arena, context, run_row.scout_seed)
+    else
+        "";
     // The evidence reads are bounded; nothing stops the start before the turn.
     var stop: std.atomic.Value(bool) = .init(false);
-    return tool.start_notice(arena, text, &stop);
+    return tool.start_notice(arena, text, scout_map, &stop);
 }
 
 /// Opens the coordination tools of the runner: always for a worker, for a session when its
@@ -1213,19 +1220,12 @@ pub fn run(
     if (worker_run) |run_row| {
         models.set_wake(.{ .context = &loop, .function = wake_loop });
         defer models.halt();
-        const text = try worker_start_prompt(arena, root, run_row, &session_catalog.codemode);
-        const evidence = if (run_row.resume_text.len == 0)
-            try @import("../workers/start_scout.zig").receive(
-                arena,
-                .{ .scout = &session_catalog.scout, .gate = gate.agent_gate() },
-                run_row.scout_seed,
-            )
-        else
-            "";
-        const first_prompt = if (evidence.len == 0) text else try std.mem.concat(
+        const first_prompt = try worker_start_prompt(
             arena,
-            u8,
-            &.{ text, evidence },
+            root,
+            run_row,
+            &session_catalog.codemode,
+            .{ .scout = &session_catalog.scout, .gate = gate.agent_gate() },
         );
         return worker_turn(gpa, &runner, &loop, session_id, first_prompt, out);
     }
@@ -4529,6 +4529,7 @@ test "runner process: a worker's first prompt carries the start evidence; its fi
     try tmp.dir.createDirPath(io, "root/.ymir/local");
     try tmp.dir.createDirPath(io, "home");
     try tmp.dir.writeFile(io, .{ .sub_path = "root/a.zig", .data = "fn alpha_two() void {}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/b.txt", .data = "source_fact_430af\n" });
     const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
     const root = try std.fs.path.join(arena, &.{ base, "root" });
     const home = try std.fs.path.join(arena, &.{ base, "home" });
@@ -4582,6 +4583,7 @@ test "runner process: a worker's first prompt carries the start evidence; its fi
         root,
         .{ .id = "yw_1", .task = task },
         &session_catalog.codemode,
+        null,
     );
     errdefer std.debug.print("notice:\n{s}\n", .{notice});
     try testing.expect(std.mem.startsWith(u8, notice, task ++ "\n\n" ++ explore.HANDOFF_HEAD ++
@@ -4593,13 +4595,25 @@ test "runner process: a worker's first prompt carries the start evidence; its fi
         root,
         .{ .id = "yw_1", .task = task, .resume_text = "go on" },
         &session_catalog.codemode,
+        null,
     ));
-    _ = try worker_start_prompt(
-        arena,
-        root,
-        .{ .id = "yw_1", .task = task },
-        &session_catalog.codemode,
-    );
+    const receiver: start_scout.Context = .{ .scout = &session_catalog.scout, .gate = .none };
+    const recipe = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\[{"path":"b.txt","queries":[{"id":"fact","op":"occurrences","pattern":"source_fact"}]}]
+    , .{});
+    const seed = try start_scout.prepare(arena, null, recipe, null);
+    try testing.expect(!seed.failed);
+    const worker_input = try worker_start_prompt(arena, root, .{
+        .id = "yw_1",
+        .task = task,
+        .scout_seed = seed.text,
+    }, &session_catalog.codemode, receiver);
+    // As the reference: the brief, its <scout_map>, then the start evidence that names the map.
+    const map_at = std.mem.find(u8, worker_input, "\n\n<scout_map>\n").?;
+    const evidence_at = std.mem.find(u8, worker_input, explore.HANDOFF_HEAD ++
+        explore.HANDOFF_MAPPED).?;
+    try testing.expect(std.mem.startsWith(u8, worker_input, task));
+    try testing.expect(map_at < evidence_at);
 
     const code = "text(tools.grep{pattern=\"alpha_two\",path=\".\"})";
     const replies = [_]fake.Reply{ .{ .script = .{
@@ -4607,7 +4621,7 @@ test "runner process: a worker's first prompt carries the start evidence; its fi
         .tool_name = "codemode",
         .tool_arg = "code",
         .text = "done",
-    } }, .{ .script = .{ .text = "done" } } };
+    } }, .{ .script = .{ .text = "done" } }, .{ .script = .{ .text = "reviewed" } } };
     var provider = try fake.Server.init(io, 0, &replies);
     defer provider.deinit(io, gpa);
     var serving_provider = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
@@ -4627,7 +4641,7 @@ test "runner process: a worker's first prompt carries the start evidence; its fi
     models.tools = session_catalog.tools();
     const agent = models.agent();
     try agent.select_model("fake/m");
-    try agent.prompt(.{ .text = notice });
+    try agent.prompt(.{ .text = worker_input });
     var result_text: ?[]const u8 = null;
     var waited: u32 = 0;
     while (waited < 30_000) {
@@ -4646,6 +4660,60 @@ test "runner process: a worker's first prompt carries the start evidence; its fi
     errdefer std.debug.print("codemode output:\n{s}\n", .{output});
     try testing.expect(std.mem.find(u8, output, "a.zig") != null);
     try testing.expect(std.mem.find(u8, output, explore.HEAD) == null);
+
+    // A reviewer gets its recipe's evidence the same way.
+    const review_input = try worker_start_prompt(arena, root, .{
+        .id = "yw_review",
+        .agent = .reviewer,
+        .of = "yw_1",
+        .task = "Review the assignment.",
+        .scout_seed = seed.text,
+    }, &session_catalog.codemode, receiver);
+    const review_descriptor: descriptor_module.Descriptor = .{
+        .id = "fake",
+        .base_url = provider.url(&url_buffer),
+        .auth = .bearer,
+        .wire = .chat,
+    };
+    var review_native: Native = .init(gpa, io, system_clock.clock(), .{
+        .descriptor = &review_descriptor,
+        .credential = .{ .secret = "test" },
+        .model = "m",
+        .session = "yw_review",
+        .parts = .{ .cwd = root, .date = "2026-11-23" },
+        .keepwarm = false,
+    });
+    defer review_native.deinit();
+    const review = review_native.agent();
+    try review.prompt(.{ .text = review_input });
+    waited = 0;
+    while (waited < 30_000) {
+        const step = review.next() orelse break;
+        switch (step) {
+            .pending => {
+                waited += 1;
+                try io.sleep(.fromMilliseconds(1), .awake);
+            },
+            .done, .failure => break,
+            else => {},
+        }
+    }
+    try serving_provider.await(io);
+    try testing.expectEqual(@as(usize, 3), provider.bodies.items.len);
+    for ([_]usize{ 0, 2 }) |index| {
+        const body = provider.bodies.items[index];
+        try testing.expect(std.mem.find(u8, body, "<scout_map>") != null);
+        try testing.expect(std.mem.find(u8, body, "source_fact_430af") != null);
+    }
+    // A scout_skip start carries no selection: the receiver gets no map (as the reference).
+    const skipped = try start_scout.prepare(arena, null, null, "no source needed");
+    try testing.expect(!skipped.failed);
+    const plain = try worker_start_prompt(arena, root, .{
+        .id = "yw_plain",
+        .task = "Answer from the brief.",
+        .scout_seed = skipped.text,
+    }, &session_catalog.codemode, receiver);
+    try testing.expect(std.mem.find(u8, plain, "<scout_map>") == null);
 }
 
 // The coordination tests cover creation of the run and its seed. Start here at the
@@ -4720,7 +4788,7 @@ test "runner process: consult first input carries handoff and only full restores
         // This scope tests the task/history handoff, not workspace evidence or tools.
         var tool: AgentTool = .{ .gpa = gpa, .io = io, .catalog = undefined, .notes = false };
         defer tool.deinit();
-        const input = try worker_start_prompt(arena, root, consultant, &tool);
+        const input = try worker_start_prompt(arena, root, consultant, &tool, null);
         try testing.expectEqualStrings(consultant.task, input);
         var loop = try Loop.init(gpa, io, clock.clock(), .{});
         defer loop.deinit();
