@@ -159,7 +159,6 @@ settings_quota: the reference start screen (Main, the project header and Setting
 settings_quota_migrate: needs host state: workers
 settings_select: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 settings_thinking: Settings: does not draw "<Oct_Gear>" (line 6)
-settings_tools_mode: settings: no settings gear (<Oct_Gear>, line 8)
 sidebar_dots: sidebar: no project groups: does not draw "No Project" (line 17)
 sidebar_fold_height: sidebar: no project groups: does not draw "No Project" (line 4)
 sidebar_hide: sidebar: the session context menu: does not draw "Hide session" (line 14)

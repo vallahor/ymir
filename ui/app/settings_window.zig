@@ -11,6 +11,7 @@ const settings_fff = @import("settings_fff.zig");
 const palette_file = @import("palette.zig");
 const status_file = @import("status.zig");
 const schema_file = @import("schema.zig");
+const model_tools = @import("model_tools.zig");
 const Status = status_file.Status;
 const Palette = palette_file.Palette;
 const Action = palette_file.Action;
@@ -848,7 +849,14 @@ pub const Window = struct {
                 .row => |row| {
                     const action = try window.schema_row(ctx, palette, status, row, anchored);
                     if (chosen == null) chosen = action;
-                    if (palette.catalog.field_of(row) == .search) try window.fff.draw(ctx);
+                    switch (catalog.field_of(row)) {
+                        .search => try window.fff.draw(ctx),
+                        .tools_mode => if (palette.model_tools.ready) {
+                            const tools = try window.model_tools_rows(ctx, palette, status);
+                            if (chosen == null) chosen = tools;
+                        },
+                        else => {},
+                    }
                 },
             }
         }
@@ -884,7 +892,10 @@ pub const Window = struct {
             .tag = "settings_row",
             .title = palette.catalog.title(&palette.schema, .{ .row = row }),
             .description = field.description(),
-            .dirty = entry.dirty(),
+            .dirty = if (field == .tools_mode and palette.model_tools.ready)
+                palette.model_tools.has_default
+            else
+                entry.dirty(),
             .lit = anchored,
             .title_tag = if (anchored) "settings_anchor" else "",
         });
@@ -892,12 +903,148 @@ pub const Window = struct {
         if (anchored) window.anchor_id = line.id;
         const picked = switch (field) {
             .model, .fallback, .review_model => try window.model_select(ctx, palette, row, .{}),
+            .tools_mode => if (palette.model_tools.supported) blk: {
+                const tools = &palette.model_tools;
+                if (!tools.ready) {
+                    _ = try ymui.label(ctx, @src(), "Global tools settings unavailable", .{
+                        .color = .muted,
+                    });
+                    break :blk null;
+                }
+                if (line.reset) return tools_choice(.{ .default = null });
+                var mode: u32 = @backingInt(tools.default);
+                if (!try ymui.segmented(ctx, @src(), &.{ "All tools", "Codemode only" }, &mode, .{
+                    .tag = "tools_mode",
+                    .accessible_label = "Tools",
+                })) break :blk null;
+                break :blk tools_choice(.{ .default = @fromBackingInt(@as(u8, @intCast(mode))) });
+            } else try window.value_control(ctx, palette, status, row),
             else => try window.value_control(ctx, palette, status, row),
         };
         if (line.reset) {
             return .{ .chosen = .{ .reset = .{ .entry = row, .scope = reset_scope(entry) } } };
         }
         return picked;
+    }
+
+    fn tools_choice(edit: model_tools.Edit) Action {
+        return .{ .chosen = .{ .model_tools = edit } };
+    }
+
+    fn model_tools_rows(
+        window: *Window,
+        ctx: *Context,
+        palette: *const Palette,
+        status: *const Status,
+    ) Error!?Action {
+        const tools = &palette.model_tools;
+        var storage: [model_tools.ROWS_MAX + 3][]const u8 = undefined;
+        var names: std.ArrayList([]const u8) = .initBuffer(&storage);
+        for ([_][]const u8{ status.model(), "model", "fallback" }, 0..) |entry, at| {
+            const name = if (at == 0) entry else if (palette.schema.find(entry)) |row|
+                palette.schema.entries[row].value() orelse ""
+            else
+                "";
+            if (model_tools.Model.parse(name) == null) continue;
+            if (!tools_name_shown(names.items, name)) names.appendAssumeCapacity(name);
+        }
+        for (tools.models[0..tools.count]) |*model| {
+            if (tools_name_shown(names.items, model.name())) continue;
+            names.appendAssumeCapacity(model.name());
+        }
+        for (names.items) |name| {
+            if (try model_tools_row(ctx, palette, name)) |action| return action;
+        }
+        if (tools.limited) {
+            _ = try ymui.label(ctx, @src(), "More model modes are saved than fit on this page.", .{
+                .color = .muted,
+            });
+        }
+        return window.add_model_tools(ctx, palette, names.items);
+    }
+
+    fn tools_name_shown(names: []const []const u8, name: []const u8) bool {
+        for (names) |shown| if (std.mem.eql(u8, shown, name)) return true;
+        return false;
+    }
+
+    fn model_tools_row(ctx: *Context, palette: *const Palette, name: []const u8) Error!?Action {
+        const tools = &palette.model_tools;
+        const own = tools.mode(name);
+        var label: [MODEL_LABEL_BYTES_MAX]u8 = undefined;
+        var title: [MODEL_LABEL_BYTES_MAX + "Tools for ".len]u8 = undefined;
+        const shown = model_label(&label, name, catalog_name(palette, name));
+        const line = try controls.settings_row_begin(ctx, @src(), .{
+            .key = .{ .text = name },
+            .title = std.mem.print(&title, "Tools for {s}", .{shown}) catch unreachable,
+            .dirty = own != null,
+        });
+        defer controls.settings_row_end(ctx);
+        const inherited = switch (tools.default) {
+            .all => "Default · All",
+            .codemode => "Default · Codemode",
+        };
+        var picked: u32 = if (own) |mode| 1 + @as(u32, @backingInt(mode)) else 0;
+        const labels: []const []const u8 = &.{ inherited, "All", "Codemode" };
+        const changed = try ymui.segmented(ctx, @src(), labels, &picked, .{
+            .tag = "model_tools_mode",
+            .accessible_label = shown,
+        });
+        if (!line.reset and !changed) return null;
+        const mode: ?model_tools.Mode = if (line.reset or picked == 0)
+            null
+        else
+            @fromBackingInt(@as(u8, @intCast(picked - 1)));
+        const target = model_tools.Model.parse(name).?;
+        return tools_choice(.{ .model = .{ .target = target, .mode = mode } });
+    }
+
+    fn add_model_tools(
+        window: *Window,
+        ctx: *Context,
+        palette: *const Palette,
+        shown: []const []const u8,
+    ) Error!?Action {
+        var bytes: [MODELS_MAX][MODEL_LABEL_BYTES_MAX]u8 = undefined;
+        var labels: [MODELS_MAX + 1][]const u8 = undefined;
+        var models: [MODELS_MAX][]const u8 = undefined;
+        labels[0] = "Pick a model";
+        var count: u32 = 0;
+        for (palette.entries.items) |entry| {
+            if (count == MODELS_MAX) break;
+            if (entry.kind != .model) continue;
+            const name = palette.text(entry.name);
+            if (model_tools.Model.parse(name) == null) continue;
+            if (tools_name_shown(shown, name)) continue;
+            if (tools_name_shown(models[0..count], name)) continue;
+            labels[count + 1] = model_label(&bytes[count], name, palette.text(entry.detail));
+            models[count] = name;
+            count += 1;
+        }
+        if (count == 0) return null;
+        _ = try controls.settings_row_begin(ctx, @src(), .{
+            .title = "Tools for another model",
+            .description = "Add a row for the model with the other mode.",
+        });
+        defer controls.settings_row_end(ctx);
+        const items = labels[0 .. count + 1];
+        const picked = try controls.select(ctx, @src(), &window.select, items, 0, .{
+            .tag = "model_tools_add",
+            .width = MODEL_WIDTH,
+        }) orelse return null;
+        if (picked == 0) return null;
+        return tools_choice(.{ .model = .{
+            .target = model_tools.Model.parse(models[picked - 1]).?,
+            .mode = if (palette.model_tools.default == .all) .codemode else .all,
+        } });
+    }
+
+    fn catalog_name(palette: *const Palette, name: []const u8) []const u8 {
+        for (palette.entries.items) |entry| {
+            if (entry.kind != .model) continue;
+            if (std.mem.eql(u8, palette.text(entry.name), name)) return palette.text(entry.detail);
+        }
+        return "";
     }
 
     /// The control of an entry by its kind: a switch, a segmented control, a select, or a
