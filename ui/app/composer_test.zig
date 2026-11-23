@@ -682,13 +682,21 @@ test "app composer: new lines and a refused send, in pixels" {
     try composer_frames(pixels, "composer_lines_pixels.txt", "composer_refused_pixels.txt");
 }
 
-test "prompt footer: only a named model has a chip" {
+test "prompt footer: an unset model opens the picker" {
     for ([_]Metrics{ cells, pixels }) |metrics| {
         var screen: Screen = .{};
         try screen.init(metrics);
         defer screen.deinit();
-        try testing.expect(screen.ctx.find_tag("model") == null);
-        try testing.expect(std.mem.find(u8, screen.t.recorded(), "no model") == null);
+        try testing.expect(screen.ctx.find_tag("model") != null);
+        try testing.expect(std.mem.find(u8, screen.t.recorded(), "Select model ▾") != null);
+        // An earlier load may have cached an empty list. The chip must ask again.
+        screen.app.palette.loaded = true;
+        _ = screen.app.take_intent();
+        try screen.t.click_tag(screen.ctx, "model");
+        try screen.settle();
+        try testing.expectEqual(.models, screen.app.palette.level);
+        try testing.expectEqual(app_file.Intent.palette_load, screen.app.take_intent());
+        screen.app.palette.close();
         try testing.expect(screen.ctx.find_tag("access") != null);
         screen.app.take_setting(.{ .key = "model", .value = .{ .string = "fake/one" } });
         try screen.settle();
@@ -726,6 +734,7 @@ test "status row and prompt footer: chips open their lists; send and stop use th
     try screen.t.click_tag(screen.ctx, "model");
     try screen.settle();
     try testing.expectEqual(.models, app.palette.level);
+    try testing.expectEqual(app_file.Intent.palette_load, app.take_intent());
     try screen.t.click_tag(screen.ctx, "palette_selected");
     try screen.settle();
     const model = app.take_intent().write_setting;
