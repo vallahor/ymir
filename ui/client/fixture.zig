@@ -80,8 +80,15 @@ pub const Fixture = struct {
         fake_argv[0] = server;
         fake_argv[1] = "fake-provider";
         @memcpy(fake_argv[2..][0..fake_args.len], fake_args);
+        var pid_buffer: [24]u8 = undefined;
+        const harness_pid = try std.mem.print(&pid_buffer, "{d}", .{self_pid()});
+        var fake_environ: std.process.Environ.Map = .init(gpa);
+        defer fake_environ.deinit();
+        try fake_environ.put("PATH", "/usr/bin:/bin");
+        try fake_environ.put(HARNESS_ENV, harness_pid);
         fixture.fake = try std.process.spawn(io, .{
             .argv = fake_argv[0 .. fake_args.len + 2],
+            .environ_map = &fake_environ,
             .stdin = .ignore,
             .stdout = .pipe,
             .stderr = .ignore,
@@ -98,8 +105,7 @@ pub const Fixture = struct {
         try environ_map.put("YMIR_PROVIDER_FAKE_URL", fixture.url_buffer[0..url.len]);
         try environ_map.put("YMIR_PROVIDER_FAKE_MODELS", "m");
         try environ_map.put("YMIR_MODEL", "fake/m");
-        var pid_buffer: [24]u8 = undefined;
-        try environ_map.put(HARNESS_ENV, try std.mem.print(&pid_buffer, "{d}", .{self_pid()}));
+        try environ_map.put(HARNESS_ENV, harness_pid);
         if (fixture.capture_body) {
             const path = try std.mem.print(&path_buffer, "{s}/" ++ BODY_FILE, .{root_path});
             try environ_map.put("YMIR_CALL_BODY", path);
