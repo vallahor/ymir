@@ -11,7 +11,7 @@ const installer = @import("../syntax/installer.zig");
 const census_module = @import("../syntax/census.zig");
 const harness_files = @import("../harness/files.zig");
 const backends = @import("../search/backends.zig");
-const Stop = @import("../search/stop.zig").Stop;
+const Stop = @import("../search/stop.zig");
 const Wake = @import("agent.zig").Wake;
 
 pub const Census = census_module.Census;

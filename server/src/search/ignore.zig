@@ -13,7 +13,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const Stop = @import("stop.zig").Stop;
+const Stop = @import("stop.zig");
 
 /// The ignore files one walk reads at most.
 pub const IGNORE_FILES_MAX: u32 = 1_000;

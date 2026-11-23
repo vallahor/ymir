@@ -11,7 +11,7 @@ const grammars = @import("grammars.zig");
 const installer = @import("installer.zig");
 const finder_module = @import("../scout/finder.zig");
 const line_finder = @import("../scout/line_finder.zig");
-const Stop = @import("../search/stop.zig").Stop;
+const Stop = @import("../search/stop.zig");
 
 const Def = finder_module.Def;
 const DefKind = finder_module.DefKind;

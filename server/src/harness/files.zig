@@ -23,7 +23,7 @@ const ignore_module = @import("../search/ignore.zig");
 const fff = @import("../search/fff.zig");
 const rank = @import("../search/rank.zig");
 const confine = @import("../search/confine.zig");
-pub const Stop = @import("../search/stop.zig").Stop;
+pub const Stop = @import("../search/stop.zig");
 
 const Result = catalog.Result;
 
