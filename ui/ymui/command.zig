@@ -108,6 +108,8 @@ pub const Theme = struct {
     panel_fill: ColorToken = .surface,
     /// The title bar, text fields, and inset chat surfaces share this fill.
     title_fill: ColorToken = .code,
+    diff_add_gutter: ?Rgba = null,
+    diff_remove_gutter: ?Rgba = null,
     /// When unset, a selected Diff gutter takes the row selection color.
     diff_selection_gutter: ?Rgba = null,
     styles: std.EnumArray(style.StyleId, style.Style) = style.defaults,

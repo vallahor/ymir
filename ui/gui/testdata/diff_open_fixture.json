@@ -1,0 +1,18 @@
+{
+  "project": "ymir",
+  "settings": [{"key": "theme", "value": "targino"}],
+  "sessions": [{"id": "s_review", "title": "Review the open Diff", "status": "idle"}],
+  "current": "s_review",
+  "snapshot": {
+    "snapshot_seq": 1,
+    "session": {"id": "s_review", "status": "idle", "last_seq": 1},
+    "items": [{"id": "i_1", "kind": "user_message", "status": "completed",
+      "data": {"text": "Review the parser changes."}}]
+  },
+  "focus": "diff_view",
+  "diff": {"head": "parser", "base": "main", "files": [
+    {"path": "src/parser.zig", "add": 2, "del": 1,
+      "patch": "@@ -1,5 +1,6 @@\n const Token = @import(\"Token.zig\");\n \n fn parse(token: Token) bool {\n-    return token.len > 0;\n+    if (token.len == 0) return false;\n+    return token.valid;\n }\n"}
+  ]},
+  "disk_free": 16106127360
+}

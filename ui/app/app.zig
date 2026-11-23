@@ -663,6 +663,8 @@ pub const App = struct {
         theme.source = chosen.source;
         theme.panel_fill = chosen.panel_fill;
         theme.title_fill = chosen.title_fill;
+        theme.diff_add_gutter = chosen.diff_add_gutter;
+        theme.diff_remove_gutter = chosen.diff_remove_gutter;
     }
 
     /// Asks the server for `intent` unless the frame asked for another one first.
