@@ -120,6 +120,13 @@ pub const sheet_begin = dialog.sheet_begin;
 pub const sheet_end = dialog.sheet_end;
 pub const Toasts = @import("toast_host.zig").Toasts;
 pub const toast_host = @import("toast_host.zig").toast_host;
+pub const message = @import("message.zig");
+pub const message_begin = message.message_begin;
+pub const message_body = message.message_body;
+pub const message_end = message.message_end;
+pub const bubble = @import("bubble.zig");
+pub const bubble_begin = bubble.bubble_begin;
+pub const bubble_end = bubble.bubble_end;
 
 test {
     std.testing.refAllDecls(@This());
@@ -147,4 +154,6 @@ test {
     _ = @import("popover_test.zig");
     _ = @import("menu_test.zig");
     _ = @import("toast_host_test.zig");
+    _ = @import("message_test.zig");
+    _ = @import("bubble_test.zig");
 }
