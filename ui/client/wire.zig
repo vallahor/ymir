@@ -818,6 +818,7 @@ pub const StatusUpdatedData = struct {
     @"x-ymir/exit": ?struct { code: ?i64 = null, signal: ?i64 = null } = null,
     title: ?[]const u8 = null,
     status_line: ?[]const u8 = null,
+    @"x-ymir/level": ?NoticeLevel = null,
 };
 
 pub const StatsUpdatedData = struct {
@@ -879,6 +880,13 @@ pub const SessionUpdatedData = struct {
 /// `user_message` and `reasoning`.
 pub const TextData = struct {
     text: []const u8 = "",
+};
+
+/// `user_message`.
+pub const UserMessageData = struct {
+    text: []const u8 = "",
+    /// The agent's own message in the user role (a notice, held mail): not a prompt.
+    @"x-ymir/notice": bool = false,
 };
 
 pub const AgentMessageData = struct {

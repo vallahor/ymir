@@ -732,6 +732,13 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
             _ = try app.timeline.apply(scratch, event);
             return .applied;
         }
+        // A status line (an extension's notify, a refused settings file) shows above the
+        // composer until the user dismisses it.
+        if (status.status_line) |line| if (line.len > 0) {
+            const failed = status.@"x-ymir/level" == .@"error";
+            const level: composer_file.NoticeLevel = if (failed) .failure else .info;
+            app.composer.set_notice(level, "{s}", .{line});
+        };
     }
     if (event.type == .@"worker.updated") {
         const data = decode(wire.WorkerUpdatedData, scratch, event.data) orelse return .ignored;
