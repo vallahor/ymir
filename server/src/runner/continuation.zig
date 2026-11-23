@@ -113,7 +113,16 @@ pub const Result = struct {
         return arena.print(
             "Authorized plan continuation: {t} ({t}), P{d} steps {d}–{d}, " ++
                 "{d} reminders left, generation {d}.{s}",
-            .{ report.state, report.cause, report.plan, report.first, report.last, report.remaining, report.generation, if (report.accepted) "" else " Rejected." },
+            .{
+                report.state,
+                report.cause,
+                report.plan,
+                report.first,
+                report.last,
+                report.remaining,
+                report.generation,
+                if (report.accepted) "" else " Rejected.",
+            },
         );
     }
 };
@@ -136,7 +145,15 @@ pub fn result(
         .text = try arena.print(
             "Continuation: {t}, cause {t}, plan {d}, steps {d}–{d}, " ++
                 "remaining {d}, generation {d}",
-            .{ grant.state, cause, grant.plan, grant.first, grant.last, grant.remaining, grant.generation },
+            .{
+                grant.state,
+                cause,
+                grant.plan,
+                grant.first,
+                grant.last,
+                grant.remaining,
+                grant.generation,
+            },
         ),
     };
 }
@@ -261,7 +278,12 @@ fn snapshot(
     return .{ .plan = plan, .scope = scope };
 }
 
-const Progress = struct { step: u32 = 0, done: u32 = 0, waiting: bool = false, blocked: bool = false };
+const Progress = struct {
+    step: u32 = 0,
+    done: u32 = 0,
+    waiting: bool = false,
+    blocked: bool = false,
+};
 
 fn progress(plan: planner.Plan, first: u32, last: u32) Progress {
     var out: Progress = .{};

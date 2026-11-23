@@ -81,6 +81,7 @@ pub const Helper = enum {
     transcript,
     claim,
     worker,
+    workers,
     done,
     decide,
     decisions,
@@ -106,6 +107,7 @@ pub const COORDINATION = [_]Helper{
     .transcript,
     .claim,
     .worker,
+    .workers,
     .done,
     .decide,
     .decisions,
@@ -127,6 +129,37 @@ pub const Spec = struct {
     usage: []const u8,
     returns: []const u8,
 };
+
+const WORKER_FILTER_FIELDS = [_][]const u8{
+    "ids",        "id",         "state", "match",   "plan",      "step", "merged", "has_worktree",
+    "has_branch", "older_than", "tree",  "orphans", "leftovers",
+};
+
+// The reference describes the worker selection and preview in the workers contract.
+const WORKERS_HELP =
+    "workers{ids?:string[] (id=), " ++
+    "state?:\"queued\"|\"running\"|\"sleeping\"|\"done\"|\"failed\"|\"cancelled\"|\"died\"|\"li" ++
+    "ve\"|\"ended\", match?:string (in id, name or task), plan?:integer, " ++
+    "step?:integer, merged?:boolean, has_worktree?:boolean, " ++
+    "has_branch?:boolean, older_than?:number (minutes since its end), " ++
+    "tree?:\"me\" (the runs you command, default)|\"all\" (your session's tree), " ++
+    "orphans?:boolean (only ymir/yw_* worktrees and branches with no run, and " ++
+    "rows whose worktree or branch is gone), leftovers?:boolean (a main session " ++
+    "only: project-wide, the runs of ended sessions that still have a worktree " ++
+    "or branch, and the orphans; rows {id, state, branch, worktree, " ++
+    "has_worktree, merged, dirty, age_min} only)} -> 2 values: rows:{{id, " ++
+    "name?, state, orphan?:\"worktree\"|\"branch\"|\"row\", plan?, step?, branch?, " ++
+    "has_branch, merged, ahead, head?, worktree?, has_worktree, " ++
+    "dirty?:\"clean\"|\"build\"|\"ignored\"|\"source\"|\"unknown\", cleanup?, age_min, " ++
+    "subject?}}, text (one line per row). Read only; worker find gives the " ++
+    "same. Delete: tools.worker{action=\"delete\", ids={...} or the same filters, " ++
+    "dry?=true, expect?=N, discard?=true} -> text; each row gets action " ++
+    "\"delete\" (dry), \"deleted\" or \"refused\" and why. Merged work goes, ignored " ++
+    "and build files too; unmerged commits or source changes need discard=true " ++
+    "(the answer gives the head commit); live runs, runs outside your tree " ++
+    "(leftovers=true: of a live session) and trees in use are refused; " ++
+    "expect=N: a different count deletes nothing and raises. The run row stays, " ++
+    "cleanup \"deleted\".";
 
 /// The fields of git and git_data.
 const GIT_FIELDS = [_][]const u8{
@@ -419,8 +452,15 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .usage = CLAIM_USAGE,
         .returns = "true; a busy path raises",
     },
+    .workers = .{
+        .fields = &WORKER_FILTER_FIELDS,
+        .usage = WORKERS_HELP,
+        .returns = "rows, text",
+    },
     .worker = .{
-        .fields = &.{ "id", "cancel", "model", "effort", "brief", "steer" },
+        .fields = &(WORKER_FILTER_FIELDS ++ [_][]const u8{
+            "cancel", "model", "effort", "brief", "steer", "action", "dry", "discard", "expect",
+        }),
         .usage = "worker{id, cancel?|model?|brief?|steer?}",
         .returns = "{id, state, text}",
     },
@@ -504,7 +544,7 @@ const HEADLESS_TIMEOUT_S: i64 = 900;
 const EXCERPT_BYTES_MAX: usize = 1200;
 
 /// The most named fields of one helper.
-const FIELDS_MAX = 16;
+const FIELDS_MAX = 24;
 
 comptime {
     for (std.enums.values(Helper)) |helper| {
@@ -659,6 +699,7 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .transcript = null,
     .claim = null,
     .worker = null,
+    .workers = null,
     .done = null,
     .decide = null,
     .decisions = null,
@@ -927,7 +968,12 @@ pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!V
     while (value.table_next(&ev.o, given.u.t, key)) |next| {
         if (next.k.kind == .nil) break;
         key = next.k;
-        if (next.k.kind == .string and tool_fields.is_option(value.as_str(&ev.o, next.k))) continue;
+        if (next.k.kind == .string) {
+            const key_text = value.as_str(&ev.o, next.k);
+            const numeric_expect = helper == .worker and next.v.kind == .int and
+                std.mem.eql(u8, key_text, "expect");
+            if (!numeric_expect and tool_fields.is_option(key_text)) continue;
+        }
         try value.raw_set(&ev.o, ev.arena, copy, next.k, next.v);
     }
     const named = try check_named(ev, helper, value.table_value(copy), true);
@@ -2651,7 +2697,11 @@ fn signature_text(arena: Allocator, named: Named) Allocator.Error![]const u8 {
                     t.description,
                 },
             ),
-        .helper => |h| try arena.print("{s} -> {s}", .{ SPECS.get(h).usage, SPECS.get(h).returns }),
+        .helper => |h| blk: {
+            if (h == .workers) break :blk WORKERS_HELP;
+            const spec = SPECS.get(h);
+            break :blk try arena.print("{s} -> {s}", .{ spec.usage, spec.returns });
+        },
         .none => unreachable,
     };
 }

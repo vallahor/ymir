@@ -1,0 +1,680 @@
+//! Read worker and Git facts. A delete preview uses that same selection and makes no writes.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const worker_db = @import("db.zig");
+const Run = @import("run.zig").Run;
+const State = @import("run.zig").State;
+const Cleanup = @import("run.zig").Cleanup;
+const Caller = @import("tools.zig").Caller;
+const git = @import("risk_review.zig").git;
+const codec = @import("../wire/codec.zig");
+const paths = @import("../platform/paths.zig");
+const Result = @import("../codemode/catalog.zig").Result;
+
+const DEPTH_MAX = 64;
+const ITEMS_BYTES_MAX = 3800;
+const WORKTREES_MAX = 1024;
+const IDS_MAX = 1024;
+const StateFilter = enum { queued, running, sleeping, done, failed, cancelled, died, live, ended };
+const Tree = enum { me, all };
+pub const Action = enum { find, orphans, delete };
+const Orphan = enum { worktree, branch, row };
+const Dirty = enum { clean, build, ignored, source, unknown };
+const Decision = enum { delete, refused };
+
+pub const Args = struct {
+    action: ?Action = null,
+    id: []const u8 = "",
+    ids: []const []const u8 = &.{},
+    state: ?StateFilter = null,
+    match: []const u8 = "",
+    plan: i64 = 0,
+    step: u32 = 0,
+    merged: ?bool = null,
+    has_worktree: ?bool = null,
+    has_branch: ?bool = null,
+    older_than: f64 = 0,
+    tree: Tree = .me,
+    orphans: bool = false,
+    leftovers: bool = false,
+    dry: bool = false,
+    discard: bool = false,
+    expect: ?u32 = null,
+
+    fn narrowed(args: Args) bool {
+        return args.id.len != 0 or args.ids.len != 0 or args.state != null or
+            args.match.len != 0 or args.plan != 0 or args.step != 0 or args.merged != null or
+            args.has_worktree != null or args.has_branch != null or args.older_than != 0 or
+            args.orphans or args.leftovers;
+    }
+};
+
+const Row = struct {
+    id: []const u8,
+    state: ?State = null,
+    name: []const u8 = "",
+    plan: i64 = 0,
+    step: u32 = 0,
+    branch: []const u8 = "",
+    worktree: []const u8 = "",
+    base: []const u8 = "",
+    head: []const u8 = "",
+    subject: []const u8 = "",
+    has_branch: bool = false,
+    has_worktree: bool = false,
+    merged: bool = false,
+    ahead: u32 = 0,
+    dirty: ?Dirty = null,
+    cleanup: Cleanup = .none,
+    orphan: ?Orphan = null,
+    age_min: i64 = 0,
+    action: ?Decision = null,
+    why: []const u8 = "",
+    leftover: bool = false,
+
+    fn of(arena: Allocator, run: Run, now: i64) Allocator.Error!Row {
+        return .{
+            .id = run.id,
+            .state = run.state,
+            .name = run.name,
+            .plan = run.plan,
+            .step = run.step,
+            .branch = if (run.worktree and run.wt_branch.len == 0)
+                try arena.print("ymir/{s}", .{run.id})
+            else
+                run.wt_branch,
+            .worktree = run.wt_path,
+            .base = run.wt_base,
+            .cleanup = run.cleanup,
+            .age_min = age(now, if (run.state.terminal() and run.ended_ms > 0)
+                run.ended_ms
+            else
+                run.created_ms),
+        };
+    }
+
+    fn state_text(row: Row) []const u8 {
+        return if (row.state) |state| @tagName(state) else "none";
+    }
+};
+
+const Checkout = struct { path: []const u8, branch: []const u8 = "" };
+const Repo = struct {
+    io: Io,
+    root: []const u8 = "",
+    checkouts: []const Checkout = &.{},
+    base: []const u8 = "",
+
+    fn open(arena: Allocator, io: Io, root: []const u8) Allocator.Error!Repo {
+        if (root.len == 0) return .{ .io = io };
+        const args = &.{ "worktree", "list", "--porcelain", "-z" };
+        const raw = (try git(arena, io, root, args)) orelse return .{ .io = io };
+        var checkouts: std.ArrayList(Checkout) = .empty;
+        var checkout: Checkout = .{ .path = "" };
+        var fields = std.mem.splitScalar(u8, raw, 0);
+        while (fields.next()) |field| {
+            if (std.mem.cutPrefix(u8, field, "worktree ")) |path| {
+                checkout = .{ .path = path };
+            } else if (std.mem.cutPrefix(u8, field, "branch refs/heads/")) |branch| {
+                checkout.branch = branch;
+            } else if (field.len == 0 and checkout.path.len != 0) {
+                if (checkouts.items.len == WORKTREES_MAX) return .{ .io = io };
+                try checkouts.append(arena, checkout);
+                checkout.path = "";
+            }
+        }
+        if (checkouts.items.len == 0) return .{ .io = io };
+        const main = checkouts.items[0];
+        return .{ .io = io, .root = main.path, .base = main.branch, .checkouts = checkouts.items };
+    }
+
+    fn facts(repo: Repo, arena: Allocator, row: *Row, now: i64) Allocator.Error!void {
+        const physical = try real_path(arena, repo.io, row.worktree);
+        row.has_worktree = physical != null;
+        if (repo.root.len == 0 or (!row.has_worktree and row.branch.len == 0)) return;
+        if (row.base.len == 0 or eql(row.base, "HEAD")) row.base = repo.base;
+        row.head = try repo.commit(arena, row.branch);
+        row.has_branch = row.head.len != 0;
+        var tip = row.head;
+        if (physical) |tree| {
+            row.dirty = .unknown;
+            for (repo.checkouts) |checkout| if (eql(checkout.path, tree)) {
+                row.dirty = try dirty_of(arena, repo.io, tree);
+                const head = try line(arena, repo.io, tree, &.{ "rev-parse", "HEAD^{commit}" });
+                if (head.len != 0) tip = head;
+                break;
+            };
+        }
+        if (tip.len == 0) return;
+        if (row.head.len == 0) row.head = tip;
+        if (row.base.len != 0) {
+            const base = try arena.print("refs/heads/{s}", .{row.base});
+            row.merged = (try git(arena, repo.io, repo.root, &.{
+                "merge-base", "--is-ancestor", tip, base,
+            })) != null and (eql(tip, row.head) or (try git(arena, repo.io, repo.root, &.{
+                "merge-base", "--is-ancestor", row.head, base,
+            })) != null);
+            const range = try arena.print("{s}..{s}", .{ base, tip });
+            const count = try line(arena, repo.io, repo.root, &.{ "rev-list", "--count", range });
+            row.ahead = std.fmt.parseInt(u32, count, 10) catch 0;
+        }
+        row.subject = try line(arena, repo.io, repo.root, &.{ "log", "-1", "--format=%s", tip });
+        if (row.state == null) {
+            const stamp = try line(arena, repo.io, repo.root, &.{
+                "log", "-1", "--format=%ct", tip,
+            });
+            row.age_min = age(now, (std.fmt.parseInt(i64, stamp, 10) catch 0) *| 1000);
+        }
+    }
+
+    fn commit(repo: Repo, arena: Allocator, branch: []const u8) Allocator.Error![]const u8 {
+        if (branch.len == 0 or eql(branch, "HEAD")) return "";
+        const ref = try arena.print("refs/heads/{s}^{{commit}}", .{branch});
+        return line(arena, repo.io, repo.root, &.{ "rev-parse", "--verify", "-q", ref });
+    }
+};
+
+fn age(now: i64, since: i64) i64 {
+    return if (since > 0 and now > since) @divTrunc(now - since, 60_000) else 0;
+}
+
+fn eql(left: []const u8, right: []const u8) bool {
+    return std.mem.eql(u8, left, right);
+}
+
+fn line(
+    arena: Allocator,
+    io: Io,
+    cwd: []const u8,
+    args: []const []const u8,
+) Allocator.Error![]const u8 {
+    return std.mem.trimEnd(u8, (try git(arena, io, cwd, args)) orelse "", "\r\n");
+}
+
+fn real_path(arena: Allocator, io: Io, path: []const u8) Allocator.Error!?[]const u8 {
+    if (!std.fs.path.isAbsolute(path)) return null;
+    var dir = Io.Dir.cwd().openDir(io, path, .{}) catch return null;
+    defer dir.close(io);
+    return dir.realPathFileAlloc(io, ".", arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+}
+
+fn dirty_of(arena: Allocator, io: Io, tree: []const u8) Allocator.Error!Dirty {
+    const status = (try git(arena, io, tree, &.{
+        "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=normal",
+        "--ignored=matching",
+    })) orelse return .unknown;
+    var items = std.mem.tokenizeScalar(u8, status, 0);
+    var ignored: Dirty = .clean;
+    while (items.next()) |item| {
+        const path = std.mem.cutPrefix(u8, item, "!! ") orelse return .source;
+        if (ignored == .ignored) continue;
+        ignored = .ignored;
+        for ([_][]const u8{ ".zig-cache/", "zig-out/", "target/", "build/" }) |prefix| {
+            if (std.mem.startsWith(u8, path, prefix)) {
+                ignored = .build;
+                break;
+            }
+        }
+    }
+    return ignored;
+}
+
+const Runs = struct {
+    items: []const Run,
+    by_id: std.StringHashMapUnmanaged(u32) = .empty,
+
+    fn index(arena: Allocator, items: []const Run) Allocator.Error!Runs {
+        var runs: Runs = .{ .items = items };
+        try runs.by_id.ensureTotalCapacity(arena, @intCast(items.len));
+        for (items, 0..) |run, number| runs.by_id.putAssumeCapacity(run.id, @intCast(number));
+        return runs;
+    }
+
+    fn root(runs: Runs, id: []const u8) ?[]const u8 {
+        var here = id;
+        for (0..DEPTH_MAX) |_| {
+            const number = runs.by_id.get(here) orelse return session_id(here);
+            here = runs.items[number].parent;
+        }
+        return null;
+    }
+
+    fn commands(runs: Runs, caller: Caller, id: []const u8) bool {
+        var here = id;
+        for (0..DEPTH_MAX) |_| {
+            const number = runs.by_id.get(here) orelse return caller.role == .main and
+                caller.session.len != 0 and eql(caller.session, session_id(here));
+            here = runs.items[number].parent;
+            if (eql(here, caller.id)) return true;
+        }
+        return false;
+    }
+};
+
+fn session_id(address: []const u8) []const u8 {
+    return std.mem.cutPrefix(u8, address, "sup:") orelse address;
+}
+
+fn named(args: Args, row: Row) bool {
+    if (args.id.len == 0 and args.ids.len == 0) return true;
+    if (eql(args.id, row.id) or (row.name.len > 0 and eql(args.id, row.name))) return true;
+    for (args.ids) |id| {
+        if (eql(id, row.id) or (row.name.len > 0 and eql(id, row.name))) return true;
+    }
+    return false;
+}
+
+fn matches(args: Args, row: Row, task: []const u8) bool {
+    if (!named(args, row)) return false;
+    if (args.state) |wanted| {
+        const state = row.state orelse return false;
+        const ok = switch (wanted) {
+            .live => state.live(),
+            .ended => state.terminal(),
+            .queued => state == .queued,
+            .running => state == .running,
+            .sleeping => state == .sleeping,
+            .done => state == .done,
+            .failed => state == .failed,
+            .cancelled => state == .cancelled,
+            .died => state == .died,
+        };
+        if (!ok) return false;
+    }
+    if (args.plan != 0 and row.plan != args.plan) return false;
+    if (args.step != 0 and row.step != args.step) return false;
+    if (row.state != null and !matches_age(args, row)) return false;
+    if (args.match.len != 0) {
+        for ([_][]const u8{ row.id, row.name, task }) |part| {
+            if (std.mem.find(u8, part, args.match) != null) return true;
+        }
+        return false;
+    }
+    return true;
+}
+
+fn matches_git(args: Args, row: Row) bool {
+    if (args.merged) |flag| if (row.merged != flag) return false;
+    if (args.has_worktree) |flag| if (row.has_worktree != flag) return false;
+    if (args.has_branch) |flag| if (row.has_branch != flag) return false;
+    return matches_age(args, row);
+}
+
+fn matches_age(args: Args, row: Row) bool {
+    return @as(f64, @floatFromInt(row.age_min)) >= args.older_than;
+}
+
+pub const Error = worker_db.Error || codec.EncodeError;
+
+fn ended_session(db: worker_db.Db, runs: Runs, session: []const u8) Error!bool {
+    if (session.len == 0) return false;
+    for (runs.items) |run| {
+        if (run.state.terminal()) continue;
+        if (eql(runs.root(run.id) orelse continue, session)) return false;
+    }
+    // A registered supervisor bell holds the session. It is pruned by the host, not by a read.
+    var live = try db.prepare("SELECT 1 FROM bell WHERE who='sup:'||?1 LIMIT 1");
+    defer live.finalize();
+    try live.bind_text(1, session);
+    return !try live.step();
+}
+
+fn orphan_rows(
+    arena: Allocator,
+    repo: Repo,
+    runs: Runs,
+    args: Args,
+    now: i64,
+    rows: *std.ArrayList(Row),
+) Error!void {
+    if (repo.root.len == 0) return;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    for (repo.checkouts[1..]) |checkout| {
+        const id = if (std.mem.startsWith(u8, checkout.branch, "ymir/yw_"))
+            checkout.branch["ymir/".len..]
+        else
+            std.fs.path.basename(checkout.path);
+        if (!std.mem.startsWith(u8, id, "yw_") or runs.by_id.contains(id)) continue;
+        try seen.put(arena, id, {});
+        var row: Row = .{
+            .id = id,
+            .worktree = checkout.path,
+            .branch = checkout.branch,
+            .orphan = .worktree,
+            .leftover = args.leftovers,
+        };
+        if (!matches(args, row, "")) continue;
+        try repo.facts(arena, &row, now);
+        if (matches_git(args, row)) try rows.append(arena, row);
+    }
+    const refs = (try git(arena, repo.io, repo.root, &.{
+        "for-each-ref", "--format=%(refname:short)", "refs/heads/ymir/yw_*",
+    })) orelse return;
+    var branches = std.mem.tokenizeAny(u8, refs, "\r\n");
+    while (branches.next()) |branch| {
+        const id = std.mem.cutPrefix(u8, branch, "ymir/yw_") orelse continue;
+        const run_id = branch["ymir/".len..];
+        if (id.len == 0 or seen.contains(run_id) or runs.by_id.contains(run_id)) continue;
+        var row: Row = .{
+            .id = run_id,
+            .branch = branch,
+            .orphan = .branch,
+            .leftover = args.leftovers,
+        };
+        if (!matches(args, row, "")) continue;
+        try repo.facts(arena, &row, now);
+        if (matches_git(args, row)) try rows.append(arena, row);
+    }
+}
+
+fn refusal(
+    arena: Allocator,
+    repo: Repo,
+    runs: Runs,
+    caller: Caller,
+    row: Row,
+    discard: bool,
+) Error![]const u8 {
+    if (row.state) |state| {
+        if (state.live()) return arena.print("it is {t}: only ended runs are deleted", .{state});
+        if (eql(row.id, caller.id)) return "it is you";
+        if (!row.leftover and !runs.commands(caller, row.id)) {
+            return "outside your tree: only its parent or the supervisor of its tree deletes it";
+        }
+    } else if (caller.role != .main) return "an orphan has no run: only a main session deletes it";
+    if (row.has_worktree) {
+        const tree = (try real_path(arena, repo.io, row.worktree)) orelse
+            return "its worktree path does not resolve";
+        if (repo.root.len == 0 or eql(tree, repo.root)) return "its worktree is a main checkout";
+        if (try inside(arena, repo.io, caller.cwd, tree)) {
+            return "your own folder is in its worktree";
+        }
+        for (runs.items) |run| {
+            if (run.state.terminal() or eql(row.id, run.id)) continue;
+            if (try inside(arena, repo.io, run.cwd, tree) or
+                try inside(arena, repo.io, run.wt_path, tree)) return arena.print(
+                "its worktree is in use by {s}, which still runs",
+                .{run.id},
+            );
+        }
+        if (row.dirty == .unknown) return "git status of its worktree failed";
+        if (row.dirty == .source and !discard) return arena.print(
+            "its worktree has uncommitted or untracked source (head {s}); discard=true removes it",
+            .{row.head},
+        );
+    }
+    if (row.has_branch) {
+        if (eql(row.branch, row.base)) return "its branch is the base branch";
+        for (repo.checkouts) |checkout| {
+            if (!eql(checkout.branch, row.branch)) continue;
+            const own = try real_path(arena, repo.io, row.worktree) orelse "";
+            if (!row.has_worktree or !eql(checkout.path, own)) {
+                return arena.print("its branch is checked out in {s}", .{checkout.path});
+            }
+        }
+    }
+    if ((row.has_branch or row.has_worktree) and !row.merged and !discard) return arena.print(
+        "{s} has {d} commits not in {s} (head {s}); discard=true deletes it",
+        .{
+            if (row.has_branch) row.branch else "its worktree",
+            row.ahead,
+            if (row.base.len == 0) "its base (unknown)" else row.base,
+            row.head,
+        },
+    );
+    return "";
+}
+
+fn inside(arena: Allocator, io: Io, path: []const u8, tree: []const u8) Allocator.Error!bool {
+    const resolved = (try real_path(arena, io, path)) orelse return false;
+    return paths.is_inside(.native, resolved, tree);
+}
+
+pub const Context = struct {
+    db: worker_db.Db,
+    io: Io,
+    caller: Caller,
+    root: []const u8,
+    now: i64,
+};
+
+pub fn inspect(arena: Allocator, context: Context, action: Action, args: Args) Error!Result {
+    const caller = context.caller;
+    if (args.leftovers and caller.role != .main) return .{
+        .text = try arena.print(
+            "worker {t}: leftovers is a main session's: a worker sees only its own session tree",
+            .{action},
+        ),
+        .failed = true,
+    };
+    if (args.ids.len > IDS_MAX) return .{ .text = "ids is a list of run ids", .failed = true };
+    if (action == .delete) {
+        if (!args.narrowed()) return .{
+            .text = "worker delete: delete needs ids or a filter (state, match, plan, step, " ++
+                "merged, has_worktree, has_branch, older_than, orphans, leftovers)",
+            .failed = true,
+        };
+        if (!args.dry) return .{ .text = "worker delete: set dry=true to preview", .failed = true };
+    }
+    const runs = try Runs.index(arena, try worker_db.run_load(context.db, arena, false));
+    // `run_load` is capped. A partial check cannot classify orphans or approve a preview.
+    if (runs.items.len == worker_db.ROWS_MAX) return .{
+        .text = "worker: the worker list is too large to inspect",
+        .failed = true,
+    };
+    const root = if (context.root.len != 0) context.root else caller.cwd;
+    const repo = try Repo.open(arena, context.io, root);
+    var rows: std.ArrayList(Row) = .empty;
+    if (args.orphans or args.leftovers or action == .orphans) {
+        try orphan_rows(arena, repo, runs, args, context.now, &rows);
+    }
+    const own = runs.root(caller.id) orelse return output(arena, action, args, &.{});
+    for (runs.items) |run| {
+        if (args.leftovers) {
+            const session = runs.root(run.id) orelse continue;
+            if (eql(own, session)) continue;
+        } else if (args.tree == .me) {
+            if (!runs.commands(caller, run.id)) continue;
+        } else if (!eql(runs.root(run.id) orelse continue, own)) continue;
+        var row = try Row.of(arena, run, context.now);
+        if (args.leftovers) {
+            row.leftover = true;
+            row.name = "";
+            row.plan = 0;
+            row.step = 0;
+        }
+        if (!matches(args, row, if (row.leftover) "" else run.task)) continue;
+        if (row.leftover and !try ended_session(context.db, runs, runs.root(run.id).?)) {
+            if (action == .delete and (args.id.len > 0 or args.ids.len > 0)) {
+                row.branch = "";
+                row.worktree = "";
+                row.action = .refused;
+                row.why = "its session is live: only runs of ended sessions are leftovers";
+                try rows.append(arena, row);
+            }
+            continue;
+        }
+        try repo.facts(arena, &row, context.now);
+        if (row.leftover and !row.has_branch and !row.has_worktree) continue;
+        if (run.state.terminal() and run.cleanup != .deleted and
+            ((row.worktree.len > 0 and !row.has_worktree) or
+                (row.branch.len > 0 and !eql(row.branch, "HEAD") and !row.has_branch)))
+            row.orphan = .row;
+        if ((args.orphans or action == .orphans) and row.orphan == null) continue;
+        if (matches_git(args, row)) try rows.append(arena, row);
+    }
+    if (action == .delete) {
+        var write: usize = 0;
+        for (rows.items) |row| {
+            var candidate = row;
+            if (row.action == null) {
+                if (!row.has_worktree and !row.has_branch and row.orphan != .row) continue;
+                candidate.why = try refusal(arena, repo, runs, caller, row, args.discard);
+                candidate.action = if (candidate.why.len == 0) .delete else .refused;
+            }
+            rows.items[write] = candidate;
+            write += 1;
+        }
+        rows.shrinkRetainingCapacity(write);
+    }
+    return output(arena, action, args, rows.items);
+}
+
+const Item = struct {
+    id: []const u8,
+    state: []const u8,
+    name: []const u8,
+    orphan: ?Orphan,
+    plan: ?i64,
+    step: ?u32,
+    branch: []const u8,
+    has_branch: bool,
+    merged: bool,
+    ahead: u32,
+    head: []const u8,
+    worktree: []const u8,
+    has_worktree: bool,
+    dirty: ?Dirty,
+    cleanup: []const u8,
+    age_min: i64,
+    subject: []const u8,
+    action: ?Decision,
+    why: []const u8,
+    pub const omit_empty = .{
+        "name",    "orphan", "plan", "step", "branch", "head", "worktree", "dirty", "cleanup",
+        "subject", "action", "why",
+    };
+};
+
+const Leftover = struct {
+    id: []const u8,
+    state: []const u8,
+    branch: []const u8,
+    worktree: []const u8,
+    has_worktree: bool,
+    merged: bool,
+    dirty: ?Dirty,
+    age_min: i64,
+    action: ?Decision,
+    why: []const u8,
+    pub const omit_empty = .{ "branch", "worktree", "dirty", "action", "why" };
+};
+
+fn encode_row(writer: *Io.Writer, row: Row) codec.EncodeError!void {
+    if (row.leftover) return codec.encode(writer, Leftover{
+        .id = row.id,
+        .state = row.state_text(),
+        .branch = row.branch,
+        .worktree = row.worktree,
+        .has_worktree = row.has_worktree,
+        .merged = row.merged,
+        .dirty = row.dirty,
+        .age_min = row.age_min,
+        .action = row.action,
+        .why = row.why,
+    });
+    return codec.encode(writer, Item{
+        .id = row.id,
+        .state = row.state_text(),
+        .name = row.name,
+        .orphan = row.orphan,
+        .plan = if (row.plan == 0) null else row.plan,
+        .step = if (row.step == 0) null else row.step,
+        .branch = row.branch,
+        .has_branch = row.has_branch,
+        .merged = row.merged,
+        .ahead = row.ahead,
+        .head = row.head,
+        .worktree = row.worktree,
+        .has_worktree = row.has_worktree,
+        .dirty = row.dirty,
+        .cleanup = row.cleanup.text(),
+        .age_min = row.age_min,
+        .subject = row.subject,
+        .action = row.action,
+        .why = row.why,
+    });
+}
+
+fn output(arena: Allocator, action: Action, args: Args, rows: []const Row) Error!Result {
+    var json: Io.Writer.Allocating = .init(arena);
+    var text: Io.Writer.Allocating = .init(arena);
+    try json.writer.writeAll("{\"runs\":[");
+    var shown: u32 = 0;
+    var stopped = false;
+    if (action == .delete) {
+        var count: u32 = 0;
+        for (rows) |row| if (row.action == .delete) {
+            count += 1;
+        };
+        stopped = if (args.expect) |expected| expected != count else false;
+        if (stopped) {
+            try text.writer.print("expect={d}, but {d} would go: nothing deleted.\n", .{
+                args.expect.?, count,
+            });
+        } else try text.writer.print("dry run: {d} would go.\n", .{count});
+    }
+    if (rows.len == 0) {
+        const empty = if (action == .delete) "Nothing to delete." else "No workers match.";
+        try text.writer.writeAll(empty);
+    }
+    for (rows, 0..) |row, number| {
+        if (number != 0) try text.writer.writeByte('\n');
+        try write_row(&text.writer, row);
+        if (shown == number) {
+            var memory: [ITEMS_BYTES_MAX]u8 = undefined;
+            var encoded: Io.Writer = .fixed(&memory);
+            encode_row(&encoded, row) catch |err| switch (err) {
+                error.WriteFailed => continue,
+                else => return err,
+            };
+            const array_len = json.written().len - "{\"runs\":".len;
+            if (array_len + encoded.buffered().len + 2 > ITEMS_BYTES_MAX) continue;
+            if (shown != 0) try json.writer.writeByte(',');
+            try json.writer.writeAll(encoded.buffered());
+            shown += 1;
+        }
+    }
+    if (shown < rows.len) try text.writer.print(
+        "\n(the runs data holds the first {d} of {d} rows)",
+        .{ shown, rows.len },
+    );
+    try json.writer.writeAll("]}");
+    return .{ .text = text.written(), .details_json = json.written(), .failed = stopped };
+}
+
+fn write_row(writer: *Io.Writer, row: Row) Io.Writer.Error!void {
+    try writer.writeAll(row.id);
+    if (!row.leftover and row.name.len != 0) try writer.print(" ({s})", .{row.name});
+    try writer.print(" · {s}", .{row.state_text()});
+    if (!row.leftover) {
+        if (row.orphan) |orphan| try writer.print(" · orphan {t}", .{orphan});
+        if (row.plan != 0) try writer.print(" · P{d}/{d}", .{ row.plan, row.step });
+    }
+    if (row.has_branch or (row.leftover and row.branch.len > 0)) {
+        const merge = if (row.merged) "merged" else "unmerged";
+        try writer.print(" · branch {s} {s}", .{ row.branch, merge });
+        if (!row.leftover) try writer.print(" (ahead {d} of {s})", .{ row.ahead, row.base });
+    }
+    if (row.has_worktree) try writer.print(" · worktree {s} [{t}]", .{
+        row.worktree, row.dirty orelse .unknown,
+    });
+    if (!row.leftover) {
+        const head = row.head[0..@min(12, row.head.len)];
+        if (head.len != 0) try writer.print(" · head {s}", .{head});
+        if (row.cleanup != .none) try writer.print(" · cleanup {t}", .{row.cleanup});
+    }
+    try writer.print(" · {d} min", .{row.age_min});
+    if (!row.leftover and row.subject.len != 0) {
+        try writer.writeAll(" · ");
+        try std.json.Stringify.value(row.subject, .{}, writer);
+    }
+    if (row.action) |action| {
+        try writer.print(" → {t}", .{action});
+        if (row.why.len != 0) try writer.print(": {s}", .{row.why});
+    }
+}

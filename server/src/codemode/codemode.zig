@@ -2306,6 +2306,28 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     );
     if (helper == .done) runner.filed = try filed_line(runner.arena, result.details_json);
     if (helper == .claim) return claim_result(ev, result);
+    if (helper == .workers or helper == .worker) {
+        const payload = if (result.details_json.len == 0) NIL else try json.decode(
+            ev,
+            try value.str_copy(&ev.o, ev.arena, result.details_json),
+        );
+        var rows = if (payload.kind == .table)
+            value.raw_get_str(&ev.o, payload.u.t, "runs")
+        else
+            NIL;
+        if (helper == .workers) {
+            if (rows.kind == .nil) rows = try json.decode(
+                ev,
+                try value.str_copy(&ev.o, ev.arena, "[]"),
+            );
+            return lib.ret2(ev, rows, try value.str_copy(&ev.o, ev.arena, result.text));
+        }
+        // Housekeeping returns text; its rows remain in outcome().
+        if (rows.kind != .nil or payload.kind == .nil) {
+            return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, result.text));
+        }
+        return lib.ret1(ev, payload);
+    }
     // wait{mail=true} that no mail ended: nil and the text.
     if (helper == .wait and std.mem.eql(
         u8,

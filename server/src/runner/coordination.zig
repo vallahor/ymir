@@ -29,6 +29,7 @@ const ask_card_module = @import("ask_card.zig");
 const backlog = @import("../workers/backlog.zig");
 const risk_review = @import("../workers/risk_review.zig");
 const git_facts = @import("../workers/git_facts.zig");
+const housekeeping = @import("../workers/housekeeping.zig");
 const agent_module = @import("agent.zig");
 
 gpa: Allocator,
@@ -180,6 +181,7 @@ fn helper_call(
         .query => coordination.query(arena, args_json),
         .me, .parent, .children, .siblings => coordination.runs_of(arena, helper),
         .worker => coordination.worker(arena, args_json),
+        .workers => coordination.worker_facts(arena, .workers, args_json),
         .done => coordination.done(arena, args_json),
         .decide => coordination.decide(arena, args_json),
         .decisions => coordination.decisions(arena, args_json),
@@ -1005,9 +1007,39 @@ fn runs_of(
     };
 }
 
-const WorkerArgs = struct { id: []const u8 = "", cancel: bool = false, model: ?[]const u8 =
-    null,
-    effort: ?[]const u8 = null, brief: bool = false, steer: ?[]const u8 = null };
+const WorkerArgs = struct {
+    id: []const u8 = "",
+    cancel: bool = false,
+    model: ?[]const u8 = null,
+    effort: ?[]const u8 = null,
+    brief: bool = false,
+    steer: ?[]const u8 = null,
+    action: ?housekeeping.Action = null,
+};
+
+fn worker_facts(
+    coordination: *Coordination,
+    arena: Allocator,
+    helper: helpers_module.Helper,
+    args_json: []const u8,
+) Allocator.Error!catalog_module.Result {
+    const args = parse_args(housekeeping.Args, arena, args_json) catch |err|
+        return bad_args(arena, helper, err);
+    const action = if (helper == .worker) args.action orelse unreachable else .find;
+    return housekeeping.inspect(arena, .{
+        .db = coordination.db,
+        .io = coordination.io,
+        .caller = coordination.coordinator.caller,
+        .root = coordination.root,
+        .now = coordination.clock.wall_ms(),
+    }, action, args) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => .{
+            .text = try arena.print("worker {t} failed: {t}", .{ action, err }),
+            .failed = true,
+        },
+    };
+}
 
 /// worker{id, cancel?|model?|brief?}: the status of run `id` (an id, or the name of the
 /// caller's child) by default; cancel=true cancels a run the caller started; brief=true
@@ -1019,6 +1051,7 @@ fn worker(
 ) Allocator.Error!catalog_module.Result {
     const args = parse_args(WorkerArgs, arena, args_json) catch |err|
         return bad_args(arena, .worker, err);
+    if (args.action != null) return coordination.worker_facts(arena, .worker, args_json);
     if (args.steer) |body| return coordination.steer_worker(arena, args.id, body);
     if (args.id.len == 0) return .{
         .text = "worker: id is required: worker{id=\"yw_...\", cancel=true}",
@@ -2222,6 +2255,167 @@ fn own_pid() i64 {
         .windows => std.os.windows.GetCurrentProcessId(),
         else => std.c.getpid(),
     };
+}
+
+test "workers filters and bulk cleanup dry run keep rows, branches and files" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const wit = @import("../workers/risk_review.zig");
+    const tree = try git_facts.test_repo(arena, io, &tmp);
+    const root = std.fs.path.dirname(tree).?;
+    const merged = try std.fs.path.join(arena, &.{ root, "yw_merge" });
+    _ = (try wit.git(arena, io, root, &.{
+        "worktree", "add", "-q", "-b", "ymir/yw_merge", merged, "main",
+    })) orelse return error.GitFailed;
+    for ([_][]const u8{ "ymir/yw_orphan", "ymir/yw_old_session", "ymir/yw_live_session" }) |name| {
+        _ = (try wit.git(arena, io, root, &.{ "branch", name, "main" })) orelse
+            return error.GitFailed;
+    }
+    var clock: clock_module.FakeClock = .{ .wall = 3_600_000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .root = root,
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = root },
+    });
+    defer coordination.deinit();
+    const db = coordination.db;
+    try db_module.run_put(db, gpa, &.{
+        .id = "yw_source",
+        .parent = "sup:s_1",
+        .name = "editor",
+        .task = "edit proof",
+        .state = .done,
+        .plan = 4,
+        .step = 2,
+        .created_ms = 1,
+        .ended_ms = 60_000,
+        .wt_path = tree,
+        .wt_branch = "ymir/w",
+        .wt_base = "main",
+        .cwd = root,
+    }, "s_1", null);
+    try db_module.run_put(db, gpa, &.{
+        .id = "yw_merge",
+        .parent = "yw_source",
+        .state = .done,
+        .plan = 4,
+        .step = 1,
+        .wt_path = merged,
+        .wt_branch = "ymir/yw_merge",
+        .wt_base = "main",
+        .cwd = root,
+    }, "s_1", null);
+    try db_module.run_put(db, gpa, &.{
+        .id = "yw_live",
+        .parent = "sup:s_1",
+        .state = .running,
+    }, "s_1", null);
+    try db_module.run_put(db, gpa, &.{
+        .id = "yw_gone",
+        .parent = "sup:s_1",
+        .state = .failed,
+        .wt_branch = "ymir/yw_gone",
+        .cwd = root,
+    }, "s_1", null);
+    try db_module.run_put(db, gpa, &.{
+        .id = "yw_old_session",
+        .name = "private",
+        .parent = "sup:s_old",
+        .state = .done,
+        .wt_branch = "ymir/yw_old_session",
+        .cwd = root,
+    }, "s_old", null);
+    try db_module.run_put(db, gpa, &.{
+        .id = "yw_live_session",
+        .parent = "sup:s_live",
+        .state = .done,
+        .wt_branch = "ymir/yw_live_session",
+        .cwd = root,
+    }, "s_live", null);
+    try db_module.bell_put(db, 1, "sup:s_live", own_pid());
+    const script =
+        \\local function one(f, id)
+        \\  local rows, text = workers(f)
+        \\  assert(#rows == 1 and rows[1].id == id and type(text) == 'string')
+        \\  return rows[1]
+        \\end
+        \\one({ids={'editor'}}, 'yw_source')
+        \\one({state='live'}, 'yw_live')
+        \\one({match='edit proof'}, 'yw_source')
+        \\one({plan=4, step=2}, 'yw_source')
+        \\one({merged=true}, 'yw_merge')
+        \\one({has_worktree=false, has_branch=false, state='failed'}, 'yw_gone')
+        \\local dirt = one({has_branch=true, has_worktree=true, merged=false}, 'yw_source')
+        \\assert(dirt.dirty == 'source' and dirt.ahead == 2)
+        \\local text = tools.worker{action='find', id='yw_source'}
+        \\assert(string.find(text, 'yw_source (editor) · done', 1, true))
+        \\assert(outcome().runs[1].id == 'yw_source')
+        \\one({older_than=59}, 'yw_source')
+        \\assert(#workers{older_than=59.1} == 0)
+        \\assert(one({orphans=true, id='yw_orphan'}, 'yw_orphan').orphan == 'branch')
+        \\assert(one({orphans=true, id='yw_gone'}, 'yw_gone').orphan == 'row')
+        \\local old = one({leftovers=true, id='yw_old_session'}, 'yw_old_session')
+        \\assert(old.name == nil and old.subject == nil and old.head == nil)
+        \\assert(#workers{leftovers=true, id='yw_live_session'} == 0)
+        \\assert(#workers{tree='all', state='ended'} == 3)
+        \\local ok, mismatch = pcall(tools.worker, {
+        \\  action='delete', plan=4, dry=true, expect=2,
+        \\})
+        \\assert(not ok)
+        \\assert(string.find(mismatch, 'expect=2, but 1 would go: nothing deleted.', 1, true))
+        \\local notice = tools.worker{action='delete', plan=4, dry=true, expect=1}
+        \\assert(string.find(notice, 'dry run: 1 would go.', 1, true))
+        \\assert(string.find(notice, '→ delete', 1, true))
+        \\assert(string.find(notice, '→ refused: its worktree has uncommitted', 1, true))
+        \\local actions = {}
+        \\for _, row in ipairs(outcome().runs) do actions[row.id] = row.action end
+        \\assert(actions.yw_merge == 'delete' and actions.yw_source == 'refused')
+        \\return 'worker rows verified'
+    ;
+    var stop: std.atomic.Value(bool) = .init(false);
+    const test_catalog: catalog_module.Catalog = .{
+        .context = &stop,
+        .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
+    };
+    const options: codemode.Options = .{ .stop = &stop, .coordination = coordination.helpers() };
+    const got = try codemode.run(gpa, arena, test_catalog, script, options);
+    try testing.expectEqualStrings("worker rows verified", got.text);
+
+    coordination.coordinator.caller = .{
+        .id = "yw_source",
+        .session = "s_1",
+        .cwd = root,
+        .role = .worker,
+    };
+    const scoped = try codemode.run(gpa, arena, test_catalog,
+        \\local rows = workers{}
+        \\assert(#rows == 1 and rows[1].id == 'yw_merge')
+        \\assert(#workers{tree='all'} == 4)
+        \\local text = tools.worker{action='delete', tree='all', id='yw_gone', dry=true, expect=0}
+        \\assert(string.find(text, '→ refused: outside your tree:', 1, true))
+        \\return 'worker scope verified'
+    , options);
+    try testing.expectEqualStrings("worker scope verified", scoped.text);
+
+    const dirty = try tmp.dir.readFileAlloc(io, "repo/wt/readme.md", arena, .limited(32));
+    try testing.expectEqualStrings("b\n", dirty);
+    const kept = try tmp.dir.readFileAlloc(io, "repo/yw_merge/readme.md", arena, .limited(32));
+    try testing.expectEqualStrings("a\n", kept);
+    for ([_][]const u8{ "refs/heads/ymir/w", "refs/heads/ymir/yw_merge" }) |ref| {
+        try testing.expect(try wit.git(arena, io, root, &.{ "show-ref", "--verify", ref }) != null);
+    }
+    var row = try db.prepare("SELECT count(*) FROM run WHERE json_extract(data,'$.cleanup')=''");
+    defer row.finalize();
+    try testing.expect(try row.step());
+    try testing.expectEqual(6, row.column_int(0));
 }
 
 const testing = std.testing;
