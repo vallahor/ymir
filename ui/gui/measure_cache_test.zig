@@ -1,0 +1,82 @@
+const std = @import("std");
+const font = @import("gui").font;
+const paint = @import("gui").paint;
+const runs = @import("measure_cache.zig");
+const metrics = @import("ymui").metrics;
+
+const Fixture = struct {
+    fonts: font.Fonts,
+    scale: paint.Scale,
+    state: paint.MeasureState,
+    cache: runs.Cache = .{},
+
+    fn init() !Fixture {
+        const fonts: font.Fonts = try .init();
+        const scale: paint.Scale = .{ .logical = .{ .width = 800, .height = 600 }, .density = 1.5 };
+        return .{ .fonts = fonts, .scale = scale, .state = .of(&fonts, scale) };
+    }
+
+    fn checked(f: *Fixture, label: metrics.LabelType, text: []const u8) !runs.Result {
+        const result = f.cache.measure(&f.state, &f.fonts, label, text, f.scale);
+        try std.testing.expectEqual(paint.measure_label(&f.fonts, label, text, f.scale), result.size);
+        return result;
+    }
+};
+
+test "gui measure cache: repeated real runs agree for every role, fallback and icon text" {
+    var f = try Fixture.init();
+    const text = "A⠋界\u{fe0f}\u{e151}";
+    for (std.enums.values(metrics.TextRole)) |role| {
+        for (std.enums.values(metrics.TypeStyle)) |style| {
+            const label: metrics.LabelType = .{ .role = role, .style = style };
+            try std.testing.expectEqual(.miss, (try f.checked(label, text)).outcome);
+            try std.testing.expectEqual(.hit, (try f.checked(label, text)).outcome);
+        }
+    }
+}
+
+test "gui measure cache: streaming edits own their bytes and oversized runs bypass" {
+    var f = try Fixture.init();
+    var buffer: [runs.RUN_BYTES_MAX + 1]u8 = @splat('a');
+    for (0..runs.RUN_BYTES_MAX + 1) |len| {
+        try std.testing.expectEqual(.miss, (try f.checked(.{}, buffer[0..len])).outcome);
+        try std.testing.expectEqual(.hit, (try f.checked(.{}, buffer[0..len])).outcome);
+    }
+    for (0..2) |_| try std.testing.expectEqual(.bypass, (try f.checked(.{}, &buffer)).outcome);
+    buffer[0] = 'i';
+    const original: [runs.RUN_BYTES_MAX]u8 = @splat('a');
+    try std.testing.expectEqual(.hit, (try f.checked(.{}, &original)).outcome);
+    try std.testing.expectEqual(.miss, (try f.checked(.{}, buffer[0..runs.RUN_BYTES_MAX])).outcome);
+}
+
+test "gui measure cache: resize retains sizes, display and font changes invalidate" {
+    var f = try Fixture.init();
+    const text = "resize";
+    try std.testing.expectEqual(.miss, (try f.checked(.{}, text)).outcome);
+    f.scale.logical.width += 200;
+    f.state.update(&f.fonts, f.scale);
+    try std.testing.expectEqual(.hit, (try f.checked(.{}, text)).outcome);
+    f.scale.density = 2;
+    f.state.update(&f.fonts, f.scale);
+    try std.testing.expectEqual(.miss, (try f.checked(.{}, text)).outcome);
+    f.fonts.roles.set(.ui, .{ .face = .sans, .size = 18 });
+    f.state.update(&f.fonts, f.scale);
+    try std.testing.expectEqual(.miss, (try f.checked(.{}, text)).outcome);
+    try std.testing.expectEqual(.hit, (try f.checked(.{}, text)).outcome);
+}
+
+test "gui measure cache: equal-length keys that collide never give a false hit" {
+    var f = try Fixture.init();
+    // One more distinct key than slots forces eviction without relying on a specific hash.
+    var misses: usize = 0;
+    for (0..2) |pass| {
+        for (0..runs.SLOTS + 1) |i| {
+            const key = [_]u8{@intCast('!' + i)};
+            const result = try f.checked(.{}, &key);
+            if (pass == 0) try std.testing.expectEqual(.miss, result.outcome);
+            if (pass == 1 and result.outcome == .miss) misses += 1;
+            try std.testing.expectEqual(.hit, (try f.checked(.{}, &key)).outcome);
+        }
+    }
+    try std.testing.expect(misses >= 2);
+}
