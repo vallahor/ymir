@@ -1224,6 +1224,42 @@ const REWIND_REPLIES = [_]fake.Reply{
     .{ .script = .{ .text = "done" } },
 };
 
+test "worker model change: the next request uses the pick and keeps the same turn" {
+    const replies = [_]fake.Reply{ .{ .recorded = TWO_CALLS }, .{ .script = .{ .text = "ok" } } };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.descriptor.flags.effort_levels = true;
+    var tools: TestTools = .{};
+    defer tools.runs.deinit(testing.allocator);
+    h.native.tools = tools.tools();
+    var calls: u32 = 0;
+    h.native.config.model_control = .{ .context = &calls, .read = struct {
+        fn apply(context: *anyopaque, native: *Native) error{OutOfMemory}!void {
+            const count: *u32 = @ptrCast(@alignCast(context));
+            count.* += 1;
+            if (count.* == 1) return;
+            native.use_model(.{
+                .descriptor = native.config.descriptor,
+                .credential = native.config.credential,
+                .model = "new-model",
+            });
+            native.set_thinking(.high);
+        }
+    }.apply };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt("keep this prompt");
+    try pull(&h.native, &out, null);
+    try h.finish();
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(@as(usize, 2), bodies.len);
+    try testing.expect(std.mem.find(u8, bodies[0], "new-model") == null);
+    try testing.expect(std.mem.find(u8, bodies[1], "\"model\":\"new-model\"") != null);
+    try testing.expect(std.mem.find(u8, bodies[1], "\"reasoning_effort\":\"high\"") != null);
+    try testing.expect(std.mem.find(u8, bodies[1], "keep this prompt") != null);
+}
+
 test "agent core: thinking: the setting goes out in the provider's form from the next request" {
     const replies = [_]fake.Reply{
         .{ .script = .{ .text = "one" } },

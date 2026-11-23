@@ -257,13 +257,16 @@ fn worker_prompt(arena: std.mem.Allocator, root: []const u8, run_row: WorkerRun)
     return text.written();
 }
 
-/// A worker's own connection to project.db for its asks; null: it does not open, and an ask
-/// is a deny.
-fn open_asker_db(arena: std.mem.Allocator, root: []const u8) ?store.Db {
+/// A worker's own project.db connection for asks or model control.
+fn open_worker_db(
+    arena: std.mem.Allocator,
+    root: []const u8,
+    mode: store.Mode,
+) ?store.Db {
     const path = paths.project_file(arena, paths.Os.native, root, .project_db) catch return null;
     const path_z = arena.dupeSentinel(u8, path, 0) catch return null;
     var refusal: store.Refusal = .{};
-    return store.open(.project, path_z, .read_write, &refusal) catch null;
+    return store.open(.project, path_z, mode, &refusal) catch null;
 }
 
 /// The focus role of a run's agent kind: a consultant answers one question and has none.
@@ -607,7 +610,10 @@ pub fn run(
     gate.chain = chain;
     if (worker_run != null) gate.run = session_id;
     // A worker's ask goes up its chain; the agent's thread waits on its own connection.
-    var asker_db: ?store.Db = if (worker_run != null) open_asker_db(arena, root) else null;
+    var asker_db: ?store.Db = if (worker_run != null)
+        open_worker_db(arena, root, .read_write)
+    else
+        null;
     defer if (asker_db) |*db| db.close();
     if (asker_db) |db| gate.asker = .{ .db = db };
     // The grants of earlier session and project answers hold from the start.
@@ -880,9 +886,22 @@ pub fn run(
     var keys: provider_keys.Keys = try .init(gpa, io, init.environ_map, secrets.env_file);
     defer keys.deinit();
     const run_thinking = if (worker_run) |row| row.thinking.level_of() else null;
+    const worker_model = if (worker_run) |row| row.model else "";
+    var model_control: WorkerModelControl = .{
+        .owned = .init(gpa),
+        .db = if (worker_run != null) open_worker_db(arena, root, .read_only) else null,
+        .id = session_id,
+        .env = &keys.env,
+        .registry = &plugins.registry,
+        .model = worker_model,
+        .thinking = if (worker_run) |row| row.thinking else .unset,
+        .thinking_from = if (worker_run) |row| row.thinking_from else .unset,
+    };
+    defer model_control.deinit();
     var models: Models = .init(gpa, io, system_clock.clock(), &keys.env, wants_fake, .{
         .descriptor = undefined,
         .model = "",
+        .model_control = if (model_control.db != null) model_control.source() else null,
         .session = session_id,
         .skills = &skills,
         .parts = .{
@@ -921,6 +940,7 @@ pub fn run(
     models.hooks = undo.hooks();
     models.registry = &plugins.registry;
     models.keys = &keys;
+    models.worker_model = worker_model;
     models.tools = session_catalog.tools();
     models.catalog = &session_catalog;
     models.set_gate(gate.agent_gate());
@@ -958,9 +978,9 @@ pub fn run(
     models.notes = note_sources.sources();
     if (coordinated) models.fold_block = coordination.fold_block();
     // The model at the start; the runner gives the model in force again before each turn.
-    const start_model = parsed.model orelse start_model: {
+    const start_model = if (worker_model.len > 0) worker_model else parsed.model orelse setting: {
         const value = try settings_layers.merge(arena, &loaded.stack, "model");
-        break :start_model if (value.value) |json|
+        break :setting if (value.value) |json|
             settings_layers.plain_string(json) orelse ""
         else
             "";
@@ -1358,6 +1378,80 @@ const EnvSwitch = enum { @"0", @"1" };
 /// The providers the runner makes itself, with no descriptor.
 const OwnProvider = enum { fake };
 
+/// The project row is the model control channel. Only the worker's agent thread reads it.
+/// Picks stay in this arena until the runner closes: stats can still refer to a previous pick.
+const WorkerModelControl = struct {
+    owned: std.heap.ArenaAllocator,
+    db: ?worker_db.Db,
+    id: []const u8,
+    env: *const std.process.Environ.Map,
+    registry: *const plugin.Registry,
+    model: []const u8,
+    thinking: worker_run_module.Thinking,
+    thinking_from: worker_run_module.ThinkingSource,
+
+    fn deinit(control: *WorkerModelControl) void {
+        if (control.db) |*db| db.close();
+        control.owned.deinit();
+    }
+
+    fn source(control: *WorkerModelControl) Native.ModelControl {
+        return .{ .context = control, .read = read };
+    }
+
+    fn read(context: *anyopaque, native: *Native) error{OutOfMemory}!void {
+        const control: *WorkerModelControl = @ptrCast(@alignCast(context));
+        control.apply(native) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => std.log.warn("worker model: cannot read the run picks: {t}", .{err}),
+        };
+    }
+
+    fn apply(control: *WorkerModelControl, native: *Native) worker_db.Error!void {
+        var row = try control.db.?.prepare(
+            \\SELECT json_extract(data, '$.model'), json_extract(data, '$.thinking'),
+            \\       json_extract(data, '$.thinking_from') FROM run WHERE id = ?1
+        );
+        defer row.finalize();
+        try row.bind_text(1, control.id);
+        if (!try row.step()) return;
+        const model = row.column_text(0);
+        if (model.len > 0 and !std.mem.eql(u8, control.model, model)) {
+            var scratch: std.heap.ArenaAllocator = .init(control.owned.child_allocator);
+            defer scratch.deinit();
+            const entries = control.registry.entries;
+            const config = try model_of(scratch.allocator(), model, control.env, entries);
+            if (config) |candidate| if (can_use(candidate)) {
+                const arena = control.owned.allocator();
+                const stored = (try model_of(arena, model, control.env, entries)).?;
+                const descriptor = try arena.create(descriptor_module.Descriptor);
+                descriptor.* = stored.descriptor;
+                control.model = try arena.dupe(u8, model);
+                native.use_model(.{
+                    .descriptor = descriptor,
+                    .credential = .{ .secret = stored.secret },
+                    .model = stored.model,
+                });
+            };
+        }
+        const origin = std.meta.stringToEnum(worker_run_module.ThinkingSource, row.column_text(2));
+        if (origin == .worker_start) {
+            if (std.meta.stringToEnum(worker_run_module.Thinking, row.column_text(1))) |level| {
+                if (level != control.thinking or control.thinking_from != .worker_start) {
+                    if (level.level_of()) |thinking| native.set_thinking(thinking);
+                    control.thinking = level;
+                    control.thinking_from = .worker_start;
+                }
+            }
+        }
+    }
+};
+
+fn can_use(config: ModelConfig) bool {
+    return config.descriptor.auth == .subscription or config.descriptor.key_env.len == 0 or
+        config.secret.len > 0;
+}
+
 /// The model of `full` (`provider/model`) with the published plugin set `entries`. The
 /// provider `fake` is the fake provider at `YMIR_PROVIDER_FAKE_URL`. Null: no usable model (the
 /// fake agent answers). The model and the URL live in `arena`.
@@ -1587,7 +1681,7 @@ fn model_usable(
         return agent_module.listed(try custom_models(arena, env), full);
     }
     const config = try model_of(arena, full, env, entries) orelse return false;
-    return config.descriptor.key_env.len == 0 or config.secret.len > 0;
+    return can_use(config);
 }
 
 /// The environment variable of a Claude login token (`claude setup-token`): a
@@ -1818,6 +1912,7 @@ const Models = struct {
     env: *const std.process.Environ.Map,
     /// `--backend fake`: the fake agent answers with any model set.
     fake_only: bool,
+    worker_model: []const u8 = "",
     /// The native agent's config without its model.
     base: Native.Config,
     fake: FakeAgent,
@@ -2064,8 +2159,7 @@ const Models = struct {
         const tools_mode = try models.tools_mode_for(&models.tools_stack, full);
         // A provider whose key is not set gets no request: the guide says which key to set. A
         // subscription renews its credential from the Claude Code login on the first request.
-        const usable = if (found) |config| config.descriptor.auth == .subscription or
-            config.descriptor.key_env.len == 0 or config.secret.len > 0 else false;
+        const usable = if (found) |config| can_use(config) else false;
         const guide: []u8 = if (usable) &.{} else try models.gpa.dupe(u8, try no_model_text(
             next_arena.allocator(),
             no_model_of(full, found),
@@ -2178,7 +2272,8 @@ const Models = struct {
     }
 
     fn vt_select_model(context: *anyopaque, model: []const u8) error{OutOfMemory}!void {
-        return from(context).select(model);
+        const models = from(context);
+        return models.select(if (models.worker_model.len > 0) models.worker_model else model);
     }
 
     fn vt_models(

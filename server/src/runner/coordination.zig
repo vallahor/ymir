@@ -1001,7 +1001,7 @@ const WorkerArgs = struct { id: []const u8 = "", cancel: bool = false, model: ?[
 
 /// worker{id, cancel?|model?|brief?}: the status of run `id` (an id, or the name of the
 /// caller's child) by default; cancel=true cancels a run the caller started; brief=true
-/// gives its task. A live model change is not built.
+/// gives its task. Model or effort changes take effect at the next request boundary.
 fn worker(
     coordination: *Coordination,
     arena: Allocator,
@@ -1015,10 +1015,6 @@ fn worker(
     };
     if (args.cancel and coordination.coordinator.caller.role == .consultant) return .{
         .text = "worker cancel: a consultant starts and commands no workers",
-        .failed = true,
-    };
-    if (!args.cancel and (args.model != null or args.effort != null)) return .{
-        .text = "worker model: a live model change is not built in this server yet",
         .failed = true,
     };
     const found = coordination.run_state(arena, args.id) catch |err|
@@ -1052,6 +1048,74 @@ fn worker(
         return .{ .text = text, .details_json = try std.json.Stringify.valueAlloc(
             arena,
             .{ .id = found.id, .state = "cancelled", .text = text },
+            .{},
+        ) };
+    }
+    if (args.model != null or args.effort != null) {
+        switch (coordination.coordinator.caller.role) {
+            .consultant, .oracle => return .{
+                .text = "worker model: a consultant or oracle commands no workers",
+                .failed = true,
+            },
+            .main, .worker, .reviewer => {},
+        }
+        const model = if (args.model) |value| std.mem.trim(u8, value, " \t\r\n") else "";
+        const Thinking = @import("../agent/thinking.zig").Level;
+        const effort = args.effort orelse "";
+        const level: ?Thinking = if (effort.len > 0)
+            Thinking.parse(effort) orelse return .{
+                .text = Coordinator.EFFORT_ERROR,
+                .failed = true,
+            }
+        else
+            null;
+        if (model.len == 0 and level == null) return .{
+            .text = "worker model: give model, effort or both",
+            .failed = true,
+        };
+        if (model.len > 0) {
+            if (!requests.valid_model(model)) return .{
+                .text = "worker model: use provider/id",
+                .failed = true,
+            };
+            const agent = coordination.agent orelse return .{
+                .text = "worker model: no model catalog",
+                .failed = true,
+            };
+            const known = agent_module.listed(try agent.models(arena), model);
+            if (!known or !try agent.usable(arena, model)) {
+                const why = "worker model: unknown or unavailable model {s}";
+                return .{ .text = try arena.print(why, .{model}), .failed = true };
+            }
+        }
+        const reply = request(coordination, arena, .{
+            .kind = .model,
+            .id = found.id,
+            .model = model,
+            .thinking = level,
+        }) catch |err| switch (err) {
+            error.NoReply => return .{
+                .text = "worker: the session host's worker scheduler did not answer",
+                .failed = true,
+            },
+            else => return failed(arena, "worker model", err),
+        };
+        if (!reply.ok) return .{
+            .text = try arena.print("worker model: {s}", .{reply.@"error"}),
+            .failed = true,
+        };
+        const text = if (level) |thinking| message: {
+            if (model.len == 0)
+                break :message try arena.print("Done: {s} now thinks at {t}.", .{
+                    args.id, thinking,
+                });
+            break :message try arena.print("Done: {s} now runs on {s}, thinking at {t}.", .{
+                args.id, model, thinking,
+            });
+        } else try arena.print("Done: {s} now runs on {s}.", .{ args.id, model });
+        return .{ .text = text, .details_json = try std.json.Stringify.valueAlloc(
+            arena,
+            .{ .id = found.id, .state = state, .text = text },
             .{},
         ) };
     }

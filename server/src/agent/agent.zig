@@ -229,7 +229,19 @@ pub const PinStore = struct {
     pub const none: PinStore = .{};
 };
 
+pub const ModelPick = struct {
+    descriptor: *const Descriptor,
+    credential: adapter.Credential,
+    model: []const u8,
+};
+
+pub const ModelControl = struct {
+    context: *anyopaque,
+    read: *const fn (*anyopaque, *Native) error{OutOfMemory}!void,
+};
+
 pub const Config = struct {
+    model_control: ?ModelControl = null,
     skills: ?*@import("../runner/skill_session.zig") = null,
     descriptor: *const Descriptor,
     credential: adapter.Credential = .{},
@@ -657,14 +669,20 @@ pub fn set_model(
 ) void {
     assert(!native.running);
     _ = native.end_task();
-    native.config.descriptor = descriptor;
-    native.config.credential = credential;
-    native.config.model = model;
-    native.keepwarm.enabled = native.config.keepwarm and descriptor.flags.keepwarm;
+    native.use_model(.{ .descriptor = descriptor, .credential = credential, .model = model });
+}
+
+/// Called on the agent thread at its request boundary, or with no task running.
+/// The pick's descriptor and strings must outlive all stats snapshots that use them.
+pub fn use_model(native: *Native, pick: ModelPick) void {
+    native.config.descriptor = pick.descriptor;
+    native.config.credential = pick.credential;
+    native.config.model = pick.model;
+    native.keepwarm.enabled = native.config.keepwarm and pick.descriptor.flags.keepwarm;
     native.lock();
     defer native.unlock();
-    native.totals.model = model;
-    native.totals.provider = descriptor.id;
+    native.totals.model = pick.model;
+    native.totals.provider = pick.descriptor.id;
 }
 
 /// The policy block in force from now on. The next request sends one `[ymir policy]`
@@ -1026,6 +1044,7 @@ fn turn(native: *Native) TurnError!void {
     while (step < STEPS_MAX) : (step += 1) {
         if (native.stopped()) return;
         try native.take_steers();
+        if (native.config.model_control) |control| try control.read(control.context, native);
         try native.fold_if_due();
         if (native.stopped()) return;
         const calls = try native.request() orelse return;
@@ -1375,7 +1394,7 @@ fn keep_payload(native: *Native, arena: Allocator, sent: *const types.Request) e
 /// Adds the call's tokens and cost to the totals; returns where the cost came from.
 fn count(native: *Native, usage: ?types.Usage) ?telemetry.Cost {
     const got = usage orelse return null;
-    // Outside the lock: the pricer reads ymir.db. The model changes only between turns.
+    // Outside the lock: the pricer reads ymir.db. The request keeps its model until it ends.
     const estimate: ?f64 = if (got.cost == null)
         native.config.pricer.cost(native.config.descriptor.id, native.config.model, .{
             .input = got.input,
