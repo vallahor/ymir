@@ -232,6 +232,34 @@ test "ymui wave8 date picker: display formats apply to a day and to both range e
         try expect_equal(0, probe.changes);
     }
 }
+test "ymui date picker: custom patterns render both endpoints without changing the value" {
+    const pattern = try widget.DatePattern.parse("%a %e %b %Y · %I:%M:%S %p %%");
+    for ([_]metrics.Metrics{
+        .cells(90, 20), .pixels(.{ .width = 800, .height = 350 }, 1),
+    }) |frame| {
+        var probe: Probe = try .init(frame);
+        defer probe.deinit();
+        probe.time_range_mode = true;
+        probe.options.format = .{ .pattern = &pattern };
+        probe.time_range = .{
+            .start = .{ .date = INITIAL_DATE, .time = .{ .hour = 0, .second = 35 } },
+            .end = .{ .date = .{ .year = 2024, .month = 3, .day = 1 }, .time = .{ .hour = 13 } },
+        };
+        try probe.settle();
+        const expected = "Wed 28 Feb 2024 · 12:00:00 AM % - Fri  1 Mar 2024 · 01:00:00 PM %";
+        try expect(probe.has(expected));
+        try expect_equal(35, probe.time_range.?.start.time.second);
+        try expect_equal(0, probe.changes);
+    }
+    try std.testing.expectError(error.InvalidPattern, widget.DatePattern.parse("%"));
+    try std.testing.expectError(error.InvalidPattern, widget.DatePattern.parse("%Z"));
+    try std.testing.expectError(error.InvalidPattern, widget.DatePattern.parse("x\ny"));
+    const excessive: [widget.DatePattern.SOURCE_BYTES_MAX + 1]u8 = @splat('X');
+    try std.testing.expectError(error.PatternTooLong, widget.DatePattern.parse(&excessive));
+    const long = "%B%B%B%B%B%B%B%B%B%B%B%B%B%B%B";
+    try std.testing.expectError(error.DisplayTooLong, widget.DatePattern.parse(long));
+}
+
 test "ymui date picker: its width fits the visible value or placeholder" {
     for (FRAMES) |frame| {
         var probe: Probe = try .init(frame);

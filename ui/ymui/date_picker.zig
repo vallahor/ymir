@@ -14,7 +14,14 @@ const Error = context.Error;
 const Date = calendar_file.Date;
 const DateRange = calendar_file.DateRange;
 
-pub const DateFormat = enum { iso, month_first, day_first };
+pub const DatePattern = @import("DatePattern.zig");
+pub const DateFormat = union(enum) {
+    iso,
+    month_first,
+    day_first,
+    /// Borrow the parsed pattern for this call only. It replaces the complete endpoint label.
+    pattern: *const DatePattern,
+};
 
 pub const PRESETS_MAX = 6;
 
@@ -468,7 +475,7 @@ fn try_clear(ctx: *Context, src: std.lang.SourceLocation) bool {
 const DATE_BYTES = 10;
 const DATE_TIME_BYTES_MAX = DATE_BYTES + " 00:00:00 PM".len;
 const RANGE_SEPARATOR = " - ";
-const DISPLAY_BYTES_MAX = 2 * DATE_TIME_BYTES_MAX + RANGE_SEPARATOR.len;
+const DISPLAY_BYTES_MAX = 2 * DatePattern.OUTPUT_BYTES_MAX + RANGE_SEPARATOR.len;
 
 fn display(
     comptime Value: type,
@@ -478,6 +485,7 @@ fn display(
     bytes: *[DISPLAY_BYTES_MAX]u8,
 ) ?[]const u8 {
     if (!value.valid()) return null;
+    if (format == .pattern) return display_pattern(Value, value, format.pattern, time, bytes);
     if (Value == Date) {
         bytes[0..DATE_BYTES].* = date_text(value, format);
         return bytes[0..DATE_BYTES];
@@ -506,6 +514,35 @@ fn display(
         break :end DATE_BYTES;
     };
     return bytes[0 .. next + end];
+}
+
+fn display_pattern(
+    comptime Value: type,
+    value: Value,
+    pattern: *const DatePattern,
+    time: PickerTime(Value),
+    bytes: *[DISPLAY_BYTES_MAX]u8,
+) []const u8 {
+    var writer: std.Io.Writer = .fixed(bytes);
+    // The parser checks the maximum byte count for a single endpoint.
+    switch (Value) {
+        Date => pattern.write(&writer, value, .{}) catch unreachable,
+        DateTime => pattern.write(&writer, value.date, time.truncate(value.time)) catch unreachable,
+        DateRange => {
+            pattern.write(&writer, value.start, .{}) catch unreachable;
+            writer.writeAll(RANGE_SEPARATOR) catch unreachable;
+            pattern.write(&writer, value.end, .{}) catch unreachable;
+        },
+        DateTimeRange => {
+            const start = time.start.truncate(value.start.time);
+            const end = time.start.truncate(value.end.time);
+            pattern.write(&writer, value.start.date, start) catch unreachable;
+            writer.writeAll(RANGE_SEPARATOR) catch unreachable;
+            pattern.write(&writer, value.end.date, end) catch unreachable;
+        },
+        else => @compileError("Unsupported date picker value"),
+    }
+    return writer.buffered();
 }
 
 fn display_date_time(
