@@ -37,7 +37,10 @@ pub const View = struct {
         view.order.clearRetainingCapacity();
         for (0..tabs.open_count) |i| {
             const id = tabs.session_id(tabs.index_at(@intCast(i)));
-            view.order.appendAssumeCapacity(.{ .id = .of(id), .pinned = tabs.pinned[i] });
+            view.order.appendAssumeCapacity(.{
+                .id = .of(id),
+                .pinned = tabs.is_pinned(@intCast(i)),
+            });
         }
     }
 };

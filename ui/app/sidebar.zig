@@ -983,9 +983,12 @@ fn session_menu(app: *App, ctx: *Context, hit: ymui.element.Interaction, index: 
         ctx.refresh(@src());
     };
     if (app.diff.launcher != .session or app.launcher_button != hit.id) return;
+    const can_dismiss = ctx.metrics.unit == .pixel and app.listed_worker_count(index) != 0;
+    const width = @min(ctx.metrics.size.width, 8 * ctx.metrics.line);
     const menu = try ymui.layer_begin(ctx, @src(), .{ .trap = true, .card = .{
         .tag = "view_menu",
         .direction = .column,
+        .width = if (can_dismiss) .{ .fixed = width } else .fit,
         .padding = .sm,
         .fill = .surface,
         .border = .thin,
@@ -998,7 +1001,7 @@ fn session_menu(app: *App, ctx: *Context, hit: ymui.element.Interaction, index: 
         ctx.refresh(@src());
         return;
     }
-    if (ctx.metrics.unit != .pixel or app.listed_worker_count(index) == 0) return;
+    if (!can_dismiss) return;
     const source = @src();
     const dismiss = try ymui.list_item(ctx, source, "Dismiss workers", .{
         .tag = "session_dismiss_workers",
