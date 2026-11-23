@@ -308,10 +308,12 @@ test "tui app: a prompt typed in the composer and sent with Enter starts a turn 
     try screen.wait_for_text(&stream, &pty, &tui, "hello from the composer");
     try write_all(pty.master, "\r");
     try screen.wait_for_text(&stream, &pty, &tui, "Reply from the fake provider");
-    // The text is now the timeline's user message, and the composer is empty.
+    // The text is now the timeline's user message, and the composer is empty. The first row is
+    // the title strip: its breadcrumb shows the first prompt as the session title.
     const text = try screen.terminal.plainString(gpa);
     defer gpa.free(text);
-    try testing.expectEqual(1, std.mem.count(u8, text, "hello from the composer"));
+    const below_title = text[(std.mem.findScalar(u8, text, '\n') orelse 0)..];
+    try testing.expectEqual(1, std.mem.count(u8, below_title, "hello from the composer"));
 
     try write_all(pty.master, "\x03");
     try screen.wait_end(&stream, &pty, &tui);
