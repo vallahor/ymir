@@ -228,8 +228,12 @@ if out_dir then
   assert(safe_root.check(out_dir, nil))
   assert(not fs.exists(path.join(out_dir, ".git")), "refuse output in a Git repository")
 end
-local real_base = assert(safe_root.new())
-local base = path.join("/tmp", path.base(real_base))
+local temp = proc.run({ "/usr/bin/mktemp", "-d", "/tmp/yh.XXXXXXXX" }, { timeout = 10 })
+assert(temp.ok, "cannot create a private parity root: " .. tostring(temp.stderr))
+local base = assert(temp.stdout:match("^(/tmp/yh%.%w+)%s*$"))
+local real_base = proc.run({ "/bin/pwd", "-P" }, { cwd = base }).stdout:gsub("%s+$", "")
+assert(real_base == base or real_base == "/private" .. base, "not a private /tmp root: " .. real_base)
+assert(safe_root.check(real_base, nil))
 
 local function replace_plain(text, from, to)
   if from == "" then return text end
