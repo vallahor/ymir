@@ -174,6 +174,10 @@ pub const Form = @import("form.zig");
 pub const form_begin = Form.form_begin;
 pub const ImageId = command.ImageId;
 
+pub const lists = @import("list.zig");
+pub const list_begin = lists.list_begin;
+pub const list_end = lists.list_end;
+
 test {
     std.testing.refAllDecls(@This());
     _ = @import("frame_test.zig");

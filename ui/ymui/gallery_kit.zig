@@ -38,6 +38,7 @@ pub const Page = enum(u8) {
     content,
     structure,
     images,
+    data,
 };
 
 page: Page = .none,
@@ -132,6 +133,9 @@ structure_ratio: f32 = 0.5,
 image_source: ?@import("image.zig").ImageId = null,
 image_size: ?@import("metrics.zig").Size = null,
 
+// data: list and navigation examples.
+data_list_selection: @import("list.zig").Selection = .{},
+
 pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
     std.debug.assert(kit.page != .none);
     if (kit.page == .themes) ctx.options.theme = theme_presets.theme(kit.themes_active);
@@ -177,6 +181,7 @@ pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
         .content => try kit.content_page(ctx),
         .structure => try kit.structure(ctx),
         .images => try kit.images_page(ctx),
+        .data => try kit.data_page(ctx),
     }
     component.column_end(ctx);
 }
@@ -1346,4 +1351,37 @@ fn images_page(kit: *GalleryKit, ctx: *Context) Error!void {
     }
     _ = try images.image(ctx, @src(), .{ .loading = true });
     _ = try images.image(ctx, @src(), .{ .alt = "No preview" });
+}
+
+fn data_page(kit: *GalleryKit, ctx: *Context) Error!void {
+    const lists = @import("list.zig");
+    const rows: []const lists.Row = &.{
+        .{ .kind = .section, .label = "Navigation" },
+        .{ .label = "Files" },
+        .{ .label = "Search" },
+        .{ .label = "History", .disabled = true },
+        .{ .kind = .section, .label = "Actions" },
+        .{ .label = "Open" },
+        .{ .label = "Save" },
+        .{ .label = "Close" },
+    };
+    const options: lists.Options = .{
+        .tag = "data_list",
+        .rows = 4,
+        .mode = .multiple,
+        .sticky_headers = true,
+    };
+    const selection = &kit.data_list_selection;
+    const window = lists.list_begin(ctx, @src(), rows, selection, options) catch |err| switch (err) {
+        error.WindowFull, error.CacheFull, error.InvalidWidth, error.InvalidHeight => unreachable,
+        else => |context_error| return context_error,
+    };
+    defer lists.list_end(ctx);
+    for (window.first..window.end) |index| {
+        const slot = try lists.row_begin(ctx, &window, rows, @intCast(index), selection, options);
+        defer lists.row_end(ctx);
+        if (rows[index].kind == .item) {
+            _ = try element.label(ctx, @src(), rows[index].label, .{ .color = slot.color });
+        }
+    }
 }
