@@ -163,7 +163,7 @@ test "prompt footer: explain unavailable controls and distinguish queue, stop an
     app.timeline.turn_status = .running;
     try screen.settle();
     try expect_tip(&screen, "send", "Queue prompt for the running turn");
-    const hint = "role=small color=faint_text \"Send to queue\" tag=prompt_hint";
+    const hint = "\"Enter queues · ⌘Enter steers\" tag=prompt_hint";
     try testing.expect(std.mem.find(u8, screen.t.recorded(), hint) != null);
     try screen.t.click_tag(screen.ctx, "send");
     try screen.settle();
@@ -854,6 +854,43 @@ test "app composer: Up and Down step the history from the edge lines" {
     try screen.settle();
     try testing.expectEqualStrings("second\nline!", app.composer.text());
     try testing.expectEqual(null, app.composer.history_cursor);
+}
+
+test "app composer: recall skips automatic messages but keeps a prompt with the same text" {
+    var screen: Screen = .{};
+    try screen.init(pixels);
+    defer screen.deinit();
+    var storage: std.heap.ArenaAllocator = .init(gpa);
+    defer storage.deinit();
+    const scratch = storage.allocator();
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, scratch,
+        \\{"snapshot_seq":4,"session":{"id":"s_alpha","status":"idle","last_seq":4},"items":[
+        \\{"id":"u1","kind":"user_message","status":"completed","data":{"text":"first"}},
+        \\{"id":"u2","kind":"user_message","status":"completed",
+        \\ "data":{"text":"[ymir wake] resume work","x-ymir/notice":false}},
+        \\{"id":"u3","kind":"user_message","status":"completed",
+        \\ "data":{"text":"[ymir wake] resume work","x-ymir/notice":true}},
+        \\{"id":"u4","kind":"user_message","status":"completed",
+        \\ "data":{"text":"Checked","x-ymir/notice":true}}]}
+    , .{});
+    const app = &screen.app;
+    try app.timeline.load(scratch, snapshot);
+    try testing.expect(!app.timeline.row(1).automatic);
+    try testing.expect(app.timeline.row(2).automatic);
+    try testing.expectEqualStrings("Checked", app.timeline.row(3).body);
+    try screen.t.write_text("draft");
+    try screen.t.press_key(.up, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("[ymir wake] resume work", app.composer.text());
+    try screen.t.press_key(.up, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("first", app.composer.text());
+    try screen.t.press_key(.down, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("[ymir wake] resume work", app.composer.text());
+    try screen.t.press_key(.down, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("draft", app.composer.text());
 }
 
 test "app composer: each session keeps its draft when another one opens" {
