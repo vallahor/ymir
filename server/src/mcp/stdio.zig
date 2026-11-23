@@ -8,10 +8,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
-const loop_module = @import("../loop/loop.zig");
-const Loop = loop_module.Loop;
-const Event = loop_module.Event;
-const Token = loop_module.Token;
+const Loop = @import("../loop/loop.zig");
+const Event = Loop.Event;
+const Token = Loop.Token;
 const process = @import("../process/root.zig");
 const Child = process.Child;
 const fd_module = @import("../loop/fd.zig");
@@ -33,7 +32,7 @@ const READ_CHUNK = 64 * 1024;
 const TOKEN_QUIT: Token = SERVERS_MAX * process.child.TOKEN_SPAN;
 
 comptime {
-    assert(TOKEN_QUIT <= loop_module.TOKEN_MAX);
+    assert(TOKEN_QUIT <= Loop.TOKEN_MAX);
 }
 
 pub const Spawn = struct {

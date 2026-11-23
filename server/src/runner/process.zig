@@ -33,7 +33,7 @@ const trust = @import("../settings/trust.zig");
 const frame = @import("../wire/frame.zig");
 const event = @import("../wire/event.zig");
 const errors = @import("../wire/errors.zig");
-const loop_module = @import("../loop/loop.zig");
+const Loop = @import("../loop/loop.zig");
 const SystemClock = @import("../clock.zig").SystemClock;
 const telemetry = @import("../telemetry.zig");
 const policy_gate = @import("../policy/gate.zig");
@@ -88,8 +88,8 @@ pub const WORKER_USAGE = "usage: ymir-server --run --worker --session RUN --cwd 
 /// The worker runner's project state folder (`<root>/.ymir/local`), set by the host.
 pub const WORKERS_DIR_ENV = "YMIR_WORKERS_DIR";
 const IS_WINDOWS = builtin.os.tag == .windows;
-const STDIN_TOKEN: loop_module.Token = 1;
-const AGENT_TOKEN: loop_module.Token = 2;
+const STDIN_TOKEN: Loop.Token = 1;
+const AGENT_TOKEN: Loop.Token = 2;
 /// While the turn waits for the agent's thread, the loop also looks again after this long, so
 /// a lost wake costs at most this delay.
 const AGENT_POLL_NS: u64 = 100 * std.time.ns_per_ms;
@@ -831,7 +831,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     try runner.write_ready();
     try out.flush();
 
-    var loop = try loop_module.Loop.init(gpa, io, system_clock.clock(), .{});
+    var loop = try Loop.init(gpa, io, system_clock.clock(), .{});
     defer loop.deinit();
     if (worker_run) |run_row| {
         models.set_wake(.{ .context = &loop, .function = wake_loop });
@@ -855,7 +855,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     // Before the loop goes: the agent's thread may still post to it.
     defer models.halt();
 
-    var events: [EVENTS_MAX]loop_module.Event = undefined;
+    var events: [EVENTS_MAX]Loop.Event = undefined;
     var ended = false;
     // Runs until the host closes stdin; each pass waits on the loop or moves the turn one step.
     while (!ended) {
@@ -916,7 +916,14 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
 
 /// A worker's one turn: `prompt` goes in as a turn of the session, the turn runs to its end,
 /// then the end line goes to `out`. Returns the exit code.
-fn worker_turn(gpa: std.mem.Allocator, runner: *Runner, loop: *loop_module.Loop, session_id: []const u8, prompt_text: []const u8, out: *std.Io.Writer) !u8 {
+fn worker_turn(
+    gpa: std.mem.Allocator,
+    runner: *Runner,
+    loop: *Loop,
+    session_id: []const u8,
+    prompt_text: []const u8,
+    out: *std.Io.Writer,
+) !u8 {
     var line: std.Io.Writer.Allocating = .init(gpa);
     defer line.deinit();
     try line.writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":");
@@ -926,7 +933,7 @@ fn worker_turn(gpa: std.mem.Allocator, runner: *Runner, loop: *loop_module.Loop,
     // An agent wrote the task: a text that only the user may send is refused.
     try line.writer.writeAll("},\"author\":{\"id\":\"" ++ runner_module.AGENT_VIA ++ "\",\"name\":\"\",\"via\":\"" ++ runner_module.AGENT_VIA ++ "\"}}}");
     try runner.handle_line(line.written());
-    var events: [EVENTS_MAX]loop_module.Event = undefined;
+    var events: [EVENTS_MAX]Loop.Event = undefined;
     var sent: u32 = 0;
     // Each pass waits on the agent or moves the turn one step; the turn bounds the passes.
     while (runner.busy()) {
@@ -987,7 +994,7 @@ fn owner_gone() void {
 }
 
 fn wake_loop(context: ?*anyopaque) void {
-    const loop: *loop_module.Loop = @ptrCast(@alignCast(context.?));
+    const loop: *Loop = @ptrCast(@alignCast(context.?));
     // A full queue already wakes the loop; the poll timeout covers the lost token.
     loop.post(AGENT_TOKEN) catch |err| switch (err) {
         error.QueueFull => {},
@@ -2226,7 +2233,7 @@ fn drain(runner: *Runner, reader: *frame.LineReader, out: *std.Io.Writer) !void 
 /// Windows: a reader thread blocks on the handle and hands chunks over under a mutex.
 const Input = struct {
     io: std.Io,
-    loop: *loop_module.Loop,
+    loop: *Loop,
     mutex: std.Io.Mutex = .init,
     pending: std.ArrayList(u8) = .empty,
     /// Windows: signaled under the mutex when the loop takes bytes from `pending`.
@@ -2371,7 +2378,7 @@ test "runner process: a worker turn writes one usage line per model call before 
         .lock_wait_ms = 0,
     });
     defer runner.close();
-    var loop = try loop_module.Loop.init(std.testing.allocator, std.testing.io, clock.clock(), .{});
+    var loop = try Loop.init(std.testing.allocator, std.testing.io, clock.clock(), .{});
     defer loop.deinit();
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();

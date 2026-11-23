@@ -14,11 +14,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
-const loop_module = @import("../loop/loop.zig");
-const Loop = loop_module.Loop;
-const Event = loop_module.Event;
-const Token = loop_module.Token;
-const TimerId = loop_module.TimerId;
+const Loop = @import("../loop/loop.zig");
+const Event = Loop.Event;
+const Token = Loop.Token;
+const TimerId = Loop.TimerId;
 const Clock = @import("../clock.zig").Clock;
 
 const IS_WINDOWS = builtin.os.tag == .windows;
@@ -158,7 +157,7 @@ pub const Child = struct {
     /// Starts the program. Never fails: a start that cannot happen sets `end` to
     /// `failed_start`. The child must not move until `deinit`; the loop must outlive it.
     pub fn start(self: *Child, gpa: std.mem.Allocator, loop: *Loop, options: Options, token_base: Token) void {
-        assert(token_base + TOKEN_SPAN - 1 <= loop_module.TOKEN_MAX);
+        assert(token_base + TOKEN_SPAN - 1 <= Loop.TOKEN_MAX);
         self.* = .{
             .gpa = gpa,
             .loop = loop,

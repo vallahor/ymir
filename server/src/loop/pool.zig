@@ -5,9 +5,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const loop_module = @import("loop.zig");
-const Loop = loop_module.Loop;
-const Token = loop_module.Token;
+const Loop = @import("loop.zig");
+const Token = Loop.Token;
 
 pub const THREADS_MAX = 64;
 
@@ -30,7 +29,7 @@ pub const Pool = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     loop: *Loop,
-    signal_id: loop_module.SignalId,
+    signal_id: Loop.SignalId,
     /// The tasks; each runs jobs from the queue until it is empty.
     group: std.Io.Group = .init,
     tasks_max: u32,
@@ -308,12 +307,12 @@ test "loop pool: jobs run in pool tasks and their tokens come back to the loop" 
     try testing.expectError(error.QueueFull, pool.submit(.{ .run = Square.run, .context = &dummy, .token = 99 }));
 
     var seen: u32 = 0;
-    var events: [4]loop_module.Event = undefined;
+    var events: [4]Loop.Event = undefined;
     var tokens: [3]Token = undefined;
     var rounds: u32 = 0;
     while (seen != 0xff and rounds < 100) : (rounds += 1) {
         for (try loop.wait(&events, 5 * std.time.ns_per_s)) |ev| {
-            try testing.expectEqual(loop_module.Event.Kind.signal, ev.kind);
+            try testing.expectEqual(Loop.Event.Kind.signal, ev.kind);
             try testing.expectEqual(@as(Token, 100), ev.token);
             for (pool.take_done(&tokens)) |token| seen |= @as(u32, 1) << @intCast(token);
         }
