@@ -3,6 +3,7 @@ const std = @import("std");
 const Rgba = @import("ymui").command.Rgba;
 const Rect = @import("paint.zig").PixelRect;
 const Area = @import("font.zig").Area;
+const ScrollCache = @import("scroll.zig").Cache;
 
 pub const OPS_MAX = 32 * 1024;
 const EMPTY: Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 };
@@ -92,7 +93,7 @@ pub const List = struct {
 
     /// [first, end) contains only primitives painted inside the hint's balanced clip.
     /// A uniform opaque base can move; a foreground fill cannot, even when opaque.
-    pub fn scroll_cells(list: *const List, cells: anytype, first: u32, end: u32) void {
+    pub fn scroll_cells(list: *const List, cells: *ScrollCache, first: u32, end: u32) void {
         std.debug.assert(!list.overflow);
         const s = list.storage;
         for (s.ink[0..list.op_count], 0..) |ink, i| {
