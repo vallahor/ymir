@@ -146,6 +146,11 @@ pub const toggles = @import("toggle.zig");
 pub const toggle_button = toggles.toggle_button;
 pub const toggle_group = toggles.toggle_group;
 pub const tag = badges.tag;
+pub const shimmer = @import("shimmer.zig");
+pub const shimmer_text = shimmer.shimmer_text;
+pub const shimmer_box = shimmer.shimmer_box;
+pub const skeletons = @import("skeleton.zig");
+pub const skeleton = skeletons.skeleton;
 
 test {
     std.testing.refAllDecls(@This());
@@ -181,4 +186,6 @@ test {
     _ = @import("attachment_test.zig");
     _ = @import("image_test.zig");
     _ = @import("toggle_test.zig");
+    _ = @import("shimmer_test.zig");
+    _ = @import("skeleton_test.zig");
 }
