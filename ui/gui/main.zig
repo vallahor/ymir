@@ -52,7 +52,7 @@ const USAGE =
     \\       ymir --conformance [--size WxH] [--scale N]
     \\       ymir --diff A B [--out FILE] [--tolerance N] [--changed-max N]
     \\       ymir --headless SCRIPT [-c | --new | --session ID] [--fixture FILE] [DISPLAY] [FOLDER]
-    \\-c: open the most recent session in FOLDER, if one exists.
+    \\-c, --continue: open the most recent session in FOLDER, if one exists.
     \\DISPLAY: [--reduce-motion] [--hover-fades] [--font-scale PERCENT]
     \\
 ;
@@ -182,7 +182,7 @@ const flag_names = std.StaticStringMap(Flag).initComptime(.{
     .{ "--session", .session },
 });
 
-const SessionFlag = enum { @"-c", @"--new" };
+const SessionFlag = enum { @"-c", @"--continue", @"--new" };
 
 /// The arguments after the program name.
 fn options_of(args: []const []const u8) error{Usage}!Arguments {
@@ -259,7 +259,7 @@ fn options_of(args: []const []const u8) error{Usage}!Arguments {
             index += values;
         } else if (std.meta.stringToEnum(SessionFlag, arg)) |session_flag| {
             try options.set_startup(switch (session_flag) {
-                .@"-c" => .continue_last,
+                .@"-c", .@"--continue" => .continue_last,
                 .@"--new" => .fresh,
             });
         } else if (std.mem.eql(u8, arg, "--metrics")) {
