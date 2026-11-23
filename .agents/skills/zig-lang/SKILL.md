@@ -59,16 +59,17 @@ read the std source, not memory: `$(zig env | grep lib_dir)`/std. The examples a
 
 ## Wrong (old Zig) → right (0.17.1)
 
-† marks a deprecated form that still compiles; the other old forms are compile errors. The
-0.17.1 forms are compiled in probe and stdx 1 to 3.
+† marks an old form that still compiles (deprecated in the std, or the managed form of a
+container); the other old forms are compile errors. The 0.17.1 forms are compiled in probe
+and stdx 1 to 3.
 
 | Old | 0.17.1 |
 |---|---|
 | `std.ArrayList(T).init(gpa)` | `var l: std.ArrayList(T) = .empty;` (no stored allocator) |
 | `l.append(x)`, `l.deinit()` | `try l.append(gpa, x)`, `l.deinit(gpa)`: allocator per call |
-| `std.AutoHashMap(K, V).init(gpa)` † | `std.AutoHashMapUnmanaged(K, V) = .empty`, `put(gpa, k, v)` |
-| `AutoArrayHashMapUnmanaged`, `StaticBitSet` † | `std.array_hash_map.Auto(K, V)`, `std.bit_set.Static(n)` |
-| `PriorityQueue.init(gpa, ctx)`, `add` | `= .empty`, `push(gpa, x)`, `pop()`: the least item first |
+| `AutoHashMap(K, V).init(gpa)` † | `std.AutoHashMapUnmanaged(K, V) = .empty`, `put(gpa, k, v)` |
+| `AutoArrayHashMapUnmanaged`, `StaticBitSet` † | `std.array_hash_map.Auto`, `std.bit_set.Static` |
+| `PriorityQueue.init(gpa, ctx)`, `add` | `= .empty`, `push(gpa, x)`, `pop()`: least item first |
 | `std.fifo.LinearFifo` | `std.Deque(T) = .empty`, `pushBack(gpa, x)`, `popFront()` |
 | `std.BoundedArray` | `std.ArrayList(T).initBuffer(&buffer)` + `appendAssumeCapacity` |
 | `std.io.getStdOut().writer()` | `std.Io.File.stdout().writer(io, &buffer)`, then `&w.interface` |
@@ -81,21 +82,22 @@ read the std source, not memory: `$(zig env | grep lib_dir)`/std. The examples a
 | `std.Thread.sleep(ns)` | `try io.sleep(.fromMilliseconds(1), .awake)` |
 | `std.net`, `crypto.random` | `std.Io.net` (needs `io`); `io.random(&b)`, `io.randomSecure(&b)` |
 | `@setCold(true)` | `@branchHint(.cold)` as the first statement of the block |
-| `GeneralPurposeAllocator`, `DebugAllocator` † | `init.gpa` (main); `std.heap.SafeAllocator` |
+| `DebugAllocator` †, `GeneralPurposeAllocator` | `init.gpa` (main); `std.heap.SafeAllocator` |
 | `argsAlloc`, `getenv` | `init.minimal.args.toSlice(arena)`, `init.environ_map.get(k)` |
 | `builtin.mode == .Debug` (compile error) | `.debug`, `.safe`, `.fast`, `.small` |
 | `@Type(.{ .int = ... })` | `@Int(.unsigned, 12)`, `@Struct`, `@Union`, `@Enum`, `@Tuple` |
-| `@typeInfo(T).Struct.fields`, `std.meta.fields` | `.@"struct".field_names`, `.field_types`, `.field_attrs` |
+| `.@"struct".fields`, `meta.fields` | `.@"struct".field_names`, `.field_types`, `.field_attrs` |
 | `std.builtin.Type` † | `std.lang.Type`: parallel slices per field (comptime.md section 3) |
-| `@intFromEnum`, `@enumFromInt` † | `@backingInt(e)`, `@fromBackingInt(n)` (also packed structs) |
-| `std.mem.indexOf*` | `std.mem.find`, `findScalar`, `findLast`, `findPos`, `findAny` |
+| `@intFromEnum`, `@enumFromInt` † | `@backingInt(e)`, `@fromBackingInt(n)` (packed structs too) |
+| `[_]u8{0} ** n`, `"ab" ** 3` | `@splat(0)` with a result type: `**` is removed, `++` stays |
+| `std.mem.indexOf*` † | `std.mem.find`, `findScalar`, `findLast`, `findPos`, `findAny` |
 | `std.mem.copyForwards`, `copyBackwards` † | `@memmove(dest, source)`: the regions may overlap |
 | `std.fmt.bufPrint`, `allocPrint` † | `std.mem.print(&buf, fmt, args)`, `gpa.print(fmt, args)` |
-| `gpa.dupeZ(u8, s)` | `gpa.dupeSentinel(u8, s, 0)`; `std.mem.printSentinel(&buf, fmt, args, 0)` |
-| `testing.refAllDeclsRecursive(@This())` | `std.testing.refAllDecls(@This())` in each file with tests |
+| `dupeZ(u8, s)`, `bufPrintZ` | `gpa.dupeSentinel(u8, s, 0)`, `std.mem.printSentinel(&b, f, a, 0)` |
+| `refAllDeclsRecursive(@This())` | `std.testing.refAllDecls(@This())` in each file with tests |
 | `format(self, fmt, opts, w)` | `fn format(self: T, w: *std.Io.Writer) std.Io.Writer.Error!void` |
 | `usingnamespace`, `async`/`await` | removed: re-export each decl; use `io.async`, `Io.Group` |
-| `var n: usize = undefined; n += 1;` | `var n: usize = 0;` (it compiles, but the read is illegal behavior) |
+| `var n: u32 = undefined; n += 1;` | `var n: u32 = 0;` (compiles; the read is illegal behavior) |
 
 ## main and Io
 

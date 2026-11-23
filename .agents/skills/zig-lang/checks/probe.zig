@@ -234,3 +234,24 @@ test "io sleep, random, branchHint (SKILL.md table rows)" {
         @branchHint(.cold);
     }
 }
+
+test "find, path per OS form, @Tuple, @splat for `**` (SKILL.md table rows)" {
+    const gpa = std.testing.allocator;
+    try std.testing.expectEqual(4, std.mem.findLast(u8, "ab ab", "b"));
+    try std.testing.expectEqual(3, std.mem.findPos(u8, "ab ab", 1, "ab"));
+    try std.testing.expectEqual(2, std.mem.findAny(u8, "ab ab", " ,"));
+    const posix = try std.fs.path.resolveAllocPosix(gpa, &.{ "/a/b", "../c" });
+    defer gpa.free(posix);
+    try std.testing.expectEqualStrings("/a/c", posix);
+    const windows = try std.fs.path.resolveAllocWindows(gpa, &.{ "C:\\a\\b", "..\\c" });
+    defer gpa.free(windows);
+    try std.testing.expectEqualStrings("C:\\a\\c", windows);
+    try std.testing.expect(std.fs.path.isAbsoluteWindows("C:\\a"));
+    try std.testing.expectEqualStrings("/a", std.fs.path.dirnamePosix("/a/b").?);
+    const Pair = @Tuple(&.{ u8, bool });
+    const pair: Pair = .{ 1, true };
+    try std.testing.expect(pair[1]);
+    const zeros: [4]u8 = @splat(0); // `[_]u8{0} ** 4` is a compile error: `**` is removed
+    try std.testing.expectEqualStrings("\x00\x00\x00\x00", &zeros);
+    _ = std.Io.Dir.cwd();
+}
