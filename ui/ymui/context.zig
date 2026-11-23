@@ -480,6 +480,7 @@ pub const Context = struct {
         element.user_data = encode(index);
         // Clay emits the custom face before its children. Carry the index, not a data pointer.
         if (data.composer_hill != null) element.custom.custom_data = element.user_data;
+        if (data.image != null) element.image.image_data = element.user_data;
         const clay_id = id.clay_id();
         clay.Clay__OpenElementWithId(.{ .id = clay_id.id, .base_id = clay_id.id });
         clay.Clay__ConfigureOpenElementPtr(&element);
@@ -1352,6 +1353,15 @@ test "surface pairing: equal sibling bounds do not join owners or clip scopes" {
     }
 }
 
+fn image_data(ctx: *const Context, render: clay.ImageRenderData) command.Image {
+    // Clay carries an encoded frame index, never a pointer to an image or its bytes.
+    const encoded = @intFromPtr(render.image_data);
+    if (encoded > 0 and encoded <= ctx.data.items.len) {
+        if (ctx.data.items[encoded - 1].image) |image| return image;
+    }
+    return .{ .color = rgba(render.background_color) };
+}
+
 fn convert(ctx: *const Context, source: *const clay.RenderCommand) ?Command {
     const index = decode(source.user_data);
     const data: UserData = if (index == .none) .{} else ctx.data.items[@backingInt(index)];
@@ -1385,7 +1395,7 @@ fn convert(ctx: *const Context, source: *const clay.RenderCommand) ?Command {
             .text = ctx.span_of(render.text.string_contents),
             .color = theme.text_rgba(data.color, data.code),
         } },
-        .image => .{ .image = .{ .color = rgba(render.image.background_color) } },
+        .image => .{ .image = image_data(ctx, render.image) },
         .scissor_start => .{ .scissor_start = .{
             .horizontal = render.clip.horizontal,
             .vertical = render.clip.vertical,

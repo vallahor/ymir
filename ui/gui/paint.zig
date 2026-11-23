@@ -12,6 +12,7 @@ const popup_shadow = @import("popup_shadow.zig");
 const ymui = @import("ymui");
 const font = @import("font.zig");
 const raster = @import("raster.zig");
+pub const ImageStore = @import("image_store.zig");
 
 const assert = std.debug.assert;
 const Frame = ymui.Frame;
@@ -205,7 +206,30 @@ pub const Resources = struct {
     atlas: *font.Atlas,
     /// Counts the missing-glyph boxes (tofu) drawn, when set: a check of the fonts.
     notdef_drawn: ?*u32 = null,
+    images: ?Images = null,
 };
+
+/// One store borrowed during paint. Backends resolve and consume images synchronously.
+pub const Images = struct { store: *ImageStore, gpa: std.mem.Allocator };
+
+/// Convert a normalized crop into source pixels. An empty or non-finite crop cannot draw.
+pub fn source_rect(size: ImageStore.Dimensions, uv: Rect) ?Rect {
+    if (!std.math.isFinite(uv.x) or !std.math.isFinite(uv.y)) return null;
+    if (!std.math.isFinite(uv.width) or !std.math.isFinite(uv.height)) return null;
+    const width: f32 = @floatFromInt(size.width);
+    const height: f32 = @floatFromInt(size.height);
+    const left = std.math.clamp(uv.x, 0, 1);
+    const top = std.math.clamp(uv.y, 0, 1);
+    const right = std.math.clamp(uv.x + uv.width, 0, 1);
+    const bottom = std.math.clamp(uv.y + uv.height, 0, 1);
+    if (right <= left or bottom <= top) return null;
+    return .{
+        .x = left * width,
+        .y = top * height,
+        .width = (right - left) * width,
+        .height = (bottom - top) * height,
+    };
+}
 
 /// Paints `frame` and its caret on `backend`, which has `fill(PixelRect, Rgba)`,
 /// `clip(?PixelRect)`, `upload(*const font.Atlas, font.Area)` (the atlas area changed),
@@ -715,11 +739,21 @@ pub fn Painter(comptime Backend: type) type {
             return atlas.store_canvas_tile(key, tile.width, tile.height, alpha);
         }
 
-        /// No images yet: the box shows its color.
-        pub fn image(p: *P, _: *const Frame, command: *const Command, payload: anytype) Error!void {
+        pub fn image(
+            p: *P,
+            _: *const Frame,
+            command: *const Command,
+            payload: ymui.command.Image,
+        ) Error!void {
             const rect = pixel_rect(command.box, p.scale.density);
-            if (rect.is_empty() or payload.color.a == 0) return;
-            try p.backend.fill(rect, payload.color);
+            if (rect.is_empty()) return;
+            if (p.depth > 0 and rect.intersect(p.clips[p.depth - 1]).is_empty()) return;
+            if (@hasDecl(Backend, "draw_source")) {
+                if (p.resources.images) |images| if (payload.source) |source| {
+                    if (try p.backend.draw_source(images, source, payload.uv, rect)) return;
+                };
+            }
+            if (payload.color.a != 0) try p.backend.fill(rect, payload.color);
         }
 
         fn composer_hill(p: *P, box: Rect, hill: ymui.command.ComposerHill) Error!void {
