@@ -4023,9 +4023,19 @@ test "agent history log: fold scaling survives a restart for threshold and compa
         defer testing.allocator.free(reopened);
         try testing.expectEqualStrings(live, reopened);
         try testing.expectEqual(uninterrupted.rows.items.len, restarted.rows.items.len);
-        for (uninterrupted.rows.items, restarted.rows.items) |left, right| {
+        const last = uninterrupted.rows.items.len - 1;
+        for (uninterrupted.rows.items[0..last], restarted.rows.items[0..last]) |left, right| {
             try testing.expectEqualStrings(left, right);
         }
+        // The final request rewrites a held pin or makes a new pin after a restart.
+        const live_head, const live_tail = std.mem.cut(
+            u8, uninterrupted.rows.items[last], ",\"cacheWhy\":\"rewrite\"",
+        ) orelse return error.TestUnexpectedResult;
+        const reopened_head, const reopened_tail = std.mem.cut(
+            u8, restarted.rows.items[last], ",\"cacheWhy\":\"new\"",
+        ) orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(live_head, reopened_head);
+        try testing.expectEqualStrings(live_tail, reopened_tail);
     }
 }
 
