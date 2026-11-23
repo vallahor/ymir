@@ -275,27 +275,40 @@ pub fn Painter(comptime Backend: type) type {
             command: *const Command,
             payload: anytype,
         ) Error!void {
-            if (command.surface_distance == 0) return p.fill_shape(command.box, payload);
-            const index = @divExact(@intFromPtr(command) - @intFromPtr(frame.commands.ptr), @sizeOf(Command));
+            const d = p.scale.density;
+            const box = command.box;
+            const rect = pixel_rect(box, d);
+            if (command.surface_distance == 0) return p.fill_shape(box, rect, payload);
+            const offset = @intFromPtr(command) - @intFromPtr(frame.commands.ptr);
+            const index = @divExact(offset, @sizeOf(Command));
             const stroke = frame.commands[index + command.surface_distance].kind.border;
             var outer = payload;
             outer.color = stroke.color;
-            try p.fill_shape(command.box, outer);
-            const inset: f32 = @floatFromInt(stroke.width.left);
+            try p.fill_shape(box, rect, outer);
+            const b = band(stroke.width.left, d, is_hairline(frame, command));
+            const inset = @as(f32, @floatFromInt(b)) / d;
             var inner = payload;
             inner.radius = @max(0, payload.radius - inset);
             inner.join_radius = 0;
-            const box = command.box;
             try p.fill_shape(.{
                 .x = box.x + inset,
                 .y = box.y + inset,
                 .width = box.width - 2 * inset,
                 .height = box.height - 2 * inset,
+            }, .{
+                .x = rect.x + b,
+                .y = rect.y + b,
+                .width = rect.width - 2 * b,
+                .height = rect.height - 2 * b,
             }, inner);
         }
 
-        fn fill_shape(p: *P, box: Rect, payload: @FieldType(Command.Kind, "rectangle")) Error!void {
-            const rect = pixel_rect(box, p.scale.density);
+        fn fill_shape(
+            p: *P,
+            box: Rect,
+            rect: PixelRect,
+            payload: @FieldType(Command.Kind, "rectangle"),
+        ) Error!void {
             if (rect.is_empty() or payload.color.a == 0) return;
             const radius = corner_pixels(payload.radius, box, rect, p.scale.density);
             if (radius == 0) return p.backend.fill(rect, payload.color);
@@ -355,7 +368,7 @@ pub fn Painter(comptime Backend: type) type {
         /// the corners even on a box narrower than its borders, so no pixel blends twice.
         pub fn border(
             p: *P,
-            _: *const Frame,
+            frame: *const Frame,
             command: *const Command,
             payload: anytype,
         ) Error!void {
@@ -364,10 +377,11 @@ pub fn Painter(comptime Backend: type) type {
             if (box.is_empty()) return;
             const w = payload.width;
             const d = p.scale.density;
-            const top = @min(box.height, band(w.top, d));
-            const bottom = @min(box.height - top, band(w.bottom, d));
-            const left = @min(box.width, band(w.left, d));
-            const right = @min(box.width - left, band(w.right, d));
+            const physical = is_hairline(frame, command);
+            const top = @min(box.height, band(w.top, d, physical));
+            const bottom = @min(box.height - top, band(w.bottom, d, physical));
+            const left = @min(box.width, band(w.left, d, physical));
+            const right = @min(box.width - left, band(w.right, d, physical));
             const middle = box.height - top - bottom;
             const strips = [_]PixelRect{
                 .{ .x = box.x, .y = box.y, .width = box.width, .height = top },
@@ -690,8 +704,14 @@ pub fn Painter(comptime Backend: type) type {
     };
 }
 
-/// A border side in physical pixels: at least one pixel when the side has a width.
-fn band(width: u16, density: f32) i32 {
+fn is_hairline(frame: *const Frame, command: *const Command) bool {
+    const data = frame.user_data(command) orelse return false;
+    return data.border == .hairline;
+}
+
+/// A hairline occupies one device pixel at every density. Other widths are logical.
+fn band(width: u16, density: f32, physical: bool) i32 {
     if (width == 0) return 0;
+    if (physical) return 1;
     return @max(1, to_pixel(@floatFromInt(width), density));
 }
