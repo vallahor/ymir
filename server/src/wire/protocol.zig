@@ -2,6 +2,7 @@
 //! Member order is wire order: the codec writes members in declaration order.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const codec = @import("codec.zig");
 const methods = @import("methods.zig");
 const frame = @import("frame.zig");
@@ -1656,7 +1657,8 @@ pub const MethodTypes = struct {
     result: ?type,
 };
 
-fn types(name: []const u8, comptime Params: type, comptime Result: ?type) MethodTypes {
+fn types(comptime name: []const u8, comptime Params: type, comptime Result: ?type) MethodTypes {
+    comptime assert(name.len > 0);
     return .{ .name = name, .params = Params, .result = Result };
 }
 

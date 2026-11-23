@@ -75,6 +75,9 @@ pub const wire = struct {
     pub const event = @import("wire/event.zig");
     pub const envelope = @import("wire/envelope.zig");
 };
+comptime {
+    @import("std").debug.assert(wire.frame.OUTPUT_BYTES_MAX > wire.frame.MESSAGE_BYTES_MAX);
+}
 pub const script = @import("script.zig");
 /// The policy: actions, rules, layers, the floor, the check and the audit log.
 pub const policy = @import("policy/root.zig");

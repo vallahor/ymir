@@ -9,6 +9,7 @@
 const Focus = @This();
 
 const std = @import("std");
+const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const notes = @import("notes.zig");
 
@@ -128,7 +129,9 @@ pub fn anchor_of(
             }
         }
     }
-    return clip_utf8(text, ANCHOR_MAX);
+    const anchor = clip_utf8(text, ANCHOR_MAX);
+    assert(anchor.len <= ANCHOR_MAX);
+    return anchor;
 }
 
 /// The longest head of `text` within `max` bytes that does not split a UTF-8 sequence.
@@ -136,6 +139,7 @@ fn clip_utf8(text: []const u8, max: usize) []const u8 {
     if (text.len <= max) return text;
     var n = max;
     while (n > 0 and text[n] & 0xC0 == 0x80) n -= 1;
+    assert(n <= max);
     return text[0..n];
 }
 
@@ -477,7 +481,8 @@ fn round_edit(
         if (std.mem.startsWith(u8, key.*, rel)) try drop.append(arena, key.*);
     }
     for (drop.items) |key| {
-        _ = focus.reads.remove(key);
+        const removed = focus.reads.remove(key);
+        assert(removed);
         focus.gpa.free(key);
     }
 }
@@ -574,7 +579,9 @@ fn add_path(gpa: Allocator, list: *std.ArrayList([]const u8), path: []const u8) 
         if (std.mem.eql(u8, item, path)) return;
     }
     try list.ensureUnusedCapacity(gpa, 1);
+    assert(list.items.len < list.capacity);
     list.appendAssumeCapacity(try gpa.dupe(u8, path));
+    assert(list.items.len <= PATHS_MAX);
 }
 
 // ---- tests --------------------------------------------------------------------------------

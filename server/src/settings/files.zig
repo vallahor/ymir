@@ -98,6 +98,8 @@ pub fn parse_members(arena: std.mem.Allocator, text: []const u8) std.mem.Allocat
         };
         member.* = .{ .key = key, .value = compact_value };
     }
+    assert(members.len == object.count());
+    assert(members.len <= layers.MEMBERS_MAX);
     return .{ .members = members };
 }
 
@@ -300,6 +302,8 @@ pub fn build(arena: std.mem.Allocator, raw: Raw, files: Files, tree: layers.Tree
         try rejected.appendSlice(arena, errors.items[refused_start..]);
         stack.set(layer, values);
     }
+    assert(rejected.items.len <= errors.items.len);
+    assert(!broken.contains(.default));
     return .{
         .stack = stack,
         .errors = try errors.toOwnedSlice(arena),
@@ -466,7 +470,9 @@ fn write_pretty(w: *std.Io.Writer, document: *const Document, level: u32) codec.
     // Each pass writes one child or closes one container; the node count bounds the loop.
     var pass: usize = 0;
     while (depth > 0 and pass <= document.nodes.len * 2) : (pass += 1) {
+        assert(depth <= stack.len);
         const frame = &stack[depth - 1];
+        assert(frame.next <= document.len(frame.node));
         const object = document.tag(frame.node) == .object;
         if (frame.next == document.len(frame.node)) {
             try new_line(w, level + depth - 1);
@@ -490,6 +496,7 @@ fn write_pretty(w: *std.Io.Writer, document: *const Document, level: u32) codec.
             depth += 1;
         }
     }
+    assert(depth == 0);
 }
 
 fn new_line(w: *std.Io.Writer, level: u32) std.Io.Writer.Error!void {

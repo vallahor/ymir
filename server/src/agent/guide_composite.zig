@@ -167,6 +167,8 @@ fn c1_fill(state: *const State, arena: Allocator, options: Options) error{OutOfM
         ats[count] = loc.line;
         count += 1;
     }
+    assert(count <= olds.len);
+    assert(count <= ats.len);
     var edit: Writer.Allocating = .init(arena);
     const w = &edit.writer;
     switch (count) {
@@ -186,6 +188,7 @@ fn c1_fill(state: *const State, arena: Allocator, options: Options) error{OutOfM
         first = std.mem.min(u64, ats[0..count]);
         last = std.mem.max(u64, ats[0..count]);
     }
+    assert(first <= last);
     const start = if (first > 5) first - 5 else 1;
     const offset = if (first > 0) try arena.print("{d}", .{start}) else "<first failing line - 5>";
     const limit: u64 = if (first > 0) @max(last - start + 6, C1_READ) else C1_READ;
@@ -332,6 +335,7 @@ fn write_packages(w: *Writer, state: *const State, rest: []const u8) Writer.Erro
         if (written > 0) try w.writeAll(", ");
         try quote(w, folder);
         written += 1;
+        assert(written <= index + 1);
     }
     try w.print("}}{s}}}", .{rest});
 }

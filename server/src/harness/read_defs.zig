@@ -122,6 +122,8 @@ fn entries_of(arena: Allocator, shown: []const u8, defs: []const Def, source: u3
     var stack: [DEPTH_MAX]u32 = undefined;
     var depth: u32 = 0;
     for (defs, out, 0..) |d, *entry, index| {
+        assert(depth <= stack.len);
+        if (depth > 0) assert(stack[depth - 1] < index);
         while (depth > 0) {
             const top = defs[stack[depth - 1]];
             if (top.first <= d.first and d.last <= top.last) break;
@@ -569,6 +571,8 @@ fn answer(
         }
     }
     const caller_list: ?Callers = if (callers and picks.items.len == 1) try find_callers(arena, context, finder, picks.items[0].entry.name) else null;
+    if (caller_list != null) assert(picks.items.len == 1);
+    assert(picks.items.len + many.items.len + missing.items.len <= names.len);
     if (structured) return answer_json(arena, sources, all, picks.items, many.items, missing.items, caller_list);
 
     var out: Io.Writer.Allocating = .init(arena);
@@ -596,6 +600,7 @@ fn write_body(w: *Writer, source: Source, pick: Pick, budget: usize) Writer.Erro
         used += length;
         last += 1;
     }
+    if (last >= first) assert(last <= end);
     var line = first;
     while (line <= last) : (line += 1) {
         const text = std.mem.trimEnd(u8, source.lines[line - 1], "\r");

@@ -2,6 +2,7 @@
 //! JSON in, a text and its details (JSON) out. The runner's coordination serves them over the
 //! project's project.db, so a worker and its session see the same lessons and index.
 const std = @import("std");
+const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const lesson = @import("lesson.zig");
@@ -91,6 +92,8 @@ fn bool_of(args: ObjectMap, key: []const u8) bool {
 
 /// A positive `limit` up to `max`; else `default`.
 fn limit_of(args: ObjectMap, default: u32, max: u32) u32 {
+    assert(default <= max);
+    assert(max > 0);
     const n = int_of(args, "limit");
     if (n <= 0) return default;
     return @intCast(@min(n, max));
@@ -158,6 +161,7 @@ fn project_id(place: Place) Allocator.Error!?[project.ID_LEN]u8 {
 
 /// One text line and one item per hit; "No hit for "q"." without one.
 fn write_hits(text: *std.Io.Writer, details: *std.Io.Writer, hits: []const search.Hit, query: []const u8) std.Io.Writer.Error!void {
+    assert(text != details);
     try details.writeAll("{\"items\":[");
     for (hits, 0..) |hit, i| {
         if (i > 0) try details.writeByte(',');
@@ -228,6 +232,7 @@ fn capped(arena: Allocator, text: []const u8, id: i64) Allocator.Error![]const u
     if (text.len <= lesson.CAP * 2) return text;
     var end: usize = lesson.CAP;
     while (end > 0 and (text[end] & 0xc0) == 0x80) end -= 1;
+    assert(end <= lesson.CAP);
     return arena.print("{s}\n… (cut at {d} bytes; lessons{{id={d}, full=true}} gives the file)", .{ text[0..end], lesson.CAP, id });
 }
 

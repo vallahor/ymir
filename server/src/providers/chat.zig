@@ -227,6 +227,7 @@ fn write_assistant(w: *Writer, message: types.Message, glm: bool) Writer.Error!v
         try w.writeAll("}}");
         calls += 1;
     }
+    assert(calls <= message.blocks.len);
     if (calls > 0) try w.writeByte(']');
     try w.writeByte('}');
 }
@@ -263,7 +264,11 @@ fn flush_images(w: *Writer, count: *u32, request: *const Request, pending: *std.
     try w.writeAll("{\"role\":\"user\",\"content\":[");
     for (pending.items, 0..) |item, index| {
         if (index > 0) try w.writeByte(',');
-        const result = request.messages[item.message].blocks[item.block].tool_result;
+        assert(item.message < request.messages.len);
+        const blocks = request.messages[item.message].blocks;
+        assert(item.block < blocks.len);
+        assert(blocks[item.block] == .tool_result);
+        const result = blocks[item.block].tool_result;
         try w.writeAll("{\"type\":\"text\",\"text\":\"Image output of tool call ");
         try codec.write_string_inner(w, result.call_id);
         try w.writeAll(":\"}");

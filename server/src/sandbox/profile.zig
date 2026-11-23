@@ -155,6 +155,7 @@ pub fn in_tree(path: []const u8, tree: []const u8) bool {
     if (!std.mem.startsWith(u8, path, tree)) return false;
     if (path.len == tree.len) return true;
     if (tree.len > 0 and tree[tree.len - 1] == SEPARATOR) return true;
+    assert(tree.len < path.len);
     return path[tree.len] == SEPARATOR or path[tree.len] == '/';
 }
 
@@ -295,6 +296,8 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
         .limits = inputs.limits,
         .env_allow = inputs.env_allow,
     };
+    assert(profile.write_roots.len <= LIST_MAX);
+    assert(profile.deny.len <= LIST_MAX);
     var raw: std.ArrayList([]const u8) = .empty;
     for (inputs.hide) |item| try raw.append(arena, item.path);
     for (inputs.rules) |rule| {
@@ -422,6 +425,7 @@ pub fn real_path_lenient(arena: std.mem.Allocator, io: std.Io, path: []const u8)
     var depth: u32 = 0;
     while (depth < DEPTH_MAX) : (depth += 1) {
         if (paths.real_path(arena, io, head)) |real| {
+            assert(head.len <= path.len);
             const rest = std.mem.trimStart(u8, path[head.len..], "/\\");
             if (rest.len == 0) return real;
             return std.fs.path.join(arena, &.{ real, rest });

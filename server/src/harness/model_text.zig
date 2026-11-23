@@ -125,6 +125,7 @@ pub fn grep(w: *Writer, pattern: []const u8, total: u64, files: u64, hits: []con
         if (index == 0 or !std.mem.eql(u8, hits[index - 1].path, hit.path)) {
             var count: usize = 1;
             while (index + count < hits.len and std.mem.eql(u8, hits[index + count].path, hit.path)) count += 1;
+            assert(count <= hits.len - index);
             try key(w, hit.path);
             try w.print("[{d}]", .{count});
             if (index == 0) {
@@ -184,6 +185,8 @@ pub fn find(w: *Writer, scratch: std.mem.Allocator, paths: []const []const u8, t
         while (end < paths.len and std.mem.eql(u8, folder_of(paths[end]), folder)) : (end += 1) {
             try names.append(scratch, paths[end][folder.len..]);
         }
+        assert(end > start);
+        assert(names.items.len == end - start);
         var label: Writer.Allocating = .init(scratch);
         defer label.deinit();
         try key(&label.writer, if (folder.len == 0) "./" else folder);
@@ -212,6 +215,7 @@ pub fn ls(w: *Writer, scratch: std.mem.Allocator, entries: []const Entry, total:
     var files: std.ArrayList([]const u8) = .empty;
     defer files.deinit(scratch);
     for (entries) |entry| try (if (entry.folder) &folders else &files).append(scratch, entry.name);
+    assert(folders.items.len + files.items.len == entries.len);
     if (folders.items.len > 0) try inline_array(w, "dirs", folders.items);
     if (files.items.len > 0) try inline_array(w, "files", files.items);
     if (entries.len == 0) try w.writeAll("(empty)");
@@ -262,6 +266,8 @@ pub fn clean(arena: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!Cle
             }
         }
     }
+    assert(index == bytes.len);
+    assert(bad <= index);
     return .{ .text = out.items, .binary = nul or bad * 4 > bytes.len };
 }
 
@@ -286,6 +292,8 @@ fn is_clean(bytes: []const u8) bool {
 /// The index after an escape sequence whose ESC is just before `start`: a CSI (ESC [ ... final),
 /// an OSC (ESC ] ... BEL or ESC \) or a two-byte escape.
 fn escape_end(bytes: []const u8, start: usize) usize {
+    assert(start > 0);
+    assert(start <= bytes.len);
     var index = start;
     if (index >= bytes.len) return index;
     switch (bytes[index]) {

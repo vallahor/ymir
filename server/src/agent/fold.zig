@@ -79,6 +79,8 @@ pub fn write_cut(w: *Writer, text: []const u8) Writer.Error!void {
     var tail = text.len - RESULT_CUT_CHARS;
     step = 0;
     while (step < 3 and tail < text.len and text[tail] & 0xC0 == 0x80) : (step += 1) tail += 1;
+    assert(head < tail);
+    assert(tail <= text.len);
     try w.writeAll(text[0..head]);
     try w.print("\n[... {d} bytes cut ...]\n", .{tail - head});
     try w.writeAll(text[tail..]);
@@ -268,6 +270,7 @@ pub fn codemode_cut(arena: Allocator, text: []const u8) Allocator.Error!Cut {
             current = scripts.items.len - 1;
         }
     }
+    if (current) |index| assert(index < scripts.items.len);
     try flush_code(arena, scripts.items, current, &code);
     const head = std.mem.trimEnd(u8, text[0..at], " \t\r\n");
     const rest = std.mem.trim(u8, try std.mem.concat(arena, u8, &.{ head, tail }), " \t\r\n");
@@ -364,7 +367,9 @@ fn script_cut(arena: Allocator, code: []const u8) Allocator.Error![]const u8 {
         }
         try out.print(arena, "{s}\n", .{line});
     }
+    assert(out.items.len <= room);
     try out.appendSlice(arena, CUT_MARK);
+    assert(out.items.len <= CODEMODE_SCRIPT_MAX);
     return out.items;
 }
 

@@ -172,6 +172,8 @@ fn write_tools(w: *Writer, scratch: std.mem.Allocator, request: *const Request, 
                 strict_count += 1;
             }
         }
+        assert(strict_count <= STRICT_TOOLS_MAX);
+        assert(strict_count <= index + 1);
         try w.writeAll("{\"name\":");
         try codec.write_string(w, tool.name);
         try w.writeAll(",\"description\":");
@@ -216,6 +218,8 @@ fn write_messages(w: *Writer, scratch: std.mem.Allocator, request: *const Reques
             }
         }
     }
+    assert(parts.items.len <= PARTS_MAX);
+    assert(mark_count <= marks.len);
     try w.writeAll(",\"messages\":[");
     for (turns.items, 0..) |turn, turn_index| {
         if (turn_index > 0) try w.writeByte(',');
@@ -229,6 +233,7 @@ fn write_messages(w: *Writer, scratch: std.mem.Allocator, request: *const Reques
         for (0..turn.count) |offset| {
             if (offset > 0) try w.writeByte(',');
             const part_index: u32 = turn.first + @as(u32, @intCast(offset));
+            assert(part_index < parts.items.len);
             const part = parts.items[part_index];
             const message = request.messages[part.message];
             var marked = last_turn and offset == turn.count - 1;
@@ -528,5 +533,6 @@ pub fn usage_of(doc: *const Document, usage: ?Document.Index) types.Usage {
     out.reported.output = stream.integer(doc, stream.get(doc, usage, "output_tokens")) != null;
     out.reported.cache_read = stream.integer(doc, stream.get(doc, usage, "cache_read_input_tokens")) != null;
     out.reported.cache_write = stream.integer(doc, stream.get(doc, usage, "cache_creation_input_tokens")) != null;
+    assert(out.cache_write_1h <= out.cache_write);
     return out;
 }
