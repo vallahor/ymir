@@ -318,6 +318,8 @@ pub const InputOptions = struct {
     embedded: bool = false,
     placeholder: []const u8 = "",
     disabled: bool = false,
+    /// The value is not valid: the field shows the invalid look (a form field's error).
+    invalid: bool = false,
     tab_index: u16 = 0,
     /// The undo steps of the text (Ctrl or Super with Z, and with Shift for redo). Null: no
     /// undo. A text set from outside (`TextBuffer.caret_to`) clears them.
@@ -510,6 +512,7 @@ pub fn text_input(
         .hover = hit.hovered,
         .focus = hit.focused,
         .disabled = options.disabled,
+        .invalid = options.invalid,
     });
     const height = line_height * @as(f32, @floatFromInt(options.lines)) + padding * 2;
     const box: element.BoxOptions = .{
