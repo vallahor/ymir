@@ -1089,8 +1089,10 @@ fn no_model_of(full: []const u8, found: ?ModelConfig) NoModel {
     return .no_provider;
 }
 
-/// Where a client chooses a model: the model chip under the prompt lists the models.
-const NO_MODEL_HINT = "click the model chip under the prompt and pick one.";
+/// Where a client chooses a model: the model chip under the prompt and the command palette's
+/// "Model…" list the models.
+const NO_MODEL_HINT = "click the model chip under the prompt,\n" ++
+    "or press ⌘K (Ctrl+K), type model, press Enter.";
 
 /// The failure text of a turn that no model can run: why, and the next step. `key_env`: the
 /// variable of the provider's key (`no_key`). Short lines: a client shows each line of an error
