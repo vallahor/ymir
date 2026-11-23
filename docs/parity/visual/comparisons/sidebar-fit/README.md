@@ -1,17 +1,31 @@
 # Sidebar comparison
 
-[Reference left, candidate right](pair.png) · [All 48 checks, before and after](rows.tsv) · [UI failures and pixel clusters](diagnostics.md)
+[Reference left, candidate right](pair.png) · [All 48 checks, before and after](rows.tsv) · [UI failures and
+pixel clusters](diagnostics.md)
 
-The left half is the [frozen sidebar crop](../regions/sidebar/reference.png) from `a0301b53d`. The right half is the same window of the real app after the matched-input replay at `0ce44d4`. The window is `(0, 30, 260, 870)` logical points at density 2. Each half is 520 × 1740 physical pixels. The image does not resize or recenter either half.
+The left half is the [frozen sidebar crop](../regions/sidebar/reference.png) from `a0301b53d`. The right half is
+the same window of the real app after the matched-input replay at `0ce44d4`. The window is `(0, 30, 260, 870)`
+logical points at density 2. Each half is 520 × 1740 physical pixels. The image does not resize or recenter either
+half.
 
-The sidebar went from **34 pass / 14 fail** in the [existing before receipt](../../observations/rounding/4d09f6a.txt) to **48 pass / 0 fail** on this branch. Both use oracle `bb6344e`. See the [assertion definitions](../../regions/sidebar.md) for the source of each bound. The comparison applies only to this branch and scene. Repeat the capture and geometry checks on the merged app for acceptance.
+The sidebar went from **34 pass / 14 fail** in the [existing before
+receipt](../../observations/rounding/4d09f6a.txt) to **48 pass / 0 fail** on this branch. Both use oracle
+`bb6344e`. See the [assertion definitions](../../regions/sidebar.md) for the source of each bound. The comparison
+applies only to this branch and scene. Repeat the capture and geometry checks on the merged app for acceptance.
 
 
-The four text runs (Search, project, branch and age), the session title run and weight, and all eight icon boxes now pass. The project folds, keeps the selected session and unfolds. The eye enables the filter, changes icon and restores the list. The gear opens Settings.
+The four text runs (Search, project, branch and age), the session title run and weight, and all eight icon boxes
+now pass. The project folds, keeps the selected session and unfolds. The eye enables the filter, changes icon and
+restores the list. The gear opens Settings.
 
-**Pixel result, sidebar only:** strict RGB comparison finds 904,800 changed pixels out of 904,800. With channel tolerance 16, 52,209 pixels still differ; the largest channel difference is 225. The oracle checks color roles, not exact RGB or glyph contours. For example, the plain sidebar interior differs in color. Passing the rows does not mean the two PNGs are identical.
+**Pixel result, sidebar only:** strict RGB comparison finds 904,800 changed pixels out of 904,800. With channel
+tolerance 16, 52,209 pixels still differ; the largest channel difference is 225. The oracle checks color roles, not
+exact RGB or glyph contours. For example, the plain sidebar interior differs in color. Passing the rows does not
+mean the two PNGs are identical.
 
-The frozen scene does not cover hiding a non-selected session, pinned rows, workers, a long title, folder-picker completion or Settings layout. The host does not yet supply the other projects, branches, pins or unread marks exercised by richer app fixtures.
+The frozen scene does not cover hiding a non-selected session, pinned rows, workers, a long title, folder-picker
+completion or Settings layout. The host does not yet supply the other projects, branches, pins or unread marks
+exercised by richer app fixtures.
 
 | Artifact | SHA-256 |
 |---|---|

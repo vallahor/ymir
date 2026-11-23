@@ -1,8 +1,12 @@
 # Sidebar failure attribution
 
-The base is `d56dcb0`: main `40a54ca` merged with timeline `9ccb58b` and acceptance `f994e21`, before any sidebar changes. The base run used a private git archive and the 28 exact reported names as filters. All 28 named tests failed. The runner also counted 8 passing module/import checks. The original branch run was at `30a3134`, with the same code and fixtures as `dcce850`. No full suite was run for attribution.
+The base is `d56dcb0`: main `40a54ca` merged with timeline `9ccb58b` and acceptance `f994e21`, before any sidebar
+changes. The base run used a private git archive and the 28 exact reported names as filters. All 28 named tests
+failed. The runner also counted 8 passing module/import checks. The original branch run was at `30a3134`, with the
+same code and fixtures as `dcce850`. No full suite was run for attribution.
 
-The first differing draw-list line or failing assertion is below. `Base` and `queued` specify the observed value, not the expectation. Lines refer to the frame record, not source code.
+The first differing draw-list line or failing assertion is below. `Base` and `queued` specify the observed value,
+not the expectation. Lines refer to the frame record, not source code.
 
 | # | Full test name | Base: first error | Queued `dcce850`: first error |
 |---:|---|---|---|
@@ -35,14 +39,29 @@ The first differing draw-list line or failing assertion is below. `Base` and `qu
 | 27 | `popup_test.test.app status: model, mode, tokens, cost; the spinner needs the focus, in cells` | `34: rectangle 28,1 72x1 color=background radius=none tag=center_tabs` | `34: rectangle 28,1 72x1 color=background radius=none tag=center_tabs` |
 | 28 | `popup_test.test.app status: model, mode, tokens, cost; the spinner needs the focus, in pixels` | `38: scissor_start 284,80 590x280` | `38: scissor_start 284,80 590x280` |
 
-No test changed from passing to failing. In 24 tests even the first failing record/assertion was identical. Four pixel fixtures (#6, #10, #12, #14) exposed a new sidebar-width mismatch before their pre-existing timeline mismatch. The old card was already too wide in these narrow frames. The 16 pt icon tile made it two points wider because the Search caption imposed an intrinsic minimum.
-The fix in `b886f1c` sets the pixel sidebar to its allocated width and fits the Search caption after reserving the icon, insets, gaps and three 32 pt targets. Only the toolbar can exceed a clipped card. At `a0301b53d`, `src/gui/app_layout.odin:124–133` computes the sidebar width, `src/gui/app_sidebar.odin:1152–1154` gives it to both boxes, and lines 575–582 and 1074–1079 limit the caption and reserve the toolbar minimum. For a frame 800 pt wide the sidebar gets 160 pt, not 204 or 206. In the 760 and 700 pt fixtures it gets 120 and 60 pt. Only the sidebar draw commands changed in the seven narrow goldens; they do not accept the unrelated timeline or center-tab differences.
+No test changed from passing to failing. In 24 tests even the first failing record/assertion was identical. Four
+pixel fixtures (#6, #10, #12, #14) exposed a new sidebar-width mismatch before their pre-existing timeline
+mismatch. The old card was already too wide in these narrow frames. The 16 pt icon tile made it two points wider
+because the Search caption imposed an intrinsic minimum.
+The fix in `b886f1c` sets the pixel sidebar to its allocated width and fits the Search caption after reserving the
+icon, insets, gaps and three 32 pt targets. Only the toolbar can exceed a clipped card. At `a0301b53d`,
+`src/gui/app_layout.odin:124–133` computes the sidebar width, `src/gui/app_sidebar.odin:1152–1154` gives it to
+both boxes, and lines 575–582 and 1074–1079 limit the caption and reserve the toolbar minimum. For a frame 800
+pt wide the sidebar gets 160 pt, not 204 or 206. In the 760 and 700 pt fixtures it gets 120 and 60 pt. Only the
+sidebar draw commands changed in the seven narrow goldens; they do not accept the unrelated timeline or center-tab
+differences.
 
-After the fix, the 28 named tests still fail. For each test the first expected and observed draw commands (or failed assertion) now match the base. Omitting a caption that does not fit changes the line number of the later timeline mismatch, not the mismatch itself. The separate sidebar filter passed 30 of 30 tests, including the narrow-card regression test.
+After the fix, the 28 named tests still fail. For each test the first expected and observed draw commands (or
+failed assertion) now match the base. Omitting a caption that does not fit changes the line number of the later
+timeline mismatch, not the mismatch itself. The separate sidebar filter passed 30 of 30 tests, including the
+narrow-card regression test.
 
 ## Sidebar pixel clusters
 
-Mask: a physical pixel changes when its largest absolute RGBA channel delta exceeds 16. Components use 8-neighbor connectivity on the unchanged 520 × 1740 pixel crop. Each box is `[x0, y0, x1, y1)` relative to its top left. To convert to absolute logical frame coordinates, use `(x / 2, 30 + y / 2)`. `Mode` is the most frequent exact RGB pair in the component.
+Mask: a physical pixel changes when its largest absolute RGBA channel delta exceeds 16. Components use 8-neighbor
+connectivity on the unchanged 520 × 1740 pixel crop. Each box is `[x0, y0, x1, y1)` relative to its top left. To
+convert to absolute logical frame coordinates, use `(x / 2, 30 + y / 2)`. `Mode` is the most frequent exact RGB
+pair in the component.
 
 | Pixels | Crop box | Landmark | Mode: reference → Zig | Pixels at mode |
 |---:|---|---|---|---:|
@@ -71,6 +90,14 @@ Mask: a physical pixel changes when its largest absolute RGBA channel delta exce
 | 66 | `451, 111, 469, 121` | Project disclosure icon | `#656664` → `#7f849c` | 32 |
 | 63 | `327, 35, 337, 45` | Eye icon | `#929a92` → `#a6adc8` | 25 |
 | 42 | `395, 36, 405, 46` | New-folder icon | `#929a92` → `#a6adc8` | 20 |
-The two large components account for 47,908 pixels. The first follows the selected-row surface and contains its title, status icon and age. The second is a connected band around the pane, not a filled bounding box. Their dominant color pairs alone account for 43,865 pixels; they cannot be explained by text rasterization or icon placement.
+The two large components account for 47,908 pixels. The first follows the selected-row surface and contains its
+title, status icon and age. The second is a connected band around the pane, not a filled bounding box. Their
+dominant color pairs alone account for 43,865 pixels; they cannot be explained by text rasterization or icon
+placement.
 
-The remaining 4,301 pixels split into 2,392 in text components (Search, project name and branch) and 1,909 in icon components. The matched text and icon boxes pass the geometry checks. Some glyph interiors clearly have different theme ink (`#929a92` → `#a6adc8`, `#dfe6df` → `#f5e0dc`). Other text edges map foreground to background, consistent with different glyph placement or rasterization inside the matched boxes. The icon clusters follow the drawn marks; their ink differs, and the masks alone do not distinguish icon outline from antialiasing. These text/icon counts exclude the selected row, where they belong to the connected fill.
+The remaining 4,301 pixels split into 2,392 in text components (Search, project name and branch) and 1,909 in icon
+components. The matched text and icon boxes pass the geometry checks. Some glyph interiors clearly have different
+theme ink (`#929a92` → `#a6adc8`, `#dfe6df` → `#f5e0dc`). Other text edges map foreground to background,
+consistent with different glyph placement or rasterization inside the matched boxes. The icon clusters follow the
+drawn marks; their ink differs, and the masks alone do not distinguish icon outline from antialiasing. These
+text/icon counts exclude the selected row, where they belong to the connected fill.

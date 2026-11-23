@@ -225,6 +225,7 @@ pub const Fonts = struct {
         const role: TextRole = switch (face) {
             .sans => .ui,
             .sans_bold => .bold,
+            .sans_medium => .medium,
             .mono => .mono,
         };
         if (system.available) if (fonts.native) |set| {
