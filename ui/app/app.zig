@@ -181,6 +181,8 @@ pub const App = struct {
     card: card_file.Card = .{},
     palette: palette_file.Palette = .{},
     settings_window: SettingsWindow = .{},
+    /// Only a change in Settings is saved; a startup flag is temporary.
+    chat_rich_blocks_changed: bool = false,
     menu: slash_menu_file.SlashMenu = .{},
     mention: mention_file.Menu = .{},
     skills: skills_menu_file.SkillsMenu = .{},
@@ -760,8 +762,15 @@ pub const App = struct {
                         .focused = false,
                     });
                 }
-                const action = try app.settings_window.draw(ctx, &app.palette, &app.status);
+                const rich_before = app.view.chat_rich_blocks;
+                const action = try app.settings_window.draw(
+                    ctx,
+                    &app.palette,
+                    &app.status,
+                    &app.view.chat_rich_blocks,
+                );
                 if (side > 0) ymui.row_end(ctx);
+                if (app.view.chat_rich_blocks != rich_before) app.chat_rich_blocks_changed = true;
                 if (action) |chosen| app.palette_action(chosen);
                 if (app.intent == .open) {
                     app.settings_window = .{};

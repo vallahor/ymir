@@ -637,7 +637,8 @@ fn app_screen(
         .{ .root = project_folder };
     var app: App = .init(gpa);
     defer app.deinit();
-    app.view.chat_rich_blocks = options.display.chat_rich_blocks;
+    app.view.chat_rich_blocks = options.display.chat_rich_blocks and
+        persistence.state.settings.chat_rich_blocks;
     app.set_project(std.fs.path.basename(project_folder));
     link.host_notice(&app, hello.server_info, ymir_client.client.BUILD_ID);
     // The window starts with the keys in the prompt; its skills have their own menu.

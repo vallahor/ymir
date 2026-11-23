@@ -646,6 +646,22 @@ test "settings window: Models lists the session's models; picks and resets write
     try testing.expectEqual(.project, restored.scope);
 }
 
+test "settings window: the rich block toggle changes only the client preference" {
+    var screen: Screen = undefined;
+    try screen.init();
+    defer screen.deinit();
+    screen.app.settings_window.open_page(.appearance);
+    try screen.settle();
+    try testing.expect(screen.shows("Rich blocks in chat"));
+    try testing.expect(screen.app.view.chat_rich_blocks);
+    try screen.click("chat_rich_blocks");
+    try testing.expect(!screen.app.view.chat_rich_blocks);
+    try testing.expect(screen.app.chat_rich_blocks_changed);
+    try testing.expectEqual(.none, screen.app.take_intent());
+    try screen.click("chat_rich_blocks");
+    try testing.expect(screen.app.view.chat_rich_blocks);
+}
+
 test "settings window: a click on a segment writes the setting" {
     // Narrow: the jump scrolls the page to the row.
     for ([_]ymui.Metrics{ WIDE, NARROW }) |metrics| {
