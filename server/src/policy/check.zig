@@ -468,6 +468,24 @@ pub fn check_call(
     return check(arena, policy, call, session, resolver, grants);
 }
 
+/// The hard lock for a Scout source path. Scout checks the canonical target of each read
+/// and supplies its own result framing. It does not run a separate grep call.
+pub fn scout_read_lock(
+    arena: std.mem.Allocator,
+    policy: *const Policy,
+    resolver: Resolver,
+    target: []const u8,
+) Error![]const u8 {
+    const item: Action = .{ .kind = .file_read, .target = target };
+    const home = try resolver.resolve(arena, policy.roots.home);
+    if (try path_refusal(arena, home, "grep", .read, item)) |lock| return lock.why;
+    if (policy.roots.account_home.len == 0) return "";
+    const account = try resolver.resolve(arena, policy.roots.account_home);
+    if (std.mem.eql(u8, home, account)) return "";
+    if (try path_refusal(arena, account, "grep", .read, item)) |lock| return lock.why;
+    return "";
+}
+
 /// Check the exact path a background read will open. Do not parse or rewrite the target.
 pub fn allows_canonical_read(
     arena: std.mem.Allocator,
